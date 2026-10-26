@@ -1,0 +1,37 @@
+amends "package://github.com/jdx/hk/releases/download/v2.8.1/hk@2.8.1#/Config.pkl"
+import "package://github.com/jdx/hk/releases/download/v2.8.1/hk@2.8.1#/Builtins.pkl"
+
+local jsGlobs = List(
+  "**/*.js",
+  "**/*.mjs",
+  "**/*.cjs",
+  "**/*.ts",
+  "**/*.mts",
+  "**/*.cts",
+  "**/*.json",
+  "**/*.jsonc",
+)
+
+steps {
+  ["oxfmt"] = (Builtins.oxfmt) {
+    glob = jsGlobs
+    exclude = List("**/lib/**", "**/node_modules/**")
+  }
+
+  ["oxlint"] = new Step {
+    glob = List("**/*.js", "**/*.mjs", "**/*.cjs", "**/*.ts", "**/*.mts", "**/*.cts")
+    check = "pnpm exec oxlint {{files}}"
+    fix = "pnpm exec oxlint --fix {{files}}"
+  }
+
+  ["cargo-fmt"] = new Step {
+    glob = List("**/*.rs", "**/Cargo.toml", "**/Cargo.lock")
+    check = "cargo fmt --all -- --check"
+    fix = "cargo fmt --all"
+  }
+
+  ["cargo-clippy"] = new Step {
+    glob = List("**/*.rs", "**/Cargo.toml", "**/Cargo.lock")
+    check = "cargo clippy --workspace --all-targets -- -D warnings"
+  }
+}

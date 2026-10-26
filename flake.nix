@@ -17,6 +17,12 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     mk-shell-bin.url = "github:rrbutani/nix-mk-shell-bin";
+    # hk 自带 flake，直接用它的 packages.hk（从源码构建）。
+    # 跟随根 nixpkgs：hk 自己锁的 nixpkgs 太旧，rustc 不满足 MSRV。
+    hk = {
+      url = "github:jdx/hk/v2.8.1";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
     # 固定 pnpm 版本，不受 nixpkgs 更新影响。
     nixpkgs-multiverse.url = "github:fzakaria/nixpkgs-multiverse";
     rust-overlay = {
@@ -65,6 +71,13 @@
         {
           devenv.shells.default = { config, lib, ... }: {
             name = "grimoire";
+
+            packages = lib.optional (builtins.hasAttr system inputs.hk.packages) (
+              (inputs.hk.packages.${system}.hk).overrideAttrs (_: {
+                # 上游测试依赖真实 git/网络，Nix sandbox 里会挂；只取二进制。
+                doCheck = false;
+              })
+            );
 
             # pnpm 由 multiverse 钉在 package.json 声明的版本：
             # overlay 改写 pkgs.pnpm，languages.javascript.pnpm 的默认 package 跟着走。
