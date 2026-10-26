@@ -15,6 +15,14 @@ local jsGlobs =
   )
 
 steps {
+  ["alejandra"] = Builtins.alejandra
+  ["deadnix"] = Builtins.deadnix
+  ["statix"] = new Step {
+    glob = "**/*.nix"
+    check = "statix check ."
+    fix = "statix fix ."
+  }
+
   ["oxfmt"] = (Builtins.oxfmt) {
     glob = jsGlobs
     exclude = List("**/lib/**", "**/node_modules/**")

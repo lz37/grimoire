@@ -40,9 +40,8 @@
     ];
   };
 
-  outputs =
-    inputs@{ flake-parts, devenv-root, ... }:
-    flake-parts.lib.mkFlake { inherit inputs; } {
+  outputs = inputs @ {flake-parts, ...}:
+    flake-parts.lib.mkFlake {inherit inputs;} {
       imports = [
         inputs.devenv.flakeModule
       ];
@@ -53,91 +52,92 @@
         "aarch64-darwin"
       ];
 
-      perSystem =
-        {
+      perSystem = {
+        pkgs,
+        system,
+        ...
+      }: let
+        # 版本号只写在 package.json；flake 直接读，避免两处维护。
+        manifest = builtins.fromJSON (builtins.readFile ./package.json);
+        pnpmVersion = manifest.devEngines.packageManager.version;
+        nodeVersion = manifest.engines.node;
+      in {
+        devenv.shells.default = {
           config,
-          self',
-          inputs',
-          pkgs,
-          system,
+          lib,
           ...
-        }:
-        let
-          # 版本号只写在 package.json；flake 直接读，避免两处维护。
-          manifest = builtins.fromJSON (builtins.readFile ./package.json);
-          pnpmVersion = manifest.devEngines.packageManager.version;
-          nodeVersion = manifest.engines.node;
-        in
-        {
-          devenv.shells.default = { config, lib, ... }: {
-            name = "grimoire";
+        }: {
+          name = "grimoire";
 
-            packages = [
+          packages =
+            [
               pkgs.jq
+              pkgs.alejandra
+              pkgs.deadnix
+              pkgs.statix
             ]
             ++ lib.optional (builtins.hasAttr system inputs.hk.packages) (
-              (inputs.hk.packages.${system}.hk).overrideAttrs (_: {
+              inputs.hk.packages.${system}.hk.overrideAttrs (_: {
                 # 上游测试依赖真实 git/网络，Nix sandbox 里会挂；只取二进制。
                 doCheck = false;
               })
             );
 
-            # pnpm 由 multiverse 钉在 package.json 声明的版本：
-            # overlay 改写 pkgs.pnpm，languages.javascript.pnpm 的默认 package 跟着走。
-            _module.args.pkgs = lib.mkForce (
-              if builtins.hasAttr system inputs.nixpkgs-multiverse.legacyPackages then
-                pkgs.extend (
-                  inputs.nixpkgs-multiverse.lib.pinOverlay {
-                    pins = {
-                      pnpm = pnpmVersion;
-                      nodejs-slim = nodeVersion;
-                    };
-                  }
-                )
-              else
-                pkgs
-            );
+          # pnpm 由 multiverse 钉在 package.json 声明的版本：
+          # overlay 改写 pkgs.pnpm，languages.javascript.pnpm 的默认 package 跟着走。
+          _module.args.pkgs = lib.mkForce (
+            if builtins.hasAttr system inputs.nixpkgs-multiverse.legacyPackages
+            then
+              pkgs.extend (
+                inputs.nixpkgs-multiverse.lib.pinOverlay {
+                  pins = {
+                    pnpm = pnpmVersion;
+                    nodejs-slim = nodeVersion;
+                  };
+                }
+              )
+            else pkgs
+          );
 
-            languages = {
-              pkl = {
-                enable = true;
-                lsp.enable = true;
-              };
-              javascript = {
-                enable = true;
-                nodejs.enable = true; # dsh 插件运行在 Node 24
-                pnpm.enable = true; # profile 侧仍以 `dsh plugin`（自带 pnpm）为准
-              };
-              nix = {
-                enable = true;
-                lsp.enable = true;
-              };
-              rust = {
-                enable = true;
-                toolchainFile = ./rust-toolchain.toml;
-              };
+          languages = {
+            pkl = {
+              enable = true;
+              lsp.enable = true;
             };
-
-            # Pkl 包缓存：解析项目并下载所有声明的依赖。
-            # 只有 manifest 比 lock 新时才 resolve，避免每次进 shell 重写被 watch 的 lock。
-            enterShell = ''
-              if [ -f PklProject ]; then
-                if [ ! -f PklProject.deps.json ] || [ PklProject -nt PklProject.deps.json ]; then
-                  pkl project resolve >/dev/null || echo "warning: pkl project resolve failed" >&2
-                fi
-                if [ -f PklProject.deps.json ]; then
-                  jq -r '.resolvedDependencies[].uri' PklProject.deps.json \
-                    | sed 's#^projectpackage://#package://#' \
-                    | xargs -r pkl download-package >/dev/null \
-                    || echo "warning: failed to warm Pkl package cache" >&2
-                fi
-              fi
-            '';
-
-            # 开发期与 ~/.dsh 完全隔离；目录在 .gitignore 里。
-            env.DSH_HOME = "${config.devenv.root}/.dsh-dev";
+            javascript = {
+              enable = true;
+              nodejs.enable = true; # dsh 插件运行在 Node 24
+              pnpm.enable = true; # profile 侧仍以 `dsh plugin`（自带 pnpm）为准
+            };
+            nix = {
+              enable = true;
+              lsp.enable = true;
+            };
+            rust = {
+              enable = true;
+              toolchainFile = ./rust-toolchain.toml;
+            };
           };
 
+          # Pkl 包缓存：解析项目并下载所有声明的依赖。
+          # 只有 manifest 比 lock 新时才 resolve，避免每次进 shell 重写被 watch 的 lock。
+          enterShell = ''
+            if [ -f PklProject ]; then
+              if [ ! -f PklProject.deps.json ] || [ PklProject -nt PklProject.deps.json ]; then
+                pkl project resolve >/dev/null || echo "warning: pkl project resolve failed" >&2
+              fi
+              if [ -f PklProject.deps.json ]; then
+                jq -r '.resolvedDependencies[].uri' PklProject.deps.json \
+                  | sed 's#^projectpackage://#package://#' \
+                  | xargs -r pkl download-package >/dev/null \
+                  || echo "warning: failed to warm Pkl package cache" >&2
+              fi
+            fi
+          '';
+
+          # 开发期与 ~/.dsh 完全隔离；目录在 .gitignore 里。
+          env.DSH_HOME = "${config.devenv.root}/.dsh-dev";
         };
+      };
     };
 }

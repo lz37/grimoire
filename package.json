@@ -4,8 +4,8 @@
   "private": true,
   "description": "",
   "keywords": [],
-  "license": "ISC",
-  "author": "",
+  "license": "MIT",
+  "author": "lz37 (zerozawa)",
   "type": "module",
   "scripts": {
     "build": "pnpm -r build",
