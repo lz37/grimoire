@@ -1,0 +1,9 @@
+proxmox-jobs.sqlite3*
+.devenv
+.direnv
+.dsh-dev
+private
+/target
+packages/*/lib
+*.tsbuildinfo
+node_modules
