@@ -72,7 +72,10 @@
           devenv.shells.default = { config, lib, ... }: {
             name = "grimoire";
 
-            packages = lib.optional (builtins.hasAttr system inputs.hk.packages) (
+            packages = [
+              pkgs.jq
+            ]
+            ++ lib.optional (builtins.hasAttr system inputs.hk.packages) (
               (inputs.hk.packages.${system}.hk).overrideAttrs (_: {
                 # 上游测试依赖真实 git/网络，Nix sandbox 里会挂；只取二进制。
                 doCheck = false;
@@ -96,6 +99,10 @@
             );
 
             languages = {
+              pkl = {
+                enable = true;
+                lsp.enable = true;
+              };
               javascript = {
                 enable = true;
                 nodejs.enable = true; # dsh 插件运行在 Node 24
@@ -110,6 +117,22 @@
                 toolchainFile = ./rust-toolchain.toml;
               };
             };
+
+            # Pkl 包缓存：解析项目并下载所有声明的依赖。
+            # 只有 manifest 比 lock 新时才 resolve，避免每次进 shell 重写被 watch 的 lock。
+            enterShell = ''
+              if [ -f PklProject ]; then
+                if [ ! -f PklProject.deps.json ] || [ PklProject -nt PklProject.deps.json ]; then
+                  pkl project resolve >/dev/null || echo "warning: pkl project resolve failed" >&2
+                fi
+                if [ -f PklProject.deps.json ]; then
+                  jq -r '.resolvedDependencies[].uri' PklProject.deps.json \
+                    | sed 's#^projectpackage://#package://#' \
+                    | xargs -r pkl download-package >/dev/null \
+                    || echo "warning: failed to warm Pkl package cache" >&2
+                fi
+              fi
+            '';
 
             # 开发期与 ~/.dsh 完全隔离；目录在 .gitignore 里。
             env.DSH_HOME = "${config.devenv.root}/.dsh-dev";

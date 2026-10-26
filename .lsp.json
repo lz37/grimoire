@@ -1,0 +1,14 @@
+{
+  "servers": {
+    "typescript-language-server": {
+      "disabled": true
+    },
+    "pkl": {
+      "command": ".devenv/profile/bin/pkl-lsp",
+      "args": [],
+      "fileTypes": [".pkl"],
+      "rootMarkers": ["hk.pkl", "PklProject", ".git"],
+      "languageId": "pkl"
+    }
+  }
+}

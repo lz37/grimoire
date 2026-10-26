@@ -1,16 +1,18 @@
 amends "package://github.com/jdx/hk/releases/download/v2.8.1/hk@2.8.1#/Config.pkl"
+
 import "package://github.com/jdx/hk/releases/download/v2.8.1/hk@2.8.1#/Builtins.pkl"
 
-local jsGlobs = List(
-  "**/*.js",
-  "**/*.mjs",
-  "**/*.cjs",
-  "**/*.ts",
-  "**/*.mts",
-  "**/*.cts",
-  "**/*.json",
-  "**/*.jsonc",
-)
+local jsGlobs =
+  List(
+    "**/*.js",
+    "**/*.mjs",
+    "**/*.cjs",
+    "**/*.ts",
+    "**/*.mts",
+    "**/*.cts",
+    "**/*.json",
+    "**/*.jsonc",
+  )
 
 steps {
   ["oxfmt"] = (Builtins.oxfmt) {
