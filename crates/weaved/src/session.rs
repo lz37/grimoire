@@ -1,12 +1,20 @@
-//! Handshake and request/response state machine, kept free of I/O so it can be
-//! tested without a socket.
+//! Handshake and frame routing, kept free of I/O so it can be tested without a
+//! socket.
+//!
+//! One `Session` belongs to exactly one link. A reconnect builds a new one and
+//! replays nothing, so no request can be answered twice after a dropped socket.
+//!
+//! Ready-state requests are not answered here: the session hands each one to the
+//! connection loop, which runs it on the dispatcher and owns the terminal
+//! frame. Cancels are handed over the same way, so "exactly one answer" lives in
+//! one place.
 
 use std::collections::BTreeMap;
 
 use sigil_protocol::{
-    Auth, CLOSE_BAD_FRAME, CLOSE_VERSION_MISMATCH, Hello, METHOD_NODE_PING, PROTOCOL_VERSION,
-    ProtocolError, REASON_METHOD_UNKNOWN, Request, Response, SigilToWeaved, WeavedToSigil,
-    is_compatible_version,
+    Auth, CLOSE_BAD_FRAME, CLOSE_VERSION_MISMATCH, Cancel, HEARTBEAT_PING_INTERVAL_MS,
+    HEARTBEAT_PONG_TIMEOUT_MS, Heartbeat, Hello, PROTOCOL_VERSION, Request, ShellInfo,
+    SigilToWeaved, WeavedToSigil, is_compatible_version,
 };
 
 use crate::identity::Identity;
@@ -16,10 +24,26 @@ use crate::identity::Identity;
 pub enum Action {
     /// Send this frame as one JSON text message.
     Send(Box<WeavedToSigil>),
+    /// Run this request; the dispatcher owns its terminal frame.
+    Request(Box<Request>),
+    /// Withdraw this request, if it is still live.
+    Cancel(Box<Cancel>),
     /// Close the socket with this code and stop.
     Close { code: u16 },
     /// Nothing to send.
     Idle,
+}
+
+/// What a node advertises in `hello` beyond its identity: the shells it can run
+/// and the RPC methods it answers.
+///
+/// Both must be truthful: an advertised shell the node cannot start turns every
+/// call into a late `upstream_error` instead of the `shell_unavailable` the
+/// caller can act on.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Surface {
+    pub shells: BTreeMap<String, ShellInfo>,
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,10 +57,11 @@ pub struct Session {
     identity: Identity,
     hello: Hello,
     phase: Phase,
+    heartbeat: Heartbeat,
 }
 
 impl Session {
-    pub fn new(identity: Identity, node_id: String, name: String) -> Self {
+    pub fn new(identity: Identity, node_id: String, name: String, surface: Surface) -> Self {
         let hello = Hello {
             protocol_version: PROTOCOL_VERSION.to_string(),
             node_id,
@@ -44,15 +69,19 @@ impl Session {
             pubkey: identity.public_key(),
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
-            // M0a publishes no shells or capabilities: `node.ping` is baseline
-            // protocol behavior, not a node capability.
-            shells: BTreeMap::new(),
-            capabilities: Vec::new(),
+            shells: surface.shells,
+            capabilities: surface.capabilities,
         };
         Self {
             identity,
             hello,
             phase: Phase::AwaitChallenge,
+            // The protocol defaults stand in until `welcome` advertises the
+            // budget the sigil actually runs with.
+            heartbeat: Heartbeat {
+                ping_interval_ms: HEARTBEAT_PING_INTERVAL_MS,
+                pong_timeout_ms: HEARTBEAT_PONG_TIMEOUT_MS,
+            },
         }
     }
 
@@ -60,13 +89,21 @@ impl Session {
         self.phase
     }
 
-    /// First action of a connection: introduce ourselves.
-    pub fn start(&self) -> Action {
-        Action::Send(Box::new(WeavedToSigil::Hello(self.hello.clone())))
+    /// The heartbeat budget the sigil advertised in `welcome`.
+    ///
+    /// weaved only answers pings (tungstenite does that on its own), so this is
+    /// for the log line that tells an operator why a link went quiet.
+    pub fn heartbeat(&self) -> Heartbeat {
+        self.heartbeat
+    }
+
+    /// First frame of a connection: introduce ourselves.
+    pub fn start(&self) -> WeavedToSigil {
+        WeavedToSigil::Hello(self.hello.clone())
     }
 
     /// Feed a parsed inbound frame and get the reaction.
-    pub fn on_frame(&mut self, frame: &SigilToWeaved) -> Action {
+    pub fn on_frame(&mut self, frame: SigilToWeaved) -> Action {
         match (self.phase, frame) {
             (Phase::AwaitChallenge, SigilToWeaved::Challenge(challenge)) => {
                 let signature = self
@@ -86,12 +123,14 @@ impl Session {
                         code: CLOSE_BAD_FRAME,
                     };
                 }
+                self.heartbeat = welcome.heartbeat;
                 self.phase = Phase::Ready;
                 Action::Idle
             }
-            (Phase::Ready, SigilToWeaved::Request(request)) => {
-                Action::Send(Box::new(WeavedToSigil::Response(handle_request(request))))
-            }
+            (Phase::Ready, SigilToWeaved::Request(request)) => Action::Request(Box::new(request)),
+            // A cancel is legal at any point after `welcome`, and only the first
+            // one for a live request answers.
+            (Phase::Ready, SigilToWeaved::Cancel(cancel)) => Action::Cancel(Box::new(cancel)),
             // Any other frame, including a handshake frame after `welcome`, is
             // invalid in this phase.
             _ => Action::Close {
@@ -103,7 +142,7 @@ impl Session {
     /// Feed one JSON text message. Malformed JSON is a bad frame, never a retry.
     pub fn on_text(&mut self, text: &str) -> Action {
         match serde_json::from_str::<SigilToWeaved>(text) {
-            Ok(frame) => self.on_frame(&frame),
+            Ok(frame) => self.on_frame(frame),
             Err(_) => Action::Close {
                 code: CLOSE_BAD_FRAME,
             },
@@ -111,25 +150,12 @@ impl Session {
     }
 }
 
-/// M0a RPC surface: `node.ping` succeeds with `{}`, everything else is
-/// `upstream_error` with `data.reason = "method_unknown"`.
-pub fn handle_request(request: &Request) -> Response {
-    match request.method.as_str() {
-        METHOD_NODE_PING => Response::ok(request.id.clone(), serde_json::json!({})),
-        other => Response::err(
-            request.id.clone(),
-            ProtocolError::upstream(REASON_METHOD_UNKNOWN, format!("unknown method: {other}")),
-        ),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use sigil_protocol::{
-        CLOSE_BAD_FRAME, CLOSE_VERSION_MISMATCH, Challenge, HEARTBEAT_PING_INTERVAL_MS,
+        CLOSE_BAD_FRAME, CLOSE_VERSION_MISMATCH, Cancel, Challenge, HEARTBEAT_PING_INTERVAL_MS,
         HEARTBEAT_PONG_TIMEOUT_MS, Heartbeat, METHOD_NODE_PING, NONCE_BYTES, Nonce,
-        PROTOCOL_VERSION, REASON_METHOD_UNKNOWN, Request, Response, SigilToWeaved, WeavedToSigil,
-        Welcome, auth_payload_current,
+        PROTOCOL_VERSION, Request, SigilToWeaved, WeavedToSigil, Welcome, auth_payload_current,
     };
 
     use super::*;
@@ -143,6 +169,7 @@ mod tests {
             Identity::generate().expect("entropy available"),
             NODE_ID.to_string(),
             "win-box".to_string(),
+            Surface::default(),
         )
     }
 
@@ -184,12 +211,19 @@ mod tests {
         })
     }
 
+    fn cancel() -> SigilToWeaved {
+        SigilToWeaved::Cancel(Cancel {
+            id: REQUEST_ID.to_string(),
+            reason: "timeout".to_string(),
+        })
+    }
+
     fn established() -> Session {
         let mut session = new_session();
-        let auth = sent(session.on_frame(&challenge()));
+        let auth = sent(session.on_frame(challenge()));
         assert!(matches!(auth, WeavedToSigil::Auth(_)));
         assert_eq!(
-            session.on_frame(&welcome(NODE_ID, PROTOCOL_VERSION)),
+            session.on_frame(welcome(NODE_ID, PROTOCOL_VERSION)),
             Action::Idle
         );
         assert_eq!(session.phase(), Phase::Ready);
@@ -199,7 +233,7 @@ mod tests {
     #[test]
     fn start_emits_the_hello_identity() {
         let session = new_session();
-        let WeavedToSigil::Hello(hello) = sent(session.start()) else {
+        let WeavedToSigil::Hello(hello) = session.start() else {
             panic!("hello must be the first frame");
         };
         assert_eq!(hello.protocol_version, PROTOCOL_VERSION);
@@ -207,7 +241,10 @@ mod tests {
         assert_eq!(hello.name, "win-box");
         assert_eq!(hello.os, std::env::consts::OS);
         assert_eq!(hello.arch, std::env::consts::ARCH);
-        assert!(hello.shells.is_empty(), "M0a publishes no shells");
+        assert!(
+            hello.shells.is_empty(),
+            "an empty surface advertises nothing"
+        );
         assert!(
             hello.capabilities.is_empty(),
             "node.ping is not a capability"
@@ -215,12 +252,58 @@ mod tests {
     }
 
     #[test]
+    fn the_surface_is_published_verbatim() {
+        let surface = Surface {
+            shells: BTreeMap::from([
+                (
+                    "bash".to_string(),
+                    ShellInfo {
+                        available: true,
+                        path: Some("/bin/bash".to_string()),
+                    },
+                ),
+                (
+                    "pwsh".to_string(),
+                    ShellInfo {
+                        available: false,
+                        path: None,
+                    },
+                ),
+            ]),
+            capabilities: vec!["fs".to_string(), "shell".to_string()],
+        };
+        let session = Session::new(
+            Identity::generate().expect("entropy available"),
+            NODE_ID.to_string(),
+            "win-box".to_string(),
+            surface.clone(),
+        );
+        let WeavedToSigil::Hello(hello) = session.start() else {
+            panic!("hello must be the first frame");
+        };
+        assert_eq!(hello.shells, surface.shells);
+        assert_eq!(hello.capabilities, surface.capabilities);
+    }
+
+    #[test]
+    fn an_unavailable_shell_serialises_without_a_path() {
+        let info = ShellInfo {
+            available: false,
+            path: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&info).expect("serialises"),
+            serde_json::json!({ "available": false })
+        );
+    }
+
+    #[test]
     fn challenge_produces_a_signature_over_the_contract_payload() {
         let mut session = new_session();
-        let WeavedToSigil::Hello(hello) = sent(session.start()) else {
+        let WeavedToSigil::Hello(hello) = session.start() else {
             panic!("hello");
         };
-        let WeavedToSigil::Auth(auth) = sent(session.on_frame(&challenge())) else {
+        let WeavedToSigil::Auth(auth) = sent(session.on_frame(challenge())) else {
             panic!("auth must answer a challenge");
         };
         verify_auth(&hello.pubkey, &nonce(), NODE_ID, &auth.signature).expect("signature verifies");
@@ -234,10 +317,10 @@ mod tests {
     #[test]
     fn welcome_must_match_version_and_node_id() {
         let mut session = new_session();
-        let auth = sent(session.on_frame(&challenge()));
+        let auth = sent(session.on_frame(challenge()));
         assert!(matches!(auth, WeavedToSigil::Auth(_)));
         assert_eq!(
-            session.on_frame(&welcome(NODE_ID, "1")),
+            session.on_frame(welcome(NODE_ID, "1")),
             Action::Close {
                 code: CLOSE_VERSION_MISMATCH
             }
@@ -245,7 +328,7 @@ mod tests {
         assert_eq!(session.phase(), Phase::AwaitWelcome);
 
         assert_eq!(
-            session.on_frame(&welcome(
+            session.on_frame(welcome(
                 "00000000-0000-4000-8000-000000000000",
                 PROTOCOL_VERSION
             )),
@@ -254,47 +337,80 @@ mod tests {
             }
         );
         assert_eq!(
-            session.on_frame(&welcome(NODE_ID, PROTOCOL_VERSION)),
+            session.on_frame(welcome(NODE_ID, PROTOCOL_VERSION)),
             Action::Idle
         );
     }
 
     #[test]
-    fn node_ping_succeeds_with_an_empty_result() {
-        let mut session = established();
-        let WeavedToSigil::Response(response) = sent(session.on_frame(&request(METHOD_NODE_PING)))
-        else {
-            panic!("requests must be answered");
-        };
-        let Response::Ok { id, result } = response else {
-            panic!("node.ping must succeed");
-        };
-        assert_eq!(id, REQUEST_ID);
-        assert_eq!(result, serde_json::json!({}));
+    fn the_welcome_budget_replaces_the_protocol_defaults() {
+        let mut session = new_session();
+        assert_eq!(
+            session.heartbeat(),
+            Heartbeat {
+                ping_interval_ms: HEARTBEAT_PING_INTERVAL_MS,
+                pong_timeout_ms: HEARTBEAT_PONG_TIMEOUT_MS,
+            },
+            "the defaults stand in until welcome"
+        );
+
+        let auth = sent(session.on_frame(challenge()));
+        assert!(matches!(auth, WeavedToSigil::Auth(_)));
+        let advertised = SigilToWeaved::Welcome(Welcome {
+            node_id: NODE_ID.to_string(),
+            protocol_version: PROTOCOL_VERSION.to_string(),
+            heartbeat: Heartbeat {
+                ping_interval_ms: 5_000,
+                pong_timeout_ms: 12_000,
+            },
+        });
+        assert_eq!(session.on_frame(advertised), Action::Idle);
+        assert_eq!(
+            session.heartbeat(),
+            Heartbeat {
+                ping_interval_ms: 5_000,
+                pong_timeout_ms: 12_000,
+            }
+        );
     }
 
     #[test]
-    fn unknown_methods_return_upstream_error_with_a_reason() {
+    fn a_ready_request_is_handed_to_the_loop_unanswered() {
         let mut session = established();
-        let WeavedToSigil::Response(response) = sent(session.on_frame(&request("fs.read"))) else {
-            panic!("requests must be answered");
+        let action = session.on_frame(request(METHOD_NODE_PING));
+        let Action::Request(request) = action else {
+            panic!("a ready request must go to the dispatcher, got {action:?}");
         };
-        let Response::Err { id, error } = response else {
-            panic!("unknown methods must fail");
-        };
-        assert_eq!(id, REQUEST_ID);
-        assert_eq!(error.code.as_str(), "upstream_error");
-        assert_eq!(error.reason(), Some(REASON_METHOD_UNKNOWN));
-        assert!(error.message.contains("fs.read"));
-        // Still usable: one bad call does not close the connection.
+        assert_eq!(request.id, REQUEST_ID);
+        assert_eq!(request.method, METHOD_NODE_PING);
+        assert_eq!(request.deadline_ms, 5_000);
         assert_eq!(session.phase(), Phase::Ready);
+    }
+
+    #[test]
+    fn a_ready_cancel_is_handed_to_the_loop_as_often_as_it_arrives() {
+        let mut session = established();
+        for _ in 0..3 {
+            let action = session.on_frame(cancel());
+            let Action::Cancel(cancel) = action else {
+                panic!("a cancel must reach the dispatcher, got {action:?}");
+            };
+            assert_eq!(cancel.id, REQUEST_ID);
+            assert_eq!(cancel.reason, "timeout");
+        }
+        assert_eq!(session.phase(), Phase::Ready);
+        // The link still serves requests afterwards.
+        assert!(matches!(
+            session.on_frame(request(METHOD_NODE_PING)),
+            Action::Request(_)
+        ));
     }
 
     #[test]
     fn handshake_frames_are_rejected_when_out_of_order() {
         let mut session = new_session();
         assert_eq!(
-            session.on_frame(&request(METHOD_NODE_PING)),
+            session.on_frame(request(METHOD_NODE_PING)),
             Action::Close {
                 code: CLOSE_BAD_FRAME
             }
@@ -302,13 +418,13 @@ mod tests {
 
         let mut session = established();
         assert_eq!(
-            session.on_frame(&challenge()),
+            session.on_frame(challenge()),
             Action::Close {
                 code: CLOSE_BAD_FRAME
             }
         );
         assert_eq!(
-            session.on_frame(&welcome(NODE_ID, PROTOCOL_VERSION)),
+            session.on_frame(welcome(NODE_ID, PROTOCOL_VERSION)),
             Action::Close {
                 code: CLOSE_BAD_FRAME
             }
@@ -348,7 +464,7 @@ mod tests {
     #[test]
     fn text_frames_drive_the_whole_handshake() {
         let mut session = new_session();
-        assert!(matches!(session.start(), Action::Send(_)));
+        assert!(matches!(session.start(), WeavedToSigil::Hello(_)));
 
         let challenge = serde_json::to_string(&challenge()).expect("serialises");
         assert!(matches!(session.on_text(&challenge), Action::Send(_)));
@@ -358,11 +474,9 @@ mod tests {
         assert_eq!(session.on_text(&welcome), Action::Idle);
 
         let request = serde_json::to_string(&request(METHOD_NODE_PING)).expect("serialises");
-        let WeavedToSigil::Response(Response::Ok { id, result }) = sent(session.on_text(&request))
-        else {
-            panic!("node.ping must succeed");
+        let Action::Request(handed) = session.on_text(&request) else {
+            panic!("a ready request must reach the dispatcher");
         };
-        assert_eq!(id, REQUEST_ID);
-        assert_eq!(result, serde_json::json!({}));
+        assert_eq!(handed.id, REQUEST_ID);
     }
 }

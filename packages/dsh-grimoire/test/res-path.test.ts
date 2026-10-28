@@ -10,6 +10,18 @@ describe('res://node paths', () => {
     expect(parseNodeListPath('res://node/alpha')).toEqual({ kind: 'glob', glob: 'alpha' })
     expect(parseNodeListPath('res://node/build-*')).toEqual({ kind: 'glob', glob: 'build-*' })
     expect(parseNodeListPath('res://node/wo?k-1')).toEqual({ kind: 'glob', glob: 'wo?k-1' })
+    // A node may literally be called `meta` or `status`; a single segment is a
+    // glob, so neither word is reserved as a path.
+    expect(parseNodeListPath('res://node/meta')).toEqual({ kind: 'glob', glob: 'meta' })
+    expect(parseNodeListPath('res://node/status')).toEqual({ kind: 'glob', glob: 'status' })
+  })
+
+  it('list accepts one exact node meta resource', () => {
+    expect(parseNodeListPath('res://node/alpha/meta')).toEqual({ kind: 'meta', name: 'alpha' })
+    expect(parseNodeListPath('res://node/build-1.x_y-z/meta')).toEqual({
+      kind: 'meta',
+      name: 'build-1.x_y-z',
+    })
   })
 
   it('list rejects every other path instead of widening it', () => {
@@ -17,11 +29,18 @@ describe('res://node paths', () => {
       'res://node/',
       'res://node//',
       'res://node/alpha/extra',
+      'res://node/alpha/meta/extra',
+      'res://node/alpha/status',
+      'res://node/*/meta',
+      'res://node/alpha/META',
+      'res://node/Alpha/meta',
+      'res://node/alpha beta/meta',
       'res://nodes',
       'res://node/Alpha',
       'res://node/alpha beta',
       'res://node/alpha%2Fbeta',
       'res://node/../node',
+      'res://node/../meta',
       'node/alpha',
       '/res://node',
       '',
@@ -30,15 +49,20 @@ describe('res://node paths', () => {
     }
   })
 
-  it('status accepts one exact name and refuses wildcards', () => {
-    expect(parseNodeStatusPath('res://node/alpha')).toBe('alpha')
-    expect(parseNodeStatusPath('res://node/build-1.x_y-z')).toBe('build-1.x_y-z')
+  it('status accepts exactly one node status resource', () => {
+    expect(parseNodeStatusPath('res://node/alpha/status')).toBe('alpha')
+    expect(parseNodeStatusPath('res://node/build-1.x_y-z/status')).toBe('build-1.x_y-z')
     for (const path of [
+      'res://node/alpha',
       'res://node/*',
-      'res://node/al*',
-      'res://node/al?ha',
+      'res://node/al*/status',
+      'res://node/al?ha/status',
+      'res://node/alpha/meta',
+      'res://node/alpha/status/extra',
+      'res://node/status',
       'res://node',
       'res://node/',
+      'res://node//status',
     ]) {
       expect(parseNodeStatusPath(path), path).toBeUndefined()
     }

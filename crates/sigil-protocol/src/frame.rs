@@ -1,4 +1,5 @@
-//! Wire frames: handshake, requests, and terminal responses (M0a).
+//! Wire frames: handshake, requests, streaming events, cancellation, and
+//! terminal responses.
 //!
 //! Every frame is one JSON text message with a `type` discriminator. The
 //! direction enums ([`WeavedToSigil`], [`SigilToWeaved`]) carry that discriminator
@@ -27,9 +28,11 @@ pub const FRAME_TYPE_WELCOME: &str = "welcome";
 pub const FRAME_TYPE_REQUEST: &str = "request";
 /// `type` value of a response frame.
 pub const FRAME_TYPE_RESPONSE: &str = "response";
+/// `type` value of an event frame.
+pub const FRAME_TYPE_EVENT: &str = "event";
+/// `type` value of a cancel frame.
+pub const FRAME_TYPE_CANCEL: &str = "cancel";
 
-/// The single M0a RPC method. Baseline behavior, not a node capability.
-pub const METHOD_NODE_PING: &str = "node.ping";
 /// `error.data.reason` returned for an unsupported method.
 pub const REASON_METHOD_UNKNOWN: &str = "method_unknown";
 
@@ -92,6 +95,27 @@ pub struct Request {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
     pub deadline_ms: u64,
+}
+
+/// One streaming fragment of the request `id`. `seq` is monotonically
+/// increasing within one `(id, stream)` pair; `lost` marks output the node had
+/// to drop or could not decode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Event {
+    pub id: String,
+    pub stream: String,
+    pub seq: u64,
+    pub data: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost: Option<bool>,
+}
+
+/// Sigil withdrawing request `id`. A node answers the first cancel for a live
+/// request with a terminal `cancelled` response; repeating one is not an error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cancel {
+    pub id: String,
+    pub reason: String,
 }
 
 /// Terminal answer to exactly one request: success carries `result`, failure
@@ -206,6 +230,7 @@ pub enum WeavedToSigil {
     Hello(Hello),
     Auth(Auth),
     Response(Response),
+    Event(Event),
 }
 
 /// Frames sigil sends to weaved.
@@ -215,11 +240,13 @@ pub enum SigilToWeaved {
     Challenge(Challenge),
     Welcome(Welcome),
     Request(Request),
+    Cancel(Cancel),
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rpc::METHOD_NODE_PING;
     use crate::version::PROTOCOL_VERSION;
 
     fn public_key() -> PublicKey {
@@ -356,9 +383,86 @@ mod tests {
     }
 
     #[test]
+    fn streaming_and_cancel_frames_carry_their_type_tag() {
+        let event = serde_json::to_value(WeavedToSigil::Event(Event {
+            id: "01JBQ6Z3K8V7Q2N4M5X6P7R8S9".to_string(),
+            stream: "stdout".to_string(),
+            seq: 12,
+            data: "pnpm build\n".to_string(),
+            lost: None,
+        }))
+        .expect("serialises");
+        assert_eq!(event["type"], FRAME_TYPE_EVENT);
+        assert_eq!(event["id"], "01JBQ6Z3K8V7Q2N4M5X6P7R8S9");
+        assert_eq!(event["stream"], "stdout");
+        assert_eq!(event["seq"], 12u64);
+        assert_eq!(event["data"], "pnpm build\n");
+        assert!(
+            event.get("lost").is_none(),
+            "a fragment nobody dropped must not claim anything was lost"
+        );
+
+        let lost = serde_json::to_value(WeavedToSigil::Event(Event {
+            id: "01JBQ6Z3K8V7Q2N4M5X6P7R8S9".to_string(),
+            stream: "stdout".to_string(),
+            seq: 13,
+            data: "\u{fffd}".to_string(),
+            lost: Some(true),
+        }))
+        .expect("serialises");
+        assert_eq!(lost["lost"], true);
+
+        let cancel = serde_json::to_value(SigilToWeaved::Cancel(Cancel {
+            id: "01JBQ6Z3K8V7Q2N4M5X6P7R8S9".to_string(),
+            reason: "timeout".to_string(),
+        }))
+        .expect("serialises");
+        assert_eq!(cancel["type"], FRAME_TYPE_CANCEL);
+        assert_eq!(cancel["id"], "01JBQ6Z3K8V7Q2N4M5X6P7R8S9");
+        assert_eq!(cancel["reason"], "timeout");
+    }
+
+    #[test]
+    fn event_and_cancel_round_trip_through_the_direction_enum() {
+        let original = WeavedToSigil::Event(Event {
+            id: "01JBQ6Z3K8V7Q2N4M5X6P7R8S9".to_string(),
+            stream: "stderr".to_string(),
+            seq: 1,
+            data: "warning\n".to_string(),
+            lost: Some(false),
+        });
+        let decoded: WeavedToSigil =
+            serde_json::from_str(&serde_json::to_string(&original).expect("serialises"))
+                .expect("parses");
+        assert_eq!(decoded, original);
+
+        let cancel = SigilToWeaved::Cancel(Cancel {
+            id: "01JBQ6Z3K8V7Q2N4M5X6P7R8S9".to_string(),
+            reason: "cancelled".to_string(),
+        });
+        let decoded: SigilToWeaved =
+            serde_json::from_str(&serde_json::to_string(&cancel).expect("serialises"))
+                .expect("parses");
+        assert_eq!(decoded, cancel);
+    }
+
+    #[test]
     fn malformed_frames_are_rejected() {
         // Unknown frame type.
-        assert!(serde_json::from_str::<SigilToWeaved>(r#"{"type":"cancel","id":"x"}"#).is_err());
+        assert!(serde_json::from_str::<SigilToWeaved>(r#"{"type":"telemetry","id":"x"}"#).is_err());
+        // A frame is only legal in its own direction.
+        assert!(
+            serde_json::from_str::<SigilToWeaved>(
+                r#"{"type":"event","id":"x","stream":"stdout","seq":1,"data":""}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<WeavedToSigil>(
+                r#"{"type":"cancel","id":"x","reason":"timeout"}"#
+            )
+            .is_err()
+        );
         // A weaved-direction frame is not a valid sigil-direction frame.
         assert!(
             serde_json::from_str::<SigilToWeaved>(
@@ -368,11 +472,31 @@ mod tests {
         );
         // Missing required fields.
         assert!(serde_json::from_str::<SigilToWeaved>(r#"{"type":"request","id":"x"}"#).is_err());
+        assert!(serde_json::from_str::<SigilToWeaved>(r#"{"type":"cancel","id":"x"}"#).is_err());
+        assert!(
+            serde_json::from_str::<WeavedToSigil>(
+                r#"{"type":"event","id":"x","stream":"stdout","seq":1}"#
+            )
+            .is_err()
+        );
         // Invalid key encoding.
         let bad_key = serde_json::to_string(&WeavedToSigil::Hello(hello()))
             .expect("serialises")
             .replace("ed25519:", "ed25519:zz");
         assert!(serde_json::from_str::<WeavedToSigil>(&bad_key).is_err());
+        // `seq` is an unsigned integer and `lost` is a boolean.
+        assert!(
+            serde_json::from_str::<WeavedToSigil>(
+                r#"{"type":"event","id":"x","stream":"stdout","seq":-1,"data":""}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<WeavedToSigil>(
+                r#"{"type":"event","id":"x","stream":"stdout","seq":1,"data":"","lost":"yes"}"#
+            )
+            .is_err()
+        );
         // ok/result/error must agree.
         assert!(
             serde_json::from_str::<WeavedToSigil>(

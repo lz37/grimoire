@@ -1,0 +1,300 @@
+/**
+ * Where the remote tool surface lives: one registration per Agent scope, over
+ * the host's global `read`, `bash`, and `pwsh`, with everything else left
+ * exactly as composed.
+ *
+ * These tests drive the plugin's real `apply` against a registry stand-in that
+ * follows dsh's layer rules (own registrations shadow inherited ones; a
+ * restriction masks inherited names for that scope only). They cover the two
+ * paths an agent can arrive by — created after the plugin loaded, or already
+ * live when it loads — plus the fail-closed case where the scoped registration
+ * is refused, and both revocations: `agent/disposed` and plugin unload.
+ *
+ * The surface is one lifecycle, not three: the same installer denies whatever
+ * the deployment composed and registers the whole remote set, so an agent either
+ * gets remote read and shell together or keeps none of them.
+ */
+import { afterEach, describe, expect, it } from 'vitest'
+import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
+import type { Request } from '../lib/protocol.gen.js'
+import { connectFakeNode, keypair, type FakeNode } from './support/harness.js'
+import { startPlugin, type PluginHost } from './support/plugin.js'
+
+const keys = keypair()
+const hosts: PluginHost[] = []
+const nodes: FakeNode[] = []
+
+/** Run one uncancelled tool call. */
+const EXEC = { signal: new AbortController().signal } as unknown as ToolRunContext
+
+/** The names one agent scope registers remotely, in registry order. */
+const REMOTE_TOOLS = ['bash', 'edit', 'pwsh', 'read', 'write']
+
+/** A host-composed tool double: the stand-in for dsh's local `read` and friends. */
+function hostTool(name: string, calls: string[]): ToolDefinition {
+  return {
+    name,
+    description: `${name} (host composition)`,
+    parameters: {},
+    output: { schema: { type: 'json' }, render: () => [] },
+    async execute() {
+      calls.push(name)
+      throw new Error(`${name} must not run when a remote read is installed`)
+    },
+  } as unknown as ToolDefinition
+}
+
+/** One started plugin with the given pre-composed global tools and agents. */
+async function serve(options: {
+  tools?: readonly ToolDefinition[]
+  agents?: readonly string[]
+}): Promise<PluginHost> {
+  const host = await startPlugin({
+    trusted: [{ key: keys.publicKey }],
+    ...(options.tools === undefined ? {} : { tools: options.tools }),
+    ...(options.agents === undefined ? {} : { agents: options.agents }),
+  })
+  hosts.push(host)
+  return host
+}
+
+/** Connect one node that answers every `fs.read` with a one-line window. */
+async function answerReads(host: PluginHost): Promise<FakeNode> {
+  const node = connectFakeNode({
+    url: host.url,
+    keys,
+    answer: (request: Request) => {
+      node.send({
+        type: 'response',
+        id: request.id,
+        ok: true,
+        result: {
+          path: '/home/zero/notes.md',
+          offset: 1,
+          lines: [{ number: 1, text: 'remote' }],
+          totalLines: 1,
+          version: 'v1',
+          resolved_as: 'literal',
+        },
+      })
+    },
+  })
+  nodes.push(node)
+  await node.welcome
+  return node
+}
+
+afterEach(async () => {
+  await Promise.all(hosts.splice(0).map(async (host) => host.close()))
+  for (const node of nodes.splice(0)) node.close()
+})
+
+describe('per-Agent read installation', () => {
+  it('replaces the inherited read and leaves every other tool alone', async () => {
+    const calls: string[] = []
+    const local = hostTool('read', calls)
+    const localBash = hostTool('bash', calls)
+    const grep = hostTool('grep', calls)
+    const host = await serve({ tools: [local, localBash, grep] })
+    await answerReads(host)
+
+    const agent = host.createAgent('agent-1')
+
+    // The agent resolves our remote read, not the host's local one.
+    const remote = host.tool(agent.id, 'read')
+    expect(remote).toBeDefined()
+    expect(remote).not.toBe(local)
+    // The shell is replaced by its remote counterpart too.
+    expect(host.tool(agent.id, 'bash')).not.toBe(localBash)
+    // Every other tool is untouched, and the global definitions are still global.
+    expect(host.tool(agent.id, 'grep')).toBe(grep)
+    expect(host.registry.global.get('read')).toBe(local)
+    expect(host.registry.global.get('bash')).toBe(localBash)
+
+    const value = (await remote?.execute(
+      { file_path: 'res://fs/alpha/abs/home/zero/notes.md' },
+      EXEC,
+    )) as { lines: { text: string }[] }
+    expect(value.lines).toEqual([{ number: 1, text: 'remote' }])
+    // The local definition never ran: no fallback, not even a probe.
+    expect(calls).toEqual([])
+  })
+
+  it('installs during backfill for agents that already existed', async () => {
+    const local = hostTool('read', [])
+    const host = await serve({ tools: [local], agents: ['early'] })
+
+    expect(host.tool('early', 'read')).toBeDefined()
+    expect(host.tool('early', 'read')).not.toBe(local)
+    expect(host.registry.own('early')).toEqual(REMOTE_TOOLS)
+    expect(host.registry.restrictionCount('early')).toBe(1)
+  })
+
+  it('masks nothing when the host composed no inherited read', async () => {
+    const host = await serve({})
+    const agent = host.createAgent('agent-1')
+
+    expect(host.registry.own(agent.id)).toEqual(REMOTE_TOOLS)
+    expect(host.registry.restrictionCount(agent.id)).toBe(0)
+  })
+
+  it('is idempotent across backfill and the creation event', async () => {
+    const host = await serve({ tools: [hostTool('read', [])], agents: ['agent-1'] })
+    host.createAgent('agent-1')
+
+    expect(host.registry.own('agent-1')).toEqual(REMOTE_TOOLS)
+    expect(host.registry.restrictionCount('agent-1')).toBe(1)
+  })
+
+  it('registers nothing globally when no agent exists', async () => {
+    const host = await serve({ tools: [hostTool('read', [])] })
+    expect(host.registry.global.has('read')).toBe(true)
+    // No shell tool is ever global: without an agent there is nothing to route,
+    // and a global one would be a tool that cannot reach a node.
+    expect(host.registry.global.has('bash')).toBe(false)
+    expect(host.registry.global.has('pwsh')).toBe(false)
+    expect(host.registry.layers.size).toBe(0)
+  })
+
+  it('revokes its own effects when the agent is disposed', async () => {
+    const host = await serve({ tools: [hostTool('read', [])] })
+    const agent = host.createAgent('agent-1')
+    expect(host.registry.own(agent.id)).toEqual(REMOTE_TOOLS)
+
+    host.disposeAgent(agent.id)
+
+    expect(host.registry.own(agent.id)).toEqual([])
+    expect(host.registry.restrictionCount(agent.id)).toBe(0)
+  })
+
+  it('revokes every registration when the plugin unloads', async () => {
+    const host = await serve({ tools: [hostTool('read', [])] })
+    const first = host.createAgent('agent-1')
+    const second = host.createAgent('agent-2')
+
+    await host.close()
+    hosts.splice(hosts.indexOf(host), 1)
+
+    expect(host.registry.own(first.id)).toEqual([])
+    expect(host.registry.own(second.id)).toEqual([])
+    expect(host.registry.restrictionCount(first.id)).toBe(0)
+    expect(host.registry.restrictionCount(second.id)).toBe(0)
+  })
+
+  it('fails closed when the scoped registration is refused', async () => {
+    const host = await serve({ tools: [hostTool('read', [])] })
+    host.registry.refusing.add('agent-1')
+
+    expect(() => host.createAgent('agent-1')).toThrow('refused')
+
+    // No remote read, write, edit or shell and no local ones: the agent has none
+    // at all, because a surface that cannot be installed in full is not installed.
+    expect(host.tool('agent-1', 'read')).toBeUndefined()
+    expect(host.tool('agent-1', 'write')).toBeUndefined()
+    expect(host.tool('agent-1', 'edit')).toBeUndefined()
+    expect(host.tool('agent-1', 'bash')).toBeUndefined()
+    expect(host.tool('agent-1', 'pwsh')).toBeUndefined()
+    expect(host.registry.restrictionCount('agent-1')).toBe(1)
+    expect(
+      host.logs.some(
+        (line) => line.level === 'error' && line.message.includes('cannot be installed'),
+      ),
+    ).toBe(true)
+  })
+})
+
+describe('per-Agent shell installation', () => {
+  /** Connect one node that answers `fs.read` and `shell.run`. */
+  async function answerShells(host: PluginHost): Promise<FakeNode> {
+    const holder: { node?: FakeNode } = {}
+    const node = connectFakeNode({
+      url: host.url,
+      keys,
+      answer: (request: Request) => {
+        if (request.method === 'shell.run') {
+          holder.node?.send({
+            type: 'response',
+            id: request.id,
+            ok: true,
+            result: {
+              exit_code: 0,
+              stdout: 'remote\n',
+              stderr: '',
+              stdout_lost: false,
+              stderr_lost: false,
+            },
+          })
+          return
+        }
+        holder.node?.send({
+          type: 'response',
+          id: request.id,
+          ok: true,
+          result: {
+            path: '/home/zero/notes.md',
+            offset: 1,
+            lines: [{ number: 1, text: 'remote' }],
+            totalLines: 1,
+            version: 'v1',
+            resolved_as: 'literal',
+          },
+        })
+      },
+    })
+    holder.node = node
+    nodes.push(node)
+    await node.welcome
+    return node
+  }
+
+  it('masks the inherited read and shells in one restriction', async () => {
+    const calls: string[] = []
+    const localRead = hostTool('read', calls)
+    const localBash = hostTool('bash', calls)
+    const localPwsh = hostTool('pwsh', calls)
+    const grep = hostTool('grep', calls)
+    const host = await serve({ tools: [localRead, localBash, localPwsh, grep] })
+    await answerShells(host)
+
+    const agent = host.createAgent('agent-1')
+
+    expect(host.registry.own(agent.id)).toEqual(REMOTE_TOOLS)
+    expect(host.registry.restrictionCount(agent.id)).toBe(1)
+    expect(host.tool(agent.id, 'grep')).toBe(grep)
+
+    const bash = host.tool(agent.id, 'bash')
+    const value = (await bash?.execute(
+      {
+        description: 'Print a line',
+        command: 'echo remote',
+        workdir: 'res://fs/alpha/abs/home/zero',
+      },
+      EXEC,
+    )) as { stdout: string }
+    expect(value.stdout).toBe('remote\n')
+    // Neither host shell ran: no fallback, not even a probe.
+    expect(calls).toEqual([])
+  })
+
+  it('registers both shells even when no local shell was composed', async () => {
+    const host = await serve({})
+    const agent = host.createAgent('agent-1')
+
+    expect(host.registry.own(agent.id)).toEqual(REMOTE_TOOLS)
+    // Nothing inherited meant nothing to mask; the remote set is still there.
+    expect(host.registry.restrictionCount(agent.id)).toBe(0)
+    expect(host.tool(agent.id, 'pwsh')).toBeDefined()
+  })
+
+  it('leaves no shell behind when the agent is disposed', async () => {
+    const host = await serve({ tools: [hostTool('bash', [])] })
+    const agent = host.createAgent('agent-1')
+    expect(host.tool(agent.id, 'bash')).not.toBe(host.registry.global.get('bash'))
+
+    host.disposeAgent(agent.id)
+
+    expect(host.tool(agent.id, 'bash')).toBe(host.registry.global.get('bash'))
+    expect(host.registry.own(agent.id)).toEqual([])
+    expect(host.registry.restrictionCount(agent.id)).toBe(0)
+  })
+})

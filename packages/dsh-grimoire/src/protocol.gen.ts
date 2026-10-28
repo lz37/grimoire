@@ -28,7 +28,21 @@ export const CLOSE_NAME_CONFLICT = 4007;
 
 export const METHOD_NODE_PING = "node.ping" as const;
 
+export const METHOD_FS_STAT = "fs.stat" as const;
+
+export const METHOD_FS_READ = "fs.read" as const;
+
+export const METHOD_FS_WRITE = "fs.write" as const;
+
+export const METHOD_FS_EDIT = "fs.edit" as const;
+
+export const METHOD_SHELL_RUN = "shell.run" as const;
+
 export const REASON_METHOD_UNKNOWN = "method_unknown" as const;
+
+export const REASON_ALREADY_EXISTS = "already_exists" as const;
+
+export const REASON_STALE_VERSION = "stale_version" as const;
 
 export const ED25519_PREFIX = "ed25519:" as const;
 
@@ -126,6 +140,24 @@ export interface Request {
   deadline_ms: number;
 }
 
+/** One streaming fragment of a request. `seq` increases within one stream. */
+export interface Event {
+  type: "event";
+  id: string;
+  stream: string;
+  seq: number;
+  data: string;
+  /** Set when the node dropped or could not decode part of the stream. */
+  lost?: boolean;
+}
+
+/** Sigil withdrawing a request. Repeats are not an error. */
+export interface Cancel {
+  type: "cancel";
+  id: string;
+  reason: string;
+}
+
 /** Successful terminal answer to one request. */
 export interface ResponseOk {
   type: "response";
@@ -161,6 +193,129 @@ export interface NodeMeta {
   last_seen: string;
 }
 
+/** `fs.stat` parameters. */
+export interface FsStatParams {
+  /** Target-native absolute path. */
+  path: string;
+}
+
+/** `fs.stat` result. */
+export interface FsStatResult {
+  /** Canonical target-native absolute path, as the node resolved it. */
+  path: string;
+  kind: EntryKind;
+  /** Size in bytes; 0 for a directory. */
+  size: number;
+  /** Opaque observation token for preconditions, not a timestamp. */
+  version: string;
+  mtime_ms?: number;
+}
+
+/** `fs.read` parameters. */
+export interface FsReadParams {
+  path: string;
+  /** Raw `:...` path suffix; tried only when the literal path is absent. */
+  selectorFallback?: string;
+  /** 1-based first line. */
+  offset: number;
+  /** Positive line count. */
+  limit: number;
+}
+
+/** One numbered line of a file. */
+export interface FsReadLine {
+  /** 1-based line number. */
+  number: number;
+  /** Line text without its terminator. */
+  text: string;
+}
+
+/** `fs.read` result. */
+export interface FsReadResult {
+  path: string;
+  /** 1-based number of the first line. */
+  offset: number;
+  lines: Array<FsReadLine>;
+  /** Lines in the file, not the number returned. */
+  totalLines: number;
+  version: string;
+  resolved_as: ReadResolution;
+}
+
+/** The path must not exist yet. */
+export interface PreconditionAbsent {
+  kind: "absent";
+}
+
+/** The path must still be at exactly this version. */
+export interface PreconditionVersion {
+  kind: "version";
+  version: string;
+}
+
+/** `fs.write` parameters. Contract only; no node answers it yet. */
+export interface FsWriteParams {
+  path: string;
+  /** Whole new file contents. */
+  content: string;
+  precondition?: Precondition;
+}
+
+/** `fs.write` result. */
+export interface FsWriteResult {
+  path: string;
+  operation: WriteOperation;
+  /** Version after the write, for the next precondition. */
+  version: string;
+  /** Previous contents; null when the write created the file. */
+  before: string | null;
+  after: string;
+}
+
+/** `fs.edit` parameters. Contract only; no node answers it yet. */
+export interface FsEditParams {
+  path: string;
+  old_string: string;
+  new_string: string;
+  replace_all: boolean;
+  precondition?: Precondition;
+}
+
+/** `fs.edit` result. */
+export interface FsEditResult {
+  path: string;
+  version: string;
+  /** How many occurrences were replaced. */
+  replacements: number;
+  /** Whole file before the edit. */
+  before: string;
+  /** Whole file after the edit. */
+  after: string;
+}
+
+/** `shell.run` parameters. `workdir` is a required target-native directory. */
+export interface ShellRunParams {
+  /** Shell to run; the node must advertise it in `hello.shells`. */
+  shell: ShellKind;
+  command: string;
+  /** Required target-native working directory. */
+  workdir: string;
+  /** Budget for the command itself, in milliseconds. */
+  timeout_ms: number;
+}
+
+/** `shell.run` result. */
+export interface ShellRunResult {
+  /** Null when a signal ended the process; `signal` then names it. */
+  exit_code: number | null;
+  signal?: string;
+  stdout: string;
+  stderr: string;
+  /** Set when the node dropped buffered stdout. */
+  stdout_lost: boolean;
+  stderr_lost: boolean;
+}
+
 /** Stable error identifier; codes are never reused. */
 export type ErrorCode =
   | "node_unknown"
@@ -187,21 +342,48 @@ export type ErrorCode =
   | "lsp_unavailable"
   | "mcp_unavailable"
   | "gone"
-  | "upstream_error";
+  | "upstream_error"
+  | "precondition_failed"
+  | "edit_no_match"
+  | "edit_ambiguous";
 
 export type NodeStatus =
   | "online"
   | "offline"
   | "degraded";
 
+/** What kind of entry a path names. */
+export type EntryKind =
+  | "file"
+  | "directory"
+  | "other";
+
+/** How a read resolved the path it was given. */
+export type ReadResolution =
+  | "literal"
+  | "lines";
+
+/** What a write did to the path. */
+export type WriteOperation =
+  | "created"
+  | "updated";
+
+/** Shells a node can run a command in. */
+export type ShellKind =
+  | "bash"
+  | "pwsh";
+
+/** A condition a write or edit must satisfy before it is applied. */
+export type Precondition = PreconditionAbsent | PreconditionVersion;
+
 /** Discriminate on `ok`. */
 export type Response = ResponseOk | ResponseErr;
 
 /** Frames sigil sends to weaved. */
-export type SigilToWeaved = Challenge | Welcome | Request;
+export type SigilToWeaved = Challenge | Welcome | Request | Cancel;
 
 /** Frames weaved sends to sigil. */
-export type WeavedToSigil = Hello | Auth | Response;
+export type WeavedToSigil = Hello | Auth | Response | Event;
 
-/** Every M0a frame; discriminate on `type`. */
-export type Frame = Hello | Challenge | Auth | Welcome | Request | Response;
+/** Every frame; discriminate on `type`. */
+export type Frame = Hello | Challenge | Auth | Welcome | Request | Response | Event | Cancel;

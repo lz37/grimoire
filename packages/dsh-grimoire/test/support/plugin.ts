@@ -1,0 +1,243 @@
+/**
+ * A plugin host whose cordis side models the parts sigil actually uses: the
+ * global tool layer, one layer per agent scope, per-agent restrictions, the
+ * agent lifecycle events, and the `/sigil` upgrade route.
+ *
+ * The registry stand-in follows dsh's resolution rules that matter here: a
+ * scope's own registrations shadow inherited ones, a restriction masks only
+ * INHERITED names for that scope, and registration inside one layer refuses a
+ * duplicate name. That is enough to observe where the remote `read` lands and
+ * what an agent can resolve, without standing up a whole dsh process.
+ */
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { Context } from '@deepseek-ai/cordis'
+import type { WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import { Config, apply } from '../../lib/index.js'
+import type { AgentToolScope } from '../../lib/tool-install.js'
+import { SIGIL_WS_PATH } from '../../lib/protocol.gen.js'
+import { recordingLogger, type LogLine } from './harness.js'
+
+/** What one agent scope may mask and register. */
+interface Layer {
+  readonly tools: Map<string, ToolDefinition>
+  readonly restrictions: Array<{ readonly deny: readonly string[] }>
+}
+
+/** One live fake agent: identity plus the scoped registry face. */
+export interface FakeAgent {
+  readonly id: string
+  readonly ctx: { readonly tools: AgentToolScope }
+}
+
+/** The tool registry stand-in: global layer, per-agent layers, restrictions. */
+export class FakeToolRegistry {
+  readonly global = new Map<string, ToolDefinition>()
+  readonly layers = new Map<string, Layer>()
+  /** Agent ids whose scoped registration refuses, to exercise fail-closed install. */
+  readonly refusing = new Set<string>()
+
+  /** The face the plugin sees as the process-global `ctx.tools`. */
+  get face(): {
+    register(definition: ToolDefinition): () => void
+    get(name: string, scope?: object): ToolDefinition | undefined
+    restrict(filter: { readonly deny: readonly string[] }): () => void
+  } {
+    return {
+      register: (definition) => this.#register(this.global, definition),
+      get: (name, scope) =>
+        scope === undefined
+          ? this.global.get(name)
+          : this.visible((scope as FakeAgent).id).get(name),
+      restrict: () => {
+        throw new Error('restrict() needs an agent scope')
+      },
+    }
+  }
+
+  /** Create the scoped registry face for one agent. */
+  scope(id: string): AgentToolScope {
+    return {
+      get: (name) => this.visible(id).get(name),
+      register: (definition) => {
+        if (this.refusing.has(id)) throw new Error(`scoped registration refused for ${id}`)
+        return this.#register(this.#layer(id).tools, definition)
+      },
+      restrict: (filter) => {
+        const layer = this.#layer(id)
+        layer.restrictions.push(filter)
+        return () => {
+          const index = layer.restrictions.indexOf(filter)
+          if (index >= 0) layer.restrictions.splice(index, 1)
+        }
+      },
+    }
+  }
+
+  /** What one agent resolves: own layer over inherited, restrictions applied. */
+  visible(id: string): Map<string, ToolDefinition> {
+    const layer = this.layers.get(id)
+    const denied = new Set(layer?.restrictions.flatMap((filter) => [...filter.deny]) ?? [])
+    const view = new Map<string, ToolDefinition>()
+    for (const [name, definition] of this.global) {
+      if (!denied.has(name)) view.set(name, definition)
+    }
+    for (const [name, definition] of layer?.tools ?? []) view.set(name, definition)
+    return view
+  }
+
+  /** Names a scope registered itself. */
+  own(id: string): string[] {
+    return [...(this.layers.get(id)?.tools.keys() ?? [])].sort()
+  }
+
+  /** How many restrictions a scope currently carries. */
+  restrictionCount(id: string): number {
+    return this.layers.get(id)?.restrictions.length ?? 0
+  }
+
+  #layer(id: string): Layer {
+    let layer = this.layers.get(id)
+    if (layer === undefined) {
+      layer = { tools: new Map(), restrictions: [] }
+      this.layers.set(id, layer)
+    }
+    return layer
+  }
+
+  /** Insert into one layer, refusing a duplicate name exactly as dsh does. */
+  #register(target: Map<string, ToolDefinition>, definition: ToolDefinition): () => void {
+    if (target.has(definition.name)) {
+      throw new Error(`tool "${definition.name}" is already registered in this layer`)
+    }
+    target.set(definition.name, definition)
+    return () => {
+      if (target.get(definition.name) === definition) target.delete(definition.name)
+    }
+  }
+}
+
+/** One running plugin, its socket endpoint, and the fake agent plane. */
+export interface PluginHost {
+  readonly registry: FakeToolRegistry
+  readonly url: string
+  readonly logs: LogLine[]
+  /**
+   * The real cordis event plane the plugin dispatches on. A test registers
+   * `fs/observed` or `fs/write-intent` listeners here exactly as a host plugin
+   * would, and they resolve with the framework's own ordering.
+   */
+  readonly events: Context
+  /** What one agent resolves by name. */
+  tool(agent: string, name: string): ToolDefinition | undefined
+  /** Create and announce one agent; a listener failure rejects creation. */
+  createAgent(id: string): FakeAgent
+  /** Announce one agent's disposal and forget it. */
+  disposeAgent(id: string): void
+  /** Run every plugin effect disposer and stop the server. */
+  close(): Promise<void>
+}
+
+/** Everything one plugin host seeds before the plugin loads. */
+export interface PluginHostOptions {
+  readonly trusted: Config['trusted']
+  /** Agents that already exist when the plugin loads (the backfill case). */
+  readonly agents?: readonly string[]
+  /** Global tools composed before the plugin loads, e.g. a local `read`. */
+  readonly tools?: readonly ToolDefinition[]
+}
+
+/** Start the plugin against the stand-in registry and a real HTTP server. */
+export async function startPlugin(options: PluginHostOptions): Promise<PluginHost> {
+  const logs: LogLine[] = []
+  const registry = new FakeToolRegistry()
+  for (const definition of options.tools ?? []) registry.global.set(definition.name, definition)
+  const routes: WebUpgradeRoute[] = []
+  const disposers: Array<() => unknown> = []
+  const agents = new Map<string, FakeAgent>()
+  /**
+   * The event plane is a real cordis Context rather than a stand-in: the plugin's
+   * `fs/observed` emissions and its `fs/write-intent` / `fs/edit-intent`
+   * waterfalls must resolve listeners with the framework's own ordering and
+   * ancestor rules, exactly as they do in a host.
+   */
+  const events = new Context()
+
+  const agentFor = (id: string): FakeAgent => ({ id, ctx: { tools: registry.scope(id) } })
+  for (const id of options.agents ?? []) agents.set(id, agentFor(id))
+
+  /** Dispatch one event through the real event bus, listeners included. */
+  const dispatch = (event: string, payload: unknown): void => {
+    ;(events.emit as (...args: unknown[]) => void)(event, payload)
+  }
+
+  const ctx = {
+    logger: () => recordingLogger(logs),
+    effect: (callback: () => () => unknown) => {
+      disposers.push(callback())
+    },
+    on: (event: string, handler: (...args: unknown[]) => unknown) =>
+      events.on(event as never, handler as never) as unknown as () => void,
+    emit: (event: string, ...args: unknown[]) => {
+      ;(events.emit as (...all: unknown[]) => void)(event, ...args)
+    },
+    waterfall: (event: string, ...args: unknown[]) =>
+      (events.waterfall as (...all: unknown[]) => unknown)(event, ...args),
+    tools: registry.face,
+    agents: { list: () => [...agents.values()] },
+    webServer: {
+      registerUpgrade: (route: WebUpgradeRoute) => {
+        routes.push(route)
+        return () => {
+          const index = routes.indexOf(route)
+          if (index >= 0) routes.splice(index, 1)
+        }
+      },
+    },
+  } as unknown as Context
+
+  // `Config` supplies the heartbeat defaults the loader would have applied.
+  apply(ctx, Config({ trusted: options.trusted } as Config))
+
+  const server = createServer()
+  server.on('upgrade', (req, socket, head) => {
+    void routes[0].handler(req, socket, head)
+  })
+  const listening = Promise.withResolvers<void>()
+  server.listen(0, '127.0.0.1', listening.resolve)
+  await listening.promise
+  const address = server.address() as AddressInfo
+  return {
+    registry,
+    url: `ws://127.0.0.1:${address.port}${SIGIL_WS_PATH}`,
+    logs,
+    events,
+    tool: (agent, name) => registry.visible(agent).get(name),
+    createAgent(id) {
+      const agent = agentFor(id)
+      agents.set(id, agent)
+      try {
+        dispatch('agent/created', { agent })
+      } catch (error) {
+        agents.delete(id)
+        throw error
+      }
+      return agent
+    },
+    disposeAgent(id) {
+      const agent = agents.get(id)
+      if (agent === undefined) return
+      dispatch('agent/disposed', { agent })
+      agents.delete(id)
+    },
+    async close() {
+      for (const dispose of disposers.splice(0)) await dispose()
+      const closed = Promise.withResolvers<void>()
+      server.close(() => {
+        closed.resolve()
+      })
+      await closed.promise
+    },
+  }
+}

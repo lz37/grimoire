@@ -1,4 +1,16 @@
-//! On-disk config: one TOML file with the node id, name, plugin URL and key pair (0600).
+//! On-disk config: one TOML file with the node id, name, plugin URL and key pair
+//! (0600), plus the optional policy the node applies to itself.
+//!
+//! ```toml
+//! deny_roots = ["/srv/private"]                  # optional, refused as an entry point
+//!
+//! [shells]                                       # optional, platform defaults
+//! bash = "/bin/bash"
+//! pwsh = "/opt/microsoft/powershell/7/pwsh"
+//! ```
+//!
+//! Neither section is required: a config written before they existed loads with
+//! the platform defaults (`/bin/bash` on Unix, `pwsh.exe` on Windows).
 
 use std::io::Write;
 use std::path::Path;
@@ -13,6 +25,40 @@ pub struct Config {
     pub sigil: String,
     pub public_key: PublicKey,
     pub private_key: PrivateKey,
+    /// Absolute target paths `fs.stat`/`fs.read` must refuse. Empty by default;
+    /// matched against the canonical path, so a symlink cannot slip past.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny_roots: Vec<String>,
+    /// Explicit shell binaries. Omitted entirely means the platform defaults
+    /// (`/bin/bash` on Unix, `pwsh.exe` on Windows), which is why a config
+    /// written before shells existed keeps working unchanged.
+    #[serde(default, skip_serializing_if = "ShellConfig::is_empty")]
+    pub shells: ShellConfig,
+}
+
+/// Which binaries run `bash` and `pwsh`. A shell that is configured but missing
+/// (or not executable) is advertised as unavailable rather than attempted.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShellConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pwsh: Option<String>,
+}
+
+impl ShellConfig {
+    /// True when the table carries no override, so it can be left out of the file.
+    pub fn is_empty(&self) -> bool {
+        self.bash.is_none() && self.pwsh.is_none()
+    }
+
+    /// The configured paths, named for error messages.
+    pub fn paths(&self) -> [(&'static str, Option<&str>); 2] {
+        [
+            ("bash", self.bash.as_deref()),
+            ("pwsh", self.pwsh.as_deref()),
+        ]
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -37,6 +83,10 @@ pub enum ConfigError {
     Encode(#[from] toml::ser::Error),
     #[error("node_id {0:?} is not a UUID")]
     BadNodeId(String),
+    #[error("invalid deny root {0:?}: expected an absolute target path")]
+    BadDenyRoot(String),
+    #[error("invalid {shell} shell path {path:?}: expected an absolute path")]
+    BadShell { shell: String, path: String },
     #[error("invalid node name: {0}")]
     Name(#[from] NodeNameError),
 }
@@ -60,6 +110,25 @@ impl Config {
         uuid::Uuid::parse_str(&self.node_id)
             .map_err(|_| ConfigError::BadNodeId(self.node_id.clone()))?;
         validate_node_name(&self.name)?;
+        // A relative deny root would be resolved against the process working
+        // directory and silently protect nothing, so it is a config error.
+        for root in &self.deny_roots {
+            if root.is_empty() || !Path::new(root).is_absolute() {
+                return Err(ConfigError::BadDenyRoot(root.clone()));
+            }
+        }
+        // A relative shell path would be resolved against the daemon's working
+        // directory, which is not something the operator can reason about.
+        for (shell, path) in self.shells.paths() {
+            if let Some(path) = path
+                && (path.is_empty() || !Path::new(path).is_absolute())
+            {
+                return Err(ConfigError::BadShell {
+                    shell: shell.to_string(),
+                    path: path.to_string(),
+                });
+            }
+        }
         Ok(())
     }
 
@@ -160,6 +229,8 @@ mod tests {
                 "ed25519:9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
             )
             .expect("valid private key"),
+            deny_roots: Vec::new(),
+            shells: ShellConfig::default(),
         }
     }
 
@@ -171,6 +242,93 @@ mod tests {
         assert!(text.contains("public_key = \"ed25519:d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a\""));
         assert!(text.contains("private_key = \"ed25519:9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60\""));
         assert_eq!(toml::from_str::<Config>(&text).expect("decodes"), config);
+    }
+
+    #[test]
+    fn deny_roots_round_trip_and_are_omitted_when_empty() {
+        let mut config = sample();
+        assert!(
+            !config.to_toml().expect("encodes").contains("deny_roots"),
+            "an empty deny list must not appear in the file"
+        );
+
+        config.deny_roots = vec!["/srv/private".to_string()];
+        let text = config.to_toml().expect("encodes");
+        assert!(text.contains("deny_roots"));
+        assert_eq!(toml::from_str::<Config>(&text).expect("decodes"), config);
+    }
+
+    #[test]
+    fn shell_overrides_round_trip_and_are_omitted_when_empty() {
+        let mut config = sample();
+        assert!(
+            !config.to_toml().expect("encodes").contains("shells"),
+            "no override must not add a table"
+        );
+
+        config.shells = ShellConfig {
+            bash: Some("/bin/bash".to_string()),
+            pwsh: Some("/opt/microsoft/powershell/7/pwsh".to_string()),
+        };
+        let text = config.to_toml().expect("encodes");
+        assert!(text.contains("[shells]"));
+        assert_eq!(toml::from_str::<Config>(&text).expect("decodes"), config);
+    }
+
+    #[test]
+    fn a_relative_shell_path_is_a_config_error() {
+        let mut config = sample();
+        config.shells = ShellConfig {
+            bash: Some("bin/bash".to_string()),
+            pwsh: None,
+        };
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::BadShell { shell, .. }) if shell == "bash"
+        ));
+
+        config.shells = ShellConfig {
+            bash: None,
+            pwsh: Some(String::new()),
+        };
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::BadShell { shell, .. }) if shell == "pwsh"
+        ));
+    }
+
+    /// The shape a config written before shells existed has: no table at all.
+    #[test]
+    fn a_config_without_a_shell_table_loads_with_the_platform_defaults() {
+        let dir = test_support::temp_dir("config-no-shells");
+        let path = dir.join("weaved.toml");
+        let text = concat!(
+            "node_id = \"8f14e45f-6a1b-4d3c-9e2f-0a1b2c3d4e5f\"\n",
+            "name = \"win-box\"\n",
+            "sigil = \"wss://dsh.example.com/sigil\"\n",
+            "public_key = \"ed25519:d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a\"\n",
+            "private_key = \"ed25519:9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60\"\n",
+        );
+        std::fs::write(&path, text).expect("writes");
+        let config = Config::load(&path).expect("an older config still loads");
+        assert!(config.shells.is_empty());
+        assert!(config.deny_roots.is_empty());
+    }
+
+    #[test]
+    fn a_relative_deny_root_is_a_config_error() {
+        let mut config = sample();
+        config.deny_roots = vec!["private".to_string()];
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::BadDenyRoot(root)) if root == "private"
+        ));
+
+        config.deny_roots = vec![String::new()];
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::BadDenyRoot(_))
+        ));
     }
 
     #[test]

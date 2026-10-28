@@ -1,4 +1,4 @@
-//! Fixture-driven coverage of the M0a wire contract.
+//! Fixture-driven coverage of the wire contract.
 //!
 //! The same JSON files are meant for the TypeScript side, so every fixture is a
 //! complete frame (or the canonical auth payload) rather than an inline literal.
@@ -18,6 +18,9 @@ const REQUEST: &str = include_str!("../fixtures/valid/request.json");
 const REQUEST_MINIMAL: &str = include_str!("../fixtures/valid/request_minimal.json");
 const RESPONSE_OK: &str = include_str!("../fixtures/valid/response_ok.json");
 const RESPONSE_ERR: &str = include_str!("../fixtures/valid/response_err.json");
+const EVENT: &str = include_str!("../fixtures/valid/event.json");
+const EVENT_LOST: &str = include_str!("../fixtures/valid/event_lost.json");
+const CANCEL: &str = include_str!("../fixtures/valid/cancel.json");
 const AUTH_PAYLOAD: &str = include_str!("../fixtures/valid/auth_payload.json");
 
 const HELLO_BAD_PUBKEY: &str = include_str!("../fixtures/invalid/hello_bad_pubkey.json");
@@ -33,6 +36,11 @@ const RESPONSE_WITHOUT_PAYLOAD: &str =
     include_str!("../fixtures/invalid/response_without_payload.json");
 const WELCOME_MISSING_HEARTBEAT_FIELD: &str =
     include_str!("../fixtures/invalid/welcome_missing_heartbeat_field.json");
+const EVENT_MISSING_SEQ: &str = include_str!("../fixtures/invalid/event_missing_seq.json");
+const EVENT_NEGATIVE_SEQ: &str = include_str!("../fixtures/invalid/event_negative_seq.json");
+const EVENT_BAD_LOST: &str = include_str!("../fixtures/invalid/event_bad_lost.json");
+const CANCEL_MISSING_REASON: &str = include_str!("../fixtures/invalid/cancel_missing_reason.json");
+const CANCEL_BAD_ID: &str = include_str!("../fixtures/invalid/cancel_bad_id.json");
 const BAD_JSON: &str = include_str!("../fixtures/invalid/bad_json.json");
 const TRAILING_GARBAGE: &str = include_str!("../fixtures/invalid/trailing_garbage.json");
 
@@ -165,6 +173,42 @@ fn failure_response_fixture_uses_upstream_error() {
 }
 
 #[test]
+fn event_fixtures_stream_one_request() {
+    let frame: WeavedToSigil = serde_json::from_str(EVENT).expect("event parses");
+    let WeavedToSigil::Event(event) = frame else {
+        panic!("expected an event frame");
+    };
+    assert_eq!(event.id, "01JBQ6Z3K8V7Q2N4M5X6P7R8S9");
+    assert_eq!(event.stream, "stdout");
+    assert_eq!(event.seq, 12);
+    assert_eq!(event.data, "pnpm build\n");
+    assert_eq!(
+        event.lost, None,
+        "nothing was dropped, so nothing is claimed"
+    );
+
+    let frame: WeavedToSigil = serde_json::from_str(EVENT_LOST).expect("event parses");
+    let WeavedToSigil::Event(event) = frame else {
+        panic!("expected an event frame");
+    };
+    assert_eq!(event.id, "01JBQ6Z3K8V7Q2N4M5X6P7R8S9");
+    assert_eq!(event.stream, "stderr");
+    assert_eq!(event.seq, 13);
+    assert_eq!(event.lost, Some(true));
+    assert_eq!(event.data, "\u{fffd}");
+}
+
+#[test]
+fn cancel_fixture_withdraws_a_request() {
+    let frame: SigilToWeaved = serde_json::from_str(CANCEL).expect("cancel parses");
+    let SigilToWeaved::Cancel(cancel) = frame else {
+        panic!("expected a cancel frame");
+    };
+    assert_eq!(cancel.id, "01JBQ6Z3K8V7Q2N4M5X6P7R8S9");
+    assert_eq!(cancel.reason, "cancelled");
+}
+
+#[test]
 fn auth_payload_fixture_matches_rust_construction() {
     let fixture: Value = serde_json::from_str(AUTH_PAYLOAD).expect("payload fixture parses");
     let nonce = Nonce::parse(fixture["nonce"].as_str().expect("nonce string")).expect("nonce");
@@ -206,11 +250,23 @@ fn invalid_frame_fixtures_are_rejected() {
 }
 
 #[test]
-fn unknown_frame_type_fixture_is_a_later_slice_frame() {
-    // `cancel` exists in the long-term design but is not an M0a frame, so it must
-    // fail to deserialize rather than be silently ignored.
+fn invalid_streaming_fixtures_are_rejected() {
+    assert_rejected::<WeavedToSigil>("event_missing_seq", EVENT_MISSING_SEQ);
+    assert_rejected::<WeavedToSigil>("event_negative_seq", EVENT_NEGATIVE_SEQ);
+    assert_rejected::<WeavedToSigil>("event_bad_lost", EVENT_BAD_LOST);
+    assert_rejected::<SigilToWeaved>("cancel_missing_reason", CANCEL_MISSING_REASON);
+    assert_rejected::<SigilToWeaved>("cancel_bad_id", CANCEL_BAD_ID);
+}
+
+#[test]
+fn unknown_frame_type_fixture_carries_no_known_tag() {
+    // `event` and `cancel` are M1 frames now; the unknown-type case is a tag no
+    // side sends, which must fail to deserialize in both directions.
     let value: Value = serde_json::from_str(UNKNOWN_FRAME_TYPE).expect("valid JSON");
-    assert_eq!(value["type"], "cancel");
+    assert_eq!(value["type"], "telemetry");
+    assert!(Direction::of_type_tag("telemetry").is_none());
+    assert_rejected::<WeavedToSigil>("unknown_frame_type", UNKNOWN_FRAME_TYPE);
+    assert_rejected::<SigilToWeaved>("unknown_frame_type", UNKNOWN_FRAME_TYPE);
 }
 
 #[test]
@@ -225,4 +281,265 @@ fn error_code_registry_covers_the_frozen_table() {
         ProtocolError::upstream(REASON_METHOD_UNKNOWN, "m").code,
         error.code
     );
+}
+
+/// Which direction one shared fixture is decoded in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Direction {
+    /// A frame the node sends, decoded as [`WeavedToSigil`].
+    WeavedToSigil,
+    /// A frame sigil sends, decoded as [`SigilToWeaved`].
+    SigilToWeaved,
+}
+
+impl Direction {
+    /// The direction a frame tag belongs to; `None` for a type no side sends.
+    fn of_type_tag(tag: &str) -> Option<Self> {
+        match tag {
+            "hello" | "auth" | "response" | "event" => Some(Direction::WeavedToSigil),
+            "challenge" | "welcome" | "request" | "cancel" => Some(Direction::SigilToWeaved),
+            _ => None,
+        }
+    }
+}
+
+/// One shared fixture and what decoding it must do.
+struct Fixture {
+    /// Path below `fixtures/`.
+    path: &'static str,
+    /// The direction enum it is decoded as.
+    direction: Direction,
+    /// Whether it must deserialize; `false` means it must be rejected.
+    accepts: bool,
+}
+
+/// Every shared fixture with its direction and outcome.
+///
+/// `packages/dsh-grimoire/test/protocol-fixtures.test.ts` keeps the same table
+/// for the TypeScript gate, so a fixture added to one side alone fails a test.
+const SHARED_FIXTURES: &[Fixture] = &[
+    Fixture {
+        path: "valid/hello.json",
+        direction: Direction::WeavedToSigil,
+        accepts: true,
+    },
+    Fixture {
+        path: "valid/auth.json",
+        direction: Direction::WeavedToSigil,
+        accepts: true,
+    },
+    Fixture {
+        path: "valid/response_ok.json",
+        direction: Direction::WeavedToSigil,
+        accepts: true,
+    },
+    Fixture {
+        path: "valid/response_err.json",
+        direction: Direction::WeavedToSigil,
+        accepts: true,
+    },
+    Fixture {
+        path: "valid/challenge.json",
+        direction: Direction::SigilToWeaved,
+        accepts: true,
+    },
+    Fixture {
+        path: "valid/welcome.json",
+        direction: Direction::SigilToWeaved,
+        accepts: true,
+    },
+    Fixture {
+        path: "valid/request.json",
+        direction: Direction::SigilToWeaved,
+        accepts: true,
+    },
+    Fixture {
+        path: "valid/request_minimal.json",
+        direction: Direction::SigilToWeaved,
+        accepts: true,
+    },
+    Fixture {
+        path: "valid/event.json",
+        direction: Direction::WeavedToSigil,
+        accepts: true,
+    },
+    Fixture {
+        path: "valid/event_lost.json",
+        direction: Direction::WeavedToSigil,
+        accepts: true,
+    },
+    Fixture {
+        path: "valid/cancel.json",
+        direction: Direction::SigilToWeaved,
+        accepts: true,
+    },
+    Fixture {
+        path: "invalid/hello_bad_pubkey.json",
+        direction: Direction::WeavedToSigil,
+        accepts: false,
+    },
+    Fixture {
+        path: "invalid/hello_missing_node_id.json",
+        direction: Direction::WeavedToSigil,
+        accepts: false,
+    },
+    Fixture {
+        path: "invalid/challenge_bad_nonce.json",
+        direction: Direction::SigilToWeaved,
+        accepts: false,
+    },
+    Fixture {
+        path: "invalid/auth_bad_signature.json",
+        direction: Direction::WeavedToSigil,
+        accepts: false,
+    },
+    Fixture {
+        path: "invalid/unknown_frame_type.json",
+        direction: Direction::SigilToWeaved,
+        accepts: false,
+    },
+    Fixture {
+        path: "invalid/request_missing_deadline.json",
+        direction: Direction::SigilToWeaved,
+        accepts: false,
+    },
+    Fixture {
+        path: "invalid/response_ok_with_error.json",
+        direction: Direction::WeavedToSigil,
+        accepts: false,
+    },
+    Fixture {
+        path: "invalid/response_without_payload.json",
+        direction: Direction::WeavedToSigil,
+        accepts: false,
+    },
+    Fixture {
+        path: "invalid/welcome_missing_heartbeat_field.json",
+        direction: Direction::SigilToWeaved,
+        accepts: false,
+    },
+    Fixture {
+        path: "invalid/bad_json.json",
+        direction: Direction::WeavedToSigil,
+        accepts: false,
+    },
+    Fixture {
+        path: "invalid/trailing_garbage.json",
+        direction: Direction::WeavedToSigil,
+        accepts: false,
+    },
+    Fixture {
+        path: "invalid/event_missing_seq.json",
+        direction: Direction::WeavedToSigil,
+        accepts: false,
+    },
+    Fixture {
+        path: "invalid/event_negative_seq.json",
+        direction: Direction::WeavedToSigil,
+        accepts: false,
+    },
+    Fixture {
+        path: "invalid/event_bad_lost.json",
+        direction: Direction::WeavedToSigil,
+        accepts: false,
+    },
+    Fixture {
+        path: "invalid/cancel_missing_reason.json",
+        direction: Direction::SigilToWeaved,
+        accepts: false,
+    },
+    Fixture {
+        path: "invalid/cancel_bad_id.json",
+        direction: Direction::SigilToWeaved,
+        accepts: false,
+    },
+];
+
+/// The one `valid/` fixture that is not a frame: the bytes a node signs. It is
+/// covered by `auth_payload_fixture_matches_rust_construction`.
+const PAYLOAD_FIXTURE: &str = "valid/auth_payload.json";
+
+fn fixture_dir() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures")
+}
+
+/// Fixture paths below `fixtures/` for one group, sorted.
+fn fixture_paths(group: &str) -> Vec<String> {
+    let dir = fixture_dir().join(group);
+    let mut paths: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|error| panic!("cannot list {}: {error}", dir.display()))
+        .map(|entry| {
+            let name = entry.expect("readable directory entry").file_name();
+            format!(
+                "{group}/{}",
+                name.to_str().expect("fixture names are UTF-8")
+            )
+        })
+        .collect();
+    paths.sort_unstable();
+    paths
+}
+
+#[test]
+fn every_shared_fixture_has_a_declared_direction() {
+    let mut covered: Vec<String> = SHARED_FIXTURES
+        .iter()
+        .map(|fixture| fixture.path.to_string())
+        .collect();
+    covered.push(PAYLOAD_FIXTURE.to_string());
+    covered.sort_unstable();
+
+    let mut on_disk = fixture_paths("valid");
+    on_disk.extend(fixture_paths("invalid"));
+    on_disk.sort_unstable();
+
+    assert_eq!(covered, on_disk, "every fixture needs a declared outcome");
+}
+
+#[test]
+fn declared_directions_and_outcomes_hold_for_every_fixture() {
+    for fixture in SHARED_FIXTURES {
+        let path = fixture_dir().join(fixture.path);
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+
+        // The frame tag is the protocol's own statement of direction, so it must
+        // agree with the table even where the fixture must not deserialize.
+        if let Ok(value) = serde_json::from_str::<Value>(&text) {
+            let tag = value["type"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{} carries no frame type", fixture.path));
+            match Direction::of_type_tag(tag) {
+                Some(direction) => assert_eq!(
+                    direction, fixture.direction,
+                    "{} declares the wrong direction",
+                    fixture.path
+                ),
+                // A tag no side sends can only be an invalid fixture; its
+                // rejection is pinned by the table below.
+                None => assert!(
+                    !fixture.accepts,
+                    "{} carries an unknown tag but is declared valid",
+                    fixture.path
+                ),
+            }
+        }
+
+        match (fixture.accepts, fixture.direction) {
+            (true, Direction::WeavedToSigil) => {
+                serde_json::from_str::<WeavedToSigil>(&text)
+                    .unwrap_or_else(|error| panic!("{} must parse: {error}", fixture.path));
+            }
+            (true, Direction::SigilToWeaved) => {
+                serde_json::from_str::<SigilToWeaved>(&text)
+                    .unwrap_or_else(|error| panic!("{} must parse: {error}", fixture.path));
+            }
+            (false, Direction::WeavedToSigil) => {
+                assert_rejected::<WeavedToSigil>(fixture.path, &text);
+            }
+            (false, Direction::SigilToWeaved) => {
+                assert_rejected::<SigilToWeaved>(fixture.path, &text);
+            }
+        }
+    }
 }

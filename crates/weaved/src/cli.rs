@@ -13,7 +13,7 @@ USAGE:
 
 ARGS:
     init    Create a config with a new node id and Ed25519 key pair, then print the
-            public key to paste into the dsh config as a [[trusted]] entry
+            public key as a Cordis YAML config.trusted entry for the dsh plugin
 
 OPTIONS:
     --config PATH   Config file (default: $WEAVED_CONFIG, then the platform default)

@@ -1,0 +1,395 @@
+/**
+ * Socket-level behaviour of one node link.
+ *
+ * These tests use a real HTTP server, a real `ws` server, and a real client that
+ * signs the real auth payload, because the properties under test — takeover
+ * ordering, the stale close of a replaced socket, and the heartbeat watchdog —
+ * are decided by transport events and timers, not by pure functions.
+ */
+import { sign } from 'node:crypto'
+import { afterEach, describe, expect, it } from 'vitest'
+import { parseTrustedKeys, type TrustedKey } from '../lib/auth.js'
+import { MAX_IN_FLIGHT_REQUESTS } from '../lib/link.js'
+import {
+  CLOSE_NAME_CONFLICT,
+  CLOSE_REPLACED,
+  CLOSE_UNAUTHORIZED,
+  METHOD_FS_READ,
+  METHOD_FS_STAT,
+  METHOD_NODE_PING,
+  METHOD_SHELL_RUN,
+  type Request as NodeRequest,
+} from '../lib/protocol.gen.js'
+import type { HeartbeatBudget } from '../lib/link.js'
+import {
+  connectFakeNode,
+  keypair,
+  sleep,
+  startSigil,
+  waitFor,
+  type FakeNode,
+  type FakeNodeOptions,
+  type KeyMaterial,
+  type SigilHarness,
+} from './support/harness.js'
+
+const harnesses: SigilHarness[] = []
+const nodes: FakeNode[] = []
+
+/** Trust list for exactly these identities. */
+function trust(...keys: KeyMaterial[]): TrustedKey[] {
+  return parseTrustedKeys(keys.map((keys) => ({ key: keys.publicKey })))
+}
+
+/** Start a link server whose heartbeat is short enough for a test to watch. */
+async function serving(
+  heartbeat: HeartbeatBudget,
+  trusted: readonly TrustedKey[],
+): Promise<SigilHarness> {
+  const served = await startSigil({ heartbeat, trusted })
+  harnesses.push(served)
+  return served
+}
+
+/** Connect one fake node and track it for teardown. */
+function connect(options: FakeNodeOptions): FakeNode {
+  const created = connectFakeNode(options)
+  nodes.push(created)
+  return created
+}
+
+afterEach(async () => {
+  await Promise.all(harnesses.splice(0).map(async (served) => served.close()))
+  for (const node of nodes.splice(0)) node.close()
+})
+
+describe('node link over a real socket', () => {
+  it('advertises the configured heartbeat and publishes the node online', async () => {
+    const keys = keypair()
+    const sigil = await serving({ pingIntervalMs: 40, pongTimeoutMs: 90 }, trust(keys))
+    const node = connect({ url: sigil.url, keys, nodeId: 'node-1', name: 'alpha' })
+
+    const welcome = await node.welcome
+    expect(welcome).toMatchObject({
+      type: 'welcome',
+      node_id: 'node-1',
+      protocol_version: '0',
+      heartbeat: { ping_interval_ms: 40, pong_timeout_ms: 90 },
+    })
+    expect(sigil.registry.findByName('alpha')).toMatchObject({
+      node_id: 'node-1',
+      status: 'online',
+    })
+    expect(sigil.links.get('node-1')?.nodeId).toBe('node-1')
+  })
+
+  it('replaces a live link for the same node_id with 4003 and keeps the replacement online', async () => {
+    const keys = keypair()
+    const sigil = await serving({ pingIntervalMs: 1000, pongTimeoutMs: 5000 }, trust(keys))
+    const first = connect({ url: sigil.url, keys, answer: () => {} })
+    await first.welcome
+    const replaced = sigil.links.get('node-1')
+    expect(replaced).toBeDefined()
+    // A request the old link is still waiting for must not survive the takeover.
+    const abandoned = expect(replaced!.ping(30_000)).rejects.toMatchObject({
+      code: 'node_offline',
+    })
+
+    const second = connect({ url: sigil.url, keys })
+    await second.welcome
+    await abandoned
+
+    expect(await first.closed).toEqual({ code: CLOSE_REPLACED, reason: 'replaced' })
+    // Wait until the server has processed the loser's close. If a stale close
+    // could still mutate the registry, this is the instant it would happen.
+    await waitFor(() => sigil.acceptedCount() === 1)
+    expect(sigil.registry.findByName('alpha')?.status).toBe('online')
+    expect(sigil.links.get('node-1')).not.toBe(replaced)
+    expect(sigil.links.get('node-1')?.nodeId).toBe('node-1')
+
+    // The replacement is the live link: the next ping goes to the new socket.
+    await expect(sigil.links.get('node-1')!.ping(1000)).resolves.toBeUndefined()
+    expect(second.requests).toHaveLength(1)
+    expect(first.requests).toHaveLength(1)
+  })
+
+  it('refuses a different node_id that asks for a name an online node holds', async () => {
+    const owner = keypair()
+    const intruder = keypair()
+    const sigil = await serving(
+      { pingIntervalMs: 1000, pongTimeoutMs: 5000 },
+      trust(owner, intruder),
+    )
+    const first = connect({ url: sigil.url, keys: owner, nodeId: 'node-1', name: 'alpha' })
+    await first.welcome
+    const second = connect({ url: sigil.url, keys: intruder, nodeId: 'node-2', name: 'alpha' })
+
+    expect(await second.closed).toEqual({ code: CLOSE_NAME_CONFLICT, reason: 'name_conflict' })
+    expect(sigil.registry.findByName('alpha')?.node_id).toBe('node-1')
+    expect(sigil.registry.get('node-2')).toBeUndefined()
+    expect(sigil.links.get('node-1')).toBeDefined()
+  })
+
+  it('refuses a peer whose key is not trusted', async () => {
+    const trustedKeys = keypair()
+    const stranger = keypair()
+    const sigil = await serving({ pingIntervalMs: 1000, pongTimeoutMs: 5000 }, trust(trustedKeys))
+    const node = connect({ url: sigil.url, keys: stranger, pubkey: stranger.publicKey })
+
+    expect(await node.closed).toEqual({ code: CLOSE_UNAUTHORIZED, reason: 'unauthorized' })
+    expect(sigil.registry.list()).toEqual([])
+  })
+
+  it('refuses a trusted key whose owner cannot sign the challenge', async () => {
+    const keys = keypair()
+    const sigil = await serving({ pingIntervalMs: 1000, pongTimeoutMs: 5000 }, trust(keys))
+    const node = connect({
+      url: sigil.url,
+      keys,
+      signedPayload: () => sign(null, Buffer.from('not the challenge'), keys.privateKey),
+    })
+
+    expect(await node.closed).toEqual({ code: CLOSE_UNAUTHORIZED, reason: 'unauthorized' })
+    expect(sigil.registry.list()).toEqual([])
+  })
+
+  it('drops a peer that stops answering pings and fails its pending requests', async () => {
+    const keys = keypair()
+    const sigil = await serving({ pingIntervalMs: 20, pongTimeoutMs: 60 }, trust(keys))
+    // `autoPong: false` is the wedged peer: the socket stays open, nothing answers.
+    const node = connect({ url: sigil.url, keys, autoPong: false, answer: () => {} })
+    await node.welcome
+    const link = sigil.links.get('node-1')
+    expect(link).toBeDefined()
+    const inFlight = expect(link!.ping(30_000)).rejects.toMatchObject({ code: 'node_offline' })
+
+    expect(await node.closed).toEqual({ code: 1006, reason: '' })
+    await inFlight
+    await waitFor(() => sigil.registry.findByName('alpha')?.status === 'offline')
+    expect(sigil.links.get('node-1')).toBeUndefined()
+    expect(node.pongs()).toBeGreaterThan(0)
+  })
+
+  it('keeps answering nodes online across many heartbeat intervals', async () => {
+    const keys = keypair()
+    const sigil = await serving({ pingIntervalMs: 15, pongTimeoutMs: 60 }, trust(keys))
+    const node = connect({ url: sigil.url, keys })
+    await node.welcome
+
+    await sleep(200)
+    expect(node.pongs()).toBeGreaterThanOrEqual(2)
+    expect(sigil.registry.findByName('alpha')?.status).toBe('online')
+    expect(sigil.links.get('node-1')?.nodeId).toBe('node-1')
+  })
+
+  it('refuses the request after the in-flight cap instead of queueing it', async () => {
+    const keys = keypair()
+    const sigil = await serving({ pingIntervalMs: 1000, pongTimeoutMs: 5000 }, trust(keys))
+    const node = connect({ url: sigil.url, keys, answer: () => {} })
+    await node.welcome
+    const link = sigil.links.get('node-1')!
+
+    const inFlight = Array.from({ length: MAX_IN_FLIGHT_REQUESTS }, () => {
+      return link.ping(30_000).then(
+        () => 'answered',
+        (error: unknown) => error,
+      )
+    })
+    await waitFor(() => link.pendingCount === MAX_IN_FLIGHT_REQUESTS)
+    await expect(link.request(METHOD_NODE_PING, {}, { deadlineMs: 30_000 })).rejects.toMatchObject({
+      code: 'overloaded',
+    })
+    expect(link.pendingCount).toBe(MAX_IN_FLIGHT_REQUESTS)
+
+    // Dropping the link fails every accepted request; none of them were replayed.
+    node.close()
+    await waitFor(() => link.pendingCount === 0)
+    for (const outcome of await Promise.all(inFlight)) {
+      expect(outcome).toMatchObject({ code: 'node_offline' })
+    }
+    expect(node.requests).toHaveLength(MAX_IN_FLIGHT_REQUESTS)
+  })
+})
+
+describe('generic requests', () => {
+  it('sends the method, params, deadline and audit labels the caller asked for', async () => {
+    const keys = keypair()
+    const sigil = await serving({ pingIntervalMs: 1000, pongTimeoutMs: 5000 }, trust(keys))
+    const node = connect({ url: sigil.url, keys })
+    await node.welcome
+    const link = sigil.links.get('node-1')!
+
+    const result = await link.request<{ ok: boolean }>(
+      METHOD_FS_STAT,
+      { path: '/tmp/a' },
+      {
+        deadlineMs: 2500,
+        agent: 'agent-7f3',
+        session: 'sess-2a1',
+      },
+    )
+
+    expect(result).toEqual({})
+    expect(node.requests).toHaveLength(1)
+    expect(node.requests[0]).toMatchObject({
+      type: 'request',
+      method: METHOD_FS_STAT,
+      params: { path: '/tmp/a' },
+      agent: 'agent-7f3',
+      session: 'sess-2a1',
+      deadline_ms: 2500,
+    })
+    expect(node.requests[0].id).toMatch(/^[0-9A-HJKMNP-TV-Z]{26}$/)
+    expect(link.pendingCount).toBe(0)
+  })
+
+  it('streams events in order to the call that asked for them, then settles', async () => {
+    const keys = keypair()
+    const sigil = await serving({ pingIntervalMs: 1000, pongTimeoutMs: 5000 }, trust(keys))
+    const node = connect({
+      url: sigil.url,
+      keys,
+      answer: (request) => {
+        for (const seq of [1, 2, 3]) {
+          node.send({
+            type: 'event',
+            id: request.id,
+            stream: 'stdout',
+            seq,
+            data: `chunk ${seq}\n`,
+          })
+        }
+        node.send({ type: 'response', id: request.id, ok: true, result: { exit_code: 0 } })
+      },
+    })
+    await node.welcome
+
+    const seen: string[] = []
+    const result = await sigil.links
+      .get('node-1')!
+      .request<{ exit_code: number }>(
+        METHOD_SHELL_RUN,
+        { shell: 'bash', command: 'true', workdir: '/tmp', timeout_ms: 1000 },
+        { deadlineMs: 5000, onEvent: (event) => seen.push(`${event.seq}:${event.data}`) },
+      )
+
+    expect(seen).toEqual(['1:chunk 1\n', '2:chunk 2\n', '3:chunk 3\n'])
+    expect(result).toEqual({ exit_code: 0 })
+  })
+
+  it('the local deadline sends one cancel and ignores the late response', async () => {
+    const keys = keypair()
+    const sigil = await serving({ pingIntervalMs: 1000, pongTimeoutMs: 5000 }, trust(keys))
+    let asked: NodeRequest | undefined
+    const node = connect({
+      url: sigil.url,
+      keys,
+      answer: (request) => {
+        asked = request
+      },
+    })
+    await node.welcome
+    const link = sigil.links.get('node-1')!
+
+    await expect(
+      link.request(METHOD_FS_READ, { path: '/tmp/a' }, { deadlineMs: 25 }),
+    ).rejects.toMatchObject({ code: 'timeout' })
+    expect(link.pendingCount).toBe(0)
+    await waitFor(() => node.cancels.length === 1)
+    expect(node.cancels[0]).toMatchObject({
+      type: 'cancel',
+      id: asked!.id,
+      reason: 'timeout',
+    })
+
+    // The node was only slow: its answer must not settle anything a second time.
+    node.send({ type: 'response', id: asked!.id, ok: true, result: { late: true } })
+    await waitFor(() =>
+      sigil.logs.some((line) => line.message.includes(`unknown request ${asked!.id}`)),
+    )
+    expect(node.cancels).toHaveLength(1)
+    expect(link.pendingCount).toBe(0)
+  })
+
+  it('a caller abort sends one cancel with reason cancelled', async () => {
+    const keys = keypair()
+    const sigil = await serving({ pingIntervalMs: 1000, pongTimeoutMs: 5000 }, trust(keys))
+    let asked: NodeRequest | undefined
+    const node = connect({
+      url: sigil.url,
+      keys,
+      answer: (request) => {
+        asked = request
+      },
+    })
+    await node.welcome
+    const link = sigil.links.get('node-1')!
+    const controller = new AbortController()
+
+    const call = link.request(
+      METHOD_SHELL_RUN,
+      { command: 'sleep 30' },
+      {
+        deadlineMs: 30_000,
+        signal: controller.signal,
+      },
+    )
+    await waitFor(() => asked !== undefined)
+    controller.abort()
+
+    await expect(call).rejects.toMatchObject({ code: 'cancelled' })
+    await waitFor(() => node.cancels.length === 1)
+    expect(node.cancels[0]).toMatchObject({
+      type: 'cancel',
+      id: asked!.id,
+      reason: 'cancelled',
+    })
+    expect(link.pendingCount).toBe(0)
+  })
+
+  it('an already aborted call never reaches the wire', async () => {
+    const keys = keypair()
+    const sigil = await serving({ pingIntervalMs: 1000, pongTimeoutMs: 5000 }, trust(keys))
+    const node = connect({ url: sigil.url, keys })
+    await node.welcome
+    const controller = new AbortController()
+    controller.abort()
+
+    await expect(
+      sigil.links.get('node-1')!.request(
+        METHOD_FS_READ,
+        { path: '/tmp/a' },
+        {
+          deadlineMs: 5000,
+          signal: controller.signal,
+        },
+      ),
+    ).rejects.toMatchObject({ code: 'cancelled' })
+
+    expect(node.requests).toEqual([])
+    expect(node.cancels).toEqual([])
+  })
+
+  it('a node failure reaches the caller with the node code, not upstream_error', async () => {
+    const keys = keypair()
+    const sigil = await serving({ pingIntervalMs: 1000, pongTimeoutMs: 5000 }, trust(keys))
+    const node = connect({
+      url: sigil.url,
+      keys,
+      answer: (request) => {
+        node.send({
+          type: 'response',
+          id: request.id,
+          ok: false,
+          error: { code: 'shell_unavailable', message: 'pwsh is not installed' },
+        })
+      },
+    })
+    await node.welcome
+
+    await expect(
+      sigil.links.get('node-1')!.request(METHOD_SHELL_RUN, { shell: 'pwsh' }, { deadlineMs: 5000 }),
+    ).rejects.toMatchObject({ code: 'shell_unavailable' })
+    expect(node.cancels).toEqual([])
+  })
+})

@@ -1,20 +1,21 @@
 /**
  * The one model-visible `res` tool for this slice.
  *
- * Both actions are registry operations with a deliberate difference: `list`
- * answers from memory only, while `status` proves the node is alive by driving a
- * real `node.ping` request/response before it reports metadata. That difference
- * is the whole point of the slice — a registry entry can outlive its socket, so
- * only a ping may claim a node is reachable.
+ * Every action reads a canonical resource: `res://node` and
+ * `res://node/<name-glob>` for the registry listing, `res://node/<name>/meta`
+ * for one node's metadata, and `res://node/<name>/status` for one node's
+ * liveness. The distinction that matters is inside the data, not the path: the
+ * listing and `meta` answer from memory only, while `status` proves the node is
+ * alive by driving a real `node.ping` request/response before reporting it. A
+ * registry entry can outlive its socket, so only a ping may claim reachability.
  *
  * Nothing here executes remotely or falls back to local execution: a node that
  * is unknown, offline, or silent is a failure, never a quiet local answer.
  */
-import { HarnessError } from '@deepseek-ai/dsh-llm'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
-import type { ErrorCode, NodeMeta } from './protocol.gen.js'
-import { isSigilError } from './errors.js'
+import type { NodeMeta } from './protocol.gen.js'
+import { fail, isSigilError } from './errors.js'
 import type { SigilLink } from './link.js'
 import { parseNodeListPath, parseNodeStatusPath } from './res-path.js'
 import type { NodeRegistry } from './registry.js'
@@ -30,8 +31,6 @@ export interface ResToolDeps {
   readonly registry: NodeRegistry
   /** Live link for a node id, when one is attached. */
   readonly linkFor: (nodeId: string) => SigilLink | undefined
-  /** Clock for `last_seen` refreshes. */
-  readonly now: () => Date
 }
 
 /**
@@ -57,19 +56,19 @@ function jsonNode(meta: NodeMeta): JsonValue {
   }
 }
 
-/** One tool failure, coded with the wire identifier for the same condition. */
-function fail(code: ErrorCode, message: string): never {
-  throw new HarnessError(message, code)
-}
-
-/** Registry-only listing. */
+/** Registry-only reads: everything, a name glob, or one exact node's metadata. */
 function listNodes(deps: ResToolDeps, path: string): JsonValue {
   const selector = parseNodeListPath(path)
   if (selector === undefined) {
     fail(
       'path_invalid',
-      `list accepts res://node or res://node/<name-glob>, not ${JSON.stringify(path)}`,
+      `list accepts res://node, res://node/<name-glob>, or res://node/<name>/meta, not ${JSON.stringify(path)}`,
     )
+  }
+  if (selector.kind === 'meta') {
+    const meta = deps.registry.findByName(selector.name)
+    if (meta === undefined) fail('node_unknown', `no node is registered as ${selector.name}`)
+    return { action: 'list', path, total: 1, nodes: [jsonNode(meta)] }
   }
   const nodes = deps.registry.list(selector.kind === 'glob' ? selector.glob : undefined)
   return {
@@ -88,7 +87,10 @@ async function statusNode(
 ): Promise<JsonValue> {
   const name = parseNodeStatusPath(path)
   if (name === undefined) {
-    fail('path_invalid', `status accepts res://node/<exact-name>, not ${JSON.stringify(path)}`)
+    fail(
+      'path_invalid',
+      `status accepts res://node/<exact-name>/status, not ${JSON.stringify(path)}`,
+    )
   }
   const meta = deps.registry.findByName(name)
   if (meta === undefined) fail('node_unknown', `no node is registered as ${name}`)
@@ -101,20 +103,21 @@ async function statusNode(
     if (isSigilError(error)) fail(error.code, `${name}: ${error.message}`)
     throw error
   }
-  deps.registry.touch(meta.node_id, deps.now())
+  // The response frame already refreshed `last_seen` through the link, which is
+  // the only writer allowed to do it: it holds the admission fence.
   const current = deps.registry.get(meta.node_id) ?? meta
   return { action: 'status', path, node: jsonNode(current) }
 }
 
 /**
  * Build the `res` tool definition.
- * @param deps - registry, live links, and clock.
+ * @param deps - registry and live links.
  */
 export function createResTool(deps: ResToolDeps): ToolDefinition {
   return defineTool({
     name: RES_TOOL_NAME,
     description:
-      'Address remote nodes registered with this grimoire link. action "list" reads the in-memory registry and accepts res://node or res://node/<name-glob>. action "status" accepts one exact res://node/<name>, sends that node a real node.ping, and only reports metadata after the node answers. Nothing is executed on the local machine: an unknown, offline, or silent node is reported as a failure.',
+      'Address remote nodes registered with this grimoire link. action "list" reads the in-memory registry and accepts res://node, res://node/<name-glob>, or one node\'s res://node/<name>/meta. action "status" accepts exactly one res://node/<name>/status, sends that node a real node.ping, and only reports metadata after the node answers. Nothing is executed on the local machine: an unknown, offline, or silent node is reported as a failure.',
     parameters: {
       action: {
         type: 'string',
@@ -127,7 +130,7 @@ export function createResTool(deps: ResToolDeps): ToolDefinition {
         type: 'string',
         required: true,
         description:
-          'res://node or res://node/<name-glob> for list; res://node/<exact-name> for status.',
+          'res://node, res://node/<name-glob>, or res://node/<name>/meta for list; res://node/<exact-name>/status for status.',
       },
     },
     output: {

@@ -7,14 +7,18 @@
  * frame is rebuilt field by field, so a Rust change that adds a required field
  * fails to compile here instead of silently shipping an unchecked frame.
  *
- * Only node-to-sigil frames are accepted. A `challenge`, `welcome`, or `request`
- * arriving from a node is a protocol violation, and the caller closes 4006.
+ * Only node-to-sigil frames are accepted. A `challenge`, `welcome`, `request`, or
+ * `cancel` arriving from a node is a protocol violation, and the caller closes
+ * 4006.
  */
 import type { Frame, Hello, ProtocolError } from './protocol.gen.js'
 import { isNodeName } from './res-path.js'
 
 /** The subset of the protocol frame union a node may send. */
-export type NodeFrame = Extract<Frame, { type: 'hello' | 'auth' | 'response' }>
+export type NodeFrame = Extract<Frame, { type: 'hello' | 'auth' | 'response' | 'event' }>
+
+/** One streaming fragment of an in-flight request, as a node sends it. */
+export type RequestEvent = Extract<NodeFrame, { type: 'event' }>
 
 /** Decoded frame, or the reason the bytes are not one. */
 export type FrameDecode =
@@ -83,7 +87,15 @@ function decodeResponse(record: Record<string, unknown>): FrameDecode {
     if (!('result' in record)) {
       return bad('response.result is required when ok is true')
     }
+    // Exactly one outcome: a frame that also carries `error` states two, and the
+    // Rust decoder rejects it, so accepting it here would hide a protocol bug.
+    if ('error' in record) {
+      return bad('response.error must be absent when ok is true')
+    }
     return { ok: true, frame: { type: 'response', id, ok: true, result: record.result } }
+  }
+  if ('result' in record) {
+    return bad('response.result must be absent when ok is false')
   }
   const error = record.error
   if (typeof error !== 'object' || error === null || Array.isArray(error)) {
@@ -106,6 +118,31 @@ function decodeResponse(record: Record<string, unknown>): FrameDecode {
   return { ok: true, frame: { type: 'response', id, ok: false, error: wire } }
 }
 
+function decodeEvent(record: Record<string, unknown>): FrameDecode {
+  const { id, stream, seq, data, lost } = record
+  if (!isIdentifier(id)) {
+    return bad('event.id must be a non-empty string of at most 256 characters')
+  }
+  if (typeof stream !== 'string') {
+    return bad('event.stream must be a string')
+  }
+  // The Rust side types `seq` as u64, so a negative, fractional, or unsafe
+  // number would be accepted here and rejected there; refuse it in both.
+  if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0) {
+    return bad('event.seq must be a non-negative safe integer')
+  }
+  if (typeof data !== 'string') {
+    return bad('event.data must be a string')
+  }
+  if (lost !== undefined && typeof lost !== 'boolean') {
+    return bad('event.lost must be a boolean when present')
+  }
+  return {
+    ok: true,
+    frame: { type: 'event', id, stream, seq, data, ...(lost === undefined ? {} : { lost }) },
+  }
+}
+
 /**
  * Validate one parsed JSON value as a node frame.
  * @param raw - `JSON.parse` output from the socket, of any shape.
@@ -126,6 +163,8 @@ export function decodeNodeFrame(raw: unknown): FrameDecode {
     }
     case 'response':
       return decodeResponse(record)
+    case 'event':
+      return decodeEvent(record)
     case undefined:
       return bad('frame.type is required')
     default:

@@ -5,13 +5,17 @@
 //! exactly what the Rust types emit, so the generated module cannot drift from
 //! the wire contract.
 
-use crate::error::ErrorCode;
+use crate::error::{ErrorCode, REASON_ALREADY_EXISTS, REASON_STALE_VERSION};
 use crate::frame::{
-    FRAME_TYPE_AUTH, FRAME_TYPE_CHALLENGE, FRAME_TYPE_HELLO, FRAME_TYPE_REQUEST,
-    FRAME_TYPE_RESPONSE, FRAME_TYPE_WELCOME, METHOD_NODE_PING, REASON_METHOD_UNKNOWN,
+    FRAME_TYPE_AUTH, FRAME_TYPE_CANCEL, FRAME_TYPE_CHALLENGE, FRAME_TYPE_EVENT, FRAME_TYPE_HELLO,
+    FRAME_TYPE_REQUEST, FRAME_TYPE_RESPONSE, FRAME_TYPE_WELCOME, REASON_METHOD_UNKNOWN,
 };
 use crate::keys::ED25519_PREFIX;
 use crate::node::{NODE_NAME_REGEX, NodeStatus};
+use crate::rpc::{
+    EntryKind, METHOD_FS_EDIT, METHOD_FS_READ, METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_NODE_PING,
+    METHOD_SHELL_RUN, ReadResolution, ShellKind, WriteOperation,
+};
 use crate::version::{
     CLOSE_BAD_FRAME, CLOSE_NAME_CONFLICT, CLOSE_OVERLOADED, CLOSE_REPLACED, CLOSE_SHUTDOWN,
     CLOSE_UNAUTHORIZED, CLOSE_VERSION_MISMATCH, HEARTBEAT_PING_INTERVAL_MS,
@@ -39,6 +43,8 @@ pub enum TsType {
     Array(Box<TsType>),
     Map(Box<TsType>),
     Ref(&'static str),
+    /// `T | null`, for a field the wire sends as JSON `null` rather than omitting.
+    Nullable(Box<TsType>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,7 +176,14 @@ pub fn model() -> Model {
             close_constant("CLOSE_BAD_FRAME", CLOSE_BAD_FRAME),
             close_constant("CLOSE_NAME_CONFLICT", CLOSE_NAME_CONFLICT),
             text_constant("METHOD_NODE_PING", METHOD_NODE_PING),
+            text_constant("METHOD_FS_STAT", METHOD_FS_STAT),
+            text_constant("METHOD_FS_READ", METHOD_FS_READ),
+            text_constant("METHOD_FS_WRITE", METHOD_FS_WRITE),
+            text_constant("METHOD_FS_EDIT", METHOD_FS_EDIT),
+            text_constant("METHOD_SHELL_RUN", METHOD_SHELL_RUN),
             text_constant("REASON_METHOD_UNKNOWN", REASON_METHOD_UNKNOWN),
+            text_constant("REASON_ALREADY_EXISTS", REASON_ALREADY_EXISTS),
+            text_constant("REASON_STALE_VERSION", REASON_STALE_VERSION),
             text_constant("ED25519_PREFIX", ED25519_PREFIX),
             text_constant("NODE_NAME_REGEX", NODE_NAME_REGEX),
         ],
@@ -271,6 +284,32 @@ pub fn model() -> Model {
                 ],
             },
             TsObject {
+                name: "Event",
+                doc: Some(
+                    "One streaming fragment of a request. `seq` increases within one stream.",
+                ),
+                fields: vec![
+                    required("type", TsType::StringLiteral(FRAME_TYPE_EVENT)),
+                    required("id", TsType::String),
+                    required("stream", TsType::String),
+                    required("seq", TsType::Number),
+                    required("data", TsType::String),
+                    documented(
+                        optional("lost", TsType::Boolean),
+                        "Set when the node dropped or could not decode part of the stream.",
+                    ),
+                ],
+            },
+            TsObject {
+                name: "Cancel",
+                doc: Some("Sigil withdrawing a request. Repeats are not an error."),
+                fields: vec![
+                    required("type", TsType::StringLiteral(FRAME_TYPE_CANCEL)),
+                    required("id", TsType::String),
+                    required("reason", TsType::String),
+                ],
+            },
+            TsObject {
                 name: "ResponseOk",
                 doc: Some("Successful terminal answer to one request."),
                 fields: vec![
@@ -313,6 +352,188 @@ pub fn model() -> Model {
                     required("last_seen", TsType::String),
                 ],
             },
+            TsObject {
+                name: "FsStatParams",
+                doc: Some("`fs.stat` parameters."),
+                fields: vec![documented(
+                    required("path", TsType::String),
+                    "Target-native absolute path.",
+                )],
+            },
+            TsObject {
+                name: "FsStatResult",
+                doc: Some("`fs.stat` result."),
+                fields: vec![
+                    documented(
+                        required("path", TsType::String),
+                        "Canonical target-native absolute path, as the node resolved it.",
+                    ),
+                    required("kind", TsType::Ref("EntryKind")),
+                    documented(
+                        required("size", TsType::Number),
+                        "Size in bytes; 0 for a directory.",
+                    ),
+                    documented(
+                        required("version", TsType::String),
+                        "Opaque observation token for preconditions, not a timestamp.",
+                    ),
+                    optional("mtime_ms", TsType::Number),
+                ],
+            },
+            TsObject {
+                name: "FsReadParams",
+                doc: Some("`fs.read` parameters."),
+                fields: vec![
+                    required("path", TsType::String),
+                    documented(
+                        optional("selectorFallback", TsType::String),
+                        "Raw `:...` path suffix; tried only when the literal path is absent.",
+                    ),
+                    documented(required("offset", TsType::Number), "1-based first line."),
+                    documented(required("limit", TsType::Number), "Positive line count."),
+                ],
+            },
+            TsObject {
+                name: "FsReadLine",
+                doc: Some("One numbered line of a file."),
+                fields: vec![
+                    documented(required("number", TsType::Number), "1-based line number."),
+                    documented(
+                        required("text", TsType::String),
+                        "Line text without its terminator.",
+                    ),
+                ],
+            },
+            TsObject {
+                name: "FsReadResult",
+                doc: Some("`fs.read` result."),
+                fields: vec![
+                    required("path", TsType::String),
+                    documented(
+                        required("offset", TsType::Number),
+                        "1-based number of the first line.",
+                    ),
+                    required("lines", TsType::Array(Box::new(TsType::Ref("FsReadLine")))),
+                    documented(
+                        required("totalLines", TsType::Number),
+                        "Lines in the file, not the number returned.",
+                    ),
+                    required("version", TsType::String),
+                    required("resolved_as", TsType::Ref("ReadResolution")),
+                ],
+            },
+            TsObject {
+                name: "PreconditionAbsent",
+                doc: Some("The path must not exist yet."),
+                fields: vec![required("kind", TsType::StringLiteral("absent"))],
+            },
+            TsObject {
+                name: "PreconditionVersion",
+                doc: Some("The path must still be at exactly this version."),
+                fields: vec![
+                    required("kind", TsType::StringLiteral("version")),
+                    required("version", TsType::String),
+                ],
+            },
+            TsObject {
+                name: "FsWriteParams",
+                doc: Some("`fs.write` parameters. Contract only; no node answers it yet."),
+                fields: vec![
+                    required("path", TsType::String),
+                    documented(
+                        required("content", TsType::String),
+                        "Whole new file contents.",
+                    ),
+                    optional("precondition", TsType::Ref("Precondition")),
+                ],
+            },
+            TsObject {
+                name: "FsWriteResult",
+                doc: Some("`fs.write` result."),
+                fields: vec![
+                    required("path", TsType::String),
+                    required("operation", TsType::Ref("WriteOperation")),
+                    documented(
+                        required("version", TsType::String),
+                        "Version after the write, for the next precondition.",
+                    ),
+                    documented(
+                        required("before", TsType::Nullable(Box::new(TsType::String))),
+                        "Previous contents; null when the write created the file.",
+                    ),
+                    required("after", TsType::String),
+                ],
+            },
+            TsObject {
+                name: "FsEditParams",
+                doc: Some("`fs.edit` parameters. Contract only; no node answers it yet."),
+                fields: vec![
+                    required("path", TsType::String),
+                    required("old_string", TsType::String),
+                    required("new_string", TsType::String),
+                    required("replace_all", TsType::Boolean),
+                    optional("precondition", TsType::Ref("Precondition")),
+                ],
+            },
+            TsObject {
+                name: "FsEditResult",
+                doc: Some("`fs.edit` result."),
+                fields: vec![
+                    required("path", TsType::String),
+                    required("version", TsType::String),
+                    documented(
+                        required("replacements", TsType::Number),
+                        "How many occurrences were replaced.",
+                    ),
+                    documented(
+                        required("before", TsType::String),
+                        "Whole file before the edit.",
+                    ),
+                    documented(
+                        required("after", TsType::String),
+                        "Whole file after the edit.",
+                    ),
+                ],
+            },
+            TsObject {
+                name: "ShellRunParams",
+                doc: Some(
+                    "`shell.run` parameters. `workdir` is a required target-native directory.",
+                ),
+                fields: vec![
+                    documented(
+                        required("shell", TsType::Ref("ShellKind")),
+                        "Shell to run; the node must advertise it in `hello.shells`.",
+                    ),
+                    required("command", TsType::String),
+                    documented(
+                        required("workdir", TsType::String),
+                        "Required target-native working directory.",
+                    ),
+                    documented(
+                        required("timeout_ms", TsType::Number),
+                        "Budget for the command itself, in milliseconds.",
+                    ),
+                ],
+            },
+            TsObject {
+                name: "ShellRunResult",
+                doc: Some("`shell.run` result."),
+                fields: vec![
+                    documented(
+                        required("exit_code", TsType::Nullable(Box::new(TsType::Number))),
+                        "Null when a signal ended the process; `signal` then names it.",
+                    ),
+                    optional("signal", TsType::String),
+                    required("stdout", TsType::String),
+                    required("stderr", TsType::String),
+                    documented(
+                        required("stdout_lost", TsType::Boolean),
+                        "Set when the node dropped buffered stdout.",
+                    ),
+                    required("stderr_lost", TsType::Boolean),
+                ],
+            },
         ],
         unions: vec![
             TsUnion {
@@ -332,6 +553,46 @@ pub fn model() -> Model {
                     .collect(),
             },
             TsUnion {
+                name: "EntryKind",
+                doc: Some("What kind of entry a path names."),
+                members: EntryKind::ALL
+                    .iter()
+                    .map(|kind| UnionMember::Literal(kind.as_str()))
+                    .collect(),
+            },
+            TsUnion {
+                name: "ReadResolution",
+                doc: Some("How a read resolved the path it was given."),
+                members: ReadResolution::ALL
+                    .iter()
+                    .map(|resolution| UnionMember::Literal(resolution.as_str()))
+                    .collect(),
+            },
+            TsUnion {
+                name: "WriteOperation",
+                doc: Some("What a write did to the path."),
+                members: WriteOperation::ALL
+                    .iter()
+                    .map(|operation| UnionMember::Literal(operation.as_str()))
+                    .collect(),
+            },
+            TsUnion {
+                name: "ShellKind",
+                doc: Some("Shells a node can run a command in."),
+                members: ShellKind::ALL
+                    .iter()
+                    .map(|shell| UnionMember::Literal(shell.as_str()))
+                    .collect(),
+            },
+            TsUnion {
+                name: "Precondition",
+                doc: Some("A condition a write or edit must satisfy before it is applied."),
+                members: vec![
+                    UnionMember::Type("PreconditionAbsent"),
+                    UnionMember::Type("PreconditionVersion"),
+                ],
+            },
+            TsUnion {
                 name: "Response",
                 doc: Some("Discriminate on `ok`."),
                 members: vec![
@@ -346,6 +607,7 @@ pub fn model() -> Model {
                     UnionMember::Type("Challenge"),
                     UnionMember::Type("Welcome"),
                     UnionMember::Type("Request"),
+                    UnionMember::Type("Cancel"),
                 ],
             },
             TsUnion {
@@ -355,11 +617,12 @@ pub fn model() -> Model {
                     UnionMember::Type("Hello"),
                     UnionMember::Type("Auth"),
                     UnionMember::Type("Response"),
+                    UnionMember::Type("Event"),
                 ],
             },
             TsUnion {
                 name: "Frame",
-                doc: Some("Every M0a frame; discriminate on `type`."),
+                doc: Some("Every frame; discriminate on `type`."),
                 members: vec![
                     UnionMember::Type("Hello"),
                     UnionMember::Type("Challenge"),
@@ -367,6 +630,8 @@ pub fn model() -> Model {
                     UnionMember::Type("Welcome"),
                     UnionMember::Type("Request"),
                     UnionMember::Type("Response"),
+                    UnionMember::Type("Event"),
+                    UnionMember::Type("Cancel"),
                 ],
             },
         ],
@@ -389,6 +654,7 @@ fn render_type(ty: &TsType) -> String {
         TsType::Array(inner) => format!("Array<{}>", render_type(inner)),
         TsType::Map(inner) => format!("Record<string, {}>", render_type(inner)),
         TsType::Ref(name) => (*name).to_string(),
+        TsType::Nullable(inner) => format!("{} | null", render_type(inner)),
     }
 }
 
@@ -535,19 +801,23 @@ mod tests {
     use std::collections::BTreeMap;
 
     use serde::Serialize;
-    use serde_json::Value;
+    use serde_json::{Map, Value};
 
     use super::*;
     use crate::error::{ErrorCode, ProtocolError};
     use crate::frame::{
-        Auth, Challenge, FRAME_TYPE_AUTH, FRAME_TYPE_CHALLENGE, FRAME_TYPE_HELLO,
-        FRAME_TYPE_REQUEST, FRAME_TYPE_RESPONSE, FRAME_TYPE_WELCOME, Heartbeat, Hello,
-        METHOD_NODE_PING, REASON_METHOD_UNKNOWN, Request, Response, ShellInfo, SigilToWeaved,
-        WeavedToSigil, Welcome,
+        Auth, Cancel, Challenge, Event, FRAME_TYPE_AUTH, FRAME_TYPE_CANCEL, FRAME_TYPE_CHALLENGE,
+        FRAME_TYPE_EVENT, FRAME_TYPE_HELLO, FRAME_TYPE_REQUEST, FRAME_TYPE_RESPONSE,
+        FRAME_TYPE_WELCOME, Heartbeat, Hello, REASON_METHOD_UNKNOWN, Request, Response, ShellInfo,
+        SigilToWeaved, WeavedToSigil, Welcome,
     };
     use crate::keys::PublicKey;
     use crate::node::{NodeMeta, NodeStatus};
     use crate::nonce::{AuthSignature, NONCE_BYTES, Nonce, SIGNATURE_BYTES};
+    use crate::rpc::{
+        FsEditParams, FsEditResult, FsReadLine, FsReadParams, FsReadResult, FsStatParams,
+        FsStatResult, FsWriteParams, FsWriteResult, Precondition, ShellRunParams, ShellRunResult,
+    };
     use crate::version::{
         CLOSE_BAD_FRAME, CLOSE_NAME_CONFLICT, CLOSE_OVERLOADED, CLOSE_REPLACED, CLOSE_SHUTDOWN,
         CLOSE_UNAUTHORIZED, CLOSE_VERSION_MISMATCH, HEARTBEAT_PING_INTERVAL_MS,
@@ -641,6 +911,23 @@ mod tests {
             ),
             ("Request", to_json(SigilToWeaved::Request(request))),
             (
+                "Event",
+                to_json(WeavedToSigil::Event(Event {
+                    id: REQUEST_ID.to_string(),
+                    stream: "stdout".to_string(),
+                    seq: 12,
+                    data: "pnpm build\n".to_string(),
+                    lost: None,
+                })),
+            ),
+            (
+                "Cancel",
+                to_json(SigilToWeaved::Cancel(Cancel {
+                    id: REQUEST_ID.to_string(),
+                    reason: "timeout".to_string(),
+                })),
+            ),
+            (
                 "ResponseOk",
                 to_json(WeavedToSigil::Response(Response::ok(
                     REQUEST_ID,
@@ -671,6 +958,119 @@ mod tests {
                     last_seen: "2026-10-28T09:15:00Z".to_string(),
                 }),
             ),
+            (
+                "FsStatParams",
+                to_json(FsStatParams {
+                    path: "/home/dev/proj/src/a.ts".to_string(),
+                }),
+            ),
+            (
+                "FsStatResult",
+                to_json(FsStatResult {
+                    path: "/home/dev/proj/src/a.ts".to_string(),
+                    kind: EntryKind::File,
+                    size: 42,
+                    version: "v1".to_string(),
+                    mtime_ms: Some(1_761_800_000_000),
+                }),
+            ),
+            (
+                "FsReadParams",
+                to_json(FsReadParams {
+                    path: "/home/dev/proj/src/a.ts".to_string(),
+                    selector_fallback: Some(":10-20".to_string()),
+                    offset: 10,
+                    limit: 11,
+                }),
+            ),
+            (
+                "FsReadLine",
+                to_json(FsReadLine {
+                    number: 10,
+                    text: "const answer = 42".to_string(),
+                }),
+            ),
+            (
+                "FsReadResult",
+                to_json(FsReadResult {
+                    path: "/home/dev/proj/src/a.ts".to_string(),
+                    offset: 10,
+                    lines: vec![FsReadLine {
+                        number: 10,
+                        text: "const answer = 42".to_string(),
+                    }],
+                    total_lines: 120,
+                    version: "v1".to_string(),
+                    resolved_as: ReadResolution::Lines,
+                }),
+            ),
+            ("PreconditionAbsent", to_json(Precondition::Absent)),
+            (
+                "PreconditionVersion",
+                to_json(Precondition::Version {
+                    version: "v1".to_string(),
+                }),
+            ),
+            (
+                "FsWriteParams",
+                to_json(FsWriteParams {
+                    path: "/home/dev/proj/src/a.ts".to_string(),
+                    content: "hello\n".to_string(),
+                    precondition: Some(Precondition::Version {
+                        version: "v1".to_string(),
+                    }),
+                }),
+            ),
+            (
+                "FsWriteResult",
+                to_json(FsWriteResult {
+                    path: "/home/dev/proj/src/a.ts".to_string(),
+                    operation: WriteOperation::Updated,
+                    version: "v2".to_string(),
+                    before: Some("hi\n".to_string()),
+                    after: "hello\n".to_string(),
+                }),
+            ),
+            (
+                "FsEditParams",
+                to_json(FsEditParams {
+                    path: "/home/dev/proj/src/a.ts".to_string(),
+                    old_string: "42".to_string(),
+                    new_string: "43".to_string(),
+                    replace_all: false,
+                    precondition: None,
+                }),
+            ),
+            (
+                "FsEditResult",
+                to_json(FsEditResult {
+                    path: "/home/dev/proj/src/a.ts".to_string(),
+                    version: "v2".to_string(),
+                    replacements: 1,
+                    before: "42".to_string(),
+                    after: "43".to_string(),
+                }),
+            ),
+            (
+                "ShellRunParams",
+                to_json(ShellRunParams {
+                    shell: ShellKind::Bash,
+                    command: "pnpm build".to_string(),
+                    workdir: "/home/dev/proj".to_string(),
+                    timeout_ms: 120_000,
+                }),
+            ),
+            (
+                "ShellRunResult",
+                to_json(ShellRunResult {
+                    exit_code: Some(0),
+                    signal: None,
+                    stdout: "done\n".to_string(),
+                    stderr: String::new(),
+                    stdout_lost: false,
+                    stderr_lost: false,
+                }),
+            ),
         ]
     }
 
@@ -694,24 +1094,81 @@ mod tests {
                         .all(|entry| kind_matches(model, inner, entry))
                 })
                 .unwrap_or(false),
+            TsType::Nullable(inner) => value.is_null() || kind_matches(model, inner, value),
             TsType::Ref(name) => {
                 if let Some(alias) = model.aliases.iter().find(|alias| alias.name == *name) {
                     return kind_matches(model, &alias.ty, value);
                 }
                 if let Some(union) = model.unions.iter().find(|union| union.name == *name) {
-                    let Some(text) = value.as_str() else {
-                        return false;
-                    };
-                    return union.members.iter().any(
-                        |member| matches!(member, UnionMember::Literal(literal) if *literal == text),
-                    );
+                    if union
+                        .members
+                        .iter()
+                        .all(|member| matches!(member, UnionMember::Literal(_)))
+                    {
+                        let Some(text) = value.as_str() else {
+                            return false;
+                        };
+                        return union.members.iter().any(|member| {
+                            matches!(member, UnionMember::Literal(literal) if *literal == text)
+                        });
+                    }
+                    // A union of generated objects: one member must accept it whole.
+                    return union.members.iter().any(|member| match member {
+                        UnionMember::Type(target) => {
+                            match model.objects.iter().find(|object| object.name == *target) {
+                                Some(object) => value.as_object().is_some_and(|map| {
+                                    object_mismatch(model, object, map).is_none()
+                                }),
+                                None => {
+                                    panic!("generated TypeScript refers to unknown type {target}")
+                                }
+                            }
+                        }
+                        UnionMember::Literal(_) => false,
+                    });
                 }
-                if model.objects.iter().any(|object| object.name == *name) {
-                    return value.is_object();
+                if let Some(object) = model.objects.iter().find(|object| object.name == *name) {
+                    return value
+                        .as_object()
+                        .is_some_and(|map| object_mismatch(model, object, map).is_none());
                 }
                 panic!("generated TypeScript refers to unknown type {name}");
             }
         }
+    }
+
+    /// Why one serialised value is not an instance of one generated object.
+    fn object_mismatch(
+        model: &Model,
+        object: &TsObject,
+        map: &Map<String, Value>,
+    ) -> Option<String> {
+        for field in &object.fields {
+            match map.get(field.name) {
+                Some(field_value) if !kind_matches(model, &field.ty, field_value) => {
+                    return Some(format!(
+                        "{}.{} does not match the generated type",
+                        object.name, field.name
+                    ));
+                }
+                None if !field.optional => {
+                    return Some(format!(
+                        "{}.{} is optional in TypeScript but required by Rust",
+                        object.name, field.name
+                    ));
+                }
+                _ => {}
+            }
+        }
+        for key in map.keys() {
+            if !object.fields.iter().any(|field| field.name == key.as_str()) {
+                return Some(format!(
+                    "{}.{key} is emitted by Rust but missing from the generated type",
+                    object.name
+                ));
+            }
+        }
+        None
     }
 
     #[test]
@@ -727,27 +1184,8 @@ mod tests {
             let map = value
                 .as_object()
                 .unwrap_or_else(|| panic!("sample for {name} is not a JSON object"));
-            for field in &object.fields {
-                match map.get(field.name) {
-                    Some(field_value) => assert!(
-                        kind_matches(&model, &field.ty, field_value),
-                        "{}.{} does not match the generated type",
-                        object.name,
-                        field.name
-                    ),
-                    None => assert!(
-                        field.optional,
-                        "{}.{} is optional in TypeScript but required by Rust",
-                        object.name, field.name
-                    ),
-                }
-            }
-            for key in map.keys() {
-                assert!(
-                    object.fields.iter().any(|field| field.name == key.as_str()),
-                    "{}.{key} is emitted by Rust but missing from the generated type",
-                    object.name
-                );
+            if let Some(mismatch) = object_mismatch(&model, object, map) {
+                panic!("sample for {name} is not generated by the model: {mismatch}");
             }
         }
         assert_eq!(
@@ -755,6 +1193,39 @@ mod tests {
             model.objects.len(),
             "every generated object has a sample"
         );
+    }
+
+    #[test]
+    fn nullable_fields_accept_null_and_their_inner_type() {
+        let model = model();
+        let cases = [
+            ("FsWriteResult", "before", Value::String("hi\n".into())),
+            ("ShellRunResult", "exit_code", Value::Number(1.into())),
+        ];
+        for (object_name, field_name, inner) in cases {
+            let object = model
+                .objects
+                .iter()
+                .find(|object| object.name == object_name)
+                .unwrap_or_else(|| panic!("no generated object named {object_name}"));
+            let field = object
+                .fields
+                .iter()
+                .find(|field| field.name == field_name)
+                .unwrap_or_else(|| panic!("{object_name} has no field {field_name}"));
+            assert!(
+                kind_matches(&model, &field.ty, &Value::Null),
+                "{object_name}.{field_name} must be able to carry JSON null"
+            );
+            assert!(
+                kind_matches(&model, &field.ty, &inner),
+                "{object_name}.{field_name} must accept its own type"
+            );
+            assert!(
+                !kind_matches(&model, &field.ty, &Value::Array(Vec::new())),
+                "{object_name}.{field_name} must not accept an unrelated value"
+            );
+        }
     }
 
     #[test]
@@ -795,8 +1266,13 @@ mod tests {
     fn frame_union_covers_every_frame_with_its_discriminant() {
         let text = protocol_ts();
         assert!(text.contains(
-            "export type Frame = Hello | Challenge | Auth | Welcome | Request | Response;"
+            "export type Frame = Hello | Challenge | Auth | Welcome | Request | Response | Event | \
+             Cancel;"
         ));
+        assert!(
+            text.contains("export type SigilToWeaved = Challenge | Welcome | Request | Cancel;")
+        );
+        assert!(text.contains("export type WeavedToSigil = Hello | Auth | Response | Event;"));
         for discriminant in [
             FRAME_TYPE_HELLO,
             FRAME_TYPE_CHALLENGE,
@@ -804,6 +1280,8 @@ mod tests {
             FRAME_TYPE_WELCOME,
             FRAME_TYPE_REQUEST,
             FRAME_TYPE_RESPONSE,
+            FRAME_TYPE_EVENT,
+            FRAME_TYPE_CANCEL,
         ] {
             assert!(
                 text.contains(&format!("  type: {}", ts_string_literal(discriminant))),

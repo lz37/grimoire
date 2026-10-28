@@ -1,39 +1,65 @@
-//! The connection loop: connect, handshake, answer `node.ping`, close cleanly.
+//! The connection loop: connect, handshake, answer requests, and open a new
+//! link whenever the previous one ends for a reason that is not terminal.
 //!
-//! M0a has no reconnect: when the socket closes, the process exits. A single
-//! connection is enough for the slice and keeps failure semantics obvious.
+//! Exactly one live link exists at a time. A new link builds a new `Session`
+//! and a new `Dispatcher`, so a request that was in flight when the old link
+//! died is dropped rather than replayed: the sigil may already have executed it.
+//!
+//! Requests run off this loop: the loop keeps reading (and therefore keeps
+//! answering heartbeats) while a file is scanned or a command streams, and every
+//! frame comes back through one channel. A lost link aborts the tasks instead of
+//! waiting for them; an aborted command kills its process group on the way out.
+//!
+//! Heartbeats need no application code here. The sigil pings every advertised
+//! interval and drops the link when pongs stop; tungstenite queues a pong for
+//! every inbound ping and flushes it on the next read, so weaved only has to
+//! keep reading. Being dropped that way looks exactly like any other lost link,
+//! and the reconnect below is weaved's answer to it.
+
+use std::sync::Arc;
 
 use futures_util::{SinkExt, StreamExt};
-use sigil_protocol::{
-    CLOSE_BAD_FRAME, HEARTBEAT_PING_INTERVAL_MS, HEARTBEAT_PONG_TIMEOUT_MS, PROTOCOL_VERSION,
-    close_reason,
-};
+use sigil_protocol::{CLOSE_BAD_FRAME, PROTOCOL_VERSION, Response, WeavedToSigil, close_reason};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::{WebSocketStream, connect_async};
 
 use crate::config::Config;
+use crate::exec::{Backend, Dispatcher, NodeBackend, cancelled};
 use crate::identity::Identity;
+use crate::reconnect::{
+    LinkEnd, Reconnector, Retry, is_permanent_connect_error, is_terminal_close,
+};
 use crate::session::{Action, Phase, Session};
+
+/// Terminal frames buffered between request tasks and the socket.
+///
+/// Large enough that a burst of short requests never waits on the loop, small
+/// enough that a stalled socket applies backpressure instead of growing memory.
+const OUTBOUND_CAPACITY: usize = 64;
 
 #[derive(Debug, thiserror::Error)]
 pub enum RunError {
     #[error("public key in config does not match the private key")]
     KeyMismatch,
-    #[error("websocket error: {0}")]
-    WebSocket(Box<tokio_tungstenite::tungstenite::Error>),
+    /// The config names an endpoint that no retry can ever reach.
+    #[error("cannot connect to {url}: {source}")]
+    BadEndpoint {
+        url: String,
+        #[source]
+        source: Box<tokio_tungstenite::tungstenite::Error>,
+    },
     #[error("cannot encode frame: {0}")]
     Encode(#[from] serde_json::Error),
 }
 
-impl From<tokio_tungstenite::tungstenite::Error> for RunError {
-    fn from(error: tokio_tungstenite::tungstenite::Error) -> Self {
-        Self::WebSocket(Box::new(error))
-    }
-}
-
 /// Derive the identity and refuse a config whose key halves disagree.
+///
+/// This runs exactly once, before the first connection: a key that does not
+/// match cannot start working after a retry, so a reconnect must never re-read
+/// it as though the problem could have gone away.
 fn identity_for(config: &Config) -> Result<Identity, RunError> {
     let identity = Identity::from_private_key(&config.private_key);
     if identity.public_key() != config.public_key {
@@ -42,91 +68,259 @@ fn identity_for(config: &Config) -> Result<Identity, RunError> {
     Ok(identity)
 }
 
+/// Connect until the sigil says not to, or the config can never work.
 pub async fn run(config: &Config) -> Result<(), RunError> {
     let identity = identity_for(config)?;
     install_crypto_provider();
 
+    let backend: Arc<dyn Backend> = Arc::new(NodeBackend::from_config(config));
+    let surface = backend.surface();
     eprintln!(
         "weaved: connecting to {} as node {} ({}), public key {}",
         config.sigil, config.node_id, config.name, config.public_key
     );
-    let (mut socket, _response) = connect_async(config.sigil.as_str()).await?;
+    eprintln!(
+        "weaved: advertising {}; shells: {}",
+        surface.capabilities.join(", "),
+        surface
+            .shells
+            .iter()
+            .map(|(name, shell)| match &shell.path {
+                Some(path) => format!("{name}={path}"),
+                None => format!("{name}=unavailable"),
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let mut reconnector = Reconnector::new();
+    loop {
+        let end = attempt(config, &identity, Arc::clone(&backend)).await?;
+        eprintln!("weaved: {}", end.describe());
+        match reconnector.step(&end, random_unit()) {
+            Retry::Stop => return Ok(()),
+            Retry::After(delay) => {
+                eprintln!("weaved: reconnecting in {} ms", delay.as_millis());
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
+}
 
-    let mut session = Session::new(identity, config.node_id.clone(), config.name.clone());
-    if !send_action(&mut socket, session.start()).await? {
-        return Ok(());
+/// One link, from the TCP attempt to the frame that ends it. Returns how it
+/// ended; the caller decides whether to come back.
+async fn attempt(
+    config: &Config,
+    identity: &Identity,
+    backend: Arc<dyn Backend>,
+) -> Result<LinkEnd, RunError> {
+    let (mut socket, _response) = match connect_async(config.sigil.as_str()).await {
+        Ok(connected) => connected,
+        // A URL that does not parse cannot start working after a retry, so it is
+        // a config error and stops the process instead of backing off forever.
+        Err(error) if is_permanent_connect_error(&error) => {
+            return Err(RunError::BadEndpoint {
+                url: config.sigil.clone(),
+                source: Box::new(error),
+            });
+        }
+        Err(error) => {
+            return Ok(LinkEnd::EarlyLost(format!(
+                "cannot connect to {}: {error}",
+                config.sigil
+            )));
+        }
+    };
+
+    let mut session = Session::new(
+        identity.clone(),
+        config.node_id.clone(),
+        config.name.clone(),
+        backend.surface(),
+    );
+    let (out, mut outbound) = mpsc::channel(OUTBOUND_CAPACITY);
+    let mut dispatcher = Dispatcher::new(out, backend);
+
+    if let Some(end) = deliver(send_frame(&mut socket, session.start()).await, false)? {
+        return Ok(end);
     }
     eprintln!("weaved: hello sent (protocol {})", PROTOCOL_VERSION);
 
-    let mut announced_ready = false;
+    let mut ready = false;
     loop {
-        let message = match socket.next().await {
-            None => {
-                eprintln!("weaved: connection closed by sigil");
-                return Ok(());
-            }
-            Some(Err(error)) => return Err(error.into()),
-            Some(Ok(message)) => message,
-        };
-
-        let action = match message {
-            Message::Text(text) => session.on_text(text.as_str()),
-            Message::Binary(_) => Action::Close {
-                code: CLOSE_BAD_FRAME,
-            },
-            // tungstenite queues the matching pong for every ping it reads, so
-            // heartbeats need no application code.
-            Message::Ping(_) | Message::Pong(_) => continue,
-            Message::Close(frame) => {
-                match frame {
-                    Some(frame) => eprintln!(
-                        "weaved: close frame from sigil: {} ({})",
-                        u16::from(frame.code),
-                        frame.reason.as_str()
-                    ),
-                    None => eprintln!("weaved: close frame from sigil"),
+        // `biased` keeps answers and cancellations ahead of new work: a pending
+        // terminal frame is never delayed by more reading.
+        let action = tokio::select! {
+            biased;
+            Some(frame) = outbound.recv() => {
+                if let Some(end) = deliver(send_frame(&mut socket, frame).await, ready)? {
+                    return Ok(end);
                 }
-                return Ok(());
+                continue;
             }
-            Message::Frame(_) => continue,
+            message = socket.next() => {
+                let message = match message {
+                    None => {
+                        return Ok(lost(ready, "sigil dropped the socket without a close frame"));
+                    }
+                    Some(Err(error)) => {
+                        return Ok(lost(ready, format!("websocket error: {error}")));
+                    }
+                    Some(Ok(message)) => message,
+                };
+                match message {
+                    Message::Text(text) => session.on_text(text.as_str()),
+                    Message::Binary(_) => Action::Close {
+                        code: CLOSE_BAD_FRAME,
+                    },
+                    // tungstenite queues the matching pong for every ping it reads.
+                    Message::Ping(_) | Message::Pong(_) => continue,
+                    Message::Close(frame) => return Ok(remote_close(ready, frame)),
+                    Message::Frame(_) => continue,
+                }
+            }
         };
 
-        if !send_action(&mut socket, action).await? {
-            return Ok(());
+        match action {
+            Action::Idle => {}
+            Action::Send(frame) => {
+                if let Some(end) = deliver(send_frame(&mut socket, *frame).await, ready)? {
+                    return Ok(end);
+                }
+            }
+            Action::Close { code } => {
+                close_socket(&mut socket, code).await;
+                return Ok(locally_closed(code));
+            }
+            Action::Request(request) => dispatcher.spawn(*request),
+            Action::Cancel(cancel) => {
+                // Taking the slot is what makes this cancel the one that answers:
+                // a task that lost its slot stays silent, so the request settles
+                // exactly once whether the cancel or the work got there first.
+                if let Some(stop) = dispatcher.cancel(&cancel.id) {
+                    let response = WeavedToSigil::Response(Response::err(
+                        cancel.id.clone(),
+                        cancelled(&cancel.reason),
+                    ));
+                    if let Some(end) = deliver(send_frame(&mut socket, response).await, ready)? {
+                        return Ok(end);
+                    }
+                    // The answer is out; now stop the work. A command kills its
+                    // whole process group on this signal and a file read returns
+                    // at its next await point.
+                    stop.stop();
+                }
+            }
         }
 
-        if !announced_ready && session.phase() == Phase::Ready {
-            announced_ready = true;
+        if !ready && session.phase() == Phase::Ready {
+            ready = true;
+            let heartbeat = session.heartbeat();
             eprintln!(
                 "weaved: authenticated; heartbeat ping {} ms / pong timeout {} ms",
-                HEARTBEAT_PING_INTERVAL_MS, HEARTBEAT_PONG_TIMEOUT_MS
+                heartbeat.ping_interval_ms, heartbeat.pong_timeout_ms
             );
         }
     }
 }
 
-/// Returns `Ok(false)` when the connection is finished.
-async fn send_action<S>(socket: &mut WebSocketStream<S>, action: Action) -> Result<bool, RunError>
+/// The sigil closed the link: its code decides whether the process comes back.
+fn remote_close(ready: bool, frame: Option<CloseFrame>) -> LinkEnd {
+    let (code, remote_reason) = match frame {
+        Some(frame) => (
+            Some(u16::from(frame.code)),
+            frame.reason.as_str().to_string(),
+        ),
+        None => (None, String::new()),
+    };
+    let reason = match code {
+        Some(code) if remote_reason.is_empty() => {
+            format!("sigil closed with {code} ({})", close_reason(code))
+        }
+        Some(code) => format!("sigil closed with {code} ({remote_reason})"),
+        None => "sigil closed the link without a code".to_string(),
+    };
+    match code {
+        Some(code) if is_terminal_close(code) => LinkEnd::Terminal(reason),
+        _ => lost(ready, reason),
+    }
+}
+
+/// This end closed the link. The session only closes for terminal reasons, so a
+/// local close always stops the process instead of starting a reconnect loop.
+fn locally_closed(code: u16) -> LinkEnd {
+    debug_assert!(
+        is_terminal_close(code),
+        "{code} is not a local close reason"
+    );
+    LinkEnd::Terminal(format!("closed with {code} ({})", close_reason(code)))
+}
+
+fn lost(ready: bool, reason: impl Into<String>) -> LinkEnd {
+    let reason = reason.into();
+    if ready {
+        LinkEnd::ReadyLost(reason)
+    } else {
+        LinkEnd::EarlyLost(reason)
+    }
+}
+
+/// Why a write did not reach the socket.
+#[derive(Debug, thiserror::Error)]
+enum SendError {
+    /// A local bug: the frame cannot be represented at all.
+    #[error("cannot encode frame: {0}")]
+    Encode(#[from] serde_json::Error),
+    /// The link is gone; the next attempt is the reconnect's business.
+    #[error("websocket write failed: {0}")]
+    Write(tokio_tungstenite::tungstenite::Error),
+}
+
+/// What a write means for the link: `None` to keep going, or the end of it.
+fn deliver(result: Result<(), SendError>, ready: bool) -> Result<Option<LinkEnd>, RunError> {
+    match result {
+        Ok(()) => Ok(None),
+        Err(SendError::Encode(error)) => Err(RunError::Encode(error)),
+        Err(error @ SendError::Write(_)) => Ok(Some(lost(ready, error.to_string()))),
+    }
+}
+
+/// Encode and send one frame. A write failure ends the link; the caller decides
+/// whether that is terminal.
+async fn send_frame<S>(
+    socket: &mut WebSocketStream<S>,
+    frame: WeavedToSigil,
+) -> Result<(), SendError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    match action {
-        Action::Idle => Ok(true),
-        Action::Send(frame) => {
-            let text = serde_json::to_string(&frame)?;
-            socket.send(Message::text(text)).await?;
-            Ok(true)
-        }
-        Action::Close { code } => {
-            let frame = CloseFrame {
-                code: code.into(),
-                reason: close_reason(code).into(),
-            };
-            eprintln!("weaved: closing with {code} ({})", close_reason(code));
-            // A failed close still ends the session: dropping the socket is enough.
-            let _ = socket.close(Some(frame)).await;
-            Ok(false)
-        }
+    let text = serde_json::to_string(&frame)?;
+    socket
+        .send(Message::text(text))
+        .await
+        .map_err(SendError::Write)
+}
+
+/// This end closes the link. A failed close still ends the session: dropping the
+/// socket is enough.
+async fn close_socket<S>(socket: &mut WebSocketStream<S>, code: u16)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let frame = CloseFrame {
+        code: code.into(),
+        reason: close_reason(code).into(),
+    };
+    eprintln!("weaved: closing with {code} ({})", close_reason(code));
+    let _ = socket.send(Message::Close(Some(frame))).await;
+}
+
+/// Uniform sample in `[0, 1)` for the backoff jitter. Entropy failure falls back
+/// to the middle of the range: a retry must not fail over its own jitter.
+fn random_unit() -> f64 {
+    let mut bytes = [0u8; 8];
+    match getrandom::fill(&mut bytes) {
+        Ok(()) => (u64::from_le_bytes(bytes) >> 11) as f64 / (1u64 << 53) as f64,
+        Err(_) => 0.5,
     }
 }
 
@@ -141,11 +335,29 @@ fn install_crypto_provider() {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use sigil_protocol::{CLOSE_BAD_FRAME, PrivateKey, close_reason};
+    use std::future::Future;
+    use std::time::Duration;
 
+    use futures_util::{SinkExt, StreamExt};
+    use sigil_protocol::{
+        CLOSE_REPLACED, Cancel, Challenge, EntryKind, Event, FsEditResult, FsReadResult,
+        FsStatResult, FsWriteResult, HEARTBEAT_PING_INTERVAL_MS, HEARTBEAT_PONG_TIMEOUT_MS,
+        Heartbeat, METHOD_FS_EDIT, METHOD_FS_READ, METHOD_FS_STAT, METHOD_FS_WRITE,
+        METHOD_NODE_PING, METHOD_SHELL_RUN, NONCE_BYTES, Nonce, PrivateKey, REASON_ALREADY_EXISTS,
+        REASON_STALE_VERSION, ReadResolution, Request, ShellRunResult, SigilToWeaved, Welcome,
+        WriteOperation,
+    };
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_tungstenite::accept_async;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+    use super::*;
     use crate::config::Config;
+    use crate::exec::{StreamTask, Terminal};
+    use crate::fs::DenyRoots;
     use crate::identity::Identity;
+    use crate::shell::Shells;
+    use crate::test_support::temp_dir;
 
     /// The public half is derived from the fixed test secret, so no test depends
     /// on a hard-coded key vector.
@@ -161,7 +373,163 @@ mod tests {
             sigil: "ws://127.0.0.1:9/sigil".to_string(),
             public_key,
             private_key,
+            deny_roots: Vec::new(),
+            shells: crate::config::ShellConfig::default(),
         }
+    }
+
+    fn config_for(address: std::net::SocketAddr) -> Config {
+        let mut config = matching_config();
+        config.sigil = format!("ws://{address}/sigil");
+        config
+    }
+
+    fn config_with_deny(address: std::net::SocketAddr, root: String) -> Config {
+        let mut config = config_for(address);
+        config.deny_roots = vec![root];
+        config
+    }
+
+    fn close_frame(code: u16, reason: &str) -> Option<CloseFrame> {
+        Some(CloseFrame {
+            code: code.into(),
+            reason: reason.into(),
+        })
+    }
+
+    // ---- loopback sigil -------------------------------------------------
+
+    type Server = WebSocketStream<TcpStream>;
+
+    async fn bind() -> (TcpListener, std::net::SocketAddr) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let address = listener.local_addr().expect("local address");
+        (listener, address)
+    }
+
+    /// Accept one link and take it through challenge/auth/welcome.
+    async fn handshake(listener: &TcpListener, node_id: &str) -> Server {
+        let (stream, _) = listener.accept().await.expect("connection");
+        let mut socket = accept_async(stream).await.expect("websocket handshake");
+        assert!(matches!(
+            socket.next().await.expect("hello frame"),
+            Ok(Message::Text(_))
+        ));
+        let challenge = SigilToWeaved::Challenge(Challenge {
+            nonce: Nonce::from_bytes([7u8; NONCE_BYTES]),
+        });
+        send(&mut socket, challenge).await;
+        assert!(matches!(
+            socket.next().await.expect("auth frame"),
+            Ok(Message::Text(_))
+        ));
+        send(
+            &mut socket,
+            SigilToWeaved::Welcome(Welcome {
+                node_id: node_id.to_string(),
+                protocol_version: PROTOCOL_VERSION.to_string(),
+                heartbeat: Heartbeat {
+                    ping_interval_ms: HEARTBEAT_PING_INTERVAL_MS,
+                    pong_timeout_ms: HEARTBEAT_PONG_TIMEOUT_MS,
+                },
+            }),
+        )
+        .await;
+        socket
+    }
+
+    async fn send(socket: &mut Server, frame: SigilToWeaved) {
+        let text = serde_json::to_string(&frame).expect("frame encodes");
+        socket.send(Message::text(text)).await.expect("frame sent");
+    }
+
+    async fn next_frame(socket: &mut Server) -> WeavedToSigil {
+        match socket.next().await.expect("a frame") {
+            Ok(Message::Text(text)) => serde_json::from_str(text.as_str()).expect("frame parses"),
+            other => panic!("expected a text frame, got {other:?}"),
+        }
+    }
+
+    async fn close(socket: &mut Server) {
+        socket
+            .close(Some(CloseFrame {
+                code: CloseCode::from(CLOSE_REPLACED),
+                reason: "done".into(),
+            }))
+            .await
+            .expect("close sent");
+    }
+
+    fn request(id: &str, method: &str, params: serde_json::Value, deadline_ms: u64) -> Request {
+        Request {
+            id: id.to_string(),
+            method: method.to_string(),
+            params,
+            agent: Some("agent-7f3".to_string()),
+            session: Some("sess-2a1".to_string()),
+            deadline_ms,
+        }
+    }
+
+    /// Drive one link against the loopback sigil in the current task, with the
+    /// backend the real `run` would build from this config.
+    async fn drive(config: &Config) -> LinkEnd {
+        let backend: Arc<dyn Backend> = Arc::new(NodeBackend::from_config(config));
+        drive_with(config, backend).await
+    }
+
+    async fn drive_with(config: &Config, backend: Arc<dyn Backend>) -> LinkEnd {
+        let identity = identity_for(config).expect("keys agree");
+        timeout_link(attempt(config, &identity, backend)).await
+    }
+
+    async fn timeout_link(link: impl Future<Output = Result<LinkEnd, RunError>>) -> LinkEnd {
+        tokio::time::timeout(Duration::from_secs(30), link)
+            .await
+            .expect("the link must end, not hang")
+            .expect("the link ends without a local error")
+    }
+
+    /// A backend whose reads take a while, so the loop's behavior under load is
+    /// observable without a genuinely slow filesystem.
+    struct SlowReads {
+        inner: NodeBackend,
+        delay: Duration,
+    }
+
+    impl Backend for SlowReads {
+        fn execute(&self, request: &Request) -> Terminal {
+            if request.method == METHOD_FS_READ {
+                std::thread::sleep(self.delay);
+            }
+            self.inner.execute(request)
+        }
+
+        fn stream(
+            &self,
+            task: StreamTask,
+        ) -> Option<futures_util::future::BoxFuture<'static, Terminal>> {
+            self.inner.stream(task)
+        }
+
+        fn surface(&self) -> crate::session::Surface {
+            self.inner.surface()
+        }
+    }
+
+    fn slow_backend(delay_ms: u64) -> Arc<dyn Backend> {
+        Arc::new(SlowReads {
+            inner: NodeBackend::new(DenyRoots::default(), Arc::new(Shells::detect())),
+            delay: Duration::from_millis(delay_ms),
+        })
+    }
+
+    fn sample_file(label: &str) -> std::path::PathBuf {
+        let path = temp_dir(label).join("a.ts");
+        std::fs::write(&path, "one\ntwo\nthree\n").expect("write sample");
+        path
     }
 
     #[test]
@@ -185,6 +553,67 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_close_ends_the_process() {
+        let end = remote_close(true, close_frame(CLOSE_REPLACED, "replaced"));
+        assert_eq!(
+            end,
+            LinkEnd::Terminal("sigil closed with 4003 (replaced)".to_string())
+        );
+        assert!(!end.reconnects());
+    }
+
+    #[test]
+    fn a_shutdown_close_reconnects_after_a_ready_link() {
+        let end = remote_close(true, close_frame(4005, "shutdown"));
+        assert_eq!(
+            end,
+            LinkEnd::ReadyLost("sigil closed with 4005 (shutdown)".to_string())
+        );
+        assert!(end.reconnects());
+        assert!(end.reached_ready());
+    }
+
+    #[test]
+    fn a_shutdown_close_before_ready_still_reconnects() {
+        let end = remote_close(false, close_frame(4005, "shutdown"));
+        assert!(matches!(end, LinkEnd::EarlyLost(_)));
+        assert!(end.reconnects());
+        assert!(!end.reached_ready());
+    }
+
+    #[test]
+    fn a_close_frame_without_a_code_is_transient() {
+        let end = remote_close(true, None);
+        assert_eq!(
+            end,
+            LinkEnd::ReadyLost("sigil closed the link without a code".to_string())
+        );
+    }
+
+    #[test]
+    fn a_close_without_reason_text_falls_back_to_the_code_reason() {
+        let end = remote_close(false, close_frame(4006, ""));
+        assert_eq!(end.describe(), "sigil closed with 4006 (bad_frame)");
+        assert!(!end.reconnects());
+    }
+
+    #[test]
+    fn an_eof_before_ready_is_an_early_loss() {
+        let end = lost(false, "sigil dropped the socket without a close frame");
+        assert!(matches!(end, LinkEnd::EarlyLost(_)));
+        assert!(end.reconnects());
+    }
+
+    #[test]
+    fn a_local_close_never_reconnects() {
+        assert!(!locally_closed(CLOSE_BAD_FRAME).reconnects());
+        assert_eq!(
+            locally_closed(4002).describe(),
+            "closed with 4002 (version_mismatch)"
+        );
+    }
+
+    #[test]
     fn crypto_provider_install_is_idempotent() {
         install_crypto_provider();
         install_crypto_provider();
@@ -197,5 +626,1291 @@ mod tests {
             assert!(!reason.is_empty());
             assert!(!reason.contains("ed25519:"));
         }
+    }
+
+    #[test]
+    fn the_jitter_sample_is_a_unit_interval_value() {
+        for _ in 0..32 {
+            let unit = random_unit();
+            assert!((0.0..1.0).contains(&unit), "{unit} is not in [0, 1)");
+        }
+    }
+
+    fn response(frame: WeavedToSigil) -> Response {
+        match frame {
+            WeavedToSigil::Response(response) => response,
+            other => panic!("expected a response, got {other:?}"),
+        }
+    }
+
+    /// Two links against a real loopback sigil: the first is dropped without a
+    /// close frame, the second is replaced on purpose. The run loop must come
+    /// back after the drop and stop after the replacement.
+    ///
+    /// The one real sleep is the backoff floor; nothing else waits.
+    #[tokio::test]
+    async fn a_dropped_link_is_retried_and_a_replaced_link_stops() {
+        let (listener, address) = bind().await;
+        let node_id = matching_config().node_id;
+
+        let server = tokio::spawn(async move {
+            // Link one: authenticate, then vanish without a close frame.
+            let socket = handshake(&listener, &node_id).await;
+            drop(socket);
+
+            // Link two: same node, replaced by the sigil. Reconnecting now would
+            // start a fight, so weaved must exit instead.
+            let (stream, _) = listener.accept().await.expect("second connection");
+            let mut socket = accept_async(stream).await.expect("websocket handshake");
+            assert!(matches!(
+                socket.next().await.expect("hello frame"),
+                Ok(Message::Text(_))
+            ));
+            socket
+                .close(Some(CloseFrame {
+                    code: CloseCode::from(CLOSE_REPLACED),
+                    reason: "replaced".into(),
+                }))
+                .await
+                .expect("close sent");
+        });
+
+        // Generous bound: the point is that the loop returns, not how fast.
+        tokio::time::timeout(Duration::from_secs(30), run(&config_for(address)))
+            .await
+            .expect("a transient loss must reconnect, not hang")
+            .expect("a replaced link is a clean stop");
+        server.await.expect("server task");
+    }
+
+    /// A real file, read and stat'ed over a real socket, both literally and
+    /// through the selector fallback.
+    #[tokio::test]
+    async fn real_files_are_read_over_the_wire() {
+        let (listener, address) = bind().await;
+        let node_id = matching_config().node_id;
+        let path = sample_file("wire-read");
+        let served = path.to_string_lossy().into_owned();
+
+        let server = tokio::spawn(async move {
+            let mut socket = handshake(&listener, &node_id).await;
+
+            send(
+                &mut socket,
+                SigilToWeaved::Request(request(
+                    "r1",
+                    METHOD_FS_READ,
+                    serde_json::json!({ "path": served, "offset": 2, "limit": 1 }),
+                    5_000,
+                )),
+            )
+            .await;
+            let Response::Ok { id, result } = response(next_frame(&mut socket).await) else {
+                panic!("a literal read must succeed");
+            };
+            assert_eq!(id, "r1");
+            let read: FsReadResult = serde_json::from_value(result).expect("read result shape");
+            assert_eq!(read.resolved_as, ReadResolution::Literal);
+            assert_eq!(read.offset, 2);
+            assert_eq!(read.total_lines, 3);
+            assert_eq!(read.lines.len(), 1);
+            assert_eq!(read.lines[0].number, 2);
+            assert_eq!(read.lines[0].text, "two");
+            assert!(read.version.starts_with("v1-"));
+
+            send(
+                &mut socket,
+                SigilToWeaved::Request(request(
+                    "r2",
+                    METHOD_FS_READ,
+                    serde_json::json!({
+                        "path": served,
+                        "selectorFallback": ":3-3",
+                        "offset": 1,
+                        "limit": 2000,
+                    }),
+                    5_000,
+                )),
+            )
+            .await;
+            let Response::Ok { id, result } = response(next_frame(&mut socket).await) else {
+                panic!("the selector fallback must resolve");
+            };
+            assert_eq!(id, "r2");
+            let read: FsReadResult = serde_json::from_value(result).expect("read result shape");
+            assert_eq!(read.resolved_as, ReadResolution::Lines);
+            assert_eq!(read.offset, 3);
+            assert_eq!(read.lines.len(), 1);
+            assert_eq!(read.lines[0].text, "three");
+
+            send(
+                &mut socket,
+                SigilToWeaved::Request(request(
+                    "s1",
+                    METHOD_FS_STAT,
+                    serde_json::json!({ "path": served }),
+                    5_000,
+                )),
+            )
+            .await;
+            let Response::Ok { id, result } = response(next_frame(&mut socket).await) else {
+                panic!("stat must succeed");
+            };
+            assert_eq!(id, "s1");
+            let stat: FsStatResult = serde_json::from_value(result).expect("stat result shape");
+            assert_eq!(stat.kind, EntryKind::File);
+            assert_eq!(stat.size, 14);
+            assert_eq!(stat.path, served);
+
+            // A missing path is a structured failure, and the link survives it.
+            send(
+                &mut socket,
+                SigilToWeaved::Request(request(
+                    "m1",
+                    METHOD_FS_READ,
+                    serde_json::json!({ "path": format!("{served}.missing"), "offset": 1, "limit": 10 }),
+                    5_000,
+                )),
+            )
+            .await;
+            let Response::Err { id, error } = response(next_frame(&mut socket).await) else {
+                panic!("a missing path must fail");
+            };
+            assert_eq!(id, "m1");
+            assert_eq!(error.code.as_str(), "path_invalid");
+            assert_eq!(error.reason(), Some("not_found"));
+
+            close(&mut socket).await;
+        });
+
+        let end = drive(&config_for(address)).await;
+        assert!(!end.reconnects(), "a replaced link is terminal");
+        server.await.expect("server task");
+    }
+
+    /// A create, an edit and a guarded overwrite over a real socket: the wire
+    /// shapes, the version a caller echoes back, and byte fidelity both ways.
+    #[tokio::test]
+    async fn real_files_are_written_and_edited_over_the_wire() {
+        let (listener, address) = bind().await;
+        let node_id = matching_config().node_id;
+        let dir = temp_dir("wire-write");
+        let path = dir.join("a.ts");
+        let served = path.to_string_lossy().into_owned();
+        let expected = served.clone();
+
+        let server = tokio::spawn(async move {
+            let mut socket = handshake(&listener, &node_id).await;
+
+            send(
+                &mut socket,
+                SigilToWeaved::Request(request(
+                    "w1",
+                    METHOD_FS_WRITE,
+                    serde_json::json!({
+                        "path": expected,
+                        "content": "one\r\ntwo\r\n",
+                        "precondition": { "kind": "absent" },
+                    }),
+                    5_000,
+                )),
+            )
+            .await;
+            let Response::Ok { id, result } = response(next_frame(&mut socket).await) else {
+                panic!("a guarded create must succeed");
+            };
+            assert_eq!(id, "w1");
+            let written: FsWriteResult = serde_json::from_value(result).expect("write result");
+            assert_eq!(written.operation, WriteOperation::Created);
+            assert_eq!(written.before, None);
+            assert_eq!(written.after, "one\r\ntwo\r\n");
+            assert_eq!(written.path, expected);
+            let version = written.version;
+            assert!(version.starts_with("v1-"));
+
+            // The same guard must now refuse, and the file keeps its bytes.
+            send(
+                &mut socket,
+                SigilToWeaved::Request(request(
+                    "w2",
+                    METHOD_FS_WRITE,
+                    serde_json::json!({
+                        "path": expected,
+                        "content": "clobber\r\n",
+                        "precondition": { "kind": "absent" },
+                    }),
+                    5_000,
+                )),
+            )
+            .await;
+            let Response::Err { id, error } = response(next_frame(&mut socket).await) else {
+                panic!("a satisfied-elsewhere guard must fail");
+            };
+            assert_eq!(id, "w2");
+            assert_eq!(error.code.as_str(), "precondition_failed");
+            assert_eq!(error.reason(), Some(REASON_ALREADY_EXISTS));
+
+            // The version the write returned is the one the edit presents.
+            send(
+                &mut socket,
+                SigilToWeaved::Request(request(
+                    "e1",
+                    METHOD_FS_EDIT,
+                    serde_json::json!({
+                        "path": expected,
+                        "old_string": "two",
+                        "new_string": "TWO",
+                        "replace_all": false,
+                        "precondition": { "kind": "version", "version": version.clone() },
+                    }),
+                    5_000,
+                )),
+            )
+            .await;
+            let Response::Ok { id, result } = response(next_frame(&mut socket).await) else {
+                panic!("a guarded edit must succeed");
+            };
+            assert_eq!(id, "e1");
+            let edited: FsEditResult = serde_json::from_value(result).expect("edit result");
+            assert_eq!(edited.replacements, 1);
+            assert_eq!(edited.before, "one\r\ntwo\r\n");
+            assert_eq!(edited.after, "one\r\nTWO\r\n");
+            assert_ne!(edited.version, version);
+            assert_eq!(edited.path, expected);
+
+            // The version the edit consumed is spent.
+            send(
+                &mut socket,
+                SigilToWeaved::Request(request(
+                    "e2",
+                    METHOD_FS_EDIT,
+                    serde_json::json!({
+                        "path": expected,
+                        "old_string": "TWO",
+                        "new_string": "three",
+                        "replace_all": false,
+                        "precondition": { "kind": "version", "version": version.clone() },
+                    }),
+                    5_000,
+                )),
+            )
+            .await;
+            let Response::Err { id, error } = response(next_frame(&mut socket).await) else {
+                panic!("a spent version must fail");
+            };
+            assert_eq!(id, "e2");
+            assert_eq!(error.code.as_str(), "precondition_failed");
+            assert_eq!(error.reason(), Some(REASON_STALE_VERSION));
+
+            // A second occurrence without `replace_all` is its own failure.
+            send(
+                &mut socket,
+                SigilToWeaved::Request(request(
+                    "e3",
+                    METHOD_FS_EDIT,
+                    serde_json::json!({
+                        "path": expected,
+                        "old_string": "\r\n",
+                        "new_string": "\n",
+                        "replace_all": false,
+                    }),
+                    5_000,
+                )),
+            )
+            .await;
+            let Response::Err { id, error } = response(next_frame(&mut socket).await) else {
+                panic!("an ambiguous edit must fail");
+            };
+            assert_eq!(id, "e3");
+            assert_eq!(error.code.as_str(), "edit_ambiguous");
+
+            close(&mut socket).await;
+        });
+
+        let end = drive(&config_for(address)).await;
+        assert!(!end.reconnects(), "a replaced link is terminal");
+        server.await.expect("server task");
+        assert_eq!(
+            std::fs::read(&path).expect("read file"),
+            b"one\r\nTWO\r\n".to_vec(),
+            "the refused requests must not have changed the file"
+        );
+    }
+
+    /// The loop must keep reading (and so keep answering) while a file read is
+    /// still running.
+    #[tokio::test]
+    async fn the_socket_answers_while_a_file_read_is_running() {
+        let (listener, address) = bind().await;
+        let node_id = matching_config().node_id;
+        let served = sample_file("wire-responsive")
+            .to_string_lossy()
+            .into_owned();
+
+        let server = tokio::spawn(async move {
+            let mut socket = handshake(&listener, &node_id).await;
+            send(
+                &mut socket,
+                SigilToWeaved::Request(request(
+                    "read",
+                    METHOD_FS_READ,
+                    serde_json::json!({ "path": served, "offset": 1, "limit": 1 }),
+                    20_000,
+                )),
+            )
+            .await;
+            send(
+                &mut socket,
+                SigilToWeaved::Request(request(
+                    "ping",
+                    METHOD_NODE_PING,
+                    serde_json::json!({}),
+                    5_000,
+                )),
+            )
+            .await;
+
+            let first = response(next_frame(&mut socket).await);
+            assert_eq!(first.id(), "ping", "the ping must not wait for the read");
+            let second = response(next_frame(&mut socket).await);
+            assert_eq!(second.id(), "read");
+            assert!(second.is_ok());
+            close(&mut socket).await;
+        });
+
+        let end = drive_with(&config_for(address), slow_backend(300)).await;
+        assert!(!end.reconnects());
+        server.await.expect("server task");
+    }
+
+    /// A denied root is refused before the file is opened, and the refusal names
+    /// the root that matched.
+    #[tokio::test]
+    async fn a_denied_root_is_refused_over_the_wire() {
+        let (listener, address) = bind().await;
+        let node_id = matching_config().node_id;
+        let dir = temp_dir("wire-denied");
+        let path = dir.join("secret.ts");
+        std::fs::write(&path, "secret\n").expect("write");
+        let served = path.to_string_lossy().into_owned();
+        let root = dir.to_string_lossy().into_owned();
+        let expected_root = root.clone();
+
+        let server = tokio::spawn(async move {
+            let mut socket = handshake(&listener, &node_id).await;
+            send(
+                &mut socket,
+                SigilToWeaved::Request(request(
+                    "read",
+                    METHOD_FS_READ,
+                    serde_json::json!({ "path": served, "offset": 1, "limit": 10 }),
+                    5_000,
+                )),
+            )
+            .await;
+            let Response::Err { id, error } = response(next_frame(&mut socket).await) else {
+                panic!("a denied path must fail");
+            };
+            assert_eq!(id, "read");
+            assert_eq!(error.code.as_str(), "path_denied");
+            assert_eq!(error.reason(), Some("deny_root"));
+            let data = error.data.expect("structured data");
+            assert_eq!(data["path"], served.as_str());
+            assert_eq!(data["root"], expected_root.as_str());
+            close(&mut socket).await;
+        });
+
+        let end = drive(&config_with_deny(address, root.clone())).await;
+        assert!(!end.reconnects());
+        server.await.expect("server task");
+    }
+
+    /// A cancel answers once, repeating it is quiet, and the cancelled read never
+    /// also reports its own result.
+    #[tokio::test]
+    async fn a_cancel_settles_the_request_exactly_once() {
+        let (listener, address) = bind().await;
+        let node_id = matching_config().node_id;
+        let served = sample_file("wire-cancel").to_string_lossy().into_owned();
+
+        let server = tokio::spawn(async move {
+            let mut socket = handshake(&listener, &node_id).await;
+            send(
+                &mut socket,
+                SigilToWeaved::Request(request(
+                    "read",
+                    METHOD_FS_READ,
+                    serde_json::json!({ "path": served, "offset": 1, "limit": 1 }),
+                    20_000,
+                )),
+            )
+            .await;
+            for _ in 0..2 {
+                send(
+                    &mut socket,
+                    SigilToWeaved::Cancel(Cancel {
+                        id: "read".to_string(),
+                        reason: "client_cancelled".to_string(),
+                    }),
+                )
+                .await;
+            }
+            send(
+                &mut socket,
+                SigilToWeaved::Request(request(
+                    "ping",
+                    METHOD_NODE_PING,
+                    serde_json::json!({}),
+                    5_000,
+                )),
+            )
+            .await;
+
+            let first = response(next_frame(&mut socket).await);
+            let Response::Err { id, error } = first else {
+                panic!("a cancelled request must fail");
+            };
+            assert_eq!(id, "read");
+            assert_eq!(error.code.as_str(), "cancelled");
+            assert_eq!(error.reason(), Some("client_cancelled"));
+
+            let second = response(next_frame(&mut socket).await);
+            assert_eq!(second.id(), "ping", "the read must not answer twice");
+            assert!(second.is_ok());
+            close(&mut socket).await;
+        });
+
+        let end = drive_with(&config_for(address), slow_backend(300)).await;
+        assert!(!end.reconnects());
+        server.await.expect("server task");
+    }
+
+    /// A request whose relative deadline elapses answers `timeout` once, and a
+    /// cancel that arrives afterwards is quiet.
+    #[tokio::test]
+    async fn a_deadline_settles_the_request_exactly_once() {
+        let (listener, address) = bind().await;
+        let node_id = matching_config().node_id;
+        let served = sample_file("wire-deadline").to_string_lossy().into_owned();
+
+        let server = tokio::spawn(async move {
+            let mut socket = handshake(&listener, &node_id).await;
+            send(
+                &mut socket,
+                SigilToWeaved::Request(request(
+                    "read",
+                    METHOD_FS_READ,
+                    serde_json::json!({ "path": served, "offset": 1, "limit": 1 }),
+                    50,
+                )),
+            )
+            .await;
+
+            let first = response(next_frame(&mut socket).await);
+            let Response::Err { id, error } = first else {
+                panic!("a late request must time out");
+            };
+            assert_eq!(id, "read");
+            assert_eq!(error.code.as_str(), "timeout");
+
+            // The slot is gone: a late cancel must not add a second answer.
+            send(
+                &mut socket,
+                SigilToWeaved::Cancel(Cancel {
+                    id: "read".to_string(),
+                    reason: "late".to_string(),
+                }),
+            )
+            .await;
+            send(
+                &mut socket,
+                SigilToWeaved::Request(request(
+                    "ping",
+                    METHOD_NODE_PING,
+                    serde_json::json!({}),
+                    5_000,
+                )),
+            )
+            .await;
+
+            let second = response(next_frame(&mut socket).await);
+            assert_eq!(second.id(), "ping", "the read must not answer twice");
+            assert!(second.is_ok());
+            close(&mut socket).await;
+        });
+
+        let end = drive_with(&config_for(address), slow_backend(400)).await;
+        assert!(!end.reconnects());
+        server.await.expect("server task");
+    }
+
+    // ---- shell.run ------------------------------------------------------
+
+    /// Send one `shell.run` request. `deadline_ms` is the transport budget the
+    /// sigil would derive from `timeout_ms + 5000`.
+    async fn shell_run(
+        socket: &mut Server,
+        id: &str,
+        shell: &str,
+        command: &str,
+        workdir: &str,
+        timeout_ms: u64,
+        deadline_ms: u64,
+    ) {
+        send(
+            socket,
+            SigilToWeaved::Request(request(
+                id,
+                METHOD_SHELL_RUN,
+                serde_json::json!({
+                    "shell": shell,
+                    "command": command,
+                    "workdir": workdir,
+                    "timeout_ms": timeout_ms,
+                }),
+                deadline_ms,
+            )),
+        )
+        .await;
+    }
+
+    /// Read frames until the terminal response for `id`; every event must name
+    /// that request, which is what makes the order an assertion.
+    async fn settle(socket: &mut Server, id: &str) -> (Vec<Event>, Response) {
+        let mut events = Vec::new();
+        loop {
+            match next_frame(socket).await {
+                WeavedToSigil::Event(event) => {
+                    assert_eq!(event.id, id, "an event must name its request");
+                    events.push(event);
+                }
+                WeavedToSigil::Response(response) => {
+                    assert_eq!(response.id(), id, "the terminal must name its request");
+                    return (events, response);
+                }
+                other => panic!("unexpected frame before the terminal: {other:?}"),
+            }
+        }
+    }
+
+    /// The data of one stream, concatenated in arrival order.
+    fn streamed(events: &[Event], name: &str) -> String {
+        events
+            .iter()
+            .filter(|event| event.stream == name)
+            .map(|event| event.data.as_str())
+            .collect()
+    }
+
+    /// Assert nothing else arrives within the quiet window.
+    async fn quiet(socket: &mut Server, window_ms: u64) {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(window_ms), socket.next())
+                .await
+                .is_err(),
+            "the node must not send another frame"
+        );
+    }
+
+    /// Every `seq` starts at 0 and increases by one within its stream.
+    fn assert_sequence(events: &[Event]) {
+        for name in [crate::shell::STREAM_STDOUT, crate::shell::STREAM_STDERR] {
+            let seqs: Vec<u64> = events
+                .iter()
+                .filter(|event| event.stream == name)
+                .map(|event| event.seq)
+                .collect();
+            for (index, seq) in seqs.iter().enumerate() {
+                assert_eq!(*seq, index as u64, "{name} seq drifted: {seqs:?}");
+            }
+        }
+    }
+
+    /// A command that prints on both pipes: events first, then exactly one
+    /// terminal frame, and nothing after it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_command_streams_both_pipes_then_settles_once() {
+        let (listener, address) = bind().await;
+        let node_id = matching_config().node_id;
+        let workdir = temp_dir("shell-stream").to_string_lossy().into_owned();
+
+        let server = tokio::spawn(async move {
+            let mut socket = handshake(&listener, &node_id).await;
+            shell_run(
+                &mut socket,
+                "sh1",
+                "bash",
+                "printf 'one\\ntwo\\n'; printf 'bad\\n' >&2",
+                &workdir,
+                30_000,
+                35_000,
+            )
+            .await;
+
+            let (events, response) = settle(&mut socket, "sh1").await;
+            assert!(!events.is_empty(), "a printing command must stream");
+            assert_sequence(&events);
+            assert_eq!(streamed(&events, "stdout"), "one\ntwo\n");
+            assert_eq!(streamed(&events, "stderr"), "bad\n");
+            assert!(
+                events.iter().all(|event| event.lost.is_none()),
+                "valid UTF-8 is not lost output"
+            );
+
+            let Response::Ok { result, .. } = response else {
+                panic!("a finished command is a successful response");
+            };
+            let shell: ShellRunResult = serde_json::from_value(result).expect("shell result shape");
+            assert_eq!(shell.exit_code, Some(0));
+            assert_eq!(shell.signal, None);
+            assert_eq!(shell.stdout, "one\ntwo\n");
+            assert_eq!(shell.stderr, "bad\n");
+            assert!(!shell.stdout_lost);
+            assert!(!shell.stderr_lost);
+
+            // The terminal frame is the last thing this request produces.
+            quiet(&mut socket, 200).await;
+            close(&mut socket).await;
+        });
+
+        let end = drive(&config_for(address)).await;
+        assert!(!end.reconnects());
+        server.await.expect("server task");
+    }
+
+    /// Bytes that are not UTF-8 are replaced and marked lost, on the event and
+    /// in the result: the caller must be able to tell text from a mangled stream.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn undecodable_bytes_are_replaced_and_marked_lost() {
+        let (listener, address) = bind().await;
+        let node_id = matching_config().node_id;
+        let workdir = temp_dir("shell-bytes").to_string_lossy().into_owned();
+
+        let server = tokio::spawn(async move {
+            let mut socket = handshake(&listener, &node_id).await;
+            shell_run(
+                &mut socket,
+                "sh10",
+                "bash",
+                "printf 'ok'; printf '\\xff\\xfe'",
+                &workdir,
+                30_000,
+                35_000,
+            )
+            .await;
+            let (events, response) = settle(&mut socket, "sh10").await;
+            assert_eq!(streamed(&events, "stdout"), "ok\u{FFFD}\u{FFFD}");
+            assert!(
+                events.iter().any(|event| event.lost == Some(true)),
+                "the mangled chunk must be flagged: {events:?}"
+            );
+            let Response::Ok { result, .. } = response else {
+                panic!("invalid bytes are not a protocol failure");
+            };
+            let shell: ShellRunResult = serde_json::from_value(result).expect("shell result");
+            assert_eq!(shell.exit_code, Some(0));
+            assert_eq!(shell.stdout, "ok\u{FFFD}\u{FFFD}");
+            assert!(shell.stdout_lost, "the result must report the lost bytes");
+            close(&mut socket).await;
+        });
+
+        let end = drive(&config_for(address)).await;
+        assert!(!end.reconnects());
+        server.await.expect("server task");
+    }
+
+    /// A non-zero exit is a successful RPC result, not an error.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_nonzero_exit_is_a_result_not_an_error() {
+        let (listener, address) = bind().await;
+        let node_id = matching_config().node_id;
+        let workdir = temp_dir("shell-exit").to_string_lossy().into_owned();
+
+        let server = tokio::spawn(async move {
+            let mut socket = handshake(&listener, &node_id).await;
+            shell_run(
+                &mut socket,
+                "sh2",
+                "bash",
+                "exit 7",
+                &workdir,
+                30_000,
+                35_000,
+            )
+            .await;
+            let (_, response) = settle(&mut socket, "sh2").await;
+            let Response::Ok { result, .. } = response else {
+                panic!("exit 7 is not a protocol failure");
+            };
+            let shell: ShellRunResult = serde_json::from_value(result).expect("shell result");
+            assert_eq!(shell.exit_code, Some(7));
+            assert_eq!(shell.signal, None);
+            close(&mut socket).await;
+        });
+
+        let end = drive(&config_for(address)).await;
+        assert!(!end.reconnects());
+        server.await.expect("server task");
+    }
+
+    /// A signal is reported as a null exit code plus the signal name.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_signalled_command_reports_its_signal() {
+        let (listener, address) = bind().await;
+        let node_id = matching_config().node_id;
+        let workdir = temp_dir("shell-signal").to_string_lossy().into_owned();
+
+        let server = tokio::spawn(async move {
+            let mut socket = handshake(&listener, &node_id).await;
+            shell_run(
+                &mut socket,
+                "sh3",
+                "bash",
+                "kill -TERM $$",
+                &workdir,
+                30_000,
+                35_000,
+            )
+            .await;
+            let (_, response) = settle(&mut socket, "sh3").await;
+            let Response::Ok { result, .. } = response else {
+                panic!("a signal is not a protocol failure");
+            };
+            let shell: ShellRunResult = serde_json::from_value(result).expect("shell result");
+            assert_eq!(shell.exit_code, None);
+            assert_eq!(shell.signal.as_deref(), Some("SIGTERM"));
+            close(&mut socket).await;
+        });
+
+        let end = drive(&config_for(address)).await;
+        assert!(!end.reconnects());
+        server.await.expect("server task");
+    }
+
+    /// A request whose params do not match the frozen shape is a broken frame,
+    /// not a shell outcome.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn malformed_shell_params_are_a_bad_frame() {
+        let (listener, address) = bind().await;
+        let node_id = matching_config().node_id;
+
+        let server = tokio::spawn(async move {
+            let mut socket = handshake(&listener, &node_id).await;
+            send(
+                &mut socket,
+                SigilToWeaved::Request(request(
+                    "bad",
+                    METHOD_SHELL_RUN,
+                    serde_json::json!({ "shell": "bash", "command": "true", "timeout_ms": 1000 }),
+                    5_000,
+                )),
+            )
+            .await;
+            let (_, response) = settle(&mut socket, "bad").await;
+            let Response::Err { error, .. } = response else {
+                panic!("a missing workdir must not run a command");
+            };
+            assert_eq!(error.code.as_str(), "bad_frame");
+            assert_eq!(error.reason(), Some("invalid_params"));
+            close(&mut socket).await;
+        });
+
+        let end = drive(&config_for(address)).await;
+        assert!(!end.reconnects());
+        server.await.expect("server task");
+    }
+
+    /// The command runs in the requested directory and inherits the documented
+    /// basics only: a variable the daemon holds for itself never reaches it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_workdir_and_the_documented_environment_are_all_it_gets() {
+        let (listener, address) = bind().await;
+        let node_id = matching_config().node_id;
+        let dir = temp_dir("shell-env");
+        let workdir = dir.to_string_lossy().into_owned();
+        let canonical = std::fs::canonicalize(&dir)
+            .expect("canonical workdir")
+            .to_string_lossy()
+            .into_owned();
+
+        let server = tokio::spawn(async move {
+            let mut socket = handshake(&listener, &node_id).await;
+            shell_run(
+                &mut socket,
+                "sh4",
+                "bash",
+                "pwd; env",
+                &workdir,
+                30_000,
+                35_000,
+            )
+            .await;
+            let (_, response) = settle(&mut socket, "sh4").await;
+            let Response::Ok { result, .. } = response else {
+                panic!("pwd and env must succeed");
+            };
+            let shell: ShellRunResult = serde_json::from_value(result).expect("shell result");
+            assert_eq!(shell.exit_code, Some(0));
+
+            let mut lines = shell.stdout.lines();
+            assert_eq!(
+                lines.next(),
+                Some(canonical.as_str()),
+                "the command runs in workdir"
+            );
+
+            // Bash exports a few names of its own; everything else must be one of
+            // the documented basics, or the daemon's environment leaked through.
+            let shell_owned = ["PWD", "SHLVL", "_", "OLDPWD"];
+            let inherited: Vec<String> = lines
+                .filter_map(|line| line.split_once('=').map(|(key, _)| key.to_string()))
+                .collect();
+            for key in &inherited {
+                assert!(
+                    crate::shell::BASE_ENV.contains(&key.as_str())
+                        || shell_owned.contains(&key.as_str()),
+                    "{key} was inherited from the daemon's environment"
+                );
+            }
+            for key in ["HOME", "PATH"] {
+                if let Ok(expected) = std::env::var(key) {
+                    let found = inherited.iter().any(|line| line == key);
+                    assert!(found, "{key} must be injected");
+                    assert!(
+                        shell.stdout.contains(&format!("{key}={expected}\n")),
+                        "{key} must carry the daemon's value"
+                    );
+                }
+            }
+            close(&mut socket).await;
+        });
+
+        let end = drive(&config_for(address)).await;
+        assert!(!end.reconnects());
+        server.await.expect("server task");
+    }
+
+    /// A shell the node does not have is refused before anything is spawned, and
+    /// the refusal names the shells it does have.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_absent_shell_is_refused_with_the_available_list() {
+        let (listener, address) = bind().await;
+        let node_id = matching_config().node_id;
+        let workdir = temp_dir("shell-absent").to_string_lossy().into_owned();
+
+        let server = tokio::spawn(async move {
+            let mut socket = handshake(&listener, &node_id).await;
+            shell_run(
+                &mut socket,
+                "sh5",
+                "pwsh",
+                "Write-Output hi",
+                &workdir,
+                30_000,
+                35_000,
+            )
+            .await;
+            let (events, response) = settle(&mut socket, "sh5").await;
+            assert!(events.is_empty(), "nothing ran, so nothing streamed");
+            let Response::Err { error, .. } = response else {
+                panic!("an absent shell must fail");
+            };
+            assert_eq!(error.code.as_str(), "shell_unavailable");
+            let data = error.data.expect("structured data");
+            assert_eq!(data["shell"], "pwsh");
+            let available: Vec<&str> = data["available"]
+                .as_array()
+                .expect("available list")
+                .iter()
+                .map(|name| name.as_str().expect("shell name"))
+                .collect();
+            assert!(
+                available.contains(&"bash"),
+                "bash must be advertised: {data}"
+            );
+            close(&mut socket).await;
+        });
+
+        let end = drive(&config_for(address)).await;
+        assert!(!end.reconnects());
+        server.await.expect("server task");
+    }
+
+    /// A working directory that is not a usable directory is `path_invalid`, and
+    /// nothing is started.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unusable_workdir_is_refused_before_the_command_runs() {
+        let (listener, address) = bind().await;
+        let node_id = matching_config().node_id;
+        let dir = temp_dir("shell-workdir");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "not a directory\n").expect("write");
+        let as_file = file.to_string_lossy().into_owned();
+        let missing = dir.join("absent").to_string_lossy().into_owned();
+        let relative = "relative/dir".to_string();
+
+        let server = tokio::spawn(async move {
+            let mut socket = handshake(&listener, &node_id).await;
+            for (id, workdir, reason) in [
+                ("w1", as_file, "not_a_directory"),
+                ("w2", missing, "not_found"),
+                ("w3", relative, "illegal_on_target"),
+            ] {
+                shell_run(
+                    &mut socket,
+                    id,
+                    "bash",
+                    "touch marker",
+                    &workdir,
+                    30_000,
+                    35_000,
+                )
+                .await;
+                let (_, response) = settle(&mut socket, id).await;
+                let Response::Err { error, .. } = response else {
+                    panic!("{workdir} must be refused");
+                };
+                assert_eq!(error.code.as_str(), "path_invalid");
+                assert_eq!(error.reason(), Some(reason), "for {workdir}");
+            }
+            close(&mut socket).await;
+        });
+
+        let end = drive(&config_for(address)).await;
+        assert!(!end.reconnects());
+        server.await.expect("server task");
+        assert!(!dir.join("marker").exists(), "no command may have run");
+    }
+
+    /// The command budget kills the tree and still reports what was printed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_command_timeout_keeps_its_output_and_kills_the_tree() {
+        let (listener, address) = bind().await;
+        let node_id = matching_config().node_id;
+        let dir = temp_dir("shell-timeout");
+        let workdir = dir.to_string_lossy().into_owned();
+        let marker = dir.join("late.txt");
+
+        let server = tokio::spawn(async move {
+            let mut socket = handshake(&listener, &node_id).await;
+            shell_run(
+                &mut socket,
+                "sh6",
+                "bash",
+                "printf early; sh -c 'sleep 0.7; echo late > late.txt' & sleep 30",
+                &workdir,
+                300,
+                5_000,
+            )
+            .await;
+
+            let (events, response) = settle(&mut socket, "sh6").await;
+            assert_eq!(streamed(&events, "stdout"), "early");
+            let Response::Err { error, .. } = response else {
+                panic!("a timed-out command must fail");
+            };
+            assert_eq!(error.code.as_str(), "timeout");
+            let data = error.data.expect("structured data");
+            assert_eq!(data["reason"], "command_timeout");
+            assert_eq!(data["timeout_ms"], 300);
+            assert_eq!(data["stdout"], "early");
+            assert_eq!(data["stdout_lost"], false);
+
+            // The background child was in the same process group: if the tree was
+            // not killed it writes the marker once its sleep is over.
+            tokio::time::sleep(Duration::from_millis(900)).await;
+            close(&mut socket).await;
+        });
+
+        let end = drive(&config_for(address)).await;
+        assert!(!end.reconnects());
+        server.await.expect("server task");
+        assert!(
+            !marker.exists(),
+            "the command's process group must not survive the timeout"
+        );
+    }
+
+    /// A cancel answers once, and the killed tree leaves nothing behind.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancel_settles_a_command_once_and_kills_the_tree() {
+        let (listener, address) = bind().await;
+        let node_id = matching_config().node_id;
+        let dir = temp_dir("shell-cancel");
+        let workdir = dir.to_string_lossy().into_owned();
+        let marker = dir.join("late.txt");
+
+        let server = tokio::spawn(async move {
+            let mut socket = handshake(&listener, &node_id).await;
+            shell_run(
+                &mut socket,
+                "sh7",
+                "bash",
+                "printf started; sh -c 'sleep 0.7; echo late > late.txt' & sleep 30",
+                &workdir,
+                60_000,
+                65_000,
+            )
+            .await;
+
+            // Cancel only once the command is demonstrably running.
+            loop {
+                match next_frame(&mut socket).await {
+                    WeavedToSigil::Event(event) => {
+                        assert_eq!(event.id, "sh7");
+                        if event.stream == "stdout" && event.data.contains("started") {
+                            break;
+                        }
+                    }
+                    other => panic!("expected output first, got {other:?}"),
+                }
+            }
+            for _ in 0..2 {
+                send(
+                    &mut socket,
+                    SigilToWeaved::Cancel(Cancel {
+                        id: "sh7".to_string(),
+                        reason: "client_cancelled".to_string(),
+                    }),
+                )
+                .await;
+            }
+
+            let Response::Err { id, error } = response(next_frame(&mut socket).await) else {
+                panic!("a cancelled command must fail");
+            };
+            assert_eq!(id, "sh7");
+            assert_eq!(error.code.as_str(), "cancelled");
+            assert_eq!(error.reason(), Some("client_cancelled"));
+
+            // A later frame for the same id would be a second terminal.
+            send(
+                &mut socket,
+                SigilToWeaved::Request(request(
+                    "ping",
+                    METHOD_NODE_PING,
+                    serde_json::json!({}),
+                    5_000,
+                )),
+            )
+            .await;
+            loop {
+                match next_frame(&mut socket).await {
+                    WeavedToSigil::Event(event) => assert_eq!(event.id, "sh7"),
+                    WeavedToSigil::Response(response) => {
+                        assert_eq!(response.id(), "ping", "the command must not answer twice");
+                        break;
+                    }
+                    other => panic!("unexpected frame {other:?}"),
+                }
+            }
+            quiet(&mut socket, 300).await;
+
+            tokio::time::sleep(Duration::from_millis(900)).await;
+            close(&mut socket).await;
+        });
+
+        let end = drive(&config_for(address)).await;
+        assert!(!end.reconnects());
+        server.await.expect("server task");
+        assert!(!marker.exists(), "the cancelled tree must be gone");
+    }
+
+    /// The transport deadline is a backstop behind the command budget: it also
+    /// kills the tree and reports what the command printed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_missed_transport_deadline_still_kills_the_command() {
+        let (listener, address) = bind().await;
+        let node_id = matching_config().node_id;
+        let workdir = temp_dir("shell-deadline").to_string_lossy().into_owned();
+
+        let server = tokio::spawn(async move {
+            let mut socket = handshake(&listener, &node_id).await;
+            shell_run(
+                &mut socket,
+                "sh8",
+                "bash",
+                "printf early; sleep 30",
+                &workdir,
+                60_000,
+                400,
+            )
+            .await;
+            let (events, response) = settle(&mut socket, "sh8").await;
+            assert_eq!(streamed(&events, "stdout"), "early");
+            let Response::Err { error, .. } = response else {
+                panic!("a missed deadline must fail");
+            };
+            assert_eq!(error.code.as_str(), "timeout");
+            let data = error.data.expect("structured data");
+            assert_eq!(data["reason"], "deadline");
+            assert_eq!(data["deadline_ms"], 400);
+            assert_eq!(data["stdout"], "early");
+            close(&mut socket).await;
+        });
+
+        let end = drive(&config_for(address)).await;
+        assert!(!end.reconnects());
+        server.await.expect("server task");
+    }
+
+    /// Output is streamed, not buffered: every byte arrives as an event while the
+    /// result keeps only the bounded tail.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn large_output_streams_in_full_and_keeps_a_bounded_tail() {
+        let (listener, address) = bind().await;
+        let node_id = matching_config().node_id;
+        let workdir = temp_dir("shell-large").to_string_lossy().into_owned();
+
+        let server = tokio::spawn(async move {
+            let mut socket = handshake(&listener, &node_id).await;
+            shell_run(
+                &mut socket,
+                "sh9",
+                "bash",
+                "head -c 3000000 /dev/zero | tr '\\0' x",
+                &workdir,
+                60_000,
+                65_000,
+            )
+            .await;
+            let (events, response) = settle(&mut socket, "sh9").await;
+            assert_sequence(&events);
+            assert_eq!(
+                streamed(&events, "stdout").len(),
+                3_000_000,
+                "every byte must reach the caller as an event"
+            );
+            let Response::Ok { result, .. } = response else {
+                panic!("the pipeline must succeed");
+            };
+            let shell: ShellRunResult = serde_json::from_value(result).expect("shell result");
+            assert_eq!(shell.exit_code, Some(0));
+            assert!(shell.stdout_lost, "a 3 MB tail is truncated");
+            assert!(
+                shell.stdout.len() <= crate::shell::MAX_TAIL_BYTES,
+                "the result must keep a bounded tail, got {}",
+                shell.stdout.len()
+            );
+            assert!(shell.stdout.bytes().all(|byte| byte == b'x'));
+            close(&mut socket).await;
+        });
+
+        let end = drive(&config_for(address)).await;
+        assert!(!end.reconnects());
+        server.await.expect("server task");
+    }
+
+    /// A link that dies mid-command must not leave the command running.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dropped_link_kills_the_running_command() {
+        let (listener, address) = bind().await;
+        let node_id = matching_config().node_id;
+        let dir = temp_dir("shell-abandoned");
+        let workdir = dir.to_string_lossy().into_owned();
+        let marker = dir.join("late.txt");
+
+        let server = tokio::spawn(async move {
+            let mut socket = handshake(&listener, &node_id).await;
+            shell_run(
+                &mut socket,
+                "sh9",
+                "bash",
+                "printf started; sh -c 'sleep 0.7; echo late > late.txt' & sleep 30",
+                &workdir,
+                60_000,
+                65_000,
+            )
+            .await;
+            loop {
+                match next_frame(&mut socket).await {
+                    WeavedToSigil::Event(event) => {
+                        if event.stream == "stdout" && event.data.contains("started") {
+                            break;
+                        }
+                    }
+                    other => panic!("expected output first, got {other:?}"),
+                }
+            }
+            // Vanish without a close frame: the link is simply gone.
+        });
+
+        let end = drive(&config_for(address)).await;
+        assert!(end.reconnects(), "a lost link is not terminal: {end:?}");
+        server.await.expect("server task");
+
+        // The aborted request took its whole process group with it.
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(
+            !marker.exists(),
+            "a dropped link must not orphan the command"
+        );
+    }
+
+    /// `hello` must describe what this node really answers.
+    #[tokio::test]
+    async fn hello_advertises_the_shells_and_capabilities_that_exist() {
+        let (listener, address) = bind().await;
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("connection");
+            let mut socket = accept_async(stream).await.expect("websocket handshake");
+            let WeavedToSigil::Hello(hello) = next_frame(&mut socket).await else {
+                panic!("hello must be the first frame");
+            };
+            for capability in ["fs", "shell"] {
+                assert!(
+                    hello
+                        .capabilities
+                        .iter()
+                        .any(|candidate| candidate == capability),
+                    "{capability} must be advertised: {:?}",
+                    hello.capabilities
+                );
+            }
+            assert!(
+                !hello
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability == "node.ping"),
+                "node.ping is baseline behavior, not a capability"
+            );
+            assert_eq!(
+                hello.shells.keys().collect::<Vec<_>>(),
+                ["bash", "pwsh"],
+                "both shells are always described"
+            );
+            #[cfg(unix)]
+            {
+                assert!(hello.shells["bash"].available);
+                assert!(hello.shells["bash"].path.is_some());
+                assert!(!hello.shells["pwsh"].available);
+                assert!(hello.shells["pwsh"].path.is_none());
+            }
+            socket
+                .close(Some(CloseFrame {
+                    code: CloseCode::from(CLOSE_REPLACED),
+                    reason: "done".into(),
+                }))
+                .await
+                .expect("close sent");
+        });
+
+        let end = drive(&config_for(address)).await;
+        assert!(!end.reconnects());
+        server.await.expect("server task");
     }
 }

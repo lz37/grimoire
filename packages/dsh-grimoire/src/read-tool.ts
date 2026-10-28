@@ -1,0 +1,520 @@
+/**
+ * The model-facing `read`, redirected to a node.
+ *
+ * The tool keeps dsh's native `read` arguments (`file_path`, `offset`,
+ * `limit`) and native result window (`path`, `offset`, `lines`, `totalLines`),
+ * so the model needs no new vocabulary and every prompt, skill, and habit that
+ * says "read the file" keeps working. The frozen `fs.read` result adds exactly
+ * two fields in its own snake_case spelling — `version`, the opaque observation
+ * token a later precondition compares, and `resolved_as`, whether the node read
+ * a literal file or applied the selector — and both are carried through
+ * untouched rather than renamed into something native-looking. What changes is where the bytes come
+ * from: the path must be `res://fs/<node>/abs/...`, the node must be registered
+ * and online, and the answer arrives as one `fs.read` request/response.
+ *
+ * Nothing here can reach the local filesystem. A path that is not a `res://fs`
+ * resource fails `path_invalid` before any I/O, and an unknown, offline, or
+ * silent node fails as unknown, offline, or timed out — never with a local
+ * answer, because a quiet fallback to this machine is exactly the bug that
+ * would make a remote tool dangerous.
+ *
+ * A trailing `:selector` travels as `selectorFallback` alongside the full
+ * literal path: the node opens the literal path first and applies the selector
+ * only when that path does not exist, so `notes:12` reads as itself. The
+ * request's `offset`/`limit` are always the window the model asked for (defaults
+ * 1 and 2000) — a selector never rewrites them, because the literal candidate is
+ * a real file that must be read with the window its caller chose.
+ *
+ * A read is also the host's authoritative observation of the file. On success it
+ * emits `fs/observed` with the version the node reported, and a node that looked
+ * and found nothing emits `absent` — the only two outcomes that say anything
+ * about presence. A denied root, a timeout, or a dead socket emits nothing:
+ * recording those as absence would let a later write create a file the model
+ * merely failed to reach, and recording them as presence would let it overwrite
+ * one it never saw.
+ */
+import { FsVersion } from '@deepseek-ai/dsh-fs'
+import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
+import type { JsonValue } from '@deepseek-ai/dsh-util-values'
+import { fail, isSigilError } from './errors.js'
+import { isAbsentPath } from './fs-errors.js'
+import { parseFsReadPath } from './fs-path.js'
+import { remoteTarget, resolveRemoteNode, type RemoteFsDeps } from './fs-remote.js'
+import { METHOD_FS_READ, type FsReadParams, type ReadResolution } from './protocol.gen.js'
+
+/** Model-visible tool name; it replaces the native `read` in every agent scope. */
+export const READ_TOOL_NAME = 'read'
+
+/** Lines returned when the model does not ask for a window. */
+export const READ_DEFAULT_LIMIT = 2000
+
+/** Largest window one call may request. */
+export const READ_MAX_LIMIT = 2000
+
+/** Largest selected output one call may return. */
+export const READ_MAX_BYTES = 256 * 1024
+
+/** Relative deadline for one `fs.read`, matching the documented read budget. */
+export const READ_DEADLINE_MS = 30_000
+
+/** One `read` call, already validated by the parameter schema. */
+interface ReadArguments {
+  readonly file_path: string
+  readonly offset?: number
+  readonly limit?: number
+}
+
+/** Where one call reads, once the path and window are resolved. */
+interface ReadPlan {
+  readonly node: string
+  /** Literal target-native path, with the selector kept separately. */
+  readonly path: string
+  readonly selector: string | undefined
+  /** 1-based first line: the model's own bound, never the selector's. */
+  readonly offset: number
+  /** Line count: the model's own bound or the default, never the selector's. */
+  readonly limit: number
+}
+
+/** One numbered line of the result, as the model sees it. */
+interface ReadLine {
+  readonly number: number
+  readonly text: string
+}
+
+/** The native-shaped window this tool renders, caps, and presents. */
+interface ReadWindow {
+  readonly path: string
+  readonly offset: number
+  readonly lines: ReadLine[]
+  readonly totalLines: number
+}
+
+/**
+ * The result value this tool declares: the window plus the frozen `fs.read`
+ * outcome fields, in the contract's own spelling. `version` is opaque — it is
+ * carried for the preconditions a later `write`/`edit` will send, never parsed.
+ */
+interface ReadValue extends ReadWindow {
+  readonly version: string
+  readonly resolved_as: ReadResolution
+}
+
+/**
+ * Validate one positive window bound the schema cannot express.
+ * @param name - parameter name, used in the message.
+ * @param value - the model-supplied number.
+ * @returns the value when it is a positive safe integer with the documented cap.
+ */
+function windowBound(name: 'offset' | 'limit', value: number): number {
+  if (!Number.isSafeInteger(value) || value < 1) {
+    fail('bad_frame', `${name} must be a positive integer, not ${String(value)}`)
+  }
+  if (name === 'limit' && value > READ_MAX_LIMIT) {
+    fail('bad_frame', `limit must be less than or equal to ${READ_MAX_LIMIT}`)
+  }
+  return value
+}
+
+/**
+ * Resolve one call's node, literal path, selector, and requested window.
+ *
+ * The window is exactly what the model asked for — its own `offset`/`limit`, or
+ * this tool's defaults — and the selector never changes it. A trailing
+ * `:selector` is only a SECOND CANDIDATE for the node: the literal path is read
+ * first, with this window, and the selector applies only when that path does not
+ * exist. Deriving the window from the suffix would let a real file named
+ * `notes.txt:2-3` be read through its own name's suffix instead of its
+ * contents.
+ *
+ * @param args - schema-validated call arguments.
+ * @returns the resolved plan.
+ * @throws HarnessError `path_invalid` or `bad_frame` when the call cannot be addressed.
+ */
+function planRead(args: ReadArguments): ReadPlan {
+  if (args.file_path.trim().length === 0)
+    fail('path_invalid', 'file_path must be a non-empty string')
+  const parsed = parseFsReadPath(args.file_path)
+  if (!parsed.ok) fail('path_invalid', `read ${parsed.detail}`)
+  return {
+    node: parsed.target.node,
+    path: parsed.target.path,
+    selector: parsed.target.selector,
+    offset: args.offset === undefined ? 1 : windowBound('offset', args.offset),
+    limit: args.limit === undefined ? READ_DEFAULT_LIMIT : windowBound('limit', args.limit),
+  }
+}
+
+/**
+ * Narrow an opaque node result to the value this tool declares.
+ *
+ * The node owns the window it actually produced — a selector or the byte cap can
+ * shrink it — so its `offset`, `totalLines`, and line numbers are read straight
+ * through. Only shape is checked here: a malformed answer is an upstream fault,
+ * not something to render as a half-valid window.
+ *
+ * @param raw - the node's `fs.read` result.
+ * @param node - node name, for the failure message.
+ * @returns the validated value.
+ * @throws HarnessError `upstream_error` when the answer is not a read result.
+ */
+function readResult(raw: unknown, node: string): ReadValue {
+  function malformed(detail: string): never {
+    fail('upstream_error', `node ${node} answered fs.read with ${detail}`)
+  }
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw))
+    malformed('a non-object result')
+  const {
+    path,
+    offset,
+    lines,
+    totalLines,
+    version,
+    resolved_as: resolvedAs,
+  } = raw as Record<string, unknown>
+  if (typeof path !== 'string' || path.length === 0) malformed('no path')
+  if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 1) {
+    malformed('an invalid offset')
+  }
+  if (typeof totalLines !== 'number' || !Number.isSafeInteger(totalLines) || totalLines < 0) {
+    malformed('an invalid totalLines')
+  }
+  if (typeof version !== 'string' || version.length === 0) malformed('no version')
+  if (resolvedAs !== 'literal' && resolvedAs !== 'lines') malformed('an invalid resolved_as')
+  if (!Array.isArray(lines)) malformed('no lines array')
+  const entries: unknown[] = lines
+  const validated: ReadLine[] = []
+  for (const line of entries) {
+    if (typeof line !== 'object' || line === null || Array.isArray(line))
+      malformed('a malformed line')
+    const { number, text } = line as Record<string, unknown>
+    if (typeof number !== 'number' || !Number.isSafeInteger(number) || number < 1) {
+      malformed('a line without a 1-based number')
+    }
+    if (typeof text !== 'string') malformed('a line without text')
+    validated.push({ number, text })
+  }
+  return { path, offset, lines: validated, totalLines, version, resolved_as: resolvedAs }
+}
+
+/**
+ * Apply this side's window and byte caps to the node's answer.
+ *
+ * The node enforces the same caps, so this only ever guards against a node that
+ * does not: it can shrink a window, never grow one, and an empty result stays
+ * empty instead of inventing a line.
+ *
+ * @param value - the validated node answer.
+ * @param limit - the largest line count this call may return.
+ * @returns the capped value.
+ */
+function capWindow(value: ReadValue, limit: number): ReadValue {
+  const kept: ReadLine[] = []
+  let bytes = 0
+  for (const line of value.lines) {
+    if (kept.length >= limit) break
+    // The same per-line accounting the footer's classification relies on: the
+    // UTF-8 bytes of the text plus the newline that joins it to the next line.
+    const size = Buffer.byteLength(line.text, 'utf8') + 1
+    if (bytes + size > READ_MAX_BYTES) break
+    bytes += size
+    kept.push(line)
+  }
+  return kept.length === value.lines.length ? value : { ...value, lines: kept }
+}
+
+/** One window plus the reason it stops where it does. */
+interface ReadFrame {
+  readonly window: ReadWindow
+  /** Whether the 256 KiB selected-output budget, not the caller's window, ended this read. */
+  readonly truncatedByBytes: boolean
+}
+
+/**
+ * Classify why a returned window stops short of its file.
+ *
+ * Line counts alone cannot answer this, and assuming they can is what produced a
+ * false "Output capped" footer for a selector window: a short window is short
+ * because the caller asked for fewer lines, because the node's selector chose a
+ * range, or because the 256 KiB budget bit — and `limit` and `totalLines` do not
+ * separate those. The frozen `resolved_as` field is the only witness of which
+ * pass produced the window, and it is enough to finish the classification:
+ *
+ * - a literal read that comes back short while the file continues has no other
+ *   possible cause — the node serves `limit` lines unless the byte budget, which
+ *   `capWindow` enforces with the identical accounting, stops it;
+ * - a selector window (`resolved_as: 'lines'`) is the node's own choice of range,
+ *   so this side does not claim its length as a cap it applied;
+ * - an empty window that is not the end of the file can only be the byte budget
+ *   (not even one selected line fit);
+ * - a full `limit` or the end of the file needs no cap claim at all.
+ *
+ * @param value - the capped result value.
+ * @param limit - the largest line count this call asked for.
+ * @returns the window and the cap verdict.
+ */
+function frameOf(value: ReadValue, limit: number): ReadFrame {
+  const window: ReadWindow = {
+    path: value.path,
+    offset: value.offset,
+    lines: value.lines,
+    totalLines: value.totalLines,
+  }
+  const endLine = value.lines.at(-1)?.number ?? Math.max(0, value.offset - 1)
+  if (endLine >= value.totalLines) return { window, truncatedByBytes: false }
+  const truncatedByBytes =
+    value.lines.length === 0 || (value.resolved_as === 'literal' && value.lines.length < limit)
+  return { window, truncatedByBytes }
+}
+
+/**
+ * Render the model-facing text, byte-for-byte in the native `read` format.
+ * @param frame - the window and why it stops where it does.
+ * @returns the `<path>/<type>/<content>` envelope with numbered lines and a footer.
+ */
+function formatReadOutput(frame: ReadFrame): string {
+  const { window: value, truncatedByBytes } = frame
+  const endLine = value.lines.at(-1)?.number ?? Math.max(0, value.offset - 1)
+  let footer: string
+  if (truncatedByBytes) {
+    footer = `(Output capped. Showing lines ${value.offset}-${endLine}. Use offset=${endLine + 1} to continue.)`
+  } else if (endLine < value.totalLines) {
+    footer = `(Showing lines ${value.offset}-${endLine} of ${value.totalLines}. Use offset=${endLine + 1} to continue.)`
+  } else {
+    footer = `(End of file - total ${value.totalLines} lines)`
+  }
+  const body =
+    value.lines.length > 0
+      ? `${value.lines.map((line) => `${line.number}: ${line.text}`).join('\n')}\n\n${footer}`
+      : footer
+  return `<path>${value.path}</path>\n<type>file</type>\n<content>\n${body}\n</content>`
+}
+
+/**
+ * Narrow the persisted presentation metadata back into a read window.
+ *
+ * Replayed logs carry values this process did not write, so the same semantic
+ * checks the native read card makes apply: a window that misnumbers or
+ * overcounts lines declines to the generic card instead of rendering it.
+ *
+ * @param meta - opaque result metadata.
+ * @returns the validated window, or undefined for absent, malformed, or impossible data.
+ */
+function narrowWindow(meta: JsonValue | undefined): ReadWindow | undefined {
+  if (typeof meta !== 'object' || meta === null || Array.isArray(meta)) return undefined
+  const { path, offset, lines, totalLines } = meta as Record<string, unknown>
+  if (typeof path !== 'string' || typeof offset !== 'number' || typeof totalLines !== 'number') {
+    return undefined
+  }
+  if (!Number.isSafeInteger(offset) || offset < 1) return undefined
+  if (!Number.isSafeInteger(totalLines) || totalLines < 0) return undefined
+  if (!Array.isArray(lines)) return undefined
+  const entries: unknown[] = lines
+  const validated: ReadLine[] = []
+  let previous = offset - 1
+  for (const line of entries) {
+    if (typeof line !== 'object' || line === null || Array.isArray(line)) return undefined
+    const { number, text } = line as Record<string, unknown>
+    if (typeof number !== 'number' || !Number.isSafeInteger(number) || number < 1) return undefined
+    if (typeof text !== 'string') return undefined
+    if (number <= previous || number > totalLines) return undefined
+    previous = number
+    validated.push({ number, text })
+  }
+  return { path, offset, lines: validated, totalLines }
+}
+
+/**
+ * Narrow one produced value back to the frozen result this tool declares.
+ *
+ * Render-time values arrive as opaque JSON, and a replayed value may predate a
+ * field, so every part is checked rather than assumed; a value that is not a
+ * complete read result declines to raw data instead of inventing a window.
+ *
+ * @param raw - the value handed to render.
+ * @returns the validated value, or undefined when it is not one.
+ */
+function narrowValue(raw: JsonValue): ReadValue | undefined {
+  const window = narrowWindow(raw)
+  if (window === undefined) return undefined
+  const { version, resolved_as: resolvedAs } = raw as Record<string, unknown>
+  if (typeof version !== 'string' || version.length === 0) return undefined
+  if (resolvedAs !== 'literal' && resolvedAs !== 'lines') return undefined
+  return { ...window, version, resolved_as: resolvedAs }
+}
+
+/**
+ * Build the `read` tool definition.
+ * @param deps - registry, live links, and the event owner for `fs/observed`.
+ */
+export function createReadTool(deps: RemoteFsDeps): ToolDefinition {
+  return defineTool({
+    name: READ_TOOL_NAME,
+    description:
+      'Read a UTF-8 text file on a remote node and return line-numbered content. file_path must be res://fs/<node>/abs/<absolute-path>, where <node> is a registered grimoire node; a trailing :selector (:120-180, :50+150, :50, :50-, :-60, :raw) applies only when no file has that literal name. Use offset and limit to page through large files. Nothing is read from the local machine.',
+    parameters: {
+      file_path: {
+        type: 'string',
+        required: true,
+        description:
+          'res://fs/<node>/abs/<absolute-path> on the target node. On Windows the path keeps its drive letter (abs/C:/work/x); a UNC path starts with abs//server/share.',
+      },
+      offset: {
+        type: 'number',
+        description: '1-based first line to return. Defaults to 1.',
+      },
+      limit: {
+        type: 'number',
+        description: `Maximum number of lines to return. Defaults to ${READ_DEFAULT_LIMIT}, which is also the maximum.`,
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          path: {
+            type: 'string',
+            required: true,
+            description: 'Canonical absolute path on the node that produced the lines.',
+          },
+          offset: {
+            type: 'integer',
+            required: true,
+            description: '1-based number of the first returned line.',
+          },
+          lines: {
+            type: 'array',
+            required: true,
+            description: 'The returned window, in file order, keeping file line numbers.',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                number: { type: 'integer', required: true },
+                text: { type: 'string', required: true },
+              },
+            },
+          },
+          totalLines: {
+            type: 'integer',
+            required: true,
+            description: 'Lines in the file, not the number returned.',
+          },
+          version: {
+            type: 'string',
+            required: true,
+            description:
+              'Opaque observation token for the file, passed through untouched; preconditions compare it, nothing here parses it.',
+          },
+          resolved_as: {
+            type: 'string',
+            required: true,
+            enum: ['literal', 'lines'],
+            description:
+              'literal when a file had the whole path as its name; lines when the trailing :selector was applied.',
+          },
+        },
+      },
+      render: (args, value) => {
+        const read = narrowValue(value)
+        // A value that is not a read result can only come from a hand-written
+        // log; show it as data rather than inventing line numbers.
+        if (read === undefined) return [{ type: 'text', text: JSON.stringify(value, null, 2) }]
+        return [{ type: 'text', text: formatReadOutput(frameOf(read, planRead(args).limit)) }]
+      },
+      presentationMeta: (_args, value): JsonValue => {
+        const window = narrowWindow(value)
+        return window === undefined
+          ? {}
+          : {
+              path: window.path,
+              offset: window.offset,
+              lines: window.lines.map((line) => ({ ...line })),
+              totalLines: window.totalLines,
+            }
+      },
+    },
+    isConcurrencySafe: () => true,
+    async execute(args, exec): Promise<ReadValue> {
+      const plan = planRead(args)
+      const node = resolveRemoteNode(deps, plan.node)
+      // Identity is the literal path, never the selector: a selector is a second
+      // candidate for the node, not a second file.
+      const target = remoteTarget(node, plan.path)
+      const params: FsReadParams = {
+        path: plan.path,
+        ...(plan.selector === undefined ? {} : { selectorFallback: plan.selector }),
+        offset: plan.offset,
+        limit: plan.limit,
+      }
+      let answer: unknown
+      try {
+        answer = await node.link.request(METHOD_FS_READ, params, {
+          deadlineMs: READ_DEADLINE_MS,
+          signal: exec.signal,
+          ...(exec.agent === undefined ? {} : { agent: String(exec.agent.id) }),
+        })
+      } catch (error) {
+        if (isSigilError(error)) {
+          // The one negative observation worth recording: the node looked and said the
+          // path is not there, which is what authorizes a guarded create. A denial, a
+          // timeout, or a dead socket says nothing about presence and is not recorded.
+          if (isAbsentPath(error)) {
+            deps.ctx.emit('fs/observed', target, { kind: 'absent' }, exec)
+          }
+          fail(error.code, `${plan.node}: ${error.message}`)
+        }
+        throw error
+      }
+      const value = capWindow(readResult(answer, plan.node), plan.limit)
+      // A read is the authoritative positive observation: the version it returned is
+      // the one a later guarded write or edit compares against.
+      deps.ctx.emit(
+        'fs/observed',
+        target,
+        { kind: 'present', version: FsVersion(value.version) },
+        exec,
+      )
+      return value
+    },
+    presentCall(args) {
+      // Same pending card the native read builds from its own arguments: the
+      // path plus the requested line window, before any content exists.
+      const { file_path: filePath, offset, limit } = args
+      const window =
+        limit !== undefined && limit > 0
+          ? ` (${offset ?? 1} - ${(offset ?? 1) + limit - 1})`
+          : offset !== undefined
+            ? ` (from line ${offset})`
+            : ''
+      return {
+        card: 'generic',
+        title: `Read ${filePath}${window}`,
+        kind: 'read',
+        locations: [{ path: filePath, line: offset ?? 1 }],
+      }
+    },
+    presentResult(_args, result) {
+      if (result.isError) return undefined
+      const window = narrowWindow(result.meta)
+      if (window === undefined) return undefined
+      const only = result.content.length === 1 ? result.content[0] : undefined
+      const text = only?.type === 'text' ? only.text : undefined
+      if (text === undefined) return undefined
+      const body =
+        /^<path>[^\n]*<\/path>\n<type>file<\/type>\n<content>\n([\s\S]*)\n<\/content>$/u.exec(
+          text,
+        )?.[1]
+      if (body === undefined) return undefined
+      return {
+        card: 'read',
+        path: window.path,
+        offset: window.offset,
+        lines: window.lines.map((line) => ({ ...line })),
+        totalLines: window.totalLines,
+        content: [{ type: 'text', text: body }],
+      }
+    },
+  })
+}

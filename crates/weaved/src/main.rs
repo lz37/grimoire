@@ -1,19 +1,30 @@
 //! weaved: node agent for the dsh sigil link.
 //!
-//! M0a scope: `init` and a single connection that performs the handshake and
-//! answers `node.ping`. No reconnect, no fs/shell, no service installation.
+//! M1b scope: `init`, a connection loop that performs the handshake, answers
+//! `node.ping`, `fs.stat`, `fs.read` and `shell.run` against real target paths,
+//! and opens a new link when the old one is lost for a reason worth retrying.
+//! Requests run off the socket loop with a relative deadline and cooperative
+//! cancellation; a command streams its output as `event` frames and is killed
+//! with its whole process group when it is cancelled, times out or loses the
+//! link. No write/edit, no workspace/MCP, no service installation.
 
 mod cli;
 mod config;
+mod exec;
+mod fs;
 mod identity;
 mod init;
 mod paths;
+mod reconnect;
 mod run;
 mod session;
+mod shell;
 #[cfg(test)]
 mod test_support;
 
 use std::process::ExitCode;
+
+use crate::config::Config;
 
 fn main() -> ExitCode {
     match cli::parse(std::env::args_os().skip(1)) {
@@ -56,11 +67,28 @@ fn print_report(report: &init::InitReport) {
     println!();
     println!("{}", report.config.public_key);
     println!();
-    println!("Add it to the dsh config, or this node cannot connect:");
-    println!();
-    println!("[[trusted]]");
-    println!("name = \"{}\"", report.config.name);
-    println!("key = \"{}\"", report.config.public_key);
+    print!("{}", trusted_hint(&report.config));
+}
+
+/// Render the dsh-side entry as the Cordis patch YAML the plugin actually reads:
+/// the `config.trusted` list of the `dsh-grimoire` row, whose entries are
+/// `{ name, key }` pairs.
+///
+/// `name` is optional and only labels the node in logs, but the key is compared
+/// byte for byte, so the full `ed25519:<64 hex>` form has to be copied intact.
+/// It is quoted because an unquoted key would parse as a nested YAML mapping.
+fn trusted_hint(config: &Config) -> String {
+    let mut hint = String::new();
+    hint.push_str("Add this to the dsh-grimoire entry in the dsh config (Cordis YAML),\n");
+    hint.push_str("or this node cannot connect:\n\n");
+    hint.push_str("config:\n");
+    hint.push_str("  trusted:\n");
+    hint.push_str(&format!("    - name: {}\n", config.name));
+    hint.push_str(&format!("      key: \"{}\"\n", config.public_key));
+    hint.push('\n');
+    hint.push_str("Into an existing trusted list, append only the `- name`/`key` pair; the\n");
+    hint.push_str("name is optional and never takes part in authentication.\n");
+    hint
 }
 
 fn run_command(options: &cli::RunOptions) -> ExitCode {
@@ -94,5 +122,62 @@ fn run_command(options: &cli::RunOptions) -> ExitCode {
             eprintln!("weaved: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sigil_protocol::PrivateKey;
+
+    use crate::identity::Identity;
+
+    fn config() -> Config {
+        let private_key = PrivateKey::parse(
+            "ed25519:9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+        )
+        .expect("valid private key");
+        let public_key = Identity::from_private_key(&private_key).public_key();
+        Config {
+            node_id: "8f14e45f-6a1b-4d3c-9e2f-0a1b2c3d4e5f".to_string(),
+            name: "win-box".to_string(),
+            sigil: "wss://dsh.example.com/sigil".to_string(),
+            public_key,
+            private_key,
+            deny_roots: Vec::new(),
+            shells: crate::config::ShellConfig::default(),
+        }
+    }
+
+    #[test]
+    fn the_hint_is_the_cordis_yaml_the_plugin_reads() {
+        let text = trusted_hint(&config());
+        assert!(text.contains("config:\n  trusted:\n    - name: win-box\n"));
+        assert!(
+            !text.contains("- id: "),
+            "the row already ships in the bundle"
+        );
+    }
+
+    #[test]
+    fn the_hint_carries_the_full_public_key_quoted() {
+        let config = config();
+        let key = config.public_key.to_string();
+        assert!(
+            key.starts_with("ed25519:"),
+            "{key} is not a wire public key"
+        );
+        assert_eq!(key.len(), "ed25519:".len() + 64);
+        assert!(trusted_hint(&config).contains(&format!("      key: \"{key}\"\n")));
+    }
+
+    #[test]
+    fn the_hint_contains_no_toml() {
+        // The old hint was `[[trusted]]`/`name = "..."`, which the dsh plugin
+        // never read: nothing should invite the user to write TOML.
+        let text = trusted_hint(&config());
+        assert!(!text.contains("[[trusted]]"));
+        assert!(!text.contains("key = "));
+        assert!(!text.contains("name = \""));
     }
 }

@@ -4,14 +4,26 @@
  * Every request sigil sends carries a ULID and gets exactly one terminal event:
  * the node's `response`, the relative deadline, cancellation from the caller, or
  * the link dying. The table enforces "one terminal event" by construction — the
- * first settlement removes the entry, and a late or duplicated `response` for an
- * unknown id is simply not found.
+ * first settlement removes the entry, and a late or duplicate `response` or
+ * `event` for an unknown id is simply not found.
+ *
+ * Events are not terminal: they are forwarded to the request that is still
+ * waiting, in arrival order, and a request that has already settled drops them.
+ *
+ * A local settlement (deadline or caller abort) also asks the caller to tell the
+ * node to stop working, because the node is the only side that can free the
+ * resource. The request is settled first, so a cancel that cannot be sent still
+ * leaves the caller with exactly one outcome.
  *
  * There is no retry here on purpose: a duplicate `write` is not idempotent, so a
  * lost request is reported as a failure and the model decides what to do next.
  */
 import type { ProtocolError } from './protocol.gen.js'
 import { SigilError } from './errors.js'
+import type { RequestEvent } from './frame.js'
+
+/** Why a request stopped waiting locally, as the `cancel` reason. */
+export type CancelReason = 'timeout' | 'cancelled'
 
 /** What one `request` needs from the link. */
 export interface PendingOptions {
@@ -23,6 +35,13 @@ export interface PendingOptions {
   readonly deadlineMs: number
   /** Caller cancellation from the tool execution. */
   readonly signal?: AbortSignal
+  /** Receives each `event` frame for this request, in arrival order. */
+  readonly onEvent?: (event: RequestEvent) => void
+  /**
+   * Called once when the deadline or the caller ends this request, so the link
+   * can send a `cancel`. Never called for a node response or a dying link.
+   */
+  readonly onCancel?: (reason: CancelReason) => void
 }
 
 /** The terminal answer a node gave for one request. */
@@ -32,6 +51,7 @@ export type ResponseOutcome =
 
 interface PendingEntry {
   settle(error: SigilError | undefined, result?: unknown): void
+  emit(event: RequestEvent): void
 }
 
 /** Requests one link is waiting on, keyed by request id. */
@@ -45,12 +65,12 @@ export class PendingRequests {
 
   /**
    * Register one request before it goes on the wire.
-   * @param options - id, method, deadline, and optional cancellation.
+   * @param options - id, method, deadline, and the optional per-request callbacks.
    * @returns the request outcome, or a rejection when it fails or is cancelled.
    * @throws Error when the id is already pending (a ULID invariant violation).
    */
   expect(options: PendingOptions): Promise<unknown> {
-    const { id, method, deadlineMs, signal } = options
+    const { id, method, deadlineMs, signal, onEvent, onCancel } = options
     if (this.#entries.has(id)) {
       throw new Error(`request id ${id} is already pending`)
     }
@@ -58,7 +78,7 @@ export class PendingRequests {
     let timer: NodeJS.Timeout | undefined
     let onAbort: (() => void) | undefined
     let finished = false
-    const settle = (error: SigilError | undefined, result?: unknown): void => {
+    const settle = (error: SigilError | undefined, result?: unknown, cancel?: CancelReason) => {
       if (finished) return
       finished = true
       this.#entries.delete(id)
@@ -68,15 +88,32 @@ export class PendingRequests {
       }
       if (error === undefined) resolve(result)
       else reject(error)
+      // Only a local decision tells the node to stop; a node response has
+      // already finished the work and a dying link has nobody left to tell.
+      if (cancel !== undefined) onCancel?.(cancel)
     }
-    this.#entries.set(id, { settle })
+    this.#entries.set(id, {
+      settle,
+      emit: (event) => {
+        if (finished) return
+        onEvent?.(event)
+      },
+    })
     timer = setTimeout(() => {
-      settle(new SigilError('timeout', `${method} did not answer within ${deadlineMs}ms`))
+      settle(
+        new SigilError('timeout', `${method} did not answer within ${deadlineMs}ms`),
+        undefined,
+        'timeout',
+      )
     }, deadlineMs)
     timer.unref()
     if (signal !== undefined) {
       onAbort = (): void => {
-        settle(new SigilError('cancelled', `${method} was cancelled by the caller`))
+        settle(
+          new SigilError('cancelled', `${method} was cancelled by the caller`),
+          undefined,
+          'cancelled',
+        )
       }
       if (signal.aborted) onAbort()
       else signal.addEventListener('abort', onAbort, { once: true })
@@ -96,12 +133,29 @@ export class PendingRequests {
     if (outcome.ok) {
       entry.settle(undefined, outcome.result)
     } else {
+      // The node's own code is the failure the model sees: collapsing it into
+      // `upstream_error` would hide whether a path was invalid or a shell was
+      // missing, and those are different repairs.
       entry.settle(
-        new SigilError('upstream_error', `${outcome.error.code}: ${outcome.error.message}`, {
+        new SigilError(outcome.error.code, `${outcome.error.code}: ${outcome.error.message}`, {
           cause: outcome.error,
+          data: outcome.error.data,
         }),
       )
     }
+    return true
+  }
+
+  /**
+   * Forward one `event` frame to the request still waiting for it.
+   * @param id - request id from the event frame.
+   * @param event - the streaming fragment, delivered as received.
+   * @returns whether the request was still pending.
+   */
+  emit(id: string, event: RequestEvent): boolean {
+    const entry = this.#entries.get(id)
+    if (entry === undefined) return false
+    entry.emit(event)
     return true
   }
 

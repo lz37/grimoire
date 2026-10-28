@@ -1,11 +1,11 @@
-//! Wire protocol for the sigil <-> weaved link (M0a slice).
+//! Wire protocol for the sigil <-> weaved link.
 //!
 //! This crate is the single source of truth for the wire contract between the dsh
 //! plugin (sigil) and the node agent (weaved): frame types, key/signature encoding
-//! rules, the authentication payload, close/error codes and the node metadata a
-//! registry exposes. [`export`] turns those Rust definitions into the TypeScript
-//! declarations the plugin consumes, so there is exactly one hand-written copy of
-//! the contract.
+//! rules, the authentication payload, close/error codes, the M1 RPC payload
+//! shapes and the node metadata a registry exposes. [`export`] turns those Rust
+//! definitions into the TypeScript declarations the plugin consumes, so there is
+//! exactly one hand-written copy of the contract.
 //!
 //! Encoding rules ([`version`], [`keys`], [`nonce`]):
 //!
@@ -14,6 +14,10 @@
 //! - Nonces are 32 random bytes in standard padded base64.
 //! - Signatures are 64 raw Ed25519 bytes in standard padded base64.
 //! - The signed payload is `raw_nonce || utf8(node_id) || utf8(protocol_version)`.
+//!
+//! The RPC surface is frozen as shapes ([`rpc`]) but not yet implemented: neither
+//! side answers `fs.*` or `shell.run` in this slice, so no caller may assume a
+//! node supports a method just because its payload type exists.
 
 pub mod auth;
 pub mod error;
@@ -22,15 +26,17 @@ pub mod frame;
 pub mod keys;
 pub mod node;
 pub mod nonce;
+pub mod rpc;
 pub mod version;
 
 pub use auth::{auth_payload, auth_payload_current};
-pub use error::{ErrorCode, ProtocolError};
+pub use error::{ErrorCode, ProtocolError, REASON_ALREADY_EXISTS, REASON_STALE_VERSION};
 pub use export::{DEFAULT_EXPORT_PATH, protocol_ts};
 pub use frame::{
-    Auth, Challenge, FRAME_TYPE_AUTH, FRAME_TYPE_CHALLENGE, FRAME_TYPE_HELLO, FRAME_TYPE_REQUEST,
-    FRAME_TYPE_RESPONSE, FRAME_TYPE_WELCOME, Heartbeat, Hello, METHOD_NODE_PING,
-    REASON_METHOD_UNKNOWN, Request, Response, ShellInfo, SigilToWeaved, WeavedToSigil, Welcome,
+    Auth, Cancel, Challenge, Event, FRAME_TYPE_AUTH, FRAME_TYPE_CANCEL, FRAME_TYPE_CHALLENGE,
+    FRAME_TYPE_EVENT, FRAME_TYPE_HELLO, FRAME_TYPE_REQUEST, FRAME_TYPE_RESPONSE,
+    FRAME_TYPE_WELCOME, Heartbeat, Hello, REASON_METHOD_UNKNOWN, Request, Response, ShellInfo,
+    SigilToWeaved, WeavedToSigil, Welcome,
 };
 pub use keys::{
     ED25519_KEY_BYTES, ED25519_KEY_HEX_LEN, ED25519_PREFIX, KeyError, PrivateKey, PublicKey,
@@ -38,6 +44,12 @@ pub use keys::{
 };
 pub use node::{NODE_NAME_REGEX, NodeMeta, NodeNameError, NodeStatus, validate_node_name};
 pub use nonce::{AuthSignature, Base64ValueError, NONCE_BYTES, Nonce, SIGNATURE_BYTES};
+pub use rpc::{
+    EntryKind, FsEditParams, FsEditResult, FsReadLine, FsReadParams, FsReadResult, FsStatParams,
+    FsStatResult, FsWriteParams, FsWriteResult, METHOD_FS_EDIT, METHOD_FS_READ, METHOD_FS_STAT,
+    METHOD_FS_WRITE, METHOD_NODE_PING, METHOD_SHELL_RUN, Precondition, ReadResolution, ShellKind,
+    ShellRunParams, ShellRunResult, WriteOperation,
+};
 pub use version::{
     CLOSE_BAD_FRAME, CLOSE_NAME_CONFLICT, CLOSE_OVERLOADED, CLOSE_REPLACED, CLOSE_SHUTDOWN,
     CLOSE_UNAUTHORIZED, CLOSE_VERSION_MISMATCH, HEARTBEAT_PING_INTERVAL_MS,

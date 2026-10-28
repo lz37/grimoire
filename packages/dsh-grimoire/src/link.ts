@@ -1,14 +1,24 @@
 /**
  * One node link: the handshake state machine, the request/response correlation,
- * and the online/offline transitions of one accepted `/sigil` socket.
+ * the heartbeat watchdog, and the online/offline transitions of one accepted
+ * `/sigil` socket.
  *
  * The link owns exactly what a socket owns — its challenge nonce, its pending
- * requests, its registry transitions — and nothing global. The plugin keeps the
- * `node_id -> link` index, so a socket that dies can only retract its own node.
+ * requests, the generation of its registry record, and its own timers — and
+ * nothing global. The plugin keeps the `node_id -> link` index, so a socket that
+ * dies can only retract its own node: every registry mutation presents the
+ * generation its admission returned, and a link that was already replaced can
+ * no longer mark its successor offline or rewrite its `last_seen`.
+ *
+ * Liveness is proven, not assumed. A registry entry outlives its socket, and a
+ * socket outlives a wedged peer, so the link pings on a timer and drops itself
+ * once a ping has gone unanswered for the whole pong budget. The peer learns
+ * both budgets in `welcome`, so the values are a negotiation, not a constant.
  *
  * Failure vocabulary is the close codes from the protocol contract: 4001 for a
- * rejected key or signature, 4002 for an incompatible version, 4006 for bytes
- * that are not a legal frame in this phase, 4007 for a name another online node
+ * rejected key or signature, 4002 for an incompatible version, 4003 for a
+ * connection replaced by a newer one for the same `node_id`, 4006 for bytes that
+ * are not a legal frame in this phase, 4007 for a name another online node
  * holds. A close reason is short and machine-irrelevant; the diagnostic detail
  * (which includes the full public key on a rejected handshake) goes to the log.
  */
@@ -18,10 +28,9 @@ import type { SigilToWeaved } from './protocol.gen.js'
 import {
   CLOSE_BAD_FRAME,
   CLOSE_NAME_CONFLICT,
+  CLOSE_REPLACED,
   CLOSE_SHUTDOWN,
   CLOSE_UNAUTHORIZED,
-  HEARTBEAT_PING_INTERVAL_MS,
-  HEARTBEAT_PONG_TIMEOUT_MS,
   METHOD_NODE_PING,
   PROTOCOL_VERSION,
   closeReason,
@@ -36,9 +45,9 @@ import {
   type TrustedKey,
 } from './auth.js'
 import { SigilError, describeError } from './errors.js'
-import { decodeNodeMessage, type NodeFrame } from './frame.js'
+import { decodeNodeMessage, type NodeFrame, type RequestEvent } from './frame.js'
 import { evaluateHello } from './handshake.js'
-import { PendingRequests } from './pending.js'
+import { PendingRequests, type CancelReason } from './pending.js'
 import type { NodeIdentity, NodeRegistry } from './registry.js'
 import { createUlid } from './ulid.js'
 
@@ -50,6 +59,30 @@ const CLOSE_INTERNAL_ERROR = 1011
 /** How long a disposing plugin waits for a graceful close before terminating. */
 const SHUTDOWN_GRACE_MS = 1000
 
+/**
+ * Requests one link may have in flight at once.
+ *
+ * The cap is enforced before a request reaches the wire: a call that would
+ * exceed it fails `overloaded` immediately instead of queueing behind work this
+ * node has not even acknowledged. A node that is slow enough to hit the cap is
+ * a node the model should retry later, not a node to build a backlog against.
+ */
+export const MAX_IN_FLIGHT_REQUESTS = 64
+
+/**
+ * Liveness budget for one link, in milliseconds.
+ *
+ * These are the plugin's own field names; `welcome` translates them into the
+ * wire's snake_case form. The link enforces exactly the numbers it advertises,
+ * so a node can never be dropped earlier than it was told to expect.
+ */
+export interface HeartbeatBudget {
+  /** Milliseconds between pings while the previous one is answered. */
+  readonly pingIntervalMs: number
+  /** Milliseconds without a pong before the link is considered dead. */
+  readonly pongTimeoutMs: number
+}
+
 /** Everything one link needs from its owner. */
 export interface SigilLinkOptions {
   /** The upgraded socket, owned by this link once handed over. */
@@ -58,16 +91,35 @@ export interface SigilLinkOptions {
   readonly trusted: readonly TrustedKey[]
   /** Registry this link publishes into. */
   readonly registry: NodeRegistry
+  /** Heartbeat budget, both enforced here and advertised in `welcome`. */
+  readonly heartbeat: HeartbeatBudget
   /** Logger for handshake rejections and transitions. */
   readonly log: Logger
   /** Clock, injectable for tests and for consistent timestamps. */
   readonly now: () => Date
-  /** Called once, after admission, to publish the live link. */
-  readonly onAttach: (nodeId: string, link: SigilLink) => void
+  /**
+   * Called once, after admission, to publish the live link.
+   * @returns the link this one replaced, when the same `node_id` was online.
+   */
+  readonly onAttach: (nodeId: string, link: SigilLink) => SigilLink | undefined
   /** Called after the admitted node goes offline, to retract the live link. */
   readonly onDetach: (nodeId: string, link: SigilLink) => void
   /** Called once when the socket is closed, admitted or not. */
   readonly onClosed: (link: SigilLink) => void
+}
+
+/** One request, its relative deadline, and its optional per-request callbacks. */
+export interface LinkRequestOptions {
+  /** Relative budget for the node and for the local timer, in milliseconds. */
+  readonly deadlineMs: number
+  /** Caller cancellation from the tool execution. */
+  readonly signal?: AbortSignal
+  /** Receives each `event` frame for this request, in arrival order. */
+  readonly onEvent?: (event: RequestEvent) => void
+  /** Audit label: which agent issued the call. Never changes node behavior. */
+  readonly agent?: string
+  /** Audit label: which session issued the call. Never changes node behavior. */
+  readonly session?: string
 }
 
 /** Read one WebSocket payload as UTF-8 text. */
@@ -85,9 +137,13 @@ export class SigilLink {
   #closing = false
   #attached = false
   #nodeId: string | undefined
+  #generation: number | undefined
   #identity: NodeIdentity | undefined
   #publicKey: Buffer | undefined
   #payload: Buffer | undefined
+  /** When the outstanding ping was sent; undefined while none is unanswered. */
+  #pingSentAt: number | undefined
+  #beatTimer: NodeJS.Timeout | undefined
 
   constructor(options: SigilLinkOptions) {
     this.#options = options
@@ -109,6 +165,9 @@ export class SigilLink {
     socket.on('message', (data, isBinary) => {
       this.#onMessage(data, isBinary)
     })
+    socket.on('pong', () => {
+      this.#onPong()
+    })
     socket.on('close', () => {
       this.#onClose()
     })
@@ -118,29 +177,60 @@ export class SigilLink {
   }
 
   /**
-   * Send one `node.ping` and wait for its single terminal answer.
-   * @param deadlineMs - relative deadline for the node and for the local timer.
-   * @param signal - caller cancellation from the tool execution.
+   * Send one request and wait for its single terminal answer.
+   *
+   * The caller owns the meaning of `Result`: the link returns exactly what the
+   * node's `response.result` carried, or rejects with the node's own error code.
+   * `params` is passed through as JSON, so a method payload is typed by its
+   * generated interface rather than by this signature.
+   *
+   * @param method - wire method name, e.g. `node.ping`.
+   * @param params - the method's parameters, serialised as JSON.
+   * @param options - deadline, cancellation, event sink, and audit labels.
+   * @returns the node's result, cast to the caller's declared shape.
    * @throws SigilError with the failure the wire already names.
    */
-  async ping(deadlineMs: number, signal?: AbortSignal): Promise<void> {
+  async request<Result = unknown>(
+    method: string,
+    params: unknown,
+    options: LinkRequestOptions,
+  ): Promise<Result> {
+    const { deadlineMs, signal, onEvent, agent, session } = options
     if (this.#phase !== 'ready' || this.#nodeId === undefined) {
       throw new SigilError('node_offline', 'the node link is not established')
+    }
+    if (this.#pending.size >= MAX_IN_FLIGHT_REQUESTS) {
+      throw new SigilError(
+        'overloaded',
+        `the node already has ${MAX_IN_FLIGHT_REQUESTS} requests in flight`,
+      )
+    }
+    // A call cancelled before it starts must never reach the wire: sending it and
+    // then cancelling would let the node begin work it can no longer be stopped,
+    // and would put `cancel` before `request` on the socket.
+    if (signal?.aborted === true) {
+      throw new SigilError('cancelled', `${method} was cancelled by the caller`)
     }
     const id = createUlid()
     const response = this.#pending.expect({
       id,
-      method: METHOD_NODE_PING,
+      method,
       deadlineMs,
       signal,
+      onEvent,
+      onCancel: (reason) => {
+        this.#sendCancel(id, reason)
+      },
     })
     try {
       this.#send({
         type: 'request',
         id,
-        method: METHOD_NODE_PING,
-        params: {},
+        method,
+        params,
         deadline_ms: deadlineMs,
+        ...(agent === undefined ? {} : { agent }),
+        ...(session === undefined ? {} : { session }),
       })
     } catch (error) {
       // The socket refused the frame, so no answer can arrive: fail this and
@@ -149,7 +239,36 @@ export class SigilLink {
         new SigilError('node_offline', 'the node link is not writable', { cause: error }),
       )
     }
-    await response
+    return (await response) as Result
+  }
+
+  /**
+   * Send one `node.ping` and wait for its single terminal answer.
+   * @param deadlineMs - relative deadline for the node and for the local timer.
+   * @param signal - caller cancellation from the tool execution.
+   * @throws SigilError with the failure the wire already names.
+   */
+  async ping(deadlineMs: number, signal?: AbortSignal): Promise<void> {
+    await this.request(METHOD_NODE_PING, {}, { deadlineMs, signal })
+  }
+
+  /**
+   * Retire this link because a newer authenticated connection for the same
+   * `node_id` took over.
+   *
+   * The replacement owns the registry record from this instant, so this link
+   * drops its attachment claim before closing: its own close event must not
+   * mark the replacement offline, detach it from the plugin index, or touch its
+   * timestamps. Requests still in flight here can never be answered on a link
+   * the node has abandoned, so they fail now rather than at their deadlines.
+   */
+  replaced(): void {
+    if (this.#phase === 'closed') return
+    this.#attached = false
+    this.#pending.failAll(
+      new SigilError('node_offline', 'the node reconnected on a newer connection'),
+    )
+    this.#closeWith(CLOSE_REPLACED, `node ${String(this.#nodeId)} connected again`)
   }
 
   /**
@@ -206,6 +325,10 @@ export class SigilLink {
       case 'ready':
         if (frame.type === 'response') {
           this.#onResponse(frame)
+          return
+        }
+        if (frame.type === 'event') {
+          this.#onEvent(frame)
           return
         }
         this.#closeWith(CLOSE_BAD_FRAME, `unexpected ${frame.type} frame after welcome`)
@@ -269,25 +392,35 @@ export class SigilLink {
       this.#closeWith(CLOSE_NAME_CONFLICT, 'name already online')
       return
     }
+    this.#generation = admission.generation
     this.#phase = 'ready'
     this.#attached = true
-    this.#options.onAttach(identity.node_id, this)
+    const replaced = this.#options.onAttach(identity.node_id, this)
     this.#send({
       type: 'welcome',
       node_id: identity.node_id,
       protocol_version: PROTOCOL_VERSION,
       heartbeat: {
-        ping_interval_ms: HEARTBEAT_PING_INTERVAL_MS,
-        pong_timeout_ms: HEARTBEAT_PONG_TIMEOUT_MS,
+        ping_interval_ms: this.#options.heartbeat.pingIntervalMs,
+        pong_timeout_ms: this.#options.heartbeat.pongTimeoutMs,
       },
     })
+    // Arm the liveness watchdog only now: a peer that never answered the
+    // handshake is bounded by the socket, not by the heartbeat budget.
+    this.#beat()
+    // The replacement is fully announced before the link it supersedes is
+    // dropped, so the node never has a moment with no usable connection.
+    replaced?.replaced()
     this.#options.log.info(`sigil: node ${identity.name} (${identity.node_id}) is online`)
   }
 
   #onResponse(frame: NodeFrame): void {
     if (frame.type !== 'response') return
     const nodeId = this.#nodeId
-    if (nodeId !== undefined) this.#options.registry.touch(nodeId, this.#options.now())
+    const generation = this.#generation
+    if (nodeId !== undefined && generation !== undefined) {
+      this.#options.registry.touch(nodeId, generation, this.#options.now())
+    }
     const settled = this.#pending.settle(
       frame.id,
       frame.ok ? { ok: true, result: frame.result } : { ok: false, error: frame.error },
@@ -297,16 +430,125 @@ export class SigilLink {
     }
   }
 
+  /**
+   * Forward one streaming fragment to the request that is still waiting.
+   *
+   * An event for an unknown id is late (the request already settled locally) or
+   * was never issued; either way it is dropped, never a second settlement.
+   */
+  #onEvent(frame: RequestEvent): void {
+    if (!this.#pending.emit(frame.id, frame)) {
+      this.#options.log.warn(`sigil: ignoring event for unknown request ${frame.id}`)
+    }
+  }
+
+  /**
+   * Tell the node to stop working on a request this side gave up on.
+   *
+   * The caller has already settled with `timeout` or `cancelled`; the cancel is
+   * best effort because the socket may be unwritable, and it is never repeated.
+   */
+  #sendCancel(id: string, reason: CancelReason): void {
+    try {
+      this.#send({ type: 'cancel', id, reason })
+    } catch (error) {
+      this.#options.log.warn(`sigil: couldn't cancel request ${id}: ${describeError(error)}`)
+    }
+  }
+
+  /**
+   * One watchdog step: ping while nothing is outstanding, and give up once the
+   * outstanding ping has gone unanswered for the whole pong budget.
+   *
+   * At most one ping is ever unanswered, so a peer that ignores pings cannot
+   * accumulate them, and detection is measured from the ping rather than from
+   * an arbitrary tick.
+   */
+  #beat(): void {
+    const { pingIntervalMs, pongTimeoutMs } = this.#options.heartbeat
+    const sentAt = this.#pingSentAt
+    if (sentAt !== undefined) {
+      const elapsed = Date.now() - sentAt
+      if (elapsed >= pongTimeoutMs) {
+        this.#heartbeatLost(elapsed)
+        return
+      }
+      this.#scheduleBeat(pongTimeoutMs - elapsed)
+      return
+    }
+    this.#pingSentAt = Date.now()
+    try {
+      this.#options.socket.ping()
+    } catch (error) {
+      this.#options.log.warn(`sigil: couldn't ping node: ${describeError(error)}`)
+      this.#heartbeatLost(0)
+      return
+    }
+    this.#scheduleBeat(Math.min(pingIntervalMs, pongTimeoutMs))
+  }
+
+  /** Arm the next watchdog step; a pong re-arms it at the ping interval. */
+  #scheduleBeat(delayMs: number): void {
+    clearTimeout(this.#beatTimer)
+    this.#beatTimer = setTimeout(
+      () => {
+        this.#beat()
+      },
+      Math.max(delayMs, 0),
+    )
+    this.#beatTimer.unref()
+  }
+
+  /** A pong is the node's proof of life; it also refreshes registry metadata. */
+  #onPong(): void {
+    if (this.#phase !== 'ready') return
+    this.#pingSentAt = undefined
+    this.#scheduleBeat(this.#options.heartbeat.pingIntervalMs)
+    const nodeId = this.#nodeId
+    const generation = this.#generation
+    if (nodeId !== undefined && generation !== undefined) {
+      this.#options.registry.touch(nodeId, generation, this.#options.now())
+    }
+  }
+
+  /**
+   * Drop a link whose peer no longer answers pings.
+   *
+   * The transport is terminated rather than closed: a silent peer cannot finish
+   * a close handshake, and termination surfaces at the node as an abnormal
+   * closure, which is exactly the transient loss a reconnecting node retries.
+   */
+  #heartbeatLost(elapsedMs: number): void {
+    this.#clearBeat()
+    this.#options.log.warn(
+      `sigil: node ${String(this.#nodeId)} answered no ping for ${elapsedMs}ms; dropping the link`,
+    )
+    this.#pending.failAll(
+      new SigilError('node_offline', 'the node stopped answering heartbeat pings'),
+    )
+    this.#phase = 'closed'
+    this.#options.socket.terminate()
+  }
+
+  /** Stop the watchdog. Terminal transitions all call this; it is idempotent. */
+  #clearBeat(): void {
+    clearTimeout(this.#beatTimer)
+    this.#beatTimer = undefined
+    this.#pingSentAt = undefined
+  }
+
   /** Idempotent teardown of an admitted node. */
   #onClose(): void {
     this.#phase = 'closed'
+    this.#clearBeat()
     this.#pending.failAll(new SigilError('node_offline', 'the node disconnected'))
     this.#options.onClosed(this)
     if (!this.#attached) return
     this.#attached = false
     const nodeId = this.#nodeId
-    if (nodeId === undefined) return
-    this.#options.registry.markOffline(nodeId, this.#options.now())
+    const generation = this.#generation
+    if (nodeId === undefined || generation === undefined) return
+    this.#options.registry.markOffline(nodeId, generation, this.#options.now())
     this.#options.onDetach(nodeId, this)
     this.#options.log.info(`sigil: node ${nodeId} is offline`)
   }
@@ -321,6 +563,7 @@ export class SigilLink {
     if (this.#closing) return
     this.#closing = true
     this.#phase = 'closed'
+    this.#clearBeat()
     if (detail !== undefined) this.#options.log.warn(`sigil: closing ${code}: ${detail}`)
     const reason = closeReason(code)
     try {

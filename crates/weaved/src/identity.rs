@@ -12,7 +12,8 @@ pub enum IdentityError {
 }
 
 /// One node's key material. Neither `Debug` nor any error path may print the
-/// secret half.
+/// secret half. Cloneable so each reconnect can build its own `Session`.
+#[derive(Clone)]
 pub struct Identity {
     signing_key: SigningKey,
 }

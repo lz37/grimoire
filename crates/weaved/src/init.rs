@@ -49,6 +49,8 @@ pub fn init(options: &InitOptions) -> Result<InitReport, InitError> {
         sigil: options.sigil.clone(),
         public_key: identity.public_key(),
         private_key: identity.private_key(),
+        deny_roots: Vec::new(),
+        shells: crate::config::ShellConfig::default(),
     };
     config::write(&path, &config, options.force)?;
     Ok(InitReport { path, config })

@@ -1,17 +1,27 @@
 /**
- * `res://node` path selectors and node-name globbing.
+ * Canonical `res://node` resources and node-name globbing.
  *
- * The path grammar of this slice is deliberately tiny — the two accepted forms
- * are `res://node` and `res://node/<segment>` — so every path this module
- * rejects is a bug in the caller, never a capability the tool silently drops.
+ * A node exposes exactly two resources, and the path says which one is meant:
+ * `res://node/<name>/meta` is registry metadata, `res://node/<name>/status` is
+ * liveness proven by a real `node.ping`. Bare `res://node` and
+ * `res://node/<name-glob>` remain valid `list` selectors, so a bare name segment
+ * is always a glob and never an implicit alias for either resource — a path
+ * whose meaning depends on which action received it is how tools rot.
+ *
  * Node names come from one authority (`NODE_NAME_REGEX`, generated from the
- * protocol crate) so the registry and the wire handshake can never disagree
- * about what a legal name is.
+ * protocol crate) so the registry, the wire handshake, and these paths can never
+ * disagree about what a legal name is.
  */
 import { NODE_NAME_REGEX } from './protocol.gen.js'
 
 /** Root of the registry-only node namespace. */
 export const RES_NODE_ROOT = 'res://node'
+
+/** Trailing segment selecting one node's registry metadata. */
+export const NODE_META_SUFFIX = 'meta'
+
+/** Trailing segment selecting one node's liveness resource. */
+export const NODE_STATUS_SUFFIX = 'status'
 
 const NAME = new RegExp(NODE_NAME_REGEX)
 const PREFIX = `${RES_NODE_ROOT}/`
@@ -22,43 +32,58 @@ const GLOB = /^[a-z0-9._*?-]+$/
 export type NodeListSelector =
   | { readonly kind: 'all' }
   | { readonly kind: 'glob'; readonly glob: string }
+  | { readonly kind: 'meta'; readonly name: string }
 
 /** Whether the value is a legal registry name. */
 export function isNodeName(value: string): boolean {
   return NAME.test(value)
 }
 
-/** Single path segment under `res://node`, when the path has exactly one. */
-function nodeSegment(path: string): string | undefined {
+/**
+ * Split a path under the registry root into non-empty, non-traversal segments.
+ * @param path - candidate path.
+ * @returns the segments, or undefined when the path is outside the root.
+ */
+function nodeSegments(path: string): string[] | undefined {
   if (!path.startsWith(PREFIX)) return undefined
-  const segment = path.slice(PREFIX.length)
-  if (segment.length === 0 || segment.includes('/')) return undefined
-  // `.` and `..` are traversal markers, never registry names.
-  if (segment === '.' || segment === '..') return undefined
-  return segment
+  const segments = path.slice(PREFIX.length).split('/')
+  for (const segment of segments) {
+    if (segment.length === 0 || segment === '.' || segment === '..') return undefined
+  }
+  return segments
 }
 
 /**
  * Parse a `list` path.
- * @param path - `res://node` or `res://node/<name-glob>`.
+ * @param path - `res://node`, `res://node/<name-glob>`, or `res://node/<name>/meta`.
  * @returns the selector, or undefined for any other path.
  */
 export function parseNodeListPath(path: string): NodeListSelector | undefined {
   if (path === RES_NODE_ROOT) return { kind: 'all' }
-  const segment = nodeSegment(path)
-  if (segment === undefined || !GLOB.test(segment)) return undefined
-  return { kind: 'glob', glob: segment }
+  const segments = nodeSegments(path)
+  if (segments === undefined) return undefined
+  if (segments.length === 1) {
+    const [glob] = segments
+    return GLOB.test(glob) ? { kind: 'glob', glob } : undefined
+  }
+  if (segments.length === 2) {
+    const [name, suffix] = segments
+    return suffix === NODE_META_SUFFIX && isNodeName(name) ? { kind: 'meta', name } : undefined
+  }
+  return undefined
 }
 
 /**
- * Parse a `status` path, which names exactly one node.
- * @param path - `res://node/<exact-name>`.
+ * Parse a `status` path, which names exactly one node's liveness resource.
+ * @param path - `res://node/<exact-name>/status`.
  * @returns the name, or undefined for any other path (wildcards included).
  */
 export function parseNodeStatusPath(path: string): string | undefined {
-  const segment = nodeSegment(path)
-  if (segment === undefined || !isNodeName(segment)) return undefined
-  return segment
+  const segments = nodeSegments(path)
+  if (segments === undefined || segments.length !== 2) return undefined
+  const [name, suffix] = segments
+  if (suffix !== NODE_STATUS_SUFFIX || !isNodeName(name)) return undefined
+  return name
 }
 
 /** Compile a name glob into an anchored matcher (`*` any run, `?` one char). */

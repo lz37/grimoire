@@ -1,34 +1,65 @@
 /**
- * sigil — the dsh side of the grimoire node link (M0a).
+ * sigil — the dsh side of the grimoire node link.
  *
  * The plugin owns one exact WebSocket upgrade path (`/sigil`), the handshake that
  * proves a node holds the private half of a trusted Ed25519 key, an in-memory
- * registry of the nodes that completed it, and the `res` tool the model uses to
- * look at them. Every accepted socket belongs to the plugin's fiber: disposing
- * the plugin unregisters the route AND closes the sockets, so a reload cannot
- * leave a half-served node behind.
+ * registry of the nodes that completed it, and the model-facing tools that look
+ * at them. Every accepted socket belongs to the plugin's fiber: disposing the
+ * plugin unregisters the route AND closes the sockets, so a reload cannot leave
+ * a half-served node behind.
  *
- * It deliberately does no remote work beyond `node.ping`, and never substitutes
- * local execution for a node that is missing.
+ * Two live sockets for one `node_id` are never allowed: the newer authenticated
+ * connection replaces the older one, which is closed 4003, and the registry's
+ * generation fence keeps the losing socket from touching the winner on its way
+ * out. Liveness is proven by the link's own ping watchdog rather than assumed
+ * from the registry, with the budget this configuration advertises in `welcome`.
+ *
+ * The surface is deliberately split by plane. `res` is global because it only
+ * describes nodes. `read`, `write`, `edit`, `bash`, and `pwsh` are installed per
+ * Agent instead: they replace the inherited local read, file mutations, and
+ * shell inside each agent scope, so the model's file access and commands go to a
+ * `res://fs/<node>/abs/...` path on a node and never to this machine, while every
+ * other tool stays exactly as the deployment composed it. The plugin registers no
+ * global file or shell tool, and a process with no agents gets no remote surface
+ * at all — an agent that cannot be served remotely keeps no read, write, edit, or
+ * shell rather than falling back locally.
+ *
+ * The remote file tools take part in the host's filesystem policy plane without
+ * owning a `ctx.fs`: each call resolves an `FsTarget` whose key is the node
+ * identity plus the requested path, asks the `fs/write-intent` or
+ * `fs/edit-intent` waterfall what guard to send, and reports the resulting
+ * version as `fs/observed`. A deployment's observation policy therefore governs
+ * remote files exactly as it governs local ones, and a deployment without one
+ * keeps the node's own unguarded behavior.
  */
 import type { IncomingMessage } from 'node:http'
 import type { Duplex } from 'node:stream'
 import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
 import z from '@deepseek-ai/schemastery'
 import { WebSocketServer } from 'ws'
 import { parseTrustedKeys } from './auth.js'
 import { describeError } from './errors.js'
-import { SigilLink } from './link.js'
-import { SIGIL_WS_PATH } from './protocol.gen.js'
+import { SigilLink, type HeartbeatBudget } from './link.js'
+import {
+  HEARTBEAT_PING_INTERVAL_MS,
+  HEARTBEAT_PONG_TIMEOUT_MS,
+  SIGIL_WS_PATH,
+} from './protocol.gen.js'
+import { createEditTool } from './edit-tool.js'
+import { createReadTool } from './read-tool.js'
 import { NodeRegistry } from './registry.js'
+import { createShellTool } from './shell-tool.js'
 import { createResTool } from './tool.js'
+import { RemoteToolInstaller, type AgentToolTarget } from './tool-install.js'
+import { createWriteTool } from './write-tool.js'
 
 /** Plugin name registered with the Loader. */
 export const name = 'dsh-grimoire'
 
-/** Services this plugin consumes. */
-export const inject = ['webServer', 'tools']
+/** Services this plugin consumes: the socket to serve, tools, and live agents. */
+export const inject = ['webServer', 'tools', 'agents']
 
 /** One trusted node key. */
 export interface TrustedEntry {
@@ -38,10 +69,20 @@ export interface TrustedEntry {
   readonly key: string
 }
 
+/** Liveness budget as it appears in plugin configuration. */
+export interface HeartbeatConfig {
+  /** Milliseconds between heartbeats; defaults to the protocol's 20s. */
+  readonly pingIntervalMs: number
+  /** Milliseconds without a pong before a link is dropped; defaults to 45s. */
+  readonly pongTimeoutMs: number
+}
+
 /** Plugin configuration. */
 export interface Config {
   /** Public keys allowed to complete the handshake. */
   readonly trusted: TrustedEntry[]
+  /** Liveness budget advertised to every node and enforced by every link. */
+  readonly heartbeat: HeartbeatConfig
 }
 
 /** Runtime configuration schema for the sigil plugin. */
@@ -54,6 +95,12 @@ export const Config: z<Config> = z.object({
       }),
     )
     .default([]),
+  heartbeat: z
+    .object({
+      pingIntervalMs: z.natural().min(1).default(HEARTBEAT_PING_INTERVAL_MS),
+      pongTimeoutMs: z.natural().min(1).default(HEARTBEAT_PONG_TIMEOUT_MS),
+    })
+    .default({}),
 })
 
 /**
@@ -64,6 +111,10 @@ export const Config: z<Config> = z.object({
  */
 export function apply(ctx: Context, config?: Config): void {
   const trusted = parseTrustedKeys(config?.trusted ?? [])
+  const heartbeat: HeartbeatBudget = {
+    pingIntervalMs: config?.heartbeat.pingIntervalMs ?? HEARTBEAT_PING_INTERVAL_MS,
+    pongTimeoutMs: config?.heartbeat.pongTimeoutMs ?? HEARTBEAT_PONG_TIMEOUT_MS,
+  }
   const registry = new NodeRegistry()
   /** Live links, by node id, for the `status` action. */
   const links = new Map<string, SigilLink>()
@@ -79,6 +130,10 @@ export function apply(ctx: Context, config?: Config): void {
     maxPayload: 1 << 20,
   })
 
+  log.info(
+    `sigil: node heartbeat: ping every ${heartbeat.pingIntervalMs}ms, drop after ${heartbeat.pongTimeoutMs}ms without a pong`,
+  )
+
   const handler = (req: IncomingMessage, socket: Duplex, head: Buffer): void => {
     try {
       server.handleUpgrade(req, socket, head, (websocket) => {
@@ -86,10 +141,15 @@ export function apply(ctx: Context, config?: Config): void {
           socket: websocket,
           trusted,
           registry,
+          heartbeat,
           log,
           now,
+          // Claiming the slot is the replacement decision: whoever is published
+          // last is the live link, and the loser is told so by the newcomer.
           onAttach: (nodeId, attached) => {
+            const previous = links.get(nodeId)
             links.set(nodeId, attached)
+            return previous
           },
           onDetach: (nodeId, detached) => {
             if (links.get(nodeId) === detached) links.delete(nodeId)
@@ -120,8 +180,68 @@ export function apply(ctx: Context, config?: Config): void {
   ctx.tools.register(
     createResTool({
       registry,
-      now,
       linkFor: (nodeId) => links.get(nodeId),
     }),
   )
+
+  const linkFor = (nodeId: string): SigilLink | undefined => links.get(nodeId)
+
+  const installer = new RemoteToolInstaller({
+    log,
+    definitions: [
+      createReadTool({ registry, linkFor, ctx }),
+      createWriteTool({ registry, linkFor, ctx }),
+      createEditTool({ registry, linkFor, ctx }),
+      createShellTool('bash', { registry, linkFor }),
+      createShellTool('pwsh', { registry, linkFor }),
+    ],
+  })
+
+  /**
+   * Adapt one live agent to the installer's narrow face.
+   *
+   * The registry view is asked for THIS agent (`ctx.tools.get(name, agent)`),
+   * which is the only way to see what the agent inherits; the effects are made
+   * through `agent.ctx`, so they land in that agent's layer and die with it.
+   */
+  const toolTarget = (agent: Agent): AgentToolTarget => ({
+    id: String(agent.id),
+    tools: {
+      get: (toolName) => ctx.tools.get(toolName, agent),
+      register: (definition) => agent.ctx.tools.register(definition),
+      restrict: (filter) => agent.ctx.tools.restrict(filter),
+    },
+  })
+
+  ctx.on('agent/created', ({ agent }) => {
+    try {
+      installer.install(toolTarget(agent))
+    } catch (error) {
+      // Creation fails with us: an agent whose remote surface could not be
+      // installed is not allowed to run with the local read or shell instead.
+      log.error(
+        `sigil: remote tools cannot be installed for agent ${String(agent.id)}: ${describeError(error)}`,
+      )
+      throw error
+    }
+  })
+
+  ctx.on('agent/disposed', ({ agent }) => {
+    installer.remove(String(agent.id))
+  })
+
+  ctx.effect(() => {
+    for (const agent of ctx.agents.list()) {
+      try {
+        installer.install(toolTarget(agent))
+      } catch (error) {
+        // A live agent cannot be failed closed by aborting its creation, so the
+        // denial inside `install` is the closed state; keep the rest served.
+        log.error(
+          `sigil: remote tool backfill failed for agent ${String(agent.id)}: ${describeError(error)}`,
+        )
+      }
+    }
+    return () => installer.dispose()
+  })
 }
