@@ -9,7 +9,7 @@
  *
  * Generated locally rather than pulled from a package because correlation ids
  * sit on the wire, so the exact encoding is part of this repository's contract
- * and is covered by `test/ulid.test.js`.
+ * and is covered by `test/ulid.test.ts`.
  */
 import { randomFillSync } from 'node:crypto'
 
