@@ -1,0 +1,9 @@
+{
+  "type": "request",
+  "id": "01JBQ6Z3K8V7Q2N4M5X6P7R8S9",
+  "method": "node.ping",
+  "params": {},
+  "agent": "agent-7f3",
+  "session": "sess-2a1",
+  "deadline_ms": 5000
+}

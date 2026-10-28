@@ -1,6 +1,6 @@
 [toolchain]
-channel = "nightly-2026-07-29"
-components = ["rust-std", "rust-analyzer", "clippy", "miri", "rustfmt"]
+channel = "nightly-2026-10-26"
+components = ["rust-std", "rust-src", "rust-analyzer", "clippy", "miri", "rustfmt"]
 targets = [
   "aarch64-apple-darwin",
   "aarch64-pc-windows-msvc",

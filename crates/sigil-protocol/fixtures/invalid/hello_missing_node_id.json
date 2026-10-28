@@ -1,0 +1,10 @@
+{
+  "type": "hello",
+  "protocol_version": "0",
+  "name": "win-box",
+  "pubkey": "ed25519:d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+  "os": "windows",
+  "arch": "x86_64",
+  "shells": {},
+  "capabilities": []
+}

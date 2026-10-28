@@ -1,0 +1,206 @@
+//! Argument parsing. Hand-rolled on purpose: a handful of flags do not need a CLI crate.
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+pub const USAGE: &str = "\
+weaved — node agent for the dsh sigil link
+
+USAGE:
+    weaved [--config PATH]
+    weaved init --sigil URL [--config PATH] [--name NAME] [--force]
+    weaved --help | --version
+
+ARGS:
+    init    Create a config with a new node id and Ed25519 key pair, then print the
+            public key to paste into the dsh config as a [[trusted]] entry
+
+OPTIONS:
+    --config PATH   Config file (default: $WEAVED_CONFIG, then the platform default)
+    --sigil URL     WebSocket URL of the plugin endpoint, e.g. wss://dsh.example.com/sigil
+    --name NAME     Registry name, [a-z0-9._-]+ (default: sanitized hostname)
+    --force         Overwrite an existing config. This issues a new key: a new node.
+";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    Run(RunOptions),
+    Init(InitOptions),
+    Help,
+    Version,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunOptions {
+    pub config: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitOptions {
+    pub config: Option<PathBuf>,
+    pub sigil: String,
+    pub name: Option<String>,
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CliError {
+    #[error("unknown argument: {0}")]
+    UnknownArgument(String),
+    #[error("{0} needs a value")]
+    MissingValue(String),
+    #[error("{0} must be valid UTF-8")]
+    NotUtf8(String),
+    #[error("weaved init needs --sigil URL")]
+    MissingSigil,
+}
+
+pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Command, CliError> {
+    let mut iter = args.into_iter();
+    let mut config: Option<PathBuf> = None;
+    let mut init = false;
+    let mut sigil: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut force = false;
+
+    while let Some(arg) = iter.next() {
+        let text = match arg.to_str() {
+            Some(text) => text.to_string(),
+            None => {
+                return Err(CliError::UnknownArgument(
+                    arg.to_string_lossy().into_owned(),
+                ));
+            }
+        };
+        match text.as_str() {
+            "-h" | "--help" => return Ok(Command::Help),
+            "-V" | "--version" => return Ok(Command::Version),
+            "init" if !init => init = true,
+            "--config" => config = Some(PathBuf::from(next_value(&mut iter, "--config")?)),
+            "--force" if init => force = true,
+            "--sigil" if init => sigil = Some(utf8_value(&mut iter, "--sigil")?),
+            "--name" if init => name = Some(utf8_value(&mut iter, "--name")?),
+            _ => return Err(CliError::UnknownArgument(text)),
+        }
+    }
+
+    if !init {
+        return Ok(Command::Run(RunOptions { config }));
+    }
+
+    let sigil = sigil.ok_or(CliError::MissingSigil)?;
+    Ok(Command::Init(InitOptions {
+        config,
+        sigil,
+        name,
+        force,
+    }))
+}
+
+fn next_value<I: Iterator<Item = OsString>>(
+    iter: &mut I,
+    flag: &str,
+) -> Result<OsString, CliError> {
+    iter.next()
+        .ok_or_else(|| CliError::MissingValue(flag.to_string()))
+}
+
+fn utf8_value<I: Iterator<Item = OsString>>(iter: &mut I, flag: &str) -> Result<String, CliError> {
+    next_value(iter, flag)?
+        .into_string()
+        .map_err(|_| CliError::NotUtf8(flag.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<OsString> {
+        values.iter().map(|value| OsString::from(*value)).collect()
+    }
+
+    #[test]
+    fn bare_run_uses_the_platform_config() {
+        assert_eq!(
+            parse(args(&[])),
+            Ok(Command::Run(RunOptions { config: None }))
+        );
+        assert_eq!(
+            parse(args(&["--config", "/etc/weaved/config.toml"])),
+            Ok(Command::Run(RunOptions {
+                config: Some(PathBuf::from("/etc/weaved/config.toml"))
+            }))
+        );
+    }
+
+    #[test]
+    fn init_parses_every_flag() {
+        assert_eq!(
+            parse(args(&[
+                "init",
+                "--config",
+                "/tmp/weaved.toml",
+                "--sigil",
+                "wss://dsh.example.com/sigil",
+                "--name",
+                "win-box",
+                "--force",
+            ])),
+            Ok(Command::Init(InitOptions {
+                config: Some(PathBuf::from("/tmp/weaved.toml")),
+                sigil: "wss://dsh.example.com/sigil".to_string(),
+                name: Some("win-box".to_string()),
+                force: true,
+            }))
+        );
+    }
+
+    #[test]
+    fn init_requires_a_sigil_url() {
+        assert_eq!(
+            parse(args(&["init", "--name", "win-box"])),
+            Err(CliError::MissingSigil)
+        );
+        assert_eq!(
+            parse(args(&["init", "--sigil"])),
+            Err(CliError::MissingValue("--sigil".to_string()))
+        );
+    }
+
+    #[test]
+    fn init_only_flags_are_rejected_without_the_subcommand() {
+        assert_eq!(
+            parse(args(&["--sigil", "wss://example/sigil"])),
+            Err(CliError::UnknownArgument("--sigil".to_string()))
+        );
+        assert_eq!(
+            parse(args(&["--force"])),
+            Err(CliError::UnknownArgument("--force".to_string()))
+        );
+    }
+
+    #[test]
+    fn help_and_version_win_over_everything() {
+        assert_eq!(parse(args(&["--help"])), Ok(Command::Help));
+        assert_eq!(parse(args(&["init", "--help"])), Ok(Command::Help));
+        assert_eq!(parse(args(&["-V"])), Ok(Command::Version));
+    }
+
+    #[test]
+    fn unknown_arguments_and_duplicate_subcommands_are_rejected() {
+        assert_eq!(
+            parse(args(&["status"])),
+            Err(CliError::UnknownArgument("status".to_string()))
+        );
+        assert_eq!(
+            parse(args(&["init", "init", "--sigil", "ws://x/sigil"])),
+            Err(CliError::UnknownArgument("init".to_string()))
+        );
+        assert_eq!(
+            parse(args(&["init", "--sigil=ws://x/sigil"])),
+            Err(CliError::UnknownArgument(
+                "--sigil=ws://x/sigil".to_string()
+            ))
+        );
+    }
+}
