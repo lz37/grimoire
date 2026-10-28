@@ -23,6 +23,8 @@
       url = "github:jdx/hk/v2.8.1";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    # 保持上游依赖锁定以命中其 Cachix；不要 follows 根 nixpkgs。
+    deepseek-harness.url = "github:moraxyc/deepseek-harness.nix/023532e23834bbbd7e831b2118363f6ef8c6a22c";
     # 固定 pnpm 版本，不受 nixpkgs 更新影响。
     nixpkgs-multiverse.url = "github:fzakaria/nixpkgs-multiverse";
     rust-overlay = {
@@ -34,9 +36,11 @@
   nixConfig = {
     extra-trusted-public-keys = [
       "devenv.cachix.org-1:w1cLUi8dv3hnoSPGAuibQv+f9TZLr6cv/Hm9XgU50cw="
+      "deepseek-harness-nix.cachix.org-1:5NrkwLN9veNMhiINtU5ZeV4isXFhFsOwn6Ms7J1M+TA="
     ];
     extra-substituters = [
       "https://devenv.cachix.org"
+      "https://deepseek-harness-nix.cachix.org"
     ];
   };
 
@@ -70,12 +74,14 @@
           name = "grimoire";
 
           packages =
-            [
-              pkgs.jq
-              pkgs.alejandra
-              pkgs.deadnix
-              pkgs.statix
-            ]
+            (with pkgs; [
+              jq
+              alejandra
+              deadnix
+              statix
+              osv-scanner
+            ])
+            ++ [inputs.deepseek-harness.packages.${system}.dsh]
             ++ lib.optional (builtins.hasAttr system inputs.hk.packages) (
               inputs.hk.packages.${system}.hk.overrideAttrs (_: {
                 # 上游测试依赖真实 git/网络，Nix sandbox 里会挂；只取二进制。
