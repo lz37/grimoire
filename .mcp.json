@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "osv-scanner": {
+      "command": "osv-scanner",
+      "args": ["experimental-mcp"]
+    },
+    "package-version-check": {
+      "url": "https://package-version-check-mcp.onrender.com/mcp"
+    }
+  }
+}
