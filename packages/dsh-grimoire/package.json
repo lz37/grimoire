@@ -17,7 +17,7 @@
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && node scripts/build.ts",
     "typecheck": "pnpm build && tsc -p tsconfig.json",
     "test": "pnpm build && vitest run"
   },
@@ -37,6 +37,8 @@
     "@deepseek-ai/schemastery": "3.18.5",
     "@types/node": "^24.0.0",
     "@types/ws": "^8.5.12",
+    "esbuild": "0.28.2",
+    "unplugin-macros": "0.23.4",
     "vitest": "5.0.5"
   },
   "peerDependencies": {

@@ -6,7 +6,7 @@
 >
 > **目标契约修订（2026-10-29）**：以下四条是**目标契约**，不是对当前实现的宣称——(1) 节点地址别名必来自 dsh 配置 `trusted[].name`，`hello.name` 不决定路由；(2) 同一别名换 `node_id` 视为身份替换，必须向存活 Agent 通知；(3) `abs/` 与 `ws/` 双路径都合法，`abs/` 按目标机 canonical 路径关联已 open workspace，文件访问不自动注册 workspace；(4) `res://docs` 是 `read` 的内置只读分支，不依赖节点在线。
 >
-> 当前实现为 §13 记载的 M2a：`trusted[].name` 配置别名、离线身份替换通知、workspace open/list/status/reload/close、`ws/` 路径与绝对路径最深 open 根关联已完成；M3 `res://docs` 内容仍未完成。§13 的历史验收记录保持原样，不按本修订改写。
+> 当前实现为 §13 记载的 M3c：`trusted[].name` 配置别名、离线身份替换通知、workspace open/list/status/reload/close、`ws/` 路径与绝对路径最深 open 根关联、单节点 glob/grep、跨节点 `res search` 均已完成；M3c 的 `res://docs` 内置 Agent 文档也已完成。LSP/MCP 进程生命周期仍未启动。§13 的历史验收记录保持原样，不按本修订改写。
 >
 > **实现参照补充（2026-10-29）**：本轮只细化资源发现、描述有效性、跨节点寻址与 shell 边界这四类契约，同样属于**目标契约**，不改写 §13 的历史验收。工具集合、`res` 的 `action` 判别联合（含 `mcp.*`）、kind-first 地址语法，以及节点 `/meta`（观测 metadata）与 `/status`（真实 ping）的不同含义全部保持不变：不新增 `do`、`describe`、`res read`，不给文件/`bash` 等工具加独立 `node` 参数，也不让 URI 与参数争夺“目标来源”。当前 `res` 注册 `list | status | open | close | reload`；MCP 动作仍属于后续里程碑。
 
@@ -289,7 +289,7 @@ res { "action": "call",      "path": "res://mcp/dev/proj/git/status", ... }     
 - **关联只报告，不扩权**：`read` 只读取文件，不启动 LSP/MCP。weaved 在 `fs.read` 结果里用可选 `workspace` 回传关联名（§8.6），`read` 保留该字段，并在本次结果的说明里报告可复制的 workspace 地址（若有）。示例文案：`workspace: res://ws/dev/proj（按文件路径关联；本次读取不启动 LSP）`；不通过 `agent.inject()` 把同一调用结果再发一遍，也不新增跨调用提示去重状态。
 - **成功修改才触发服务动作**：`write`/`edit` 成功且目标关联到已 open 的 workspace 时，按 §5/§6 走原有 fileTypes 匹配、LSP 懒启动、didChange/didSave 与诊断；失败的修改不触发。LSP 不可用或诊断等待失败不撤销已成功的写入。
 - **新文件的关联**：用 canonical 父目录加目标文件名判断归属；父目录不存在仍返回既有文件错误，不隐式 mkdir、不隐式 `open`。没有匹配 workspace 时正常读写，只是不获得项目服务。
-- **docs 分支**：`res://docs/...` 由插件直接返回内置英文文本，不解析 node、不建立连接、不调用 `fs.read`，所以零在线节点也可读，也不产生 `fs/observed`。文件系统特有的 `version` / `resolved_as` 不适用于 docs，不能伪造文件版本去复用 observation。用法：`read { "file_path": "res://docs/weaved/config" }`（仍待 M3 实现）。
+- **docs 分支**：`res://docs/...` 由插件直接返回构建期内嵌的英文 Markdown，不解析 node、不建立连接、不调用 `fs.read`，所以零在线节点也可读，也不产生 `fs/observed`。文件系统特有的 `version` / `resolved_as` 不适用于 docs，不能伪造文件版本去复用 observation。用法：先 `read { "file_path": "res://docs" }` 读索引，再读如 `res://docs/files` 的具体页面（§9.4）。
 - `write`/`edit` 只接受 `res://fs/...`。把 docs 路径当文件目标，或读取不存在的内置文档，都由插件返回 `path_invalid` 并说明属于哪一种，绝不转而探测节点或宿主磁盘。
 
 ### 4.2 Shell
@@ -775,27 +775,24 @@ weaved init --config /etc/weaved/config.toml --sigil ... --name ...
 - v0 文档给 systemd unit 模板；Windows 只给 `sc.exe` 示例，不做 `weaved service install`。
 - 配置变更后需要重启（无 watch）。
 
-### 9.4 部署文档
+### 9.4 内置 Agent 文档
 
-- `res://docs` 由插件随版本内置，是 `read` 的内置只读分支（§4.1）；不依赖节点在线，也不映射宿主磁盘路径。
+- `res://docs` 由插件随版本内置，是 `read` 的内置只读分支（§4.1）；不依赖节点在线，也不映射宿主磁盘路径。内容面向 Agent：各功能如何使用、常见操作的工具调用示例、错误与限制，不是人类部署手册。
 - 只做英文：读者是模型，不做多语言，路径里没有语言段（**不是** `res://docs/zh/...`）。版本与 sigil 同版本，不单独加版本路径。
-- 结构建议：
+- 维护源是仓库根 `docs/**/*.md`，设计/计划文档放在 `plan/`，不作为资源发布。构建时由 TypeScript 宏递归发现 Markdown，经 `unplugin-macros` + esbuild 内联为 JS 字符串；运行时没有文档清单注册表，也不读取 `fs`。新增页面只需新增 Markdown。
+- 相对路径去掉 `.md` 后映射为 `res://docs/<path>`；根 `index.md` 同时映射为 `res://docs` 与 `res://docs/index`。根索引列出当前页面和推荐阅读顺序，因此发现不依赖 `res list`。首批页面为：
 
 ```text
-res://docs/deploy/linux
-res://docs/deploy/macos
-res://docs/deploy/windows
-res://docs/deploy/android
-res://docs/weaved/config
-res://docs/weaved/service
-res://docs/weaved/reverse-proxy
-res://docs/weaved/troubleshooting
-...
+res://docs/nodes
+res://docs/workspaces
+res://docs/files
+res://docs/shell
+res://docs/search
 ```
 
-- 读取不解析 node、不建立连接、不调用 `fs.read`，所以零在线节点也可读；不新增 `res read` 动作，也不改 `res` 的动作枚举，`res list` / `res status` / `res call` 都不适用于 docs。
-- 内容在 M3 补齐；本轮只冻结分发语义与命名。未知文档项、或把 docs 当 `write`/`edit` 目标，都由插件返回 `path_invalid`（§10）。
-- 面向 agent 的文档全部命令化；不要“点下一步”。
+- `read` 对 docs 复用 `file_path` / `offset` / `limit` 与行号窗口；返回路径是请求的 `res://docs` URI，不携带文件系统特有的 `version` / `resolved_as` / `workspace`，也不使用文件 selector。
+- 读取不解析 node、不建立连接、不调用 `fs.read`，所以零在线节点也可读，且不产生 `fs/observed`；不新增 `res read` 动作，也不改 `res` 的动作枚举，`res list` / `res status` / `res call` 都不适用于 docs。
+- 未知文档项、或把 docs 当 `write`/`edit` 目标，都由插件返回 `path_invalid`（§10）。面向 Agent 的文档全部命令化；不要“点下一步”。
 
 ## 10. 错误模型（v0 冻结）
 
@@ -915,6 +912,12 @@ v0 的安全边界只做“机器身份”，不做人类在场验证。
 - Rust 测试、插件 265 项测试及 `pnpm check` 全部通过；真实 dsh `0.2.1-rc.2` + standard Agent + weaved 端到端验收通过 67 项断言、19 次工具调用，覆盖 workspace 五动作、ws 读写编辑与 bash、最深 abs 关联、未 open 路径不关联/不注册、close 后 `ws_unknown`，以及配置命令 marker 从未执行。
 - 未实现：LSP/MCP 进程生命周期、搜索与 `res://docs` 内容；它们不属于 M2a 的 stopped 状态边界。
 
+### 当前实现：M3c 内置 Agent 文档（2026-10-29）
+
+- 仓库根 `docs/**/*.md` 是唯一文档源，页面面向 Agent，包含固定工具面、节点/workspace、文件、shell、跨节点搜索与发现方式；TypeScript `unplugin-macros` 在构建期递归读取并内联到 `lib/docs-content.js`，运行时不再访问文档目录。
+- `read` 支持 `res://docs` 根索引、`res://docs/index` 别名及具体 `.md` 页面，复用 `file_path` / `offset` / `limit` 与 dsh 行号窗口；未知页或目录返回 `path_invalid`。该分支不解析 node、不发起 RPC、不产生 `fs/observed`，也不接受文件 selector。
+- `write` / `edit` 对 `res://docs` 明确返回 `path_invalid`；`res list/status/call` 不暴露 docs。宏测试覆盖动态发现、嵌套 URI、索引别名与缺失源目录错误；输出 schema 回归确保 fs 必须携带 `version` / `resolved_as`，docs 不含这些字段；打包探针从解包后的 `lib` 验证根索引别名在内共 7 个资源地址。真实 dsh standard Agent 验收通过 22 项断言、6 次工具调用：两个 trusted 节点均离线时读取索引、分页和具体页，并验证未知页与写入拒绝。
+
 ### M0：通道与资源
 
 - dsh plugin 注册 `/sigil` upgrade；
@@ -970,7 +973,7 @@ v0 的安全边界只做“机器身份”，不做人类在场验证。
 | 路径       | `abs/` 三形态（posix / 盘符 / UNC）；`\\?\` 不支持；`..` 按 form 处理；模型地址是 `res://`，wire `path` 是目标机路径（§4.1） |
 | 文件关联   | `ws/` 与 `abs/` 都合法；`abs/` 按目标机 canonical 路径取最深已 open 根；文件访问不自动注册 ws                                |
 | 状态       | v0 全内存；job 随 weaved 重启销毁                                                                                            |
-| 文档       | `res://docs` 内置只读、只做英文、不依赖节点；不加 `res read` 动作                                                            |
+| 文档       | `docs/**/*.md` 编译期内嵌；`read res://docs` 返回根索引；只读英文、不依赖节点；不加 `res read` 动作                          |
 | 命名       | URI 用配置别名 `name`，`node_id` 只在 meta 与替换通知；撞名报错不静默 `_2`                                                   |
 
 ### 14.2 未决
@@ -983,8 +986,7 @@ v0 的安全边界只做“机器身份”，不做人类在场验证。
 6. `read_image`、`run_code`/PTC 是否进 v0。
 7. 每 agent 的并发配额与公平性。
 8. 首个节点怎么装（人类安装 vs 通过已有节点部署）。
-9. `res://docs` 的发现方式：是否需要 `read res://docs` 列出条目，还是只按已知路径读。
-10. 资源变更通知的 followup 策略；`.agents` skills/commands 的具体结构。
+9. 资源变更通知的 followup 策略；`.agents` skills/commands 的具体结构。
 
 ## 15. 术语速查
 
@@ -995,4 +997,4 @@ v0 的安全边界只做“机器身份”，不做人类在场验证。
 - **weaved**：节点代理。
 - **`res://`**：模型可见资源命名空间。
 - **`res://fs`**：文件路径命名空间（`ws/` 与 `abs/` 两种 form）。
-- **`res://docs`**：插件内置的英文部署/使用文档；`read` 的只读分支。
+- **`res://docs`**：插件内置的英文 Agent 功能说明与操作用例；`read` 的只读分支。

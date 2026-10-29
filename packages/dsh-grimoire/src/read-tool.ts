@@ -8,15 +8,17 @@
  * two fields in its own snake_case spelling — `version`, the opaque observation
  * token a later precondition compares, and `resolved_as`, whether the node read
  * a literal file or applied the selector — and both are carried through
- * untouched rather than renamed into something native-looking. What changes is where the bytes come
- * from: the path must be `res://fs/<node>/abs/...` or
+ * untouched rather than renamed into something native-looking. Filesystem paths
+ * must be `res://fs/<node>/abs/...` or
  * `res://fs/<node>/ws/<workspace>/<relative-path>`, the node must be registered
  * and online, and the answer arrives as one `fs.read` request/response. The
  * workspace form travels as the request's `workspace`, so the node resolves the
  * relative path inside the root it holds instead of this side guessing one.
+ * `res://docs/...` is a separate kind: its Markdown was embedded at build time
+ * and is windowed locally without a node, RPC, version, or observation.
  *
- * Nothing here can reach the local filesystem. A path that is not a `res://fs`
- * resource fails `path_invalid` before any I/O, and an unknown, offline, or
+ * Nothing here can reach the local filesystem. A path outside `res://fs` and
+ * `res://docs` fails `path_invalid` before any I/O, and an unknown, offline, or
  * silent node fails as unknown, offline, or timed out — never with a local
  * answer, because a quiet fallback to this machine is exactly the bug that
  * would make a remote tool dangerous.
@@ -39,6 +41,7 @@
 import { FsVersion } from '@deepseek-ai/dsh-fs'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
+import { documentAt, DOCUMENT_URIS, DOCS_ROOT, isDocsPath } from './docs.js'
 import { fail, isSigilError } from './errors.js'
 import { isAbsentPath } from './fs-errors.js'
 import { parseFsReadPath } from './fs-path.js'
@@ -61,6 +64,68 @@ export const READ_MAX_BYTES = 256 * 1024
 /** Relative deadline for one `fs.read`, matching the documented read budget. */
 export const READ_DEADLINE_MS = 30_000
 
+/** Properties shared by filesystem and built-in-document read windows. */
+const READ_WINDOW_PROPERTIES = {
+  path: {
+    type: 'string',
+    required: true,
+    description:
+      'Native canonical path for a remote file, or the exact res://docs URI for a document.',
+  },
+  offset: {
+    type: 'integer',
+    required: true,
+    description: '1-based number of the first returned line.',
+  },
+  lines: {
+    type: 'array',
+    required: true,
+    description: 'The returned window, in file order, keeping file line numbers.',
+    items: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        number: { type: 'integer', required: true },
+        text: { type: 'string', required: true },
+      },
+    },
+  },
+  totalLines: {
+    type: 'integer',
+    required: true,
+    description: 'Lines in the file or document, not the number returned.',
+  },
+} as const
+
+/** Exact document path constraint shared by the clean and overlap-guard branches. */
+const READ_DOCS_PATH_PROPERTY = {
+  type: 'string',
+  enum: DOCUMENT_URIS,
+  required: true,
+  description: 'Exact built-in document URI; documents have no filesystem version or observation.',
+} as const
+
+/** Filesystem-only fields, shared by the valid fs branch and docs overlap guard. */
+const READ_FILESYSTEM_PROPERTIES = {
+  version: {
+    type: 'string',
+    required: true,
+    description: 'Opaque observation token for the file, passed through untouched.',
+  },
+  resolved_as: {
+    type: 'string',
+    enum: ['literal', 'lines'],
+    required: true,
+    description:
+      'literal when a file had the whole path as its name; lines when the trailing :selector was applied.',
+  },
+  workspace: {
+    type: 'string',
+    description:
+      'Workspace the node associated with this path, when it named one. path stays the native path the node resolved.',
+  },
+} as const
+
 /** One `read` call, already validated by the parameter schema. */
 interface ReadArguments {
   readonly file_path: string
@@ -68,19 +133,31 @@ interface ReadArguments {
   readonly limit?: number
 }
 
-/** Where one call reads, once the path and window are resolved. */
-interface ReadPlan {
+interface ReadWindowPlan {
+  /** 1-based first line: the model's own bound, never the selector's. */
+  readonly offset: number
+  /** Line count: the model's own bound or the default, never the selector's. */
+  readonly limit: number
+}
+
+/** Where one filesystem call reads, once the path and window are resolved. */
+interface FsReadPlan extends ReadWindowPlan {
+  readonly kind: 'fs'
   readonly node: string
   /** Workspace the path is relative to, or undefined for an absolute path. */
   readonly workspace: string | undefined
   /** Literal path, with the selector kept separately: absolute, or workspace-relative. */
   readonly path: string
   readonly selector: string | undefined
-  /** 1-based first line: the model's own bound, never the selector's. */
-  readonly offset: number
-  /** Line count: the model's own bound or the default, never the selector's. */
-  readonly limit: number
 }
+
+/** One exact address in the built-in documentation namespace. */
+interface DocsReadPlan extends ReadWindowPlan {
+  readonly kind: 'docs'
+  readonly path: string
+}
+
+type ReadPlan = FsReadPlan | DocsReadPlan
 
 /** One numbered line of the result, as the model sees it. */
 interface ReadLine {
@@ -111,6 +188,10 @@ interface ReadValue extends ReadWindow {
   readonly version: string
   readonly resolved_as: ReadResolution
 }
+
+/** A built-in document has no filesystem version or selector resolution. */
+type DocsReadValue = ReadWindow
+type ReadResultValue = ReadValue | DocsReadValue
 
 /**
  * Validate one positive window bound the schema cannot express.
@@ -146,9 +227,18 @@ function windowBound(name: 'offset' | 'limit', value: number): number {
 function planRead(args: ReadArguments): ReadPlan {
   if (args.file_path.trim().length === 0)
     fail('path_invalid', 'file_path must be a non-empty string')
+  if (isDocsPath(args.file_path)) {
+    return {
+      kind: 'docs',
+      path: args.file_path,
+      offset: args.offset === undefined ? 1 : windowBound('offset', args.offset),
+      limit: args.limit === undefined ? READ_DEFAULT_LIMIT : windowBound('limit', args.limit),
+    }
+  }
   const parsed = parseFsReadPath(args.file_path)
   if (!parsed.ok) fail('path_invalid', `read ${parsed.detail}`)
   return {
+    kind: 'fs',
     node: parsed.target.node,
     workspace: parsed.target.workspace,
     path: parsed.target.path,
@@ -156,6 +246,26 @@ function planRead(args: ReadArguments): ReadPlan {
     offset: args.offset === undefined ? 1 : windowBound('offset', args.offset),
     limit: args.limit === undefined ? READ_DEFAULT_LIMIT : windowBound('limit', args.limit),
   }
+}
+
+/** Read one embedded Markdown document into the native line-window shape. */
+function readDocument(plan: DocsReadPlan): DocsReadValue {
+  const source = documentAt(plan.path)
+  if (source === undefined) {
+    fail(
+      'path_invalid',
+      `unknown built-in document ${JSON.stringify(plan.path)}; read ${DOCS_ROOT} for available documents`,
+    )
+  }
+  const allLines = source.split(/\r?\n/u)
+  if (allLines.at(-1) === '') allLines.pop()
+  const lines = allLines
+    .slice(plan.offset - 1, plan.offset - 1 + plan.limit)
+    .map((text, index) => ({ number: plan.offset + index, text }))
+  return capWindow(
+    { path: plan.path, offset: plan.offset, lines, totalLines: allLines.length },
+    plan.limit,
+  )
 }
 
 /**
@@ -233,7 +343,7 @@ function readResult(raw: unknown, node: string): ReadValue {
  * @param limit - the largest line count this call may return.
  * @returns the capped value.
  */
-function capWindow(value: ReadValue, limit: number): ReadValue {
+function capWindow<Value extends ReadWindow>(value: Value, limit: number): Value {
   const kept: ReadLine[] = []
   let bytes = 0
   for (const line of value.lines) {
@@ -278,7 +388,7 @@ interface ReadFrame {
  * @param limit - the largest line count this call asked for.
  * @returns the window and the cap verdict.
  */
-function frameOf(value: ReadValue, limit: number): ReadFrame {
+function frameOf(value: ReadResultValue, limit: number): ReadFrame {
   const window: ReadWindow = {
     path: value.path,
     offset: value.offset,
@@ -289,8 +399,17 @@ function frameOf(value: ReadValue, limit: number): ReadFrame {
   const endLine = value.lines.at(-1)?.number ?? Math.max(0, value.offset - 1)
   if (endLine >= value.totalLines) return { window, truncatedByBytes: false }
   const truncatedByBytes =
-    value.lines.length === 0 || (value.resolved_as === 'literal' && value.lines.length < limit)
+    value.lines.length === 0 ||
+    (!('resolved_as' in value) || value.resolved_as === 'literal'
+      ? value.lines.length < limit
+      : false)
   return { window, truncatedByBytes }
+}
+
+/** Return a copyable workspace address only for the filesystem branch. */
+function associatedWorkspace(plan: ReadPlan, workspace: string | undefined): string | undefined {
+  if (plan.kind !== 'fs' || workspace === undefined) return undefined
+  return formatWorkspacePath({ node: plan.node, name: workspace })
 }
 
 /**
@@ -385,13 +504,19 @@ function narrowWindow(meta: JsonValue | undefined): ReadWindow | undefined {
  * @param raw - the value handed to render.
  * @returns the validated value, or undefined when it is not one.
  */
-function narrowValue(raw: JsonValue): ReadValue | undefined {
+function narrowValue(raw: JsonValue, kind: ReadPlan['kind']): ReadResultValue | undefined {
   const window = narrowWindow(raw)
   if (window === undefined) return undefined
+  const { version, resolved_as: resolvedAs } = raw as Record<string, unknown>
+  if (kind === 'docs') {
+    if (window.workspace !== undefined || version !== undefined || resolvedAs !== undefined) {
+      return undefined
+    }
+    return window
+  }
   // The wire field is a workspace name; metadata carries an address, so a
   // replayed value whose workspace is not a name is not a read result.
   if (window.workspace !== undefined && !isWorkspaceName(window.workspace)) return undefined
-  const { version, resolved_as: resolvedAs } = raw as Record<string, unknown>
   if (typeof version !== 'string' || version.length === 0) return undefined
   if (resolvedAs !== 'literal' && resolvedAs !== 'lines') return undefined
   return { ...window, version, resolved_as: resolvedAs }
@@ -405,13 +530,13 @@ export function createReadTool(deps: RemoteFsDeps): ToolDefinition {
   return defineTool({
     name: READ_TOOL_NAME,
     description:
-      'Read a UTF-8 text file on a remote node and return line-numbered content. file_path must be res://fs/<node>/abs/<absolute-path> or res://fs/<node>/ws/<workspace>/<relative-path>, where <node> is a registered grimoire node and <workspace> is one reported by res://ws/<node>; a trailing :selector (:120-180, :50+150, :50, :50-, :-60, :raw) applies only when no file has that literal name. Use offset and limit to page through large files. Nothing is read from the local machine, and reading never starts a language server.',
+      'Read a UTF-8 text file on a remote node or an embedded usage document and return line-numbered content. file_path must be res://fs/<node>/abs/<absolute-path>, res://fs/<node>/ws/<workspace>/<relative-path>, or res://docs/<document>; read res://docs for the document index. Filesystem selectors (:120-180, :50+150, :50, :50-, :-60, :raw) apply only when no file has that literal name. Use offset and limit to page through large files. Documents need no online node and create no filesystem observation; remote reads never fall back to the local machine.',
     parameters: {
       file_path: {
         type: 'string',
         required: true,
         description:
-          'res://fs/<node>/abs/<absolute-path> for an absolute path, or res://fs/<node>/ws/<workspace>/<relative-path> inside a workspace. On Windows an absolute path keeps its drive letter (abs/C:/work/x); a UNC path starts with abs//server/share.',
+          'res://fs/<node>/abs/<absolute-path> or res://fs/<node>/ws/<workspace>/<relative-path> for a remote file; res://docs/<document> for an embedded usage document. On Windows an absolute path keeps its drive letter (abs/C:/work/x); a UNC path starts with abs//server/share.',
       },
       offset: {
         type: 'number',
@@ -424,71 +549,50 @@ export function createReadTool(deps: RemoteFsDeps): ToolDefinition {
     },
     output: {
       schema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          path: {
-            type: 'string',
-            required: true,
-            description: 'Canonical absolute path on the node that produced the lines.',
-          },
-          offset: {
-            type: 'integer',
-            required: true,
-            description: '1-based number of the first returned line.',
-          },
-          lines: {
-            type: 'array',
-            required: true,
-            description: 'The returned window, in file order, keeping file line numbers.',
-            items: {
-              type: 'object',
-              additionalProperties: false,
-              properties: {
-                number: { type: 'integer', required: true },
-                text: { type: 'string', required: true },
-              },
+        // The schema subset has no `not`. The third branch deliberately overlaps
+        // docs values carrying complete fs metadata, so exact-one validation rejects
+        // them; docs values carrying only part of that metadata match no branch.
+        oneOf: [
+          {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              ...READ_WINDOW_PROPERTIES,
+              ...READ_FILESYSTEM_PROPERTIES,
             },
           },
-          totalLines: {
-            type: 'integer',
-            required: true,
-            description: 'Lines in the file, not the number returned.',
+          {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              ...READ_WINDOW_PROPERTIES,
+              path: READ_DOCS_PATH_PROPERTY,
+            },
           },
-          version: {
-            type: 'string',
-            required: true,
-            description:
-              'Opaque observation token for the file, passed through untouched; preconditions compare it, nothing here parses it.',
+          {
+            type: 'object',
+            additionalProperties: false,
+            description: 'Overlap guard: docs with fs metadata must not match only the fs branch.',
+            properties: {
+              ...READ_WINDOW_PROPERTIES,
+              path: READ_DOCS_PATH_PROPERTY,
+              ...READ_FILESYSTEM_PROPERTIES,
+            },
           },
-          resolved_as: {
-            type: 'string',
-            required: true,
-            enum: ['literal', 'lines'],
-            description:
-              'literal when a file had the whole path as its name; lines when the trailing :selector was applied.',
-          },
-          workspace: {
-            type: 'string',
-            description:
-              'Workspace the node associated with this path, when it named one. path stays the native path the node resolved.',
-          },
-        },
+        ],
       },
       render: (args, value) => {
-        const read = narrowValue(value)
+        const plan = planRead(args)
+        const read = narrowValue(value, plan.kind)
         // A value that is not a read result can only come from a hand-written
         // log; show it as data rather than inventing line numbers.
         if (read === undefined) return [{ type: 'text', text: JSON.stringify(value, null, 2) }]
-        const plan = planRead(args)
         return [
           {
             type: 'text',
             text: formatReadOutput(
               frameOf(read, plan.limit),
-              read.workspace === undefined
-                ? undefined
-                : formatWorkspacePath({ node: plan.node, name: read.workspace }),
+              associatedWorkspace(plan, read.workspace),
             ),
           },
         ]
@@ -498,10 +602,7 @@ export function createReadTool(deps: RemoteFsDeps): ToolDefinition {
         if (window === undefined) return {}
         // The card keeps the native path and adds the workspace address the node
         // reported, so a replayed read shows the same association the live one did.
-        const workspace =
-          window.workspace === undefined
-            ? undefined
-            : formatWorkspacePath({ node: planRead(args).node, name: window.workspace })
+        const workspace = associatedWorkspace(planRead(args), window.workspace)
         return {
           path: window.path,
           offset: window.offset,
@@ -512,8 +613,9 @@ export function createReadTool(deps: RemoteFsDeps): ToolDefinition {
       },
     },
     isConcurrencySafe: () => true,
-    async execute(args, exec): Promise<ReadValue> {
+    async execute(args, exec): Promise<ReadResultValue> {
       const plan = planRead(args)
+      if (plan.kind === 'docs') return readDocument(plan)
       const node = resolveRemoteNode(deps, plan.node)
       // Identity is the form plus the literal path, never the selector: a selector
       // is a second candidate for the node, not a second file, and a

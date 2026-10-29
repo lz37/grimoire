@@ -12,6 +12,10 @@ overrides:
 allowBuilds:
   '@deepseek-ai/dsh-subprocess-local': true
   '@google/genai': true
+  esbuild: true
   koffi: true
   node-pty: true
   protobufjs: true
+
+minimumReleaseAgeExclude:
+  - unplugin-macros@0.23.4
