@@ -56,6 +56,11 @@ import {
   METHOD_SEARCH_GLOB,
   METHOD_WORKSPACE_STATUS,
 } from '#src/protocol.gen'
+import type {
+  MutationSucceededEvent,
+  RemoteToolHooks,
+  WorkspaceOpenedEvent,
+} from '#src/remote-tool-hooks'
 import { formatWorkspacePath } from '#src/res-path'
 
 /** The label every hint starts with; the model must never mistake it for a change. */
@@ -84,37 +89,6 @@ type HintTrigger = 'open' | 'mutation'
 
 /** How the workspace configuration shapes the message. */
 export type ConfigMode = 'create-file' | 'add-servers' | 'append-entries'
-
-/** One successful `res open`, as the hint needs it. */
-export interface OpenHintInput {
-  readonly agentId: string
-  /** Registry name, used in the message and the `res://ws` address. */
-  readonly node: string
-  /** Stable identity; part of the dedup key. */
-  readonly nodeId: string
-  readonly link: RemoteLink
-  readonly workspace: string
-  /** Canonical root the node reported. */
-  readonly root: string
-}
-
-/** One successful `write`/`edit` that the node associated with a workspace. */
-export interface MutationHintInput {
-  readonly agentId: string
-  readonly node: string
-  readonly nodeId: string
-  readonly link: RemoteLink
-  readonly workspace: string
-  /** File name the mutation touched, used to select matching file types. */
-  readonly fileName: string
-}
-
-/** The hooks the tools call; implemented by {@link LspConfigHints}. */
-export interface LspHintHooks {
-  opened(input: OpenHintInput): void
-  mutated(input: MutationHintInput): void
-  closed(nodeId: string, workspace: string): void
-}
 
 /** Append one message to one agent; `false` means it did not reach a conversation. */
 export type LspHintAppend = (agentId: string, text: string) => boolean
@@ -194,7 +168,7 @@ function groupKey(agentId: string, nodeId: string, workspace: string, group: str
  * append elsewhere, or a `close`/`re-open` does not reopen it. Only forgetting the
  * agent or the node identity clears that history.
  */
-export class LspConfigHints implements LspHintHooks {
+export class LspConfigHints implements RemoteToolHooks {
   readonly #enabled: boolean
   readonly #append: LspHintAppend
   readonly #log: Logger
@@ -218,29 +192,46 @@ export class LspConfigHints implements LspHintHooks {
     this.#log = options.log
   }
 
-  opened(input: OpenHintInput): void {
+  workspaceOpened(event: WorkspaceOpenedEvent): void {
     if (!this.#enabled) return
-    const scope = this.#replaceScope(input.nodeId, input.workspace)
+    const scope = this.#replaceScope(event.nodeId, event.workspace)
     // A new open invalidates probes from the previous scope, but never the
     // delivery history: a group already appended stays delivered.
-    this.#cancel((record) => record.nodeId === input.nodeId && record.workspace === input.workspace)
+    this.#cancel((record) => record.nodeId === event.nodeId && record.workspace === event.workspace)
     scope.probes += 1
     void this.#deliver({
-      ...input,
+      agentId: event.agentId,
+      node: event.node,
+      nodeId: event.nodeId,
+      link: event.link,
+      workspace: event.workspace,
+      root: event.root,
       scope,
-      agentToken: this.#agentToken(input.agentId),
+      agentToken: this.#agentToken(event.agentId),
       mode: 'open',
     })
   }
 
-  mutated(input: MutationHintInput): void {
+  /**
+   * One file mutation succeeded on a node-associated workspace.
+   *
+   * The file is named by the last segment of the path the node reported: that is
+   * what the example table's file types are matched against, and the node's own
+   * canonical spelling is the only one worth reading.
+   */
+  mutationSucceeded(event: MutationSucceededEvent): void {
     if (!this.#enabled) return
-    const scope = this.#scope(input.nodeId, input.workspace)
+    const scope = this.#scope(event.nodeId, event.workspace)
     scope.probes += 1
     void this.#deliver({
-      ...input,
+      agentId: event.agentId,
+      node: event.node,
+      nodeId: event.nodeId,
+      link: event.link,
+      workspace: event.workspace,
+      fileName: fileNameOf(event.resultPath),
       scope,
-      agentToken: this.#agentToken(input.agentId),
+      agentToken: this.#agentToken(event.agentId),
       mode: 'mutation',
     })
   }
@@ -252,7 +243,7 @@ export class LspConfigHints implements LspHintHooks {
    * are untouched, so a `close` + `re-open` never repeats an example that was
    * already appended. Closing twice leaves the same state as never opening.
    */
-  closed(nodeId: string, workspace: string): void {
+  workspaceClosed(nodeId: string, workspace: string): void {
     const byWorkspace = this.#scopes.get(nodeId)
     byWorkspace?.delete(workspace)
     if (byWorkspace?.size === 0) this.#scopes.delete(nodeId)
@@ -449,40 +440,9 @@ export class LspConfigHints implements LspHintHooks {
 }
 
 /** The last segment of a node-native path, on either separator convention. */
-export function fileNameOf(targetPath: string): string {
+function fileNameOf(targetPath: string): string {
   const index = Math.max(targetPath.lastIndexOf('/'), targetPath.lastIndexOf('\\'))
   return index < 0 ? targetPath : targetPath.slice(index + 1)
-}
-
-/**
- * Report one successful `write`/`edit` to the hint notifier.
- *
- * The workspace is the one the call addressed (`ws/`) or the one the node
- * associated with an `abs/` path; without either there is no configuration file
- * to talk about, so nothing is checked. Write and edit report the same kind of
- * trigger, and delivery is deduplicated per group, so an edit never re-prompts a
- * group a previous write already delivered.
- * @param options - the notifier, the acting agent, the node, and the mutation.
- */
-export function hintAfterMutation(options: {
-  readonly hints: LspHintHooks | undefined
-  readonly agentId: string | undefined
-  readonly node: string
-  readonly nodeId: string
-  readonly link: RemoteLink
-  readonly workspace: string | undefined
-  readonly resultPath: string
-}): void {
-  if (options.hints === undefined || options.agentId === undefined) return
-  if (options.workspace === undefined) return
-  options.hints.mutated({
-    agentId: options.agentId,
-    node: options.node,
-    nodeId: options.nodeId,
-    link: options.link,
-    workspace: options.workspace,
-    fileName: fileNameOf(options.resultPath),
-  })
 }
 
 /**

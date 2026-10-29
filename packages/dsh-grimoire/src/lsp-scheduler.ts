@@ -42,7 +42,6 @@
  */
 import type { Logger } from '@deepseek-ai/cordis'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
-import type { LspHintHooks } from '#src/arcanist/lsp-hints'
 import { describeError, isSigilError } from '#src/errors'
 import { wireReason } from '#src/fs-errors'
 import type { RemoteFsDeps, RemoteLink } from '#src/fs-remote'
@@ -58,6 +57,7 @@ import {
   type LspSyncReceipt,
 } from '#src/lsp-tool'
 import { METHOD_LSP_DIAGNOSTICS, type LspDiagnosticsParams } from '#src/protocol.gen'
+import type { RemoteToolHooks } from '#src/remote-tool-hooks'
 import { formatWorkspacePath } from '#src/res-path'
 
 /**
@@ -89,12 +89,12 @@ export interface RemoteMutationDeps extends RemoteFsDeps {
    */
   readonly lspSchedulerFor?: (agentId: string) => LspScheduler | undefined
   /**
-   * Arcanist's LSP configuration hints, when this deployment wants them.
+   * Arcanist's hook surface, when this deployment wants configuration hints.
    *
    * A successful mutation only reports itself here; the check and the message are
-   * the notifier's, and a deployment with `lsp.configHints: false` passes nothing.
+   * the listener's, and a deployment without hints passes nothing.
    */
-  readonly lspHints?: LspHintHooks
+  readonly hooks?: RemoteToolHooks
 }
 
 /** One pinned query, already resolved to a live link, a workspace, and a version. */

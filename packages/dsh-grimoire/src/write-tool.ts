@@ -41,7 +41,6 @@
 import { FsVersion, type FsWriteIntent } from '@deepseek-ai/dsh-fs'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
-import { hintAfterMutation } from '#src/arcanist/lsp-hints'
 import { fail, isSigilError } from '#src/errors'
 import { writeFailure } from '#src/fs-errors'
 import { parseFsPath } from '#src/fs-path'
@@ -63,6 +62,7 @@ import {
   type LspSyncReceipt,
 } from '#src/lsp-tool'
 import { METHOD_FS_WRITE, type FsWriteParams, type Precondition } from '#src/protocol.gen'
+import { reportMutation } from '#src/remote-tool-hooks'
 
 /** Model-visible tool name; it replaces the native `write` in every agent scope. */
 export const WRITE_TOOL_NAME = 'write'
@@ -297,8 +297,8 @@ export function createWriteTool(deps: RemoteMutationDeps): ToolDefinition {
       // Arcanist may suggest a configuration for a file type nothing serves. It is
       // detached from this result: a hint never changes it, and a slow, absent or
       // failed probe costs nothing.
-      hintAfterMutation({
-        hints: deps.lspHints,
+      reportMutation({
+        hooks: deps.hooks,
         agentId: exec.agent === undefined ? undefined : String(exec.agent.id),
         node: node.name,
         nodeId: node.nodeId,

@@ -41,7 +41,7 @@ import type { WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import z from '@deepseek-ai/schemastery'
 import { WebSocketServer } from 'ws'
-import { LspConfigHints } from '#src/arcanist/lsp-hints'
+import { createArcanist } from '#src/arcanist/runtime'
 import { parseTrustedKeys } from '#src/auth'
 import { describeError } from '#src/errors'
 import { SigilLink, type HeartbeatBudget } from '#src/link'
@@ -219,32 +219,28 @@ export function apply(ctx: Context, config?: Config): void {
   const now = (): Date => new Date()
 
   /**
-   * Arcanist's LSP configuration hints.
+   * Arcanist.
    *
    * One instance per plugin process: the open generations and the delivered
-   * claims are process-wide facts, exactly like the links they describe. The
-   * append door is the same one the identity-replacement notice uses: one user
-   * message into one agent's conversation, never a tool-schema change. When
-   * `lsp.configHints` is false the instance is inert and makes no request at all.
-   * It is created before the `/sigil` handler so that handler can forget a
-   * replaced node's scope without depending on declaration order.
+   * claims are process-wide facts, exactly like the links they describe. It is
+   * created before the `/sigil` handler so that handler can forget a replaced
+   * node's scope without depending on declaration order.
+   *
+   * Its two Agent capabilities are the narrowest the hints need: the live list,
+   * looked up at delivery time, and one notification when an Agent is disposed.
+   * The latter is dispatched by this module's own `agent/disposed` listener,
+   * after the installer has dropped that Agent's tools, so the ordering the
+   * disposal already had is unchanged.
    */
-  const appendToAgent = (agentId: string, text: string): boolean => {
-    const agent = ctx.agents.list().find((candidate) => String(candidate.id) === agentId)
-    if (agent?.inject === undefined) return false
-    try {
-      agent.inject(
-        createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }),
-      )
-      return true
-    } catch (error) {
-      log.warn(
-        `arcanist: cannot append an LSP configuration hint to agent ${agentId}: ${describeError(error)}`,
-      )
-      return false
-    }
-  }
-  const lspHints = new LspConfigHints({ enabled: configHints, append: appendToAgent, log })
+  const agentDisposed = new Set<(agentId: string) => void>()
+  const arcanist = createArcanist({
+    enabled: configHints,
+    log,
+    agents: { list: () => ctx.agents.list() },
+    onAgentDisposed: (listener) => {
+      agentDisposed.add(listener)
+    },
+  })
 
   const server = new WebSocketServer({
     noServer: true,
@@ -279,7 +275,7 @@ export function apply(ctx: Context, config?: Config): void {
             catalog.clearNodeId(replacement.previousNodeId)
             // The previous identity is gone: a hint probe still running for it
             // must neither deliver nor keep a claim alive.
-            lspHints.forgetNode(replacement.previousNodeId)
+            arcanist.forgetNode(replacement.previousNodeId)
             const text = `节点 ${replacement.name} 已替换：node_id ${replacement.previousNodeId} -> ${replacement.nodeId}。请重新确认节点状态与 workspace 列表。`
             for (const agent of ctx.agents.list()) {
               try {
@@ -328,7 +324,7 @@ export function apply(ctx: Context, config?: Config): void {
       catalog,
       search,
       linkFor: (nodeId) => links.get(nodeId),
-      lspHints,
+      hooks: arcanist.hooks,
     }),
   )
 
@@ -349,7 +345,7 @@ export function apply(ctx: Context, config?: Config): void {
     // The deployment decides whether mutations ask for formatting; the model never
     // does, so its tool arguments carry no such switch.
     formatOnWrite,
-    lspHints,
+    hooks: arcanist.hooks,
     lspSchedulerFor: lspSchedulers.for.bind(lspSchedulers),
   }
 
@@ -420,7 +416,7 @@ export function apply(ctx: Context, config?: Config): void {
     installer.remove(String(agent.id))
     // A probe that outlived the agent must not deliver into a later agent that
     // reuses the same id.
-    lspHints.forgetAgent(String(agent.id))
+    for (const listener of agentDisposed) listener(String(agent.id))
   })
 
   ctx.effect(() => {

@@ -13,8 +13,9 @@ import type { Logger } from '@deepseek-ai/cordis'
 import type { LinkRequestOptions } from '#src/link'
 import type { RemoteLink } from '#src/fs-remote'
 import { SigilError } from '#src/errors'
-import { LspConfigHints, type MutationHintInput, type OpenHintInput } from '#src/arcanist/lsp-hints'
+import { LspConfigHints } from '#src/arcanist/lsp-hints'
 import { METHOD_SEARCH_GLOB, METHOD_WORKSPACE_STATUS } from '#src/protocol.gen'
+import type { MutationSucceededEvent, WorkspaceOpenedEvent } from '#src/remote-tool-hooks'
 
 const ROOT = '/home/zero/proj'
 
@@ -90,11 +91,11 @@ function notifier(results: readonly boolean[] = []): {
   return { hints, appended, attempts: () => call }
 }
 
-function openInput(
+function openedEvent(
   link: RemoteLink,
   agentId: string,
   options: { readonly nodeId?: string; readonly workspace?: string; readonly root?: string } = {},
-): OpenHintInput {
+): WorkspaceOpenedEvent {
   return {
     agentId,
     node: 'alpha',
@@ -105,27 +106,36 @@ function openInput(
   }
 }
 
-function mutationInput(
+function mutationEvent(
   link: RemoteLink,
   agentId: string,
   fileName: string,
   workspace = 'proj',
-): MutationHintInput {
-  return { agentId, node: 'alpha', nodeId: 'n1', link, workspace, fileName }
+): MutationSucceededEvent {
+  // Only the last segment of the node's result path picks the file type, so the
+  // helper names the file directly and gives the path that segment came from.
+  return {
+    agentId,
+    node: 'alpha',
+    nodeId: 'n1',
+    link,
+    workspace,
+    resultPath: `${ROOT}/${fileName}`,
+  }
 }
 
 describe('LSP hint delivery', () => {
   it('never repeats a delivered group after close and re-open', async () => {
     const link = new ScriptedLink()
     const { hints, appended } = notifier()
-    hints.opened(openInput(link, 'agent-1'))
+    hints.workspaceOpened(openedEvent(link, 'agent-1'))
     await flush()
     link.globs[0]?.resolve(glob(['Cargo.toml']))
     await flush()
     expect(appended).toHaveLength(1)
 
-    hints.closed('n1', 'proj')
-    hints.opened(openInput(link, 'agent-1'))
+    hints.workspaceClosed('n1', 'proj')
+    hints.workspaceOpened(openedEvent(link, 'agent-1'))
     await flush()
     expect(link.globs).toHaveLength(2)
     link.globs[1]?.resolve(glob(['Cargo.toml']))
@@ -136,17 +146,17 @@ describe('LSP hint delivery', () => {
   it('retries a probe a close interrupted, exactly once', async () => {
     const link = new ScriptedLink()
     const { hints, appended } = notifier()
-    hints.opened(openInput(link, 'agent-1'))
+    hints.workspaceOpened(openedEvent(link, 'agent-1'))
     await flush()
     expect(link.globs).toHaveLength(1)
 
-    hints.closed('n1', 'proj')
+    hints.workspaceClosed('n1', 'proj')
     // The stale probe answers after the close: it must not deliver or consume.
     link.globs[0]?.resolve(glob(['Cargo.toml']))
     await flush()
     expect(appended).toHaveLength(0)
 
-    hints.opened(openInput(link, 'agent-1'))
+    hints.workspaceOpened(openedEvent(link, 'agent-1'))
     await flush()
     expect(link.globs).toHaveLength(2)
     link.globs[1]?.resolve(glob(['Cargo.toml']))
@@ -157,14 +167,14 @@ describe('LSP hint delivery', () => {
   it('shares the group key between open and mutation in either order', async () => {
     const link = new ScriptedLink()
     const { hints, appended } = notifier()
-    hints.opened(openInput(link, 'agent-1'))
+    hints.workspaceOpened(openedEvent(link, 'agent-1'))
     await flush()
     link.globs[0]?.resolve(glob(['Cargo.toml']))
     await flush()
     expect(appended).toHaveLength(1)
 
     // open -> mutation: the Rust group is already delivered.
-    hints.mutated(mutationInput(link, 'agent-1', 'main.rs'))
+    hints.mutationSucceeded(mutationEvent(link, 'agent-1', 'main.rs'))
     await flush()
     link.globs[1]?.resolve(glob(['Cargo.toml']))
     await flush()
@@ -173,13 +183,13 @@ describe('LSP hint delivery', () => {
     // mutation -> open, in a fresh workspace: mutation delivers first, open is silent.
     const other = new ScriptedLink()
     const mutationFirst = notifier()
-    mutationFirst.hints.mutated(mutationInput(other, 'agent-2', 'main.rs', 'other'))
+    mutationFirst.hints.mutationSucceeded(mutationEvent(other, 'agent-2', 'main.rs', 'other'))
     await flush()
     other.globs[0]?.resolve(glob(['Cargo.toml']))
     await flush()
     expect(mutationFirst.appended).toHaveLength(1)
-    mutationFirst.hints.opened(
-      openInput(other, 'agent-2', { workspace: 'other', root: '/home/zero/other' }),
+    mutationFirst.hints.workspaceOpened(
+      openedEvent(other, 'agent-2', { workspace: 'other', root: '/home/zero/other' }),
     )
     await flush()
     other.globs[1]?.resolve(glob(['Cargo.toml']))
@@ -190,8 +200,10 @@ describe('LSP hint delivery', () => {
   it('delivers each group once per workspace and once per agent', async () => {
     const link = new ScriptedLink()
     const { hints, appended } = notifier()
-    hints.opened(openInput(link, 'agent-1'))
-    hints.opened(openInput(link, 'agent-1', { workspace: 'other', root: '/home/zero/other' }))
+    hints.workspaceOpened(openedEvent(link, 'agent-1'))
+    hints.workspaceOpened(
+      openedEvent(link, 'agent-1', { workspace: 'other', root: '/home/zero/other' }),
+    )
     await flush()
     expect(link.globs).toHaveLength(2)
     link.globs[0]?.resolve(glob(['Cargo.toml']))
@@ -200,7 +212,7 @@ describe('LSP hint delivery', () => {
     expect(appended).toHaveLength(2)
 
     // A different agent on the same workspace and group delivers once more.
-    hints.opened(openInput(link, 'agent-2'))
+    hints.workspaceOpened(openedEvent(link, 'agent-2'))
     await flush()
     link.globs[2]?.resolve(glob(['Cargo.toml']))
     await flush()
@@ -212,9 +224,11 @@ describe('LSP hint delivery', () => {
     ])
 
     // Repeating the same scopes delivers nothing.
-    hints.opened(openInput(link, 'agent-1'))
-    hints.opened(openInput(link, 'agent-1', { workspace: 'other', root: '/home/zero/other' }))
-    hints.opened(openInput(link, 'agent-2'))
+    hints.workspaceOpened(openedEvent(link, 'agent-1'))
+    hints.workspaceOpened(
+      openedEvent(link, 'agent-1', { workspace: 'other', root: '/home/zero/other' }),
+    )
+    hints.workspaceOpened(openedEvent(link, 'agent-2'))
     await flush()
     for (const index of [3, 4, 5]) link.globs[index]?.resolve(glob(['Cargo.toml']))
     await flush()
@@ -224,16 +238,16 @@ describe('LSP hint delivery', () => {
   it('invalidates an unopened mutation on close without recreating its scope', async () => {
     const link = new ScriptedLink()
     const { hints, appended } = notifier()
-    hints.mutated(mutationInput(link, 'agent-1', 'main.rs'))
+    hints.mutationSucceeded(mutationEvent(link, 'agent-1', 'main.rs'))
     await flush()
     expect(link.globs).toHaveLength(1)
 
-    hints.closed('n1', 'proj')
+    hints.workspaceClosed('n1', 'proj')
     link.globs[0]?.resolve(glob(['Cargo.toml']))
     await flush()
     expect(appended).toHaveLength(0)
 
-    hints.mutated(mutationInput(link, 'agent-1', 'main.rs'))
+    hints.mutationSucceeded(mutationEvent(link, 'agent-1', 'main.rs'))
     await flush()
     expect(link.globs).toHaveLength(2)
     link.globs[1]?.resolve(glob(['Cargo.toml']))
@@ -244,8 +258,8 @@ describe('LSP hint delivery', () => {
   it('keeps a mutation-only scope alive until concurrent probes finish', async () => {
     const link = new ScriptedLink()
     const { hints, appended } = notifier()
-    hints.mutated(mutationInput(link, 'agent-1', 'main.rs'))
-    hints.mutated(mutationInput(link, 'agent-1', 'main.go'))
+    hints.mutationSucceeded(mutationEvent(link, 'agent-1', 'main.rs'))
+    hints.mutationSucceeded(mutationEvent(link, 'agent-1', 'main.go'))
     await flush()
     expect(link.globs).toHaveLength(2)
 
@@ -262,7 +276,7 @@ describe('LSP hint delivery', () => {
   it('delivers an alternative group once in total', async () => {
     const link = new ScriptedLink()
     const { hints, appended } = notifier()
-    hints.opened(openInput(link, 'agent-1'))
+    hints.workspaceOpened(openedEvent(link, 'agent-1'))
     await flush()
     link.globs[0]?.resolve(glob(['tsconfig.json']))
     await flush()
@@ -270,7 +284,7 @@ describe('LSP hint delivery', () => {
     expect(appended[0]?.text).toContain('typescript-language-server')
     expect(appended[0]?.text).toContain('typescript-native')
 
-    hints.mutated(mutationInput(link, 'agent-1', 'main.tsx'))
+    hints.mutationSucceeded(mutationEvent(link, 'agent-1', 'main.tsx'))
     await flush()
     link.globs[1]?.resolve(glob(['tsconfig.json']))
     await flush()
@@ -280,7 +294,7 @@ describe('LSP hint delivery', () => {
   it('marks every group one append contained', async () => {
     const link = new ScriptedLink()
     const { hints, appended } = notifier()
-    hints.opened(openInput(link, 'agent-1'))
+    hints.workspaceOpened(openedEvent(link, 'agent-1'))
     await flush()
     link.globs[0]?.resolve(glob(['Cargo.toml', 'go.mod']))
     await flush()
@@ -288,11 +302,11 @@ describe('LSP hint delivery', () => {
     expect(appended[0]?.text).toContain('"rust-analyzer"')
     expect(appended[0]?.text).toContain('"gopls"')
 
-    hints.mutated(mutationInput(link, 'agent-1', 'main.rs'))
+    hints.mutationSucceeded(mutationEvent(link, 'agent-1', 'main.rs'))
     await flush()
     link.globs[1]?.resolve(glob(['Cargo.toml', 'go.mod']))
     await flush()
-    hints.mutated(mutationInput(link, 'agent-1', 'main.go'))
+    hints.mutationSucceeded(mutationEvent(link, 'agent-1', 'main.go'))
     await flush()
     link.globs[2]?.resolve(glob(['Cargo.toml', 'go.mod']))
     await flush()
@@ -302,21 +316,21 @@ describe('LSP hint delivery', () => {
   it('consumes nothing when append fails, and delivers on the retry', async () => {
     const link = new ScriptedLink()
     const { hints, appended, attempts } = notifier([false, true])
-    hints.opened(openInput(link, 'agent-1'))
+    hints.workspaceOpened(openedEvent(link, 'agent-1'))
     await flush()
     link.globs[0]?.resolve(glob(['Cargo.toml']))
     await flush()
     expect(attempts()).toBe(1)
     expect(appended).toHaveLength(0)
 
-    hints.opened(openInput(link, 'agent-1'))
+    hints.workspaceOpened(openedEvent(link, 'agent-1'))
     await flush()
     link.globs[1]?.resolve(glob(['Cargo.toml']))
     await flush()
     expect(attempts()).toBe(2)
     expect(appended).toHaveLength(1)
 
-    hints.opened(openInput(link, 'agent-1'))
+    hints.workspaceOpened(openedEvent(link, 'agent-1'))
     await flush()
     link.globs[2]?.resolve(glob(['Cargo.toml']))
     await flush()
@@ -326,14 +340,14 @@ describe('LSP hint delivery', () => {
   it('forgetAgent clears delivery history and invalidates its probes', async () => {
     const link = new ScriptedLink()
     const { hints, appended } = notifier()
-    hints.opened(openInput(link, 'agent-1'))
+    hints.workspaceOpened(openedEvent(link, 'agent-1'))
     await flush()
     link.globs[0]?.resolve(glob(['Cargo.toml']))
     await flush()
     expect(appended).toHaveLength(1)
 
     // A probe still in flight when the agent is forgotten must not deliver.
-    hints.opened(openInput(link, 'agent-1'))
+    hints.workspaceOpened(openedEvent(link, 'agent-1'))
     await flush()
     hints.forgetAgent('agent-1')
     link.globs[1]?.resolve(glob(['Cargo.toml']))
@@ -341,7 +355,7 @@ describe('LSP hint delivery', () => {
     expect(appended).toHaveLength(1)
 
     // The same id starts with a clean history and may be prompted once.
-    hints.opened(openInput(link, 'agent-1'))
+    hints.workspaceOpened(openedEvent(link, 'agent-1'))
     await flush()
     link.globs[2]?.resolve(glob(['Cargo.toml']))
     await flush()
@@ -352,14 +366,14 @@ describe('LSP hint delivery', () => {
     const link = new ScriptedLink()
     const { hints, appended } = notifier()
     const oldId = 'node\u0000old'
-    hints.opened(openInput(link, 'agent-1', { nodeId: oldId }))
+    hints.workspaceOpened(openedEvent(link, 'agent-1', { nodeId: oldId }))
     await flush()
     link.globs[0]?.resolve(glob(['Cargo.toml']))
     await flush()
     expect(appended).toHaveLength(1)
 
     // In flight when the identity is forgotten: no delivery, no history.
-    hints.opened(openInput(link, 'agent-1', { nodeId: oldId }))
+    hints.workspaceOpened(openedEvent(link, 'agent-1', { nodeId: oldId }))
     await flush()
     hints.forgetNode(oldId)
     link.globs[1]?.resolve(glob(['Cargo.toml']))
@@ -367,7 +381,7 @@ describe('LSP hint delivery', () => {
     expect(appended).toHaveLength(1)
 
     // The same identity used again has no delivery history.
-    hints.opened(openInput(link, 'agent-1', { nodeId: oldId }))
+    hints.workspaceOpened(openedEvent(link, 'agent-1', { nodeId: oldId }))
     await flush()
     link.globs[2]?.resolve(glob(['Cargo.toml']))
     await flush()

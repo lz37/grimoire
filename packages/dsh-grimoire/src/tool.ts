@@ -29,7 +29,6 @@
  */
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
-import type { LspHintHooks } from '#src/arcanist/lsp-hints'
 import {
   METHOD_WORKSPACE_CLOSE,
   METHOD_WORKSPACE_LIST,
@@ -42,6 +41,7 @@ import {
 import { fail, isSigilError, SigilError } from '#src/errors'
 import { parseFsPath } from '#src/fs-path'
 import type { SigilLink } from '#src/link'
+import type { RemoteToolHooks } from '#src/remote-tool-hooks'
 import {
   RES_WS_ROOT,
   formatWorkspacePath,
@@ -90,12 +90,12 @@ export interface ResToolDeps {
   /** Live link for a node id, when one is attached. */
   readonly linkFor: (nodeId: string) => SigilLink | undefined
   /**
-   * Arcanist's LSP configuration hints, when this deployment wants them.
+   * Arcanist's hook surface, when this deployment wants configuration hints.
    *
-   * `open` reports what the node registered, and `close` ends the open
-   * generation; both are no-ops for a deployment with `lsp.configHints: false`.
+   * `open` reports the workspace the node registered and `close` ends the open
+   * generation; both are no-ops for a deployment that passes nothing.
    */
-  readonly lspHints?: LspHintHooks
+  readonly hooks?: RemoteToolHooks
 }
 
 /** Internal per-node ordering for catalog-mutating workspace requests. */
@@ -451,9 +451,11 @@ async function changeWorkspace(
     )
     if (action === 'close') {
       deps.catalog.remove(ref.node, ref.name)
-      // A close ends the open generation: a later re-open may hint again, while a
-      // reload (which shares the generation) never repeats one.
-      deps.lspHints?.closed(nodeId, ref.name)
+      // A close ends the open generation: probes still running for it are
+      // invalidated, while every group already appended stays delivered, so a
+      // later re-open does not repeat one, and a reload — which shares the
+      // generation — never repeats one either.
+      deps.hooks?.workspaceClosed(nodeId, ref.name)
     } else {
       deps.catalog.upsert(ref.node, nodeId, info)
     }
@@ -519,7 +521,7 @@ async function openWorkspace(
     // fire-and-forget: the registered workspace is the answer, and a hint that is
     // slow, absent or fails changes nothing about it.
     if (exec.agent !== undefined) {
-      deps.lspHints?.opened({
+      deps.hooks?.workspaceOpened({
         agentId: exec.agent,
         node: parsed.target.node,
         nodeId: resolved.meta.node_id,

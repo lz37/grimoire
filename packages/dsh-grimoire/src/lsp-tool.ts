@@ -215,9 +215,7 @@ function projectDiagnostic(value: unknown, index: number, node: string): LspDiag
   const projectedCode =
     typeof code === 'string' && code.length > 0 ? code : isCount(code) ? code : undefined
   const projectedTags =
-    Array.isArray(tags) && tags.every((tag: unknown) => isCount(tag))
-      ? [...(tags)]
-      : undefined
+    Array.isArray(tags) && tags.every((tag: unknown) => isCount(tag)) ? [...tags] : undefined
   return {
     range: diagnosticRange,
     message,

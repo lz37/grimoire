@@ -36,7 +36,6 @@ import { FsVersion } from '@deepseek-ai/dsh-fs'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import { fail, isSigilError } from '#src/errors'
-import { hintAfterMutation } from '#src/arcanist/lsp-hints'
 import { editFailure } from '#src/fs-errors'
 import { parseFsPath } from '#src/fs-path'
 import {
@@ -56,6 +55,7 @@ import {
   type LspSyncReceipt,
 } from '#src/lsp-tool'
 import { METHOD_FS_EDIT, type FsEditParams } from '#src/protocol.gen'
+import { reportMutation } from '#src/remote-tool-hooks'
 
 /** Model-visible tool name; it replaces the native `edit` in every agent scope. */
 export const EDIT_TOOL_NAME = 'edit'
@@ -275,8 +275,8 @@ export function createEditTool(deps: RemoteMutationDeps): ToolDefinition {
       )
       // Same detached hint as `write`: write and edit share one mutation category,
       // so this pair never doubles the message for one open generation.
-      hintAfterMutation({
-        hints: deps.lspHints,
+      reportMutation({
+        hooks: deps.hooks,
         agentId: exec.agent === undefined ? undefined : String(exec.agent.id),
         node: node.name,
         nodeId: node.nodeId,
