@@ -121,7 +121,7 @@ async function servePlugin(config: Config): Promise<PluginHost> {
 
 /** Start the plugin with one trust list, validated the way the loader would. */
 async function serveTrusted(trusted: Config['trusted']): Promise<PluginHost> {
-  return servePlugin(Config({ trusted } as Config))
+  return servePlugin(Config({ trusted }))
 }
 
 /** A stub context that only records what the plugin registers on it. */
@@ -175,14 +175,22 @@ afterEach(async () => {
 })
 
 describe('plugin configuration', () => {
-  it('fills the protocol heartbeat defaults when the patch omits them', () => {
+  it('fills the protocol heartbeat and aggregate-search defaults', () => {
     // The host validates raw patch data with this schema; `as Config` stands in
     // for the untyped row the loader hands over.
-    expect(Config({} as Config)).toEqual({
+    expect(Config({})).toEqual({
       trusted: [],
       heartbeat: {
         pingIntervalMs: HEARTBEAT_PING_INTERVAL_MS,
         pongTimeoutMs: HEARTBEAT_PONG_TIMEOUT_MS,
+      },
+      search: {
+        maxMachines: 8,
+        fraction: 0.5,
+        maxRootsPerMachine: 4,
+        concurrency: 4,
+        deadlineMs: 30_000,
+        maxResultsPerRoot: 50,
       },
     })
   })
@@ -193,14 +201,20 @@ describe('plugin configuration', () => {
       heartbeat: { pingIntervalMs: 5, pongTimeoutMs: 25 },
     })
     expect(resolved.heartbeat).toEqual({ pingIntervalMs: 5, pongTimeoutMs: 25 })
-    expect(() => Config({ heartbeat: { pingIntervalMs: 0 } } as Config)).toThrow()
+    expect(() => Config({ heartbeat: { pingIntervalMs: 0 } })).toThrow()
+  })
+
+  it('preserves fraction null as the opt-out instead of replacing it with the default', () => {
+    const resolved = Config({ search: { fraction: null } })
+    expect(resolved.search.fraction).toBeNull()
+    expect(Config({ search: { maxMachines: 3 } }).search.fraction).toBe(0.5)
   })
 
   it('requires an alias on every trusted row', () => {
     const { publicKey } = keypair()
     // No default and no fallback to the node's self-reported name: a row without
     // an alias is bad configuration, not a row to complete at runtime.
-    expect(() => Config({ trusted: [{ key: publicKey }] } as Config)).toThrow()
+    expect(() => Config({ trusted: [{ key: publicKey }] })).toThrow()
   })
 
   it('refuses a broken trust list before anything is registered', () => {
@@ -234,7 +248,7 @@ describe('plugin configuration', () => {
       // `apply` gets the row directly, as if a schema had let it through: the
       // plugin must refuse the list itself, before the upgrade route or the
       // `res` tool exists, so nothing is half-served.
-      expect(() => apply(ctx, { trusted, heartbeat }), String(detail)).toThrow(detail)
+      expect(() => apply(ctx, { trusted, heartbeat } as Config), String(detail)).toThrow(detail)
       expect(routes, String(detail)).toEqual([])
       expect(tools, String(detail)).toEqual([])
     }

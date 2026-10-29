@@ -149,6 +149,8 @@ export interface PluginHostOptions {
   readonly agents?: readonly string[]
   /** Global tools composed before the plugin loads, e.g. a local `read`. */
   readonly tools?: readonly ToolDefinition[]
+  /** Optional aggregate-search overrides; Schemastery fills the other defaults. */
+  readonly search?: Partial<Config['search']>
 }
 
 /** Start the plugin against the stand-in registry and a real HTTP server. */
@@ -211,7 +213,7 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
   } as unknown as Context
 
   // `Config` supplies the heartbeat defaults the loader would have applied.
-  apply(ctx, Config({ trusted: options.trusted } as Config))
+  apply(ctx, Config({ trusted: options.trusted, search: options.search } as unknown))
 
   const server = createServer()
   server.on('upgrade', (req, socket, head) => {

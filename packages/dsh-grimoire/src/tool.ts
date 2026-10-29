@@ -52,6 +52,8 @@ import {
   parseWorkspaceStatusPath,
 } from './res-path.js'
 import type { NodeRegistry } from './registry.js'
+import { executeSearchFanout, type SearchFanoutConfig } from './search-fanout.js'
+import type { WorkspaceCatalog } from './workspace-catalog.js'
 
 /** Model-visible tool name. */
 export const RES_TOOL_NAME = 'res'
@@ -74,14 +76,23 @@ export const WORKSPACE_START_HINT =
   'opening registers the root and reads .lsp.json/.mcp.json only: no LSP or MCP process is started here, so every service reports "stopped". Start servers on the node itself; "reload" re-reads the configuration and still starts nothing.'
 
 /** One action the tool exposes. */
-export type ResAction = 'list' | 'status' | 'open' | 'close' | 'reload'
+export type ResAction = 'list' | 'status' | 'open' | 'close' | 'reload' | 'search'
 
 /** Everything the tool reads from its owner. */
 export interface ResToolDeps {
   /** Registry of admitted nodes. */
   readonly registry: NodeRegistry
+  /** Sigil-side workspace mirror used only for scope expansion. */
+  readonly catalog: WorkspaceCatalog
+  /** Bounded fan-out configuration for action search. */
+  readonly search: SearchFanoutConfig
   /** Live link for a node id, when one is attached. */
   readonly linkFor: (nodeId: string) => SigilLink | undefined
+}
+
+/** Internal per-node ordering for catalog-mutating workspace requests. */
+interface ResToolRuntime extends ResToolDeps {
+  serialize<T>(node: string, task: () => Promise<T>): Promise<T>
 }
 
 /**
@@ -167,7 +178,7 @@ function workspaceInfo(raw: unknown, node: string): WorkspaceInfo {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw))
     malformed('a non-object result')
   const { name, path, status, lsp, mcp } = raw as Record<string, unknown>
-  if (typeof name !== 'string' || name.length === 0) malformed('no workspace name')
+  if (typeof name !== 'string' || !isWorkspaceName(name)) malformed('no valid workspace name')
   if (typeof path !== 'string' || path.length === 0) malformed('no workspace path')
   if (status !== 'stopped' && status !== 'running' && status !== 'degraded') {
     malformed('an invalid workspace status')
@@ -300,7 +311,7 @@ function listNodes(deps: ResToolDeps, path: string): JsonValue {
  * @returns the collection result, filtered for the meta selector.
  */
 async function listWorkspaces(
-  deps: ResToolDeps,
+  deps: ResToolRuntime,
   path: string,
   exec: { readonly signal: AbortSignal; readonly agent: string | undefined },
 ): Promise<JsonValue> {
@@ -311,28 +322,32 @@ async function listWorkspaces(
       `list accepts res://ws/<node> or res://ws/<node>/<workspace>/meta, not ${JSON.stringify(path)}`,
     )
   }
-  const workspaces = workspaceList(
-    await requestNode(deps, selector.node, METHOD_WORKSPACE_LIST, {}, exec),
-    selector.node,
-  )
-  if (selector.kind === 'meta') {
-    const info = workspaces.find((workspace) => workspace.name === selector.name)
-    if (info === undefined) {
-      fail('ws_unknown', `node ${selector.node} has no workspace ${selector.name}`)
+  return deps.serialize(selector.node, async () => {
+    const nodeId = resolveNode(deps, selector.node).meta.node_id
+    const workspaces = workspaceList(
+      await requestNode(deps, selector.node, METHOD_WORKSPACE_LIST, {}, exec),
+      selector.node,
+    )
+    deps.catalog.replace(selector.node, nodeId, workspaces)
+    if (selector.kind === 'meta') {
+      const info = workspaces.find((workspace) => workspace.name === selector.name)
+      if (info === undefined) {
+        fail('ws_unknown', `node ${selector.node} has no workspace ${selector.name}`)
+      }
+      return {
+        action: 'list',
+        path,
+        total: 1,
+        workspaces: [jsonWorkspace(selector.node, info)],
+      }
     }
     return {
       action: 'list',
       path,
-      total: 1,
-      workspaces: [jsonWorkspace(selector.node, info)],
+      total: workspaces.length,
+      workspaces: workspaces.map((info) => jsonWorkspace(selector.node, info)),
     }
-  }
-  return {
-    action: 'list',
-    path,
-    total: workspaces.length,
-    workspaces: workspaces.map((info) => jsonWorkspace(selector.node, info)),
-  }
+  })
 }
 
 /** Ping one online node, then report its current metadata. */
@@ -408,7 +423,7 @@ async function statusWorkspace(
  */
 async function changeWorkspace(
   action: 'close' | 'reload',
-  deps: ResToolDeps,
+  deps: ResToolRuntime,
   path: string,
   exec: { readonly signal: AbortSignal; readonly agent: string | undefined },
 ): Promise<JsonValue> {
@@ -420,15 +435,20 @@ async function changeWorkspace(
     )
   }
   const method = action === 'close' ? METHOD_WORKSPACE_CLOSE : METHOD_WORKSPACE_RELOAD
-  const info = workspaceInfo(
-    await requestNode(deps, ref.node, method, { name: ref.name }, exec),
-    ref.node,
-  )
-  return {
-    action,
-    path,
-    workspace: jsonWorkspace(ref.node, info),
-  }
+  return deps.serialize(ref.node, async () => {
+    const nodeId = resolveNode(deps, ref.node).meta.node_id
+    const info = workspaceInfo(
+      await requestNode(deps, ref.node, method, { name: ref.name }, exec),
+      ref.node,
+    )
+    if (action === 'close') deps.catalog.remove(ref.node, ref.name)
+    else deps.catalog.upsert(ref.node, nodeId, info)
+    return {
+      action,
+      path,
+      workspace: jsonWorkspace(ref.node, info),
+    }
+  })
 }
 
 /**
@@ -447,7 +467,7 @@ async function changeWorkspace(
  * @returns the registered workspace, plus the explicit start hint.
  */
 async function openWorkspace(
-  deps: ResToolDeps,
+  deps: ResToolRuntime,
   args: { readonly path: string; readonly name?: string },
   exec: { readonly signal: AbortSignal; readonly agent: string | undefined },
 ): Promise<JsonValue> {
@@ -465,25 +485,29 @@ async function openWorkspace(
       `name must be a workspace name — lowercase letters, digits, ".", "_" and "-" — because it is addressed as res://ws/<node>/<name>, not ${JSON.stringify(args.name)}`,
     )
   }
-  const info = workspaceInfo(
-    await requestNode(
-      deps,
+  return deps.serialize(parsed.target.node, async () => {
+    const nodeId = resolveNode(deps, parsed.target.node).meta.node_id
+    const info = workspaceInfo(
+      await requestNode(
+        deps,
+        parsed.target.node,
+        METHOD_WORKSPACE_OPEN,
+        {
+          path: parsed.target.path,
+          ...(args.name === undefined ? {} : { name: args.name }),
+        },
+        exec,
+      ),
       parsed.target.node,
-      METHOD_WORKSPACE_OPEN,
-      {
-        path: parsed.target.path,
-        ...(args.name === undefined ? {} : { name: args.name }),
-      },
-      exec,
-    ),
-    parsed.target.node,
-  )
-  return {
-    action: 'open',
-    path: args.path,
-    workspace: jsonWorkspace(parsed.target.node, info),
-    start_hint: WORKSPACE_START_HINT,
-  }
+    )
+    deps.catalog.upsert(parsed.target.node, nodeId, info)
+    return {
+      action: 'open',
+      path: args.path,
+      workspace: jsonWorkspace(parsed.target.node, info),
+      start_hint: WORKSPACE_START_HINT,
+    }
+  })
 }
 
 /**
@@ -491,23 +515,72 @@ async function openWorkspace(
  * @param deps - registry and live links.
  */
 export function createResTool(deps: ResToolDeps): ToolDefinition {
+  const queues = new Map<string, Promise<void>>()
+  const runtime: ResToolRuntime = {
+    ...deps,
+    async serialize<T>(node: string, task: () => Promise<T>): Promise<T> {
+      const previous = queues.get(node) ?? Promise.resolve()
+      const run = previous.then(task)
+      const tail = run.then(
+        () => undefined,
+        () => undefined,
+      )
+      queues.set(node, tail)
+      try {
+        return await run
+      } finally {
+        if (queues.get(node) === tail) queues.delete(node)
+      }
+    },
+  }
   return defineTool({
     name: RES_TOOL_NAME,
     description:
-      'Address remote nodes registered with this grimoire link, and the workspaces their nodes hold. action "list" reads the in-memory registry for res://node, res://node/<name-glob> or one node\'s res://node/<name>/meta, or asks one node for res://ws/<node> or res://ws/<node>/<workspace>/meta. action "status" accepts exactly one res://node/<name>/status — a real node.ping, reported only after the node answers — or one res://ws/<node>/<workspace>/status answered by that node. action "open" registers a workspace root given as res://fs/<node>/abs/<absolute-directory> with an optional name, reads its .lsp.json/.mcp.json, and starts no process. action "close" and action "reload" accept exactly one res://ws/<node>/<workspace>. Workspace state is never cached here: every workspace answer, including an empty list, comes from the node. Nothing is executed on the local machine.',
+      'Address remote nodes and workspaces. action "list" reads res://node, res://node/<name-glob>, res://node/<name>/meta, res://ws/<node>, or res://ws/<node>/<workspace>/meta. action "status" pings one node or reads one workspace lifecycle. action "open" registers an absolute workspace root without starting LSP/MCP; action "close" and "reload" accept res://ws/<node>/<workspace>. action "search" fans glob or grep out over an explicit res://fs scope or scope array, with bounded machines, roots, concurrency, and deadline. Workspace answers always come from the node; sigil keeps a name/root mirror only for scope expansion. Nothing executes or searches on the local machine.',
     parameters: {
       action: {
         type: 'string',
         required: true,
-        enum: ['list', 'status', 'open', 'close', 'reload'],
+        enum: ['list', 'status', 'open', 'close', 'reload', 'search'],
         description:
-          "list for the node registry or one node's workspaces; status to ping one node or read one workspace's lifecycle; open to register a workspace root; close or reload one workspace.",
+          "list for the node registry or one node's workspaces; status to ping one node or read one workspace's lifecycle; open to register a workspace root; close or reload one workspace; search to fan out over an explicit scope.",
       },
       path: {
         type: 'string',
-        required: true,
         description:
-          'res://node, res://node/<name-glob>, res://node/<name>/meta, res://ws/<node> or res://ws/<node>/<workspace>/meta for list; res://node/<exact-name>/status or res://ws/<node>/<workspace>/status for status; res://fs/<node>/abs/<absolute-directory> for open; res://ws/<node>/<workspace> for close and reload.',
+          'Required for every action except search: res://node, res://node/<name-glob>, res://node/<name>/meta, res://ws/<node> or res://ws/<node>/<workspace>/meta for list; res://node/<exact-name>/status or res://ws/<node>/<workspace>/status for status; res://fs/<node>/abs/<absolute-directory> for open; res://ws/<node>/<workspace> for close and reload.',
+      },
+      scope: {
+        oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }],
+        description:
+          'search only, required: one res://fs/<node>/ws/<workspace>/<path> or exact abs root, or an array of them. Only node and workspace segments may contain * or ? wildcards.',
+      },
+      pattern: {
+        type: 'string',
+        description: 'search only: the glob pattern or per-line regular expression.',
+      },
+      kind: {
+        type: 'string',
+        enum: ['glob', 'grep'],
+        description: 'search only: search form; defaults to grep.',
+      },
+      mode: {
+        type: 'string',
+        enum: ['matches', 'count'],
+        description:
+          'search only: return merged matches or one count per root; defaults to matches.',
+      },
+      include: {
+        type: 'string',
+        description: 'grep search only: optional root-relative file glob.',
+      },
+      ignore_case: {
+        type: 'boolean',
+        description: 'grep search only: use Unicode simple case folding; defaults to false.',
+      },
+      limit: {
+        type: 'number',
+        description: 'search only: optionally tighten the distinct-machine cap; never raises it.',
       },
       name: {
         type: 'string',
@@ -519,23 +592,44 @@ export function createResTool(deps: ResToolDeps): ToolDefinition {
       schema: { type: 'json' },
       render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
     },
-    isConcurrencySafe: (args) => args.action === 'list',
+    isConcurrencySafe: (args) => args.action === 'list' || args.action === 'search',
     async execute(args, exec) {
       const { path } = args
       const call = {
         signal: exec.signal,
         agent: exec.agent === undefined ? undefined : String(exec.agent.id),
       }
-      if (args.action === 'open') return openWorkspace(deps, args, call)
+      if (args.action === 'search') {
+        if (typeof args.scope !== 'string' && !Array.isArray(args.scope)) {
+          fail('bad_frame', 'search needs scope as a res://fs address or an array of addresses')
+        }
+        if (typeof args.pattern !== 'string') fail('bad_frame', 'search needs a pattern')
+        return executeSearchFanout(
+          runtime,
+          deps.search,
+          {
+            scope: args.scope,
+            pattern: args.pattern,
+            kind: args.kind,
+            mode: args.mode,
+            include: args.include,
+            ignore_case: args.ignore_case,
+            limit: args.limit,
+          },
+          call,
+        )
+      }
+      if (typeof path !== 'string') fail('bad_frame', `${args.action} needs path`)
+      if (args.action === 'open') return openWorkspace(runtime, { path, name: args.name }, call)
       if (args.action === 'close' || args.action === 'reload') {
-        return changeWorkspace(args.action, deps, path, call)
+        return changeWorkspace(args.action, runtime, path, call)
       }
       // The namespace decides the resource family before the action does: a
       // `res://ws` path is never a node query and a `res://node` path is never a
       // workspace query, so neither can be answered by the wrong authority.
       if (path === RES_WS_ROOT || path.startsWith(`${RES_WS_ROOT}/`)) {
         return args.action === 'list'
-          ? listWorkspaces(deps, path, call)
+          ? listWorkspaces(runtime, path, call)
           : statusWorkspace(deps, path, call)
       }
       if (args.action === 'list') return listNodes(deps, path)

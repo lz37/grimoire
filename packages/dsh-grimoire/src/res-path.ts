@@ -71,6 +71,21 @@ export function isNodeName(value: string): boolean {
 }
 
 /**
+ * Whether the value is a legal name glob.
+ *
+ * A glob is the registry name alphabet plus `*` (any run) and `?` (one
+ * character), which is the same alphabet {@link nodeNameMatcher} compiles and
+ * the same one a search scope accepts in its node and workspace segments. A
+ * lone `.` or `..` is never a name, so it is never a glob either.
+ *
+ * @param value - the candidate glob.
+ * @returns whether it can be matched against registry and workspace names.
+ */
+export function isNameGlob(value: string): boolean {
+  return GLOB.test(value) && value !== '.' && value !== '..'
+}
+
+/**
  * Whether the value is a legal workspace name.
  *
  * A workspace name is a resource segment: it appears in `res://ws/<node>/<name>`

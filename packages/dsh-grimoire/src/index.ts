@@ -53,10 +53,12 @@ import { createEditTool } from './edit-tool.js'
 import { createReadTool } from './read-tool.js'
 import { NodeRegistry } from './registry.js'
 import { createGlobTool, createGrepTool } from './search-tool.js'
+import type { SearchFanoutConfig } from './search-fanout.js'
 import { createShellTool } from './shell-tool.js'
 import { createResTool } from './tool.js'
 import { RemoteToolInstaller, type AgentToolTarget } from './tool-install.js'
 import { createWriteTool } from './write-tool.js'
+import { WorkspaceCatalog } from './workspace-catalog.js'
 
 /** Plugin name registered with the Loader. */
 export const name = 'dsh-grimoire'
@@ -89,10 +91,12 @@ export interface Config {
   readonly trusted: TrustedEntry[]
   /** Liveness budget advertised to every node and enforced by every link. */
   readonly heartbeat: HeartbeatConfig
+  /** Cross-node search fan-out and result budgets. */
+  readonly search: SearchFanoutConfig
 }
 
 /** Runtime configuration schema for the sigil plugin. */
-export const Config: z<Config> = z.object({
+export const Config: z<any, Config> = z.object({
   trusted: z
     .array(
       z.object({
@@ -108,6 +112,29 @@ export const Config: z<Config> = z.object({
       pingIntervalMs: z.natural().min(1).default(HEARTBEAT_PING_INTERVAL_MS),
       pongTimeoutMs: z.natural().min(1).default(HEARTBEAT_PONG_TIMEOUT_MS),
     })
+    .default({}),
+  search: z
+    .transform(
+      z.object({
+        maxMachines: z.natural().min(1).default(8),
+        // Schemastery defaults replace both null and undefined. Apply this default
+        // after object validation so the documented null escape hatch survives.
+        fraction: z.union([z.percent(), z.const(null)]),
+        maxRootsPerMachine: z.natural().min(1).default(4),
+        concurrency: z.natural().min(1).default(4),
+        deadlineMs: z.natural().min(1).default(30_000),
+        maxResultsPerRoot: z.natural().min(1).max(1000).default(50),
+      }),
+      (search): SearchFanoutConfig => {
+        // The inner schema has already populated every numeric default. Its patch
+        // input type still marks those fields optional, so name the validated output.
+        const resolved = search as SearchFanoutConfig
+        return {
+          ...resolved,
+          fraction: search.fraction === undefined ? 0.5 : search.fraction,
+        }
+      },
+    )
     .default({}),
 })
 
@@ -128,7 +155,16 @@ export function apply(ctx: Context, config?: Config): void {
     pingIntervalMs: config?.heartbeat.pingIntervalMs ?? HEARTBEAT_PING_INTERVAL_MS,
     pongTimeoutMs: config?.heartbeat.pongTimeoutMs ?? HEARTBEAT_PONG_TIMEOUT_MS,
   }
+  const search: SearchFanoutConfig = {
+    maxMachines: config?.search.maxMachines ?? 8,
+    fraction: config?.search.fraction === undefined ? 0.5 : config.search.fraction,
+    maxRootsPerMachine: config?.search.maxRootsPerMachine ?? 4,
+    concurrency: config?.search.concurrency ?? 4,
+    deadlineMs: config?.search.deadlineMs ?? 30_000,
+    maxResultsPerRoot: config?.search.maxResultsPerRoot ?? 50,
+  }
   const registry = new NodeRegistry()
+  const catalog = new WorkspaceCatalog()
   /** Live links, by node id, for the `status` action. */
   const links = new Map<string, SigilLink>()
   /** Every accepted socket, admitted or still handshaking, for disposal. */
@@ -165,6 +201,7 @@ export function apply(ctx: Context, config?: Config): void {
             return previous
           },
           onIdentityReplaced: (replacement) => {
+            catalog.clearNodeId(replacement.previousNodeId)
             const text = `节点 ${replacement.name} 已替换：node_id ${replacement.previousNodeId} -> ${replacement.nodeId}。请重新确认节点状态与 workspace 列表。`
             for (const agent of ctx.agents.list()) {
               try {
@@ -210,6 +247,8 @@ export function apply(ctx: Context, config?: Config): void {
   ctx.tools.register(
     createResTool({
       registry,
+      catalog,
+      search,
       linkFor: (nodeId) => links.get(nodeId),
     }),
   )

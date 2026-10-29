@@ -41,11 +41,12 @@ import {
   MAX_SEARCH_RESULTS,
   METHOD_SEARCH_GLOB,
   METHOD_SEARCH_GREP,
-  type EntryKind,
   type SearchGlobParams,
   type SearchGrepParams,
 } from './protocol.gen.js'
 import { formatWorkspacePath, isWorkspaceName } from './res-path.js'
+import { validateGlobResult, validateGrepResult } from './search-wire.js'
+export { REASON_INVALID_RESULT } from './search-wire.js'
 
 /** Model-visible tool name; it replaces the native `glob` in every agent scope. */
 export const GLOB_TOOL_NAME = 'glob'
@@ -61,15 +62,6 @@ export const SEARCH_MAX_LIMIT = MAX_SEARCH_RESULTS
 
 /** Relative deadline for one `search.*`, matching the documented search budget. */
 export const SEARCH_DEADLINE_MS = 30_000
-
-/**
- * `data.reason` this side attaches to a node answer that is not a search result.
- *
- * The wire's frozen reason table has no entry for "the answer did not parse":
- * `upstream_error` is already the code for a node fault, and this discriminator
- * is what tells our own shape check apart from a fault the node reported.
- */
-export const REASON_INVALID_RESULT = 'invalid_result'
 
 /**
  * Everything the search tools read from their owner.
@@ -137,11 +129,6 @@ type GrepValue = {
   readonly workspace?: string
   /** The `res://fs` path this call addressed, exactly as the model wrote it. */
   readonly resource: string
-}
-
-/** What kind of entry a path names, validated the way the wire declares it. */
-function isEntryKind(value: unknown): value is EntryKind {
-  return value === 'file' || value === 'directory' || value === 'other'
 }
 
 /**
@@ -236,13 +223,6 @@ function searchFailure(error: unknown, node: string): unknown {
   })
 }
 
-/** An `upstream_error` whose `data.reason` says our own shape check refused it. */
-function invalidResult(method: string, node: string, detail: string): SigilError {
-  return new SigilError('upstream_error', `node ${node} answered ${method} with ${detail}`, {
-    data: { reason: REASON_INVALID_RESULT },
-  })
-}
-
 /**
  * Narrow an opaque node result to the `glob` value this tool declares.
  *
@@ -258,36 +238,12 @@ function invalidResult(method: string, node: string, detail: string): SigilError
  * @throws SigilError `upstream_error` with `data.reason: invalid_result`.
  */
 function globResult(raw: unknown, node: string, resource: string): GlobValue {
-  function malformed(detail: string): never {
-    throw invalidResult(METHOD_SEARCH_GLOB, node, detail)
-  }
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw))
-    malformed('a non-object result')
-  const { path, matches, truncated, workspace } = raw as Record<string, unknown>
-  if (typeof path !== 'string' || path.length === 0) malformed('no path')
-  if (typeof truncated !== 'boolean') malformed('no truncated flag')
-  if (workspace !== undefined && (typeof workspace !== 'string' || !isWorkspaceName(workspace))) {
-    malformed('an invalid workspace')
-  }
-  if (!Array.isArray(matches)) malformed('no matches array')
-  const entries: unknown[] = matches
-  const paths: string[] = []
-  for (const entry of entries) {
-    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
-      malformed('a malformed match')
-    }
-    const { path: matchedPath, kind } = entry as Record<string, unknown>
-    if (typeof matchedPath !== 'string' || matchedPath.length === 0) {
-      malformed('a match without a path')
-    }
-    if (!isEntryKind(kind)) malformed('a match without a kind')
-    paths.push(matchedPath)
-  }
+  const answer = validateGlobResult(raw, node)
   return {
-    root: path,
-    paths,
-    truncated,
-    ...(workspace === undefined ? {} : { workspace }),
+    root: answer.path,
+    paths: answer.matches.map((entry) => entry.path),
+    truncated: answer.truncated,
+    ...(answer.workspace === undefined ? {} : { workspace: answer.workspace }),
     resource,
   }
 }
@@ -302,38 +258,15 @@ function globResult(raw: unknown, node: string, resource: string): GlobValue {
  * @throws SigilError `upstream_error` with `data.reason: invalid_result`.
  */
 function grepResult(raw: unknown, node: string, resource: string): GrepValue {
-  function malformed(detail: string): never {
-    throw invalidResult(METHOD_SEARCH_GREP, node, detail)
-  }
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw))
-    malformed('a non-object result')
-  const { path, matches, truncated, workspace } = raw as Record<string, unknown>
-  if (typeof path !== 'string' || path.length === 0) malformed('no path')
-  if (typeof truncated !== 'boolean') malformed('no truncated flag')
-  if (workspace !== undefined && (typeof workspace !== 'string' || !isWorkspaceName(workspace))) {
-    malformed('an invalid workspace')
-  }
-  if (!Array.isArray(matches)) malformed('no matches array')
-  const entries: unknown[] = matches
-  const validated: GrepLine[] = []
-  for (const entry of entries) {
-    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
-      malformed('a malformed match')
-    }
-    const { path: matchedPath, line, text } = entry as Record<string, unknown>
-    if (typeof matchedPath !== 'string' || matchedPath.length === 0) {
-      malformed('a match without a path')
-    }
-    if (typeof line !== 'number' || !Number.isSafeInteger(line) || line < 1) {
-      malformed('a match without a 1-based line')
-    }
-    if (typeof text !== 'string') malformed('a match without text')
-    validated.push({ path: matchedPath, lineNumber: line, line: text })
-  }
+  const answer = validateGrepResult(raw, node)
   return {
-    matches: validated,
-    truncated,
-    ...(workspace === undefined ? {} : { workspace }),
+    matches: answer.matches.map((entry) => ({
+      path: entry.path,
+      lineNumber: entry.line,
+      line: entry.text,
+    })),
+    truncated: answer.truncated,
+    ...(answer.workspace === undefined ? {} : { workspace: answer.workspace }),
     resource,
   }
 }
