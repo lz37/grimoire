@@ -1,7 +1,7 @@
 /**
  * Where the remote tool surface lives: one registration per Agent scope, over
- * the host's global `read`, `bash`, and `pwsh`, with everything else left
- * exactly as composed.
+ * the host's global `read`, `write`, `edit`, `bash`, `pwsh`, `glob`, and `grep`,
+ * with everything else left exactly as composed.
  *
  * These tests drive the plugin's real `apply` against a registry stand-in that
  * follows dsh's layer rules (own registrations shadow inherited ones; a
@@ -10,9 +10,9 @@
  * live when it loads — plus the fail-closed case where the scoped registration
  * is refused, and both revocations: `agent/disposed` and plugin unload.
  *
- * The surface is one lifecycle, not three: the same installer denies whatever
+ * The surface is one lifecycle, not seven: the same installer denies whatever
  * the deployment composed and registers the whole remote set, so an agent either
- * gets remote read and shell together or keeps none of them.
+ * gets remote read, shell, and search together or keeps none of them.
  */
 import { afterEach, describe, expect, it } from 'vitest'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
@@ -28,7 +28,7 @@ const nodes: FakeNode[] = []
 const EXEC = { signal: new AbortController().signal } as unknown as ToolRunContext
 
 /** The names one agent scope registers remotely, in registry order. */
-const REMOTE_TOOLS = ['bash', 'edit', 'pwsh', 'read', 'write']
+const REMOTE_TOOLS = ['bash', 'edit', 'glob', 'grep', 'pwsh', 'read', 'write']
 
 /** A host-composed tool double: the stand-in for dsh's local `read` and friends. */
 function hostTool(name: string, calls: string[]): ToolDefinition {
@@ -94,8 +94,9 @@ describe('per-Agent read installation', () => {
     const calls: string[] = []
     const local = hostTool('read', calls)
     const localBash = hostTool('bash', calls)
-    const grep = hostTool('grep', calls)
-    const host = await serve({ tools: [local, localBash, grep] })
+    const localGrep = hostTool('grep', calls)
+    const webSearch = hostTool('web_search', calls)
+    const host = await serve({ tools: [local, localBash, localGrep, webSearch] })
     await answerReads(host)
 
     const agent = host.createAgent('agent-1')
@@ -104,12 +105,15 @@ describe('per-Agent read installation', () => {
     const remote = host.tool(agent.id, 'read')
     expect(remote).toBeDefined()
     expect(remote).not.toBe(local)
-    // The shell is replaced by its remote counterpart too.
+    // The shell is replaced by its remote counterpart too, and so is grep: the
+    // search tools are part of the same remote surface, not a second lifecycle.
     expect(host.tool(agent.id, 'bash')).not.toBe(localBash)
+    expect(host.tool(agent.id, 'grep')).not.toBe(localGrep)
     // Every other tool is untouched, and the global definitions are still global.
-    expect(host.tool(agent.id, 'grep')).toBe(grep)
+    expect(host.tool(agent.id, 'web_search')).toBe(webSearch)
     expect(host.registry.global.get('read')).toBe(local)
     expect(host.registry.global.get('bash')).toBe(localBash)
+    expect(host.registry.global.get('grep')).toBe(localGrep)
 
     const value = (await remote?.execute(
       { file_path: 'res://fs/alpha/abs/home/zero/notes.md' },
@@ -149,10 +153,12 @@ describe('per-Agent read installation', () => {
   it('registers nothing globally when no agent exists', async () => {
     const host = await serve({ tools: [hostTool('read', [])] })
     expect(host.registry.global.has('read')).toBe(true)
-    // No shell tool is ever global: without an agent there is nothing to route,
-    // and a global one would be a tool that cannot reach a node.
+    // No shell or search tool is ever global: without an agent there is nothing
+    // to route, and a global one would be a tool that cannot reach a node.
     expect(host.registry.global.has('bash')).toBe(false)
     expect(host.registry.global.has('pwsh')).toBe(false)
+    expect(host.registry.global.has('glob')).toBe(false)
+    expect(host.registry.global.has('grep')).toBe(false)
     expect(host.registry.layers.size).toBe(0)
   })
 
@@ -187,13 +193,16 @@ describe('per-Agent read installation', () => {
 
     expect(() => host.createAgent('agent-1')).toThrow('refused')
 
-    // No remote read, write, edit or shell and no local ones: the agent has none
-    // at all, because a surface that cannot be installed in full is not installed.
+    // No remote read, write, edit, shell, or search and no local ones: the agent
+    // has none at all, because a surface that cannot be installed in full is not
+    // installed.
     expect(host.tool('agent-1', 'read')).toBeUndefined()
     expect(host.tool('agent-1', 'write')).toBeUndefined()
     expect(host.tool('agent-1', 'edit')).toBeUndefined()
     expect(host.tool('agent-1', 'bash')).toBeUndefined()
     expect(host.tool('agent-1', 'pwsh')).toBeUndefined()
+    expect(host.tool('agent-1', 'glob')).toBeUndefined()
+    expect(host.tool('agent-1', 'grep')).toBeUndefined()
     expect(host.registry.restrictionCount('agent-1')).toBe(1)
     expect(
       host.logs.some(
@@ -247,20 +256,28 @@ describe('per-Agent shell installation', () => {
     return node
   }
 
-  it('masks the inherited read and shells in one restriction', async () => {
+  it('masks the inherited read, shells, and search tools in one restriction', async () => {
     const calls: string[] = []
     const localRead = hostTool('read', calls)
     const localBash = hostTool('bash', calls)
     const localPwsh = hostTool('pwsh', calls)
-    const grep = hostTool('grep', calls)
-    const host = await serve({ tools: [localRead, localBash, localPwsh, grep] })
+    const localGlob = hostTool('glob', calls)
+    const localGrep = hostTool('grep', calls)
+    const webFetch = hostTool('web_fetch', calls)
+    const host = await serve({
+      tools: [localRead, localBash, localPwsh, localGlob, localGrep, webFetch],
+    })
     await answerShells(host)
 
     const agent = host.createAgent('agent-1')
 
     expect(host.registry.own(agent.id)).toEqual(REMOTE_TOOLS)
     expect(host.registry.restrictionCount(agent.id)).toBe(1)
-    expect(host.tool(agent.id, 'grep')).toBe(grep)
+    // The search tools are masked and replaced in the same restriction, so no
+    // agent can reach the host's ripgrep over the local filesystem.
+    expect(host.tool(agent.id, 'glob')).not.toBe(localGlob)
+    expect(host.tool(agent.id, 'grep')).not.toBe(localGrep)
+    expect(host.tool(agent.id, 'web_fetch')).toBe(webFetch)
 
     const bash = host.tool(agent.id, 'bash')
     const value = (await bash?.execute(

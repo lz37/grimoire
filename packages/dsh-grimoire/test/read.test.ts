@@ -129,7 +129,15 @@ describe('remote read routing', () => {
       ].join('\n'),
     )
     // The registration is scoped to this agent, not global.
-    expect(host.registry.own(agent)).toEqual(['bash', 'edit', 'pwsh', 'read', 'write'])
+    expect(host.registry.own(agent)).toEqual([
+      'bash',
+      'edit',
+      'glob',
+      'grep',
+      'pwsh',
+      'read',
+      'write',
+    ])
   })
 
   it('forwards the raw selector as a fallback and keeps the requested window', async () => {

@@ -13,10 +13,10 @@ use crate::frame::{
 use crate::keys::ED25519_PREFIX;
 use crate::node::{NODE_NAME_REGEX, NodeStatus};
 use crate::rpc::{
-    EntryKind, METHOD_FS_EDIT, METHOD_FS_READ, METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_NODE_PING,
-    METHOD_SHELL_RUN, METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN,
-    METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS, ReadResolution, ShellKind, WorkspaceStatus,
-    WriteOperation,
+    EntryKind, MAX_SEARCH_RESULTS, METHOD_FS_EDIT, METHOD_FS_READ, METHOD_FS_STAT, METHOD_FS_WRITE,
+    METHOD_NODE_PING, METHOD_SEARCH_GLOB, METHOD_SEARCH_GREP, METHOD_SHELL_RUN,
+    METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, METHOD_WORKSPACE_RELOAD,
+    METHOD_WORKSPACE_STATUS, ReadResolution, ShellKind, WorkspaceStatus, WriteOperation,
 };
 use crate::version::{
     CLOSE_BAD_FRAME, CLOSE_NAME_CONFLICT, CLOSE_OVERLOADED, CLOSE_REPLACED, CLOSE_SHUTDOWN,
@@ -188,6 +188,13 @@ pub fn model() -> Model {
             text_constant("METHOD_WORKSPACE_RELOAD", METHOD_WORKSPACE_RELOAD),
             text_constant("METHOD_WORKSPACE_STATUS", METHOD_WORKSPACE_STATUS),
             text_constant("METHOD_WORKSPACE_LIST", METHOD_WORKSPACE_LIST),
+            text_constant("METHOD_SEARCH_GLOB", METHOD_SEARCH_GLOB),
+            text_constant("METHOD_SEARCH_GREP", METHOD_SEARCH_GREP),
+            TsConst {
+                name: "MAX_SEARCH_RESULTS",
+                doc: Some("Most results one `search.*` call may return."),
+                value: TsConstant::Number(MAX_SEARCH_RESULTS),
+            },
             text_constant("REASON_METHOD_UNKNOWN", REASON_METHOD_UNKNOWN),
             text_constant("REASON_ALREADY_EXISTS", REASON_ALREADY_EXISTS),
             text_constant("REASON_STALE_VERSION", REASON_STALE_VERSION),
@@ -642,6 +649,146 @@ pub fn model() -> Model {
                     TsType::Array(Box::new(TsType::Ref("WorkspaceInfo"))),
                 )],
             },
+            TsObject {
+                name: "SearchGlobParams",
+                doc: Some(
+                    "`search.glob` parameters. `pattern` is a glob over the root-relative path; \
+                     not absolute, no `..`.",
+                ),
+                fields: vec![
+                    documented(
+                        required("path", TsType::String),
+                        "Absolute root directory, or workspace-relative when `workspace` is set.",
+                    ),
+                    documented(
+                        required("pattern", TsType::String),
+                        "Glob over the `/`-separated root-relative path; no `/` matches the \
+                         basename at any depth.",
+                    ),
+                    documented(
+                        optional("workspace", TsType::String),
+                        "Workspace name `path` is relative to; absent keeps `path` absolute.",
+                    ),
+                    documented(
+                        required("max_results", TsType::Number),
+                        "Maximum matches to return; 1 to `MAX_SEARCH_RESULTS`.",
+                    ),
+                ],
+            },
+            TsObject {
+                name: "SearchPathMatch",
+                doc: Some("One entry `search.glob` matched."),
+                fields: vec![
+                    documented(
+                        required("path", TsType::String),
+                        "Target-native absolute path of the entry.",
+                    ),
+                    documented(
+                        required("kind", TsType::Ref("EntryKind")),
+                        "What the entry is; a symlink is `other` and is never followed.",
+                    ),
+                ],
+            },
+            TsObject {
+                name: "SearchGlobResult",
+                doc: Some("`search.glob` result."),
+                fields: vec![
+                    documented(
+                        required("path", TsType::String),
+                        "Canonical target-native root the walk started at.",
+                    ),
+                    documented(
+                        required(
+                            "matches",
+                            TsType::Array(Box::new(TsType::Ref("SearchPathMatch"))),
+                        ),
+                        "Matches ordered by `path`.",
+                    ),
+                    documented(
+                        required("truncated", TsType::Boolean),
+                        "Set when the walk stopped at `max_results`; more entries may match.",
+                    ),
+                    documented(
+                        optional("workspace", TsType::String),
+                        "Workspace the node associated with `path`, when any.",
+                    ),
+                ],
+            },
+            TsObject {
+                name: "SearchGrepParams",
+                doc: Some(
+                    "`search.grep` parameters. `pattern` is a Rust regular expression matched per line.",
+                ),
+                fields: vec![
+                    documented(
+                        required("path", TsType::String),
+                        "Absolute file or directory, or workspace-relative when `workspace` is set.",
+                    ),
+                    documented(
+                        required("pattern", TsType::String),
+                        "Regular expression matched against one line at a time.",
+                    ),
+                    documented(
+                        optional("include", TsType::String),
+                        "Positive root-relative glob selecting files; absent reads every file.",
+                    ),
+                    documented(
+                        optional("workspace", TsType::String),
+                        "Workspace name `path` is relative to; absent keeps `path` absolute.",
+                    ),
+                    documented(
+                        required("max_results", TsType::Number),
+                        "Maximum line matches to return; 1 to `MAX_SEARCH_RESULTS`.",
+                    ),
+                    documented(
+                        optional("ignore_case", TsType::Boolean),
+                        "Match using Unicode simple case folding; absent means case-sensitive.",
+                    ),
+                ],
+            },
+            TsObject {
+                name: "SearchLineMatch",
+                doc: Some("One matching line of one file."),
+                fields: vec![
+                    documented(
+                        required("path", TsType::String),
+                        "Target-native absolute path of the file.",
+                    ),
+                    documented(
+                        required("line", TsType::Number),
+                        "1-based line number in the file.",
+                    ),
+                    documented(
+                        required("text", TsType::String),
+                        "Line text without its terminator, so no trailing `\\r` on a CRLF file.",
+                    ),
+                ],
+            },
+            TsObject {
+                name: "SearchGrepResult",
+                doc: Some("`search.grep` result."),
+                fields: vec![
+                    documented(
+                        required("path", TsType::String),
+                        "Canonical target-native root the search started at.",
+                    ),
+                    documented(
+                        required(
+                            "matches",
+                            TsType::Array(Box::new(TsType::Ref("SearchLineMatch"))),
+                        ),
+                        "Matches ordered by `path`, then by `line`.",
+                    ),
+                    documented(
+                        required("truncated", TsType::Boolean),
+                        "Set when the search stopped at `max_results`; more lines may match.",
+                    ),
+                    documented(
+                        optional("workspace", TsType::String),
+                        "Workspace the node associated with `path`, when any.",
+                    ),
+                ],
+            },
         ],
         unions: vec![
             TsUnion {
@@ -931,10 +1078,11 @@ mod tests {
     use crate::node::{NodeMeta, NodeStatus};
     use crate::nonce::{AuthSignature, NONCE_BYTES, Nonce, SIGNATURE_BYTES};
     use crate::rpc::{
-        FsEditParams, FsEditResult, FsReadLine, FsReadParams, FsReadResult, FsStatParams,
-        FsStatResult, FsWriteParams, FsWriteResult, Precondition, ShellRunParams, ShellRunResult,
-        WorkspaceInfo, WorkspaceListResult, WorkspaceNameParams, WorkspaceOpenParams,
-        WorkspaceService, WorkspaceStatus,
+        EntryKind, FsEditParams, FsEditResult, FsReadLine, FsReadParams, FsReadResult,
+        FsStatParams, FsStatResult, FsWriteParams, FsWriteResult, Precondition, SearchGlobParams,
+        SearchGlobResult, SearchGrepParams, SearchGrepResult, SearchLineMatch, SearchPathMatch,
+        ShellRunParams, ShellRunResult, WorkspaceInfo, WorkspaceListResult, WorkspaceNameParams,
+        WorkspaceOpenParams, WorkspaceService, WorkspaceStatus,
     };
     use crate::version::{
         CLOSE_BAD_FRAME, CLOSE_NAME_CONFLICT, CLOSE_OVERLOADED, CLOSE_REPLACED, CLOSE_SHUTDOWN,
@@ -1239,6 +1387,66 @@ mod tests {
                 "WorkspaceListResult",
                 to_json(WorkspaceListResult {
                     workspaces: vec![workspace_info()],
+                }),
+            ),
+            (
+                "SearchGlobParams",
+                to_json(SearchGlobParams {
+                    path: "/home/dev/proj".to_string(),
+                    pattern: "src/**/*.ts".to_string(),
+                    workspace: Some("proj".to_string()),
+                    max_results: 200,
+                }),
+            ),
+            (
+                "SearchPathMatch",
+                to_json(SearchPathMatch {
+                    path: "/home/dev/proj/src/a.ts".to_string(),
+                    kind: EntryKind::File,
+                }),
+            ),
+            (
+                "SearchGlobResult",
+                to_json(SearchGlobResult {
+                    path: "/home/dev/proj".to_string(),
+                    matches: vec![SearchPathMatch {
+                        path: "/home/dev/proj/src/a.ts".to_string(),
+                        kind: EntryKind::File,
+                    }],
+                    truncated: false,
+                    workspace: Some("proj".to_string()),
+                }),
+            ),
+            (
+                "SearchGrepParams",
+                to_json(SearchGrepParams {
+                    path: "src".to_string(),
+                    pattern: "TODO|FIXME".to_string(),
+                    include: Some("*.[ch]".to_string()),
+                    workspace: Some("proj".to_string()),
+                    max_results: 50,
+                    ignore_case: Some(true),
+                }),
+            ),
+            (
+                "SearchLineMatch",
+                to_json(SearchLineMatch {
+                    path: "/home/dev/proj/src/a.ts".to_string(),
+                    line: 7,
+                    text: "// TODO: drop this".to_string(),
+                }),
+            ),
+            (
+                "SearchGrepResult",
+                to_json(SearchGrepResult {
+                    path: "/home/dev/proj".to_string(),
+                    matches: vec![SearchLineMatch {
+                        path: "/home/dev/proj/src/a.ts".to_string(),
+                        line: 7,
+                        text: "// TODO: drop this".to_string(),
+                    }],
+                    truncated: true,
+                    workspace: None,
                 }),
             ),
         ]

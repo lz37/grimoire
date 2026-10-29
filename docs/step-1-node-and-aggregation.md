@@ -362,7 +362,7 @@ limit = fraction 开启
 - 合并按 `(node, ws, path, line)` 稳定排序；`coverage` 回 `limit` / `machines` / `roots` / `skipped` / `truncated`。
 - `mode: "count"` 只回每根命中数（payload 极小），用于数百节点下先 triage 再取正文。
 - 取消向所有参与的 weaved 广播。
-- weaved 侧 search：有 `rg` 复用，没有则自带实现；命中数达到 `max_results` 立即早停，不遍历完再截断。
+- weaved 侧搜索使用统一的内置遍历/正则实现，不因节点是否安装 `rg` 而改变语义；命中数达到 `max_results` 立即早停，不遍历完再截断。
 - 正则语义、大小写、hidden/ignored、CRLF、二进制、排序必须与单节点一致。
 
 ### 4.4 `res` 工具
@@ -710,6 +710,33 @@ result { "workspaces": [WorkspaceInfo] }
 - `open` / `reload` 只读取配置并列出 server 名称，绝不执行配置中的 `command`、连接 `url` 或启动 LSP/MCP；M2a 的 workspace/service 状态因此都是 `stopped`。`hello.capabilities` 增加 `workspace`。
 - LSP 配置按 `.lsp.json` → `lsp.json` 取第一个存在的文件；MCP 认 `.mcp.json` / `mcp.json`，同时存在报 `upstream_error` + `data.reason: config_invalid`。配置非法时 open 不留下注册，reload 保留旧配置。
 - reload 先完整解析新配置再替换，并用注册代际防止 close/reopen（即使同根）后的旧 reload 覆盖新 workspace。list 按名称排序，空集合是成功结果。
+
+### 8.7 M3a 单节点搜索 RPC
+
+`hello.capabilities` 增加 `search`。单节点工具直接调用以下两个方法；跨节点 `res search` 复用同一 payload，但不在 M3a 范围内。
+
+```json
+search.glob
+params { "path": "src", "pattern": "**/*.ts", "workspace": "proj",
+         "max_results": 50 }
+result { "path": "/home/dev/proj/src",
+         "matches": [{ "path": "/home/dev/proj/src/a.ts", "kind": "file" }],
+         "truncated": false, "workspace": "proj" }
+
+search.grep
+params { "path": "src", "pattern": "TODO|FIXME", "include": "**/*.ts",
+         "workspace": "proj", "max_results": 50, "ignore_case": true }
+result { "path": "/home/dev/proj/src",
+         "matches": [{ "path": "/home/dev/proj/src/a.ts", "line": 8,
+                       "text": "// TODO: tighten this" }],
+         "truncated": false, "workspace": "proj" }
+```
+
+- `path` / `workspace` 与 M2a 相同；glob 根必须是目录，grep 根可以是文件或目录。result.path 是 canonical 根或文件，match.path 是目标机绝对路径。
+- glob pattern 匹配 root-relative `/` 路径，支持 `**`；不含 `/` 时匹配任意深度 basename（`*.rs` 等价 `**/*.rs`）。拒绝空 pattern、绝对 pattern、NUL 与 `..` 段。grep 使用逐行正则，可选 `include` 按同一相对 glob 规则过滤文件，`ignore_case` 缺省 false；非法 glob/regex/include 与不在 `1..=1000` 的 `max_results` 都是 `bad_frame`。
+- 两种搜索默认跳过 hidden/ignored，不跟随 symlink；canonical 根下被 `deny_roots` 排除的子树也跳过。grep 跳过 NUL 或非 UTF-8 二进制，CRLF 的返回 text 不含 CR。
+- 结果按 path、line 稳定排序。达到 `max_results` 立即早停并令 `truncated: true`，不遍历完后才截断；取消传播到遍历，deadline 与既有请求语义相同。
+- `read`/搜索都不自动注册 workspace，也不启动 LSP/MCP。远程 `glob` / `grep` 在每 Agent scope 先遮蔽宿主同名工具再注册；安装失败仍保持遮蔽，不得回退宿主。单节点 `path` 含通配时返回 `scope_invalid`，提示使用后续 `res search`。
 
 ## 9. weaved
 

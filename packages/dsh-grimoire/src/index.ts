@@ -15,14 +15,15 @@
  * from the registry, with the budget this configuration advertises in `welcome`.
  *
  * The surface is deliberately split by plane. `res` is global because it only
- * describes nodes. `read`, `write`, `edit`, `bash`, and `pwsh` are installed per
- * Agent instead: they replace the inherited local read, file mutations, and
- * shell inside each agent scope, so the model's file access and commands go to a
- * `res://fs/<node>/abs/...` path on a node and never to this machine, while every
- * other tool stays exactly as the deployment composed it. The plugin registers no
- * global file or shell tool, and a process with no agents gets no remote surface
- * at all — an agent that cannot be served remotely keeps no read, write, edit, or
- * shell rather than falling back locally.
+ * describes nodes. `read`, `write`, `edit`, `bash`, `pwsh`, `glob`, and `grep`
+ * are installed per Agent instead: they replace the inherited local read, file
+ * mutations, shell, and file search inside each agent scope, so the model's file
+ * access, commands, and searches go to a `res://fs/<node>/...` path on a node and
+ * never to this machine, while every other tool stays exactly as the deployment
+ * composed it. The plugin registers no global file, shell, or search tool, and a
+ * process with no agents gets no remote surface at all — an agent that cannot be
+ * served remotely keeps no read, write, edit, shell, or search rather than
+ * falling back locally.
  *
  * The remote file tools take part in the host's filesystem policy plane without
  * owning a `ctx.fs`: each call resolves an `FsTarget` whose key is the node
@@ -51,6 +52,7 @@ import {
 import { createEditTool } from './edit-tool.js'
 import { createReadTool } from './read-tool.js'
 import { NodeRegistry } from './registry.js'
+import { createGlobTool, createGrepTool } from './search-tool.js'
 import { createShellTool } from './shell-tool.js'
 import { createResTool } from './tool.js'
 import { RemoteToolInstaller, type AgentToolTarget } from './tool-install.js'
@@ -110,7 +112,9 @@ export const Config: z<Config> = z.object({
 })
 
 /**
- * Register the `/sigil` upgrade and the `res` tool.
+ * Register the `/sigil` upgrade and the `res` tool, then install the remote
+ * `read`/`write`/`edit`/`bash`/`pwsh`/`glob`/`grep` surface into every Agent
+ * scope.
  * @param ctx - context owning the web server, the tool registry, and disposal.
  * @param config - validated patch-row config; `trusted` defaults to empty.
  * @throws Error when a trusted row has no alias, an illegal or duplicate alias,
@@ -220,6 +224,8 @@ export function apply(ctx: Context, config?: Config): void {
       createEditTool({ registry, linkFor, ctx }),
       createShellTool('bash', { registry, linkFor }),
       createShellTool('pwsh', { registry, linkFor }),
+      createGlobTool({ registry, linkFor, ctx }),
+      createGrepTool({ registry, linkFor, ctx }),
     ],
   })
 

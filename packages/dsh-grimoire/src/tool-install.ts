@@ -20,7 +20,7 @@
  * - everything succeeds: resolution returns the remote definitions.
  *
  * The one state this module refuses to produce is "remote installation was
- * attempted and a local read, bash, or pwsh is still reachable".
+ * attempted and a local read, shell, or search is still reachable".
  *
  * Every effect is tracked per agent, so `agent/disposed` and plugin unload revoke
  * exactly what was installed, in reverse order. Installation is idempotent by

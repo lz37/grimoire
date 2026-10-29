@@ -320,6 +320,19 @@ export function parseFsWorkdirPath(value: string): FsPathResult {
 }
 
 /**
+ * Parse a search root. A search may root at a workspace itself — the node then
+ * walks the whole workspace — so a bare or trailing-slash workspace address
+ * resolves to the relative path `.`, exactly as a shell working directory does,
+ * while an `abs/` root must still name a concrete path.
+ *
+ * @param value - the `res://fs` root as the model wrote it.
+ * @returns the node, workspace, and root path, or the refusal.
+ */
+export function parseFsSearchPath(value: string): FsPathResult {
+  return parseFsWorkdirPath(value)
+}
+
+/**
  * Address one resolved target the way the model writes it.
  *
  * This is the inverse of {@link parseFsPath} for display only, and it keeps the

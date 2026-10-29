@@ -1,14 +1,16 @@
 //! weaved: node agent for the dsh sigil link.
 //!
 //! Scope: `init`, a connection loop that performs the handshake, answers
-//! `node.ping`, `fs.stat`, `fs.read`, `fs.write`, `fs.edit`, `shell.run` and the
-//! `workspace.*` family against real target paths, and opens a new link when the
-//! old one is lost for a reason worth retrying. Requests run off the socket loop
-//! with a relative deadline and cooperative cancellation; a command streams its
-//! output as `event` frames and is killed with its whole process group when it
-//! is cancelled, times out or loses the link. A workspace is a memory-only
-//! registry entry plus the LSP/MCP names its configuration lists: opening one
-//! starts no service and no LSP/MCP lifecycle exists yet.
+//! `node.ping`, `fs.stat`, `fs.read`, `fs.write`, `fs.edit`, `shell.run`, the
+//! `workspace.*` family and the `search.*` pair against real target paths, and
+//! opens a new link when the old one is lost for a reason worth retrying.
+//! Requests run off the socket loop with a relative deadline and cooperative
+//! cancellation; a command streams its output as `event` frames and is killed
+//! with its whole process group when it is cancelled, times out or loses the
+//! link, and a tree search stops at the same latch instead of walking to the end.
+//! A workspace is a memory-only registry entry plus the LSP/MCP names its
+//! configuration lists: opening one starts no service and no LSP/MCP lifecycle
+//! exists yet.
 
 mod cli;
 mod config;
@@ -19,6 +21,7 @@ mod init;
 mod paths;
 mod reconnect;
 mod run;
+mod search;
 mod session;
 mod shell;
 #[cfg(test)]

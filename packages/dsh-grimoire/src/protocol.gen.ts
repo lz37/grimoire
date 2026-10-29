@@ -48,6 +48,13 @@ export const METHOD_WORKSPACE_STATUS = "workspace.status" as const;
 
 export const METHOD_WORKSPACE_LIST = "workspace.list" as const;
 
+export const METHOD_SEARCH_GLOB = "search.glob" as const;
+
+export const METHOD_SEARCH_GREP = "search.grep" as const;
+
+/** Most results one `search.*` call may return. */
+export const MAX_SEARCH_RESULTS = 1000;
+
 export const REASON_METHOD_UNKNOWN = "method_unknown" as const;
 
 export const REASON_ALREADY_EXISTS = "already_exists" as const;
@@ -377,6 +384,76 @@ export interface WorkspaceNameParams {
 /** `workspace.list` result. */
 export interface WorkspaceListResult {
   workspaces: Array<WorkspaceInfo>;
+}
+
+/** `search.glob` parameters. `pattern` is a glob over the root-relative path; not absolute, no `..`. */
+export interface SearchGlobParams {
+  /** Absolute root directory, or workspace-relative when `workspace` is set. */
+  path: string;
+  /** Glob over the `/`-separated root-relative path; no `/` matches the basename at any depth. */
+  pattern: string;
+  /** Workspace name `path` is relative to; absent keeps `path` absolute. */
+  workspace?: string;
+  /** Maximum matches to return; 1 to `MAX_SEARCH_RESULTS`. */
+  max_results: number;
+}
+
+/** One entry `search.glob` matched. */
+export interface SearchPathMatch {
+  /** Target-native absolute path of the entry. */
+  path: string;
+  /** What the entry is; a symlink is `other` and is never followed. */
+  kind: EntryKind;
+}
+
+/** `search.glob` result. */
+export interface SearchGlobResult {
+  /** Canonical target-native root the walk started at. */
+  path: string;
+  /** Matches ordered by `path`. */
+  matches: Array<SearchPathMatch>;
+  /** Set when the walk stopped at `max_results`; more entries may match. */
+  truncated: boolean;
+  /** Workspace the node associated with `path`, when any. */
+  workspace?: string;
+}
+
+/** `search.grep` parameters. `pattern` is a Rust regular expression matched per line. */
+export interface SearchGrepParams {
+  /** Absolute file or directory, or workspace-relative when `workspace` is set. */
+  path: string;
+  /** Regular expression matched against one line at a time. */
+  pattern: string;
+  /** Positive root-relative glob selecting files; absent reads every file. */
+  include?: string;
+  /** Workspace name `path` is relative to; absent keeps `path` absolute. */
+  workspace?: string;
+  /** Maximum line matches to return; 1 to `MAX_SEARCH_RESULTS`. */
+  max_results: number;
+  /** Match using Unicode simple case folding; absent means case-sensitive. */
+  ignore_case?: boolean;
+}
+
+/** One matching line of one file. */
+export interface SearchLineMatch {
+  /** Target-native absolute path of the file. */
+  path: string;
+  /** 1-based line number in the file. */
+  line: number;
+  /** Line text without its terminator, so no trailing `\r` on a CRLF file. */
+  text: string;
+}
+
+/** `search.grep` result. */
+export interface SearchGrepResult {
+  /** Canonical target-native root the search started at. */
+  path: string;
+  /** Matches ordered by `path`, then by `line`. */
+  matches: Array<SearchLineMatch>;
+  /** Set when the search stopped at `max_results`; more lines may match. */
+  truncated: boolean;
+  /** Workspace the node associated with `path`, when any. */
+  workspace?: string;
 }
 
 /** Stable error identifier; codes are never reused. */

@@ -8,7 +8,13 @@
  * shapes must map to the target's own spelling, not ours.
  */
 import { describe, expect, it } from 'vitest'
-import { formatFsPath, parseFsPath, parseFsReadPath, parsePathSelector } from '../lib/fs-path.js'
+import {
+  formatFsPath,
+  parseFsPath,
+  parseFsReadPath,
+  parseFsSearchPath,
+  parsePathSelector,
+} from '../lib/fs-path.js'
 
 /** Parse one path and fail the test unless it is accepted. */
 function accept(value: string): { node: string; path: string; workspace?: string } {
@@ -149,6 +155,48 @@ describe('res://fs workspace-relative paths', () => {
     expect(refuse('res://fs/a/ws/')).toBe('path_empty')
     expect(refuse('res://fs/a/ws/p')).toBe('path_empty')
     expect(refuse('res://fs/a/ws/p/')).toBe('path_empty')
+  })
+})
+
+describe('res://fs search roots', () => {
+  /** Parse one search root and fail the test unless it is accepted. */
+  function acceptRoot(value: string): { node: string; path: string; workspace?: string } {
+    const parsed = parseFsSearchPath(value)
+    if (!parsed.ok) throw new Error(`expected ${value} to parse: ${parsed.detail}`)
+    return parsed.target
+  }
+
+  it('names a bare workspace address as its own root', () => {
+    // A search is allowed to cover a whole workspace; the node resolves `.`
+    // inside the root it holds.
+    expect(acceptRoot('res://fs/alpha/ws/proj')).toEqual({
+      node: 'alpha',
+      workspace: 'proj',
+      path: '.',
+    })
+    expect(acceptRoot('res://fs/alpha/ws/proj/')).toEqual({
+      node: 'alpha',
+      workspace: 'proj',
+      path: '.',
+    })
+  })
+
+  it('keeps an absolute or workspace subtree exactly as written', () => {
+    expect(acceptRoot('res://fs/alpha/abs/home/zero/src')).toEqual({
+      node: 'alpha',
+      path: '/home/zero/src',
+    })
+    expect(acceptRoot('res://fs/alpha/ws/proj/src')).toEqual({
+      node: 'alpha',
+      workspace: 'proj',
+      path: 'src',
+    })
+  })
+
+  it('refuses an absolute root with no path, as a file path would', () => {
+    const parsed = parseFsSearchPath('res://fs/alpha/abs/')
+    expect(parsed.ok).toBe(false)
+    if (!parsed.ok) expect(parsed.reason).toBe('path_empty')
   })
 })
 

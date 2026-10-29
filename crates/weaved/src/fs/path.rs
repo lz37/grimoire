@@ -144,6 +144,15 @@ impl DenyRoots {
             within(canonical, &resolved).then_some(resolved)
         })
     }
+
+    /// Every configured root in the form [`DenyRoots::denied`] compares against.
+    ///
+    /// A caller that must decide the same question for every entry of a tree walk
+    /// (the `search.*` family) resolves once here and then compares component-wise,
+    /// instead of canonicalizing each root per entry.
+    pub fn resolved(&self) -> Vec<PathBuf> {
+        self.roots.iter().map(|root| resolve_root(root)).collect()
+    }
 }
 
 fn resolve_root(root: &Path) -> PathBuf {

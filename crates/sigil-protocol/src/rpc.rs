@@ -17,8 +17,17 @@
 //! the M1 absolute-path semantics apply unchanged, so an M1 caller's JSON stays
 //! byte-identical.
 //!
-//! These are contract shapes only. This slice declares and validates them; it
-//! does not implement `fs.*`, `shell.run` or `workspace.*` on either side.
+//! M3a adds the `search.*` pair: `search.glob` lists entries whose root-relative
+//! path matches a glob, and `search.grep` reports the lines of matching files
+//! that match a regular expression. Both take the same optional `workspace`
+//! binding as `fs.*`, so an absolute tree and a workspace subtree are searched
+//! through one shape, and both cap their result at
+//! [`MAX_SEARCH_RESULTS`] entries.
+//!
+//! These are contract shapes only: this module declares and validates them.
+//! Weaved answers every method above; whether a given node can is advertised in
+//! `hello.capabilities`, so a payload type existing here is never proof that a
+//! particular node answers it.
 
 use serde::{Deserialize, Serialize};
 
@@ -44,6 +53,18 @@ pub const METHOD_WORKSPACE_RELOAD: &str = "workspace.reload";
 pub const METHOD_WORKSPACE_STATUS: &str = "workspace.status";
 /// List every workspace the node knows.
 pub const METHOD_WORKSPACE_LIST: &str = "workspace.list";
+/// List entries whose root-relative path matches a glob.
+pub const METHOD_SEARCH_GLOB: &str = "search.glob";
+/// Report the lines of matching files that match a regular expression.
+pub const METHOD_SEARCH_GREP: &str = "search.grep";
+
+/// Most results one `search.*` call may return.
+///
+/// A larger `max_results` is a broken request (`bad_frame`), not a clamp: the
+/// caller asked for more than the protocol allows, and silently returning less
+/// would hide that. A search that reaches this many results stops and reports
+/// `truncated`, so `truncated` means "at least `max_results`", not "more".
+pub const MAX_SEARCH_RESULTS: u64 = 1000;
 
 /// What kind of entry a path names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -380,6 +401,98 @@ pub struct WorkspaceListResult {
     pub workspaces: Vec<WorkspaceInfo>,
 }
 
+/// `search.glob` parameters.
+///
+/// `path` is the root the walk starts at: a target-native absolute directory, or
+/// a directory relative to `workspace` when that is set. `pattern` is a glob over
+/// the root-relative path, spelled with `/` separators, so `src/**/*.ts` means
+/// the same thing on every target; a pattern with no `/` at all matches the
+/// basename at any depth, so `*.rs` means the same as `**/*.rs`. A pattern that is
+/// absolute, carries a NUL byte or any `..` segment is a broken request: each of
+/// those is a way to mean something other than "below this root".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchGlobParams {
+    pub path: String,
+    pub pattern: String,
+    /// Workspace `path` is relative to; absent keeps `path` absolute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    /// Maximum matches to return; must be in `1..=`[`MAX_SEARCH_RESULTS`].
+    pub max_results: u64,
+}
+
+/// One entry `search.glob` matched. `path` is the target-native absolute path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchPathMatch {
+    pub path: String,
+    pub kind: EntryKind,
+}
+
+/// `search.glob` result. `path` is the canonical root the walk started at.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchGlobResult {
+    pub path: String,
+    /// Matches ordered by `path`.
+    pub matches: Vec<SearchPathMatch>,
+    /// The walk stopped at `max_results`; more entries may match.
+    pub truncated: bool,
+    /// Workspace the node associated with `path`, when any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+}
+
+/// `search.grep` parameters.
+///
+/// `path` is a target-native absolute file or directory, or one relative to
+/// `workspace` when that is set. `pattern` is a Rust regular expression matched
+/// against one line at a time; an empty pattern or one that does not compile is a
+/// broken request. A file whose bytes are not UTF-8 text, or that contains a NUL
+/// byte, is skipped as binary rather than reported line by line.
+///
+/// `include` narrows which files are read, using the same root-relative glob
+/// rules as [`SearchGlobParams::pattern`]: a positive pattern only, so `*.rs`
+/// means every Rust file at any depth and `crates/*/src` means that shape below
+/// the root. It is a filter, never an escape: it cannot reach outside the root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchGrepParams {
+    pub path: String,
+    pub pattern: String,
+    /// Root-relative glob selecting the files to read; absent reads every file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include: Option<String>,
+    /// Workspace `path` is relative to; absent keeps `path` absolute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    /// Maximum line matches to return; must be in `1..=`[`MAX_SEARCH_RESULTS`].
+    pub max_results: u64,
+    /// Match using Unicode simple case folding; absent means case-sensitive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignore_case: Option<bool>,
+}
+
+/// One matching line of one file. `path` is the target-native absolute path,
+/// `line` is 1-based, and `text` is the line without either terminator, so a
+/// CRLF file's `\r` is not part of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchLineMatch {
+    pub path: String,
+    pub line: u64,
+    pub text: String,
+}
+
+/// `search.grep` result. `path` is the canonical root the walk started at.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchGrepResult {
+    pub path: String,
+    /// Matches ordered by `path`, then by `line`.
+    pub matches: Vec<SearchLineMatch>,
+    /// The search stopped at `max_results`; more lines may match.
+    pub truncated: bool,
+    /// Workspace the node associated with `path`, when any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -403,6 +516,9 @@ mod tests {
         assert_eq!(METHOD_WORKSPACE_RELOAD, "workspace.reload");
         assert_eq!(METHOD_WORKSPACE_STATUS, "workspace.status");
         assert_eq!(METHOD_WORKSPACE_LIST, "workspace.list");
+        assert_eq!(METHOD_SEARCH_GLOB, "search.glob");
+        assert_eq!(METHOD_SEARCH_GREP, "search.grep");
+        assert_eq!(MAX_SEARCH_RESULTS, 1_000);
     }
 
     #[test]
@@ -920,5 +1036,120 @@ mod tests {
         let list: WorkspaceListResult =
             serde_json::from_str(r#"{"workspaces":[]}"#).expect("parses");
         assert!(list.workspaces.is_empty());
+    }
+
+    #[test]
+    fn search_params_carry_the_workspace_budget_and_case_switch() {
+        assert_eq!(
+            to_json(SearchGlobParams {
+                path: "/home/dev/proj".to_string(),
+                pattern: "src/**/*.ts".to_string(),
+                workspace: None,
+                max_results: 200,
+            }),
+            json!({
+                "path": "/home/dev/proj",
+                "pattern": "src/**/*.ts",
+                "max_results": 200,
+            })
+        );
+        assert_eq!(
+            to_json(SearchGrepParams {
+                path: "src".to_string(),
+                pattern: "TODO|FIXME".to_string(),
+                include: Some("*.rs".to_string()),
+                workspace: Some("proj".to_string()),
+                max_results: 50,
+                ignore_case: Some(true),
+            }),
+            json!({
+                "path": "src",
+                "pattern": "TODO|FIXME",
+                "include": "*.rs",
+                "workspace": "proj",
+                "max_results": 50,
+                "ignore_case": true,
+            })
+        );
+        // Absent `ignore_case` means case-sensitive, and an omitted field keeps
+        // the caller's JSON free of a key it never asked for.
+        assert_eq!(
+            to_json(SearchGrepParams {
+                path: "src".to_string(),
+                pattern: "todo".to_string(),
+                include: None,
+                workspace: None,
+                max_results: 50,
+                ignore_case: None,
+            }),
+            json!({ "path": "src", "pattern": "todo", "max_results": 50 })
+        );
+    }
+
+    #[test]
+    fn search_results_are_path_matches_and_line_matches() {
+        assert_eq!(
+            to_json(SearchGlobResult {
+                path: "/home/dev/proj".to_string(),
+                matches: vec![SearchPathMatch {
+                    path: "/home/dev/proj/src/a.ts".to_string(),
+                    kind: EntryKind::File,
+                }],
+                truncated: true,
+                workspace: Some("proj".to_string()),
+            }),
+            json!({
+                "path": "/home/dev/proj",
+                "matches": [{ "path": "/home/dev/proj/src/a.ts", "kind": "file" }],
+                "truncated": true,
+                "workspace": "proj",
+            })
+        );
+        assert_eq!(
+            to_json(SearchGrepResult {
+                path: "/home/dev/proj".to_string(),
+                matches: vec![SearchLineMatch {
+                    path: "/home/dev/proj/src/a.ts".to_string(),
+                    line: 7,
+                    text: "  // TODO: drop this".to_string(),
+                }],
+                truncated: false,
+                workspace: None,
+            }),
+            json!({
+                "path": "/home/dev/proj",
+                "matches": [{
+                    "path": "/home/dev/proj/src/a.ts",
+                    "line": 7,
+                    "text": "  // TODO: drop this",
+                }],
+                "truncated": false,
+            })
+        );
+        // `text` is the line itself: a CRLF file's `\r` is stripped by the node and
+        // never reaches the wire.
+        let line: SearchLineMatch =
+            serde_json::from_str(r#"{"path":"/work/crlf.txt","line":2,"text":"two"}"#)
+                .expect("parses");
+        assert_eq!(line.text, "two");
+        assert_eq!(
+            to_json(line),
+            json!({ "path": "/work/crlf.txt", "line": 2, "text": "two" })
+        );
+    }
+
+    #[test]
+    fn search_params_parse_without_the_optional_keys() {
+        let glob: SearchGlobParams =
+            serde_json::from_str(r#"{"path":"/tmp","pattern":"*.rs","max_results":10}"#)
+                .expect("parses");
+        assert_eq!(glob.workspace, None);
+        assert_eq!(glob.max_results, 10);
+        let grep: SearchGrepParams =
+            serde_json::from_str(r#"{"path":"/tmp","pattern":"x","max_results":10}"#)
+                .expect("parses");
+        assert_eq!(grep.ignore_case, None);
+        assert_eq!(grep.include, None);
+        assert_eq!(grep.workspace, None);
     }
 }

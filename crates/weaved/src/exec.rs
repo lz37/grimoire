@@ -28,15 +28,17 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sigil_protocol::{
     ErrorCode, FsEditParams, FsReadParams, FsStatParams, FsWriteParams, METHOD_FS_EDIT,
-    METHOD_FS_READ, METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_NODE_PING, METHOD_SHELL_RUN,
-    METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, METHOD_WORKSPACE_RELOAD,
-    METHOD_WORKSPACE_STATUS, ProtocolError, REASON_METHOD_UNKNOWN, Request, Response,
-    WeavedToSigil, WorkspaceNameParams, WorkspaceOpenParams,
+    METHOD_FS_READ, METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_NODE_PING, METHOD_SEARCH_GLOB,
+    METHOD_SEARCH_GREP, METHOD_SHELL_RUN, METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST,
+    METHOD_WORKSPACE_OPEN, METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS, ProtocolError,
+    REASON_METHOD_UNKNOWN, Request, Response, WeavedToSigil, WorkspaceNameParams,
+    WorkspaceOpenParams,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
 use crate::fs::{self, DenyRoots};
+use crate::search;
 use crate::session::Surface;
 use crate::shell::{self, Shells};
 use crate::workspace::Registry;
@@ -47,8 +49,9 @@ use crate::workspace::Registry;
 /// not listed. `shell` is listed even on a node with no shell installed: the
 /// capability exists, and `hello.shells` says which shells can actually run.
 /// `workspace` says the `workspace.*` family is answered; it does not promise a
-/// running LSP or MCP service.
-pub const CAPABILITIES: [&str; 3] = ["fs", "shell", "workspace"];
+/// running LSP or MCP service. `search` says `search.glob` and `search.grep` are
+/// answered against a real tree.
+pub const CAPABILITIES: [&str; 4] = ["fs", "search", "shell", "workspace"];
 
 /// The single terminal outcome of one request.
 #[derive(Debug, Clone)]
@@ -120,6 +123,16 @@ impl StopSignal {
                 return;
             }
         }
+    }
+
+    /// True when the signal is already latched.
+    ///
+    /// A blocking worker cannot await [`StopSignal::stopped`], so a traversal asks
+    /// this between entries and between read chunks: a cancel or the caller's
+    /// deadline ends the work instead of running it to completion for an answer
+    /// nobody will read.
+    pub fn is_stopped(&self) -> bool {
+        *self.stop.borrow()
     }
 }
 
@@ -219,6 +232,19 @@ impl Backend for NodeBackend {
                 Arc::clone(&self.deny),
                 Arc::clone(&self.workspaces),
             )),
+            // A search streams no events but needs the stop latch and the relative
+            // deadline: a tree walk cannot be interrupted from `execute`, which has
+            // no way to ask whether the request still matters.
+            METHOD_SEARCH_GLOB => Some(search::glob(
+                task,
+                Arc::clone(&self.deny),
+                Arc::clone(&self.workspaces),
+            )),
+            METHOD_SEARCH_GREP => Some(search::grep(
+                task,
+                Arc::clone(&self.deny),
+                Arc::clone(&self.workspaces),
+            )),
             _ => None,
         }
     }
@@ -239,7 +265,7 @@ impl Backend for NodeBackend {
 /// A `workspace` makes `raw` relative to that registered root; without one the
 /// M1 absolute-path semantics apply unchanged, which is why the string is handed
 /// back untouched rather than validated twice.
-fn routed_path(
+pub(crate) fn routed_path(
     registry: &Registry,
     workspace: &Option<String>,
     raw: &str,
@@ -258,13 +284,17 @@ fn routed_path(
 /// deeper nested workspace. An absolute request is associated with the deepest
 /// registered root that contains the path the operation actually produced, or
 /// with none — association observes, it never registers.
-fn associated(explicit: Option<String>, registry: &Registry, path: &str) -> Option<String> {
+pub(crate) fn associated(
+    explicit: Option<String>,
+    registry: &Registry,
+    path: &str,
+) -> Option<String> {
     explicit.or_else(|| registry.attribute(path))
 }
 
 /// Serialize a result for the wire. A shape that cannot be encoded is a local
 /// bug, and it must not take the link down.
-fn encode<T: serde::Serialize>(result: Result<T, ProtocolError>) -> Terminal {
+pub(crate) fn encode<T: serde::Serialize>(result: Result<T, ProtocolError>) -> Terminal {
     match result {
         Ok(value) => match serde_json::to_value(value) {
             Ok(value) => Terminal::Ok(value),
@@ -353,7 +383,18 @@ impl Dispatcher {
     }
 
     /// Abort every task and forget every slot: a lost link answers nothing.
+    ///
+    /// Each in-flight request is told to stop first. Aborting a task drops its
+    /// future, but work already handed to the blocking pool cannot be aborted, so
+    /// a tree search would otherwise keep walking a tree nobody can receive an
+    /// answer about; the latch is what ends it at its next entry.
     pub fn abort_all(&mut self) {
+        {
+            let slots = lock(&self.slots);
+            for stop in slots.values() {
+                stop.stop();
+            }
+        }
         self.tasks.abort_all();
         lock(&self.slots).clear();
     }
@@ -824,6 +865,71 @@ mod tests {
         dispatcher.spawn(request("a", METHOD_NODE_PING, serde_json::json!({}), 5_000));
         dispatcher.abort_all();
         assert!(dispatcher.cancel("a").is_none());
+        assert!(
+            timeout(Duration::from_millis(300), answers.recv())
+                .await
+                .is_err(),
+            "a lost link answers nothing"
+        );
+    }
+
+    /// A lost link must also end the work behind an in-flight request: the future
+    /// is dropped, but a blocking walk cannot be, so the latch is what stops it.
+    #[tokio::test]
+    async fn aborting_latches_every_in_flight_signal() {
+        struct Capture {
+            seen: Arc<Mutex<Option<StopSignal>>>,
+        }
+
+        impl Backend for Capture {
+            fn execute(&self, _request: &Request) -> Terminal {
+                Terminal::Ok(serde_json::json!({}))
+            }
+
+            fn stream(
+                &self,
+                task: StreamTask,
+            ) -> Option<futures_util::future::BoxFuture<'static, Terminal>> {
+                *self.seen.lock().unwrap() = Some(task.stop.clone());
+                Some(Box::pin(async move {
+                    // A stream that only ends when its latch is set, like a search
+                    // that would otherwise keep walking.
+                    task.stop.stopped().await;
+                    Terminal::Err(cancelled("cancelled"))
+                }))
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(None));
+        let (out, mut answers) = mpsc::channel(4);
+        let mut dispatcher = Dispatcher::new(
+            out,
+            Arc::new(Capture {
+                seen: Arc::clone(&seen),
+            }),
+        );
+        dispatcher.spawn(request(
+            "s",
+            METHOD_SEARCH_GLOB,
+            serde_json::json!({}),
+            30_000,
+        ));
+        let stop = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(stop) = seen.lock().unwrap().clone() {
+                    break stop;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the stream task must start");
+
+        dispatcher.abort_all();
+        assert!(
+            stop.is_stopped(),
+            "a lost link must stop the work behind the request"
+        );
         assert!(
             timeout(Duration::from_millis(300), answers.recv())
                 .await
