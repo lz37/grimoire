@@ -38,6 +38,16 @@ export const METHOD_FS_EDIT = "fs.edit" as const;
 
 export const METHOD_SHELL_RUN = "shell.run" as const;
 
+export const METHOD_WORKSPACE_OPEN = "workspace.open" as const;
+
+export const METHOD_WORKSPACE_CLOSE = "workspace.close" as const;
+
+export const METHOD_WORKSPACE_RELOAD = "workspace.reload" as const;
+
+export const METHOD_WORKSPACE_STATUS = "workspace.status" as const;
+
+export const METHOD_WORKSPACE_LIST = "workspace.list" as const;
+
 export const REASON_METHOD_UNKNOWN = "method_unknown" as const;
 
 export const REASON_ALREADY_EXISTS = "already_exists" as const;
@@ -195,8 +205,10 @@ export interface NodeMeta {
 
 /** `fs.stat` parameters. */
 export interface FsStatParams {
-  /** Target-native absolute path. */
+  /** Absolute path, or workspace-relative when `workspace` is set. */
   path: string;
+  /** Workspace name `path` is relative to; absent keeps `path` absolute. */
+  workspace?: string;
 }
 
 /** `fs.stat` result. */
@@ -209,6 +221,8 @@ export interface FsStatResult {
   /** Opaque observation token for preconditions, not a timestamp. */
   version: string;
   mtime_ms?: number;
+  /** Workspace the node associated with this path, when any. */
+  workspace?: string;
 }
 
 /** `fs.read` parameters. */
@@ -220,6 +234,8 @@ export interface FsReadParams {
   offset: number;
   /** Positive line count. */
   limit: number;
+  /** Workspace name `path` is relative to; absent keeps `path` absolute. */
+  workspace?: string;
 }
 
 /** One numbered line of a file. */
@@ -240,6 +256,8 @@ export interface FsReadResult {
   totalLines: number;
   version: string;
   resolved_as: ReadResolution;
+  /** Workspace the node associated with this path, when any. */
+  workspace?: string;
 }
 
 /** The path must not exist yet. */
@@ -253,12 +271,14 @@ export interface PreconditionVersion {
   version: string;
 }
 
-/** `fs.write` parameters. Contract only; no node answers it yet. */
+/** `fs.write` parameters. The whole file is replaced. */
 export interface FsWriteParams {
   path: string;
   /** Whole new file contents. */
   content: string;
   precondition?: Precondition;
+  /** Workspace name `path` is relative to; absent keeps `path` absolute. */
+  workspace?: string;
 }
 
 /** `fs.write` result. */
@@ -270,15 +290,19 @@ export interface FsWriteResult {
   /** Previous contents; null when the write created the file. */
   before: string | null;
   after: string;
+  /** Workspace the node associated with this path, when any. */
+  workspace?: string;
 }
 
-/** `fs.edit` parameters. Contract only; no node answers it yet. */
+/** `fs.edit` parameters. The whole file is read, edited and written back. */
 export interface FsEditParams {
   path: string;
   old_string: string;
   new_string: string;
   replace_all: boolean;
   precondition?: Precondition;
+  /** Workspace name `path` is relative to; absent keeps `path` absolute. */
+  workspace?: string;
 }
 
 /** `fs.edit` result. */
@@ -291,6 +315,8 @@ export interface FsEditResult {
   before: string;
   /** Whole file after the edit. */
   after: string;
+  /** Workspace the node associated with this path, when any. */
+  workspace?: string;
 }
 
 /** `shell.run` parameters. `workdir` is a required target-native directory. */
@@ -302,6 +328,8 @@ export interface ShellRunParams {
   workdir: string;
   /** Budget for the command itself, in milliseconds. */
   timeout_ms: number;
+  /** Workspace name `workdir` is relative to; absent keeps it absolute. */
+  workspace?: string;
 }
 
 /** `shell.run` result. */
@@ -314,6 +342,41 @@ export interface ShellRunResult {
   /** Set when the node dropped buffered stdout. */
   stdout_lost: boolean;
   stderr_lost: boolean;
+}
+
+/** One LSP or MCP server a workspace manages. */
+export interface WorkspaceService {
+  server: string;
+  status: WorkspaceStatus;
+}
+
+/** One workspace as the node reports it; `open`, `close`, `reload` and `status` answer with it. */
+export interface WorkspaceInfo {
+  /** Unique name; the selector `fs.*` and `shell.run` accept. */
+  name: string;
+  /** Canonical target-native root directory. */
+  path: string;
+  status: WorkspaceStatus;
+  lsp: Array<WorkspaceService>;
+  mcp: Array<WorkspaceService>;
+}
+
+/** `workspace.open` parameters. */
+export interface WorkspaceOpenParams {
+  /** Target-native root directory of the workspace. */
+  path: string;
+  /** Explicit name; absent lets the node derive one from `path`. */
+  name?: string;
+}
+
+/** `workspace.close`, `workspace.reload` and `workspace.status` parameters. */
+export interface WorkspaceNameParams {
+  name: string;
+}
+
+/** `workspace.list` result. */
+export interface WorkspaceListResult {
+  workspaces: Array<WorkspaceInfo>;
 }
 
 /** Stable error identifier; codes are never reused. */
@@ -372,6 +435,12 @@ export type WriteOperation =
 export type ShellKind =
   | "bash"
   | "pwsh";
+
+/** Lifecycle state of one workspace on the node. */
+export type WorkspaceStatus =
+  | "stopped"
+  | "running"
+  | "degraded";
 
 /** A condition a write or edit must satisfy before it is applied. */
 export type Precondition = PreconditionAbsent | PreconditionVersion;

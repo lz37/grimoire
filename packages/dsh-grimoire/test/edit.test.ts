@@ -419,3 +419,77 @@ describe('remote edit failures', () => {
     expect(node.requests).toHaveLength(3)
   })
 })
+
+describe('remote edit inside a workspace', () => {
+  it('sends the workspace with the relative path and keeps the native diff path', async () => {
+    const { host, tool, seen } = await serve()
+    const node = serveNode(host, (request) =>
+      ok(request, {
+        path: '/home/zero/proj/src/doc.md',
+        version: 'v2',
+        replacements: 1,
+        before: 'alpha',
+        after: 'beta',
+        workspace: 'proj',
+      }),
+    )
+    await node.welcome
+
+    const args = {
+      file_path: 'res://fs/alpha/ws/proj/src/doc.md',
+      old_string: 'alpha',
+      new_string: 'beta',
+    }
+    const value = (await tool.execute(args, EXEC)) as Record<string, unknown>
+
+    expect(node.requests[0]?.params).toEqual({
+      path: 'src/doc.md',
+      workspace: 'proj',
+      old_string: 'alpha',
+      new_string: 'beta',
+      replace_all: false,
+    })
+    // The declared value stays the native three fields; the association is what
+    // the node said about the path, not part of the edit result.
+    expect('workspace' in value).toBe(false)
+    expect(value).toEqual({
+      path: '/home/zero/proj/src/doc.md',
+      before: 'alpha',
+      after: 'beta',
+    })
+    // The hunk names the file the node rewrote, never the ws address.
+    const meta = tool.output.presentationMeta?.(args, value as never)
+    expect(JSON.stringify(meta)).toContain('/home/zero/proj/src/doc.md')
+    expect(JSON.stringify(meta)).not.toContain('res://ws/')
+    // Identity is the requested form, so this edit is its own observation.
+    expect(seen[0]?.target.targetKey).toBe('["node-1","ws","proj","src/doc.md"]')
+    expect(seen[0]?.target.displayPath).toBe('res://fs/alpha/ws/proj/src/doc.md')
+  })
+
+  it('refuses a relative path that climbs out before the node hears anything', async () => {
+    const { host, tool } = await serve()
+    const node = serveNode(host, (request) =>
+      ok(request, {
+        path: '/home/zero/x',
+        version: 'v1',
+        replacements: 1,
+        before: 'a',
+        after: 'b',
+      }),
+    )
+    await node.welcome
+
+    for (const file_path of [
+      'res://fs/alpha/ws/proj/../escape.md',
+      'res://fs/alpha/ws/proj//home/zero/x',
+      'res://fs/alpha/ws/proj/C:/work/x',
+      'res://fs/alpha/ws/Proj/x',
+    ]) {
+      await expect(
+        tool.execute({ file_path, old_string: 'a', new_string: 'b' }, EXEC),
+        file_path,
+      ).rejects.toMatchObject({ code: 'path_invalid' })
+    }
+    expect(node.requests).toHaveLength(0)
+  })
+})

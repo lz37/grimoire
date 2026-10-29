@@ -14,6 +14,12 @@
 //! * **The command budget is not the transport budget.** `timeout_ms` kills the
 //!   command and reports what it printed; `request.deadline_ms` is the caller's
 //!   backstop and is answered with the plain `timeout` of the dispatcher.
+//!
+//! `workdir` is a target-native path unless the request names a `workspace`, in
+//! which case it is relative to that registered root. Either way it is resolved
+//! and checked against `deny_roots` before the process starts, and the result
+//! carries no workspace field: the shell result describes the process, not the
+//! association.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -36,6 +42,7 @@ use tokio::task::JoinHandle;
 use crate::config::ShellConfig;
 use crate::exec::{StopSignal, StreamTask, Terminal, cancelled, deadline_error, decode};
 use crate::fs::{self, DenyRoots};
+use crate::workspace::Registry;
 
 /// Bytes of each stream kept for the `shell.run` result.
 pub const MAX_TAIL_BYTES: usize = 1024 * 1024;
@@ -145,11 +152,17 @@ pub fn run(
     task: StreamTask,
     shells: Arc<Shells>,
     deny: Arc<DenyRoots>,
+    workspaces: Arc<Registry>,
 ) -> BoxFuture<'static, Terminal> {
-    Box::pin(async move { start(task, &shells, &deny).await })
+    Box::pin(async move { start(task, &shells, &deny, &workspaces).await })
 }
 
-async fn start(task: StreamTask, shells: &Shells, deny: &DenyRoots) -> Terminal {
+async fn start(
+    task: StreamTask,
+    shells: &Shells,
+    deny: &DenyRoots,
+    workspaces: &Registry,
+) -> Terminal {
     let StreamTask { request, out, stop } = task;
     let params: ShellRunParams = match decode(&request) {
         Ok(params) => params,
@@ -158,7 +171,16 @@ async fn start(task: StreamTask, shells: &Shells, deny: &DenyRoots) -> Terminal 
     let Some(program) = shells.path(params.shell) else {
         return Terminal::Err(unavailable(params.shell, shells));
     };
-    let workdir = match directory(&params.workdir, deny) {
+    // A named workspace makes `workdir` relative to its registered root; the
+    // joined path then goes through exactly the resolution an absolute one does.
+    let workdir = match &params.workspace {
+        Some(name) => match workspaces.resolve(name, &params.workdir) {
+            Ok(path) => fs::path::display(&path),
+            Err(error) => return Terminal::Err(error),
+        },
+        None => params.workdir.clone(),
+    };
+    let workdir = match directory(&workdir, deny) {
         Ok(workdir) => workdir,
         Err(error) => return Terminal::Err(error),
     };

@@ -168,6 +168,16 @@ fn lexical(path: &Path) -> PathBuf {
     out
 }
 
+/// Component-wise containment: `path` is `root` or lies below it.
+///
+/// Neither side is canonicalized here. Callers pass paths they have already
+/// resolved, so the comparison is the target's own: `/work/proj2` is not inside
+/// `/work/proj`, and on Windows the comparison folds ASCII case like the
+/// filesystem does.
+pub(crate) fn contains(root: &Path, path: &Path) -> bool {
+    within(path, root)
+}
+
 /// Component-wise containment: `canonical` is `root` or lies below it.
 fn within(canonical: &Path, root: &Path) -> bool {
     let mut path = canonical.components();

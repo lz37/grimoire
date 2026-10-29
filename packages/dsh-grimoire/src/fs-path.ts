@@ -1,12 +1,23 @@
 /**
- * `res://fs` paths, reduced to the target-native path one node will open.
+ * `res://fs` paths, reduced to the path one node will open.
  *
- * This milestone resolves exactly one form: `res://fs/<node>/abs/<tail>`. The
- * tail is opaque — no percent decoding, no Unicode normalization, no `..`
- * collapsing — because the target filesystem, not this process, decides what a
- * character sequence means. Only two things are refused here: NUL, which is
- * never a legal path on any target, and the Windows `\\?\` long-path prefix,
- * which the frozen contract does not support.
+ * Two forms exist, and the form decides who resolves the path.
+ *
+ * `res://fs/<node>/abs/<tail>` names a target-native absolute path. The tail is
+ * opaque — no percent decoding, no Unicode normalization, no `..` collapsing —
+ * because the target filesystem, not this process, decides what a character
+ * sequence means. Only two things are refused here: NUL, which is never a legal
+ * path on any target, and the Windows `\\?\` long-path prefix, which the frozen
+ * contract does not support.
+ *
+ * `res://fs/<node>/ws/<workspace>/<tail>` names a path relative to one
+ * workspace root the node holds. The tail stays opaque for the same reason, but
+ * here a wrong guess is not merely wrong — it would escape the workspace the
+ * model asked for — so the refusals are the ones a relative path can be checked
+ * against without knowing the target: NUL, an absolute head (`/`, `\`, a drive
+ * letter), and any `..` segment. `.` is left alone: it is a legal relative path
+ * and the node, not this side, decides what it means. The workspace name must be
+ * a resource name, because it also has to parse back out of `res://ws`.
  *
  * The three absolute shapes fall out of one rule: the tail already is the path
  * minus the URI's leading `/`, so a POSIX path gains one leading slash
@@ -22,15 +33,15 @@
  * here are split off — anything else stays part of the literal path, because a
  * guess about an unknown suffix would corrupt a real filename.
  */
-import { isNodeName } from './res-path.js'
+import { isNodeName, isWorkspaceName } from './res-path.js'
 
 /** Root of the target-filesystem namespace. */
 export const RES_FS_ROOT = 'res://fs'
 
-/** The workspace-relative form; resolved in M2, never here. */
+/** The workspace-relative form: the node resolves the tail inside a workspace. */
 export const FS_FORM_WS = 'ws'
 
-/** The only form this milestone resolves. */
+/** The absolute form: the tail is the whole path. */
 export const FS_FORM_ABS = 'abs'
 
 /** Why a `res://fs` path was refused. */
@@ -39,16 +50,27 @@ export type FsPathReason =
   | 'node_missing'
   | 'node_invalid'
   | 'form_missing'
-  | 'form_unsupported'
+  | 'workspace_invalid'
   | 'path_empty'
   | 'path_nul'
+  | 'path_absolute'
+  | 'path_traversal'
   | 'path_long_prefix'
 
 /** One resolved remote file path. */
 export interface FsPathTarget {
   /** Registry name of the node that owns the path. */
   readonly node: string
-  /** Target-native absolute path, exactly as the node should resolve it. */
+  /**
+   * Workspace name the path is relative to, or absent for the absolute form.
+   * It travels as the request's `workspace`, which is what makes `path`
+   * workspace-relative instead of target-native absolute.
+   */
+  readonly workspace?: string
+  /**
+   * Target-native absolute path for the `abs` form, or the workspace-relative
+   * path for the `ws` form, exactly as the model wrote it.
+   */
   readonly path: string
 }
 
@@ -154,19 +176,85 @@ function refuse(reason: FsPathReason, detail: string): FsPathResult {
   return { ok: false, reason, detail }
 }
 
+/** A head that makes a Windows or POSIX path absolute, which a relative tail may not be. */
+const ABSOLUTE_HEAD = /^(?:[/\\]|[A-Za-z]:)/u
+
+/** Any `..` segment climbs out of the workspace, under either separator. */
+const PARENT_SEGMENT = /(?:^|[\\/])\.\.(?:[\\/]|$)/u
+
 /**
- * Parse one `res://fs/<node>/abs/...` path.
- * @param value - the path as the model wrote it, with no selector split off.
- * @returns the node and the target-native path, or the refusal.
+ * Parse one `res://fs/<node>/ws/<workspace>/...` path.
+ *
+ * The workspace name is checked against the same resource alphabet it must
+ * parse back out of, and the tail is refused only for what a relative path can
+ * be refused for without knowing the target: NUL, an absolute head, and a `..`
+ * segment. Everything else — including `.`, doubled separators, spaces, and
+ * CJK — is the node's to interpret inside the workspace it already holds, which
+ * is the point of addressing the workspace instead of a machine path.
+ *
+ * @param node - the node whose workspace this is.
+ * @param after - everything after `ws/`, still URI-spelled.
+ * @returns the node, workspace, and relative path, or the refusal.
  */
-export function parseFsPath(value: string): FsPathResult {
+function parseWorkspaceForm(
+  node: string,
+  after: string,
+  allowWorkspaceRoot: boolean,
+): FsPathResult {
+  const nameEnd = after.indexOf('/')
+  if (nameEnd < 0) {
+    if (allowWorkspaceRoot && isWorkspaceName(after)) {
+      return { ok: true, target: { node, workspace: after, path: '.' } }
+    }
+    return refuse(
+      'path_empty',
+      'ws/ needs a workspace name and a relative path, as in res://fs/<node>/ws/<workspace>/src/a.ts',
+    )
+  }
+  const workspace = after.slice(0, nameEnd)
+  if (!isWorkspaceName(workspace)) {
+    return refuse(
+      'workspace_invalid',
+      `${JSON.stringify(workspace)} is not a workspace name; names are lowercase letters, digits, ".", "_" and "-", with no wildcards or slashes`,
+    )
+  }
+  const tail = after.slice(nameEnd + 1)
+  if (tail.length === 0) {
+    if (allowWorkspaceRoot) return { ok: true, target: { node, workspace, path: '.' } }
+    return refuse(
+      'path_empty',
+      `ws/${workspace}/ needs a relative path after it; use ws/${workspace}/. for the workspace root`,
+    )
+  }
+  if (tail.includes('\0')) return refuse('path_nul', 'a path may not contain a NUL byte')
+  if (ABSOLUTE_HEAD.test(tail)) {
+    return refuse(
+      'path_absolute',
+      `ws/${workspace}/ takes a path relative to the workspace root, not the absolute path ${JSON.stringify(tail)}; use res://fs/<node>/abs/... for an absolute path`,
+    )
+  }
+  if (PARENT_SEGMENT.test(tail)) {
+    return refuse(
+      'path_traversal',
+      `ws/${workspace}/ may not contain a ".." segment: a workspace-relative path stays inside its root, so name the path as the node sees it inside ${workspace}`,
+    )
+  }
+  return { ok: true, target: { node, workspace, path: tail } }
+}
+
+/**
+ * Parse one `res://fs/<node>/abs/...` or `res://fs/<node>/ws/<workspace>/...` path.
+ * @param value - the path as the model wrote it, with no selector split off.
+ * @returns the node and the resolved path, or the refusal.
+ */
+function parseFsPathWithRoot(value: string, allowWorkspaceRoot: boolean): FsPathResult {
   if (value.includes('\0')) return refuse('path_nul', 'a path may not contain a NUL byte')
   if (!value.startsWith(`${RES_FS_ROOT}/`)) {
     return refuse(
       'not_fs',
       value === RES_FS_ROOT
-        ? 'res://fs names the filesystem namespace, not a file; address a file as res://fs/<node>/abs/...'
-        : `only res://fs/<node>/abs/... addresses a remote file, not ${JSON.stringify(value)}`,
+        ? 'res://fs names the filesystem namespace, not a file; address a file as res://fs/<node>/abs/... or res://fs/<node>/ws/<workspace>/...'
+        : `only res://fs addresses a remote file, not ${JSON.stringify(value)}`,
     )
   }
   const rest = value.slice(RES_FS_ROOT.length + 1)
@@ -185,10 +273,7 @@ export function parseFsPath(value: string): FsPathResult {
   const formEnd = after.indexOf('/')
   const form = formEnd < 0 ? after : after.slice(0, formEnd)
   if (form === FS_FORM_WS) {
-    return refuse(
-      'form_unsupported',
-      'res://fs/<node>/ws/... needs a registered workspace, which this milestone does not resolve; use res://fs/<node>/abs/...',
-    )
+    return parseWorkspaceForm(node, formEnd < 0 ? '' : after.slice(formEnd + 1), allowWorkspaceRoot)
   }
   if (form !== FS_FORM_ABS) {
     return refuse(
@@ -221,21 +306,40 @@ export function parseFsPath(value: string): FsPathResult {
   return { ok: true, target: { node, path } }
 }
 
+/** Parse a file target; workspace files require a non-empty relative tail. */
+export function parseFsPath(value: string): FsPathResult {
+  return parseFsPathWithRoot(value, false)
+}
+
+/**
+ * Parse a shell working directory. A bare workspace address, with or without a
+ * trailing slash, names its root and is sent as the relative path `.`.
+ */
+export function parseFsWorkdirPath(value: string): FsPathResult {
+  return parseFsPathWithRoot(value, true)
+}
+
 /**
  * Address one resolved target the way the model writes it.
  *
- * This is the inverse of {@link parseFsPath} for display only: the tail is put
- * back after `abs/` exactly as parsed, so a POSIX path loses and regains one
- * slash, a drive path keeps its letter, and a UNC path regains its second
- * slash. Nothing here decides what the path means — the node does — and a
- * caller never uses the result to address a file, only to name one.
+ * This is the inverse of {@link parseFsPath} for display only, and it keeps the
+ * form it was given: a workspace-relative target stays `ws/<workspace>/...`,
+ * never rewritten into an `abs/` path this side cannot know, and an absolute
+ * target is put back after `abs/` exactly as parsed, so a POSIX path loses and
+ * regains one slash, a drive path keeps its letter, and a UNC path regains its
+ * second slash. Nothing here decides what the path means — the node does — and
+ * a caller never uses the result to address a file, only to name one.
  *
- * @param target - a resolved node and target-native path.
- * @returns the `res://fs/<node>/abs/<tail>` spelling of that target.
+ * @param target - a resolved node and its absolute or workspace-relative path.
+ * @returns the `res://fs` spelling of that target, in the form it was parsed from.
  */
 export function formatFsPath(target: FsPathTarget): string {
+  const base = `${RES_FS_ROOT}/${target.node}`
+  if (target.workspace !== undefined) {
+    return `${base}/${FS_FORM_WS}/${target.workspace}/${target.path}`
+  }
   const tail = target.path.startsWith('/') ? target.path.slice(1) : target.path
-  return `${RES_FS_ROOT}/${target.node}/${FS_FORM_ABS}/${tail}`
+  return `${base}/${FS_FORM_ABS}/${tail}`
 }
 
 /**

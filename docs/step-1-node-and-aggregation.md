@@ -6,9 +6,9 @@
 >
 > **目标契约修订（2026-10-29）**：以下四条是**目标契约**，不是对当前实现的宣称——(1) 节点地址别名必来自 dsh 配置 `trusted[].name`，`hello.name` 不决定路由；(2) 同一别名换 `node_id` 视为身份替换，必须向存活 Agent 通知；(3) `abs/` 与 `ws/` 双路径都合法，`abs/` 按目标机 canonical 路径关联已 open workspace，文件访问不自动注册 workspace；(4) `res://docs` 是 `read` 的内置只读分支，不依赖节点在线。
 >
-> 当前实现为 §13 记载的 M1d：`trusted[].name` 配置别名路由与启动校验、离线别名换 `node_id` 的逐 Agent 静默通知已完成；M2 workspace 与 `ws/` 解析、M3 `res://docs` 内容仍未完成。§13 的历史验收记录保持原样，不按本修订改写。
+> 当前实现为 §13 记载的 M2a：`trusted[].name` 配置别名、离线身份替换通知、workspace open/list/status/reload/close、`ws/` 路径与绝对路径最深 open 根关联已完成；M3 `res://docs` 内容仍未完成。§13 的历史验收记录保持原样，不按本修订改写。
 >
-> **实现参照补充（2026-10-29）**：本轮只细化资源发现、描述有效性、跨节点寻址与 shell 边界这四类契约，同样属于**目标契约**，不改写 §13 的历史验收。工具集合、`res` 的 `action` 判别联合（含 `mcp.*`）、kind-first 地址语法，以及节点 `/meta`（观测 metadata）与 `/status`（真实 ping）的不同含义全部保持不变：不新增 `do`、`describe`、`res read`，不给文件/`bash` 等工具加独立 `node` 参数，也不让 URI 与参数争夺“目标来源”。当前 `res` 仍只注册 `list | status`。
+> **实现参照补充（2026-10-29）**：本轮只细化资源发现、描述有效性、跨节点寻址与 shell 边界这四类契约，同样属于**目标契约**，不改写 §13 的历史验收。工具集合、`res` 的 `action` 判别联合（含 `mcp.*`）、kind-first 地址语法，以及节点 `/meta`（观测 metadata）与 `/status`（真实 ping）的不同含义全部保持不变：不新增 `do`、`describe`、`res read`，不给文件/`bash` 等工具加独立 `node` 参数，也不让 URI 与参数争夺“目标来源”。当前 `res` 注册 `list | status | open | close | reload`；MCP 动作仍属于后续里程碑。
 
 ## 0. 命名
 
@@ -176,7 +176,7 @@ res://docs/...
 
 规则：
 
-- 资源名（node / workspace / server / skill / cmd）限制 `[a-z0-9._-]`；node 段必须等于 §3.1 的配置别名 `trusted[].name`，其余资源的展示信息放 meta。
+- 资源名（node / workspace / server / skill / cmd）限制 `[a-z0-9._-]`；node 段必须等于 §3.1 的配置别名 `trusted[].name`，其余资源的展示信息放 meta。workspace 名还不得是 `.` 或 `..`，避免与路径段混淆。
 - `fs` 下只有两个 form：`ws/` 和 `abs/`。form 之后是**不透明尾段**，解析器不再拆分，也**不做百分号编码**：中文、空格、`[`、`]`、`#`、`?`、`%` 一律原样。`[ ]` 在 Next.js 路由目录里是常态，绝不能编码。
 - `abs/` 之后整体是绝对路径，POSIX 开头的 `/` 省略（`abs/home/zero/x`）；Windows 盘符保留 `C:`、分隔符统一 `/`（`abs/C:/work/proj`）；UNC 用 `abs//nas/share/x`（`abs/` 后紧跟 `//`）。`\\?\` 长路径前缀不支持，报 `path_invalid`。
 - `abs` 按目标节点 OS 解释：Windows 上 `C:` 是盘符，Linux 上只是字面目录名。sigil 不区分，weaved 自己判。
@@ -286,7 +286,7 @@ res { "action": "call",      "path": "res://mcp/dev/proj/git/status", ... }     
 - 目标机原子写（临时文件 + rename）、字节保真（不做 CRLF 转换）、跟随 symlink、case sensitivity 由 weaved 负责。
 - 没有本地 fallback：模型侧的文件操作永不落本机，本机有没有 weaved 都一样。
 - **两套地址各司其职**：模型手里的目标始终是可复制的完整 `res://` 地址；RPC 结果里的 `result.path` 仍是目标机 native/canonical path（§8.5），不反向映射回 `res://`，也不把 `abs/` 自动改写成 `ws/`。展示层的补充说明用 `resource: <本次请求的完整 URI>` 指明对应的资源地址；那是 presentation 说明，不新增或重命名 wire 字段、不改变 observation key，也不让裸 native path 变成另一个可直接传给文件工具的目标。
-- **关联只报告，不扩权**：`read` 只读取文件，并在本次结果的说明里报告关联到的 workspace（若有），不启动 LSP/MCP。示例文案：`workspace: res://ws/dev/proj（按文件路径关联；本次读取不启动 LSP）`；这是说明示例，不新增冻结 JSON 字段，也不通过 `agent.inject()` 把同一调用结果再发一遍，不新增跨调用提示去重状态。
+- **关联只报告，不扩权**：`read` 只读取文件，不启动 LSP/MCP。weaved 在 `fs.read` 结果里用可选 `workspace` 回传关联名（§8.6），`read` 保留该字段，并在本次结果的说明里报告可复制的 workspace 地址（若有）。示例文案：`workspace: res://ws/dev/proj（按文件路径关联；本次读取不启动 LSP）`；不通过 `agent.inject()` 把同一调用结果再发一遍，也不新增跨调用提示去重状态。
 - **成功修改才触发服务动作**：`write`/`edit` 成功且目标关联到已 open 的 workspace 时，按 §5/§6 走原有 fileTypes 匹配、LSP 懒启动、didChange/didSave 与诊断；失败的修改不触发。LSP 不可用或诊断等待失败不撤销已成功的写入。
 - **新文件的关联**：用 canonical 父目录加目标文件名判断归属；父目录不存在仍返回既有文件错误，不隐式 mkdir、不隐式 `open`。没有匹配 workspace 时正常读写，只是不获得项目服务。
 - **docs 分支**：`res://docs/...` 由插件直接返回内置英文文本，不解析 node、不建立连接、不调用 `fs.read`，所以零在线节点也可读，也不产生 `fs/observed`。文件系统特有的 `version` / `resolved_as` 不适用于 docs，不能伪造文件版本去复用 observation。用法：`read { "file_path": "res://docs/weaved/config" }`（仍待 M3 实现）。
@@ -299,7 +299,7 @@ bash  { "command": "...", "workdir": "res://fs/win-box/ws/proj" }
 pwsh  { "command": "...", "workdir": "res://fs/win-box/ws/proj" }
 ```
 
-- `workdir` 必填；解析出 node/workspace/cwd。`workdir` 的绝对形式不要求先 `res open`：按 §3.2 的最深已 open 根判定关联，没有匹配就只是 cwd，不自动注册 workspace，也不自动激活项目环境。
+- `workdir` 必填；解析出 node/workspace/cwd。workspace 根可以写 `res://fs/<node>/ws/<workspace>` 或末尾加 `/`，sigil 将其作为相对路径 `.` 下发；文件工具仍要求非空相对尾段。`workdir` 的绝对形式不要求先 `res open`：按 §3.2 的最深已 open 根判定关联，没有匹配就只是 cwd，不自动注册 workspace，也不自动激活项目环境。
 - **只按 `workdir` 路由，`command` 原样下发**。两个对照：
   - `bash { "command": "pwd", "workdir": "res://fs/dev/ws/proj" }` 在 dev 的 `proj` 目录里运行；另一次同名 workspace 的 `win-box` 调用独立路由，不存在“切换 Agent 驻地”，也没有隐藏的 current workspace（§3.2）。
   - `bash { "command": "cat res://fs/win-box/ws/proj/a.txt", "workdir": "res://fs/dev/ws/proj" }` 的 `command` 不被插件改写：这个字符串原样交给 dev 上的原生 shell，不会触发 win-box 的文件 RPC（通常只是找不到同名文件）。要跨机读就用 `read` 的目标参数；不能把 `res://` 地址当成已挂载到所有 shell 的文件路径。
@@ -477,7 +477,7 @@ res stop <ws>
 
 - **weaved 维护所有本机 MCP**；sigil/Arcanist 本地不允许 stdio MCP，也不允许配置。
 - 启动时 disable 所有 `dsh-mcp-client` 行；检测到本地 MCP 配置时警告并忽略（TBD 是否直接报错）。
-- workspace 配置：只认 `.mcp.json`；`.mcp.json` 与 `mcp.json` 同时存在 → 报错，不合并。
+- workspace 配置认 `.mcp.json` / `mcp.json`；同时存在 → 报错，不合并；只有一个时读取该文件。
 - 默认 open 不启动；`res mcp.start` 手动启动；`res mcp.stop` / `mcp.restart`。
 - 不隐式 spawn：未启动服务上的 `mcp.list`、工具详情与 `call` 一律 `mcp_unavailable`，并提示先 `res mcp.start`；三种状态（配置可发现 / 描述已发现 / 服务可调用）与目录失效规则见 §3.6。idle 回收 TBD。
 - 只支持 tools；resources/prompts TBD。
@@ -603,8 +603,8 @@ lsp.start  lsp.stop  lsp.request
 通用约束：
 
 - 除下面标注的两处外，字段一律 snake_case。
-- 请求里的 `path` 是目标机路径（M1 端到端用 `abs/` 形态）；结果里的 `path` 是 weaved 解析后的规范路径，不做反向 `res://` 映射。
-- 模型可见的目标始终是可复制的完整 `res://` 地址；wire 上的 `path` 与 `result.path` 都是目标机路径。展示层可以用 `resource: <本次请求的完整 URI>` 说明对应的资源地址，但那是 presentation 补充，不是 wire 字段，也不改变 observation key（§4.1）。
+- M1 请求里的 `path` 是目标机绝对路径（端到端用 `abs/` 形态）；M2a 的 workspace-relative 扩展见 §8.6。结果里的 `path` 始终是 weaved 解析后的规范绝对路径，不做反向 `res://` 映射。
+- 模型可见的目标始终是可复制的完整 `res://` 地址；展示层可以用 `resource: <本次请求的完整 URI>` 说明对应的资源地址，但那是 presentation 补充，不是 wire 字段，也不改变 observation key（§4.1）。
 - `version` 是不透明字符串，只用于前置条件回传；sigil 不解析、不比较、不排序。
 - `deadline_ms` 是相对时长；sigil 到期即本地以 `timeout` 结算并发送一次 `cancel`，weaved 独立执行同一期限。
 - 每个 request 只有一个终态帧；本地已结算后的 `event`/`response` 丢弃。
@@ -667,6 +667,49 @@ result { "exit_code": 0, "stdout": "done\n", "stderr": "",
 `shell` 是 `bash | pwsh`，且必须是 `hello.shells` 中 `available` 的项，否则 `shell_unavailable`；`workdir` 必填，不默认继承；`timeout_ms` 是命令自身预算；`exit_code` 为 `null` 时由 `signal` 说明结束信号；`*_lost` 表示该流有缓冲被丢弃。
 
 路径与 workspace：M1 端到端只用 `abs/`；`ws/` 形态要求目标 workspace 已注册，`workspace.open` 仍在 M2，所以本切片不解析 `ws/`，也不假设节点上存在 workspace。§3.2 的双路径与 `abs/` 最深根关联属于 M2 目标契约，不在 M1 的实现范围内。
+
+### 8.6 M2a workspace RPC（已实现）
+
+M2a 给 `fs.stat` / `fs.read` / `fs.write` / `fs.edit` 参数和 `shell.run` 参数增加可选 `workspace`。字段缺省时，M1 payload 逐字不变；字段存在时，`path` / `workdir` 是该 workspace 根下的目标机相对路径，不再按绝对路径解释：
+
+```json
+params { "path": "src/a.ts", "workspace": "proj", "offset": 1, "limit": 20 }
+result { "path": "/home/dev/proj/src/a.ts", "offset": 1,
+         "lines": [], "totalLines": 0, "version": "v1",
+         "resolved_as": "literal", "workspace": "proj" }
+```
+
+- sigil 与 weaved 都拒绝空路径、NUL、绝对路径头和任何 `..` 段；weaved 把相对路径 join 到已注册根后，沿用原有 canonicalize、`deny_roots` 与文件/shell 检查。
+- `fs.stat` / `fs.read` / `fs.write` / `fs.edit` 的 result 增加可选 `workspace`：显式 `ws/` 调用回传该名称；`abs/` 调用按 §3.2 的最深已 open 根关联。`result.path` 始终是 native 绝对路径。`shell.run` result 形状不变。
+- 关联不自动注册 workspace，不改写 observation key，也不把显式 `ws/` 切换成更深的嵌套 workspace。weaved 用与 result 相同的 display-path 表示做关联比较，避免 Windows canonical verbatim 前缀使比较失效。
+
+Workspace 载荷：
+
+```json
+WorkspaceService { "server": "tsgo", "status": "stopped" }
+WorkspaceInfo {
+  "name": "proj", "path": "/home/dev/proj", "status": "stopped",
+  "lsp": [WorkspaceService], "mcp": [WorkspaceService]
+}
+
+workspace.open
+params { "path": "/home/dev/proj", "name": "proj" }
+result WorkspaceInfo
+
+workspace.close | workspace.reload | workspace.status
+params { "name": "proj" }
+result WorkspaceInfo
+
+workspace.list
+params {}
+result { "workspaces": [WorkspaceInfo] }
+```
+
+- `open.name` 可省略，默认 canonical 根的 basename；workspace 名复用资源名字母表，但不得是 `.` / `..`。同名校验 `ws_name_taken`，同一 canonical 根再次注册是 `ws_path_taken`，不是幂等描述；冲突 data 带现有项和两个稳定建议名。
+- 注册表只在 weaved 进程内：连接断开/重连保留，进程重启清空。`close` 删除名称与根注册，之后的显式 `ws/` 调用报 `ws_unknown`；同一文件的 `abs/` 访问仍可继续。
+- `open` / `reload` 只读取配置并列出 server 名称，绝不执行配置中的 `command`、连接 `url` 或启动 LSP/MCP；M2a 的 workspace/service 状态因此都是 `stopped`。`hello.capabilities` 增加 `workspace`。
+- LSP 配置按 `.lsp.json` → `lsp.json` 取第一个存在的文件；MCP 认 `.mcp.json` / `mcp.json`，同时存在报 `upstream_error` + `data.reason: config_invalid`。配置非法时 open 不留下注册，reload 保留旧配置。
+- reload 先完整解析新配置再替换，并用注册代际防止 close/reopen（即使同根）后的旧 reload 覆盖新 workspace。list 按名称排序，空集合是成功结果。
 
 ## 9. weaved
 
@@ -738,9 +781,9 @@ res://docs/weaved/troubleshooting
 | sigil  | `node_degraded`       | 已连接但能力不完整                                                                             |
 | sigil  | `unauthorized`        | 公钥不在信任数组，或签名不通过                                                                 |
 | sigil  | `name_conflict`       | 不同 `node_id` 占用在线节点已用的 name                                                         |
-| sigil  | `ws_unknown`          | workspace 不存在                                                                               |
-| sigil  | `ws_name_taken`       | 同 node 下重名                                                                                 |
-| sigil  | `ws_path_taken`       | 同一 path 已用别的 name 注册                                                                   |
+| weaved | `ws_unknown`          | workspace 不存在                                                                               |
+| weaved | `ws_name_taken`       | 同 node 下重名                                                                                 |
+| weaved | `ws_path_taken`       | 同一 path 已用别的 name 注册                                                                   |
 | sigil  | `target_required`     | shell 缺 workdir                                                                               |
 | sigil  | `scope_invalid`       | scope 语法非法（通配位置不对、`abs` 通配）                                                     |
 | sigil  | `scope_too_broad`     | 展开超出机器数预算                                                                             |
@@ -768,7 +811,7 @@ res://docs/weaved/troubleshooting
 ## 11. 状态与持久化
 
 - v0 全内存：node 连接表、workspace 最近观测状态、MCP/LSP 状态、pending 请求，都不落盘。
-- workspace 的真实生命周期在 weaved；sigil 只是缓存，重连后由 weaved 重新上报。
+- workspace 的真实生命周期在 weaved；sigil 不持久化，M2a 的 list/status 每次实时 RPC，不维护影子注册表。同一 weaved 进程断线/重连保留注册，进程重启后注册清空，显式 `ws/` 调用报 `ws_unknown`。
 - 重启：pending 直接失败；job 一律 `gone`（weaved 重启即丢），不做跨进程续读。
 - 信任数组来自 dsh 配置，不进数据库。
 - 以后确实需要持久化再用 dsh storage domain，不引第三方存储。
@@ -835,6 +878,15 @@ v0 的安全边界只做“机器身份”，不做人类在场验证。
 - 替换发生时，插件对 `ctx.agents.list()` 返回的每个存活 Agent 分别 `inject()` 一条 `source.kind=user` 消息，包含配置别名和新旧 `node_id`，提示重新确认节点状态与 workspace；不调用 `followup`，不主动唤醒 Agent。单个 Agent 注入失败只记日志，不影响其他 Agent 或新节点上线。
 - 已在真实 dsh `0.2.1-rc.2`、两个真实 standard Agent 与 weaved 上验证：在线同 ID 顶替为 `4003` 且无通知，在线异 ID 撞名为 `4007`，离线异 ID 接管后两个 Agent 各收到一次含 `workstation` 与新 ID 的 `next-step` 排队消息，且没有新增 outbound 请求或 running 事件。
 - 未实现：workspace 注册与 `ws/` 解析（M2），`res://docs` 内容（M3）。
+
+### 当前实现：M2a Workspace 与 `ws/` 路径（2026-10-29）
+
+- weaved 持有真实 workspace 注册表：`open` canonicalize 并注册绝对根；同根可改名 reopen，异根同名报 `ws_path_taken` 或 `ws_name_taken`，并返回 `parent_basename` / `basename_hash` 建议。`list` 每次实时返回排序集合，`status` 读取单workspace，`reload` 先完整解析新配置再替换，`close` 删除注册。
+- `.lsp.json` / `.mcp.json` 只解析并报告 server 名称；M2a 的所有 workspace/service 状态均为 `stopped`，配置中的 command/URL 从不执行。非法 open 不留注册，非法 reload 保留旧配置。
+- `res://fs/<node>/ws/<workspace>/<tail>` 已贯通 read/write/edit/bash/pwsh；`abs/` 文件与 workdir 按 weaved 当前 canonical 注册表选择最深 open 根，仅附已注册 workspace 名，不自动注册。workspace 根作为 workdir 时 wire 使用 `.`；文件路径仍拒绝空尾段。close 后显式 `ws/` 报 `ws_unknown`，进程重启后注册清空，同进程重连保留。
+- dsh `res` 已实现 `open/list/status/reload/close` 五个 workspace 动作及 `res://ws` 发现/list/status；open 预算 60 秒，其余动作 10 秒，远程结构化错误 data/cause 保留到工具边界。
+- Rust 测试、插件 265 项测试及 `pnpm check` 全部通过；真实 dsh `0.2.1-rc.2` + standard Agent + weaved 端到端验收通过 67 项断言、19 次工具调用，覆盖 workspace 五动作、ws 读写编辑与 bash、最深 abs 关联、未 open 路径不关联/不注册、close 后 `ws_unknown`，以及配置命令 marker 从未执行。
+- 未实现：LSP/MCP 进程生命周期、搜索与 `res://docs` 内容；它们不属于 M2a 的 stopped 状态边界。
 
 ### M0：通道与资源
 

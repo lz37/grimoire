@@ -424,3 +424,71 @@ describe('remote write failures', () => {
     expect(node.requests[0]?.agent).toBe(agent)
   })
 })
+
+describe('remote write inside a workspace', () => {
+  it('sends the workspace with the relative path and keeps the native card path', async () => {
+    const { host, tool, seen } = await serve()
+    const content = 'alpha\n'
+    const node = serveNode(host, (request) =>
+      ok(request, {
+        path: '/home/zero/proj/src/a.ts',
+        operation: 'updated',
+        version: 'v2',
+        before: 'old\n',
+        after: content,
+        workspace: 'proj',
+      }),
+    )
+    await node.welcome
+
+    const args = { file_path: 'res://fs/alpha/ws/proj/src/a.ts', content }
+    const value = (await tool.execute(args, EXEC)) as Record<string, unknown>
+
+    // The relative path and the workspace name travel as themselves.
+    expect(node.requests[0]?.params).toEqual({ path: 'src/a.ts', workspace: 'proj', content })
+    // The declared value stays the native four fields: the node's association is
+    // presentation, not a second result.
+    expect('workspace' in value).toBe(false)
+    expect(value).toEqual({
+      path: '/home/zero/proj/src/a.ts',
+      operation: 'update',
+      before: 'old\n',
+      after: content,
+    })
+    // The diff card names the file the node touched, never the ws address.
+    const meta = metaOf(tool, args, value)
+    expect(meta).toMatchObject({ path: '/home/zero/proj/src/a.ts' })
+    expect(JSON.stringify(meta)).not.toContain('res://ws/')
+    // Identity is the requested form, so a workspace write cannot satisfy — or be
+    // satisfied by — an absolute read of whatever path it resolved to.
+    expect(seen[0]?.target.targetKey).toBe('["node-1","ws","proj","src/a.ts"]')
+    expect(seen[0]?.target.displayPath).toBe('res://fs/alpha/ws/proj/src/a.ts')
+  })
+
+  it('refuses a relative path that climbs out before the node hears anything', async () => {
+    const { host, tool } = await serve()
+    const node = serveNode(host, (request) =>
+      ok(request, {
+        path: '/home/zero/x',
+        operation: 'created',
+        version: 'v1',
+        before: null,
+        after: 'x',
+      }),
+    )
+    await node.welcome
+
+    for (const file_path of [
+      'res://fs/alpha/ws/proj/../escape.md',
+      'res://fs/alpha/ws/proj//home/zero/x',
+      'res://fs/alpha/ws/proj/C:/work/x',
+      'res://fs/alpha/ws/Proj/x',
+    ]) {
+      await expect(
+        tool.execute({ file_path, content: 'x' }, EXEC),
+        file_path,
+      ).rejects.toMatchObject({ code: 'path_invalid' })
+    }
+    expect(node.requests).toHaveLength(0)
+  })
+})

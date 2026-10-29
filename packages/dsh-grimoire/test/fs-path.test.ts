@@ -8,10 +8,10 @@
  * shapes must map to the target's own spelling, not ours.
  */
 import { describe, expect, it } from 'vitest'
-import { parseFsPath, parseFsReadPath, parsePathSelector } from '../lib/fs-path.js'
+import { formatFsPath, parseFsPath, parseFsReadPath, parsePathSelector } from '../lib/fs-path.js'
 
 /** Parse one path and fail the test unless it is accepted. */
-function accept(value: string): { node: string; path: string } {
+function accept(value: string): { node: string; path: string; workspace?: string } {
   const parsed = parseFsPath(value)
   if (!parsed.ok) throw new Error(`expected ${value} to parse: ${parsed.detail}`)
   return parsed.target
@@ -77,11 +77,103 @@ describe('res://fs absolute paths', () => {
     expect(refuse('res://fs/al?ha/abs/home')).toBe('node_invalid')
   })
 
-  it('resolves only the abs form in this milestone', () => {
-    expect(refuse('res://fs/alpha/ws/proj/src/a.ts')).toBe('form_unsupported')
+  it('keeps the absolute form byte-identical to its pre-workspace behavior', () => {
+    // Nothing about `abs` changes when the ws form arrives: no workspace key is
+    // fabricated, and the tail is still the whole path.
+    expect(accept('res://fs/alpha/abs/home/zero/x')).toEqual({
+      node: 'alpha',
+      path: '/home/zero/x',
+    })
+    expect('workspace' in accept('res://fs/alpha/abs/home/zero/x')).toBe(false)
     expect(refuse('res://fs/alpha/src/a.ts')).toBe('form_missing')
     expect(refuse('res://fs/alpha/abs')).toBe('path_empty')
     expect(refuse('res://fs/alpha/abs/')).toBe('path_empty')
+  })
+})
+
+describe('res://fs workspace-relative paths', () => {
+  it('resolves the ws form to a workspace plus a relative path', () => {
+    expect(accept('res://fs/alpha/ws/proj/src/a.ts')).toEqual({
+      node: 'alpha',
+      workspace: 'proj',
+      path: 'src/a.ts',
+    })
+    // The tail is relative, so nothing here gains a leading slash.
+    expect(accept('res://fs/alpha/ws/proj/a.ts')).toEqual({
+      node: 'alpha',
+      workspace: 'proj',
+      path: 'a.ts',
+    })
+    // `.` is a legal relative path: it names the workspace root itself.
+    expect(accept('res://fs/alpha/ws/proj/.')).toEqual({
+      node: 'alpha',
+      workspace: 'proj',
+      path: '.',
+    })
+  })
+
+  it('keeps a relative tail opaque: no decoding, normalization, or separator rewriting', () => {
+    expect(accept('res://fs/a/ws/p/x//y.ts')).toEqual({
+      node: 'a',
+      workspace: 'p',
+      path: 'x//y.ts',
+    })
+    expect(accept('res://fs/a/ws/p/中文 文件[1]#x?y%20z')).toEqual({
+      node: 'a',
+      workspace: 'p',
+      path: '中文 文件[1]#x?y%20z',
+    })
+    expect(accept('res://fs/a/ws/p/dir./x')).toEqual({ node: 'a', workspace: 'p', path: 'dir./x' })
+  })
+
+  it('refuses what a relative path may not be', () => {
+    expect(refuse('res://fs/a/ws/p/x\0')).toBe('path_nul')
+    expect(refuse('res://fs/a/ws/p//home/x')).toBe('path_absolute')
+    expect(refuse('res://fs/a/ws/p/\\\\nas\\share\\x')).toBe('path_absolute')
+    expect(refuse('res://fs/a/ws/p/C:/work/x')).toBe('path_absolute')
+    expect(refuse('res://fs/a/ws/p/d:/x')).toBe('path_absolute')
+    expect(refuse('res://fs/a/ws/p/x/../y')).toBe('path_traversal')
+    expect(refuse('res://fs/a/ws/p/x/..')).toBe('path_traversal')
+    expect(refuse('res://fs/a/ws/p/..')).toBe('path_traversal')
+    expect(refuse('res://fs/a/ws/p/x\\..\\y')).toBe('path_traversal')
+    // A name that merely contains dots is not traversal.
+    expect(accept('res://fs/a/ws/p/x..y/...z')).toMatchObject({ path: 'x..y/...z' })
+  })
+
+  it('needs a legal workspace name and a path after it', () => {
+    expect(refuse('res://fs/a/ws/Proj/x')).toBe('workspace_invalid')
+    expect(refuse('res://fs/a/ws/pro j/x')).toBe('workspace_invalid')
+    expect(refuse('res://fs/a/ws/*/x')).toBe('workspace_invalid')
+    expect(refuse('res://fs/a/ws//x')).toBe('workspace_invalid')
+    expect(refuse('res://fs/a/ws')).toBe('path_empty')
+    expect(refuse('res://fs/a/ws/')).toBe('path_empty')
+    expect(refuse('res://fs/a/ws/p')).toBe('path_empty')
+    expect(refuse('res://fs/a/ws/p/')).toBe('path_empty')
+  })
+})
+
+describe('res://fs display', () => {
+  it('formats each target in the form it was parsed from', () => {
+    expect(formatFsPath({ node: 'a', path: '/home/x' })).toBe('res://fs/a/abs/home/x')
+    expect(formatFsPath({ node: 'win', path: 'C:/work/x' })).toBe('res://fs/win/abs/C:/work/x')
+    expect(formatFsPath({ node: 'nas', path: '//share/x' })).toBe('res://fs/nas/abs//share/x')
+    // A ws target is never rewritten into an abs path this side cannot know.
+    expect(formatFsPath({ node: 'a', workspace: 'p', path: 'src/x.ts' })).toBe(
+      'res://fs/a/ws/p/src/x.ts',
+    )
+    expect(formatFsPath({ node: 'a', workspace: 'p', path: '.' })).toBe('res://fs/a/ws/p/.')
+  })
+
+  it('round-trips every accepted form', () => {
+    for (const value of [
+      'res://fs/a/abs/home/x',
+      'res://fs/win/abs/C:/work/x',
+      'res://fs/nas/abs//share/x',
+      'res://fs/a/ws/p/src/x.ts',
+      'res://fs/a/ws/p/x//y',
+    ]) {
+      expect(formatFsPath(accept(value)), value).toBe(value)
+    }
   })
 })
 
@@ -132,10 +224,23 @@ describe('line selectors', () => {
     })
   })
 
+  it('combines the selector with the workspace-relative parse', () => {
+    // Same fallback semantics in the ws form: the relative path is the literal
+    // candidate and the suffix is only the second one.
+    expect(parseFsReadPath('res://fs/alpha/ws/proj/src/x.ts:120-180')).toEqual({
+      ok: true,
+      target: { node: 'alpha', workspace: 'proj', path: 'src/x.ts', selector: ':120-180' },
+    })
+    expect(parseFsReadPath('res://fs/alpha/ws/proj/src/x.ts')).toEqual({
+      ok: true,
+      target: { node: 'alpha', workspace: 'proj', path: 'src/x.ts' },
+    })
+  })
+
   it('refuses a bad path even when a selector is well formed', () => {
-    expect(parseFsReadPath('res://fs/alpha/ws/proj/x.ts:10-20')).toMatchObject({
+    expect(parseFsReadPath('res://fs/alpha/ws/proj/../x.ts:10-20')).toMatchObject({
       ok: false,
-      reason: 'form_unsupported',
+      reason: 'path_traversal',
     })
     expect(parseFsReadPath('/home/x.ts:10-20')).toMatchObject({ ok: false, reason: 'not_fs' })
     expect(parseFsReadPath('res://fs/a/abs/x\0:10-20')).toMatchObject({

@@ -317,15 +317,22 @@ describe('remote read failures', () => {
     expect(node.requests).toHaveLength(0)
   })
 
-  it('refuses the workspace form it does not resolve yet', async () => {
+  it('reports a workspace the node no longer holds as ws_unknown', async () => {
     const { host, tool } = await serve()
-    const node = serveNode(host, (request) => ok(request, {}))
+    const node = serveNode(host, (request) => err(request, 'ws_unknown', 'no workspace named proj'))
     await node.welcome
 
+    // A closed workspace is gone as far as the node is concerned; this side has
+    // no cache of its own to fall back to, so the node's code is what the model sees.
     await expect(
       tool.execute({ file_path: 'res://fs/alpha/ws/proj/src/a.ts' }, EXEC),
-    ).rejects.toMatchObject({ code: 'path_invalid' })
-    expect(node.requests).toHaveLength(0)
+    ).rejects.toMatchObject({ code: 'ws_unknown' })
+    expect(node.requests[0]?.params).toEqual({
+      path: 'src/a.ts',
+      workspace: 'proj',
+      offset: 1,
+      limit: 2000,
+    })
   })
 
   it('reports an unknown node instead of reading anything', async () => {
@@ -506,5 +513,175 @@ describe('remote read presentation', () => {
       title: `Read ${args.file_path} (2 - 4)`,
       kind: 'read',
     })
+  })
+})
+
+describe('remote read inside a workspace', () => {
+  it('sends the workspace with the relative path and keeps the node’s answer', async () => {
+    const { host, tool } = await serve()
+    const node = serveNode(host, (request) =>
+      ok(request, {
+        path: '/home/zero/proj/src/a.ts',
+        offset: 1,
+        lines: [{ number: 1, text: 'alpha' }],
+        totalLines: 1,
+        version: 'v1',
+        resolved_as: 'literal',
+        workspace: 'proj',
+      }),
+    )
+    await node.welcome
+
+    const args = { file_path: 'res://fs/alpha/ws/proj/src/a.ts' }
+    const value = await tool.execute(args, EXEC)
+
+    // The relative path and the workspace travel as themselves; nothing here
+    // resolves them into an absolute path it has never seen.
+    expect(node.requests[0]?.params).toEqual({
+      path: 'src/a.ts',
+      workspace: 'proj',
+      offset: 1,
+      limit: 2000,
+    })
+    expect(value).toEqual({
+      path: '/home/zero/proj/src/a.ts',
+      offset: 1,
+      lines: [{ number: 1, text: 'alpha' }],
+      totalLines: 1,
+      version: 'v1',
+      resolved_as: 'literal',
+      workspace: 'proj',
+    })
+    // The native envelope keeps the node's path; the association follows it as a
+    // note, so the file content is never polluted with tool state.
+    expect(render(tool, args, value)).toBe(
+      [
+        '<path>/home/zero/proj/src/a.ts</path>',
+        '<type>file</type>',
+        '<content>',
+        '1: alpha',
+        '',
+        '(End of file - total 1 lines)',
+        '</content>',
+        '',
+        'workspace: res://ws/alpha/proj',
+        '(reading a file starts no LSP server; the workspace reports its own service state)',
+      ].join('\n'),
+    )
+  })
+
+  it('keeps the selector fallback and the requested window in the ws form', async () => {
+    const { host, tool } = await serve()
+    const node = serveNode(host, (request) =>
+      ok(request, {
+        path: '/home/zero/proj/src/x.ts',
+        offset: 10,
+        lines: [{ number: 10, text: 'ten' }],
+        totalLines: 40,
+        version: 'v1',
+        resolved_as: 'lines',
+      }),
+    )
+    await node.welcome
+
+    const args = { file_path: 'res://fs/alpha/ws/proj/src/x.ts:10-20', limit: 5 }
+    await tool.execute(args, EXEC)
+    // The suffix is still only the second candidate, and the window is still the
+    // model's own; a workspace form changes nothing about that.
+    expect(node.requests[0]?.params).toEqual({
+      path: 'src/x.ts',
+      workspace: 'proj',
+      selectorFallback: ':10-20',
+      offset: 1,
+      limit: 5,
+    })
+  })
+
+  it('refuses a relative path that climbs out before the node hears anything', async () => {
+    const { host, tool } = await serve()
+    const node = serveNode(host, (request) =>
+      ok(request, {
+        path: '/home/zero/x',
+        offset: 1,
+        lines: [],
+        totalLines: 0,
+        version: 'v1',
+        resolved_as: 'literal',
+      }),
+    )
+    await node.welcome
+
+    for (const file_path of [
+      'res://fs/alpha/ws/proj/../etc/passwd',
+      'res://fs/alpha/ws/proj//home/zero/x',
+      'res://fs/alpha/ws/proj/C:/work/x',
+      'res://fs/alpha/ws/Proj/x',
+      'res://fs/alpha/ws/proj',
+    ]) {
+      await expect(tool.execute({ file_path }, EXEC), file_path).rejects.toMatchObject({
+        code: 'path_invalid',
+      })
+    }
+    expect(node.requests).toHaveLength(0)
+  })
+
+  it('shows the association on the card, and nothing for an absolute read', async () => {
+    const { host, tool } = await serve()
+    const node = serveNode(host, (request) =>
+      ok(request, {
+        path: '/home/zero/proj/src/a.ts',
+        offset: 1,
+        lines: [{ number: 1, text: 'alpha' }],
+        totalLines: 1,
+        version: 'v1',
+        resolved_as: 'literal',
+        workspace: 'proj',
+      }),
+    )
+    await node.welcome
+
+    const args = { file_path: 'res://fs/alpha/ws/proj/src/a.ts' }
+    const value = await tool.execute(args, EXEC)
+    const meta = tool.output.presentationMeta?.(args, value as never)
+    // The card keeps the native path and adds the copyable workspace address.
+    expect(meta).toMatchObject({
+      path: '/home/zero/proj/src/a.ts',
+      workspace: 'res://ws/alpha/proj',
+    })
+
+    const view = tool.presentResult?.(args, {
+      content: tool.output.render(args, value as never),
+      isError: false,
+      meta: meta,
+    }) as { content?: Array<{ type: string; text?: string }> }
+    expect(view.content?.[0]?.text).toBe(
+      [
+        '1: alpha',
+        '',
+        '(End of file - total 1 lines)',
+        '',
+        'workspace: res://ws/alpha/proj',
+        '(reading a file starts no LSP server; the workspace reports its own service state)',
+      ].join('\n'),
+    )
+
+    // An absolute read the node did not associate stays exactly as it was: the
+    // note appears only when the node named a workspace.
+    const absolute = { file_path: 'res://fs/alpha/abs/home/zero/notes.md' }
+    const plain = {
+      path: '/home/zero/notes.md',
+      offset: 1,
+      lines: [{ number: 1, text: 'alpha' }],
+      totalLines: 1,
+      version: 'v1',
+      resolved_as: 'literal',
+    }
+    expect(tool.output.presentationMeta?.(absolute, plain as never)).toEqual({
+      path: '/home/zero/notes.md',
+      offset: 1,
+      lines: [{ number: 1, text: 'alpha' }],
+      totalLines: 1,
+    })
+    expect(render(tool, absolute, plain)).not.toContain('workspace:')
   })
 })

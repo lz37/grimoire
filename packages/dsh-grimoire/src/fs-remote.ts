@@ -105,13 +105,29 @@ export function resolveRemoteNode(deps: RemoteFsDeps, name: string): RemoteNode 
  * a later write. Nothing here inspects the filesystem: the key names the request,
  * and the node remains the only authority on what the path means.
  *
+ * A workspace-relative call keys on the form as well: `["ws", workspace, path]`
+ * rather than a bare path. Two different workspaces can each hold `doc.md`, and
+ * a workspace's `doc.md` is not the same file as `/home/me/doc.md`, so sharing
+ * one key across forms would let a read of one authorize a write to another.
+ * The relative path is used exactly as requested — `doc.md` and `./doc.md` stay
+ * two observations, because this side never canonicalizes a path it has not
+ * resolved. That is the conservative direction: an unseen alias reaches the
+ * policy as unseen.
+ *
  * @param node - the resolved node.
- * @param path - the target-native path the call sends.
+ * @param target - the parsed path, in the form the model wrote it.
  * @returns the opaque target plus the model-facing `res://fs` address.
  */
-export function remoteTarget(node: RemoteNode, path: string): FsTarget {
+export function remoteTarget(
+  node: RemoteNode,
+  target: { readonly path: string; readonly workspace?: string },
+): FsTarget {
   return {
-    targetKey: FsTargetKey(JSON.stringify([node.nodeId, path])),
-    displayPath: formatFsPath({ node: node.name, path }),
+    targetKey: FsTargetKey(
+      target.workspace === undefined
+        ? JSON.stringify([node.nodeId, target.path])
+        : JSON.stringify([node.nodeId, 'ws', target.workspace, target.path]),
+    ),
+    displayPath: formatFsPath({ node: node.name, ...target }),
   }
 }

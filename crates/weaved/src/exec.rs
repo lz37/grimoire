@@ -29,7 +29,9 @@ use serde_json::Value;
 use sigil_protocol::{
     ErrorCode, FsEditParams, FsReadParams, FsStatParams, FsWriteParams, METHOD_FS_EDIT,
     METHOD_FS_READ, METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_NODE_PING, METHOD_SHELL_RUN,
-    ProtocolError, REASON_METHOD_UNKNOWN, Request, Response, WeavedToSigil,
+    METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, METHOD_WORKSPACE_RELOAD,
+    METHOD_WORKSPACE_STATUS, ProtocolError, REASON_METHOD_UNKNOWN, Request, Response,
+    WeavedToSigil, WorkspaceNameParams, WorkspaceOpenParams,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
@@ -37,13 +39,16 @@ use tokio::task::JoinSet;
 use crate::fs::{self, DenyRoots};
 use crate::session::Surface;
 use crate::shell::{self, Shells};
+use crate::workspace::Registry;
 
 /// High-level capabilities this build answers, as `hello.capabilities` advertises them.
 ///
 /// `node.ping` is baseline protocol behavior rather than a capability, so it is
 /// not listed. `shell` is listed even on a node with no shell installed: the
 /// capability exists, and `hello.shells` says which shells can actually run.
-pub const CAPABILITIES: [&str; 2] = ["fs", "shell"];
+/// `workspace` says the `workspace.*` family is answered; it does not promise a
+/// running LSP or MCP service.
+pub const CAPABILITIES: [&str; 3] = ["fs", "shell", "workspace"];
 
 /// The single terminal outcome of one request.
 #[derive(Debug, Clone)]
@@ -124,12 +129,15 @@ impl Default for StopSignal {
     }
 }
 
-/// The M1 backend: `node.ping`, `fs.stat`, `fs.read`, `fs.write`, `fs.edit` and
-/// `shell.run`.
+/// The M1 backend plus the M2a workspace registry: `node.ping`, `fs.*`,
+/// `shell.run` and `workspace.*`.
 #[derive(Debug)]
 pub struct NodeBackend {
     deny: Arc<DenyRoots>,
     shells: Arc<Shells>,
+    /// One registry for the whole process. A new link reuses it, so a workspace
+    /// opened before a reconnect is still there afterwards.
+    workspaces: Arc<Registry>,
 }
 
 impl NodeBackend {
@@ -137,6 +145,7 @@ impl NodeBackend {
         Self {
             deny: Arc::new(deny),
             shells,
+            workspaces: Arc::new(Registry::new()),
         }
     }
 
@@ -153,18 +162,51 @@ impl Backend for NodeBackend {
     fn execute(&self, request: &Request) -> Terminal {
         match request.method.as_str() {
             METHOD_NODE_PING => Terminal::Ok(serde_json::json!({})),
-            METHOD_FS_STAT => encode(
-                decode::<FsStatParams>(request).and_then(|params| fs::stat(&params, &self.deny)),
+            METHOD_FS_STAT => encode(decode::<FsStatParams>(request).and_then(|mut params| {
+                let explicit = params.workspace.clone();
+                params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
+                let mut result = fs::stat(&params, &self.deny)?;
+                result.workspace = associated(explicit, &self.workspaces, &result.path);
+                Ok(result)
+            })),
+            METHOD_FS_READ => encode(decode::<FsReadParams>(request).and_then(|mut params| {
+                let explicit = params.workspace.clone();
+                params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
+                let mut result = fs::read(&params, &self.deny)?;
+                result.workspace = associated(explicit, &self.workspaces, &result.path);
+                Ok(result)
+            })),
+            METHOD_FS_WRITE => encode(decode::<FsWriteParams>(request).and_then(|mut params| {
+                let explicit = params.workspace.clone();
+                params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
+                let mut result = fs::write(&params, &self.deny)?;
+                result.workspace = associated(explicit, &self.workspaces, &result.path);
+                Ok(result)
+            })),
+            METHOD_FS_EDIT => encode(decode::<FsEditParams>(request).and_then(|mut params| {
+                let explicit = params.workspace.clone();
+                params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
+                let mut result = fs::edit(&params, &self.deny)?;
+                result.workspace = associated(explicit, &self.workspaces, &result.path);
+                Ok(result)
+            })),
+            METHOD_WORKSPACE_OPEN => encode(
+                decode::<WorkspaceOpenParams>(request)
+                    .and_then(|params| self.workspaces.open(&params, &self.deny)),
             ),
-            METHOD_FS_READ => encode(
-                decode::<FsReadParams>(request).and_then(|params| fs::read(&params, &self.deny)),
+            METHOD_WORKSPACE_CLOSE => encode(
+                decode::<WorkspaceNameParams>(request)
+                    .and_then(|params| self.workspaces.close(&params)),
             ),
-            METHOD_FS_WRITE => encode(
-                decode::<FsWriteParams>(request).and_then(|params| fs::write(&params, &self.deny)),
+            METHOD_WORKSPACE_RELOAD => encode(
+                decode::<WorkspaceNameParams>(request)
+                    .and_then(|params| self.workspaces.reload(&params, &self.deny)),
             ),
-            METHOD_FS_EDIT => encode(
-                decode::<FsEditParams>(request).and_then(|params| fs::edit(&params, &self.deny)),
+            METHOD_WORKSPACE_STATUS => encode(
+                decode::<WorkspaceNameParams>(request)
+                    .and_then(|params| self.workspaces.status(&params)),
             ),
+            METHOD_WORKSPACE_LIST => encode(Ok(self.workspaces.list())),
             other => Terminal::Err(unknown_method(other)),
         }
     }
@@ -175,6 +217,7 @@ impl Backend for NodeBackend {
                 task,
                 Arc::clone(&self.shells),
                 Arc::clone(&self.deny),
+                Arc::clone(&self.workspaces),
             )),
             _ => None,
         }
@@ -189,6 +232,34 @@ impl Backend for NodeBackend {
                 .collect(),
         }
     }
+}
+
+/// The target-native path a `fs.*` request names.
+///
+/// A `workspace` makes `raw` relative to that registered root; without one the
+/// M1 absolute-path semantics apply unchanged, which is why the string is handed
+/// back untouched rather than validated twice.
+fn routed_path(
+    registry: &Registry,
+    workspace: &Option<String>,
+    raw: &str,
+) -> Result<String, ProtocolError> {
+    match workspace {
+        Some(name) => registry
+            .resolve(name, raw)
+            .map(|path| fs::path::display(&path)),
+        None => Ok(raw.to_string()),
+    }
+}
+
+/// Which workspace a successful result belongs to.
+///
+/// An explicit name wins and is never re-derived: `ws/` does not switch to a
+/// deeper nested workspace. An absolute request is associated with the deepest
+/// registered root that contains the path the operation actually produced, or
+/// with none — association observes, it never registers.
+fn associated(explicit: Option<String>, registry: &Registry, path: &str) -> Option<String> {
+    explicit.or_else(|| registry.attribute(path))
 }
 
 /// Serialize a result for the wire. A shape that cannot be encoded is a local
@@ -358,7 +429,7 @@ mod tests {
 
     use std::path::PathBuf;
 
-    use sigil_protocol::FsReadResult;
+    use sigil_protocol::{FsReadResult, WorkspaceInfo, WorkspaceListResult};
     use tokio::time::timeout;
 
     use crate::fs::DenyRoots;
@@ -758,6 +829,54 @@ mod tests {
                 .await
                 .is_err(),
             "a lost link answers nothing"
+        );
+    }
+
+    /// The registry lives in the backend, not in a link: a second request on the
+    /// same backend still sees a workspace opened by the first (that is what a
+    /// reconnect is), and a rebuilt backend starts empty (that is a restart).
+    #[test]
+    fn a_workspace_outlives_the_link_but_not_the_backend() {
+        let dir = temp_dir("exec-workspaces");
+        let canonical = std::fs::canonicalize(&dir).expect("canonical temp dir");
+        let backend = NodeBackend::new(DenyRoots::default(), Arc::new(Shells::detect()));
+
+        let opened = backend.execute(&request(
+            "o1",
+            METHOD_WORKSPACE_OPEN,
+            serde_json::json!({ "path": dir.to_string_lossy() }),
+            5_000,
+        ));
+        let Terminal::Ok(result) = opened else {
+            panic!("opening the temp directory must succeed: {opened:?}");
+        };
+        let info: WorkspaceInfo = serde_json::from_value(result).expect("workspace shape");
+        assert_eq!(info.path, canonical.to_string_lossy().into_owned());
+
+        let Terminal::Ok(result) = backend.execute(&request(
+            "l1",
+            METHOD_WORKSPACE_LIST,
+            serde_json::json!({}),
+            5_000,
+        )) else {
+            panic!("list must succeed");
+        };
+        let listed: WorkspaceListResult = serde_json::from_value(result).expect("list shape");
+        assert_eq!(listed.workspaces, vec![info]);
+
+        let rebuilt = NodeBackend::new(DenyRoots::default(), Arc::new(Shells::detect()));
+        let Terminal::Ok(result) = rebuilt.execute(&request(
+            "l2",
+            METHOD_WORKSPACE_LIST,
+            serde_json::json!({}),
+            5_000,
+        )) else {
+            panic!("list must succeed");
+        };
+        let listed: WorkspaceListResult = serde_json::from_value(result).expect("list shape");
+        assert!(
+            listed.workspaces.is_empty(),
+            "a new backend is a new process and knows no workspace"
         );
     }
 }

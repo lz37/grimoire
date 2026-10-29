@@ -5,11 +5,13 @@
  * `command`, a `workdir`, a `timeout_ms` budget — so the model needs no new
  * habits, and the answer is rendered as terminal text: stdout, a marked
  * `[stderr]` section, then the exit/signal marker the run ended with. What
- * changes is where the command runs. `workdir` is `res://fs/<node>/abs/<dir>`,
- * the node is the one that path names, and nothing here can run on this
- * machine: a call with no workdir is `target_required`, a workdir that is not a
- * `res://fs` resource is `path_invalid`, and an unknown or offline node fails as
- * unknown or offline. There is no local fallback to find.
+ * changes is where the command runs. `workdir` is `res://fs/<node>/abs/<dir>`
+ * or `res://fs/<node>/ws/<workspace>/<dir>`, the node is the one that path
+ * names, and nothing here can run on this machine: a call with no workdir is
+ * `target_required`, a workdir that is not a `res://fs` resource is
+ * `path_invalid`, and an unknown or offline node fails as unknown or offline.
+ * A workspace workdir sends its `workspace` with the relative directory, so the
+ * node resolves it against the root it holds. There is no local fallback to find.
  *
  * `workdir` is described as required but is not marked required in the schema,
  * and that is deliberate: dsh validates a `required: true` parameter before
@@ -35,7 +37,7 @@ import { HarnessError } from '@deepseek-ai/dsh-llm'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import { fail, isSigilError, type SigilError } from './errors.js'
-import { parseFsPath } from './fs-path.js'
+import { parseFsWorkdirPath } from './fs-path.js'
 import type { SigilLink } from './link.js'
 import {
   METHOD_SHELL_RUN,
@@ -82,8 +84,13 @@ interface ShellArguments {
 /** Where one call runs, once the workdir and budget are resolved. */
 interface ShellPlan {
   readonly node: string
-  /** Target-native absolute working directory, as the workdir named it. */
+  /**
+   * Working directory as the workdir named it: target-native absolute, or
+   * relative to `workspace` when the ws form was used.
+   */
   readonly workdir: string
+  /** Workspace the workdir is relative to, or undefined for an absolute workdir. */
+  readonly workspace: string | undefined
   readonly command: string
   readonly timeoutMs: number
 }
@@ -138,7 +145,7 @@ function planShell(shell: ShellKind, args: ShellArguments): ShellPlan {
   if (workdir === undefined || workdir.trim().length === 0) {
     fail(
       'target_required',
-      `${shell} needs workdir: pass res://fs/<node>/abs/<absolute-directory> so the call has a target`,
+      `${shell} needs workdir: pass res://fs/<node>/abs/<absolute-directory> or res://fs/<node>/ws/<workspace>/<relative-directory> so the call has a target`,
     )
   }
   if (args.description.trim().length === 0) {
@@ -147,11 +154,12 @@ function planShell(shell: ShellKind, args: ShellArguments): ShellPlan {
   if (args.command.trim().length === 0) {
     fail('bad_frame', 'command must be a non-empty string')
   }
-  const parsed = parseFsPath(workdir)
+  const parsed = parseFsWorkdirPath(workdir)
   if (!parsed.ok) fail('path_invalid', `workdir ${parsed.detail}`)
   return {
     node: parsed.target.node,
     workdir: parsed.target.path,
+    workspace: parsed.target.workspace,
     command: args.command,
     timeoutMs:
       args.timeout_ms === undefined ? SHELL_DEFAULT_TIMEOUT_MS : commandBudget(args.timeout_ms),
@@ -389,7 +397,7 @@ export function createShellTool(shell: ShellKind, deps: ShellToolDeps): ToolDefi
   const fresh = shell === 'bash' ? '`bash -c`' : '`pwsh -Command`'
   return defineTool({
     name: shell,
-    description: `Run a ${shell} command (${fresh}) on a remote node and return its stdout/stderr. workdir is required and must be res://fs/<node>/abs/<absolute-directory>, where <node> is a registered grimoire node; the command runs there in a fresh shell, so pass workdir instead of using cd. Nothing runs on the local machine. Only basic environment variables are set; activate a project environment inside the command (direnv exec, nix develop -c). timeout_ms bounds the command itself and defaults to ${SHELL_DEFAULT_TIMEOUT_MS}, maximum ${SHELL_MAX_TIMEOUT_MS}.`,
+    description: `Run a ${shell} command (${fresh}) on a remote node and return its stdout/stderr. workdir is required and must be res://fs/<node>/abs/<absolute-directory> or res://fs/<node>/ws/<workspace>/<relative-directory>, where <node> is a registered grimoire node and <workspace> is one reported by res://ws/<node>; the command runs there in a fresh shell, so pass workdir instead of using cd. Nothing runs on the local machine. Only basic environment variables are set; activate a project environment inside the command (direnv exec, nix develop -c). timeout_ms bounds the command itself and defaults to ${SHELL_DEFAULT_TIMEOUT_MS}, maximum ${SHELL_MAX_TIMEOUT_MS}.`,
     parameters: {
       description: {
         type: 'string',
@@ -405,7 +413,7 @@ export function createShellTool(shell: ShellKind, deps: ShellToolDeps): ToolDefi
       workdir: {
         type: 'string',
         description:
-          'Required. res://fs/<node>/abs/<absolute-directory> on the target node, where the command runs. On Windows the path keeps its drive letter (abs/C:/work/x); a UNC path starts with abs//server/share. A call without workdir fails with target_required.',
+          'Required. res://fs/<node>/abs/<absolute-directory> or res://fs/<node>/ws/<workspace>/<relative-directory> on the target node, where the command runs. On Windows an absolute path keeps its drive letter (abs/C:/work/x); a UNC path starts with abs//server/share. A call without workdir fails with target_required.',
       },
       timeout_ms: {
         type: 'number',
@@ -487,6 +495,7 @@ export function createShellTool(shell: ShellKind, deps: ShellToolDeps): ToolDefi
         command: plan.command,
         workdir: plan.workdir,
         timeout_ms: plan.timeoutMs,
+        ...(plan.workspace === undefined ? {} : { workspace: plan.workspace }),
       }
       const tails = new ShellStreamTails()
       let answer: unknown
@@ -506,7 +515,7 @@ export function createShellTool(shell: ShellKind, deps: ShellToolDeps): ToolDefi
     presentCall(args) {
       // The same terminal card the native shell builds: the command as the
       // title, the model's description above it, and the directory it ran in.
-      const parsed = args.workdir === undefined ? undefined : parseFsPath(args.workdir)
+      const parsed = args.workdir === undefined ? undefined : parseFsWorkdirPath(args.workdir)
       return {
         card: 'terminal',
         title: args.command,

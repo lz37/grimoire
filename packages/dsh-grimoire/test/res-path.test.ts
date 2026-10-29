@@ -1,5 +1,14 @@
 import { describe, expect, it } from 'vitest'
-import { nodeNameMatcher, parseNodeListPath, parseNodeStatusPath } from '../lib/res-path.js'
+import {
+  formatWorkspacePath,
+  isWorkspaceName,
+  nodeNameMatcher,
+  parseNodeListPath,
+  parseNodeStatusPath,
+  parseWorkspaceListPath,
+  parseWorkspacePath,
+  parseWorkspaceStatusPath,
+} from '../lib/res-path.js'
 
 describe('res://node paths', () => {
   it('list accepts the bare registry root', () => {
@@ -83,5 +92,103 @@ describe('res://node paths', () => {
     expect(['a.b', 'axb'].map(nodeNameMatcher('a.b'))).toEqual([true, false])
     expect(['a+b', 'aab'].map(nodeNameMatcher('a+b'))).toEqual([true, false])
     expect(['a(b)'].map(nodeNameMatcher('a(b)'))).toEqual([true])
+  })
+})
+
+describe('res://ws resources', () => {
+  it('list accepts one node collection and one workspace meta', () => {
+    expect(parseWorkspaceListPath('res://ws/alpha')).toEqual({ kind: 'collection', node: 'alpha' })
+    expect(parseWorkspaceListPath('res://ws/build-1.x_y-z')).toEqual({
+      kind: 'collection',
+      node: 'build-1.x_y-z',
+    })
+    expect(parseWorkspaceListPath('res://ws/alpha/proj/meta')).toEqual({
+      kind: 'meta',
+      node: 'alpha',
+      name: 'proj',
+    })
+  })
+
+  it('list rejects everything else instead of widening the collection', () => {
+    for (const path of [
+      'res://ws',
+      'res://ws/',
+      'res://ws//',
+      'res://ws/alpha/',
+      'res://ws/alpha/proj',
+      'res://ws/alpha/proj/status',
+      'res://ws/alpha/proj/meta/x',
+      'res://ws/*/proj/meta',
+      'res://ws/al*/meta',
+      'res://ws/alpha/Proj/meta',
+      'res://ws/alpha/proj beta/meta',
+      'res://ws/Alpha',
+      'res://wsx/alpha',
+      'res://node/alpha',
+      '',
+    ]) {
+      expect(parseWorkspaceListPath(path), path).toBeUndefined()
+    }
+  })
+
+  it('close and reload take exactly one workspace address', () => {
+    expect(parseWorkspacePath('res://ws/alpha/proj')).toEqual({ node: 'alpha', name: 'proj' })
+    expect(parseWorkspacePath('res://ws/build-1.x_y-z/a.b_c-1')).toEqual({
+      node: 'build-1.x_y-z',
+      name: 'a.b_c-1',
+    })
+    for (const path of [
+      'res://ws/alpha',
+      'res://ws/alpha/proj/',
+      'res://ws/alpha/proj/meta',
+      'res://ws/alpha/proj/status',
+      'res://ws/alpha/proj/extra',
+      'res://ws/alpha/../proj',
+      'res://ws/alpha/Proj',
+      'res://ws/alpha/pro%20j',
+      'res://ws',
+      'res://node/alpha',
+    ]) {
+      expect(parseWorkspacePath(path), path).toBeUndefined()
+    }
+  })
+
+  it('status accepts exactly one workspace status resource', () => {
+    expect(parseWorkspaceStatusPath('res://ws/alpha/proj/status')).toEqual({
+      node: 'alpha',
+      name: 'proj',
+    })
+    for (const path of [
+      'res://ws/alpha',
+      'res://ws/alpha/proj',
+      'res://ws/alpha/proj/meta',
+      'res://ws/alpha/proj/status/extra',
+      'res://ws/alpha/st*/status',
+      'res://ws/alpha/proj/STATUS',
+      'res://node/alpha/status',
+    ]) {
+      expect(parseWorkspaceStatusPath(path), path).toBeUndefined()
+    }
+  })
+
+  it('formats the one address every later action and ws file path is built from', () => {
+    expect(formatWorkspacePath({ node: 'alpha', name: 'proj' })).toBe('res://ws/alpha/proj')
+    // The address parses back to the same pair, so a result is never a dead end.
+    expect(parseWorkspacePath(formatWorkspacePath({ node: 'alpha', name: 'proj' }))).toEqual({
+      node: 'alpha',
+      name: 'proj',
+    })
+    expect(
+      parseWorkspaceStatusPath(`${formatWorkspacePath({ node: 'a', name: 'b' })}/status`),
+    ).toEqual({ node: 'a', name: 'b' })
+  })
+
+  it('shares the one resource-name alphabet with node names', () => {
+    for (const name of ['proj', 'a.b_c-1', 'x', '0']) {
+      expect(isWorkspaceName(name), name).toBe(true)
+    }
+    for (const name of ['Proj', 'a b', 'a/b', 'a*b', '..', '.', '', 'proj:1']) {
+      expect(isWorkspaceName(name), name).toBe(false)
+    }
   })
 })

@@ -212,6 +212,51 @@ describe('remote shell routing', () => {
     })
     expect(node.requests[0]?.deadline_ms).toBe(605_000)
   })
+
+  it('sends the workspace with a relative workdir for both shells', async () => {
+    const { host, bash, pwsh } = await serve()
+    const node = serveNode(host, (request) => ok(request, run()))
+    await node.welcome
+
+    const args = { ...BUILD, workdir: 'res://fs/alpha/ws/proj/src', timeout_ms: 30_000 }
+    await bash.execute(args, EXEC)
+    expect(node.requests[0]?.params).toEqual({
+      shell: 'bash',
+      command: 'pnpm build',
+      workdir: 'src',
+      timeout_ms: 30_000,
+      workspace: 'proj',
+    })
+    await pwsh.execute({ ...args, workdir: 'res://fs/alpha/ws/proj/.' }, EXEC)
+    expect(node.requests[1]?.params).toEqual({
+      shell: 'pwsh',
+      command: 'pnpm build',
+      workdir: '.',
+      timeout_ms: 30_000,
+      workspace: 'proj',
+    })
+    await bash.execute({ ...args, workdir: 'res://fs/alpha/ws/proj' }, EXEC)
+    expect(node.requests[2]?.params).toEqual({
+      shell: 'bash',
+      command: 'pnpm build',
+      workdir: '.',
+      timeout_ms: 30_000,
+      workspace: 'proj',
+    })
+    await pwsh.execute({ ...args, workdir: 'res://fs/alpha/ws/proj/' }, EXEC)
+    expect(node.requests[3]?.params).toEqual({
+      shell: 'pwsh',
+      command: 'pnpm build',
+      workdir: '.',
+      timeout_ms: 30_000,
+      workspace: 'proj',
+    })
+
+    // The terminal card shows the directory the model named — the native path
+    // for an absolute workdir, the relative one inside a workspace — and never a
+    // rewritten URI.
+    expect(bash.presentCall?.(args)).toMatchObject({ card: 'terminal', cwd: 'src' })
+  })
 })
 
 describe('remote shell result rendering', () => {
@@ -280,13 +325,18 @@ describe('remote shell failures', () => {
     expect(node.requests).toHaveLength(0)
   })
 
-  it('refuses a local or workspace workdir before any node hears about it', async () => {
+  it('refuses a local, incomplete, or escaping workdir before any node hears about it', async () => {
     const { host, bash } = await serve()
     const node = serveNode(host, (request) => ok(request, run()))
     await node.welcome
 
-    for (const workdir of ['/home/dev/proj', 'res://fs/alpha/ws/proj', 'res://fs/alpha/abs/']) {
-      await expect(bash.execute({ ...BUILD, workdir }, EXEC)).rejects.toMatchObject({
+    for (const workdir of [
+      '/home/dev/proj',
+      'res://fs/alpha/ws/proj/../../etc',
+      'res://fs/alpha/ws/proj//home/dev',
+      'res://fs/alpha/abs/',
+    ]) {
+      await expect(bash.execute({ ...BUILD, workdir }, EXEC), workdir).rejects.toMatchObject({
         code: 'path_invalid',
       })
     }

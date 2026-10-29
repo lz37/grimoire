@@ -74,6 +74,8 @@ pub fn write(params: &FsWriteParams, deny: &DenyRoots) -> Result<FsWriteResult, 
         version,
         before,
         after,
+        // The caller that owns the workspace registry fills this in.
+        workspace: None,
     })
 }
 
@@ -133,6 +135,8 @@ pub fn edit(params: &FsEditParams, deny: &DenyRoots) -> Result<FsEditResult, Pro
         replacements,
         before,
         after,
+        // The caller that owns the workspace registry fills this in.
+        workspace: None,
     })
 }
 
@@ -553,7 +557,10 @@ mod tests {
 
     fn version_of(path: &Path) -> String {
         crate::fs::stat(
-            &sigil_protocol::FsStatParams { path: text(path) },
+            &sigil_protocol::FsStatParams {
+                path: text(path),
+                workspace: None,
+            },
             &DenyRoots::default(),
         )
         .expect("stat")
@@ -565,6 +572,7 @@ mod tests {
             path: text(path),
             content: content.to_string(),
             precondition: None,
+            workspace: None,
         }
     }
 
@@ -575,6 +583,7 @@ mod tests {
             new_string: new.to_string(),
             replace_all,
             precondition: None,
+            workspace: None,
         }
     }
 
@@ -994,6 +1003,7 @@ mod tests {
                 selector_fallback: None,
                 offset: 1,
                 limit: 10,
+                workspace: None,
             },
             &DenyRoots::default(),
         )
@@ -1222,6 +1232,7 @@ mod tests {
                     path,
                     content: "x".to_string(),
                     precondition: None,
+                    workspace: None,
                 },
                 &DenyRoots::default(),
             ),

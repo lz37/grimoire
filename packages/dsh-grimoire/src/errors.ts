@@ -37,7 +37,7 @@ export function fail(code: ErrorCode, message: string): never {
 export type SigilFailureCode = ErrorCode
 
 /** Internal failure carrying a wire-stable code. */
-export class SigilError extends Error {
+export class SigilError extends HarnessError {
   readonly code: SigilFailureCode
   /**
    * The node's structured `data` body, when it sent one. It is the machine-readable
@@ -57,7 +57,7 @@ export class SigilError extends Error {
     message: string,
     options: { readonly cause?: unknown; readonly data?: unknown } = {},
   ) {
-    super(message, options.cause === undefined ? undefined : { cause: options.cause })
+    super(message, code, options.cause === undefined ? undefined : { cause: options.cause })
     this.name = 'SigilError'
     this.code = code
     this.data = options.data

@@ -14,7 +14,9 @@ use crate::keys::ED25519_PREFIX;
 use crate::node::{NODE_NAME_REGEX, NodeStatus};
 use crate::rpc::{
     EntryKind, METHOD_FS_EDIT, METHOD_FS_READ, METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_NODE_PING,
-    METHOD_SHELL_RUN, ReadResolution, ShellKind, WriteOperation,
+    METHOD_SHELL_RUN, METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN,
+    METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS, ReadResolution, ShellKind, WorkspaceStatus,
+    WriteOperation,
 };
 use crate::version::{
     CLOSE_BAD_FRAME, CLOSE_NAME_CONFLICT, CLOSE_OVERLOADED, CLOSE_REPLACED, CLOSE_SHUTDOWN,
@@ -181,6 +183,11 @@ pub fn model() -> Model {
             text_constant("METHOD_FS_WRITE", METHOD_FS_WRITE),
             text_constant("METHOD_FS_EDIT", METHOD_FS_EDIT),
             text_constant("METHOD_SHELL_RUN", METHOD_SHELL_RUN),
+            text_constant("METHOD_WORKSPACE_OPEN", METHOD_WORKSPACE_OPEN),
+            text_constant("METHOD_WORKSPACE_CLOSE", METHOD_WORKSPACE_CLOSE),
+            text_constant("METHOD_WORKSPACE_RELOAD", METHOD_WORKSPACE_RELOAD),
+            text_constant("METHOD_WORKSPACE_STATUS", METHOD_WORKSPACE_STATUS),
+            text_constant("METHOD_WORKSPACE_LIST", METHOD_WORKSPACE_LIST),
             text_constant("REASON_METHOD_UNKNOWN", REASON_METHOD_UNKNOWN),
             text_constant("REASON_ALREADY_EXISTS", REASON_ALREADY_EXISTS),
             text_constant("REASON_STALE_VERSION", REASON_STALE_VERSION),
@@ -355,10 +362,16 @@ pub fn model() -> Model {
             TsObject {
                 name: "FsStatParams",
                 doc: Some("`fs.stat` parameters."),
-                fields: vec![documented(
-                    required("path", TsType::String),
-                    "Target-native absolute path.",
-                )],
+                fields: vec![
+                    documented(
+                        required("path", TsType::String),
+                        "Absolute path, or workspace-relative when `workspace` is set.",
+                    ),
+                    documented(
+                        optional("workspace", TsType::String),
+                        "Workspace name `path` is relative to; absent keeps `path` absolute.",
+                    ),
+                ],
             },
             TsObject {
                 name: "FsStatResult",
@@ -378,6 +391,10 @@ pub fn model() -> Model {
                         "Opaque observation token for preconditions, not a timestamp.",
                     ),
                     optional("mtime_ms", TsType::Number),
+                    documented(
+                        optional("workspace", TsType::String),
+                        "Workspace the node associated with this path, when any.",
+                    ),
                 ],
             },
             TsObject {
@@ -391,6 +408,10 @@ pub fn model() -> Model {
                     ),
                     documented(required("offset", TsType::Number), "1-based first line."),
                     documented(required("limit", TsType::Number), "Positive line count."),
+                    documented(
+                        optional("workspace", TsType::String),
+                        "Workspace name `path` is relative to; absent keeps `path` absolute.",
+                    ),
                 ],
             },
             TsObject {
@@ -420,6 +441,10 @@ pub fn model() -> Model {
                     ),
                     required("version", TsType::String),
                     required("resolved_as", TsType::Ref("ReadResolution")),
+                    documented(
+                        optional("workspace", TsType::String),
+                        "Workspace the node associated with this path, when any.",
+                    ),
                 ],
             },
             TsObject {
@@ -437,7 +462,7 @@ pub fn model() -> Model {
             },
             TsObject {
                 name: "FsWriteParams",
-                doc: Some("`fs.write` parameters. Contract only; no node answers it yet."),
+                doc: Some("`fs.write` parameters. The whole file is replaced."),
                 fields: vec![
                     required("path", TsType::String),
                     documented(
@@ -445,6 +470,10 @@ pub fn model() -> Model {
                         "Whole new file contents.",
                     ),
                     optional("precondition", TsType::Ref("Precondition")),
+                    documented(
+                        optional("workspace", TsType::String),
+                        "Workspace name `path` is relative to; absent keeps `path` absolute.",
+                    ),
                 ],
             },
             TsObject {
@@ -462,17 +491,25 @@ pub fn model() -> Model {
                         "Previous contents; null when the write created the file.",
                     ),
                     required("after", TsType::String),
+                    documented(
+                        optional("workspace", TsType::String),
+                        "Workspace the node associated with this path, when any.",
+                    ),
                 ],
             },
             TsObject {
                 name: "FsEditParams",
-                doc: Some("`fs.edit` parameters. Contract only; no node answers it yet."),
+                doc: Some("`fs.edit` parameters. The whole file is read, edited and written back."),
                 fields: vec![
                     required("path", TsType::String),
                     required("old_string", TsType::String),
                     required("new_string", TsType::String),
                     required("replace_all", TsType::Boolean),
                     optional("precondition", TsType::Ref("Precondition")),
+                    documented(
+                        optional("workspace", TsType::String),
+                        "Workspace name `path` is relative to; absent keeps `path` absolute.",
+                    ),
                 ],
             },
             TsObject {
@@ -492,6 +529,10 @@ pub fn model() -> Model {
                     documented(
                         required("after", TsType::String),
                         "Whole file after the edit.",
+                    ),
+                    documented(
+                        optional("workspace", TsType::String),
+                        "Workspace the node associated with this path, when any.",
                     ),
                 ],
             },
@@ -514,6 +555,10 @@ pub fn model() -> Model {
                         required("timeout_ms", TsType::Number),
                         "Budget for the command itself, in milliseconds.",
                     ),
+                    documented(
+                        optional("workspace", TsType::String),
+                        "Workspace name `workdir` is relative to; absent keeps it absolute.",
+                    ),
                 ],
             },
             TsObject {
@@ -533,6 +578,69 @@ pub fn model() -> Model {
                     ),
                     required("stderr_lost", TsType::Boolean),
                 ],
+            },
+            TsObject {
+                name: "WorkspaceService",
+                doc: Some("One LSP or MCP server a workspace manages."),
+                fields: vec![
+                    required("server", TsType::String),
+                    required("status", TsType::Ref("WorkspaceStatus")),
+                ],
+            },
+            TsObject {
+                name: "WorkspaceInfo",
+                doc: Some(
+                    "One workspace as the node reports it; `open`, `close`, `reload` and \
+                     `status` answer with it.",
+                ),
+                fields: vec![
+                    documented(
+                        required("name", TsType::String),
+                        "Unique name; the selector `fs.*` and `shell.run` accept.",
+                    ),
+                    documented(
+                        required("path", TsType::String),
+                        "Canonical target-native root directory.",
+                    ),
+                    required("status", TsType::Ref("WorkspaceStatus")),
+                    required(
+                        "lsp",
+                        TsType::Array(Box::new(TsType::Ref("WorkspaceService"))),
+                    ),
+                    required(
+                        "mcp",
+                        TsType::Array(Box::new(TsType::Ref("WorkspaceService"))),
+                    ),
+                ],
+            },
+            TsObject {
+                name: "WorkspaceOpenParams",
+                doc: Some("`workspace.open` parameters."),
+                fields: vec![
+                    documented(
+                        required("path", TsType::String),
+                        "Target-native root directory of the workspace.",
+                    ),
+                    documented(
+                        optional("name", TsType::String),
+                        "Explicit name; absent lets the node derive one from `path`.",
+                    ),
+                ],
+            },
+            TsObject {
+                name: "WorkspaceNameParams",
+                doc: Some(
+                    "`workspace.close`, `workspace.reload` and `workspace.status` parameters.",
+                ),
+                fields: vec![required("name", TsType::String)],
+            },
+            TsObject {
+                name: "WorkspaceListResult",
+                doc: Some("`workspace.list` result."),
+                fields: vec![required(
+                    "workspaces",
+                    TsType::Array(Box::new(TsType::Ref("WorkspaceInfo"))),
+                )],
             },
         ],
         unions: vec![
@@ -582,6 +690,14 @@ pub fn model() -> Model {
                 members: ShellKind::ALL
                     .iter()
                     .map(|shell| UnionMember::Literal(shell.as_str()))
+                    .collect(),
+            },
+            TsUnion {
+                name: "WorkspaceStatus",
+                doc: Some("Lifecycle state of one workspace on the node."),
+                members: WorkspaceStatus::ALL
+                    .iter()
+                    .map(|status| UnionMember::Literal(status.as_str()))
                     .collect(),
             },
             TsUnion {
@@ -817,6 +933,8 @@ mod tests {
     use crate::rpc::{
         FsEditParams, FsEditResult, FsReadLine, FsReadParams, FsReadResult, FsStatParams,
         FsStatResult, FsWriteParams, FsWriteResult, Precondition, ShellRunParams, ShellRunResult,
+        WorkspaceInfo, WorkspaceListResult, WorkspaceNameParams, WorkspaceOpenParams,
+        WorkspaceService, WorkspaceStatus,
     };
     use crate::version::{
         CLOSE_BAD_FRAME, CLOSE_NAME_CONFLICT, CLOSE_OVERLOADED, CLOSE_REPLACED, CLOSE_SHUTDOWN,
@@ -861,6 +979,22 @@ mod tests {
             arch: "x86_64".to_string(),
             shells,
             capabilities: Vec::new(),
+        }
+    }
+
+    fn workspace_info() -> WorkspaceInfo {
+        WorkspaceInfo {
+            name: "proj".to_string(),
+            path: "/home/dev/proj".to_string(),
+            status: WorkspaceStatus::Degraded,
+            lsp: vec![WorkspaceService {
+                server: "rust-analyzer".to_string(),
+                status: WorkspaceStatus::Running,
+            }],
+            mcp: vec![WorkspaceService {
+                server: "codegraph".to_string(),
+                status: WorkspaceStatus::Stopped,
+            }],
         }
     }
 
@@ -962,6 +1096,7 @@ mod tests {
                 "FsStatParams",
                 to_json(FsStatParams {
                     path: "/home/dev/proj/src/a.ts".to_string(),
+                    workspace: Some("proj".to_string()),
                 }),
             ),
             (
@@ -972,6 +1107,7 @@ mod tests {
                     size: 42,
                     version: "v1".to_string(),
                     mtime_ms: Some(1_761_800_000_000),
+                    workspace: None,
                 }),
             ),
             (
@@ -981,6 +1117,7 @@ mod tests {
                     selector_fallback: Some(":10-20".to_string()),
                     offset: 10,
                     limit: 11,
+                    workspace: None,
                 }),
             ),
             (
@@ -1002,6 +1139,7 @@ mod tests {
                     total_lines: 120,
                     version: "v1".to_string(),
                     resolved_as: ReadResolution::Lines,
+                    workspace: None,
                 }),
             ),
             ("PreconditionAbsent", to_json(Precondition::Absent)),
@@ -1019,6 +1157,7 @@ mod tests {
                     precondition: Some(Precondition::Version {
                         version: "v1".to_string(),
                     }),
+                    workspace: None,
                 }),
             ),
             (
@@ -1029,6 +1168,7 @@ mod tests {
                     version: "v2".to_string(),
                     before: Some("hi\n".to_string()),
                     after: "hello\n".to_string(),
+                    workspace: None,
                 }),
             ),
             (
@@ -1039,6 +1179,7 @@ mod tests {
                     new_string: "43".to_string(),
                     replace_all: false,
                     precondition: None,
+                    workspace: None,
                 }),
             ),
             (
@@ -1049,6 +1190,7 @@ mod tests {
                     replacements: 1,
                     before: "42".to_string(),
                     after: "43".to_string(),
+                    workspace: None,
                 }),
             ),
             (
@@ -1058,6 +1200,7 @@ mod tests {
                     command: "pnpm build".to_string(),
                     workdir: "/home/dev/proj".to_string(),
                     timeout_ms: 120_000,
+                    workspace: None,
                 }),
             ),
             (
@@ -1069,6 +1212,33 @@ mod tests {
                     stderr: String::new(),
                     stdout_lost: false,
                     stderr_lost: false,
+                }),
+            ),
+            (
+                "WorkspaceService",
+                to_json(WorkspaceService {
+                    server: "rust-analyzer".to_string(),
+                    status: WorkspaceStatus::Running,
+                }),
+            ),
+            ("WorkspaceInfo", to_json(workspace_info())),
+            (
+                "WorkspaceOpenParams",
+                to_json(WorkspaceOpenParams {
+                    path: "/home/dev/proj".to_string(),
+                    name: Some("proj".to_string()),
+                }),
+            ),
+            (
+                "WorkspaceNameParams",
+                to_json(WorkspaceNameParams {
+                    name: "proj".to_string(),
+                }),
+            ),
+            (
+                "WorkspaceListResult",
+                to_json(WorkspaceListResult {
+                    workspaces: vec![workspace_info()],
                 }),
             ),
         ]

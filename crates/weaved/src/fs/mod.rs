@@ -69,6 +69,9 @@ pub fn stat(params: &FsStatParams, deny: &DenyRoots) -> Result<FsStatResult, Pro
         size,
         version: path::version(&metadata),
         mtime_ms: path::mtime_ms(&metadata),
+        // Association is decided by the caller that knows the registry; the
+        // filesystem layer reports only what it saw.
+        workspace: None,
     })
 }
 
@@ -178,6 +181,7 @@ fn result(canonical: PathBuf, outcome: read::Outcome, resolved_as: ReadResolutio
         total_lines: outcome.total_lines,
         version: outcome.version,
         resolved_as,
+        workspace: None,
     }
 }
 
@@ -253,6 +257,7 @@ mod tests {
     fn stat_params(path: &Path) -> FsStatParams {
         FsStatParams {
             path: path.to_string_lossy().into_owned(),
+            workspace: None,
         }
     }
 
@@ -262,6 +267,7 @@ mod tests {
             selector_fallback: None,
             offset,
             limit,
+            workspace: None,
         }
     }
 
@@ -271,6 +277,7 @@ mod tests {
             selector_fallback: Some(suffix.to_string()),
             offset,
             limit,
+            workspace: None,
         }
     }
 

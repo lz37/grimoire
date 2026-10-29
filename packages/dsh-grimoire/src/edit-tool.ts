@@ -4,8 +4,11 @@
  * The tool keeps dsh's native `edit` arguments (`file_path`, `old_string`,
  * `new_string`, `replace_all`) and native result (`path`, `before`, `after`):
  * one literal, unique-match replacement by default, every match when
- * `replace_all` is true. The path must be `res://fs/<node>/abs/...`, and the
- * replacement happens on that node as one `fs.edit` request — version check,
+ * `replace_all` is true. The path must be `res://fs/<node>/abs/...` or
+ * `res://fs/<node>/ws/<workspace>/<relative-path>` — the same two forms `read`
+ * takes, with the same target identity, which is what lets a read of a
+ * workspace file satisfy a later edit of it — and the replacement happens on
+ * that node as one `fs.edit` request — version check,
  * literal match, and rewrite inside the node's own critical section, so nothing
  * between this side's decision and the write can interleave.
  *
@@ -102,13 +105,13 @@ export function createEditTool(deps: RemoteFsDeps): ToolDefinition {
   return defineTool({
     name: EDIT_TOOL_NAME,
     description:
-      'Edit an existing UTF-8 text file on a remote node by replacing literal text. file_path must be res://fs/<node>/abs/<absolute-path>, where <node> is a registered grimoire node. old_string must appear exactly once unless replace_all is true, and matching is byte-exact with no line-ending conversion. Reading the file first is required when a policy is active. Nothing is edited on the local machine.',
+      'Edit an existing UTF-8 text file on a remote node by replacing literal text. file_path must be res://fs/<node>/abs/<absolute-path> or res://fs/<node>/ws/<workspace>/<relative-path>, where <node> is a registered grimoire node and <workspace> is one reported by res://ws/<node>. old_string must appear exactly once unless replace_all is true, and matching is byte-exact with no line-ending conversion. Reading the file first is required when a policy is active. Nothing is edited on the local machine.',
     parameters: {
       file_path: {
         type: 'string',
         required: true,
         description:
-          'res://fs/<node>/abs/<absolute-path> on the target node. Provide file_path before old_string and new_string.',
+          'res://fs/<node>/abs/<absolute-path> for an absolute path, or res://fs/<node>/ws/<workspace>/<relative-path> inside a workspace. Provide file_path before old_string and new_string.',
       },
       old_string: {
         type: 'string',
@@ -172,7 +175,7 @@ export function createEditTool(deps: RemoteFsDeps): ToolDefinition {
       const parsed = parseFsPath(args.file_path)
       if (!parsed.ok) fail('path_invalid', `edit ${parsed.detail}`)
       const node = resolveRemoteNode(deps, parsed.target.node)
-      const target = remoteTarget(node, parsed.target.path)
+      const target = remoteTarget(node, parsed.target)
       const guard = await deps.ctx.waterfall('fs/edit-intent', target, exec, () => undefined)
       const params: FsEditParams = {
         path: parsed.target.path,
@@ -182,6 +185,7 @@ export function createEditTool(deps: RemoteFsDeps): ToolDefinition {
         ...(guard === undefined
           ? {}
           : { precondition: { kind: 'version', version: String(guard.version) } }),
+        ...(parsed.target.workspace === undefined ? {} : { workspace: parsed.target.workspace }),
       }
       let answer: unknown
       try {

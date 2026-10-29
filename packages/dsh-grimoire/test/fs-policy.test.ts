@@ -104,8 +104,8 @@ function execFor(session: object, id = 'agent-1'): ToolRunContext {
   } as unknown as ToolRunContext
 }
 
-/** One successful `fs.read` result at a given version. */
-function readResult(version: string): unknown {
+/** One successful `fs.read` result at a given version, optionally workspace-associated. */
+function readResult(version: string, workspace?: string): unknown {
   return {
     path: '/home/zero/doc.md',
     offset: 1,
@@ -113,6 +113,7 @@ function readResult(version: string): unknown {
     totalLines: 1,
     version,
     resolved_as: 'literal',
+    ...(workspace === undefined ? {} : { workspace }),
   }
 }
 
@@ -360,5 +361,113 @@ describe('observations on the real event bus', () => {
     expect(seen[0]?.target.targetKey).toBe('["node-1","/home/zero/doc.md"]')
     expect(seen[2]?.target.targetKey).toBe('["node-1","/home/zero/missing.md"]')
     expect(seen[2]?.target.displayPath).toBe('res://fs/alpha/abs/home/zero/missing.md')
+  })
+
+  it('reports a workspace request under its own key, never the absolute address', async () => {
+    const seen: Array<{ target: FsTarget; observation: FsObservation }> = []
+    const bus = plane((method) => (method === 'fs.read' ? readResult('v1') : writeResult('v2')))
+    bus.ctx.on('fs/observed', (target, observation) => {
+      seen.push({ target, observation })
+    })
+    const exec = execFor({})
+
+    await bus.read.execute(READ_ARGS, exec)
+    await bus.read.execute({ file_path: 'res://fs/alpha/ws/proj/doc.md' }, exec)
+
+    // The two spellings are two observations even when they may name one file:
+    // this side has not resolved either, and canonicalizing would let a read of
+    // one authorize a write through the other.
+    expect(seen.map((entry) => entry.target.targetKey)).toEqual([
+      '["node-1","/home/zero/doc.md"]',
+      '["node-1","ws","proj","doc.md"]',
+    ])
+    expect(seen[1]?.target.displayPath).toBe('res://fs/alpha/ws/proj/doc.md')
+  })
+})
+
+describe('workspace observations inside the policy plane', () => {
+  it('sends the workspace with the relative path and guards the edit it observed', async () => {
+    const bus = plane((method) =>
+      method === 'fs.read'
+        ? readResult('v1')
+        : {
+            path: '/home/zero/proj/doc.md',
+            version: 'v2',
+            replacements: 1,
+            before: 'alpha',
+            after: 'alpha\n',
+          },
+    )
+    const exec = execFor({})
+    const readArgs = { file_path: 'res://fs/alpha/ws/proj/doc.md' }
+
+    await bus.read.execute(readArgs, exec)
+    expect(bus.calls[0]?.method).toBe('fs.read')
+    expect(bus.calls[0]?.params).toEqual({
+      path: 'doc.md',
+      workspace: 'proj',
+      offset: 1,
+      limit: 2000,
+    })
+
+    await bus.edit.execute(
+      { file_path: 'res://fs/alpha/ws/proj/doc.md', old_string: 'alpha', new_string: 'alpha\n' },
+      exec,
+    )
+    expect(bus.calls.at(-1)?.params).toEqual({
+      path: 'doc.md',
+      workspace: 'proj',
+      old_string: 'alpha',
+      new_string: 'alpha\n',
+      replace_all: false,
+      precondition: { kind: 'version', version: 'v1' },
+    })
+  })
+
+  it('does not let a workspace read authorize an absolute edit of the same file', async () => {
+    const bus = plane((method) =>
+      method === 'fs.read'
+        ? readResult('v1')
+        : {
+            path: '/home/zero/doc.md',
+            version: 'v2',
+            replacements: 1,
+            before: 'alpha',
+            after: 'alpha\n',
+          },
+    )
+    const exec = execFor({})
+
+    await bus.read.execute({ file_path: 'res://fs/alpha/ws/proj/doc.md' }, exec)
+    // A different form is a different key, so the policy refuses the edit before
+    // the node hears anything: an unobserved file is never overwritten.
+    await expect(bus.edit.execute(EDIT_ARGS, exec)).rejects.toMatchObject({
+      code: 'FS_NOT_OBSERVED',
+    })
+    expect(bus.calls.filter((call) => call.method === 'fs.edit')).toHaveLength(0)
+  })
+
+  it('treats two spellings of a workspace path as two observations', async () => {
+    const bus = plane((method) =>
+      method === 'fs.read'
+        ? readResult('v1', 'proj')
+        : {
+            path: '/home/zero/doc.md',
+            version: 'v2',
+            replacements: 1,
+            before: 'alpha',
+            after: 'alpha\n',
+          },
+    )
+    const exec = execFor({})
+
+    await bus.read.execute({ file_path: 'res://fs/alpha/ws/proj/doc.md' }, exec)
+    await expect(
+      bus.edit.execute(
+        { file_path: 'res://fs/alpha/ws/proj/./doc.md', old_string: 'alpha', new_string: 'b' },
+        exec,
+      ),
+    ).rejects.toMatchObject({ code: 'FS_NOT_OBSERVED' })
+    expect(bus.calls.filter((call) => call.method === 'fs.edit')).toHaveLength(0)
   })
 })

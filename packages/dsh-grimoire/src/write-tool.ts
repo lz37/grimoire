@@ -4,10 +4,13 @@
  * The tool keeps dsh's native `write` arguments (`file_path`, `content`) and
  * native result (`path`, `operation`, `before`, `after`), so the model needs no
  * new vocabulary: what changes is that the path must be
- * `res://fs/<node>/abs/...`, and the bytes travel as one `fs.write` request to
- * that node. A node that is unknown, offline, or silent fails as unknown,
- * offline, or timed out — never with a local write, because a quiet fallback to
- * this machine is exactly the bug that would make a remote tool dangerous.
+ * `res://fs/<node>/abs/...` or `res://fs/<node>/ws/<workspace>/<relative-path>`,
+ * and the bytes travel as one `fs.write` request to that node. A workspace path
+ * sends its `workspace` with the relative path, so the node — not this side —
+ * resolves it inside the root it holds. A node that is unknown, offline, or
+ * silent fails as unknown, offline, or timed out — never with a local write,
+ * because a quiet fallback to this machine is exactly the bug that would make a
+ * remote tool dangerous.
  *
  * The write is guarded by the host's own policy plane, not by this tool's
  * opinion. The tool resolves an {@link FsTarget} for the node and path, asks the
@@ -126,13 +129,13 @@ export function createWriteTool(deps: RemoteFsDeps): ToolDefinition {
   return defineTool({
     name: WRITE_TOOL_NAME,
     description:
-      'Create or fully replace a UTF-8 text file on a remote node. file_path must be res://fs/<node>/abs/<absolute-path>, where <node> is a registered grimoire node; content is written byte-for-byte with no line-ending conversion. Provide file_path before content. When a policy is active, reading an existing file first is required before overwriting it. Nothing is written to the local machine.',
+      'Create or fully replace a UTF-8 text file on a remote node. file_path must be res://fs/<node>/abs/<absolute-path> or res://fs/<node>/ws/<workspace>/<relative-path>, where <node> is a registered grimoire node and <workspace> is one reported by res://ws/<node>; content is written byte-for-byte with no line-ending conversion. Provide file_path before content. When a policy is active, reading an existing file first is required before overwriting it. Nothing is written to the local machine.',
     parameters: {
       file_path: {
         type: 'string',
         required: true,
         description:
-          'res://fs/<node>/abs/<absolute-path> on the target node. On Windows the path keeps its drive letter (abs/C:/work/x); a UNC path starts with abs//server/share.',
+          'res://fs/<node>/abs/<absolute-path> for an absolute path, or res://fs/<node>/ws/<workspace>/<relative-path> inside a workspace. On Windows an absolute path keeps its drive letter (abs/C:/work/x); a UNC path starts with abs//server/share.',
       },
       content: {
         type: 'string',
@@ -191,12 +194,13 @@ export function createWriteTool(deps: RemoteFsDeps): ToolDefinition {
       const parsed = parseFsPath(args.file_path)
       if (!parsed.ok) fail('path_invalid', `write ${parsed.detail}`)
       const node = resolveRemoteNode(deps, parsed.target.node)
-      const target = remoteTarget(node, parsed.target.path)
+      const target = remoteTarget(node, parsed.target)
       const intent = await deps.ctx.waterfall('fs/write-intent', target, exec, () => undefined)
       const params: FsWriteParams = {
         path: parsed.target.path,
         content: args.content,
         ...(intent === undefined ? {} : { precondition: preconditionOf(intent) }),
+        ...(parsed.target.workspace === undefined ? {} : { workspace: parsed.target.workspace }),
       }
       let answer: unknown
       try {

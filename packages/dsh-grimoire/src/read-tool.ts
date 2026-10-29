@@ -9,8 +9,11 @@
  * token a later precondition compares, and `resolved_as`, whether the node read
  * a literal file or applied the selector — and both are carried through
  * untouched rather than renamed into something native-looking. What changes is where the bytes come
- * from: the path must be `res://fs/<node>/abs/...`, the node must be registered
- * and online, and the answer arrives as one `fs.read` request/response.
+ * from: the path must be `res://fs/<node>/abs/...` or
+ * `res://fs/<node>/ws/<workspace>/<relative-path>`, the node must be registered
+ * and online, and the answer arrives as one `fs.read` request/response. The
+ * workspace form travels as the request's `workspace`, so the node resolves the
+ * relative path inside the root it holds instead of this side guessing one.
  *
  * Nothing here can reach the local filesystem. A path that is not a `res://fs`
  * resource fails `path_invalid` before any I/O, and an unknown, offline, or
@@ -41,6 +44,7 @@ import { isAbsentPath } from './fs-errors.js'
 import { parseFsReadPath } from './fs-path.js'
 import { remoteTarget, resolveRemoteNode, type RemoteFsDeps } from './fs-remote.js'
 import { METHOD_FS_READ, type FsReadParams, type ReadResolution } from './protocol.gen.js'
+import { formatWorkspacePath, isWorkspaceName } from './res-path.js'
 
 /** Model-visible tool name; it replaces the native `read` in every agent scope. */
 export const READ_TOOL_NAME = 'read'
@@ -67,7 +71,9 @@ interface ReadArguments {
 /** Where one call reads, once the path and window are resolved. */
 interface ReadPlan {
   readonly node: string
-  /** Literal target-native path, with the selector kept separately. */
+  /** Workspace the path is relative to, or undefined for an absolute path. */
+  readonly workspace: string | undefined
+  /** Literal path, with the selector kept separately: absolute, or workspace-relative. */
   readonly path: string
   readonly selector: string | undefined
   /** 1-based first line: the model's own bound, never the selector's. */
@@ -88,6 +94,12 @@ interface ReadWindow {
   readonly offset: number
   readonly lines: ReadLine[]
   readonly totalLines: number
+  /**
+   * Workspace the node associated with this path, when it named one. It is the
+   * wire's own field, carried for the association the presentation shows; it
+   * never replaces `path`, which stays the native path the node resolved.
+   */
+  readonly workspace?: string
 }
 
 /**
@@ -138,6 +150,7 @@ function planRead(args: ReadArguments): ReadPlan {
   if (!parsed.ok) fail('path_invalid', `read ${parsed.detail}`)
   return {
     node: parsed.target.node,
+    workspace: parsed.target.workspace,
     path: parsed.target.path,
     selector: parsed.target.selector,
     offset: args.offset === undefined ? 1 : windowBound('offset', args.offset),
@@ -171,6 +184,7 @@ function readResult(raw: unknown, node: string): ReadValue {
     totalLines,
     version,
     resolved_as: resolvedAs,
+    workspace,
   } = raw as Record<string, unknown>
   if (typeof path !== 'string' || path.length === 0) malformed('no path')
   if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 1) {
@@ -181,6 +195,9 @@ function readResult(raw: unknown, node: string): ReadValue {
   }
   if (typeof version !== 'string' || version.length === 0) malformed('no version')
   if (resolvedAs !== 'literal' && resolvedAs !== 'lines') malformed('an invalid resolved_as')
+  if (workspace !== undefined && (typeof workspace !== 'string' || workspace.length === 0)) {
+    malformed('an invalid workspace')
+  }
   if (!Array.isArray(lines)) malformed('no lines array')
   const entries: unknown[] = lines
   const validated: ReadLine[] = []
@@ -194,7 +211,15 @@ function readResult(raw: unknown, node: string): ReadValue {
     if (typeof text !== 'string') malformed('a line without text')
     validated.push({ number, text })
   }
-  return { path, offset, lines: validated, totalLines, version, resolved_as: resolvedAs }
+  return {
+    path,
+    offset,
+    lines: validated,
+    totalLines,
+    version,
+    resolved_as: resolvedAs,
+    ...(workspace === undefined ? {} : { workspace }),
+  }
 }
 
 /**
@@ -259,6 +284,7 @@ function frameOf(value: ReadValue, limit: number): ReadFrame {
     offset: value.offset,
     lines: value.lines,
     totalLines: value.totalLines,
+    ...(value.workspace === undefined ? {} : { workspace: value.workspace }),
   }
   const endLine = value.lines.at(-1)?.number ?? Math.max(0, value.offset - 1)
   if (endLine >= value.totalLines) return { window, truncatedByBytes: false }
@@ -268,11 +294,29 @@ function frameOf(value: ReadValue, limit: number): ReadFrame {
 }
 
 /**
+ * The association note a read appends when the node named a workspace.
+ *
+ * The envelope above it is the native read format, so the association cannot
+ * live inside it without pretending to be file content; it follows as a note
+ * that names the copyable `res://ws` address. The second line states what the
+ * read did NOT do, because "read a file" and "start a language server" are
+ * different events and this tool only ever does the first.
+ *
+ * @param uri - the workspace's `res://ws` address, or undefined when none applied.
+ * @returns the note, or an empty string.
+ */
+function workspaceNote(uri: string | undefined): string {
+  if (uri === undefined) return ''
+  return `\n\nworkspace: ${uri}\n(reading a file starts no LSP server; the workspace reports its own service state)`
+}
+
+/**
  * Render the model-facing text, byte-for-byte in the native `read` format.
  * @param frame - the window and why it stops where it does.
- * @returns the `<path>/<type>/<content>` envelope with numbered lines and a footer.
+ * @param workspaceUri - the node's workspace association, when it reported one.
+ * @returns the `<path>/<type>/<content>` envelope, plus the association note when any.
  */
-function formatReadOutput(frame: ReadFrame): string {
+function formatReadOutput(frame: ReadFrame, workspaceUri: string | undefined): string {
   const { window: value, truncatedByBytes } = frame
   const endLine = value.lines.at(-1)?.number ?? Math.max(0, value.offset - 1)
   let footer: string
@@ -287,7 +331,7 @@ function formatReadOutput(frame: ReadFrame): string {
     value.lines.length > 0
       ? `${value.lines.map((line) => `${line.number}: ${line.text}`).join('\n')}\n\n${footer}`
       : footer
-  return `<path>${value.path}</path>\n<type>file</type>\n<content>\n${body}\n</content>`
+  return `<path>${value.path}</path>\n<type>file</type>\n<content>\n${body}\n</content>${workspaceNote(workspaceUri)}`
 }
 
 /**
@@ -302,12 +346,13 @@ function formatReadOutput(frame: ReadFrame): string {
  */
 function narrowWindow(meta: JsonValue | undefined): ReadWindow | undefined {
   if (typeof meta !== 'object' || meta === null || Array.isArray(meta)) return undefined
-  const { path, offset, lines, totalLines } = meta as Record<string, unknown>
+  const { path, offset, lines, totalLines, workspace } = meta as Record<string, unknown>
   if (typeof path !== 'string' || typeof offset !== 'number' || typeof totalLines !== 'number') {
     return undefined
   }
   if (!Number.isSafeInteger(offset) || offset < 1) return undefined
   if (!Number.isSafeInteger(totalLines) || totalLines < 0) return undefined
+  if (workspace !== undefined && typeof workspace !== 'string') return undefined
   if (!Array.isArray(lines)) return undefined
   const entries: unknown[] = lines
   const validated: ReadLine[] = []
@@ -321,7 +366,13 @@ function narrowWindow(meta: JsonValue | undefined): ReadWindow | undefined {
     previous = number
     validated.push({ number, text })
   }
-  return { path, offset, lines: validated, totalLines }
+  return {
+    path,
+    offset,
+    lines: validated,
+    totalLines,
+    ...(workspace === undefined ? {} : { workspace }),
+  }
 }
 
 /**
@@ -337,6 +388,9 @@ function narrowWindow(meta: JsonValue | undefined): ReadWindow | undefined {
 function narrowValue(raw: JsonValue): ReadValue | undefined {
   const window = narrowWindow(raw)
   if (window === undefined) return undefined
+  // The wire field is a workspace name; metadata carries an address, so a
+  // replayed value whose workspace is not a name is not a read result.
+  if (window.workspace !== undefined && !isWorkspaceName(window.workspace)) return undefined
   const { version, resolved_as: resolvedAs } = raw as Record<string, unknown>
   if (typeof version !== 'string' || version.length === 0) return undefined
   if (resolvedAs !== 'literal' && resolvedAs !== 'lines') return undefined
@@ -351,13 +405,13 @@ export function createReadTool(deps: RemoteFsDeps): ToolDefinition {
   return defineTool({
     name: READ_TOOL_NAME,
     description:
-      'Read a UTF-8 text file on a remote node and return line-numbered content. file_path must be res://fs/<node>/abs/<absolute-path>, where <node> is a registered grimoire node; a trailing :selector (:120-180, :50+150, :50, :50-, :-60, :raw) applies only when no file has that literal name. Use offset and limit to page through large files. Nothing is read from the local machine.',
+      'Read a UTF-8 text file on a remote node and return line-numbered content. file_path must be res://fs/<node>/abs/<absolute-path> or res://fs/<node>/ws/<workspace>/<relative-path>, where <node> is a registered grimoire node and <workspace> is one reported by res://ws/<node>; a trailing :selector (:120-180, :50+150, :50, :50-, :-60, :raw) applies only when no file has that literal name. Use offset and limit to page through large files. Nothing is read from the local machine, and reading never starts a language server.',
     parameters: {
       file_path: {
         type: 'string',
         required: true,
         description:
-          'res://fs/<node>/abs/<absolute-path> on the target node. On Windows the path keeps its drive letter (abs/C:/work/x); a UNC path starts with abs//server/share.',
+          'res://fs/<node>/abs/<absolute-path> for an absolute path, or res://fs/<node>/ws/<workspace>/<relative-path> inside a workspace. On Windows an absolute path keeps its drive letter (abs/C:/work/x); a UNC path starts with abs//server/share.',
       },
       offset: {
         type: 'number',
@@ -414,6 +468,11 @@ export function createReadTool(deps: RemoteFsDeps): ToolDefinition {
             description:
               'literal when a file had the whole path as its name; lines when the trailing :selector was applied.',
           },
+          workspace: {
+            type: 'string',
+            description:
+              'Workspace the node associated with this path, when it named one. path stays the native path the node resolved.',
+          },
         },
       },
       render: (args, value) => {
@@ -421,32 +480,51 @@ export function createReadTool(deps: RemoteFsDeps): ToolDefinition {
         // A value that is not a read result can only come from a hand-written
         // log; show it as data rather than inventing line numbers.
         if (read === undefined) return [{ type: 'text', text: JSON.stringify(value, null, 2) }]
-        return [{ type: 'text', text: formatReadOutput(frameOf(read, planRead(args).limit)) }]
+        const plan = planRead(args)
+        return [
+          {
+            type: 'text',
+            text: formatReadOutput(
+              frameOf(read, plan.limit),
+              read.workspace === undefined
+                ? undefined
+                : formatWorkspacePath({ node: plan.node, name: read.workspace }),
+            ),
+          },
+        ]
       },
-      presentationMeta: (_args, value): JsonValue => {
+      presentationMeta: (args, value): JsonValue => {
         const window = narrowWindow(value)
-        return window === undefined
-          ? {}
-          : {
-              path: window.path,
-              offset: window.offset,
-              lines: window.lines.map((line) => ({ ...line })),
-              totalLines: window.totalLines,
-            }
+        if (window === undefined) return {}
+        // The card keeps the native path and adds the workspace address the node
+        // reported, so a replayed read shows the same association the live one did.
+        const workspace =
+          window.workspace === undefined
+            ? undefined
+            : formatWorkspacePath({ node: planRead(args).node, name: window.workspace })
+        return {
+          path: window.path,
+          offset: window.offset,
+          lines: window.lines.map((line) => ({ ...line })),
+          totalLines: window.totalLines,
+          ...(workspace === undefined ? {} : { workspace }),
+        }
       },
     },
     isConcurrencySafe: () => true,
     async execute(args, exec): Promise<ReadValue> {
       const plan = planRead(args)
       const node = resolveRemoteNode(deps, plan.node)
-      // Identity is the literal path, never the selector: a selector is a second
-      // candidate for the node, not a second file.
-      const target = remoteTarget(node, plan.path)
+      // Identity is the form plus the literal path, never the selector: a selector
+      // is a second candidate for the node, not a second file, and a
+      // workspace-relative path is not the absolute path it may resolve to.
+      const target = remoteTarget(node, plan)
       const params: FsReadParams = {
         path: plan.path,
         ...(plan.selector === undefined ? {} : { selectorFallback: plan.selector }),
         offset: plan.offset,
         limit: plan.limit,
+        ...(plan.workspace === undefined ? {} : { workspace: plan.workspace }),
       }
       let answer: unknown
       try {
@@ -502,8 +580,10 @@ export function createReadTool(deps: RemoteFsDeps): ToolDefinition {
       const only = result.content.length === 1 ? result.content[0] : undefined
       const text = only?.type === 'text' ? only.text : undefined
       if (text === undefined) return undefined
+      // The envelope is followed by the association note when the node named a
+      // workspace; the body is everything between the `<content>` tags either way.
       const body =
-        /^<path>[^\n]*<\/path>\n<type>file<\/type>\n<content>\n([\s\S]*)\n<\/content>$/u.exec(
+        /^<path>[^\n]*<\/path>\n<type>file<\/type>\n<content>\n([\s\S]*)\n<\/content>(?:\n\n[\s\S]*)?$/u.exec(
           text,
         )?.[1]
       if (body === undefined) return undefined
@@ -513,7 +593,7 @@ export function createReadTool(deps: RemoteFsDeps): ToolDefinition {
         offset: window.offset,
         lines: window.lines.map((line) => ({ ...line })),
         totalLines: window.totalLines,
-        content: [{ type: 'text', text: body }],
+        content: [{ type: 'text', text: `${body}${workspaceNote(window.workspace)}` }],
       }
     },
   })
