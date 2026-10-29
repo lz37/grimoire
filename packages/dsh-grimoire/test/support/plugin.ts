@@ -13,6 +13,7 @@ import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { Context } from '@deepseek-ai/cordis'
 import type { WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
+import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { Config, apply } from '../../lib/index.js'
 import type { AgentToolScope } from '../../lib/tool-install.js'
@@ -29,6 +30,8 @@ interface Layer {
 export interface FakeAgent {
   readonly id: string
   readonly ctx: { readonly tools: AgentToolScope }
+  readonly injected: readonly UserMessage[]
+  inject(message: UserMessage): void
 }
 
 /** The tool registry stand-in: global layer, per-agent layers, restrictions. */
@@ -164,7 +167,17 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
    */
   const events = new Context()
 
-  const agentFor = (id: string): FakeAgent => ({ id, ctx: { tools: registry.scope(id) } })
+  const agentFor = (id: string): FakeAgent => {
+    const injected: UserMessage[] = []
+    return {
+      id,
+      ctx: { tools: registry.scope(id) },
+      injected,
+      inject: (message) => {
+        injected.push(message)
+      },
+    }
+  }
   for (const id of options.agents ?? []) agents.set(id, agentFor(id))
 
   /** Dispatch one event through the real event bus, listeners included. */

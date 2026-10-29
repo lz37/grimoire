@@ -21,7 +21,7 @@ const nodes: FakeNode[] = []
 
 /** Every call in these tests is uncancelled unless a test says otherwise. */
 const EXEC = { signal: new AbortController().signal } as unknown as ToolRunContext
-const TRUSTED = [{ key: keys.publicKey }]
+const TRUSTED = [{ name: 'alpha', key: keys.publicKey }]
 
 /** One started plugin with the standard heartbeat and one created agent. */
 async function serve(): Promise<{ host: PluginHost; tool: ToolDefinition; agent: string }> {

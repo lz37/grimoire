@@ -14,7 +14,9 @@
  * restarted or re-dialled node can come back without a manual registry edit. An
  * OFFLINE record is replaced when a different node asks for its name: the dead
  * record's name claim is stale metadata, and keeping both would make
- * `res://node/<name>` ambiguous.
+ * `res://node/<name>` ambiguous. That swap is reported as a `replacement` fact
+ * on the successful admission, because the displaced `node_id` is unrecoverable
+ * once the name points at its successor.
  *
  * Every admission carries a generation number. Registry mutations are fenced by
  * it, so a link that was already replaced cannot mark its successor offline or
@@ -30,6 +32,24 @@ export type NodeIdentity = Pick<
   'node_id' | 'name' | 'os' | 'arch' | 'capabilities' | 'shells'
 >
 
+/**
+ * An offline record that an admission superseded, because it held the same
+ * registry name.
+ *
+ * The record itself is gone by the time this is returned — the name points at
+ * the new node — so the fact that a *different* node used to answer to that
+ * name survives only here. An observer that dropped the old name's address from
+ * its own state, or that has to announce the swap, reads it from this value.
+ */
+export interface NodeReplacement {
+  /** Registry name whose offline holder was dropped. */
+  name: string
+  /** `node_id` of the offline holder that lost the name. */
+  previousNodeId: string
+  /** `node_id` of the node that holds the name now. */
+  nodeId: string
+}
+
 /** Outcome of admitting one handshaken node. */
 export type AdmitResult =
   | {
@@ -37,6 +57,8 @@ export type AdmitResult =
       readonly meta: NodeMeta
       /** Fencing token of this admission; older tokens can no longer mutate the record. */
       readonly generation: number
+      /** Present only when this admission displaced an offline holder of its name. */
+      readonly replacement?: NodeReplacement
     }
   | { readonly ok: false; readonly reason: 'name_conflict' }
 
@@ -62,6 +84,34 @@ function snapshot(record: NodeRecord): NodeMeta {
   }
 }
 
+/**
+ * The offline holder of the name this admission takes, if it takes one from
+ * anybody.
+ *
+ * A name can only be taken from a record that is both offline and held by a
+ * different `node_id`: an online holder is a conflict, and the same `node_id`
+ * is a reconnect or a rename rather than a replacement.
+ *
+ * @param owner - record currently holding the requested name, if any.
+ * @param existing - record currently holding the requesting `node_id`, if any.
+ * @param identity - the identity being admitted.
+ * @returns the displaced holder, or `undefined` when nobody was displaced.
+ */
+function displaced(
+  owner: NodeRecord | undefined,
+  existing: NodeRecord | undefined,
+  identity: NodeIdentity,
+): NodeReplacement | undefined {
+  // The same record is a reconnect or a rename: it displaces nobody.
+  if (owner === undefined || owner === existing) return undefined
+  if (owner.status !== 'offline' || owner.identity.node_id === identity.node_id) return undefined
+  return {
+    name: identity.name,
+    previousNodeId: owner.identity.node_id,
+    nodeId: identity.node_id,
+  }
+}
+
 /** Registry of admitted nodes, by id and by name. */
 export class NodeRegistry {
   readonly #byId = new Map<string, NodeRecord>()
@@ -77,7 +127,9 @@ export class NodeRegistry {
    * generation it was admitted with, so it can no longer touch this one.
    * @param identity - registry fields from its `hello` frame.
    * @param at - instant of admission, recorded as `last_seen`.
-   * @returns the new metadata and its fence, or the conflict reason.
+   * @returns the new metadata and its fence — plus the displaced offline holder
+   * of the name, if this admission took the name from one — or the conflict
+   * reason.
    */
   admit(identity: NodeIdentity, at: Date): AdmitResult {
     const existing = this.#byId.get(identity.node_id)
@@ -86,6 +138,9 @@ export class NodeRegistry {
     if (owner !== undefined && owner !== existing && owner.status === 'online') {
       return { ok: false, reason: 'name_conflict' }
     }
+    // Read the fact while the record is still here: once `#forget` runs, the
+    // name points at the successor and the previous holder's id is gone.
+    const replacement = displaced(owner, existing, identity)
     if (existing !== undefined) this.#forget(existing)
     if (owner !== undefined && owner !== existing) this.#forget(owner)
     const record: NodeRecord = {
@@ -100,7 +155,12 @@ export class NodeRegistry {
     }
     this.#byId.set(record.identity.node_id, record)
     this.#byName.set(record.identity.name, record)
-    return { ok: true, meta: snapshot(record), generation: record.generation }
+    const admission = {
+      ok: true as const,
+      meta: snapshot(record),
+      generation: record.generation,
+    }
+    return replacement === undefined ? admission : { ...admission, replacement }
   }
 
   /**

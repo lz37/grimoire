@@ -3,6 +3,12 @@
 > 2026-10-27 · 状态：v0 设计冻结；协议、认证、路径、搜索、工具面已定（见 §14.1），其余标注 TBD
 >
 > 本文替代旧版“MCP 聚合/sigil 独立进程”方案。旧文档里的 Weave 四工具、多节点 MCP 聚合、sigil 独立二进制不再适用。
+>
+> **目标契约修订（2026-10-29）**：以下四条是**目标契约**，不是对当前实现的宣称——(1) 节点地址别名必来自 dsh 配置 `trusted[].name`，`hello.name` 不决定路由；(2) 同一别名换 `node_id` 视为身份替换，必须向存活 Agent 通知；(3) `abs/` 与 `ws/` 双路径都合法，`abs/` 按目标机 canonical 路径关联已 open workspace，文件访问不自动注册 workspace；(4) `res://docs` 是 `read` 的内置只读分支，不依赖节点在线。
+>
+> 当前实现为 §13 记载的 M1d：`trusted[].name` 配置别名路由与启动校验、离线别名换 `node_id` 的逐 Agent 静默通知已完成；M2 workspace 与 `ws/` 解析、M3 `res://docs` 内容仍未完成。§13 的历史验收记录保持原样，不按本修订改写。
+>
+> **实现参照补充（2026-10-29）**：本轮只细化资源发现、描述有效性、跨节点寻址与 shell 边界这四类契约，同样属于**目标契约**，不改写 §13 的历史验收。工具集合、`res` 的 `action` 判别联合（含 `mcp.*`）、kind-first 地址语法，以及节点 `/meta`（观测 metadata）与 `/status`（真实 ping）的不同含义全部保持不变：不新增 `do`、`describe`、`res read`，不给文件/`bash` 等工具加独立 `node` 参数，也不让 URI 与参数争夺“目标来源”。当前 `res` 仍只注册 `list | status`。
 
 ## 0. 命名
 
@@ -85,9 +91,12 @@ flowchart LR
 }
 ```
 
-- `node_id` 稳定 UUID；`name` 是 display name。
-- **改名规则**：weaved 不 watch 配置；改名必须断线/重启。对 mind 来说就是旧节点下线、新名字上线。v0 不引入 `node_renamed`；旧名字调用表现为 `node_unknown` 或 `node_offline`。UUID 只在 meta 里用于辨认同一台机器。
+- `node_id` 是节点身份 UUID，稳定，不进入模型主路径；只在 meta 与身份替换通知里出现。
+- `name` 是 **dsh 分配的模型可见地址别名**，来源是 dsh 配置中匹配该公钥的 `config.trusted[].name`（§8.2）。它不是 weaved 自报名的镜像，也不是纯展示字段；展示用的信息（os/arch/shells 等）仍在 meta。
+- **地址来源**：认证成功后，按公钥在信任数组里定位唯一一项，用它的 `name` 作为 registry 名字与 URI 名字。`hello.name` 继续在握手中携带节点自报名，但不参与路由；自报名与配置别名不一致不算认证失败，也不是 `name_conflict`。
+- **改名规则**：weaved 不 watch 配置，`weaved init --name` 只决定自报名和生成信任项示例时的建议别名。模型可见地址由 dsh 配置决定：改了配置里的别名，旧地址不再存在，对 mind 就是旧节点下线、新别名上线。v0 不引入 `node_renamed`；旧名字调用表现为 `node_unknown` 或 `node_offline`。
 - URI 使用 `name`；`node_id` 不进入模型主路径。
+- 同一运行期内，别名对应的 `node_id` 变化是**身份替换**，不是普通重连，必须通知（§3.5）。
 
 ### 3.2 Workspace
 
@@ -106,8 +115,14 @@ Workspace 是**项目级 LSP/MCP 的生命周期单元**，不是 weaved 的项�
 - skills 当普通文件读，不进入 agent 内部机制。
 - commands 具体形态 TBD（文件 / dsh slash command）。
 - MCP/LSP 由 workspace 按需启动。
-- **显式 open**：不自动发现成 workspace；agent 必须 `res open`。
+- **显式 open**：不自动发现成 workspace；agent 必须 `res open`。workspace 是服务生命周期单元，**不是强制文件访问边界**。
 - 默认不启动任何进程；LSP 懒启动，MCP 手动启动。
+- **双路径**：`res://fs/<node>/abs/...` 用于任意文件，`res://fs/<node>/ws/<workspace>/...` 是可选的 workspace-relative 地址。两者都能读写同一批文件，区别只在服务上下文的确定方式。
+- **不自动注册**：访问尚未 open 的项目、普通系统文件或任何未注册目录，都不发现项目、不创建 workspace、不读项目配置来推测根目录、不启动进程；普通文件操作按 §4.1 语义直接完成。
+- **`abs/` 的隐式关联**：文件解析成功后，由 weaved 把 canonical 目标与已注册 workspace 根**按目标机路径组件**比较，取最深的匹配根；`/work/proj` 不匹配 `/work/proj2`。大小写、盘符、UNC、symlink 全由目标机处理，sigil 不做 lower-case 或字符串前缀判断。相同 canonical 根重注册沿用 `ws_path_taken`。
+- **显式 `ws/` 不参与深度选择**：按它命名的那个 workspace 确定服务上下文，即使内部还 open 了嵌套 workspace 也不切换；该 workspace 不存在时返回 `ws_unknown`。最深根规则只用于 `abs/`。
+- 关联只影响服务上下文：不改写调用地址（不把 `abs` 改写成 `ws`），不改变 observation key（§13 M1c 的 `[node_id, 请求时的目标机路径]`），也不等于同一个文件的所有 alias 共用 read-before-write 状态。
+- **地址身份是 `(node, workspace)`**：`dev/proj` 与 `win-box/proj` 是两个不同 workspace，不表示文件自动同步，也不共享生命周期。每次调用的目标由该次完整 URI 决定：不存在会随 `res list` / `res open` / 前一次调用而改变的隐式 current node 或 current workspace，也没有“切换 Agent 驻地”这回事。`abs/` 与显式 `ws/` 的关联一律按本节上述最深已 open 根算法判定，其他章节引用本节，不复制也不改写该算法。
 
 Workspace 字段（建议）：
 
@@ -161,16 +176,18 @@ res://docs/...
 
 规则：
 
-- 资源名（node / workspace / server / skill / cmd）限制 `[a-z0-9._-]`；display name 放 meta。
+- 资源名（node / workspace / server / skill / cmd）限制 `[a-z0-9._-]`；node 段必须等于 §3.1 的配置别名 `trusted[].name`，其余资源的展示信息放 meta。
 - `fs` 下只有两个 form：`ws/` 和 `abs/`。form 之后是**不透明尾段**，解析器不再拆分，也**不做百分号编码**：中文、空格、`[`、`]`、`#`、`?`、`%` 一律原样。`[ ]` 在 Next.js 路由目录里是常态，绝不能编码。
 - `abs/` 之后整体是绝对路径，POSIX 开头的 `/` 省略（`abs/home/zero/x`）；Windows 盘符保留 `C:`、分隔符统一 `/`（`abs/C:/work/proj`）；UNC 用 `abs//nas/share/x`（`abs/` 后紧跟 `//`）。`\\?\` 长路径前缀不支持，报 `path_invalid`。
 - `abs` 按目标节点 OS 解释：Windows 上 `C:` 是盘符，Linux 上只是字面目录名。sigil 不区分，weaved 自己判。
 - 不做 Unicode 归一化；比较/去重只用 weaved 返回的 canonical 路径。大小写随目标机文件系统，不归一。
 - `\0` → `path_invalid`；`ws/` 形式出现 `..` → `path_invalid`（越出 workspace）；`abs/` 里允许，由 weaved canonical 化。
 - 目标机非法字符（Windows 的 `< > : " | ? *`、结尾空格/点、`CON` 等保留名）由 weaved 判，报 `path_invalid` 并带原因；sigil 不预判。
+- `res://docs/...` 是**插件随版本内置的虚拟文档命名空间**，不对应任何节点路径或宿主文件；不存在 node 段，也不能被映射成磁盘路径。
 - `res list` 返回**可直接复制**的规范路径；解析宽松（模型手写裸 `#`/空格/中文也能用）。
-- `read` 读资源文档/文件；`res list` 列目录；`res call` 调 MCP/资源动作。
+- `read` 按 kind 分发：`res://fs/...` 走节点文件 RPC，`res://docs/...` 读内置文本（§4.1）；`res list` 列目录（不适用于 docs）；`res call` 调 MCP/资源动作（不适用于 docs）。
 - 根索引必须紧凑：只列 node 名/状态/计数；workspace 按 node 展开；不一次列全部。
+- 集合地址与逐级展开见 §3.6：`res://node` 是全部节点的集合，`res://ws/<node>` 只列该节点的 workspace，不跨节点、也不顺带 `open`。`abs/` 与 `ws/` 的关联仍以 §3.2 为准，这里不复制最深根算法。
 
 ### 3.5 资源变更通知
 
@@ -178,42 +195,102 @@ res://docs/...
 - 不调用 `tools/change` 做资源变化。
 - 去抖/合并，只在有意义变化时发：
   - node 稳定上线/下线；
+  - **同一别名换 `node_id`（身份替换）**——单列一类，不并入上线；
   - workspace start/stop；
   - LSP/MCP server 状态；
   - `.mcp.json`/`.lsp.json` 显式 reload 后的变化。
+- **身份替换通知**：registry 观察到同一别名对应的 `node_id` 从旧值变为新值，向当前具有远程工具面的每个存活 Agent 各 append 一条，内容包括别名、旧/新 `node_id`，并明确要求重新确认节点状态与 workspace 列表。示例：`节点 win-box 已替换：node_id old-id -> new-id。请重新确认节点状态与 workspace 列表。` 同 `node_id` 重新连接不叫替换。
+- 真正的身份替换**不得被当作短暂断线而吞掉**；但它不强制 `followup`、不打断当前 turn、不改 tool schema。替换后的记录不继承旧身份的 workspace/cache 认知；不承诺撤回已派发请求，也不自动重放写操作。
+- 保持 §11 的全内存边界：通知只陈述本运行期实际掌握的旧/新记录。插件或进程重启后没有旧记录时只报当前上线，不能编造跨重启的替换历史。
 - 无 fs watch：文件内容/配置变化不会自动通知；模型需 `read` 或 `res reload`。
+- **目录失效通知**只说必要事实：受影响的完整资源地址、变化类型（例如 `mcp_server_restarted`、`node_replaced`）以及“需重新发现”的提示。不附整棵工具树、不附全量 schema，也不是新的 frame；继续走 append 消息，不改 system prompt / tool schema，不引入 fs watch（§3.6）。
 - 空闲 agent 可以等到下一轮；关键变化（目标节点掉线）可考虑 `followup`，TBD。
+
+### 3.6 资源发现与描述
+
+发现分四层，上层不预告下层内容：**索引**（可复制的完整地址与已知状态，只有 workspace/MCP 这类条目才带短摘要）→ **已观测目录**（某个已运行实例的真实工具清单）→ **单工具完整描述** → **执行**。父级不附带子级 schema，目录不预告尚未枚举的工具，描述也不等于调用已获授权。
+
+**实现参照**（只借鉴机制，不构成本项目的概念来源）：
+
+| 参照                 | 借鉴的机制                                                                                                        | 源码                                                                                                                                                                                                                                                                                         |
+| -------------------- | ----------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `beycom/onetool-mcp` | 列表摘要与单工具详情分层；只有连接有效时才有实际工具目录                                                          | [`src/ot/meta/_discovery.py`](https://github.com/beycom/onetool-mcp/blob/0445d6ac2f9af6bcbacdc0e86b9050f6647e2d83/src/ot/meta/_discovery.py)、[`src/ot/proxy/manager.py`](https://github.com/beycom/onetool-mcp/blob/0445d6ac2f9af6bcbacdc0e86b9050f6647e2d83/src/ot/proxy/manager.py)       |
+| Mirage               | 路径布局说明与命令帮助分别由 registry/spec 生成；它的虚拟 shell 不等于目标机原生 shell                            | [`python/mirage/workspace/documentation/render.py`](https://github.com/strukto-ai/mirage/blob/e81d5d7da22c510cccdf4db73697512bdbf8f7e9/python/mirage/workspace/documentation/render.py)                                                                                                      |
+| GNOT                 | 固定入口 `mesh_action(target_node_id, action, params)` 与动态 action/spec 分离；三个 seed primitives 不是全部动作 | [`src/runtime/intent_handler.py`](https://github.com/gnot-io/gnot/blob/ad322a9535ef0b67f185d1abb5a278819a727841/src/runtime/intent_handler.py)、[`src/runtime/action_loader.py`](https://github.com/gnot-io/gnot/blob/ad322a9535ef0b67f185d1abb5a278819a727841/src/runtime/action_loader.py) |
+
+- 这些是阅读源码与测试文本得到的机制，本轮**没有**运行上述项目。GNOT 的“完整能力树写进 system prompt”不采用，工具面仍按 §4 固定。
+- [VFS-Bench](https://github.com/agentvfs/vfs-bench/blob/c0a752e460ec2fc646ef76efce5b6b341dcdfc5a/README.md) 测的是 VFS、布局文档、虚拟 CLI、policy 的组合，不能用来证明单一 `do(path)` 更优；本节的地址语法与固定工具面仍以 §3.4、§4 为准。
+
+**发现与描述的分工**（不新增动作，也不重命名已有动作）：
+
+| 入口                                                    | 明确的职责                                                                                                                                                                                                                                                                                                |
+| ------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `res list` 指向 node/ws/MCP 的资源集合路径              | 读取资源索引或已观测目录的紧凑投影：可复制的完整地址、名字、已知状态，以及 workspace/MCP 这类条目才有的短摘要；节点集合仍按 §3.4 只列名/状态/计数。不递归展开全部后代，不在父级附带所有工具 schema。节点集合由 registry 读取，不用它探测存活；真实 fs 目录列举仍是 `fs.list` 的原样结果，不改成缓存查询。 |
+| `res list res://node/<node>/meta`                       | 保持现有单节点 metadata 语义（§4.4）：观测信息，不等同于实时 ping。                                                                                                                                                                                                                                       |
+| `res mcp.list`（用现有 `ws` 与 `servers` 选择服务）     | 向**已运行**的目标 MCP server 枚举实际工具并刷新该实例的目录；给模型的默认投影是工具地址、名字和短描述，不是所有工具的完整 schema。                                                                                                                                                                       |
+| `res list res://mcp/<node>/<workspace>/<server>/<tool>` | 按准确工具地址读取**本次连接实例**已经发现的单工具完整描述：原始 `name`、`description`（若有）、`inputSchema`，以及上游提供时的 `outputSchema`、annotations。缩写签名不能当完整 schema 用。                                                                                                               |
+| `res call` 的准确 MCP 工具地址                          | 执行被寻址的那一个工具，不是列举、不是取帮助。不把工具名按下划线拆成自造的通用动词，不引入参数名前缀匹配或静默改写；参数与结果的 wire 包装仍是 §14.2 的未决项，本轮不发明第二套 RPC。                                                                                                                     |
+
+发现链（全部使用已有语法）：
+
+```json
+res { "action": "list",      "path": "res://node" }                            # 索引：节点名/状态/计数
+res { "action": "list",      "path": "res://ws/dev" }                           # 该节点的 workspace 集合
+res { "action": "mcp.start", "ws": "res://ws/dev/proj", "servers": ["git"] }    # 显式启动
+res { "action": "mcp.list",  "ws": "res://ws/dev/proj", "servers": ["git"] }    # 该实例的实际工具目录
+res { "action": "list",      "path": "res://mcp/dev/proj/git/status" }          # 单工具完整描述
+res { "action": "call",      "path": "res://mcp/dev/proj/git/status", ... }     # 执行，参数编码见 §14.2
+```
+
+- `res://node` 是全部节点的集合地址，`res://ws/<node>` 是**该节点** workspace 的集合地址；对集合的 list 逐级展开，不改变每个 workspace 属于哪个节点，也不顺带 `open` 任何 workspace。
+- 不存在的 node / workspace 沿用 `node_unknown` / `ws_unknown`；已知节点没有任何 workspace 是**成功且为空**的集合，不是错误，也不去枚举别的节点。
+
+**三种状态要分开**（配置可发现 / 描述已发现 / 服务可调用）：
+
+- `res open` 只读 workspace 配置。未启动的 MCP server 因此可以列出配置名、地址和 `stopped` 状态，但不能由配置名推测工具清单、参数 schema 或“当前可调用”。配置里没有 server 就是空列表。
+- 服务未启动时，`mcp.list`、工具详情和 `call` 一律返回既有 `mcp_unavailable`，并说明需要显式 `res mcp.start`；三者都不隐式 spawn。
+- 服务已运行、但当前实例尚未发现目录时，工具详情同样返回 `mcp_unavailable` 并提示 `res mcp.list`，不生成占位 schema。一次成功枚举得到零个工具是**有效的空目录**，与“未启动”和“枚举失败”区分开。
+- 当前实例已有目录、但准确工具不存在 → `path_invalid`，不按相似名称改选另一个工具。工具执行时上游自己失败仍沿用 `upstream_error`，不伪装成文件不存在。
+- 描述的有效性绑定 node 身份、workspace、server 以及实际服务连接实例：stop/restart、影响该服务的显式 reload、断连、节点身份替换都会作废对应的可用目录；已连接的 MCP 宣告工具列表变化时，把目录标为需要重新枚举。不做跨实例的“新鲜”缓存，也不引入磁盘上的 schema 缓存。
+- 节点未知/离线仍由 sigil 先回 `node_unknown` / `node_offline`；保留下来的配置或 offline metadata 不是执行能力的证据。
+- 描述是帮助模型构造调用的数据，不是授权凭证：不加“必须先读过描述才可调用”的会话门禁。调用以当前连接和上游实际行为为准，也不因旧描述存在而重放操作或隐式启动服务。
 
 ## 4. 工具面
 
 固定工具，不随资源增长。全部模型执行走远程。
 
-| dsh 工具                                              | v0 处理                                                     |
-| ----------------------------------------------------- | ----------------------------------------------------------- |
-| `read`                                                | 换成远程 fs；`file_path` 接受 `res://fs/...`                |
-| `read_image`                                          | TBD；远程字节 + 本机 attachment                             |
-| `write`                                               | 换成远程 fs；`file_path` 接受 `res://fs/...`                |
-| `edit`                                                | 同上；保留 literal edit 语义                                |
-| `glob`                                                | 单节点；`path` 接受 `res://fs/...`                          |
-| `grep`                                                | 单节点；`path` 接受 `res://fs/...`                          |
-| `bash`                                                | 远程 shell；`workdir` 必填且为 `res://fs/...`               |
-| `pwsh`                                                | 远程 shell；`workdir` 必填且为 `res://fs/...`               |
-| `job_output` / `job_list` / `job_kill`                | 远程 job；id 内部映射 node/ws                               |
-| `working_directory`                                   | 禁用/替换；没有全局 cwd                                     |
-| `mcp__*`                                              | 不注册；MCP 走 `res` 的 `mcp.*` 动作 / `res call`           |
-| `skill`                                               | 远程；用 `ctx.skills.registerProvider` 还是当普通文件读 TBD |
-| `web_search` / `web_fetch`                            | 保持本地                                                    |
-| `todo` / `goal` / `subagent` / `ask_user` / `present` | 保持本地                                                    |
-| `run_code` / PTC                                      | TBD；v0 可能 disable                                        |
+| dsh 工具                                              | v0 处理                                                              |
+| ----------------------------------------------------- | -------------------------------------------------------------------- |
+| `read`                                                | 按 kind 分发：`res://fs/...` 走远程文件，`res://docs/...` 读内置文档 |
+| `read_image`                                          | TBD；远程字节 + 本机 attachment                                      |
+| `write`                                               | 换成远程 fs；`file_path` 只接受 `res://fs/...`；docs 不是文件目标    |
+| `edit`                                                | 同上；保留 literal edit 语义                                         |
+| `glob`                                                | 单节点；`path` 接受 `res://fs/...`                                   |
+| `grep`                                                | 单节点；`path` 接受 `res://fs/...`                                   |
+| `bash`                                                | 远程 shell；`workdir` 必填且为 `res://fs/...`                        |
+| `pwsh`                                                | 远程 shell；`workdir` 必填且为 `res://fs/...`                        |
+| `job_output` / `job_list` / `job_kill`                | 远程 job；id 内部映射 node/ws                                        |
+| `working_directory`                                   | 禁用/替换；没有全局 cwd                                              |
+| `mcp__*`                                              | 不注册；MCP 走 `res` 的 `mcp.*` 动作 / `res call`                    |
+| `skill`                                               | 远程；用 `ctx.skills.registerProvider` 还是当普通文件读 TBD          |
+| `web_search` / `web_fetch`                            | 保持本地                                                             |
+| `todo` / `goal` / `subagent` / `ask_user` / `present` | 保持本地                                                             |
+| `run_code` / PTC                                      | TBD；v0 可能 disable                                                 |
 
 ### 4.1 文件工具
 
-- 路径统一 `res://fs/<node>/...`，规则见 §3.4（尾段不转义、不归一化）。
+- **文件系统分支**的路径统一 `res://fs/<node>/<ws|abs>/...`，规则见 §3.4（尾段不转义、不归一化）。`ws/` 与 `abs/` 都合法，差别只在服务上下文的确定方式（§3.2）。
 - `read`/`write`/`edit` 保持 dsh 原生 args（`file_path`、`content`、`old_string` 等），不额外加 node 参数。
 - 行区间后缀（`:120-180`、`:50+150`、`:-60`、`:raw`）**按字面优先**解析：整串是真实文件就读它，否则把后缀当行区间。不额外往返——`read` 把 `path` 与 `selectorFallback` 一起下发，weaved 先按字面 `open`，`ENOENT` 再套区间，结果带 `resolved_as: "literal" | "lines"`；两边都不存在 → `path_invalid`，`data` 带两个尝试过的路径。
 - 写/编辑仍走 dsh 的 diff、read-before-write、审批逻辑。
 - 目标机原子写（临时文件 + rename）、字节保真（不做 CRLF 转换）、跟随 symlink、case sensitivity 由 weaved 负责。
 - 没有本地 fallback：模型侧的文件操作永不落本机，本机有没有 weaved 都一样。
+- **两套地址各司其职**：模型手里的目标始终是可复制的完整 `res://` 地址；RPC 结果里的 `result.path` 仍是目标机 native/canonical path（§8.5），不反向映射回 `res://`，也不把 `abs/` 自动改写成 `ws/`。展示层的补充说明用 `resource: <本次请求的完整 URI>` 指明对应的资源地址；那是 presentation 说明，不新增或重命名 wire 字段、不改变 observation key，也不让裸 native path 变成另一个可直接传给文件工具的目标。
+- **关联只报告，不扩权**：`read` 只读取文件，并在本次结果的说明里报告关联到的 workspace（若有），不启动 LSP/MCP。示例文案：`workspace: res://ws/dev/proj（按文件路径关联；本次读取不启动 LSP）`；这是说明示例，不新增冻结 JSON 字段，也不通过 `agent.inject()` 把同一调用结果再发一遍，不新增跨调用提示去重状态。
+- **成功修改才触发服务动作**：`write`/`edit` 成功且目标关联到已 open 的 workspace 时，按 §5/§6 走原有 fileTypes 匹配、LSP 懒启动、didChange/didSave 与诊断；失败的修改不触发。LSP 不可用或诊断等待失败不撤销已成功的写入。
+- **新文件的关联**：用 canonical 父目录加目标文件名判断归属；父目录不存在仍返回既有文件错误，不隐式 mkdir、不隐式 `open`。没有匹配 workspace 时正常读写，只是不获得项目服务。
+- **docs 分支**：`res://docs/...` 由插件直接返回内置英文文本，不解析 node、不建立连接、不调用 `fs.read`，所以零在线节点也可读，也不产生 `fs/observed`。文件系统特有的 `version` / `resolved_as` 不适用于 docs，不能伪造文件版本去复用 observation。用法：`read { "file_path": "res://docs/weaved/config" }`（仍待 M3 实现）。
+- `write`/`edit` 只接受 `res://fs/...`。把 docs 路径当文件目标，或读取不存在的内置文档，都由插件返回 `path_invalid` 并说明属于哪一种，绝不转而探测节点或宿主磁盘。
 
 ### 4.2 Shell
 
@@ -222,7 +299,11 @@ bash  { "command": "...", "workdir": "res://fs/win-box/ws/proj" }
 pwsh  { "command": "...", "workdir": "res://fs/win-box/ws/proj" }
 ```
 
-- `workdir` 必填；解析出 node/workspace/cwd。
+- `workdir` 必填；解析出 node/workspace/cwd。`workdir` 的绝对形式不要求先 `res open`：按 §3.2 的最深已 open 根判定关联，没有匹配就只是 cwd，不自动注册 workspace，也不自动激活项目环境。
+- **只按 `workdir` 路由，`command` 原样下发**。两个对照：
+  - `bash { "command": "pwd", "workdir": "res://fs/dev/ws/proj" }` 在 dev 的 `proj` 目录里运行；另一次同名 workspace 的 `win-box` 调用独立路由，不存在“切换 Agent 驻地”，也没有隐藏的 current workspace（§3.2）。
+  - `bash { "command": "cat res://fs/win-box/ws/proj/a.txt", "workdir": "res://fs/dev/ws/proj" }` 的 `command` 不被插件改写：这个字符串原样交给 dev 上的原生 shell，不会触发 win-box 的文件 RPC（通常只是找不到同名文件）。要跨机读就用 `read` 的目标参数；不能把 `res://` 地址当成已挂载到所有 shell 的文件路径。
+- **不做递归改写**：`command`、文件 `content`，以及上游 MCP 工具自有参数里的任意字符串，都不因为包含 `res://` 就被重写。只有工具契约明确声明为资源目标的参数由 sigil 解析；MCP 参数内部的路径按目标 server 的 schema 与原生语义解释。v0 不引入虚拟 shell、FUSE、跨机文件同步，也不再加第二个 node 选择参数。
 - 缺 `workdir` → `target_required`；不默认本机。
 - 环境由模型在命令里加载：`pixi exec` / `direnv exec` / `nix develop -c`。
 - weaved 只注入基础 env：`HOME` `PATH` `LANG` `TMPDIR` `USER` `SHELL`（Windows 对应 `USERPROFILE` `PATH` `TEMP` `USERNAME`），不自动激活项目环境。
@@ -303,11 +384,13 @@ res { "action": "search", "scope": "res://fs/dev-*/ws/*", "pattern": "TODO",
 res { "action": "mcp.start", "ws": "res://ws/win-box/proj", "servers": ["filesystem"] }
 ```
 
-- `list` 的名字通配不受任何上限约束（纯 registry 只读）。
-- node 的 canonical 资源调用：`res list res://node/<node>/meta` 返回单个 meta；`res status res://node/<node>/status` 返回实时状态并执行 `node.ping`。`res://node` 与 `res://node/<glob>` 仍用于列表，不新增 `meta` action。
+- `list` 的 registry 名字匹配不受 §4.3 跨节点搜索的机器比例/根数预算约束（纯 registry 只读）；这不授权递归展开全部资源和完整 schema（§3.6）。
+- node 的 canonical 资源调用：`res list res://node/<node>/meta` 返回单个 meta；`res status res://node/<node>/status` 返回实时状态并执行 `node.ping`。`res://node` 与 `res://node/<glob>` 仍用于列表，不新增 `meta` action。`/meta` 是观测 metadata，`/status` 才是实时 ping，两者不互相替代。
 - `search` 的 scope/上限见 §4.3；`limit` 只能收紧不能突破 `maxMachines`。
 - `mcp.*` / `start` / `stop` 不带 `servers` = 全部，带名单 = 指定 server。
-- `call` 走 `res://mcp/...` 路径；参数与结果编码在 MCP 实现时再定。
+- `mcp.list` 只枚举**已运行**实例的实际工具，默认投影是地址 + 名字 + 短描述，不是全量 schema；未启动时回 `mcp_unavailable`，不隐式 spawn。
+- `res list res://mcp/<node>/<workspace>/<server>/<tool>` 读该实例已发现的单工具完整描述（`name` / `description` / `inputSchema`，上游提供时还有 `outputSchema` / annotations）。
+- `call` 走 `res://mcp/...` 的准确工具地址执行那一个工具；参数与结果编码在 MCP 实现时再定。分工与状态见 §3.6。
 
 ### 4.5 `lsp` 工具
 
@@ -323,8 +406,8 @@ lsp rename <file> <line> <symbol> <new_name>
 lsp code_actions <file> <line> <symbol>
 ```
 
-- 目标解析到 `res://ws/<node>/<ws>` 下的文件。
-- 未启动 LSP 时可按需懒启动（TBD 细节）。
+- `<file>` 接受两种 `res://fs/` 地址：`ws/<workspace>/...` 用它命名的 workspace；`abs/...` 按 §3.2 的最深已 open 根确定服务上下文。`abs` 没有匹配到已 open 的 workspace → `ws_unknown` 并提示 `res open`，不隐式注册。
+- 未启动 LSP 时可按需懒启动（TBD 细节）；这段按需语义不因接受 `abs` 地址而扩大。
 - 多 server 匹配时 diagnostics 合并；导航类选 primary/type-checker（TBD）。
 
 ### 4.6 默认预算
@@ -348,6 +431,10 @@ res open <path>
   → 不 spawn 任何进程
   → 返回 ws meta + lsp 摘要 + mcp server 名称 + hint
 
+fs 调用解析到目标机 canonical 路径（abs/ 形式时）
+  → 与已 open 的 ws 根按路径组件比较，取最深匹配根
+  → 只确定服务上下文；不注册 ws、不改写地址、不改 observation key
+
 edit/write 命中 .lsp.json fileTypes
   → 懒启动对应 LSP server
   → didChange/didSave
@@ -360,7 +447,12 @@ res stop <ws>
   → 回收 LSP/MCP
 ```
 
+- 只有成功的 `write`/`edit` 才触发懒启动与变更通知；`read` 只报告关联，不做任何服务动作。
+- 没有匹配到已 open 的 ws 时，`abs/` 的文件操作按普通文件语义完成，不做隐式 `open`，也就不产生 LSP/MCP 生命周期。
+- `res://docs` 读取不进入此生命周期（§4.1）。
 - `open` 只创建懒管理器；`start` 才是 eager。
+- `open` 返回的 MCP 摘要是**配置视图**：只有配置名、地址与 `stopped`，不含工具清单或参数 schema；配置里没有 server 就是空列表（§3.6）。
+- 未启动服务上的 `mcp.list`、工具详情和 `call` 一律 `mcp_unavailable` 并提示显式 `res mcp.start`，不隐式 spawn；已运行但尚未枚举的实例按 §3.6 处理。显式 `start` 的 eager 语义不变。
 - MCP 默认不启动；`open` 的 tool result 提示可启动的 server，不额外 append。
 - 没有 fs watch；配置变化靠 `res reload` 或下次显式读。
 - 同一 ws 多 agent 共用时，LSP/MCP 是共享一组还是每 agent 一套 TBD。
@@ -376,7 +468,9 @@ res stop <ws>
   - 具体规则 TBD。
 - `.lsp.json`/`lsp.json` 采用 OMP / Claude Code / opencode 的大众 schema；差异按 server 适配。
 - LSP server 跑在 weaved；sigil 只代理。
-- `edit`/`write` 后推送变更；诊断同步等待超时（例如 1s）或异步 append，TBD。
+- 服务上下文的来源：显式 `ws/<workspace>/...` 用该 workspace；`abs/...` 用 §3.2 的最深已 open 根；两者都没有就不存在 LSP 上下文（显式 `lsp` 调用报 `ws_unknown`，文件操作照常完成）。
+- `read` 不触发 LSP，也不触发 didChange。
+- `edit`/`write` 成功后推送变更；诊断同步等待超时（例如 1s）或异步 append，TBD。
 - shell 命令改文件不经过 write/edit，是否触发重扫 TBD。
 
 ## 7. MCP
@@ -385,7 +479,7 @@ res stop <ws>
 - 启动时 disable 所有 `dsh-mcp-client` 行；检测到本地 MCP 配置时警告并忽略（TBD 是否直接报错）。
 - workspace 配置：只认 `.mcp.json`；`.mcp.json` 与 `mcp.json` 同时存在 → 报错，不合并。
 - 默认 open 不启动；`res mcp.start` 手动启动；`res mcp.stop` / `mcp.restart`。
-- 是否 ws start 后 lazy spawn（首次 list/call）TBD；idle 回收 TBD。
+- 不隐式 spawn：未启动服务上的 `mcp.list`、工具详情与 `call` 一律 `mcp_unavailable`，并提示先 `res mcp.start`；三种状态（配置可发现 / 描述已发现 / 服务可调用）与目录失效规则见 §3.6。idle 回收 TBD。
 - 只支持 tools；resources/prompts TBD。
 - MCP server 的 env/secret：只读节点本机环境；配置里允许 `${VAR}` 展开，不跨机传 secret。
 
@@ -410,10 +504,14 @@ res stop <ws>
   name: dsh-grimoire
   config:
     trusted:
-      - name: win-box # 可选，仅提示/日志，不参与鉴权
+      - name: win-box # 必填；模型可见地址别名，全局唯一，不参与签名但决定路由
         key: 'ed25519:<64 位小写十六进制公钥>' # weaved init 打印的完整公钥
 ```
 
+- 每个 `config.trusted` 项就是 `{ name, key }` 两项，没有第三种形态：`name` 必填、非空、符合 §3.4 的资源名字符集，且**别名与公钥各自唯一**。
+- 缺 `name`、空名、非法名、重复别名、重复公钥都是**插件配置错误**：在开始监听连接之前就拒绝，不选第一项、不自动补名字、不按数组顺序消歧。空 `trusted` 数组仍合法，只是没有任何节点能连上。
+- 认证成功后，用匹配公钥那一项的 `name` 作为 registry 名字与 URI 名字（§3.1）。`hello.name` 只是节点自报名：与配置别名不同不构成认证失败，也不能改变路由。nonce、签名输入、wire 字段、协议版本都不变，**不新增 alias 字段**。
+- 一个别名绑定哪把公钥由 dsh 配置单方面决定：另一个已受信任的 key 不能凭 `hello.name` 接管这个地址。
 - 实际宿主配置使用 Cordis patch 的 `config.trusted`，不是独立的 TOML 文件。
 - 公钥和私钥的文本形式都是 `ed25519:` + 64 位小写十六进制（32 字节）；信任数组保存完整公钥，不是截断的指纹。
 - nonce 与签名使用标准 padded base64；签名输入是原始字节 `nonce || utf8(node_id) || utf8(protocol_version)`，没有分隔符或长度前缀。
@@ -435,7 +533,9 @@ sequenceDiagram
 - 私钥与 `node_id` 由 `weaved init` 生成，config 0600；重装 = 新密钥 = 新节点。
 - 公钥不在数组 → 直接关闭；日志打出完整指纹，用户复制进配置即可（新增机器唯一的人工步骤）。
 - 挑战签名只为证明持有私钥，成本一次往返。
-- 同名保护：同一 `node_id` 再连 → 顶替旧连接（`4003`）；不同 `node_id` 却用已被在线节点占用的 `name` → 拒绝（`4007 name_conflict`），不静默改名。
+- `hello.name` 只作节点自报名写进 meta 与日志；模型可见地址来自匹配公钥的 `trusted[].name`。上图除该语义外没有其他变化：帧外形、挑战与签名输入都保持现状。
+- 同名保护与顶替：同一 `node_id` 再连 → 顶替旧连接（`4003`），这不算换机器，也不发身份替换通知。不同 `node_id` 试图占用一个**在线**别名 → 拒绝（`4007 name_conflict`），不静默改名；registry 层保留这条判定作为防御，不因配置层别名/公钥各自唯一而移除。
+- **身份替换**：同一别名从旧 `node_id` 变为新 `node_id`（旧记录已知离线、新连接又通过该别名配置公钥的认证）时，按 §3.5 通知存活 Agent，并丢弃旧身份的 workspace/cache 认知；不承诺撤回已派发请求、不自动重放写操作。
 - 连接状态 v0 只有 `trusted`；以后加人工/生物审计时增加 `pending`（建连但不接收任何 `request`），帧格式不变。
 - 保留的风险：已控制的节点上，agent 可以部署 weaved 到未知机器并尝试连入，但公钥不在数组就进不来；用户若把该机器公钥加进数组，等于把它交给 agent 支配。
 
@@ -504,6 +604,7 @@ lsp.start  lsp.stop  lsp.request
 
 - 除下面标注的两处外，字段一律 snake_case。
 - 请求里的 `path` 是目标机路径（M1 端到端用 `abs/` 形态）；结果里的 `path` 是 weaved 解析后的规范路径，不做反向 `res://` 映射。
+- 模型可见的目标始终是可复制的完整 `res://` 地址；wire 上的 `path` 与 `result.path` 都是目标机路径。展示层可以用 `resource: <本次请求的完整 URI>` 说明对应的资源地址，但那是 presentation 补充，不是 wire 字段，也不改变 observation key（§4.1）。
 - `version` 是不透明字符串，只用于前置条件回传；sigil 不解析、不比较、不排序。
 - `deadline_ms` 是相对时长；sigil 到期即本地以 `timeout` 结算并发送一次 `cancel`，weaved 独立执行同一期限。
 - 每个 request 只有一个终态帧；本地已结算后的 `event`/`response` 丢弃。
@@ -565,7 +666,7 @@ result { "exit_code": 0, "stdout": "done\n", "stderr": "",
 
 `shell` 是 `bash | pwsh`，且必须是 `hello.shells` 中 `available` 的项，否则 `shell_unavailable`；`workdir` 必填，不默认继承；`timeout_ms` 是命令自身预算；`exit_code` 为 `null` 时由 `signal` 说明结束信号；`*_lost` 表示该流有缓冲被丢弃。
 
-路径与 workspace：M1 端到端只用 `abs/`；`ws/` 形态要求目标 workspace 已注册，`workspace.open` 仍在 M2，所以本切片不解析 `ws/`，也不假设节点上存在 workspace。
+路径与 workspace：M1 端到端只用 `abs/`；`ws/` 形态要求目标 workspace 已注册，`workspace.open` 仍在 M2，所以本切片不解析 `ws/`，也不假设节点上存在 workspace。§3.2 的双路径与 `abs/` 最深根关联属于 M2 目标契约，不在 M1 的实现范围内。
 
 ## 9. weaved
 
@@ -594,7 +695,7 @@ weaved init --config /etc/weaved/config.toml --sigil ... --name ...
 ```
 
 - 生成 Ed25519 密钥对与 `node_id`，写入 config（0600）；私钥不出本机。
-- 结束时打印完整公钥（`ed25519:` + 64 位小写十六进制），并给出可直接合并进 dsh Cordis patch 的 `config.trusted` YAML 项；`name` 仅作提示，可省略。
+- 结束时打印完整公钥（`ed25519:` + 64 位小写十六进制），并给出可直接合并进 dsh Cordis patch 的 `config.trusted` YAML 项。`name` 是节点自报名，只用于日志、meta 和生成信任项时的**建议别名**；dsh 用户可以在配置里改成别的别名，模型可见地址以配置为准（§3.1、§8.2）。
 - 创建父目录；默认不覆盖，`--force` 覆盖——覆盖即换密钥，等于新节点。
 - 不传 `--name` 用 hostname。
 - `weaved status` 本地查看连接状态与自身指纹。
@@ -606,24 +707,25 @@ weaved init --config /etc/weaved/config.toml --sigil ... --name ...
 
 ### 9.4 部署文档
 
-- `res://docs` 由插件内置，不依赖节点在线。
-- v0 只做中文（`res://docs/zh/...`），英文后补；版本与 sigil 同版本，不单独加版本路径。
+- `res://docs` 由插件随版本内置，是 `read` 的内置只读分支（§4.1）；不依赖节点在线，也不映射宿主磁盘路径。
+- 只做英文：读者是模型，不做多语言，路径里没有语言段（**不是** `res://docs/zh/...`）。版本与 sigil 同版本，不单独加版本路径。
 - 结构建议：
 
 ```text
-res://docs/zh/deploy/linux
-res://docs/zh/deploy/macos
-res://docs/zh/deploy/windows
-res://docs/zh/deploy/android
-res://docs/zh/weaved/config
-res://docs/zh/weaved/service
-res://docs/zh/weaved/reverse-proxy
-res://docs/zh/weaved/troubleshooting
+res://docs/deploy/linux
+res://docs/deploy/macos
+res://docs/deploy/windows
+res://docs/deploy/android
+res://docs/weaved/config
+res://docs/weaved/service
+res://docs/weaved/reverse-proxy
+res://docs/weaved/troubleshooting
 ...
 ```
 
+- 读取不解析 node、不建立连接、不调用 `fs.read`，所以零在线节点也可读；不新增 `res read` 动作，也不改 `res` 的动作枚举，`res list` / `res status` / `res call` 都不适用于 docs。
+- 内容在 M3 补齐；本轮只冻结分发语义与命名。未知文档项、或把 docs 当 `write`/`edit` 目标，都由插件返回 `path_invalid`（§10）。
 - 面向 agent 的文档全部命令化；不要“点下一步”。
-- 语言由路径决定，默认中文。
 
 ## 10. 错误模型（v0 冻结）
 
@@ -661,7 +763,7 @@ res://docs/zh/weaved/troubleshooting
 | weaved | `upstream_error`      | 上游 MCP/LSP/命令自身错误；原始 errno 放 `data`                                                |
 
 - `error.data` 只放结构化补充（可用 shell、limit、尝试过的路径等），模型只看分类后的 code。
-- 分工：`node_*` 由 sigil 在路由前判；`ws_*` / `path_*` / 能力类由 weaved 判，sigil 不重复校验。
+- 分工：`node_*` 由 sigil 在路由前判；`ws_*` / `path_*` / 能力类由 weaved 判，sigil 不重复校验。唯一例外是 `res://docs/...`：内置文档不存在、或把 docs 当作 `write`/`edit` 目标，由 sigil 在本地判 `path_invalid`，`message` 说明属于哪一种，不复用 weaved 的 `data.reason` 取值。远程文件的存在性始终由 weaved 判，sigil 不探测节点也不探测宿主磁盘。
 
 ## 11. 状态与持久化
 
@@ -725,6 +827,15 @@ v0 的安全边界只做“机器身份”，不做人类在场验证。
 - 已在真实 dsh `0.2.1-rc.2`、真实 standard Agent + `dsh-fs-observation-policy` 与 weaved 上验证：未读拒写/拒编辑、读后写、写后直接编辑、外部修改 stale、confirmed-absent 后的创建竞态、唯一/多处匹配、create/update、原生 diff、CRLF 字节、symlink 目标写入和本机路径拒绝。
 - 未实现：workspace 注册与 `ws/` 解析（M2），`res://docs` 内容（M3）。
 
+### 当前实现：M1d 配置别名与身份替换通知（2026-10-29）
+
+- `config.trusted` 在注册路由与工具前完成启动校验：每行必须有合法且唯一的 `name`，公钥也不能重复；缺名、空名、非法名或重复项均直接拒绝插件启动。`weaved init` 输出的 Cordis YAML 同步说明该别名是建议的模型路由地址，在 dsh 侧必填但不参与认证。
+- `evaluateHello` 只采用匹配信任项的 `entry.name` 作为模型可见地址，`hello.name` 不再参与路由；`res://node` 的 list/meta/status、shell 与文件地址因此都使用 dsh 配置别名。
+- 同 `node_id` 在线重连仍关闭旧连接 `4003`，不发送身份替换通知；在线别名被不同 `node_id` 占用仍拒绝新连接 `4007`。旧节点已离线后，同一配置别名由新 `node_id` 接管才产生一次替换事实；插件重启后的空 registry 不编造历史。
+- 替换发生时，插件对 `ctx.agents.list()` 返回的每个存活 Agent 分别 `inject()` 一条 `source.kind=user` 消息，包含配置别名和新旧 `node_id`，提示重新确认节点状态与 workspace；不调用 `followup`，不主动唤醒 Agent。单个 Agent 注入失败只记日志，不影响其他 Agent 或新节点上线。
+- 已在真实 dsh `0.2.1-rc.2`、两个真实 standard Agent 与 weaved 上验证：在线同 ID 顶替为 `4003` 且无通知，在线异 ID 撞名为 `4007`，离线异 ID 接管后两个 Agent 各收到一次含 `workstation` 与新 ID 的 `next-step` 排队消息，且没有新增 outbound 请求或 running 事件。
+- 未实现：workspace 注册与 `ws/` 解析（M2），`res://docs` 内容（M3）。
+
 ### M0：通道与资源
 
 - dsh plugin 注册 `/sigil` upgrade；
@@ -765,42 +876,44 @@ v0 的安全边界只做“机器身份”，不做人类在场验证。
 
 ### 14.1 已定（v0 冻结，改动需回到本文）
 
-| 主题       | 结论                                                                                          |
-| ---------- | --------------------------------------------------------------------------------------------- |
-| 实现路线   | 替换 dsh 的工具实现，不替换 `ctx.fs`/`ctx.shell`/`ctx.jobs` 能力后端                          |
-| 本机执行   | 模型侧 fs/shell/skill/MCP 一律不走本机；禁哪些 dsh 内置行到对应里程碑再看                     |
-| 文件工具   | dsh 原生 args；路径尾段不转义、不归一化；行区间按“字面文件优先”判                             |
-| shell      | `workdir` 必填；fresh shell；基础 env 六项；macOS 默认 `/bin/bash`                            |
-| 搜索       | scope 用名字 glob（node/ws 两段）；`maxMachines` + `fraction` 双上限，超限报错；`mode: count` |
-| `res` 工具 | 单工具 + `action` 判别联合                                                                    |
-| MCP        | 只走 `res call` 两跳，不注册原生 `mcp__*` 工具；`.mcp.json` 冲突报错                          |
-| 认证       | 公钥信任数组 + nonce 挑战；无人类在场环节                                                     |
-| 帧与错误码 | 八种帧、关闭码、错误码表冻结                                                                  |
-| 连接       | 同 `node_id` 顶替、名字冲突拒绝、心跳 20/45s、在飞 64                                         |
-| 路径       | `abs/` 三形态（posix / 盘符 / UNC）；`\\?\` 不支持；`..` 按 form 处理                         |
-| 状态       | v0 全内存；job 随 weaved 重启销毁                                                             |
-| 文档       | `res://docs` 内置；v0 只做中文                                                                |
-| 命名       | URI 用 `name`，`node_id` 只在 meta；撞名报错不静默 `_2`                                       |
+| 主题       | 结论                                                                                                                         |
+| ---------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| 实现路线   | 替换 dsh 的工具实现，不替换 `ctx.fs`/`ctx.shell`/`ctx.jobs` 能力后端                                                         |
+| 本机执行   | 模型侧 fs/shell/skill/MCP 一律不走本机；禁哪些 dsh 内置行到对应里程碑再看                                                    |
+| 文件工具   | dsh 原生 args；路径尾段不转义、不归一化；行区间按“字面文件优先”判                                                            |
+| shell      | `workdir` 必填且是唯一路由输入，`command` 原样下发；fresh shell；基础 env 六项；macOS 默认 `/bin/bash`（§4.2）               |
+| 搜索       | scope 用名字 glob（node/ws 两段）；`maxMachines` + `fraction` 双上限，超限报错；`mode: count`                                |
+| `res` 工具 | 单工具 + `action` 判别联合；发现/描述分层见 §3.6，不加 `do`/`describe`/`res read`                                            |
+| MCP        | 只走 `res call` 两跳，不注册原生 `mcp__*` 工具；`.mcp.json` 冲突报错；显式 `mcp.start` 后 `mcp.list` 才有目录（§3.6）        |
+| 认证       | 公钥信任数组 + nonce 挑战；无人类在场环节；地址别名必填、唯一，来自 `trusted[].name`                                         |
+| 帧与错误码 | 八种帧、关闭码、错误码表冻结                                                                                                 |
+| 连接       | 同 `node_id` 顶替、名字冲突拒绝、心跳 20/45s、在飞 64；同别名换 `node_id` = 身份替换，必须通知                               |
+| 路径       | `abs/` 三形态（posix / 盘符 / UNC）；`\\?\` 不支持；`..` 按 form 处理；模型地址是 `res://`，wire `path` 是目标机路径（§4.1） |
+| 文件关联   | `ws/` 与 `abs/` 都合法；`abs/` 按目标机 canonical 路径取最深已 open 根；文件访问不自动注册 ws                                |
+| 状态       | v0 全内存；job 随 weaved 重启销毁                                                                                            |
+| 文档       | `res://docs` 内置只读、只做英文、不依赖节点；不加 `res read` 动作                                                            |
+| 命名       | URI 用配置别名 `name`，`node_id` 只在 meta 与替换通知；撞名报错不静默 `_2`                                                   |
 
 ### 14.2 未决
 
 1. weaved 侧策略：`deny_roots` 之外要不要 allowlist / destructive 判定，与审计门禁一起做。
 2. 人工/生物审计的形状：`pending` 状态怎么被放行。
 3. LSP：多 server 的 primary 判据、诊断同步/异步、shell 改文件是否重扫、`.lsp.json` 字段映射。
-4. MCP：懒 spawn 时机、idle 回收、resources/prompts、`res call` 的参数与结果编码。
+4. MCP：idle 回收、resources/prompts、`res call` 的参数与结果编码（未启动服务的 `mcp.list`/详情/`call` 不隐式 spawn，见 §3.6、§7）。
 5. 多 agent 共用 workspace 时 LSP/MCP 共享还是每 agent 一套。
 6. `read_image`、`run_code`/PTC 是否进 v0。
 7. 每 agent 的并发配额与公平性。
 8. 首个节点怎么装（人类安装 vs 通过已有节点部署）。
-9. `res://docs` 何时补英文。
+9. `res://docs` 的发现方式：是否需要 `read res://docs` 列出条目，还是只按已知路径读。
 10. 资源变更通知的 followup 策略；`.agents` skills/commands 的具体结构。
 
 ## 15. 术语速查
 
 - **node**：一台执行机器。
+- **别名（alias）**：dsh 配置 `trusted[].name` 决定的模型可见节点地址；`node_id` 只是身份。
 - **workspace**：node 上的一个项目目录，承载 LSP/MCP 生命周期；显式 open。
 - **sigil**：dsh 侧汇聚层/插件；网络路径 `/sigil`。
 - **weaved**：节点代理。
 - **`res://`**：模型可见资源命名空间。
-- **`res://fs`**：文件路径命名空间。
-- **`res://docs`**：内置部署/使用文档。
+- **`res://fs`**：文件路径命名空间（`ws/` 与 `abs/` 两种 form）。
+- **`res://docs`**：插件内置的英文部署/使用文档；`read` 的只读分支。

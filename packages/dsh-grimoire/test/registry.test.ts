@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import type { NodeMeta } from '../lib/protocol.gen.js'
-import { NodeRegistry, type AdmitResult, type NodeIdentity } from '../lib/registry.js'
+import {
+  NodeRegistry,
+  type AdmitResult,
+  type NodeIdentity,
+  type NodeReplacement,
+} from '../lib/registry.js'
 
 function identity(overrides: Partial<NodeIdentity> = {}): NodeIdentity {
   return {
@@ -15,7 +20,11 @@ function identity(overrides: Partial<NodeIdentity> = {}): NodeIdentity {
 }
 
 /** Narrow one admission to its success shape, failing on the conflict reason. */
-function admitted(result: AdmitResult): { readonly meta: NodeMeta; readonly generation: number } {
+function admitted(result: AdmitResult): {
+  readonly meta: NodeMeta
+  readonly generation: number
+  readonly replacement?: NodeReplacement
+} {
   if (!result.ok) throw new Error(result.reason)
   return result
 }
@@ -128,6 +137,52 @@ describe('NodeRegistry', () => {
     expect(registry.list()).toHaveLength(1)
     expect(registry.get('node-1')).toBeUndefined()
     expect(registry.findByName('alpha')?.node_id).toBe('node-2')
+  })
+
+  it('admitting a new node_id over an offline name reports the replacement', () => {
+    const registry = new NodeRegistry()
+    const first = admitted(registry.admit(identity(), AT))
+    registry.markOffline('node-1', first.generation, LATER)
+    const result = registry.admit(identity({ node_id: 'node-2' }), LATER)
+    expect(result).toMatchObject({
+      ok: true,
+      replacement: { name: 'alpha', previousNodeId: 'node-1', nodeId: 'node-2' },
+    })
+  })
+
+  it('the same node_id never reports itself as a replacement', () => {
+    const registry = new NodeRegistry()
+    const first = admitted(registry.admit(identity(), AT))
+    // Taking over its own live record is a reconnect, not a replacement.
+    expect(admitted(registry.admit(identity({ os: 'freebsd' }), LATER)).replacement).toBeUndefined()
+    // Nor is re-admitting the same record once it went offline.
+    const current = admitted(registry.admit(identity(), LATEST))
+    registry.markOffline('node-1', current.generation, LATEST)
+    expect(admitted(registry.admit(identity(), LATEST)).replacement).toBeUndefined()
+    // Renaming itself leaves the old name behind; nobody was displaced.
+    expect(admitted(registry.admit(identity({ name: 'beta' }), LATEST)).replacement).toBeUndefined()
+    expect(first.generation).toBeLessThan(current.generation)
+  })
+
+  it('a rename over an offline name reports that name and keeps both identities', () => {
+    const registry = new NodeRegistry()
+    // node-1 is online under `alpha`; `beta` was held by node-2, now offline.
+    admitted(registry.admit(identity(), AT))
+    const holder = admitted(registry.admit(identity({ node_id: 'node-2', name: 'beta' }), AT))
+    registry.markOffline('node-2', holder.generation, LATER)
+    const renamed = admitted(registry.admit(identity({ name: 'beta' }), LATER))
+    expect(renamed.replacement).toEqual({
+      name: 'beta',
+      previousNodeId: 'node-2',
+      nodeId: 'node-1',
+    })
+    expect(renamed.meta).toMatchObject({ node_id: 'node-1', name: 'beta', status: 'online' })
+    // Both old addresses are gone from the registry; the reported fact is the
+    // only survivor of the displaced identity.
+    expect(registry.get('node-2')).toBeUndefined()
+    expect(registry.findByName('alpha')).toBeUndefined()
+    expect(registry.findByName('beta')?.node_id).toBe('node-1')
+    expect(registry.list().map((meta) => meta.name)).toEqual(['beta'])
   })
 
   it('touch refreshes last_seen without changing state', () => {

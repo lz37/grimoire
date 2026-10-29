@@ -36,9 +36,9 @@ import {
 const harnesses: SigilHarness[] = []
 const nodes: FakeNode[] = []
 
-/** Trust list for exactly these identities. */
-function trust(...keys: KeyMaterial[]): TrustedKey[] {
-  return parseTrustedKeys(keys.map((keys) => ({ key: keys.publicKey })))
+/** Trust list for one identity, under the alias configuration gives it. */
+function trust(name: string, keys: KeyMaterial): TrustedKey[] {
+  return parseTrustedKeys([{ name, key: keys.publicKey }])
 }
 
 /** Start a link server whose heartbeat is short enough for a test to watch. */
@@ -66,7 +66,7 @@ afterEach(async () => {
 describe('node link over a real socket', () => {
   it('advertises the configured heartbeat and publishes the node online', async () => {
     const keys = keypair()
-    const sigil = await serving({ pingIntervalMs: 40, pongTimeoutMs: 90 }, trust(keys))
+    const sigil = await serving({ pingIntervalMs: 40, pongTimeoutMs: 90 }, trust('alpha', keys))
     const node = connect({ url: sigil.url, keys, nodeId: 'node-1', name: 'alpha' })
 
     const welcome = await node.welcome
@@ -85,7 +85,7 @@ describe('node link over a real socket', () => {
 
   it('replaces a live link for the same node_id with 4003 and keeps the replacement online', async () => {
     const keys = keypair()
-    const sigil = await serving({ pingIntervalMs: 1000, pongTimeoutMs: 5000 }, trust(keys))
+    const sigil = await serving({ pingIntervalMs: 1000, pongTimeoutMs: 5000 }, trust('alpha', keys))
     const first = connect({ url: sigil.url, keys, answer: () => {} })
     await first.welcome
     const replaced = sigil.links.get('node-1')
@@ -114,26 +114,51 @@ describe('node link over a real socket', () => {
   })
 
   it('refuses a different node_id that asks for a name an online node holds', async () => {
-    const owner = keypair()
-    const intruder = keypair()
-    const sigil = await serving(
-      { pingIntervalMs: 1000, pongTimeoutMs: 5000 },
-      trust(owner, intruder),
-    )
-    const first = connect({ url: sigil.url, keys: owner, nodeId: 'node-1', name: 'alpha' })
+    const keys = keypair()
+    const sigil = await serving({ pingIntervalMs: 1000, pongTimeoutMs: 5000 }, trust('alpha', keys))
+    const first = connect({ url: sigil.url, keys, nodeId: 'node-1', name: 'alpha' })
     await first.welcome
-    const second = connect({ url: sigil.url, keys: intruder, nodeId: 'node-2', name: 'alpha' })
+    // Both connections present the same configured key, so both resolve to the
+    // alias `alpha`; the self-report is irrelevant to that. A second node_id
+    // cannot take an alias an online node already holds.
+    const second = connect({ url: sigil.url, keys, nodeId: 'node-2', name: 'gamma' })
 
     expect(await second.closed).toEqual({ code: CLOSE_NAME_CONFLICT, reason: 'name_conflict' })
     expect(sigil.registry.findByName('alpha')?.node_id).toBe('node-1')
+    expect(sigil.registry.findByName('gamma')).toBeUndefined()
     expect(sigil.registry.get('node-2')).toBeUndefined()
     expect(sigil.links.get('node-1')).toBeDefined()
+  })
+
+  it('addresses nodes by their configured alias, not by their self-reported name', async () => {
+    const owner = keypair()
+    const other = keypair()
+    const sigil = await serving(
+      { pingIntervalMs: 1000, pongTimeoutMs: 5000 },
+      parseTrustedKeys([
+        { name: 'workstation', key: owner.publicKey },
+        { name: 'build-box', key: other.publicKey },
+      ]),
+    )
+    // Two nodes that both call themselves `alpha`: only configuration decides
+    // their addresses, so the self-reported name never appears in the registry.
+    const first = connect({ url: sigil.url, keys: owner, nodeId: 'node-1', name: 'alpha' })
+    const second = connect({ url: sigil.url, keys: other, nodeId: 'node-2', name: 'alpha' })
+    await first.welcome
+    await second.welcome
+
+    expect(sigil.registry.findByName('alpha')).toBeUndefined()
+    expect(sigil.registry.findByName('workstation')?.node_id).toBe('node-1')
+    expect(sigil.registry.findByName('build-box')?.node_id).toBe('node-2')
   })
 
   it('refuses a peer whose key is not trusted', async () => {
     const trustedKeys = keypair()
     const stranger = keypair()
-    const sigil = await serving({ pingIntervalMs: 1000, pongTimeoutMs: 5000 }, trust(trustedKeys))
+    const sigil = await serving(
+      { pingIntervalMs: 1000, pongTimeoutMs: 5000 },
+      trust('alpha', trustedKeys),
+    )
     const node = connect({ url: sigil.url, keys: stranger, pubkey: stranger.publicKey })
 
     expect(await node.closed).toEqual({ code: CLOSE_UNAUTHORIZED, reason: 'unauthorized' })
@@ -142,7 +167,7 @@ describe('node link over a real socket', () => {
 
   it('refuses a trusted key whose owner cannot sign the challenge', async () => {
     const keys = keypair()
-    const sigil = await serving({ pingIntervalMs: 1000, pongTimeoutMs: 5000 }, trust(keys))
+    const sigil = await serving({ pingIntervalMs: 1000, pongTimeoutMs: 5000 }, trust('alpha', keys))
     const node = connect({
       url: sigil.url,
       keys,
@@ -155,7 +180,7 @@ describe('node link over a real socket', () => {
 
   it('drops a peer that stops answering pings and fails its pending requests', async () => {
     const keys = keypair()
-    const sigil = await serving({ pingIntervalMs: 20, pongTimeoutMs: 60 }, trust(keys))
+    const sigil = await serving({ pingIntervalMs: 20, pongTimeoutMs: 60 }, trust('alpha', keys))
     // `autoPong: false` is the wedged peer: the socket stays open, nothing answers.
     const node = connect({ url: sigil.url, keys, autoPong: false, answer: () => {} })
     await node.welcome
@@ -172,7 +197,7 @@ describe('node link over a real socket', () => {
 
   it('keeps answering nodes online across many heartbeat intervals', async () => {
     const keys = keypair()
-    const sigil = await serving({ pingIntervalMs: 15, pongTimeoutMs: 60 }, trust(keys))
+    const sigil = await serving({ pingIntervalMs: 15, pongTimeoutMs: 60 }, trust('alpha', keys))
     const node = connect({ url: sigil.url, keys })
     await node.welcome
 
@@ -184,7 +209,7 @@ describe('node link over a real socket', () => {
 
   it('refuses the request after the in-flight cap instead of queueing it', async () => {
     const keys = keypair()
-    const sigil = await serving({ pingIntervalMs: 1000, pongTimeoutMs: 5000 }, trust(keys))
+    const sigil = await serving({ pingIntervalMs: 1000, pongTimeoutMs: 5000 }, trust('alpha', keys))
     const node = connect({ url: sigil.url, keys, answer: () => {} })
     await node.welcome
     const link = sigil.links.get('node-1')!
@@ -214,7 +239,7 @@ describe('node link over a real socket', () => {
 describe('generic requests', () => {
   it('sends the method, params, deadline and audit labels the caller asked for', async () => {
     const keys = keypair()
-    const sigil = await serving({ pingIntervalMs: 1000, pongTimeoutMs: 5000 }, trust(keys))
+    const sigil = await serving({ pingIntervalMs: 1000, pongTimeoutMs: 5000 }, trust('alpha', keys))
     const node = connect({ url: sigil.url, keys })
     await node.welcome
     const link = sigil.links.get('node-1')!
@@ -245,7 +270,7 @@ describe('generic requests', () => {
 
   it('streams events in order to the call that asked for them, then settles', async () => {
     const keys = keypair()
-    const sigil = await serving({ pingIntervalMs: 1000, pongTimeoutMs: 5000 }, trust(keys))
+    const sigil = await serving({ pingIntervalMs: 1000, pongTimeoutMs: 5000 }, trust('alpha', keys))
     const node = connect({
       url: sigil.url,
       keys,
@@ -279,7 +304,7 @@ describe('generic requests', () => {
 
   it('the local deadline sends one cancel and ignores the late response', async () => {
     const keys = keypair()
-    const sigil = await serving({ pingIntervalMs: 1000, pongTimeoutMs: 5000 }, trust(keys))
+    const sigil = await serving({ pingIntervalMs: 1000, pongTimeoutMs: 5000 }, trust('alpha', keys))
     let asked: NodeRequest | undefined
     const node = connect({
       url: sigil.url,
@@ -313,7 +338,7 @@ describe('generic requests', () => {
 
   it('a caller abort sends one cancel with reason cancelled', async () => {
     const keys = keypair()
-    const sigil = await serving({ pingIntervalMs: 1000, pongTimeoutMs: 5000 }, trust(keys))
+    const sigil = await serving({ pingIntervalMs: 1000, pongTimeoutMs: 5000 }, trust('alpha', keys))
     let asked: NodeRequest | undefined
     const node = connect({
       url: sigil.url,
@@ -349,7 +374,7 @@ describe('generic requests', () => {
 
   it('an already aborted call never reaches the wire', async () => {
     const keys = keypair()
-    const sigil = await serving({ pingIntervalMs: 1000, pongTimeoutMs: 5000 }, trust(keys))
+    const sigil = await serving({ pingIntervalMs: 1000, pongTimeoutMs: 5000 }, trust('alpha', keys))
     const node = connect({ url: sigil.url, keys })
     await node.welcome
     const controller = new AbortController()
@@ -372,7 +397,7 @@ describe('generic requests', () => {
 
   it('a node failure reaches the caller with the node code, not upstream_error', async () => {
     const keys = keypair()
-    const sigil = await serving({ pingIntervalMs: 1000, pongTimeoutMs: 5000 }, trust(keys))
+    const sigil = await serving({ pingIntervalMs: 1000, pongTimeoutMs: 5000 }, trust('alpha', keys))
     const node = connect({
       url: sigil.url,
       keys,

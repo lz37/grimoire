@@ -13,6 +13,7 @@
  */
 import { createPublicKey, randomBytes, timingSafeEqual, verify, type KeyObject } from 'node:crypto'
 import { ED25519_PREFIX } from './protocol.gen.js'
+import { isNodeName } from './res-path.js'
 
 /** Raw Ed25519 public key length in bytes. */
 const KEY_BYTES = 32
@@ -31,8 +32,8 @@ const SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex')
 
 /** One configured trusted public key. */
 export interface TrustedKey {
-  /** Informational label from configuration; the registry name comes from `hello`. */
-  readonly name?: string
+  /** Model-visible routing alias from configuration; unique across the list. */
+  readonly name: string
   /** Full encoded public key, `ed25519:<64 lowercase hex>`. */
   readonly key: string
   /** Raw 32 key bytes used for constant-time comparison. */
@@ -70,25 +71,55 @@ export function formatPublicKey(raw: Buffer): string {
 }
 
 /**
+ * Name one trust-list row for an error message.
+ * @param index - zero-based row index in configuration order.
+ * @param name - the row's alias, when it has one worth quoting.
+ * @returns `entry N` or `entry N (alias)`.
+ */
+function labelOf(index: number, name: string): string {
+  return `entry ${index} (${name})`
+}
+
+/**
  * Validate the configured trust list before any socket is served.
  * @param entries - `{ name?, key }` rows from plugin configuration.
  * @returns parsed keys, in configuration order.
- * @throws Error naming the offending row, never echoing its value: a mistyped
- *   private key would otherwise be copied into a log or an error message.
+ * @throws Error naming the offending row, never echoing its key: a mistyped
+ *   private key would otherwise be copied into a log or an error message. A
+ *   missing, empty or illegal alias, a duplicate alias, and a duplicate key are
+ *   all refused here rather than resolved by picking a row or a winner.
  */
 export function parseTrustedKeys(
   entries: readonly { readonly name?: string; readonly key: string }[],
 ): TrustedKey[] {
   const keys: TrustedKey[] = []
   for (const [index, entry] of entries.entries()) {
-    const raw = parsePublicKey(entry.key)
-    if (raw === undefined) {
-      const label = entry.name === undefined ? `entry ${index}` : `entry ${index} (${entry.name})`
+    const { name } = entry
+    if (name === undefined || name === '') {
+      throw new Error(`trusted entry ${index}: name is required and must not be empty`)
+    }
+    if (!isNodeName(name)) {
       throw new Error(
-        `trusted ${label}: key must be ${ED25519_PREFIX} followed by ${KEY_HEX_LEN} lowercase hex characters`,
+        `trusted ${labelOf(index, name)}: name ${JSON.stringify(name)} must be lowercase letters, digits, ".", "_" and "-"`,
       )
     }
-    keys.push({ name: entry.name, key: entry.key, raw })
+    if (keys.some((existing) => existing.name === name)) {
+      throw new Error(
+        `trusted ${labelOf(index, name)}: duplicate name, already used by a trusted entry`,
+      )
+    }
+    const raw = parsePublicKey(entry.key)
+    if (raw === undefined) {
+      throw new Error(
+        `trusted ${labelOf(index, name)}: key must be ${ED25519_PREFIX} followed by ${KEY_HEX_LEN} lowercase hex characters`,
+      )
+    }
+    if (keys.some((existing) => existing.key === entry.key)) {
+      throw new Error(
+        `trusted ${labelOf(index, name)}: duplicate public key, already trusted by an earlier entry`,
+      )
+    }
+    keys.push({ name, key: entry.key, raw })
   }
   return keys
 }

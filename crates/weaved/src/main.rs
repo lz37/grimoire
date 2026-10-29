@@ -74,8 +74,10 @@ fn print_report(report: &init::InitReport) {
 /// the `config.trusted` list of the `dsh-grimoire` row, whose entries are
 /// `{ name, key }` pairs.
 ///
-/// `name` is optional and only labels the node in logs, but the key is compared
-/// byte for byte, so the full `ed25519:<64 hex>` form has to be copied intact.
+/// `name` is the suggested model-visible routing alias. The dsh plugin requires
+/// a unique alias for every trusted row, but the alias is not an authentication
+/// input; the key is compared byte for byte, so the full `ed25519:<64 hex>` form
+/// has to be copied intact.
 /// It is quoted because an unquoted key would parse as a nested YAML mapping.
 fn trusted_hint(config: &Config) -> String {
     let mut hint = String::new();
@@ -87,7 +89,9 @@ fn trusted_hint(config: &Config) -> String {
     hint.push_str(&format!("      key: \"{}\"\n", config.public_key));
     hint.push('\n');
     hint.push_str("Into an existing trusted list, append only the `- name`/`key` pair; the\n");
-    hint.push_str("name is optional and never takes part in authentication.\n");
+    hint.push_str(
+        "name is a suggested dsh routing alias (required there), not an authentication input.\n",
+    );
     hint
 }
 

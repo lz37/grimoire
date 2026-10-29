@@ -37,6 +37,7 @@ import type { Duplex } from 'node:stream'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import z from '@deepseek-ai/schemastery'
 import { WebSocketServer } from 'ws'
 import { parseTrustedKeys } from './auth.js'
@@ -63,8 +64,11 @@ export const inject = ['webServer', 'tools', 'agents']
 
 /** One trusted node key. */
 export interface TrustedEntry {
-  /** Informational label; the registry identity is the node's `hello` name. */
-  readonly name?: string
+  /**
+   * Model-visible routing alias, unique across the trust list. This is the only
+   * source of a node's address: the peer's `hello.name` is just a self-report.
+   */
+  readonly name: string
   /** Full public key: `ed25519:` followed by 64 lowercase hex characters. */
   readonly key: string
 }
@@ -90,7 +94,9 @@ export const Config: z<Config> = z.object({
   trusted: z
     .array(
       z.object({
-        name: z.string(),
+        // Required, not defaulted: a missing alias is a configuration error, not
+        // a row to fill in from the node's self-reported name.
+        name: z.string().required(),
         key: z.string().required(),
       }),
     )
@@ -107,7 +113,10 @@ export const Config: z<Config> = z.object({
  * Register the `/sigil` upgrade and the `res` tool.
  * @param ctx - context owning the web server, the tool registry, and disposal.
  * @param config - validated patch-row config; `trusted` defaults to empty.
- * @throws Error when a configured trusted key is not a valid public key.
+ * @throws Error when a trusted row has no alias, an illegal or duplicate alias,
+ *   a duplicate key, or a key that is not a valid public key. The list is parsed
+ *   here, before the upgrade route exists, so a broken configuration serves
+ *   nothing instead of serving half of it.
  */
 export function apply(ctx: Context, config?: Config): void {
   const trusted = parseTrustedKeys(config?.trusted ?? [])
@@ -150,6 +159,23 @@ export function apply(ctx: Context, config?: Config): void {
             const previous = links.get(nodeId)
             links.set(nodeId, attached)
             return previous
+          },
+          onIdentityReplaced: (replacement) => {
+            const text = `节点 ${replacement.name} 已替换：node_id ${replacement.previousNodeId} -> ${replacement.nodeId}。请重新确认节点状态与 workspace 列表。`
+            for (const agent of ctx.agents.list()) {
+              try {
+                agent.inject(
+                  createUserMessage({
+                    content: [{ type: 'text', text }],
+                    source: { kind: 'user' },
+                  }),
+                )
+              } catch (error) {
+                log.warn(
+                  `sigil: cannot notify agent ${String(agent.id)} of node replacement: ${describeError(error)}`,
+                )
+              }
+            }
           },
           onDetach: (nodeId, detached) => {
             if (links.get(nodeId) === detached) links.delete(nodeId)

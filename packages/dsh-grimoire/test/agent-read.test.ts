@@ -50,7 +50,7 @@ async function serve(options: {
   agents?: readonly string[]
 }): Promise<PluginHost> {
   const host = await startPlugin({
-    trusted: [{ key: keys.publicKey }],
+    trusted: [{ name: 'alpha', key: keys.publicKey }],
     ...(options.tools === undefined ? {} : { tools: options.tools }),
     ...(options.agents === undefined ? {} : { agents: options.agents }),
   })

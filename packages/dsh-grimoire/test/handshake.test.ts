@@ -42,16 +42,18 @@ function decodedFrame(raw: unknown): NodeFrame {
 }
 
 describe('handshake evaluation', () => {
-  it('a trusted peer on the current version may proceed to the challenge', () => {
+  it('a trusted peer on the current version may proceed under its configured alias', () => {
     const raw = keypair()
     const trusted = parseTrustedKeys([{ name: 'workstation', key: formatPublicKey(raw) }])
-    const verdict = evaluateHello(hello({ pubkey: formatPublicKey(raw) }), trusted)
+    // `alpha` is only the node's self-reported name; the model-visible address alias
+    // comes from the matching `trusted[].name` entry.
+    const verdict = evaluateHello(hello({ pubkey: formatPublicKey(raw), name: 'alpha' }), trusted)
     expect(verdict).toEqual({
       ok: true,
       publicKey: raw,
       identity: {
         node_id: NODE_ID,
-        name: 'alpha',
+        name: 'workstation',
         os: 'linux',
         arch: 'x86_64',
         capabilities: [],
@@ -60,9 +62,27 @@ describe('handshake evaluation', () => {
     })
   })
 
+  it('a peer cannot take over another alias by self-reporting it', () => {
+    const owner = keypair()
+    const other = keypair()
+    const trusted = parseTrustedKeys([
+      { name: 'workstation', key: formatPublicKey(owner) },
+      { name: 'build-box', key: formatPublicKey(other) },
+    ])
+    // The second key claims the first key's alias. Configuration, not the claim,
+    // decides the address, so this is admitted as `build-box`.
+    const verdict = evaluateHello(
+      hello({ pubkey: formatPublicKey(other), name: 'workstation' }),
+      trusted,
+    )
+    expect(verdict.ok).toBe(true)
+    if (!verdict.ok) throw new Error('expected the trusted key to be admitted')
+    expect(verdict.identity.name).toBe('build-box')
+  })
+
   it('an incompatible version closes 4002 before trust is even considered', () => {
     const raw = keypair()
-    const trusted = parseTrustedKeys([{ key: formatPublicKey(raw) }])
+    const trusted = parseTrustedKeys([{ name: 'workstation', key: formatPublicKey(raw) }])
     const verdict = evaluateHello(
       hello({ protocol_version: '1', pubkey: formatPublicKey(raw) }),
       trusted,
@@ -72,7 +92,7 @@ describe('handshake evaluation', () => {
 
   it('an untrusted key closes 4001 and the detail names the full key', () => {
     const stranger = formatPublicKey(keypair())
-    const trusted = parseTrustedKeys([{ key: formatPublicKey(keypair()) }])
+    const trusted = parseTrustedKeys([{ name: 'workstation', key: formatPublicKey(keypair()) }])
     const verdict = evaluateHello(hello({ pubkey: stranger }), trusted)
     expect(verdict.ok).toBe(false)
     if (verdict.ok) throw new Error('expected an untrusted key rejection')

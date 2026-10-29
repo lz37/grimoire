@@ -119,6 +119,39 @@ async function servePlugin(config: Config): Promise<PluginHost> {
   return host
 }
 
+/** Start the plugin with one trust list, validated the way the loader would. */
+async function serveTrusted(trusted: Config['trusted']): Promise<PluginHost> {
+  return servePlugin(Config({ trusted } as Config))
+}
+
+/** A stub context that only records what the plugin registers on it. */
+function stubContext(): {
+  readonly ctx: Context
+  readonly routes: WebUpgradeRoute[]
+  readonly tools: ToolDefinition[]
+} {
+  const routes: WebUpgradeRoute[] = []
+  const tools: ToolDefinition[] = []
+  const ctx = {
+    logger: () => recordingLogger([]),
+    effect: () => () => {},
+    webServer: {
+      registerUpgrade: (route: WebUpgradeRoute) => {
+        routes.push(route)
+        return () => {}
+      },
+    },
+    tools: {
+      register: (tool: ToolDefinition) => {
+        tools.push(tool)
+      },
+    },
+    agents: { list: () => [] },
+    on: () => () => {},
+  } as unknown as Context
+  return { ctx, routes, tools }
+}
+
 /** Connect one fake node and track it for teardown. */
 function connect(host: PluginHost, options: Omit<FakeNodeOptions, 'url'>): FakeNode {
   const created = connectFakeNode({ ...options, url: host.url })
@@ -162,9 +195,67 @@ describe('plugin configuration', () => {
     expect(resolved.heartbeat).toEqual({ pingIntervalMs: 5, pongTimeoutMs: 25 })
     expect(() => Config({ heartbeat: { pingIntervalMs: 0 } } as Config)).toThrow()
   })
+
+  it('requires an alias on every trusted row', () => {
+    const { publicKey } = keypair()
+    // No default and no fallback to the node's self-reported name: a row without
+    // an alias is bad configuration, not a row to complete at runtime.
+    expect(() => Config({ trusted: [{ key: publicKey }] } as Config)).toThrow()
+  })
+
+  it('refuses a broken trust list before anything is registered', () => {
+    const { publicKey } = keypair()
+    const other = keypair()
+    const rowWithoutName = { key: publicKey } as unknown as Config['trusted'][number]
+    const heartbeat = {
+      pingIntervalMs: HEARTBEAT_PING_INTERVAL_MS,
+      pongTimeoutMs: HEARTBEAT_PONG_TIMEOUT_MS,
+    }
+    const cases: readonly [Config['trusted'], RegExp][] = [
+      [[rowWithoutName], /name is required/],
+      [[{ name: 'Alpha', key: publicKey }], /must be lowercase letters/],
+      [
+        [
+          { name: 'alpha', key: publicKey },
+          { name: 'alpha', key: other.publicKey },
+        ],
+        /duplicate name/,
+      ],
+      [
+        [
+          { name: 'alpha', key: publicKey },
+          { name: 'beta', key: publicKey },
+        ],
+        /duplicate public key/,
+      ],
+    ]
+    for (const [trusted, detail] of cases) {
+      const { ctx, routes, tools } = stubContext()
+      // `apply` gets the row directly, as if a schema had let it through: the
+      // plugin must refuse the list itself, before the upgrade route or the
+      // `res` tool exists, so nothing is half-served.
+      expect(() => apply(ctx, { trusted, heartbeat }), String(detail)).toThrow(detail)
+      expect(routes, String(detail)).toEqual([])
+      expect(tools, String(detail)).toEqual([])
+    }
+  })
 })
 
 describe('plugin over a real socket', () => {
+  it('addresses a node by its configured alias, not its self-reported name', async () => {
+    const keys = keypair()
+    const host = await serveTrusted([{ name: 'workstation', key: keys.publicKey }])
+    // The node calls itself `alpha`; the alias in configuration is the address.
+    connect(host, { keys, name: 'alpha' })
+    await waitFor(() => host.logs.some((line) => line.message.includes('is online')))
+
+    const meta = await callList(host, 'res://node/workstation/meta')
+    expect(meta.nodes[0]).toMatchObject({ node_id: 'node-1', name: 'workstation' })
+    await expect(callList(host, 'res://node/alpha/meta')).rejects.toMatchObject({
+      code: 'node_unknown',
+    })
+  })
+
   it('advertises the configured heartbeat in welcome', async () => {
     const keys = keypair()
     const host = await servePlugin(
@@ -182,7 +273,7 @@ describe('plugin over a real socket', () => {
 
   it('lists the registry and one node meta through canonical resources', async () => {
     const keys = keypair()
-    const host = await servePlugin(Config({ trusted: [{ key: keys.publicKey }] } as Config))
+    const host = await serveTrusted([{ name: 'alpha', key: keys.publicKey }])
     connect(host, { keys })
     await waitFor(() => host.logs.some((line) => line.message.includes('is online')))
 
@@ -215,7 +306,7 @@ describe('plugin over a real socket', () => {
 
   it('proves liveness through the canonical status resource', async () => {
     const keys = keypair()
-    const host = await servePlugin(Config({ trusted: [{ key: keys.publicKey }] } as Config))
+    const host = await serveTrusted([{ name: 'alpha', key: keys.publicKey }])
     const node = connect(host, { keys })
     await node.welcome
 
@@ -235,7 +326,7 @@ describe('plugin over a real socket', () => {
 
   it('reports a node offline once its socket is gone', async () => {
     const keys = keypair()
-    const host = await servePlugin(Config({ trusted: [{ key: keys.publicKey }] } as Config))
+    const host = await serveTrusted([{ name: 'alpha', key: keys.publicKey }])
     const node = connect(host, { keys })
     await node.welcome
 
@@ -251,7 +342,7 @@ describe('plugin over a real socket', () => {
 
   it('routes status to the replacement after a same-id takeover', async () => {
     const keys = keypair()
-    const host = await servePlugin(Config({ trusted: [{ key: keys.publicKey }] } as Config))
+    const host = await serveTrusted([{ name: 'alpha', key: keys.publicKey }])
     const first = connect(host, { keys, answer: () => {} })
     await first.welcome
     const second = connect(host, { keys })

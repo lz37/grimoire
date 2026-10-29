@@ -52,7 +52,7 @@ async function serve(): Promise<{
   agent: string
   seen: Seen[]
 }> {
-  const host = await startPlugin({ trusted: [{ key: keys.publicKey }] })
+  const host = await startPlugin({ trusted: [{ name: 'alpha', key: keys.publicKey }] })
   hosts.push(host)
   const agent = host.createAgent('agent-1')
   const tool = host.tool(agent.id, 'edit')

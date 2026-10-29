@@ -6,6 +6,11 @@
  * Version is checked before trust. An incompatible peer cannot be spoken to
  * correctly even when its key is trusted, so the version mismatch is the
  * actionable answer; the key check follows.
+ *
+ * The admitted identity's `name` is the configured alias of the matching trust
+ * entry, never the name the peer reported. `hello.name` is a self-report for
+ * logs and meta only: it cannot rename the peer or take over another alias, and
+ * a self-report that disagrees with configuration is not an auth failure.
  */
 import type { Hello } from './protocol.gen.js'
 import { CLOSE_UNAUTHORIZED, CLOSE_VERSION_MISMATCH, PROTOCOL_VERSION } from './protocol.gen.js'
@@ -39,7 +44,8 @@ export function evaluateHello(hello: Hello, trusted: readonly TrustedKey[]): Hel
       detail: `node ${hello.node_id} (${hello.name}) presented a malformed public key ${hello.pubkey}`,
     }
   }
-  if (findTrustedKey(trusted, publicKey) === undefined) {
+  const entry = findTrustedKey(trusted, publicKey)
+  if (entry === undefined) {
     return {
       ok: false,
       code: CLOSE_UNAUTHORIZED,
@@ -49,9 +55,11 @@ export function evaluateHello(hello: Hello, trusted: readonly TrustedKey[]): Hel
   return {
     ok: true,
     publicKey,
+    // Routing name comes from configuration only; the self-reported `hello.name`
+    // is deliberately not used, so no peer-supplied string can steer an address.
     identity: {
       node_id: hello.node_id,
-      name: hello.name,
+      name: entry.name,
       os: hello.os,
       arch: hello.arch,
       capabilities: hello.capabilities,

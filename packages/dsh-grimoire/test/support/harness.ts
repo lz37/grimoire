@@ -232,6 +232,7 @@ export async function startSigil(options: SigilHarnessOptions): Promise<SigilHar
           links.set(nodeId, attached)
           return previous
         },
+        onIdentityReplaced: () => {},
         onDetach: (nodeId, detached) => {
           if (links.get(nodeId) === detached) links.delete(nodeId)
         },

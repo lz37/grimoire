@@ -48,7 +48,7 @@ import { SigilError, describeError } from './errors.js'
 import { decodeNodeMessage, type NodeFrame, type RequestEvent } from './frame.js'
 import { evaluateHello } from './handshake.js'
 import { PendingRequests, type CancelReason } from './pending.js'
-import type { NodeIdentity, NodeRegistry } from './registry.js'
+import type { NodeIdentity, NodeRegistry, NodeReplacement } from './registry.js'
 import { createUlid } from './ulid.js'
 
 /** Handshake phases this link can be in. */
@@ -102,6 +102,8 @@ export interface SigilLinkOptions {
    * @returns the link this one replaced, when the same `node_id` was online.
    */
   readonly onAttach: (nodeId: string, link: SigilLink) => SigilLink | undefined
+  /** Called after an offline alias is admitted under a different node identity. */
+  readonly onIdentityReplaced: (replacement: NodeReplacement) => void
   /** Called after the admitted node goes offline, to retract the live link. */
   readonly onDetach: (nodeId: string, link: SigilLink) => void
   /** Called once when the socket is closed, admitted or not. */
@@ -405,6 +407,9 @@ export class SigilLink {
         pong_timeout_ms: this.#options.heartbeat.pongTimeoutMs,
       },
     })
+    if (admission.replacement !== undefined) {
+      this.#options.onIdentityReplaced(admission.replacement)
+    }
     // Arm the liveness watchdog only now: a peer that never answered the
     // handshake is bounded by the socket, not by the heartbeat budget.
     this.#beat()

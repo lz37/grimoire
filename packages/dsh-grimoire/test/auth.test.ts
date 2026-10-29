@@ -93,13 +93,65 @@ describe('trust list', () => {
     const trustedOne = keypair()
     const trustedTwo = keypair()
     const trusted = parseTrustedKeys([
-      { key: formatPublicKey(trustedOne.raw) },
-      { key: formatPublicKey(trustedTwo.raw) },
+      { name: 'alpha', key: formatPublicKey(trustedOne.raw) },
+      { name: 'beta', key: formatPublicKey(trustedTwo.raw) },
     ])
     const stranger = keypair()
     expect(findTrustedKey(trusted, trustedOne.raw)).toEqual(trusted[0])
     expect(findTrustedKey(trusted, trustedTwo.raw)).toEqual(trusted[1])
     expect(findTrustedKey(trusted, stranger.raw)).toBeUndefined()
+  })
+
+  it('a trust row without an alias is refused, not named after the node', () => {
+    const { raw } = keypair()
+    const failure = capture(() => parseTrustedKeys([{ key: formatPublicKey(raw) }]))
+    expect(failure.message).toMatch(/entry 0/)
+    expect(failure.message).toMatch(/name is required/)
+    expect(failure.message).not.toContain(formatPublicKey(raw))
+  })
+
+  it('an empty or illegal alias is refused before any socket is served', () => {
+    const empty = capture(() =>
+      parseTrustedKeys([{ name: '', key: formatPublicKey(keypair().raw) }]),
+    )
+    expect(empty.message).toMatch(/entry 0/)
+    expect(empty.message).toMatch(/name is required/)
+
+    for (const name of ['Alpha', 'web box', 'win-box*', 'ünïcode', 'a/b']) {
+      const failure = capture(() =>
+        parseTrustedKeys([{ name, key: formatPublicKey(keypair().raw) }]),
+      )
+      expect(failure.message, name).toMatch(/entry 0/)
+      expect(failure.message, name).toMatch(/must be lowercase letters, digits/)
+    }
+  })
+
+  it('duplicate aliases are refused instead of picking the first row', () => {
+    const first = keypair()
+    const second = keypair()
+    const failure = capture(() =>
+      parseTrustedKeys([
+        { name: 'alpha', key: formatPublicKey(first.raw) },
+        { name: 'alpha', key: formatPublicKey(second.raw) },
+      ]),
+    )
+    expect(failure.message).toMatch(/entry 1 \(alpha\)/)
+    expect(failure.message).toMatch(/duplicate name/)
+    expect(failure.message).not.toContain(formatPublicKey(second.raw))
+  })
+
+  it('duplicate public keys are refused and the message does not echo the key', () => {
+    const { raw } = keypair()
+    const text = formatPublicKey(raw)
+    const failure = capture(() =>
+      parseTrustedKeys([
+        { name: 'alpha', key: text },
+        { name: 'beta', key: text },
+      ]),
+    )
+    expect(failure.message).toMatch(/entry 1 \(beta\)/)
+    expect(failure.message).toMatch(/duplicate public key/)
+    expect(failure.message).not.toContain(text)
   })
 })
 
