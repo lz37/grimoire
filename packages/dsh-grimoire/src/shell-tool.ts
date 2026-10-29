@@ -36,17 +36,17 @@
 import { HarnessError } from '@deepseek-ai/dsh-llm'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
-import { fail, isSigilError, type SigilError } from './errors.js'
-import { parseFsWorkdirPath } from './fs-path.js'
-import type { SigilLink } from './link.js'
+import { fail, isSigilError, type SigilError } from '#src/errors'
+import { parseFsWorkdirPath } from '#src/fs-path'
+import type { SigilLink } from '#src/link'
 import {
   METHOD_SHELL_RUN,
   type ShellKind,
   type ShellRunParams,
   type ShellRunResult,
-} from './protocol.gen.js'
-import type { NodeRegistry } from './registry.js'
-import { ShellStreamTails, type ShellOutput } from './shell-stream.js'
+} from '#src/protocol.gen'
+import type { NodeRegistry } from '#src/registry'
+import { ShellStreamTails, type ShellOutput } from '#src/shell-stream'
 
 /** Budget a command gets when the model names none, in milliseconds. */
 export const SHELL_DEFAULT_TIMEOUT_MS = 120_000

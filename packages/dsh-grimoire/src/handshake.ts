@@ -12,10 +12,10 @@
  * logs and meta only: it cannot rename the peer or take over another alias, and
  * a self-report that disagrees with configuration is not an auth failure.
  */
-import type { Hello } from './protocol.gen.js'
-import { CLOSE_UNAUTHORIZED, CLOSE_VERSION_MISMATCH, PROTOCOL_VERSION } from './protocol.gen.js'
-import { findTrustedKey, parsePublicKey, type TrustedKey } from './auth.js'
-import type { NodeIdentity } from './registry.js'
+import type { Hello } from '#src/protocol.gen'
+import { CLOSE_UNAUTHORIZED, CLOSE_VERSION_MISMATCH, PROTOCOL_VERSION } from '#src/protocol.gen'
+import { findTrustedKey, parsePublicKey, type TrustedKey } from '#src/auth'
+import type { NodeIdentity } from '#src/registry'
 
 /** Verdict on one `hello` frame. */
 export type HelloVerdict =

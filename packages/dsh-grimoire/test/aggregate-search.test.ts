@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
-import type { Request, WeavedToSigil } from '../lib/protocol.gen.js'
+import type { Request, WeavedToSigil } from '#src/protocol.gen'
 import {
   connectFakeNode,
   keypair,

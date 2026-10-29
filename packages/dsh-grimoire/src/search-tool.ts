@@ -34,19 +34,19 @@
  */
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
-import { SigilError, isSigilError } from './errors.js'
-import { parseFsSearchPath } from './fs-path.js'
-import { resolveRemoteNode, type RemoteFsDeps } from './fs-remote.js'
+import { SigilError, isSigilError } from '#src/errors'
+import { parseFsSearchPath } from '#src/fs-path'
+import { resolveRemoteNode, type RemoteFsDeps } from '#src/fs-remote'
 import {
   MAX_SEARCH_RESULTS,
   METHOD_SEARCH_GLOB,
   METHOD_SEARCH_GREP,
   type SearchGlobParams,
   type SearchGrepParams,
-} from './protocol.gen.js'
-import { formatWorkspacePath, isWorkspaceName } from './res-path.js'
-import { validateGlobResult, validateGrepResult } from './search-wire.js'
-export { REASON_INVALID_RESULT } from './search-wire.js'
+} from '#src/protocol.gen'
+import { formatWorkspacePath, isWorkspaceName } from '#src/res-path'
+import { validateGlobResult, validateGrepResult } from '#src/search-wire'
+export { REASON_INVALID_RESULT } from '#src/search-wire'
 
 /** Model-visible tool name; it replaces the native `glob` in every agent scope. */
 export const GLOB_TOOL_NAME = 'glob'

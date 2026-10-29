@@ -19,7 +19,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { FsError, type FsObservation, type FsTarget } from '@deepseek-ai/dsh-fs'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
-import type { ErrorCode, Request, WeavedToSigil } from '../lib/protocol.gen.js'
+import type { ErrorCode, Request, WeavedToSigil } from '#src/protocol.gen'
 import { connectFakeNode, keypair, waitFor, type FakeNode } from './support/harness.js'
 import { startPlugin, type PluginHost } from './support/plugin.js'
 

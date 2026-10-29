@@ -1955,7 +1955,7 @@ mod tests {
             let WeavedToSigil::Hello(hello) = next_frame(&mut socket).await else {
                 panic!("hello must be the first frame");
             };
-            for capability in ["fs", "search", "shell", "workspace"] {
+            for capability in ["fs", "lsp", "search", "shell", "workspace"] {
                 assert!(
                     hello
                         .capabilities

@@ -24,12 +24,26 @@
 //! through one shape, and both cap their result at
 //! [`MAX_SEARCH_RESULTS`] entries.
 //!
+//! The LSP slice adds `lsp.diagnostics` plus the `lsp` receipts on `fs.write` and
+//! `fs.edit` results. A write or edit answers with one receipt per language server
+//! that took the new version, all sharing that version; `lsp.diagnostics` asks one
+//! or every server tracking the document and answers once per server, so a server
+//! that failed is reported next to the servers that published.
+//!
+//! Format-on-write rides on the same two calls rather than a method of its own: an
+//! `fs.write`/`fs.edit` may ask for `format: true`, and the result then carries the
+//! one formatting pass a matching server performed, plus the final bytes that pass
+//! left behind. Both fields are optional, so a caller that never asks for formatting
+//! and a node that never performs it exchange exactly the payloads they always did.
+//!
 //! These are contract shapes only: this module declares and validates them.
 //! Weaved answers every method above; whether a given node can is advertised in
 //! `hello.capabilities`, so a payload type existing here is never proof that a
 //! particular node answers it.
 
 use serde::{Deserialize, Serialize};
+
+use crate::error::ProtocolError;
 
 /// The baseline RPC method. Protocol behavior, not a node capability.
 pub const METHOD_NODE_PING: &str = "node.ping";
@@ -57,6 +71,8 @@ pub const METHOD_WORKSPACE_LIST: &str = "workspace.list";
 pub const METHOD_SEARCH_GLOB: &str = "search.glob";
 /// Report the lines of matching files that match a regular expression.
 pub const METHOD_SEARCH_GREP: &str = "search.grep";
+/// Report the diagnostics a workspace language server published for one path.
+pub const METHOD_LSP_DIAGNOSTICS: &str = "lsp.diagnostics";
 
 /// Most results one `search.*` call may return.
 ///
@@ -212,6 +228,16 @@ pub struct FsWriteParams {
     /// Workspace `path` is relative to; absent keeps `path` absolute.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
+    /// Ask the workspace's language servers to format the new bytes.
+    ///
+    /// Absent, `null` and `false` all mean the write lands exactly as sent, so an
+    /// older caller's request keeps its old behaviour byte for byte. `true` adds one
+    /// `textDocument/formatting` round trip inside the same mutation: the node writes
+    /// the given bytes, syncs them, formats them, writes the formatter's result and
+    /// syncs that. A formatter that is unsupported, slow or broken never fails the
+    /// write and never loses it — the given bytes stay on disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<bool>,
 }
 
 /// What a write did to the path.
@@ -235,8 +261,68 @@ impl WriteOperation {
     }
 }
 
-/// `fs.write` result. `before` is `null` when the file did not exist.
+/// One language server a written or edited document version was queued for.
+///
+/// A result carries one receipt per server that accepted the version, and every
+/// receipt from one call names the same `version`: the bytes reached the disk
+/// once, and each server was handed that one revision. A caller that wants the
+/// diagnostics for what it just changed passes the receipts to
+/// `lsp.diagnostics` instead of racing the servers' own reads of the file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspSync {
+    /// Language server the version was queued for, as the workspace names it.
+    pub server: String,
+    /// Document version the server will see; monotonic per path.
+    pub version: u64,
+}
+
+/// What one formatting pass did to the bytes that were written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FormatStatus {
+    /// The server returned edits that changed the document; the file holds them.
+    Formatted,
+    /// A server that can format was asked and its edits leave the bytes as they are.
+    Unchanged,
+    /// A server that can format was asked and the pass failed; the written bytes stay.
+    Failed,
+}
+
+impl FormatStatus {
+    /// Every status, in emitted order.
+    pub const ALL: [Self; 3] = [Self::Formatted, Self::Unchanged, Self::Failed];
+
+    /// The wire spelling, which is also the generated TypeScript literal.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Formatted => "formatted",
+            Self::Unchanged => "unchanged",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// One formatting pass a write or edit performed, and what came of it.
+///
+/// A result carries this only when the mutation asked for formatting *and* a
+/// matching server advertised `documentFormattingProvider`: a workspace with no
+/// formatter omits the field rather than reporting a pass that never happened.
+/// `server` is always present, including for [`FormatStatus::Failed`], because the
+/// same server is what the error describes. `after` on the result is the final
+/// bytes either way, so a failed pass is visible as an observation about those
+/// bytes and never as a second write outcome.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LspFormat {
+    /// Language server that performed — or failed — the pass.
+    pub server: String,
+    pub status: FormatStatus,
+    /// Why the pass failed. Set only for [`FormatStatus::Failed`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ProtocolError>,
+}
+
+/// `fs.write` result. `before` is `null` when the file did not exist.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FsWriteResult {
     pub path: String,
     pub operation: WriteOperation,
@@ -244,10 +330,17 @@ pub struct FsWriteResult {
     pub version: String,
     /// Previous contents; `null` when the write created the file.
     pub before: Option<String>,
+    /// Final contents: what was written, or the formatter's result on top of it.
     pub after: String,
     /// Workspace the node associated with this path, when any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
+    /// Receipts for the language servers this new version is queued for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lsp: Vec<LspSync>,
+    /// The formatting pass this write asked for, when a server could perform one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<LspFormat>,
 }
 
 /// `fs.edit` parameters. The whole file is read, edited and written back.
@@ -262,10 +355,17 @@ pub struct FsEditParams {
     /// Workspace `path` is relative to; absent keeps `path` absolute.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
+    /// Ask the workspace's language servers to format the edited file.
+    ///
+    /// The same contract as [`FsWriteParams::format`]: the edit lands first, the
+    /// formatter's result is written afterwards when it differs, and no formatting
+    /// outcome can turn a successful edit into a failed one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<bool>,
 }
 
 /// `fs.edit` result. `before` and `after` are the whole file, not the delta.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FsEditResult {
     pub path: String,
     /// Version of the file after the edit, for the next precondition.
@@ -273,10 +373,17 @@ pub struct FsEditResult {
     /// How many occurrences were replaced.
     pub replacements: u64,
     pub before: String,
+    /// Final contents: the edited file, or the formatter's result on top of it.
     pub after: String,
     /// Workspace the node associated with this path, when any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
+    /// Receipts for the language servers this new version is queued for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lsp: Vec<LspSync>,
+    /// The formatting pass this edit asked for, when a server could perform one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<LspFormat>,
 }
 
 /// Which shell runs a command. The node must advertise it in `hello.shells`.
@@ -493,11 +600,71 @@ pub struct SearchGrepResult {
     pub workspace: Option<String>,
 }
 
+/// `lsp.diagnostics` parameters.
+///
+/// `path` follows the `fs.*` rule: a target-native absolute path when `workspace`
+/// is absent, and a path relative to that registered workspace otherwise. An
+/// absolute path needs no guessed workspace: the node associates it with the
+/// deepest open workspace root that contains it, exactly as `fs.write` does.
+///
+/// `server` and `version` pin the answer to write or edit receipts. Absent
+/// `server` means every language server the node associates with this document;
+/// absent `version` means "the newest version the node holds". `wait_ms` is the
+/// budget the node may spend waiting for those servers to publish for that
+/// version, not the RPC deadline: the request's own `deadline_ms` still bounds
+/// the whole call. An expired per-server wait gives that server a `timeout`
+/// error and empty diagnostics; it never substitutes an older version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspDiagnosticsParams {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<u64>,
+}
+
+/// One language server's answer for the requested document version.
+///
+/// `diagnostics` is that server's `publishDiagnostics` objects exactly as it sent
+/// them: positions, ranges, severities, codes and tags keep their LSP spelling,
+/// and a field this crate has never heard of still reaches the caller. `error` is
+/// set instead when this server had nothing to report for the version — it was
+/// not running, refused the file, or failed before publishing — so one failed
+/// server leaves the other answers intact rather than failing the whole call.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LspServerDiagnostics {
+    pub server: String,
+    pub diagnostics: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ProtocolError>,
+}
+
+/// `lsp.diagnostics` result.
+///
+/// `workspace` and `path` are the resolved workspace name and canonical
+/// target-native absolute path. `version` is the document version every entry
+/// describes, so a caller that passed receipts can tell whether it waited for its
+/// own write. `servers` holds one answer per matching language server in the
+/// workspace's declared order, so a partial answer is visible per server rather
+/// than collapsed into one overall failure.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LspDiagnosticsResult {
+    pub workspace: String,
+    pub path: String,
+    pub version: u64,
+    pub servers: Vec<LspServerDiagnostics>,
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::error::{ErrorCode, ProtocolError};
 
     fn to_json<T: Serialize>(value: T) -> serde_json::Value {
         serde_json::to_value(value).expect("sample serialises")
@@ -518,6 +685,7 @@ mod tests {
         assert_eq!(METHOD_WORKSPACE_LIST, "workspace.list");
         assert_eq!(METHOD_SEARCH_GLOB, "search.glob");
         assert_eq!(METHOD_SEARCH_GREP, "search.grep");
+        assert_eq!(METHOD_LSP_DIAGNOSTICS, "lsp.diagnostics");
         assert_eq!(MAX_SEARCH_RESULTS, 1_000);
     }
 
@@ -640,6 +808,7 @@ mod tests {
                 content: "hello\n".to_string(),
                 precondition: None,
                 workspace: None,
+                format: None,
             }),
             json!({ "path": "/tmp/new.txt", "content": "hello\n" })
         );
@@ -655,6 +824,8 @@ mod tests {
                 before: None,
                 after: "hello\n".to_string(),
                 workspace: None,
+                lsp: Vec::new(),
+                format: None,
             }),
             json!({
                 "path": "/tmp/new.txt",
@@ -672,6 +843,8 @@ mod tests {
                 before: Some("hi\n".to_string()),
                 after: "hello\n".to_string(),
                 workspace: None,
+                lsp: Vec::new(),
+                format: None,
             })["before"],
             json!("hi\n")
         );
@@ -689,6 +862,7 @@ mod tests {
                     version: "v1".to_string(),
                 }),
                 workspace: None,
+                format: None,
             }),
             json!({
                 "path": "/home/dev/proj/src/a.ts",
@@ -706,6 +880,8 @@ mod tests {
                 before: "42".to_string(),
                 after: "43".to_string(),
                 workspace: None,
+                lsp: Vec::new(),
+                format: None,
             }),
             json!({
                 "path": "/home/dev/proj/src/a.ts",
@@ -914,6 +1090,7 @@ mod tests {
                 replace_all: false,
                 precondition: None,
                 workspace: None,
+                format: None,
             })
             .expect("serialises"),
             r#"{"path":"a.ts","old_string":"42","new_string":"43","replace_all":false}"#
@@ -944,6 +1121,7 @@ mod tests {
                 content: "hello\n".to_string(),
                 precondition: None,
                 workspace: Some("proj".to_string()),
+                format: None,
             }),
             json!({
                 "path": "src/a.ts",
@@ -1000,6 +1178,8 @@ mod tests {
                 before: "42".to_string(),
                 after: "43".to_string(),
                 workspace: Some("proj".to_string()),
+                lsp: Vec::new(),
+                format: None,
             }),
             json!({
                 "path": "src/a.ts",
@@ -1019,6 +1199,8 @@ mod tests {
                 before: None,
                 after: "hello\n".to_string(),
                 workspace: None,
+                lsp: Vec::new(),
+                format: None,
             })
             .get("workspace")
             .is_none()
@@ -1151,5 +1333,344 @@ mod tests {
         assert_eq!(grep.ignore_case, None);
         assert_eq!(grep.include, None);
         assert_eq!(grep.workspace, None);
+    }
+
+    #[test]
+    fn write_and_edit_receipts_list_every_server_that_took_the_version() {
+        // An M1 result is unchanged on the wire: no receipt, no key at all.
+        assert_eq!(
+            to_json(FsWriteResult {
+                path: "src/a.ts".to_string(),
+                operation: WriteOperation::Updated,
+                version: "v2".to_string(),
+                before: Some("hi\n".to_string()),
+                after: "hello\n".to_string(),
+                workspace: Some("proj".to_string()),
+                lsp: Vec::new(),
+                format: None,
+            }),
+            json!({
+                "path": "src/a.ts",
+                "operation": "updated",
+                "version": "v2",
+                "before": "hi\n",
+                "after": "hello\n",
+                "workspace": "proj",
+            })
+        );
+        // Two servers accepted the edit, so both are named and both receipts
+        // carry the one document version the write produced.
+        assert_eq!(
+            to_json(FsEditResult {
+                path: "src/a.ts".to_string(),
+                version: "v2".to_string(),
+                replacements: 1,
+                before: "42".to_string(),
+                after: "43".to_string(),
+                workspace: Some("proj".to_string()),
+                lsp: vec![
+                    LspSync {
+                        server: "rust-analyzer".to_string(),
+                        version: 3,
+                    },
+                    LspSync {
+                        server: "typescript-language-server".to_string(),
+                        version: 3,
+                    },
+                ],
+                format: None,
+            }),
+            json!({
+                "path": "src/a.ts",
+                "version": "v2",
+                "replacements": 1,
+                "before": "42",
+                "after": "43",
+                "workspace": "proj",
+                "lsp": [
+                    { "server": "rust-analyzer", "version": 3 },
+                    { "server": "typescript-language-server", "version": 3 },
+                ],
+            })
+        );
+        // A result without receipts and one with an explicit empty list both
+        // parse into the current type, so an older node or an older caller is
+        // never the reason a receipt is missing.
+        let legacy: FsWriteResult = serde_json::from_str(
+            r#"{"path":"a.ts","operation":"created","version":"v1",
+                "before":null,"after":"x\n"}"#,
+        )
+        .expect("parses");
+        assert!(legacy.lsp.is_empty());
+        let explicit: FsWriteResult = serde_json::from_str(
+            r#"{"path":"a.ts","operation":"created","version":"v1",
+                "before":null,"after":"x\n","lsp":[]}"#,
+        )
+        .expect("parses");
+        assert!(explicit.lsp.is_empty());
+        let tagged: FsWriteResult = serde_json::from_str(
+            r#"{"path":"a.ts","operation":"updated","version":"v2",
+                "before":"x\n","after":"y\n",
+                "lsp":[{"server":"rust-analyzer","version":7},
+                        {"server":"typescript-language-server","version":7}]}"#,
+        )
+        .expect("parses");
+        assert_eq!(
+            tagged.lsp,
+            vec![
+                LspSync {
+                    server: "rust-analyzer".to_string(),
+                    version: 7,
+                },
+                LspSync {
+                    server: "typescript-language-server".to_string(),
+                    version: 7,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn formatting_is_an_optional_request_and_an_optional_report() {
+        // Asking for formatting is one extra key; not asking keeps the old body.
+        assert_eq!(
+            to_json(FsWriteParams {
+                path: "a.ts".to_string(),
+                content: "let x=1\n".to_string(),
+                precondition: None,
+                workspace: None,
+                format: Some(true),
+            }),
+            json!({ "path": "a.ts", "content": "let x=1\n", "format": true })
+        );
+        assert_eq!(
+            to_json(FsEditParams {
+                path: "a.ts".to_string(),
+                old_string: "1".to_string(),
+                new_string: "2".to_string(),
+                replace_all: false,
+                precondition: None,
+                workspace: None,
+                format: None,
+            }),
+            json!({
+                "path": "a.ts",
+                "old_string": "1",
+                "new_string": "2",
+                "replace_all": false,
+            })
+        );
+
+        // A pass that changed the bytes names its server and its status.
+        assert_eq!(
+            to_json(FsWriteResult {
+                path: "a.ts".to_string(),
+                operation: WriteOperation::Updated,
+                version: "v2".to_string(),
+                before: Some("let x=1\n".to_string()),
+                after: "let x = 1\n".to_string(),
+                workspace: Some("proj".to_string()),
+                lsp: Vec::new(),
+                format: Some(LspFormat {
+                    server: "typescript-language-server".to_string(),
+                    status: FormatStatus::Formatted,
+                    error: None,
+                }),
+            })["format"],
+            json!({ "server": "typescript-language-server", "status": "formatted" })
+        );
+
+        // A failed pass keeps the server that failed and carries its error.
+        let failed = to_json(FsEditResult {
+            path: "a.rs".to_string(),
+            version: "v3".to_string(),
+            replacements: 1,
+            before: "fn  main() {}\n".to_string(),
+            after: "fn main() {}\n".to_string(),
+            workspace: Some("proj".to_string()),
+            lsp: vec![LspSync {
+                server: "rust-analyzer".to_string(),
+                version: 4,
+            }],
+            format: Some(LspFormat {
+                server: "rust-analyzer".to_string(),
+                status: FormatStatus::Failed,
+                error: Some(ProtocolError::upstream(
+                    "lsp_format_failed",
+                    "the formatter answered an error",
+                )),
+            }),
+        });
+        assert_eq!(failed["format"]["status"], json!("failed"));
+        assert_eq!(failed["format"]["server"], json!("rust-analyzer"));
+        assert_eq!(
+            failed["format"]["error"]["code"],
+            json!("upstream_error"),
+            "a formatting failure is the node's own report, not a second write outcome"
+        );
+        assert_eq!(failed["after"], json!("fn main() {}\n"));
+
+        // Both statuses are exhaustive, and each has one wire spelling.
+        for status in FormatStatus::ALL {
+            assert_eq!(to_json(status), json!(status.as_str()));
+            assert!(
+                matches!(
+                    status,
+                    FormatStatus::Formatted | FormatStatus::Unchanged | FormatStatus::Failed
+                ),
+                "every status is covered"
+            );
+        }
+
+        // An older node's result parses into this type with no formatting report,
+        // and an older caller's params parse with no request.
+        let unformatted: FsWriteResult = serde_json::from_str(
+            r#"{"path":"a.ts","operation":"created","version":"v1",
+                "before":null,"after":"x\n"}"#,
+        )
+        .expect("parses");
+        assert_eq!(unformatted.format, None);
+        let plain: FsEditParams = serde_json::from_str(
+            r#"{"path":"a.ts","old_string":"1","new_string":"2","replace_all":false}"#,
+        )
+        .expect("parses");
+        assert_eq!(plain.format, None);
+        let asked: FsEditParams = serde_json::from_str(
+            r#"{"path":"a.ts","old_string":"1","new_string":"2","replace_all":false,"format":true}"#,
+        )
+        .expect("parses");
+        assert_eq!(asked.format, Some(true));
+    }
+
+    #[test]
+    fn diagnostics_params_bind_a_workspace_or_an_absolute_path() {
+        // No workspace: `path` is the target-native absolute path, exactly as in
+        // `fs.write`, and every optional key stays off the wire.
+        assert_eq!(
+            to_json(LspDiagnosticsParams {
+                path: "/home/dev/proj/src/a.rs".to_string(),
+                workspace: None,
+                server: None,
+                version: None,
+                wait_ms: None,
+            }),
+            json!({ "path": "/home/dev/proj/src/a.rs" })
+        );
+        assert_eq!(
+            to_json(LspDiagnosticsParams {
+                path: "src/a.rs".to_string(),
+                workspace: Some("proj".to_string()),
+                server: Some("rust-analyzer".to_string()),
+                version: Some(3),
+                wait_ms: Some(2_000),
+            }),
+            json!({
+                "path": "src/a.rs",
+                "workspace": "proj",
+                "server": "rust-analyzer",
+                "version": 3,
+                "wait_ms": 2_000,
+            })
+        );
+        // Naming a server and a version narrows the wait to that pair; either may
+        // stand alone, and the wait is a budget on the publish, not the call
+        // deadline. Absent `server` asks every server tracking this document.
+        assert_eq!(
+            to_json(LspDiagnosticsParams {
+                path: "/home/dev/proj/src/a.rs".to_string(),
+                workspace: None,
+                server: None,
+                version: Some(3),
+                wait_ms: None,
+            }),
+            json!({ "path": "/home/dev/proj/src/a.rs", "version": 3 })
+        );
+        let params: LspDiagnosticsParams =
+            serde_json::from_str(r#"{"path":"/home/dev/proj/src/a.rs"}"#).expect("parses");
+        assert_eq!(params.workspace, None);
+        assert_eq!(params.server, None);
+        assert_eq!(params.version, None);
+        assert_eq!(params.wait_ms, None);
+    }
+
+    #[test]
+    fn diagnostics_result_answers_per_server_and_keeps_partial_success() {
+        let published = json!({
+            "range": {
+                "start": { "line": 4, "character": 8 },
+                "end": { "line": 4, "character": 12 },
+            },
+            "severity": 1,
+            "code": "E0308",
+            "source": "rust-analyzer",
+            "message": "mismatched types",
+            "data": { "rendered": "expected `u32`, found `&str`" },
+        });
+        // One server published for the version; the other had nothing to say and
+        // failed on its own. The call still succeeds and both answers are visible.
+        let result = LspDiagnosticsResult {
+            workspace: "proj".to_string(),
+            path: "/home/dev/proj/src/a.rs".to_string(),
+            version: 3,
+            servers: vec![
+                LspServerDiagnostics {
+                    server: "rust-analyzer".to_string(),
+                    diagnostics: vec![published.clone()],
+                    error: None,
+                },
+                LspServerDiagnostics {
+                    server: "typescript-language-server".to_string(),
+                    diagnostics: Vec::new(),
+                    error: Some(ProtocolError::new(
+                        ErrorCode::LspUnavailable,
+                        "server exited",
+                    )),
+                },
+            ],
+        };
+        assert_eq!(
+            to_json(result.clone()),
+            json!({
+                "workspace": "proj",
+                "path": "/home/dev/proj/src/a.rs",
+                "version": 3,
+                "servers": [
+                    {
+                        "server": "rust-analyzer",
+                        "diagnostics": [published],
+                    },
+                    {
+                        "server": "typescript-language-server",
+                        "diagnostics": [],
+                        "error": { "code": "lsp_unavailable", "message": "server exited" },
+                    },
+                ],
+            })
+        );
+        // The document version every entry describes travels with the result, so a
+        // caller that waited on receipts can tell whether the wait was satisfied.
+        let text = serde_json::to_string(&result).expect("serialises");
+        assert_eq!(
+            serde_json::from_str::<LspDiagnosticsResult>(&text).expect("parses"),
+            result
+        );
+        // An empty answer with no matching server is valid, and a diagnostic field
+        // this crate does not know survives the round trip unchanged.
+        let none: LspDiagnosticsResult = serde_json::from_str(
+            r#"{"workspace":"proj","path":"/w/a.rs","version":1,"servers":[]}"#,
+        )
+        .expect("parses");
+        assert!(none.servers.is_empty());
+        let unknown_field: LspDiagnosticsResult = serde_json::from_str(
+            r#"{"workspace":"proj","path":"/w/a.rs","version":1,
+                "servers":[{"server":"rust-analyzer",
+                            "diagnostics":[{"futureField":{"kept":true}}]}]}"#,
+        )
+        .expect("parses");
+        assert_eq!(
+            unknown_field.servers[0].diagnostics[0],
+            json!({ "futureField": { "kept": true } })
+        );
+        assert_eq!(unknown_field.servers[0].error, None);
     }
 }

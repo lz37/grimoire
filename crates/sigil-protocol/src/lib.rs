@@ -5,9 +5,10 @@
 //! rules, the authentication payload, close/error codes, the M1 per-call RPC
 //! payload shapes (`fs.*`, `shell.run`), the M2a `workspace.*` shapes with the
 //! optional workspace binding on `fs.*` and `shell.run`, the M3a `search.*` pair,
-//! and the node metadata a registry exposes. [`export`] turns those Rust
-//! definitions into the TypeScript declarations the plugin consumes, so there is
-//! exactly one hand-written copy of the contract.
+//! the `lsp.diagnostics` method with its per-server write/edit receipts, and the
+//! node metadata a registry exposes. [`export`] turns those Rust definitions into
+//! the TypeScript declarations the plugin consumes, so there is exactly one
+//! hand-written copy of the contract.
 //!
 //! Encoding rules ([`version`], [`keys`], [`nonce`]):
 //!
@@ -18,9 +19,9 @@
 //! - The signed payload is `raw_nonce || utf8(node_id) || utf8(protocol_version)`.
 //!
 //! The RPC surface is frozen as shapes ([`rpc`]). Weaved answers `fs.*`,
-//! `shell.run`, the M2a `workspace.*` family and the M3a `search.*` pair; a node
-//! says so in `hello.capabilities`, so no caller may assume a node supports a
-//! method just because its payload type exists.
+//! `shell.run`, the M2a `workspace.*` family, the M3a `search.*` pair and
+//! `lsp.diagnostics`; a node says so in `hello.capabilities`, so no caller may
+//! assume a node supports a method just because its payload type exists.
 
 pub mod auth;
 pub mod error;
@@ -48,14 +49,16 @@ pub use keys::{
 pub use node::{NODE_NAME_REGEX, NodeMeta, NodeNameError, NodeStatus, validate_node_name};
 pub use nonce::{AuthSignature, Base64ValueError, NONCE_BYTES, Nonce, SIGNATURE_BYTES};
 pub use rpc::{
-    EntryKind, FsEditParams, FsEditResult, FsReadLine, FsReadParams, FsReadResult, FsStatParams,
-    FsStatResult, FsWriteParams, FsWriteResult, MAX_SEARCH_RESULTS, METHOD_FS_EDIT, METHOD_FS_READ,
-    METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_NODE_PING, METHOD_SEARCH_GLOB, METHOD_SEARCH_GREP,
-    METHOD_SHELL_RUN, METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN,
-    METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS, Precondition, ReadResolution,
-    SearchGlobParams, SearchGlobResult, SearchGrepParams, SearchGrepResult, SearchLineMatch,
-    SearchPathMatch, ShellKind, ShellRunParams, ShellRunResult, WorkspaceInfo, WorkspaceListResult,
-    WorkspaceNameParams, WorkspaceOpenParams, WorkspaceService, WorkspaceStatus, WriteOperation,
+    EntryKind, FormatStatus, FsEditParams, FsEditResult, FsReadLine, FsReadParams, FsReadResult,
+    FsStatParams, FsStatResult, FsWriteParams, FsWriteResult, LspDiagnosticsParams,
+    LspDiagnosticsResult, LspFormat, LspServerDiagnostics, LspSync, MAX_SEARCH_RESULTS,
+    METHOD_FS_EDIT, METHOD_FS_READ, METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_LSP_DIAGNOSTICS,
+    METHOD_NODE_PING, METHOD_SEARCH_GLOB, METHOD_SEARCH_GREP, METHOD_SHELL_RUN,
+    METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, METHOD_WORKSPACE_RELOAD,
+    METHOD_WORKSPACE_STATUS, Precondition, ReadResolution, SearchGlobParams, SearchGlobResult,
+    SearchGrepParams, SearchGrepResult, SearchLineMatch, SearchPathMatch, ShellKind,
+    ShellRunParams, ShellRunResult, WorkspaceInfo, WorkspaceListResult, WorkspaceNameParams,
+    WorkspaceOpenParams, WorkspaceService, WorkspaceStatus, WriteOperation,
 };
 pub use version::{
     CLOSE_BAD_FRAME, CLOSE_NAME_CONFLICT, CLOSE_OVERLOADED, CLOSE_REPLACED, CLOSE_SHUTDOWN,

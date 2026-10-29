@@ -13,13 +13,13 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { Config, apply } from '../lib/index.js'
+import { Config, apply } from '#src/index'
 import {
   HEARTBEAT_PING_INTERVAL_MS,
   HEARTBEAT_PONG_TIMEOUT_MS,
   SIGIL_WS_PATH,
   type NodeMeta,
-} from '../lib/protocol.gen.js'
+} from '#src/protocol.gen'
 import {
   connectFakeNode,
   keypair,
@@ -192,7 +192,24 @@ describe('plugin configuration', () => {
         deadlineMs: 30_000,
         maxResultsPerRoot: 50,
       },
+      // Format-on-write is a deployment choice and starts off; Arcanist's
+      // configuration hints start on, because a workspace with no servers is
+      // otherwise silent about why `lsp` finds nothing.
+      lsp: { formatOnWrite: false, configHints: true },
     })
+  })
+
+  it('enables format-on-write only when the configuration says so', () => {
+    expect(Config({ lsp: { formatOnWrite: true } }).lsp.formatOnWrite).toBe(true)
+    expect(Config({}).lsp.formatOnWrite).toBe(false)
+    expect(() => Config({ lsp: { formatOnWrite: 'yes' } })).toThrow()
+  })
+
+  it('keeps configuration hints independent of format-on-write', () => {
+    expect(Config({}).lsp.configHints).toBe(true)
+    expect(Config({ lsp: { configHints: false } }).lsp.configHints).toBe(false)
+    expect(Config({ lsp: { formatOnWrite: true } }).lsp.configHints).toBe(true)
+    expect(() => Config({ lsp: { configHints: 'yes' } })).toThrow()
   })
 
   it('keeps an explicit heartbeat and refuses a zero interval', () => {

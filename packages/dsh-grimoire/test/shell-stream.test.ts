@@ -7,8 +7,8 @@
  * is what the failure message and the rendered markers are built from.
  */
 import { describe, expect, it } from 'vitest'
-import type { RequestEvent } from '../lib/frame.js'
-import { SHELL_STREAM_TAIL_BYTES, ShellStreamTails } from '../lib/shell-stream.js'
+import type { RequestEvent } from '#src/frame'
+import { SHELL_STREAM_TAIL_BYTES, ShellStreamTails } from '#src/shell-stream'
 
 const ID = '01K00000000000000000000000'
 

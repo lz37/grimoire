@@ -24,7 +24,7 @@
  */
 import type { Logger } from '@deepseek-ai/cordis'
 import { WebSocket, type RawData } from 'ws'
-import type { SigilToWeaved } from './protocol.gen.js'
+import type { SigilToWeaved } from '#src/protocol.gen'
 import {
   CLOSE_BAD_FRAME,
   CLOSE_NAME_CONFLICT,
@@ -34,7 +34,7 @@ import {
   METHOD_NODE_PING,
   PROTOCOL_VERSION,
   closeReason,
-} from './protocol.gen.js'
+} from '#src/protocol.gen'
 import {
   authPayload,
   createNonce,
@@ -43,13 +43,13 @@ import {
   formatPublicKey,
   verifyAuth,
   type TrustedKey,
-} from './auth.js'
-import { SigilError, describeError } from './errors.js'
-import { decodeNodeMessage, type NodeFrame, type RequestEvent } from './frame.js'
-import { evaluateHello } from './handshake.js'
-import { PendingRequests, type CancelReason } from './pending.js'
-import type { NodeIdentity, NodeRegistry, NodeReplacement } from './registry.js'
-import { createUlid } from './ulid.js'
+} from '#src/auth'
+import { SigilError, describeError } from '#src/errors'
+import { decodeNodeMessage, type NodeFrame, type RequestEvent } from '#src/frame'
+import { evaluateHello } from '#src/handshake'
+import { PendingRequests, type CancelReason } from '#src/pending'
+import type { NodeIdentity, NodeRegistry, NodeReplacement } from '#src/registry'
+import { createUlid } from '#src/ulid'
 
 /** Handshake phases this link can be in. */
 type Phase = 'hello' | 'auth' | 'ready' | 'closed'

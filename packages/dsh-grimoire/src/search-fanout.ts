@@ -1,12 +1,12 @@
 /** Bounded fan-out and deterministic aggregation for `res search`. */
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
-import { describeError, isSigilError, SigilError } from './errors.js'
-import type { RemoteLink } from './fs-remote.js'
-import { METHOD_SEARCH_GLOB, METHOD_SEARCH_GREP } from './protocol.gen.js'
-import type { NodeRegistry } from './registry.js'
-import { planSearchScopes, type PlannedSearchRoot, type SearchScopeConfig } from './search-scope.js'
-import { validateGlobResult, validateGrepResult } from './search-wire.js'
-import type { WorkspaceCatalog } from './workspace-catalog.js'
+import { describeError, isSigilError, SigilError } from '#src/errors'
+import type { RemoteLink } from '#src/fs-remote'
+import { METHOD_SEARCH_GLOB, METHOD_SEARCH_GREP } from '#src/protocol.gen'
+import type { NodeRegistry } from '#src/registry'
+import { planSearchScopes, type PlannedSearchRoot, type SearchScopeConfig } from '#src/search-scope'
+import { validateGlobResult, validateGrepResult } from '#src/search-wire'
+import type { WorkspaceCatalog } from '#src/workspace-catalog'
 
 /** Full execution budget for one aggregate search. */
 export interface SearchFanoutConfig extends SearchScopeConfig {

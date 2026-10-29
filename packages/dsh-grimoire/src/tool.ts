@@ -29,6 +29,7 @@
  */
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
+import type { LspHintHooks } from '#src/arcanist/lsp-hints'
 import {
   METHOD_WORKSPACE_CLOSE,
   METHOD_WORKSPACE_LIST,
@@ -37,10 +38,10 @@ import {
   METHOD_WORKSPACE_STATUS,
   type NodeMeta,
   type WorkspaceInfo,
-} from './protocol.gen.js'
-import { fail, isSigilError, SigilError } from './errors.js'
-import { parseFsPath } from './fs-path.js'
-import type { SigilLink } from './link.js'
+} from '#src/protocol.gen'
+import { fail, isSigilError, SigilError } from '#src/errors'
+import { parseFsPath } from '#src/fs-path'
+import type { SigilLink } from '#src/link'
 import {
   RES_WS_ROOT,
   formatWorkspacePath,
@@ -50,10 +51,10 @@ import {
   parseWorkspaceListPath,
   parseWorkspacePath,
   parseWorkspaceStatusPath,
-} from './res-path.js'
-import type { NodeRegistry } from './registry.js'
-import { executeSearchFanout, type SearchFanoutConfig } from './search-fanout.js'
-import type { WorkspaceCatalog } from './workspace-catalog.js'
+} from '#src/res-path'
+import type { NodeRegistry } from '#src/registry'
+import { executeSearchFanout, type SearchFanoutConfig } from '#src/search-fanout'
+import type { WorkspaceCatalog } from '#src/workspace-catalog'
 
 /** Model-visible tool name. */
 export const RES_TOOL_NAME = 'res'
@@ -88,6 +89,13 @@ export interface ResToolDeps {
   readonly search: SearchFanoutConfig
   /** Live link for a node id, when one is attached. */
   readonly linkFor: (nodeId: string) => SigilLink | undefined
+  /**
+   * Arcanist's LSP configuration hints, when this deployment wants them.
+   *
+   * `open` reports what the node registered, and `close` ends the open
+   * generation; both are no-ops for a deployment with `lsp.configHints: false`.
+   */
+  readonly lspHints?: LspHintHooks
 }
 
 /** Internal per-node ordering for catalog-mutating workspace requests. */
@@ -441,8 +449,14 @@ async function changeWorkspace(
       await requestNode(deps, ref.node, method, { name: ref.name }, exec),
       ref.node,
     )
-    if (action === 'close') deps.catalog.remove(ref.node, ref.name)
-    else deps.catalog.upsert(ref.node, nodeId, info)
+    if (action === 'close') {
+      deps.catalog.remove(ref.node, ref.name)
+      // A close ends the open generation: a later re-open may hint again, while a
+      // reload (which shares the generation) never repeats one.
+      deps.lspHints?.closed(nodeId, ref.name)
+    } else {
+      deps.catalog.upsert(ref.node, nodeId, info)
+    }
     return {
       action,
       path,
@@ -486,7 +500,7 @@ async function openWorkspace(
     )
   }
   return deps.serialize(parsed.target.node, async () => {
-    const nodeId = resolveNode(deps, parsed.target.node).meta.node_id
+    const resolved = resolveNode(deps, parsed.target.node)
     const info = workspaceInfo(
       await requestNode(
         deps,
@@ -500,7 +514,20 @@ async function openWorkspace(
       ),
       parsed.target.node,
     )
-    deps.catalog.upsert(parsed.target.node, nodeId, info)
+    deps.catalog.upsert(parsed.target.node, resolved.meta.node_id, info)
+    // Arcanist may suggest a configuration in the agent's own conversation. It is
+    // fire-and-forget: the registered workspace is the answer, and a hint that is
+    // slow, absent or fails changes nothing about it.
+    if (exec.agent !== undefined) {
+      deps.lspHints?.opened({
+        agentId: exec.agent,
+        node: parsed.target.node,
+        nodeId: resolved.meta.node_id,
+        link: resolved.link,
+        workspace: info.name,
+        root: info.path,
+      })
+    }
     return {
       action: 'open',
       path: args.path,

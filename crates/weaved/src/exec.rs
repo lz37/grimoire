@@ -27,12 +27,12 @@ use futures_util::future::BoxFuture;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sigil_protocol::{
-    ErrorCode, FsEditParams, FsReadParams, FsStatParams, FsWriteParams, METHOD_FS_EDIT,
-    METHOD_FS_READ, METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_NODE_PING, METHOD_SEARCH_GLOB,
-    METHOD_SEARCH_GREP, METHOD_SHELL_RUN, METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST,
-    METHOD_WORKSPACE_OPEN, METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS, ProtocolError,
-    REASON_METHOD_UNKNOWN, Request, Response, WeavedToSigil, WorkspaceNameParams,
-    WorkspaceOpenParams,
+    ErrorCode, FormatStatus, FsEditParams, FsReadParams, FsStatParams, FsWriteParams, LspFormat,
+    LspSync, METHOD_FS_EDIT, METHOD_FS_READ, METHOD_FS_STAT, METHOD_FS_WRITE,
+    METHOD_LSP_DIAGNOSTICS, METHOD_NODE_PING, METHOD_SEARCH_GLOB, METHOD_SEARCH_GREP,
+    METHOD_SHELL_RUN, METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN,
+    METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS, ProtocolError, REASON_METHOD_UNKNOWN,
+    Request, Response, WeavedToSigil, WorkspaceInfo, WorkspaceNameParams, WorkspaceOpenParams,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
@@ -41,7 +41,7 @@ use crate::fs::{self, DenyRoots};
 use crate::search;
 use crate::session::Surface;
 use crate::shell::{self, Shells};
-use crate::workspace::Registry;
+use crate::workspace::{self, LspRuntime, Registry, lsp};
 
 /// High-level capabilities this build answers, as `hello.capabilities` advertises them.
 ///
@@ -50,8 +50,9 @@ use crate::workspace::Registry;
 /// capability exists, and `hello.shells` says which shells can actually run.
 /// `workspace` says the `workspace.*` family is answered; it does not promise a
 /// running LSP or MCP service. `search` says `search.glob` and `search.grep` are
-/// answered against a real tree.
-pub const CAPABILITIES: [&str; 4] = ["fs", "search", "shell", "workspace"];
+/// answered against a real tree. `lsp` says `lsp.diagnostics` is answered, which is
+/// a promise about the method, not about any workspace having started a server.
+pub const CAPABILITIES: [&str; 5] = ["fs", "lsp", "search", "shell", "workspace"];
 
 /// The single terminal outcome of one request.
 #[derive(Debug, Clone)]
@@ -142,8 +143,8 @@ impl Default for StopSignal {
     }
 }
 
-/// The M1 backend plus the M2a workspace registry: `node.ping`, `fs.*`,
-/// `shell.run` and `workspace.*`.
+/// The M1 backend plus the workspace registry and its language-server services:
+/// `node.ping`, `fs.*`, `shell.run`, `workspace.*` and `lsp.diagnostics`.
 #[derive(Debug)]
 pub struct NodeBackend {
     deny: Arc<DenyRoots>,
@@ -151,6 +152,22 @@ pub struct NodeBackend {
     /// One registry for the whole process. A new link reuses it, so a workspace
     /// opened before a reconnect is still there afterwards.
     workspaces: Arc<Registry>,
+    /// The language servers those workspaces have started, one per workspace,
+    /// shared by every agent and every link. They belong to the process, so a link
+    /// that drops does not stop them.
+    lsp: Arc<LspRuntime>,
+}
+
+/// What one landed mutation settles to, once its bytes and its servers agree.
+struct Settled {
+    /// The bytes the file holds now: what was written, or the formatter's result.
+    text: String,
+    /// The file version of the final bytes, when a second write replaced them.
+    version: Option<String>,
+    /// Receipts that describe exactly [`Settled::text`].
+    receipts: Vec<LspSync>,
+    /// The formatting pass that produced those bytes, when one ran.
+    format: Option<LspFormat>,
 }
 
 impl NodeBackend {
@@ -159,6 +176,7 @@ impl NodeBackend {
             deny: Arc::new(deny),
             shells,
             workspaces: Arc::new(Registry::new()),
+            lsp: Arc::new(LspRuntime::new()),
         }
     }
 
@@ -168,6 +186,150 @@ impl NodeBackend {
             DenyRoots::new(config.deny_roots.clone()),
             Arc::new(Shells::resolve(&config.shells)),
         )
+    }
+
+    /// Queue one written document for every language server that handles it.
+    ///
+    /// `ordered` is the mutation slot the caller still holds, which is what makes the
+    /// queue order the disk order. Every receipt names the same document version: the
+    /// bytes reached the disk once, and each server was handed that one revision.
+    ///
+    /// Nothing here can fail the write it describes: a path outside every workspace, a
+    /// file type no server handles, a workspace without a startable entry, or a program
+    /// that cannot be started all answer an empty list, and the caller then sends no
+    /// receipt at all.
+    fn synced(
+        &self,
+        workspace: Option<&str>,
+        path: &str,
+        text: &str,
+        ordered: &fs::mutate::Exclusive,
+    ) -> Vec<LspSync> {
+        let Some(workspace) = workspace else {
+            return Vec::new();
+        };
+        let Ok(root) = self.workspaces.root(workspace) else {
+            return Vec::new();
+        };
+        let Ok(servers) = self.workspaces.lsp_servers(workspace) else {
+            return Vec::new();
+        };
+        self.lsp.synced(
+            workspace,
+            &root,
+            &servers,
+            std::path::Path::new(path),
+            text,
+            ordered,
+        )
+    }
+
+    /// Bring one landed mutation to its final state inside the caller's slot.
+    ///
+    /// The order is fixed by the contract: the bytes the caller wrote are queued for
+    /// the workspace's servers, then — only when the caller asked for formatting and
+    /// a workspace was associated — one formatter is asked about exactly those bytes,
+    /// its result is written over the file, and that final version is queued again.
+    /// Holding the mutation slot across all four steps is what makes every version a
+    /// server sees describe the bytes that were on disk when it was queued.
+    ///
+    /// A formatter that is absent, unsupported, slow or broken changes nothing that
+    /// already succeeded: the original bytes stay on disk, the original receipts stay
+    /// valid for them, and the failure travels in the returned report. A final write
+    /// that fails for a filesystem reason is treated the same way — the mutation
+    /// already happened, and rewriting the file again is a second operation whose
+    /// failure is not the first one's.
+    fn settle(
+        &self,
+        workspace: Option<&str>,
+        display: &str,
+        text: &str,
+        wants_format: bool,
+        budget: Duration,
+        ordered: &fs::mutate::Exclusive,
+    ) -> Settled {
+        let mut settled = Settled {
+            text: text.to_string(),
+            version: None,
+            receipts: self.synced(workspace, display, text, ordered),
+            format: None,
+        };
+        if !wants_format {
+            return settled;
+        }
+        let Some(workspace) = workspace else {
+            return settled;
+        };
+        let Ok(root) = self.workspaces.root(workspace) else {
+            return settled;
+        };
+        let Ok(servers) = self.workspaces.lsp_servers(workspace) else {
+            return settled;
+        };
+        let path = std::path::Path::new(display);
+        let outcome = self.lsp.formatted(
+            workspace,
+            &root,
+            &servers,
+            lsp::FormatSource { path, text },
+            budget,
+            ordered,
+        );
+        if outcome.text == settled.text {
+            settled.format = outcome.format;
+            return settled;
+        }
+        let params = FsWriteParams {
+            path: display.to_string(),
+            content: outcome.text.clone(),
+            precondition: None,
+            workspace: None,
+            format: None,
+        };
+        match fs::mutate::write_ordered(&params, &self.deny, ordered) {
+            Ok(rewritten) => {
+                // The formatter's result is the document's final revision, so the
+                // receipts are re-queued against it rather than carried over from the
+                // version that only ever existed mid-pass.
+                settled.receipts = self.synced(Some(workspace), display, &outcome.text, ordered);
+                settled.text = outcome.text;
+                settled.version = Some(rewritten.version);
+                settled.format = outcome.format;
+            }
+            Err(error) => {
+                settled.format = outcome.format.map(|report| LspFormat {
+                    status: FormatStatus::Failed,
+                    error: Some(error),
+                    ..report
+                });
+            }
+        }
+        settled
+    }
+
+    /// Layer the live language-server statuses over one workspace record.
+    ///
+    /// The registry reports what was configured; a server that has been started
+    /// since is `running`, one that failed or exited is `degraded`, and the workspace
+    /// status is the worst of them. An MCP server is never started in this slice, so
+    /// its entry stays `stopped`.
+    fn decorate(&self, mut info: WorkspaceInfo) -> WorkspaceInfo {
+        for service in &mut info.lsp {
+            service.status = self.lsp.service_status(&info.name, &service.server);
+        }
+        info.status = workspace::aggregate(&info.lsp, &info.mcp);
+        info
+    }
+
+    /// Every workspace, with the same overlay `workspace.status` applies.
+    fn decorated_list(&self) -> sigil_protocol::WorkspaceListResult {
+        let mut listed = self.workspaces.list();
+        listed.workspaces = listed
+            .workspaces
+            .into_iter()
+            .map(|info| self.decorate(info))
+            .collect();
+        listed
     }
 }
 
@@ -189,37 +351,86 @@ impl Backend for NodeBackend {
                 result.workspace = associated(explicit, &self.workspaces, &result.path);
                 Ok(result)
             })),
+            // A write, its language-server sync and its formatter pass are one
+            // critical section: the version queued for the server is the version
+            // whose bytes this call put on disk, and no later write can slip between
+            // them. Neither a receipt nor a formatting outcome can fail a mutation
+            // that already landed.
             METHOD_FS_WRITE => encode(decode::<FsWriteParams>(request).and_then(|mut params| {
                 let explicit = params.workspace.clone();
                 params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
-                let mut result = fs::write(&params, &self.deny)?;
+                let wants_format = params.format == Some(true);
+                let budget = Duration::from_millis(request.deadline_ms);
+                let ordered = fs::mutate::exclusive();
+                let mut result = fs::mutate::write_ordered(&params, &self.deny, &ordered)?;
                 result.workspace = associated(explicit, &self.workspaces, &result.path);
+                let settled = self.settle(
+                    result.workspace.as_deref(),
+                    &result.path,
+                    &result.after,
+                    wants_format,
+                    budget,
+                    &ordered,
+                );
+                if let Some(version) = settled.version {
+                    result.version = version;
+                }
+                result.after = settled.text;
+                result.lsp = settled.receipts;
+                result.format = settled.format;
                 Ok(result)
             })),
             METHOD_FS_EDIT => encode(decode::<FsEditParams>(request).and_then(|mut params| {
                 let explicit = params.workspace.clone();
                 params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
-                let mut result = fs::edit(&params, &self.deny)?;
+                let wants_format = params.format == Some(true);
+                let budget = Duration::from_millis(request.deadline_ms);
+                let ordered = fs::mutate::exclusive();
+                let mut result = fs::mutate::edit_ordered(&params, &self.deny, &ordered)?;
                 result.workspace = associated(explicit, &self.workspaces, &result.path);
+                let settled = self.settle(
+                    result.workspace.as_deref(),
+                    &result.path,
+                    &result.after,
+                    wants_format,
+                    budget,
+                    &ordered,
+                );
+                if let Some(version) = settled.version {
+                    result.version = version;
+                }
+                result.after = settled.text;
+                result.lsp = settled.receipts;
+                result.format = settled.format;
                 Ok(result)
             })),
             METHOD_WORKSPACE_OPEN => encode(
                 decode::<WorkspaceOpenParams>(request)
-                    .and_then(|params| self.workspaces.open(&params, &self.deny)),
+                    .and_then(|params| self.workspaces.open(&params, &self.deny))
+                    .map(|info| self.decorate(info)),
             ),
-            METHOD_WORKSPACE_CLOSE => encode(
-                decode::<WorkspaceNameParams>(request)
-                    .and_then(|params| self.workspaces.close(&params)),
-            ),
-            METHOD_WORKSPACE_RELOAD => encode(
-                decode::<WorkspaceNameParams>(request)
-                    .and_then(|params| self.workspaces.reload(&params, &self.deny)),
-            ),
+            // A closed or reloaded workspace loses the servers the old
+            // configuration started; the next matching operation starts one again.
+            METHOD_WORKSPACE_CLOSE => {
+                encode(decode::<WorkspaceNameParams>(request).and_then(|params| {
+                    let closed = self.workspaces.close(&params)?;
+                    self.lsp.stop_workspace(&params.name);
+                    Ok(closed)
+                }))
+            }
+            METHOD_WORKSPACE_RELOAD => {
+                encode(decode::<WorkspaceNameParams>(request).and_then(|params| {
+                    let reloaded = self.workspaces.reload(&params, &self.deny)?;
+                    self.lsp.stop_workspace(&params.name);
+                    Ok(self.decorate(reloaded))
+                }))
+            }
             METHOD_WORKSPACE_STATUS => encode(
                 decode::<WorkspaceNameParams>(request)
-                    .and_then(|params| self.workspaces.status(&params)),
+                    .and_then(|params| self.workspaces.status(&params))
+                    .map(|info| self.decorate(info)),
             ),
-            METHOD_WORKSPACE_LIST => encode(Ok(self.workspaces.list())),
+            METHOD_WORKSPACE_LIST => encode(Ok(self.decorated_list())),
             other => Terminal::Err(unknown_method(other)),
         }
     }
@@ -244,6 +455,15 @@ impl Backend for NodeBackend {
                 task,
                 Arc::clone(&self.deny),
                 Arc::clone(&self.workspaces),
+            )),
+            // Diagnostics stream no events but need the stop latch and the relative
+            // deadline: `wait_ms` bounds one server's wait inside a call whose
+            // overall budget and cancellation are the request's own.
+            METHOD_LSP_DIAGNOSTICS => Some(lsp::diagnostics(
+                task,
+                Arc::clone(&self.workspaces),
+                Arc::clone(&self.lsp),
+                Arc::clone(&self.deny),
             )),
             _ => None,
         }
@@ -468,7 +688,7 @@ fn lock(slots: &Slots) -> MutexGuard<'_, HashMap<String, StopSignal>> {
 mod tests {
     use super::*;
 
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use sigil_protocol::{FsReadResult, WorkspaceInfo, WorkspaceListResult};
     use tokio::time::timeout;
@@ -984,5 +1204,604 @@ mod tests {
             listed.workspaces.is_empty(),
             "a new backend is a new process and knows no workspace"
         );
+    }
+
+    /// A project directory whose `.lsp.json` declares the given server entries.
+    ///
+    /// The node has no built-in server table, so a fixture that expects a file to be
+    /// queued must declare `fileTypes` on the entry it writes; nothing supplies them.
+    fn lsp_project(label: &str, servers: serde_json::Value) -> PathBuf {
+        let dir = temp_dir(label);
+        std::fs::create_dir_all(dir.join("src")).expect("create");
+        std::fs::write(
+            dir.join(".lsp.json"),
+            serde_json::json!({ "servers": servers }).to_string(),
+        )
+        .expect("write lsp config");
+        dir
+    }
+
+    fn opened(backend: &NodeBackend, dir: &Path) -> WorkspaceInfo {
+        let Terminal::Ok(result) = backend.execute(&request(
+            "o",
+            METHOD_WORKSPACE_OPEN,
+            serde_json::json!({ "path": dir.to_string_lossy() }),
+            5_000,
+        )) else {
+            panic!("open must succeed");
+        };
+        serde_json::from_value(result).expect("workspace shape")
+    }
+
+    /// Run one streaming request to its terminal frame; `lsp.diagnostics` sends no
+    /// events, so only the answer matters.
+    async fn streamed(backend: &NodeBackend, request: Request) -> Terminal {
+        let (out, _events) = mpsc::channel(8);
+        backend
+            .stream(StreamTask {
+                request,
+                out,
+                stop: StopSignal::new(),
+            })
+            .expect("a streaming method")
+            .await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn opening_reading_and_running_commands_never_start_a_server() {
+        let dir = temp_dir("exec-lsp-noexec");
+        std::fs::create_dir_all(dir.join("src")).expect("create");
+        std::fs::write(dir.join("src").join("a.rs"), "fn main() {}\n").expect("write");
+        let marker = dir.join("started");
+        let config = serde_json::json!({
+            "rust-analyzer": {
+                "command": "sh",
+                "args": ["-c", format!("touch {}", marker.display())],
+            }
+        });
+        std::fs::write(
+            dir.join(".lsp.json"),
+            serde_json::json!({ "servers": config }).to_string(),
+        )
+        .expect("write lsp config");
+
+        let backend = NodeBackend::new(DenyRoots::default(), Arc::new(Shells::detect()));
+        let info = opened(&backend, &dir);
+        assert_eq!(info.lsp[0].server, "rust-analyzer");
+        assert_eq!(
+            info.lsp[0].status,
+            sigil_protocol::WorkspaceStatus::Stopped,
+            "opening names the server and starts nothing"
+        );
+
+        let served = std::fs::canonicalize(&dir)
+            .expect("canonical")
+            .join("src")
+            .join("a.rs")
+            .to_string_lossy()
+            .into_owned();
+        for (id, method, params) in [
+            ("s1", METHOD_FS_STAT, serde_json::json!({ "path": served })),
+            (
+                "r1",
+                METHOD_FS_READ,
+                serde_json::json!({ "path": served, "offset": 1, "limit": 10 }),
+            ),
+            (
+                "g1",
+                METHOD_SEARCH_GREP,
+                serde_json::json!({ "pattern": "fn", "path": served }),
+            ),
+            (
+                "w1",
+                METHOD_WORKSPACE_STATUS,
+                serde_json::json!({ "name": info.name }),
+            ),
+        ] {
+            assert!(
+                matches!(
+                    backend.execute(&request(id, method, params, 5_000)),
+                    Terminal::Ok(_) | Terminal::Err(_)
+                ),
+                "{method} answers"
+            );
+        }
+        // A command that really runs does not start a language server either.
+        let terminal = backend
+            .stream(StreamTask {
+                request: request(
+                    "c1",
+                    METHOD_SHELL_RUN,
+                    serde_json::json!({
+                        "shell": "bash",
+                        "command": "true",
+                        "workdir": dir.to_string_lossy(),
+                        "timeout_ms": 5_000,
+                    }),
+                    10_000,
+                ),
+                out: mpsc::channel(8).0,
+                stop: StopSignal::new(),
+            })
+            .expect("shell.run streams")
+            .await;
+        assert!(matches!(terminal, Terminal::Ok(_)), "{terminal:?}");
+
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            !marker.exists(),
+            "nothing opened, read or run may execute the configured command"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_successful_write_queues_one_version_per_tracked_file() {
+        let dir = lsp_project(
+            "exec-lsp-receipt",
+            serde_json::json!({ "rust-analyzer": {
+                "command": "sleep",
+                "args": ["30"],
+                "fileTypes": [".rs"],
+            } }),
+        );
+        let backend = NodeBackend::new(DenyRoots::default(), Arc::new(Shells::detect()));
+        let info = opened(&backend, &dir);
+
+        let mut versions = Vec::new();
+        for id in ["w1", "w2"] {
+            let Terminal::Ok(result) = backend.execute(&request(
+                id,
+                METHOD_FS_WRITE,
+                serde_json::json!({
+                    "path": "src/a.rs",
+                    "content": "fn main() {}\n",
+                    "workspace": info.name,
+                }),
+                5_000,
+            )) else {
+                panic!("a write inside a workspace must succeed");
+            };
+            let written: sigil_protocol::FsWriteResult =
+                serde_json::from_value(result).expect("write shape");
+            assert_eq!(written.lsp.len(), 1, "one server handles this file");
+            let receipt = &written.lsp[0];
+            assert_eq!(receipt.server, "rust-analyzer");
+            versions.push(receipt.version);
+        }
+        assert_eq!(versions, vec![1, 2], "versions are monotonic per document");
+
+        // A file no configured server handles is written and not queued.
+        let Terminal::Ok(result) = backend.execute(&request(
+            "w3",
+            METHOD_FS_WRITE,
+            serde_json::json!({
+                "path": "notes.txt",
+                "content": "text\n",
+                "workspace": info.name,
+            }),
+            5_000,
+        )) else {
+            panic!("the write must succeed");
+        };
+        let written: sigil_protocol::FsWriteResult =
+            serde_json::from_value(result).expect("write shape");
+        assert!(written.lsp.is_empty(), "no server handles .txt");
+
+        // An absolute path outside every workspace is written and not queued.
+        let outside = temp_dir("exec-lsp-outside").join("a.rs");
+        let Terminal::Ok(result) = backend.execute(&request(
+            "w4",
+            METHOD_FS_WRITE,
+            serde_json::json!({ "path": outside.to_string_lossy(), "content": "fn x() {}\n" }),
+            5_000,
+        )) else {
+            panic!("the write must succeed");
+        };
+        let written: sigil_protocol::FsWriteResult =
+            serde_json::from_value(result).expect("write shape");
+        assert_eq!(written.workspace, None);
+        assert!(written.lsp.is_empty(), "no workspace, no queue");
+
+        // The status is the live one: one server, shared by both writes.
+        let Terminal::Ok(result) = backend.execute(&request(
+            "s1",
+            METHOD_WORKSPACE_STATUS,
+            serde_json::json!({ "name": info.name }),
+            5_000,
+        )) else {
+            panic!("status must answer");
+        };
+        let status: WorkspaceInfo = serde_json::from_value(result).expect("workspace shape");
+        assert_eq!(
+            status.lsp[0].status,
+            sigil_protocol::WorkspaceStatus::Running
+        );
+        assert_eq!(status.status, sigil_protocol::WorkspaceStatus::Running);
+        assert_eq!(
+            backend.lsp.service_status(&info.name, "typescript"),
+            sigil_protocol::WorkspaceStatus::Stopped,
+            "a server this node does not run is never started"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_write_or_edit_starts_nothing() {
+        let dir = temp_dir("exec-lsp-failed");
+        std::fs::create_dir_all(dir.join("src")).expect("create");
+        let marker = dir.join("started");
+        std::fs::write(
+            dir.join(".lsp.json"),
+            serde_json::json!({
+                "servers": {
+                    "rust-analyzer": {
+                        "command": "sh",
+                        "args": ["-c", format!("touch {}", marker.display())],
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .expect("write lsp config");
+        let file = dir.join("src").join("a.rs");
+        std::fs::write(&file, "one\n").expect("write");
+
+        let backend = NodeBackend::new(DenyRoots::default(), Arc::new(Shells::detect()));
+        let info = opened(&backend, &dir);
+
+        // A precondition that cannot hold, and an edit that matches nothing, are
+        // both failures before anything could be queued.
+        for (id, method, params) in [
+            (
+                "w1",
+                METHOD_FS_WRITE,
+                serde_json::json!({
+                    "path": "src/a.rs",
+                    "content": "two\n",
+                    "precondition": { "kind": "absent" },
+                    "workspace": info.name,
+                }),
+            ),
+            (
+                "e1",
+                METHOD_FS_EDIT,
+                serde_json::json!({
+                    "path": "src/a.rs",
+                    "old_string": "absent",
+                    "new_string": "present",
+                    "replace_all": false,
+                    "workspace": info.name,
+                }),
+            ),
+        ] {
+            assert!(
+                matches!(
+                    backend.execute(&request(id, method, params, 5_000)),
+                    Terminal::Err(_)
+                ),
+                "{method} must fail"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(!marker.exists(), "a failed mutation queues nothing");
+        assert_eq!(
+            backend.lsp.service_status(&info.name, "rust-analyzer"),
+            sigil_protocol::WorkspaceStatus::Stopped
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_missing_server_binary_leaves_the_write_successful_and_reports_degraded() {
+        let dir = temp_dir("exec-lsp-missing");
+        std::fs::create_dir_all(dir.join("src")).expect("create");
+        let program = dir.join("bin").join("rust-analyzer");
+        std::fs::write(
+            dir.join(".lsp.json"),
+            serde_json::json!({
+                "servers": { "rust-analyzer": {
+                    "command": program.to_string_lossy(),
+                    "fileTypes": [".rs"],
+                } }
+            })
+            .to_string(),
+        )
+        .expect("write lsp config");
+        let backend = NodeBackend::new(DenyRoots::default(), Arc::new(Shells::detect()));
+        let info = opened(&backend, &dir);
+
+        let Terminal::Ok(result) = backend.execute(&request(
+            "w1",
+            METHOD_FS_WRITE,
+            serde_json::json!({
+                "path": "src/a.rs",
+                "content": "fn main() {}\n",
+                "workspace": info.name,
+            }),
+            5_000,
+        )) else {
+            panic!("the bytes are on disk whether or not a server can run");
+        };
+        let written: sigil_protocol::FsWriteResult =
+            serde_json::from_value(result).expect("write shape");
+        assert!(
+            written.lsp.is_empty(),
+            "nothing was queued, so there is no receipt"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("src").join("a.rs")).expect("read"),
+            "fn main() {}\n"
+        );
+
+        let Terminal::Ok(result) = backend.execute(&request(
+            "s1",
+            METHOD_WORKSPACE_STATUS,
+            serde_json::json!({ "name": info.name }),
+            5_000,
+        )) else {
+            panic!("status must answer");
+        };
+        let status: WorkspaceInfo = serde_json::from_value(result).expect("workspace shape");
+        assert_eq!(
+            status.lsp[0].status,
+            sigil_protocol::WorkspaceStatus::Degraded
+        );
+        assert_eq!(status.status, sigil_protocol::WorkspaceStatus::Degraded);
+
+        let terminal = streamed(
+            &backend,
+            request(
+                "d1",
+                METHOD_LSP_DIAGNOSTICS,
+                serde_json::json!({ "path": "src/a.rs", "workspace": info.name }),
+                10_000,
+            ),
+        )
+        .await;
+        // A server that cannot start is that entry's failure: the call still answers,
+        // naming the server and the reason, with no diagnostics for it.
+        let Terminal::Ok(result) = terminal else {
+            panic!("a whole-call failure would hide the other servers' answers");
+        };
+        let answer: sigil_protocol::LspDiagnosticsResult =
+            serde_json::from_value(result).expect("diagnostics shape");
+        assert_eq!(answer.workspace, info.name);
+        assert_eq!(answer.servers.len(), 1);
+        assert_eq!(answer.servers[0].server, "rust-analyzer");
+        assert!(answer.servers[0].diagnostics.is_empty());
+        let error = answer.servers[0].error.as_ref().expect("the start failure");
+        assert_eq!(error.code, ErrorCode::LspUnavailable);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_close_and_a_reload_stop_the_server_and_a_new_use_starts_another() {
+        let dir = lsp_project(
+            "exec-lsp-stop",
+            serde_json::json!({ "rust-analyzer": {
+                "command": "sleep",
+                "args": ["30"],
+                "fileTypes": [".rs"],
+            } }),
+        );
+        let backend = NodeBackend::new(DenyRoots::default(), Arc::new(Shells::detect()));
+        let info = opened(&backend, &dir);
+        let write = |id: &str| {
+            backend.execute(&request(
+                id,
+                METHOD_FS_WRITE,
+                serde_json::json!({
+                    "path": "src/a.rs",
+                    "content": "fn main() {}\n",
+                    "workspace": info.name,
+                }),
+                5_000,
+            ))
+        };
+        assert!(matches!(write("w1"), Terminal::Ok(_)));
+        assert_eq!(
+            backend.lsp.service_status(&info.name, "rust-analyzer"),
+            sigil_protocol::WorkspaceStatus::Running
+        );
+
+        // A reload that takes effect stops the old process; the answer says so.
+        let Terminal::Ok(result) = backend.execute(&request(
+            "g1",
+            METHOD_WORKSPACE_RELOAD,
+            serde_json::json!({ "name": info.name }),
+            10_000,
+        )) else {
+            panic!("reload must succeed");
+        };
+        let reloaded: WorkspaceInfo = serde_json::from_value(result).expect("workspace shape");
+        assert_eq!(
+            reloaded.lsp[0].status,
+            sigil_protocol::WorkspaceStatus::Stopped
+        );
+        assert_eq!(reloaded.status, sigil_protocol::WorkspaceStatus::Stopped);
+
+        // The next matching write starts one again, from the same configuration.
+        assert!(matches!(write("w2"), Terminal::Ok(_)));
+        assert_eq!(
+            backend.lsp.service_status(&info.name, "rust-analyzer"),
+            sigil_protocol::WorkspaceStatus::Running
+        );
+
+        // A close stops it too, and the name is gone.
+        let Terminal::Ok(_) = backend.execute(&request(
+            "c1",
+            METHOD_WORKSPACE_CLOSE,
+            serde_json::json!({ "name": info.name }),
+            10_000,
+        )) else {
+            panic!("close must succeed");
+        };
+        assert_eq!(
+            backend.lsp.service_status(&info.name, "rust-analyzer"),
+            sigil_protocol::WorkspaceStatus::Stopped
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_second_server_runs_for_its_own_file_types_and_a_disabled_one_never_does() {
+        let dir = temp_dir("exec-lsp-second");
+        std::fs::create_dir_all(dir.join("src")).expect("create");
+        let started = dir.join("typescript-started");
+        let forbidden = dir.join("disabled-started");
+        std::fs::write(
+            dir.join(".lsp.json"),
+            serde_json::json!({
+                "servers": {
+                    "typescript": {
+                        "command": "sh",
+                        "args": [
+                            "-c",
+                            format!("touch {}; exec sleep 30", started.display()),
+                        ],
+                        "fileTypes": [".ts"],
+                        "languageId": "typescript",
+                    },
+                    "off": {
+                        "disabled": true,
+                        "command": "sh",
+                        "args": ["-c", format!("touch {}", forbidden.display())],
+                        "fileTypes": [".ts"],
+                    },
+                }
+            })
+            .to_string(),
+        )
+        .expect("write lsp config");
+        let backend = NodeBackend::new(DenyRoots::default(), Arc::new(Shells::detect()));
+        let info = opened(&backend, &dir);
+
+        // Any enabled entry whose file types match starts: it is not a built-in table.
+        let Terminal::Ok(result) = backend.execute(&request(
+            "w1",
+            METHOD_FS_WRITE,
+            serde_json::json!({
+                "path": "src/a.ts",
+                "content": "export const a = 1\n",
+                "workspace": info.name,
+            }),
+            5_000,
+        )) else {
+            panic!("the write must succeed");
+        };
+        let written: sigil_protocol::FsWriteResult =
+            serde_json::from_value(result).expect("write shape");
+        assert_eq!(written.lsp.len(), 1, "the matching server queued a version");
+        assert_eq!(written.lsp[0].server, "typescript");
+
+        let began = std::time::Instant::now();
+        while !started.exists() {
+            assert!(
+                began.elapsed() < Duration::from_secs(5),
+                "the configured command runs for its own file type"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !forbidden.exists(),
+            "a disabled entry is not a startable server, whatever its command"
+        );
+        assert_eq!(
+            backend.lsp.service_status(&info.name, "typescript"),
+            sigil_protocol::WorkspaceStatus::Running
+        );
+    }
+
+    /// A server that never answers its handshake, so a query for its document can
+    /// only end on the controls the request itself carries.
+    #[cfg(unix)]
+    fn silent_lsp_project(label: &str) -> PathBuf {
+        let dir = lsp_project(
+            label,
+            serde_json::json!({ "rust-analyzer": {
+                "command": "sleep",
+                "args": ["30"],
+                "fileTypes": [".rs"],
+            } }),
+        );
+        std::fs::write(dir.join("src").join("a.rs"), "fn main() {}\n").expect("write a.rs");
+        dir
+    }
+
+    /// `wait_ms` bounds one server's wait; the request's own relative deadline
+    /// bounds the whole call, so a long wait under a short deadline answers
+    /// `timeout` at the deadline instead of outliving it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_diagnostics_wait_is_bounded_by_the_request_deadline() {
+        let dir = silent_lsp_project("exec-lsp-deadline");
+        let backend = NodeBackend::new(DenyRoots::default(), Arc::new(Shells::detect()));
+        let info = opened(&backend, &dir);
+        let began = std::time::Instant::now();
+        let terminal = streamed(
+            &backend,
+            request(
+                "d1",
+                METHOD_LSP_DIAGNOSTICS,
+                serde_json::json!({
+                    "path": "src/a.rs",
+                    "workspace": info.name,
+                    "wait_ms": 5_000,
+                }),
+                150,
+            ),
+        )
+        .await;
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "the deadline bounds the whole call; wait_ms only bounds one wait"
+        );
+        let Terminal::Err(error) = terminal else {
+            panic!("a missed deadline must not answer diagnostics");
+        };
+        assert_eq!(error.code, ErrorCode::Timeout);
+        assert_eq!(error.reason(), Some("deadline"));
+        assert_eq!(error.data.expect("data")["deadline_ms"], 150);
+    }
+
+    /// A withdrawn query stops waiting at once and keeps quiet: the loop that
+    /// cancelled it owns the one `cancelled` frame.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancelled_diagnostics_request_is_answered_by_the_cancel_only() {
+        let dir = silent_lsp_project("exec-lsp-cancel");
+        let backend = NodeBackend::new(DenyRoots::default(), Arc::new(Shells::detect()));
+        let info = opened(&backend, &dir);
+        let (out, mut answers) = mpsc::channel(8);
+        let mut dispatcher = Dispatcher::new(out, Arc::new(backend));
+        dispatcher.spawn(request(
+            "d1",
+            METHOD_LSP_DIAGNOSTICS,
+            serde_json::json!({
+                "path": "src/a.rs",
+                "workspace": info.name,
+                "wait_ms": 30_000,
+            }),
+            30_000,
+        ));
+
+        // Let the call reach its wait, then withdraw it the way the loop does.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let began = std::time::Instant::now();
+        let stop = dispatcher.cancel("d1").expect("a live request");
+        stop.stop();
+        assert!(
+            timeout(Duration::from_millis(600), answers.recv())
+                .await
+                .is_err(),
+            "a cancelled query must not also answer with its own result"
+        );
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "a cancel ends the wait instead of running it out"
+        );
+        assert!(dispatcher.cancel("d1").is_none(), "settled exactly once");
     }
 }

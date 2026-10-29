@@ -1,4 +1,4 @@
-import { DOCUMENTS } from './docs-content.js'
+import { DOCUMENTS } from '#src/docs-content'
 
 /** Root of the built-in, node-independent documentation namespace. */
 export const DOCS_ROOT = 'res://docs'

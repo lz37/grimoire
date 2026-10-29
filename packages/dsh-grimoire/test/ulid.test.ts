@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { createUlid, ULID_LENGTH } from '../lib/ulid.js'
+import { createUlid, ULID_LENGTH } from '#src/ulid'
 
 const ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'
 const ULID = /^[0-9A-HJKMNP-TV-Z]{26}$/

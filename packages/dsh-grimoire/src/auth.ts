@@ -12,8 +12,8 @@
  * material: the caller decides what a rejection says.
  */
 import { createPublicKey, randomBytes, timingSafeEqual, verify, type KeyObject } from 'node:crypto'
-import { ED25519_PREFIX } from './protocol.gen.js'
-import { isNodeName } from './res-path.js'
+import { ED25519_PREFIX } from '#src/protocol.gen'
+import { isNodeName } from '#src/res-path'
 
 /** Raw Ed25519 public key length in bytes. */
 const KEY_BYTES = 32

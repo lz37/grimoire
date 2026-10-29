@@ -29,16 +29,40 @@
  * There is no retry. A write whose answer was lost may or may not have landed,
  * and replaying it could clobber a change the model never saw, so a lost answer
  * is a failure the model resolves by reading again.
+ *
+ * A successful answer may also carry the workspace the node associated and an
+ * `lsp` receipt — the server and document version it already queued. When both
+ * are present, the call asks each of those servers about exactly that version:
+ * an answer that arrives inside the short inline budget is appended to this
+ * result, and a slower one is delivered to the same agent as a later message.
+ * Neither channel delays the file result past the budget, changes it, or fails
+ * it.
  */
 import { FsVersion, type FsWriteIntent } from '@deepseek-ai/dsh-fs'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
-import { fail, isSigilError } from './errors.js'
-import { writeFailure } from './fs-errors.js'
-import { parseFsPath } from './fs-path.js'
-import { computeHunkDiffs, diffsFromMeta, formatWriteOutput, pathFromMeta } from './fs-present.js'
-import { remoteTarget, resolveRemoteNode, type RemoteFsDeps } from './fs-remote.js'
-import { METHOD_FS_WRITE, type FsWriteParams, type Precondition } from './protocol.gen.js'
+import { hintAfterMutation } from '#src/arcanist/lsp-hints'
+import { fail, isSigilError } from '#src/errors'
+import { writeFailure } from '#src/fs-errors'
+import { parseFsPath } from '#src/fs-path'
+import {
+  computeHunkDiffs,
+  diffsFromMeta,
+  formatWriteOutput,
+  pathFromMeta,
+  withDiagnostics,
+  withFormatting,
+} from '#src/fs-present'
+import { remoteTarget, resolveRemoteNode } from '#src/fs-remote'
+import { mutationDiagnostics, type RemoteMutationDeps } from '#src/lsp-scheduler'
+import {
+  formattingNotice,
+  narrowLspFormat,
+  narrowLspReceipts,
+  type LspFormatReport,
+  type LspSyncReceipt,
+} from '#src/lsp-tool'
+import { METHOD_FS_WRITE, type FsWriteParams, type Precondition } from '#src/protocol.gen'
 
 /** Model-visible tool name; it replaces the native `write` in every agent scope. */
 export const WRITE_TOOL_NAME = 'write'
@@ -65,10 +89,17 @@ interface WireWriteOutcome {
   readonly version: string
   readonly before: string | null
   readonly after: string
+  /** Workspace the node associated with the path, when any. */
+  readonly workspace?: string
+  /** One receipt per server the node already queued this write for. */
+  readonly lsp?: LspSyncReceipt[]
+  /** The formatting pass the node performed on these bytes, when it ran one. */
+  readonly format?: LspFormatReport
 }
 
 /**
- * The result value this tool declares: the native four fields only.
+ * The result value this tool declares: the native four fields, plus what the node
+ * observed about the bytes it saved.
  *
  * The wire also answers with the version it produced and the exact operation
  * spelling it used. The version is an observation, not a result — it goes to the
@@ -80,6 +111,10 @@ interface WriteValue {
   readonly operation: 'create' | 'update'
   readonly before: string | null
   readonly after: string
+  /** The formatting pass, when format-on-write ran one. */
+  readonly format?: string
+  /** Language-server findings for exactly this version, when they arrived in time. */
+  readonly diagnostics?: string
 }
 
 /**
@@ -112,20 +147,36 @@ function writeResult(raw: unknown, node: string): WireWriteOutcome {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     malformed('a non-object result')
   }
-  const { path, operation, version, before, after } = raw as Record<string, unknown>
+  const { path, operation, version, before, after, workspace, lsp, format } = raw as Record<
+    string,
+    unknown
+  >
   if (typeof path !== 'string' || path.length === 0) malformed('no path')
   if (operation !== 'created' && operation !== 'updated') malformed('an invalid operation')
   if (typeof version !== 'string' || version.length === 0) malformed('no version')
   if (before !== null && typeof before !== 'string') malformed('an invalid before')
   if (typeof after !== 'string') malformed('no after')
-  return { path, operation, version, before, after }
+  const receipts = narrowLspReceipts(lsp)
+  const formatting = narrowLspFormat(format)
+  return {
+    path,
+    operation,
+    version,
+    before,
+    after,
+    // The node is the authority on the association; a malformed or absent value
+    // means "no receipt", and the file result stands either way.
+    ...(typeof workspace === 'string' && workspace.length > 0 ? { workspace } : {}),
+    ...(receipts.length === 0 ? {} : { lsp: receipts }),
+    ...(formatting === undefined ? {} : { format: formatting }),
+  }
 }
 
 /**
  * Build the `write` tool definition.
  * @param deps - registry, live links, and the event owner for `fs/observed`.
  */
-export function createWriteTool(deps: RemoteFsDeps): ToolDefinition {
+export function createWriteTool(deps: RemoteMutationDeps): ToolDefinition {
   return defineTool({
     name: WRITE_TOOL_NAME,
     description:
@@ -166,12 +217,29 @@ export function createWriteTool(deps: RemoteFsDeps): ToolDefinition {
           after: {
             type: 'string',
             required: true,
-            description: 'Whole file content after the write.',
+            description:
+              "Whole file content after the write. When format-on-write ran, this is the formatter's result.",
+          },
+          format: {
+            type: 'string',
+            description:
+              'What format-on-write did to the saved bytes, when the workspace configured a formatter for this file. Absent means formatting is off for this deployment or no server advertised one; a failed pass leaves the file exactly as written.',
+          },
+          diagnostics: {
+            type: 'string',
+            description:
+              'Language-server findings about exactly the version this write produced, when every server that was asked answered within 500 ms. A slower server sends its findings as a separate follow-up message instead; absent means no server answered in time or none tracks the file.',
           },
         },
       },
       render: (_args, value) => [
-        { type: 'text', text: formatWriteOutput(value.path, value.operation) },
+        {
+          type: 'text',
+          text: withDiagnostics(
+            withFormatting(formatWriteOutput(value.path, value.operation), value.format),
+            value.diagnostics,
+          ),
+        },
       ],
       presentationMeta: (_args, value): JsonValue => ({
         operation: value.operation,
@@ -201,6 +269,9 @@ export function createWriteTool(deps: RemoteFsDeps): ToolDefinition {
         content: args.content,
         ...(intent === undefined ? {} : { precondition: preconditionOf(intent) }),
         ...(parsed.target.workspace === undefined ? {} : { workspace: parsed.target.workspace }),
+        // Only asked for when this deployment turned it on; an absent field is the
+        // wire's own "never format", which is what an older config keeps.
+        ...(deps.formatOnWrite === true ? { format: true } : {}),
       }
       let answer: unknown
       try {
@@ -223,11 +294,40 @@ export function createWriteTool(deps: RemoteFsDeps): ToolDefinition {
         { kind: 'present', version: FsVersion(outcome.version) },
         exec,
       )
+      // Arcanist may suggest a configuration for a file type nothing serves. It is
+      // detached from this result: a hint never changes it, and a slow, absent or
+      // failed probe costs nothing.
+      hintAfterMutation({
+        hints: deps.lspHints,
+        agentId: exec.agent === undefined ? undefined : String(exec.agent.id),
+        node: node.name,
+        nodeId: node.nodeId,
+        link: node.link,
+        workspace: parsed.target.workspace ?? outcome.workspace,
+        resultPath: outcome.path,
+      })
+      // A receipt means the node already handed this exact version to a server,
+      // so the diagnostics for what was just written can be fetched without
+      // racing the server's own read of the file. The wait is bounded by the
+      // inline budget: whatever answers in time rides along with this result, and
+      // whatever needs longer reaches the same agent as a later message.
+      const diagnostics = await mutationDiagnostics(deps, exec, {
+        link: node.link,
+        node: node.name,
+        filePath: target.displayPath,
+        ...(parsed.target.workspace === undefined ? {} : { workspace: parsed.target.workspace }),
+        requestPath: parsed.target.path,
+        resultPath: outcome.path,
+        ...(outcome.workspace === undefined ? {} : { associated: outcome.workspace }),
+        ...(outcome.lsp === undefined ? {} : { receipts: outcome.lsp }),
+      })
       return {
         path: outcome.path,
         operation: outcome.operation === 'created' ? 'create' : 'update',
         before: outcome.before,
         after: outcome.after,
+        ...(outcome.format === undefined ? {} : { format: formattingNotice(outcome.format) }),
+        ...(diagnostics === undefined ? {} : { diagnostics }),
       }
     },
     presentCall(args) {

@@ -18,4 +18,23 @@ export default defineConfig({
     'typescript/no-unsafe-assignment': 'warn',
     'typescript/consistent-type-imports': 'warn',
   },
+  overrides: [
+    {
+      files: ['packages/dsh-grimoire/src/**/*.ts'],
+      rules: {
+        'no-restricted-imports': [
+          'error',
+          {
+            patterns: [
+              {
+                regex: '^\\.{1,2}/.*\\.js$',
+                message:
+                  'Use #src/* without a suffix so the editor resolves src/*.ts instead of stale lib/*.js.',
+              },
+            ],
+          },
+        ],
+      },
+    },
+  ],
 })

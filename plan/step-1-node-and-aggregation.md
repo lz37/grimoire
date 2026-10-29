@@ -6,23 +6,27 @@
 >
 > **目标契约修订（2026-10-29）**：以下四条是**目标契约**，不是对当前实现的宣称——(1) 节点地址别名必来自 dsh 配置 `trusted[].name`，`hello.name` 不决定路由；(2) 同一别名换 `node_id` 视为身份替换，必须向存活 Agent 通知；(3) `abs/` 与 `ws/` 双路径都合法，`abs/` 按目标机 canonical 路径关联已 open workspace，文件访问不自动注册 workspace；(4) `res://docs` 是 `read` 的内置只读分支，不依赖节点在线。
 >
-> 当前实现为 §13 记载的 M3c：`trusted[].name` 配置别名、离线身份替换通知、workspace open/list/status/reload/close、`ws/` 路径与绝对路径最深 open 根关联、单节点 glob/grep、跨节点 `res search` 均已完成；M3c 的 `res://docs` 内置 Agent 文档也已完成。LSP/MCP 进程生命周期仍未启动。§13 的历史验收记录保持原样，不按本修订改写。
+> 当前实现包括 §13 记载的 M3c 与 M2b：`trusted[].name` 配置别名、离线身份替换通知、workspace open/list/status/reload/close、`ws/` 路径与绝对路径最深 open 根关联、单节点 glob/grep、跨节点 `res search`、内置 `res://docs` 均已完成；M2b 的 LSP diagnostics 与 format-on-write 也已完成。MCP 进程生命周期仍未启动。§13 的历史验收记录保持原样，不按本修订改写。
 >
 > **实现参照补充（2026-10-29）**：本轮只细化资源发现、描述有效性、跨节点寻址与 shell 边界这四类契约，同样属于**目标契约**，不改写 §13 的历史验收。工具集合、`res` 的 `action` 判别联合（含 `mcp.*`）、kind-first 地址语法，以及节点 `/meta`（观测 metadata）与 `/status`（真实 ping）的不同含义全部保持不变：不新增 `do`、`describe`、`res read`，不给文件/`bash` 等工具加独立 `node` 参数，也不让 URI 与参数争夺“目标来源”。当前 `res` 注册 `list | status | open | close | reload`；MCP 动作仍属于后续里程碑。
+>
+> **LSP diagnostics 首片目标契约（2026-10-29）**：weaved 的 LSP/MCP 配置与生命周期分别归 `workspace/lsp/`、`workspace/mcp.rs` 专用模块；服务按 node + workspace 共享，不按 Agent 复制。首片只实现 `lsp diagnostics`；内置 `rust-analyzer`、`typescript-language-server`、`eslint` presets，与 workspace `.lsp.json` 按 server、按字段合并，后者覆盖前者；`rootMarkers` 只过滤显式 open 根内的适用性，绝对路径与 `..` 均为配置错误。多个匹配 server 对同一文档版本并行分析，custom server 也可凭显式 `command` 执行。服务默认懒启动：成功的 `write`/`edit` 或显式 diagnostics 查询可启动；写后诊断在 500ms 内附入工具结果，超时后由同一任务 append 给发起修改的 Agent，每个 server/version 只交付一次；显式查询可同步等待。无版本 publish 必须经 250ms settle，不能立即冒充新版本。`open`/`read`/shell 不主动启动或重扫，失败写入不触发。本切片不新增 weaved 全局 LSP 配置或 lazy 开关；其它 LSP action 与 MCP 生命周期不因该切片自动获得实现。
 
 ## 0. 命名
 
-| 名字         | 含义                                                  | 是否给模型看                     |
-| ------------ | ----------------------------------------------------- | -------------------------------- |
-| **Grimoire** | org / repo / 文档伞名                                 | 否                               |
-| **weaved**   | 每台执行机上的常驻节点代理                            | 仅通过 `res://node/...` 间接看到 |
-| **sigil**    | dsh 侧的汇聚层；插件内部组件，同时是网络路径 `/sigil` | 否                               |
-| **Arcanist** | dsh 的 mind / agent 本体                              | 否                               |
-| **Weave**    | 内部协议名                                            | **否**                           |
-| **`res://`** | 模型唯一的资源命名空间                                | 是                               |
+| 名字         | 含义                                                    | 是否给模型看                     |
+| ------------ | ------------------------------------------------------- | -------------------------------- |
+| **Grimoire** | org / repo / 文档伞名                                   | 否                               |
+| **weaved**   | 每台执行机上的常驻节点代理                              | 仅通过 `res://node/...` 间接看到 |
+| **sigil**    | dsh 侧的汇聚层；插件内部组件，同时是网络路径 `/sigil`   | 否                               |
+| **Arcanist** | 模型上下文/提示词适配层，与 sigil 对接；不是 agent 本体 | 否                               |
+| **Weave**    | 内部协议名                                              | **否**                           |
+| **`res://`** | 模型唯一的资源命名空间                                  | 是                               |
 
 规则：
 
+- 分层边界是 dsh Agent ↔ Arcanist（模型上下文/提示词适配）↔ sigil（连接/路由/汇聚）↔ weaved（执行）。Arcanist 负责 prompt/context 组装与 append 消息等模型侧适配；连接、路由与聚合归 sigil，本机执行归 weaved。
+- Arcanist 不是 dsh mind/agent 本体，不持有连接或执行能力；它也不对应任何模型可见资源、节点名或 LSP server 名。
 - `Weave`/`sigil`/`weaved` 不进模型可见的 schema、路径、system prompt。
 - 模型只学 `res://` 和固定工具。
 - `/sigil` 只出现在网络配置/部署文档里，不出现在工具参数里。
@@ -55,7 +59,8 @@
 
 ```mermaid
 flowchart LR
-  A["dsh / Arcanist<br/>(web profile)"] --> P["sigil plugin<br/>/sigil upgrade"]
+  A["dsh Agent<br/>(web profile)"] --> C["Arcanist<br/>prompt / context 适配"]
+  C --> P["sigil plugin<br/>/sigil upgrade"]
   W1["weaved @ linux-box"] -->|"ws/wss /sigil"| P
   W2["weaved @ win-box"] -->|"ws/wss /sigil"| P
   W3["weaved @ mac"] -->|"ws/wss /sigil"| P
@@ -64,6 +69,7 @@ flowchart LR
   W3 --> L3["local fs / shell / LSP / MCP"]
 ```
 
+- **Arcanist 是模型侧的适配层**：它在 dsh Agent 与 sigil 之间组装 prompt/context、把资源变化作为 append 消息注入模型上下文；它不做连接、路由或执行，也不是 agent 本体。
 - **反向连接**：weaved 连 dsh，不要求节点有公网/入站端口。
 - **只有一个公网入口**：dsh web server；路径 `/sigil`。
 - **插件即 sigil 汇聚层**：维护连接、路由请求、汇聚搜索结果、代理 LSP/MCP。
@@ -94,7 +100,7 @@ flowchart LR
 - `node_id` 是节点身份 UUID，稳定，不进入模型主路径；只在 meta 与身份替换通知里出现。
 - `name` 是 **dsh 分配的模型可见地址别名**，来源是 dsh 配置中匹配该公钥的 `config.trusted[].name`（§8.2）。它不是 weaved 自报名的镜像，也不是纯展示字段；展示用的信息（os/arch/shells 等）仍在 meta。
 - **地址来源**：认证成功后，按公钥在信任数组里定位唯一一项，用它的 `name` 作为 registry 名字与 URI 名字。`hello.name` 继续在握手中携带节点自报名，但不参与路由；自报名与配置别名不一致不算认证失败，也不是 `name_conflict`。
-- **改名规则**：weaved 不 watch 配置，`weaved init --name` 只决定自报名和生成信任项示例时的建议别名。模型可见地址由 dsh 配置决定：改了配置里的别名，旧地址不再存在，对 mind 就是旧节点下线、新别名上线。v0 不引入 `node_renamed`；旧名字调用表现为 `node_unknown` 或 `node_offline`。
+- **改名规则**：weaved 不 watch 配置，`weaved init --name` 只决定自报名和生成信任项示例时的建议别名。模型可见地址由 dsh 配置决定：改了配置里的别名，旧地址不再存在，对 dsh Agent 就是旧节点下线、新别名上线。v0 不引入 `node_renamed`；旧名字调用表现为 `node_unknown` 或 `node_offline`。
 - URI 使用 `name`；`node_id` 不进入模型主路径。
 - 同一运行期内，别名对应的 `node_id` 变化是**身份替换**，不是普通重连，必须通知（§3.5）。
 
@@ -191,7 +197,8 @@ res://docs/...
 
 ### 3.5 资源变更通知
 
-- 用 `agent.inject()` append 到模型上下文，不改 system prompt / tool schema。
+- 变更通过 Arcanist 的 append 通道追加到模型上下文，不改 system prompt / tool schema。Arcanist 的静态 prompt/context 组装只在会话组装时确定；运行期资源变化不重写它，两者不冲突。
+- 配置示例提示走同一条 append 通道，但不是资源变更通知：它只陈述“当前尚未声明的匹配示例”，由 `lsp.configHints` 控制，按 Agent + node + workspace + group 去重且成功 append 后永久生效（close/reopen 不重置），不写入文件、不启动服务。
 - 不调用 `tools/change` 做资源变化。
 - 去抖/合并，只在有意义变化时发：
   - node 稳定上线/下线；
@@ -407,7 +414,8 @@ lsp code_actions <file> <line> <symbol>
 ```
 
 - `<file>` 接受两种 `res://fs/` 地址：`ws/<workspace>/...` 用它命名的 workspace；`abs/...` 按 §3.2 的最深已 open 根确定服务上下文。`abs` 没有匹配到已 open 的 workspace → `ws_unknown` 并提示 `res open`，不隐式注册。
-- 未启动 LSP 时可按需懒启动（TBD 细节）；这段按需语义不因接受 `abs` 地址而扩大。
+- 首片只开放 `diagnostics`，参数严格为 `{ "action": "diagnostics", "file_path": "res://fs/..." }`。结果含本次请求的完整 `resource`、可复制的 `res://ws/<node>/<workspace>` 地址、统一文档 `version` 和 `servers[]`；每个 server 项保留自己的 LSP `diagnostics` 或结构化 `error`。诊断使用 0-based `range` / `message`，以及可选 `severity` / `code` / `source` / `tags`。空数组只表示该 server 已收到该版本的空诊断，不与“尚未收到”或其它 server 的失败混用。
+- 显式 `diagnostics` 可以冷启动所有 enabled、`fileTypes` 匹配且写了 command 的 server；普通 `read` 仍不能启动。weaved 没有内置 server 表：只读 workspace 的 `.lsp.json`/`lsp.json`，`rootMarkers` 只过滤适用性（支持一层 glob，不向父目录搜索、不下探），`command`/`fileTypes` 由用户写，未声明 `languageId` 时按文件扩展名推断。
 - 多 server 匹配时 diagnostics 合并；导航类选 primary/type-checker（TBD）。
 
 ### 4.6 默认预算
@@ -447,35 +455,33 @@ res stop <ws>
   → 回收 LSP/MCP
 ```
 
-- 只有成功的 `write`/`edit` 才触发懒启动与变更通知；`read` 只报告关联，不做任何服务动作。
+- 只有成功的 `write`/`edit` 才触发懒启动与变更通知；`read` 只报告关联，不做任何服务动作。显式 `lsp diagnostics` 是独立的懒启动入口，不改变普通 `read` 的边界。
+- LSP/MCP 服务按 node + workspace 共享一套进程与目录状态；Agent 身份只用于请求配额、取消、审计和诊断 append 的收件人，不为每个 Agent 复制 server。
 - 没有匹配到已 open 的 ws 时，`abs/` 的文件操作按普通文件语义完成，不做隐式 `open`，也就不产生 LSP/MCP 生命周期。
 - `res://docs` 读取不进入此生命周期（§4.1）。
-- `open` 只创建懒管理器；`start` 才是 eager。
+- `open` 只创建懒管理器；`start` 才是 eager。有效 `reload` 先完整解析新配置，再停止旧 server 并替换配置，下一次匹配操作重新懒启动；无效 reload 保留旧配置和旧进程。`close` 删除注册并回收 server；断链/重连不销毁 weaved 进程持有的服务。
 - `open` 返回的 MCP 摘要是**配置视图**：只有配置名、地址与 `stopped`，不含工具清单或参数 schema；配置里没有 server 就是空列表（§3.6）。
 - 未启动服务上的 `mcp.list`、工具详情和 `call` 一律 `mcp_unavailable` 并提示显式 `res mcp.start`，不隐式 spawn；已运行但尚未枚举的实例按 §3.6 处理。显式 `start` 的 eager 语义不变。
 - MCP 默认不启动；`open` 的 tool result 提示可启动的 server，不额外 append。
 - 没有 fs watch；配置变化靠 `res reload` 或下次显式读。
-- 同一 ws 多 agent 共用时，LSP/MCP 是共享一组还是每 agent 一套 TBD。
 
 ## 6. LSP
 
-- weaved 内置**预置 LSP 表**：command/args/fileTypes/rootMarkers；如 tsgo/typescript、eslint、rust-analyzer、pkl 等。
-- **不自动下载**：目标机有二进制才启动；没有则跳过并给 hint，模型自己装。
-- 多个 LSP 同时匹配是正常的（例如 eslint + tsgo）：
-  - diagnostics 合并；
-  - 导航选 primary/type-checker；
-  - linter 只贡献诊断；
-  - 具体规则 TBD。
-- `.lsp.json`/`lsp.json` 采用 OMP / Claude Code / opencode 的大众 schema；差异按 server 适配。
+- weaved 没有内置 preset 表，也不与任何外部表合并：workspace 的 `.lsp.json`/`lsp.json` 就是全部 server 计划，没有配置文件就没有 server。每个条目按书写值生效，`disabled` 关闭它。`rootMarkers` 只过滤适用性：marker 只看显式 open 根自身，不向父目录搜索、不下探；支持一层 glob（`*.cabal`、`*.sln`），空数组或缺省表示不过滤。要启动的条目需写 `command` 与 `fileTypes`；`languageId` 缺省按文件扩展名推断。command 不经过 shell，bare 名从 PATH 解析，相对 executable 以 workspace 根为基准；fileTypes 按目标文件名后缀匹配。
+- **不自动下载**：目标机有二进制才启动；显式查询遇到缺失的 command 报该 server 的结构化 `lsp_unavailable`，写后同步跳过该项，模型自己装。Arcanist 的配置示例提示不代表已安装、也不会安装任何东西。LSP 启动、初始化或诊断失败不能撤销或改写已经成功的文件结果。
+- 多个 LSP 同时匹配同一文件是正常路径（例如 typescript + eslint + oxlint）：每个匹配 server 有独立 actor/进程，同一文档版本 fan-out 到全部匹配项；diagnostics 按 server 分组返回，一个 server 的错误只写自己的 `error`，不抹掉其它 server 的结果。导航选 primary/type-checker 的规则仍是 TBD。
+- `.lsp.json`/`lsp.json` 采用 OMP 风格 JSON schema：`servers` map 内的 `command`/`args`/`fileTypes`/`rootMarkers`/`languageId`/`disabled`，以及可选对象 `settings`/`initOptions`。`initOptions` 原样进入 initialize；`settings` 在 initialized 后通过 `workspace/didChangeConfiguration` 推送，并作为 `workspace/configuration` 请求的统一答案。两个 workspace 文件同时存在时只读 `.lsp.json`，二者不互相合并；只有它不存在时才读 `lsp.json`，且该文件就是完整配置，不与任何表合并。2026-10-30 起 OMP `defaults.json` 只作为 dsh 插件 Arcanist 的示例知识库（`packages/dsh-grimoire/src/arcanist/defaults.json`），在 open 与成功写入后 append 一次 `LSP CONFIG EXAMPLE — NOT APPLIED` 提示，由 `lsp.configHints`（默认 true）控制；weaved 从不读取它，见 §13 该日补充。
 - LSP server 跑在 weaved；sigil 只代理。
 - 服务上下文的来源：显式 `ws/<workspace>/...` 用该 workspace；`abs/...` 用 §3.2 的最深已 open 根；两者都没有就不存在 LSP 上下文（显式 `lsp` 调用报 `ws_unknown`，文件操作照常完成）。
 - `read` 不触发 LSP，也不触发 didChange。
-- `edit`/`write` 成功后推送变更；诊断同步等待超时（例如 1s）或异步 append，TBD。
-- shell 命令改文件不经过 write/edit，是否触发重扫 TBD。
+- `edit`/`write` 成功后按落盘顺序把同一文档版本 fan-out 到全部匹配 server，发送全量 didOpen/didChange 与 didSave；结果附 `lsp: [{ server, version }]` 回执数组。sigil 对每个回执最多内联等待 500ms，已到达的分组诊断直接附入文件结果；较慢的结果由同一任务后台等待并 append 给发起修改的 Agent。每个 server/version 只经一个通道交付一次；新版本排入后，旧等待以 `gone` + `data.reason: stale_lsp_version` 结束，旧 publishDiagnostics 不覆盖新快照。
+- 显式 diagnostics 默认 `wait_ms: 1000`，等待指定或最新版本的所有匹配 server；结果按 server 分组，单 server 启动/等待失败只产生该项的结构化 `error`。空 diagnostics 是有效终态。文件工具的内联等待不超过 500ms，后台等待或 append 不继续阻塞文件工具，也不强制 followup。
+- 插件配置 `lsp.formatOnWrite: true` 时，成功的 write/edit 在同一次文件变更临界区内执行一轮 formatting：先写入并同步原始版本，只询问声明顺序中第一个匹配且 advertised `documentFormattingProvider` 的 server；有合法 edits 就再次落盘并同步最终版本。`after` 与 LSP 回执始终对应最终版本；formatting 失败、超时或 edits 非法只报告 `format.status: failed`，保留已成功写入的内容，不把文件操作改判为失败。
+- shell 命令改文件不经过 write/edit；v0 不做 Grimoire 主动重扫。运行中的 server 自身可能 watch 文件，这不等于 Grimoire 增加 fs watch。
 
 ## 7. MCP
 
-- **weaved 维护所有本机 MCP**；sigil/Arcanist 本地不允许 stdio MCP，也不允许配置。
+- **weaved 维护所有本机 MCP**；本机（dsh 宿主、Arcanist 适配层与 sigil 插件）不允许 stdio MCP，也不允许配置。
 - 启动时 disable 所有 `dsh-mcp-client` 行；检测到本地 MCP 配置时警告并忽略（TBD 是否直接报错）。
 - workspace 配置认 `.mcp.json` / `mcp.json`；同时存在 → 报错，不合并；只有一个时读取该文件。
 - 默认 open 不启动；`res mcp.start` 手动启动；`res mcp.stop` / `mcp.restart`。
@@ -738,6 +744,30 @@ result { "path": "/home/dev/proj/src",
 - 结果按 path、line 稳定排序。达到 `max_results` 立即早停并令 `truncated: true`，不遍历完后才截断；取消传播到遍历，deadline 与既有请求语义相同。
 - `read`/搜索都不自动注册 workspace，也不启动 LSP/MCP。远程 `glob` / `grep` 在每 Agent scope 先遮蔽宿主同名工具再注册；安装失败仍保持遮蔽，不得回退宿主。单节点 `path` 含通配时返回 `scope_invalid`，提示使用后续 `res search`。
 
+### 8.8 M2b LSP diagnostics 与 format-on-write RPC
+
+`hello.capabilities` 增加 `lsp`。显式 `lsp` 工具只新增 diagnostics action，不把所有未来 LSP action 提前暴露成线协议；format-on-write 复用 `fs.write` / `fs.edit` 的可选字段。
+
+```json
+lsp.diagnostics
+params { "path": "src/main.rs", "workspace": "proj",
+         "server": "rust-analyzer", "version": 3, "wait_ms": 1000 }
+result { "workspace": "proj", "path": "/home/dev/proj/src/main.rs",
+         "version": 3,
+         "servers": [{ "server": "rust-analyzer",
+                       "diagnostics": [{ "range": { "start": { "line": 4, "character": 2 },
+                                                    "end": { "line": 4, "character": 8 } },
+                                         "severity": 1, "message": "..." }] }] }
+```
+
+- `path` / `workspace` 与 `fs.write` 相同：显式 workspace 时 path 相对，否则 path 是目标机绝对路径并由 weaved 关联最深 open 根；result 回解析后的 workspace 名和绝对路径。未关联是 `ws_unknown`，没有任何匹配 server 是顶层 `lsp_unavailable`。
+- `server` / `version` 可省略：显式工具查询省略 server 时 fan-out 到全部匹配项，并等待同一最新文档版本；write/edit 后的后台查询携带回执中的精确 server/version。`wait_ms` 缺省 1000，只限制诊断等待，不替代 request 自身的相对 deadline。
+- 每个 `servers[]` 项的 `diagnostics` 原样保留该 server 的 `publishDiagnostics` 对象数组，不把 LSP 的 0-based 行列换成文件工具的行号。单 server 启动、退出或等待失败时，该项 `diagnostics: []` 并携带现有 `{ code, message, data? }` 形状的 `error`；其它 server 的成功项不受影响。
+- 成功的 `fs.write` / `fs.edit` 把同一版本排入所有匹配 server 后增加可选 `lsp: [{ "server": "rust-analyzer", "version": 3 }]`；没有匹配或未排入则省略。该回执不是文件 precondition version，也不是诊断已经到达的保证。
+- 文档 version 按 workspace + path 单调递增，同一版本 fan-out 到该次所有匹配 server。新同步使旧等待以 `gone` + `data.reason: stale_lsp_version` 结束；server 异常退出只写该 server 项的 `error`，后续匹配操作可重新懒启动。空 diagnostics 必须正常返回，不能以超时代替。
+- `fs.write` / `fs.edit` 参数另有可选 `format: true`，由插件配置 `lsp.formatOnWrite` 控制；缺省不格式化。weaved 在同一次文件变更临界区内先写入并同步原始版本，再选择声明顺序中第一个匹配且支持 formatting 的 server；其 edits 改变内容时再次落盘并同步，结果的 `after`、文件 `version` 与 `lsp` 回执都对应最终版本。
+- 请求过 formatting 且选中 server 时，write/edit result 增加 `format: { server, status, error? }`，其中 `status` 为 `formatted | unchanged | failed`。没有可用 formatter 时省略 `format`；server 错误、超时、重叠/反向/越界 edits 或 snippet edit 都保留已成功写入的内容并报告 `failed`，不撤销文件操作。FormattingOptions 依次取 workspace 内最近的 `.editorconfig`、文件已有缩进、默认 2 spaces；`trimTrailingWhitespace` / `insertFinalNewline` / `trimFinalNewlines` 固定为 true。
+
 ## 9. weaved
 
 ### 9.1 配置路径
@@ -918,6 +948,23 @@ v0 的安全边界只做“机器身份”，不做人类在场验证。
 - `read` 支持 `res://docs` 根索引、`res://docs/index` 别名及具体 `.md` 页面，复用 `file_path` / `offset` / `limit` 与 dsh 行号窗口；未知页或目录返回 `path_invalid`。该分支不解析 node、不发起 RPC、不产生 `fs/observed`，也不接受文件 selector。
 - `write` / `edit` 对 `res://docs` 明确返回 `path_invalid`；`res list/status/call` 不暴露 docs。宏测试覆盖动态发现、嵌套 URI、索引别名与缺失源目录错误；输出 schema 回归确保 fs 必须携带 `version` / `resolved_as`，docs 不含这些字段；打包探针从解包后的 `lib` 验证根索引别名在内共 7 个资源地址。真实 dsh standard Agent 验收通过 22 项断言、6 次工具调用：两个 trusted 节点均离线时读取索引、分页和具体页，并验证未知页与写入拒绝。
 
+### 当前实现：M2b LSP diagnostics 与 format-on-write（2026-10-29）
+
+- weaved 的 `workspace/lsp/` 分为配置、进程、RPC、server、文档版本、manager 与 formatting；MCP 仍只有配置解析，没有进程生命周期。内置 rust-analyzer、typescript-language-server、eslint presets，workspace `.lsp.json` 按 server/字段覆盖并支持自定义 server、`initOptions`、`settings`；server 按 node + workspace 共享，open/read/shell 不启动，diagnostics 与成功 write/edit 才懒启动或同步。
+- 独立 `lsp diagnostics` 支持显式 workspace 或最深 open 根关联、多 server fan-out 与逐项错误。文档版本按 workspace + path 递增；写后诊断 500ms 内并入工具结果，超时由同一后台任务 append 给发起修改的 Agent，较新版本使旧通知失效。无版本 publish 经 250ms settle，且不会回答更新版本；显式查询、后台任务与初始化中的 close/stop 都遵守 deadline/cancel。
+- 插件配置 `lsp.formatOnWrite` 缺省 false；启用后 write/edit 在同一文件变更临界区内执行一次 formatting，最终 `after`、文件 version 与 LSP 回执都对应格式化后的字节。FormattingOptions 采用 workspace 内最近的 `.editorconfig`，其次文件缩进，最后 2 spaces；formatter 错误、超时或非法 edits 保留已经成功写入的内容并报告 `failed`，不把文件操作改判失败。
+- Agent 文档 `docs/lsp.md` 与 `docs/index.md` 已覆盖配置、调用、双通道诊断、格式化、生命周期和限制。Rust 409 项测试通过；真实 dsh `0.2.1-rc.2` + standard Agent + weaved 端到端验收通过 93 项断言、84 次工具调用，其中真实 rust-analyzer 5 项，受控双 server 覆盖迟到诊断、版本 supersede、formatting、settings/initOptions、`.editorconfig` 与进程回收。
+- 未实现：definition/references/hover/rename/code actions 等其它 LSP action，以及 MCP start/stop/restart/call；它们不属于本切片。
+
+### 当前实现补充：LSP 示例知识与 Arcanist 提示（2026-10-30）
+
+- **weaved 不再有内置 server 表**：删除 Rust `defaults.json`、`include_str!`、presets 常量、TypeScript 二进制探测与二选一、SwiftLint 特判、`$PID` 替换。weaved 只读 workspace `.lsp.json`/`lsp.json`，没有配置文件就是空列表；显式写入的条目不再被隐藏裁剪或改写。通用行为保留：`rootMarkers` 只过滤适用性（一层 glob、不向上、不下探，越界 marker 仍 `config_invalid`）、`fileTypes` 匹配、command 缺失时显式查询报 `lsp_unavailable`、不下载不安装。
+- **示例知识归 Arcanist**：上游 `packages/coding-agent/src/lsp/defaults.json` 的 55 条 entry 放在 `packages/dsh-grimoire/src/arcanist/defaults.json`，由 TS 以 `with { type: "json" }` 导入、esbuild 在构建期内联；`hostInfo` 改为 `grimoire`。数据可带 Arcanist-only metadata（`alternativeGroup`、`suggest: false`）与 OMP-only 字段，但生成示例时按白名单剥掉，不冒充 server 能力。`swiftlint` 以 `suggest: false` 排除，不做 weaved 特判；`omnisharp` 的 `--hostPID $PID` 从示例数据中删除，weaved 不做任何替换。
+- **不做运行时选择**：同组 alternatives 只以统一的显式 `OR` 文案呈现，由 Agent 根据节点实际安装情况自行判断；renderer 不按组名特判、不附加任何工具链说明（未来若要给工具链提示，应放 preset/group 元数据），插件也不探测二进制、不排序、不预选。
+- **`lsp.configHints`（默认 true）**：成功 `res open` 与成功 `write`/`edit` 都会经现有 `workspace.status` / `search.glob` / `fs.stat` / `fs.read` 检测，且每次都重新扫描 marker 与配置（write 新建的 `go.mod`、open 后改动的配置都必须反映）。配置通过 `fs.stat` + `fs.read` 实际读取（`.lsp.json` 优先于 `lsp.json`）：stat.size 超过 256 KiB、totalLines 超过 256、未返回全部行、读取失败或 JSON parse 失败都不提示。配置 shape 严格对齐 node：server entry 必须是 object；`disabled` 只 boolean；`command`/`languageId` 只非空 string；`args`/`fileTypes`/`rootMarkers` 只非空 string array（数组可空）；`initOptions`/`settings` 只 object；rootMarker 必须留在根内（拒绝空、绝对、盘符、UNC 与 `..`）；未知字段忽略；任何不合法即放弃本次提示。读取到的 `servers` 决定三种形态：无文件 → create-file（完整 `{"servers": {...}}` 文档）；文件存在但无 `servers` key → add-servers（给完整 `servers` object，说明保留其它 top-level 字段）；`servers` object 已存在 → append-entries（只给缺失成员片段，多个片段用逗号分隔，不含外层 `servers`）；alternatives 一律用统一 OR 文案，renderer 不按组名特判。候选选择只看当前 declarations + 当前 markers/fileName，declaration 即用户意图（`disabled` 也算）：open 时同组任一 member 已声明、或某 declaration 的 fileTypes 与候选组有交集，则抑制该组；mutation 时任何 declaration 的 fileTypes 覆盖当前文件，则整次不提示（否则 declared 同名成员跳过、其它未声明 alternative 仍可建议）。因此 `my-rs` 声明 `.rs` 会抑制 `rust-analyzer`，不保留“custom 不抑制”的语义。因已配置而抑制不消耗投递机会：之后删除该声明，下一次触发仍可提示一次。rootMarker 只是证据：只有 `.git` 命中时不提示（初始黑名单仅 `.git`，不做 server 级黑名单，也不过滤 Makefile/package.json）；mutation 的 fileTypes 是直接语言证据，不受该黑名单阻断。提示以 `LSP CONFIG EXAMPLE — NOT APPLIED` 开头；提示只读：不写文件、不启动服务、不新增 wire RPC。
+- **提示投递与去重（按 group）**：作用域为 `agentId × nodeId × workspace × (alternativeGroup ?? serverName)`，`open` 与 `write`/`edit` 共用同一 group key。每个 scope/group 最多成功 append 一次；一次 append 含多个 group 时，把实际包含的全部 group 记为 delivered。是否采纳无关：首次成功 append 后即使 agent 不写配置，后续任何 open/write/edit 都不再提示该 group；编辑成功或失败不重置；`close` + 重新 `open` 不清 delivered，只有 `forgetAgent`、`forgetNode` 清理对应状态。实现为“先探测得到候选，再原子 claim 尚未 delivered/pending 的 group”：pending record 可共享多个 key，append 成功才把其全部 key 转为 delivered（保留记录），append false、探测失败、非法配置、close/reopen 造成的 stale probe 只释放 pending，不消耗、可重试。stale probe 不得投递、不得标 delivered、不得删除新 claim：scope 用 `Map<nodeId, Map<workspace, Symbol>>`（open 与 close 都换新 Symbol，旧 probe 失配），agent 用 `Map<agentId, Symbol>`（`forgetAgent` 换新 Symbol），`forgetNode` 直接删除 node 的 scope map；claim key 用 `JSON.stringify([agentId, nodeId, workspace, group])`，pending/delivered record 携带 agent/node/workspace/group 字段，全部按字段判断，不切分 key。`configHints: false` 时连检测 I/O 都不做，且与 `formatOnWrite` 独立。
+- 测试改为：weaved 侧覆盖无配置即空、条目原样、glob marker 一层语义、越界 marker、fileTypes 过滤；插件侧覆盖表规模与 `grimoire` 身份、metadata/OMP-only 字段剥离、alternatives 统一 OR、swiftlint 不出现、仅 `.git` 的 open 不提示而 mutation 仍提示、创建为完整可解析文档 / `{}` 走 add-servers / 已有 `servers` 只给片段、open 后新建 `go.mod` 的 mutation 可见、open 后改动配置只反映当前 declarations、严格 shape（entry/fileTypes/disabled/settings/rootMarkers 非法即不提示）、disabled/custom declaration 抑制对应语言、配置抑制后删除仍可提示一次、open→mutation 与 mutation→open 同组不重复、同组不同 workspace 各一次、不同 agent 独立、alternative group 总共一次、一次多 group append 全部去重、未采纳仍不重复、close/reopen 不重复、append 失败与在飞 close 后可重试、Agent dispose/含 NUL 的 nodeId `forgetNode` 清理状态且旧 probe 不投递、`configHints: false` 零请求。§13 以上的历史验收记录保持原样。
+
 ### M0：通道与资源
 
 - dsh plugin 注册 `/sigil` upgrade；
@@ -958,35 +1005,35 @@ v0 的安全边界只做“机器身份”，不做人类在场验证。
 
 ### 14.1 已定（v0 冻结，改动需回到本文）
 
-| 主题       | 结论                                                                                                                         |
-| ---------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| 实现路线   | 替换 dsh 的工具实现，不替换 `ctx.fs`/`ctx.shell`/`ctx.jobs` 能力后端                                                         |
-| 本机执行   | 模型侧 fs/shell/skill/MCP 一律不走本机；禁哪些 dsh 内置行到对应里程碑再看                                                    |
-| 文件工具   | dsh 原生 args；路径尾段不转义、不归一化；行区间按“字面文件优先”判                                                            |
-| shell      | `workdir` 必填且是唯一路由输入，`command` 原样下发；fresh shell；基础 env 六项；macOS 默认 `/bin/bash`（§4.2）               |
-| 搜索       | scope 用名字 glob（node/ws 两段）；`maxMachines` + `fraction` 双上限，超限报错；`mode: count`                                |
-| `res` 工具 | 单工具 + `action` 判别联合；发现/描述分层见 §3.6，不加 `do`/`describe`/`res read`                                            |
-| MCP        | 只走 `res call` 两跳，不注册原生 `mcp__*` 工具；`.mcp.json` 冲突报错；显式 `mcp.start` 后 `mcp.list` 才有目录（§3.6）        |
-| 认证       | 公钥信任数组 + nonce 挑战；无人类在场环节；地址别名必填、唯一，来自 `trusted[].name`                                         |
-| 帧与错误码 | 八种帧、关闭码、错误码表冻结                                                                                                 |
-| 连接       | 同 `node_id` 顶替、名字冲突拒绝、心跳 20/45s、在飞 64；同别名换 `node_id` = 身份替换，必须通知                               |
-| 路径       | `abs/` 三形态（posix / 盘符 / UNC）；`\\?\` 不支持；`..` 按 form 处理；模型地址是 `res://`，wire `path` 是目标机路径（§4.1） |
-| 文件关联   | `ws/` 与 `abs/` 都合法；`abs/` 按目标机 canonical 路径取最深已 open 根；文件访问不自动注册 ws                                |
-| 状态       | v0 全内存；job 随 weaved 重启销毁                                                                                            |
-| 文档       | `docs/**/*.md` 编译期内嵌；`read res://docs` 返回根索引；只读英文、不依赖节点；不加 `res read` 动作                          |
-| 命名       | URI 用配置别名 `name`，`node_id` 只在 meta 与替换通知；撞名报错不静默 `_2`                                                   |
+| 主题       | 结论                                                                                                                                                                                                                                                                                                                                                              |
+| ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 实现路线   | 替换 dsh 的工具实现，不替换 `ctx.fs`/`ctx.shell`/`ctx.jobs` 能力后端                                                                                                                                                                                                                                                                                              |
+| 本机执行   | 模型侧 fs/shell/skill/MCP 一律不走本机；禁哪些 dsh 内置行到对应里程碑再看                                                                                                                                                                                                                                                                                         |
+| 文件工具   | dsh 原生 args；路径尾段不转义、不归一化；行区间按“字面文件优先”判                                                                                                                                                                                                                                                                                                 |
+| shell      | `workdir` 必填且是唯一路由输入，`command` 原样下发；fresh shell；基础 env 六项；macOS 默认 `/bin/bash`（§4.2）                                                                                                                                                                                                                                                    |
+| 搜索       | scope 用名字 glob（node/ws 两段）；`maxMachines` + `fraction` 双上限，超限报错；`mode: count`                                                                                                                                                                                                                                                                     |
+| `res` 工具 | 单工具 + `action` 判别联合；发现/描述分层见 §3.6，不加 `do`/`describe`/`res read`                                                                                                                                                                                                                                                                                 |
+| MCP        | 只走 `res call` 两跳，不注册原生 `mcp__*` 工具；`.mcp.json` 冲突报错；显式 `mcp.start` 后 `mcp.list` 才有目录（§3.6）                                                                                                                                                                                                                                             |
+| 认证       | 公钥信任数组 + nonce 挑战；无人类在场环节；地址别名必填、唯一，来自 `trusted[].name`                                                                                                                                                                                                                                                                              |
+| 帧与错误码 | 八种帧、关闭码、错误码表冻结                                                                                                                                                                                                                                                                                                                                      |
+| 连接       | 同 `node_id` 顶替、名字冲突拒绝、心跳 20/45s、在飞 64；同别名换 `node_id` = 身份替换，必须通知                                                                                                                                                                                                                                                                    |
+| 路径       | `abs/` 三形态（posix / 盘符 / UNC）；`\\?\` 不支持；`..` 按 form 处理；模型地址是 `res://`，wire `path` 是目标机路径（§4.1）                                                                                                                                                                                                                                      |
+| 文件关联   | `ws/` 与 `abs/` 都合法；`abs/` 按目标机 canonical 路径取最深已 open 根；文件访问不自动注册 ws                                                                                                                                                                                                                                                                     |
+| LSP        | node + workspace 共享服务；weaved 只读 workspace `.lsp.json`/`lsp.json`（无内置表、不合并）；多匹配 server 独立进程、同版本 fan-out、按 server 聚合；默认懒启动 diagnostics，写后 500ms 内联/后台 append；可选 formatOnWrite；dsh 侧 `lsp.configHints`（默认 true）在 open 与写入后 append 一次配置示例，不写文件、不自动选择；shell 不主动重扫（§4.5、§6、§8.8） |
+| 状态       | v0 全内存；job 随 weaved 重启销毁                                                                                                                                                                                                                                                                                                                                 |
+| 文档       | `docs/**/*.md` 编译期内嵌；`read res://docs` 返回根索引；只读英文、不依赖节点；不加 `res read` 动作                                                                                                                                                                                                                                                               |
+| 命名       | URI 用配置别名 `name`，`node_id` 只在 meta 与替换通知；撞名报错不静默 `_2`                                                                                                                                                                                                                                                                                        |
 
 ### 14.2 未决
 
 1. weaved 侧策略：`deny_roots` 之外要不要 allowlist / destructive 判定，与审计门禁一起做。
 2. 人工/生物审计的形状：`pending` 状态怎么被放行。
-3. LSP：多 server 的 primary 判据、诊断同步/异步、shell 改文件是否重扫、`.lsp.json` 字段映射。
+3. LSP：多 server 的 navigation primary 判据；navigation / symbols / rename / code_actions 的参数、结果及文件修改语义。
 4. MCP：idle 回收、resources/prompts、`res call` 的参数与结果编码（未启动服务的 `mcp.list`/详情/`call` 不隐式 spawn，见 §3.6、§7）。
-5. 多 agent 共用 workspace 时 LSP/MCP 共享还是每 agent 一套。
-6. `read_image`、`run_code`/PTC 是否进 v0。
-7. 每 agent 的并发配额与公平性。
-8. 首个节点怎么装（人类安装 vs 通过已有节点部署）。
-9. 资源变更通知的 followup 策略；`.agents` skills/commands 的具体结构。
+5. `read_image`、`run_code`/PTC 是否进 v0。
+6. 每 agent 的并发配额与公平性。
+7. 首个节点怎么装（人类安装 vs 通过已有节点部署）。
+8. 资源变更通知的 followup 策略；`.agents` skills/commands 的具体结构。
 
 ## 15. 术语速查
 

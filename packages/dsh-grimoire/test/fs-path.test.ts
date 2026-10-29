@@ -14,7 +14,7 @@ import {
   parseFsReadPath,
   parseFsSearchPath,
   parsePathSelector,
-} from '../lib/fs-path.js'
+} from '#src/fs-path'
 
 /** Parse one path and fail the test unless it is accepted. */
 function accept(value: string): { node: string; path: string; workspace?: string } {

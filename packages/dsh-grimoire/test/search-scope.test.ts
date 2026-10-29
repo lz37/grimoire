@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import { SigilError } from '../lib/errors.js'
-import { NodeRegistry } from '../lib/registry.js'
-import { planSearchScopes, type SearchScopeConfig } from '../lib/search-scope.js'
-import { WorkspaceCatalog } from '../lib/workspace-catalog.js'
+import { SigilError } from '#src/errors'
+import { NodeRegistry } from '#src/registry'
+import { planSearchScopes, type SearchScopeConfig } from '#src/search-scope'
+import { WorkspaceCatalog } from '#src/workspace-catalog'
 
 const AT = new Date('2026-10-29T00:00:00.000Z')
 

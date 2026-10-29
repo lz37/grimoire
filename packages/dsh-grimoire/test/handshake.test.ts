@@ -1,14 +1,14 @@
 import { generateKeyPairSync } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
-import { formatPublicKey, parseTrustedKeys } from '../lib/auth.js'
-import { decodeNodeFrame, decodeNodeMessage, type NodeFrame } from '../lib/frame.js'
-import { evaluateHello } from '../lib/handshake.js'
+import { formatPublicKey, parseTrustedKeys } from '#src/auth'
+import { decodeNodeFrame, decodeNodeMessage, type NodeFrame } from '#src/frame'
+import { evaluateHello } from '#src/handshake'
 import {
   CLOSE_UNAUTHORIZED,
   CLOSE_VERSION_MISMATCH,
   PROTOCOL_VERSION,
   type Hello,
-} from '../lib/protocol.gen.js'
+} from '#src/protocol.gen'
 
 const NODE_ID = '8f14e45f-6a1b-4d3c-9e2f-0a1b2c3d4e5f'
 

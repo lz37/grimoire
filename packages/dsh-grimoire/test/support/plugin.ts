@@ -15,9 +15,9 @@ import { Context } from '@deepseek-ai/cordis'
 import type { WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
-import { Config, apply } from '../../lib/index.js'
-import type { AgentToolScope } from '../../lib/tool-install.js'
-import { SIGIL_WS_PATH } from '../../lib/protocol.gen.js'
+import { Config, apply } from '#src/index'
+import type { AgentToolScope } from '#src/tool-install'
+import { SIGIL_WS_PATH } from '#src/protocol.gen'
 import { recordingLogger, type LogLine } from './harness.js'
 
 /** What one agent scope may mask and register. */
@@ -151,6 +151,8 @@ export interface PluginHostOptions {
   readonly tools?: readonly ToolDefinition[]
   /** Optional aggregate-search overrides; Schemastery fills the other defaults. */
   readonly search?: Partial<Config['search']>
+  /** Optional language-server overrides, e.g. `{ formatOnWrite: true }`. */
+  readonly lsp?: Partial<Config['lsp']>
 }
 
 /** Start the plugin against the stand-in registry and a real HTTP server. */
@@ -213,7 +215,16 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
   } as unknown as Context
 
   // `Config` supplies the heartbeat defaults the loader would have applied.
-  apply(ctx, Config({ trusted: options.trusted, search: options.search } as unknown))
+  // Arcanist's LSP hints are opt-in here: they make detection requests after an
+  // open or mutation, so a test that is not about them keeps its wire quiet.
+  apply(
+    ctx,
+    Config({
+      trusted: options.trusted,
+      search: options.search,
+      lsp: { configHints: false, ...options.lsp },
+    }),
+  )
 
   const server = createServer()
   server.on('upgrade', (req, socket, head) => {

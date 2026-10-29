@@ -1,0 +1,102 @@
+//! The workspace's `.lsp.json` and the language servers it configures.
+//!
+//! The pieces:
+//!
+//! * [`config`] reads one entry's program, arguments, file suffixes and language
+//!   id, and decides which entries may ever start: every enabled entry with a
+//!   `command` whose file types match. Open, reload and listing still start nothing.
+//! * [`manager`] owns the process-wide services — one actor per workspace *and*
+//!   server, since several servers may analyse one file — and the two operations other
+//!   code has on them: queue a written version for all of them, and answer an explicit
+//!   `lsp.diagnostics` per server.
+//! * [`server`] is the actor behind one server of one workspace — the handshake, the
+//!   document sync, the publishes it collects, and one end of life for a crash, a
+//!   close and a dropped weaved.
+//! * [`docs`] holds the versions and the published snapshots, and is what a query
+//!   waits on.
+//! * [`format`] resolves the `FormattingOptions` a formatter is handed and applies
+//!   the edits it answers with, in UTF-16 coordinates.
+//! * [`rpc`] is the base protocol on its own, and [`process`] is how a child is
+//!   started so it can always be ended.
+//!
+//! Nothing here executes anything on the dsh host, and nothing is downloaded: a
+//! server that is not installed is reported, never fetched.
+
+mod config;
+mod docs;
+mod format;
+mod manager;
+mod process;
+mod rpc;
+mod server;
+
+#[cfg(test)]
+mod test_server;
+
+use std::path::Path;
+
+use serde_json::json;
+use sigil_protocol::{ErrorCode, ProtocolError};
+
+use crate::fs::path;
+
+pub use self::config::LspServer;
+pub(crate) use self::config::discover;
+pub use self::manager::{FormatSource, LspRuntime, REASON_LSP_EXITED, diagnostics};
+
+/// `data.reason` for a version that was superseded before its publish arrived.
+///
+/// A caller that waited for one write's diagnostics is told the answer no longer
+/// describes the file, rather than being handed a newer snapshot under the
+/// version it asked for.
+pub const REASON_STALE_LSP_VERSION: &str = "stale_lsp_version";
+
+/// The `file://` URI a server is told about, built by the URL rules rather than by
+/// hand: a path with a space, a `#`, or a non-ASCII character must round-trip
+/// through `to_file_path` on the server's side unchanged.
+pub(crate) fn file_uri(path: &Path) -> Result<String, ProtocolError> {
+    url::Url::from_file_path(path)
+        .map(|url| url.to_string())
+        .map_err(|()| {
+            let display = path::display(path);
+            ProtocolError::new(
+                ErrorCode::PathInvalid,
+                format!("{display} cannot be addressed as a file URI"),
+            )
+            .with_data(json!({
+                "reason": path::REASON_ILLEGAL_ON_TARGET,
+                "detail": "not_absolute",
+                "path": display,
+            }))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::path::PathBuf;
+
+    #[test]
+    fn a_file_uri_round_trips_every_awkward_name() {
+        for raw in [
+            "/work/proj/src/main.rs",
+            "/work/my project/src/a b.rs",
+            "/work/proj/src/日本語.rs",
+            "/work/odd#name/x.rs",
+        ] {
+            let path = PathBuf::from(raw);
+            let uri = file_uri(&path).expect("a file uri");
+            assert!(uri.starts_with("file://"), "{uri}");
+            let parsed = url::Url::parse(&uri).expect("valid url");
+            let back = parsed.to_file_path().expect("a file path");
+            assert_eq!(back, path, "{uri}");
+        }
+    }
+
+    #[test]
+    fn a_relative_path_has_no_file_uri() {
+        let error = file_uri(Path::new("src/main.rs")).expect_err("relative");
+        assert_eq!(error.code, ErrorCode::PathInvalid);
+    }
+}

@@ -1,6 +1,6 @@
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { NodeMeta } from '../lib/protocol.gen.js'
+import type { NodeMeta } from '#src/protocol.gen'
 import { connectFakeNode, keypair, type FakeNode, type KeyMaterial } from './support/harness.js'
 import { startPlugin, type PluginHost } from './support/plugin.js'
 

@@ -18,9 +18,9 @@
  * There is no retry here on purpose: a duplicate `write` is not idempotent, so a
  * lost request is reported as a failure and the model decides what to do next.
  */
-import type { ProtocolError } from './protocol.gen.js'
-import { SigilError } from './errors.js'
-import type { RequestEvent } from './frame.js'
+import type { ProtocolError } from '#src/protocol.gen'
+import { SigilError } from '#src/errors'
+import type { RequestEvent } from '#src/frame'
 
 /** Why a request stopped waiting locally, as the `cancel` reason. */
 export type CancelReason = 'timeout' | 'cancelled'

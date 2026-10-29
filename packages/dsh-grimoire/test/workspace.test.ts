@@ -11,7 +11,7 @@
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
-import type { ErrorCode, Request, WeavedToSigil } from '../lib/protocol.gen.js'
+import type { ErrorCode, Request, WeavedToSigil } from '#src/protocol.gen'
 import { connectFakeNode, keypair, type FakeNode } from './support/harness.js'
 import { startPlugin, type FakeAgent, type PluginHost } from './support/plugin.js'
 

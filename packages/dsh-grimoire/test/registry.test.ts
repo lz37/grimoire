@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import type { NodeMeta } from '../lib/protocol.gen.js'
+import type { NodeMeta } from '#src/protocol.gen'
 import {
   NodeRegistry,
   type AdmitResult,
   type NodeIdentity,
   type NodeReplacement,
-} from '../lib/registry.js'
+} from '#src/registry'
 
 function identity(overrides: Partial<NodeIdentity> = {}): NodeIdentity {
   return {

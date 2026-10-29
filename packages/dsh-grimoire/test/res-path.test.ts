@@ -8,7 +8,7 @@ import {
   parseWorkspaceListPath,
   parseWorkspacePath,
   parseWorkspaceStatusPath,
-} from '../lib/res-path.js'
+} from '#src/res-path'
 
 describe('res://node paths', () => {
   it('list accepts the bare registry root', () => {

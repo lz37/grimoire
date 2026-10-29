@@ -33,7 +33,7 @@
  * here are split off — anything else stays part of the literal path, because a
  * guess about an unknown suffix would corrupt a real filename.
  */
-import { isNodeName, isWorkspaceName } from './res-path.js'
+import { isNodeName, isWorkspaceName } from '#src/res-path'
 
 /** Root of the target-filesystem namespace. */
 export const RES_FS_ROOT = 'res://fs'

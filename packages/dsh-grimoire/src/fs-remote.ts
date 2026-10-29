@@ -26,10 +26,10 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { FsTargetKey, type FsTarget } from '@deepseek-ai/dsh-fs'
-import { fail } from './errors.js'
-import { formatFsPath } from './fs-path.js'
-import type { LinkRequestOptions } from './link.js'
-import type { NodeRegistry } from './registry.js'
+import { fail } from '#src/errors'
+import { formatFsPath } from '#src/fs-path'
+import type { LinkRequestOptions } from '#src/link'
+import type { NodeRegistry } from '#src/registry'
 
 /**
  * The link face one filesystem call needs: exactly one request/response.
@@ -53,12 +53,21 @@ export interface RemoteLink {
   ): Promise<Result>
 }
 
-/** Everything a remote filesystem tool reads from its owner. */
-export interface RemoteFsDeps {
+/**
+ * What resolving one node needs: the registry and the live links.
+ *
+ * A tool that only routes a request — `lsp`, say — reads nothing else, so it
+ * declares this narrower face instead of a whole filesystem context.
+ */
+export interface RemoteNodeDeps {
   /** Registry of admitted nodes, by name. */
   readonly registry: NodeRegistry
   /** Live link for a node id, when one is attached. */
   readonly linkFor: (nodeId: string) => RemoteLink | undefined
+}
+
+/** Everything a remote filesystem tool reads from its owner. */
+export interface RemoteFsDeps extends RemoteNodeDeps {
   /**
    * Event owner for the `fs/observed` plane. Emitting here reaches the host's
    * `fs-observation-policy` listener, because a cordis emit is dispatched to the
@@ -89,7 +98,7 @@ export interface RemoteNode {
  * @returns the resolved node.
  * @throws HarnessError `node_unknown` or `node_offline`.
  */
-export function resolveRemoteNode(deps: RemoteFsDeps, name: string): RemoteNode {
+export function resolveRemoteNode(deps: RemoteNodeDeps, name: string): RemoteNode {
   const meta = deps.registry.findByName(name)
   if (meta === undefined) fail('node_unknown', `no node is registered as ${name}`)
   if (meta.status !== 'online') fail('node_offline', `node ${name} is offline`)

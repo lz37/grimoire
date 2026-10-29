@@ -26,7 +26,7 @@
  * Entries are sorted by node name and then by workspace name, which is the
  * order a model reads them in and the order planned roots are reported in.
  */
-import type { WorkspaceInfo } from './protocol.gen.js'
+import type { WorkspaceInfo } from '#src/protocol.gen'
 
 /** One workspace root as the mirror remembers it. */
 export interface WorkspaceCatalogEntry {

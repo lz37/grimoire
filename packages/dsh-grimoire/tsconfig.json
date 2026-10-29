@@ -5,7 +5,8 @@
     "noEmit": true,
     "declaration": false,
     "sourceMap": false,
-    "allowImportingTsExtensions": true
+    "allowImportingTsExtensions": true,
+    "resolveJsonModule": true
   },
   "include": ["src", "scripts", "test", "vitest.config.ts"]
 }

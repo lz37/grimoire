@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
-import { SigilError } from '../lib/errors.js'
-import type { RequestEvent } from '../lib/frame.js'
-import { PendingRequests, type CancelReason, type PendingOptions } from '../lib/pending.js'
+import { SigilError } from '#src/errors'
+import type { RequestEvent } from '#src/frame'
+import { PendingRequests, type CancelReason, type PendingOptions } from '#src/pending'
 
 function request(id: string, overrides: Partial<PendingOptions> = {}): PendingOptions {
   return { id, method: 'node.ping', deadlineMs: 1000, ...overrides }

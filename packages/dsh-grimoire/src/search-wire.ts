@@ -1,13 +1,13 @@
 /** Shared validation for the frozen search.glob/search.grep wire results. */
-import { SigilError } from './errors.js'
+import { SigilError } from '#src/errors'
 import {
   METHOD_SEARCH_GLOB,
   METHOD_SEARCH_GREP,
   type EntryKind,
   type SearchGlobResult,
   type SearchGrepResult,
-} from './protocol.gen.js'
-import { isWorkspaceName } from './res-path.js'
+} from '#src/protocol.gen'
+import { isWorkspaceName } from '#src/res-path'
 
 /** `data.reason` attached when a node answer is not the declared result shape. */
 export const REASON_INVALID_RESULT = 'invalid_result'

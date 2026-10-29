@@ -1,11 +1,14 @@
 //! The in-process workspace registry: what `workspace.*` answers, and the root
 //! a `fs.*` or `shell.run` call carrying a `workspace` argument resolves against.
 //!
-//! A workspace is a project directory plus the *names* of the LSP and MCP
-//! servers its configuration lists. Opening one reads two files and starts
-//! nothing: every service is reported `stopped`, and no `command`, `args` or
-//! `url` in the configuration is ever looked at beyond the name of the entry
-//! holding it. Service lifecycle belongs to a later slice.
+//! A workspace is a project directory plus the LSP and MCP servers its
+//! configuration lists. Opening one reads two files and starts nothing: every
+//! service is reported `stopped`, and no `command`, `args` or `url` becomes a
+//! process. A language server is started by the first operation that needs one,
+//! never by opening, and its live status is layered on top of this registry's
+//! record by whoever owns that lifecycle; each format lives in its own module —
+//! `lsp/` and `mcp.rs` — and this module owns only the registry, the name and
+//! root rules, and the file-reading helper they share.
 //!
 //! State is memory-only and lives as long as the process. A link that drops and
 //! comes back finds the same registry; a restarted weaved starts empty, so a
@@ -24,6 +27,9 @@
 //!   root and then resolved by the same `fs` code as an absolute one; symlinks
 //!   keep the semantics they already had, and `deny_roots` still applies.
 
+pub mod lsp;
+mod mcp;
+
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,13 +45,7 @@ use sigil_protocol::{
 use crate::fs::ensure_allowed;
 use crate::fs::path::{self, DenyRoots};
 
-/// LSP configuration file names, most specific first.
-///
-/// The hidden name wins when both exist; they are alternatives, never merged.
-pub const LSP_CONFIG_FILES: [&str; 2] = [".lsp.json", "lsp.json"];
-
-/// MCP configuration file names, most specific first.
-pub const MCP_CONFIG_FILES: [&str; 2] = [".mcp.json", "mcp.json"];
+pub use self::lsp::{LspRuntime, LspServer};
 
 /// `data.reason` for a configuration file whose shape this node cannot list.
 pub const REASON_CONFIG_INVALID: &str = "config_invalid";
@@ -74,19 +74,23 @@ struct Workspace {
     path: PathBuf,
     display: String,
     registration: u64,
-    lsp: Vec<WorkspaceService>,
+    /// Configured servers, with everything needed to start the one this slice
+    /// runs. Their wire status is `stopped` here: this registry starts nothing.
+    lsp: Vec<LspServer>,
     mcp: Vec<WorkspaceService>,
 }
 
 impl Workspace {
-    /// The wire shape. `status` is always `stopped` in this slice: opening reads
-    /// configuration names and starts nothing, so no workspace can be running.
+    /// The wire shape. `status` is always `stopped` here: opening reads
+    /// configuration and starts nothing, so this record cannot know that a
+    /// language server has been started since. The owner of that lifecycle layers
+    /// the live statuses over this answer.
     fn info(&self, name: &str) -> WorkspaceInfo {
         WorkspaceInfo {
             name: name.to_string(),
             path: self.display.clone(),
             status: WorkspaceStatus::Stopped,
-            lsp: self.lsp.clone(),
+            lsp: self.lsp.iter().map(LspServer::service).collect(),
             mcp: self.mcp.clone(),
         }
     }
@@ -215,6 +219,20 @@ impl Registry {
         let guard = self.read();
         let workspace = guard.get(name).ok_or_else(|| unknown(name, &guard))?;
         relative(name, &workspace.display, raw)
+    }
+
+    /// The canonical root of one workspace.
+    pub fn root(&self, name: &str) -> Result<PathBuf, ProtocolError> {
+        let guard = self.read();
+        let workspace = guard.get(name).ok_or_else(|| unknown(name, &guard))?;
+        Ok(workspace.path.clone())
+    }
+
+    /// The LSP servers one workspace configures, in name order.
+    pub fn lsp_servers(&self, name: &str) -> Result<Vec<LspServer>, ProtocolError> {
+        let guard = self.read();
+        let workspace = guard.get(name).ok_or_else(|| unknown(name, &guard))?;
+        Ok(workspace.lsp.clone())
     }
 
     /// The name of the deepest workspace whose root contains `candidate`.
@@ -453,6 +471,24 @@ fn relative(name: &str, root: &str, raw: &str) -> Result<PathBuf, ProtocolError>
     Ok(Path::new(root).join(nested))
 }
 
+/// The status of a workspace, given the live status of the services it lists.
+///
+/// A workspace is `degraded` when any service failed, `running` when at least one
+/// is running and none failed, and `stopped` otherwise. A server nobody started is
+/// not a failure: a configured but unused language server leaves the workspace stopped.
+pub fn aggregate(lsp: &[WorkspaceService], mcp: &[WorkspaceService]) -> WorkspaceStatus {
+    let statuses = lsp.iter().chain(mcp.iter()).map(|service| service.status);
+    let mut worst = WorkspaceStatus::Stopped;
+    for status in statuses {
+        match status {
+            WorkspaceStatus::Degraded => return WorkspaceStatus::Degraded,
+            WorkspaceStatus::Running => worst = WorkspaceStatus::Running,
+            WorkspaceStatus::Stopped => {}
+        }
+    }
+    worst
+}
+
 /// `ws_unknown`, naming the workspaces that do exist so a caller can recover
 /// without a second round trip.
 fn unknown(name: &str, workspaces: &BTreeMap<String, Workspace>) -> ProtocolError {
@@ -467,30 +503,27 @@ fn unknown(name: &str, workspaces: &BTreeMap<String, Workspace>) -> ProtocolErro
     }))
 }
 
-/// The service names one workspace's configuration lists.
+/// The services one workspace's configuration lists.
 #[derive(Debug, Default)]
 struct Services {
-    lsp: Vec<WorkspaceService>,
+    lsp: Vec<LspServer>,
     mcp: Vec<WorkspaceService>,
 }
 
 impl Services {
     /// Read both configuration files under `root`, most specific name first.
     ///
-    /// Only names are extracted. A file that does not parse or does not have the
-    /// shape below is `upstream_error`/`config_invalid`; nothing is started and
-    /// nothing is executed, so an unusable configuration is a report, not a side
-    /// effect.
+    /// Each format is parsed by the module that owns it. A file
+    /// that does not parse or does not have that format's shape is
+    /// `upstream_error`/`config_invalid`; nothing is started and nothing is
+    /// executed, so an unusable configuration is a report, not a side effect.
+    /// The pair is returned only when both files are usable: an error reaches
+    /// open or reload before either touches the registry.
     fn discover(root: &Path, deny: &DenyRoots) -> Result<Self, ProtocolError> {
-        let lsp = ConfigFile::find(root, &LSP_CONFIG_FILES, deny)?
-            .map(|config| lsp_services(&config))
-            .transpose()?
-            .unwrap_or_default();
-        let mcp = ConfigFile::find_exclusive(root, &MCP_CONFIG_FILES, deny)?
-            .map(|config| mcp_services(&config))
-            .transpose()?
-            .unwrap_or_default();
-        Ok(Self { lsp, mcp })
+        Ok(Self {
+            lsp: lsp::discover(root, deny)?,
+            mcp: mcp::discover(root, deny)?,
+        })
     }
 }
 
@@ -579,62 +612,6 @@ fn servers<'a>(
     })
 }
 
-/// LSP servers to list, excluding entries the configuration disables.
-fn lsp_services(config: &ConfigFile) -> Result<Vec<WorkspaceService>, ProtocolError> {
-    let Some(entries) = servers(config, "servers")? else {
-        return Ok(Vec::new());
-    };
-    let mut services = Vec::with_capacity(entries.len());
-    for (server, entry) in entries {
-        let entry = entry.as_object().ok_or_else(|| {
-            invalid(
-                &config.path,
-                format!("LSP server `{server}` must be an object"),
-            )
-        })?;
-        if let Some(disabled) = entry.get("disabled") {
-            let disabled = disabled.as_bool().ok_or_else(|| {
-                invalid(
-                    &config.path,
-                    format!("LSP server `{server}`: `disabled` must be a boolean"),
-                )
-            })?;
-            if disabled {
-                continue;
-            }
-        }
-        services.push(WorkspaceService {
-            server: server.clone(),
-            status: WorkspaceStatus::Stopped,
-        });
-    }
-    services.sort_by(|left, right| left.server.cmp(&right.server));
-    Ok(services)
-}
-
-/// MCP servers to list. MCP configuration has no per-entry switch: an entry that
-/// is present but not started is still worth naming, and `stopped` says so.
-fn mcp_services(config: &ConfigFile) -> Result<Vec<WorkspaceService>, ProtocolError> {
-    let Some(entries) = servers(config, "mcpServers")? else {
-        return Ok(Vec::new());
-    };
-    let mut services = Vec::with_capacity(entries.len());
-    for (server, entry) in entries {
-        entry.as_object().ok_or_else(|| {
-            invalid(
-                &config.path,
-                format!("MCP server `{server}` must be an object"),
-            )
-        })?;
-        services.push(WorkspaceService {
-            server: server.clone(),
-            status: WorkspaceStatus::Stopped,
-        });
-    }
-    services.sort_by(|left, right| left.server.cmp(&right.server));
-    Ok(services)
-}
-
 fn invalid(file: &Path, detail: impl Into<String>) -> ProtocolError {
     let file = path::display(file);
     let detail = detail.into();
@@ -702,6 +679,25 @@ mod tests {
 
     fn names(infos: &[WorkspaceInfo]) -> Vec<&str> {
         infos.iter().map(|info| info.name.as_str()).collect()
+    }
+
+    #[test]
+    fn a_failed_service_makes_a_running_workspace_degraded() {
+        let service = |server: &str, status| WorkspaceService {
+            server: server.to_string(),
+            status,
+        };
+        let running = service("healthy", WorkspaceStatus::Running);
+        let failed = service("failed", WorkspaceStatus::Degraded);
+        assert_eq!(
+            aggregate(&[running.clone(), failed.clone()], &[]),
+            WorkspaceStatus::Degraded
+        );
+        assert_eq!(
+            aggregate(&[failed, running], &[]),
+            WorkspaceStatus::Degraded,
+            "degraded dominates running in either configuration order"
+        );
     }
 
     #[test]

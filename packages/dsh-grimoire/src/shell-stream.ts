@@ -20,7 +20,7 @@
  * the node's own frozen `shell.run` result, which already carries the final tails
  * and their `*_lost` flags. Rendering both would double-count the same bytes.
  */
-import type { RequestEvent } from './frame.js'
+import type { RequestEvent } from '#src/frame'
 
 /** Largest tail kept per stream, in UTF-8 bytes. */
 export const SHELL_STREAM_TAIL_BYTES = 1024 * 1024

@@ -34,11 +34,11 @@
  * node, then workspace, then path, so two identical scopes always produce the
  * same plan.
  */
-import { SigilError } from './errors.js'
-import { FS_FORM_ABS, FS_FORM_WS, RES_FS_ROOT, parseFsSearchPath } from './fs-path.js'
-import { isNameGlob, isWorkspaceName, nodeNameMatcher } from './res-path.js'
-import type { NodeRegistry } from './registry.js'
-import type { WorkspaceCatalog } from './workspace-catalog.js'
+import { SigilError } from '#src/errors'
+import { FS_FORM_ABS, FS_FORM_WS, RES_FS_ROOT, parseFsSearchPath } from '#src/fs-path'
+import { isNameGlob, isWorkspaceName, nodeNameMatcher } from '#src/res-path'
+import type { NodeRegistry } from '#src/registry'
+import type { WorkspaceCatalog } from '#src/workspace-catalog'
 
 /** Machine budget for one `res search` call. */
 export interface SearchScopeConfig {

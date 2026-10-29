@@ -8,8 +8,8 @@
  */
 import { sign } from 'node:crypto'
 import { afterEach, describe, expect, it } from 'vitest'
-import { parseTrustedKeys, type TrustedKey } from '../lib/auth.js'
-import { MAX_IN_FLIGHT_REQUESTS } from '../lib/link.js'
+import { parseTrustedKeys, type TrustedKey } from '#src/auth'
+import { MAX_IN_FLIGHT_REQUESTS } from '#src/link'
 import {
   CLOSE_NAME_CONFLICT,
   CLOSE_REPLACED,
@@ -19,8 +19,8 @@ import {
   METHOD_NODE_PING,
   METHOD_SHELL_RUN,
   type Request as NodeRequest,
-} from '../lib/protocol.gen.js'
-import type { HeartbeatBudget } from '../lib/link.js'
+} from '#src/protocol.gen'
+import type { HeartbeatBudget } from '#src/link'
 import {
   connectFakeNode,
   keypair,

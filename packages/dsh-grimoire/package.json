@@ -10,6 +10,12 @@
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
+  "imports": {
+    "#src/*": {
+      "types": "./src/*.ts",
+      "default": "./lib/*.js"
+    }
+  },
   "exports": {
     ".": {
       "types": "./lib/index.d.ts",

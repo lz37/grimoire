@@ -13,10 +13,11 @@ use crate::frame::{
 use crate::keys::ED25519_PREFIX;
 use crate::node::{NODE_NAME_REGEX, NodeStatus};
 use crate::rpc::{
-    EntryKind, MAX_SEARCH_RESULTS, METHOD_FS_EDIT, METHOD_FS_READ, METHOD_FS_STAT, METHOD_FS_WRITE,
-    METHOD_NODE_PING, METHOD_SEARCH_GLOB, METHOD_SEARCH_GREP, METHOD_SHELL_RUN,
-    METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, METHOD_WORKSPACE_RELOAD,
-    METHOD_WORKSPACE_STATUS, ReadResolution, ShellKind, WorkspaceStatus, WriteOperation,
+    EntryKind, FormatStatus, MAX_SEARCH_RESULTS, METHOD_FS_EDIT, METHOD_FS_READ, METHOD_FS_STAT,
+    METHOD_FS_WRITE, METHOD_LSP_DIAGNOSTICS, METHOD_NODE_PING, METHOD_SEARCH_GLOB,
+    METHOD_SEARCH_GREP, METHOD_SHELL_RUN, METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST,
+    METHOD_WORKSPACE_OPEN, METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS, ReadResolution,
+    ShellKind, WorkspaceStatus, WriteOperation,
 };
 use crate::version::{
     CLOSE_BAD_FRAME, CLOSE_NAME_CONFLICT, CLOSE_OVERLOADED, CLOSE_REPLACED, CLOSE_SHUTDOWN,
@@ -190,6 +191,7 @@ pub fn model() -> Model {
             text_constant("METHOD_WORKSPACE_LIST", METHOD_WORKSPACE_LIST),
             text_constant("METHOD_SEARCH_GLOB", METHOD_SEARCH_GLOB),
             text_constant("METHOD_SEARCH_GREP", METHOD_SEARCH_GREP),
+            text_constant("METHOD_LSP_DIAGNOSTICS", METHOD_LSP_DIAGNOSTICS),
             TsConst {
                 name: "MAX_SEARCH_RESULTS",
                 doc: Some("Most results one `search.*` call may return."),
@@ -481,6 +483,39 @@ pub fn model() -> Model {
                         optional("workspace", TsType::String),
                         "Workspace name `path` is relative to; absent keeps `path` absolute.",
                     ),
+                    documented(
+                        optional("format", TsType::Boolean),
+                        "Ask the workspace formatter to format the new bytes; absent means never.",
+                    ),
+                ],
+            },
+            TsObject {
+                name: "LspSync",
+                doc: Some("One server a written or edited version was queued for."),
+                fields: vec![
+                    documented(
+                        required("server", TsType::String),
+                        "Language server the version was queued for.",
+                    ),
+                    documented(
+                        required("version", TsType::Number),
+                        "Document version the server will see.",
+                    ),
+                ],
+            },
+            TsObject {
+                name: "LspFormat",
+                doc: Some("One formatting pass a write or edit performed."),
+                fields: vec![
+                    documented(
+                        required("server", TsType::String),
+                        "Language server that performed or failed the pass.",
+                    ),
+                    required("status", TsType::Ref("FormatStatus")),
+                    documented(
+                        optional("error", TsType::Ref("ProtocolError")),
+                        "Why the pass failed; set only for a failed status.",
+                    ),
                 ],
             },
             TsObject {
@@ -497,10 +532,21 @@ pub fn model() -> Model {
                         required("before", TsType::Nullable(Box::new(TsType::String))),
                         "Previous contents; null when the write created the file.",
                     ),
-                    required("after", TsType::String),
+                    documented(
+                        required("after", TsType::String),
+                        "Final contents, including the formatter's result.",
+                    ),
                     documented(
                         optional("workspace", TsType::String),
                         "Workspace the node associated with this path, when any.",
+                    ),
+                    documented(
+                        optional("lsp", TsType::Array(Box::new(TsType::Ref("LspSync")))),
+                        "Receipts for the language servers this new version is queued for.",
+                    ),
+                    documented(
+                        optional("format", TsType::Ref("LspFormat")),
+                        "The formatting pass this write asked for, when a server could perform one.",
                     ),
                 ],
             },
@@ -516,6 +562,10 @@ pub fn model() -> Model {
                     documented(
                         optional("workspace", TsType::String),
                         "Workspace name `path` is relative to; absent keeps `path` absolute.",
+                    ),
+                    documented(
+                        optional("format", TsType::Boolean),
+                        "Ask the workspace formatter to format the edited file; absent means never.",
                     ),
                 ],
             },
@@ -535,11 +585,19 @@ pub fn model() -> Model {
                     ),
                     documented(
                         required("after", TsType::String),
-                        "Whole file after the edit.",
+                        "Final contents, including the formatter's result.",
                     ),
                     documented(
                         optional("workspace", TsType::String),
                         "Workspace the node associated with this path, when any.",
+                    ),
+                    documented(
+                        optional("lsp", TsType::Array(Box::new(TsType::Ref("LspSync")))),
+                        "Receipts for the language servers this new version is queued for.",
+                    ),
+                    documented(
+                        optional("format", TsType::Ref("LspFormat")),
+                        "The formatting pass this edit asked for, when a server could perform one.",
                     ),
                 ],
             },
@@ -789,6 +847,72 @@ pub fn model() -> Model {
                     ),
                 ],
             },
+            TsObject {
+                name: "LspDiagnosticsParams",
+                doc: Some("`lsp.diagnostics` parameters."),
+                fields: vec![
+                    documented(
+                        required("path", TsType::String),
+                        "Target-native absolute path, or one relative to `workspace`.",
+                    ),
+                    documented(
+                        optional("workspace", TsType::String),
+                        "Workspace name `path` is relative to; absent keeps `path` absolute.",
+                    ),
+                    documented(
+                        optional("server", TsType::String),
+                        "Server to wait on; absent means every server tracking this path.",
+                    ),
+                    documented(
+                        optional("version", TsType::Number),
+                        "Document version to wait for; absent means the newest one.",
+                    ),
+                    documented(
+                        optional("wait_ms", TsType::Number),
+                        "Budget to wait for a publish, not the RPC deadline.",
+                    ),
+                ],
+            },
+            TsObject {
+                name: "LspServerDiagnostics",
+                doc: Some("One server's answer for the requested version."),
+                fields: vec![
+                    required("server", TsType::String),
+                    documented(
+                        required("diagnostics", TsType::Array(Box::new(TsType::Unknown))),
+                        "`publishDiagnostics` objects exactly as this server sent them.",
+                    ),
+                    documented(
+                        optional("error", TsType::Ref("ProtocolError")),
+                        "Set when this server had nothing to report for the version.",
+                    ),
+                ],
+            },
+            TsObject {
+                name: "LspDiagnosticsResult",
+                doc: Some("`lsp.diagnostics` result."),
+                fields: vec![
+                    documented(
+                        required("workspace", TsType::String),
+                        "Workspace name the diagnostics belong to.",
+                    ),
+                    documented(
+                        required("path", TsType::String),
+                        "Canonical target-native absolute path.",
+                    ),
+                    documented(
+                        required("version", TsType::Number),
+                        "Document version every entry describes.",
+                    ),
+                    documented(
+                        required(
+                            "servers",
+                            TsType::Array(Box::new(TsType::Ref("LspServerDiagnostics"))),
+                        ),
+                        "One answer per matching server, in declared order.",
+                    ),
+                ],
+            },
         ],
         unions: vec![
             TsUnion {
@@ -829,6 +953,14 @@ pub fn model() -> Model {
                 members: WriteOperation::ALL
                     .iter()
                     .map(|operation| UnionMember::Literal(operation.as_str()))
+                    .collect(),
+            },
+            TsUnion {
+                name: "FormatStatus",
+                doc: Some("What one formatting pass did to the written bytes."),
+                members: FormatStatus::ALL
+                    .iter()
+                    .map(|status| UnionMember::Literal(status.as_str()))
                     .collect(),
             },
             TsUnion {
@@ -1078,11 +1210,13 @@ mod tests {
     use crate::node::{NodeMeta, NodeStatus};
     use crate::nonce::{AuthSignature, NONCE_BYTES, Nonce, SIGNATURE_BYTES};
     use crate::rpc::{
-        EntryKind, FsEditParams, FsEditResult, FsReadLine, FsReadParams, FsReadResult,
-        FsStatParams, FsStatResult, FsWriteParams, FsWriteResult, Precondition, SearchGlobParams,
-        SearchGlobResult, SearchGrepParams, SearchGrepResult, SearchLineMatch, SearchPathMatch,
-        ShellRunParams, ShellRunResult, WorkspaceInfo, WorkspaceListResult, WorkspaceNameParams,
-        WorkspaceOpenParams, WorkspaceService, WorkspaceStatus,
+        EntryKind, FormatStatus, FsEditParams, FsEditResult, FsReadLine, FsReadParams,
+        FsReadResult, FsStatParams, FsStatResult, FsWriteParams, FsWriteResult,
+        LspDiagnosticsParams, LspDiagnosticsResult, LspFormat, LspServerDiagnostics, LspSync,
+        Precondition, SearchGlobParams, SearchGlobResult, SearchGrepParams, SearchGrepResult,
+        SearchLineMatch, SearchPathMatch, ShellRunParams, ShellRunResult, WorkspaceInfo,
+        WorkspaceListResult, WorkspaceNameParams, WorkspaceOpenParams, WorkspaceService,
+        WorkspaceStatus,
     };
     use crate::version::{
         CLOSE_BAD_FRAME, CLOSE_NAME_CONFLICT, CLOSE_OVERLOADED, CLOSE_REPLACED, CLOSE_SHUTDOWN,
@@ -1306,6 +1440,7 @@ mod tests {
                         version: "v1".to_string(),
                     }),
                     workspace: None,
+                    format: Some(true),
                 }),
             ),
             (
@@ -1317,6 +1452,21 @@ mod tests {
                     before: Some("hi\n".to_string()),
                     after: "hello\n".to_string(),
                     workspace: None,
+                    lsp: vec![
+                        LspSync {
+                            server: "rust-analyzer".to_string(),
+                            version: 2,
+                        },
+                        LspSync {
+                            server: "typescript-language-server".to_string(),
+                            version: 2,
+                        },
+                    ],
+                    format: Some(LspFormat {
+                        server: "rust-analyzer".to_string(),
+                        status: FormatStatus::Formatted,
+                        error: None,
+                    }),
                 }),
             ),
             (
@@ -1328,6 +1478,7 @@ mod tests {
                     replace_all: false,
                     precondition: None,
                     workspace: None,
+                    format: Some(true),
                 }),
             ),
             (
@@ -1339,6 +1490,15 @@ mod tests {
                     before: "42".to_string(),
                     after: "43".to_string(),
                     workspace: None,
+                    lsp: Vec::new(),
+                    format: Some(LspFormat {
+                        server: "rust-analyzer".to_string(),
+                        status: FormatStatus::Failed,
+                        error: Some(ProtocolError::upstream(
+                            "lsp_format_failed",
+                            "the formatter answered an error",
+                        )),
+                    }),
                 }),
             ),
             (
@@ -1447,6 +1607,78 @@ mod tests {
                     }],
                     truncated: true,
                     workspace: None,
+                }),
+            ),
+            (
+                "LspSync",
+                to_json(LspSync {
+                    server: "rust-analyzer".to_string(),
+                    version: 2,
+                }),
+            ),
+            (
+                "LspFormat",
+                to_json(LspFormat {
+                    server: "rust-analyzer".to_string(),
+                    status: FormatStatus::Unchanged,
+                    error: None,
+                }),
+            ),
+            (
+                "LspDiagnosticsParams",
+                to_json(LspDiagnosticsParams {
+                    path: "src/a.rs".to_string(),
+                    workspace: Some("proj".to_string()),
+                    server: Some("rust-analyzer".to_string()),
+                    version: Some(2),
+                    wait_ms: Some(2_000),
+                }),
+            ),
+            (
+                "LspServerDiagnostics",
+                to_json(LspServerDiagnostics {
+                    server: "rust-analyzer".to_string(),
+                    diagnostics: vec![serde_json::json!({
+                        "range": {
+                            "start": { "line": 4, "character": 8 },
+                            "end": { "line": 4, "character": 12 },
+                        },
+                        "severity": 1,
+                        "source": "rust-analyzer",
+                        "message": "mismatched types",
+                    })],
+                    error: None,
+                }),
+            ),
+            (
+                "LspDiagnosticsResult",
+                to_json(LspDiagnosticsResult {
+                    workspace: "proj".to_string(),
+                    path: "/home/dev/proj/src/a.rs".to_string(),
+                    version: 2,
+                    servers: vec![
+                        LspServerDiagnostics {
+                            server: "rust-analyzer".to_string(),
+                            diagnostics: vec![serde_json::json!({
+                                "range": {
+                                    "start": { "line": 4, "character": 8 },
+                                    "end": { "line": 4, "character": 12 },
+                                },
+                                "severity": 1,
+                                "source": "rust-analyzer",
+                                "message": "mismatched types",
+                            })],
+                            error: None,
+                        },
+                        LspServerDiagnostics {
+                            server: "typescript-language-server".to_string(),
+                            diagnostics: Vec::new(),
+                            error: Some(ProtocolError::new(
+                                ErrorCode::LspUnavailable,
+                                "server exited",
+                            )),
+                        },
+                    ],
                 }),
             ),
         ]

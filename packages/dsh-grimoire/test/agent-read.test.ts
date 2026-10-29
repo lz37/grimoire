@@ -1,7 +1,7 @@
 /**
  * Where the remote tool surface lives: one registration per Agent scope, over
- * the host's global `read`, `write`, `edit`, `bash`, `pwsh`, `glob`, and `grep`,
- * with everything else left exactly as composed.
+ * the host's global `read`, `write`, `edit`, `lsp`, `bash`, `pwsh`, `glob`, and
+ * `grep`, with everything else left exactly as composed.
  *
  * These tests drive the plugin's real `apply` against a registry stand-in that
  * follows dsh's layer rules (own registrations shadow inherited ones; a
@@ -10,13 +10,13 @@
  * live when it loads — plus the fail-closed case where the scoped registration
  * is refused, and both revocations: `agent/disposed` and plugin unload.
  *
- * The surface is one lifecycle, not seven: the same installer denies whatever
+ * The surface is one lifecycle, not eight: the same installer denies whatever
  * the deployment composed and registers the whole remote set, so an agent either
  * gets remote read, shell, and search together or keeps none of them.
  */
 import { afterEach, describe, expect, it } from 'vitest'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
-import type { Request } from '../lib/protocol.gen.js'
+import type { Request } from '#src/protocol.gen'
 import { connectFakeNode, keypair, type FakeNode } from './support/harness.js'
 import { startPlugin, type PluginHost } from './support/plugin.js'
 
@@ -28,7 +28,7 @@ const nodes: FakeNode[] = []
 const EXEC = { signal: new AbortController().signal } as unknown as ToolRunContext
 
 /** The names one agent scope registers remotely, in registry order. */
-const REMOTE_TOOLS = ['bash', 'edit', 'glob', 'grep', 'pwsh', 'read', 'write']
+const REMOTE_TOOLS = ['bash', 'edit', 'glob', 'grep', 'lsp', 'pwsh', 'read', 'write']
 
 /** A host-composed tool double: the stand-in for dsh's local `read` and friends. */
 function hostTool(name: string, calls: string[]): ToolDefinition {

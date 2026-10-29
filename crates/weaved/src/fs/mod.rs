@@ -34,7 +34,6 @@ use sigil_protocol::{
     ReadResolution,
 };
 
-pub use self::mutate::{edit, write};
 pub use self::path::DenyRoots;
 use self::read::WindowRequest;
 use self::selector::{Selector, Window};

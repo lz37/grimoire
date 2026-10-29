@@ -57,7 +57,7 @@ Registers an absolute directory as a workspace. The address is the root itself, 
 
 `name` is optional: without it the node derives one from the directory name. Supply it when two roots would collide or when you want a stable address.
 
-Opening reads `.lsp.json` and `.mcp.json` and nothing more: it starts no language server and no MCP server, so services are reported as `stopped`. There is no LSP or MCP tool to call either way.
+Opening reads the workspace's own `.lsp.json`/`.mcp.json`, and nothing more: it starts no language server and no MCP server, so services are reported as `stopped`. A workspace with no configuration file therefore lists no language servers — there is no built-in table. A later successful matching `write`/`edit` or explicit `lsp diagnostics` call can lazily start language servers; see `res://docs/lsp`. MCP lifecycle operations are not implemented.
 
 The result repeats the descriptor plus a `start_hint` reminding you of exactly that. Deadline is 60 seconds; `open` canonicalizes the root on the node.
 
@@ -81,7 +81,7 @@ Use it after `open` or `reload` when you want the node's current answer rather t
 { "action": "reload", "path": "res://ws/alpha/web" }
 ```
 
-Re-reads `.lsp.json` and `.mcp.json` for that root. Like `open`, it starts nothing. Use it after you edit either file.
+Re-reads `.lsp.json` and `.mcp.json` for that root. Nothing is merged in from elsewhere: the LSP entry list is exactly what the selected configuration file writes. A valid reload starts nothing immediately: it stops running language servers after parsing the new configuration, and the next matching operation starts them lazily. An invalid reload keeps the old configuration and processes.
 
 ## close
 
@@ -89,7 +89,7 @@ Re-reads `.lsp.json` and `.mcp.json` for that root. Like `open`, it starts nothi
 { "action": "close", "path": "res://ws/alpha/web" }
 ```
 
-Removes the workspace from the node's registry. Files are untouched; only the name and its service configuration stop being addressable. Opening the same root again recreates it.
+Removes the workspace from the node's registry and stops its language servers. Files are untouched; only the name and its service configuration stop being addressable. Opening the same root again recreates it.
 
 `close` and `reload` take exactly one workspace. Wildcards, a trailing `/status`, and a bare `res://ws/<node>` are all `path_invalid`.
 

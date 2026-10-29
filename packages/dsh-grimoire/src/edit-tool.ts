@@ -24,16 +24,38 @@
  * last read and fails an unread file with `FS_NOT_OBSERVED`, which is why the
  * node — not this tool — performs the comparison that makes a stale edit fail
  * instead of clobbering a change the model never saw.
+ *
+ * A successful answer may also carry the associated workspace and an `lsp`
+ * receipt. When both are present the call asks each of those servers about
+ * exactly the version the node queued: an answer that arrives inside the short
+ * inline budget is appended to this result, and a slower one is delivered to the
+ * same agent as a later message. Neither channel delays, changes, or fails this
+ * result.
  */
 import { FsVersion } from '@deepseek-ai/dsh-fs'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
-import { fail, isSigilError } from './errors.js'
-import { editFailure } from './fs-errors.js'
-import { parseFsPath } from './fs-path.js'
-import { computeHunkDiffs, diffsFromMeta, formatEditOutput } from './fs-present.js'
-import { remoteTarget, resolveRemoteNode, type RemoteFsDeps } from './fs-remote.js'
-import { METHOD_FS_EDIT, type FsEditParams } from './protocol.gen.js'
+import { fail, isSigilError } from '#src/errors'
+import { hintAfterMutation } from '#src/arcanist/lsp-hints'
+import { editFailure } from '#src/fs-errors'
+import { parseFsPath } from '#src/fs-path'
+import {
+  computeHunkDiffs,
+  diffsFromMeta,
+  formatEditOutput,
+  withDiagnostics,
+  withFormatting,
+} from '#src/fs-present'
+import { remoteTarget, resolveRemoteNode } from '#src/fs-remote'
+import { mutationDiagnostics, type RemoteMutationDeps } from '#src/lsp-scheduler'
+import {
+  formattingNotice,
+  narrowLspFormat,
+  narrowLspReceipts,
+  type LspFormatReport,
+  type LspSyncReceipt,
+} from '#src/lsp-tool'
+import { METHOD_FS_EDIT, type FsEditParams } from '#src/protocol.gen'
 
 /** Model-visible tool name; it replaces the native `edit` in every agent scope. */
 export const EDIT_TOOL_NAME = 'edit'
@@ -56,10 +78,17 @@ interface WireEditOutcome {
   readonly replacements: number
   readonly before: string
   readonly after: string
+  /** Workspace the node associated with the path, when any. */
+  readonly workspace?: string
+  /** One receipt per server the node already queued this edit for. */
+  readonly lsp?: LspSyncReceipt[]
+  /** The formatting pass the node performed on these bytes, when it ran one. */
+  readonly format?: LspFormatReport
 }
 
 /**
- * The result value this tool declares: the native three fields only.
+ * The result value this tool declares: the native three fields, plus the
+ * diagnostics that arrived in time.
  *
  * The wire also answers with the produced version and the replacement count.
  * The version is an observation for the policy plane, and the count is already
@@ -69,6 +98,10 @@ interface EditValue {
   readonly path: string
   readonly before: string
   readonly after: string
+  /** The formatting pass, when format-on-write ran one. */
+  readonly format?: string
+  /** Language-server findings for exactly this version, when they arrived in time. */
+  readonly diagnostics?: string
 }
 
 /**
@@ -86,7 +119,10 @@ function editResult(raw: unknown, node: string): WireEditOutcome {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     malformed('a non-object result')
   }
-  const { path, version, replacements, before, after } = raw as Record<string, unknown>
+  const { path, version, replacements, before, after, workspace, lsp, format } = raw as Record<
+    string,
+    unknown
+  >
   if (typeof path !== 'string' || path.length === 0) malformed('no path')
   if (typeof version !== 'string' || version.length === 0) malformed('no version')
   if (typeof replacements !== 'number' || !Number.isSafeInteger(replacements) || replacements < 1) {
@@ -94,14 +130,26 @@ function editResult(raw: unknown, node: string): WireEditOutcome {
   }
   if (typeof before !== 'string') malformed('no before')
   if (typeof after !== 'string') malformed('no after')
-  return { path, version, replacements, before, after }
+  const receipts = narrowLspReceipts(lsp)
+  const formatting = narrowLspFormat(format)
+  return {
+    path,
+    version,
+    replacements,
+    before,
+    after,
+    // A malformed or absent association is "no receipt"; the edit itself stands.
+    ...(typeof workspace === 'string' && workspace.length > 0 ? { workspace } : {}),
+    ...(receipts.length === 0 ? {} : { lsp: receipts }),
+    ...(formatting === undefined ? {} : { format: formatting }),
+  }
 }
 
 /**
  * Build the `edit` tool definition.
  * @param deps - registry, live links, and the event owner for `fs/observed`.
  */
-export function createEditTool(deps: RemoteFsDeps): ToolDefinition {
+export function createEditTool(deps: RemoteMutationDeps): ToolDefinition {
   return defineTool({
     name: EDIT_TOOL_NAME,
     description:
@@ -147,12 +195,29 @@ export function createEditTool(deps: RemoteFsDeps): ToolDefinition {
           after: {
             type: 'string',
             required: true,
-            description: 'Whole file content after the edit.',
+            description:
+              "Whole file content after the edit. When format-on-write ran, this is the formatter's result.",
+          },
+          format: {
+            type: 'string',
+            description:
+              'What format-on-write did to the saved bytes, when the workspace configured a formatter for this file. Absent means formatting is off for this deployment or no server advertised one; a failed pass leaves the file exactly as written.',
+          },
+          diagnostics: {
+            type: 'string',
+            description:
+              'Language-server findings about exactly the version this edit produced, when every server that was asked answered within 500 ms. A slower server sends its findings as a separate follow-up message instead; absent means no server answered in time or none tracks the file.',
           },
         },
       },
       render: (args, value) => [
-        { type: 'text', text: formatEditOutput(value.path, args.replace_all ?? false) },
+        {
+          type: 'text',
+          text: withDiagnostics(
+            withFormatting(formatEditOutput(value.path, args.replace_all ?? false), value.format),
+            value.diagnostics,
+          ),
+        },
       ],
       presentationMeta: (_args, value): JsonValue => ({
         path: value.path,
@@ -186,6 +251,7 @@ export function createEditTool(deps: RemoteFsDeps): ToolDefinition {
           ? {}
           : { precondition: { kind: 'version', version: String(guard.version) } }),
         ...(parsed.target.workspace === undefined ? {} : { workspace: parsed.target.workspace }),
+        ...(deps.formatOnWrite === true ? { format: true } : {}),
       }
       let answer: unknown
       try {
@@ -207,7 +273,38 @@ export function createEditTool(deps: RemoteFsDeps): ToolDefinition {
         { kind: 'present', version: FsVersion(outcome.version) },
         exec,
       )
-      return { path: outcome.path, before: outcome.before, after: outcome.after }
+      // Same detached hint as `write`: write and edit share one mutation category,
+      // so this pair never doubles the message for one open generation.
+      hintAfterMutation({
+        hints: deps.lspHints,
+        agentId: exec.agent === undefined ? undefined : String(exec.agent.id),
+        node: node.name,
+        nodeId: node.nodeId,
+        link: node.link,
+        workspace: parsed.target.workspace ?? outcome.workspace,
+        resultPath: outcome.path,
+      })
+      // Same receipt contract as `write`: when the node queued this exact
+      // document version for a server and named the workspace, ask that server
+      // about it. Answers inside the inline budget ride along with this result;
+      // the rest reach the same agent as later messages.
+      const diagnostics = await mutationDiagnostics(deps, exec, {
+        link: node.link,
+        node: node.name,
+        filePath: target.displayPath,
+        ...(parsed.target.workspace === undefined ? {} : { workspace: parsed.target.workspace }),
+        requestPath: parsed.target.path,
+        resultPath: outcome.path,
+        ...(outcome.workspace === undefined ? {} : { associated: outcome.workspace }),
+        ...(outcome.lsp === undefined ? {} : { receipts: outcome.lsp }),
+      })
+      return {
+        path: outcome.path,
+        before: outcome.before,
+        after: outcome.after,
+        ...(outcome.format === undefined ? {} : { format: formattingNotice(outcome.format) }),
+        ...(diagnostics === undefined ? {} : { diagnostics }),
+      }
     },
     presentCall(args) {
       return {

@@ -43,9 +43,21 @@ function isRuntimeSource(entry: Dirent): boolean {
 
 const sources = await readdir(SRC_DIRECTORY, { recursive: true, withFileTypes: true })
 
+/**
+ * The one module that must be bundled rather than transpiled alone.
+ *
+ * Arcanist's preset table is JSON imported with `with { type: 'json' }`. The
+ * per-file pass keeps imports as written, so a JSON import would need the asset
+ * next to the emitted module; bundling this single entry lets esbuild's JSON loader
+ * inline the table, exactly like the Markdown macro does for `res://docs`, and the
+ * emitted plugin reads no data file at runtime.
+ */
+const BUNDLED_SOURCE = path.join('src', 'arcanist', 'defaults-content.ts')
+
 const entryPoints: string[] = sources
   .filter(isRuntimeSource)
   .map((entry) => path.relative(PACKAGE_ROOT, path.join(entry.parentPath, entry.name)))
+  .filter((entry) => entry !== BUNDLED_SOURCE)
   .sort()
 
 if (entryPoints.length === 0) {
@@ -68,3 +80,14 @@ const options: BuildOptions = {
 }
 
 await build(options)
+
+// The bundled data module keeps its `src/...` path under `lib/`, so its importers
+// see the same layout the per-file pass produces.
+await build({
+  ...options,
+  entryPoints: [BUNDLED_SOURCE],
+  outfile: path.join(OUT_DIRECTORY, 'arcanist', 'defaults-content.js'),
+  outdir: undefined,
+  outbase: undefined,
+  bundle: true,
+})

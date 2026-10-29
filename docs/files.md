@@ -61,7 +61,7 @@ A selector applies only when no file has that whole literal name, so a real `not
 
 Creates or fully replaces the file, byte for byte, with no line-ending conversion and no trailing-newline guessing. Prefer writing complete files; use `edit` for a targeted change.
 
-Result: `path`, `operation` (`create` or `update`), `before` (previous content, or `null` when created), `after`. The `before` copy is what lets you undo deliberately.
+Result: `path`, `operation` (`create` or `update`), `before` (previous content, or `null` when created), `after`. The `before` copy is what lets you undo deliberately. When the deployment enables format-on-write, `after` is the formatter's final content and the result also carries a `Formatting:` line saying what that pass did; see `res://docs/lsp`.
 
 ## edit
 
@@ -84,7 +84,9 @@ Result: `path`, `operation` (`create` or `update`), `before` (previous content, 
 
 `old_string` must match exactly once unless `replace_all` is true. Matching is byte-exact, so line endings and indentation must match what you read. `new_string` may be empty to delete the match.
 
-Result: `path`, `before`, `after` (whole file each time).
+Result: `path`, `before`, `after` (whole file each time). With format-on-write enabled, `after` is the formatted final content and a `Formatting:` line reports the pass.
+
+Successful writes and edits in an open workspace can queue diagnostics from every matching language server. Findings that arrive within 500 ms are included in the file result; slower findings are appended to the modifying Agent later. See `res://docs/lsp`.
 
 ## Guarded operations
 

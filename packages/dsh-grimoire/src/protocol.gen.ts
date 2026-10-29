@@ -52,6 +52,8 @@ export const METHOD_SEARCH_GLOB = "search.glob" as const;
 
 export const METHOD_SEARCH_GREP = "search.grep" as const;
 
+export const METHOD_LSP_DIAGNOSTICS = "lsp.diagnostics" as const;
+
 /** Most results one `search.*` call may return. */
 export const MAX_SEARCH_RESULTS = 1000;
 
@@ -286,6 +288,25 @@ export interface FsWriteParams {
   precondition?: Precondition;
   /** Workspace name `path` is relative to; absent keeps `path` absolute. */
   workspace?: string;
+  /** Ask the workspace formatter to format the new bytes; absent means never. */
+  format?: boolean;
+}
+
+/** One server a written or edited version was queued for. */
+export interface LspSync {
+  /** Language server the version was queued for. */
+  server: string;
+  /** Document version the server will see. */
+  version: number;
+}
+
+/** One formatting pass a write or edit performed. */
+export interface LspFormat {
+  /** Language server that performed or failed the pass. */
+  server: string;
+  status: FormatStatus;
+  /** Why the pass failed; set only for a failed status. */
+  error?: ProtocolError;
 }
 
 /** `fs.write` result. */
@@ -296,9 +317,14 @@ export interface FsWriteResult {
   version: string;
   /** Previous contents; null when the write created the file. */
   before: string | null;
+  /** Final contents, including the formatter's result. */
   after: string;
   /** Workspace the node associated with this path, when any. */
   workspace?: string;
+  /** Receipts for the language servers this new version is queued for. */
+  lsp?: Array<LspSync>;
+  /** The formatting pass this write asked for, when a server could perform one. */
+  format?: LspFormat;
 }
 
 /** `fs.edit` parameters. The whole file is read, edited and written back. */
@@ -310,6 +336,8 @@ export interface FsEditParams {
   precondition?: Precondition;
   /** Workspace name `path` is relative to; absent keeps `path` absolute. */
   workspace?: string;
+  /** Ask the workspace formatter to format the edited file; absent means never. */
+  format?: boolean;
 }
 
 /** `fs.edit` result. */
@@ -320,10 +348,14 @@ export interface FsEditResult {
   replacements: number;
   /** Whole file before the edit. */
   before: string;
-  /** Whole file after the edit. */
+  /** Final contents, including the formatter's result. */
   after: string;
   /** Workspace the node associated with this path, when any. */
   workspace?: string;
+  /** Receipts for the language servers this new version is queued for. */
+  lsp?: Array<LspSync>;
+  /** The formatting pass this edit asked for, when a server could perform one. */
+  format?: LspFormat;
 }
 
 /** `shell.run` parameters. `workdir` is a required target-native directory. */
@@ -456,6 +488,41 @@ export interface SearchGrepResult {
   workspace?: string;
 }
 
+/** `lsp.diagnostics` parameters. */
+export interface LspDiagnosticsParams {
+  /** Target-native absolute path, or one relative to `workspace`. */
+  path: string;
+  /** Workspace name `path` is relative to; absent keeps `path` absolute. */
+  workspace?: string;
+  /** Server to wait on; absent means every server tracking this path. */
+  server?: string;
+  /** Document version to wait for; absent means the newest one. */
+  version?: number;
+  /** Budget to wait for a publish, not the RPC deadline. */
+  wait_ms?: number;
+}
+
+/** One server's answer for the requested version. */
+export interface LspServerDiagnostics {
+  server: string;
+  /** `publishDiagnostics` objects exactly as this server sent them. */
+  diagnostics: Array<unknown>;
+  /** Set when this server had nothing to report for the version. */
+  error?: ProtocolError;
+}
+
+/** `lsp.diagnostics` result. */
+export interface LspDiagnosticsResult {
+  /** Workspace name the diagnostics belong to. */
+  workspace: string;
+  /** Canonical target-native absolute path. */
+  path: string;
+  /** Document version every entry describes. */
+  version: number;
+  /** One answer per matching server, in declared order. */
+  servers: Array<LspServerDiagnostics>;
+}
+
 /** Stable error identifier; codes are never reused. */
 export type ErrorCode =
   | "node_unknown"
@@ -507,6 +574,12 @@ export type ReadResolution =
 export type WriteOperation =
   | "created"
   | "updated";
+
+/** What one formatting pass did to the written bytes. */
+export type FormatStatus =
+  | "formatted"
+  | "unchanged"
+  | "failed";
 
 /** Shells a node can run a command in. */
 export type ShellKind =

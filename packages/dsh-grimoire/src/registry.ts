@@ -23,8 +23,8 @@
  * rewrite its `last_seen` when its own socket finally closes — the stale-close
  * case is decided here, by data, not by the order socket events happen to run.
  */
-import type { Hello, NodeMeta } from './protocol.gen.js'
-import { nodeNameMatcher } from './res-path.js'
+import type { Hello, NodeMeta } from '#src/protocol.gen'
+import { nodeNameMatcher } from '#src/res-path'
 
 /** The subset of a `hello` frame that becomes registry metadata. */
 export type NodeIdentity = Pick<

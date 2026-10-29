@@ -41,24 +41,27 @@ import type { WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import z from '@deepseek-ai/schemastery'
 import { WebSocketServer } from 'ws'
-import { parseTrustedKeys } from './auth.js'
-import { describeError } from './errors.js'
-import { SigilLink, type HeartbeatBudget } from './link.js'
+import { LspConfigHints } from '#src/arcanist/lsp-hints'
+import { parseTrustedKeys } from '#src/auth'
+import { describeError } from '#src/errors'
+import { SigilLink, type HeartbeatBudget } from '#src/link'
 import {
   HEARTBEAT_PING_INTERVAL_MS,
   HEARTBEAT_PONG_TIMEOUT_MS,
   SIGIL_WS_PATH,
-} from './protocol.gen.js'
-import { createEditTool } from './edit-tool.js'
-import { createReadTool } from './read-tool.js'
-import { NodeRegistry } from './registry.js'
-import { createGlobTool, createGrepTool } from './search-tool.js'
-import type { SearchFanoutConfig } from './search-fanout.js'
-import { createShellTool } from './shell-tool.js'
-import { createResTool } from './tool.js'
-import { RemoteToolInstaller, type AgentToolTarget } from './tool-install.js'
-import { createWriteTool } from './write-tool.js'
-import { WorkspaceCatalog } from './workspace-catalog.js'
+} from '#src/protocol.gen'
+import { createEditTool } from '#src/edit-tool'
+import { LspSchedulers } from '#src/lsp-scheduler'
+import { createLspTool } from '#src/lsp-tool'
+import { createReadTool } from '#src/read-tool'
+import { NodeRegistry } from '#src/registry'
+import { createGlobTool, createGrepTool } from '#src/search-tool'
+import type { SearchFanoutConfig } from '#src/search-fanout'
+import { createShellTool } from '#src/shell-tool'
+import { createResTool } from '#src/tool'
+import { RemoteToolInstaller, type AgentToolTarget } from '#src/tool-install'
+import { createWriteTool } from '#src/write-tool'
+import { WorkspaceCatalog } from '#src/workspace-catalog'
 
 /** Plugin name registered with the Loader. */
 export const name = 'dsh-grimoire'
@@ -85,6 +88,30 @@ export interface HeartbeatConfig {
   readonly pongTimeoutMs: number
 }
 
+/** Language-server behavior applied to file mutations. */
+export interface LspConfig {
+  /**
+   * Format a written or edited file with the workspace's formatter.
+   *
+   * Off by default: a deployment that never asked for it keeps the exact wire and
+   * results it had before this option existed. When on, `write` and `edit` ask the
+   * node, which performs one formatting pass inside the mutation and reports what
+   * that pass did. A pass that is unsupported or fails never turns the mutation into
+   * a failure — the bytes as written stay on disk.
+   */
+  readonly formatOnWrite: boolean
+  /**
+   * Append one LSP configuration example after a workspace is opened, or after a
+   * write/edit finds no configured server for that file type.
+   *
+   * On by default. Off means no detection request is made at all: Arcanist neither
+   * asks the node which root markers exist nor appends a message. It is independent
+   * of {@link formatOnWrite}, and weaved has no equivalent option — the hint is a
+   * dsh-side reading of the bundled example table, never a node behavior.
+   */
+  readonly configHints: boolean
+}
+
 /** Plugin configuration. */
 export interface Config {
   /** Public keys allowed to complete the handshake. */
@@ -93,6 +120,8 @@ export interface Config {
   readonly heartbeat: HeartbeatConfig
   /** Cross-node search fan-out and result budgets. */
   readonly search: SearchFanoutConfig
+  /** Language-server behavior applied to `write` and `edit`. */
+  readonly lsp: LspConfig
 }
 
 /** Runtime configuration schema for the sigil plugin. */
@@ -111,6 +140,16 @@ export const Config: z<any, Config> = z.object({
     .object({
       pingIntervalMs: z.natural().min(1).default(HEARTBEAT_PING_INTERVAL_MS),
       pongTimeoutMs: z.natural().min(1).default(HEARTBEAT_PONG_TIMEOUT_MS),
+    })
+    .default({}),
+  // Off by default, so a deployment that never writes this section keeps the
+  // exact mutations it had before the option existed.
+  lsp: z
+    .object({
+      formatOnWrite: z.boolean().default(false),
+      // On by default: a workspace starts with no servers, and one short labelled
+      // example is what keeps that from looking like a broken tool.
+      configHints: z.boolean().default(true),
     })
     .default({}),
   search: z
@@ -140,8 +179,13 @@ export const Config: z<any, Config> = z.object({
 
 /**
  * Register the `/sigil` upgrade and the `res` tool, then install the remote
- * `read`/`write`/`edit`/`bash`/`pwsh`/`glob`/`grep` surface into every Agent
- * scope.
+ * `read`/`write`/`edit`/`lsp`/`bash`/`pwsh`/`glob`/`grep` surface into every
+ * Agent scope.
+ *
+ * `write` and `edit` own one diagnostics scheduler per agent, so a mutation that
+ * carries an `lsp` receipt can append a fast server's findings to its own result
+ * and deliver a slow one as a later message, without delaying the file result
+ * past a short budget or changing it.
  * @param ctx - context owning the web server, the tool registry, and disposal.
  * @param config - validated patch-row config; `trusted` defaults to empty.
  * @throws Error when a trusted row has no alias, an illegal or duplicate alias,
@@ -155,6 +199,8 @@ export function apply(ctx: Context, config?: Config): void {
     pingIntervalMs: config?.heartbeat.pingIntervalMs ?? HEARTBEAT_PING_INTERVAL_MS,
     pongTimeoutMs: config?.heartbeat.pongTimeoutMs ?? HEARTBEAT_PONG_TIMEOUT_MS,
   }
+  const formatOnWrite = config?.lsp.formatOnWrite ?? false
+  const configHints = config?.lsp.configHints ?? true
   const search: SearchFanoutConfig = {
     maxMachines: config?.search.maxMachines ?? 8,
     fraction: config?.search.fraction === undefined ? 0.5 : config.search.fraction,
@@ -171,6 +217,35 @@ export function apply(ctx: Context, config?: Config): void {
   const accepted = new Set<SigilLink>()
   const log = ctx.logger(name)
   const now = (): Date => new Date()
+
+  /**
+   * Arcanist's LSP configuration hints.
+   *
+   * One instance per plugin process: the open generations and the delivered
+   * claims are process-wide facts, exactly like the links they describe. The
+   * append door is the same one the identity-replacement notice uses: one user
+   * message into one agent's conversation, never a tool-schema change. When
+   * `lsp.configHints` is false the instance is inert and makes no request at all.
+   * It is created before the `/sigil` handler so that handler can forget a
+   * replaced node's scope without depending on declaration order.
+   */
+  const appendToAgent = (agentId: string, text: string): boolean => {
+    const agent = ctx.agents.list().find((candidate) => String(candidate.id) === agentId)
+    if (agent?.inject === undefined) return false
+    try {
+      agent.inject(
+        createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }),
+      )
+      return true
+    } catch (error) {
+      log.warn(
+        `arcanist: cannot append an LSP configuration hint to agent ${agentId}: ${describeError(error)}`,
+      )
+      return false
+    }
+  }
+  const lspHints = new LspConfigHints({ enabled: configHints, append: appendToAgent, log })
+
   const server = new WebSocketServer({
     noServer: true,
     clientTracking: false,
@@ -202,6 +277,9 @@ export function apply(ctx: Context, config?: Config): void {
           },
           onIdentityReplaced: (replacement) => {
             catalog.clearNodeId(replacement.previousNodeId)
+            // The previous identity is gone: a hint probe still running for it
+            // must neither deliver nor keep a claim alive.
+            lspHints.forgetNode(replacement.previousNodeId)
             const text = `节点 ${replacement.name} 已替换：node_id ${replacement.previousNodeId} -> ${replacement.nodeId}。请重新确认节点状态与 workspace 列表。`
             for (const agent of ctx.agents.list()) {
               try {
@@ -250,22 +328,59 @@ export function apply(ctx: Context, config?: Config): void {
       catalog,
       search,
       linkFor: (nodeId) => links.get(nodeId),
+      lspHints,
     }),
   )
 
   const linkFor = (nodeId: string): SigilLink | undefined => links.get(nodeId)
 
+  /**
+   * Per-agent diagnostics.
+   *
+   * The map is only the lookup the mutation tools use; each scheduler is created
+   * with one agent's installation and disposed with it, so a notice can only ever
+   * reach the agent whose write or edit produced it, on either channel.
+   */
+  const lspSchedulers = new LspSchedulers()
+  const mutationDeps = {
+    registry,
+    linkFor,
+    ctx,
+    // The deployment decides whether mutations ask for formatting; the model never
+    // does, so its tool arguments carry no such switch.
+    formatOnWrite,
+    lspHints,
+    lspSchedulerFor: lspSchedulers.for.bind(lspSchedulers),
+  }
+
   const installer = new RemoteToolInstaller({
     log,
     definitions: [
       createReadTool({ registry, linkFor, ctx }),
-      createWriteTool({ registry, linkFor, ctx }),
-      createEditTool({ registry, linkFor, ctx }),
+      createWriteTool(mutationDeps),
+      createEditTool(mutationDeps),
+      createLspTool({ registry, linkFor }),
       createShellTool('bash', { registry, linkFor }),
       createShellTool('pwsh', { registry, linkFor }),
       createGlobTool({ registry, linkFor, ctx }),
       createGrepTool({ registry, linkFor, ctx }),
     ],
+    createBackground: (agent) => {
+      const inject = agent.inject
+      if (inject === undefined) return undefined
+      const scheduler = lspSchedulers.create(agent.id, {
+        log,
+        append: (text) => {
+          inject(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }))
+        },
+      })
+      return {
+        dispose: async () => {
+          lspSchedulers.retire(agent.id, scheduler)
+          await scheduler.dispose()
+        },
+      }
+    },
   })
 
   /**
@@ -282,6 +397,10 @@ export function apply(ctx: Context, config?: Config): void {
       register: (definition) => agent.ctx.tools.register(definition),
       restrict: (filter) => agent.ctx.tools.restrict(filter),
     },
+    // A later diagnostics notice answers through the same door the
+    // identity-replacement notice already uses, so it reaches this agent's
+    // conversation and no other.
+    inject: agent.inject.bind(agent),
   })
 
   ctx.on('agent/created', ({ agent }) => {
@@ -299,6 +418,9 @@ export function apply(ctx: Context, config?: Config): void {
 
   ctx.on('agent/disposed', ({ agent }) => {
     installer.remove(String(agent.id))
+    // A probe that outlived the agent must not deliver into a later agent that
+    // reuses the same id.
+    lspHints.forgetAgent(String(agent.id))
   })
 
   ctx.effect(() => {

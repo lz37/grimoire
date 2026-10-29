@@ -6,7 +6,7 @@
  * would have reported for it — no private vocabulary to translate.
  */
 import { HarnessError } from '@deepseek-ai/dsh-llm'
-import type { ErrorCode } from './protocol.gen.js'
+import type { ErrorCode } from '#src/protocol.gen'
 
 /**
  * Raise one tool failure coded with the wire identifier for that condition.

@@ -47,11 +47,41 @@ const TEMP_ATTEMPTS: usize = 8;
 /// run on the blocking pool, so a plain mutex is the whole coordination story.
 static MUTATIONS: Mutex<()> = Mutex::new(());
 
-/// `fs.write`: create or replace one file, optionally under a precondition.
+/// A held mutation slot.
+///
+/// Holding one means no other mutation of this process can start. A caller that
+/// must keep one further effect in the same order as the bytes it writes takes the
+/// slot around both: it writes through [`write_ordered`]/[`edit_ordered`] and
+/// performs that effect before the slot is released. The language-server sync is
+/// the one such caller — a document version queued for a server has to arrive in
+/// the order the versions landed on disk.
+pub(crate) struct Exclusive {
+    _guard: MutexGuard<'static, ()>,
+}
+
+/// Take the one mutation slot.
+pub(crate) fn exclusive() -> Exclusive {
+    Exclusive {
+        _guard: serialize(),
+    }
+}
+
+/// `fs.write` with the slot taken here, for a caller with no second effect to
+/// order against it.
+#[cfg(test)]
 pub fn write(params: &FsWriteParams, deny: &DenyRoots) -> Result<FsWriteResult, ProtocolError> {
+    let ordered = exclusive();
+    write_ordered(params, deny, &ordered)
+}
+
+/// `fs.write` for a caller that already holds the mutation slot.
+pub(crate) fn write_ordered(
+    params: &FsWriteParams,
+    deny: &DenyRoots,
+    _ordered: &Exclusive,
+) -> Result<FsWriteResult, ProtocolError> {
     let requested = path::validate(&params.path)?;
     let guard = Guard::of(params.precondition.as_ref());
-    let _serialized = serialize();
     let target = resolve(&requested, deny, MAX_SYMLINK_DEPTH)?;
     guard.observe(&target)?;
     let display = path::display(&target.path);
@@ -74,13 +104,28 @@ pub fn write(params: &FsWriteParams, deny: &DenyRoots) -> Result<FsWriteResult, 
         version,
         before,
         after,
-        // The caller that owns the workspace registry fills this in.
+        // The caller that owns the workspace registry fills these in, and the
+        // caller that holds the mutation slot also owns the formatting pass.
         workspace: None,
+        lsp: Vec::new(),
+        format: None,
     })
 }
 
-/// `fs.edit`: replace text inside one file and write the whole file back.
+/// `fs.edit` with the slot taken here, for a caller with no second effect to order
+/// against it.
+#[cfg(test)]
 pub fn edit(params: &FsEditParams, deny: &DenyRoots) -> Result<FsEditResult, ProtocolError> {
+    let ordered = exclusive();
+    edit_ordered(params, deny, &ordered)
+}
+
+/// `fs.edit` for a caller that already holds the mutation slot.
+pub(crate) fn edit_ordered(
+    params: &FsEditParams,
+    deny: &DenyRoots,
+    _ordered: &Exclusive,
+) -> Result<FsEditResult, ProtocolError> {
     // Both are request defects, never filesystem outcomes, and both are checked
     // before the path is even looked at.
     if params.old_string.is_empty() {
@@ -96,7 +141,6 @@ pub fn edit(params: &FsEditParams, deny: &DenyRoots) -> Result<FsEditResult, Pro
 
     let requested = path::validate(&params.path)?;
     let guard = Guard::of(params.precondition.as_ref());
-    let _serialized = serialize();
     let target = resolve(&requested, deny, MAX_SYMLINK_DEPTH)?;
     guard.observe(&target)?;
     let display = path::display(&target.path);
@@ -135,8 +179,11 @@ pub fn edit(params: &FsEditParams, deny: &DenyRoots) -> Result<FsEditResult, Pro
         replacements,
         before,
         after,
-        // The caller that owns the workspace registry fills this in.
+        // The caller that owns the workspace registry fills these in, and the
+        // caller that holds the mutation slot also owns the formatting pass.
         workspace: None,
+        lsp: Vec::new(),
+        format: None,
     })
 }
 
@@ -573,6 +620,7 @@ mod tests {
             content: content.to_string(),
             precondition: None,
             workspace: None,
+            format: None,
         }
     }
 
@@ -584,6 +632,7 @@ mod tests {
             replace_all,
             precondition: None,
             workspace: None,
+            format: None,
         }
     }
 
@@ -1233,6 +1282,7 @@ mod tests {
                     content: "x".to_string(),
                     precondition: None,
                     workspace: None,
+                    format: None,
                 },
                 &DenyRoots::default(),
             ),

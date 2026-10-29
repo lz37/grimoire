@@ -31,9 +31,9 @@ import {
   encodeBase64,
   parsePublicKey,
   parseTrustedKeys,
-} from '../lib/auth.js'
-import { decodeNodeMessage, type NodeFrame } from '../lib/frame.js'
-import { evaluateHello } from '../lib/handshake.js'
+} from '#src/auth'
+import { decodeNodeMessage, type NodeFrame } from '#src/frame'
+import { evaluateHello } from '#src/handshake'
 import {
   CLOSE_UNAUTHORIZED,
   HEARTBEAT_PING_INTERVAL_MS,
@@ -41,7 +41,7 @@ import {
   METHOD_NODE_PING,
   PROTOCOL_VERSION,
   REASON_METHOD_UNKNOWN,
-} from '../lib/protocol.gen.js'
+} from '#src/protocol.gen'
 
 const FIXTURE_ROOT = fileURLToPath(
   new URL('../../../crates/sigil-protocol/fixtures/', import.meta.url),

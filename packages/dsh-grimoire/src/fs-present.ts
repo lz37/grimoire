@@ -119,3 +119,34 @@ export function formatEditOutput(displayPath: string, replaceAll: boolean): stri
     ? `The file ${displayPath} has been updated. All occurrences were successfully replaced.`
     : `The file ${displayPath} has been updated successfully.`
 }
+
+/**
+ * Append the formatting pass's outcome to a mutation's confirmation text.
+ *
+ * Formatting is an observation about the bytes that were saved — including when it
+ * failed and left them unformatted — so it follows the confirmation on its own
+ * paragraph, exactly as diagnostics do, and nothing here can contradict it.
+ *
+ * @param text - the mutation's own confirmation text.
+ * @param notice - the one-line formatting note, when a pass ran.
+ * @returns the confirmation, with the note appended when there is one.
+ */
+export function withFormatting(text: string, notice: string | undefined): string {
+  return notice === undefined ? text : `${text}\n\n${notice}`
+}
+
+/**
+ * Append language-server findings to a mutation's confirmation text.
+ *
+ * The findings are an observation about the bytes, not part of what the mutation
+ * did, so they follow the confirmation on their own paragraph: a reader who only
+ * wants the file outcome stops at the first line, and nothing here can contradict
+ * it.
+ *
+ * @param text - the mutation's own confirmation text.
+ * @param diagnostics - the notices that arrived inside the inline budget.
+ * @returns the confirmation, with the notices appended when there are any.
+ */
+export function withDiagnostics(text: string, diagnostics: string | undefined): string {
+  return diagnostics === undefined ? text : `${text}\n\n${diagnostics}`
+}

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { WorkspaceCatalog } from '../lib/workspace-catalog.js'
+import { WorkspaceCatalog } from '#src/workspace-catalog'
 
 /** One workspace descriptor as a caller would pass it. */
 function ws(name: string, path = `/srv/${name}`): { name: string; path: string } {

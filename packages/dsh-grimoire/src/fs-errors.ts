@@ -28,8 +28,8 @@
  * definition.
  */
 import { FsError } from '@deepseek-ai/dsh-fs'
-import { isSigilError } from './errors.js'
-import { REASON_ALREADY_EXISTS, REASON_STALE_VERSION } from './protocol.gen.js'
+import { isSigilError } from '#src/errors'
+import { REASON_ALREADY_EXISTS, REASON_STALE_VERSION } from '#src/protocol.gen'
 
 /** `data.reason` of a `path_invalid` failure that means "no such file". */
 export const REASON_NOT_FOUND = 'not_found'
