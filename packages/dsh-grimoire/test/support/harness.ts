@@ -13,8 +13,8 @@ import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import type { Logger } from '@deepseek-ai/cordis'
 import { WebSocket, WebSocketServer, type RawData } from 'ws'
-import { encodeBase64, formatPublicKey } from '#src/auth'
-import { SigilLink, type HeartbeatBudget, type SigilLinkOptions } from '#src/link'
+import { encodeBase64, formatPublicKey } from '#src/sigil/auth'
+import { SigilLink, type HeartbeatBudget, type SigilLinkOptions } from '#src/sigil/link'
 import {
   PROTOCOL_VERSION,
   type Cancel,
@@ -24,7 +24,7 @@ import {
   type WeavedToSigil,
   type Welcome,
 } from '#src/protocol.gen'
-import { NodeRegistry } from '#src/registry'
+import { NodeRegistry } from '#src/sigil/registry'
 
 /** One Ed25519 identity in both wire forms. */
 export interface KeyMaterial {

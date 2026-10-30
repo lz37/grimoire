@@ -42,26 +42,27 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import z from '@deepseek-ai/schemastery'
 import { WebSocketServer } from 'ws'
 import { createArcanist } from '#src/arcanist/runtime'
-import { parseTrustedKeys } from '#src/auth'
+import { parseTrustedKeys } from '#src/sigil/auth'
 import { describeError } from '#src/errors'
-import { SigilLink, type HeartbeatBudget } from '#src/link'
+import { SigilLink, type HeartbeatBudget } from '#src/sigil/link'
 import {
   HEARTBEAT_PING_INTERVAL_MS,
   HEARTBEAT_PONG_TIMEOUT_MS,
   SIGIL_WS_PATH,
 } from '#src/protocol.gen'
-import { createEditTool } from '#src/edit-tool'
-import { LspSchedulers } from '#src/lsp-scheduler'
-import { createLspTool } from '#src/lsp-tool'
-import { createReadTool } from '#src/read-tool'
-import { NodeRegistry } from '#src/registry'
-import { createGlobTool, createGrepTool } from '#src/search-tool'
-import type { SearchFanoutConfig } from '#src/search-fanout'
-import { createShellTool } from '#src/shell-tool'
-import { createResTool } from '#src/tool'
-import { RemoteToolInstaller, type AgentToolTarget } from '#src/tool-install'
-import { createWriteTool } from '#src/write-tool'
-import { WorkspaceCatalog } from '#src/workspace-catalog'
+import { createEditTool } from '#src/tools/fs/edit'
+import { LspSchedulers } from '#src/tools/lsp/scheduler'
+import { createLspTool } from '#src/tools/lsp/tool'
+import { createReadTool } from '#src/tools/fs/read'
+import { NodeRegistry } from '#src/sigil/registry'
+import { createGlobTool, createGrepTool } from '#src/tools/search/tool'
+import type { SearchFanoutConfig } from '#src/tools/search/fanout'
+import { createShellTool } from '#src/tools/shell/tool'
+import { createResTool } from '#src/tools/res/tool'
+import { RemoteToolInstaller, type AgentToolTarget } from '#src/tools/install'
+import { MASKED_TOOL_NAMES } from '#src/tools/policy'
+import { createWriteTool } from '#src/tools/fs/write'
+import { WorkspaceCatalog } from '#src/resources/workspace-catalog'
 
 /** Plugin name registered with the Loader. */
 export const name = 'dsh-grimoire'
@@ -351,6 +352,7 @@ export function apply(ctx: Context, config?: Config): void {
 
   const installer = new RemoteToolInstaller({
     log,
+    maskedNames: MASKED_TOOL_NAMES,
     definitions: [
       createReadTool({ registry, linkFor, ctx }),
       createWriteTool(mutationDeps),
@@ -392,6 +394,7 @@ export function apply(ctx: Context, config?: Config): void {
       get: (toolName) => ctx.tools.get(toolName, agent),
       register: (definition) => agent.ctx.tools.register(definition),
       restrict: (filter) => agent.ctx.tools.restrict(filter),
+      presentAs: (mode) => agent.ctx.tools.presentAs(mode),
     },
     // A later diagnostics notice answers through the same door the
     // identity-replacement notice already uses, so it reaches this agent's

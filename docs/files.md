@@ -108,5 +108,7 @@ When the host policy is active, `write` and `edit` require that you read the exi
 
 - One file per call. There is no directory read, no stat, and no recursive copy here; use `glob` for paths (`res://docs/search`).
 - No encoding other than UTF-8, and no binary handling.
+- `read_image` is currently unavailable, so there is no image path here: `read` never returns bytes. Inspect an image on the node with `bash` (`file`, `identify`, `ffprobe`), or copy it to the machine where you will view it.
+- If the host provides `str_replace_editor`, it is not available through Grimoire; `edit` covers the same literal replacement. `res://docs/index` lists the other currently unavailable built-ins.
 - A `ws` path requires the workspace to exist on the node already; if it does not, use `abs` or `open` it first (`res://docs/workspaces`).
 - Nothing is retried automatically. A failed write or edit may still have changed nothing; re-read before you repeat it.

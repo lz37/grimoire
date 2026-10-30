@@ -16,7 +16,7 @@ import type { WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { Config, apply } from '#src/index'
-import type { AgentToolScope } from '#src/tool-install'
+import type { AgentToolScope } from '#src/tools/install'
 import { SIGIL_WS_PATH } from '#src/protocol.gen'
 import { recordingLogger, type LogLine } from './harness.js'
 
@@ -40,6 +40,11 @@ export class FakeToolRegistry {
   readonly layers = new Map<string, Layer>()
   /** Agent ids whose scoped registration refuses, to exercise fail-closed install. */
   readonly refusing = new Set<string>()
+  /** Native declarations observed by the test double, including duplicates. */
+  readonly nativeCalls: string[] = []
+  /** Simulate a deployment whose agents inherit PTC unless opted out. */
+  ptcByDefault = false
+  readonly #native = new Set<string>()
 
   /** The face the plugin sees as the process-global `ctx.tools`. */
   get face(): {
@@ -68,12 +73,18 @@ export class FakeToolRegistry {
         return this.#register(this.#layer(id).tools, definition)
       },
       restrict: (filter) => {
+        if (filter.deny.includes('run_code')) throw new Error('run_code is reserved')
         const layer = this.#layer(id)
         layer.restrictions.push(filter)
         return () => {
           const index = layer.restrictions.indexOf(filter)
           if (index >= 0) layer.restrictions.splice(index, 1)
         }
+      },
+      presentAs: () => {
+        this.nativeCalls.push(id)
+        this.#native.add(id)
+        return () => this.#native.delete(id)
       },
     }
   }
@@ -87,6 +98,9 @@ export class FakeToolRegistry {
       if (!denied.has(name)) view.set(name, definition)
     }
     for (const [name, definition] of layer?.tools ?? []) view.set(name, definition)
+    if (this.ptcByDefault && !this.#native.has(id)) {
+      view.set('run_code', { name: 'run_code' } as ToolDefinition)
+    }
     return view
   }
 

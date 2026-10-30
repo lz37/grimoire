@@ -7,7 +7,7 @@
  * its sibling module. `unplugin-macros` runs in the same pass and replaces the
  * `with { type: 'macro' }` imports with the values the macros produced during
  * the build, which is how the `res://docs` Markdown ends up inline in
- * `lib/docs-content.js` instead of being read from disk at runtime.
+ * `lib/resources/docs/docs-content.js` instead of being read from disk at runtime.
  *
  * Macro modules are build-time only: they are not entry points, so no
  * `lib/**.macro.js` is emitted. Declarations are not this script's job;

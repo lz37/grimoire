@@ -1,0 +1,74 @@
+import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { NodeMeta } from '#src/protocol.gen'
+import { connectFakeNode, keypair, type FakeNode, type KeyMaterial } from '../support/harness.js'
+import { startPlugin, type PluginHost } from '../support/plugin.js'
+
+const EXEC = { signal: new AbortController().signal } as unknown as ToolRunContext
+const hosts: PluginHost[] = []
+const nodes: FakeNode[] = []
+
+function connect(host: PluginHost, keys: KeyMaterial, nodeId: string): FakeNode {
+  const node = connectFakeNode({
+    url: host.url,
+    keys,
+    nodeId,
+    name: 'self-reported-name',
+  })
+  nodes.push(node)
+  return node
+}
+
+async function waitOffline(host: PluginHost, agentId: string): Promise<void> {
+  const tool = host.tool(agentId, 'res')
+  expect(tool).toBeDefined()
+  await vi.waitFor(async () => {
+    const value = (await tool?.execute(
+      { action: 'list', path: 'res://node/workstation/meta' },
+      EXEC,
+    )) as { readonly nodes: NodeMeta[] }
+    expect(value.nodes[0]?.status).toBe('offline')
+  })
+}
+
+afterEach(async () => {
+  await Promise.all(hosts.splice(0).map(async (host) => host.close()))
+  for (const node of nodes.splice(0)) node.close()
+})
+
+describe('node identity replacement notifications', () => {
+  it('appends the old and new identity to every live Agent exactly once', async () => {
+    const keys = keypair()
+    const host = await startPlugin({
+      trusted: [{ name: 'workstation', key: keys.publicKey }],
+    })
+    hosts.push(host)
+    const firstAgent = host.createAgent('agent-1')
+    const secondAgent = host.createAgent('agent-2')
+    const disposedAgent = host.createAgent('agent-3')
+    host.disposeAgent(disposedAgent.id)
+
+    const first = connect(host, keys, 'node-1')
+    await first.welcome
+    expect(firstAgent.injected).toHaveLength(0)
+    expect(secondAgent.injected).toHaveLength(0)
+    first.close()
+    await first.closed
+    await waitOffline(host, firstAgent.id)
+
+    const second = connect(host, keys, 'node-2')
+    await second.welcome
+
+    const text =
+      '节点 workstation 已替换：node_id node-1 -> node-2。请重新确认节点状态与 workspace 列表。'
+    for (const agent of [firstAgent, secondAgent]) {
+      expect(agent.injected).toHaveLength(1)
+      expect(agent.injected[0]).toMatchObject({
+        role: 'user',
+        source: { kind: 'user' },
+        content: [{ type: 'text', text }],
+      })
+    }
+    expect(disposedAgent.injected).toHaveLength(0)
+  })
+})

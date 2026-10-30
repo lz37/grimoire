@@ -39,7 +39,7 @@
  * deliver, mark, or erase a newer claim.
  */
 import type { Logger } from '@deepseek-ai/cordis'
-import type { RemoteLink } from '#src/fs-remote'
+import type { RemoteLink } from '#src/tools/remote'
 import {
   exampleGroups,
   exampleText,
@@ -60,8 +60,8 @@ import type {
   MutationSucceededEvent,
   RemoteToolHooks,
   WorkspaceOpenedEvent,
-} from '#src/remote-tool-hooks'
-import { formatWorkspacePath } from '#src/res-path'
+} from '#src/tools/hooks'
+import { formatWorkspacePath } from '#src/resources/res-path'
 
 /** The label every hint starts with; the model must never mistake it for a change. */
 export const LSP_HINT_LABEL = 'LSP CONFIG EXAMPLE — NOT APPLIED'

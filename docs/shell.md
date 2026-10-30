@@ -77,7 +77,9 @@ res://fs/<node>/ws/<workspace>/<relative-directory>
 
 ## Limits
 
-- One command per call, no session to resume and no job list to poll.
+- One command per call, and no session to resume.
+- `job_output`, `job_list`, and `job_kill` are currently unavailable, so there is no background job handle. Run a foreground command with `timeout_ms`, or start a detached process on the node and inspect it with a later call.
+- `working_directory` is currently unavailable: nothing stores a cwd between calls, so every call carries its own `workdir`. `res://docs/index` lists the other temporarily unavailable built-ins.
 - Output is text. Binary output arrives mangled; write it to a file and use `read` if you need bytes.
 - `timeout_ms` bounds the command only. Cancelling the tool call aborts it too.
 - Nothing runs locally, including when every node is offline: the call fails instead.

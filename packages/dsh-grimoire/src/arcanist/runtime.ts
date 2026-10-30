@@ -6,7 +6,7 @@
  * that decides whether a hint was already delivered, and the two doors that touch
  * an Agent at all — appending one user message and forgetting state when the
  * Agent goes away. The tools themselves know none of this; they report the
- * neutral facts in `remote-tool-hooks` and this module decides what, if anything,
+ * neutral facts in `tools/hooks` and this module decides what, if anything,
  * to say.
  *
  * One instance serves the whole plugin process, because the facts it tracks —
@@ -27,7 +27,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { LspConfigHints } from '#src/arcanist/lsp-hints'
 import { describeError } from '#src/errors'
-import type { RemoteToolHooks } from '#src/remote-tool-hooks'
+import type { RemoteToolHooks } from '#src/tools/hooks'
 
 /** What Arcanist may ask about the live Agents: who exists right now. */
 export interface ArcanistAgents {

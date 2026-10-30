@@ -10,6 +10,8 @@
 >
 > **实现参照补充（2026-10-29）**：本轮只细化资源发现、描述有效性、跨节点寻址与 shell 边界这四类契约，同样属于**目标契约**，不改写 §13 的历史验收。工具集合、`res` 的 `action` 判别联合（含 `mcp.*`）、kind-first 地址语法，以及节点 `/meta`（观测 metadata）与 `/status`（真实 ping）的不同含义全部保持不变：不新增 `do`、`describe`、`res read`，不给文件/`bash` 等工具加独立 `node` 参数，也不让 URI 与参数争夺“目标来源”。当前 `res` 注册 `list | status | open | close | reload`；MCP 动作仍属于后续里程碑。
 >
+> **dsh 内置工具策略（2026-10-30，目标契约）**：§4 与 §4.0 冻结“逐项 `inherit | replace | disabled`”的策略、当前的 `replace`/`disabled` 清单、失败与卸载语义，以及 PTC 的临时例外与解锁路线。它属于**目标契约**：`disabled` 一律是带原因与可观测解锁条件的临时状态，并且只覆盖 dsh 内置工具，不为第三方插件工具建立 allowlist、默认拒绝或拦截。§13 仍是最新实现记录，本次不追加验收条目。
+>
 > **LSP diagnostics 首片目标契约（2026-10-29）**：weaved 的 LSP/MCP 配置与生命周期分别归 `workspace/lsp/`、`workspace/mcp.rs` 专用模块；服务按 node + workspace 共享，不按 Agent 复制。首片只实现 `lsp diagnostics`；内置 `rust-analyzer`、`typescript-language-server`、`eslint` presets，与 workspace `.lsp.json` 按 server、按字段合并，后者覆盖前者；`rootMarkers` 只过滤显式 open 根内的适用性，绝对路径与 `..` 均为配置错误。多个匹配 server 对同一文档版本并行分析，custom server 也可凭显式 `command` 执行。服务默认懒启动：成功的 `write`/`edit` 或显式 diagnostics 查询可启动；写后诊断在 500ms 内附入工具结果，超时后由同一任务 append 给发起修改的 Agent，每个 server/version 只交付一次；显式查询可同步等待。无版本 publish 必须经 250ms settle，不能立即冒充新版本。`open`/`read`/shell 不主动启动或重扫，失败写入不触发。本切片不新增 weaved 全局 LSP 配置或 lazy 开关；其它 LSP action 与 MCP 生命周期不因该切片自动获得实现。
 
 ## 0. 命名
@@ -54,6 +56,7 @@
 - 不做 TUI/headless profile。
 - 不做自动下载 LSP/MCP 二进制。
 - 不做审批 UI/人类 presence（安全边界见 §12）。
+- 不建立全局工具 allowlist/默认拒绝/调用拦截：§4.0 的策略只覆盖 dsh 内置，第三方插件注册的工具不受管理。
 
 ## 2. 架构
 
@@ -266,23 +269,48 @@ res { "action": "call",      "path": "res://mcp/dev/proj/git/status", ... }     
 
 固定工具，不随资源增长。全部模型执行走远程。
 
-| dsh 工具                                              | v0 处理                                                              |
-| ----------------------------------------------------- | -------------------------------------------------------------------- |
-| `read`                                                | 按 kind 分发：`res://fs/...` 走远程文件，`res://docs/...` 读内置文档 |
-| `read_image`                                          | TBD；远程字节 + 本机 attachment                                      |
-| `write`                                               | 换成远程 fs；`file_path` 只接受 `res://fs/...`；docs 不是文件目标    |
-| `edit`                                                | 同上；保留 literal edit 语义                                         |
-| `glob`                                                | 单节点；`path` 接受 `res://fs/...`                                   |
-| `grep`                                                | 单节点；`path` 接受 `res://fs/...`                                   |
-| `bash`                                                | 远程 shell；`workdir` 必填且为 `res://fs/...`                        |
-| `pwsh`                                                | 远程 shell；`workdir` 必填且为 `res://fs/...`                        |
-| `job_output` / `job_list` / `job_kill`                | 远程 job；id 内部映射 node/ws                                        |
-| `working_directory`                                   | 禁用/替换；没有全局 cwd                                              |
-| `mcp__*`                                              | 不注册；MCP 走 `res` 的 `mcp.*` 动作 / `res call`                    |
-| `skill`                                               | 远程；用 `ctx.skills.registerProvider` 还是当普通文件读 TBD          |
-| `web_search` / `web_fetch`                            | 保持本地                                                             |
-| `todo` / `goal` / `subagent` / `ask_user` / `present` | 保持本地                                                             |
-| `run_code` / PTC                                      | TBD；v0 可能 disable                                                 |
+Grimoire 只管理 **dsh 内置工具**，逐项维护 `inherit | replace | disabled` 三种状态；其它插件注册的工具（包括它们自己新增的 `mcp__*` 或本地工具）不在策略范围内——Grimoire 既不隐藏、不默认拒绝，也不拦截。
+
+| 状态       | 行为                                                                                       |
+| ---------- | ------------------------------------------------------------------------------------------ |
+| `inherit`  | 沿用宿主内置实现：Grimoire 不注册同名工具，也不屏蔽宿主工具                                |
+| `replace`  | 先屏蔽宿主内置，再由 Grimoire 注册同名实现（本节的远程语义）                               |
+| `disabled` | 先屏蔽宿主内置，且不注册替代。**临时**状态，每项必须写明开发者可见的原因与可观测的解锁条件 |
+
+`disabled` 不是永久非目标：每一项都会在后续按工具逐一升级为 `inherit`（采用适配后的 dsh 实现）或 `replace`（宿主继续被屏蔽，Grimoire 提供同名实现）。策略的执行顺序、失败语义与 PTC 例外见 §4.0。下表给出冻结的**策略值**，不是实现状态；哪些已经落地仍以 §13 的实现记录为准。
+
+| dsh 内置                                                                    | 策略值   | v0 处理 / 原因与解锁条件                                                                                      |
+| --------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------- |
+| `read`                                                                      | replace  | 按 kind 分发：`res://fs/...` 走远程文件，`res://docs/...` 读内置文档                                          |
+| `write`                                                                     | replace  | `file_path` 只接受 `res://fs/...`；docs 不是文件目标                                                          |
+| `edit`                                                                      | replace  | 同上；保留 literal edit 语义                                                                                  |
+| `glob`                                                                      | replace  | 单节点；`path` 接受 `res://fs/...`                                                                            |
+| `grep`                                                                      | replace  | 单节点；`path` 接受 `res://fs/...`                                                                            |
+| `bash`                                                                      | replace  | 远程 shell；`workdir` 必填且为 `res://fs/...`                                                                 |
+| `pwsh`                                                                      | replace  | 远程 shell；`workdir` 必填且为 `res://fs/...`                                                                 |
+| `lsp`                                                                       | replace  | 远程 diagnostics（§4.5）                                                                                      |
+| `working_directory`                                                         | disabled | 远程模型没有全局 cwd；解锁条件：能表达“每次调用自带目标”，且不把本机 cwd 当作模型状态                         |
+| `read_image`                                                                | disabled | 解锁条件：远程字节 → 本机 attachment 的明确契约（编码、大小上限、失败形状，§14.2）                            |
+| `job_output` / `job_list` / `job_kill`                                      | disabled | job 生命周期与跨 dsh 重连未定（§11、§14.2）；解锁条件：weaved 持有 job 且可被重新查询与取消                   |
+| `skill`                                                                     | disabled | 解锁条件：`.agents` skills 目录结构与远程读取契约确定（§14.2）                                                |
+| `workflow`                                                                  | disabled | 解锁条件：明确该工具的远程执行面，以及其自身状态的归属（node 还是 dsh）                                       |
+| `schedule_create` / `schedule_list` / `schedule_update` / `schedule_delete` | disabled | 解锁条件：调度条目归属 node 还是 dsh、以及触发时的运行时语义确定                                              |
+| `str_replace_editor`（宿主存在时）                                          | disabled | 与 `edit` 语义重叠；解锁条件：确认合并方式，或确认宿主继续提供时的适配方式                                    |
+| `run_code` / PTC                                                            | disabled | 当前对每个 Agent 强制 native；临时例外与解锁路线见 §4.0                                                       |
+| `mcp__*`                                                                    | 不注册   | Grimoire 不注册任何原生 `mcp__*`；MCP 走 `res` 的 `mcp.*` 动作 / `res call`。其它插件注册的 `mcp__*` 不受影响 |
+
+不触达本机执行面的内置（`web_search` / `web_fetch`、`todo` / `goal` / `subagent` / `ask_user` / `present` 等）不在策略表内：Grimoire 既不替换也不屏蔽，保持宿主行为。
+
+### 4.0 内置工具策略
+
+- **先屏蔽再注册**：`replace` 与 `disabled` 都在任何 Grimoire 工具注册之前完成宿主屏蔽；模型不会在一段时间里同时看到宿主实现与 Grimoire 实现。
+- **注册失败**：回滚本次已完成的 Grimoire 注册，但保留 replace/disabled 屏蔽与 PTC native 状态；新 Agent 的创建失败，而不是带着半套工具面继续启动。给已存在 Agent 回填策略失败必须记录明确错误；该 Agent 保持失败关闭状态，其它 Agent 的正常安装不受影响。
+- **卸载**：移除 Grimoire 注册的工具并释放 replace 屏蔽，使宿主原有的 `read`/`write`/`bash` 等实现恢复；disabled 屏蔽与 PTC native 状态保持到该 Agent 被销毁，避免卸载或热重载重新开放尚未适配的执行面。其它插件的工具与注册不受影响。
+- **PTC 的临时例外**：`run_code` 是 dsh 的保留名，即使按 `inherit` 也不能通过公开 register 替换，所以当前只能对每个 Agent 强制 native。这是**临时**状态，解锁路线二选一：
+  - A) 证明本地 dsh PTC 不提供宿主 fs / cwd / env，也不暴露任意 Node 内置能力，并用真实的敌意 fs sentinel 验收通过 → 转 `inherit`；
+  - B) weaved 提供面向节点的 `code.run`：必须有必需的 `res://fs` workdir、明确的 runtime/env/deadline/cancel/进程回收，且不自动下载运行时 → Grimoire 注册替代实现。
+  - 两者要用同名 `run_code` 都需要 dsh 上游提供扩展点；没有扩展点时只能改用新的工具名。
+- 本节只冻结策略与解锁条件：本轮不实现新的工具逻辑，现有的本地语义工具保持原样。
 
 ### 4.1 文件工具
 
@@ -420,16 +448,16 @@ lsp code_actions <file> <line> <symbol>
 
 ### 4.6 默认预算
 
-| 调用                                        | 默认 deadline | 说明                                                 |
-| ------------------------------------------- | ------------- | ---------------------------------------------------- |
-| `read` / `write` / `edit` / `glob` / `grep` | 30s           | 单次 `read` 默认 2000 行 / 256 KiB，超出提示用行区间 |
-| `res search`                                | 30s           | 单根 50 条命中，早停                                 |
-| `res call`（MCP）                           | 120s          | server 自身可能慢                                    |
-| `bash` / `pwsh`                             | 120s          | 可传 `timeout_ms`，硬上限 600s；后台跑走 job，无超时 |
-| `res open` / `start` / `stop`               | 60s           | LSP 初始化可能慢                                     |
+| 调用                                        | 默认 deadline | 说明                                                                                            |
+| ------------------------------------------- | ------------- | ----------------------------------------------------------------------------------------------- |
+| `read` / `write` / `edit` / `glob` / `grep` | 30s           | 单次 `read` 默认 2000 行 / 256 KiB，超出提示用行区间                                            |
+| `res search`                                | 30s           | 单根 50 条命中，早停                                                                            |
+| `res call`（MCP）                           | 120s          | server 自身可能慢                                                                               |
+| `bash` / `pwsh`                             | 120s          | 可传 `timeout_ms`，硬上限 600s；没有 job 工具（§4.0），长任务要么在命令里自行脱离，要么分批执行 |
+| `res open` / `start` / `stop`               | 60s           | LSP 初始化可能慢                                                                                |
 
 - deadline 一律是**相对时长**，跨机不传绝对时间戳。
-- 超时回 `timeout`；已产生的输出（job）保留可取。
+- 超时回 `timeout`；已经产生的输出保留在结果里。
 
 ## 5. Workspace 生命周期
 
@@ -601,6 +629,7 @@ lsp.start  lsp.stop  lsp.request
 
 - 用 `workspace.*` 而不是 `ws.*`，避免与 WebSocket 混读；URI 里仍是 `ws`。
 - v0 实现 fs / shell / workspace / MCP；`lsp.*` 与 `device.*` 按里程碑推进。
+- `job.*` 是节点侧能力，不是模型工具：当前 `job_output` / `job_list` / `job_kill` 在模型侧 `disabled`（§4.0），节点 RPC 存在不代表模型可见或可调用。
 
 ### 8.5 M1 RPC 形状（契约已冻结，M1c 已实现）
 
@@ -820,6 +849,7 @@ res://docs/shell
 res://docs/search
 ```
 
+- 根索引还列出当前临时不可用的宿主内置工具及各自替代做法（§4.0 的状态表是唯一来源）；策略状态变化只改索引页，不新增页面。
 - `read` 对 docs 复用 `file_path` / `offset` / `limit` 与行号窗口；返回路径是请求的 `res://docs` URI，不携带文件系统特有的 `version` / `resolved_as` / `workspace`，也不使用文件 selector。
 - 读取不解析 node、不建立连接、不调用 `fs.read`，所以零在线节点也可读，且不产生 `fs/observed`；不新增 `res read` 动作，也不改 `res` 的动作枚举，`res list` / `res status` / `res call` 都不适用于 docs。
 - 未知文档项、或把 docs 当 `write`/`edit` 目标，都由插件返回 `path_invalid`（§10）。面向 Agent 的文档全部命令化；不要“点下一步”。
@@ -886,6 +916,7 @@ v0 的安全边界只做“机器身份”，不做人类在场验证。
 - 明确保留的风险：被控制的节点可以 ssh 到未知机器并部署 weaved，它连不上是因为公钥不在数组；用户若手工把该公钥加进数组，等于把那台机器交给 agent 支配。
 - 后续方向：审计门禁（连上但不下发指令）、TOTP/WebAuthn/YubiKey、append-only 审计、高危操作人类 presence。
 - weaved 侧 v0 不做 allowlist/destructive 策略；配置里留 `deny_roots`（默认空）与策略字段位。
+- **策略的覆盖面**：§4.0 的继承/替换/禁用策略只管理 dsh 内置工具，它既不是对任意第三方插件工具的 allowlist，也不是 deny 或拦截装置。Grimoire 不隐藏、不默认拒绝、不代理其它插件注册的工具；这些工具是否可用由用户与对应插件自己决定。因此上面“模型执行不落本机”的保证覆盖 Grimoire 管理的 dsh 内置工具，不覆盖第三方工具自带的本机执行能力。
 
 ## 13. 里程碑（建议）
 
@@ -965,6 +996,13 @@ v0 的安全边界只做“机器身份”，不做人类在场验证。
 - **提示投递与去重（按 group）**：作用域为 `agentId × nodeId × workspace × (alternativeGroup ?? serverName)`，`open` 与 `write`/`edit` 共用同一 group key。每个 scope/group 最多成功 append 一次；一次 append 含多个 group 时，把实际包含的全部 group 记为 delivered。是否采纳无关：首次成功 append 后即使 agent 不写配置，后续任何 open/write/edit 都不再提示该 group；编辑成功或失败不重置；`close` + 重新 `open` 不清 delivered，只有 `forgetAgent`、`forgetNode` 清理对应状态。实现为“先探测得到候选，再原子 claim 尚未 delivered/pending 的 group”：pending record 可共享多个 key，append 成功才把其全部 key 转为 delivered（保留记录），append false、探测失败、非法配置、close/reopen 造成的 stale probe 只释放 pending，不消耗、可重试。stale probe 不得投递、不得标 delivered、不得删除新 claim：scope 用 `Map<nodeId, Map<workspace, Symbol>>`（open 与 close 都换新 Symbol，旧 probe 失配），agent 用 `Map<agentId, Symbol>`（`forgetAgent` 换新 Symbol），`forgetNode` 直接删除 node 的 scope map；claim key 用 `JSON.stringify([agentId, nodeId, workspace, group])`，pending/delivered record 携带 agent/node/workspace/group 字段，全部按字段判断，不切分 key。`configHints: false` 时连检测 I/O 都不做，且与 `formatOnWrite` 独立。
 - 测试改为：weaved 侧覆盖无配置即空、条目原样、glob marker 一层语义、越界 marker、fileTypes 过滤；插件侧覆盖表规模与 `grimoire` 身份、metadata/OMP-only 字段剥离、alternatives 统一 OR、swiftlint 不出现、仅 `.git` 的 open 不提示而 mutation 仍提示、创建为完整可解析文档 / `{}` 走 add-servers / 已有 `servers` 只给片段、open 后新建 `go.mod` 的 mutation 可见、open 后改动配置只反映当前 declarations、严格 shape（entry/fileTypes/disabled/settings/rootMarkers 非法即不提示）、disabled/custom declaration 抑制对应语言、配置抑制后删除仍可提示一次、open→mutation 与 mutation→open 同组不重复、同组不同 workspace 各一次、不同 agent 独立、alternative group 总共一次、一次多 group append 全部去重、未采纳仍不重复、close/reopen 不重复、append 失败与在飞 close 后可重试、Agent dispose/含 NUL 的 nodeId `forgetNode` 清理状态且旧 probe 不投递、`configHints: false` 零请求。§13 以上的历史验收记录保持原样。
 
+### 当前实现：M1e dsh 内置工具策略与 PTC 临时强制 native（2026-10-30）
+
+- `BUILT_IN_TOOL_POLICY` 只管理 dsh 内置工具，每项同时声明 `inherit | replace | disabled`、`reason` 与具体 `unlock`；`disabled` 都是带解锁条件的临时状态。其它插件及未涉及工具不隐藏、不默认拒绝。PTC 的 `run_code` 通过 `dropRunCode` 从运行时工具集删除，不假定上游开放同名注册扩展点。
+- Grimoire 在安装远程工具前取得既有工具集并按策略隐藏，再注册 replace；注册失败只回滚本次 Grimoire 注册，保留宿主屏蔽与宿主原生工具，让新 Agent 创建显式失败。卸载保留屏蔽到 Agent 销毁；PTC 的额外 `run_code` 屏蔽也按同一 Agent 生命周期释放。其它插件已注册的工具不受影响。
+- Node 255 项测试通过，覆盖逐项策略/理由/解锁条件、屏蔽先于注册、注册失败回滚、卸载延迟恢复、全宿主工具组合、其它插件工具不受影响与 PTC 解锁矩阵；Rust 测试、clippy、TypeScript、lint、build 与打包探针通过。
+- 真实 dsh `0.2.1-rc.2` + standard Agent + loopback provider + weaved 在 `tools.mode=ptc` 下通过 90 项断言、19 次工具调用：最终 provider 请求包含远程 `read/write/edit/bash/glob/grep/lsp/res` 以及未接管的 `web_search/web_fetch/todo_write/subagent` 等，不包含 `run_code` 或 12 个 disabled 名称，既有 workspace/文件/shell/search 行为保持通过。真实 profile 未组合的工具不以 absence 冒充屏蔽差分；完整屏蔽与失败/卸载分支由上述全组合行为测试证明。
+
 ### M0：通道与资源
 
 - dsh plugin 注册 `/sigil` upgrade；
@@ -978,6 +1016,7 @@ v0 的安全边界只做“机器身份”，不做人类在场验证。
 - `read`/`write`/`edit` 走 `res://fs`；
 - `bash`/`pwsh` 走 `workdir`；
 - 无本地 fallback；
+- dsh 内置工具逐项 `inherit | replace | disabled`；PTC 临时强制 native，其它插件及未涉及工具不屏蔽；
 - 错误码、取消、超时。
 
 ### M2：workspace
@@ -1008,7 +1047,9 @@ v0 的安全边界只做“机器身份”，不做人类在场验证。
 | 主题       | 结论                                                                                                                                                                                                                                                                                                                                                              |
 | ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 实现路线   | 替换 dsh 的工具实现，不替换 `ctx.fs`/`ctx.shell`/`ctx.jobs` 能力后端                                                                                                                                                                                                                                                                                              |
-| 本机执行   | 模型侧 fs/shell/skill/MCP 一律不走本机；禁哪些 dsh 内置行到对应里程碑再看                                                                                                                                                                                                                                                                                         |
+| 本机执行   | 模型侧 fs/shell/skill/MCP 一律不走本机；dsh 内置按 §4.0 逐项 `inherit \| replace \| disabled`，`disabled` 都是带解锁条件的临时状态，没有永久禁用项                                                                                                                                                                                                                |
+| 内置策略   | 只管理 dsh 内置；`replace`/`disabled` 先屏蔽宿主再注册；注册失败回滚 Grimoire 注册、保留宿主屏蔽与原生工具，新 Agent 创建失败；回填失败显式报错；卸载保留屏蔽到 Agent 销毁；其它插件工具不隐藏、不默认拒绝、不拦截（§4.0）                                                                                                                                        |
+| PTC        | `run_code` 是 dsh 保留名，当前对每个 Agent 强制 native（临时）；解锁路线 A（本地 PTC 无宿主 fs/cwd/env 与任意 Node 内置能力，真实敌意 fs sentinel 验收）或 B（weaved `code.run`：必需 `res://fs` workdir、runtime/env/deadline/cancel/进程回收、不自动下载）；同名替换需 dsh 上游扩展点，否则改用新工具名（§4.0）                                                 |
 | 文件工具   | dsh 原生 args；路径尾段不转义、不归一化；行区间按“字面文件优先”判                                                                                                                                                                                                                                                                                                 |
 | shell      | `workdir` 必填且是唯一路由输入，`command` 原样下发；fresh shell；基础 env 六项；macOS 默认 `/bin/bash`（§4.2）                                                                                                                                                                                                                                                    |
 | 搜索       | scope 用名字 glob（node/ws 两段）；`maxMachines` + `fraction` 双上限，超限报错；`mode: count`                                                                                                                                                                                                                                                                     |
@@ -1030,10 +1071,12 @@ v0 的安全边界只做“机器身份”，不做人类在场验证。
 2. 人工/生物审计的形状：`pending` 状态怎么被放行。
 3. LSP：多 server 的 navigation primary 判据；navigation / symbols / rename / code_actions 的参数、结果及文件修改语义。
 4. MCP：idle 回收、resources/prompts、`res call` 的参数与结果编码（未启动服务的 `mcp.list`/详情/`call` 不隐式 spawn，见 §3.6、§7）。
-5. `read_image`、`run_code`/PTC 是否进 v0。
-6. 每 agent 的并发配额与公平性。
-7. 首个节点怎么装（人类安装 vs 通过已有节点部署）。
-8. 资源变更通知的 followup 策略；`.agents` skills/commands 的具体结构。
+5. `read_image`：当前 `disabled`；转 `inherit`/`replace` 需要“远程字节 → 本机 attachment”的编码、大小上限与失败形状（§4.0）。
+6. PTC：解锁路线 A/B 未选；同名 `run_code` 需要 dsh 上游扩展点（§4.0）。
+7. 每 agent 的并发配额与公平性。
+8. 首个节点怎么装（人类安装 vs 通过已有节点部署）。
+9. 资源变更通知的 followup 策略；`.agents` skills/commands 的具体结构（同时决定 `skill` 从 `disabled` 转出的条件）。
+10. 其余 `disabled` 项（`working_directory`、job 三件套、`workflow`、`schedule_*`、`str_replace_editor`）各自的解锁判据以 §4.0 表格为准，具体实现形状待定。
 
 ## 15. 术语速查
 

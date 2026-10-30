@@ -59,3 +59,20 @@ The surface does not grow with the number of nodes or workspaces. Discover detai
 ## Not implemented yet
 
 `lsp` currently exposes only language-server diagnostics as an explicit action; format-on-write is part of `write`/`edit`, not a separate LSP action. Navigation and file-changing LSP actions such as rename and code actions are not available. There is no MCP tool: a workspace can report `.mcp.json` entries, but no MCP server is started or addressable.
+
+## Host built-ins that are currently unavailable
+
+Grimoire manages the host built-ins on its own tool surface, and nothing here falls back to this machine. The entries below are **temporarily** unavailable: each will later be enabled for remote use or replaced by a remote implementation. Until then, use the listed alternative.
+
+| Unavailable built-in                                                        | Use instead                                                                                                                                                          |
+| --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `working_directory`                                                         | Nothing remembers a cwd. Pass `workdir` — a full `res://fs/<node>/...` directory — to every `bash` and `pwsh` call.                                                  |
+| `read_image`                                                                | No remote equivalent yet. `read` returns UTF-8 text only; inspect an image on the node with `bash` (`file`, `identify`, `ffprobe`) and copy it elsewhere to view it. |
+| `job_output` / `job_list` / `job_kill`                                      | No background job handle. Run a foreground command with `timeout_ms` (maximum 600000), or start a detached process on the node and inspect it with a later call.     |
+| `skill`                                                                     | There is no skills registry. Read skills and instruction files as ordinary remote files with `read`, `glob`, and `grep`.                                             |
+| `workflow`                                                                  | Run the individual commands with `bash` or `pwsh`.                                                                                                                   |
+| `schedule_create` / `schedule_list` / `schedule_update` / `schedule_delete` | No scheduler in the tool surface. Use the node's own scheduler through a shell call if it has one.                                                                   |
+| `str_replace_editor` (when the host provides it)                            | Use `edit`; it has the same literal-replacement semantics.                                                                                                           |
+| `run_code` / PTC                                                            | No remote code runner. Use `bash`/`pwsh` on a node, and `read`/`write`/`edit` for files.                                                                             |
+
+These entries cover host built-ins managed by Grimoire only. Tools registered by other plugins are not hidden, denied, or intercepted here; if another plugin provides a tool, use it as that plugin documents.

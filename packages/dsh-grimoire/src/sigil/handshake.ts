@@ -1,0 +1,69 @@
+/**
+ * Handshake admission policy, separated from socket plumbing so it is a pure
+ * decision: given one decoded `hello` and the trust list, may this peer proceed
+ * to the challenge, and if not, with which close code?
+ *
+ * Version is checked before trust. An incompatible peer cannot be spoken to
+ * correctly even when its key is trusted, so the version mismatch is the
+ * actionable answer; the key check follows.
+ *
+ * The admitted identity's `name` is the configured alias of the matching trust
+ * entry, never the name the peer reported. `hello.name` is a self-report for
+ * logs and meta only: it cannot rename the peer or take over another alias, and
+ * a self-report that disagrees with configuration is not an auth failure.
+ */
+import type { Hello } from '#src/protocol.gen'
+import { CLOSE_UNAUTHORIZED, CLOSE_VERSION_MISMATCH, PROTOCOL_VERSION } from '#src/protocol.gen'
+import { findTrustedKey, parsePublicKey, type TrustedKey } from '#src/sigil/auth'
+import type { NodeIdentity } from '#src/sigil/registry'
+
+/** Verdict on one `hello` frame. */
+export type HelloVerdict =
+  | { readonly ok: true; readonly identity: NodeIdentity; readonly publicKey: Buffer }
+  | { readonly ok: false; readonly code: number; readonly detail: string }
+
+/**
+ * Decide whether a `hello` may proceed to the challenge.
+ * @param hello - decoded `hello` frame.
+ * @param trusted - parsed trust list.
+ * @returns the identity to admit after auth, or the close code and log detail.
+ */
+export function evaluateHello(hello: Hello, trusted: readonly TrustedKey[]): HelloVerdict {
+  if (hello.protocol_version !== PROTOCOL_VERSION) {
+    return {
+      ok: false,
+      code: CLOSE_VERSION_MISMATCH,
+      detail: `node ${hello.node_id} speaks protocol version ${JSON.stringify(hello.protocol_version)}; this sigil speaks ${PROTOCOL_VERSION}`,
+    }
+  }
+  const publicKey = parsePublicKey(hello.pubkey)
+  if (publicKey === undefined) {
+    return {
+      ok: false,
+      code: CLOSE_UNAUTHORIZED,
+      detail: `node ${hello.node_id} (${hello.name}) presented a malformed public key ${hello.pubkey}`,
+    }
+  }
+  const entry = findTrustedKey(trusted, publicKey)
+  if (entry === undefined) {
+    return {
+      ok: false,
+      code: CLOSE_UNAUTHORIZED,
+      detail: `node ${hello.node_id} (${hello.name}) presented untrusted public key ${hello.pubkey}`,
+    }
+  }
+  return {
+    ok: true,
+    publicKey,
+    // Routing name comes from configuration only; the self-reported `hello.name`
+    // is deliberately not used, so no peer-supplied string can steer an address.
+    identity: {
+      node_id: hello.node_id,
+      name: entry.name,
+      os: hello.os,
+      arch: hello.arch,
+      capabilities: hello.capabilities,
+      shells: hello.shells,
+    },
+  }
+}
