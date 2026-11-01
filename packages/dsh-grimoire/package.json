@@ -25,7 +25,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json && node scripts/build.ts",
     "typecheck": "pnpm build && tsc -p tsconfig.json",
-    "test": "pnpm build && vitest run"
+    "test": "vitest run"
   },
   "dependencies": {
     "diff": "^9.0.0",
