@@ -1,19 +1,26 @@
-//! `shell.run`: one fresh shell per call, streamed back to the sigil.
+//! `shell.run` and `shell.start`: one fresh shell per call, streamed back to the
+//! sigil, or handed to the node's job table.
 //!
 //! Four rules shape this module:
 //!
 //! * **No inherited environment.** The child starts with an empty environment
 //!   plus the documented basics ([`BASE_ENV`]); project activation stays the
 //!   command's job (`direnv exec`, `nix develop -c`, ...).
-//! * **Bounded memory.** Output leaves as `event` frames while it is produced
-//!   and only the last [`MAX_TAIL_BYTES`] of each stream is kept for the result,
-//!   so a chatty command neither grows the node's memory nor the final frame.
-//! * **One process tree.** The child starts a new session, a stop kills the
-//!   whole group, and the guard owning the group also kills on drop: a link that
-//!   dies mid-command leaves no orphan behind.
+//! * **Bounded memory.** A `shell.run` sends output as `event` frames while it is
+//!   produced and only the last [`MAX_TAIL_BYTES`] of each stream is kept for the
+//!   result, so a chatty command neither grows the node's memory nor the final
+//!   frame. `shell.start` keeps no tail at all: its output belongs to the job and
+//!   is bounded there ([`crate::job`]).
+//! * **One process tree.** The child starts a new session, a stop signals the
+//!   whole group (SIGTERM, then SIGKILL once the job's grace has passed), and the
+//!   guard owning the group also kills on drop: a link that dies mid-command
+//!   leaves no orphan behind. A background job outlives the link on purpose, so
+//!   its group is owned by the job record, where a kill and the attach it raced
+//!   meet under one lock.
 //! * **The command budget is not the transport budget.** `timeout_ms` kills the
 //!   command and reports what it printed; `request.deadline_ms` is the caller's
-//!   backstop and is answered with the plain `timeout` of the dispatcher.
+//!   backstop and is answered with the plain `timeout` of the dispatcher. A
+//!   background job has no command budget: it runs until it ends or is killed.
 //!
 //! `workdir` is a target-native path unless the request names a `workspace`, in
 //! which case it is relative to that registered root. Either way it is resolved
@@ -26,13 +33,13 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
 use serde_json::json;
 use sigil_protocol::{
-    ErrorCode, Event, ProtocolError, ShellInfo, ShellKind, ShellRunParams, ShellRunResult,
-    WeavedToSigil,
+    ErrorCode, Event, JobChannel, JobKillParams, JobStatus, ProtocolError, ShellInfo, ShellKind,
+    ShellRunParams, ShellRunResult, ShellStartParams, ShellStartResult, WeavedToSigil,
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
@@ -42,6 +49,7 @@ use tokio::task::JoinHandle;
 use crate::config::ShellConfig;
 use crate::exec::{StopSignal, StreamTask, Terminal, cancelled, deadline_error, decode};
 use crate::fs::{self, DenyRoots};
+use crate::job::{Job, JobManager};
 use crate::workspace::Registry;
 
 /// Bytes of each stream kept for the `shell.run` result.
@@ -157,6 +165,204 @@ pub fn run(
     Box::pin(async move { start(task, &shells, &deny, &workspaces).await })
 }
 
+/// `shell.start` as the dispatcher's streaming half: spawn, register, answer.
+///
+/// No event frames belong to this request — the job's output is read later through
+/// `job.output` — so the future settles as soon as the process exists and the job
+/// table knows it. Its cancellation and deadline therefore cover exactly that
+/// window; once the id is registered the job runs with no request behind it.
+pub(crate) fn start_job(
+    task: StreamTask,
+    shells: Arc<Shells>,
+    deny: Arc<DenyRoots>,
+    workspaces: Arc<Registry>,
+    jobs: Arc<JobManager>,
+) -> BoxFuture<'static, Terminal> {
+    Box::pin(async move { background(task, &shells, &deny, &workspaces, &jobs).await })
+}
+
+async fn background(
+    task: StreamTask,
+    shells: &Shells,
+    deny: &DenyRoots,
+    workspaces: &Registry,
+    jobs: &JobManager,
+) -> Terminal {
+    let StreamTask {
+        request,
+        out: _,
+        stop,
+    } = task;
+    let params: ShellStartParams = match decode(&request) {
+        Ok(params) => params,
+        Err(error) => return Terminal::Err(error),
+    };
+    let deadline = Duration::from_millis(request.deadline_ms.max(1));
+    let started = Instant::now();
+    let Some(program) = shells.path(params.shell) else {
+        return Terminal::Err(unavailable(params.shell, shells));
+    };
+    let workdir = match resolve_workdir(
+        &params.workdir,
+        params.workspace.as_deref(),
+        workspaces,
+        deny,
+    ) {
+        Ok(workdir) => workdir,
+        Err(error) => return Terminal::Err(error),
+    };
+    // A cancel or a deadline that landed before anything was started must not
+    // leave a process behind; the dispatcher has already answered `cancelled`.
+    if stop.is_stopped() {
+        return Terminal::Err(cancelled("cancelled"));
+    }
+
+    let mut command = command_for(program, params.shell, &params.command, &workdir);
+    configure_tree(&mut command);
+    // Capacity is decided before anything is started: a start this node is going
+    // to refuse must be refused while it still has no side effect, so the answer
+    // `overloaded` can never leave a process, a pump or an orphaned group behind.
+    let reservation = match jobs.reserve(params.shell, params.command) {
+        Ok(reservation) => reservation,
+        Err(error) => return Terminal::Err(error),
+    };
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        // Dropping the reservation returns the slot, and the record it displaced
+        // with it: a failed spawn costs the node nothing.
+        Err(error) => return Terminal::Err(spawn_error(program, &error)),
+    };
+    let tree = Tree::new(&child);
+
+    // Commit and attach are one uninterrupted step: a cancel cannot settle the
+    // request between them, so an admitted job always has its process, and a kill
+    // that lands before the attach is applied by it.
+    let job = reservation.commit();
+    job.attach_tree(tree);
+
+    let stdout = child.stdout.take().expect("stdout is piped");
+    let stderr = child.stderr.take().expect("stderr is piped");
+    let pumps = Pumps {
+        stdout: tokio::spawn(pump_job(stdout, Arc::clone(&job), JobChannel::Stdout)),
+        stderr: tokio::spawn(pump_job(stderr, Arc::clone(&job), JobChannel::Stderr)),
+    };
+    tokio::spawn(supervise(child, Arc::clone(&job), pumps));
+
+    if stop.is_stopped() {
+        // The id never reaches the caller, so the job must not survive the answer.
+        let _ = jobs.kill(&JobKillParams {
+            job_id: job.id().to_string(),
+            reason: Some("cancelled".to_string()),
+        });
+        return Terminal::Err(cancelled("cancelled"));
+    }
+    if started.elapsed() >= deadline {
+        // The caller's transport deadline covers spawn and registration only; a
+        // start that took longer than that is answered `timeout` and its job is
+        // stopped, because the id never reaches anyone.
+        let _ = jobs.kill(&JobKillParams {
+            job_id: job.id().to_string(),
+            reason: Some("deadline".to_string()),
+        });
+        return Terminal::Err(deadline_error(deadline));
+    }
+    Terminal::Ok(json!(ShellStartResult {
+        job_id: job.id().to_string(),
+        workdir: fs::path::display(&workdir),
+    }))
+}
+
+/// The command line of one shell invocation: the shell's own flag, the command,
+/// the resolved directory, piped output and the documented environment only.
+fn command_for(program: &Path, shell: ShellKind, command: &str, workdir: &Path) -> Command {
+    let mut process = Command::new(program);
+    process
+        .arg(shell_flag(shell))
+        .arg(command)
+        .current_dir(workdir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    process.env_clear();
+    for (key, value) in base_env() {
+        process.env(key, value);
+    }
+    process
+}
+
+/// A named workspace makes `workdir` relative to its registered root; the joined
+/// path then goes through exactly the resolution an absolute one does.
+fn resolve_workdir(
+    raw: &str,
+    workspace: Option<&str>,
+    workspaces: &Registry,
+    deny: &DenyRoots,
+) -> Result<PathBuf, ProtocolError> {
+    let workdir = match workspace {
+        Some(name) => fs::path::display(&workspaces.resolve(name, raw)?),
+        None => raw.to_string(),
+    };
+    directory(&workdir, deny)
+}
+
+/// The supervisor of one background job: reap the leader, clean up the group, and
+/// settle the record only after every pipe has reached EOF.
+///
+/// A job outlives the link that started it, so this task is owned by the runtime,
+/// not by a [`crate::exec::Dispatcher`]: dropping the link must not kill it.
+async fn supervise(mut child: Child, job: Arc<Job>, mut pumps: Pumps) {
+    let status = child.wait().await;
+    match &status {
+        // The leader is gone but the group is not reclaimed yet: the job is
+        // `stopping` for the whole drain window, and the group stays reachable so a
+        // kill that lands now still reaches the processes holding the pipes.
+        Ok(_) => job.begin_drain(),
+        // Reaping itself failed: nothing can be trusted to have exited cleanly.
+        Err(_) => job.kill_group(),
+    }
+    // Every chunk must be in the record before the job is reported terminal.
+    // The group is forgotten by `settle`, never here.
+    pumps.drain().await;
+    match status {
+        Ok(status) if status.success() => job.settle(JobStatus::Completed, None),
+        Ok(status) => {
+            let detail = match (signal_name(&status), status.code()) {
+                (Some(signal), _) => format!("ended on {signal}"),
+                (_, Some(code)) => format!("exit code {code}"),
+                _ => "ended without an exit code".to_string(),
+            };
+            job.settle(JobStatus::Failed, Some(detail));
+        }
+        Err(error) => job.settle(
+            JobStatus::Failed,
+            Some(format!("cannot wait for the command: {error}")),
+        ),
+    }
+}
+
+/// Read one pipe of a background job to EOF, handing each decoded piece to the job.
+async fn pump_job<R>(mut reader: R, job: Arc<Job>, channel: JobChannel)
+where
+    R: AsyncRead + Unpin,
+{
+    let mut decoder = Utf8Stream::default();
+    let mut buffer = vec![0u8; READ_CHUNK];
+    loop {
+        let read = match reader.read(&mut buffer).await {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        let (text, undecodable) = decoder.push(&buffer[..read]);
+        job.append(channel, &text, undecodable);
+    }
+    // An incomplete sequence at EOF can never be completed; it was dropped.
+    let (text, undecodable) = decoder.finish();
+    job.append(channel, &text, undecodable);
+}
+
 async fn start(
     task: StreamTask,
     shells: &Shells,
@@ -171,33 +377,17 @@ async fn start(
     let Some(program) = shells.path(params.shell) else {
         return Terminal::Err(unavailable(params.shell, shells));
     };
-    // A named workspace makes `workdir` relative to its registered root; the
-    // joined path then goes through exactly the resolution an absolute one does.
-    let workdir = match &params.workspace {
-        Some(name) => match workspaces.resolve(name, &params.workdir) {
-            Ok(path) => fs::path::display(&path),
-            Err(error) => return Terminal::Err(error),
-        },
-        None => params.workdir.clone(),
-    };
-    let workdir = match directory(&workdir, deny) {
+    let workdir = match resolve_workdir(
+        &params.workdir,
+        params.workspace.as_deref(),
+        workspaces,
+        deny,
+    ) {
         Ok(workdir) => workdir,
         Err(error) => return Terminal::Err(error),
     };
 
-    let mut command = Command::new(program);
-    command
-        .arg(shell_flag(params.shell))
-        .arg(&params.command)
-        .current_dir(&workdir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    command.env_clear();
-    for (key, value) in base_env() {
-        command.env(key, value);
-    }
+    let mut command = command_for(program, params.shell, &params.command, &workdir);
     configure_tree(&mut command);
 
     let mut child = match command.spawn() {
@@ -528,20 +718,29 @@ impl Utf8Stream {
 }
 
 /// Owns the process group of one command, and kills it when nobody else did.
-#[derive(Debug)]
-struct Tree {
+///
+/// `shell.run` holds one for the duration of the call; `shell.start` hands it to
+/// the job, where it lives under the same lock as the job's status so a kill and
+/// the group it raced cannot miss each other. A stop is two signals: SIGTERM, then
+/// SIGKILL once the job's grace has passed.
+#[derive(Debug, Default)]
+pub(crate) struct Tree {
     #[cfg(unix)]
     group: Option<i32>,
+    /// SIGTERM has gone out and the group has not been killed yet.
+    #[cfg(unix)]
+    terminating: bool,
 }
 
 impl Tree {
-    fn new(child: &Child) -> Self {
+    pub(crate) fn new(child: &Child) -> Self {
         #[cfg(unix)]
         {
             // `setsid` made the child a session and group leader: its pid is the
             // group id, which `kill(-id)` addresses.
             Self {
                 group: child.id().map(|pid| -(pid as i32)),
+                terminating: false,
             }
         }
         #[cfg(not(unix))]
@@ -553,8 +752,28 @@ impl Tree {
         }
     }
 
+    /// SIGTERM the whole group, once.
+    ///
+    /// `true` means the signal went out and a SIGKILL is still owed; `false` means
+    /// there is no group to signal, or the request was already made.
+    pub(crate) fn terminate(&mut self) -> bool {
+        #[cfg(unix)]
+        if let Some(group) = self.group
+            && !self.terminating
+        {
+            self.terminating = true;
+            // SAFETY: kill(2) with a negative pid addresses a process group and
+            // touches no memory of ours.
+            unsafe {
+                libc::kill(group, libc::SIGTERM);
+            }
+            return true;
+        }
+        false
+    }
+
     /// SIGKILL the whole group, once.
-    fn kill(&mut self) {
+    pub(crate) fn kill(&mut self) {
         #[cfg(unix)]
         if let Some(group) = self.group.take() {
             // SAFETY: kill(2) with a negative pid addresses a process group and
@@ -563,13 +782,19 @@ impl Tree {
                 libc::kill(group, libc::SIGKILL);
             }
         }
+        #[cfg(unix)]
+        {
+            self.terminating = false;
+        }
     }
 
-    /// Let the group outlive the request: the command exited by itself.
-    fn disarm(&mut self) {
+    /// Let the group outlive the request: the command exited by itself, or the job
+    /// it belonged to is settled and must not be signalled again.
+    pub(crate) fn disarm(&mut self) {
         #[cfg(unix)]
         {
             self.group = None;
+            self.terminating = false;
         }
     }
 }
@@ -802,6 +1027,9 @@ fn executable(path: &Path) -> bool {
 mod tests {
     use super::*;
 
+    use sigil_protocol::{JobKillOutcome, JobKillParams, JobOutputParams, Request};
+
+    use crate::job::KILL_GRACE;
     use crate::test_support::temp_dir;
 
     fn with_bash(path: Option<&Path>) -> ShellConfig {
@@ -1055,5 +1283,302 @@ mod tests {
     fn each_shell_gets_its_own_command_flag() {
         assert_eq!(shell_flag(ShellKind::Bash), "-c");
         assert_eq!(shell_flag(ShellKind::Pwsh), "-Command");
+    }
+
+    // ---- background jobs: admission, the kill races, and the grace ----------
+
+    /// One `shell.start` request as the dispatcher would hand it over.
+    fn start_task(
+        command: &str,
+        workdir: &Path,
+        stop: StopSignal,
+    ) -> (StreamTask, mpsc::Receiver<WeavedToSigil>) {
+        let (out, rx) = mpsc::channel(4);
+        let task = StreamTask {
+            request: Request {
+                id: "st1".to_string(),
+                method: sigil_protocol::METHOD_SHELL_START.to_string(),
+                params: json!({
+                    "shell": "bash",
+                    "command": command,
+                    "workdir": workdir.to_string_lossy(),
+                }),
+                agent: None,
+                session: None,
+                deadline_ms: 5_000,
+            },
+            out,
+            stop,
+        };
+        (task, rx)
+    }
+
+    /// One `shell.start` against a fresh node, answered as the dispatcher sees it.
+    async fn start_in(jobs: &JobManager, command: &str, workdir: &Path) -> Terminal {
+        let (task, _rx) = start_task(command, workdir, StopSignal::new());
+        background(
+            task,
+            &Shells::detect(),
+            &DenyRoots::default(),
+            &Registry::new(),
+            jobs,
+        )
+        .await
+    }
+
+    /// Whether a pid of this user's still exists. Signal 0 checks without touching
+    /// the process, which is the only portable question here.
+    #[cfg(unix)]
+    fn alive(pid: i32) -> bool {
+        // SAFETY: kill(2) with signal 0 delivers nothing and touches no memory.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    /// The leader and grandchild pids a test command wrote, once the file exists.
+    #[cfg(unix)]
+    async fn written_pids(path: &Path) -> (i32, i32) {
+        for _ in 0..250 {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                let mut parts = text.split_whitespace();
+                if let (Some(leader), Some(child)) = (parts.next(), parts.next())
+                    && let (Ok(leader), Ok(child)) = (leader.parse::<i32>(), child.parse::<i32>())
+                {
+                    return (leader, child);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the command never wrote its pids");
+    }
+
+    /// A start this node has no room for is refused before anything runs: a
+    /// command that did run would leave its marker, and a process, behind.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refused_start_never_runs_the_command() {
+        let dir = temp_dir("job-capacity");
+        let marker = dir.join("spawned");
+        let jobs = JobManager::new();
+        // Every slot is live, so nothing can be evicted to make room.
+        for _ in 0..sigil_protocol::MAX_RETAINED_JOBS {
+            jobs.reserve(ShellKind::Bash, "occupied".to_string())
+                .expect("a free slot")
+                .commit();
+        }
+        let command = format!("printf spawned > '{}'; sleep 30", marker.display());
+
+        let terminal = start_in(&jobs, &command, &dir).await;
+        let Terminal::Err(error) = terminal else {
+            panic!("a full table must refuse the start");
+        };
+        assert_eq!(error.code.as_str(), "overloaded");
+        assert_eq!(error.reason(), Some(sigil_protocol::REASON_JOB_CAPACITY));
+
+        // A wrong implementation spawned first and killed after: the command would
+        // have had time to write its marker.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(!marker.exists(), "the refused command must never have run");
+        assert_eq!(
+            jobs.list().jobs.len(),
+            sigil_protocol::MAX_RETAINED_JOBS as usize,
+            "a refusal adds no record"
+        );
+    }
+
+    /// A kill that lands between admission and the attach has no group to signal.
+    /// The attach must deliver that stop to the group it creates.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_kill_before_the_group_is_attached_still_reaches_it() {
+        let dir = temp_dir("job-attach-race");
+        let command = "while :; do sleep 0.05; done".to_string();
+        let shells = Shells::detect();
+        let program = shells.path(ShellKind::Bash).expect("bash on a Unix node");
+        let jobs = JobManager::new();
+
+        let reservation = jobs
+            .reserve(ShellKind::Bash, command.clone())
+            .expect("a free slot");
+        let mut line = command_for(program, ShellKind::Bash, &command, &dir);
+        configure_tree(&mut line);
+        let mut child = line.spawn().expect("the command starts");
+        let tree = Tree::new(&child);
+
+        // The window under test: the job is registered, the group is not attached.
+        let job = reservation.commit();
+        let killed = jobs
+            .kill(&JobKillParams {
+                job_id: job.id().to_string(),
+                reason: Some("cancelled".to_string()),
+            })
+            .expect("kill");
+        assert_eq!(killed.outcome, JobKillOutcome::CancellationRequested);
+        assert_eq!(job.status(), JobStatus::Stopping);
+
+        job.attach_tree(tree);
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("attach must deliver the stop the kill could not")
+            .expect("the leader is reaped");
+        assert!(!status.success(), "SIGTERM ended the untrapped shell");
+    }
+
+    /// The leader can be gone while the pipes stay open. §4.7 calls that window
+    /// `stopping`, and a first kill in it is not a duplicate: it must send SIGTERM
+    /// to the group holding the pipes, and the settlement is `killed`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_kill_after_the_leader_exited_still_reaches_the_draining_group() {
+        let dir = temp_dir("job-drain-race");
+        let pids = dir.join("pids");
+        let marker = dir.join("termed");
+        // The leader writes both pids and exits at once. The grandchild keeps the
+        // pipes open and records the SIGTERM it traps, so the test can tell a
+        // signal that was sent from one that was skipped.
+        let command = format!(
+            "( trap 'printf term > {marker}; exit 0' TERM; while :; do sleep 0.05; done ) & \
+             printf '%s %s\\n' \"$$\" \"$!\" > '{pids}'; exit 0",
+            marker = marker.display(),
+            pids = pids.display()
+        );
+        let jobs = JobManager::new();
+        let Terminal::Ok(started) = start_in(&jobs, &command, &dir).await else {
+            panic!("the job starts");
+        };
+        let job_id = started["job_id"].as_str().expect("an id").to_string();
+        let job = jobs.get(&job_id).expect("admitted");
+
+        let (leader, child) = written_pids(&pids).await;
+        // The leader must be reaped *and* the record must already say `stopping`:
+        // that is the window §4.7 describes, and it is where the kill lands.
+        let mut draining = false;
+        for _ in 0..150 {
+            if !alive(leader) && job.status() == JobStatus::Stopping {
+                draining = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            draining,
+            "the leader-exited drain window is `stopping`, not `running`"
+        );
+        assert!(alive(child), "the grandchild holds the pipes open");
+        assert!(!marker.exists(), "nothing has signalled the group yet");
+
+        let killed = jobs
+            .kill(&JobKillParams {
+                job_id: job_id.clone(),
+                reason: Some("drain".to_string()),
+            })
+            .expect("kill");
+        assert_eq!(killed.outcome, JobKillOutcome::CancellationRequested);
+        assert_eq!(
+            killed.job.status,
+            JobStatus::Stopping,
+            "the kill requests the stop, the settlement reports it"
+        );
+
+        for _ in 0..150 {
+            if marker.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            marker.exists(),
+            "the first kill in the drain window must send SIGTERM"
+        );
+
+        let settled = jobs
+            .output_wait(&JobOutputParams {
+                job_id,
+                from_seq: 0,
+                limit_bytes: None,
+                wait_ms: Some(5_000),
+            })
+            .await
+            .expect("settlement");
+        assert_eq!(settled.job.status, JobStatus::Killed);
+        assert_eq!(settled.job.detail.as_deref(), Some("killed: drain"));
+        // The subshell is reparented when the leader exits, so its exit is reaped
+        // by init, not by this process: poll instead of assuming it is already gone.
+        for _ in 0..100 {
+            if !alive(child) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !alive(child),
+            "the group that kept the pipes open must be gone"
+        );
+    }
+
+    /// A group that ignores SIGTERM must not hold the job in `stopping` forever:
+    /// the trap proves SIGTERM arrived, staying alive proves it was not enough,
+    /// and the SIGKILL that follows is what settles the job.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_group_that_ignores_sigterm_is_killed_after_the_grace() {
+        let dir = temp_dir("job-term-grace");
+        let ready = dir.join("ready");
+        let marker = dir.join("termed");
+        let command = format!(
+            "trap 'printf term >> {}' TERM; printf ready > {}; while :; do sleep 0.05; done",
+            marker.display(),
+            ready.display()
+        );
+        let jobs = JobManager::new();
+        let Terminal::Ok(started) = start_in(&jobs, &command, &dir).await else {
+            panic!("the job starts");
+        };
+        let job_id = started["job_id"].as_str().expect("an id").to_string();
+        for _ in 0..150 {
+            if ready.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ready.exists(), "the TERM trap is installed before the kill");
+
+        let began = Instant::now();
+        let killed = jobs
+            .kill(&JobKillParams {
+                job_id: job_id.clone(),
+                reason: Some("stubborn".to_string()),
+            })
+            .expect("kill");
+        assert_eq!(killed.outcome, JobKillOutcome::CancellationRequested);
+        assert_eq!(
+            killed.job.status,
+            JobStatus::Stopping,
+            "a kill is a request"
+        );
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(marker.exists(), "the group was asked to stop with SIGTERM");
+        assert_eq!(
+            jobs.get(&job_id).expect("job").status(),
+            JobStatus::Stopping,
+            "SIGTERM alone must not settle a group that ignores it"
+        );
+        assert!(began.elapsed() < KILL_GRACE, "the grace is not over yet");
+
+        let settled = jobs
+            .output_wait(&JobOutputParams {
+                job_id,
+                from_seq: 0,
+                limit_bytes: None,
+                wait_ms: Some(KILL_GRACE.as_millis() as u64 + 3_000),
+            })
+            .await
+            .expect("settlement");
+        assert_eq!(settled.job.status, JobStatus::Killed);
+        assert!(settled.job.finished_at.is_some());
+        assert!(
+            began.elapsed() >= KILL_GRACE,
+            "the SIGKILL waits for the grace"
+        );
     }
 }

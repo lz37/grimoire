@@ -36,6 +36,20 @@
 //! left behind. Both fields are optional, so a caller that never asks for formatting
 //! and a node that never performs it exchange exactly the payloads they always did.
 //!
+//! The background-jobs slice adds `shell.start` plus the `job.*` family. `shell.start`
+//! registers one command as a job and answers immediately with its id; `job.list`,
+//! `job.get`, `job.output` and `job.kill` observe and stop it later. A job belongs to
+//! the node, not to the link that started it: it keeps running when the link drops and
+//! is still listed by the next link, while a restarted weaved answers `gone` because
+//! the job ids died with the process. The command's output is one ordered sequence
+//! across both pipes, so `job.output` resumes with the `next_seq` it last returned.
+//!
+//! `fs.image` streams one image's bytes as standard padded base64 `event` frames and
+//! then answers with the metadata: path, media type, byte count, chunk count and the
+//! version the bytes came from. The media type follows the extension when there is
+//! one and the magic number when there is not, and a file whose declared type and
+//! content disagree is refused rather than guessed at.
+//!
 //! These are contract shapes only: this module declares and validates them.
 //! Weaved answers every method above; whether a given node can is advertised in
 //! `hello.capabilities`, so a payload type existing here is never proof that a
@@ -57,6 +71,18 @@ pub const METHOD_FS_WRITE: &str = "fs.write";
 pub const METHOD_FS_EDIT: &str = "fs.edit";
 /// Run one command in a fresh shell.
 pub const METHOD_SHELL_RUN: &str = "shell.run";
+/// Register one command as a background job and answer with its id.
+pub const METHOD_SHELL_START: &str = "shell.start";
+/// List every job the node still holds.
+pub const METHOD_JOB_LIST: &str = "job.list";
+/// Report one job's lifecycle state.
+pub const METHOD_JOB_GET: &str = "job.get";
+/// Read one job's retained output from a cursor.
+pub const METHOD_JOB_OUTPUT: &str = "job.output";
+/// Ask for one job to be stopped.
+pub const METHOD_JOB_KILL: &str = "job.kill";
+/// Stream one image's bytes and report its media type.
+pub const METHOD_FS_IMAGE: &str = "fs.image";
 /// Register a workspace root and read its declared service configuration.
 pub const METHOD_WORKSPACE_OPEN: &str = "workspace.open";
 /// Remove a workspace registration without changing its files.
@@ -81,6 +107,59 @@ pub const METHOD_LSP_DIAGNOSTICS: &str = "lsp.diagnostics";
 /// would hide that. A search that reaches this many results stops and reports
 /// `truncated`, so `truncated` means "at least `max_results`", not "more".
 pub const MAX_SEARCH_RESULTS: u64 = 1000;
+
+/// Most jobs one node retains at a time.
+///
+/// Admitting a job when every slot is taken evicts the oldest settled job; when
+/// nothing has settled yet the node answers `overloaded` instead of growing.
+pub const MAX_RETAINED_JOBS: u64 = 64;
+
+/// Bytes of output one job retains across both pipes before the oldest chunks
+/// are dropped and `lossy` is set.
+pub const JOB_OUTPUT_CACHE_BYTES: u64 = 1024 * 1024;
+
+/// Smallest `limit_bytes` one `job.output` call may ask for.
+pub const JOB_OUTPUT_MIN_BYTES: u64 = 16 * 1024;
+/// `limit_bytes` one `job.output` call gets when it asks for none.
+pub const JOB_OUTPUT_DEFAULT_BYTES: u64 = 64 * 1024;
+/// Largest `limit_bytes` one `job.output` call may ask for.
+pub const JOB_OUTPUT_MAX_BYTES: u64 = 256 * 1024;
+/// Longest `wait_ms` one `job.output` call may ask for.
+pub const JOB_OUTPUT_MAX_WAIT_MS: u64 = 600_000;
+
+/// Largest image `fs.image` will read, in bytes.
+pub const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+/// Raw bytes per `fs.image` event; each frame carries this many bytes' worth of
+/// standard padded base64, independently encoded.
+pub const IMAGE_CHUNK_BYTES: u64 = 256 * 1024;
+
+// The image-specific `data.detail` values. Every one of them travels with
+// `path_invalid` and `data.reason = "illegal_on_target"`, exactly like the `fs.read`
+// details for a non-regular file or non-UTF-8 bytes: the frozen error table has no
+// code per image problem, so the code stays the path classification and `detail`
+// says what about the file was wrong.
+
+/// `data.detail` for a path that exists but is not a regular file.
+pub const DETAIL_NOT_A_REGULAR_FILE: &str = "not_a_regular_file";
+/// `data.detail` for an existing file with no bytes.
+pub const DETAIL_EMPTY: &str = "empty";
+/// `data.detail` for a path whose extension is not an image extension.
+pub const DETAIL_UNSUPPORTED_IMAGE_TYPE: &str = "unsupported_image_type";
+/// `data.detail` for an extension-less file whose content is no known image.
+pub const DETAIL_NOT_AN_IMAGE: &str = "not_an_image";
+/// `data.detail` for a file whose extension and content name different types.
+pub const DETAIL_IMAGE_TYPE_MISMATCH: &str = "image_type_mismatch";
+/// `data.detail` for an image larger than [`MAX_IMAGE_BYTES`].
+pub const DETAIL_IMAGE_TOO_LARGE: &str = "image_too_large";
+/// `data.reason` for a file that changed between the two reads of it.
+pub const REASON_FILE_CHANGED: &str = "file_changed";
+/// `data.reason` for a job id the node does not hold, including one from before a
+/// weaved restart.
+pub const REASON_JOB_UNKNOWN: &str = "job_unknown";
+/// `data.reason` for refusing to admit a job while every retained job is live.
+pub const REASON_JOB_CAPACITY: &str = "job_capacity";
+/// `data.reason` for a `job.output` cursor past everything the job produced.
+pub const REASON_CURSOR_AHEAD: &str = "cursor_ahead";
 
 /// What kind of entry a path names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -433,6 +512,259 @@ pub struct ShellRunResult {
     /// Set when stream output beyond the node's buffer was dropped.
     pub stdout_lost: bool,
     pub stderr_lost: bool,
+}
+
+/// `shell.start` parameters.
+///
+/// The spawn half of `shell.run` without a command budget: a background job runs
+/// until it ends by itself or a `job.kill` stops its process group. `workdir` is a
+/// target-native path unless `workspace` names a workspace, in which case it is
+/// relative to that registered root, exactly as for `shell.run`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShellStartParams {
+    pub shell: ShellKind,
+    pub command: String,
+    pub workdir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+}
+
+/// `shell.start` result: the job that now owns the command, and where it runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShellStartResult {
+    pub job_id: String,
+    /// Canonical target-native absolute working directory of the job.
+    pub workdir: String,
+}
+
+/// Lifecycle state of one background job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobStatus {
+    /// The process group is alive.
+    Running,
+    /// A kill was requested; the group is being stopped or its pipes drained.
+    Stopping,
+    /// The command exited with status 0 on its own.
+    Completed,
+    /// The command ended because it was killed.
+    Killed,
+    /// The command exited non-zero, ended on a signal, or could not be spawned.
+    Failed,
+}
+
+impl JobStatus {
+    /// Every status, in emitted order.
+    pub const ALL: [Self; 5] = [
+        Self::Running,
+        Self::Stopping,
+        Self::Completed,
+        Self::Killed,
+        Self::Failed,
+    ];
+
+    /// The wire spelling, which is also the generated TypeScript literal.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Stopping => "stopping",
+            Self::Completed => "completed",
+            Self::Killed => "killed",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// True once the job can no longer run: it has output but will produce no more.
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Killed | Self::Failed)
+    }
+}
+
+/// Which pipe one output chunk came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobChannel {
+    Stdout,
+    Stderr,
+}
+
+impl JobChannel {
+    /// Every channel, in emitted order.
+    pub const ALL: [Self; 2] = [Self::Stdout, Self::Stderr];
+
+    /// The wire spelling, which is also the generated TypeScript literal.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stdout => "stdout",
+            Self::Stderr => "stderr",
+        }
+    }
+}
+
+/// One job as the node reports it.
+///
+/// `kind` is the shell that runs the command and `label` is the command text, as
+/// the caller gave it: the node does not rewrite either. `started_at` and
+/// `finished_at` are Unix epoch milliseconds. `detail` is human-readable text that
+/// describes how a failed or killed job ended, and is never machine-parsed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobInfo {
+    pub id: String,
+    pub kind: ShellKind,
+    pub label: String,
+    pub status: JobStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub started_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<i64>,
+}
+
+/// `job.list` result, oldest admission first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobListResult {
+    pub jobs: Vec<JobInfo>,
+}
+
+/// Parameters of `job.get`: the job id alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobGetParams {
+    pub job_id: String,
+}
+
+/// `job.kill` parameters. `reason` is audit text; the node stops the group either way.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobKillParams {
+    pub job_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// What a kill request did to one job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum JobKillOutcome {
+    /// The group was asked to stop; the job will settle as `killed`.
+    CancellationRequested,
+    /// The job had already settled; nothing was signalled.
+    AlreadyFinished,
+}
+
+impl JobKillOutcome {
+    /// Every outcome, in emitted order.
+    pub const ALL: [Self; 2] = [Self::CancellationRequested, Self::AlreadyFinished];
+
+    /// The wire spelling, which is also the generated TypeScript literal.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CancellationRequested => "cancellation-requested",
+            Self::AlreadyFinished => "already-finished",
+        }
+    }
+}
+
+/// `job.kill` result: what this call did, and the job's state afterwards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobKillResult {
+    pub outcome: JobKillOutcome,
+    pub job: JobInfo,
+}
+
+/// `job.output` parameters.
+///
+/// `from_seq` is the cursor the previous answer returned as `next_seq`; absent
+/// means `0`. `limit_bytes` bounds the text this call returns and must lie in
+/// [`JOB_OUTPUT_MIN_BYTES`]..=[`JOB_OUTPUT_MAX_BYTES`]; absent means
+/// [`JOB_OUTPUT_DEFAULT_BYTES`]. `wait_ms` waits for the job's terminal state and
+/// never kills it; absent means "answer with what is retained now".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobOutputParams {
+    pub job_id: String,
+    #[serde(default)]
+    pub from_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<u64>,
+}
+
+/// One retained chunk of a job's output.
+///
+/// `seq` is one sequence over both pipes: it increases by one per chunk in the
+/// order the node read them, so `stdout` and `stderr` interleave as they happened.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobChunk {
+    pub seq: u64,
+    pub channel: JobChannel,
+    pub text: String,
+}
+
+/// `job.output` result.
+///
+/// `next_seq` is the cursor to pass as `from_seq` next time, and `lossy` says this
+/// answer is missing something: the job dropped older chunks to stay bounded, the
+/// caller's cursor was behind what is still retained, or bytes were not decodable
+/// as UTF-8. `job` is the lifecycle state the chunks were read under.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobOutputResult {
+    pub job: JobInfo,
+    pub chunks: Vec<JobChunk>,
+    pub next_seq: u64,
+    pub lossy: bool,
+}
+
+/// `fs.image` parameters. `path` follows the `fs.*` rule: a target-native absolute
+/// path when `workspace` is absent, and a path relative to that workspace otherwise.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsImageParams {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+}
+
+/// The four image types `fs.image` serves, as media-type strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ImageMediaType {
+    #[serde(rename = "image/png")]
+    Png,
+    #[serde(rename = "image/jpeg")]
+    Jpeg,
+    #[serde(rename = "image/webp")]
+    Webp,
+    #[serde(rename = "image/gif")]
+    Gif,
+}
+
+impl ImageMediaType {
+    /// Every media type, in emitted order.
+    pub const ALL: [Self; 4] = [Self::Png, Self::Jpeg, Self::Webp, Self::Gif];
+
+    /// The wire spelling, which is also the generated TypeScript literal.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::Jpeg => "image/jpeg",
+            Self::Webp => "image/webp",
+            Self::Gif => "image/gif",
+        }
+    }
+}
+
+/// `fs.image` result, sent after exactly `chunks` `image` events.
+///
+/// `bytes` is the file's size and `chunks` its length divided by
+/// [`IMAGE_CHUNK_BYTES`], rounded up, so a caller can tell that it reassembled the
+/// whole file. `version` is the opaque observation token of the bytes that were
+/// streamed: a file that changed between the two reads of it is refused instead.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsImageResult {
+    pub path: String,
+    pub media_type: ImageMediaType,
+    pub bytes: u64,
+    pub chunks: u64,
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
 }
 
 /// Lifecycle state of one workspace on the node.
@@ -1672,5 +2004,313 @@ mod tests {
             json!({ "futureField": { "kept": true } })
         );
         assert_eq!(unknown_field.servers[0].error, None);
+    }
+
+    #[test]
+    fn job_and_image_methods_and_limits_are_frozen() {
+        assert_eq!(METHOD_SHELL_START, "shell.start");
+        assert_eq!(METHOD_JOB_LIST, "job.list");
+        assert_eq!(METHOD_JOB_GET, "job.get");
+        assert_eq!(METHOD_JOB_OUTPUT, "job.output");
+        assert_eq!(METHOD_JOB_KILL, "job.kill");
+        assert_eq!(METHOD_FS_IMAGE, "fs.image");
+        assert_eq!(MAX_RETAINED_JOBS, 64);
+        assert_eq!(JOB_OUTPUT_CACHE_BYTES, 1_048_576);
+        assert_eq!(JOB_OUTPUT_MIN_BYTES, 16_384);
+        assert_eq!(JOB_OUTPUT_DEFAULT_BYTES, 65_536);
+        assert_eq!(JOB_OUTPUT_MAX_BYTES, 262_144);
+        assert_eq!(JOB_OUTPUT_MAX_WAIT_MS, 600_000);
+        assert_eq!(MAX_IMAGE_BYTES, 8_388_608);
+        assert_eq!(IMAGE_CHUNK_BYTES, 262_144);
+        // The cache holds at least a whole answer's worth of chunks, and the default
+        // budget sits between the two bounds.
+        assert_eq!(JOB_OUTPUT_CACHE_BYTES, 16 * JOB_OUTPUT_DEFAULT_BYTES);
+    }
+
+    #[test]
+    fn shell_start_has_no_command_budget_and_answers_with_the_job() {
+        assert_eq!(
+            to_json(ShellStartParams {
+                shell: ShellKind::Bash,
+                command: "pnpm dev".to_string(),
+                workdir: "/home/dev/proj".to_string(),
+                workspace: None,
+            }),
+            json!({
+                "shell": "bash",
+                "command": "pnpm dev",
+                "workdir": "/home/dev/proj",
+            })
+        );
+        assert_eq!(
+            to_json(ShellStartParams {
+                shell: ShellKind::Pwsh,
+                command: "Get-ChildItem".to_string(),
+                workdir: "src".to_string(),
+                workspace: Some("proj".to_string()),
+            }),
+            json!({
+                "shell": "pwsh",
+                "command": "Get-ChildItem",
+                "workdir": "src",
+                "workspace": "proj",
+            })
+        );
+        assert_eq!(
+            to_json(ShellStartResult {
+                job_id: "bash-0123456789abcdef".to_string(),
+                workdir: "/home/dev/proj".to_string(),
+            }),
+            json!({ "job_id": "bash-0123456789abcdef", "workdir": "/home/dev/proj" })
+        );
+    }
+
+    #[test]
+    fn job_statuses_channels_and_outcomes_use_the_frozen_spellings() {
+        assert_eq!(
+            JobStatus::ALL
+                .iter()
+                .map(|status| status.as_str())
+                .collect::<Vec<_>>(),
+            ["running", "stopping", "completed", "killed", "failed"]
+        );
+        assert_eq!(to_json(JobStatus::Stopping), json!("stopping"));
+        assert!(!JobStatus::Running.is_terminal());
+        assert!(
+            !JobStatus::Stopping.is_terminal(),
+            "stopping still drains output"
+        );
+        for status in [JobStatus::Completed, JobStatus::Killed, JobStatus::Failed] {
+            assert!(status.is_terminal(), "{status:?} holds no live process");
+        }
+        assert_eq!(
+            JobChannel::ALL
+                .iter()
+                .map(|channel| channel.as_str())
+                .collect::<Vec<_>>(),
+            ["stdout", "stderr"]
+        );
+        assert_eq!(to_json(JobChannel::Stderr), json!("stderr"));
+        assert_eq!(
+            JobKillOutcome::ALL
+                .iter()
+                .map(|outcome| outcome.as_str())
+                .collect::<Vec<_>>(),
+            ["cancellation-requested", "already-finished"]
+        );
+        assert_eq!(
+            to_json(JobKillOutcome::CancellationRequested),
+            json!("cancellation-requested")
+        );
+        assert_eq!(
+            to_json(JobKillOutcome::AlreadyFinished),
+            json!("already-finished")
+        );
+    }
+
+    #[test]
+    fn job_info_omits_what_a_live_job_does_not_have() {
+        let live = JobInfo {
+            id: "bash-0123456789abcdef".to_string(),
+            kind: ShellKind::Bash,
+            label: "pnpm dev".to_string(),
+            status: JobStatus::Running,
+            detail: None,
+            started_at: 1_761_800_000_000,
+            finished_at: None,
+        };
+        assert_eq!(
+            to_json(live.clone()),
+            json!({
+                "id": "bash-0123456789abcdef",
+                "kind": "bash",
+                "label": "pnpm dev",
+                "status": "running",
+                "started_at": 1_761_800_000_000i64,
+            })
+        );
+        let settled = JobInfo {
+            status: JobStatus::Failed,
+            detail: Some("exit code 1".to_string()),
+            finished_at: Some(1_761_800_012_345),
+            ..live
+        };
+        assert_eq!(
+            to_json(settled.clone()),
+            json!({
+                "id": "bash-0123456789abcdef",
+                "kind": "bash",
+                "label": "pnpm dev",
+                "status": "failed",
+                "detail": "exit code 1",
+                "started_at": 1_761_800_000_000i64,
+                "finished_at": 1_761_800_012_345i64,
+            })
+        );
+        assert_eq!(
+            to_json(JobListResult {
+                jobs: vec![settled],
+            }),
+            json!({
+                "jobs": [{
+                    "id": "bash-0123456789abcdef",
+                    "kind": "bash",
+                    "label": "pnpm dev",
+                    "status": "failed",
+                    "detail": "exit code 1",
+                    "started_at": 1_761_800_000_000i64,
+                    "finished_at": 1_761_800_012_345i64,
+                }],
+            })
+        );
+        assert_eq!(
+            to_json(JobGetParams {
+                job_id: "bash-0123456789abcdef".to_string(),
+            }),
+            json!({ "job_id": "bash-0123456789abcdef" })
+        );
+    }
+
+    #[test]
+    fn job_output_carries_one_ordered_sequence_over_both_pipes() {
+        // Defaults: a cursor at zero, no budget and no wait.
+        let defaults: JobOutputParams =
+            serde_json::from_str(r#"{"job_id":"bash-0123456789abcdef"}"#).expect("parses");
+        assert_eq!(defaults.from_seq, 0);
+        assert_eq!(defaults.limit_bytes, None);
+        assert_eq!(defaults.wait_ms, None);
+        assert_eq!(
+            to_json(defaults),
+            json!({ "job_id": "bash-0123456789abcdef", "from_seq": 0 })
+        );
+
+        let full = JobOutputParams {
+            job_id: "bash-0123456789abcdef".to_string(),
+            from_seq: 12,
+            limit_bytes: Some(65_536),
+            wait_ms: Some(600_000),
+        };
+        let text = serde_json::to_string(&full).expect("serialises");
+        assert_eq!(
+            serde_json::from_str::<JobOutputParams>(&text).expect("parses"),
+            full
+        );
+
+        let result = JobOutputResult {
+            job: JobInfo {
+                id: "bash-0123456789abcdef".to_string(),
+                kind: ShellKind::Bash,
+                label: "pnpm dev".to_string(),
+                status: JobStatus::Killed,
+                detail: Some("killed by request".to_string()),
+                started_at: 1_761_800_000_000,
+                finished_at: Some(1_761_800_000_500),
+            },
+            chunks: vec![
+                JobChunk {
+                    seq: 12,
+                    channel: JobChannel::Stdout,
+                    text: "ready\n".to_string(),
+                },
+                JobChunk {
+                    seq: 13,
+                    channel: JobChannel::Stderr,
+                    text: "bad\n".to_string(),
+                },
+            ],
+            next_seq: 14,
+            lossy: true,
+        };
+        assert_eq!(
+            to_json(result.clone()),
+            json!({
+                "job": {
+                    "id": "bash-0123456789abcdef",
+                    "kind": "bash",
+                    "label": "pnpm dev",
+                    "status": "killed",
+                    "detail": "killed by request",
+                    "started_at": 1_761_800_000_000i64,
+                    "finished_at": 1_761_800_000_500i64,
+                },
+                "chunks": [
+                    { "seq": 12, "channel": "stdout", "text": "ready\n" },
+                    { "seq": 13, "channel": "stderr", "text": "bad\n" },
+                ],
+                "next_seq": 14,
+                "lossy": true,
+            })
+        );
+        // The sequence is one over both pipes: consecutive chunks differ by one even
+        // when the channel changes.
+        assert_eq!(result.chunks[1].seq, result.chunks[0].seq + 1);
+        assert_eq!(result.next_seq, result.chunks[1].seq + 1);
+
+        assert_eq!(
+            to_json(JobKillParams {
+                job_id: "bash-0123456789abcdef".to_string(),
+                reason: Some("user asked".to_string()),
+            }),
+            json!({ "job_id": "bash-0123456789abcdef", "reason": "user asked" })
+        );
+        let kill: JobKillParams =
+            serde_json::from_str(r#"{"job_id":"bash-0123456789abcdef"}"#).expect("parses");
+        assert_eq!(kill.reason, None);
+    }
+
+    #[test]
+    fn fs_image_names_its_four_media_types() {
+        assert_eq!(
+            ImageMediaType::ALL
+                .iter()
+                .map(|media_type| media_type.as_str())
+                .collect::<Vec<_>>(),
+            ["image/png", "image/jpeg", "image/webp", "image/gif"]
+        );
+        for media_type in ImageMediaType::ALL {
+            assert_eq!(
+                to_json(media_type),
+                json!(media_type.as_str()),
+                "{media_type:?} must use its media type as the wire value"
+            );
+        }
+        assert_eq!(
+            to_json(FsImageParams {
+                path: "/home/dev/proj/logo.png".to_string(),
+                workspace: None,
+            }),
+            json!({ "path": "/home/dev/proj/logo.png" })
+        );
+        assert_eq!(
+            to_json(FsImageParams {
+                path: "assets/logo.png".to_string(),
+                workspace: Some("proj".to_string()),
+            }),
+            json!({ "path": "assets/logo.png", "workspace": "proj" })
+        );
+        let result = FsImageResult {
+            path: "/home/dev/proj/logo.png".to_string(),
+            media_type: ImageMediaType::Webp,
+            bytes: 5_242_880,
+            chunks: 20,
+            version: "v1".to_string(),
+            workspace: Some("proj".to_string()),
+        };
+        assert_eq!(
+            to_json(result.clone()),
+            json!({
+                "path": "/home/dev/proj/logo.png",
+                "media_type": "image/webp",
+                "bytes": 5_242_880u64,
+                "chunks": 20,
+                "version": "v1",
+                "workspace": "proj",
+            })
+        );
+        let text = serde_json::to_string(&result).expect("serialises");
+        assert_eq!(
+            serde_json::from_str::<FsImageResult>(&text).expect("parses"),
+            result
+        );
     }
 }

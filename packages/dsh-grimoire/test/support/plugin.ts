@@ -167,6 +167,13 @@ export interface PluginHostOptions {
   readonly search?: Partial<Config['search']>
   /** Optional language-server overrides, e.g. `{ formatOnWrite: true }`. */
   readonly lsp?: Partial<Config['lsp']>
+  /**
+   * Optional services this deployment mounts, exposed to the plugin through
+   * `ctx.get(name)`. `attachments` and `llm` are the two optional services the
+   * remote surface reads; a host that omits them must reach the plugin's own
+   * refusal rather than fail to load.
+   */
+  readonly services?: Readonly<Record<string, unknown>>
 }
 
 /** Start the plugin against the stand-in registry and a real HTTP server. */
@@ -216,6 +223,7 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
     waterfall: (event: string, ...args: unknown[]) =>
       (events.waterfall as (...all: unknown[]) => unknown)(event, ...args),
     tools: registry.face,
+    get: (name: string) => options.services?.[name],
     agents: { list: () => [...agents.values()] },
     webServer: {
       registerUpgrade: (route: WebUpgradeRoute) => {

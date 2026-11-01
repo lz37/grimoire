@@ -1184,6 +1184,7 @@ dependencies = [
 name = "weaved"
 version = "0.0.0"
 dependencies = [
+ "base64",
  "ed25519-dalek",
  "futures-util",
  "getrandom 0.4.3",

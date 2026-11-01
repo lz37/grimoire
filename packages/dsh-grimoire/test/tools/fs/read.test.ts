@@ -134,9 +134,13 @@ describe('remote read routing', () => {
       'edit',
       'glob',
       'grep',
+      'job_kill',
+      'job_list',
+      'job_output',
       'lsp',
       'pwsh',
       'read',
+      'read_image',
       'write',
     ])
   })

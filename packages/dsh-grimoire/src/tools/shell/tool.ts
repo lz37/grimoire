@@ -41,11 +41,14 @@ import { parseFsWorkdirPath } from '#src/tools/fs/path'
 import type { SigilLink } from '#src/sigil/link'
 import {
   METHOD_SHELL_RUN,
+  METHOD_SHELL_START,
   type ShellKind,
   type ShellRunParams,
   type ShellRunResult,
+  type ShellStartParams,
 } from '#src/protocol.gen'
 import type { NodeRegistry } from '#src/sigil/registry'
+import { externalJobId } from '#src/tools/jobs/id'
 import { ShellStreamTails, type ShellOutput } from '#src/tools/shell/stream'
 
 /** Budget a command gets when the model names none, in milliseconds. */
@@ -64,6 +67,16 @@ export const SHELL_MAX_TIMEOUT_MS = 600_000
  */
 export const SHELL_CLEANUP_GRACE_MS = 5_000
 
+/**
+ * Budget for one `shell.start`, in milliseconds.
+ *
+ * This covers spawn plus registration only: once the node answers with a job
+ * id, the process belongs to the node and no request deadline or cancellation
+ * applies to it any more. A background command therefore has no command timeout
+ * at all.
+ */
+export const SHELL_START_DEADLINE_MS = 30_000
+
 /** Everything the tools read from their owner. */
 export interface ShellToolDeps {
   /** Registry of admitted nodes, by name. */
@@ -79,7 +92,22 @@ interface ShellArguments {
   /** Declared optional so a missing value reaches this side as `target_required`. */
   readonly workdir?: string
   readonly timeout_ms?: number
+  /** Detach the command and answer with a job id instead of its output. */
+  readonly run_in_background?: boolean
 }
+
+/**
+ * The value a background start returns: the native shape the shell tools use
+ * for `run_in_background`, in camelCase, with the node's canonical directory.
+ */
+export interface ShellBackground {
+  readonly kind: 'background'
+  readonly jobId: string
+  readonly cwd: string
+}
+
+/** What one shell call returns: a foreground run, or a background handle. */
+export type ShellToolValue = ShellRunResult | ShellBackground
 
 /** Where one call runs, once the workdir and budget are resolved. */
 interface ShellPlan {
@@ -247,6 +275,62 @@ function outputOf(run: ShellRunResult): ShellOutput {
   }
 }
 
+/** A validated background start, or why the value is not one. */
+type StartCheck =
+  | { readonly ok: true; readonly jobId: string; readonly workdir: string }
+  | { readonly ok: false; readonly detail: string }
+
+/**
+ * Validate one `shell.start` result.
+ *
+ * The node answers a successful spawn with the job id it registered and the
+ * canonical directory it used; both are checked because the id is the only
+ * handle the model will ever have for that process, and the directory is what a
+ * reader of the transcript uses to interpret relative paths in the output.
+ *
+ * @param raw - the node's `shell.start` result.
+ * @returns the frozen handle, or the reason it is not one.
+ */
+function checkShellStart(raw: unknown): StartCheck {
+  const record = asRecord(raw)
+  if (record === undefined) return { ok: false, detail: 'a non-object result' }
+  const { job_id: jobId, workdir } = record
+  if (typeof jobId !== 'string' || jobId.length === 0) {
+    return { ok: false, detail: 'no job_id' }
+  }
+  if (typeof workdir !== 'string' || workdir.length === 0) {
+    return { ok: false, detail: 'no workdir' }
+  }
+  return { ok: true, jobId, workdir }
+}
+
+/**
+ * Narrow one `shell.start` answer to the background value this tool declares.
+ * @param raw - the node's result.
+ * @param node - node name, for the failure message.
+ * @returns the native background handle.
+ * @throws HarnessError `upstream_error` when the answer is not a start result.
+ */
+function backgroundValue(raw: unknown, node: string): ShellBackground {
+  const checked = checkShellStart(raw)
+  if (!checked.ok)
+    fail('upstream_error', `node ${node} answered shell.start with ${checked.detail}`)
+  return { kind: 'background', jobId: checked.jobId, cwd: checked.workdir }
+}
+
+/**
+ * Narrow persisted presentation metadata back into a background handle.
+ * @param meta - opaque result metadata.
+ * @returns the handle, or undefined when the metadata is not one.
+ */
+function narrowBackground(meta: unknown): ShellBackground | undefined {
+  const record = asRecord(meta)
+  if (record === undefined || record.kind !== 'background') return undefined
+  const { jobId, cwd } = record
+  if (typeof jobId !== 'string' || typeof cwd !== 'string') return undefined
+  return { kind: 'background', jobId, cwd }
+}
+
 /**
  * Render a stream pair the way the native shell tools do.
  *
@@ -397,7 +481,8 @@ export function createShellTool(shell: ShellKind, deps: ShellToolDeps): ToolDefi
   const fresh = shell === 'bash' ? '`bash -c`' : '`pwsh -Command`'
   return defineTool({
     name: shell,
-    description: `Run a ${shell} command (${fresh}) on a remote node and return its stdout/stderr. workdir is required and must be res://fs/<node>/abs/<absolute-directory> or res://fs/<node>/ws/<workspace>/<relative-directory>, where <node> is a registered grimoire node and <workspace> is one reported by res://ws/<node>; the command runs there in a fresh shell, so pass workdir instead of using cd. Nothing runs on the local machine. Only basic environment variables are set; activate a project environment inside the command (direnv exec, nix develop -c). timeout_ms bounds the command itself and defaults to ${SHELL_DEFAULT_TIMEOUT_MS}, maximum ${SHELL_MAX_TIMEOUT_MS}.`,
+    description: `Run a ${shell} command (${fresh}) on a remote node and return its stdout/stderr. workdir is required and must be res://fs/<node>/abs/<absolute-directory> or res://fs/<node>/ws/<workspace>/<relative-directory>, where <node> is a registered grimoire node and <workspace> is one reported by res://ws/<node>; the command runs there in a fresh shell, so pass workdir instead of using cd. Nothing runs on the local machine. Only basic environment variables are set; activate a project environment inside the command (direnv exec, nix develop -c). timeout_ms bounds the command itself and defaults to ${SHELL_DEFAULT_TIMEOUT_MS}, maximum ${SHELL_MAX_TIMEOUT_MS}. Set run_in_background to start the command as a node-side job and return its id at once; a background command has no timeout, keeps running after this call returns, and is read with job_output.`,
+
     parameters: {
       description: {
         type: 'string',
@@ -419,44 +504,85 @@ export function createShellTool(shell: ShellKind, deps: ShellToolDeps): ToolDefi
         type: 'number',
         description: `Budget for the command itself in milliseconds. Defaults to ${SHELL_DEFAULT_TIMEOUT_MS}, maximum ${SHELL_MAX_TIMEOUT_MS}. On expiry the node kills the command's process group and returns the output it produced.`,
       },
+      run_in_background: {
+        type: 'boolean',
+        description:
+          'Start the command as a node-side background job and return its job id, working directory, and nothing else. The command has no timeout and keeps running after this call; read it with job_output and stop it with job_kill. Defaults to false.',
+      },
     },
     output: {
+      // Two shapes, one tool: a foreground run reports its streams and exit
+      // status, while a background start reports only the handle the job tools
+      // take. Both are native, so a replayed transcript reads the same way.
       schema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          exit_code: {
-            required: true,
-            description: 'Process exit code, or null when a signal ended the command.',
-            oneOf: [{ type: 'integer' }, { type: 'null' }],
+        oneOf: [
+          {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              exit_code: {
+                required: true,
+                description: 'Process exit code, or null when a signal ended the command.',
+                oneOf: [{ type: 'integer' }, { type: 'null' }],
+              },
+              signal: {
+                type: 'string',
+                description:
+                  'Signal that ended the command; present exactly when exit_code is null.',
+              },
+              stdout: {
+                type: 'string',
+                required: true,
+                description: 'Captured standard output, already reduced to its tail by the node.',
+              },
+              stderr: {
+                type: 'string',
+                required: true,
+                description: 'Captured standard error, already reduced to its tail by the node.',
+              },
+              stdout_lost: {
+                type: 'boolean',
+                required: true,
+                description: 'Whether the node dropped buffered stdout.',
+              },
+              stderr_lost: {
+                type: 'boolean',
+                required: true,
+                description: 'Whether the node dropped buffered stderr.',
+              },
+            },
           },
-          signal: {
-            type: 'string',
-            description: 'Signal that ended the command; present exactly when exit_code is null.',
+          {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              kind: {
+                type: 'string',
+                required: true,
+                const: 'background',
+                description: 'A detached command; its output is read with job_output.',
+              },
+              jobId: {
+                type: 'string',
+                required: true,
+                description: 'Job id the node registered for this command.',
+              },
+              cwd: {
+                type: 'string',
+                required: true,
+                description: 'Canonical directory the node started the job in.',
+              },
+            },
           },
-          stdout: {
-            type: 'string',
-            required: true,
-            description: 'Captured standard output, already reduced to its tail by the node.',
-          },
-          stderr: {
-            type: 'string',
-            required: true,
-            description: 'Captured standard error, already reduced to its tail by the node.',
-          },
-          stdout_lost: {
-            type: 'boolean',
-            required: true,
-            description: 'Whether the node dropped buffered stdout.',
-          },
-          stderr_lost: {
-            type: 'boolean',
-            required: true,
-            description: 'Whether the node dropped buffered stderr.',
-          },
-        },
+        ],
       },
       render: (_args, value) => {
+        const background = narrowBackground(value)
+        if (background !== undefined) {
+          // A background acknowledgement has no output yet and no exit status to
+          // show; name the handle the model must keep.
+          return [{ type: 'text', text: `started background job ${background.jobId}` }]
+        }
         const checked = checkShellRun(value)
         // A value that is not a run result can only come from a hand-written
         // log; show it as data rather than inventing an exit status.
@@ -469,6 +595,8 @@ export function createShellTool(shell: ShellKind, deps: ShellToolDeps): ToolDefi
         ]
       },
       presentationMeta: (_args, value): JsonValue => {
+        const background = narrowBackground(value)
+        if (background !== undefined) return { ...background }
         const checked = checkShellRun(value)
         if (!checked.ok) return {}
         const meta: Record<string, JsonValue> = {
@@ -483,13 +611,39 @@ export function createShellTool(shell: ShellKind, deps: ShellToolDeps): ToolDefi
       },
     },
     isConcurrencySafe: () => true,
-    async execute(args: ShellArguments, exec): Promise<ShellRunResult> {
+    async execute(args: ShellArguments, exec): Promise<ShellToolValue> {
       const plan = planShell(shell, args)
       const meta = deps.registry.findByName(plan.node)
       if (meta === undefined) fail('node_unknown', `no node is registered as ${plan.node}`)
       if (meta.status !== 'online') fail('node_offline', `node ${plan.node} is offline`)
       const link = deps.linkFor(meta.node_id)
       if (link === undefined) fail('node_offline', `node ${plan.node} has no live link`)
+      if (args.run_in_background === true) {
+        // Detach: the answer is a handle, not output. The request's own deadline
+        // and cancellation only cover spawn plus registration — after the node
+        // has the process, neither applies to it.
+        const start: ShellStartParams = {
+          shell,
+          command: plan.command,
+          workdir: plan.workdir,
+          ...(plan.workspace === undefined ? {} : { workspace: plan.workspace }),
+        }
+        let started: unknown
+        try {
+          started = await link.request(METHOD_SHELL_START, start, {
+            deadlineMs: SHELL_START_DEADLINE_MS,
+            signal: exec.signal,
+            ...(exec.agent === undefined ? {} : { agent: String(exec.agent.id) }),
+          })
+        } catch (error) {
+          if (isSigilError(error)) fail(error.code, `${plan.node}: ${error.message}`)
+          throw error
+        }
+        const background = backgroundValue(started, plan.node)
+        // The model-facing id names its node, so it still routes after a dsh
+        // restart without any process-local index.
+        return { ...background, jobId: externalJobId(plan.node, background.jobId) }
+      }
       const params: ShellRunParams = {
         shell,
         command: plan.command,
@@ -513,6 +667,17 @@ export function createShellTool(shell: ShellKind, deps: ShellToolDeps): ToolDefi
       return shellResult(answer, plan.node)
     },
     presentCall(args) {
+      // Native keeps a background start on the generic card: there is no
+      // terminal to follow yet, only an acknowledgement and a job id.
+      if (args.run_in_background === true) {
+        return {
+          card: 'generic',
+          title: args.command,
+          kind: 'execute',
+          rawInput: args.command,
+          content: [{ type: 'text', text: args.description }],
+        }
+      }
       // The same terminal card the native shell builds: the command as the
       // title, the model's description above it, and the directory it ran in.
       const parsed = args.workdir === undefined ? undefined : parseFsWorkdirPath(args.workdir)
@@ -528,6 +693,16 @@ export function createShellTool(shell: ShellKind, deps: ShellToolDeps): ToolDefi
       const text = only?.type === 'text' ? only.text : undefined
       if (result.isError) {
         // A failure has no exit status to show; render what the model saw.
+        if (text === undefined) return undefined
+        return {
+          card: 'generic',
+          content: [{ type: 'text', text: `\`\`\`console\n${text.replace(/\n+$/u, '')}\n\`\`\`` }],
+        }
+      }
+      const background = narrowBackground(result.meta)
+      if (background !== undefined) {
+        // A background acknowledgement has no exit status; show the model's own
+        // text as a console block, exactly as the native tool does.
         if (text === undefined) return undefined
         return {
           card: 'generic',

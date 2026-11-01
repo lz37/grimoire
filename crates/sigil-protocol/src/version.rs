@@ -6,6 +6,10 @@ pub const PROTOCOL_VERSION: &str = "0";
 /// Exact WebSocket path served by the dsh plugin.
 pub const SIGIL_WS_PATH: &str = "/sigil";
 
+/// Largest JSON text message accepted on the sigil link. Two 1 MiB shell tails
+/// plus their response envelope must fit without truncating contracted output.
+pub const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024 + 64 * 1024;
+
 /// Heartbeat values advertised in `welcome` (milliseconds).
 pub const HEARTBEAT_PING_INTERVAL_MS: u64 = 20_000;
 /// Heartbeat values advertised in `welcome` (milliseconds).

@@ -17,10 +17,15 @@
 //! only ever lands through an atomic rename of a fully written temp file, so a
 //! reader sees the old file or the new one and never a partial one.
 //!
+//! [`image`] is the one byte stream: it applies the same path policy, refuses a
+//! file over its own size bound, and streams the bytes as base64 frames whose
+//! count and version describe exactly what was sent.
+//!
 //! Parameter problems use `bad_frame`: the frozen error table has no
 //! `invalid_argument`, and a malformed `offset`/`limit`/selector is a broken
 //! request rather than a filesystem outcome.
 
+pub mod image;
 pub mod mutate;
 pub mod path;
 pub mod read;

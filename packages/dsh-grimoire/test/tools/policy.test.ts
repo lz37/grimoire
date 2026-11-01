@@ -1,0 +1,120 @@
+/**
+ * Built-in tool policy and the mask lifetime it produces.
+ *
+ * The policy table is a composition decision, not a runtime switch: `replace`
+ * names are re-provided by the remote surface, `disabled` names carry the work
+ * that unlocks them, and `excluded` names have no unlock because their contract
+ * cannot exist off the host. All three must be masked in an agent scope, and
+ * the lifetime differs exactly where it should: plugin unload releases the
+ * replace masks so a reload can re-register, while disabled and excluded masks
+ * stay until dsh disposes the agent itself.
+ */
+import { afterEach, describe, expect, it } from 'vitest'
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import { BUILT_IN_TOOL_POLICY, MASKED_TOOL_NAMES } from '#src/tools/policy'
+import { startPlugin, type PluginHost } from '../support/plugin.js'
+
+const hosts: PluginHost[] = []
+
+afterEach(async () => {
+  await Promise.all(hosts.splice(0).map(async (host) => host.close()))
+})
+
+/** A stand-in for one inherited dsh tool; the policy only reads its name. */
+function builtin(name: string): ToolDefinition {
+  return { name } as ToolDefinition
+}
+
+const EXCLUDED = ['working_directory', 'str_replace_editor'] as const
+const REPLACED = ['read_image', 'job_output', 'job_list', 'job_kill'] as const
+const DISABLED = ['workflow', 'skill'] as const
+
+describe('built-in tool policy', () => {
+  it('declares excluded tools with a developer reason and no unlock', () => {
+    for (const name of EXCLUDED) {
+      const entry = BUILT_IN_TOOL_POLICY[name]
+      expect(entry.mode).toBe('excluded')
+      expect('reason' in entry).toBe(true)
+      expect(entry.reason.length).toBeGreaterThan(0)
+      // The absence of an unlock is what makes the exclusion permanent.
+      expect('unlock' in entry).toBe(false)
+    }
+  })
+
+  it('replaces the remote image and job surface', () => {
+    for (const name of REPLACED) {
+      expect(BUILT_IN_TOOL_POLICY[name].mode).toBe('replace')
+    }
+  })
+
+  it('gives every disabled tool a reason and an unlock', () => {
+    for (const [name, entry] of Object.entries(BUILT_IN_TOOL_POLICY)) {
+      if (entry.mode !== 'disabled' || name === 'run_code') continue
+      expect(entry.reason.length).toBeGreaterThan(0)
+      expect(entry.unlock.length).toBeGreaterThan(0)
+    }
+  })
+
+  it('masks replace, disabled, and excluded names but never run_code', () => {
+    for (const name of [...REPLACED, ...DISABLED, ...EXCLUDED]) {
+      expect(MASKED_TOOL_NAMES).toContain(name)
+    }
+    expect(MASKED_TOOL_NAMES).not.toContain('run_code')
+    // Inherited surfaces the remote world does not own stay resolvable.
+    expect(MASKED_TOOL_NAMES).not.toContain('web_search')
+  })
+})
+
+describe('mask lifetime', () => {
+  it('keeps excluded and disabled masks across unload while releasing replace masks', async () => {
+    const host = await startPlugin({
+      trusted: [],
+      tools: [...REPLACED, ...EXCLUDED, ...DISABLED].map(builtin),
+    })
+    hosts.push(host)
+    // A deployment where PTC is visible by default: the installer opts it out.
+    host.registry.ptcByDefault = true
+
+    const agent = host.createAgent('agent-1')
+    const installed = host.registry.visible(agent.id)
+    for (const name of REPLACED) expect(installed.has(name)).toBe(true)
+    for (const name of [...EXCLUDED, ...DISABLED]) {
+      expect(installed.has(name), `${name} should be masked`).toBe(false)
+    }
+    expect(installed.has('run_code')).toBe(false)
+    expect(host.registry.own(agent.id)).toEqual(
+      expect.arrayContaining([...REPLACED, 'read', 'read_image', 'bash', 'pwsh']),
+    )
+
+    await host.close()
+    hosts.splice(hosts.indexOf(host), 1)
+
+    // Unload: the remote registrations and the replace masks are gone, so the
+    // inherited definitions are visible again — but the excluded and disabled
+    // masks are still in that agent's scope.
+    const afterUnload = host.registry.visible(agent.id)
+    expect(host.registry.own(agent.id)).toHaveLength(0)
+    for (const name of REPLACED) expect(afterUnload.has(name)).toBe(true)
+    for (const name of [...EXCLUDED, ...DISABLED]) {
+      expect(afterUnload.has(name), `${name} should stay masked`).toBe(false)
+    }
+  })
+
+  it('releases every mask when the agent itself is disposed', async () => {
+    const host = await startPlugin({
+      trusted: [],
+      tools: [...REPLACED, ...EXCLUDED, ...DISABLED].map(builtin),
+    })
+    hosts.push(host)
+    const agent = host.createAgent('agent-1')
+    expect(host.registry.visible(agent.id).has('working_directory')).toBe(false)
+
+    host.disposeAgent('agent-1')
+    const afterDisposal = host.registry.visible(agent.id)
+    for (const name of [...REPLACED, ...EXCLUDED, ...DISABLED]) {
+      expect(afterDisposal.has(name), `${name} should be unmasked`).toBe(true)
+    }
+    await host.close()
+    hosts.splice(hosts.indexOf(host), 1)
+  })
+})

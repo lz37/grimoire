@@ -19,7 +19,11 @@
 use std::sync::Arc;
 
 use futures_util::{SinkExt, StreamExt};
-use sigil_protocol::{CLOSE_BAD_FRAME, PROTOCOL_VERSION, Response, WeavedToSigil, close_reason};
+use serde_json::json;
+use sigil_protocol::{
+    CLOSE_BAD_FRAME, ErrorCode, MAX_FRAME_BYTES, PROTOCOL_VERSION, ProtocolError, Response,
+    WeavedToSigil, close_reason,
+};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
@@ -39,6 +43,9 @@ use crate::session::{Action, Phase, Session};
 /// Large enough that a burst of short requests never waits on the loop, small
 /// enough that a stalled socket applies backpressure instead of growing memory.
 const OUTBOUND_CAPACITY: usize = 64;
+
+/// `data.reason` for an answer the node could not fit into one frame.
+pub(crate) const REASON_RESPONSE_TOO_LARGE: &str = "response_too_large";
 
 #[derive(Debug, thiserror::Error)]
 pub enum RunError {
@@ -293,11 +300,47 @@ async fn send_frame<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let text = serde_json::to_string(&frame)?;
+    let text = frame_text(frame)?;
     socket
         .send(Message::text(text))
         .await
         .map_err(SendError::Write)
+}
+
+/// The text of one frame, with a success answer that cannot fit replaced by a
+/// small error the sigil can read.
+///
+/// `job.list` is what makes this reachable: a node keeps up to
+/// [`sigil_protocol::MAX_RETAINED_JOBS`] jobs and every label is the whole command
+/// line, so the answer can pass the sigil's payload limit without anything in the
+/// node being unbounded. Truncating it would misreport what the node holds and
+/// splitting it has no protocol, so the request is answered `overloaded` instead:
+/// the sigil closes the link on an oversized message, which would cost every job
+/// and workspace the node keeps — including this answer's own subject.
+fn frame_text(frame: WeavedToSigil) -> Result<String, serde_json::Error> {
+    let text = serde_json::to_string(&frame)?;
+    if text.len() <= MAX_FRAME_BYTES {
+        return Ok(text);
+    }
+    let WeavedToSigil::Response(Response::Ok { id, .. }) = frame else {
+        // An error frame is small by construction, and every other frame is a
+        // bounded payload; there is nothing smaller to say about it.
+        return Ok(text);
+    };
+    let refused = ProtocolError::new(
+        ErrorCode::Overloaded,
+        format!("the answer to {id} exceeds the {MAX_FRAME_BYTES}-byte frame limit"),
+    )
+    .with_data(json!({
+        "reason": REASON_RESPONSE_TOO_LARGE,
+        "max_bytes": MAX_FRAME_BYTES,
+        "answered_bytes": text.len(),
+    }));
+    eprintln!(
+        "weaved: answer to {id} is {} bytes, past the {MAX_FRAME_BYTES}-byte frame limit; answering {REASON_RESPONSE_TOO_LARGE}",
+        text.len()
+    );
+    serde_json::to_string(&WeavedToSigil::Response(Response::err(id, refused)))
 }
 
 /// This end closes the link. A failed close still ends the session: dropping the
@@ -338,17 +381,22 @@ mod tests {
     use std::future::Future;
     use std::time::Duration;
 
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
     use futures_util::{SinkExt, StreamExt};
     use sigil_protocol::{
-        CLOSE_REPLACED, Cancel, Challenge, EntryKind, Event, FsEditResult, FsReadResult,
-        FsStatResult, FsWriteResult, HEARTBEAT_PING_INTERVAL_MS, HEARTBEAT_PONG_TIMEOUT_MS,
-        Heartbeat, METHOD_FS_EDIT, METHOD_FS_READ, METHOD_FS_STAT, METHOD_FS_WRITE,
-        METHOD_NODE_PING, METHOD_SEARCH_GLOB, METHOD_SEARCH_GREP, METHOD_SHELL_RUN,
-        METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN,
-        METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS, NONCE_BYTES, Nonce, PrivateKey,
-        REASON_ALREADY_EXISTS, REASON_STALE_VERSION, ReadResolution, Request, SearchGlobResult,
-        SearchGrepResult, ShellRunResult, SigilToWeaved, Welcome, WorkspaceInfo,
-        WorkspaceListResult, WorkspaceService, WorkspaceStatus, WriteOperation,
+        CLOSE_REPLACED, Cancel, Challenge, EntryKind, Event, FsEditResult, FsImageResult,
+        FsReadResult, FsStatResult, FsWriteResult, HEARTBEAT_PING_INTERVAL_MS,
+        HEARTBEAT_PONG_TIMEOUT_MS, Heartbeat, ImageMediaType, JobChannel, JobInfo, JobKillOutcome,
+        JobKillResult, JobListResult, JobOutputResult, JobStatus, METHOD_FS_EDIT, METHOD_FS_IMAGE,
+        METHOD_FS_READ, METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_JOB_GET, METHOD_JOB_KILL,
+        METHOD_JOB_LIST, METHOD_JOB_OUTPUT, METHOD_NODE_PING, METHOD_SEARCH_GLOB,
+        METHOD_SEARCH_GREP, METHOD_SHELL_RUN, METHOD_SHELL_START, METHOD_WORKSPACE_CLOSE,
+        METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, METHOD_WORKSPACE_RELOAD,
+        METHOD_WORKSPACE_STATUS, NONCE_BYTES, Nonce, PrivateKey, REASON_ALREADY_EXISTS,
+        REASON_JOB_UNKNOWN, REASON_STALE_VERSION, ReadResolution, Request, SearchGlobResult,
+        SearchGrepResult, ShellKind, ShellRunResult, ShellStartResult, SigilToWeaved, Welcome,
+        WorkspaceInfo, WorkspaceListResult, WorkspaceService, WorkspaceStatus, WriteOperation,
     };
     use tokio::net::{TcpListener, TcpStream};
     use tokio_tungstenite::accept_async;
@@ -451,6 +499,18 @@ mod tests {
     async fn next_frame(socket: &mut Server) -> WeavedToSigil {
         match socket.next().await.expect("a frame") {
             Ok(Message::Text(text)) => serde_json::from_str(text.as_str()).expect("frame parses"),
+            other => panic!("expected a text frame, got {other:?}"),
+        }
+    }
+
+    /// The next frame with the bytes it arrived as, for tests that care about the
+    /// size the sigil's `maxPayload` is measured against.
+    async fn next_text(socket: &mut Server) -> (String, WeavedToSigil) {
+        match socket.next().await.expect("a frame") {
+            Ok(Message::Text(text)) => {
+                let frame = serde_json::from_str(text.as_str()).expect("frame parses");
+                (text.to_string(), frame)
+            }
             other => panic!("expected a text frame, got {other:?}"),
         }
     }
@@ -1955,7 +2015,7 @@ mod tests {
             let WeavedToSigil::Hello(hello) = next_frame(&mut socket).await else {
                 panic!("hello must be the first frame");
             };
-            for capability in ["fs", "lsp", "search", "shell", "workspace"] {
+            for capability in ["fs", "image", "job", "lsp", "search", "shell", "workspace"] {
                 assert!(
                     hello
                         .capabilities
@@ -2755,6 +2815,602 @@ mod tests {
         });
 
         let end = drive(&config).await;
+        assert!(!end.reconnects());
+        server.await.expect("server task");
+    }
+
+    // ---- shell.start, job.* and fs.image --------------------------------
+
+    /// The text one channel contributed to an answer, in chunk order.
+    fn channel_text(chunks: &[sigil_protocol::JobChunk], channel: JobChannel) -> String {
+        chunks
+            .iter()
+            .filter(|chunk| chunk.channel == channel)
+            .map(|chunk| chunk.text.as_str())
+            .collect()
+    }
+
+    /// One background command, from `shell.start` through `job.output` and
+    /// `job.kill`, over a real socket.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_background_job_is_started_listed_read_and_killed() {
+        let (listener, address) = bind().await;
+        let node_id = matching_config().node_id;
+        let workdir = temp_dir("job-wire").to_string_lossy().into_owned();
+        let canonical = std::fs::canonicalize(&workdir)
+            .expect("canonical workdir")
+            .to_string_lossy()
+            .into_owned();
+        let command = "printf 'one\\n'; printf 'bad\\n' >&2; sleep 30";
+
+        let server = tokio::spawn(async move {
+            let mut socket = handshake(&listener, &node_id).await;
+
+            send(
+                &mut socket,
+                SigilToWeaved::Request(request(
+                    "st1",
+                    METHOD_SHELL_START,
+                    serde_json::json!({
+                        "shell": "bash",
+                        "command": command,
+                        "workdir": workdir,
+                    }),
+                    5_000,
+                )),
+            )
+            .await;
+            let started: ShellStartResult = match response(next_frame(&mut socket).await) {
+                Response::Ok { result, .. } => serde_json::from_value(result).expect("shape"),
+                Response::Err { error, .. } => panic!("shell.start failed: {error:?}"),
+            };
+            assert!(
+                started.job_id.starts_with("bash-"),
+                "the id names the shell: {}",
+                started.job_id
+            );
+            assert_eq!(started.job_id.len(), "bash-".len() + 16);
+            assert_eq!(started.workdir, canonical);
+
+            // Read until both lines have arrived; each call resumes from the cursor
+            // the previous one returned, so a chunk is never read twice or skipped.
+            let mut stdout = String::new();
+            let mut stderr = String::new();
+            let mut cursor = 0u64;
+            for attempt in 0..100 {
+                let output: JobOutputResult = decoded_call(
+                    &mut socket,
+                    &format!("jo{attempt}"),
+                    METHOD_JOB_OUTPUT,
+                    serde_json::json!({ "job_id": started.job_id, "from_seq": cursor }),
+                )
+                .await
+                .expect("job.output");
+                assert_eq!(output.job.id, started.job_id);
+                assert!(
+                    output
+                        .chunks
+                        .windows(2)
+                        .all(|pair| pair[1].seq == pair[0].seq + 1),
+                    "one sequence over both pipes: {:?}",
+                    output
+                        .chunks
+                        .iter()
+                        .map(|chunk| chunk.seq)
+                        .collect::<Vec<_>>()
+                );
+                stdout.push_str(&channel_text(&output.chunks, JobChannel::Stdout));
+                stderr.push_str(&channel_text(&output.chunks, JobChannel::Stderr));
+                cursor = output.next_seq;
+                if stdout == "one\n" && stderr == "bad\n" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(stdout, "one\n", "stdout is streamed as text");
+            assert_eq!(stderr, "bad\n", "stderr is streamed as text");
+
+            let listed: JobListResult =
+                decoded_call(&mut socket, "jl1", METHOD_JOB_LIST, serde_json::json!({}))
+                    .await
+                    .expect("job.list");
+            assert_eq!(listed.jobs.len(), 1);
+            assert_eq!(listed.jobs[0].id, started.job_id);
+            assert_eq!(listed.jobs[0].kind, ShellKind::Bash);
+            assert_eq!(
+                listed.jobs[0].label, command,
+                "the label is the raw command"
+            );
+            assert_eq!(listed.jobs[0].status, JobStatus::Running);
+            assert!(listed.jobs[0].finished_at.is_none());
+
+            let one: JobInfo = decoded_call(
+                &mut socket,
+                "jg1",
+                METHOD_JOB_GET,
+                serde_json::json!({ "job_id": started.job_id }),
+            )
+            .await
+            .expect("job.get");
+            assert_eq!(one, listed.jobs[0], "one job, one record");
+
+            let killed: JobKillResult = decoded_call(
+                &mut socket,
+                "jk1",
+                METHOD_JOB_KILL,
+                serde_json::json!({ "job_id": started.job_id, "reason": "test done" }),
+            )
+            .await
+            .expect("job.kill");
+            assert_eq!(killed.outcome, JobKillOutcome::CancellationRequested);
+            assert_eq!(killed.job.status, JobStatus::Stopping);
+
+            // `wait_ms` waits for the terminal state, so this answer carries the
+            // killed record and the cursor sees no new bytes.
+            let settled: JobOutputResult = decoded_call(
+                &mut socket,
+                "jo-settle",
+                METHOD_JOB_OUTPUT,
+                serde_json::json!({
+                    "job_id": started.job_id,
+                    "from_seq": cursor,
+                    "wait_ms": 10_000,
+                }),
+            )
+            .await
+            .expect("job.output waits for settlement");
+            assert_eq!(settled.job.status, JobStatus::Killed);
+            assert_eq!(
+                settled.job.detail.as_deref(),
+                Some("killed: test done"),
+                "the kill's reason is what the detail reports"
+            );
+            assert!(settled.job.finished_at.is_some());
+            assert!(settled.chunks.is_empty());
+            assert_eq!(settled.next_seq, cursor);
+            assert!(!settled.lossy);
+
+            let again: JobKillResult = decoded_call(
+                &mut socket,
+                "jk2",
+                METHOD_JOB_KILL,
+                serde_json::json!({ "job_id": started.job_id }),
+            )
+            .await
+            .expect("job.kill after settlement");
+            assert_eq!(again.outcome, JobKillOutcome::AlreadyFinished);
+            assert_eq!(again.job.status, JobStatus::Killed);
+
+            // An id this process never held is `gone`, not a fresh job.
+            send(
+                &mut socket,
+                SigilToWeaved::Request(request(
+                    "jg-absent",
+                    METHOD_JOB_GET,
+                    serde_json::json!({ "job_id": "bash-ffffffffffffffff" }),
+                    5_000,
+                )),
+            )
+            .await;
+            let Response::Err { error, .. } = response(next_frame(&mut socket).await) else {
+                panic!("an unknown job must not be answered with a record");
+            };
+            assert_eq!(error.code.as_str(), "gone");
+            assert_eq!(error.reason(), Some(REASON_JOB_UNKNOWN));
+
+            close(&mut socket).await;
+        });
+
+        let config = config_for(address);
+        let end = drive(&config).await;
+        assert!(!end.reconnects());
+        server.await.expect("server task");
+    }
+
+    /// The job table belongs to the node, not to the link: a job started on one link
+    /// is still listed, readable and killable on the next one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_job_survives_a_dropped_link_and_is_visible_to_the_next_one() {
+        let (listener, address) = bind().await;
+        let node_id = matching_config().node_id;
+        let workdir = temp_dir("job-survives").to_string_lossy().into_owned();
+
+        let server = tokio::spawn(async move {
+            let mut first = handshake(&listener, &node_id).await;
+            send(
+                &mut first,
+                SigilToWeaved::Request(request(
+                    "st1",
+                    METHOD_SHELL_START,
+                    serde_json::json!({
+                        "shell": "bash",
+                        "command": "printf 'before drop\\n'; sleep 30",
+                        "workdir": workdir,
+                    }),
+                    5_000,
+                )),
+            )
+            .await;
+            let started: ShellStartResult = match response(next_frame(&mut first).await) {
+                Response::Ok { result, .. } => serde_json::from_value(result).expect("shape"),
+                Response::Err { error, .. } => panic!("shell.start failed: {error:?}"),
+            };
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            // Drop without a close frame: the link is lost, not terminated.
+            drop(first);
+
+            let mut second = handshake(&listener, &node_id).await;
+            let listed: JobListResult =
+                decoded_call(&mut second, "jl1", METHOD_JOB_LIST, serde_json::json!({}))
+                    .await
+                    .expect("the job table outlives the link");
+            let job = listed
+                .jobs
+                .iter()
+                .find(|job| job.id == started.job_id)
+                .unwrap_or_else(|| {
+                    panic!("{} must still be listed: {:?}", started.job_id, listed.jobs)
+                });
+            assert_eq!(job.status, JobStatus::Running);
+
+            // Output produced before the drop is still retained.
+            let mut stdout = String::new();
+            for attempt in 0..50 {
+                let output: JobOutputResult = decoded_call(
+                    &mut second,
+                    &format!("jo{attempt}"),
+                    METHOD_JOB_OUTPUT,
+                    serde_json::json!({ "job_id": started.job_id }),
+                )
+                .await
+                .expect("job.output");
+                stdout = channel_text(&output.chunks, JobChannel::Stdout);
+                if stdout == "before drop\n" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(stdout, "before drop\n");
+
+            let killed: JobKillResult = decoded_call(
+                &mut second,
+                "jk1",
+                METHOD_JOB_KILL,
+                serde_json::json!({ "job_id": started.job_id }),
+            )
+            .await
+            .expect("a job from the previous link is still killable");
+            assert_eq!(killed.outcome, JobKillOutcome::CancellationRequested);
+
+            let settled: JobOutputResult = decoded_call(
+                &mut second,
+                "jo-settle",
+                METHOD_JOB_OUTPUT,
+                serde_json::json!({ "job_id": started.job_id, "wait_ms": 10_000 }),
+            )
+            .await
+            .expect("settlement");
+            assert_eq!(settled.job.status, JobStatus::Killed);
+
+            close(&mut second).await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(30), run(&config_for(address)))
+            .await
+            .expect("the reconnect must happen, not hang")
+            .expect("the link ends cleanly");
+        server.await.expect("server task");
+    }
+
+    /// Every success answer leaves through one encoder, so a single record past
+    /// the frame limit is refused exactly like an aggregated one. `job.get`,
+    /// `job.output` and `job.kill` all answer with a `JobInfo`, which is where a
+    /// command's whole text comes back to the caller.
+    #[test]
+    fn a_single_answer_past_the_frame_limit_is_refused_not_sent() {
+        let refused = frame_text(WeavedToSigil::Response(Response::ok(
+            "jg",
+            json!({ "id": "bash-0123456789abcdef", "label": "x".repeat(MAX_FRAME_BYTES * 2) }),
+        )))
+        .expect("the refusal encodes");
+        assert!(
+            refused.len() <= MAX_FRAME_BYTES,
+            "the refusal must fit one frame, got {} bytes",
+            refused.len()
+        );
+        let WeavedToSigil::Response(Response::Err { id, error }) =
+            serde_json::from_str(&refused).expect("the refusal parses")
+        else {
+            panic!("an answer past the frame limit must not be a success frame");
+        };
+        assert_eq!(
+            id, "jg",
+            "the refusal answers the request it could not carry"
+        );
+        assert_eq!(error.code.as_str(), "overloaded");
+        assert_eq!(error.reason(), Some(REASON_RESPONSE_TOO_LARGE));
+        assert_eq!(
+            error.data.expect("structured data")["max_bytes"],
+            MAX_FRAME_BYTES as u64
+        );
+
+        // An answer that fits is what it always was.
+        let fits = frame_text(WeavedToSigil::Response(Response::ok(
+            "jg2",
+            json!({ "ok": true }),
+        )))
+        .expect("encodes");
+        assert!(matches!(
+            serde_json::from_str::<WeavedToSigil>(&fits).expect("parses"),
+            WeavedToSigil::Response(Response::Ok { .. })
+        ));
+    }
+
+    /// A `job.list` whose answer cannot fit one frame is answered `overloaded`
+    /// instead of being sent: the sigil drops the link on an oversized message,
+    /// which would take the whole job table with it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_oversized_job_list_is_refused_and_the_link_keeps_answering() {
+        let (listener, address) = bind().await;
+        let node_id = matching_config().node_id;
+        let workdir = temp_dir("job-frame-limit").to_string_lossy().into_owned();
+        // Twenty-four 100 KiB labels: each command is spawnable, the aggregate
+        // snapshot exceeds the frame limit without any single oversized request.
+        let command = format!("{}\nsleep 30", "#".repeat(100_000));
+
+        let server = tokio::spawn(async move {
+            let mut socket = handshake(&listener, &node_id).await;
+            let mut ids = Vec::new();
+            for index in 0..24 {
+                send(
+                    &mut socket,
+                    SigilToWeaved::Request(request(
+                        &format!("st{index}"),
+                        METHOD_SHELL_START,
+                        serde_json::json!({
+                            "shell": "bash",
+                            "command": &command,
+                            "workdir": &workdir,
+                        }),
+                        5_000,
+                    )),
+                )
+                .await;
+                let started: ShellStartResult = match response(next_frame(&mut socket).await) {
+                    Response::Ok { result, .. } => serde_json::from_value(result).expect("shape"),
+                    Response::Err { error, .. } => panic!("shell.start failed: {error:?}"),
+                };
+                ids.push(started.job_id);
+            }
+
+            send(
+                &mut socket,
+                SigilToWeaved::Request(request(
+                    "jl",
+                    METHOD_JOB_LIST,
+                    serde_json::json!({}),
+                    5_000,
+                )),
+            )
+            .await;
+            let (text, frame) = next_text(&mut socket).await;
+            assert!(
+                text.len() <= MAX_FRAME_BYTES,
+                "the node sent {} bytes; the sigil drops the link on that",
+                text.len()
+            );
+            let WeavedToSigil::Response(Response::Err { id, error }) = frame else {
+                panic!("an answer past the frame limit must not be a success frame");
+            };
+            assert_eq!(
+                id, "jl",
+                "the refusal answers the request it could not carry"
+            );
+            assert_eq!(error.code.as_str(), "overloaded");
+            assert_eq!(error.reason(), Some(REASON_RESPONSE_TOO_LARGE));
+            let data = error.data.expect("structured data");
+            assert_eq!(data["max_bytes"], MAX_FRAME_BYTES as u64);
+            assert!(
+                data["answered_bytes"].as_u64().expect("bytes") > MAX_FRAME_BYTES as u64,
+                "the refused answer is what exceeded the limit"
+            );
+
+            // The refusal was an answer, not a broken link: one record still fits,
+            // and so does the kill that ends it.
+            let one: JobInfo = decoded_call(
+                &mut socket,
+                "jg",
+                METHOD_JOB_GET,
+                serde_json::json!({ "job_id": &ids[0] }),
+            )
+            .await
+            .expect("job.get still answers on the same link");
+            assert_eq!(one.label, command);
+            assert_eq!(one.status, JobStatus::Running);
+
+            let killed: JobKillResult = decoded_call(
+                &mut socket,
+                "jk",
+                METHOD_JOB_KILL,
+                serde_json::json!({ "job_id": &ids[0] }),
+            )
+            .await
+            .expect("job.kill still answers on the same link");
+            assert_eq!(killed.outcome, JobKillOutcome::CancellationRequested);
+
+            close(&mut socket).await;
+        });
+
+        let end = drive(&config_for(address)).await;
+        assert!(!end.reconnects(), "the link never needed a reconnect");
+        server.await.expect("server task");
+    }
+
+    /// A job that ends by itself settles with its real exit status, and settlement is
+    /// never pushed: the node only answers when it is asked.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_finished_job_settles_with_its_exit_and_sends_no_push() {
+        let (listener, address) = bind().await;
+        let node_id = matching_config().node_id;
+        let workdir = temp_dir("job-settle").to_string_lossy().into_owned();
+
+        let server = tokio::spawn(async move {
+            let mut socket = handshake(&listener, &node_id).await;
+
+            for (id, command, expected) in [
+                ("ok", "printf 'done\\n'", JobStatus::Completed),
+                ("bad", "exit 3", JobStatus::Failed),
+            ] {
+                send(
+                    &mut socket,
+                    SigilToWeaved::Request(request(
+                        id,
+                        METHOD_SHELL_START,
+                        serde_json::json!({
+                            "shell": "bash",
+                            "command": command,
+                            "workdir": workdir,
+                        }),
+                        5_000,
+                    )),
+                )
+                .await;
+                let started: ShellStartResult = match response(next_frame(&mut socket).await) {
+                    Response::Ok { result, .. } => serde_json::from_value(result).expect("shape"),
+                    Response::Err { error, .. } => panic!("shell.start failed: {error:?}"),
+                };
+                let settled: JobOutputResult = decoded_call(
+                    &mut socket,
+                    &format!("wait-{id}"),
+                    METHOD_JOB_OUTPUT,
+                    serde_json::json!({ "job_id": started.job_id, "wait_ms": 10_000 }),
+                )
+                .await
+                .expect("job.output waits for the exit");
+                assert_eq!(settled.job.status, expected, "command `{command}`");
+                assert!(settled.job.finished_at.is_some());
+                match expected {
+                    JobStatus::Completed => {
+                        assert!(settled.job.detail.is_none());
+                        assert_eq!(channel_text(&settled.chunks, JobChannel::Stdout), "done\n");
+                        assert!(!settled.lossy);
+                    }
+                    _ => assert_eq!(
+                        settled.job.detail.as_deref(),
+                        Some("exit code 3"),
+                        "the failed detail names the exit code"
+                    ),
+                }
+            }
+
+            // Settlement produced no frame of its own: the next read is silence.
+            quiet(&mut socket, 100).await;
+
+            let listed: JobListResult =
+                decoded_call(&mut socket, "jl1", METHOD_JOB_LIST, serde_json::json!({}))
+                    .await
+                    .expect("job.list");
+            assert_eq!(listed.jobs.len(), 2);
+            assert_eq!(listed.jobs[0].status, JobStatus::Completed, "oldest first");
+            assert_eq!(listed.jobs[1].status, JobStatus::Failed);
+
+            close(&mut socket).await;
+        });
+
+        let end = drive(&config_for(address)).await;
+        assert!(!end.reconnects());
+        server.await.expect("server task");
+    }
+
+    /// `fs.image`: base64 events first, one metadata answer last, and no event at
+    /// all when the file is refused.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_image_streams_its_bytes_as_base64_chunks_then_describes_them() {
+        let (listener, address) = bind().await;
+        let node_id = matching_config().node_id;
+        let dir = temp_dir("image-wire");
+        let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        bytes.extend(std::iter::repeat_n(0x5Au8, 300 * 1024));
+        let path = dir.join("sample.PNG");
+        std::fs::write(&path, &bytes).expect("write image");
+        let served = path.to_string_lossy().into_owned();
+        let canonical = std::fs::canonicalize(&path)
+            .expect("canonical image")
+            .to_string_lossy()
+            .into_owned();
+        let expected = bytes.clone();
+        let refused = {
+            let text = dir.join("notes.txt");
+            std::fs::write(&text, b"plain text").expect("write text");
+            text.to_string_lossy().into_owned()
+        };
+
+        let server = tokio::spawn(async move {
+            let mut socket = handshake(&listener, &node_id).await;
+            send(
+                &mut socket,
+                SigilToWeaved::Request(request(
+                    "im1",
+                    METHOD_FS_IMAGE,
+                    serde_json::json!({ "path": served }),
+                    60_000,
+                )),
+            )
+            .await;
+            let (events, image_response) = settle(&mut socket, "im1").await;
+            let described: FsImageResult = match image_response {
+                Response::Ok { result, .. } => serde_json::from_value(result).expect("shape"),
+                Response::Err { error, .. } => panic!("fs.image failed: {error:?}"),
+            };
+            assert_eq!(described.media_type, ImageMediaType::Png);
+            assert_eq!(described.bytes, expected.len() as u64);
+            assert_eq!(described.chunks, 2, "300 KiB plus a header is two chunks");
+            assert_eq!(described.path, canonical);
+            assert_eq!(described.workspace, None);
+            assert!(described.version.starts_with("v1-"));
+            assert_eq!(events.len(), described.chunks as usize);
+            let mut rebuilt = Vec::new();
+            for (index, event) in events.iter().enumerate() {
+                assert_eq!(event.stream, crate::fs::image::STREAM_IMAGE);
+                assert_eq!(event.seq, index as u64, "seq starts at 0 and increases");
+                assert!(event.lost.is_none(), "raw base64 is never lossy");
+                rebuilt.extend(
+                    STANDARD
+                        .decode(&event.data)
+                        .expect("each frame is standard padded base64"),
+                );
+            }
+            assert_eq!(rebuilt, expected, "the frames reassemble the file");
+
+            // A refused file sends no events: the first frame is the terminal one.
+            send(
+                &mut socket,
+                SigilToWeaved::Request(request(
+                    "im2",
+                    METHOD_FS_IMAGE,
+                    serde_json::json!({ "path": refused }),
+                    60_000,
+                )),
+            )
+            .await;
+            let Response::Err { error, .. } = response(next_frame(&mut socket).await) else {
+                panic!("a text file must not stream image bytes");
+            };
+            assert_eq!(error.code.as_str(), "path_invalid");
+            assert_eq!(
+                error.data.as_ref().and_then(|data| data["detail"].as_str()),
+                Some(sigil_protocol::DETAIL_UNSUPPORTED_IMAGE_TYPE)
+            );
+
+            close(&mut socket).await;
+        });
+
+        let end = drive(&config_for(address)).await;
         assert!(!end.reconnects());
         server.await.expect("server task");
     }

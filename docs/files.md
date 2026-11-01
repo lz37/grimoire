@@ -1,6 +1,6 @@
 # Files
 
-Three tools: `read`, `write`, `edit`. Remote filesystem calls take a full `res://fs` address and run on the node, never here. `read` also accepts an embedded `res://docs` page, which needs no node; `write` and `edit` do not.
+Four tools: `read`, `write`, `edit`, and `read_image`. Remote filesystem calls take a full `res://fs` address and run on the node, never here. `read` also accepts an embedded `res://docs` page, which needs no node; `write`, `edit`, and `read_image` do not.
 
 ## Path forms
 
@@ -88,6 +88,38 @@ Result: `path`, `before`, `after` (whole file each time). With format-on-write e
 
 Successful writes and edits in an open workspace can queue diagnostics from every matching language server. Findings that arrive within 500 ms are included in the file result; slower findings are appended to the modifying Agent later. See `res://docs/lsp`.
 
+## read_image
+
+```json
+{ "file_path": "res://fs/alpha/ws/web/assets/logo.png" }
+```
+
+`read_image` has exactly one argument, the full `res://fs` address. It accepts the same `ws` and `abs` forms as `read`, but only image bytes: `res://docs`, a text file, or any other resource kind is `path_invalid`. It never falls back to this machine and never starts a language server.
+
+The returned value is a dsh image attachment, not text:
+
+```json
+{
+  "path": "/home/dev/proj/assets/logo.png",
+  "image": {
+    "attachmentId": "att_...",
+    "mediaType": "image/png",
+    "bytes": 532480,
+    "width": 1280,
+    "height": 720
+  }
+}
+```
+
+- Supported media types are PNG (`png`), JPEG (`jpg`, `jpeg`), WebP (`webp`), and GIF (`gif`). A file with another extension is refused. With no extension the node sniffs the magic bytes. A declared type that does not match the bytes is refused too.
+- Maximum file size is 8 MiB, and the deployment's `maxImageBytes` / `maxMessageImageBytes` can lower the delivery limit further. Anything above the effective limit fails with `image_too_large`; the node neither downscales nor re-encodes it.
+- The node reads the file into chunks and the plugin validates the sequence, chunk count, canonical base64, byte count, full-size non-final chunks, and `lost` flag before saving the attachment. A malformed stream is `bad_frame`; mismatched response metadata is `upstream_error`. Image bytes are never pasted into the text context.
+- The attachment store may downscale an image under the deployment's dimension or pixel limits. When it does, `originalDimensions` names the on-disk size so you can map coordinates back; the stored attachment is what the model sees.
+- The pre-read and post-read stat must agree. If the file changes during the read, the call fails with `upstream_error` (`file_changed`); retry against a stable file.
+- If the host has no attachment service, the deployment rejects the media type, or the model route does not declare image input, the call fails before any node RPC is sent with `path_denied` and a message naming the repair.
+
+An unsupported extension is refused by the plugin before any RPC with `path_invalid`. When the node itself rejects the file, it reuses `path_invalid` with `data.reason: illegal_on_target` and a `data.detail` of `empty`, `unsupported_image_type`, `not_an_image`, `image_type_mismatch`, `image_too_large`, or `not_a_regular_file`. Missing files, permissions, denied roots, and workspace errors keep the usual meanings.
+
 ## Guarded operations
 
 When the host policy is active, `write` and `edit` require that you read the existing file first. The plugin supplies the observed version automatically. An unread existing file fails with `FS_NOT_OBSERVED`; a file that changed after the read fails with `FS_STALE_VERSION`. Re-read, then retry.
@@ -102,13 +134,14 @@ When the host policy is active, `write` and `edit` require that you read the exi
 | `FS_STALE_VERSION`                          | the file changed after it was read; re-read before retrying                                              |
 | `FS_EDIT_NOT_FOUND`                         | `old_string` is not in the file                                                                          |
 | `FS_AMBIGUOUS_EDIT`                         | `old_string` appears more than once; add context or `replace_all`                                        |
+| `upstream_error`                            | node-side failure; for `read_image`, `file_changed` means the file changed during the read               |
 | `node_unknown` / `node_offline` / `timeout` | see `res://docs/nodes`                                                                                   |
 
 ## Limits
 
 - One file per call. There is no directory read, no stat, and no recursive copy here; use `glob` for paths (`res://docs/search`).
-- No encoding other than UTF-8, and no binary handling.
-- `read_image` is currently unavailable, so there is no image path here: `read` never returns bytes. Inspect an image on the node with `bash` (`file`, `identify`, `ffprobe`), or copy it to the machine where you will view it.
-- If the host provides `str_replace_editor`, it is not available through Grimoire; `edit` covers the same literal replacement. `res://docs/index` lists the other currently unavailable built-ins.
+- `read` and `read_image` are separate: `read` is UTF-8 text only; `read_image` accepts only the four image types above, up to 8 MiB.
+- One image per call. There is no resize, crop, format conversion, or multi-image argument.
+- `str_replace_editor` is permanently excluded by Grimoire and stays masked even if the host provides it; `edit` covers the same literal replacement. `working_directory` is excluded for the same reason: every call carries its own target. `res://docs/index` lists the permanently excluded and temporarily unavailable built-ins separately.
 - A `ws` path requires the workspace to exist on the node already; if it does not, use `abs` or `open` it first (`res://docs/workspaces`).
 - Nothing is retried automatically. A failed write or edit may still have changed nothing; re-read before you repeat it.

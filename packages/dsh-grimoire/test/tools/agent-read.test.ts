@@ -1,7 +1,8 @@
 /**
  * Where the remote tool surface lives: one registration per Agent scope, over
- * the host's global `read`, `write`, `edit`, `lsp`, `bash`, `pwsh`, `glob`, and
- * `grep`, with everything else left exactly as composed.
+ * the host's global `read`, `read_image`, `write`, `edit`, `lsp`, `bash`,
+ * `pwsh`, `glob`, `grep`, and the three job tools, with everything else left
+ * exactly as composed.
  *
  * These tests drive the plugin's real `apply` against a registry stand-in that
  * follows dsh's layer rules (own registrations shadow inherited ones; a
@@ -10,7 +11,7 @@
  * live when it loads — plus the fail-closed case where the scoped registration
  * is refused, and both revocations: `agent/disposed` and plugin unload.
  *
- * The surface is one lifecycle, not eight: the same installer denies whatever
+ * The surface is one lifecycle, not twelve: the same installer denies whatever
  * the deployment composed and registers the whole remote set, so an agent either
  * gets remote read, shell, and search together or keeps none of them.
  */
@@ -29,15 +30,27 @@ const nodes: FakeNode[] = []
 const EXEC = { signal: new AbortController().signal } as unknown as ToolRunContext
 
 /** The names one agent scope registers remotely, in registry order. */
-const REMOTE_TOOLS = ['bash', 'edit', 'glob', 'grep', 'lsp', 'pwsh', 'read', 'write']
-
-/** dsh built-ins that have no safe implementation yet and must stay unavailable. */
-const TEMPORARILY_DISABLED = [
-  'working_directory',
-  'read_image',
-  'job_output',
-  'job_list',
+const REMOTE_TOOLS = [
+  'bash',
+  'edit',
+  'glob',
+  'grep',
   'job_kill',
+  'job_list',
+  'job_output',
+  'lsp',
+  'pwsh',
+  'read',
+  'read_image',
+  'write',
+]
+
+/**
+ * dsh built-ins this surface hides: permanently excluded host-state tools and
+ * the temporarily disabled ones whose unlock has not landed.
+ */
+const UNAVAILABLE_BUILT_INS = [
+  'working_directory',
   'skill',
   'workflow',
   'schedule_create',
@@ -141,9 +154,9 @@ describe('per-Agent read installation', () => {
     expect(calls).toEqual([])
   })
 
-  it('temporarily masks unadapted dsh built-ins without touching other plugins', async () => {
+  it('masks unavailable dsh built-ins without touching other plugins', async () => {
     const calls: string[] = []
-    const disabled = TEMPORARILY_DISABLED.map((name) => hostTool(name, calls))
+    const disabled = UNAVAILABLE_BUILT_INS.map((name) => hostTool(name, calls))
     const thirdParty = {
       ...hostTool('user_plugin_tool', calls),
       async execute() {
@@ -179,8 +192,8 @@ describe('per-Agent read installation', () => {
 
   it('keeps masks and native presentation when remote registration fails', async () => {
     const local = hostTool('read', [])
-    const disabled = hostTool('read_image', [])
-    const host = await serve({ tools: [local, disabled] })
+    const replaced = hostTool('read_image', [])
+    const host = await serve({ tools: [local, replaced] })
     host.registry.ptcByDefault = true
     host.registry.refusing.add('agent-1')
 
@@ -190,21 +203,24 @@ describe('per-Agent read installation', () => {
     expect(host.tool('agent-1', 'read')).toBeUndefined()
     expect(host.tool('agent-1', 'read_image')).toBeUndefined()
     expect(host.tool('agent-1', 'run_code')).toBeUndefined()
-    expect(host.registry.restrictionCount('agent-1')).toBe(2)
+    // Both masked names are replace names, so they share one denial group.
+    expect(host.registry.restrictionCount('agent-1')).toBe(1)
     expect(host.registry.nativeCalls).toEqual(['agent-1'])
   })
 
   it('retains disabled masks and native presentation across plugin unload', async () => {
     const local = hostTool('read', [])
-    const disabled = hostTool('read_image', [])
+    const disabled = hostTool('workflow', [])
     const host = await serve({ tools: [local, disabled] })
     host.registry.ptcByDefault = true
     const agent = host.createAgent('agent-1')
 
     await host.close()
 
+    // The replace mask is released so a reload can register `read` again, while
+    // the disabled mask stays in the agent's scope until dsh disposes it.
     expect(host.tool(agent.id, 'read')).toBe(local)
-    expect(host.tool(agent.id, 'read_image')).toBeUndefined()
+    expect(host.tool(agent.id, 'workflow')).toBeUndefined()
     expect(host.tool(agent.id, 'run_code')).toBeUndefined()
     expect(host.registry.restrictionCount(agent.id)).toBe(1)
   })

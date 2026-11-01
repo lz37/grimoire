@@ -27,17 +27,20 @@ use futures_util::future::BoxFuture;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sigil_protocol::{
-    ErrorCode, FormatStatus, FsEditParams, FsReadParams, FsStatParams, FsWriteParams, LspFormat,
-    LspSync, METHOD_FS_EDIT, METHOD_FS_READ, METHOD_FS_STAT, METHOD_FS_WRITE,
-    METHOD_LSP_DIAGNOSTICS, METHOD_NODE_PING, METHOD_SEARCH_GLOB, METHOD_SEARCH_GREP,
-    METHOD_SHELL_RUN, METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN,
-    METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS, ProtocolError, REASON_METHOD_UNKNOWN,
-    Request, Response, WeavedToSigil, WorkspaceInfo, WorkspaceNameParams, WorkspaceOpenParams,
+    ErrorCode, FormatStatus, FsEditParams, FsReadParams, FsStatParams, FsWriteParams, JobGetParams,
+    JobKillParams, LspFormat, LspSync, METHOD_FS_EDIT, METHOD_FS_IMAGE, METHOD_FS_READ,
+    METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_JOB_GET, METHOD_JOB_KILL, METHOD_JOB_LIST,
+    METHOD_JOB_OUTPUT, METHOD_LSP_DIAGNOSTICS, METHOD_NODE_PING, METHOD_SEARCH_GLOB,
+    METHOD_SEARCH_GREP, METHOD_SHELL_RUN, METHOD_SHELL_START, METHOD_WORKSPACE_CLOSE,
+    METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS,
+    ProtocolError, REASON_METHOD_UNKNOWN, Request, Response, WeavedToSigil, WorkspaceInfo,
+    WorkspaceNameParams, WorkspaceOpenParams,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
 use crate::fs::{self, DenyRoots};
+use crate::job::{self, JobManager};
 use crate::search;
 use crate::session::Surface;
 use crate::shell::{self, Shells};
@@ -52,7 +55,10 @@ use crate::workspace::{self, LspRuntime, Registry, lsp};
 /// running LSP or MCP service. `search` says `search.glob` and `search.grep` are
 /// answered against a real tree. `lsp` says `lsp.diagnostics` is answered, which is
 /// a promise about the method, not about any workspace having started a server.
-pub const CAPABILITIES: [&str; 5] = ["fs", "lsp", "search", "shell", "workspace"];
+/// `image` says `fs.image` streams bytes, which `fs` alone does not promise: the
+/// rest of `fs.*` is text. `job` says `shell.start` and the `job.*` family are
+/// answered by a job table that outlives a single link.
+pub const CAPABILITIES: [&str; 7] = ["fs", "image", "job", "lsp", "search", "shell", "workspace"];
 
 /// The single terminal outcome of one request.
 #[derive(Debug, Clone)]
@@ -143,12 +149,16 @@ impl Default for StopSignal {
     }
 }
 
-/// The M1 backend plus the workspace registry and its language-server services:
-/// `node.ping`, `fs.*`, `shell.run`, `workspace.*` and `lsp.diagnostics`.
+/// The M1 backend plus the workspace registry, its language-server services and the
+/// process-wide job table: `node.ping`, `fs.*`, `shell.run`, `shell.start`, `job.*`,
+/// `workspace.*` and `lsp.diagnostics`.
 #[derive(Debug)]
 pub struct NodeBackend {
     deny: Arc<DenyRoots>,
     shells: Arc<Shells>,
+    /// One job table for the whole process. A new link reuses it, so a job started
+    /// before a reconnect is still listed, readable and killable afterwards.
+    jobs: Arc<JobManager>,
     /// One registry for the whole process. A new link reuses it, so a workspace
     /// opened before a reconnect is still there afterwards.
     workspaces: Arc<Registry>,
@@ -175,6 +185,7 @@ impl NodeBackend {
         Self {
             deny: Arc::new(deny),
             shells,
+            jobs: Arc::new(JobManager::new()),
             workspaces: Arc::new(Registry::new()),
             lsp: Arc::new(LspRuntime::new()),
         }
@@ -431,6 +442,15 @@ impl Backend for NodeBackend {
                     .map(|info| self.decorate(info)),
             ),
             METHOD_WORKSPACE_LIST => encode(Ok(self.decorated_list())),
+            METHOD_JOB_LIST => encode(Ok(self.jobs.list())),
+            METHOD_JOB_GET => encode(
+                decode::<JobGetParams>(request)
+                    .and_then(|params| self.jobs.get(&params.job_id))
+                    .map(|job| job.snapshot()),
+            ),
+            METHOD_JOB_KILL => {
+                encode(decode::<JobKillParams>(request).and_then(|params| self.jobs.kill(&params)))
+            }
             other => Terminal::Err(unknown_method(other)),
         }
     }
@@ -464,6 +484,25 @@ impl Backend for NodeBackend {
                 Arc::clone(&self.workspaces),
                 Arc::clone(&self.lsp),
                 Arc::clone(&self.deny),
+            )),
+            // A background job is spawned and registered inside this short future;
+            // its output is not part of this request, so no events are sent.
+            METHOD_SHELL_START => Some(shell::start_job(
+                task,
+                Arc::clone(&self.shells),
+                Arc::clone(&self.deny),
+                Arc::clone(&self.workspaces),
+                Arc::clone(&self.jobs),
+            )),
+            // Output is a read with an optional wait: no events, but the stop latch
+            // and the relative deadline both apply.
+            METHOD_JOB_OUTPUT => Some(job::output(task, Arc::clone(&self.jobs))),
+            // The image bytes are the events, so this request owns its stream, its
+            // stop latch and its deadline.
+            METHOD_FS_IMAGE => Some(fs::image::image(
+                task,
+                Arc::clone(&self.deny),
+                Arc::clone(&self.workspaces),
             )),
             _ => None,
         }

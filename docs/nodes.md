@@ -34,7 +34,7 @@ Result:
       "os": "linux",
       "arch": "x86_64",
       "status": "online",
-      "capabilities": ["fs", "shell", "search"],
+      "capabilities": ["fs", "image", "job", "lsp", "search", "shell", "workspace"],
       "shells": { "bash": { "available": true }, "pwsh": { "available": false } },
       "last_seen": "2026-10-29T09:12:44Z"
     }
@@ -68,7 +68,7 @@ Use `status` when a recent `list` said `online` but a file or shell call failed:
 
 - `meta` and `status` differ: `meta` is a snapshot, `status` is a round trip.
 - `shells` tells you whether to call `bash` or `pwsh`; the wrong one fails with `shell_unavailable`.
-- `capabilities` tells you which method families the node serves. Treat a missing capability as "do not call it".
+- `capabilities` tells you which method families the node serves. Treat a missing capability as "do not call it". `job` gates `shell.start` and `job_*`; `image` gates `read_image` / `fs.image`; a node without them still serves text `fs` and foreground shell calls.
 
 ## Common errors
 
@@ -85,4 +85,4 @@ A name that was renamed in dsh configuration is simply gone: the old name answer
 
 - Name globs must be legal names plus `*` and `?`; `.` and `..` are not globs.
 - `res://node` and `res://node/<name>/meta` are the only listing shapes. There is no deep path below a node.
-- Every operation that executes on a node (remote filesystem `read`, `write`, `edit`, `bash`, `pwsh`, `glob`, `grep`, workspace actions, `res search`) requires that node to be `online`. Embedded `res://docs` reads do not execute on a node and work while every node is offline.
+- Every operation that executes on a node (remote filesystem `read`, `read_image`, `write`, `edit`, `bash`, `pwsh`, `job_*`, `glob`, `grep`, `lsp`, workspace actions, `res search`) requires that node to be `online`. Embedded `res://docs` reads do not execute on a node and work while every node is offline.

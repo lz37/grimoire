@@ -1,10 +1,24 @@
 /**
- * Temporary policy for dsh built-ins while Grimoire's remote surface is completed.
+ * Policy for dsh built-ins under Grimoire's remote surface.
  *
- * This is deliberately not a global allowlist. Only names listed here are managed;
- * tools owned by other plugins retain their normal dsh resolution and execution.
- * Every `disabled` entry records why it is unavailable and the observable work that
- * unlocks `inherit` or `replace`. No entry is intended to be disabled permanently.
+ * This is deliberately not a global allowlist. Only names listed here are
+ * managed; tools owned by other plugins retain their normal dsh resolution and
+ * execution.
+ *
+ * Three managed modes exist:
+ *
+ * - `replace` — a complete remote implementation is registered in every agent
+ *   scope, and the inherited tool is masked so it can never run here;
+ * - `disabled` — temporarily unavailable, with the observable work that unlocks
+ *   `inherit` or `replace` recorded beside it;
+ * - `excluded` — permanently outside this surface: the tool's contract is bound
+ *   to host-local state a node cannot own, so it records a `reason` for
+ *   developers but no `unlock`. Excluded names are masked exactly like disabled
+ *   ones, and the absence of `unlock` is the difference: nothing will reopen
+ *   them.
+ *
+ * Nothing here is an allowlist of arbitrary tools, and no entry is a runtime
+ * switch: the table is a composition decision, not model-facing configuration.
  */
 export const BUILT_IN_TOOL_POLICY = {
   // A complete remote implementation exists and is tested against the node RPC.
@@ -16,35 +30,35 @@ export const BUILT_IN_TOOL_POLICY = {
   bash: { mode: 'replace' },
   pwsh: { mode: 'replace' },
   lsp: { mode: 'replace' },
+  // Bounded remote image bytes with the deployment's own attachment store.
+  read_image: { mode: 'replace' },
+  // The node owns background jobs for its whole process, shared by every agent.
+  job_output: { mode: 'replace' },
+  job_list: { mode: 'replace' },
+  job_kill: { mode: 'replace' },
 
-  // Mutable cwd would bypass explicit per-call res://fs workdir selection.
+  /**
+   * Excluded, not disabled: a current directory is per-session mutable state
+   * that only a host can own, and every remote call selects its workdir
+   * explicitly instead. There is no unlock because there is no remote semantics
+   * to define.
+   */
   working_directory: {
-    mode: 'disabled',
-    reason: 'Hidden host cwd state has no remote equivalent.',
-    unlock: ['Define and implement explicit res://fs working-directory state.'],
+    mode: 'excluded',
+    reason:
+      'A current directory is per-session mutable host state; every remote call selects its workdir explicitly instead.',
   },
-  // The plain-text read contract cannot safely stand in for image decoding.
-  read_image: {
-    mode: 'disabled',
-    reason: 'No remote image bytes, media type, or decode contract exists.',
-    unlock: ['Implement node image reads with bounded bytes and media metadata.'],
+  /**
+   * Excluded, not disabled: the separate host editor is a second editor with its
+   * own observation and path semantics, not a shape the remote `edit` can stand
+   * in for. The remote `edit` is this surface's editor.
+   */
+  str_replace_editor: {
+    mode: 'excluded',
+    reason:
+      'The separate host editor is a second editor with its own observation and path semantics, not a shape the remote edit can stand in for.',
   },
-  // weaved owns jobs today; no dsh job lifecycle or stable job-id mapping exists.
-  job_output: {
-    mode: 'disabled',
-    reason: 'Host job ids do not identify weaved-owned remote jobs.',
-    unlock: ['Implement the remote job lifecycle and output retrieval.'],
-  },
-  job_list: {
-    mode: 'disabled',
-    reason: 'Host job ids do not identify weaved-owned remote jobs.',
-    unlock: ['Implement the remote job lifecycle and per-node listing.'],
-  },
-  job_kill: {
-    mode: 'disabled',
-    reason: 'Host cancellation cannot select or clean up a weaved process group.',
-    unlock: ['Implement remote cancellation and process-group cleanup.'],
-  },
+
   // Host skills and .agents auto-injection would read the dsh machine, not a node.
   skill: {
     mode: 'disabled',
@@ -76,12 +90,6 @@ export const BUILT_IN_TOOL_POLICY = {
     reason: 'Host schedules have no node ownership or remote identity.',
     unlock: ['Define durable node ownership and remote schedule deletion.'],
   },
-  // Optional dsh surface; mask it when composed rather than requiring its package.
-  str_replace_editor: {
-    mode: 'disabled',
-    reason: 'The separate host editor is not the observation-safe Grimoire edit tool.',
-    unlock: ['Remove it upstream or provide the same remote observation contract.'],
-  },
 
   /**
    * Special case: never pass run_code to restrict. While visible it is presented
@@ -111,7 +119,14 @@ export const BUILT_IN_TOOL_POLICY = {
 
 export type BuiltInToolName = keyof typeof BUILT_IN_TOOL_POLICY
 
-/** Names masked before Grimoire registrations; run_code uses presentAs instead. */
+/**
+ * Names masked before Grimoire registrations; run_code uses presentAs instead.
+ *
+ * Masking is independent of mode: `replace` names shadow an inherited tool the
+ * remote surface re-provides, `disabled` names are hidden until their unlock
+ * lands, and `excluded` names are hidden for good. All three must be denied in
+ * the agent scope, because a mask only ever covers inherited tools.
+ */
 export const MASKED_TOOL_NAMES: readonly BuiltInToolName[] = Object.entries(BUILT_IN_TOOL_POLICY)
   .filter(([name, policy]) => policy.mode !== 'inherit' && name !== 'run_code')
   .map(([name]) => name as BuiltInToolName)

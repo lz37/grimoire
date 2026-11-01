@@ -48,9 +48,12 @@ import { SigilLink, type HeartbeatBudget } from '#src/sigil/link'
 import {
   HEARTBEAT_PING_INTERVAL_MS,
   HEARTBEAT_PONG_TIMEOUT_MS,
+  MAX_FRAME_BYTES,
   SIGIL_WS_PATH,
 } from '#src/protocol.gen'
 import { createEditTool } from '#src/tools/fs/edit'
+import { createReadImageTool } from '#src/tools/fs/image'
+import { JobCursors, createJobTools } from '#src/tools/jobs/tool'
 import { LspSchedulers } from '#src/tools/lsp/scheduler'
 import { createLspTool } from '#src/tools/lsp/tool'
 import { createReadTool } from '#src/tools/fs/read'
@@ -180,7 +183,8 @@ export const Config: z<any, Config> = z.object({
 
 /**
  * Register the `/sigil` upgrade and the `res` tool, then install the remote
- * `read`/`write`/`edit`/`lsp`/`bash`/`pwsh`/`glob`/`grep` surface into every
+ * `read`/`read_image`/`write`/`edit`/`lsp`/`bash`/`pwsh`/`glob`/`grep` and the
+ * `job_output`/`job_list`/`job_kill` surface into every
  * Agent scope.
  *
  * `write` and `edit` own one diagnostics scheduler per agent, so a mutation that
@@ -212,6 +216,8 @@ export function apply(ctx: Context, config?: Config): void {
   }
   const registry = new NodeRegistry()
   const catalog = new WorkspaceCatalog()
+  /** Per-agent read cursors, one family per live agent and external job id. */
+  const jobCursors = new JobCursors()
   /** Live links, by node id, for the `status` action. */
   const links = new Map<string, SigilLink>()
   /** Every accepted socket, admitted or still handshaking, for disposal. */
@@ -246,9 +252,10 @@ export function apply(ctx: Context, config?: Config): void {
   const server = new WebSocketServer({
     noServer: true,
     clientTracking: false,
-    // Protocol frames are tiny; a large inbound payload is a node bug, not data
-    // this slice can use, so ws closes 1009 instead of buffering it.
-    maxPayload: 1 << 20,
+    // Bound inbound messages while leaving room for both contracted 1 MiB
+    // shell tails and their JSON response envelope. Oversized success answers
+    // are replaced by weaved with response_too_large before they reach ws.
+    maxPayload: MAX_FRAME_BYTES,
   })
 
   log.info(
@@ -355,6 +362,7 @@ export function apply(ctx: Context, config?: Config): void {
     maskedNames: MASKED_TOOL_NAMES,
     definitions: [
       createReadTool({ registry, linkFor, ctx }),
+      createReadImageTool({ registry, linkFor, ctx }),
       createWriteTool(mutationDeps),
       createEditTool(mutationDeps),
       createLspTool({ registry, linkFor }),
@@ -362,6 +370,7 @@ export function apply(ctx: Context, config?: Config): void {
       createShellTool('pwsh', { registry, linkFor }),
       createGlobTool({ registry, linkFor, ctx }),
       createGrepTool({ registry, linkFor, ctx }),
+      ...createJobTools({ registry, linkFor, cursors: jobCursors }),
     ],
     createBackground: (agent) => {
       const inject = agent.inject
@@ -417,6 +426,11 @@ export function apply(ctx: Context, config?: Config): void {
 
   ctx.on('agent/disposed', ({ agent }) => {
     installer.remove(String(agent.id))
+    // Read cursors belong to the reader, not to the job, so they die with it: a
+    // later agent created under the same id must read each job from its own
+    // first chunk instead of inheriting a position it never reached. Nothing of
+    // the disposed agent's family is kept.
+    jobCursors.forget(String(agent.id))
     // A probe that outlived the agent must not deliver into a later agent that
     // reuses the same id.
     for (const listener of agentDisposed) listener(String(agent.id))

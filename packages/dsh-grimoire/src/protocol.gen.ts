@@ -12,6 +12,9 @@ export const HEARTBEAT_PING_INTERVAL_MS = 20000;
 /** Milliseconds without a pong before the link is considered dead. */
 export const HEARTBEAT_PONG_TIMEOUT_MS = 45000;
 
+/** Largest JSON text message accepted on the sigil WebSocket link. */
+export const MAX_FRAME_BYTES = 2162688;
+
 export const CLOSE_UNAUTHORIZED = 4001;
 
 export const CLOSE_VERSION_MISMATCH = 4002;
@@ -38,6 +41,18 @@ export const METHOD_FS_EDIT = "fs.edit" as const;
 
 export const METHOD_SHELL_RUN = "shell.run" as const;
 
+export const METHOD_SHELL_START = "shell.start" as const;
+
+export const METHOD_JOB_LIST = "job.list" as const;
+
+export const METHOD_JOB_GET = "job.get" as const;
+
+export const METHOD_JOB_OUTPUT = "job.output" as const;
+
+export const METHOD_JOB_KILL = "job.kill" as const;
+
+export const METHOD_FS_IMAGE = "fs.image" as const;
+
 export const METHOD_WORKSPACE_OPEN = "workspace.open" as const;
 
 export const METHOD_WORKSPACE_CLOSE = "workspace.close" as const;
@@ -57,11 +72,55 @@ export const METHOD_LSP_DIAGNOSTICS = "lsp.diagnostics" as const;
 /** Most results one `search.*` call may return. */
 export const MAX_SEARCH_RESULTS = 1000;
 
+/** Most jobs one node retains; the oldest settled one is evicted. */
+export const MAX_RETAINED_JOBS = 64;
+
+/** Bytes of both pipes one job retains before dropping the oldest. */
+export const JOB_OUTPUT_CACHE_BYTES = 1048576;
+
+/** Smallest `limit_bytes` a `job.output` call may ask for. */
+export const JOB_OUTPUT_MIN_BYTES = 16384;
+
+/** `limit_bytes` a `job.output` call gets when it asks for none. */
+export const JOB_OUTPUT_DEFAULT_BYTES = 65536;
+
+/** Largest `limit_bytes` a `job.output` call may ask for. */
+export const JOB_OUTPUT_MAX_BYTES = 262144;
+
+/** Longest `wait_ms` a `job.output` call may ask for. */
+export const JOB_OUTPUT_MAX_WAIT_MS = 600000;
+
+/** Largest image `fs.image` will read. */
+export const MAX_IMAGE_BYTES = 8388608;
+
+/** Raw bytes per `fs.image` event, each base64-encoded on its own. */
+export const IMAGE_CHUNK_BYTES = 262144;
+
 export const REASON_METHOD_UNKNOWN = "method_unknown" as const;
 
 export const REASON_ALREADY_EXISTS = "already_exists" as const;
 
 export const REASON_STALE_VERSION = "stale_version" as const;
+
+export const DETAIL_NOT_A_REGULAR_FILE = "not_a_regular_file" as const;
+
+export const DETAIL_EMPTY = "empty" as const;
+
+export const DETAIL_UNSUPPORTED_IMAGE_TYPE = "unsupported_image_type" as const;
+
+export const DETAIL_NOT_AN_IMAGE = "not_an_image" as const;
+
+export const DETAIL_IMAGE_TYPE_MISMATCH = "image_type_mismatch" as const;
+
+export const DETAIL_IMAGE_TOO_LARGE = "image_too_large" as const;
+
+export const REASON_FILE_CHANGED = "file_changed" as const;
+
+export const REASON_JOB_UNKNOWN = "job_unknown" as const;
+
+export const REASON_JOB_CAPACITY = "job_capacity" as const;
+
+export const REASON_CURSOR_AHEAD = "cursor_ahead" as const;
 
 export const ED25519_PREFIX = "ed25519:" as const;
 
@@ -383,6 +442,117 @@ export interface ShellRunResult {
   stderr_lost: boolean;
 }
 
+/** `shell.start` parameters. The command runs as a job, with no command budget. */
+export interface ShellStartParams {
+  /** Shell to run; the node must advertise it in `hello.shells`. */
+  shell: ShellKind;
+  command: string;
+  /** Target-native working directory, or workspace-relative when `workspace` is set. */
+  workdir: string;
+  /** Workspace name `workdir` is relative to; absent keeps it absolute. */
+  workspace?: string;
+}
+
+/** `shell.start` result: the job that owns the command. */
+export interface ShellStartResult {
+  /** `<shell>-` followed by 16 lowercase hex characters. */
+  job_id: string;
+  /** Canonical target-native absolute working directory. */
+  workdir: string;
+}
+
+/** One background job as the node reports it. */
+export interface JobInfo {
+  id: string;
+  /** Shell that runs the command. */
+  kind: ShellKind;
+  /** Command text as the caller gave it; not rewritten. */
+  label: string;
+  status: JobStatus;
+  /** Human-readable account of a failed or killed job; never parsed. */
+  detail?: string;
+  /** Unix epoch milliseconds when the job was admitted. */
+  started_at: number;
+  /** Unix epoch milliseconds when the job settled. */
+  finished_at?: number;
+}
+
+/** `job.list` result, oldest admission first. */
+export interface JobListResult {
+  jobs: Array<JobInfo>;
+}
+
+/** `job.get` parameters. */
+export interface JobGetParams {
+  job_id: string;
+}
+
+/** `job.output` parameters: a cursor, a byte budget and an optional wait. */
+export interface JobOutputParams {
+  job_id: string;
+  /** Cursor the previous answer returned; absent means 0. */
+  from_seq?: number;
+  /** Most text bytes to return; 16 KiB..256 KiB, default 64 KiB. */
+  limit_bytes?: number;
+  /** Wait for the terminal state; at most 600000 ms, never kills the job. */
+  wait_ms?: number;
+}
+
+/** One retained chunk of a job's output. */
+export interface JobChunk {
+  /** One sequence over both pipes, in the order the node read them. */
+  seq: number;
+  channel: JobChannel;
+  text: string;
+}
+
+/** `job.output` result. */
+export interface JobOutputResult {
+  /** Lifecycle state the chunks were read under. */
+  job: JobInfo;
+  chunks: Array<JobChunk>;
+  /** Cursor to pass as `from_seq` next time. */
+  next_seq: number;
+  /** Set when dropped chunks, a stale cursor or bad bytes lost output. */
+  lossy: boolean;
+}
+
+/** `job.kill` parameters. */
+export interface JobKillParams {
+  job_id: string;
+  /** Audit text for the kill; the group is stopped either way. */
+  reason?: string;
+}
+
+/** `job.kill` result: what this call did, and the state afterwards. */
+export interface JobKillResult {
+  outcome: JobKillOutcome;
+  job: JobInfo;
+}
+
+/** `fs.image` parameters. */
+export interface FsImageParams {
+  /** Absolute path, or workspace-relative when `workspace` is set. */
+  path: string;
+  /** Workspace name `path` is relative to; absent keeps `path` absolute. */
+  workspace?: string;
+}
+
+/** `fs.image` result, sent after exactly `chunks` `image` events. */
+export interface FsImageResult {
+  /** Canonical target-native absolute path. */
+  path: string;
+  media_type: ImageMediaType;
+  /** Image size in bytes. */
+  bytes: number;
+  /** Number of `image` events that carried the bytes. */
+  chunks: number;
+  /** Opaque observation token for the bytes that were streamed. */
+  version: string;
+  /** Workspace the node associated with this path, when any. */
+  workspace?: string;
+}
+
 /** One LSP or MCP server a workspace manages. */
 export interface WorkspaceService {
   server: string;
@@ -591,6 +761,31 @@ export type WorkspaceStatus =
   | "stopped"
   | "running"
   | "degraded";
+
+/** Lifecycle state of one background job. */
+export type JobStatus =
+  | "running"
+  | "stopping"
+  | "completed"
+  | "killed"
+  | "failed";
+
+/** Which pipe one output chunk came from. */
+export type JobChannel =
+  | "stdout"
+  | "stderr";
+
+/** What a kill request did to one job. */
+export type JobKillOutcome =
+  | "cancellation-requested"
+  | "already-finished";
+
+/** The four image types `fs.image` serves. */
+export type ImageMediaType =
+  | "image/png"
+  | "image/jpeg"
+  | "image/webp"
+  | "image/gif";
 
 /** A condition a write or edit must satisfy before it is applied. */
 export type Precondition = PreconditionAbsent | PreconditionVersion;

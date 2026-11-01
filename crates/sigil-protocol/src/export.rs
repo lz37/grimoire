@@ -13,16 +13,22 @@ use crate::frame::{
 use crate::keys::ED25519_PREFIX;
 use crate::node::{NODE_NAME_REGEX, NodeStatus};
 use crate::rpc::{
-    EntryKind, FormatStatus, MAX_SEARCH_RESULTS, METHOD_FS_EDIT, METHOD_FS_READ, METHOD_FS_STAT,
-    METHOD_FS_WRITE, METHOD_LSP_DIAGNOSTICS, METHOD_NODE_PING, METHOD_SEARCH_GLOB,
-    METHOD_SEARCH_GREP, METHOD_SHELL_RUN, METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST,
-    METHOD_WORKSPACE_OPEN, METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS, ReadResolution,
-    ShellKind, WorkspaceStatus, WriteOperation,
+    DETAIL_EMPTY, DETAIL_IMAGE_TOO_LARGE, DETAIL_IMAGE_TYPE_MISMATCH, DETAIL_NOT_A_REGULAR_FILE,
+    DETAIL_NOT_AN_IMAGE, DETAIL_UNSUPPORTED_IMAGE_TYPE, EntryKind, FormatStatus, IMAGE_CHUNK_BYTES,
+    ImageMediaType, JOB_OUTPUT_CACHE_BYTES, JOB_OUTPUT_DEFAULT_BYTES, JOB_OUTPUT_MAX_BYTES,
+    JOB_OUTPUT_MAX_WAIT_MS, JOB_OUTPUT_MIN_BYTES, JobChannel, JobKillOutcome, JobStatus,
+    MAX_IMAGE_BYTES, MAX_RETAINED_JOBS, MAX_SEARCH_RESULTS, METHOD_FS_EDIT, METHOD_FS_IMAGE,
+    METHOD_FS_READ, METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_JOB_GET, METHOD_JOB_KILL,
+    METHOD_JOB_LIST, METHOD_JOB_OUTPUT, METHOD_LSP_DIAGNOSTICS, METHOD_NODE_PING,
+    METHOD_SEARCH_GLOB, METHOD_SEARCH_GREP, METHOD_SHELL_RUN, METHOD_SHELL_START,
+    METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, METHOD_WORKSPACE_RELOAD,
+    METHOD_WORKSPACE_STATUS, REASON_CURSOR_AHEAD, REASON_FILE_CHANGED, REASON_JOB_CAPACITY,
+    REASON_JOB_UNKNOWN, ReadResolution, ShellKind, WorkspaceStatus, WriteOperation,
 };
 use crate::version::{
     CLOSE_BAD_FRAME, CLOSE_NAME_CONFLICT, CLOSE_OVERLOADED, CLOSE_REPLACED, CLOSE_SHUTDOWN,
     CLOSE_UNAUTHORIZED, CLOSE_VERSION_MISMATCH, HEARTBEAT_PING_INTERVAL_MS,
-    HEARTBEAT_PONG_TIMEOUT_MS, PROTOCOL_VERSION, SIGIL_WS_PATH, close_reason,
+    HEARTBEAT_PONG_TIMEOUT_MS, MAX_FRAME_BYTES, PROTOCOL_VERSION, SIGIL_WS_PATH, close_reason,
 };
 
 /// Where the exporter writes by default, relative to the workspace root.
@@ -171,6 +177,11 @@ pub fn model() -> Model {
                 doc: Some("Milliseconds without a pong before the link is considered dead."),
                 value: TsConstant::Number(HEARTBEAT_PONG_TIMEOUT_MS),
             },
+            TsConst {
+                name: "MAX_FRAME_BYTES",
+                doc: Some("Largest JSON text message accepted on the sigil WebSocket link."),
+                value: TsConstant::Number(MAX_FRAME_BYTES as u64),
+            },
             close_constant("CLOSE_UNAUTHORIZED", CLOSE_UNAUTHORIZED),
             close_constant("CLOSE_VERSION_MISMATCH", CLOSE_VERSION_MISMATCH),
             close_constant("CLOSE_REPLACED", CLOSE_REPLACED),
@@ -184,6 +195,12 @@ pub fn model() -> Model {
             text_constant("METHOD_FS_WRITE", METHOD_FS_WRITE),
             text_constant("METHOD_FS_EDIT", METHOD_FS_EDIT),
             text_constant("METHOD_SHELL_RUN", METHOD_SHELL_RUN),
+            text_constant("METHOD_SHELL_START", METHOD_SHELL_START),
+            text_constant("METHOD_JOB_LIST", METHOD_JOB_LIST),
+            text_constant("METHOD_JOB_GET", METHOD_JOB_GET),
+            text_constant("METHOD_JOB_OUTPUT", METHOD_JOB_OUTPUT),
+            text_constant("METHOD_JOB_KILL", METHOD_JOB_KILL),
+            text_constant("METHOD_FS_IMAGE", METHOD_FS_IMAGE),
             text_constant("METHOD_WORKSPACE_OPEN", METHOD_WORKSPACE_OPEN),
             text_constant("METHOD_WORKSPACE_CLOSE", METHOD_WORKSPACE_CLOSE),
             text_constant("METHOD_WORKSPACE_RELOAD", METHOD_WORKSPACE_RELOAD),
@@ -197,9 +214,62 @@ pub fn model() -> Model {
                 doc: Some("Most results one `search.*` call may return."),
                 value: TsConstant::Number(MAX_SEARCH_RESULTS),
             },
+            TsConst {
+                name: "MAX_RETAINED_JOBS",
+                doc: Some("Most jobs one node retains; the oldest settled one is evicted."),
+                value: TsConstant::Number(MAX_RETAINED_JOBS),
+            },
+            TsConst {
+                name: "JOB_OUTPUT_CACHE_BYTES",
+                doc: Some("Bytes of both pipes one job retains before dropping the oldest."),
+                value: TsConstant::Number(JOB_OUTPUT_CACHE_BYTES),
+            },
+            TsConst {
+                name: "JOB_OUTPUT_MIN_BYTES",
+                doc: Some("Smallest `limit_bytes` a `job.output` call may ask for."),
+                value: TsConstant::Number(JOB_OUTPUT_MIN_BYTES),
+            },
+            TsConst {
+                name: "JOB_OUTPUT_DEFAULT_BYTES",
+                doc: Some("`limit_bytes` a `job.output` call gets when it asks for none."),
+                value: TsConstant::Number(JOB_OUTPUT_DEFAULT_BYTES),
+            },
+            TsConst {
+                name: "JOB_OUTPUT_MAX_BYTES",
+                doc: Some("Largest `limit_bytes` a `job.output` call may ask for."),
+                value: TsConstant::Number(JOB_OUTPUT_MAX_BYTES),
+            },
+            TsConst {
+                name: "JOB_OUTPUT_MAX_WAIT_MS",
+                doc: Some("Longest `wait_ms` a `job.output` call may ask for."),
+                value: TsConstant::Number(JOB_OUTPUT_MAX_WAIT_MS),
+            },
+            TsConst {
+                name: "MAX_IMAGE_BYTES",
+                doc: Some("Largest image `fs.image` will read."),
+                value: TsConstant::Number(MAX_IMAGE_BYTES),
+            },
+            TsConst {
+                name: "IMAGE_CHUNK_BYTES",
+                doc: Some("Raw bytes per `fs.image` event, each base64-encoded on its own."),
+                value: TsConstant::Number(IMAGE_CHUNK_BYTES),
+            },
             text_constant("REASON_METHOD_UNKNOWN", REASON_METHOD_UNKNOWN),
             text_constant("REASON_ALREADY_EXISTS", REASON_ALREADY_EXISTS),
             text_constant("REASON_STALE_VERSION", REASON_STALE_VERSION),
+            text_constant("DETAIL_NOT_A_REGULAR_FILE", DETAIL_NOT_A_REGULAR_FILE),
+            text_constant("DETAIL_EMPTY", DETAIL_EMPTY),
+            text_constant(
+                "DETAIL_UNSUPPORTED_IMAGE_TYPE",
+                DETAIL_UNSUPPORTED_IMAGE_TYPE,
+            ),
+            text_constant("DETAIL_NOT_AN_IMAGE", DETAIL_NOT_AN_IMAGE),
+            text_constant("DETAIL_IMAGE_TYPE_MISMATCH", DETAIL_IMAGE_TYPE_MISMATCH),
+            text_constant("DETAIL_IMAGE_TOO_LARGE", DETAIL_IMAGE_TOO_LARGE),
+            text_constant("REASON_FILE_CHANGED", REASON_FILE_CHANGED),
+            text_constant("REASON_JOB_UNKNOWN", REASON_JOB_UNKNOWN),
+            text_constant("REASON_JOB_CAPACITY", REASON_JOB_CAPACITY),
+            text_constant("REASON_CURSOR_AHEAD", REASON_CURSOR_AHEAD),
             text_constant("ED25519_PREFIX", ED25519_PREFIX),
             text_constant("NODE_NAME_REGEX", NODE_NAME_REGEX),
         ],
@@ -645,6 +715,189 @@ pub fn model() -> Model {
                 ],
             },
             TsObject {
+                name: "ShellStartParams",
+                doc: Some(
+                    "`shell.start` parameters. The command runs as a job, with no command budget.",
+                ),
+                fields: vec![
+                    documented(
+                        required("shell", TsType::Ref("ShellKind")),
+                        "Shell to run; the node must advertise it in `hello.shells`.",
+                    ),
+                    required("command", TsType::String),
+                    documented(
+                        required("workdir", TsType::String),
+                        "Target-native working directory, or workspace-relative when `workspace` is set.",
+                    ),
+                    documented(
+                        optional("workspace", TsType::String),
+                        "Workspace name `workdir` is relative to; absent keeps it absolute.",
+                    ),
+                ],
+            },
+            TsObject {
+                name: "ShellStartResult",
+                doc: Some("`shell.start` result: the job that owns the command."),
+                fields: vec![
+                    documented(
+                        required("job_id", TsType::String),
+                        "`<shell>-` followed by 16 lowercase hex characters.",
+                    ),
+                    documented(
+                        required("workdir", TsType::String),
+                        "Canonical target-native absolute working directory.",
+                    ),
+                ],
+            },
+            TsObject {
+                name: "JobInfo",
+                doc: Some("One background job as the node reports it."),
+                fields: vec![
+                    required("id", TsType::String),
+                    documented(
+                        required("kind", TsType::Ref("ShellKind")),
+                        "Shell that runs the command.",
+                    ),
+                    documented(
+                        required("label", TsType::String),
+                        "Command text as the caller gave it; not rewritten.",
+                    ),
+                    required("status", TsType::Ref("JobStatus")),
+                    documented(
+                        optional("detail", TsType::String),
+                        "Human-readable account of a failed or killed job; never parsed.",
+                    ),
+                    documented(
+                        required("started_at", TsType::Number),
+                        "Unix epoch milliseconds when the job was admitted.",
+                    ),
+                    documented(
+                        optional("finished_at", TsType::Number),
+                        "Unix epoch milliseconds when the job settled.",
+                    ),
+                ],
+            },
+            TsObject {
+                name: "JobListResult",
+                doc: Some("`job.list` result, oldest admission first."),
+                fields: vec![required(
+                    "jobs",
+                    TsType::Array(Box::new(TsType::Ref("JobInfo"))),
+                )],
+            },
+            TsObject {
+                name: "JobGetParams",
+                doc: Some("`job.get` parameters."),
+                fields: vec![required("job_id", TsType::String)],
+            },
+            TsObject {
+                name: "JobOutputParams",
+                doc: Some("`job.output` parameters: a cursor, a byte budget and an optional wait."),
+                fields: vec![
+                    required("job_id", TsType::String),
+                    documented(
+                        optional("from_seq", TsType::Number),
+                        "Cursor the previous answer returned; absent means 0.",
+                    ),
+                    documented(
+                        optional("limit_bytes", TsType::Number),
+                        "Most text bytes to return; 16 KiB..256 KiB, default 64 KiB.",
+                    ),
+                    documented(
+                        optional("wait_ms", TsType::Number),
+                        "Wait for the terminal state; at most 600000 ms, never kills the job.",
+                    ),
+                ],
+            },
+            TsObject {
+                name: "JobChunk",
+                doc: Some("One retained chunk of a job's output."),
+                fields: vec![
+                    documented(
+                        required("seq", TsType::Number),
+                        "One sequence over both pipes, in the order the node read them.",
+                    ),
+                    required("channel", TsType::Ref("JobChannel")),
+                    required("text", TsType::String),
+                ],
+            },
+            TsObject {
+                name: "JobOutputResult",
+                doc: Some("`job.output` result."),
+                fields: vec![
+                    documented(
+                        required("job", TsType::Ref("JobInfo")),
+                        "Lifecycle state the chunks were read under.",
+                    ),
+                    required("chunks", TsType::Array(Box::new(TsType::Ref("JobChunk")))),
+                    documented(
+                        required("next_seq", TsType::Number),
+                        "Cursor to pass as `from_seq` next time.",
+                    ),
+                    documented(
+                        required("lossy", TsType::Boolean),
+                        "Set when dropped chunks, a stale cursor or bad bytes lost output.",
+                    ),
+                ],
+            },
+            TsObject {
+                name: "JobKillParams",
+                doc: Some("`job.kill` parameters."),
+                fields: vec![
+                    required("job_id", TsType::String),
+                    documented(
+                        optional("reason", TsType::String),
+                        "Audit text for the kill; the group is stopped either way.",
+                    ),
+                ],
+            },
+            TsObject {
+                name: "JobKillResult",
+                doc: Some("`job.kill` result: what this call did, and the state afterwards."),
+                fields: vec![
+                    required("outcome", TsType::Ref("JobKillOutcome")),
+                    required("job", TsType::Ref("JobInfo")),
+                ],
+            },
+            TsObject {
+                name: "FsImageParams",
+                doc: Some("`fs.image` parameters."),
+                fields: vec![
+                    documented(
+                        required("path", TsType::String),
+                        "Absolute path, or workspace-relative when `workspace` is set.",
+                    ),
+                    documented(
+                        optional("workspace", TsType::String),
+                        "Workspace name `path` is relative to; absent keeps `path` absolute.",
+                    ),
+                ],
+            },
+            TsObject {
+                name: "FsImageResult",
+                doc: Some("`fs.image` result, sent after exactly `chunks` `image` events."),
+                fields: vec![
+                    documented(
+                        required("path", TsType::String),
+                        "Canonical target-native absolute path.",
+                    ),
+                    required("media_type", TsType::Ref("ImageMediaType")),
+                    documented(required("bytes", TsType::Number), "Image size in bytes."),
+                    documented(
+                        required("chunks", TsType::Number),
+                        "Number of `image` events that carried the bytes.",
+                    ),
+                    documented(
+                        required("version", TsType::String),
+                        "Opaque observation token for the bytes that were streamed.",
+                    ),
+                    documented(
+                        optional("workspace", TsType::String),
+                        "Workspace the node associated with this path, when any.",
+                    ),
+                ],
+            },
+            TsObject {
                 name: "WorkspaceService",
                 doc: Some("One LSP or MCP server a workspace manages."),
                 fields: vec![
@@ -980,6 +1233,38 @@ pub fn model() -> Model {
                     .collect(),
             },
             TsUnion {
+                name: "JobStatus",
+                doc: Some("Lifecycle state of one background job."),
+                members: JobStatus::ALL
+                    .iter()
+                    .map(|status| UnionMember::Literal(status.as_str()))
+                    .collect(),
+            },
+            TsUnion {
+                name: "JobChannel",
+                doc: Some("Which pipe one output chunk came from."),
+                members: JobChannel::ALL
+                    .iter()
+                    .map(|channel| UnionMember::Literal(channel.as_str()))
+                    .collect(),
+            },
+            TsUnion {
+                name: "JobKillOutcome",
+                doc: Some("What a kill request did to one job."),
+                members: JobKillOutcome::ALL
+                    .iter()
+                    .map(|outcome| UnionMember::Literal(outcome.as_str()))
+                    .collect(),
+            },
+            TsUnion {
+                name: "ImageMediaType",
+                doc: Some("The four image types `fs.image` serves."),
+                members: ImageMediaType::ALL
+                    .iter()
+                    .map(|media_type| UnionMember::Literal(media_type.as_str()))
+                    .collect(),
+            },
+            TsUnion {
                 name: "Precondition",
                 doc: Some("A condition a write or edit must satisfy before it is applied."),
                 members: vec![
@@ -1210,13 +1495,15 @@ mod tests {
     use crate::node::{NodeMeta, NodeStatus};
     use crate::nonce::{AuthSignature, NONCE_BYTES, Nonce, SIGNATURE_BYTES};
     use crate::rpc::{
-        EntryKind, FormatStatus, FsEditParams, FsEditResult, FsReadLine, FsReadParams,
-        FsReadResult, FsStatParams, FsStatResult, FsWriteParams, FsWriteResult,
+        EntryKind, FormatStatus, FsEditParams, FsEditResult, FsImageParams, FsImageResult,
+        FsReadLine, FsReadParams, FsReadResult, FsStatParams, FsStatResult, FsWriteParams,
+        FsWriteResult, ImageMediaType, JobChannel, JobChunk, JobGetParams, JobInfo, JobKillOutcome,
+        JobKillParams, JobKillResult, JobListResult, JobOutputParams, JobOutputResult, JobStatus,
         LspDiagnosticsParams, LspDiagnosticsResult, LspFormat, LspServerDiagnostics, LspSync,
         Precondition, SearchGlobParams, SearchGlobResult, SearchGrepParams, SearchGrepResult,
-        SearchLineMatch, SearchPathMatch, ShellRunParams, ShellRunResult, WorkspaceInfo,
-        WorkspaceListResult, WorkspaceNameParams, WorkspaceOpenParams, WorkspaceService,
-        WorkspaceStatus,
+        SearchLineMatch, SearchPathMatch, ShellKind, ShellRunParams, ShellRunResult,
+        ShellStartParams, ShellStartResult, WorkspaceInfo, WorkspaceListResult,
+        WorkspaceNameParams, WorkspaceOpenParams, WorkspaceService, WorkspaceStatus,
     };
     use crate::version::{
         CLOSE_BAD_FRAME, CLOSE_NAME_CONFLICT, CLOSE_OVERLOADED, CLOSE_REPLACED, CLOSE_SHUTDOWN,
@@ -1679,6 +1966,132 @@ mod tests {
                             )),
                         },
                     ],
+                }),
+            ),
+            (
+                "ShellStartParams",
+                to_json(ShellStartParams {
+                    shell: ShellKind::Bash,
+                    command: "pnpm dev".to_string(),
+                    workdir: "/home/dev/proj".to_string(),
+                    workspace: Some("proj".to_string()),
+                }),
+            ),
+            (
+                "ShellStartResult",
+                to_json(ShellStartResult {
+                    job_id: "bash-0123456789abcdef".to_string(),
+                    workdir: "/home/dev/proj".to_string(),
+                }),
+            ),
+            (
+                "JobInfo",
+                to_json(JobInfo {
+                    id: "bash-0123456789abcdef".to_string(),
+                    kind: ShellKind::Bash,
+                    label: "pnpm dev".to_string(),
+                    status: JobStatus::Failed,
+                    detail: Some("exit code 1".to_string()),
+                    started_at: 1_761_800_000_000,
+                    finished_at: Some(1_761_800_012_345),
+                }),
+            ),
+            (
+                "JobListResult",
+                to_json(JobListResult {
+                    jobs: vec![JobInfo {
+                        id: "pwsh-0123456789abcdef".to_string(),
+                        kind: ShellKind::Pwsh,
+                        label: "Get-ChildItem".to_string(),
+                        status: JobStatus::Running,
+                        detail: None,
+                        started_at: 1_761_800_000_000,
+                        finished_at: None,
+                    }],
+                }),
+            ),
+            (
+                "JobGetParams",
+                to_json(JobGetParams {
+                    job_id: "bash-0123456789abcdef".to_string(),
+                }),
+            ),
+            (
+                "JobOutputParams",
+                to_json(JobOutputParams {
+                    job_id: "bash-0123456789abcdef".to_string(),
+                    from_seq: 12,
+                    limit_bytes: Some(65_536),
+                    wait_ms: Some(1_000),
+                }),
+            ),
+            (
+                "JobChunk",
+                to_json(JobChunk {
+                    seq: 12,
+                    channel: JobChannel::Stderr,
+                    text: "bad\n".to_string(),
+                }),
+            ),
+            (
+                "JobOutputResult",
+                to_json(JobOutputResult {
+                    job: JobInfo {
+                        id: "bash-0123456789abcdef".to_string(),
+                        kind: ShellKind::Bash,
+                        label: "pnpm dev".to_string(),
+                        status: JobStatus::Completed,
+                        detail: None,
+                        started_at: 1_761_800_000_000,
+                        finished_at: Some(1_761_800_012_345),
+                    },
+                    chunks: vec![JobChunk {
+                        seq: 12,
+                        channel: JobChannel::Stdout,
+                        text: "ready\n".to_string(),
+                    }],
+                    next_seq: 13,
+                    lossy: false,
+                }),
+            ),
+            (
+                "JobKillParams",
+                to_json(JobKillParams {
+                    job_id: "bash-0123456789abcdef".to_string(),
+                    reason: Some("user asked".to_string()),
+                }),
+            ),
+            (
+                "JobKillResult",
+                to_json(JobKillResult {
+                    outcome: JobKillOutcome::CancellationRequested,
+                    job: JobInfo {
+                        id: "bash-0123456789abcdef".to_string(),
+                        kind: ShellKind::Bash,
+                        label: "pnpm dev".to_string(),
+                        status: JobStatus::Stopping,
+                        detail: None,
+                        started_at: 1_761_800_000_000,
+                        finished_at: None,
+                    },
+                }),
+            ),
+            (
+                "FsImageParams",
+                to_json(FsImageParams {
+                    path: "/home/dev/proj/logo.png".to_string(),
+                    workspace: Some("proj".to_string()),
+                }),
+            ),
+            (
+                "FsImageResult",
+                to_json(FsImageResult {
+                    path: "/home/dev/proj/logo.png".to_string(),
+                    media_type: ImageMediaType::Png,
+                    bytes: 5_242_880,
+                    chunks: 20,
+                    version: "v1".to_string(),
+                    workspace: None,
                 }),
             ),
         ]
