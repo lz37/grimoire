@@ -14,16 +14,18 @@
 >
 > **LSP diagnostics 首片目标契约（2026-10-29）**：weaved 的 LSP/MCP 配置与生命周期分别归 `workspace/lsp/`、`workspace/mcp.rs` 专用模块；服务按 node + workspace 共享，不按 Agent 复制。首片只实现 `lsp diagnostics`；内置 `rust-analyzer`、`typescript-language-server`、`eslint` presets，与 workspace `.lsp.json` 按 server、按字段合并，后者覆盖前者；`rootMarkers` 只过滤显式 open 根内的适用性，绝对路径与 `..` 均为配置错误。多个匹配 server 对同一文档版本并行分析，custom server 也可凭显式 `command` 执行。服务默认懒启动：成功的 `write`/`edit` 或显式 diagnostics 查询可启动；写后诊断在 500ms 内附入工具结果，超时后由同一任务 append 给发起修改的 Agent，每个 server/version 只交付一次；显式查询可同步等待。无版本 publish 必须经 250ms settle，不能立即冒充新版本。`open`/`read`/shell 不主动启动或重扫，失败写入不触发。本切片不新增 weaved 全局 LSP 配置或 lazy 开关；其它 LSP action 与 MCP 生命周期不因该切片自动获得实现。
 
+> **第二步取代（2026-11-02，目标契约）**：`step-2-authority-and-context.md` 定义了授权（节点作用域、保护面与 `config.apply`）、上下文（`AGENTS.md` 与 skills 三级）与工具面收敛（`shell` 取代 `bash`/`pwsh`）三组契约，并修正本文与之直接冲突的冻结条目。**冲突以第二步为准**；本文只做了最小化的指向与改写，未改变任何实现状态。第二步 §0.1 列出了本文仍未完成的部分（MCP 生命周期、LSP 导航、M4、PTC、并发配额、`.agents` 远程语义、`authorize` 钩子）。
+
 ## 0. 命名
 
-| 名字         | 含义                                                    | 是否给模型看                     |
-| ------------ | ------------------------------------------------------- | -------------------------------- |
-| **Grimoire** | org / repo / 文档伞名                                   | 否                               |
-| **weaved**   | 每台执行机上的常驻节点代理                              | 仅通过 `res://node/...` 间接看到 |
-| **sigil**    | dsh 侧的汇聚层；插件内部组件，同时是网络路径 `/sigil`   | 否                               |
-| **Arcanist** | 模型上下文/提示词适配层，与 sigil 对接；不是 agent 本体 | 否                               |
-| **Weave**    | 内部协议名                                              | **否**                           |
-| **`res://`** | 模型唯一的资源命名空间                                  | 是                               |
+| 名字         | 含义                                                                                         | 是否给模型看                     |
+| ------------ | -------------------------------------------------------------------------------------------- | -------------------------------- |
+| **Grimoire** | org / repo / 文档伞名                                                                        | 否                               |
+| **weaved**   | 每台执行机上的常驻节点代理                                                                   | 仅通过 `res://node/...` 间接看到 |
+| **sigil**    | dsh 侧的汇聚层；**目标上是独立 SDK**（§2.1），插件只是它的 dsh 适配；同时是网络路径 `/sigil` | 否                               |
+| **Arcanist** | 模型上下文/提示词适配层，与 sigil 对接；不是 agent 本体                                      | 否                               |
+| **Weave**    | 内部协议名                                                                                   | **否**                           |
+| **`res://`** | 模型唯一的资源命名空间                                                                       | 是                               |
 
 规则：
 
@@ -42,6 +44,7 @@
 - Node（机器）和 Workspace（项目级 LSP/MCP 生命周期单元）都是 agent 可并列操作的资源。
 - 工具面固定，不随 node/workspace/MCP 数量增长。
 - 资源细节通过 `res://` 懒加载；变更以 append 消息通知模型，不改 system prompt / tool schema。
+- **sigil 目标上是独立 SDK，不是插件内部组件**：连接、认证、握手、注册表与请求生命周期归 SDK；插件只做 dsh 侧的适配。边界与验收见 §2.1。
 - 只支持 dsh web profile；不做 TUI/headless。
 - 传输反向：weaved 主动连 dsh，只有 dsh 需要可达。
 - dsh 只提供 HTTP；HTTPS 由用户反代解决，插件支持反代后的 WebSocket。
@@ -55,7 +58,7 @@
 - 不做本地 stdio MCP。
 - 不做 TUI/headless profile。
 - 不做自动下载 LSP/MCP 二进制。
-- 不做审批 UI/人类 presence（安全边界见 §12）。
+- 不做身份验证式的人类 presence（TOTP / WebAuthn / 生物验证 / append-only 审计门禁）；能力授权走第二步 §4 的 `config.apply`（人批、留审计、不落盘前不写）。
 - 不建立全局工具 allowlist/默认拒绝/调用拦截：§4.0 的策略只覆盖 dsh 内置，第三方插件注册的工具不受管理。
 
 ## 2. 架构
@@ -79,6 +82,51 @@ flowchart LR
 - **weaved 是节点 owner**：本机 fs、shell、进程、LSP、MCP 生命周期都在 weaved 侧。
 - **模型执行不落本机**：除非本机也注册了 weaved。dsh 自身的 session/skills/attachment 属于宿主内部，不走模型工具路径。
 
+### 2.1 sigil 作为独立 SDK（目标契约，未实现）
+
+**目标**：`sigil` 从“插件目录里的一组模块”变成**不依赖 dsh 的聚合层 SDK**。帧、认证、握手、连接表、请求生命周期、注册表与资源地址语法都归 SDK；插件只保留把 SDK 接到 dsh 工具面与 Arcanist 的适配。
+
+**为什么**：
+
+1. 聚合层的契约（八种帧、关闭码、错误码、在飞上限、取消与迟到帧语义）是本文冻结得最实的一部分，它值得有自己的版本边界与测试面；
+2. 混在插件里时，“协议是否正确”与“插件是否装配正确”无法分开验证，一次失败要同时怀疑两层；
+3. weaved 已经是独立进程，dsh 侧却把同一套契约埋在插件目录内，两侧不对称。
+
+**边界**：
+
+| 归 SDK                                                 | 归插件                                                    |
+| ------------------------------------------------------ | --------------------------------------------------------- |
+| 帧编解码、关闭码、`bad_frame` 判定                     | 工具注册与 `inherit / replace / disabled / excluded` 策略 |
+| 握手、nonce 挑战、公钥校验、别名解析                   | dsh 配置读取（`trusted[]` 的来源）                        |
+| 连接表、在飞上限、心跳与 pong 超时                     | `res` 的 action 分发                                      |
+| 请求生命周期：deadline、取消、迟到帧丢弃、重连 backoff | Arcanist 的 append、提示与模型侧文案                      |
+| 注册表（node 名 → 连接、连接代次）                     | 面板、HTTP 路由、attachment 存储                          |
+| `res://` 地址语法的解析与规范化                        | 工具结果的展示字段（`presentation`）                      |
+| 协议类错误码（`node_*`、`bad_frame`、`overloaded` 等） | 工具层错误映射（`FS_*` 与 `path_invalid` 等）             |
+
+**硬约束**：
+
+- SDK 的 `package.json` **不依赖任何 `@deepseek-ai/*`**。日志用自带的窄接口（`warn / info / debug`），插件把 dsh 的 Logger 适配进去；
+- SDK 不 import `#src/tools/*`、`#src/arcanist/*`、`#src/index`，也不暴露 Cordis `Context`；
+- SDK 的对外面只有四个动作：建连（喂入传输与信任表）、查表（按别名取连接与状态）、发请求（方法 + 载荷 + deadline + 取消信号）、订阅事件（上线、下线、身份替换）。工具语义不进 SDK；
+- 地址语法与错误码若在两侧都需要，以 SDK 为唯一来源，插件引用它而不是复制一份。
+
+**现状基线（2026-11-02）**：
+
+- 已接近：`src/sigil/{frame,handshake,auth,registry,pending,link,ulid}.ts` 已自成一组，外部只通过 `#src/sigil/*` 引用它，没有反向依赖；
+- 仍在插件侧但应随 SDK 走：`#src/protocol.gen.ts`（协议生成物）、`#src/resources/res-path.ts`（地址语法）、`#src/errors.ts`（协议错误与工具错误混在一处，需要拆）；
+- 唯一的外部框架耦合：`link.ts` 只 `import type { Logger } from '@deepseek-ai/cordis'`，替换为一个窄接口即可；其余外部依赖只有 `ws` 与 `node:crypto`；
+- 消费方 8 个模块：`src/index.ts`、`tools/fs/image.ts`、`tools/remote.ts`、`tools/res/tool.ts`、`tools/search/{fanout,scope}.ts`、`tools/shell/{stream,tool}.ts`。迁移时逐个改引用，不改语义。
+
+**验收（达成判据）**：
+
+1. SDK 能脱离 dsh 构建与测试：该包内 `build` 与 `test` 通过，依赖列表中没有任何 `@deepseek-ai/*`；
+2. 用一个 loopback 假 weaved 跑通：认证成功与失败、`fs.read`、`cancel`、deadline 超时、断线重连、`4003` 顶替与 `4007` 撞名；
+3. 插件改为适配后，既有测试与 §13 的真实 dsh 验收记录在语义不变的前提下继续通过；
+4. `crates/sigil-protocol` 的 TypeScript 生成物与 drift 测试指向 SDK 包，而不是插件包。
+
+**不做**：不把 Arcanist 或工具策略搬进 SDK；不改帧格式与错误码；v0 不引入独立发版流程（同仓同版本即可，拆仓或独立版本号另议）。
+
 ## 3. 资源模型
 
 ### 3.1 Node
@@ -87,9 +135,12 @@ flowchart LR
 {
   "node_id": "uuid",
   "name": "win-box",
+  "machine": "desk-1",
   "os": "windows",
   "arch": "x86_64",
   "status": "online | offline | degraded",
+  "sandbox": "none",
+  "isolation": "none",
   "capabilities": ["fs", "image", "job", "lsp", "search", "shell", "workspace"],
   "shells": {
     "pwsh": { "available": true, "path": "C:\\Program Files\\PowerShell\\7\\pwsh.exe" },
@@ -106,6 +157,8 @@ flowchart LR
 - **改名规则**：weaved 不 watch 配置，`weaved init --name` 只决定自报名和生成信任项示例时的建议别名。模型可见地址由 dsh 配置决定：改了配置里的别名，旧地址不再存在，对 dsh Agent 就是旧节点下线、新别名上线。v0 不引入 `node_renamed`；旧名字调用表现为 `node_unknown` 或 `node_offline`。
 - URI 使用 `name`；`node_id` 不进入模型主路径。
 - 同一运行期内，别名对应的 `node_id` 变化是**身份替换**，不是普通重连，必须通知（§3.5）。
+- **node 是执行环境，不是物理机器**：一台机器可以有多个 node（Windows 原生、每个 WSL 发行版、长期 devcontainer/pod），判定标准与取舍见第二步 §2。`machine` 只用于 meta 与面板归组，不进 URI、不进工具参数、不进替换通知。
+- `sandbox` 是 weaved **自己能施加**的强制后端（`bwrap`、`seatbelt`、`mxc`、`none`）；`isolation` 是 node **本来就处在**的隔离环境（`none`、`container`、`vm`）。两者都由 weaved 报告、由 dsh 配置声明；不一致时作为系统问题显示，不静默采信（与 `name` 同一条规则）。
 
 ### 3.2 Workspace
 
@@ -132,6 +185,8 @@ Workspace 是**项目级 LSP/MCP 的生命周期单元**，不是 weaved 的项�
 - **显式 `ws/` 不参与深度选择**：按它命名的那个 workspace 确定服务上下文，即使内部还 open 了嵌套 workspace 也不切换；该 workspace 不存在时返回 `ws_unknown`。最深根规则只用于 `abs/`。
 - 关联只影响服务上下文：不改写调用地址（不把 `abs` 改写成 `ws`），不改变 observation key（§13 M1c 的 `[node_id, 请求时的目标机路径]`），也不等于同一个文件的所有 alias 共用 read-before-write 状态。
 - **地址身份是 `(node, workspace)`**：`dev/proj` 与 `win-box/proj` 是两个不同 workspace，不表示文件自动同步，也不共享生命周期。每次调用的目标由该次完整 URI 决定：不存在会随 `res list` / `res open` / 前一次调用而改变的隐式 current node 或 current workspace，也没有“切换 Agent 驻地”这回事。`abs/` 与显式 `ws/` 的关联一律按本节上述最深已 open 根算法判定，其他章节引用本节，不复制也不改写该算法。
+- **grant 不是 current**（第二步 §3）：Agent 创建时可以绑定一个不可变的 `(node, 路径前缀)` 授权范围，越界返回 `grant_denied`。它与上一段禁止的东西性质相反：grant 出生时定死、运行期无人可改、随 Agent 销毁；不是游标，不因 `open` 或前一次调用而漂移。`res open` 只注册 workspace 与服务上下文，**不扩权**。
+- **同一份文件不要同时挂到两个 node**：`C:\work\proj` 与 `/mnt/c/work/proj` 会得到两个地址、两个 observation key、两份 LSP。observation key 是 `[node_id, 请求时的目标机路径]`，因此跨 node 的 read-before-write 保护不成立。`res open` 与面板应如实显示“该路径同时存在于另一个 node 的 workspace”，不阻止，但必须让人看见（第二步 §2.6）。
 
 Workspace 字段（建议）：
 
@@ -177,15 +232,18 @@ res://fs/<node>/abs//<unc-server>/<share>/<path>
 res://mcp/<node>/<workspace>/<server>
 res://mcp/<node>/<workspace>/<server>/<tool>
 res://lsp/<node>/<workspace>/<server>
-res://skill/<node>/<workspace>/<name>
-res://cmd/<node>/<workspace>/<name>
+res://skill/global/<name>
+res://skill/node/<node>/<name>
+res://skill/ws/<node>/<workspace>/<name>
 
 res://docs/...
 ```
 
 规则：
 
-- 资源名（node / workspace / server / skill / cmd）限制 `[a-z0-9._-]`；node 段必须等于 §3.1 的配置别名 `trusted[].name`，其余资源的展示信息放 meta。workspace 名还不得是 `.` 或 `..`，避免与路径段混淆。
+- 资源名（node / workspace / server / skill）限制 `[a-z0-9._-]`；node 段必须等于 §3.1 的配置别名 `trusted[].name`，其余资源的展示信息放 meta。workspace 名还不得是 `.` 或 `..`，避免与路径段混淆。
+- `skill` 的第二段是 **tier**（`global | node | ws`），保留字；节点别名不得取这三个值，冲突在配置校验时拒绝。三层基数固定（kind 之后 2 / 3 / 4 段），`read` 不按段数猜意图；集合地址是项目地址去掉 `<name>`。详见第二步 §5.3。
+- `res://cmd/...` 不再声明：commands 是人的入口，不向模型暴露，v0 也不实现远程形态（第二步 §5.9）。
 - `fs` 下只有两个 form：`ws/` 和 `abs/`。form 之后是**不透明尾段**，解析器不再拆分，也**不做百分号编码**：中文、空格、`[`、`]`、`#`、`?`、`%` 一律原样。`[ ]` 在 Next.js 路由目录里是常态，绝不能编码。
 - `abs/` 之后整体是绝对路径，POSIX 开头的 `/` 省略（`abs/home/zero/x`）；Windows 盘符保留 `C:`、分隔符统一 `/`（`abs/C:/work/proj`）；UNC 用 `abs//nas/share/x`（`abs/` 后紧跟 `//`）。`\\?\` 长路径前缀不支持，报 `path_invalid`。
 - `abs` 按目标节点 OS 解释：Windows 上 `C:` 是盘符，Linux 上只是字面目录名。sigil 不区分，weaved 自己判。
@@ -201,7 +259,7 @@ res://docs/...
 ### 3.5 资源变更通知
 
 - 变更通过 Arcanist 的 append 通道追加到模型上下文，不改 system prompt / tool schema。Arcanist 的静态 prompt/context 组装只在会话组装时确定；运行期资源变化不重写它，两者不冲突。
-- 配置示例提示走同一条 append 通道，但不是资源变更通知：它只陈述“当前尚未声明的匹配示例”，由 `lsp.configHints` 控制，按 Agent + node + workspace + group 去重且成功 append 后永久生效（close/reopen 不重置），不写入文件、不启动服务。
+- 配置示例提示走同一条 append 通道，但不是资源变更通知：它只陈述“当前尚未声明的匹配示例”，由 `lsp.configHints` 控制，按 Agent + node + workspace + group 去重，成功 append 后在 **Agent 生命周期内**生效（close/reopen 不重置；**上下文被压缩后重新生效**，见第二步 §7），不写入文件、不启动服务。
 - 不调用 `tools/change` 做资源变化。
 - 去抖/合并，只在有意义变化时发：
   - node 稳定上线/下线；
@@ -209,7 +267,7 @@ res://docs/...
   - workspace start/stop；
   - LSP/MCP server 状态；
   - `.mcp.json`/`.lsp.json` 显式 reload 后的变化。
-- **身份替换通知**：registry 观察到同一别名对应的 `node_id` 从旧值变为新值，向当前具有远程工具面的每个存活 Agent 各 append 一条，内容包括别名、旧/新 `node_id`，并明确要求重新确认节点状态与 workspace 列表。示例：`节点 win-box 已替换：node_id old-id -> new-id。请重新确认节点状态与 workspace 列表。` 同 `node_id` 重新连接不叫替换。
+- **身份替换通知**：registry 观察到同一别名对应的 `node_id` 从旧值变为新值，向当前具有远程工具面的每个存活 Agent 各 append 一条，内容包括别名、旧/新 `node_id`，并明确要求重新确认节点状态与 workspace 列表。示例（模型可见文本一律英文，见第二步 §1）：`Node win-box replaced: node_id old-id -> new-id. Re-check this node's status and workspace list before continuing.` 同 `node_id` 重新连接不叫替换。
 - 真正的身份替换**不得被当作短暂断线而吞掉**；但它不强制 `followup`、不打断当前 turn、不改 tool schema。替换后的记录不继承旧身份的 workspace/cache 认知；不承诺撤回已派发请求，也不自动重放写操作。
 - 保持 §11 的全内存边界：通知只陈述本运行期实际掌握的旧/新记录。插件或进程重启后没有旧记录时只报当前上线，不能编造跨重启的替换历史。
 - 无 fs watch：文件内容/配置变化不会自动通知；模型需 `read` 或 `res reload`。后台 job 的完成、失败或取消同样不是资源变更通知，不 append、不 followup（§4.7）。
@@ -280,27 +338,27 @@ Grimoire 只管理 **dsh 内置工具**，逐项维护 `inherit | replace | disa
 
 `disabled` 不是永久非目标：每一项都会在后续按工具逐一升级为 `inherit`（采用适配后的 dsh 实现）或 `replace`（宿主继续被屏蔽，Grimoire 提供同名实现）。`excluded` 相反：这些宿主工具与远程执行模型冲突，或已有等价工具，Grimoire 永久不提供同名实现，但**仍要在每个 Agent 上保持宿主屏蔽**，避免宿主实现重新出现在工具面。策略的执行顺序、失败语义与 PTC 例外见 §4.0。下表给出冻结的**策略值**，不是实现状态；哪些已经落地仍以 §13 的实现记录为准。
 
-| 内置                                                                        | 策略值   | v0 处理 / 原因（`excluded` 无解锁条件）                                                                       |
-| --------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------- |
-| `read`                                                                      | replace  | 按 kind 分发：`res://fs/...` 走远程文件，`res://docs/...` 读内置文档                                          |
-| `write`                                                                     | replace  | `file_path` 只接受 `res://fs/...`；docs 不是文件目标                                                          |
-| `edit`                                                                      | replace  | 同上；保留 literal edit 语义                                                                                  |
-| `glob`                                                                      | replace  | 单节点；`path` 接受 `res://fs/...`                                                                            |
-| `grep`                                                                      | replace  | 单节点；`path` 接受 `res://fs/...`                                                                            |
-| `bash`                                                                      | replace  | 远程 shell；`workdir` 必填且为 `res://fs/...`；`run_in_background` 转 `shell.start`（§4.2）                   |
-| `pwsh`                                                                      | replace  | 远程 shell；同上                                                                                              |
-| `lsp`                                                                       | replace  | 远程 diagnostics（§4.5）                                                                                      |
-| `read_image`                                                                | replace  | 参数只有 `file_path`；`fs.image` 分片取回后保存为 attachment（§4.8、§8.9）                                    |
-| `job_output` / `job_list` / `job_kill`                                      | replace  | weaved 进程级 JobManager 的续读、枚举与取消（§4.7、§8.9）；与 `bash`/`pwsh` 的 `run_in_background` 配套       |
-| `working_directory`                                                         | excluded | 远程模型没有全局 cwd，永久排除；宿主实现继续屏蔽。每次调用自带目标（`workdir` / `file_path` / `path`）        |
-| `str_replace_editor`（宿主存在时）                                          | excluded | 与 `edit` 语义重叠，永久排除；宿主实现继续屏蔽。`edit` 是唯一字面替换入口                                     |
-| `skill`                                                                     | disabled | 解锁条件：`.agents` skills 目录结构与远程读取契约确定（§14.2）                                                |
-| `workflow`                                                                  | disabled | 解锁条件：明确该工具的远程执行面，以及其自身状态的归属（node 还是 dsh）                                       |
-| `schedule_create` / `schedule_list` / `schedule_update` / `schedule_delete` | disabled | 解锁条件：调度条目归属 node 还是 dsh、以及触发时的运行时语义确定                                              |
-| `run_code` / PTC                                                            | disabled | 当前对每个 Agent 强制 native；临时例外与解锁路线见 §4.0                                                       |
-| `mcp__*`                                                                    | 不注册   | Grimoire 不注册任何原生 `mcp__*`；MCP 走 `res` 的 `mcp.*` 动作 / `res call`。其它插件注册的 `mcp__*` 不受影响 |
+| 内置                                                                        | 策略值   | v0 处理 / 原因（`excluded` 无解锁条件）                                                                                                |
+| --------------------------------------------------------------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `read`                                                                      | replace  | 按 kind 分发：`res://fs/...` 走远程文件，`res://docs/...` 读内置文档                                                                   |
+| `write`                                                                     | replace  | `file_path` 只接受 `res://fs/...`；docs 不是文件目标                                                                                   |
+| `edit`                                                                      | replace  | 同上；保留 literal edit 语义                                                                                                           |
+| `glob`                                                                      | replace  | 单节点；`path` 接受 `res://fs/...`                                                                                                     |
+| `grep`                                                                      | replace  | 单节点；`path` 接受 `res://fs/...`                                                                                                     |
+| `bash` / `pwsh`                                                             | excluded | 由第二步 §6 的 `shell` 取代；宿主的两个同名内置永久屏蔽，不注册替代                                                                    |
+| `lsp`                                                                       | replace  | 远程 diagnostics（§4.5）                                                                                                               |
+| `read_image`                                                                | replace  | 参数只有 `file_path`；`fs.image` 分片取回后保存为 attachment（§4.8、§8.9）                                                             |
+| `job_output` / `job_list` / `job_kill`                                      | replace  | weaved 进程级 JobManager 的续读、枚举与取消（§4.7、§8.9）；与 `shell` 的 `run_in_background` 配套                                      |
+| `working_directory`                                                         | excluded | 远程模型没有全局 cwd，永久排除；宿主实现继续屏蔽。每次调用自带目标（`workdir` / `file_path` / `path`）                                 |
+| `str_replace_editor`（宿主存在时）                                          | excluded | 与 `edit` 语义重叠，永久排除；宿主实现继续屏蔽。`edit` 是唯一字面替换入口                                                              |
+| `skill`                                                                     | disabled | 解锁条件改写为：原生 `skill` 工具支持 node/workspace 级 scope（第二步 §5.10）；在那之前技能只走数据面（`open` 推索引 + `read` 取正文） |
+| `workflow`                                                                  | disabled | 解锁条件：明确该工具的远程执行面，以及其自身状态的归属（node 还是 dsh）                                                                |
+| `schedule_create` / `schedule_list` / `schedule_update` / `schedule_delete` | disabled | 解锁条件：调度条目归属 node 还是 dsh、以及触发时的运行时语义确定                                                                       |
+| `run_code` / PTC                                                            | disabled | 当前对每个 Agent 强制 native；临时例外与解锁路线见 §4.0                                                                                |
+| `mcp__*`                                                                    | 不注册   | Grimoire 不注册任何原生 `mcp__*`；MCP 走 `res` 的 `mcp.*` 动作 / `res call`。其它插件注册的 `mcp__*` 不受影响                          |
 
-不触达本机执行面的内置（`web_search` / `web_fetch`、`todo` / `goal` / `subagent` / `ask_user` / `present` 等）不在策略表内：Grimoire 既不替换也不屏蔽，保持宿主行为。
+- 不触达本机执行面的内置（`web_search` / `web_fetch`、`todo` / `goal` / `subagent` / `ask_user` / `present` 等）不在策略表内：Grimoire 既不替换也不屏蔽，保持宿主行为。
+- `shell` 取代 `bash`/`pwsh` 后是 **Grimoire 自有工具**，不是 dsh 内置，因此不进上表的“内置”分类，也没有 `inherit` 语义。它的启停属于自有工具的 per-Agent 启用集（第二步 §6.5）；该机制与“主 Agent 只能派发”的暂缓项共用（第二步 §8）。
 
 ### 4.0 内置工具策略
 
@@ -333,9 +391,11 @@ Grimoire 只管理 **dsh 内置工具**，逐项维护 `inherit | replace | disa
 ### 4.2 Shell
 
 ```json
-bash  { "command": "...", "workdir": "res://fs/win-box/ws/proj", "run_in_background": false }
-pwsh  { "command": "...", "workdir": "res://fs/win-box/ws/proj", "run_in_background": true }
+shell { "command": "...", "workdir": "res://fs/win-box/ws/proj", "shell": "pwsh", "run_in_background": false }
+shell { "command": "...", "workdir": "res://fs/dev/ws/proj", "run_in_background": true }
 ```
+
+- 工具名与 `shell` 参数见第二步 §6：`bash`/`pwsh` 两个内置已 `excluded`，由单一 `shell` 取代；`shell` 省略时按节点 OS 解析，结果回显本次实际使用的家族。
 
 - `run_in_background` 可选，缺省 `false`。`false` 时沿用下面的前台语义与 `timeout_ms`；`true` 时转 `shell.start`，工具返回 dsh 原生后台形状 `{ "kind": "background", "jobId": "<alias>:<weaved-id>", "cwd": "<canonical-workdir>" }`，不再返回 `exit_code` / stdout / stderr。
 - 后台命令**没有命令自身超时**，`ShellStartParams` 也没有 `timeout_ms`；调用里即使带了 `timeout_ms` 也不会下发给 `shell.start`，对后台 job 不生效。`shell.start` 返回的 id 由 weaved 生成（`bash-` 或 `pwsh-` 加 16 位十六进制），`cwd` 是已解析的 canonical workdir。
@@ -343,14 +403,15 @@ pwsh  { "command": "...", "workdir": "res://fs/win-box/ws/proj", "run_in_backgro
 - `shell.start` 的 RPC deadline/cancel 只覆盖 spawn 与注册，不覆盖后台进程的生命周期；进程组退出、kill 或 weaved 优雅关停都按 §4.2 的进程树规则回收。spawn 与注册之间不得 `await`，避免 `shell.start` 已返回而 job 尚未可见。Windows 的子树回收仍受 M4 的 Job Object 限制。
 - `workdir` 必填；解析出 node/workspace/cwd。workspace 根可以写 `res://fs/<node>/ws/<workspace>` 或末尾加 `/`，sigil 将其作为相对路径 `.` 下发；文件工具仍要求非空相对尾段。`workdir` 的绝对形式不要求先 `res open`：按 §3.2 的最深已 open 根判定关联，没有匹配就只是 cwd，不自动注册 workspace，也不自动激活项目环境。
 - **只按 `workdir` 路由，`command` 原样下发**。两个对照：
-  - `bash { "command": "pwd", "workdir": "res://fs/dev/ws/proj" }` 在 dev 的 `proj` 目录里运行；另一次同名 workspace 的 `win-box` 调用独立路由，不存在“切换 Agent 驻地”，也没有隐藏的 current workspace（§3.2）。
-  - `bash { "command": "cat res://fs/win-box/ws/proj/a.txt", "workdir": "res://fs/dev/ws/proj" }` 的 `command` 不被插件改写：这个字符串原样交给 dev 上的原生 shell，不会触发 win-box 的文件 RPC（通常只是找不到同名文件）。要跨机读就用 `read` 的目标参数；不能把 `res://` 地址当成已挂载到所有 shell 的文件路径。
+  - `shell { "command": "pwd", "workdir": "res://fs/dev/ws/proj" }` 在 dev 的 `proj` 目录里运行；另一次同名 workspace 的 `win-box` 调用独立路由，不存在“切换 Agent 驻地”，也没有隐藏的 current workspace（§3.2）。
+  - `shell { "command": "cat res://fs/win-box/ws/proj/a.txt", "workdir": "res://fs/dev/ws/proj" }` 的 `command` 不被插件改写：这个字符串原样交给 dev 上的原生 shell，不会触发 win-box 的文件 RPC（通常只是找不到同名文件）。要跨机读就用 `read` 的目标参数；不能把 `res://` 地址当成已挂载到所有 shell 的文件路径。
 - **不做递归改写**：`command`、文件 `content`，以及上游 MCP 工具自有参数里的任意字符串，都不因为包含 `res://` 就被重写。只有工具契约明确声明为资源目标的参数由 sigil 解析；MCP 参数内部的路径按目标 server 的 schema 与原生语义解释。v0 不引入虚拟 shell、FUSE、跨机文件同步，也不再加第二个 node 选择参数。
 - 缺 `workdir` → `target_required`；不默认本机。
 - 环境由模型在命令里加载：`pixi exec` / `direnv exec` / `nix develop -c`。
 - weaved 只注入基础 env：`HOME` `PATH` `LANG` `TMPDIR` `USER` `SHELL`（Windows 对应 `USERPROFILE` `PATH` `TEMP` `USERNAME`），不自动激活项目环境。
-- `bash`/`pwsh` 两个工具始终存在；目标 node 没配置对应 shell → `shell_unavailable`，带 available 列表。
-- 默认：Windows 只开 pwsh；Linux 只开 bash；macOS 默认 `/bin/bash`；Android 默认 sh + 设备能力扩展位。可用绝对路径覆盖：`[shells]` 表中的 `bash = "/bin/bash"` / `pwsh = "/path/to/pwsh"`；缺失或不可执行的路径只将该 shell 标为 unavailable，不阻止 weaved 启动。
+- `shell` 始终存在；请求的家族在目标 node 未配置 → `shell_unavailable`，带 available 列表。
+- 默认解析：Windows 只开 pwsh；Linux 只开 bash；macOS 默认 `/bin/bash`；Android 默认 sh + 设备能力扩展位。Windows 上的 `bash` 由运维在 `[shells]` 里显式给出（Git Bash / MSYS2 / Cygwin / 任意 POSIX 环境），weaved 不做探测、不做优先级猜测；配置错了由人指挥 Agent 改配置，或直接改节点配置。可用绝对路径覆盖：`bash = "/bin/bash"` / `pwsh = "/path/to/pwsh"`；缺失或不可执行的路径只将该 shell 标为 unavailable，不阻止 weaved 启动。
+- Windows 节点的 `bash` 不得实现成 `wsl.exe` 转发（第二步 §2.5）：要用 Linux 环境就显式打 WSL node 的地址。
 - **前台** `shell.run` 的 stdout/stderr 分别通过 `event` 流式上报，每流保留最后 1 MiB 作为最终结果 tail；更早输出或非法 UTF-8 字节用 `lost` / `*_lost` 标记，不做无限缓冲。后台 job 的 stdout/stderr 不产生 request event，按 §4.7 的全局序号缓存与续读。
 - 进程树回收：Linux `setsid` + `kill(-pgid)`；Windows Job Object（M4）。v0 只做 fresh shell，不做 persistent shell。前台命令自身超时先回收进程树并返回带部分输出的 `timeout`；sigil 的 RPC deadline 额外留 5s 清理宽限。后台命令只在 `job.kill`、自然结束或 weaved 关停时回收进程组。
 - 超时默认与上限见 §4.6。
@@ -461,7 +522,7 @@ lsp code_actions <file> <line> <symbol>
 | `read_image`                                | 60s           | 最多 8 MiB、32 个 256 KiB 分片；见 §4.8                                                       |
 | `res search`                                | 30s           | 单根 50 条命中，早停                                                                          |
 | `res call`（MCP）                           | 120s          | server 自身可能慢                                                                             |
-| `bash` / `pwsh`                             | 120s          | 可传 `timeout_ms`，硬上限 600s；`run_in_background` 只覆盖 `shell.start` 的 spawn+注册（30s） |
+| `shell`                                     | 120s          | 可传 `timeout_ms`，硬上限 600s；`run_in_background` 只覆盖 `shell.start` 的 spawn+注册（30s） |
 | `job_list`                                  | 10s           | 向所有在线节点 fan-out；离线节点跳过，任一在线节点失败则整个 list 失败                        |
 | `job_kill`                                  | 15s           | 只发送终止信号                                                                                |
 | `job_output`                                | 15s           | `wait: true` 时加 `timeout_ms`（缺省 30000、最大 600000）；超时不杀 job                       |
@@ -544,7 +605,7 @@ res stop <ws>
 - weaved 没有内置 preset 表，也不与任何外部表合并：workspace 的 `.lsp.json`/`lsp.json` 就是全部 server 计划，没有配置文件就没有 server。每个条目按书写值生效，`disabled` 关闭它。`rootMarkers` 只过滤适用性：marker 只看显式 open 根自身，不向父目录搜索、不下探；支持一层 glob（`*.cabal`、`*.sln`），空数组或缺省表示不过滤。要启动的条目需写 `command` 与 `fileTypes`；`languageId` 缺省按文件扩展名推断。command 不经过 shell，bare 名从 PATH 解析，相对 executable 以 workspace 根为基准；fileTypes 按目标文件名后缀匹配。
 - **不自动下载**：目标机有二进制才启动；显式查询遇到缺失的 command 报该 server 的结构化 `lsp_unavailable`，写后同步跳过该项，模型自己装。Arcanist 的配置示例提示不代表已安装、也不会安装任何东西。LSP 启动、初始化或诊断失败不能撤销或改写已经成功的文件结果。
 - 多个 LSP 同时匹配同一文件是正常路径（例如 typescript + eslint + oxlint）：每个匹配 server 有独立 actor/进程，同一文档版本 fan-out 到全部匹配项；diagnostics 按 server 分组返回，一个 server 的错误只写自己的 `error`，不抹掉其它 server 的结果。导航选 primary/type-checker 的规则仍是 TBD。
-- `.lsp.json`/`lsp.json` 采用 OMP 风格 JSON schema：`servers` map 内的 `command`/`args`/`fileTypes`/`rootMarkers`/`languageId`/`disabled`，以及可选对象 `settings`/`initOptions`。`initOptions` 原样进入 initialize；`settings` 在 initialized 后通过 `workspace/didChangeConfiguration` 推送，并作为 `workspace/configuration` 请求的统一答案。两个 workspace 文件同时存在时只读 `.lsp.json`，二者不互相合并；只有它不存在时才读 `lsp.json`，且该文件就是完整配置，不与任何表合并。2026-10-30 起 OMP `defaults.json` 只作为 dsh 插件 Arcanist 的示例知识库（`packages/dsh-grimoire/src/arcanist/defaults.json`），在 open 与成功写入后 append 一次 `LSP CONFIG EXAMPLE — NOT APPLIED` 提示，由 `lsp.configHints`（默认 true）控制；weaved 从不读取它，见 §13 该日补充。
+- `.lsp.json`/`lsp.json` 采用 OMP 风格 JSON schema：`servers` map 内的 `command`/`args`/`fileTypes`/`rootMarkers`/`languageId`/`disabled`，以及可选对象 `settings`/`initOptions`。`initOptions` 原样进入 initialize；`settings` 在 initialized 后通过 `workspace/didChangeConfiguration` 推送，并作为 `workspace/configuration` 请求的统一答案。两个 workspace 文件同时存在时只读 `.lsp.json`，二者不互相合并；只有它不存在时才读 `lsp.json`，且该文件就是完整配置，不与任何表合并。2026-10-30 起 OMP `defaults.json` 只作为 dsh 插件 Arcanist 的示例知识库（`packages/dsh-grimoire/src/arcanist/defaults.json`），在 open 与成功写入后 append 一次 `LSP CONFIG EXAMPLE — NOT APPLIED` 提示，由 `lsp.configHints`（默认 true）控制；weaved 从不读取它，见 §13 该日补充。提示的去重寿命按第二步 §7：`close`/`reopen` 不重置，但上下文被压缩后重新生效。
 - LSP server 跑在 weaved；sigil 只代理。
 - 服务上下文的来源：显式 `ws/<workspace>/...` 用该 workspace；`abs/...` 用 §3.2 的最深已 open 根；两者都没有就不存在 LSP 上下文（显式 `lsp` 调用报 `ws_unknown`，文件操作照常完成）。
 - `read` 不触发 LSP，也不触发 didChange。
@@ -693,6 +754,8 @@ lsp.start  lsp.stop  lsp.request
 - 每个 request 只有一个终态帧；本地已结算后的 `event`/`response` 丢弃。
 - `event.seq` 在 `(id, stream)` 内单调递增；`lost: true` 表示该流有被丢弃或无法解码的字节。`fs.image` 的 `stream` 固定为 `image` 且 `lost` 恒为 false；`job.output` 的序号不是 request event，见 §8.9。
 - `job.output` 的 `chunks[].seq` 是 job 内跨 stdout/stderr 的单一全局序号；`next_seq` 是下一次续读的游标，空窗口时等于本次 `from_seq`（被队首截断时以队首为准）。
+- 请求可携带 `grant_root`：该请求被判定时使用的 canonical 根，由 weaved 在注册 workspace 时给出。它只供 weaved 做包含性复核，不改变 `path` 的语义，也不让 sigil 拿它做路径判定（第二步 §3.4）。
+- 保护面（`mcp.json`、`lsp.json`、weaved 配置、`AGENTS.md`、`.agents/**`）的写入是**两阶段**：首次请求返回 `needs_approval` 与差异且**不落盘**，携带审批令牌的第二次请求才真正写入（第二步 §4.4）。
 
 `fs.stat`
 
@@ -975,40 +1038,41 @@ res://docs/search
 
 `code` 是稳定标识，永不复用；加码向后兼容，`message` 允许改、不允许被解析。
 
-| 产生方         | code                  | 语义                                                                                                           |
-| -------------- | --------------------- | -------------------------------------------------------------------------------------------------------------- |
-| sigil          | `node_unknown`        | 名称/UUID 从未出现                                                                                             |
-| sigil          | `node_offline`        | 已知节点当前未连接                                                                                             |
-| sigil          | `node_degraded`       | 已连接但能力不完整                                                                                             |
-| sigil          | `unauthorized`        | 公钥不在信任数组，或签名不通过                                                                                 |
-| sigil          | `name_conflict`       | 不同 `node_id` 占用在线节点已用的 name                                                                         |
-| weaved         | `ws_unknown`          | workspace 不存在                                                                                               |
-| weaved         | `ws_name_taken`       | 同 node 下重名                                                                                                 |
-| weaved         | `ws_path_taken`       | 同一 path 已用别的 name 注册                                                                                   |
-| sigil          | `target_required`     | shell 缺 workdir                                                                                               |
-| sigil          | `scope_invalid`       | scope 语法非法（通配位置不对、`abs` 通配）                                                                     |
-| sigil          | `scope_too_broad`     | 展开超出机器数预算                                                                                             |
-| sigil          | `scope_empty`         | scope 匹配不到任何根                                                                                           |
-| sigil          | `timeout`             | 调用超时                                                                                                       |
-| sigil          | `cancelled`           | 客户端取消                                                                                                     |
-| sigil          | `version_mismatch`    | 协议版本不兼容                                                                                                 |
-| sigil / weaved | `bad_frame`           | 帧非法，或 `from_seq` 超过 `next_seq`（`data.reason: cursor_ahead`）                                           |
-| sigil / weaved | `overloaded`          | 在飞请求超限；或 64 个 retained job 全为 `running`/`stopping`，无法再接纳新 job                                |
-| weaved         | `ws_not_started`      | workspace 未 start                                                                                             |
-| weaved         | `path_invalid`        | 路径非法/越界/不存在；`data.reason` 区分 `not_found`、`escapes_workspace`、`illegal_on_target`                 |
-| weaved         | `path_denied`         | 命中 `deny_roots`                                                                                              |
-| weaved         | `precondition_failed` | 写入前置条件失败；`data.reason` 为 `already_exists` 或 `stale_version`                                         |
-| weaved         | `edit_no_match`       | `old_string` 零命中                                                                                            |
-| weaved         | `edit_ambiguous`      | 未指定 `replace_all` 时多处命中；`data.matches` 为命中数                                                       |
-| weaved         | `shell_unavailable`   | 目标 node 未配置对应 shell；`data.available`                                                                   |
-| weaved         | `lsp_unavailable`     | 无匹配 server 或二进制缺失                                                                                     |
-| weaved         | `mcp_unavailable`     | server 未配置或启动失败                                                                                        |
-| weaved         | `gone`                | job/workspace 等已随 weaved 重启消失；job 查询的 `data.reason` 为 `job_unknown`                                |
-| weaved         | `upstream_error`      | 上游 MCP/LSP/命令自身错误，或 `fs.image` 读前读后文件变化（`data.reason: file_changed`）；原始 errno 放 `data` |
+| 产生方         | code                  | 语义                                                                                                                                                                           |
+| -------------- | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| sigil          | `node_unknown`        | 名称/UUID 从未出现                                                                                                                                                             |
+| sigil          | `node_offline`        | 已知节点当前未连接                                                                                                                                                             |
+| sigil          | `node_degraded`       | 已连接但能力不完整                                                                                                                                                             |
+| sigil          | `unauthorized`        | 公钥不在信任数组，或签名不通过                                                                                                                                                 |
+| sigil          | `name_conflict`       | 不同 `node_id` 占用在线节点已用的 name                                                                                                                                         |
+| weaved         | `ws_unknown`          | workspace 不存在                                                                                                                                                               |
+| weaved         | `ws_name_taken`       | 同 node 下重名                                                                                                                                                                 |
+| weaved         | `ws_path_taken`       | 同一 path 已用别的 name 注册                                                                                                                                                   |
+| sigil          | `target_required`     | shell 缺 workdir                                                                                                                                                               |
+| sigil          | `scope_invalid`       | scope 语法非法（通配位置不对、`abs` 通配）                                                                                                                                     |
+| sigil          | `scope_too_broad`     | 展开超出机器数预算                                                                                                                                                             |
+| sigil          | `scope_empty`         | scope 匹配不到任何根                                                                                                                                                           |
+| sigil          | `grant_denied`        | 目标不在调用方 grant 内；`data` 带被拒的 node/路径前缀与 grant 摘要。与 `path_denied` 同时命中时先报本码；与 `scope_*`（`res search` 的名字 glob，见 §4.3）无关（第二步 §3.6） |
+| sigil          | `timeout`             | 调用超时                                                                                                                                                                       |
+| sigil          | `cancelled`           | 客户端取消                                                                                                                                                                     |
+| sigil          | `version_mismatch`    | 协议版本不兼容                                                                                                                                                                 |
+| sigil / weaved | `bad_frame`           | 帧非法，或 `from_seq` 超过 `next_seq`（`data.reason: cursor_ahead`）                                                                                                           |
+| sigil / weaved | `overloaded`          | 在飞请求超限；或 64 个 retained job 全为 `running`/`stopping`，无法再接纳新 job                                                                                                |
+| weaved         | `ws_not_started`      | workspace 未 start                                                                                                                                                             |
+| weaved         | `path_invalid`        | 路径非法/越界/不存在；`data.reason` 区分 `not_found`、`escapes_workspace`、`illegal_on_target`                                                                                 |
+| weaved         | `path_denied`         | 命中 `deny_roots`                                                                                                                                                              |
+| weaved         | `precondition_failed` | 写入前置条件失败；`data.reason` 为 `already_exists` 或 `stale_version`                                                                                                         |
+| weaved         | `edit_no_match`       | `old_string` 零命中                                                                                                                                                            |
+| weaved         | `edit_ambiguous`      | 未指定 `replace_all` 时多处命中；`data.matches` 为命中数                                                                                                                       |
+| weaved         | `shell_unavailable`   | 目标 node 未配置对应 shell；`data.available`                                                                                                                                   |
+| weaved         | `lsp_unavailable`     | 无匹配 server 或二进制缺失                                                                                                                                                     |
+| weaved         | `mcp_unavailable`     | server 未配置或启动失败                                                                                                                                                        |
+| weaved         | `gone`                | job/workspace 等已随 weaved 重启消失；job 查询的 `data.reason` 为 `job_unknown`                                                                                                |
+| weaved         | `upstream_error`      | 上游 MCP/LSP/命令自身错误，或 `fs.image` 读前读后文件变化（`data.reason: file_changed`）；原始 errno 放 `data`                                                                 |
 
 - `error.data` 只放结构化补充（可用 shell、limit、尝试过的路径等），模型只看分类后的 code。
 - `fs.image` 的分片序列、base64、字节数或 `lost` 校验失败是 `bad_frame`；response 元数据不合约是 `upstream_error`。类型/大小失败不新增错误码：复用 `path_invalid` + `data.reason: illegal_on_target`，`data.detail` ∈ `empty | unsupported_image_type | not_an_image | image_type_mismatch | image_too_large | not_a_regular_file`。
-- 分工：`node_*` 由 sigil 在路由前判；`ws_*` / `path_*` / 能力类由 weaved 判，sigil 不重复校验。唯一例外是 `res://docs/...`：内置文档不存在、或把 docs 当作 `write`/`edit`/`read_image` 目标，由 sigil 在本地判 `path_invalid`，`message` 说明属于哪一种，不复用 weaved 的 `data.reason` 取值。远程文件的存在性始终由 weaved 判，sigil 不探测节点也不探测宿主磁盘。
+- 分工：`node_*` 与 `grant_denied` 由 sigil 在路由前判；`ws_*` / `path_*` / 能力类由 weaved 判，sigil 不重复校验。唯一例外是 `res://docs/...`：内置文档不存在、或把 docs 当作 `write`/`edit`/`read_image` 目标，由 sigil 在本地判 `path_invalid`，`message` 说明属于哪一种，不复用 weaved 的 `data.reason` 取值。远程文件的存在性始终由 weaved 判，sigil 不探测节点也不探测宿主磁盘。
 
 ## 11. 状态与持久化
 
@@ -1016,6 +1080,7 @@ res://docs/search
 - workspace 的真实生命周期在 weaved；sigil 不持久化，M2a 的 list/status 每次实时 RPC，不维护影子注册表。同一 weaved 进程断线/重连保留注册，进程重启后注册清空，显式 `ws/` 调用报 `ws_unknown`。
 - 重启：pending request 直接失败；job 由 weaved 进程内的 JobManager 持有，dsh 断线/重连或进程重启后仍可用 `<alias>:<weaved-job-id>` 公共 id 解析到节点，不依赖 dsh 内存路由表。weaved 重启后旧原始 id 一律 `gone`（`data.reason: job_unknown`），不做跨进程续读。
 - 信任数组来自 dsh 配置，不进数据库。
+- 全局 skills（第二步 §5.3）属于 dsh storage domain：v0 可先在插件内保存，后期按同一 domain 迁入数据库。workspace 级与节点级技能仍留在各自机器的文件里，因为它们随仓库与工具链走。
 - 以后确实需要持久化再用 dsh storage domain，不引第三方存储。
 
 ## 12. 安全与审批
@@ -1023,14 +1088,14 @@ res://docs/search
 v0 的安全边界只做“机器身份”，不做人类在场验证。
 
 - 入站认证：Ed25519 公钥必须在 dsh 配置的信任数组里，并通过 nonce 挑战（见 §8.2）。
-- 执行审批：没有。模型对已信任节点的操作不弹审批、不二次确认。
+- 执行审批：v0 只对**保护面**（`mcp.json`、`lsp.json`、weaved 配置、`AGENTS.md`、`.agents/**`）设门，唯一入口是第二步 §4 的 `config.apply`；其余对已信任节点的操作仍不弹审批、不二次确认。`config.apply` 的人批是**能力授权**，不是身份验证，两者不互相替代。
 - 传输：dsh 只提供 HTTP；至少 localhost/内网/VPN 或用户反代，不允许默认可公网明文。
 - 配置写入口：dsh 不把自己注册成 node，也不向节点开放 SSH 入站；节点到 dsh 只需出站访问 `/sigil`。这样节点上的 agent 没有路径改 dsh 配置，信任数组只有用户能改。
 - 预留缝隙：
   - 单一执行入口：所有模型执行都过 `res://` → sigil；
   - request 对象固定 `{node, ws, op, args_hash, agent}`；
   - 连接状态留 `pending`（见 §8.2），以后接审计/生物验证不改帧；
-  - `authorize(request) -> allow` 钩子，v0 恒真。
+  - `authorize(request) -> allow` 钩子，v0 恒真；第二步起承载 scope 与保护面判定（第二步 §3.6、§4）。
 - 明确保留的风险：被控制的节点可以 ssh 到未知机器并部署 weaved，它连不上是因为公钥不在数组；用户若手工把该公钥加进数组，等于把那台机器交给 agent 支配。
 - 后续方向：审计门禁（连上但不下发指令）、TOTP/WebAuthn/YubiKey、append-only 审计、高危操作人类 presence。
 - weaved 侧 v0 不做 allowlist/destructive 策略；配置里留 `deny_roots`（默认空）与策略字段位。
@@ -1165,12 +1230,13 @@ v0 的安全边界只做“机器身份”，不做人类在场验证。
 | 主题       | 结论                                                                                                                                                                                                                                                                                                                                                              |
 | ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 实现路线   | 替换 dsh 的工具实现，不替换 `ctx.fs`/`ctx.shell`/`ctx.jobs` 能力后端                                                                                                                                                                                                                                                                                              |
+| sigil 形态 | **目标上是独立 SDK**（§2.1）：帧、认证、注册表、请求生命周期与 `res://` 地址语法归 SDK，不依赖任何 `@deepseek-ai/*`；插件只做 dsh 侧适配。现状仍全部在插件包内，属未实现                                                                                                                                                                                          |
 | 本机执行   | 模型侧 fs/shell/skill/MCP 一律不走本机；dsh 内置按 §4.0 逐项 `inherit \| replace \| disabled \| excluded`，`disabled` 是带解锁条件的临时状态，`excluded` 是永久排除且继续屏蔽宿主（有 reason、无 unlock）                                                                                                                                                         |
 | 内置策略   | 只管理 dsh 内置；`replace`/`disabled`/`excluded` 先屏蔽宿主再注册；disabled 与 excluded 都带开发者可见 reason，只有 disabled 带 unlock；注册失败回滚 Grimoire 注册、保留宿主屏蔽与原生工具，新 Agent 创建失败；回填失败显式报错；卸载保留 disabled/excluded 屏蔽到 Agent 销毁；其它插件工具不隐藏、不默认拒绝、不拦截（§4.0）                                     |
 | PTC        | `run_code` 是 dsh 保留名，当前对每个 Agent 强制 native（临时）；解锁路线 A（本地 PTC 无宿主 fs/cwd/env 与任意 Node 内置能力，真实敌意 fs sentinel 验收）或 B（weaved `code.run`：必需 `res://fs` workdir、runtime/env/deadline/cancel/进程回收、不自动下载）；同名替换需 dsh 上游扩展点，否则改用新工具名（§4.0）                                                 |
 | 文件工具   | dsh 原生 args；路径尾段不转义、不归一化；行区间按“字面文件优先”判                                                                                                                                                                                                                                                                                                 |
 | 图片       | `read_image` 转 replace；只收 `res://fs`，参数只有 `file_path`；`fs.image` 每 256 KiB 一片 padded base64，上限 8 MiB；插件校验后存 attachment，base64 不进入模型上下文；无 attachment/MIME/modality 时发 RPC 前失败；失败复用 `path_invalid` + `illegal_on_target`（§4.8、§8.9）                                                                                  |
-| shell      | `workdir` 必填且是唯一路由输入，`command` 原样下发；fresh shell；基础 env 六项；macOS 默认 `/bin/bash`；`run_in_background` 转 `shell.start`，后台无命令超时（§4.2）                                                                                                                                                                                              |
+| shell      | 单一 `shell` 工具取代 `bash`/`pwsh`（两个内置转 `excluded`）；`workdir` 必填且是唯一路由输入，`command` 原样下发；`shell` 参数可选、省略时按节点 OS 解析并回显实际家族；fresh shell；基础 env 六项；`run_in_background` 转 `shell.start`，后台无命令超时（§4.2、第二步 §6）                                                                                       |
 | 后台任务   | weaved 进程级 JobManager；dsh 断线/重启后 job 继续；weaved 重启后旧 id `gone`；单一全局 seq 跨 stdout/stderr；每 job 1 MiB 缓存、单响应 256 KiB、pump ≤16 KiB；最多 64 个 job；同节点 Agent 共享；无完成通知（§4.7、§8.9）                                                                                                                                        |
 | 搜索       | scope 用名字 glob（node/ws 两段）；`maxMachines` + `fraction` 双上限，超限报错；`mode: count`                                                                                                                                                                                                                                                                     |
 | `res` 工具 | 单工具 + `action` 判别联合；发现/描述分层见 §3.6，不加 `do`/`describe`/`res read`                                                                                                                                                                                                                                                                                 |
@@ -1184,6 +1250,7 @@ v0 的安全边界只做“机器身份”，不做人类在场验证。
 | 状态       | v0 全内存；workspace 与 job 随 weaved 重启销毁；dsh 断线/重启不结束 weaved 进程内的 job，公共 job id 由 `<alias>:<weaved-id>` 组成，可跨 dsh 进程解析，不依赖内存路由表                                                                                                                                                                                           |
 | 文档       | `docs/**/*.md` 编译期内嵌；`read res://docs` 返回根索引；只读英文、不依赖节点；不加 `res read` 动作；索引分开列出永久排除与临时不可用的内置（§9.4）                                                                                                                                                                                                               |
 | 命名       | URI 用配置别名 `name`，`node_id` 只在 meta 与替换通知；撞名报错不静默 `_2`；job 公共 id 为 `<alias>:<weaved-id>`，wire 只传 raw id                                                                                                                                                                                                                                |
+| 第二步取代 | 授权、上下文与工具面以 `step-2-authority-and-context.md` 为准：node 是执行环境（一台机器可有多个 node）、grant 不是游标、保护面只走 `config.apply`、`AGENTS.md` 与 skills 三级并在 `res open` 时推送、`shell` 取代 `bash`/`pwsh`、去重状态寿命不得超过消息寿命。本文中与之冲突的条目以第二步为准                                                                  |
 
 ### 14.2 未决
 
@@ -1194,12 +1261,15 @@ v0 的安全边界只做“机器身份”，不做人类在场验证。
 5. PTC：解锁路线 A/B 未选；同名 `run_code` 需要 dsh 上游扩展点（§4.0）。
 6. 每 agent 的并发配额与公平性。
 7. 首个节点怎么装（人类安装 vs 通过已有节点部署）。
-8. 资源变更通知的 followup 策略；`.agents` skills/commands 的具体结构（同时决定 `skill` 从 `disabled` 转出的条件）。
-9. 其余 `disabled` 项（`skill`、`workflow`、`schedule_*`）各自的解锁判据以 §4.0 表格为准，具体实现形状待定；`working_directory` 与 `str_replace_editor` 是 `excluded`，不再列为未决。
+8. 资源变更通知的 followup 策略。（`.agents` skills/commands 的结构已由第二步 §5 确定：skills 三级、`open` 时推送、commands 不给模型；`skill` 的解锁条件改写为“原生 skill 支持 node/workspace 级 scope”。）
+9. 其余 `disabled` 项（`workflow`、`schedule_*`）的解锁判据以 §4.0 表格为准，具体实现形状待定；`working_directory` 与 `str_replace_editor` 是 `excluded`，不再列为未决。
+10. 宿主侧自动加载的 `AGENTS.md` 一类上下文文件在远程 profile 下如何处置（第二步 §5.11）：目前它是策略管不到的注入面。
+11. `config.apply` 的 UI 形态（面板按钮 / 对话内确认）；两种都必须人批，形态待定（第二步 §8）。
+12. sigil SDK 抽离的落地顺序与包名：§2.1 只定了边界与验收，先抽协议与传输、还是先拆 `errors` 与 `res-path` 未定；拆仓与独立发版同样未定。
 
 ## 15. 术语速查
 
-- **node**：一台执行机器。
+- **node**：一个执行环境（一组合法路径 + 一套工具链 + 一个进程命名空间），不是一台物理机器；同一台机器可以有多个 node（第二步 §2）。
 - **别名（alias）**：dsh 配置 `trusted[].name` 决定的模型可见节点地址；`node_id` 只是身份。
 - **workspace**：node 上的一个项目目录，承载 LSP/MCP 生命周期；显式 open。
 - **sigil**：dsh 侧汇聚层/插件；网络路径 `/sigil`。
