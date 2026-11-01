@@ -634,9 +634,7 @@ function saveFailure(
   mediaType: ImageMediaType,
 ): never {
   const code =
-    typeof error === 'object' && error !== null && 'code' in error
-      ? String((error).code)
-      : undefined
+    typeof error === 'object' && error !== null && 'code' in error ? String(error.code) : undefined
   const detail = error instanceof Error ? error.message : String(error)
   switch (code) {
     case 'IMAGE_DIMENSION_TOO_LARGE':
