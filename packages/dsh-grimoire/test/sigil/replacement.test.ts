@@ -60,7 +60,7 @@ describe('node identity replacement notifications', () => {
     await second.welcome
 
     const text =
-      '节点 workstation 已替换：node_id node-1 -> node-2。请重新确认节点状态与 workspace 列表。'
+      "Node workstation replaced: node_id node-1 -> node-2. Re-check this node's status and workspace list before continuing."
     for (const agent of [firstAgent, secondAgent]) {
       expect(agent.injected).toHaveLength(1)
       expect(agent.injected[0]).toMatchObject({

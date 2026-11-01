@@ -284,7 +284,7 @@ export function apply(ctx: Context, config?: Config): void {
             // The previous identity is gone: a hint probe still running for it
             // must neither deliver nor keep a claim alive.
             arcanist.forgetNode(replacement.previousNodeId)
-            const text = `节点 ${replacement.name} 已替换：node_id ${replacement.previousNodeId} -> ${replacement.nodeId}。请重新确认节点状态与 workspace 列表。`
+            const text = `Node ${replacement.name} replaced: node_id ${replacement.previousNodeId} -> ${replacement.nodeId}. Re-check this node's status and workspace list before continuing.`
             for (const agent of ctx.agents.list()) {
               try {
                 agent.inject(
