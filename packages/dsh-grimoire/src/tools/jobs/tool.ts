@@ -63,7 +63,12 @@ export const JOB_CALL_DEADLINE_MS = 15_000
 const JOB_STATUSES: readonly JobStatus[] = ['running', 'stopping', 'completed', 'killed', 'failed']
 
 /** The shells a job can be, and therefore the `kind` a snapshot carries. */
-const JOB_KINDS: readonly ShellKind[] = new Set(['bash', 'pwsh'])
+const JOB_KINDS: Record<ShellKind, true> = { bash: true, pwsh: true }
+
+/** Whether a value names a shell a job can have. */
+function isShellKind(value: unknown): value is ShellKind {
+  return typeof value === 'string' && Object.hasOwn(JOB_KINDS, value)
+}
 
 /**
  * One job snapshot in the native camelCase spelling.
@@ -219,7 +224,7 @@ function checkJob(raw: unknown): JobCheck {
   if (record === undefined) return { ok: false, detail: 'a non-object job' }
   const { id, kind, label, status, detail, started_at: startedAt, finished_at: finishedAt } = record
   if (typeof id !== 'string' || id.length === 0) return { ok: false, detail: 'a job without an id' }
-  if (typeof kind !== 'string' || !JOB_KINDS.has(kind)) {
+  if (!isShellKind(kind)) {
     return { ok: false, detail: `job ${id} with an unknown kind` }
   }
   if (typeof label !== 'string') return { ok: false, detail: `job ${id} without a label` }
@@ -242,7 +247,7 @@ function checkJob(raw: unknown): JobCheck {
     ok: true,
     value: {
       id,
-      kind: kind as ShellKind,
+      kind: kind,
       label,
       status: status as JobStatus,
       ...(detail === undefined ? {} : { detail }),
