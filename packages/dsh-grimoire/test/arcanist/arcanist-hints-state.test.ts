@@ -4,9 +4,9 @@
  * These are the cases a socket-level test cannot time reliably: a probe still in
  * flight when the workspace is closed and re-opened, an agent disposed while its
  * probe waits, a node identity replaced under the same alias, and an append that
- * failed. Delivery is scoped to `agent × node × workspace × group` and is
- * permanent until the agent or node is forgotten; a failed, empty or stale probe
- * consumes nothing.
+ * failed. Delivery is scoped to `agent × node × workspace × group` and
+ * survives close/re-open until the agent or node is forgotten or that agent's
+ * compaction ends; a failed, empty or stale probe consumes nothing.
  */
 import { describe, expect, it } from 'vitest'
 import type { Logger } from '@deepseek-ai/cordis'
@@ -141,6 +141,73 @@ describe('LSP hint delivery', () => {
     link.globs[1]?.resolve(glob(['Cargo.toml']))
     await flush()
     expect(appended).toHaveLength(1)
+  })
+
+  it('delivers a group again after its agent context is compacted', async () => {
+    const link = new ScriptedLink()
+    const { hints, appended } = notifier()
+    hints.workspaceOpened(openedEvent(link, 'agent-1'))
+    await flush()
+    link.globs[0]?.resolve(glob(['Cargo.toml']))
+    await flush()
+    expect(appended).toHaveLength(1)
+
+    hints.compacted('agent-1')
+    hints.workspaceOpened(openedEvent(link, 'agent-1'))
+    await flush()
+    expect(link.globs).toHaveLength(2)
+    link.globs[1]?.resolve(glob(['Cargo.toml']))
+    await flush()
+    expect(appended).toHaveLength(2)
+  })
+
+  it('keeps an in-flight probe alive when compaction clears delivered history', async () => {
+    const link = new ScriptedLink()
+    const { hints, appended } = notifier()
+    hints.workspaceOpened(openedEvent(link, 'agent-1'))
+    await flush()
+    link.globs[0]?.resolve(glob(['Cargo.toml']))
+    await flush()
+    expect(appended).toHaveLength(1)
+
+    hints.workspaceOpened(openedEvent(link, 'agent-1'))
+    await flush()
+    expect(link.globs).toHaveLength(2)
+    hints.compacted('agent-1')
+    link.globs[1]?.resolve(glob(['Cargo.toml']))
+    await flush()
+    expect(appended).toHaveLength(2)
+  })
+
+  it('clears delivered history only for the compacted agent', async () => {
+    const link = new ScriptedLink()
+    const { hints, appended } = notifier()
+    hints.workspaceOpened(openedEvent(link, 'agent-1'))
+    await flush()
+    link.globs[0]?.resolve(glob(['Cargo.toml']))
+    await flush()
+    expect(appended).toHaveLength(1)
+    hints.workspaceOpened(openedEvent(link, 'agent-2'))
+    await flush()
+    link.globs[1]?.resolve(glob(['Cargo.toml']))
+    await flush()
+    expect(appended).toHaveLength(2)
+
+    hints.compacted('agent-1')
+    hints.workspaceOpened(openedEvent(link, 'agent-1'))
+    await flush()
+    expect(link.globs).toHaveLength(3)
+    link.globs[2]?.resolve(glob(['Cargo.toml']))
+    await flush()
+    expect(appended).toHaveLength(3)
+    expect(appended[2]?.agent).toBe('agent-1')
+
+    hints.workspaceOpened(openedEvent(link, 'agent-2'))
+    await flush()
+    expect(link.globs).toHaveLength(4)
+    link.globs[3]?.resolve(glob(['Cargo.toml']))
+    await flush()
+    expect(appended).toHaveLength(3)
   })
 
   it('retries a probe a close interrupted, exactly once', async () => {

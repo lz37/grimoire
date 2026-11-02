@@ -29,9 +29,17 @@ interface Layer {
 /** One live fake agent: identity plus the scoped registry face. */
 export interface FakeAgent {
   readonly id: string
-  readonly ctx: { readonly tools: AgentToolScope }
+  readonly ctx: {
+    readonly tools: AgentToolScope
+    on(
+      event: 'session/event',
+      listener: (session: unknown, event: { readonly type: string }) => void,
+    ): () => void
+  }
   readonly injected: readonly UserMessage[]
   inject(message: UserMessage): void
+  emit(event: string): void
+  disposeEvents(): void
 }
 
 /** The tool registry stand-in: global layer, per-agent layers, restrictions. */
@@ -150,6 +158,8 @@ export interface PluginHost {
   tool(agent: string, name: string): ToolDefinition | undefined
   /** Create and announce one agent; a listener failure rejects creation. */
   createAgent(id: string): FakeAgent
+  /** Return one existing agent without announcing its creation again. */
+  agent(id: string): FakeAgent | undefined
   /** Announce one agent's disposal and forget it. */
   disposeAgent(id: string): void
   /** Run every plugin effect disposer and stop the server. */
@@ -194,13 +204,34 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
 
   const agentFor = (id: string): FakeAgent => {
     const injected: UserMessage[] = []
+    const listeners = new Map<
+      string,
+      Set<(session: unknown, event: { readonly type: string }) => void>
+    >()
     return {
       id,
-      ctx: { tools: registry.scope(id) },
+      ctx: {
+        tools: registry.scope(id),
+        on: (event, listener) => {
+          let scoped = listeners.get(event)
+          if (scoped === undefined) {
+            scoped = new Set()
+            listeners.set(event, scoped)
+          }
+          scoped.add(listener)
+          return () => scoped.delete(listener)
+        },
+      },
       injected,
       inject: (message) => {
         injected.push(message)
       },
+      emit: (event) => {
+        for (const listener of listeners.get('session/event') ?? []) {
+          listener(undefined, { type: event })
+        }
+      },
+      disposeEvents: () => listeners.clear(),
     }
   }
   for (const id of options.agents ?? []) agents.set(id, agentFor(id))
@@ -262,6 +293,7 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
     logs,
     events,
     tool: (agent, name) => registry.visible(agent).get(name),
+    agent: (id) => agents.get(id),
     createAgent(id) {
       const agent = agentFor(id)
       agents.set(id, agent)
@@ -277,6 +309,7 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
       const agent = agents.get(id)
       if (agent === undefined) return
       dispatch('agent/disposed', { agent })
+      agent.disposeEvents()
       agents.delete(id)
     },
     async close() {

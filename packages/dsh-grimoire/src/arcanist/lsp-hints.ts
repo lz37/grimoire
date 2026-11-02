@@ -28,12 +28,13 @@
  * * a file with `servers` → only the missing `"name": {…}` members to insert.
  *
  * Delivery is per agent × node identity × workspace × group (`alternativeGroup` or
- * the server name), shared by `open` and `write`/`edit`: a group appended once is
- * never appended again for that scope, even if the agent adopts nothing, and a
- * `close` + re-open does not clear it. Only forgetting the agent or the node
- * identity does. A probe first reads the candidates, then atomically claims the
- * groups that are neither delivered nor pending; a successful append marks all of
- * them, while a failed append, an unreadable or invalid configuration, and a probe
+ * the server name), shared by `open` and `write`/`edit`: an unchanged
+ * configuration, an unadopted example, or a `close` + re-open does not clear it.
+ * Forgetting the agent or node identity clears it; an agent's `compaction/end`
+ * clears only that agent's delivered groups. A probe first reads the candidates,
+ * then atomically claims the groups that are neither delivered nor pending; a
+ * successful append marks all of them, while a failed append, an unreadable or
+ * invalid configuration, and a probe
  * invalidated by close/re-open, agent disposal or a forgotten node release the
  * claim and consume nothing. Scope and agent tokens make a stale probe unable to
  * deliver, mark, or erase a newer claim.
@@ -163,10 +164,10 @@ function groupKey(agentId: string, nodeId: string, workspace: string, group: str
  * delivered, and the probes currently claiming them.
  *
  * Delivery is scoped to `agent × node × workspace × (alternativeGroup ??
- * serverName)`: once a group was appended for one agent, it is never appended
- * again for that scope — an unchanged configuration, a later edit, a failed
- * append elsewhere, or a `close`/`re-open` does not reopen it. Only forgetting the
- * agent or the node identity clears that history.
+ * serverName)`: an unchanged configuration, a later edit, a failed append
+ * elsewhere, or a `close`/`re-open` does not reopen a delivered group. Forgetting
+ * the agent or node identity clears that history; `compaction/end` clears only
+ * the compacted agent's delivered groups so a later trigger can deliver again.
  */
 export class LspConfigHints implements RemoteToolHooks {
   readonly #enabled: boolean
@@ -248,6 +249,16 @@ export class LspConfigHints implements RemoteToolHooks {
     byWorkspace?.delete(workspace)
     if (byWorkspace?.size === 0) this.#scopes.delete(nodeId)
     this.#cancel((record) => record.nodeId === nodeId && record.workspace === workspace)
+  }
+
+  /**
+   * Forget what this agent was told before compaction removed those messages.
+   * Live scopes, the agent token and pending probes stay intact; an append that
+   * lands after compaction may therefore be hinted once more, which is cheaper
+   * than losing the reminder forever.
+   */
+  compacted(agentId: string): void {
+    this.#forgetDelivered((record) => record.agentId === agentId)
   }
 
   /**

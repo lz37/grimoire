@@ -5,9 +5,11 @@
  * successful `write`/`edit`, Arcanist asks the node — through `workspace.status`,
  * one `search.glob`, and the configuration's `fs.stat`/`fs.read` — which bundled
  * example presets match the root and are not declared, then appends **one**
- * labelled message to the acting agent. Delivery is permanent per agent, node,
+ * labelled message to the acting agent. Delivery is deduplicated per agent, node,
  * workspace and group: an unchanged configuration, a later edit, a failed append
- * elsewhere or a `close`/`re-open` does not repeat it. A group suppressed because
+ * elsewhere or a `close`/`re-open` does not repeat it. An agent-scoped
+ * `compaction/end` clears that agent's delivered records so a later trigger may
+ * deliver the group again. A group suppressed because
  * the workspace already declares it was never delivered, so removing that
  * declaration leaves one future chance.
  */
@@ -133,15 +135,20 @@ function serveNode(
 }
 
 /** Serve one plugin with hints enabled and one agent holding `res` and `write`. */
-async function serve(): Promise<{
+async function serve(options: { readonly existingAgent?: boolean } = {}): Promise<{
   host: PluginHost
   agent: FakeAgent
   res: ToolDefinition
   write: ToolDefinition
 }> {
-  const host = await startPlugin({ trusted: TRUSTED, lsp: { configHints: true } })
+  const host = await startPlugin({
+    trusted: TRUSTED,
+    lsp: { configHints: true },
+    ...(options.existingAgent === true ? { agents: ['agent-1'] } : {}),
+  })
   hosts.push(host)
-  const agent = host.createAgent('agent-1')
+  const agent = options.existingAgent === true ? host.agent('agent-1') : host.createAgent('agent-1')
+  if (agent === undefined) throw new Error('the preexisting agent is missing')
   const res = host.tool(agent.id, 'res')
   const write = host.tool(agent.id, 'write')
   if (res === undefined || write === undefined) throw new Error('the agent scope is incomplete')
@@ -228,6 +235,29 @@ describe('LSP configuration hints', () => {
     await res.execute(openArgs(), execFor(agent))
     await sleep(150)
     expect(agent.injected).toHaveLength(1)
+  })
+
+  it('delivers a group again after the agent compaction ends', async () => {
+    const { host, agent, res } = await serve({ existingAgent: true })
+    const node = serveNode(host, (request) => {
+      if (request.method === 'workspace.open') return ok(request, workspace())
+      if (request.method === 'search.glob') return ok(request, glob(['Cargo.toml']))
+      return configReply(request, undefined)
+    })
+    await node.welcome
+
+    await res.execute(openArgs(), execFor(agent))
+    await waitFor(() => agent.injected.length === 1)
+
+    agent.emit('compaction/prune')
+    await res.execute(openArgs(), execFor(agent))
+    await sleep(150)
+    expect(agent.injected).toHaveLength(1)
+
+    agent.emit('compaction/end')
+    await res.execute(openArgs(), execFor(agent))
+    await waitFor(() => agent.injected.length === 2)
+    expect(textOf(agent.injected[1])).toContain('"rust-analyzer"')
   })
 
   it('shares the group key when a mutation comes before open', async () => {

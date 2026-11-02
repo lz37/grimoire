@@ -1,6 +1,6 @@
 # 第二步：授权、上下文与工具面收敛
 
-> 2026-11-02 · 状态：目标契约（**未实现**）。本文声明的一切都是设计要求，不是对当前实现的宣称；哪些已经落地仍以第一步 §13 的实现记录为准。
+> 2026-11-02 · 状态：目标契约。本文声明的是设计要求，不是对当前实现的宣称；哪些已经落地以第一步 §13 的实现记录为唯一事实来源。
 >
 > 第一步（`step-1-node-and-aggregation.md`）把“一个 Agent 的执行面搬到远程、并可同时操作多台机器”定成了 v0。它留下三类没有回答的问题：
 >
@@ -543,7 +543,7 @@ Windows 节点的 POSIX 环境由**运维配置**决定，可能是 Git Bash、M
 
 ### 7.2 LSP 配置示例的缺陷
 
-现状（`packages/dsh-grimoire/src/arcanist/lsp-hints.ts`）把已投递的组记在 `#delivered`，只由 `forgetAgent`（挂在 `agent/disposed`）与 `forgetNode`（身份替换）清除。类注释明确写着“close/re-open 不重置”。
+修复前（`packages/dsh-grimoire/src/arcanist/lsp-hints.ts`）把已投递的组记在 `#delivered`，只由 `forgetAgent`（挂在 `agent/disposed`）与 `forgetNode`（身份替换）清除。类注释明确写着“close/re-open 不重置”。
 
 后果：上下文被压缩后，示例消息消失，但状态仍然认为它已投递，于是这个 Agent 对该 node/workspace **再也不会**收到配置示例。表现是模型从此不再提示“这里缺 `.lsp.json`”，而且它不知道自己错过了什么。
 
@@ -553,7 +553,7 @@ Windows 节点的 POSIX 环境由**运维配置**决定，可能是 Git Bash、M
 2. 在 Agent 作用域内订阅 session 事件流，收到压缩结束事件（dsh 的 `compaction/end`，属于 session 事件，按 Agent 作用域分发）时调用该窄门。
 3. 只处理 `compaction/end`：`compaction/prune` 会以 `end` 收尾；配置示例是 user message，工具结果裁剪通常压不到它。
 
-第一步 §3.5 里“成功 append 后永久生效（close/reopen 不重置）”这句必须改写为“在 Agent 生命周期内不重置，但上下文被压缩后重新生效”。
+第一步 §3.5 里“成功 append 后永久生效（close/reopen 不重置）”这句必须改写为“在 Agent 生命周期内不重置，但上下文被压缩后重新生效”。当前实现与验证记录见第一步 §13 的 2026-11-03 补充。
 
 ### 7.3 接受偶发重复
 
@@ -612,7 +612,7 @@ Windows 节点的 POSIX 环境由**运维配置**决定，可能是 Git Bash、M
 
 ## 10. 验收
 
-本文的目标契约未实现，因此验收清单在实现时补齐。至少要覆盖：
+本文各项契约的实现进度以第一步 §13 为唯一事实来源；验收清单随实现继续补齐。至少要覆盖：
 
 - **grant**：越界返回 `grant_denied`；子 Agent 只能收窄；`open` 不扩权；软链逃逸被拒（Linux 用 `openat2` 的真实用例）；Windows 大小写变体不绕过保护判定。
 - **isolation / sandbox**：声明与报告不一致时显示问题；`sandbox: none` 且 grant 要求 workspace 级 shell 时 fail closed；`isolation: container` 时 ws 级判定退化为逻辑检查。

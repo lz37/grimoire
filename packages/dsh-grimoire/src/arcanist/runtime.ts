@@ -47,6 +47,11 @@ export interface ArcanistOptions {
    * that outlived an Agent cannot deliver into a later Agent that reuses it.
    */
   onAgentDisposed(listener: (agentId: string) => void): void
+  /**
+   * Register a listener for compaction removing this Agent's earlier messages.
+   * Only delivered history is reopened; live probes and Agent identity stay put.
+   */
+  onAgentCompacted(listener: (agentId: string) => void): void
 }
 
 /** The face the transport layer needs: the hooks to install, and one forget door. */
@@ -93,6 +98,7 @@ export function createArcanist(options: ArcanistOptions): Arcanist {
 
   const hints = new LspConfigHints({ enabled: options.enabled, append, log: options.log })
   options.onAgentDisposed((agentId) => hints.forgetAgent(agentId))
+  options.onAgentCompacted((agentId) => hints.compacted(agentId))
   return {
     hooks: hints,
     forgetNode: (nodeId) => hints.forgetNode(nodeId),

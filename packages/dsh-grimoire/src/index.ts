@@ -233,19 +233,23 @@ export function apply(ctx: Context, config?: Config): void {
    * created before the `/sigil` handler so that handler can forget a replaced
    * node's scope without depending on declaration order.
    *
-   * Its two Agent capabilities are the narrowest the hints need: the live list,
-   * looked up at delivery time, and one notification when an Agent is disposed.
-   * The latter is dispatched by this module's own `agent/disposed` listener,
-   * after the installer has dropped that Agent's tools, so the ordering the
-   * disposal already had is unchanged.
+   * Its Agent capabilities are the narrowest the hints need: the live list,
+   * looked up at delivery time, and notifications when an Agent is disposed or
+   * its earlier messages are compacted. Disposal is dispatched by this module's
+   * own `agent/disposed` listener, after the installer has dropped that Agent's
+   * tools, so the ordering the disposal already had is unchanged.
    */
   const agentDisposed = new Set<(agentId: string) => void>()
+  const agentCompacted = new Set<(agentId: string) => void>()
   const arcanist = createArcanist({
     enabled: configHints,
     log,
     agents: { list: () => ctx.agents.list() },
     onAgentDisposed: (listener) => {
       agentDisposed.add(listener)
+    },
+    onAgentCompacted: (listener) => {
+      agentCompacted.add(listener)
     },
   })
 
@@ -411,9 +415,21 @@ export function apply(ctx: Context, config?: Config): void {
     inject: agent.inject.bind(agent),
   })
 
+  /** Install one Agent and keep its dedupe history aligned with its messages. */
+  const installAgent = (agent: Agent): void => {
+    agent.ctx.on('session/event', (_session, event) => {
+      // SessionEventMap is merge-extensible: observing compaction does not make
+      // this plugin depend on the package that happens to implement it.
+      const type: string = event.type
+      if (type !== 'compaction/end') return
+      for (const listener of agentCompacted) listener(String(agent.id))
+    })
+    installer.install(toolTarget(agent))
+  }
+
   ctx.on('agent/created', ({ agent }) => {
     try {
-      installer.install(toolTarget(agent))
+      installAgent(agent)
     } catch (error) {
       // Creation fails with us: an agent whose remote surface could not be
       // installed is not allowed to run with the local read or shell instead.
@@ -439,7 +455,7 @@ export function apply(ctx: Context, config?: Config): void {
   ctx.effect(() => {
     for (const agent of ctx.agents.list()) {
       try {
-        installer.install(toolTarget(agent))
+        installAgent(agent)
       } catch (error) {
         // A live agent cannot be failed closed by aborting its creation, so the
         // denial inside `install` is the closed state; keep the rest served.

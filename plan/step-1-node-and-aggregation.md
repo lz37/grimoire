@@ -1186,6 +1186,13 @@ v0 的安全边界只做“机器身份”，不做人类在场验证。
 - Node 255 项测试通过，覆盖逐项策略/理由/解锁条件、屏蔽先于注册、注册失败回滚、卸载延迟恢复、全宿主工具组合、其它插件工具不受影响与 PTC 解锁矩阵；Rust 测试、clippy、TypeScript、lint、build 与打包探针通过。
 - 真实 dsh `0.2.1-rc.2` + standard Agent + loopback provider + weaved 在 `tools.mode=ptc` 下通过 90 项断言、19 次工具调用：最终 provider 请求包含远程 `read/write/edit/bash/glob/grep/lsp/res` 以及未接管的 `web_search/web_fetch/todo_write/subagent` 等，不包含 `run_code` 或 12 个 disabled 名称，既有 workspace/文件/shell/search 行为保持通过。真实 profile 未组合的工具不以 absence 冒充屏蔽差分；完整屏蔽与失败/卸载分支由上述全组合行为测试证明。
 
+### 当前实现补充：压缩后的 LSP 示例去重寿命（2026-11-03）
+
+- 新增 `LspConfigHints.compacted(agentId)` 窄门：只删除该 Agent 的 delivered group；Agent token、live scope、node identity 与 pending probe 全部保留，失败探测也不会被主动重试。`forgetAgent` / `forgetNode` 的既有清理语义不变。
+- Arcanist 在每个既有或新建 Agent 的作用域内监听 `session/event`，只过滤 `compaction/end` 并调用上述窄门；`compaction/start` / `prune` / `summary` 不清理。未配置独立压缩子系统时该事件缺省不发出，既不提供虚假重置，也不影响其它 append 点。
+- 行为测试覆盖：压缩结束后再次成功触发会重发同组、`compaction/prune` 不重置、既有 Agent 回填订阅、在飞探测不被取消、只清目标 Agent 的历史，以及 close/reopen、dispose、node identity replacement 的既有规则不变。完整门禁通过：Rust fmt/clippy 与 453 项测试，`pnpm check`，以及 Node 35 个测试文件的 460 项测试。
+- 真实 dsh `0.2.1-rc.2` + standard Agent + weaved + 受控 loopback Anthropic provider 验收 15/15：实际 `/compact` 产生 start/summary/end，旧示例从 surface 压缩后，同组示例重新投递；单独真实 `compaction/prune` 不重发。内存 session、模型请求与持久化 JSONL 的记录一致；验收未使用手工 Cordis emit。
+
 ### M0：通道与资源
 
 - dsh plugin 注册 `/sigil` upgrade；
