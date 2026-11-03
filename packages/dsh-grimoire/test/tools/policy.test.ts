@@ -25,8 +25,8 @@ function builtin(name: string): ToolDefinition {
   return { name } as ToolDefinition
 }
 
-const EXCLUDED = ['working_directory', 'str_replace_editor', 'bash', 'pwsh'] as const
-const REPLACED = ['read_image', 'job_output', 'job_list', 'job_kill'] as const
+const EXCLUDED = ['working_directory', 'str_replace_editor', 'bash', 'pwsh', 'read_image'] as const
+const REPLACED = ['job_output', 'job_list', 'job_kill'] as const
 const DISABLED = ['workflow', 'skill'] as const
 
 describe('built-in tool policy', () => {
@@ -41,7 +41,18 @@ describe('built-in tool policy', () => {
     }
   })
 
-  it('replaces the remote image and job surface', () => {
+  it('excludes the native image tool instead of replacing it', () => {
+    const entry = BUILT_IN_TOOL_POLICY.read_image
+    expect(entry.mode).toBe('excluded')
+    // The exclusion exists because images are read through `read ...:img`.
+    expect(entry.reason).toContain('read ...:img')
+    expect('unlock' in entry).toBe(false)
+    // Excluded is still masked, so no scope can resolve the native tool.
+    expect(MASKED_TOOL_NAMES).toContain('read_image')
+    expect(MASKED_TOOL_NAMES).toContain('read')
+  })
+
+  it('replaces the node-owned job surface', () => {
     for (const name of REPLACED) {
       expect(BUILT_IN_TOOL_POLICY[name].mode).toBe('replace')
     }
@@ -90,8 +101,10 @@ describe('mask lifetime', () => {
     }
     expect(installed.has('run_code')).toBe(false)
     expect(host.registry.own(agent.id)).toEqual(
-      expect.arrayContaining([...REPLACED, 'read', 'read_image', 'shell']),
+      expect.arrayContaining([...REPLACED, 'read', 'shell']),
     )
+    // Images travel through `read ...:img`; no separate replacement exists.
+    expect(host.registry.own(agent.id)).not.toContain('read_image')
     // The host shells are excluded, never re-provided under their own names.
     expect(host.registry.own(agent.id)).not.toContain('bash')
     expect(host.registry.own(agent.id)).not.toContain('pwsh')

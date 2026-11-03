@@ -1,8 +1,7 @@
 /**
  * Where the remote tool surface lives: one registration per Agent scope, over
- * the host's global `read`, `read_image`, `write`, `edit`, `lsp`, `shell`,
- * `glob`, `grep`, and the three job tools, with everything else left
- * exactly as composed.
+ * the host's global `read`, `write`, `edit`, `lsp`, `shell`, `glob`, `grep`,
+ * and the three job tools, with everything else left exactly as composed.
  *
  * These tests drive the plugin's real `apply` against a registry stand-in that
  * follows dsh's layer rules (own registrations shadow inherited ones; a
@@ -40,7 +39,6 @@ const REMOTE_TOOLS = [
   'job_output',
   'lsp',
   'read',
-  'read_image',
   'shell',
   'write',
 ]
@@ -54,6 +52,7 @@ const UNAVAILABLE_BUILT_INS = [
   'bash',
   'pwsh',
   'working_directory',
+  'read_image',
   'skill',
   'workflow',
   'schedule_create',
@@ -185,6 +184,26 @@ describe('per-Agent read installation', () => {
     expect(calls).toEqual(['user_plugin_tool'])
   })
 
+  it('keeps read as the only read entry and masks the native image tool', async () => {
+    const local = hostTool('read', [])
+    const nativeImage = hostTool('read_image', [])
+    const host = await serve({ tools: [local, nativeImage] })
+
+    const agent = host.createAgent('agent-1')
+
+    // `read` is replaced by the remote surface...
+    expect(host.tool(agent.id, 'read')).toBeDefined()
+    expect(host.tool(agent.id, 'read')).not.toBe(local)
+    // ...and the native image tool is masked, never re-provided: images are
+    // read through `read ...:img`, so the Agent scope has exactly one read
+    // entry and no `read_image` at all.
+    expect(host.tool(agent.id, 'read_image')).toBeUndefined()
+    expect(host.registry.global.get('read_image')).toBe(nativeImage)
+    expect(
+      [...host.registry.visible(agent.id).keys()].filter((name) => name.startsWith('read')),
+    ).toEqual(['read'])
+  })
+
   it('opts PTC agents out of run_code without restricting the reserved name', async () => {
     const host = await serve({ tools: [hostTool('read', [])] })
     host.registry.ptcByDefault = true
@@ -198,8 +217,8 @@ describe('per-Agent read installation', () => {
 
   it('keeps masks and native presentation when remote registration fails', async () => {
     const local = hostTool('read', [])
-    const replaced = hostTool('read_image', [])
-    const host = await serve({ tools: [local, replaced] })
+    const image = hostTool('read_image', [])
+    const host = await serve({ tools: [local, image] })
     host.registry.ptcByDefault = true
     host.registry.refusing.add('agent-1')
 
@@ -209,8 +228,9 @@ describe('per-Agent read installation', () => {
     expect(host.tool('agent-1', 'read')).toBeUndefined()
     expect(host.tool('agent-1', 'read_image')).toBeUndefined()
     expect(host.tool('agent-1', 'run_code')).toBeUndefined()
-    // Both masked names are replace names, so they share one denial group.
-    expect(host.registry.restrictionCount('agent-1')).toBe(1)
+    // `read` is a replace mask while `read_image` is excluded, so the retained
+    // and released groups are two separate denials.
+    expect(host.registry.restrictionCount('agent-1')).toBe(2)
     expect(host.registry.nativeCalls).toEqual(['agent-1'])
   })
 

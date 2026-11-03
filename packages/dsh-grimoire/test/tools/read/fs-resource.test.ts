@@ -96,7 +96,7 @@ function planOf(
   options: { selector?: string; offset?: number; limit?: number } = {},
 ): FsReadPlan {
   const plan = fsReadResource.parse(target(uri, options))
-  if (plan === undefined) throw new Error(`${uri} was not an fs address`)
+  if (plan?.kind !== 'fs') throw new Error(`${uri} was not an fs text address`)
   return plan
 }
 
@@ -206,6 +206,7 @@ describe('fs read resource', () => {
     const plan = planOf('res://fs/alpha/abs/home/zero/notes.txt', { limit: 2 })
 
     const value = await fsReadResource.read(plan, { deps: bus.deps, exec: exec() })
+    if (!('lines' in value)) throw new Error('expected a text window')
 
     expect(value.lines.map((line) => line.text)).toEqual(['a', 'b'])
   })

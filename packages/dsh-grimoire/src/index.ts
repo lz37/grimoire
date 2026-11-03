@@ -54,7 +54,6 @@ import {
   NodeRegistry,
 } from 'sigil'
 import { createEditTool } from '#src/tools/fs/edit'
-import { createReadImageTool } from '#src/tools/fs/image'
 import { JobCursors, createJobTools } from '#src/tools/jobs/tool'
 import { LspSchedulers } from '#src/tools/lsp/scheduler'
 import { createLspTool } from '#src/tools/lsp/tool'
@@ -185,7 +184,7 @@ export const Config: z<any, Config> = z.object({
 
 /**
  * Register the `/sigil` upgrade and the `res` tool, then install the remote
- * `read`/`read_image`/`write`/`edit`/`lsp`/`shell`/`glob`/`grep` and the
+ * `read`/`write`/`edit`/`lsp`/`shell`/`glob`/`grep` and the
  * `job_output`/`job_list`/`job_kill` surface into every
  * Agent scope.
  *
@@ -379,7 +378,6 @@ export function apply(ctx: Context, config?: Config): void {
     maskedNames: MASKED_TOOL_NAMES,
     definitions: [
       createReadTool({ registry, linkFor, ctx }),
-      createReadImageTool({ registry, linkFor, ctx }),
       createWriteTool(mutationDeps),
       createEditTool(mutationDeps),
       createLspTool({ registry, linkFor }),

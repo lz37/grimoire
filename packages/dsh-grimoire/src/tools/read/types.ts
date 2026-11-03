@@ -9,7 +9,8 @@
  */
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
-import type { ReadResolution } from 'sigil'
+import type { ContentBlock } from '@deepseek-ai/dsh-llm'
+import type { ReadResolution, ImageMediaType } from 'sigil'
 import type { RemoteFsDeps } from '#src/tools/remote'
 
 /** One call after the shared selector split and window validation. */
@@ -63,7 +64,24 @@ export interface TextReadValue extends ReadWindow {
   readonly content_type: 'text/plain' | 'application/json'
 }
 
-export type ReadResultValue = FsReadValue | TextReadValue
+/** A stored image, with the attachment reference the content block carries. */
+export interface ImageReadValue {
+  readonly path: string
+  readonly image: {
+    readonly attachmentId: string
+    readonly mediaType: ImageMediaType
+    readonly bytes: number
+    readonly width: number
+    readonly height: number
+    readonly name?: string
+    readonly originalDimensions?: { readonly width: number; readonly height: number }
+  }
+}
+
+export type ReadResultValue = FsReadValue | TextReadValue | ImageReadValue
+
+/** A result with a line window; images use the attachment renderer instead. */
+export type ReadWindowValue = FsReadValue | TextReadValue
 
 /** What one adapter call may use: the registry/link owner and the running call. */
 export interface ReadContext {
@@ -85,6 +103,17 @@ export interface FsReadPlan extends ReadPlanBase {
   /** Literal path, with the selector kept separately: absolute, or workspace-relative. */
   readonly path: string
 }
+
+/** One filesystem image, selected explicitly with `:img`. */
+export interface FsImageReadPlan extends ReadPlanBase {
+  readonly kind: 'fs-image'
+  readonly node: string
+  readonly workspace: string | undefined
+  /** Target-native path, exactly as the model addressed it without `:img`. */
+  readonly path: string
+}
+
+export type FsResourcePlan = FsReadPlan | FsImageReadPlan
 
 /** One exact address in the built-in documentation namespace. */
 export interface DocsReadPlan extends ReadPlanBase {
@@ -131,7 +160,13 @@ export type NodeReadPlan = NodeDescriptionReadPlan | NodeCollectionReadPlan | No
 
 export type WorkspaceReadPlan = WorkspaceCollectionReadPlan | WorkspaceMetaReadPlan
 
-export type ReadPlan = FsReadPlan | DocsReadPlan | NodeReadPlan | WorkspaceReadPlan | ResultReadPlan
+export type ReadPlan =
+  | FsReadPlan
+  | FsImageReadPlan
+  | DocsReadPlan
+  | NodeReadPlan
+  | WorkspaceReadPlan
+  | ResultReadPlan
 
 /**
  * One resource adapter.
@@ -158,11 +193,15 @@ export interface ReadResource<Plan extends ReadPlan = ReadPlan> {
   selected?(plan: Plan): boolean
   /** Optional copyable workspace address for filesystem association. */
   workspaceAddress?(plan: Plan, workspace: string): string | undefined
+  /** Optional non-text renderer; text resources fall back to the native envelope. */
+  render?(plan: Plan, value: ReadResultValue): ContentBlock[] | undefined
+  /** Optional presentation metadata for a non-window result. */
+  presentationMeta?(plan: Plan, value: ReadResultValue): JsonValue | undefined
 }
 
 /** The adapter map typed by kind, so each plan reaches its own reader. */
 export type ReadResourceMap = {
-  fs: ReadResource<FsReadPlan>
+  fs: ReadResource<FsResourcePlan>
   docs: ReadResource<DocsReadPlan>
   node: ReadResource<NodeReadPlan>
   workspace: ReadResource<WorkspaceReadPlan>

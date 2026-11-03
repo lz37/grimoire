@@ -35,6 +35,7 @@ import type {
   ReadResourceMap,
   ReadResultValue,
   ReadTarget,
+  ReadWindowValue,
 } from '#src/tools/read/types'
 
 /** Model-visible tool name; it replaces the native `read` in every agent scope. */
@@ -103,6 +104,40 @@ const READ_TEXT_PROPERTIES = {
   },
 } as const
 
+/** The image value `read ...:img` returns. */
+const READ_IMAGE_PROPERTIES = {
+  path: {
+    type: 'string',
+    required: true,
+    description: 'Path the node resolved and read.',
+  },
+  image: {
+    type: 'object',
+    additionalProperties: false,
+    required: true,
+    properties: {
+      attachmentId: { type: 'string', required: true },
+      mediaType: {
+        type: 'string',
+        required: true,
+        enum: ['image/png', 'image/jpeg', 'image/webp', 'image/gif'],
+      },
+      bytes: { type: 'integer', required: true },
+      width: { type: 'integer', required: true },
+      height: { type: 'integer', required: true },
+      name: { type: 'string' },
+      originalDimensions: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          width: { type: 'integer', required: true },
+          height: { type: 'integer', required: true },
+        },
+      },
+    },
+  },
+} as const
+
 /** One `read` call, already validated by the parameter schema. */
 interface ReadArguments {
   readonly file_path: string
@@ -127,10 +162,7 @@ const RESOURCES: ReadResourceMap = {
 
 /** Exact root dispatch: one map lookup, never a branch chain. */
 const BY_ROOT = new Map<string, ReadResource>(
-  Object.values(RESOURCES).map((resource) => [
-    resource.root,
-    resource as unknown as ReadResource,
-  ]),
+  Object.values(RESOURCES).map((resource) => [resource.root, resource as unknown as ReadResource]),
 )
 
 /**
@@ -202,13 +234,13 @@ export function createReadTool(deps: RemoteFsDeps): ToolDefinition {
   return defineTool({
     name: READ_TOOL_NAME,
     description:
-      'Read a UTF-8 text resource and return line-numbered content. Readable addresses are res://fs/<node>/..., res://docs/..., res://node/..., res://ws/..., and res://result/... . Use res list to discover resources; use read res://docs for the built-in guide. Selectors (:120-180, :50+150, :50, :50-, :-60, :raw) apply directly to text resources; a filesystem selector is only a fallback when no file has that literal name. Offset and limit page through long text. Remote reads never fall back to the local machine.',
+      'Read a UTF-8 text resource and return line-numbered content, or read an image with an explicit :img selector. Readable addresses are res://fs/<node>/..., res://docs/..., res://node/..., res://ws/..., and res://result/... . Use res list to discover resources; use read res://docs for the built-in guide. Line selectors (:120-180, :50+150, :50, :50-, :-60, :raw, and comma-separated ranges like :5-16,960-973) apply directly to text resources; a filesystem selector is only a fallback when no file has that literal name. Append :img to a res://fs image path to read it as an attachment. Offset and limit page through long text. Remote reads never fall back to the local machine.',
     parameters: {
       file_path: {
         type: 'string',
         required: true,
         description:
-          'A readable res:// address: res://fs/<node>/abs/<path> or res://fs/<node>/ws/<workspace>/<path>, res://docs/<document>, res://node/<name>/description, res://node/<name>/meta, res://ws/<node>/<workspace>/meta, or a result snapshot address.',
+          'A readable res:// address: res://fs/<node>/abs/<path> or res://fs/<node>/ws/<workspace>/<path>, res://docs/<document>, res://node/<name>/description, res://node/<name>/meta, res://ws/<node>/<workspace>/meta, or a result snapshot address. Append :img to a res://fs image path to read the image instead of text.',
       },
       offset: {
         type: 'number',
@@ -238,6 +270,11 @@ export function createReadTool(deps: RemoteFsDeps): ToolDefinition {
               ...READ_TEXT_PROPERTIES,
             },
           },
+          {
+            type: 'object',
+            additionalProperties: false,
+            properties: READ_IMAGE_PROPERTIES,
+          },
         ],
       },
       render: (args, value) => {
@@ -246,12 +283,14 @@ export function createReadTool(deps: RemoteFsDeps): ToolDefinition {
         // A value that is not a read result can only come from a hand-written
         // log; show it as data rather than inventing line numbers.
         if (read === undefined) return [{ type: 'text', text: JSON.stringify(value, null, 2) }]
+        const rendered = resource.render?.(plan, read)
+        if (rendered !== undefined) return rendered
         const note = resource.note?.(plan, read) ?? ''
         return [
           {
             type: 'text',
             text: formatReadOutput(
-              frameOf(read, plan.limit, resource.selected?.(plan) ?? false),
+              frameOf(read as ReadWindowValue, plan.limit, resource.selected?.(plan) ?? false),
               note,
             ),
           },
@@ -259,6 +298,8 @@ export function createReadTool(deps: RemoteFsDeps): ToolDefinition {
       },
       presentationMeta: (args, value): JsonValue => {
         const { resource, plan } = resolveRead(args)
+        const presented = resource.presentationMeta?.(plan, value)
+        if (presented !== undefined) return presented
         const window = narrowWindow(value)
         if (window === undefined) return {}
         const workspace =

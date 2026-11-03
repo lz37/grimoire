@@ -28,8 +28,12 @@ export const BUILT_IN_TOOL_POLICY = {
   glob: { mode: 'replace' },
   grep: { mode: 'replace' },
   lsp: { mode: 'replace' },
-  // Bounded remote image bytes with the deployment's own attachment store.
-  read_image: { mode: 'replace' },
+  // Read images explicitly with `read ...:img`; keep the host image tool masked.
+  read_image: {
+    mode: 'excluded',
+    reason:
+      'Remote images are read through the explicit `read ...:img` selector; the host read_image tool has separate local attachment semantics.',
+  },
   // The node owns background jobs for its whole process, shared by every agent.
   job_output: { mode: 'replace' },
   job_list: { mode: 'replace' },

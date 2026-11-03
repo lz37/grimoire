@@ -11,8 +11,8 @@ import { fail } from '#src/errors'
 import type {
   ReadLine,
   ReadPlanBase,
-  ReadResultValue,
   ReadWindow,
+  ReadWindowValue,
   TextReadValue,
 } from '#src/tools/read/types'
 
@@ -41,6 +41,12 @@ export function windowBound(name: 'offset' | 'limit', value: number): number {
   return value
 }
 
+/** One inclusive line span; an omitted end runs to the end of the text. */
+export interface LineSpan {
+  readonly start: number
+  readonly end?: number
+}
+
 /** One parsed `:selector` suffix, in the grammar every read view shares. */
 export type LineSelector =
   | { readonly kind: 'whole' }
@@ -49,6 +55,7 @@ export type LineSelector =
   | { readonly kind: 'open'; readonly start: number }
   | { readonly kind: 'count'; readonly start: number; readonly lines: number }
   | { readonly kind: 'tail'; readonly lines: number }
+  | { readonly kind: 'ranges'; readonly ranges: readonly LineSpan[] }
 
 /**
  * A positive decimal line or count.
@@ -62,11 +69,56 @@ function selectorCount(text: string): number | undefined {
 }
 
 /**
+ * Parse one `N`, `N-M`, `N-`, or `N+K` span used inside a comma list.
+ * @param body - one chunk without its leading colon or comma.
+ * @returns the span, or undefined when the chunk is not a usable span.
+ */
+function parseSpan(body: string): LineSpan | undefined {
+  const match = /^(\d+)(?:-(\d*)|\+(\d+))?$/u.exec(body)
+  if (match === null) return undefined
+  const start = selectorCount(match[1] ?? '')
+  if (start === undefined) return undefined
+  if (match[3] !== undefined) {
+    const lines = selectorCount(match[3])
+    if (lines === undefined) return undefined
+    return { start, end: start + lines - 1 }
+  }
+  if (match[2] === undefined) return { start, end: start }
+  if (match[2] === '') return { start }
+  const end = selectorCount(match[2])
+  if (end === undefined) return undefined
+  return { start: Math.min(start, end), end: Math.max(start, end) }
+}
+
+/** Sort and merge overlapping or touching spans. */
+function mergeSpans(spans: readonly LineSpan[]): LineSpan[] {
+  const merged: LineSpan[] = []
+  for (const span of [...spans].toSorted((left, right) => left.start - right.start)) {
+    const last = merged.at(-1)
+    if (last === undefined) {
+      merged.push(span)
+      continue
+    }
+    if (last.end === undefined) break
+    if (span.start <= last.end + 1) {
+      merged[merged.length - 1] = {
+        start: last.start,
+        end: span.end === undefined || span.end > last.end ? span.end : last.end,
+      }
+      continue
+    }
+    merged.push(span)
+  }
+  return merged
+}
+
+/**
  * Interpret a selector suffix that {@link parsePathSelector} already recognized.
  *
  * The splitter owns which suffixes are accepted; this owns what each accepted
- * form asks for. A descending range is normalized to ascending, and `:raw` and
- * a bare `:` keep the caller's own `offset`/`limit`.
+ * form asks for. A descending range is normalized to ascending, comma lists
+ * become multiple spans, and `:raw` and a bare `:` keep the caller's own
+ * `offset`/`limit`.
  *
  * @param suffix - the raw suffix, including its leading colon.
  * @returns the parsed selector, or undefined for a suffix outside the grammar.
@@ -75,6 +127,15 @@ export function parseLineSelector(suffix: string): LineSelector | undefined {
   const body = suffix.startsWith(':') ? suffix.slice(1) : undefined
   if (body === undefined || body.includes(':')) return undefined
   if (body.length === 0 || body === 'raw') return { kind: 'whole' }
+  if (body.includes(',')) {
+    const ranges: LineSpan[] = []
+    for (const chunk of body.split(',')) {
+      const span = parseSpan(chunk)
+      if (span === undefined) return undefined
+      ranges.push(span)
+    }
+    return { kind: 'ranges', ranges: mergeSpans(ranges) }
+  }
   if (body.startsWith('-')) {
     const lines = selectorCount(body.slice(1))
     return lines === undefined ? undefined : { kind: 'tail', lines }
@@ -106,33 +167,40 @@ function boundedWindow(offset: number, limit: number): { offset: number; limit: 
 }
 
 /**
- * The window one selector asks for.
+ * The windows one selector asks for.
  * @param selector - the parsed suffix.
  * @param totalLines - the text's line count, consulted only by `:-count`.
  * @param fallback - the request's own window, used by forms that name no range.
- * @returns the clamped window.
+ * @returns one or more clamped windows, in selection order.
  */
-function selectorWindow(
+function selectorWindows(
   selector: LineSelector,
   totalLines: number,
   fallback: { readonly offset: number; readonly limit: number },
-): { offset: number; limit: number } {
+): { offset: number; limit: number }[] {
   switch (selector.kind) {
     case 'whole':
-      return fallback
+      return [fallback]
     case 'single':
-      return boundedWindow(selector.line, 1)
+      return [boundedWindow(selector.line, 1)]
     case 'range':
-      return boundedWindow(selector.start, selector.end - selector.start + 1)
+      return [boundedWindow(selector.start, selector.end - selector.start + 1)]
     case 'open':
-      return boundedWindow(selector.start, READ_MAX_LIMIT)
+      return [boundedWindow(selector.start, READ_MAX_LIMIT)]
     case 'count':
-      return boundedWindow(selector.start, selector.lines)
+      return [boundedWindow(selector.start, selector.lines)]
     case 'tail': {
       // A tail larger than the cap can only return the last `cap` lines anyway.
       const lines = Math.min(selector.lines, READ_MAX_LIMIT)
-      return boundedWindow(Math.max(0, totalLines - lines) + 1, lines)
+      return [boundedWindow(Math.max(0, totalLines - lines) + 1, lines)]
     }
+    case 'ranges':
+      return selector.ranges.map((span) =>
+        boundedWindow(
+          span.start,
+          span.end === undefined ? READ_MAX_LIMIT : span.end - span.start + 1,
+        ),
+      )
   }
 }
 
@@ -195,30 +263,40 @@ export function windowText<Plan extends ReadPlanBase>(
       `read ${plan.uri}: ${JSON.stringify(plan.selector)} is not a line selector`,
     )
   }
-  const window = selectorWindow(selector, allLines.length, {
+  const windows = selectorWindows(selector, allLines.length, {
     offset: plan.offset,
     limit: plan.limit,
   })
+  const firstOffset = windows[0]?.offset ?? plan.offset
+  const selected: ReadLine[] = []
+  for (const window of windows) {
+    const start = Math.min(window.offset, allLines.length + 1)
+    for (let index = start - 1; index < allLines.length && selected.length < plan.limit; index++) {
+      if (index >= start - 1 + window.limit) break
+      selected.push({ number: index + 1, text: allLines[index] ?? '' })
+    }
+  }
   // The same empty exception a node makes: line 1 of empty text is a readable
   // empty window, while any later line is out of range.
-  if (window.offset > allLines.length && !(allLines.length === 0 && window.offset === 1)) {
+  if (
+    selected.length === 0 &&
+    firstOffset > allLines.length &&
+    !(allLines.length === 0 && firstOffset === 1)
+  ) {
     fail(
       'path_invalid',
-      `offset ${window.offset} is out of range for ${plan.uri} (${allLines.length} lines)`,
+      `offset ${firstOffset} is out of range for ${plan.uri} (${allLines.length} lines)`,
     )
   }
-  const lines = allLines
-    .slice(window.offset - 1, window.offset - 1 + window.limit)
-    .map((line, index) => ({ number: window.offset + index, text: line }))
   return capWindow(
     {
       path: plan.uri,
-      offset: lines[0]?.number ?? window.offset,
-      lines,
+      offset: selected[0]?.number ?? firstOffset,
+      lines: selected,
       totalLines: allLines.length,
       content_type: contentType,
     },
-    window.limit,
+    plan.limit,
   )
 }
 
@@ -262,7 +340,7 @@ export interface ReadFrame {
  * @param selected - whether a local selector chose the range.
  * @returns the window and the cap verdict.
  */
-export function frameOf(value: ReadResultValue, limit: number, selected = false): ReadFrame {
+export function frameOf(value: ReadWindowValue, limit: number, selected = false): ReadFrame {
   const window: ReadWindow = {
     path: value.path,
     offset: value.offset,
@@ -281,6 +359,30 @@ export function frameOf(value: ReadResultValue, limit: number, selected = false)
 }
 
 /**
+ * The line spans a returned window covers, collapsed into `a-b,c-d` form.
+ * @param lines - returned numbered lines, possibly non-contiguous.
+ * @param offset - first line when the window is empty.
+ * @returns the display label for the footer.
+ */
+function lineSpanLabel(lines: readonly ReadLine[], offset: number): string {
+  if (lines.length === 0) return `${offset}-${Math.max(0, offset - 1)}`
+  const spans: [number, number][] = []
+  let start = lines[0]?.number ?? offset
+  let previous = start
+  for (const line of lines.slice(1)) {
+    if (line.number === previous + 1) {
+      previous = line.number
+      continue
+    }
+    spans.push([start, previous])
+    start = line.number
+    previous = line.number
+  }
+  spans.push([start, previous])
+  return spans.map(([first, last]) => `${first}-${last}`).join(', ')
+}
+
+/**
  * Render the model-facing text, byte-for-byte in the native `read` format.
  * @param frame - the window and why it stops where it does.
  * @param note - the association, provenance, or source note to append.
@@ -289,11 +391,12 @@ export function frameOf(value: ReadResultValue, limit: number, selected = false)
 export function formatReadOutput(frame: ReadFrame, note: string): string {
   const { window: value, truncatedByBytes } = frame
   const endLine = value.lines.at(-1)?.number ?? Math.max(0, value.offset - 1)
+  const shown = lineSpanLabel(value.lines, value.offset)
   let footer: string
   if (truncatedByBytes) {
-    footer = `(Output capped. Showing lines ${value.offset}-${endLine}. Use offset=${endLine + 1} to continue.)`
+    footer = `(Output capped. Showing lines ${shown}. Use offset=${endLine + 1} to continue.)`
   } else if (endLine < value.totalLines) {
-    footer = `(Showing lines ${value.offset}-${endLine} of ${value.totalLines}. Use offset=${endLine + 1} to continue.)`
+    footer = `(Showing lines ${shown} of ${value.totalLines}. Use offset=${endLine + 1} to continue.)`
   } else {
     footer = `(End of file - total ${value.totalLines} lines)`
   }

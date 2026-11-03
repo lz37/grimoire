@@ -1,5 +1,5 @@
 /**
- * The remote `read_image` as the model and the host see it.
+ * The remote image read, as `read ...:img`, as the model and the host see it.
  *
  * The node here is a stub link that streams whatever fragments a test hands it,
  * so every assertion is about the contract at the seam: which request is sent
@@ -9,22 +9,26 @@
  * service, a deployment that rejects the media type, a text-only model, a file
  * above the deployment's message limit, or a chunking that is not the protocol's
  * all fail without storing or observing anything.
+ *
+ * Every call names the merged selector explicitly, so these tests exercise the
+ * selector split that routes `read` to the image branch rather than the text
+ * branch.
  */
 import { describe, expect, it } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { SigilError, type LinkRequestOptions, NodeRegistry, IMAGE_CHUNK_BYTES } from 'sigil'
 import {
-  createReadImageTool,
   formatImageReadOutput,
   IMAGE_REASON_ATTACHMENTS_UNAVAILABLE,
   IMAGE_REASON_INPUT_UNSUPPORTED,
   IMAGE_REASON_TYPE_NOT_ACCEPTED,
   type ImageAttachmentStore,
-  type ImageReadValue,
   type ImageRouteResolver,
   type SavedImage,
-} from '#src/tools/fs/image'
+} from '#src/tools/read/resources/image'
+import { createReadTool } from '#src/tools/read/tool'
+import type { ImageReadValue } from '#src/tools/read/types'
 import type { RemoteLink } from '#src/tools/remote'
 
 /** One fragment the stub node sends on the request's own id. */
@@ -195,7 +199,7 @@ function plane(
   }
 
   return {
-    tool: createReadImageTool({
+    tool: createReadTool({
       registry,
       linkFor: (nodeId) => (nodeId === 'node-1' ? link : undefined),
       ctx,
@@ -204,6 +208,17 @@ function plane(
     saved,
     observed,
   }
+}
+
+/**
+ * One image address: the same resource path the old image tool took, with the
+ * merged `read` tool's explicit selector. The selector is appended here rather
+ * than hidden inside the tool so each call still states its mode.
+ * @param path - a `res://fs` resource address.
+ * @returns the address with the image selector.
+ */
+function imagePath(path: string): string {
+  return `${path}:img`
 }
 
 /** One successful `fs.image` result for assembled bytes. */
@@ -260,7 +275,7 @@ describe('remote image reads', () => {
     }))
 
     const value = (await bus.tool.execute(
-      { file_path: 'res://fs/alpha/abs/home/zero/shot.png' },
+      { file_path: imagePath('res://fs/alpha/abs/home/zero/shot.png') },
       EXEC,
     )) as ImageReadValue
 
@@ -290,7 +305,7 @@ describe('remote image reads', () => {
     })
 
     const blocks = bus.tool.output.render(
-      { file_path: 'res://fs/alpha/abs/home/zero/shot.png' },
+      { file_path: imagePath('res://fs/alpha/abs/home/zero/shot.png') },
       value as never,
     )
     expect(blocks[0]).toEqual({
@@ -313,7 +328,7 @@ describe('remote image reads', () => {
       fragments: [{ seq: 0, data: base64(PNG) }],
       result: imageResult('img/a.webp', 'image/webp', PNG.length, 1),
     }))
-    await bus.tool.execute({ file_path: 'res://fs/alpha/ws/proj/img/a.webp' }, EXEC)
+    await bus.tool.execute({ file_path: imagePath('res://fs/alpha/ws/proj/img/a.webp') }, EXEC)
     expect(bus.calls[0]?.params).toEqual({ path: 'img/a.webp', workspace: 'proj' })
   })
 
@@ -322,14 +337,14 @@ describe('remote image reads', () => {
       fragments: [{ seq: 0, data: base64(PNG) }],
       result: imageResult('/home/zero/photo', 'image/gif', PNG.length, 1),
     }))
-    await bus.tool.execute({ file_path: 'res://fs/alpha/abs/home/zero/photo' }, EXEC)
+    await bus.tool.execute({ file_path: imagePath('res://fs/alpha/abs/home/zero/photo') }, EXEC)
     expect(bus.saved[0]?.mediaType).toBe('image/gif')
   })
 
   it('refuses an unsupported extension before any request', async () => {
     const bus = plane(() => ({ result: imageResult('/home/zero/x.bmp', 'image/png', 0, 0) }))
     await expect(
-      bus.tool.execute({ file_path: 'res://fs/alpha/abs/home/zero/x.bmp' }, EXEC),
+      bus.tool.execute({ file_path: imagePath('res://fs/alpha/abs/home/zero/x.bmp') }, EXEC),
     ).rejects.toMatchObject({ code: 'path_invalid' })
     expect(bus.calls).toHaveLength(0)
     expect(bus.saved).toHaveLength(0)
@@ -341,7 +356,7 @@ describe('remote image reads', () => {
       result: imageResult('/home/zero/x.jpg', 'image/png', PNG.length, 1),
     }))
     await expect(
-      bus.tool.execute({ file_path: 'res://fs/alpha/abs/home/zero/x.jpg' }, EXEC),
+      bus.tool.execute({ file_path: imagePath('res://fs/alpha/abs/home/zero/x.jpg') }, EXEC),
     ).rejects.toMatchObject({ code: 'upstream_error' })
     expect(bus.saved).toHaveLength(0)
     expect(observations(bus)).toHaveLength(0)
@@ -359,7 +374,7 @@ describe('remote image reads', () => {
       { store: stubStore([], { fail: failure }) },
     )
     await expect(
-      bus.tool.execute({ file_path: 'res://fs/alpha/abs/home/zero/x.jpg' }, EXEC),
+      bus.tool.execute({ file_path: imagePath('res://fs/alpha/abs/home/zero/x.jpg') }, EXEC),
     ).rejects.toMatchObject({ code: 'path_invalid' })
     expect(bus.saved).toHaveLength(0)
     expect(observations(bus)).toHaveLength(0)
@@ -378,7 +393,7 @@ describe('image stream validation', () => {
       ],
       result: imageResult(params.path, 'image/png', PNG.length, 2),
     }))
-    await expect(bus.tool.execute({ file_path: path }, EXEC)).rejects.toMatchObject({
+    await expect(bus.tool.execute({ file_path: imagePath(path) }, EXEC)).rejects.toMatchObject({
       code: 'bad_frame',
     })
     expect(bus.saved).toHaveLength(0)
@@ -390,7 +405,7 @@ describe('image stream validation', () => {
       fragments: [{ seq: 0, data: unpadded }],
       result: imageResult(params.path, 'image/png', 5, 1),
     }))
-    await expect(bus.tool.execute({ file_path: path }, EXEC)).rejects.toMatchObject({
+    await expect(bus.tool.execute({ file_path: imagePath(path) }, EXEC)).rejects.toMatchObject({
       code: 'bad_frame',
     })
     expect(bus.saved).toHaveLength(0)
@@ -401,7 +416,7 @@ describe('image stream validation', () => {
       fragments: [{ seq: 0, data: base64(PNG), lost: true }],
       result: imageResult(params.path, 'image/png', PNG.length, 1),
     }))
-    await expect(bus.tool.execute({ file_path: path }, EXEC)).rejects.toMatchObject({
+    await expect(bus.tool.execute({ file_path: imagePath(path) }, EXEC)).rejects.toMatchObject({
       code: 'bad_frame',
     })
     expect(bus.saved).toHaveLength(0)
@@ -415,7 +430,7 @@ describe('image stream validation', () => {
       fragments: [{ seq: 0, data: base64(file.subarray(0, IMAGE_CHUNK_BYTES)) }],
       result: imageResult(params.path, 'image/png', file.length, 2),
     }))
-    await expect(chunks.tool.execute({ file_path: path }, EXEC)).rejects.toMatchObject({
+    await expect(chunks.tool.execute({ file_path: imagePath(path) }, EXEC)).rejects.toMatchObject({
       code: 'bad_frame',
     })
 
@@ -423,7 +438,7 @@ describe('image stream validation', () => {
       fragments: [{ seq: 0, data: base64(PNG) }],
       result: imageResult(params.path, 'image/png', PNG.length + 1, 1),
     }))
-    await expect(bytes.tool.execute({ file_path: path }, EXEC)).rejects.toMatchObject({
+    await expect(bytes.tool.execute({ file_path: imagePath(path) }, EXEC)).rejects.toMatchObject({
       code: 'bad_frame',
     })
   })
@@ -434,7 +449,7 @@ describe('image stream validation', () => {
       fragments: [{ seq: 0, data: base64(oversized) }],
       result: imageResult(params.path, 'image/png', oversized.length, 2),
     }))
-    await expect(bus.tool.execute({ file_path: path }, EXEC)).rejects.toMatchObject({
+    await expect(bus.tool.execute({ file_path: imagePath(path) }, EXEC)).rejects.toMatchObject({
       code: 'bad_frame',
     })
     expect(bus.saved).toHaveLength(0)
@@ -445,7 +460,7 @@ describe('image stream validation', () => {
       fragments: [{ seq: 0, data: base64(PNG), stream: 'stdout' }],
       result: imageResult(params.path, 'image/png', PNG.length, 1),
     }))
-    await expect(bus.tool.execute({ file_path: path }, EXEC)).rejects.toMatchObject({
+    await expect(bus.tool.execute({ file_path: imagePath(path) }, EXEC)).rejects.toMatchObject({
       code: 'bad_frame',
     })
   })
@@ -460,7 +475,7 @@ describe('image chunk contract', () => {
     file[IMAGE_CHUNK_BYTES] = 0x50
     const bus = plane(() => chunkedReply(file, '/home/zero/shot.png', 'image/png'))
 
-    const value = (await bus.tool.execute({ file_path: path }, EXEC)) as ImageReadValue
+    const value = (await bus.tool.execute({ file_path: imagePath(path) }, EXEC)) as ImageReadValue
 
     expect(bus.saved).toHaveLength(1)
     expect(bus.saved[0]?.data.length).toBe(file.length)
@@ -482,7 +497,7 @@ describe('image chunk contract', () => {
       result: imageResult('/home/zero/shot.png', 'image/png', PNG.length, 2),
     }))
 
-    await expect(bus.tool.execute({ file_path: path }, EXEC)).rejects.toMatchObject({
+    await expect(bus.tool.execute({ file_path: imagePath(path) }, EXEC)).rejects.toMatchObject({
       code: 'upstream_error',
     })
     expect(bus.saved).toHaveLength(0)
@@ -500,7 +515,7 @@ describe('image chunk contract', () => {
       result: imageResult('/home/zero/shot.png', 'image/png', file.length, 2),
     }))
 
-    await expect(bus.tool.execute({ file_path: path }, EXEC)).rejects.toMatchObject({
+    await expect(bus.tool.execute({ file_path: imagePath(path) }, EXEC)).rejects.toMatchObject({
       code: 'bad_frame',
     })
     expect(bus.saved).toHaveLength(0)
@@ -519,7 +534,7 @@ describe('image message limits', () => {
       { store },
     )
 
-    await expect(bus.tool.execute({ file_path: path }, EXEC)).rejects.toMatchObject({
+    await expect(bus.tool.execute({ file_path: imagePath(path) }, EXEC)).rejects.toMatchObject({
       code: 'path_invalid',
       message: expect.stringContaining(String(64 * 1024)),
       data: { reason: 'illegal_on_target', detail: 'image_too_large' },
@@ -536,7 +551,7 @@ describe('image message limits', () => {
       { store },
     )
 
-    await expect(bus.tool.execute({ file_path: path }, EXEC)).rejects.toMatchObject({
+    await expect(bus.tool.execute({ file_path: imagePath(path) }, EXEC)).rejects.toMatchObject({
       code: 'path_invalid',
       data: { reason: 'illegal_on_target', detail: 'image_too_large' },
     })
@@ -549,7 +564,7 @@ describe('image message limits', () => {
     const store = stubStore(saved, { limits: { maxMessageImageBytes: PNG.length } })
     const bus = plane(() => chunkedReply(PNG, '/home/zero/shot.png', 'image/png'), { store })
 
-    await bus.tool.execute({ file_path: path }, EXEC)
+    await bus.tool.execute({ file_path: imagePath(path) }, EXEC)
 
     expect(saved).toHaveLength(1)
     expect(saved[0]?.data.length).toBe(PNG.length)
@@ -563,7 +578,7 @@ describe('image capability refusals', () => {
     const bus = plane(() => ({ result: imageResult('/home/zero/shot.png', 'image/png', 0, 0) }), {
       store: null,
     })
-    await expect(bus.tool.execute({ file_path: path }, EXEC)).rejects.toMatchObject({
+    await expect(bus.tool.execute({ file_path: imagePath(path) }, EXEC)).rejects.toMatchObject({
       code: 'path_denied',
       data: { reason: IMAGE_REASON_ATTACHMENTS_UNAVAILABLE },
     })
@@ -574,7 +589,7 @@ describe('image capability refusals', () => {
     const bus = plane(() => ({ result: imageResult('/home/zero/shot.png', 'image/png', 0, 0) }), {
       store: stubStore([], { limits: { mediaTypes: ['image/jpeg'] } }),
     })
-    await expect(bus.tool.execute({ file_path: path }, EXEC)).rejects.toMatchObject({
+    await expect(bus.tool.execute({ file_path: imagePath(path) }, EXEC)).rejects.toMatchObject({
       code: 'path_denied',
       data: { reason: IMAGE_REASON_TYPE_NOT_ACCEPTED },
     })
@@ -587,7 +602,7 @@ describe('image capability refusals', () => {
       store: stubStore(saved, { limits: { mediaTypes: ['image/png'] } }),
     })
     await expect(
-      bus.tool.execute({ file_path: 'res://fs/alpha/abs/home/zero/photo' }, EXEC),
+      bus.tool.execute({ file_path: imagePath('res://fs/alpha/abs/home/zero/photo') }, EXEC),
     ).rejects.toMatchObject({
       code: 'path_denied',
       data: { reason: IMAGE_REASON_TYPE_NOT_ACCEPTED },
@@ -601,7 +616,7 @@ describe('image capability refusals', () => {
     const bus = plane(() => ({ result: imageResult('/home/zero/shot.png', 'image/png', 0, 0) }), {
       llm: stubLlm(['text']),
     })
-    await expect(bus.tool.execute({ file_path: path }, EXEC)).rejects.toMatchObject({
+    await expect(bus.tool.execute({ file_path: imagePath(path) }, EXEC)).rejects.toMatchObject({
       code: 'path_denied',
       data: { reason: IMAGE_REASON_INPUT_UNSUPPORTED },
     })
@@ -612,7 +627,7 @@ describe('image capability refusals', () => {
     const bus = plane(() => ({ result: imageResult('/home/zero/shot.png', 'image/png', 0, 0) }), {
       llm: null,
     })
-    await expect(bus.tool.execute({ file_path: path }, EXEC)).rejects.toMatchObject({
+    await expect(bus.tool.execute({ file_path: imagePath(path) }, EXEC)).rejects.toMatchObject({
       code: 'path_denied',
       data: { reason: IMAGE_REASON_INPUT_UNSUPPORTED },
     })
@@ -633,7 +648,7 @@ describe('image failures never store or observe', () => {
     })
     const bus = plane(() => ({ error: nodeFailure }))
 
-    const caught = await bus.tool.execute({ file_path: path }, EXEC).then(
+    const caught = await bus.tool.execute({ file_path: imagePath(path) }, EXEC).then(
       () => undefined,
       (error: unknown) => error,
     )
@@ -661,7 +676,7 @@ describe('image failures never store or observe', () => {
       }),
       { store: stubStore([], { fail: mismatch }) },
     )
-    await expect(bus.tool.execute({ file_path: path }, EXEC)).rejects.toMatchObject({
+    await expect(bus.tool.execute({ file_path: imagePath(path) }, EXEC)).rejects.toMatchObject({
       code: 'path_invalid',
     })
     expect(observations(bus)).toHaveLength(0)

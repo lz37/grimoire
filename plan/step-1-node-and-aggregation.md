@@ -17,6 +17,8 @@
 > **第二步取代（2026-11-02，目标契约）**：`step-2-authority-and-context.md` 定义了授权（节点作用域、保护面与 `config.apply`）、上下文（`AGENTS.md` 与 skills 三级）与工具面收敛（`shell` 取代 `bash`/`pwsh`）三组契约，并修正本文与之直接冲突的冻结条目。**冲突以第二步为准**；本文只做了最小化的指向与改写，未改变任何实现状态。第二步 §0.1 列出了本文仍未完成的部分（LSP 导航、M4、PTC、并发配额、`.agents` 远程语义、`authorize` 钩子）。
 >
 > **第三步补充（2026-11-03，目标契约）**：`step-3-execution-and-resource-views.md` 细化执行环境与授权、node description、shell 与 direnv、devcontainer provisioning，并定义统一 `res://` read view 与 `res://result/<id>` 结果快照。与本文冲突的条目以第三步为准；本文只做最小指向，不改变任何实现状态。
+>
+> **图片读取并入 `read`（2026-11-04，目标契约）**：`read_image` 不再是独立工具，宿主内置转 `excluded` 并继续屏蔽；图片读取统一为 `read` 的显式 `:img` 后缀，例如 `res://fs/alpha/ws/web/assets/logo.png:img`。选择只靠显式后缀，不做扩展名或内容嗅探：没有 `:img` 的路径仍按文本读取；`res://docs`、`res://node/...`、`res://ws/...`、`res://result/...` 加 `:img` 是 `path_invalid`。`fs.image` 线协议、8 MiB 上限、256 KiB 分片、attachment 保存与失败分类都不变（§4.8、§8.9）。selector 语法同时补上逗号分隔多区间（`:5-16,960-973`，重叠或相邻区间合并）；`:conflicts`、SQLite/DB、PDF、archive、video 明确不属于 read view，不实现也不预埋。本条取代 §4 表中 `read_image` 的 `replace` 行、2026-10-30 策略注记中“`read_image` 转入 `replace`”的分句，以及 §4.0 末条“只新增 `read_image` 与 `job_*`”的表述；§13 的历史验收记录不改写。
 
 ## 0. 命名
 
@@ -344,14 +346,14 @@ Grimoire 只管理 **dsh 内置工具**，逐项维护 `inherit | replace | disa
 
 | 内置                                                                        | 策略值   | v0 处理 / 原因（`excluded` 无解锁条件）                                                                                                |
 | --------------------------------------------------------------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| `read`                                                                      | replace  | 按 kind 分发：`res://fs/...` 走远程文件，`res://docs/...` 读内置文档                                                                   |
+| `read`                                                                      | replace  | 按 kind 分发：`res://fs/...` 走远程文件（显式 `:img` 走图片），`res://docs/...` 读内置文档                                             |
 | `write`                                                                     | replace  | `file_path` 只接受 `res://fs/...`；docs 不是文件目标                                                                                   |
 | `edit`                                                                      | replace  | 同上；保留 literal edit 语义                                                                                                           |
 | `glob`                                                                      | replace  | 单节点；`path` 接受 `res://fs/...`                                                                                                     |
 | `grep`                                                                      | replace  | 单节点；`path` 接受 `res://fs/...`                                                                                                     |
 | `bash` / `pwsh`                                                             | excluded | 由第二步 §6 的 `shell` 取代；宿主的两个同名内置永久屏蔽，不注册替代                                                                    |
 | `lsp`                                                                       | replace  | 远程 diagnostics（§4.5）                                                                                                               |
-| `read_image`                                                                | replace  | 参数只有 `file_path`；`fs.image` 分片取回后保存为 attachment（§4.8、§8.9）                                                             |
+| `read_image`                                                                | excluded | 图片读取并入 `read` 的显式 `:img` 后缀；宿主图片工具使用本地 attachment 语义，与远程执行模型冲突，永久排除且继续屏蔽（§4.8）           |
 | `job_output` / `job_list` / `job_kill`                                      | replace  | weaved 进程级 JobManager 的续读、枚举与取消（§4.7、§8.9）；与 `shell` 的 `run_in_background` 配套                                      |
 | `working_directory`                                                         | excluded | 远程模型没有全局 cwd，永久排除；宿主实现继续屏蔽。每次调用自带目标（`workdir` / `file_path` / `path`）                                 |
 | `str_replace_editor`（宿主存在时）                                          | excluded | 与 `edit` 语义重叠，永久排除；宿主实现继续屏蔽。`edit` 是唯一字面替换入口                                                              |
@@ -375,13 +377,14 @@ Grimoire 只管理 **dsh 内置工具**，逐项维护 `inherit | replace | disa
   - A) 证明本地 dsh PTC 不提供宿主 fs / cwd / env，也不暴露任意 Node 内置能力，并用真实的敌意 fs sentinel 验收通过 → 转 `inherit`；
   - B) weaved 提供面向节点的 `code.run`：必须有必需的 `res://fs` workdir、明确的 runtime/env/deadline/cancel/进程回收，且不自动下载运行时 → Grimoire 注册替代实现。
   - 两者要用同名 `run_code` 都需要 dsh 上游提供扩展点；没有扩展点时只能改用新的工具名。
-- 本节冻结策略值与执行语义；当前已批准的切片只新增 `read_image` 与三个 `job_*` 的远程实现（§4.7、§4.8），其它 `disabled` 项仍不获得工具逻辑。
+- 本节冻结策略值与执行语义；2026-11-04 的决定把原“只新增 `read_image` 与三个 `job_*` 的远程实现”改为：`read_image` 转 `excluded`，图片统一走 `read ...:img`，三个 `job_*` 仍为 `replace`（§4.7、§4.8）。其它 `disabled` 项仍不获得工具逻辑。
 
 ### 4.1 文件工具
 
 - **文件系统分支**的路径统一 `res://fs/<node>/<ws|abs>/...`，规则见 §3.4（尾段不转义、不归一化）。`ws/` 与 `abs/` 都合法，差别只在服务上下文的确定方式（§3.2）。
-- `read`/`write`/`edit` 保持 dsh 原生 args（`file_path`、`content`、`old_string` 等），不额外加 node 参数。`read_image` 同样只有原生 `file_path`，没有宽高、格式或分片参数；远程取图与 attachment 语义见 §4.8。
-- 行区间后缀（`:120-180`、`:50+150`、`:-60`、`:raw`）**按字面优先**解析：整串是真实文件就读它，否则把后缀当行区间。不额外往返——`read` 把 `path` 与 `selectorFallback` 一起下发，weaved 先按字面 `open`，`ENOENT` 再套区间，结果带 `resolved_as: "literal" | "lines"`；两边都不存在 → `path_invalid`，`data` 带两个尝试过的路径。
+- `read`/`write`/`edit` 保持 dsh 原生 args（`file_path`、`content`、`old_string` 等），不额外加 node 参数。图片读取不是独立工具：`read` 在 `file_path` 末尾接受显式 `:img`，没有宽高、格式或分片参数；远程取图与 attachment 语义见 §4.8。
+- 行区间后缀（`:120-180`、`:50+150`、`:-60`、`:raw`，以及逗号分隔的多区间 `:5-16,960-973`）**按字面优先**解析：整串是真实文件就读它，否则把后缀当行区间。不额外往返——`read` 把 `path` 与 `selectorFallback` 一起下发，weaved 先按字面 `open`，`ENOENT` 再套区间，结果带 `resolved_as: "literal" | "lines"`；两边都不存在 → `path_invalid`，`data` 带两个尝试过的路径。逗号多区间在插件侧合并重叠或相邻区间，返回仍按文件顺序、保留原始行号。
+- `:img` 在同一个 selector 拆分阶段被识别，但**不是行区间**：它只对 `res://fs` 生效，把该次读取解析成图片分支（§4.8），不参与字面优先回退，也不回退文本窗口；其它 kind 加 `:img` 是 `path_invalid`。
 - 写/编辑仍走 dsh 的 diff、read-before-write、审批逻辑。
 - 目标机原子写（临时文件 + rename）、字节保真（不做 CRLF 转换）、跟随 symlink、case sensitivity 由 weaved 负责。
 - 没有本地 fallback：模型侧的文件操作永不落本机，本机有没有 weaved 都一样。
@@ -523,7 +526,7 @@ lsp code_actions <file> <line> <symbol>
 | 调用                                        | 默认 deadline | 说明                                                                                          |
 | ------------------------------------------- | ------------- | --------------------------------------------------------------------------------------------- |
 | `read` / `write` / `edit` / `glob` / `grep` | 30s           | 单次 `read` 默认 2000 行 / 256 KiB，超出提示用行区间                                          |
-| `read_image`                                | 60s           | 最多 8 MiB、32 个 256 KiB 分片；见 §4.8                                                       |
+| `read ...:img`                              | 60s           | 最多 8 MiB、32 个 256 KiB 分片；图片不单列工具，见 §4.8                                       |
 | `res search`                                | 30s           | 单根 50 条命中，早停                                                                          |
 | `res call`（MCP）                           | 120s          | server 自身可能慢                                                                             |
 | `shell`                                     | 120s          | 可传 `timeout_ms`，硬上限 600s；`run_in_background` 只覆盖 `shell.start` 的 spawn+注册（30s） |
@@ -554,21 +557,22 @@ job_kill   { "job_id": "dev:bash-0123456789abcdef", "reason": "no longer needed"
 - **容量与通知**：最多保留 64 个 job；新 job 需要容量时淘汰最老的终态 job，若全部是 `running`/`stopping` 则回 `overloaded` + `data.reason: job_capacity`。job 完成、失败或被杀**不是资源变更通知**：不 append、不 followup、不打断当前 turn，模型需要时自己调用 `job_list` / `job_output`。
 - **清理**：`job_kill` 对 `running` 发 SIGTERM 并杀进程组，转 `stopping`；对 `stopping` 重复 kill 仍返回 `cancellation-requested`；对终态返回 `already-finished`。自然结束后终态 job 仍可按容量保留供续读，直到被淘汰或 weaved 退出。
 
-### 4.8 图片
+### 4.8 图片（`read ...:img`）
 
-`read_image` 转 `replace`，参数只有 dsh 原生的 `file_path`，没有宽度、格式、缩放或分片参数：
+2026-11-04 起图片读取并入 `read`：显式 `:img` 后缀是唯一入口，`read_image` 转 `excluded` 并继续屏蔽（§4.0）。参数仍是 dsh 原生 `file_path`，没有宽度、格式、缩放或分片参数：
 
 ```json
-{ "file_path": "res://fs/alpha/ws/web/assets/logo.png" }
+{ "file_path": "res://fs/alpha/ws/web/assets/logo.png:img" }
 ```
 
-- **只接受 `res://fs/...`**：`ws/` 与 `abs/` 都合法，解析规则与 `read` 相同；`res://docs/...` 或其它 kind 是 `path_invalid`，不回退本机，也不把图片当作文本读取。
-- **前置检查**：插件在发起 RPC 前确认宿主 attachment service 可用、部署的 image policy 接受该 MIME、当前模型路由声明了 image modality。任一不满足就以 `path_denied` 明确失败，不发送 `fs.image`；不做本地猜测、不把 base64 直接塞进文本结果。
+- **显式选择，不嗅探**：`:img` 在共享 selector 拆分阶段识别，随后由 fs 适配器解析成图片分支；不带 `:img` 的路径始终按文本读取，不因扩展名或魔数改走图片。反过来，带 `:img` 的路径不回退文本窗口，也不参与文件名的字面优先回退。
+- **只接受 `res://fs/...`**：`ws/` 与 `abs/` 都合法，解析规则与 `read` 相同；`res://docs/...`、`res://node/...`、`res://ws/...`、`res://result/...` 加 `:img` 是 `path_invalid`，不回退本机，也不把图片当作文本读取。
+- **前置检查**：插件在发起 RPC 前确认宿主 attachment service 可用、部署的 image policy 接受该 MIME、当前模型路由声明了 image modality。任一不满足就以 `path_denied` + 稳定 `data.reason`（`attachments_unavailable`、`image_type_not_accepted`、`image_input_unsupported`）明确失败，不发送 `fs.image`；不做本地猜测、不把 base64 直接塞进文本结果。
 - **取回**：`fs.image` 把原始文件字节按 256 KiB 分片，每片独立标准 padded base64 作为 `event.stream: "image"` 的 `data`；插件严格校验 `seq` 连续、`chunks` 与实际片数一致、base64 可规范重编码、总字节等于 `bytes`、`lost` 为 false。分片或字节流不合约是 `bad_frame`；response 的路径、媒体类型、版本或计数不合约是 `upstream_error`。任何不一致都不保存 attachment。
 - **交付**：校验通过后调用 `attachments.saveImage` 保存为 dsh attachment，成功才 emit `fs/observed`。工具返回 dsh 原生 `ImageReadValue`：`{ path, image: { attachmentId, mediaType, bytes, width, height, name?, originalDimensions? } }`；渲染为一个 text envelope 加一个 image attachment block，`presentationMeta` 为 `{ path }`。模型看到的是 attachment，不是 base64 或单帧原始字符串。
 - **格式与上限**：PNG / JPEG / WebP / GIF；`MAX_IMAGE_BYTES` 为 8 MiB，`IMAGE_CHUNK_BYTES` 为 256 KiB，两个常量由协议层导出给 TypeScript。扩展名是 `png`/`jpg`/`jpeg`/`webp`/`gif` 时按声明类型；有其它扩展名直接拒绝；没有扩展名时按魔数判断；声明与内容不匹配也拒绝。`fs.image` 传输原始文件字节；节点不缩放或转码，attachment store 若按部署策略下采样，返回 `originalDimensions` 供坐标换算。
 - **失败形状**：沿用 `path_invalid` + `illegal_on_target`，`data.detail` 为 `empty`、`unsupported_image_type`、`not_an_image`、`image_type_mismatch`、`image_too_large` 或 `not_a_regular_file`；缺失、权限、`deny_roots` 与 workspace 错误沿用 §8.6/§10 的既有语义。读取前后各 stat 一次，文件发生变化返回 `upstream_error` + `data.reason: file_changed`。
-- **无副作用**：`read_image` 不启动 LSP/MCP、不触发 `read` 的文本 selector、不写节点磁盘；deadline 为 60s（§4.6）。
+- **无副作用**：`read ...:img` 不启动 LSP/MCP、不应用文本行区间、不写节点磁盘；deadline 为 60s（§4.6）。
 
 ## 5. Workspace 生命周期
 
@@ -1038,10 +1042,10 @@ res://docs/jobs
 res://docs/search
 ```
 
-- 根索引分开列出**永久排除**的宿主内置（`bash`、`pwsh`、`working_directory`、`str_replace_editor`）与当前临时不可用的宿主内置及各自替代做法（§4.0 的状态表是唯一来源）；`bash`/`pwsh` 的替代是单一 `shell` 工具的可选家族参数。已转 `replace` 的 `read_image` 与 `job_*` 不再出现在“不可用”清单，只在工具面与 `res://docs/shell` / `res://docs/jobs` / `res://docs/files` 中说明。策略状态变化只改索引页，不新增页面。
+- 根索引分开列出**永久排除**的宿主内置（`bash`、`pwsh`、`working_directory`、`str_replace_editor`、`read_image`）与当前临时不可用的宿主内置及各自替代做法（§4.0 的状态表是唯一来源）；`bash`/`pwsh` 的替代是单一 `shell` 工具的可选家族参数，`read_image` 的替代是 `read ...:img`。图片不再有独立工具，因此 `read_image` 不出现在“不可用”清单，只在工具面与 `res://docs/files` 中按 `read ...:img` 说明；已转 `replace` 的 `job_*` 只在 `res://docs/shell` / `res://docs/jobs` 中说明。策略状态变化只改索引页，不新增页面。
 - `read` 对 docs 复用 `file_path` / `offset` / `limit` 与行号窗口；返回路径是请求的 `res://docs` URI，不携带文件系统特有的 `version` / `resolved_as` / `workspace`，也不使用文件 selector。
 - 读取不解析 node、不建立连接、不调用 `fs.read`，所以零在线节点也可读，且不产生 `fs/observed`；不新增 `res read` 动作，也不改 `res` 的动作枚举，`res list` / `res status` / `res call` 都不适用于 docs。
-- 未知文档项、或把 docs 当 `write`/`edit`/`read_image` 目标，都由插件返回 `path_invalid`（§10）。面向 Agent 的文档全部命令化；不要“点下一步”。
+- 未知文档项、或把 docs 当 `write`/`edit`/`read ...:img` 目标，都由插件返回 `path_invalid`（§10）。面向 Agent 的文档全部命令化；不要“点下一步”。
 
 ## 10. 错误模型（v0 冻结）
 
@@ -1081,7 +1085,7 @@ res://docs/search
 
 - `error.data` 只放结构化补充（可用 shell、limit、尝试过的路径等）。程序仍按 code 路由，不解析 message；dsh 适配层同时把 data 以额外 text block 投影给模型，默认 JSON 缩进编码，超过 16 KiB 显式截断，无法编码时保留原错误内容而不制造新失败。
 - `fs.image` 的分片序列、base64、字节数或 `lost` 校验失败是 `bad_frame`；response 元数据不合约是 `upstream_error`。类型/大小失败不新增错误码：复用 `path_invalid` + `data.reason: illegal_on_target`，`data.detail` ∈ `empty | unsupported_image_type | not_an_image | image_type_mismatch | image_too_large | not_a_regular_file`。
-- 分工：`node_*` 与 `grant_denied` 由 sigil 在路由前判；`ws_*` / `path_*` / 能力类由 weaved 判，sigil 不重复校验。本地资源有两类例外：`res://docs/...` 的内置文档不存在、或把 docs 当作 `write`/`edit`/`read_image` 目标，由 sigil 在本地判 `path_invalid`，`message` 说明属于哪一种，不复用 weaved 的 `data.reason` 取值；`res://skill/global/<name>` 不存在时由 dsh 插件判 `path_invalid` + `data.reason: not_found`，不需要任何节点在线。远程文件的存在性始终由 weaved 判，sigil 不探测节点也不探测宿主磁盘。
+- 分工：`node_*` 与 `grant_denied` 由 sigil 在路由前判；`ws_*` / `path_*` / 能力类由 weaved 判，sigil 不重复校验。本地资源有两类例外：`res://docs/...` 的内置文档不存在、或把 docs 当作 `write`/`edit`/`read ...:img` 目标，由 sigil 在本地判 `path_invalid`，`message` 说明属于哪一种，不复用 weaved 的 `data.reason` 取值；`res://skill/global/<name>` 不存在时由 dsh 插件判 `path_invalid` + `data.reason: not_found`，不需要任何节点在线。远程文件的存在性始终由 weaved 判，sigil 不探测节点也不探测宿主磁盘。
 
 ## 11. 状态与持久化
 
@@ -1111,6 +1115,15 @@ v0 的安全边界只做“机器身份”，不做人类在场验证。
 - **策略的覆盖面**：§4.0 的继承/替换/禁用策略只管理 dsh 内置工具，它既不是对任意第三方插件工具的 allowlist，也不是 deny 或拦截装置。Grimoire 不隐藏、不默认拒绝、不代理其它插件注册的工具；这些工具是否可用由用户与对应插件自己决定。因此上面“模型执行不落本机”的保证覆盖 Grimoire 管理的 dsh 内置工具，不覆盖第三方工具自带的本机执行能力。
 
 ## 13. 里程碑（建议）
+
+### 当前实现补充：`read :img` 与多段 selector（2026-11-04）
+
+- `read_image` 独立工具已删除；宿主原生 `read_image` 在 `BUILT_IN_TOOL_POLICY` 中为 `excluded`，继续进入 `MASKED_TOOL_NAMES`，Agent 工具面只保留 `read`。测试显式断言 `read_image` 不可见、全局定义未被改写。
+- `read` 的 `res://fs` 分支新增显式 `:img`：只有带该后缀的路径进入 `fs.image`；无后缀仍走文本读取，不按扩展名或内容嗅探。图片分支保留 attachment store 预检、模型 image modality 预检、8 MiB/256 KiB 分片校验、`fs/observed` 和既有失败码。
+- selector 支持逗号分隔多区间（`:5-16,960-973`），单段、开放段、`+count`、tail 仍保持原语义；多区间按行号合并、允许输出不连续行号，footer 用 `a-b,c-d` 表达。`:img` 不是行 selector：非 `res://fs` 资源带 `:img` 为 `path_invalid`。
+- `:conflicts`、SQLite/DB、PDF、archive、video 明确不在 read view 内，不实现也不预埋分支。
+- 完整 Node 门禁通过：**568 项**（sigil 133 + 插件 435），`pnpm check` 通过；本切片未新增真实 dsh 端到端。
+- 文档与计划已同步：`docs/index.md`、`docs/files.md`、`docs/nodes.md`、`docs/shell.md`，以及 step-1/step-2/step-3 的相关条目。
 
 ### 当前实现：统一 read view（2026-11-03）
 
@@ -1314,8 +1327,8 @@ v0 的安全边界只做“机器身份”，不做人类在场验证。
 | 本机执行   | 模型侧 fs/shell/skill/MCP 一律不走本机；dsh 内置按 §4.0 逐项 `inherit \| replace \| disabled \| excluded`，`disabled` 是带解锁条件的临时状态，`excluded` 是永久排除且继续屏蔽宿主（有 reason、无 unlock）                                                                                                                                                         |
 | 内置策略   | 只管理 dsh 内置；`replace`/`disabled`/`excluded` 先屏蔽宿主再注册；disabled 与 excluded 都带开发者可见 reason，只有 disabled 带 unlock；注册失败回滚 Grimoire 注册、保留宿主屏蔽与原生工具，新 Agent 创建失败；回填失败显式报错；卸载保留 disabled/excluded 屏蔽到 Agent 销毁；其它插件工具不隐藏、不默认拒绝、不拦截（§4.0）                                     |
 | PTC        | `run_code` 是 dsh 保留名，当前对每个 Agent 强制 native（临时）；解锁路线 A（本地 PTC 无宿主 fs/cwd/env 与任意 Node 内置能力，真实敌意 fs sentinel 验收）或 B（weaved `code.run`：必需 `res://fs` workdir、runtime/env/deadline/cancel/进程回收、不自动下载）；同名替换需 dsh 上游扩展点，否则改用新工具名（§4.0）                                                 |
-| 文件工具   | dsh 原生 args；路径尾段不转义、不归一化；行区间按“字面文件优先”判                                                                                                                                                                                                                                                                                                 |
-| 图片       | `read_image` 转 replace；只收 `res://fs`，参数只有 `file_path`；`fs.image` 每 256 KiB 一片 padded base64，上限 8 MiB；插件校验后存 attachment，base64 不进入模型上下文；无 attachment/MIME/modality 时发 RPC 前失败；失败复用 `path_invalid` + `illegal_on_target`（§4.8、§8.9）                                                                                  |
+| 文件工具   | dsh 原生 args；路径尾段不转义、不归一化；行区间按“字面文件优先”判；selector 另含逗号多区间（`:5-16,960-973`）与显式 `:img`                                                                                                                                                                                                                                        |
+| 图片       | 图片读取并入 `read ...:img`（2026-11-04），`read_image` 转 `excluded`；`:img` 只收 `res://fs`，显式后缀、无内容嗅探；`fs.image` 每 256 KiB 一片 padded base64，上限 8 MiB；插件校验后存 attachment，base64 不进入模型上下文；无 attachment/MIME/modality 时发 RPC 前失败；失败复用 `path_invalid` + `illegal_on_target`（§4.8、§8.9）                             |
 | shell      | 单一 `shell` 工具取代 `bash`/`pwsh`（两个内置转 `excluded`）；`workdir` 必填且是唯一路由输入，`command` 原样下发；`shell` 参数可选、省略时按节点 OS 解析并回显实际家族；fresh shell；基础 env 六项；`run_in_background` 转 `shell.start`，后台无命令超时（§4.2、第二步 §6）                                                                                       |
 | 后台任务   | weaved 进程级 JobManager；dsh 断线/重启后 job 继续；weaved 重启后旧 id `gone`；单一全局 seq 跨 stdout/stderr；每 job 1 MiB 缓存、单响应 256 KiB、pump ≤16 KiB；最多 64 个 job；同节点 Agent 共享；无完成通知（§4.7、§8.9）                                                                                                                                        |
 | 搜索       | scope 用名字 glob（node/ws 两段）；`maxMachines` + `fraction` 双上限，超限报错；`mode: count`                                                                                                                                                                                                                                                                     |

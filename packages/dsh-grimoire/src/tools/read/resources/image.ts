@@ -1,13 +1,12 @@
 /**
- * The model-facing `read_image`, redirected to a node.
+ * The explicit image resource: `res://fs/...:img`.
  *
- * The tool keeps dsh's native argument (`file_path`) and native value
- * (`path`, `image` with attachment metadata), so a prompt that says "look at
- * this screenshot" keeps working. What changes is where the bytes come from:
- * the node opens the path inside its own filesystem world, enforces its own
- * path policy, and streams the file back as ordered base64 slices on the
- * request's own id. Those bytes are handed to the deployment's attachment store
- * exactly once — this side never decodes, resizes, or writes an image itself.
+ * The `:img` selector is what makes an image read an image read; a path without
+ * it stays on the text branch. The node opens the path inside its own
+ * filesystem world, enforces its own path policy, and streams the file back as
+ * ordered base64 slices on the request's own id. Those bytes are handed to the
+ * deployment's attachment store exactly once — this side never decodes,
+ * resizes, or writes an image itself.
  *
  * Image identity is decided in three places, in this order, and none of them is
  * guessed here:
@@ -51,7 +50,6 @@ import { basename, extname } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { FsVersion } from '@deepseek-ai/dsh-fs'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
-import { defineTool, type ToolDefinition, type ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import { fail } from '#src/errors'
 import {
@@ -65,11 +63,8 @@ import {
   type FsImageParams,
   type ImageMediaType,
 } from 'sigil'
-import { parseFsPath } from '#src/tools/fs/path'
-import { remoteTarget, resolveRemoteNode, type RemoteFsDeps } from '#src/tools/remote'
-
-/** Model-visible tool name; it replaces the native `read_image` in every scope. */
-export const READ_IMAGE_TOOL_NAME = 'read_image'
+import { remoteTarget, resolveRemoteNode } from '#src/tools/remote'
+import type { FsImageReadPlan, ImageReadValue, ReadContext } from '#src/tools/read/types'
 
 /** Relative deadline for one `fs.image`, matching the documented image budget. */
 export const IMAGE_DEADLINE_MS = 60_000
@@ -111,7 +106,7 @@ function refuseCapability(reason: string, message: string): never {
  */
 const REASON_ILLEGAL_ON_TARGET = 'illegal_on_target'
 
-/** Extensions `read_image` accepts, exactly as the native tool declares them. */
+/** Extensions `read :img` accepts, exactly as the native image contract declares them. */
 const IMAGE_EXTENSIONS: Readonly<Record<string, ImageMediaType>> = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
@@ -198,24 +193,10 @@ function declaredMediaType(filePath: string): ImageMediaType | undefined {
   return IMAGE_EXTENSIONS[extname(filePath).toLowerCase()]
 }
 
-/** The structured outcome declared by the `read_image` output schema. */
-export interface ImageReadValue {
-  readonly path: string
-  readonly image: {
-    readonly attachmentId: string
-    readonly mediaType: ImageMediaType
-    readonly bytes: number
-    readonly width: number
-    readonly height: number
-    readonly name?: string
-    readonly originalDimensions?: { readonly width: number; readonly height: number }
-  }
-}
-
 /**
  * Enforce the strict image-capability gate for the calling route.
  *
- * An image tool is useful only when the exact route that will carry the result
+ * An image read is useful only when the exact route that will carry the result
  * can inspect images, so an unknown route or a text-only model refuses before
  * the node is asked for bytes. This mirrors the native gate; it is not a
  * capability guess.
@@ -227,7 +208,7 @@ export interface ImageReadValue {
  */
 async function assertImageCapableRoute(
   ctx: Context,
-  exec: ToolRunContext,
+  exec: ReadContext['exec'],
   requestedPath: string,
 ): Promise<void> {
   const routed = exec.agent?.session.requestHeader()?.config
@@ -686,163 +667,179 @@ function saveFailure(
 }
 
 /**
- * Build the `read_image` tool definition.
- * @param deps - registry, live links, and the event owner for `fs/observed`.
+ * Read one explicitly selected image through a node.
+ *
+ * The `:img` selector is what makes this branch explicit: a path without it is
+ * text, and a path with it never falls back to a text window. The node streams
+ * the bytes; this side validates the fragment contract, asks the deployment's
+ * attachment store to save them, and only then records the observation.
+ *
+ * @param plan - the resolved node, path, workspace, and image mode.
+ * @param context - registry/link owner and the running call.
+ * @returns the stored image value.
+ * @throws HarnessError for capability, path, stream, or store failures.
  */
-export function createReadImageTool(deps: RemoteFsDeps): ToolDefinition {
-  return defineTool({
-    name: READ_IMAGE_TOOL_NAME,
-    description:
-      'Read a PNG/JPEG/WebP/GIF file on a remote node and return the image itself. file_path must be res://fs/<node>/abs/<absolute-path> or res://fs/<node>/ws/<workspace>/<relative-path>. The path extension must name a supported format; a path without an extension is identified from its bytes. The deployment stores the image and may downscale it; do not install image libraries or create thumbnails to inspect an image.',
-    parameters: {
-      file_path: {
-        type: 'string',
-        required: true,
-        description:
-          'res://fs/<node>/abs/<absolute-path> or res://fs/<node>/ws/<workspace>/<relative-path> naming a PNG, JPEG, WebP, or GIF file. On Windows an absolute path keeps its drive letter (abs/C:/work/x).',
-      },
-    },
-    output: {
-      schema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          path: {
-            type: 'string',
-            required: true,
-            description: 'Path the node resolved and read.',
-          },
-          image: {
-            type: 'object',
-            additionalProperties: false,
-            required: true,
-            properties: {
-              attachmentId: { type: 'string', required: true },
-              mediaType: {
-                type: 'string',
-                required: true,
-                enum: ['image/png', 'image/jpeg', 'image/webp', 'image/gif'],
-              },
-              bytes: { type: 'integer', required: true },
-              width: { type: 'integer', required: true },
-              height: { type: 'integer', required: true },
-              name: { type: 'string' },
-              originalDimensions: {
-                type: 'object',
-                additionalProperties: false,
-                properties: {
-                  width: { type: 'integer', required: true },
-                  height: { type: 'integer', required: true },
-                },
-              },
-            },
-          },
-        },
-      },
-      render: (_args, value) => [
-        { type: 'text', text: formatImageReadOutput(value.path, value.image) },
-        { type: 'image', attachment: imageRef(value.image) },
-      ],
-      presentationMeta: (_args, value): JsonValue => ({ path: value.path }),
-    },
-    isConcurrencySafe: () => true,
-    async execute(args, exec): Promise<ImageReadValue> {
-      if (args.file_path.trim().length === 0) {
-        fail('bad_frame', 'file_path must be a non-empty path')
-      }
-      const extension = extname(args.file_path).toLowerCase()
-      const declared = declaredMediaType(args.file_path)
-      if (declared === undefined && extension !== '') {
-        fail(
-          'path_invalid',
-          `cannot read "${args.file_path}": the ${extension} extension does not declare a supported image format; read_image accepts PNG/JPEG/WebP/GIF files, including extension-less files in those formats`,
-        )
-      }
-      const parsed = parseFsPath(args.file_path)
-      if (!parsed.ok) fail('path_invalid', `file_path ${parsed.detail}`)
-      const node = resolveRemoteNode(deps, parsed.target.node)
-      const store = serviceOf<ImageAttachmentStore>(deps.ctx, 'attachments')
-      if (store === undefined) {
-        refuseCapability(
-          IMAGE_REASON_ATTACHMENTS_UNAVAILABLE,
-          `cannot read "${args.file_path}" as an image: no attachment service is mounted in this deployment`,
-        )
-      }
-      if (declared !== undefined) assertDeploymentAccepts(store, declared, args.file_path)
-      await assertImageCapableRoute(deps.ctx, exec, args.file_path)
+export async function readFsImage(
+  plan: FsImageReadPlan,
+  context: ReadContext,
+): Promise<ImageReadValue> {
+  const { deps, exec } = context
+  const requestedPath = plan.uri
+  const extension = extname(plan.path).toLowerCase()
+  const declared = declaredMediaType(plan.path)
+  if (declared === undefined && extension !== '') {
+    fail(
+      'path_invalid',
+      `cannot read "${requestedPath}": the ${extension} extension does not declare a supported image format; read :img accepts PNG/JPEG/WebP/GIF files, including extension-less files in those formats`,
+    )
+  }
+  const node = resolveRemoteNode(deps, plan.node)
+  const store = serviceOf<ImageAttachmentStore>(deps.ctx, 'attachments')
+  if (store === undefined) {
+    refuseCapability(
+      IMAGE_REASON_ATTACHMENTS_UNAVAILABLE,
+      `cannot read "${requestedPath}" as an image: no attachment service is mounted in this deployment`,
+    )
+  }
+  if (declared !== undefined) assertDeploymentAccepts(store, declared, requestedPath)
+  await assertImageCapableRoute(deps.ctx, exec, requestedPath)
 
-      // The bytes an image may carry are bounded by the protocol ceiling and by the
-      // deployment's own policy, and the message limit is the one that decides
-      // whether the stored attachment can travel at all: a file above it would be
-      // refused after a full transfer and a full decode, so it is refused while it
-      // streams instead.
-      const limit = effectiveImageLimit(store)
-      const params: FsImageParams = {
-        path: parsed.target.path,
-        ...(parsed.target.workspace === undefined ? {} : { workspace: parsed.target.workspace }),
-      }
-      const stream = new ImageStream(limit)
-      let answer: unknown
-      try {
-        answer = await node.link.request(METHOD_FS_IMAGE, params, {
-          deadlineMs: IMAGE_DEADLINE_MS,
-          signal: exec.signal,
-          onEvent: (event) => {
-            stream.accept(event)
-          },
-          ...(exec.agent === undefined ? {} : { agent: String(exec.agent.id) }),
-        })
-      } catch (error) {
-        // The node's own code, structured body, and cause survive the re-raise: the
-        // discriminator in `data.reason`/`data.detail` is what tells the model which
-        // repair applies, and collapsing it into a bare message would lose it.
-        if (isSigilError(error)) {
-          throw new SigilError(error.code, `${node.name}: ${error.message}`, {
-            cause: error,
-            ...(error.data === undefined ? {} : { data: error.data }),
-          })
-        }
-        throw error
-      }
-      const read = imageResult(answer, stream, declared, node.name, limit)
-      if (declared === undefined) assertDeploymentAccepts(store, read.mediaType, read.path)
+  // The bytes an image may carry are bounded by the protocol ceiling and by the
+  // deployment's own policy. The message limit decides whether the stored
+  // attachment can travel, so a file above it is refused while it streams.
+  const limit = effectiveImageLimit(store)
+  const params: FsImageParams = {
+    path: plan.path,
+    ...(plan.workspace === undefined ? {} : { workspace: plan.workspace }),
+  }
+  const stream = new ImageStream(limit)
+  let answer: unknown
+  try {
+    answer = await node.link.request(METHOD_FS_IMAGE, params, {
+      deadlineMs: IMAGE_DEADLINE_MS,
+      signal: exec.signal,
+      onEvent: (event) => {
+        stream.accept(event)
+      },
+      ...(exec.agent === undefined ? {} : { agent: String(exec.agent.id) }),
+    })
+  } catch (error) {
+    // The node's own code, structured body, and cause survive the re-raise: the
+    // discriminator in `data.reason`/`data.detail` is what tells the model which
+    // repair applies, and collapsing it into a bare message would lose it.
+    if (isSigilError(error)) {
+      throw new SigilError(error.code, `${node.name}: ${error.message}`, {
+        cause: error,
+        ...(error.data === undefined ? {} : { data: error.data }),
+      })
+    }
+    throw error
+  }
+  const read = imageResult(answer, stream, declared, node.name, limit)
+  if (declared === undefined) assertDeploymentAccepts(store, read.mediaType, read.path)
 
-      const saved = await store
-        .saveImage({ data: read.data, mediaType: read.mediaType, name: basename(read.path) })
-        .catch((error: unknown) =>
-          saveFailure(error, read.path, declared, extension, read.mediaType),
-        )
-      // Only a stored image is an authoritative observation of the file: a
-      // refusal above stored nothing and observed nothing.
-      deps.ctx.emit(
-        'fs/observed',
-        remoteTarget(node, parsed.target),
-        { kind: 'present', version: FsVersion(read.version) },
-        exec,
-      )
-      return {
-        path: read.path,
-        image: {
-          attachmentId: saved.attachmentId,
-          mediaType: saved.mediaType,
-          bytes: saved.bytes,
-          width: saved.width,
-          height: saved.height,
-          ...(saved.name === undefined ? {} : { name: saved.name }),
-          ...(saved.originalDimensions === undefined
-            ? {}
-            : { originalDimensions: { ...saved.originalDimensions } }),
-        },
-      }
+  const saved = await store
+    .saveImage({ data: read.data, mediaType: read.mediaType, name: basename(read.path) })
+    .catch((error: unknown) => saveFailure(error, read.path, declared, extension, read.mediaType))
+  // Only a stored image is an authoritative observation of the file: a refusal
+  // above stored nothing and observed nothing.
+  deps.ctx.emit(
+    'fs/observed',
+    remoteTarget(node, plan),
+    { kind: 'present', version: FsVersion(read.version) },
+    exec,
+  )
+  return {
+    path: read.path,
+    image: {
+      attachmentId: saved.attachmentId,
+      mediaType: saved.mediaType,
+      bytes: saved.bytes,
+      width: saved.width,
+      height: saved.height,
+      ...(saved.name === undefined ? {} : { name: saved.name }),
+      ...(saved.originalDimensions === undefined
+        ? {}
+        : { originalDimensions: { ...saved.originalDimensions } }),
     },
-    presentCall(args) {
-      // The same pending card the native image read builds: a read of one path.
-      return {
-        card: 'generic',
-        title: `Read image ${args.file_path}`,
-        kind: 'read',
-        locations: [{ path: args.file_path }],
-      }
+  }
+}
+
+/**
+ * Render one stored image as the native image envelope plus its attachment block.
+ * @param value - the stored image value.
+ * @returns the text envelope followed by the image content block.
+ */
+export function renderImage(value: ImageReadValue): ContentBlock[] {
+  return [
+    { type: 'text', text: formatImageReadOutput(value.path, value.image) },
+    { type: 'image', attachment: imageRef(value.image) },
+  ]
+}
+
+/**
+ * Presentation metadata for one stored image.
+ * @param value - the stored image value.
+ * @returns the path the card displays.
+ */
+export function imagePresentationMeta(value: ImageReadValue): JsonValue {
+  return { path: value.path }
+}
+
+/**
+ * Validate a replayed image value without throwing.
+ * @param raw - the value handed to a renderer.
+ * @returns the image value, or undefined when it is not one this adapter produced.
+ */
+export function narrowImage(raw: JsonValue): ImageReadValue | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined
+  const { path, image } = raw as Record<string, unknown>
+  if (typeof path !== 'string' || path.length === 0) return undefined
+  if (typeof image !== 'object' || image === null || Array.isArray(image)) return undefined
+  const record = image as Record<string, unknown>
+  const { attachmentId, mediaType, bytes, width, height, name, originalDimensions } = record
+  if (typeof attachmentId !== 'string' || attachmentId.length === 0) return undefined
+  if (typeof mediaType !== 'string' || declaredMediaTypeForWire(mediaType) === undefined) {
+    return undefined
+  }
+  if (typeof bytes !== 'number' || !Number.isSafeInteger(bytes) || bytes < 0) return undefined
+  if (typeof width !== 'number' || !Number.isSafeInteger(width) || width < 0) return undefined
+  if (typeof height !== 'number' || !Number.isSafeInteger(height) || height < 0) return undefined
+  if (name !== undefined && (typeof name !== 'string' || name.length === 0)) return undefined
+  let dimensions: { width: number; height: number } | undefined
+  if (originalDimensions !== undefined) {
+    if (
+      typeof originalDimensions !== 'object' ||
+      originalDimensions === null ||
+      Array.isArray(originalDimensions)
+    ) {
+      return undefined
+    }
+    const original = originalDimensions as Record<string, unknown>
+    const originalWidth = original.width
+    const originalHeight = original.height
+    if (
+      typeof originalWidth !== 'number' ||
+      !Number.isSafeInteger(originalWidth) ||
+      originalWidth < 0 ||
+      typeof originalHeight !== 'number' ||
+      !Number.isSafeInteger(originalHeight) ||
+      originalHeight < 0
+    ) {
+      return undefined
+    }
+    dimensions = { width: originalWidth, height: originalHeight }
+  }
+  return {
+    path,
+    image: {
+      attachmentId,
+      mediaType: declaredMediaTypeForWire(mediaType) as ImageMediaType,
+      bytes,
+      width,
+      height,
+      ...(name === undefined ? {} : { name }),
+      ...(dimensions === undefined ? {} : { originalDimensions: dimensions }),
     },
-  })
+  }
 }

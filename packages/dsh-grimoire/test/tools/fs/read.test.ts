@@ -138,7 +138,6 @@ describe('remote read routing', () => {
       'job_output',
       'lsp',
       'read',
-      'read_image',
       'shell',
       'write',
     ])

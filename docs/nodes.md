@@ -107,7 +107,7 @@ The registry is also a readable resource, so `read` can return the same records 
 
 - `meta` and `status` differ: `meta` is a snapshot, `status` is a round trip.
 - `shells` reports the shell families the node serves, each with an `available` flag and, when configured, the executable it would run. `os` decides which family `shell` uses when you omit its `shell` argument: `windows` → `pwsh`, every other OS → `bash`. Naming a family that is not available fails with `shell_unavailable`, which lists what the node does serve.
-- `capabilities` tells you which method families the node serves. Treat a missing capability as "do not call it". `job` gates `shell.start` and `job_*`; `image` gates `read_image` / `fs.image`; a node without them still serves text `fs` and foreground shell calls.
+- `capabilities` tells you which method families the node serves. Treat a missing capability as "do not call it". `job` gates `shell.start` and `job_*`; `image` gates `read ...:img` / `fs.image`; a node without them still serves text `fs` and foreground shell calls.
 - `description_summary` is the node's own note about what the machine is for. It guides your choice between nodes and never grants anything; read the full text when the summary is not enough.
 
 ## Common errors
@@ -125,4 +125,4 @@ A name that was renamed in dsh configuration is simply gone: the old name answer
 
 - Name globs must be legal names plus `*` and `?`; `.` and `..` are not globs.
 - `res://node` and `res://node/<name>/meta` are the only listing shapes. Below a node, `<name>/status` is a ping and `<name>/description` is a read-only text resource; no other path exists.
-- Every operation that executes on a node (remote filesystem `read`, `read_image`, `write`, `edit`, `shell`, `job_*`, `glob`, `grep`, `lsp`, workspace actions, `res search`) requires that node to be `online`. Registry reads do not execute on a node and work while every node is offline: embedded `res://docs` pages and `res://node/<name>/description`.
+- Every operation that executes on a node (remote filesystem `read`, including `read ...:img`, `write`, `edit`, `shell`, `job_*`, `glob`, `grep`, `lsp`, workspace actions, `res search`) requires that node to be `online`. Registry reads do not execute on a node and work while every node is offline: embedded `res://docs` pages and `res://node/<name>/description`.

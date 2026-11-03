@@ -122,6 +122,6 @@ Background:
 - Background jobs live in the node process: they keep running when the dsh connection drops or restarts, and their `<alias>:<id>` handles still resolve, but they are lost when the node agent restarts. The node keeps at most 64 jobs and 1 MiB of output per job; a new job evicts the oldest finished one, and `overloaded` means every slot is still running.
 - Jobs are visible to every Agent on that node. There are no completion notifications: poll `job_output` or `job_list` when you need the result.
 - `working_directory` is permanently excluded, not temporarily unavailable: nothing stores a cwd between calls, so every call carries its own `workdir`. The host `bash` and `pwsh` built-ins are excluded for the same reason — they cannot be given a remote target. `res://docs/index` separates permanent exclusions from temporary ones.
-- Output is text. Binary output arrives mangled; write it to a file and use `read` if you need text, or `read_image` for a supported image (`res://docs/files`).
+- Output is text. Binary output arrives mangled; write it to a file and use `read` if you need text, or `read ...:img` for a supported image (`res://docs/files`).
 - `timeout_ms` bounds a foreground command only. Cancelling a foreground tool call aborts it too; cancelling the `shell.start` call does not kill the background job.
 - Nothing runs locally, including when every node is offline: the call fails instead.

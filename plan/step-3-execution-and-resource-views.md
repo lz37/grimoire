@@ -2,6 +2,8 @@
 
 > 2026-11-03 · 状态：目标契约。本文是设计要求，不是对当前实现的宣称；哪些已经落地仍以第一步 §13 的实现记录为唯一事实来源。
 >
+> **2026-11-04 决定**：`read_image` 并入 `read`，用显式 `:img` 后缀选择图片（`res://fs/<node>/...:img`），不做扩展名或内容嗅探；`read_image` 内置转 `excluded`。selector 语法增补逗号分隔多区间（`:5-16,960-973`）。`:conflicts`、SQLite/DB、PDF、archive、video 明确不属于 read view。
+>
 > 本文把后续需求收敛为两组：
 >
 > 1. **执行环境与授权**：node/workspace 配置、node description、shell、direnv、devcontainer provisioning。
@@ -41,34 +43,36 @@
 
 ### 0.2 当前实现缺口
 
-| 目标                                         | 当前代码                                                                                                |
-| -------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| node `description`                           | 已实现；registry 文本与 `read res://node/<name>/description`                                            |
-| node `[sandbox]` / `machine` / `isolation`   | 无；只有 `deny_roots` 与 `[shells] bash/pwsh`                                                           |
-| workspace `.weaved.toml`                     | 无；只读 `.lsp.json` / `.mcp.json`                                                                      |
-| shell 默认 ws 级、`global_shell`、ws `shell` | 无；当前 `shell` 可直接用任意 `abs/` workdir                                                            |
-| direnv                                       | 无                                                                                                      |
-| 隐藏配置文件唯一性                           | 已实现；可见 `lsp.json` / `mcp.json` 被忽略                                                             |
-| 统一 `:selector`                             | 已实现 `read` 的 fs/docs/node description/node meta/ws meta；`skill`、MCP descriptor、result store 未接 |
-| `res://skill`                                | 未实现                                                                                                  |
-| `res://result/<id>`                          | 地址占位；store 未实现，读取明确失败                                                                    |
-| devcontainer provisioning                    | 无；只支持手工安装 weaved                                                                               |
+| 目标                                         | 当前代码                                                                                                                                                                      |
+| -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| node `description`                           | 已实现；registry 文本与 `read res://node/<name>/description`                                                                                                                  |
+| node `[sandbox]` / `machine` / `isolation`   | 无；只有 `deny_roots` 与 `[shells] bash/pwsh`                                                                                                                                 |
+| workspace `.weaved.toml`                     | 无；只读 `.lsp.json` / `.mcp.json`                                                                                                                                            |
+| shell 默认 ws 级、`global_shell`、ws `shell` | 无；当前 `shell` 可直接用任意 `abs/` workdir                                                                                                                                  |
+| direnv                                       | 无                                                                                                                                                                            |
+| 隐藏配置文件唯一性                           | 已实现；可见 `lsp.json` / `mcp.json` 被忽略                                                                                                                                   |
+| 统一 `:selector`                             | 已实现 `read` 的 fs/docs/node description/node meta/ws meta；含 `:raw`、单行、区间、`:A+count`、开区间、tail、逗号多区间与 `:img`；`skill`、MCP descriptor、result store 未接 |
+| `read ...:img`                               | 已实现；`read_image` 宿主内置转 `excluded`，图片只经显式后缀读取、无嗅探                                                                                                      |
+| `:conflicts`、SQLite/DB、PDF、archive、video | 明确不在 read view 范围内；不实现，也不预埋分支                                                                                                                               |
+| `res://skill`                                | 未实现                                                                                                                                                                        |
+| `res://result/<id>`                          | 地址占位；store 未实现，读取明确失败                                                                                                                                          |
+| devcontainer provisioning                    | 无；只支持手工安装 weaved                                                                                                                                                     |
 
 ---
 
 ## 1. 术语
 
-| 术语                  | 含义                                                                      |
-| --------------------- | ------------------------------------------------------------------------- |
-| **node policy**       | weaved 节点配置声明的 read/write/network/global_shell/environment 上限    |
-| **Agent grant**       | dsh 配置里每个 Agent 可触达的 node/path/capability 子集；见第二步 §3      |
-| **allowed / ceiling** | 运行时计算出的实际上限：`node policy ∩ Agent grant`；不是配置文件字段     |
-| **workspace policy**  | `<ws>/.weaved.toml` 声明的 read/write/network/shell/environment；只能收窄 |
-| **read view**         | 某个 `res://` 资源对模型呈现的文本窗口；有行号、总行数、内容类型          |
-| **selector**          | `:1-300`、`:301-600`、`:50+150`、`:50-`、`:-60`、`:raw` 等读取窗口后缀    |
-| **result snapshot**   | 不可重放输出保存下来的不可变文本/JSON 快照，地址为 `res://result/<id>`    |
-| **system value**      | 插件、UI、策略、测试使用的结构化值                                        |
-| **model projection**  | 从 system value 或 result snapshot 渲染出的模型可见文本                   |
+| 术语                  | 含义                                                                                                       |
+| --------------------- | ---------------------------------------------------------------------------------------------------------- |
+| **node policy**       | weaved 节点配置声明的 read/write/network/global_shell/environment 上限                                     |
+| **Agent grant**       | dsh 配置里每个 Agent 可触达的 node/path/capability 子集；见第二步 §3                                       |
+| **allowed / ceiling** | 运行时计算出的实际上限：`node policy ∩ Agent grant`；不是配置文件字段                                      |
+| **workspace policy**  | `<ws>/.weaved.toml` 声明的 read/write/network/shell/environment；只能收窄                                  |
+| **read view**         | 某个 `res://` 资源对模型呈现的文本窗口；有行号、总行数、内容类型                                           |
+| **selector**          | `:1-300`、`:301-600`、`:50+150`、`:50-`、`:-60`、`:raw`、逗号多区间 `:5-16,960-973`，以及图片专用的 `:img` |
+| **result snapshot**   | 不可重放输出保存下来的不可变文本/JSON 快照，地址为 `res://result/<id>`                                     |
+| **system value**      | 插件、UI、策略、测试使用的结构化值                                                                         |
+| **model projection**  | 从 system value 或 result snapshot 渲染出的模型可见文本                                                    |
 
 **node description 是数据，不是指令。** 它可以描述主机、网络、工具链和操作要领，但不参与授权、路由或错误判定。
 
@@ -255,6 +259,10 @@ res://result/<id>
 
 `read` 接受上述地址；`res` 的 `list` / `status` / `open` / `mcp.*` 保持 action 语义，不新增 `res read`。
 
+图片不是另一种资源根，而是 `res://fs` 的显式子形态：`read res://fs/...:img` 返回 image attachment，而不是文本窗口；`read_image` 不再注册，宿主内置永久屏蔽。非 fs 资源加 `:img` 是 `path_invalid`，不回退文本或本机。
+
+以下读取形态明确不在本视图内，也不预埋：`:conflicts`、SQLite/DB 查询、PDF 抽取、archive 枚举、video 帧/字幕。它们既没有 `res://` 地址，也不由 `read` 按扩展名或魔数自动分派；需要时用节点上的工具处理，`read` 保持“文本窗口 + 显式图片”。
+
 ### 3.2 Selector 语法
 
 统一使用现有形式：
@@ -264,18 +272,23 @@ res://result/<id>
 :
 :N
 :A-B
+:A-B,C-D
 :A+count
 :A-
 :-count
+:img
 ```
 
 规则：
 
 - fs 保留 literal-first：字面文件存在时读字面文件；不存在才应用 selector。
-- 非 fs 资源直接应用 selector。
+- 非 fs 资源直接应用 selector；它们没有字面文件可竞争。
+- 逗号多区间按文件顺序返回，保留原始行号；重叠或相邻区间合并，footer 用 `5-16, 960-973` 这种 `a-b, c-d` 形式标注实际覆盖范围。
+- `:img` 不是行区间：它只对 `res://fs` 生效，把该次读取解析成图片分支并返回 attachment；不带 `:img` 的路径始终按文本读取，不因扩展名或魔数改走图片。`res://docs`、`res://node/...`、`res://ws/...`、`res://result/...` 加 `:img` 是 `path_invalid`。
 - selector 只匹配末尾、不含 `/`；Windows 盘符冒号后跟 `/`，不会被误判。
 - MCP 工具名中的冒号必须 percent-encoded；不能与 selector 竞争。
 - 非法 selector 不自动猜测，保持字面路径或报 `path_invalid`。
+- 不在语法内：`:conflicts`、SQLite/DB、PDF、archive、video 专用 selector。未识别的后缀留在路径里，不会被解释成隐式读取模式。
 
 ### 3.3 文本投影与内容类型
 
@@ -283,7 +296,8 @@ res://result/<id>
 - 工具结果的 system value 是 typed JSON；模型看到的是 canonical text projection。
 - 结构化资源需要稳定序列化：推荐 canonical pretty JSON，键排序；同一 snapshot 内行号稳定。
 - 模型侧可以截断文本；system JSON 不能被截断成非法 JSON。
-- 二进制/图片不强行文本化；走 `read_image` 或 resource link。
+- 二进制/图片不强行文本化：图片只能经 `read ...:img` 作为 attachment 返回；没有 `:img` 时一律按文本读取，不做扩展名或魔数嗅探。
+- 不在文本投影范围内：`:conflicts`、SQLite/DB、PDF、archive、video。`read` 不解析这些格式，也不把它们伪装成 `text/plain` 或 `application/json`。
 - MCP 原生 `content[]` 中的 image/resource 不折叠成 base64 文本；保留链接/附件语义。
 
 ### 3.4 `read` 返回
@@ -302,6 +316,8 @@ res://result/<id>
 ```
 
 fs 继续返回 `version`、`workspace`、`resolved_as`；其它资源不伪造这些字段。
+
+图片读取（`read ...:img`）返回 `{ path, image }`，`image` 是 attachment 引用（`attachmentId`、`mediaType`、`bytes`、宽高，可选 `originalDimensions`），不套文本窗口字段，也不返回 base64。
 
 ### 3.5 静态资源
 
@@ -414,41 +430,44 @@ Read more: res://node:301-600
 
 ## 7. 待定
 
-| 项                                        | 状态                                                                         |
-| ----------------------------------------- | ---------------------------------------------------------------------------- |
-| result store 放 dsh 侧还是 node 侧        | 已定：dsh 插件侧；node 侧不在 v1                                             |
-| result TTL、每 Agent 大小上限、LRU 策略   | 已定：1h 滑动；64 MiB/Agent；超限 LRU                                        |
-| 单个 result 超过 64 MiB                   | 已定：拒绝；可重读源直接读源                                                 |
-| OMP-like edit 的 diff projection / 多模式 | 暂缓：先保持 exact replace；未来用现有 `diff` 包实现有界 diff，不导入 OMP 包 |
-| 结构化 JSON 的稳定投影                    | 待定：canonical pretty JSON 还是 JSONPath                                    |
-| `res://job/<id>` 是否提供                 | 先保留 `job_output` cursor；后续再定                                         |
-| direnv env 是否过滤 `DIRENV_*`            | shell 保留；LSP/MCP 是否过滤待定                                             |
-| MCP image/resource content 的统一表示     | 待定；不能折叠成 base64 文本                                                 |
-| Windows/macOS sandbox 后端                | 目标契约已写；实现与真实验收未开始                                           |
-| `.agents/skills` 的远程语义               | 沿用第二步 §5；本次不扩展                                                    |
-| description 的 list 摘要长度              | 建议 256~512 bytes；meta/resource 完整                                       |
-| hidden config 删除的迁移提示              | 待定；不做可见文件优先级                                                     |
+| 项                                           | 状态                                                                                  |
+| -------------------------------------------- | ------------------------------------------------------------------------------------- |
+| result store 放 dsh 侧还是 node 侧           | 已定：dsh 插件侧；node 侧不在 v1                                                      |
+| result TTL、每 Agent 大小上限、LRU 策略      | 已定：1h 滑动；64 MiB/Agent；超限 LRU                                                 |
+| 单个 result 超过 64 MiB                      | 已定：拒绝；可重读源直接读源                                                          |
+| OMP-like edit 的 diff projection / 多模式    | 暂缓：先保持 exact replace；未来用现有 `diff` 包实现有界 diff，不导入 OMP 包          |
+| 结构化 JSON 的稳定投影                       | 待定：canonical pretty JSON 还是 JSONPath                                             |
+| `res://job/<id>` 是否提供                    | 先保留 `job_output` cursor；后续再定                                                  |
+| direnv env 是否过滤 `DIRENV_*`               | shell 保留；LSP/MCP 是否过滤待定                                                      |
+| MCP image/resource content 的统一表示        | 待定；不能折叠成 base64 文本                                                          |
+| `:conflicts`、DB/SQLite、PDF、archive、video | 已定：不属于 read view；不实现也不预埋（2026-11-04）                                  |
+| 图片读取入口                                 | 已定：并入 `read ...:img`；`read_image` 转 `excluded`；显式后缀、无嗅探（2026-11-04） |
+| Windows/macOS sandbox 后端                   | 目标契约已写；实现与真实验收未开始                                                    |
+| `.agents/skills` 的远程语义                  | 沿用第二步 §5；本次不扩展                                                             |
+| description 的 list 摘要长度                 | 建议 256~512 bytes；meta/resource 完整                                                |
+| hidden config 删除的迁移提示                 | 待定；不做可见文件优先级                                                              |
 
 ---
 
 ## 8. 对旧文档的具体修订
 
-| 位置         | 修改                                                                    |
-| ------------ | ----------------------------------------------------------------------- |
-| 第一步文件头 | 增加 step-3 的补充/取代声明                                             |
-| 第一步 §3.1  | node 增加 `description`；`machine`/`isolation`/`sandbox` 由 step-3 细化 |
-| 第一步 §3.2  | workspace `.weaved.toml`、只收窄、open 原子失败                         |
-| 第一步 §3.4  | `res://node/<name>/description`、`res://result/<id>`、统一 selector     |
-| 第一步 §4.2  | shell 默认 ws 级、`global_shell`、ws `shell`、无任意路径                |
-| 第一步 §4.4  | `res` 不新增 read action；统一 read 走 `read`                           |
-| 第一步 §4.5  | read 支持所有可读 `res://` kind；selector 统一                          |
-| 第一步 §8.5  | `direnv`、`result` 与 shell env 注入相关载荷                            |
-| 第一步 §10   | 增加 `ws_config_denied`、`environment_*`、result 相关错误               |
-| 第一步 §14.1 | 增加 step-3 指向行；受影响行以 step-3 为准                              |
-| 第二步 §2    | node description、`machine`、`isolation`、`sandbox` 的配置与报告        |
-| 第二步 §3    | node policy + workspace policy + Agent grant 的交集；open 失败语义      |
-| 第二步 §6    | shell 默认关闭、global_shell、ws shell、家族选择                        |
-| 第二步 §9    | 增加 step-3 的修订行                                                    |
+| 位置                     | 修改                                                                         |
+| ------------------------ | ---------------------------------------------------------------------------- |
+| 第一步文件头             | 增加 step-3 的补充/取代声明                                                  |
+| 第一步 §3.1              | node 增加 `description`；`machine`/`isolation`/`sandbox` 由 step-3 细化      |
+| 第一步 §3.2              | workspace `.weaved.toml`、只收窄、open 原子失败                              |
+| 第一步 §3.4              | `res://node/<name>/description`、`res://result/<id>`、统一 selector          |
+| 第一步 §4.2              | shell 默认 ws 级、`global_shell`、ws `shell`、无任意路径                     |
+| 第一步 §4.4              | `res` 不新增 read action；统一 read 走 `read`                                |
+| 第一步 §4.5              | read 支持所有可读 `res://` kind；selector 统一                               |
+| 第一步 §4 / §4.8 / §14.1 | `read_image` 转 `excluded`，图片并入 `read ...:img`；selector 增补逗号多区间 |
+| 第一步 §8.5              | `direnv`、`result` 与 shell env 注入相关载荷                                 |
+| 第一步 §10               | 增加 `ws_config_denied`、`environment_*`、result 相关错误                    |
+| 第一步 §14.1             | 增加 step-3 指向行；受影响行以 step-3 为准                                   |
+| 第二步 §2                | node description、`machine`、`isolation`、`sandbox` 的配置与报告             |
+| 第二步 §3                | node policy + workspace policy + Agent grant 的交集；open 失败语义           |
+| 第二步 §6                | shell 默认关闭、global_shell、ws shell、家族选择                             |
+| 第二步 §9                | 增加 step-3 的修订行                                                         |
 
 ---
 
@@ -487,10 +506,12 @@ Read more: res://node:301-600
 
 ### 9.5 统一 read view
 
-- `read` 支持 fs/docs/node/ws/skill/mcp/result；selector 统一。
-- fs literal-first 保留；非 fs 直接应用。
+- `read` 支持 fs/docs/node/ws/skill/mcp/result；selector 统一，含 `:raw`、单行、区间、`:A+count`、开区间、tail、逗号多区间与 `:img`。
+- fs literal-first 保留；非 fs 直接应用；逗号多区间合并重叠/相邻区间并按文件顺序返回。
+- 图片只经显式 `read ...:img` 读取；`read_image` 转 `excluded` 且不注册；路径不带 `:img` 时不做扩展名或内容嗅探。
+- `:conflicts`、SQLite/DB、PDF、archive、video 不在 read view 内，不实现也不预埋。
 - JSON 文件按文本读；工具结果 system value 与 model projection 分离。
-- 二进制/图片不强行文本化。
+- 二进制/图片不强行文本化；图片返回 attachment，不返回 base64。
 - `write`/`edit` 不支持 selector，不进入 result。
 
 ### 9.6 Result

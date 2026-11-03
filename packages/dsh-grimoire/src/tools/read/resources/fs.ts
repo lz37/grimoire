@@ -43,12 +43,21 @@ import {
   formatWorkspacePath,
   isWorkspaceName,
 } from 'sigil'
+import {
+  imagePresentationMeta,
+  narrowImage,
+  readFsImage,
+  renderImage,
+} from '#src/tools/read/resources/image'
 import type {
   FsReadPlan,
   FsReadValue,
+  FsResourcePlan,
+  ImageReadValue,
   ReadContext,
   ReadLine,
   ReadResource,
+  ReadResultValue,
   ReadTarget,
 } from '#src/tools/read/types'
 import { capWindow, narrowWindow } from '#src/tools/read/window'
@@ -60,20 +69,19 @@ export const READ_DEADLINE_MS = 30_000
  * Resolve one `res://fs` address into its plan.
  *
  * The dispatcher splits the selector off before routing, so `target.base` is the
- * plain resource and `target.selector` is the recognized suffix. The parser also
- * splits a suffix of its own, but on a base that no longer carries one it yields
- * none; the caller's split is the one that counts.
+ * plain resource and `target.selector` is the recognized suffix. `:img` is the
+ * only selector that changes the result kind; every other selector stays the
+ * node's literal-first fallback.
  *
  * @param target - the address after the shared selector split and window validation.
  * @returns the filesystem plan.
  * @throws HarnessError `path_invalid` when the address is not a `res://fs` path.
  */
-function parse(target: ReadTarget): FsReadPlan {
+function parse(target: ReadTarget): FsResourcePlan {
   const parsed = parseFsReadPath(target.base)
   if (!parsed.ok) fail('path_invalid', `read ${parsed.detail}`)
-  return {
-    kind: 'fs',
-    uri: target.uri,
+  const base = {
+    uri: target.base,
     node: parsed.target.node,
     workspace: parsed.target.workspace,
     path: parsed.target.path,
@@ -81,6 +89,8 @@ function parse(target: ReadTarget): FsReadPlan {
     offset: target.offset,
     limit: target.limit,
   }
+  if (target.selector === ':img') return { kind: 'fs-image', ...base }
+  return { kind: 'fs', ...base, uri: target.uri }
 }
 
 /**
@@ -157,7 +167,7 @@ function readResult(raw: unknown, node: string): FsReadValue {
  * @returns the node's window after this side's caps.
  * @throws HarnessError for an unknown node, a wire failure, or a malformed answer.
  */
-async function read(plan: FsReadPlan, { deps, exec }: ReadContext): Promise<FsReadValue> {
+async function readText(plan: FsReadPlan, { deps, exec }: ReadContext): Promise<FsReadValue> {
   const node = resolveRemoteNode(deps, plan.node)
   // Identity is the form plus the literal path, never the selector: a selector
   // is a second candidate for the node, not a second file, and a
@@ -250,12 +260,65 @@ function workspaceAddress(plan: FsReadPlan, workspace: string): string {
   return formatWorkspacePath({ node: plan.node, name: workspace })
 }
 
-/** The filesystem adapter: the only readable resource that observes a node file. */
-export const fsReadResource: ReadResource<FsReadPlan> = {
+/** The reader for each filesystem plan kind. */
+const READERS: {
+  readonly [Kind in FsResourcePlan['kind']]: (
+    plan: Extract<FsResourcePlan, { readonly kind: Kind }>,
+    context: ReadContext,
+  ) => ReadResultValue | Promise<ReadResultValue>
+} = {
+  fs: readText,
+  'fs-image': readFsImage,
+}
+
+/** The replay validator for each filesystem plan kind. */
+const NARROWERS: {
+  readonly [Kind in FsResourcePlan['kind']]: (
+    raw: JsonValue,
+    plan: Extract<FsResourcePlan, { readonly kind: Kind }>,
+  ) => FsReadValue | ImageReadValue | undefined
+} = {
+  fs: (raw) => narrow(raw),
+  'fs-image': (raw) => narrowImage(raw),
+}
+
+/**
+ * Read one filesystem resource through the handler its explicit mode selected.
+ * @param plan - text or image plan.
+ * @param context - registry/link owner and running call.
+ * @returns the text or image value.
+ */
+function readResource(
+  plan: FsResourcePlan,
+  context: ReadContext,
+): ReadResultValue | Promise<ReadResultValue> {
+  const reader = READERS[plan.kind] as (
+    plan: FsResourcePlan,
+    context: ReadContext,
+  ) => ReadResultValue | Promise<ReadResultValue>
+  return reader(plan, context)
+}
+
+/** Validate one replayed filesystem value without inventing a result kind. */
+function narrowResource(raw: JsonValue, plan: FsResourcePlan): ReadResultValue | undefined {
+  const narrowValue = NARROWERS[plan.kind] as (
+    raw: JsonValue,
+    plan: FsResourcePlan,
+  ) => ReadResultValue | undefined
+  return narrowValue(raw, plan)
+}
+
+/** The filesystem adapter: text and explicit `:img` images under one root. */
+export const fsReadResource: ReadResource<FsResourcePlan> = {
   root: RES_FS_ROOT,
   parse,
-  read,
-  narrow,
-  note,
-  workspaceAddress,
+  read: readResource,
+  narrow: narrowResource,
+  note: (plan, value) => (plan.kind === 'fs' && 'version' in value ? note(plan, value) : ''),
+  workspaceAddress: (plan, workspace) =>
+    plan.kind === 'fs' ? workspaceAddress(plan, workspace) : undefined,
+  render: (plan, value) =>
+    plan.kind === 'fs-image' && 'image' in value ? renderImage(value) : undefined,
+  presentationMeta: (plan, value) =>
+    plan.kind === 'fs-image' && 'image' in value ? imagePresentationMeta(value) : undefined,
 }

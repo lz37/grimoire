@@ -1,13 +1,14 @@
 /**
- * `read_image` through the plugin's real wiring.
+ * The remote image read through the plugin's real wiring.
  *
  * Everything here is composed the way a deployment composes it: the tool is
  * registered into an agent scope by the installer, the node is a real protocol
  * peer on a real socket, the attachment store and the model route are services
  * the plugin looks up (not imports), and `fs/observed` reaches a listener on the
  * host's event plane. That is what proves the seam the unit tests stub out: an
- * agent that was never given the local image tool still reads images from its
- * node, and the stored result is reported exactly like a remote text read.
+ * agent that was never given a local image tool still reads images from its node
+ * through `read ...:img`, the inherited `read_image` stays masked, and the
+ * stored result is reported exactly like a remote text read.
  */
 import { afterEach, describe, expect, it } from 'vitest'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
@@ -67,13 +68,21 @@ afterEach(async () => {
   for (const node of nodes.splice(0)) node.close()
 })
 
-describe('read_image installation', () => {
-  it('replaces the inherited image tool, streams from the node, and observes the file', async () => {
-    const local: ToolDefinition = {
+describe('read ...:img installation', () => {
+  it('replaces the inherited read, masks read_image, streams from the node, and observes the file', async () => {
+    const localRead: ToolDefinition = {
+      name: 'read',
+      description: 'local text read',
+    } as ToolDefinition
+    const localImage: ToolDefinition = {
       name: 'read_image',
       description: 'local image tool',
     } as ToolDefinition
-    const host = await startPlugin({ trusted: TRUSTED, tools: [local], services: imageServices() })
+    const host = await startPlugin({
+      trusted: TRUSTED,
+      tools: [localRead, localImage],
+      services: imageServices(),
+    })
     hosts.push(host)
     const observed: Array<{ target: unknown; observation: unknown }> = []
     host.events.on('fs/observed', (target, observation) => {
@@ -111,12 +120,18 @@ describe('read_image installation', () => {
     await node.welcome
 
     const agent = host.createAgent('agent-1')
-    const tool = host.tool(agent.id, 'read_image')
-    if (tool === undefined) throw new Error('the agent scope has no read_image tool')
-    expect(tool).not.toBe(local)
+    const tool = host.tool(agent.id, 'read')
+    if (tool === undefined) throw new Error('the agent scope has no read tool')
+    // The inherited `read` is replaced; the inherited image tool is masked, so the
+    // merged selector is the only way an image reaches this agent.
+    expect(tool).not.toBe(localRead)
+    expect(host.tool(agent.id, 'read_image')).toBeUndefined()
     expect(host.tool(agent.id, 'shell')).toBeDefined()
 
-    const value = await tool.execute({ file_path: 'res://fs/alpha/abs/home/zero/shot.png' }, EXEC)
+    const value = await tool.execute(
+      { file_path: 'res://fs/alpha/abs/home/zero/shot.png:img' },
+      EXEC,
+    )
 
     expect(node.requests).toHaveLength(1)
     expect(node.requests[0]?.method).toBe('fs.image')
