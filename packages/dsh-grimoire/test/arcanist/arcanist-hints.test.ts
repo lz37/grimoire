@@ -28,6 +28,10 @@ const nodes: FakeNode[] = []
 
 const TRUSTED = [{ name: 'alpha', key: keys.publicKey }]
 const ROOT = '/home/zero/proj'
+/** The only configuration path a hint reads, as the node spells it. */
+const CONFIG_PATH = `${ROOT}/.lsp.json`
+/** A visible configuration file the node does not read at all. */
+const VISIBLE_PATH = `${ROOT}/lsp.json`
 
 function execFor(agent: FakeAgent): ToolRunContext {
   return {
@@ -89,18 +93,8 @@ function jsonBlocks(text: string): string[] {
   return [...text.matchAll(/```json\n([\s\S]*?)\n```/g)].map((match) => match[1] ?? '')
 }
 
-/**
- * Serve one configuration file through `fs.stat`/`fs.read`, or report the path as
- * missing when `config` is undefined.
- */
-function configReply(
-  request: Request,
-  config: string | undefined,
-  name = '.lsp.json',
-): WeavedToSigil | undefined {
-  if (request.method !== 'fs.stat' && request.method !== 'fs.read') return undefined
-  const path = pathOf(request)
-  if (config === undefined || path !== `${ROOT}/${name}`) return missing(request)
+/** One configuration file's `fs.stat`/`fs.read` answer, at an exact path. */
+function fileReply(request: Request, path: string, config: string): WeavedToSigil {
   if (request.method === 'fs.stat') {
     return ok(request, { path, kind: 'file', size: Buffer.byteLength(config), version: 'v1' })
   }
@@ -113,6 +107,17 @@ function configReply(
     version: 'v1',
     resolved_as: 'literal',
   })
+}
+
+/**
+ * Serve `.lsp.json` through `fs.stat`/`fs.read`, or report every configuration
+ * path as missing when `config` is undefined.
+ */
+function configReply(request: Request, config: string | undefined): WeavedToSigil | undefined {
+  if (request.method !== 'fs.stat' && request.method !== 'fs.read') return undefined
+  const path = pathOf(request)
+  if (config === undefined || path !== CONFIG_PATH) return missing(request)
+  return fileReply(request, path, config)
 }
 
 /** Connect one node and send whatever `reply` returns for each request. */
@@ -427,6 +432,30 @@ describe('LSP configuration hints', () => {
     expect(JSON.parse(block)).toMatchObject({
       servers: { 'rust-analyzer': { command: 'rust-analyzer' } },
     })
+  })
+
+  it('reads only .lsp.json and treats a visible lsp.json as absent', async () => {
+    const { host, agent, res } = await serve()
+    const visible = '{"servers":{"rust-analyzer":{"command":"rust-analyzer"}}}'
+    const node = serveNode(host, (request) => {
+      if (request.method === 'workspace.open') return ok(request, workspace())
+      if (request.method === 'search.glob') return ok(request, glob(['Cargo.toml']))
+      if (pathOf(request) === VISIBLE_PATH) return fileReply(request, VISIBLE_PATH, visible)
+      return configReply(request, undefined)
+    })
+    await node.welcome
+
+    await res.execute(openArgs(), execFor(agent))
+    await waitFor(() => agent.injected.length === 1)
+    // The visible file declares Rust, but it is not configuration: `.lsp.json`
+    // does not exist, so the hint is the whole document to create.
+    const text = textOf(agent.injected[0])
+    expect(text).toContain('has no `.lsp.json`')
+    expect(text).toContain('Create `res://ws/alpha/proj/.lsp.json`')
+    expect(text).toContain('"rust-analyzer"')
+    // The visible path is not even asked about.
+    const touched = node.requests.map(pathOf).filter((path) => path.length > 0)
+    expect(touched).not.toContain(VISIBLE_PATH)
   })
 
   it('adds a group that appeared after open, without repeating it', async () => {

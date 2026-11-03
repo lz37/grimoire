@@ -57,7 +57,7 @@ Registers an absolute directory as a workspace. The address is the root itself, 
 
 `name` is optional: without it the node derives one from the directory name. Supply it when two roots would collide or when you want a stable address.
 
-Opening reads the workspace's own `.lsp.json`/`.mcp.json`, and nothing more: it starts no language server and no MCP server, so services are reported as `stopped`. A workspace with no configuration file therefore lists no language servers — there is no built-in table. A later successful matching `write`/`edit` or explicit `lsp diagnostics` call can lazily start language servers; see `res://docs/lsp`. MCP servers start only through an explicit `mcp.start`; see the MCP section below.
+Opening reads the workspace's own `.lsp.json`/`.mcp.json`, and nothing more: the undotted `lsp.json` and `mcp.json` are never read, even when the dotted file is absent, so they cannot stand in for one. Opening starts no language server and no MCP server, so services are reported as `stopped`. A workspace with no configuration file therefore lists no language servers — there is no built-in table. A later successful matching `write`/`edit` or explicit `lsp diagnostics` call can lazily start language servers; see `res://docs/lsp`. MCP servers start only through an explicit `mcp.start`; see the MCP section below.
 
 The result repeats the descriptor plus a `start_hint` reminding you of exactly that. Deadline is 60 seconds; `open` canonicalizes the root on the node.
 
@@ -81,7 +81,7 @@ Use it after `open` or `reload` when you want the node's current answer rather t
 { "action": "reload", "path": "res://ws/alpha/web" }
 ```
 
-Re-reads `.lsp.json` and `.mcp.json` for that root. Nothing is merged in from elsewhere: the LSP entry list is exactly what the selected configuration file writes. A valid reload starts nothing immediately: it stops running language servers and MCP servers after parsing the new configuration. The next matching operation starts language servers lazily; MCP servers require an explicit `mcp.start`. An invalid reload keeps the old configuration and processes.
+Re-reads `.lsp.json` and `.mcp.json` for that root; the undotted `lsp.json` and `mcp.json` are ignored and never parsed. Nothing is merged in from elsewhere: the LSP entry list is exactly what `.lsp.json` writes. A valid reload starts nothing immediately: it stops running language servers and MCP servers after parsing the new configuration. The next matching operation starts language servers lazily; MCP servers require an explicit `mcp.start`. An invalid reload keeps the old configuration and processes.
 
 ## close
 
@@ -95,7 +95,7 @@ Removes the workspace from the node's registry and stops its language servers an
 
 ## MCP tools
 
-A workspace's `.mcp.json` (or `mcp.json`) declares `mcpServers` entries with a required `command`, optional string-array `args`, and optional string-valued `env` object. Commands run directly with the workspace root as cwd, never through a shell. `${VAR}` in an env value reads the node's environment; a missing variable fails that server's start. Command and args do not expand variables.
+A workspace's `.mcp.json` declares `mcpServers` entries with a required `command`, optional string-array `args`, and optional string-valued `env` object. Commands run directly with the workspace root as cwd, never through a shell. `${VAR}` in an env value reads the node's environment; a missing variable fails that server's start. Command and args do not expand variables.
 
 Opening never starts an MCP server. Start one or all configured servers explicitly:
 

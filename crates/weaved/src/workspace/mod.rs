@@ -588,54 +588,23 @@ struct ConfigFile {
 }
 
 impl ConfigFile {
-    /// The first existing file among `names`, or `None` when none exist.
-    fn find(root: &Path, names: &[&str], deny: &DenyRoots) -> Result<Option<Self>, ProtocolError> {
-        Self::find_inner(root, names, deny, false)
-    }
-
-    /// The only existing file among `names`; two spellings are ambiguous.
-    fn find_exclusive(
-        root: &Path,
-        names: &[&str],
-        deny: &DenyRoots,
-    ) -> Result<Option<Self>, ProtocolError> {
-        Self::find_inner(root, names, deny, true)
-    }
-
-    /// `deny_roots` is applied to every resolved candidate before it is read,
-    /// including a duplicate that makes the configuration invalid.
-    fn find_inner(
-        root: &Path,
-        names: &[&str],
-        deny: &DenyRoots,
-        reject_multiple: bool,
-    ) -> Result<Option<Self>, ProtocolError> {
-        let mut selected: Option<PathBuf> = None;
-        for name in names {
-            let candidate = root.join(name);
-            let canonical = match std::fs::canonicalize(&candidate) {
-                Ok(canonical) => canonical,
-                Err(error) if path::is_missing(&error) => continue,
-                Err(error) => return Err(unreadable(&candidate, &error)),
-            };
-            ensure_allowed(&canonical, deny)?;
-            if selected.is_some() {
-                return Err(invalid(
-                    &canonical,
-                    format!(
-                        "both {} exist; remove one before opening the workspace",
-                        names.join(" and ")
-                    ),
-                ));
-            }
-            selected = Some(canonical);
-            if !reject_multiple {
-                break;
-            }
-        }
-        let Some(canonical) = selected else {
-            return Ok(None);
+    /// The file `name` in `root`, or `None` when it does not exist.
+    ///
+    /// One name is the whole rule: a workspace has exactly one LSP file and one
+    /// MCP file, and nothing else in the directory is consulted, so a file this
+    /// node does not read cannot change what a workspace lists.
+    ///
+    /// `deny_roots` is applied to the resolved path before it is read, so a
+    /// configuration file that points into a denied root is refused rather than
+    /// silently ignored.
+    fn read(root: &Path, name: &str, deny: &DenyRoots) -> Result<Option<Self>, ProtocolError> {
+        let candidate = root.join(name);
+        let canonical = match std::fs::canonicalize(&candidate) {
+            Ok(canonical) => canonical,
+            Err(error) if path::is_missing(&error) => return Ok(None),
+            Err(error) => return Err(unreadable(&candidate, &error)),
         };
+        ensure_allowed(&canonical, deny)?;
         let bytes = std::fs::read(&canonical).map_err(|error| unreadable(&canonical, &error))?;
         let value = serde_json::from_slice(&bytes)
             .map_err(|error| invalid(&canonical, format!("not valid JSON: {error}")))?;
@@ -796,20 +765,43 @@ mod tests {
     }
 
     #[test]
-    fn the_hidden_lsp_configuration_name_wins_over_the_visible_one() {
-        let dir = project("ws-lsp-precedence", None, None);
-        std::fs::write(dir.join("lsp.json"), r#"{"servers":{"visible":{}}}"#).expect("write");
-        std::fs::write(dir.join(".lsp.json"), r#"{"servers":{"hidden":{}}}"#).expect("write");
+    fn a_visible_only_configuration_lists_no_servers() {
+        // Only `.lsp.json` and `.mcp.json` are read. A visible spelling is an
+        // ordinary project file, even when it is unusable JSON: it is never
+        // parsed, so it can neither add a server nor fail an open.
+        let dir = project("ws-visible-only", None, None);
+        std::fs::write(
+            dir.join("lsp.json"),
+            r#"{"servers":{"tsgo":{"command":"visible"}}}"#,
+        )
+        .expect("write visible lsp config");
+        std::fs::write(
+            dir.join("mcp.json"),
+            r#"{"mcpServers":{"visible":{"command":"fake"}}}"#,
+        )
+        .expect("write visible mcp config");
 
         let info = Registry::new()
             .open(&open(&dir), &DenyRoots::default())
             .expect("open");
-        assert_eq!(info.lsp[0].server, "hidden");
+        assert!(info.lsp.is_empty());
+        assert!(info.mcp.is_empty());
+
+        let broken = project("ws-visible-broken", None, None);
+        std::fs::write(broken.join("lsp.json"), "{not json").expect("write visible lsp config");
+        std::fs::write(broken.join("mcp.json"), "[1]").expect("write visible mcp config");
+        let info = Registry::new()
+            .open(&open(&broken), &DenyRoots::default())
+            .expect("an unread file cannot be invalid");
+        assert!(info.lsp.is_empty());
+        assert!(info.mcp.is_empty());
     }
 
     #[test]
-    fn duplicate_mcp_configuration_names_are_rejected_without_registering() {
-        let dir = project("ws-mcp-conflict", None, None);
+    fn the_hidden_configuration_is_used_when_both_names_exist() {
+        let dir = project("ws-dotted-wins", None, None);
+        std::fs::write(dir.join("lsp.json"), r#"{"servers":{"visible":{}}}"#).expect("write");
+        std::fs::write(dir.join(".lsp.json"), r#"{"servers":{"hidden":{}}}"#).expect("write");
         std::fs::write(
             dir.join("mcp.json"),
             r#"{"mcpServers":{"visible":{"command":"fake"}}}"#,
@@ -820,31 +812,12 @@ mod tests {
             r#"{"mcpServers":{"hidden":{"command":"fake"}}}"#,
         )
         .expect("write");
-        let registry = Registry::new();
-
-        let error = registry
-            .open(&open(&dir), &DenyRoots::default())
-            .expect_err("duplicate MCP config");
-        assert_eq!(error.code.as_str(), "upstream_error");
-        assert_eq!(error.reason(), Some(REASON_CONFIG_INVALID));
-        assert!(registry.list().workspaces.is_empty());
-    }
-
-    #[test]
-    fn the_visible_configuration_name_is_the_fallback() {
-        let dir = project("ws-fallback", None, None);
-        std::fs::write(dir.join("lsp.json"), r#"{"servers":{"tsgo":{}}}"#).expect("write");
-        std::fs::write(
-            dir.join("mcp.json"),
-            r#"{"mcpServers":{"filesystem":{"command":"fake"}}}"#,
-        )
-        .expect("write");
 
         let info = Registry::new()
             .open(&open(&dir), &DenyRoots::default())
             .expect("open");
-        assert_eq!(info.lsp[0].server, "tsgo");
-        assert_eq!(info.mcp[0].server, "filesystem");
+        assert_eq!(info.lsp[0].server, "hidden");
+        assert_eq!(info.mcp[0].server, "hidden");
     }
 
     #[test]

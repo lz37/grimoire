@@ -3,7 +3,7 @@
 //!
 //! The pieces:
 //!
-//! * [`config`] reads `.mcp.json` (or `mcp.json`) into typed stdio entries and
+//! * [`config`] reads `.mcp.json` into typed stdio entries and
 //!   refuses anything that cannot be one. Open, reload and listing still start
 //!   nothing.
 //! * [`manager`] owns the process-wide instances — one per (workspace

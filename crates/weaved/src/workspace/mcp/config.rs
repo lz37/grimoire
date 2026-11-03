@@ -1,8 +1,8 @@
 //! The workspace's MCP stdio configuration: which servers a project declares,
 //! and nothing about running them.
 //!
-//! Both spellings of the file being present is ambiguous rather than a
-//! precedence question, so this module refuses the pair instead of picking one.
+//! `.mcp.json` is the one file this module reads; no other spelling is
+//! consulted, so an unread file cannot change what a workspace lists.
 //! MCP configuration has no per-entry switch: an entry that is present but not
 //! started is still worth naming, and `stopped` says so.
 //!
@@ -26,8 +26,8 @@ use crate::workspace::{ConfigFile, invalid, servers};
 
 use crate::fs::path::DenyRoots;
 
-/// MCP configuration file names, most specific first.
-const MCP_CONFIG_FILES: [&str; 2] = [".mcp.json", "mcp.json"];
+/// The one file a workspace's MCP configuration lives in.
+const MCP_CONFIG_FILE: &str = ".mcp.json";
 
 /// `data.reason` for an `env` value that names a variable this node does not have.
 pub const REASON_MCP_ENV_MISSING: &str = "mcp_env_missing";
@@ -83,11 +83,11 @@ impl McpServer {
 /// The configured MCP servers `root` declares, ordered by name.
 ///
 /// No configuration file is an empty list rather than an error; a file that
-/// cannot be read, a second spelling that makes the choice ambiguous, or an entry
-/// that cannot be a stdio server is a report, because an unusable configuration
-/// must never look like a workspace with no servers.
+/// cannot be read, or an entry that cannot be a stdio server, is a report,
+/// because an unusable configuration must never look like a workspace with no
+/// servers.
 pub(crate) fn discover(root: &Path, deny: &DenyRoots) -> Result<Vec<McpServer>, ProtocolError> {
-    let Some(config) = ConfigFile::find_exclusive(root, &MCP_CONFIG_FILES, deny)? else {
+    let Some(config) = ConfigFile::read(root, MCP_CONFIG_FILE, deny)? else {
         return Ok(Vec::new());
     };
     let Some(entries) = servers(&config, "mcpServers")? else {
@@ -321,6 +321,47 @@ mod tests {
             discover(&dir, &DenyRoots::default())
                 .expect("no configuration file")
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_visible_configuration_file_names_no_servers() {
+        // `.mcp.json` is the only name read: an `mcp.json` in the same directory
+        // is not a configuration this node consults, so it declares nothing.
+        let dir = temp_dir("mcp-visible-only");
+        std::fs::write(
+            dir.join("mcp.json"),
+            r#"{"mcpServers":{"filesystem":{"command":"fake"}}}"#,
+        )
+        .expect("write visible config");
+        assert!(
+            discover(&dir, &DenyRoots::default())
+                .expect("visible file is not read")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn the_hidden_configuration_file_is_the_only_one_read() {
+        let dir = temp_dir("mcp-dotted-wins");
+        std::fs::write(
+            dir.join(".mcp.json"),
+            r#"{"mcpServers":{"from-hidden":{"command":"hidden"}}}"#,
+        )
+        .expect("write hidden config");
+        std::fs::write(
+            dir.join("mcp.json"),
+            r#"{"mcpServers":{"from-visible":{"command":"visible"}}}"#,
+        )
+        .expect("write visible config");
+
+        let found = discover(&dir, &DenyRoots::default()).expect("discovery");
+        assert_eq!(
+            found
+                .iter()
+                .map(|server| server.name.as_str())
+                .collect::<Vec<_>>(),
+            ["from-hidden"]
         );
     }
 

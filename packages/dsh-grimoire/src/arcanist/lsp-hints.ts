@@ -2,8 +2,10 @@
  * Arcanist's LSP configuration hints.
  *
  * A workspace starts with no language servers: weaved reads only the workspace's
- * own `.lsp.json`/`lsp.json`, and nothing is merged in from anywhere else. That is
- * correct but easy to miss, so after a successful `res open` and after a
+ * own `.lsp.json`, and nothing is merged in from anywhere else. A visible
+ * `lsp.json` is not read at all, so a workspace that has only one is treated
+ * exactly like a workspace with no configuration file. That is correct but easy
+ * to miss, so after a successful `res open` and after a
  * successful `write`/`edit` Arcanist checks — through the node's existing
  * `workspace.status`, `search.glob`, `fs.stat` and `fs.read` methods — which
  * bundled example presets match the root and which the workspace already declares,
@@ -77,8 +79,8 @@ export const LSP_HINT_MAX_MATCHES = 200
 /** How many hidden-marker stats may be in flight at once. */
 const STAT_CONCURRENCY = 8
 
-/** Configuration file names, in weaved's precedence order. */
-const CONFIG_FILES = ['.lsp.json', 'lsp.json'] as const
+/** The only configuration file a workspace can declare language servers in. */
+const CONFIG_FILE = '.lsp.json'
 
 /** A configuration file larger than this is not read for a hint. */
 const CONFIG_MAX_BYTES = 256 * 1024
@@ -127,8 +129,6 @@ interface PresentEntries {
 
 /** The workspace configuration as a hint sees it. */
 interface ConfigState {
-  /** File the declarations came from; absent when neither file exists. */
-  readonly file?: string
   readonly mode: ConfigMode
   readonly declarations: ServerDeclarations
 }
@@ -575,7 +575,7 @@ function isMissingPath(error: unknown): boolean {
   return 'reason' in data && data.reason === 'not_found'
 }
 
-/** Stat one candidate configuration path. */
+/** Stat the workspace configuration path. */
 async function statConfig(link: RemoteLink, agentId: string, path: string): Promise<ConfigStat> {
   try {
     const raw = await link.request(
@@ -728,24 +728,29 @@ export function parseWorkspaceConfig(text: string): ParsedConfig | undefined {
   return { mode: 'append-entries', declarations }
 }
 
-/** Read `.lsp.json`/`lsp.json` (weaved's precedence) into declarations and a mode. */
+/**
+ * Read `.lsp.json` into declarations and the message mode.
+ *
+ * A visible `lsp.json` is never stat'd or read: the node ignores it, so a
+ * workspace whose only configuration is that file is indistinguishable from one
+ * with no configuration at all.
+ */
 async function readConfig(link: RemoteLink, agentId: string, root: string): Promise<ConfigProbe> {
-  for (const name of CONFIG_FILES) {
-    const path = joinRoot(root, name)
-    const stat = await statConfig(link, agentId, path)
-    if (stat === 'absent') continue
-    if (stat === 'abandoned') return { kind: 'abandoned' }
-    if (stat.size > CONFIG_MAX_BYTES) return { kind: 'abandoned' }
-    const text = await readWholeConfig(link, agentId, path)
-    if (text === undefined) return { kind: 'abandoned' }
-    const parsed = parseWorkspaceConfig(text)
-    if (parsed === undefined) return { kind: 'abandoned' }
-    return { kind: 'config', config: { file: name, ...parsed } }
+  const path = joinRoot(root, CONFIG_FILE)
+  const stat = await statConfig(link, agentId, path)
+  if (stat === 'abandoned') return { kind: 'abandoned' }
+  if (stat === 'absent') {
+    return {
+      kind: 'config',
+      config: { mode: 'create-file', declarations: new Map<string, ServerDeclaration>() },
+    }
   }
-  return {
-    kind: 'config',
-    config: { mode: 'create-file', declarations: new Map<string, ServerDeclaration>() },
-  }
+  if (stat.size > CONFIG_MAX_BYTES) return { kind: 'abandoned' }
+  const text = await readWholeConfig(link, agentId, path)
+  if (text === undefined) return { kind: 'abandoned' }
+  const parsed = parseWorkspaceConfig(text)
+  if (parsed === undefined) return { kind: 'abandoned' }
+  return { kind: 'config', config: parsed }
 }
 
 /** One `search.glob` answer, narrowed to what a hint reads. */
@@ -809,7 +814,7 @@ function renderHint(input: {
   if (groups.length === 0) return undefined
 
   const address = formatWorkspacePath({ node, name: workspace })
-  const target = `${address}/${config.file ?? '.lsp.json'}`
+  const target = `${address}/${CONFIG_FILE}`
   const appending = config.mode === 'append-entries'
   const together = groups
     .filter((group) => group.members.length === 1)
@@ -820,8 +825,8 @@ function renderHint(input: {
   if (input.mode === 'open') {
     lines.push(
       config.mode === 'create-file'
-        ? `Workspace \`${workspace}\` on node \`${node}\` has no \`.lsp.json\`/\`lsp.json\`, and these example servers match its root but are not declared anywhere.`
-        : `These example servers match the root of workspace \`${workspace}\` on node \`${node}\` but are not declared in \`${config.file ?? '.lsp.json'}\`.`,
+        ? `Workspace \`${workspace}\` on node \`${node}\` has no \`${CONFIG_FILE}\`, and these example servers match its root but are not declared anywhere.`
+        : `These example servers match the root of workspace \`${workspace}\` on node \`${node}\` but are not declared in \`${CONFIG_FILE}\`.`,
     )
   } else {
     lines.push(

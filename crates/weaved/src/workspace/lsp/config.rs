@@ -2,10 +2,10 @@
 //!
 //! Two layers decide which servers a workspace has:
 //!
-//! * **The workspace file.** `.lsp.json` (or `lsp.json`) names servers and gives
-//!   each one its program, arguments, file types, language id, initialization
-//!   options and settings. Naming a server is how a workspace says "run this here";
-//!   nothing is inherited from anywhere else.
+//! * **The workspace file.** `.lsp.json` names servers and gives each one its
+//!   program, arguments, file types, language id, initialization options and
+//!   settings. Naming a server is how a workspace says "run this here"; nothing is
+//!   inherited from anywhere else, and no other file name is read.
 //! * **Root markers.** An entry that writes `rootMarkers` takes effect only where
 //!   the workspace root contains one of them (`Cargo.toml`, `package.json`, a
 //!   one-level glob such as `*.cabal`, …). Markers only filter applicability: they
@@ -31,10 +31,8 @@ use sigil_protocol::{ProtocolError, WorkspaceService, WorkspaceStatus};
 use crate::fs::path::DenyRoots;
 use crate::workspace::{ConfigFile, invalid, servers};
 
-/// LSP configuration file names, most specific first.
-///
-/// The hidden name wins as a whole file; the two are alternatives, never merged.
-pub const LSP_CONFIG_FILES: [&str; 2] = [".lsp.json", "lsp.json"];
+/// The one file a workspace's LSP configuration lives in.
+const LSP_CONFIG_FILE: &str = ".lsp.json";
 
 /// Language id a document is opened with when nothing identifies it better.
 const PLAINTEXT: &str = "plaintext";
@@ -205,13 +203,13 @@ impl LspServer {
 
 /// The LSP servers `root` configures.
 ///
-/// Only the workspace's own file is read: no file is an empty list, because this
-/// node has no built-in servers to add. A file that cannot be read or does not have
-/// the shape below is a report, because an unusable configuration must never look
-/// like a workspace with no servers.
+/// Only `.lsp.json` is read: no file is an empty list, because this node has no
+/// built-in servers to add. A file that cannot be read or does not have the shape
+/// below is a report, because an unusable configuration must never look like a
+/// workspace with no servers.
 pub(crate) fn discover(root: &Path, deny: &DenyRoots) -> Result<Vec<LspServer>, ProtocolError> {
     let mut entries: Entries = BTreeMap::new();
-    if let Some(config) = ConfigFile::find(root, &LSP_CONFIG_FILES, deny)?
+    if let Some(config) = ConfigFile::read(root, LSP_CONFIG_FILE, deny)?
         && let Some(configured) = servers(&config, "servers")?
     {
         for (name, entry) in configured {
@@ -810,9 +808,28 @@ mod tests {
     }
 
     #[test]
-    fn the_dotted_configuration_file_is_used_alone() {
-        // The hidden name wins as a whole file: the visible one is not read at all, so
-        // neither its servers nor its fields may reach the answer.
+    fn a_visible_configuration_file_lists_no_servers() {
+        // `.lsp.json` is the only name read. A `lsp.json` is an ordinary project
+        // file: reading it would let a file nobody wrote the configuration in
+        // decide what starts, so it contributes nothing at all.
+        let dir = temp_dir("lsp-visible-only");
+        std::fs::write(
+            dir.join("lsp.json"),
+            r#"{"servers":{"from-visible":{"command":"x"}}}"#,
+        )
+        .expect("write visible config");
+
+        assert!(
+            discover(&dir, &DenyRoots::default())
+                .expect("discovery")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn the_hidden_configuration_file_is_the_only_one_read() {
+        // With both names present the hidden file is the configuration and the
+        // visible one is not: neither its servers nor its fields reach the answer.
         let dir = temp_dir("lsp-dotted-wins");
         std::fs::write(dir.join(".lsp.json"), r#"{"servers":{"from-hidden":{}}}"#)
             .expect("write hidden config");
