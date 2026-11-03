@@ -78,9 +78,15 @@ Each node entry is `{ "name": ..., "roots": [...] }`; roots are absolute paths i
 
 Grants currently cover remote filesystem paths (`read`, `write`, `edit`, `glob`, `grep`, image reads), `shell` workdir and `lsp` file paths, node membership for jobs/MCP, and Arcanist workspace-root discovery. They do **not** sandbox a command once `shell` is allowed, and there is no separate process-start capability yet: a granted shell can still read outside its roots on that node. Treat this as a routing and mis-target guard, not a container boundary.
 
+## Result snapshots
+
+A foreground `shell` result or an MCP `call` result that exceeds the inline preview (300 lines or 64 KiB) is saved as an immutable, Agent-scoped snapshot. The model sees a bounded preview plus a copyable address such as `res://result/<id>:301-600`; `read` applies the same line selectors as every other text resource. The system value stays typed and is never truncated.
+
+Snapshots are private to the Agent that produced them: another Agent, a missing id, and an expired id all return `path_invalid`. They live only in plugin memory, expire after one hour of no reads, and are evicted least-recently-used once the Agent exceeds its byte budget. Agent disposal and plugin unload remove them; they do not survive a restart. The optional `results` configuration sets `ttlMs` (default one hour) and `maxBytesPerAgent` (default 64 MiB). Snapshot contents are never written to logs. Overlong lines are wrapped at UTF-8 boundaries when stored, so every byte remains reachable through an ordinary line selector.
+
 ## Not implemented yet
 
-`lsp` currently exposes only language-server diagnostics as an explicit action; format-on-write is part of `write`/`edit`, not a separate LSP action. Navigation and file-changing LSP actions such as rename and code actions are not available. MCP tools are available through `res` lifecycle, discovery, detail, and call actions; resources, prompts, MRTR follow-ups, and MCP tasks are not exposed. `res://result/<id>` is recognized by `read` but result snapshots are not implemented yet; reading one fails instead of returning invented content. `read` returns text windows and, with an explicit `:img`, image attachments; it does not open SQLite/database files, extract PDFs, enumerate archives, or decode video, and there is no `:conflicts` selector — run a node command for those formats. See `res://docs/workspaces` and `res://docs/files`.
+`lsp` currently exposes only language-server diagnostics as an explicit action; format-on-write is part of `write`/`edit`, not a separate LSP action. Navigation and file-changing LSP actions such as rename and code actions are not available. MCP tools are available through `res` lifecycle, discovery, detail, and call actions; resources, prompts, MRTR follow-ups, and MCP tasks are not exposed. `read` returns text windows and, with an explicit `:img`, image attachments; it does not open SQLite/database files, extract PDFs, enumerate archives, or decode video, and there is no `:conflicts` selector — run a node c…
 
 ## Host built-ins that Grimoire permanently excludes
 

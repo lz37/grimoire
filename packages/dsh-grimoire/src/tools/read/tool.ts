@@ -21,6 +21,7 @@ import { nodeReadResource } from '#src/tools/read/resources/node'
 import { resultReadResource } from '#src/tools/read/resources/result'
 import { workspaceReadResource } from '#src/tools/read/resources/workspace'
 import type { RemoteFsDeps } from '#src/tools/remote'
+import type { ResultStore } from '#src/results/store'
 import {
   READ_DEFAULT_LIMIT,
   formatReadOutput,
@@ -229,8 +230,9 @@ function workspaceNote(uri: string | undefined): string {
 /**
  * Build the `read` tool definition.
  * @param deps - registry, live links, and the event owner for `fs/observed`.
+ * @param results - per-Agent result snapshots; absent disables result reads.
  */
-export function createReadTool(deps: RemoteFsDeps): ToolDefinition {
+export function createReadTool(deps: RemoteFsDeps, results?: ResultStore): ToolDefinition {
   return defineTool({
     name: READ_TOOL_NAME,
     description:
@@ -318,7 +320,11 @@ export function createReadTool(deps: RemoteFsDeps): ToolDefinition {
     isConcurrencySafe: () => true,
     async execute(args, exec): Promise<ReadResultValue> {
       const { resource, plan } = resolveRead(args)
-      const context: ReadContext = { deps, exec }
+      const context: ReadContext = {
+        deps,
+        exec,
+        ...(results === undefined ? {} : { results }),
+      }
       return await resource.read(plan, context)
     },
     presentCall(args) {

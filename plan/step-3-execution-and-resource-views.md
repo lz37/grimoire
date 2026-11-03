@@ -43,20 +43,20 @@
 
 ### 0.2 当前实现缺口
 
-| 目标                                         | 当前代码                                                                                                                                                                      |
-| -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| node `description`                           | 已实现；registry 文本与 `read res://node/<name>/description`                                                                                                                  |
-| node `[sandbox]` / `machine` / `isolation`   | 无；只有 `deny_roots` 与 `[shells] bash/pwsh`                                                                                                                                 |
-| workspace `.weaved.toml`                     | 无；只读 `.lsp.json` / `.mcp.json`                                                                                                                                            |
-| shell 默认 ws 级、`global_shell`、ws `shell` | 无；当前 `shell` 可直接用任意 `abs/` workdir                                                                                                                                  |
-| direnv                                       | 无                                                                                                                                                                            |
-| 隐藏配置文件唯一性                           | 已实现；可见 `lsp.json` / `mcp.json` 被忽略                                                                                                                                   |
-| 统一 `:selector`                             | 已实现 `read` 的 fs/docs/node description/node meta/ws meta；含 `:raw`、单行、区间、`:A+count`、开区间、tail、逗号多区间与 `:img`；`skill`、MCP descriptor、result store 未接 |
-| `read ...:img`                               | 已实现；`read_image` 宿主内置转 `excluded`，图片只经显式后缀读取、无嗅探                                                                                                      |
-| `:conflicts`、SQLite/DB、PDF、archive、video | 明确不在 read view 范围内；不实现，也不预埋分支                                                                                                                               |
-| `res://skill`                                | 未实现                                                                                                                                                                        |
-| `res://result/<id>`                          | 地址占位；store 未实现，读取明确失败                                                                                                                                          |
-| devcontainer provisioning                    | 无；只支持手工安装 weaved                                                                                                                                                     |
+| 目标                                         | 当前代码                                                                                                                                                               |
+| -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| node `description`                           | 已实现；registry 文本与 `read res://node/<name>/description`                                                                                                           |
+| node `[sandbox]` / `machine` / `isolation`   | 无；只有 `deny_roots` 与 `[shells] bash/pwsh`                                                                                                                          |
+| workspace `.weaved.toml`                     | 无；只读 `.lsp.json` / `.mcp.json`                                                                                                                                     |
+| shell 默认 ws 级、`global_shell`、ws `shell` | 无；当前 `shell` 可直接用任意 `abs/` workdir                                                                                                                           |
+| direnv                                       | 无                                                                                                                                                                     |
+| 隐藏配置文件唯一性                           | 已实现；可见 `lsp.json` / `mcp.json` 被忽略                                                                                                                            |
+| 统一 `:selector`                             | 已实现 `read` 的 fs/docs/node description/node meta/ws meta/result；含 `:raw`、单行、区间、`:A+count`、开区间、tail、逗号多区间与 `:img`；`skill`、MCP descriptor 未接 |
+| `read ...:img`                               | 已实现；`read_image` 宿主内置转 `excluded`，图片只经显式后缀读取、无嗅探                                                                                               |
+| `:conflicts`、SQLite/DB、PDF、archive、video | 明确不在 read view 范围内；不实现，也不预埋分支                                                                                                                        |
+| `res://skill`                                | 未实现                                                                                                                                                                 |
+| `res://result/<id>`                          | 已实现；per-Agent、TTL 1h 滑动、64 MiB LRU、Agent dispose/插件卸载清理；shell 与 `mcp.call` 超限产出                                                                   |
+| devcontainer provisioning                    | 无；只支持手工安装 weaved                                                                                                                                              |
 
 ---
 

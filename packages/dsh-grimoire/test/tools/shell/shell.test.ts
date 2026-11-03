@@ -181,6 +181,31 @@ describe('remote shell routing', () => {
     expect(host.registry.own(agent)).not.toContain('pwsh')
   })
 
+  it('stores an oversized foreground result and renders a preview', async () => {
+    const { host, shell, agent } = await serve()
+    const lines = Array.from({ length: 301 }, (_, index) => `line ${index + 1}`)
+    const node = serveNode(host, (request) => ok(request, run({ stdout: `${lines.join('\n')}\n` })))
+    await node.welcome
+
+    const exec = {
+      signal: new AbortController().signal,
+      agent: { id: agent },
+    } as unknown as ToolRunContext
+    const args = { ...BUILD, workdir: 'res://fs/alpha/abs/home/dev/proj' }
+    const value = await shell.execute(args, exec)
+    const output = render(shell, args, structuredClone(value))
+    expect(output).toContain('Output truncated: showing lines 1-300 of 302.')
+    const uri = /res:\/\/result\/[A-Za-z0-9_-]+/u.exec(output)?.[0]
+    expect(uri).toBeDefined()
+
+    const read = host.tool(agent, 'read')
+    if (read === undefined) throw new Error('the agent scope has no read tool')
+    const window = (await read.execute({ file_path: uri }, exec)) as {
+      totalLines: number
+    }
+    expect(window.totalLines).toBeGreaterThan(300)
+  })
+
   it('forwards an explicit family and keeps the one the node reports', async () => {
     const { host, shell } = await serve()
     const node = serveNode(host, (request) => ok(request, run({ resolved_as: 'pwsh' })))

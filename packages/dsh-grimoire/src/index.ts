@@ -44,6 +44,12 @@ import { WebSocketServer } from 'ws'
 import { createArcanist } from '#src/arcanist/runtime'
 import type { GrantTable } from '#src/grant'
 import {
+  RESULT_MAX_BYTES_PER_AGENT,
+  RESULT_TTL_MS,
+  ResultStore,
+  type ResultConfig,
+} from '#src/results/store'
+import {
   describeError,
   parseTrustedKeys,
   SigilLink,
@@ -138,6 +144,8 @@ export interface Config {
    * aliases and roots are node-native paths.
    */
   readonly grants: GrantTable
+  /** Per-Agent result snapshot limits. */
+  readonly results: ResultConfig
 }
 
 /** Runtime configuration schema for the sigil plugin. */
@@ -196,6 +204,14 @@ export const Config: z<any, Config> = z.object({
   // validates every entry before it authorizes anything, so an arbitrary value
   // here can never widen access.
   grants: z.any().default({}),
+  // Result snapshots are an Agent-local safety valve, not durable storage. The
+  // defaults are the contract: one hour sliding TTL and 64 MiB per Agent.
+  results: z
+    .object({
+      ttlMs: z.natural().min(1).default(RESULT_TTL_MS),
+      maxBytesPerAgent: z.natural().min(1).default(RESULT_MAX_BYTES_PER_AGENT),
+    })
+    .default({}),
 })
 
 /**
@@ -226,6 +242,8 @@ export function apply(ctx: Context, config?: Config): void {
   // Validated when a call resolves, not here: a malformed entry fails that call
   // closed instead of preventing the plugin from serving the rest.
   const grants: GrantTable = config?.grants ?? {}
+  /** Per-Agent result snapshots: in memory, never durable, never logged. */
+  const results = new ResultStore(config?.results ?? {})
   const search: SearchFanoutConfig = {
     maxMachines: config?.search.maxMachines ?? 8,
     fraction: config?.search.fraction === undefined ? 0.5 : config.search.fraction,
@@ -365,6 +383,7 @@ export function apply(ctx: Context, config?: Config): void {
         catalog,
         search,
         grants,
+        results,
         linkFor: (nodeId) => links.get(nodeId),
         hooks: arcanist.hooks,
       }),
@@ -398,11 +417,11 @@ export function apply(ctx: Context, config?: Config): void {
     errorBoundary: toolErrors,
     maskedNames: MASKED_TOOL_NAMES,
     definitions: [
-      createReadTool({ registry, linkFor, ctx, grants }),
+      createReadTool({ registry, linkFor, ctx, grants }, results),
       createWriteTool(mutationDeps),
       createEditTool(mutationDeps),
       createLspTool({ registry, linkFor, grants }),
-      createShellTool({ registry, linkFor, grants }),
+      createShellTool({ registry, linkFor, grants, results }),
       createGlobTool({ registry, linkFor, ctx, grants }),
       createGrepTool({ registry, linkFor, ctx, grants }),
       ...createJobTools({ registry, linkFor, cursors: jobCursors, grants }),
@@ -478,6 +497,9 @@ export function apply(ctx: Context, config?: Config): void {
     // first chunk instead of inheriting a position it never reached. Nothing of
     // the disposed agent's family is kept.
     jobCursors.forget(String(agent.id))
+    // Snapshots belong to the Agent, not to the node or the conversation that
+    // produced them; a later Agent reusing an id starts with no old results.
+    results.disposeAgent(String(agent.id))
     // A probe that outlived the agent must not deliver into a later agent that
     // reuses the same id.
     for (const listener of agentDisposed) listener(String(agent.id))
@@ -495,6 +517,9 @@ export function apply(ctx: Context, config?: Config): void {
         )
       }
     }
-    return () => installer.dispose()
+    return async () => {
+      await installer.dispose()
+      results.dispose()
+    }
   })
 }

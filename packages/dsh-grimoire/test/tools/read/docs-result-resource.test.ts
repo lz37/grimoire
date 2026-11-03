@@ -4,8 +4,8 @@
  * These are the two readable resources that need no node, so the contract under
  * test is purely local: which addresses each adapter owns, what it refuses, and
  * how the shared windowing layer turns compiled text into a window. Result
- * snapshots have no store yet, so the only useful assertion there is that a
- * recognized address fails loudly instead of answering with invented content.
+ * snapshots are store-backed too, so this file covers their address shape and
+ * the absent-store refusal; the live store path has its own test.
  */
 import { describe, expect, it } from 'vitest'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
@@ -19,7 +19,10 @@ import type {
   TextReadValue,
 } from '#src/tools/read/types'
 
-const CONTEXT = {} as unknown as ReadContext
+const CONTEXT = {
+  deps: {},
+  exec: { signal: new AbortController().signal },
+} as unknown as ReadContext
 
 /** One target the dispatcher would build for `uri`, with its selector split. */
 function target(
@@ -148,27 +151,27 @@ describe('result read resource', () => {
     expect(resultReadResource.parse(target('res://docs'))).toBeUndefined()
   })
 
-  it('keeps the selector on the plan for the store that lands later', () => {
+  it('keeps the selector on the plan for the shared window', () => {
     const plan = resultReadResource.parse(target('res://result/abc:2-4', { selector: ':2-4' }))
     expect(plan).toMatchObject({
       kind: 'result',
       id: 'abc',
-      uri: 'res://result/abc:2-4',
+      uri: 'res://result/abc',
       selector: ':2-4',
     })
   })
 
-  it('fails loudly instead of fabricating a snapshot', () => {
+  it('fails loudly when no Agent-scoped store is attached', () => {
     const plan = resultReadResource.parse(target('res://result/abc'))
     if (plan === undefined) throw new Error('expected a result plan')
 
     expect(thrown(() => resultReadResource.read(plan, CONTEXT))).toMatchObject({
       code: 'path_invalid',
-      message: expect.stringContaining('not implemented'),
+      message: expect.stringContaining('without an Agent-scoped result store'),
     })
   })
 
-  it('declines every replayed value, including its own address shape', () => {
+  it('narrows a replayed text value with the shared text validator', () => {
     const plan = resultReadResource.parse(target('res://result/abc'))
     if (plan === undefined) throw new Error('expected a result plan')
 
@@ -179,6 +182,9 @@ describe('result read resource', () => {
       totalLines: 0,
       content_type: 'text/plain',
     } as JsonValue
-    expect(resultReadResource.narrow(value, plan)).toBeUndefined()
+    expect(resultReadResource.narrow(value, plan)).toMatchObject({
+      path: 'res://result/abc',
+      content_type: 'text/plain',
+    })
   })
 })

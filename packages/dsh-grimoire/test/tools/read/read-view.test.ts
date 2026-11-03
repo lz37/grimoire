@@ -139,7 +139,7 @@ describe('read view integration', () => {
 
     await expect(tool.execute({ file_path: 'res://result/abc' }, EXEC)).rejects.toMatchObject({
       code: 'path_invalid',
-      message: expect.stringContaining('not implemented'),
+      message: expect.stringContaining('result snapshot'),
     })
     expect(node.requests).toEqual([])
   })

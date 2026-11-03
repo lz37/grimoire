@@ -46,6 +46,8 @@ import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import { fail } from '#src/errors'
 import { assertNodeGrant, grantRootsFor, type GrantTable } from '#src/grant'
+import { needsResult, prepareResultText, resultPreview } from '#src/results/preview'
+import { ResultTooLargeError, resultUri, type ResultStore } from '#src/results/store'
 import {
   isSigilError,
   type SigilError,
@@ -115,6 +117,8 @@ export interface ShellToolDeps {
   readonly linkFor: (nodeId: string) => SigilLink | undefined
   /** Per-Agent node grants; a shell may only run on a granted node. */
   readonly grants?: GrantTable
+  /** Per-Agent snapshots for oversized foreground output. */
+  readonly results?: ResultStore
 }
 
 /** One shell tool's arguments, after schema validation. */
@@ -658,7 +662,7 @@ export function createShellTool(deps: ShellToolDeps): ToolDefinition {
           },
         ],
       },
-      render: (_args, value) => {
+      render: (args, value) => {
         const background = narrowBackground(value)
         if (background !== undefined) {
           // A background acknowledgement has no output yet and no exit status to
@@ -677,13 +681,16 @@ export function createShellTool(deps: ShellToolDeps): ToolDefinition {
         // A value that is not a run result can only come from a hand-written
         // log; show it as data rather than inventing an exit status.
         if (!checked.ok) return [{ type: 'text', text: JSON.stringify(value, null, 2) }]
+        const full = withResolvedShell(
+          terminalText(outputOf(checked.value), endingMarker(checked.value)),
+          checked.value.resolved_as,
+        )
+        const projected = deps.results?.projection(args)
         return [
           {
             type: 'text',
-            text: withResolvedShell(
-              terminalText(outputOf(checked.value), endingMarker(checked.value)),
-              checked.value.resolved_as,
-            ),
+            text:
+              projected === undefined ? full : resultPreview(prepareResultText(full), projected),
           },
         ]
       },
@@ -795,7 +802,22 @@ export function createShellTool(deps: ShellToolDeps): ToolDefinition {
         if (isSigilError(error)) throw shellFailure(plan, error, tails)
         throw error
       }
-      return shellResult(answer, plan.node)
+      const value = shellResult(answer, plan.node)
+      if (deps.results !== undefined && exec.agent !== undefined) {
+        const text = prepareResultText(
+          withResolvedShell(terminalText(outputOf(value), endingMarker(value)), value.resolved_as),
+        )
+        if (needsResult(text)) {
+          try {
+            const stored = deps.results.save(String(exec.agent.id), text)
+            deps.results.remember(args, resultUri(stored.id))
+          } catch (error) {
+            if (error instanceof ResultTooLargeError) fail('result_too_large', error.message)
+            throw error
+          }
+        }
+      }
+      return value
     },
     presentCall(args) {
       // Native keeps a background start on the generic card: there is no

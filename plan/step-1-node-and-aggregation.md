@@ -1116,6 +1116,15 @@ v0 的安全边界只做“机器身份”，不做人类在场验证。
 
 ## 13. 里程碑（建议）
 
+### 当前实现：结果快照 `res://result/<id>`（2026-11-04）
+
+- 新增 dsh 侧 `ResultStore`：每个 Agent 独立，id 为 18 字节随机 base64url；只保存完整文本投影，不保存 typed JSON 或二进制。TTL 默认 1 小时、每次 read 滑动；每 Agent 默认 64 MiB，超限按 LRU 淘汰；单条超过预算抛 `result_too_large`，不截断保存。
+- `read res://result/<id>` 使用统一 text/plain window 与 selector；缺失、过期、跨 Agent 均为 `path_invalid`，不猜测内容。Agent dispose 清空该 Agent，插件卸载清空全部。
+- foreground `shell` 与 `mcp.call` 在模型投影超过 300 行或 64 KiB 时保存完整文本，render 返回 preview + `Read more`；系统 typed value 不变。`res` 的 `mcp.call` 保留原生 `CallToolResult`。超长行按 UTF-8 边界包装到 8 KiB，保证每个字节可由普通行 selector 读取。
+- 配置新增 `results.ttlMs` / `results.maxBytesPerAgent`；默认值同上。
+- 未实现：后台 job 结果（继续用 `job_output` cursor）、跨重启/跨节点持久化、result 内容日志。
+- 测试：Node **624 项**（sigil 134 + 插件 490）通过；`pnpm check`、`pnpm test` 通过。新增 store TTL/LRU/隔离/dispose、result adapter selector/跨 Agent、shell/`mcp.call` 超限产出、preview 边界与长行包装测试。
+
 ### 当前实现：Agent grant 与 fs/search 强制执行（2026-11-04）
 
 - 插件配置新增可选 `grants` 表：键可为 `default`、Agent preset 或 Agent id；值按 node 名给出 `roots`。未匹配 keyed entry 的 root Agent 只拿 `default`，没有 `default` 就没有 grant；subagent（`session.header.origin: subagent` 或 `delegationDepth`）通过 `parentSession` 与 `ctx.agents.get` 解析父 Agent，取自己的 entry（或继承父 grant）后与父 grant 收窄，不能扩宽；父不可解析时 fail closed。`res list` 只看到授权节点，直接访问未授权节点在 dsh 侧返回 `grant_denied`，不落到 weaved。

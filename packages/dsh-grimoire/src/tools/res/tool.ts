@@ -75,6 +75,8 @@ import {
   type NodeRegistry,
 } from 'sigil'
 import { fail } from '#src/errors'
+import { needsResult, prepareResultText, resultPreview } from '#src/results/preview'
+import { ResultTooLargeError, resultUri, type ResultStore } from '#src/results/store'
 import {
   assertNodeGrant,
   grantForAgent,
@@ -149,6 +151,8 @@ export interface ResToolDeps {
    * the granted roots, because the node is the authority on what a path means.
    */
   readonly grants?: GrantTable
+  /** Per-Agent snapshots for oversized MCP call projections. */
+  readonly results?: ResultStore
   /**
    * Arcanist's hook surface, when this deployment wants configuration hints.
    *
@@ -706,6 +710,7 @@ async function callMcpTool(
   path: string,
   argumentsValue: unknown,
   exec: ResCall,
+  requestArgs: object,
 ): Promise<JsonValue> {
   const ref = parseMcpToolPath(path)
   if (ref === undefined) {
@@ -733,7 +738,20 @@ async function callMcpTool(
     arguments: toolArguments,
   }
   const raw = await requestNode(deps, ref.node, METHOD_MCP_CALL, params, exec)
-  return mcpObject('mcp.call', path, raw)
+  const value = mcpObject('mcp.call', path, raw)
+  if (deps.results !== undefined && exec.agent !== undefined) {
+    const text = prepareResultText(JSON.stringify(value, null, 2))
+    if (needsResult(text)) {
+      try {
+        const stored = deps.results.save(exec.agent, text)
+        deps.results.remember(requestArgs, resultUri(stored.id))
+      } catch (error) {
+        if (error instanceof ResultTooLargeError) fail('result_too_large', error.message)
+        throw error
+      }
+    }
+  }
+  return value
 }
 
 /**
@@ -924,7 +942,17 @@ export function createResTool(deps: ResToolDeps): ToolDefinition {
     },
     output: {
       schema: { type: 'json' },
-      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+      render: (args, value) => {
+        const text = JSON.stringify(value, null, 2)
+        const projected = deps.results?.projection(args)
+        return [
+          {
+            type: 'text',
+            text:
+              projected === undefined ? text : resultPreview(prepareResultText(text), projected),
+          },
+        ]
+      },
     },
     isConcurrencySafe: (args) =>
       args.action === 'list' || args.action === 'search' || args.action === 'mcp.list',
@@ -967,7 +995,7 @@ export function createResTool(deps: ResToolDeps): ToolDefinition {
         if (typeof path !== 'string') {
           fail('bad_frame', 'call needs path as res://mcp/<node>/<workspace>/<server>/<tool>')
         }
-        return callMcpTool(deps, path, args.arguments, call)
+        return callMcpTool(deps, path, args.arguments, call, args)
       }
       if (typeof path !== 'string') fail('bad_frame', `${args.action} needs path`)
       if (args.action === 'open') return openWorkspace(runtime, { path, name: args.name }, call)

@@ -11,6 +11,7 @@ import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { ReadResolution, ImageMediaType } from 'sigil'
+import type { ResultStore } from '#src/results/store'
 import type { RemoteFsDeps } from '#src/tools/remote'
 
 /** One call after the shared selector split and window validation. */
@@ -87,6 +88,8 @@ export type ReadWindowValue = FsReadValue | TextReadValue
 export interface ReadContext {
   readonly deps: RemoteFsDeps
   readonly exec: ToolRunContext
+  /** Per-Agent snapshots; absent means result addresses have no store. */
+  readonly results?: ResultStore
 }
 
 /** Fields every plan carries, whatever the resource. */
@@ -150,7 +153,7 @@ export interface WorkspaceMetaReadPlan extends ReadPlanBase {
   readonly workspace: string
 }
 
-/** A result snapshot address; the store itself arrives in a later slice. */
+/** A result snapshot address; the plugin-side store resolves it per Agent. */
 export interface ResultReadPlan extends ReadPlanBase {
   readonly kind: 'result'
   readonly id: string

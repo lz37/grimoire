@@ -15,6 +15,7 @@ import type { WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Config, apply } from '#src/index'
+import { RESULT_MAX_BYTES_PER_AGENT, RESULT_TTL_MS } from '#src/results/store'
 import {
   HEARTBEAT_PING_INTERVAL_MS,
   HEARTBEAT_PONG_TIMEOUT_MS,
@@ -207,6 +208,10 @@ describe('plugin configuration', () => {
       // otherwise silent about why `lsp` finds nothing.
       lsp: { formatOnWrite: false, configHints: true },
       grants: {},
+      results: {
+        ttlMs: RESULT_TTL_MS,
+        maxBytesPerAgent: RESULT_MAX_BYTES_PER_AGENT,
+      },
     })
   })
 

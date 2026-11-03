@@ -11,6 +11,9 @@
 import { HarnessError } from '@deepseek-ai/dsh-llm'
 import type { SigilFailureCode } from 'sigil'
 
+/** A tool failure code: wire codes plus local resource-store failures. */
+export type ToolFailureCode = SigilFailureCode | 'result_too_large'
+
 /**
  * Raise one tool failure coded with the wire identifier for that condition.
  *
@@ -24,6 +27,6 @@ import type { SigilFailureCode } from 'sigil'
  * @param message - model-facing detail; free-form and never parsed.
  * @returns never; the failure is thrown.
  */
-export function fail(code: SigilFailureCode, message: string): never {
+export function fail(code: ToolFailureCode, message: string): never {
   throw new HarnessError(message, code)
 }

@@ -42,13 +42,13 @@ const FULL_TOOL = {
 async function serve(
   trusted = TRUSTED,
   grants?: PluginHostOptions['grants'],
-): Promise<{ host: PluginHost; tool: ToolDefinition }> {
+): Promise<{ host: PluginHost; tool: ToolDefinition; agent: string }> {
   const host = await startPlugin({ trusted, grants })
   hosts.push(host)
   const agent = host.createAgent('agent-1')
   const tool = host.tool(agent.id, 'res')
   if (tool === undefined) throw new Error('the agent scope has no res tool')
-  return { host, tool }
+  return { host, tool, agent: agent.id }
 }
 
 /** Answer one request with a successful result. */
@@ -98,6 +98,22 @@ function render(tool: ToolDefinition, args: unknown, value: unknown): JsonValue 
   const [first] = blocks
   if (first === undefined || first.type !== 'text') throw new Error('expected one text block')
   return JSON.parse(first.text) as JsonValue
+}
+
+/** The raw text block, for projections that are deliberately not JSON. */
+function renderText(tool: ToolDefinition, args: unknown, value: unknown): string {
+  const blocks = tool.output.render(args, value as never)
+  const [first] = blocks
+  if (first === undefined || first.type !== 'text') throw new Error('expected one text block')
+  return first.text
+}
+
+/** One call with an Agent identity, so result snapshots can be scoped. */
+function execFor(agent: string): ToolRunContext {
+  return {
+    signal: new AbortController().signal,
+    agent: { id: agent },
+  } as unknown as ToolRunContext
 }
 
 afterEach(async () => {
@@ -328,6 +344,49 @@ describe('MCP calls', () => {
     // native object comes back untouched.
     expect(value).toEqual(result)
     expect(render(tool, args, value)).toEqual(result)
+  })
+
+  it('stores an oversized result and shows a preview', async () => {
+    const { host, tool, agent } = await serve()
+    const lines = Array.from({ length: 301 }, (_, index) => `line ${index + 1} ${'x'.repeat(300)}`)
+    const result = { content: [{ type: 'text', text: lines.join('\n') }] }
+    const node = serveNode(host, (request) => ok(request, result))
+    await node.welcome
+
+    const args = {
+      action: 'call',
+      path: 'res://mcp/alpha/proj/docs/read%20file',
+      arguments: {},
+    }
+    const value = (await tool.execute(args, execFor(agent))) as JsonValue
+    const text = renderText(tool, args, structuredClone(value))
+    expect(text).toMatch(/Output truncated: showing the first \d+ bytes of \d+\./u)
+    const uri = /res:\/\/result\/[A-Za-z0-9_-]+/u.exec(text)?.[0]
+    expect(uri).toBeDefined()
+
+    const read = host.tool(agent, 'read')
+    if (read === undefined) throw new Error('the agent scope has no read tool')
+    const window = (await read.execute({ file_path: uri }, execFor(agent))) as {
+      totalLines: number
+    }
+    expect(window.totalLines).toBeGreaterThan(0)
+  })
+
+  it('leaves a non-snapshot JSON projection valid', async () => {
+    const { host, tool, agent } = await serve()
+    const result = { content: [{ type: 'text', text: 'x'.repeat(9 * 1024) }] }
+    const node = serveNode(host, (request) => ok(request, result))
+    await node.welcome
+
+    const args = {
+      action: 'call',
+      path: 'res://mcp/alpha/proj/docs/read%20file',
+      arguments: {},
+    }
+    const value = (await tool.execute(args, execFor(agent))) as JsonValue
+    const text = renderText(tool, args, structuredClone(value))
+    expect(text).not.toContain('res://result/')
+    expect(() => JSON.parse(text)).not.toThrow()
   })
 
   it('calls dot-named tools through their exact addresses', async () => {

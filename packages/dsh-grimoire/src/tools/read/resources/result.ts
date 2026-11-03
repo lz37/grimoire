@@ -2,18 +2,18 @@
  * The result-snapshot resource: `res://result/<id>`.
  *
  * Snapshots exist so one large tool result can be re-read by address instead of
- * staying in the conversation. The store that writes those snapshots arrives in
- * a later slice, so this adapter owns the address shape now and refuses to serve
- * content: an address it recognized must fail loudly rather than answer with
- * invented bytes, because the model would then reason over a document no tool
- * ever produced.
+ * staying in the conversation. The store is per-Agent and lives in this plugin;
+ * this adapter resolves an id only for the calling Agent, so one Agent cannot
+ * read another's snapshot and a missing, expired, or foreign id is the same
+ * `path_invalid` answer.
  *
- * The id is exactly one path segment. A trailing selector is kept on the plan
- * like every other text resource, so the store that lands later receives the
- * same window contract the documentation and metadata resources use.
+ * The id is exactly one path segment. The selector is the shared read view's
+ * line selector; `:img` is not valid here and fails through the same parser as
+ * any other non-fs image request.
  */
 import { fail } from '#src/errors'
-import type { ReadResource, ReadTarget, ResultReadPlan } from '#src/tools/read/types'
+import type { ReadContext, ReadResource, ReadTarget, ResultReadPlan } from '#src/tools/read/types'
+import { narrowText, windowText } from '#src/tools/read/window'
 
 /** Root of the snapshot namespace; ids are one segment below it. */
 const RESULT_ROOT = 'res://result'
@@ -33,19 +33,33 @@ export const resultReadResource: ReadResource<ResultReadPlan> = {
     return {
       kind: 'result',
       id,
-      uri: target.uri,
+      uri: target.base,
       selector: target.selector,
       offset: target.offset,
       limit: target.limit,
     }
   },
-  read(plan: ResultReadPlan) {
-    fail(
-      'path_invalid',
-      `result snapshot ${JSON.stringify(plan.uri)} cannot be read: result snapshots are not implemented in this release and no stored content exists; report that instead of guessing, inventing, or paraphrasing snapshot contents`,
-    )
+  read(plan: ResultReadPlan, context: ReadContext) {
+    const agent = context.exec.agent
+    if (agent === undefined || context.results === undefined) {
+      fail(
+        'path_invalid',
+        `result snapshot ${JSON.stringify(plan.uri)} is not readable without an Agent-scoped result store`,
+      )
+    }
+    const stored = context.results.read(String(agent.id), plan.id)
+    if (stored === undefined) {
+      fail(
+        'path_invalid',
+        `result snapshot ${JSON.stringify(plan.uri)} is missing, expired, or belongs to another Agent; do not guess or paraphrase its contents`,
+      )
+    }
+    return windowText(plan, stored.text, 'text/plain')
   },
-  narrow(): undefined {
-    return undefined
+  narrow(raw) {
+    return narrowText(raw, 'text/plain')
+  },
+  selected(plan: ResultReadPlan): boolean {
+    return plan.selector !== undefined
   },
 }
