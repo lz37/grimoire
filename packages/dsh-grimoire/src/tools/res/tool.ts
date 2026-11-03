@@ -56,7 +56,6 @@ import {
   type McpCallParams,
   type McpServersParams,
   type McpToolParams,
-  type WorkspaceInfo,
   type WorkspaceRef,
   isSigilError,
   SigilError,
@@ -76,6 +75,8 @@ import {
   type NodeRegistry,
 } from 'sigil'
 import { fail } from '#src/errors'
+import { jsonNode } from '#src/resources/node-format'
+import { jsonWorkspace, workspaceInfo, workspaceList } from '#src/resources/workspace-format'
 import { parseFsPath } from '#src/tools/fs/path'
 import type { RemoteToolHooks } from '#src/tools/hooks'
 import { executeSearchFanout, type SearchFanoutConfig } from '#src/tools/search/fanout'
@@ -146,34 +147,6 @@ interface ResToolRuntime extends ResToolDeps {
 }
 
 /**
- * Project wire metadata into the tool's JSON result.
- *
- * @param meta - registry metadata, generated from the protocol crate.
- * @returns a lossless JSON value.
- */
-function jsonNode(meta: NodeMeta): JsonValue {
-  return {
-    node_id: meta.node_id,
-    name: meta.name,
-    os: meta.os,
-    arch: meta.arch,
-    status: meta.status,
-    capabilities: [...meta.capabilities],
-    // Shell entries are opaque to this slice. The cast steps around TypeScript's
-    // interface-vs-index-signature rule — a generated interface is never
-    // *provably* indexable, though the wire only carries plain JSON here — and
-    // the host still validates the whole value against the declared schema.
-    shells: meta.shells as unknown as JsonValue,
-    last_seen: meta.last_seen,
-    // The row carries what the registry already bounded: one summary line and
-    // the address of the full text. A listing must stay one line per node, so
-    // the description itself is only ever a read away.
-    description_summary: meta.description_summary,
-    description_resource: meta.description_resource,
-  }
-}
-
-/**
  * Resolve one node name to its registry entry and live link.
  *
  * The order is the one the model can act on: unknown name, then offline, then a
@@ -195,94 +168,6 @@ function resolveNode(
   const link = deps.linkFor(meta.node_id)
   if (link === undefined) fail('node_offline', `node ${name} has no live link`)
   return { meta, link }
-}
-
-/**
- * Narrow one opaque node answer to a workspace descriptor.
- *
- * The node owns what a workspace is; this side only checks that the answer has
- * the shape the tool declares, so a half-formed descriptor is an upstream fault
- * rather than a row rendered with missing fields.
- *
- * @param raw - the node's `WorkspaceInfo`.
- * @param node - node name, for the failure message.
- * @returns the validated descriptor.
- * @throws HarnessError `upstream_error` when the answer is not one.
- */
-function workspaceInfo(raw: unknown, node: string): WorkspaceInfo {
-  function malformed(detail: string): never {
-    fail('upstream_error', `node ${node} answered a workspace request with ${detail}`)
-  }
-  function services(
-    value: unknown,
-  ): Array<{ server: string; status: 'stopped' | 'running' | 'degraded' }> {
-    if (!Array.isArray(value)) malformed('no lsp/mcp array')
-    const entries: unknown[] = value
-    return entries.map((entry) => {
-      if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
-        malformed('a malformed service')
-      }
-      const { server, status } = entry as Record<string, unknown>
-      if (typeof server !== 'string' || server.length === 0) malformed('a service without a name')
-      if (status !== 'stopped' && status !== 'running' && status !== 'degraded') {
-        malformed('a service with an invalid status')
-      }
-      return { server, status }
-    })
-  }
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw))
-    malformed('a non-object result')
-  const { name, path, status, lsp, mcp } = raw as Record<string, unknown>
-  if (typeof name !== 'string' || !isWorkspaceName(name)) malformed('no valid workspace name')
-  if (typeof path !== 'string' || path.length === 0) malformed('no workspace path')
-  if (status !== 'stopped' && status !== 'running' && status !== 'degraded') {
-    malformed('an invalid workspace status')
-  }
-  return { name, path, status, lsp: services(lsp), mcp: services(mcp) }
-}
-
-/**
- * Narrow one `workspace.list` answer.
- * @param raw - the node's `WorkspaceListResult`.
- * @param node - node name, for the failure message.
- * @returns every workspace the node reported, in its order.
- * @throws HarnessError `upstream_error` when the answer is not a list result.
- */
-function workspaceList(raw: unknown, node: string): WorkspaceInfo[] {
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
-    fail('upstream_error', `node ${node} answered workspace.list with a non-object result`)
-  }
-  const { workspaces } = raw as Record<string, unknown>
-  if (!Array.isArray(workspaces)) {
-    fail('upstream_error', `node ${node} answered workspace.list without a workspaces array`)
-  }
-  const entries: unknown[] = workspaces
-  return entries.map((entry) => workspaceInfo(entry, node))
-}
-
-/**
- * Project one workspace into the tool's JSON result.
- *
- * The result carries the copyable `res://ws/<node>/<name>` address, because that
- * is the only spelling every later action and every `res://fs/<node>/ws/...`
- * file path is built from, plus the node's canonical root, its lifecycle, and
- * the names of the servers its configuration lists. It enumerates no tools and
- * no schemas: the workspace's surface is what the node reports, not what this
- * tool guesses.
- *
- * @param node - node name, for the address.
- * @param info - the validated descriptor.
- * @returns a lossless JSON value.
- */
-function jsonWorkspace(node: string, info: WorkspaceInfo): JsonValue {
-  return {
-    uri: formatWorkspacePath({ node, name: info.name }),
-    name: info.name,
-    path: info.path,
-    status: info.status,
-    lsp: info.lsp.map((service) => ({ server: service.server, status: service.status })),
-    mcp: info.mcp.map((service) => ({ server: service.server, status: service.status })),
-  }
 }
 
 /**

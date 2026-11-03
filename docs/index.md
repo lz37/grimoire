@@ -1,6 +1,6 @@
 # Grimoire resources
 
-Everything you address lives in the `res://` namespace. Remote execution never falls back to the local machine: filesystem, image, and shell calls travel to the node named by their address, while registry reads use dsh's current records and `job_list` asks every online node. Two reads never travel to a node: the `res://docs` pages on this index, which are embedded in the plugin, and a node's `res://node/<name>/description`, which is served from the registry. Both work without filesystem access and without the node being online.
+Everything you address lives in the `res://` namespace. Remote execution never falls back to the local machine: filesystem, image, and shell calls travel to the node named by their address, while registry reads use dsh's current records and `job_list` asks every online node. `res://docs` pages, `res://node` metadata, and a node's `res://node/<name>/description` are served locally from embedded content or the registry; they work without filesystem access and without the node being online. `res://ws` metadata asks the node.
 
 ## Pages
 
@@ -39,7 +39,7 @@ These pages are built into the plugin. They are available even when no node is o
 | Tool         | Purpose                                                              |
 | ------------ | -------------------------------------------------------------------- |
 | `res`        | node registry, workspace lifecycle, cross-node search                |
-| `read`       | read a remote text file, a docs page, or a node description          |
+| `read`       | read a file, docs page, node/workspace metadata, or node description |
 | `read_image` | read a remote image as an attachment                                 |
 | `write`      | create or fully replace a remote text file                           |
 | `edit`       | replace literal text in a remote file                                |
@@ -57,13 +57,13 @@ The surface does not grow with the number of nodes or workspaces. Discover detai
 
 - **Node names** are lowercase letters, digits, `.`, `_`, `-`. They come from dsh configuration, not from the node's self-report.
 - **Workspace names** use the same alphabet. They are unique per node.
-- **No implicit target.** Remote `read`, `read_image`, `write`, `edit`, `lsp`, `shell`, `glob`, and `grep` calls take a full `res://fs/<node>/...` address. There is no default node and no fallback to this machine: an address that names no node is `node_unknown`, and a missing shell workdir is `target_required`. `shell` is one tool for every family: its optional `shell` argument selects `bash` or `pwsh`, omitting it lets the node pick from its OS (`windows` → `pwsh`, otherwise `bash`), and the result's `resolved_as` reports which one ran. Built-in `res://docs` reads and `res://node/<name>/description` reads are the separate, node-free exceptions. Job ids carry the node alias as their `<alias>:<job-id>` prefix, so `job_output` and `job_kill` resolve their node from the id; `job_list` queries every online node and takes no target.
+- **No implicit target.** Remote filesystem calls — `read` on `res://fs`, `read_image`, `write`, `edit`, `lsp`, `shell`, `glob`, and `grep` — take a full `res://fs/<node>/...` address. There is no default node and no fallback to this machine: an address that names no node is `node_unknown`, and a missing shell workdir is `target_required`. `shell` is one tool for every family: its optional `shell` argument selects `bash` or `pwsh`, omitting it lets the node pick from its OS (`windows` → `pwsh`, otherwise `bash`), and the result's `resolved_as` reports which one ran. Built-in `res://docs` reads, `res://node` metadata reads, and `res://node/<name>/description` reads are the separate node-free exceptions. Job ids carry the node alias as their `<alias>:<job-id>` prefix, so `job_output` and `job_kill` resolve their node from the id; `job_list` queries every online node and takes no target.
 - **Offline nodes are discoverable.** `res list res://node` reports `offline` nodes too. Anything that has to execute fails with `node_offline`; registry reads such as `res://node/<name>/description` still answer.
 - **Errors are structured codes**, not prose. Remote RPC failures use wire codes; guarded filesystem operations can also surface native `FS_*` codes. See `res://docs/files` and the list at the end of `res://docs/nodes`.
 
 ## Not implemented yet
 
-`lsp` currently exposes only language-server diagnostics as an explicit action; format-on-write is part of `write`/`edit`, not a separate LSP action. Navigation and file-changing LSP actions such as rename and code actions are not available. MCP tools are available through `res` lifecycle, discovery, detail, and call actions; resources, prompts, MRTR follow-ups, and MCP tasks are not exposed. See `res://docs/workspaces`.
+`lsp` currently exposes only language-server diagnostics as an explicit action; format-on-write is part of `write`/`edit`, not a separate LSP action. Navigation and file-changing LSP actions such as rename and code actions are not available. MCP tools are available through `res` lifecycle, discovery, detail, and call actions; resources, prompts, MRTR follow-ups, and MCP tasks are not exposed. `res://result/<id>` is recognized by `read` but result snapshots are not implemented yet; reading one fails instead of returning invented content. See `res://docs/workspaces`.
 
 ## Host built-ins that Grimoire permanently excludes
 

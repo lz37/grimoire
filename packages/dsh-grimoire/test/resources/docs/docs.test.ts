@@ -112,7 +112,7 @@ describe('built-in documentation reads', () => {
       version: 'v1',
       resolved_as: 'literal',
     }
-    const document = { ...window, path: 'res://docs' }
+    const document = { ...window, path: 'res://docs', content_type: 'text/plain' }
 
     expect(validateJsonSchemaValue(tool.output.schema, filesystem)).toEqual([])
     expect(validateJsonSchemaValue(tool.output.schema, document)).toEqual([])

@@ -1112,6 +1112,20 @@ v0 的安全边界只做“机器身份”，不做人类在场验证。
 
 ## 13. 里程碑（建议）
 
+### 当前实现：统一 read view（2026-11-03）
+
+- `read` 改为按资源根路由的适配器结构：`packages/dsh-grimoire/src/tools/read/` 下每个 `res://` 根一个 `ReadResource`，`tool.ts` 只做根查表、参数校验与渲染；新增资源不再扩 `execute` 的分支。共享的 selector、行窗口、字节上限、canonical JSON 与 native envelope 在 `window.ts`。
+- 已接入：`res://fs`（原 fs 行为不变，含 selectorFallback、observation、cap）、`res://docs`（新增直接 selector）、`res://node/<name>/description`、`res://node/<name>/meta`、`res://node` 集合、`res://ws/<node>` 集合、`res://ws/<node>/<workspace>/meta`。文本资源返回 `content_type`（`text/plain` 或 `application/json`）；JSON 使用键排序后的 canonical pretty JSON，JSON 元数据不伪造 fs 的 `version` / `resolved_as` / `workspace`。
+- `res://result/<id>` 已识别地址并保留 per-plan selector，但 store 未实现：读取明确 `path_invalid`，不返回臆造内容。`res://skill` 与 MCP descriptor 的 read view 仍留到后续切片。
+- node/description 与 node/meta/collection 只读 registry，不联系节点，离线仍可读；workspace 集合/meta 每次 `workspace.list` 向节点现查，不维护第二份缓存；fs 仍无本地 fallback。
+- 新增 45 项适配器/行为测试（docs+result 9、node 13、workspace 11、fs 8、tool 集成 4），完整 Node 门禁 558 项通过（sigil 130 + 插件 428），`pnpm check` 通过。未新增真实 dsh 端到端；本切片是 `read` 内部分发与本地/远端资源读取，已有 fs/workspace 真实路径继续由既有测试覆盖。
+- 文档 `docs/index.md`、`docs/nodes.md`、`docs/workspaces.md` 已补充 read view 地址、本地/远端差异与 result 占位说明。
+
+### 当前实现补充：隐藏配置唯一性（2026-11-03）
+
+- weaved 的 LSP/MCP 配置发现只读 `.lsp.json` / `.mcp.json`；可见 `lsp.json` / `mcp.json` 永不读取，也不再有多文件名优先级或双文件冲突。Arcanist 的配置提示只探测 `.lsp.json`。
+- 文档已改为 hidden-only；可见文件被当作普通项目文件，不会注册服务、不会导致 open 失败。
+
 ### 当前实现：第二步统一 Shell 工具面（2026-11-03）
 
 - `ShellRunParams` / `ShellStartParams` 的 `shell` 改为可选；缺省值不进入线协议，由 weaved 按节点 OS 解析为 Windows `pwsh`、其他平台 `bash`。`ShellRunResult` / `ShellStartResult` 均必须返回 `resolved_as`，TypeScript 协议由 Rust 生成器同步生成。

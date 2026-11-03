@@ -43,6 +43,17 @@ Result:
 
 `path` is the node's own spelling of the root. Always copy it back from here rather than reconstructing it. `list` asks the node, so an offline node is `node_offline`. No name globs: workspaces are enumerated, not matched.
 
+## read
+
+The same live workspace registry is readable as canonical JSON:
+
+```json
+{ "file_path": "res://ws/dev" }
+{ "file_path": "res://ws/dev/proj/meta" }
+```
+
+`res://ws/<node>` is the collection document `{ "workspaces": [...] }`; `res://ws/<node>/<workspace>/meta` is one descriptor. Both ask the node, so an offline node is `node_offline`; neither caches a second view. The shared line selectors and `offset`/`limit` apply. A bare `res://ws/<node>/<workspace>` remains a lifecycle address, not a readable one.
+
 ## open
 
 Registers an absolute directory as a workspace. The address is the root itself, not a workspace-relative path.

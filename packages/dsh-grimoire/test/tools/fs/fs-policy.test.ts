@@ -26,7 +26,7 @@ import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { SigilError, NodeRegistry } from 'sigil'
 import { createEditTool } from '#src/tools/fs/edit'
 import type { RemoteLink } from '#src/tools/remote'
-import { createReadTool } from '#src/tools/fs/read'
+import { createReadTool } from '#src/tools/read/tool'
 import { createWriteTool } from '#src/tools/fs/write'
 
 /** One recorded request, as a stub node received it. */

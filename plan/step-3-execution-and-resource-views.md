@@ -41,18 +41,18 @@
 
 ### 0.2 当前实现缺口
 
-| 目标                                         | 当前代码                                                   |
-| -------------------------------------------- | ---------------------------------------------------------- |
-| node `description`                           | `Hello` 与 node meta 没有 description                      |
-| node `[sandbox]` / `machine` / `isolation`   | 无；只有 `deny_roots` 与 `[shells] bash/pwsh`              |
-| workspace `.weaved.toml`                     | 无；只读 `.lsp.json` / `.mcp.json`                         |
-| shell 默认 ws 级、`global_shell`、ws `shell` | 无；当前 `shell` 可直接用任意 `abs/` workdir               |
-| direnv                                       | 无                                                         |
-| 隐藏配置文件唯一性                           | 当前仍接受可见 `lsp.json` / `mcp.json`                     |
-| 统一 `:selector`                             | 只有 `read` 的 `res://fs` 支持；docs、node、ws、MCP 不支持 |
-| `res://skill`                                | 未实现                                                     |
-| `res://result/<id>`                          | 无                                                         |
-| devcontainer provisioning                    | 无；只支持手工安装 weaved                                  |
+| 目标                                         | 当前代码                                                                                                |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| node `description`                           | 已实现；registry 文本与 `read res://node/<name>/description`                                            |
+| node `[sandbox]` / `machine` / `isolation`   | 无；只有 `deny_roots` 与 `[shells] bash/pwsh`                                                           |
+| workspace `.weaved.toml`                     | 无；只读 `.lsp.json` / `.mcp.json`                                                                      |
+| shell 默认 ws 级、`global_shell`、ws `shell` | 无；当前 `shell` 可直接用任意 `abs/` workdir                                                            |
+| direnv                                       | 无                                                                                                      |
+| 隐藏配置文件唯一性                           | 已实现；可见 `lsp.json` / `mcp.json` 被忽略                                                             |
+| 统一 `:selector`                             | 已实现 `read` 的 fs/docs/node description/node meta/ws meta；`skill`、MCP descriptor、result store 未接 |
+| `res://skill`                                | 未实现                                                                                                  |
+| `res://result/<id>`                          | 地址占位；store 未实现，读取明确失败                                                                    |
+| devcontainer provisioning                    | 无；只支持手工安装 weaved                                                                               |
 
 ---
 
