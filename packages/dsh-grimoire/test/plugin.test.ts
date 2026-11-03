@@ -318,7 +318,10 @@ describe('plugin over a real socket', () => {
     expect(all.nodes[0]).toMatchObject({
       node_id: 'node-1',
       name: 'alpha',
+      // The listing carries the node's own OS and its full shell map, so a
+      // caller can read why an omitted family resolves the way it does.
       os: 'linux',
+      shells: { bash: { available: true, path: '/bin/bash' } },
       arch: 'x86_64',
       status: 'online',
       capabilities: ['node.ping'],

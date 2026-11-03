@@ -130,7 +130,6 @@ describe('remote read routing', () => {
     )
     // The registration is scoped to this agent, not global.
     expect(host.registry.own(agent)).toEqual([
-      'bash',
       'edit',
       'glob',
       'grep',
@@ -138,9 +137,9 @@ describe('remote read routing', () => {
       'job_list',
       'job_output',
       'lsp',
-      'pwsh',
       'read',
       'read_image',
+      'shell',
       'write',
     ])
   })

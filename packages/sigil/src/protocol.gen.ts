@@ -489,7 +489,13 @@ format?: LspFormat, };
  * `shell.run` parameters. `workdir` is required and is a target-native path
  * unless `workspace` names a workspace, in which case it is relative to it.
  */
-export type ShellRunParams = { shell: ShellKind, command: string, workdir: string,
+export type ShellRunParams = {
+/**
+ * Shell family to run. Absent lets the node pick its own OS default
+ * (`pwsh` on Windows, `bash` everywhere else), and the result names the
+ * family it actually used in `resolved_as`.
+ */
+shell?: ShellKind, command: string, workdir: string,
 /**
  * Relative budget for the command itself, in milliseconds.
  */
@@ -503,7 +509,11 @@ workspace?: string, };
  * `shell.run` result. `exit_code` is `null` when a signal ended the process,
  * and `signal` then names it.
  */
-export type ShellRunResult = { exit_code: number | null, signal?: string, stdout: string, stderr: string,
+export type ShellRunResult = {
+/**
+ * The shell family that actually ran the command.
+ */
+resolved_as: ShellKind, exit_code: number | null, signal?: string, stdout: string, stderr: string,
 /**
  * Set when stream output beyond the node's buffer was dropped.
  */
@@ -517,12 +527,22 @@ stdout_lost: boolean, stderr_lost: boolean, };
  * target-native path unless `workspace` names a workspace, in which case it is
  * relative to that registered root, exactly as for `shell.run`.
  */
-export type ShellStartParams = { shell: ShellKind, command: string, workdir: string, workspace?: string, };
+export type ShellStartParams = {
+/**
+ * Shell family to run. Absent lets the node pick its own OS default
+ * (`pwsh` on Windows, `bash` everywhere else), and the result names the
+ * family it actually used in `resolved_as`.
+ */
+shell?: ShellKind, command: string, workdir: string, workspace?: string, };
 
 /**
  * `shell.start` result: the job that now owns the command, and where it runs.
  */
-export type ShellStartResult = { job_id: string,
+export type ShellStartResult = {
+/**
+ * The shell family the job actually runs.
+ */
+resolved_as: ShellKind, job_id: string,
 /**
  * Canonical target-native absolute working directory of the job.
  */

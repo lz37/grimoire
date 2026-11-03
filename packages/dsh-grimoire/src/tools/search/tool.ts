@@ -28,7 +28,7 @@
  * the model as the repair it names.
  *
  * Paths stay the node's native absolute paths: they are what `read` and
- * `bash` take next, and this side cannot know how a workspace path maps onto
+ * `shell` take next, and this side cannot know how a workspace path maps onto
  * them. Only the workspace association is spelled as a `res://ws` address, in a
  * trailing note, because that is the address the model copies.
  */

@@ -931,7 +931,8 @@ mod tests {
             sample(
                 "ShellRunParams",
                 ShellRunParams {
-                    shell: ShellKind::Bash,
+                    // Omitted: the node picks the default for its own OS.
+                    shell: None,
                     command: "pnpm build".to_string(),
                     workdir: "/home/dev/proj".to_string(),
                     timeout_ms: 120_000,
@@ -941,6 +942,7 @@ mod tests {
             sample(
                 "ShellRunResult",
                 ShellRunResult {
+                    resolved_as: ShellKind::Bash,
                     exit_code: Some(0),
                     signal: None,
                     stdout: "done\n".to_string(),
@@ -952,7 +954,7 @@ mod tests {
             sample(
                 "ShellStartParams",
                 ShellStartParams {
-                    shell: ShellKind::Bash,
+                    shell: Some(ShellKind::Bash),
                     command: "pnpm dev".to_string(),
                     workdir: "/home/dev/proj".to_string(),
                     workspace: Some("proj".to_string()),
@@ -961,6 +963,7 @@ mod tests {
             sample(
                 "ShellStartResult",
                 ShellStartResult {
+                    resolved_as: ShellKind::Bash,
                     job_id: "bash-0123456789abcdef".to_string(),
                     workdir: "/home/dev/proj".to_string(),
                 },
@@ -1777,6 +1780,31 @@ mod tests {
     }
 
     #[test]
+    fn shell_requests_may_omit_the_shell_and_results_name_the_resolution() {
+        let module = protocol_ts();
+        for object in ["ShellRunParams", "ShellStartParams"] {
+            let decl = declaration(&module, object);
+            let (_, optional) = declared_fields(decl)
+                .into_iter()
+                .find(|(name, _)| name == "shell")
+                .unwrap_or_else(|| panic!("{object} has no shell field"));
+            assert!(optional, "{object}.shell is the node's choice when omitted");
+        }
+        for object in ["ShellRunResult", "ShellStartResult"] {
+            let decl = declaration(&module, object);
+            let (_, optional) = declared_fields(decl)
+                .into_iter()
+                .find(|(name, _)| name == "resolved_as")
+                .unwrap_or_else(|| panic!("{object} has no resolved_as field"));
+            assert!(
+                !optional,
+                "{object}.resolved_as is what actually ran; it is never omitted"
+            );
+            assert_eq!(field_type(decl, "resolved_as"), "ShellKind");
+        }
+    }
+
+    #[test]
     fn nullable_fields_are_not_optional() {
         let module = protocol_ts();
         let cases = [
@@ -1808,6 +1836,7 @@ mod tests {
         });
         assert_eq!(before["before"], Value::Null);
         let signal = to_json(ShellRunResult {
+            resolved_as: ShellKind::Bash,
             exit_code: None,
             signal: Some("SIGTERM".to_string()),
             stdout: String::new(),

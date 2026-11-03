@@ -1,6 +1,6 @@
 # Background jobs
 
-`bash` and `pwsh` run in the foreground by default. Add `"run_in_background": true` to start the command as a job and return immediately; the node owns the process and its output from then on.
+`shell` runs in the foreground by default. Add `"run_in_background": true` to start the command as a job and return immediately; the node owns the process and its output from then on. The rest of the call is the same as a foreground one: the optional `shell` argument selects the family, and the node resolves it from its OS when you omit it (`res://docs/shell`).
 
 ```json
 {
@@ -15,13 +15,16 @@
 {
   "kind": "background",
   "jobId": "dev:bash-0123456789abcdef",
-  "cwd": "/home/dev/proj"
+  "cwd": "/home/dev/proj",
+  "resolved_as": "bash"
 }
 ```
 
-A model-visible job id is `<node-alias>:<weaved-job-id>`, for example `dev:bash-0123456789abcdef`. The left side is the node's configured alias; the right side is the id the node generated. The node RPC only sees the raw right side; dsh adds the prefix when returning a job and strips it before every call. That is why the id survives a dsh restart: the alias resolves the node, and no in-process routing table is needed.
+`resolved_as` is the family the node actually used, reported the same way as in a foreground result. The job's `kind` carries that value from then on, so a job started without `shell` still tells you whether `bash` or `pwsh` is interpreting it.
 
-Three tools manage that job. They take these public `job_id` values, not `res://` paths.
+A model-visible job id is `<node-alias>:<weaved-job-id>`, for example `dev:bash-0123456789abcdef`. The left side is the node's configured alias; the right side is the id the node generated, which starts with the family it resolved (`bash-` or `pwsh-`) followed by 16 lowercase hex digits. The node RPC only sees the raw right side; dsh adds the prefix when returning a job and strips it before every call. That is why the id survives a dsh restart: the alias resolves the node, and no in-process routing table is needed.
+
+Three tools manage that job. They take these public `job_id` values, not `res://` paths, and the single `shell` tool changed nothing about them: no shell family is passed to `job_output` or `job_kill`, because the family is already fixed on the job.
 
 | Tool         | Arguments                                        | Returns               |
 | ------------ | ------------------------------------------------ | --------------------- |
@@ -41,7 +44,7 @@ Three tools manage that job. They take these public `job_id` values, not `res://
 }
 ```
 
-`kind` is `bash` or `pwsh`. `label` is the command text exactly as you passed it; the node does not rewrite it, and it is not a unique key. `detail` may carry a progress note or the reason the job ended. Times are Unix epoch milliseconds; `finishedAt` is absent until the job ends.
+`kind` is `bash` or `pwsh`, the family the node resolved when the job started — the same value the `shell` result reported as `resolved_as`. The node's raw job id begins with it too (see below). `label` is the command text exactly as you passed it; the node does not rewrite it, and it is not a unique key. `detail` may carry a progress note or the reason the job ended. Times are Unix epoch milliseconds; `finishedAt` is absent until the job ends.
 
 ## Statuses
 

@@ -12,7 +12,7 @@ Everything you address lives in the `res://` namespace. Remote execution never f
 | `res://docs/workspaces` | list, open, status, reload, and close workspaces                          |
 | `res://docs/files`      | read, write, edit files and read images; `res://fs` paths; line selectors |
 | `res://docs/lsp`        | language-server diagnostics and format-on-write                           |
-| `res://docs/shell`      | `bash` and `pwsh` on a node, foreground or background                     |
+| `res://docs/shell`      | `shell` on a node, foreground or background, `bash` or `pwsh`             |
 | `res://docs/jobs`       | background job output, listing, and cancellation                          |
 | `res://docs/search`     | single-node `glob` and `grep`, and cross-node `res search`                |
 
@@ -30,27 +30,26 @@ These pages are built into the plugin. They are available even when no node is o
 2. `res://docs/workspaces` — the named project roots inside a node.
 3. `res://docs/files` — every path form you will type, plus line selectors.
 4. `res://docs/lsp` — language-server diagnostics and optional formatting after opening a workspace.
-5. `res://docs/shell` — running commands once you know a workdir.
+5. `res://docs/shell` — the one `shell` tool, its optional family, and how the node resolves it.
 6. `res://docs/jobs` — starting long commands in the background and reading or stopping them.
 7. `res://docs/search` — finding paths and text, first on one node, then across nodes.
 
 ## The fixed tool surface
 
-| Tool         | Purpose                                                  |
-| ------------ | -------------------------------------------------------- |
-| `res`        | node registry, workspace lifecycle, cross-node search    |
-| `read`       | read a remote text file or a built-in documentation page |
-| `read_image` | read a remote image as an attachment                     |
-| `write`      | create or fully replace a remote text file               |
-| `edit`       | replace literal text in a remote file                    |
-| `lsp`        | read language-server diagnostics on a node               |
-| `bash`       | run a POSIX shell command on a node                      |
-| `pwsh`       | run a PowerShell command on a node                       |
-| `job_list`   | list background jobs on the online nodes                 |
-| `job_output` | read a background job's output from the last cursor      |
-| `job_kill`   | stop a background job                                    |
-| `glob`       | match paths under one root on one node                   |
-| `grep`       | match file contents under one root on one node           |
+| Tool         | Purpose                                                              |
+| ------------ | -------------------------------------------------------------------- |
+| `res`        | node registry, workspace lifecycle, cross-node search                |
+| `read`       | read a remote text file or a built-in documentation page             |
+| `read_image` | read a remote image as an attachment                                 |
+| `write`      | create or fully replace a remote text file                           |
+| `edit`       | replace literal text in a remote file                                |
+| `lsp`        | read language-server diagnostics on a node                           |
+| `shell`      | run a command on a node; the family follows the node OS unless named |
+| `job_list`   | list background jobs on the online nodes                             |
+| `job_output` | read a background job's output from the last cursor                  |
+| `job_kill`   | stop a background job                                                |
+| `glob`       | match paths under one root on one node                               |
+| `grep`       | match file contents under one root on one node                       |
 
 The surface does not grow with the number of nodes or workspaces. Discover detail by calling `res` with `list` or `status` on the corresponding `res://node...` or `res://ws...` address.
 
@@ -58,7 +57,7 @@ The surface does not grow with the number of nodes or workspaces. Discover detai
 
 - **Node names** are lowercase letters, digits, `.`, `_`, `-`. They come from dsh configuration, not from the node's self-report.
 - **Workspace names** use the same alphabet. They are unique per node.
-- **No implicit target.** Remote `read`, `read_image`, `write`, `edit`, `lsp`, `bash`, `pwsh`, `glob`, and `grep` calls take a full `res://fs/<node>/...` address. There is no default node and no fallback to this machine: an address that names no node is `path_invalid`, and a missing shell workdir is `target_required`. Built-in `res://docs` reads are the separate, node-free exception. Job ids carry the node alias as their `<alias>:<job-id>` prefix, so `job_output` and `job_kill` resolve their node from the id; `job_list` queries every online node and takes no target.
+- **No implicit target.** Remote `read`, `read_image`, `write`, `edit`, `lsp`, `shell`, `glob`, and `grep` calls take a full `res://fs/<node>/...` address. There is no default node and no fallback to this machine: an address that names no node is `node_unknown`, and a missing shell workdir is `target_required`. `shell` is one tool for every family: its optional `shell` argument selects `bash` or `pwsh`, omitting it lets the node pick from its OS (`windows` → `pwsh`, otherwise `bash`), and the result's `resolved_as` reports which one ran. Built-in `res://docs` reads are the separate, node-free exception. Job ids carry the node alias as their `<alias>:<job-id>` prefix, so `job_output` and `job_kill` resolve their node from the id; `job_list` queries every online node and takes no target.
 - **Offline nodes are discoverable.** `res list res://node` reports `offline` nodes too. Anything that has to execute fails with `node_offline`.
 - **Errors are structured codes**, not prose. Remote RPC failures use wire codes; guarded filesystem operations can also surface native `FS_*` codes. See `res://docs/files` and the list at the end of `res://docs/nodes`.
 
@@ -68,12 +67,13 @@ The surface does not grow with the number of nodes or workspaces. Discover detai
 
 ## Host built-ins that Grimoire permanently excludes
 
-These host tools are masked on every Agent and will never be re-enabled. They are not waiting for a remote implementation: the remote model has no global cwd, and `edit` already covers literal replacement.
+These host tools are masked on every Agent and will never be re-enabled. They are not waiting for a remote implementation: the remote model has no global cwd, `edit` already covers literal replacement, and a host shell cannot be pointed at another machine.
 
-| Permanently excluded built-in | Use instead                                                                                                         |
-| ----------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| `working_directory`           | Nothing remembers a cwd. Pass `workdir` — a full `res://fs/<node>/...` directory — to every `bash` and `pwsh` call. |
-| `str_replace_editor`          | Use `edit`; it has the same literal-replacement semantics and is the only literal replacement entry point.          |
+| Permanently excluded built-in | Use instead                                                                                                           |
+| ----------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `working_directory`           | Nothing remembers a cwd. Pass `workdir` — a full `res://fs/<node>/...` directory — to every `shell` call.             |
+| `bash` / `pwsh`               | Use `shell` with a `res://fs` workdir. Naming `bash` or `pwsh` is that tool's optional argument, not a separate tool. |
+| `str_replace_editor`          | Use `edit`; it has the same literal-replacement semantics and is the only literal replacement entry point.            |
 
 ## Host built-ins that are currently unavailable
 
@@ -82,8 +82,8 @@ The entries below are **temporarily** unavailable: each may later be enabled for
 | Unavailable built-in                                                        | Use instead                                                                                                              |
 | --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
 | `skill`                                                                     | There is no skills registry. Read skills and instruction files as ordinary remote files with `read`, `glob`, and `grep`. |
-| `workflow`                                                                  | Run the individual commands with `bash` or `pwsh`.                                                                       |
+| `workflow`                                                                  | Run the individual commands with `shell`.                                                                                |
 | `schedule_create` / `schedule_list` / `schedule_update` / `schedule_delete` | No scheduler in the tool surface. Use the node's own scheduler through a shell call if it has one.                       |
-| `run_code` / PTC                                                            | No remote code runner. Use `bash`/`pwsh` on a node, and `read`/`write`/`edit` for files.                                 |
+| `run_code` / PTC                                                            | No remote code runner. Use `shell` on a node, and `read`/`write`/`edit` for files.                                       |
 
 These entries cover host built-ins managed by Grimoire only. Tools registered by other plugins are not hidden, denied, or intercepted here; if another plugin provides a tool, use it as that plugin documents.

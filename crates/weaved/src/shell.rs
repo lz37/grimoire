@@ -156,6 +156,19 @@ impl Shells {
     }
 }
 
+/// The shell family a request that omits `shell` runs.
+///
+/// The node decides this from its own OS: `pwsh` on Windows and `bash`
+/// everywhere else. The request is answered with the family it actually used in
+/// `resolved_as`, so a caller never has to guess what the omission meant.
+pub const fn platform_default() -> ShellKind {
+    if cfg!(windows) {
+        ShellKind::Pwsh
+    } else {
+        ShellKind::Bash
+    }
+}
+
 /// `shell.run` as the dispatcher's streaming half.
 ///
 /// Everything that can fail before the process starts is answered immediately;
@@ -204,8 +217,12 @@ async fn background(
     };
     let deadline = Duration::from_millis(request.deadline_ms.max(1));
     let started = Instant::now();
-    let Some(program) = shells.path(params.shell) else {
-        return Terminal::Err(unavailable(params.shell, shells));
+    // The node, not the caller, decides an omitted shell: resolve it before the
+    // availability check, the reservation and the spawn, so every later answer
+    // (error, job kind, result) names the family that actually ran.
+    let shell = params.shell.unwrap_or_else(platform_default);
+    let Some(program) = shells.path(shell) else {
+        return Terminal::Err(unavailable(shell, shells));
     };
     let workdir = match resolve_workdir(
         &params.workdir,
@@ -222,11 +239,11 @@ async fn background(
         return Terminal::Err(cancelled("cancelled"));
     }
 
-    let mut command = command_for(program, params.shell, &params.command, &workdir);
+    let mut command = command_for(program, shell, &params.command, &workdir);
     // Capacity is decided before anything is started: a start this node is going
     // to refuse must be refused while it still has no side effect, so the answer
     // `overloaded` can never leave a process, a pump or an orphaned group behind.
-    let reservation = match jobs.reserve(params.shell, params.command) {
+    let reservation = match jobs.reserve(shell, params.command) {
         Ok(reservation) => reservation,
         Err(error) => return Terminal::Err(error),
     };
@@ -272,6 +289,7 @@ async fn background(
         return Terminal::Err(deadline_error(deadline));
     }
     Terminal::Ok(json!(ShellStartResult {
+        resolved_as: shell,
         job_id: job.id().to_string(),
         workdir: fs::path::display(&workdir),
     }))
@@ -453,8 +471,11 @@ async fn start(
         Ok(params) => params,
         Err(error) => return Terminal::Err(error),
     };
-    let Some(program) = shells.path(params.shell) else {
-        return Terminal::Err(unavailable(params.shell, shells));
+    // Same rule as `shell.start`: the node's OS answers an omitted shell, and
+    // the answer names it, before anything is checked, spawned or reported.
+    let shell = params.shell.unwrap_or_else(platform_default);
+    let Some(program) = shells.path(shell) else {
+        return Terminal::Err(unavailable(shell, shells));
     };
     let workdir = match resolve_workdir(
         &params.workdir,
@@ -466,7 +487,7 @@ async fn start(
         Err(error) => return Terminal::Err(error),
     };
 
-    let mut command = command_for(program, params.shell, &params.command, &workdir);
+    let mut command = command_for(program, shell, &params.command, &workdir);
 
     let child = match command.spawn() {
         Ok(child) => child,
@@ -523,6 +544,7 @@ async fn start(
     let output = Output { stdout, stderr };
     match end {
         End::Exit(Ok(status)) => Terminal::Ok(json!(ShellRunResult {
+            resolved_as: shell,
             exit_code: status.code(),
             signal: signal_name(&status),
             stdout: output.stdout.text,
@@ -1377,22 +1399,27 @@ mod tests {
 
     // ---- background jobs: admission, the kill races, and the grace ----------
 
-    /// One `shell.start` request as the dispatcher would hand it over.
-    fn start_task(
+    /// One `shell.start` request as the dispatcher would hand it over. An absent
+    /// shell is absent from the JSON, exactly as a caller would omit it.
+    fn start_task_with(
+        shell: Option<&str>,
         command: &str,
         workdir: &Path,
         stop: StopSignal,
     ) -> (StreamTask, mpsc::Receiver<WeavedToSigil>) {
         let (out, rx) = mpsc::channel(4);
+        let mut params = json!({
+            "command": command,
+            "workdir": workdir.to_string_lossy(),
+        });
+        if let Some(shell) = shell {
+            params["shell"] = json!(shell);
+        }
         let task = StreamTask {
             request: Request {
                 id: "st1".to_string(),
                 method: sigil_protocol::METHOD_SHELL_START.to_string(),
-                params: json!({
-                    "shell": "bash",
-                    "command": command,
-                    "workdir": workdir.to_string_lossy(),
-                }),
+                params,
                 agent: None,
                 session: None,
                 deadline_ms: 5_000,
@@ -1401,6 +1428,158 @@ mod tests {
             stop,
         };
         (task, rx)
+    }
+
+    fn start_task(
+        command: &str,
+        workdir: &Path,
+        stop: StopSignal,
+    ) -> (StreamTask, mpsc::Receiver<WeavedToSigil>) {
+        start_task_with(Some("bash"), command, workdir, stop)
+    }
+
+    /// One `shell.run` request, with the shell omitted from the JSON when `None`.
+    fn run_task(
+        shell: Option<&str>,
+        command: &str,
+        workdir: &Path,
+    ) -> (StreamTask, mpsc::Receiver<WeavedToSigil>) {
+        let (out, rx) = mpsc::channel(16);
+        let mut params = json!({
+            "command": command,
+            "workdir": workdir.to_string_lossy(),
+            "timeout_ms": 5_000,
+        });
+        if let Some(shell) = shell {
+            params["shell"] = json!(shell);
+        }
+        let task = StreamTask {
+            request: Request {
+                id: "r1".to_string(),
+                method: sigil_protocol::METHOD_SHELL_RUN.to_string(),
+                params,
+                agent: None,
+                session: None,
+                deadline_ms: 15_000,
+            },
+            out,
+            stop: StopSignal::new(),
+        };
+        (task, rx)
+    }
+
+    /// One `shell.start` against the given shells set.
+    async fn start_with(
+        shells: &Shells,
+        jobs: &JobManager,
+        shell: Option<&str>,
+        command: &str,
+        workdir: &Path,
+    ) -> Terminal {
+        let (task, _rx) = start_task_with(shell, command, workdir, StopSignal::new());
+        background(task, shells, &DenyRoots::default(), &Registry::new(), jobs).await
+    }
+
+    /// One `shell.run` against the given shells set.
+    async fn run_with(
+        shells: &Shells,
+        shell: Option<&str>,
+        command: &str,
+        workdir: &Path,
+    ) -> Terminal {
+        let (task, _rx) = run_task(shell, command, workdir);
+        start(task, shells, &DenyRoots::default(), &Registry::new()).await
+    }
+
+    /// A `pwsh` stand-in that runs its `-Command` argument through `/bin/sh`, so
+    /// a Unix test can prove an explicit shell family reached the spawn.
+    #[cfg(unix)]
+    fn shells_with_pwsh_stub(dir: &Path) -> Shells {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script = dir.join("pwsh");
+        std::fs::write(&script, "#!/bin/sh\nshift\nexec /bin/sh -c \"$1\"\n").expect("write");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        Shells::resolve(&ShellConfig {
+            bash: None,
+            pwsh: Some(script.to_string_lossy().into_owned()),
+        })
+    }
+
+    /// An omitted shell is the node's answer, and the foreground result says
+    /// which family that answer meant.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_omitted_shell_foreground_resolves_to_the_platform_default() {
+        let dir = temp_dir("shell-default-run");
+        let terminal = run_with(&Shells::detect(), None, "printf default", &dir).await;
+        let Terminal::Ok(result) = terminal else {
+            panic!("the command runs: {terminal:?}");
+        };
+        let result: ShellRunResult = serde_json::from_value(result).expect("shell result");
+        assert_eq!(result.resolved_as, platform_default());
+        assert_eq!(result.resolved_as, ShellKind::Bash);
+        assert_eq!(result.exit_code, Some(0));
+        assert_eq!(result.stdout, "default");
+    }
+
+    /// The background handle names the same resolution, and the job it admits is
+    /// really that family.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_omitted_shell_background_resolves_to_the_platform_default() {
+        let dir = temp_dir("shell-default-start");
+        let jobs = JobManager::new();
+        let terminal = start_with(&Shells::detect(), &jobs, None, "printf background", &dir).await;
+        let Terminal::Ok(started) = terminal else {
+            panic!("the job starts: {terminal:?}");
+        };
+        let started: ShellStartResult = serde_json::from_value(started).expect("start result");
+        assert_eq!(started.resolved_as, platform_default());
+        assert_eq!(started.resolved_as, ShellKind::Bash);
+
+        let job = jobs.get(&started.job_id).expect("admitted");
+        assert_eq!(job.snapshot().kind, ShellKind::Bash);
+        let settled = jobs
+            .output_wait(&JobOutputParams {
+                job_id: started.job_id,
+                from_seq: 0,
+                limit_bytes: None,
+                wait_ms: Some(5_000),
+            })
+            .await
+            .expect("settlement");
+        let text: String = settled.chunks.into_iter().map(|chunk| chunk.text).collect();
+        assert_eq!(text, "background");
+    }
+
+    /// An explicit family still wins over the platform default, and both result
+    /// paths report the family that actually ran.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_explicit_shell_overrides_the_platform_default_in_both_paths() {
+        let dir = temp_dir("shell-explicit");
+        let shells = shells_with_pwsh_stub(&dir);
+
+        let terminal = run_with(&shells, Some("pwsh"), "printf explicit", &dir).await;
+        let Terminal::Ok(result) = terminal else {
+            panic!("the command runs: {terminal:?}");
+        };
+        let result: ShellRunResult = serde_json::from_value(result).expect("shell result");
+        assert_eq!(result.resolved_as, ShellKind::Pwsh);
+        assert_eq!(result.stdout, "explicit");
+
+        let jobs = JobManager::new();
+        let terminal = start_with(&shells, &jobs, Some("pwsh"), "printf started", &dir).await;
+        let Terminal::Ok(started) = terminal else {
+            panic!("the job starts: {terminal:?}");
+        };
+        let started: ShellStartResult = serde_json::from_value(started).expect("start result");
+        assert_eq!(started.resolved_as, ShellKind::Pwsh);
+        assert_eq!(
+            jobs.get(&started.job_id).expect("admitted").snapshot().kind,
+            ShellKind::Pwsh
+        );
     }
 
     /// One `shell.start` against a fresh node, answered as the dispatcher sees it.

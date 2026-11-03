@@ -1,7 +1,8 @@
 /**
- * The model-facing `bash` and `pwsh`, redirected to a node.
+ * The model-facing `shell`, redirected to a node.
  *
- * The tools keep the native shell vocabulary — a required `description` and
+ * One tool replaces the host's `bash` and `pwsh`: the family is an argument,
+ * not a tool name. The vocabulary stays native — a required `description` and
  * `command`, a `workdir`, a `timeout_ms` budget — so the model needs no new
  * habits, and the answer is rendered as terminal text: stdout, a marked
  * `[stderr]` section, then the exit/signal marker the run ended with. What
@@ -20,7 +21,14 @@
  * schema-level omission therefore fails inside this tool, with the code the
  * contract froze for it.
  *
- * Whether the node can run this shell at all is not decided here. The registry
+ * The family is the node's decision, and this side does not make it. Omitting
+ * `shell` omits it on the wire, so the node picks from its own OS — `pwsh` on
+ * Windows, `bash` everywhere else; naming one sends it as named. Either way the
+ * answer carries the family that actually ran in `resolved_as`, which is
+ * validated here and kept in the value, the background handle, and the
+ * presentation metadata, so a transcript never has to guess.
+ *
+ * Whether the node can run that shell at all is not decided here. The registry
  * advertises what a node last said, and a stale advertisement must not turn into
  * a call this side refused to attempt: the node answers `shell_unavailable` with
  * its own available list, and that answer is what the model sees.
@@ -43,6 +51,7 @@ import {
   type SigilLink,
   METHOD_SHELL_RUN,
   METHOD_SHELL_START,
+  METHOD_JOB_KILL,
   type ShellKind,
   type ShellRunParams,
   type ShellRunResult,
@@ -79,6 +88,24 @@ export const SHELL_CLEANUP_GRACE_MS = 5_000
  */
 export const SHELL_START_DEADLINE_MS = 30_000
 
+/**
+ * Every shell family a call may name. The record, not an array, proves the list
+ * is total against the protocol union: a new family fails to compile here.
+ */
+const SHELL_FAMILIES: Record<ShellKind, true> = { bash: true, pwsh: true }
+
+/** The families in schema order; the same set the protocol union allows. */
+const SHELL_KINDS = Object.keys(SHELL_FAMILIES) as readonly ShellKind[]
+
+/**
+ * Whether a value names a shell family.
+ * @param value - any value read from a frame, a result, or persisted metadata.
+ * @returns true when the value is one of the protocol's families.
+ */
+function isShellKind(value: unknown): value is ShellKind {
+  return typeof value === 'string' && Object.hasOwn(SHELL_FAMILIES, value)
+}
+
 /** Everything the tools read from their owner. */
 export interface ShellToolDeps {
   /** Registry of admitted nodes, by name. */
@@ -93,19 +120,26 @@ interface ShellArguments {
   readonly command: string
   /** Declared optional so a missing value reaches this side as `target_required`. */
   readonly workdir?: string
+  /**
+   * Family to run, or undefined to let the node resolve it from its own OS.
+   * Declared optional so an omitted value stays omitted on the wire.
+   */
+  readonly shell?: ShellKind
   readonly timeout_ms?: number
   /** Detach the command and answer with a job id instead of its output. */
   readonly run_in_background?: boolean
 }
 
 /**
- * The value a background start returns: the native shape the shell tools use
- * for `run_in_background`, in camelCase, with the node's canonical directory.
+ * The value a background start returns: the native shape the shell tool uses
+ * for `run_in_background`, in camelCase, with the node's canonical directory
+ * and the family the node actually started.
  */
 export interface ShellBackground {
   readonly kind: 'background'
   readonly jobId: string
   readonly cwd: string
+  readonly resolved_as: ShellKind
 }
 
 /** What one shell call returns: a foreground run, or a background handle. */
@@ -121,6 +155,8 @@ interface ShellPlan {
   readonly workdir: string
   /** Workspace the workdir is relative to, or undefined for an absolute workdir. */
   readonly workspace: string | undefined
+  /** Family the model named, or undefined to let the node resolve it. */
+  readonly shell: ShellKind | undefined
   readonly command: string
   readonly timeoutMs: number
 }
@@ -157,7 +193,7 @@ function commandBudget(value: number): number {
 }
 
 /**
- * Resolve one call's node, working directory, command, and budget.
+ * Resolve one call's node, working directory, family, command, and budget.
  *
  * The workdir is the only routing input — there is no node parameter and no
  * default directory — so the contract's failures live here: a missing or blank
@@ -165,17 +201,20 @@ function commandBudget(value: number): number {
  * path is `path_invalid`. A `:selector` suffix is not split off: a working
  * directory is a literal directory, never a line window.
  *
- * @param shell - which shell the call runs.
+ * The family is not resolved here at all. An omitted `shell` stays undefined so
+ * the request omits it too, and the node decides from its own OS; an explicit
+ * one is forwarded as named and comes back as `resolved_as`.
+ *
  * @param args - schema-validated call arguments.
  * @returns the resolved plan.
  * @throws HarnessError `target_required`, `path_invalid`, or `bad_frame`.
  */
-function planShell(shell: ShellKind, args: ShellArguments): ShellPlan {
+function planShell(args: ShellArguments): ShellPlan {
   const workdir = args.workdir
   if (workdir === undefined || workdir.trim().length === 0) {
     fail(
       'target_required',
-      `${shell} needs workdir: pass res://fs/<node>/abs/<absolute-directory> or res://fs/<node>/ws/<workspace>/<relative-directory> so the call has a target`,
+      'shell needs workdir: pass res://fs/<node>/abs/<absolute-directory> or res://fs/<node>/ws/<workspace>/<relative-directory> so the call has a target',
     )
   }
   if (args.description.trim().length === 0) {
@@ -190,6 +229,7 @@ function planShell(shell: ShellKind, args: ShellArguments): ShellPlan {
     node: parsed.target.node,
     workdir: parsed.target.path,
     workspace: parsed.target.workspace,
+    shell: args.shell,
     command: args.command,
     timeoutMs:
       args.timeout_ms === undefined ? SHELL_DEFAULT_TIMEOUT_MS : commandBudget(args.timeout_ms),
@@ -211,6 +251,10 @@ type ShellCheck =
  * and the value is rebuilt so an unknown extra field cannot ride along into a
  * declared schema that does not allow it.
  *
+ * `resolved_as` is checked like any other field: the answer must name a family
+ * the protocol knows, because that name is what tells a later reader which
+ * shell produced this text when the call let the node choose.
+ *
  * @param raw - the node's `response.result`, of any shape.
  * @returns the frozen result, or the reason it is not one.
  */
@@ -224,7 +268,11 @@ function checkShellRun(raw: unknown): ShellCheck {
     stderr,
     stdout_lost: stdoutLost,
     stderr_lost: stderrLost,
+    resolved_as: resolvedAs,
   } = record
+  if (!isShellKind(resolvedAs)) {
+    return { ok: false, detail: 'a resolved_as that is not a known shell family' }
+  }
   if (exitCode !== null && (typeof exitCode !== 'number' || !Number.isSafeInteger(exitCode))) {
     return { ok: false, detail: 'an exit_code that is neither an integer nor null' }
   }
@@ -244,6 +292,7 @@ function checkShellRun(raw: unknown): ShellCheck {
   return {
     ok: true,
     value: {
+      resolved_as: resolvedAs,
       exit_code: exitCode,
       ...(signal === undefined ? {} : { signal }),
       stdout,
@@ -279,16 +328,23 @@ function outputOf(run: ShellRunResult): ShellOutput {
 
 /** A validated background start, or why the value is not one. */
 type StartCheck =
-  | { readonly ok: true; readonly jobId: string; readonly workdir: string }
+  | {
+      readonly ok: true
+      readonly jobId: string
+      readonly workdir: string
+      readonly resolvedAs: ShellKind
+    }
   | { readonly ok: false; readonly detail: string }
 
 /**
  * Validate one `shell.start` result.
  *
- * The node answers a successful spawn with the job id it registered and the
- * canonical directory it used; both are checked because the id is the only
- * handle the model will ever have for that process, and the directory is what a
- * reader of the transcript uses to interpret relative paths in the output.
+ * The node answers a successful spawn with the job id it registered, the
+ * canonical directory it used, and the family it actually runs; all three are
+ * checked because the id is the only handle the model will ever have for that
+ * process, the directory is what a reader of the transcript uses to interpret
+ * relative paths in the output, and the family is what says which shell will
+ * produce that output when the call let the node choose.
  *
  * @param raw - the node's `shell.start` result.
  * @returns the frozen handle, or the reason it is not one.
@@ -296,28 +352,17 @@ type StartCheck =
 function checkShellStart(raw: unknown): StartCheck {
   const record = asRecord(raw)
   if (record === undefined) return { ok: false, detail: 'a non-object result' }
-  const { job_id: jobId, workdir } = record
+  const { job_id: jobId, workdir, resolved_as: resolvedAs } = record
   if (typeof jobId !== 'string' || jobId.length === 0) {
     return { ok: false, detail: 'no job_id' }
   }
   if (typeof workdir !== 'string' || workdir.length === 0) {
     return { ok: false, detail: 'no workdir' }
   }
-  return { ok: true, jobId, workdir }
-}
-
-/**
- * Narrow one `shell.start` answer to the background value this tool declares.
- * @param raw - the node's result.
- * @param node - node name, for the failure message.
- * @returns the native background handle.
- * @throws HarnessError `upstream_error` when the answer is not a start result.
- */
-function backgroundValue(raw: unknown, node: string): ShellBackground {
-  const checked = checkShellStart(raw)
-  if (!checked.ok)
-    fail('upstream_error', `node ${node} answered shell.start with ${checked.detail}`)
-  return { kind: 'background', jobId: checked.jobId, cwd: checked.workdir }
+  if (!isShellKind(resolvedAs)) {
+    return { ok: false, detail: 'a resolved_as that is not a known shell family' }
+  }
+  return { ok: true, jobId, workdir, resolvedAs }
 }
 
 /**
@@ -328,9 +373,10 @@ function backgroundValue(raw: unknown, node: string): ShellBackground {
 function narrowBackground(meta: unknown): ShellBackground | undefined {
   const record = asRecord(meta)
   if (record === undefined || record.kind !== 'background') return undefined
-  const { jobId, cwd } = record
+  const { jobId, cwd, resolved_as: resolvedAs } = record
   if (typeof jobId !== 'string' || typeof cwd !== 'string') return undefined
-  return { kind: 'background', jobId, cwd }
+  if (!isShellKind(resolvedAs)) return undefined
+  return { kind: 'background', jobId, cwd, resolved_as: resolvedAs }
 }
 
 /**
@@ -364,6 +410,17 @@ function terminalText(output: ShellOutput, marker?: string): string {
   if (marker !== undefined) notices.push(marker)
   if (notices.length === 0) return body
   return `${body.endsWith('\n') ? body : `${body}\n`}${notices.join('\n')}`
+}
+
+/**
+ * Append the shell that actually ran to native model-facing text.
+ *
+ * Canonical values are execution-local in dsh, so retaining `resolved_as` only in
+ * the value or presentation metadata would hide it from the model. The explicit
+ * marker survives ordinary native tool results and replayed background content.
+ */
+function withResolvedShell(text: string, shell: ShellKind): string {
+  return `${text.endsWith('\n') ? text : `${text}\n`}[shell: ${shell}]`
 }
 
 /**
@@ -428,24 +485,21 @@ function availableShells(error: SigilError): string[] {
  * failure appends whatever had arrived before it, so a run that died halfway
  * does not look like a run that never started.
  *
- * @param shell - which shell the call ran.
- * @param plan - the resolved call.
+ * @param plan - the resolved call, including the family the model named.
  * @param error - the failure the link raised.
  * @param tails - the fragments collected while the request was in flight.
  * @returns the HarnessError to throw.
  */
-function shellFailure(
-  shell: ShellKind,
-  plan: ShellPlan,
-  error: SigilError,
-  tails: ShellStreamTails,
-): HarnessError {
+function shellFailure(plan: ShellPlan, error: SigilError, tails: ShellStreamTails): HarnessError {
+  // A call that named no family let the node choose, so the family that was
+  // attempted is unknown here: the failure names the command instead.
+  const running = plan.shell ?? 'the command'
   const available = availableShells(error)
   const suffix = available.length === 0 ? '' : ` (available: ${available.join(', ')})`
   if (error.code === 'timeout') {
     const output = timeoutOutput(error) ?? tails.output()
     return new HarnessError(
-      `${plan.node}: ${shell} did not finish within ${plan.timeoutMs}ms${suffix}\n${terminalText(
+      `${plan.node}: ${running} did not finish within ${plan.timeoutMs}ms${suffix}\n${terminalText(
         output,
         `[timed out after ${plan.timeoutMs}ms]`,
       )}`,
@@ -475,15 +529,18 @@ function narrowMeta(meta: JsonValue | undefined): ShellRunResult | undefined {
 }
 
 /**
- * Build one shell tool: `bash` or `pwsh`, routed by its workdir.
- * @param shell - the shell this tool runs, which is also its name.
+ * Build the shell tool, routed by its workdir.
+ *
+ * One tool, not two: `shell` selects the family, and omitting it hands the
+ * choice to the node, which resolves from its own OS. The answer names the
+ * family that ran in `resolved_as`, so the model never has to infer it.
+ *
  * @param deps - registry and live links.
  */
-export function createShellTool(shell: ShellKind, deps: ShellToolDeps): ToolDefinition {
-  const fresh = shell === 'bash' ? '`bash -c`' : '`pwsh -Command`'
+export function createShellTool(deps: ShellToolDeps): ToolDefinition {
   return defineTool({
-    name: shell,
-    description: `Run a ${shell} command (${fresh}) on a remote node and return its stdout/stderr. workdir is required and must be res://fs/<node>/abs/<absolute-directory> or res://fs/<node>/ws/<workspace>/<relative-directory>, where <node> is a registered grimoire node and <workspace> is one reported by res://ws/<node>; the command runs there in a fresh shell, so pass workdir instead of using cd. Nothing runs on the local machine. Only basic environment variables are set; activate a project environment inside the command (direnv exec, nix develop -c). timeout_ms bounds the command itself and defaults to ${SHELL_DEFAULT_TIMEOUT_MS}, maximum ${SHELL_MAX_TIMEOUT_MS}. Set run_in_background to start the command as a node-side job and return its id at once; a background command has no timeout, keeps running after this call returns, and is read with job_output.`,
+    name: 'shell',
+    description: `Run a command in bash (\`bash -c\`) or pwsh (\`pwsh -Command\`) on a remote node and return its stdout/stderr. Omit shell and the node resolves the family from its own OS — pwsh on Windows, bash everywhere else — and the answer's resolved_as names the family that actually ran. workdir is required and must be res://fs/<node>/abs/<absolute-directory> or res://fs/<node>/ws/<workspace>/<relative-directory>, where <node> is a registered grimoire node and <workspace> is one reported by res://ws/<node>; the command runs there in a fresh shell, so pass workdir instead of using cd. Nothing runs on the local machine. Only basic environment variables are set; activate a project environment inside the command (direnv exec, nix develop -c). timeout_ms bounds the command itself and defaults to ${SHELL_DEFAULT_TIMEOUT_MS}, maximum ${SHELL_MAX_TIMEOUT_MS}. Set run_in_background to start the command as a node-side job and return its id at once; a background command has no timeout, keeps running after this call returns, and is read with job_output.`,
 
     parameters: {
       description: {
@@ -495,12 +552,18 @@ export function createShellTool(shell: ShellKind, deps: ShellToolDeps): ToolDefi
       command: {
         type: 'string',
         required: true,
-        description: `The ${shell} command to execute.`,
+        description: 'The command to execute in the selected shell.',
       },
       workdir: {
         type: 'string',
         description:
           'Required. res://fs/<node>/abs/<absolute-directory> or res://fs/<node>/ws/<workspace>/<relative-directory> on the target node, where the command runs. On Windows an absolute path keeps its drive letter (abs/C:/work/x); a UNC path starts with abs//server/share. A call without workdir fails with target_required.',
+      },
+      shell: {
+        type: 'string',
+        enum: SHELL_KINDS,
+        description:
+          'Shell family to run: bash or pwsh. Omit it and the node picks by its own OS — pwsh on Windows, bash everywhere else; the answer still names the family it used in resolved_as.',
       },
       timeout_ms: {
         type: 'number',
@@ -522,6 +585,13 @@ export function createShellTool(shell: ShellKind, deps: ShellToolDeps): ToolDefi
             type: 'object',
             additionalProperties: false,
             properties: {
+              resolved_as: {
+                type: 'string',
+                required: true,
+                enum: SHELL_KINDS,
+                description:
+                  'Shell family that actually ran the command: the one requested, or the one the node resolved from its own OS.',
+              },
               exit_code: {
                 required: true,
                 description: 'Process exit code, or null when a signal ended the command.',
@@ -574,6 +644,13 @@ export function createShellTool(shell: ShellKind, deps: ShellToolDeps): ToolDefi
                 required: true,
                 description: 'Canonical directory the node started the job in.',
               },
+              resolved_as: {
+                type: 'string',
+                required: true,
+                enum: SHELL_KINDS,
+                description:
+                  'Shell family the job runs: the one requested, or the one the node resolved from its own OS.',
+              },
             },
           },
         ],
@@ -582,8 +659,16 @@ export function createShellTool(shell: ShellKind, deps: ShellToolDeps): ToolDefi
         const background = narrowBackground(value)
         if (background !== undefined) {
           // A background acknowledgement has no output yet and no exit status to
-          // show; name the handle the model must keep.
-          return [{ type: 'text', text: `started background job ${background.jobId}` }]
+          // show; name the handle the model must keep and the family that runs it.
+          return [
+            {
+              type: 'text',
+              text: withResolvedShell(
+                `started background job ${background.jobId}`,
+                background.resolved_as,
+              ),
+            },
+          ]
         }
         const checked = checkShellRun(value)
         // A value that is not a run result can only come from a hand-written
@@ -592,7 +677,10 @@ export function createShellTool(shell: ShellKind, deps: ShellToolDeps): ToolDefi
         return [
           {
             type: 'text',
-            text: terminalText(outputOf(checked.value), endingMarker(checked.value)),
+            text: withResolvedShell(
+              terminalText(outputOf(checked.value), endingMarker(checked.value)),
+              checked.value.resolved_as,
+            ),
           },
         ]
       },
@@ -602,6 +690,7 @@ export function createShellTool(shell: ShellKind, deps: ShellToolDeps): ToolDefi
         const checked = checkShellRun(value)
         if (!checked.ok) return {}
         const meta: Record<string, JsonValue> = {
+          resolved_as: checked.value.resolved_as,
           exit_code: checked.value.exit_code,
           stdout: checked.value.stdout,
           stderr: checked.value.stderr,
@@ -614,18 +703,21 @@ export function createShellTool(shell: ShellKind, deps: ShellToolDeps): ToolDefi
     },
     isConcurrencySafe: () => true,
     async execute(args: ShellArguments, exec): Promise<ShellToolValue> {
-      const plan = planShell(shell, args)
+      const plan = planShell(args)
       const meta = deps.registry.findByName(plan.node)
       if (meta === undefined) fail('node_unknown', `no node is registered as ${plan.node}`)
       if (meta.status !== 'online') fail('node_offline', `node ${plan.node} is offline`)
       const link = deps.linkFor(meta.node_id)
       if (link === undefined) fail('node_offline', `node ${plan.node} has no live link`)
+      // An omitted family stays omitted: the node resolves it from its own OS, and
+      // the answer's resolved_as records what it chose.
+      const family = plan.shell === undefined ? {} : { shell: plan.shell }
       if (args.run_in_background === true) {
         // Detach: the answer is a handle, not output. The request's own deadline
         // and cancellation only cover spawn plus registration — after the node
         // has the process, neither applies to it.
         const start: ShellStartParams = {
-          shell,
+          ...family,
           command: plan.command,
           workdir: plan.workdir,
           ...(plan.workspace === undefined ? {} : { workspace: plan.workspace }),
@@ -641,13 +733,43 @@ export function createShellTool(shell: ShellKind, deps: ShellToolDeps): ToolDefi
           if (isSigilError(error)) fail(error.code, `${plan.node}: ${error.message}`)
           throw error
         }
-        const background = backgroundValue(started, plan.node)
+        const checked = checkShellStart(started)
+        if (!checked.ok) {
+          // The node may already have registered a process before its response
+          // failed this side's contract check. Never turn that into an orphaned
+          // background job merely because the acknowledgement was malformed.
+          const jobId = asRecord(started)?.job_id
+          if (typeof jobId === 'string' && jobId.length > 0) {
+            try {
+              await link.request(
+                METHOD_JOB_KILL,
+                { job_id: jobId, reason: 'shell.start acknowledgement was invalid' },
+                {
+                  deadlineMs: SHELL_START_DEADLINE_MS,
+                  ...(exec.agent === undefined ? {} : { agent: String(exec.agent.id) }),
+                },
+              )
+            } catch (cleanupError) {
+              fail(
+                'upstream_error',
+                `node ${plan.node} answered shell.start with ${checked.detail}; job.kill for ${jobId} failed: ${String(cleanupError)}`,
+              )
+            }
+          }
+          fail('upstream_error', `node ${plan.node} answered shell.start with ${checked.detail}`)
+        }
+        const background: ShellBackground = {
+          kind: 'background',
+          jobId: checked.jobId,
+          cwd: checked.workdir,
+          resolved_as: checked.resolvedAs,
+        }
         // The model-facing id names its node, so it still routes after a dsh
         // restart without any process-local index.
         return { ...background, jobId: externalJobId(plan.node, background.jobId) }
       }
       const params: ShellRunParams = {
-        shell,
+        ...family,
         command: plan.command,
         workdir: plan.workdir,
         timeout_ms: plan.timeoutMs,
@@ -663,7 +785,7 @@ export function createShellTool(shell: ShellKind, deps: ShellToolDeps): ToolDefi
           ...(exec.agent === undefined ? {} : { agent: String(exec.agent.id) }),
         })
       } catch (error) {
-        if (isSigilError(error)) throw shellFailure(shell, plan, error, tails)
+        if (isSigilError(error)) throw shellFailure(plan, error, tails)
         throw error
       }
       return shellResult(answer, plan.node)

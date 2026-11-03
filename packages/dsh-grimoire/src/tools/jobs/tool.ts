@@ -474,7 +474,7 @@ export function createJobTools(deps: JobToolDeps): ToolDefinition[] {
       job_id: {
         type: 'string',
         required: true,
-        description: 'Job id returned by bash/pwsh with run_in_background.',
+        description: 'Job id returned by shell with run_in_background.',
       },
       wait: {
         type: 'boolean',
@@ -667,7 +667,7 @@ export function createJobTools(deps: JobToolDeps): ToolDefinition[] {
       job_id: {
         type: 'string',
         required: true,
-        description: 'Job id returned by bash/pwsh with run_in_background.',
+        description: 'Job id returned by shell with run_in_background.',
       },
       reason: {
         type: 'string',

@@ -1,7 +1,7 @@
 /**
  * Where the remote tool surface lives: one registration per Agent scope, over
- * the host's global `read`, `read_image`, `write`, `edit`, `lsp`, `bash`,
- * `pwsh`, `glob`, `grep`, and the three job tools, with everything else left
+ * the host's global `read`, `read_image`, `write`, `edit`, `lsp`, `shell`,
+ * `glob`, `grep`, and the three job tools, with everything else left
  * exactly as composed.
  *
  * These tests drive the plugin's real `apply` against a registry stand-in that
@@ -32,7 +32,6 @@ const EXEC = { signal: new AbortController().signal } as unknown as ToolRunConte
 
 /** The names one agent scope registers remotely, in registry order. */
 const REMOTE_TOOLS = [
-  'bash',
   'edit',
   'glob',
   'grep',
@@ -40,17 +39,20 @@ const REMOTE_TOOLS = [
   'job_list',
   'job_output',
   'lsp',
-  'pwsh',
   'read',
   'read_image',
+  'shell',
   'write',
 ]
 
 /**
- * dsh built-ins this surface hides: permanently excluded host-state tools and
- * the temporarily disabled ones whose unlock has not landed.
+ * dsh built-ins this surface hides: permanently excluded host-state tools
+ * (including the two host shells the single remote `shell` replaces) and the
+ * temporarily disabled ones whose unlock has not landed.
  */
 const UNAVAILABLE_BUILT_INS = [
+  'bash',
+  'pwsh',
   'working_directory',
   'skill',
   'workflow',
@@ -136,9 +138,12 @@ describe('per-Agent read installation', () => {
     const remote = host.tool(agent.id, 'read')
     expect(remote).toBeDefined()
     expect(remote).not.toBe(local)
-    // The shell is replaced by its remote counterpart too, and so is grep: the
-    // search tools are part of the same remote surface, not a second lifecycle.
-    expect(host.tool(agent.id, 'bash')).not.toBe(localBash)
+    // The shell is replaced by one remote `shell` tool, and grep by its remote
+    // counterpart: the search tools are part of the same remote surface, not a
+    // second lifecycle. The inherited bash is gone rather than shadowed, because
+    // no remote tool carries that name.
+    expect(host.tool(agent.id, 'shell')).toBeDefined()
+    expect(host.tool(agent.id, 'bash')).toBeUndefined()
     expect(host.tool(agent.id, 'grep')).not.toBe(localGrep)
     // Every other tool is untouched, and the global definitions are still global.
     expect(host.tool(agent.id, 'web_search')).toBe(webSearch)
@@ -279,6 +284,7 @@ describe('per-Agent read installation', () => {
     expect(host.registry.global.has('read')).toBe(true)
     // No shell or search tool is ever global: without an agent there is nothing
     // to route, and a global one would be a tool that cannot reach a node.
+    expect(host.registry.global.has('shell')).toBe(false)
     expect(host.registry.global.has('bash')).toBe(false)
     expect(host.registry.global.has('pwsh')).toBe(false)
     expect(host.registry.global.has('glob')).toBe(false)
@@ -323,6 +329,7 @@ describe('per-Agent read installation', () => {
     expect(host.tool('agent-1', 'read')).toBeUndefined()
     expect(host.tool('agent-1', 'write')).toBeUndefined()
     expect(host.tool('agent-1', 'edit')).toBeUndefined()
+    expect(host.tool('agent-1', 'shell')).toBeUndefined()
     expect(host.tool('agent-1', 'bash')).toBeUndefined()
     expect(host.tool('agent-1', 'pwsh')).toBeUndefined()
     expect(host.tool('agent-1', 'glob')).toBeUndefined()
@@ -350,6 +357,7 @@ describe('per-Agent shell installation', () => {
             id: request.id,
             ok: true,
             result: {
+              resolved_as: 'bash',
               exit_code: 0,
               stdout: 'remote\n',
               stderr: '',
@@ -380,7 +388,7 @@ describe('per-Agent shell installation', () => {
     return node
   }
 
-  it('masks the inherited read, shells, and search tools in one restriction', async () => {
+  it('masks the inherited read, shells, and search tools before registering', async () => {
     const calls: string[] = []
     const localRead = hostTool('read', calls)
     const localBash = hostTool('bash', calls)
@@ -396,15 +404,21 @@ describe('per-Agent shell installation', () => {
     const agent = host.createAgent('agent-1')
 
     expect(host.registry.own(agent.id)).toEqual(REMOTE_TOOLS)
-    expect(host.registry.restrictionCount(agent.id)).toBe(1)
-    // The search tools are masked and replaced in the same restriction, so no
-    // agent can reach the host's ripgrep over the local filesystem.
+    // Two denial groups: replaced names shadow an inherited tool the remote
+    // surface re-provides, while the excluded host shells have no remote
+    // counterpart under their own names.
+    expect(host.registry.restrictionCount(agent.id)).toBe(2)
+    // The search tools are masked and replaced in the same pass, so no agent can
+    // reach the host's ripgrep over the local filesystem.
     expect(host.tool(agent.id, 'glob')).not.toBe(localGlob)
     expect(host.tool(agent.id, 'grep')).not.toBe(localGrep)
     expect(host.tool(agent.id, 'web_fetch')).toBe(webFetch)
+    // Neither host shell is reachable under its own name any more.
+    expect(host.tool(agent.id, 'bash')).toBeUndefined()
+    expect(host.tool(agent.id, 'pwsh')).toBeUndefined()
 
-    const bash = host.tool(agent.id, 'bash')
-    const value = (await bash?.execute(
+    const shell = host.tool(agent.id, 'shell')
+    const value = (await shell?.execute(
       {
         description: 'Print a line',
         command: 'echo remote',
@@ -417,20 +431,26 @@ describe('per-Agent shell installation', () => {
     expect(calls).toEqual([])
   })
 
-  it('registers both shells even when no local shell was composed', async () => {
+  it('registers the shell tool even when no local shell was composed', async () => {
     const host = await serve({})
     const agent = host.createAgent('agent-1')
 
     expect(host.registry.own(agent.id)).toEqual(REMOTE_TOOLS)
     // Nothing inherited meant nothing to mask; the remote set is still there.
     expect(host.registry.restrictionCount(agent.id)).toBe(0)
-    expect(host.tool(agent.id, 'pwsh')).toBeDefined()
+    expect(host.tool(agent.id, 'shell')).toBeDefined()
+    expect(host.tool(agent.id, 'bash')).toBeUndefined()
+    expect(host.tool(agent.id, 'pwsh')).toBeUndefined()
   })
 
   it('leaves no shell behind when the agent is disposed', async () => {
     const host = await serve({ tools: [hostTool('bash', [])] })
     const agent = host.createAgent('agent-1')
-    expect(host.tool(agent.id, 'bash')).not.toBe(host.registry.global.get('bash'))
+    // The inherited host shell is masked, and the remote one is the agent's own
+    // registration — never a global tool.
+    expect(host.tool(agent.id, 'bash')).toBeUndefined()
+    expect(host.tool(agent.id, 'shell')).toBeDefined()
+    expect(host.registry.global.has('shell')).toBe(false)
 
     host.disposeAgent(agent.id)
 

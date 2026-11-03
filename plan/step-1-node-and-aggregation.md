@@ -399,8 +399,8 @@ shell { "command": "...", "workdir": "res://fs/dev/ws/proj", "run_in_background"
 
 - 工具名与 `shell` 参数见第二步 §6：`bash`/`pwsh` 两个内置已 `excluded`，由单一 `shell` 取代；`shell` 省略时按节点 OS 解析，结果回显本次实际使用的家族。
 
-- `run_in_background` 可选，缺省 `false`。`false` 时沿用下面的前台语义与 `timeout_ms`；`true` 时转 `shell.start`，工具返回 dsh 原生后台形状 `{ "kind": "background", "jobId": "<alias>:<weaved-id>", "cwd": "<canonical-workdir>" }`，不再返回 `exit_code` / stdout / stderr。
-- 后台命令**没有命令自身超时**，`ShellStartParams` 也没有 `timeout_ms`；调用里即使带了 `timeout_ms` 也不会下发给 `shell.start`，对后台 job 不生效。`shell.start` 返回的 id 由 weaved 生成（`bash-` 或 `pwsh-` 加 16 位十六进制），`cwd` 是已解析的 canonical workdir。
+- `run_in_background` 可选，缺省 `false`。`false` 时沿用下面的前台语义与 `timeout_ms`；`true` 时转 `shell.start`，工具返回 dsh 原生后台形状 `{ "kind": "background", "jobId": "<alias>:<weaved-id>", "cwd": "<canonical-workdir>", "resolved_as": "bash" }`，其中 `resolved_as` 是节点实际使用的家族；不再返回 `exit_code` / stdout / stderr。
+- 后台命令**没有命令自身超时**，`ShellStartParams` 也没有 `timeout_ms`；调用里即使带了 `timeout_ms` 也不会下发给 `shell.start`，对后台 job 不生效。`shell.start` 返回的 id 由 weaved 生成（`bash-` 或 `pwsh-` 加 16 位十六进制），`cwd` 是已解析的 canonical workdir，`resolved_as` 是实际 shell 家族。
 - 后台输出**不**挂在该 `shell.start` request 的 `event` 流上；`shell.start` 只在 spawn 与注册完成后返回 id。读取输出、查询状态与取消都走 `job_output` / `job_list` / `job_kill`（§4.7），即使这些工具在别的 Agent 上调用也一样。
 - `shell.start` 的 RPC deadline/cancel 只覆盖 spawn 与注册，不覆盖后台进程的生命周期；进程组退出、kill 或 weaved 优雅关停都按 §4.2 的进程树规则回收。spawn 与注册之间不得 `await`，避免 `shell.start` 已返回而 job 尚未可见。Windows 的子树回收仍受 M4 的 Job Object 限制。
 - `workdir` 必填；解析出 node/workspace/cwd。workspace 根可以写 `res://fs/<node>/ws/<workspace>` 或末尾加 `/`，sigil 将其作为相对路径 `.` 下发；文件工具仍要求非空相对尾段。`workdir` 的绝对形式不要求先 `res open`：按 §3.2 的最深已 open 根判定关联，没有匹配就只是 cwd，不自动注册 workspace，也不自动激活项目环境。
@@ -412,7 +412,7 @@ shell { "command": "...", "workdir": "res://fs/dev/ws/proj", "run_in_background"
 - 环境由模型在命令里加载：`pixi exec` / `direnv exec` / `nix develop -c`。
 - weaved 只注入基础 env：`HOME` `PATH` `LANG` `TMPDIR` `USER` `SHELL`（Windows 对应 `USERPROFILE` `PATH` `TEMP` `USERNAME`），不自动激活项目环境。
 - `shell` 始终存在；请求的家族在目标 node 未配置 → `shell_unavailable`，带 available 列表。
-- 默认解析：Windows 只开 pwsh；Linux 只开 bash；macOS 默认 `/bin/bash`；Android 默认 sh + 设备能力扩展位。Windows 上的 `bash` 由运维在 `[shells]` 里显式给出（Git Bash / MSYS2 / Cygwin / 任意 POSIX 环境），weaved 不做探测、不做优先级猜测；配置错了由人指挥 Agent 改配置，或直接改节点配置。可用绝对路径覆盖：`bash = "/bin/bash"` / `pwsh = "/path/to/pwsh"`；缺失或不可执行的路径只将该 shell 标为 unavailable，不阻止 weaved 启动。
+- 默认解析：Windows → `pwsh`，其他 OS（含 Android）→ `bash`；这只是族选择，不限制另一族显式配置。Android 设备能力扩展位另行保留，未配置可用 `bash` 时按 `shell_unavailable` 拒绝。Windows 上的 `bash` 由运维在 `[shells]` 里显式给出（Git Bash / MSYS2 / Cygwin / 任意 POSIX 环境），weaved 不做探测、不做优先级猜测；配置错了由人指挥 Agent 改配置，或直接改节点配置。可用绝对路径覆盖：`bash = "/bin/bash"` / `pwsh = "/path/to/pwsh"`；缺失或不可执行的路径只将该 shell 标为 unavailable，不阻止 weaved 启动。
 - Windows 节点的 `bash` 不得实现成 `wsl.exe` 转发（第二步 §2.5）：要用 Linux 环境就显式打 WSL node 的地址。
 - **前台** `shell.run` 的 stdout/stderr 分别通过 `event` 流式上报，每流保留最后 1 MiB 作为最终结果 tail；更早输出或非法 UTF-8 字节用 `lost` / `*_lost` 标记，不做无限缓冲。后台 job 的 stdout/stderr 不产生 request event，按 §4.7 的全局序号缓存与续读。
 - 进程树回收：Linux `setsid` + `kill(-pgid)`；Windows Job Object（M4）。v0 只做 fresh shell，不做 persistent shell。前台命令自身超时先回收进程树并返回带部分输出的 `timeout`；sigil 的 RPC deadline 额外留 5s 清理宽限。后台命令只在 `job.kill`、自然结束或 weaved 关停时回收进程组。
@@ -716,7 +716,7 @@ sequenceDiagram
 - `agent` / `session` 只作审计标签，weaved 不据此改变行为。
 - `seq` 对普通 request 流是 `(id, stream)` 内单调递增。`fs.image` 固定 `stream: "image"`，`seq` 从 0 连续到 `chunks - 1`，恰好 `chunks` 条后跟一个 `response`，`lost` 缺省或为 false。`job.output` 不使用 request event：它的 `chunks[].seq` 是 job 内跨 stdout/stderr 的单一全局序号，用于 `from_seq` 续读（§8.9）。
 - 文本流按 UTF-8，无法解码的字节替换并置 `lost: true`；二进制图片不经 UTF-8 解码，每个 `fs.image` event 的 `data` 是该片原始字节的标准 padded base64。
-- `shell.start` 只返回 job id 与 workdir，不在该 request id 上发送任何输出 `event`；后台输出只能通过 `job.output` 获取。
+- `shell.start` 只返回 job id、workdir 与实际 shell 的 `resolved_as`，不在该 request id 上发送任何输出 `event`；后台输出只能通过 `job.output` 获取。
 - 每个 request 只有一个 `response`；`cancel` 之后必须补一条 `cancelled` 的 response，不能静默。
 - `cancel.reason` 是自由文本，本切片 sigil 只发 `timeout` 与 `cancelled`；重复或未知 `id` 的 `cancel` 不产生额外 response，也不关连接。
 - 事件是同一 request 的非终态分片：sigil 本地已结算（超时/取消/断线）后到达的 `event` 与 `response` 一律丢弃，不做第二次结算。
@@ -811,13 +811,13 @@ result { "path": "/home/dev/proj/src/a.ts", "version": "v2", "replacements": 1,
 `shell.run`
 
 ```json
-params { "shell": "bash", "command": "pnpm build",
+params { "command": "pnpm build",
          "workdir": "/home/dev/proj", "timeout_ms": 120000 }
 result { "exit_code": 0, "stdout": "done\n", "stderr": "",
-         "stdout_lost": false, "stderr_lost": false }
+         "stdout_lost": false, "stderr_lost": false, "resolved_as": "bash" }
 ```
 
-`shell` 是 `bash | pwsh`，且必须是 `hello.shells` 中 `available` 的项，否则 `shell_unavailable`；`workdir` 必填，不默认继承；`timeout_ms` 是命令自身预算；`exit_code` 为 `null` 时由 `signal` 说明结束信号；`*_lost` 表示该流有缓冲被丢弃。
+`shell` 是可选的 `bash | pwsh`；省略时节点按 OS 解析（Windows → `pwsh`，其余 → `bash`），显式值优先。解析后的家族必须在 `hello.shells` 中 `available`，否则 `shell_unavailable`；`resolved_as` 回传实际家族。`workdir` 必填，不默认继承；`timeout_ms` 是命令自身预算；`exit_code` 为 `null` 时由 `signal` 说明结束信号；`*_lost` 表示该流有缓冲被丢弃。
 
 路径与 workspace：M1 端到端只用 `abs/`；`ws/` 形态要求目标 workspace 已注册，`workspace.open` 仍在 M2，所以本切片不解析 `ws/`，也不假设节点上存在 workspace。§3.2 的双路径与 `abs/` 最深根关联属于 M2 目标契约，不在 M1 的实现范围内。
 
@@ -921,9 +921,10 @@ result { "workspace": "proj", "path": "/home/dev/proj/src/main.rs",
 
 ```json
 shell.start
-params { "shell": "bash", "command": "pnpm dev", "workdir": "/home/dev/proj",
+params { "command": "pnpm dev", "workdir": "/home/dev/proj",
          "workspace": "proj" }
-result { "job_id": "bash-0123456789abcdef", "workdir": "/home/dev/proj" }
+result { "job_id": "bash-0123456789abcdef", "workdir": "/home/dev/proj",
+         "resolved_as": "bash" }
 
 JobInfo {
   "id": "bash-0123456789abcdef", "kind": "bash", "label": "pnpm dev",
@@ -952,7 +953,7 @@ result { "outcome": "cancellation-requested", "job": JobInfo }
 ```
 
 - **线协议一律使用原始 id**：`shell.start.result.job_id`、`JobInfo.id`、`job.get/output/kill.params.job_id` 都是 `bash-`/`pwsh-` 加 16 位小写十六进制。模型工具层把 `JobInfo.id` 映射为 `<node-alias>:<id>` 公共形式，并在调用 RPC 前剥掉别名；`shell.start` 的工具结果同理返回 `jobId: "<alias>:<id>"`。别名来自 §3.1 的 `trusted[].name`，不是 `node_id`。
-- `ShellStartParams` 只有 `shell`、`command`、`workdir` 与可选 `workspace`；没有 `timeout_ms`。`shell` 必须是 `hello.shells` 中 `available` 的项，`workdir` / `workspace` 解析与 `shell.run` 相同。`job_id` 由 weaved 生成，形如 `bash-` 或 `pwsh-` 加 16 位小写十六进制；`result.workdir` 是 canonical 绝对路径。
+- `ShellStartParams` 只有可选 `shell`、`command`、`workdir` 与可选 `workspace`；没有 `timeout_ms`。`shell` 省略时按节点 OS 解析，解析后的家族必须在 `hello.shells` 中 `available`；`workdir` / `workspace` 解析与 `shell.run` 相同。`job_id` 由 weaved 生成，形如 `bash-` 或 `pwsh-` 加 16 位小写十六进制；`result.workdir` 是 canonical 绝对路径，`result.resolved_as` 是实际 shell 家族。
 - `JobInfo.kind` 是 `bash | pwsh`；`label` 是调用方给出的命令文本，weaved 不重写它，也不参与查询、匹配或取消；`detail` 可省略或为 `null`，可能是运行进度或结束原因，是自由文本。`started_at` / `finished_at` 是 Unix epoch 毫秒，未结束时可省略 `finished_at`；TypeScript 工具把它映射为 dsh 原生的 `startedAt` / `finishedAt`。两者来自 wall clock，系统时钟回拨后允许 `finished_at < started_at`；接收端分别校验整数域并原样保留，不把时间先后关系当作协议不变量。
 - 状态取值固定为 `running | stopping | completed | killed | failed`。自然 `exit 0` → `completed`；非零退出、spawn 失败或运行异常 → `failed`；`job.kill` 请求后先 `stopping`，进程组回收完成才进入 `killed`。组长已退出但管道尚未 drain 完也保持 `stopping`。
 - `job.list` 在单节点上按 `started_at` 升序返回原始 id 快照。模型工具 `job_list` 只向当前在线节点 fan-out，为每项加上 `<alias>:` 并输出公共 id，按 `startedAt`、再按公共 `id` 稳定排序；离线节点直接跳过，任一在线节点报错则整个 `job_list` 失败，不做部分成功聚合。`job_list` 是每个在线节点上的完整快照，不提供增量游标。
@@ -1035,7 +1036,7 @@ res://docs/jobs
 res://docs/search
 ```
 
-- 根索引分开列出**永久排除**的宿主内置（`working_directory`、`str_replace_editor`）与当前临时不可用的宿主内置及各自替代做法（§4.0 的状态表是唯一来源）；已转 `replace` 的 `read_image` 与 `job_*` 不再出现在“不可用”清单，只在工具面与 `res://docs/shell` / `res://docs/jobs` / `res://docs/files` 中说明。策略状态变化只改索引页，不新增页面。
+- 根索引分开列出**永久排除**的宿主内置（`bash`、`pwsh`、`working_directory`、`str_replace_editor`）与当前临时不可用的宿主内置及各自替代做法（§4.0 的状态表是唯一来源）；`bash`/`pwsh` 的替代是单一 `shell` 工具的可选家族参数。已转 `replace` 的 `read_image` 与 `job_*` 不再出现在“不可用”清单，只在工具面与 `res://docs/shell` / `res://docs/jobs` / `res://docs/files` 中说明。策略状态变化只改索引页，不新增页面。
 - `read` 对 docs 复用 `file_path` / `offset` / `limit` 与行号窗口；返回路径是请求的 `res://docs` URI，不携带文件系统特有的 `version` / `resolved_as` / `workspace`，也不使用文件 selector。
 - 读取不解析 node、不建立连接、不调用 `fs.read`，所以零在线节点也可读，且不产生 `fs/observed`；不新增 `res read` 动作，也不改 `res` 的动作枚举，`res list` / `res status` / `res call` 都不适用于 docs。
 - 未知文档项、或把 docs 当 `write`/`edit`/`read_image` 目标，都由插件返回 `path_invalid`（§10）。面向 Agent 的文档全部命令化；不要“点下一步”。
@@ -1108,6 +1109,15 @@ v0 的安全边界只做“机器身份”，不做人类在场验证。
 - **策略的覆盖面**：§4.0 的继承/替换/禁用策略只管理 dsh 内置工具，它既不是对任意第三方插件工具的 allowlist，也不是 deny 或拦截装置。Grimoire 不隐藏、不默认拒绝、不代理其它插件注册的工具；这些工具是否可用由用户与对应插件自己决定。因此上面“模型执行不落本机”的保证覆盖 Grimoire 管理的 dsh 内置工具，不覆盖第三方工具自带的本机执行能力。
 
 ## 13. 里程碑（建议）
+
+### 当前实现：第二步统一 Shell 工具面（2026-11-03）
+
+- `ShellRunParams` / `ShellStartParams` 的 `shell` 改为可选；缺省值不进入线协议，由 weaved 按节点 OS 解析为 Windows `pwsh`、其他平台 `bash`。`ShellRunResult` / `ShellStartResult` 均必须返回 `resolved_as`，TypeScript 协议由 Rust 生成器同步生成。
+- weaved 在工作目录检查与 spawn 前解析 shell；请求或默认解析出的 shell 不在 `hello.shells.available` 时以 `shell_unavailable` 拒绝。前台与后台路径使用同一解析结果，后台 job 协议保持不变。
+- dsh 每个 Agent 只暴露一个 `shell` 工具，取代并永久排除内置 `bash` / `pwsh`；省略参数不会经插件补默认值，真实节点结果中的 `resolved_as` 会保留到 canonical value 与 presentation metadata，前台和后台的模型可见文本也回显 `[shell: ...]`。`res list` 的节点行通过 `shells` 元数据帮助选择，内置 Agent 文档同步更新。
+- 后台启动响应缺少必需字段时仍报 `upstream_error`；若响应已带可识别的 `job_id`，插件先以 30 秒 deadline 发 `job.kill` 补偿，清理失败会在错误中显式说明，不静默遗留进程。
+- 自动门禁通过：Rust 554 项、Node 489 项（SDK 119 项、插件 370 项），`cargo fmt --check`、严格 clippy 与 `pnpm check` 均通过。真实 Linux dsh `0.2.1-rc.2` + standard Agent + weaved 验收包含 15 项断言、6 次受控模型请求与 5 次工具调用：模型只看到 `shell`，省略/显式 `bash` 的前台执行、省略 shell 的后台执行与 `job_output`、模型可见的 `[shell: bash]`，以及 Linux 请求 `pwsh` 的 `shell_unavailable` 拒绝均通过。
+- 本切片不改变 workspace、LSP/MCP 或 jobs 生命周期；真实 Windows 的默认 `pwsh` 路径未在此次 Linux 验收中运行。
 
 ### 当前实现：M0b（2026-10-29）
 

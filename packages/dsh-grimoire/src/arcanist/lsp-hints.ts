@@ -831,7 +831,7 @@ function renderHint(input: {
   lines.push('Nothing was written, no server was started, and this message is advice only.')
   lines.push('')
   lines.push(
-    'The `command` and `args` below are examples copied from the bundled OMP preset table, not an installation. Grimoire never downloads or installs a language server, the program must already exist on this node, and its name or path can differ per node — check it first (for example `bash: command -v <program>`).',
+    'The `command` and `args` below are examples copied from the bundled OMP preset table, not an installation. Grimoire never downloads or installs a language server, the program must already exist on this node, and its name or path can differ per node — check it first (for example `shell: command -v <program>`).',
   )
   lines.push('')
   if (config.mode === 'create-file') {

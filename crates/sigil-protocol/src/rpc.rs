@@ -531,7 +531,12 @@ impl ShellKind {
 /// unless `workspace` names a workspace, in which case it is relative to it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ShellRunParams {
-    pub shell: ShellKind,
+    /// Shell family to run. Absent lets the node pick its own OS default
+    /// (`pwsh` on Windows, `bash` everywhere else), and the result names the
+    /// family it actually used in `resolved_as`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub shell: Option<ShellKind>,
     pub command: String,
     pub workdir: String,
     /// Relative budget for the command itself, in milliseconds.
@@ -546,6 +551,8 @@ pub struct ShellRunParams {
 /// and `signal` then names it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ShellRunResult {
+    /// The shell family that actually ran the command.
+    pub resolved_as: ShellKind,
     pub exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -565,7 +572,12 @@ pub struct ShellRunResult {
 /// relative to that registered root, exactly as for `shell.run`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ShellStartParams {
-    pub shell: ShellKind,
+    /// Shell family to run. Absent lets the node pick its own OS default
+    /// (`pwsh` on Windows, `bash` everywhere else), and the result names the
+    /// family it actually used in `resolved_as`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub shell: Option<ShellKind>,
     pub command: String,
     pub workdir: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -576,6 +588,8 @@ pub struct ShellStartParams {
 /// `shell.start` result: the job that now owns the command, and where it runs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ShellStartResult {
+    /// The shell family the job actually runs.
+    pub resolved_as: ShellKind,
     pub job_id: String,
     /// Canonical target-native absolute working directory of the job.
     pub workdir: String,
@@ -1399,7 +1413,7 @@ mod tests {
     fn shell_shapes_report_exit_code_or_signal() {
         assert_eq!(
             to_json(ShellRunParams {
-                shell: ShellKind::Bash,
+                shell: Some(ShellKind::Bash),
                 command: "pnpm build".to_string(),
                 workdir: "/home/dev/proj".to_string(),
                 timeout_ms: 120_000,
@@ -1415,6 +1429,7 @@ mod tests {
         assert_eq!(to_json(ShellKind::Pwsh), json!("pwsh"));
         assert_eq!(
             to_json(ShellRunResult {
+                resolved_as: ShellKind::Bash,
                 exit_code: Some(0),
                 signal: None,
                 stdout: "done\n".to_string(),
@@ -1423,6 +1438,7 @@ mod tests {
                 stderr_lost: false,
             }),
             json!({
+                "resolved_as": "bash",
                 "exit_code": 0,
                 "stdout": "done\n",
                 "stderr": "",
@@ -1432,6 +1448,7 @@ mod tests {
         );
         assert_eq!(
             to_json(ShellRunResult {
+                resolved_as: ShellKind::Pwsh,
                 exit_code: None,
                 signal: Some("SIGTERM".to_string()),
                 stdout: String::new(),
@@ -1440,6 +1457,7 @@ mod tests {
                 stderr_lost: false,
             }),
             json!({
+                "resolved_as": "pwsh",
                 "exit_code": null,
                 "signal": "SIGTERM",
                 "stdout": "",
@@ -1448,6 +1466,50 @@ mod tests {
                 "stderr_lost": false,
             })
         );
+    }
+
+    #[test]
+    fn an_omitted_shell_is_absent_from_the_wire_and_decodes_as_none() {
+        let omitted = ShellRunParams {
+            shell: None,
+            command: "pnpm build".to_string(),
+            workdir: "/home/dev/proj".to_string(),
+            timeout_ms: 120_000,
+            workspace: None,
+        };
+        assert_eq!(
+            to_json(omitted.clone()),
+            json!({
+                "command": "pnpm build",
+                "workdir": "/home/dev/proj",
+                "timeout_ms": 120_000,
+            }),
+            "no default is invented on this side of the link"
+        );
+        let decoded: ShellRunParams = serde_json::from_value(json!({
+            "command": "pnpm build",
+            "workdir": "/home/dev/proj",
+            "timeout_ms": 120_000,
+        }))
+        .expect("a request without a shell decodes");
+        assert_eq!(decoded, omitted);
+
+        let omitted = ShellStartParams {
+            shell: None,
+            command: "pnpm dev".to_string(),
+            workdir: "/home/dev/proj".to_string(),
+            workspace: None,
+        };
+        assert_eq!(
+            to_json(omitted.clone()),
+            json!({ "command": "pnpm dev", "workdir": "/home/dev/proj" })
+        );
+        let decoded: ShellStartParams = serde_json::from_value(json!({
+            "command": "pnpm dev",
+            "workdir": "/home/dev/proj",
+        }))
+        .expect("a start without a shell decodes");
+        assert_eq!(decoded, omitted);
     }
 
     #[test]
@@ -1575,7 +1637,7 @@ mod tests {
         );
         assert_eq!(
             serde_json::to_string(&ShellRunParams {
-                shell: ShellKind::Bash,
+                shell: Some(ShellKind::Bash),
                 command: "ls".to_string(),
                 workdir: "/w".to_string(),
                 timeout_ms: 1,
@@ -1603,7 +1665,7 @@ mod tests {
     fn a_named_workspace_makes_paths_and_workdir_relative() {
         assert_eq!(
             to_json(ShellRunParams {
-                shell: ShellKind::Bash,
+                shell: Some(ShellKind::Bash),
                 command: "pnpm build".to_string(),
                 workdir: "src".to_string(),
                 timeout_ms: 120_000,
@@ -2201,7 +2263,7 @@ mod tests {
     fn shell_start_has_no_command_budget_and_answers_with_the_job() {
         assert_eq!(
             to_json(ShellStartParams {
-                shell: ShellKind::Bash,
+                shell: Some(ShellKind::Bash),
                 command: "pnpm dev".to_string(),
                 workdir: "/home/dev/proj".to_string(),
                 workspace: None,
@@ -2214,7 +2276,7 @@ mod tests {
         );
         assert_eq!(
             to_json(ShellStartParams {
-                shell: ShellKind::Pwsh,
+                shell: Some(ShellKind::Pwsh),
                 command: "Get-ChildItem".to_string(),
                 workdir: "src".to_string(),
                 workspace: Some("proj".to_string()),
@@ -2228,10 +2290,15 @@ mod tests {
         );
         assert_eq!(
             to_json(ShellStartResult {
+                resolved_as: ShellKind::Bash,
                 job_id: "bash-0123456789abcdef".to_string(),
                 workdir: "/home/dev/proj".to_string(),
             }),
-            json!({ "job_id": "bash-0123456789abcdef", "workdir": "/home/dev/proj" })
+            json!({
+                "resolved_as": "bash",
+                "job_id": "bash-0123456789abcdef",
+                "workdir": "/home/dev/proj",
+            })
         );
     }
 

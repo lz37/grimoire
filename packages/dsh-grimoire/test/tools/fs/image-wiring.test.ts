@@ -114,7 +114,7 @@ describe('read_image installation', () => {
     const tool = host.tool(agent.id, 'read_image')
     if (tool === undefined) throw new Error('the agent scope has no read_image tool')
     expect(tool).not.toBe(local)
-    expect(host.tool(agent.id, 'bash')).toBeDefined()
+    expect(host.tool(agent.id, 'shell')).toBeDefined()
 
     const value = await tool.execute({ file_path: 'res://fs/alpha/abs/home/zero/shot.png' }, EXEC)
 

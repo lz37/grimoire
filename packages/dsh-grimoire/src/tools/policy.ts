@@ -27,8 +27,6 @@ export const BUILT_IN_TOOL_POLICY = {
   edit: { mode: 'replace' },
   glob: { mode: 'replace' },
   grep: { mode: 'replace' },
-  bash: { mode: 'replace' },
-  pwsh: { mode: 'replace' },
   lsp: { mode: 'replace' },
   // Bounded remote image bytes with the deployment's own attachment store.
   read_image: { mode: 'replace' },
@@ -37,6 +35,25 @@ export const BUILT_IN_TOOL_POLICY = {
   job_list: { mode: 'replace' },
   job_kill: { mode: 'replace' },
 
+  /**
+   * Excluded, not disabled: command execution lives in Grimoire's own `shell`
+   * tool, which is one model-facing name with the family as an argument and the
+   * node choosing that family from its own OS. The two host names cannot be
+   * redirected at all — a host `bash` or `pwsh` runs a process on this machine,
+   * which is exactly the local fallback the remote surface exists to remove —
+   * so there is no unlock. `shell` itself is a Grimoire registration, not a dsh
+   * built-in, and therefore has no row in this table.
+   */
+  bash: {
+    mode: 'excluded',
+    reason:
+      'A host bash executes on this machine; the remote `shell` tool owns command execution and lets the node resolve the family.',
+  },
+  pwsh: {
+    mode: 'excluded',
+    reason:
+      'A host pwsh executes on this machine; the remote `shell` tool owns command execution and lets the node resolve the family.',
+  },
   /**
    * Excluded, not disabled: a current directory is per-session mutable state
    * that only a host can own, and every remote call selects its workdir

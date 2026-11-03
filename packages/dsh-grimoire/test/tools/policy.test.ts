@@ -25,7 +25,7 @@ function builtin(name: string): ToolDefinition {
   return { name } as ToolDefinition
 }
 
-const EXCLUDED = ['working_directory', 'str_replace_editor'] as const
+const EXCLUDED = ['working_directory', 'str_replace_editor', 'bash', 'pwsh'] as const
 const REPLACED = ['read_image', 'job_output', 'job_list', 'job_kill'] as const
 const DISABLED = ['workflow', 'skill'] as const
 
@@ -45,6 +45,13 @@ describe('built-in tool policy', () => {
     for (const name of REPLACED) {
       expect(BUILT_IN_TOOL_POLICY[name].mode).toBe('replace')
     }
+  })
+
+  it('keeps the Grimoire-owned shell outside the built-in table', () => {
+    // `shell` is a Grimoire registration, not a dsh built-in: it has no policy
+    // row and no inherited definition to mask.
+    expect(Object.hasOwn(BUILT_IN_TOOL_POLICY, 'shell')).toBe(false)
+    expect(MASKED_TOOL_NAMES).not.toContain('shell')
   })
 
   it('gives every disabled tool a reason and an unlock', () => {
@@ -83,8 +90,11 @@ describe('mask lifetime', () => {
     }
     expect(installed.has('run_code')).toBe(false)
     expect(host.registry.own(agent.id)).toEqual(
-      expect.arrayContaining([...REPLACED, 'read', 'read_image', 'bash', 'pwsh']),
+      expect.arrayContaining([...REPLACED, 'read', 'read_image', 'shell']),
     )
+    // The host shells are excluded, never re-provided under their own names.
+    expect(host.registry.own(agent.id)).not.toContain('bash')
+    expect(host.registry.own(agent.id)).not.toContain('pwsh')
 
     await host.close()
     hosts.splice(hosts.indexOf(host), 1)

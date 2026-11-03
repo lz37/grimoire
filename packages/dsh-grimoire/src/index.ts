@@ -15,7 +15,7 @@
  * from the registry, with the budget this configuration advertises in `welcome`.
  *
  * The surface is deliberately split by plane. `res` is global because it only
- * describes nodes. `read`, `write`, `edit`, `bash`, `pwsh`, `glob`, and `grep`
+ * describes nodes. `read`, `write`, `edit`, `shell`, `glob`, and `grep`
  * are installed per Agent instead: they replace the inherited local read, file
  * mutations, shell, and file search inside each agent scope, so the model's file
  * access, commands, and searches go to a `res://fs/<node>/...` path on a node and
@@ -185,7 +185,7 @@ export const Config: z<any, Config> = z.object({
 
 /**
  * Register the `/sigil` upgrade and the `res` tool, then install the remote
- * `read`/`read_image`/`write`/`edit`/`lsp`/`bash`/`pwsh`/`glob`/`grep` and the
+ * `read`/`read_image`/`write`/`edit`/`lsp`/`shell`/`glob`/`grep` and the
  * `job_output`/`job_list`/`job_kill` surface into every
  * Agent scope.
  *
@@ -383,8 +383,7 @@ export function apply(ctx: Context, config?: Config): void {
       createWriteTool(mutationDeps),
       createEditTool(mutationDeps),
       createLspTool({ registry, linkFor }),
-      createShellTool('bash', { registry, linkFor }),
-      createShellTool('pwsh', { registry, linkFor }),
+      createShellTool({ registry, linkFor }),
       createGlobTool({ registry, linkFor, ctx }),
       createGrepTool({ registry, linkFor, ctx }),
       ...createJobTools({ registry, linkFor, cursors: jobCursors }),
