@@ -1,5 +1,30 @@
 {
   "servers": {
+    "oxfmt": {
+      "command": "oxfmt",
+      "args": ["--lsp"],
+      "fileTypes": [".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".json", ".jsonc"],
+      "rootMarkers": ["package.json", "pnpm-lock.yaml", ".oxfmtrc.json"],
+      "isLinter": true
+    },
+    "oxlint": {
+      "command": "oxlint",
+      "args": ["--lsp"],
+      "fileTypes": [".js", ".mjs", ".cjs", ".ts", ".mts", ".cts"],
+      "rootMarkers": ["package.json", "pnpm-lock.yaml", ".oxlintrc.json"],
+      "isLinter": true
+    },
+    "rust-analyzer": {
+      "settings": {
+        "rust-analyzer": {
+          "checkOnSave": true,
+          "check": {
+            "command": "clippy",
+            "extraArgs": ["--workspace", "--all-targets", "--", "-D", "warnings"]
+          }
+        }
+      }
+    },
     "typescript-language-server": {
       "disabled": true
     },
