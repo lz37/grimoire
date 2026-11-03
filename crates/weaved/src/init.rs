@@ -46,6 +46,7 @@ pub fn init(options: &InitOptions) -> Result<InitReport, InitError> {
     let config = Config {
         node_id: uuid::Uuid::new_v4().to_string(),
         name,
+        description: String::new(),
         sigil: options.sigil.clone(),
         public_key: identity.public_key(),
         private_key: identity.private_key(),

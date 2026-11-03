@@ -17,11 +17,11 @@ use crate::error::{ErrorCode, ProtocolError, REASON_ALREADY_EXISTS, REASON_STALE
 use crate::frame::{
     Auth, Cancel, Challenge, Event, FRAME_TYPE_AUTH, FRAME_TYPE_CANCEL, FRAME_TYPE_CHALLENGE,
     FRAME_TYPE_EVENT, FRAME_TYPE_HELLO, FRAME_TYPE_REQUEST, FRAME_TYPE_RESPONSE,
-    FRAME_TYPE_WELCOME, Heartbeat, Hello, REASON_METHOD_UNKNOWN, Request, Response, ResponseErrRef,
-    ResponseOkRef, ShellInfo, SigilToWeaved, WeavedToSigil, Welcome,
+    FRAME_TYPE_WELCOME, Heartbeat, Hello, MAX_DESCRIPTION_BYTES, REASON_METHOD_UNKNOWN, Request,
+    Response, ResponseErrRef, ResponseOkRef, ShellInfo, SigilToWeaved, WeavedToSigil, Welcome,
 };
 use crate::keys::{ED25519_PREFIX, PrivateKey, PublicKey};
-use crate::node::{NODE_NAME_REGEX, NodeMeta, NodeStatus};
+use crate::node::{MAX_DESCRIPTION_SUMMARY_BYTES, NODE_NAME_REGEX, NodeMeta, NodeStatus};
 use crate::nonce::{AuthSignature, Nonce};
 use crate::rpc::{
     DETAIL_EMPTY, DETAIL_IMAGE_TOO_LARGE, DETAIL_IMAGE_TYPE_MISMATCH, DETAIL_NOT_A_REGULAR_FILE,
@@ -199,6 +199,17 @@ const CONSTANTS: &[Constant] = &[
     text("REASON_CURSOR_AHEAD", REASON_CURSOR_AHEAD),
     text("ED25519_PREFIX", ED25519_PREFIX),
     text("NODE_NAME_REGEX", NODE_NAME_REGEX),
+    documented(
+        number("MAX_DESCRIPTION_BYTES", MAX_DESCRIPTION_BYTES as u64),
+        "Longest `hello.description` a node may advertise, in bytes.",
+    ),
+    documented(
+        number(
+            "MAX_DESCRIPTION_SUMMARY_BYTES",
+            MAX_DESCRIPTION_SUMMARY_BYTES as u64,
+        ),
+        "Longest `NodeMeta.description_summary` a listing keeps, in UTF-8 bytes.",
+    ),
 ];
 
 /// Doc of the `Frame` alias, which is not a Rust type.
@@ -646,6 +657,7 @@ mod tests {
             protocol_version: PROTOCOL_VERSION.to_string(),
             node_id: NODE_ID.to_string(),
             name: "win-box".to_string(),
+            description: "Windows build box for the dsh link".to_string(),
             pubkey: public_key(),
             os: "windows".to_string(),
             arch: "x86_64".to_string(),
@@ -797,6 +809,8 @@ mod tests {
                     capabilities: Vec::new(),
                     shells: BTreeMap::new(),
                     last_seen: "2026-10-28T09:15:00Z".to_string(),
+                    description_summary: "Windows build box for the dsh link".to_string(),
+                    description_resource: "res://node/win-box/description".to_string(),
                 },
             ),
             sample(

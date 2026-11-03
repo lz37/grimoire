@@ -23,13 +23,14 @@
  * rewrite its `last_seen` when its own socket finally closes — the stale-close
  * case is decided here, by data, not by the order socket events happen to run.
  */
+import { MAX_DESCRIPTION_SUMMARY_BYTES } from '#sigil/protocol.gen'
 import type { Hello, NodeMeta } from '#sigil/protocol.gen'
-import { nodeNameMatcher } from '#sigil/resources/res-path'
+import { formatNodeDescriptionPath, nodeNameMatcher } from '#sigil/resources/res-path'
 
 /** The subset of a `hello` frame that becomes registry metadata. */
 export type NodeIdentity = Pick<
   Hello,
-  'node_id' | 'name' | 'os' | 'arch' | 'capabilities' | 'shells'
+  'node_id' | 'name' | 'os' | 'arch' | 'capabilities' | 'shells' | 'description'
 >
 
 /**
@@ -81,7 +82,42 @@ function snapshot(record: NodeRecord): NodeMeta {
     capabilities: [...identity.capabilities],
     shells: { ...identity.shells },
     last_seen: record.lastSeen,
+    description_summary: summary(identity.description),
+    description_resource: formatNodeDescriptionPath(identity.name),
   }
+}
+
+/**
+ * Project a node description into the one line a list row carries.
+ *
+ * The full text is a resource, not a field: a list of nodes must stay one line
+ * per node, so the row keeps the first non-empty line, trimmed, bounded by
+ * {@link MAX_DESCRIPTION_SUMMARY_BYTES} UTF-8 bytes. Truncation walks code
+ * points, so a multi-byte character is never cut in half — the row is text, and
+ * a broken sequence would render as a replacement character that is not in the
+ * node's notes.
+ *
+ * @param description - the node's notes text from its `hello`.
+ * @returns the summary line, or `""` when the node configured no text.
+ */
+function summary(description: string): string {
+  // `String#trim` decides what "empty" means, so a line of spaces, tabs, CRs,
+  // NBSP or a BOM prefix is not the first line the row keeps.
+  for (const line of description.split('\n')) {
+    const candidate = line.trim()
+    if (candidate.length === 0) continue
+    if (Buffer.byteLength(candidate, 'utf8') <= MAX_DESCRIPTION_SUMMARY_BYTES) return candidate
+    let bytes = 0
+    let end = 0
+    for (const char of candidate) {
+      const size = Buffer.byteLength(char, 'utf8')
+      if (bytes + size > MAX_DESCRIPTION_SUMMARY_BYTES) break
+      bytes += size
+      end += char.length
+    }
+    return candidate.slice(0, end)
+  }
+  return ''
 }
 
 /**
@@ -208,6 +244,22 @@ export class NodeRegistry {
   findByName(name: string): NodeMeta | undefined {
     const record = this.#byName.get(name)
     return record === undefined ? undefined : snapshot(record)
+  }
+
+  /**
+   * The full description text of the record holding one registry name.
+   *
+   * This is the resource body behind `res://node/<name>/description`, and the
+   * reason the registry keeps the whole `hello` rather than only its summary:
+   * the text is read from what the handshake carried, without a round trip, so
+   * an offline node still answers with the notes it published when it last
+   * connected.
+   *
+   * @param name - registry name.
+   * @returns the node's description, or undefined when no record holds the name.
+   */
+  description(name: string): string | undefined {
+    return this.#byName.get(name)?.identity.description
   }
 
   /**

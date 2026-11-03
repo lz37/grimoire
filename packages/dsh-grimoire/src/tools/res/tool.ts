@@ -165,6 +165,11 @@ function jsonNode(meta: NodeMeta): JsonValue {
     // the host still validates the whole value against the declared schema.
     shells: meta.shells as unknown as JsonValue,
     last_seen: meta.last_seen,
+    // The row carries what the registry already bounded: one summary line and
+    // the address of the full text. A listing must stay one line per node, so
+    // the description itself is only ever a read away.
+    description_summary: meta.description_summary,
+    description_resource: meta.description_resource,
   }
 }
 
@@ -905,7 +910,7 @@ export function createResTool(deps: ResToolDeps): ToolDefinition {
   return defineTool({
     name: RES_TOOL_NAME,
     description:
-      'Address remote nodes and workspaces. action "list" reads res://node, res://node/<name-glob>, res://node/<name>/meta, res://ws/<node>, res://ws/<node>/<workspace>/meta, or one exact MCP tool description at res://mcp/<node>/<workspace>/<server>/<tool>. action "status" pings one node or reads one workspace lifecycle. action "open" registers an absolute workspace root without starting LSP/MCP; action "close" and "reload" accept res://ws/<node>/<workspace>. action "search" fans glob or grep out over an explicit res://fs scope or scope array, with bounded machines, roots, concurrency, and deadline. actions "mcp.start", "mcp.stop" and "mcp.restart" control one workspace\'s configured MCP servers, and "mcp.list" enumerates the tools of its running servers; none of them starts a server implicitly. action "call" executes one exact MCP tool address and returns the server\'s own result object. Workspace answers always come from the node; sigil keeps a name/root mirror only for scope expansion. Nothing executes or searches on the local machine.',
+      'Address remote nodes and workspaces. action "list" reads res://node, res://node/<name-glob>, res://node/<name>/meta, res://ws/<node>, res://ws/<node>/<workspace>/meta, or one exact MCP tool description at res://mcp/<node>/<workspace>/<server>/<tool>. Every node row carries description_summary and description_resource and never the full description: read that address with the read tool. action "status" pings one node or reads one workspace lifecycle. action "open" registers an absolute workspace root without starting LSP/MCP; action "close" and "reload" accept res://ws/<node>/<workspace>. action "search" fans glob or grep out over an explicit res://fs scope or scope array, with bounded machines, roots, concurrency, and deadline. actions "mcp.start", "mcp.stop" and "mcp.restart" control one workspace\'s configured MCP servers, and "mcp.list" enumerates the tools of its running servers; none of them starts a server implicitly. action "call" executes one exact MCP tool address and returns the server\'s own result object. Workspace answers always come from the node; sigil keeps a name/root mirror only for scope expansion. Nothing executes or searches on the local machine.',
     parameters: {
       action: {
         type: 'string',

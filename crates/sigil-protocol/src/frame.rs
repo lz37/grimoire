@@ -47,12 +47,21 @@ pub struct ShellInfo {
     pub path: Option<String>,
 }
 
+/// Longest `hello.description` a node may advertise, in bytes. The node's own
+/// config refuses a longer one, so no frame can carry a description sigil would
+/// have to truncate.
+pub const MAX_DESCRIPTION_BYTES: usize = 4096;
+
 /// First frame from weaved: machine identity and its advertised surface.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct Hello {
     pub protocol_version: String,
     pub node_id: String,
     pub name: String,
+    /// Operator-written prose about this machine. Empty when the config has
+    /// none; `default` keeps a node built before the field existed readable.
+    #[serde(default)]
+    pub description: String,
     pub pubkey: PublicKey,
     pub os: String,
     pub arch: String,
@@ -316,6 +325,7 @@ mod tests {
             protocol_version: PROTOCOL_VERSION.to_string(),
             node_id: "8f14e45f-6a1b-4d3c-9e2f-0a1b2c3d4e5f".to_string(),
             name: "win-box".to_string(),
+            description: "Windows build box".to_string(),
             pubkey: public_key(),
             os: "windows".to_string(),
             arch: "x86_64".to_string(),
@@ -390,6 +400,39 @@ mod tests {
         let value = serde_json::to_value(SigilToWeaved::Request(labelled)).expect("serialises");
         assert_eq!(value["agent"], "agent-7f3");
         assert_eq!(value["session"], "sess-2a1");
+    }
+
+    #[test]
+    fn hello_carries_the_description_verbatim() {
+        let mut with_prose = hello();
+        with_prose.description = "Line one.\n\nLine three — ünïcode.".to_string();
+        let value =
+            serde_json::to_value(WeavedToSigil::Hello(with_prose.clone())).expect("serialises");
+        assert_eq!(value["description"], "Line one.\n\nLine three — ünïcode.");
+
+        let text =
+            serde_json::to_string(&WeavedToSigil::Hello(with_prose.clone())).expect("serialises");
+        let decoded: WeavedToSigil = serde_json::from_str(&text).expect("parses");
+        assert_eq!(decoded, WeavedToSigil::Hello(with_prose));
+
+        let bare = serde_json::to_value(WeavedToSigil::Hello(hello())).expect("serialises");
+        assert_eq!(bare["description"], "Windows build box");
+    }
+
+    #[test]
+    fn a_hello_without_a_description_deserialises_with_an_empty_one() {
+        // The frame a node built before descriptions existed sends.
+        let mut legacy = serde_json::to_value(WeavedToSigil::Hello(hello())).expect("serialises");
+        legacy
+            .as_object_mut()
+            .expect("object")
+            .remove("description");
+        let decoded: WeavedToSigil = serde_json::from_value(legacy).expect("parses");
+        let WeavedToSigil::Hello(decoded) = decoded else {
+            panic!("hello must stay a hello");
+        };
+        assert_eq!(decoded.description, "");
+        assert_eq!(decoded.name, "win-box");
     }
 
     #[test]

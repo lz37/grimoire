@@ -61,11 +61,20 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn new(identity: Identity, node_id: String, name: String, surface: Surface) -> Self {
+    /// `description` is the operator's prose from the config, advertised
+    /// verbatim so sigil can answer `res://node/<name>/description` offline.
+    pub fn new(
+        identity: Identity,
+        node_id: String,
+        name: String,
+        description: String,
+        surface: Surface,
+    ) -> Self {
         let hello = Hello {
             protocol_version: PROTOCOL_VERSION.to_string(),
             node_id,
             name,
+            description,
             pubkey: identity.public_key(),
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
@@ -169,6 +178,7 @@ mod tests {
             Identity::generate().expect("entropy available"),
             NODE_ID.to_string(),
             "win-box".to_string(),
+            String::new(),
             Surface::default(),
         )
     }
@@ -276,6 +286,7 @@ mod tests {
             Identity::generate().expect("entropy available"),
             NODE_ID.to_string(),
             "win-box".to_string(),
+            String::new(),
             surface.clone(),
         );
         let WeavedToSigil::Hello(hello) = session.start() else {
@@ -283,6 +294,39 @@ mod tests {
         };
         assert_eq!(hello.shells, surface.shells);
         assert_eq!(hello.capabilities, surface.capabilities);
+    }
+
+    #[test]
+    fn the_configured_description_reaches_hello() {
+        let session = Session::new(
+            Identity::generate().expect("entropy available"),
+            NODE_ID.to_string(),
+            "win-box".to_string(),
+            "Line one.\nLine two.".to_string(),
+            Surface::default(),
+        );
+        let WeavedToSigil::Hello(hello) = session.start() else {
+            panic!("hello must be the first frame");
+        };
+        assert_eq!(hello.description, "Line one.\nLine two.");
+        assert_eq!(
+            serde_json::to_value(&hello).expect("serialises")["description"],
+            "Line one.\nLine two."
+        );
+    }
+
+    #[test]
+    fn an_absent_description_serialises_as_an_empty_string() {
+        let session = new_session();
+        let WeavedToSigil::Hello(hello) = session.start() else {
+            panic!("hello must be the first frame");
+        };
+        assert_eq!(hello.description, "");
+        assert_eq!(
+            serde_json::to_value(&hello).expect("serialises")["description"],
+            "",
+            "sigil always sees the field, so it never has to infer an absent one"
+        );
     }
 
     #[test]

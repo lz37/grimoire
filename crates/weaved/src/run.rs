@@ -142,6 +142,7 @@ async fn attempt(
         identity.clone(),
         config.node_id.clone(),
         config.name.clone(),
+        config.description.clone(),
         backend.surface(),
     );
     let (out, mut outbound) = mpsc::channel(OUTBOUND_CAPACITY);
@@ -421,6 +422,7 @@ mod tests {
         Config {
             node_id: "8f14e45f-6a1b-4d3c-9e2f-0a1b2c3d4e5f".to_string(),
             name: "win-box".to_string(),
+            description: "Windows build box".to_string(),
             sigil: "ws://127.0.0.1:9/sigil".to_string(),
             public_key,
             private_key,

@@ -2,11 +2,12 @@
  * Canonical `res://node`, `res://ws` and `res://mcp` resources, and name
  * globbing.
  *
- * A node exposes exactly two resources, and the path says which one is meant:
+ * A node exposes three resources, and the path says which one is meant:
  * `res://node/<name>/meta` is registry metadata, `res://node/<name>/status` is
- * liveness proven by a real `node.ping`. Bare `res://node` and
+ * liveness proven by a real `node.ping`, and `res://node/<name>/description` is
+ * the node-provided notes text. Bare `res://node` and
  * `res://node/<name-glob>` remain valid `list` selectors, so a bare name segment
- * is always a glob and never an implicit alias for either resource — a path
+ * is always a glob and never an implicit alias for any of the three — a path
  * whose meaning depends on which action received it is how tools rot.
  *
  * A workspace exposes the same shape under its own root: `res://ws/<node>` is
@@ -46,6 +47,9 @@ export const NODE_META_SUFFIX = 'meta'
 /** Trailing segment selecting one node's liveness resource. */
 export const NODE_STATUS_SUFFIX = 'status'
 
+/** Trailing segment selecting one node's description text. */
+export const NODE_DESCRIPTION_SUFFIX = 'description'
+
 /** Trailing segment selecting one workspace's descriptor. */
 export const WORKSPACE_META_SUFFIX = 'meta'
 
@@ -70,6 +74,12 @@ export type NodeListSelector =
 export type WorkspaceListSelector =
   | { readonly kind: 'collection'; readonly node: string }
   | { readonly kind: 'meta'; readonly node: string; readonly name: string }
+
+/** One exactly-named node, addressed for its description text. */
+export interface NodeDescriptionRef {
+  /** Registry name of the node whose description is meant. */
+  readonly name: string
+}
 
 /** One exactly-named workspace on one exactly-named node. */
 export interface WorkspaceRef {
@@ -189,6 +199,41 @@ export function parseNodeStatusPath(path: string): string | undefined {
   const [name, suffix] = segments
   if (suffix !== NODE_STATUS_SUFFIX || !isNodeName(name)) return undefined
   return name
+}
+
+/**
+ * Parse the description resource of exactly one node.
+ *
+ * `res://node/<name>/description` is the full node-provided notes text, not a
+ * registry snapshot: it is served from the registry entry the handshake left
+ * behind, so a node that is offline still answers. Nothing may follow the
+ * suffix — the two-segment shape is the whole address, and `segmentsUnder`
+ * already refuses `.`/`..` or an empty segment, so traversal cannot name a
+ * different node's text.
+ *
+ * @param path - `res://node/<exact-name>/description`.
+ * @returns the node, or undefined for any other path (globs included).
+ */
+export function parseNodeDescriptionPath(path: string): NodeDescriptionRef | undefined {
+  const segments = segmentsUnder(PREFIX, path)
+  if (segments === undefined || segments.length !== 2) return undefined
+  const [name, suffix] = segments
+  if (suffix !== NODE_DESCRIPTION_SUFFIX || !isNodeName(name)) return undefined
+  return { name }
+}
+
+/**
+ * Address one node's description the way the model writes it.
+ *
+ * The inverse of {@link parseNodeDescriptionPath}, and the spelling node
+ * metadata reports as `description_resource`, so the address in a list row is
+ * exactly the one `read` accepts.
+ *
+ * @param name - the node's registry name.
+ * @returns the `res://node/<name>/description` spelling.
+ */
+export function formatNodeDescriptionPath(name: string): string {
+  return `${RES_NODE_ROOT}/${name}/${NODE_DESCRIPTION_SUFFIX}`
 }
 
 /**

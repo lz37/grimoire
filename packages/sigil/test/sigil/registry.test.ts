@@ -15,6 +15,7 @@ function identity(overrides: Partial<NodeIdentity> = {}): NodeIdentity {
     arch: 'x86_64',
     capabilities: [],
     shells: {},
+    description: '',
     ...overrides,
   }
 }
@@ -46,6 +47,8 @@ describe('NodeRegistry', () => {
       capabilities: [],
       shells: {},
       last_seen: AT.toISOString(),
+      description_summary: '',
+      description_resource: 'res://node/alpha/description',
     })
     expect(generation).toBeGreaterThan(0)
     expect(registry.list()).toEqual([meta])
@@ -224,5 +227,51 @@ describe('NodeRegistry', () => {
     expect(stored?.capabilities).toEqual(['node.ping'])
     expect(Object.keys(stored?.shells ?? {})).toEqual(['bash'])
     expect(stored?.status).toBe('online')
+  })
+})
+
+describe('node description', () => {
+  it('publishes the first non-empty line as the list summary', () => {
+    const registry = new NodeRegistry()
+    const { meta } = admitted(
+      registry.admit(
+        identity({ description: '\n  \t\n  Build host; run make check.  \nssh on 2222' }),
+        AT,
+      ),
+    )
+    expect(meta.description_summary).toBe('Build host; run make check.')
+    expect(meta.description_resource).toBe('res://node/alpha/description')
+  })
+
+  it('bounds the summary in UTF-8 bytes without splitting a code point', () => {
+    const registry = new NodeRegistry()
+    const wide = admitted(registry.admit(identity({ description: '漢'.repeat(100) }), AT))
+    // 256 bytes is 85 three-byte characters and a partial one, which is dropped.
+    expect(wide.meta.description_summary).toBe('漢'.repeat(85))
+    expect(Buffer.byteLength(wide.meta.description_summary, 'utf8')).toBe(255)
+
+    const ascii = admitted(registry.admit(identity({ description: 'a'.repeat(300) }), LATER))
+    expect(ascii.meta.description_summary).toBe('a'.repeat(256))
+  })
+
+  it('keeps the full text addressable without a round trip, offline included', () => {
+    const registry = new NodeRegistry()
+    const text = 'Windows box\nrun powershell only'
+    const { generation } = admitted(registry.admit(identity({ description: text }), AT))
+    expect(registry.description('alpha')).toBe(text)
+    expect(registry.markOffline('node-1', generation, LATER)).toBe(true)
+    expect(registry.description('alpha')).toBe(text)
+    expect(registry.description('missing')).toBeUndefined()
+  })
+
+  it('follows a rename to the name the node holds now', () => {
+    const registry = new NodeRegistry()
+    admitted(registry.admit(identity({ description: 'noted' }), AT))
+    const renamed = admitted(
+      registry.admit(identity({ name: 'beta', description: 'noted' }), LATER),
+    )
+    expect(renamed.meta.description_resource).toBe('res://node/beta/description')
+    expect(registry.description('alpha')).toBeUndefined()
+    expect(registry.description('beta')).toBe('noted')
   })
 })

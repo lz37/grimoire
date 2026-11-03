@@ -11,6 +11,7 @@
  * `cancel` arriving from a node is a protocol violation, and the caller closes
  * 4006.
  */
+import { MAX_DESCRIPTION_BYTES } from '#sigil/protocol.gen'
 import type { Frame, Hello, ProtocolError } from '#sigil/protocol.gen'
 import { isNodeName } from '#sigil/resources/res-path'
 
@@ -36,6 +37,10 @@ function isIdentifier(value: unknown): value is string {
 
 function decodeHello(record: Record<string, unknown>): FrameDecode {
   const { protocol_version, node_id, name, pubkey, os, arch, shells, capabilities } = record
+  // An older node's frame has no description at all; that is the documented
+  // backward-compatible default, not a malformed frame. Anything else must be
+  // text: `null` is not "no description".
+  const description = record.description === undefined ? '' : record.description
   if (typeof protocol_version !== 'string') {
     return bad('hello.protocol_version must be a string')
   }
@@ -57,6 +62,15 @@ function decodeHello(record: Record<string, unknown>): FrameDecode {
   if (!Array.isArray(capabilities) || !capabilities.every((item) => typeof item === 'string')) {
     return bad('hello.capabilities must be an array of strings')
   }
+  if (typeof description !== 'string') {
+    return bad('hello.description must be a string')
+  }
+  if (description.includes('\0')) {
+    return bad('hello.description may not contain a NUL byte')
+  }
+  if (Buffer.byteLength(description, 'utf8') > MAX_DESCRIPTION_BYTES) {
+    return bad(`hello.description must be at most ${MAX_DESCRIPTION_BYTES} bytes of UTF-8`)
+  }
   return {
     ok: true,
     frame: {
@@ -71,6 +85,7 @@ function decodeHello(record: Record<string, unknown>): FrameDecode {
       // stores and returns them verbatim, so they cross the boundary unread.
       shells: shells as Hello['shells'],
       capabilities: capabilities,
+      description,
     },
   }
 }

@@ -11,16 +11,7 @@
 version = 1
 
 [sandbox]
-read = [
-  ".",
-  "$HOME/.rustup",
-  "$HOME/.cargo",
-  "/usr",
-  "/nix/store",
-]
-write = [
-  "target",
-  "$HOME/.cargo/registry",
-]
+read = [".", "$HOME/.rustup", "$HOME/.cargo", "/usr", "/nix/store"]
+write = ["target", "$HOME/.cargo/registry"]
 network = false
 shell = "bash"

@@ -68,6 +68,7 @@ function plane(
       arch: 'x86_64',
       capabilities: [],
       shells: {},
+      description: '',
     },
     new Date('2026-10-29T00:00:00.000Z'),
   )

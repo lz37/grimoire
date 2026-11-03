@@ -8,7 +8,15 @@ const AT = new Date('2026-10-29T00:00:00.000Z')
 /** Admit one node, optionally marking it offline at the same instant. */
 function admit(registry: NodeRegistry, name: string, online = true, nodeId = `node-${name}`): void {
   const result = registry.admit(
-    { node_id: nodeId, name, os: 'linux', arch: 'x86_64', capabilities: [], shells: {} },
+    {
+      node_id: nodeId,
+      name,
+      os: 'linux',
+      arch: 'x86_64',
+      capabilities: [],
+      shells: {},
+      description: '',
+    },
     AT,
   )
   if (!result.ok) throw new Error(result.reason)

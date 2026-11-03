@@ -2,6 +2,7 @@
 //! (0600), plus the optional policy the node applies to itself.
 //!
 //! ```toml
+//! description = "Windows build box"              # optional, at most 4096 bytes
 //! deny_roots = ["/srv/private"]                  # optional, refused as an entry point
 //!
 //! [shells]                                       # optional, platform defaults
@@ -9,19 +10,28 @@
 //! pwsh = "/opt/microsoft/powershell/7/pwsh"
 //! ```
 //!
-//! Neither section is required: a config written before they existed loads with
-//! the platform defaults (`/bin/bash` on Unix, `pwsh.exe` on Windows).
+//! No section is required: a config written before they existed loads with no
+//! description and the platform defaults (`/bin/bash` on Unix, `pwsh.exe` on
+//! Windows).
 
 use std::io::Write;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use sigil_protocol::{NodeNameError, PrivateKey, PublicKey, validate_node_name};
+use sigil_protocol::{
+    MAX_DESCRIPTION_BYTES, NodeNameError, PrivateKey, PublicKey, validate_node_name,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
     pub node_id: String,
     pub name: String,
+    /// Operator-written prose about this machine, advertised in `hello` and
+    /// readable as `res://node/<name>/description` while the node is offline.
+    /// Empty means "no description", which is also the field's default, so a
+    /// config written before descriptions existed keeps loading.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
     pub sigil: String,
     pub public_key: PublicKey,
     pub private_key: PrivateKey,
@@ -87,6 +97,8 @@ pub enum ConfigError {
     BadDenyRoot(String),
     #[error("invalid {shell} shell path {path:?}: expected an absolute path")]
     BadShell { shell: String, path: String },
+    #[error("invalid description: {0}")]
+    BadDescription(String),
     #[error("invalid node name: {0}")]
     Name(#[from] NodeNameError),
 }
@@ -110,6 +122,7 @@ impl Config {
         uuid::Uuid::parse_str(&self.node_id)
             .map_err(|_| ConfigError::BadNodeId(self.node_id.clone()))?;
         validate_node_name(&self.name)?;
+        validate_description(&self.description)?;
         // A relative deny root would be resolved against the process working
         // directory and silently protect nothing, so it is a config error.
         for root in &self.deny_roots {
@@ -135,6 +148,23 @@ impl Config {
     pub fn to_toml(&self) -> Result<String, ConfigError> {
         Ok(toml::to_string(self)?)
     }
+}
+
+/// A description is a `String`, so it is already valid UTF-8; what it can still
+/// get wrong is the wire bound and a NUL byte, which no consumer can render.
+fn validate_description(description: &str) -> Result<(), ConfigError> {
+    if description.contains('\0') {
+        return Err(ConfigError::BadDescription(
+            "must not contain a NUL byte".to_string(),
+        ));
+    }
+    let bytes = description.len();
+    if bytes > MAX_DESCRIPTION_BYTES {
+        return Err(ConfigError::BadDescription(format!(
+            "must be at most {MAX_DESCRIPTION_BYTES} bytes, found {bytes}"
+        )));
+    }
+    Ok(())
 }
 
 /// Write the config with mode 0600, creating parent directories as needed.
@@ -220,6 +250,7 @@ mod tests {
         Config {
             node_id: "8f14e45f-6a1b-4d3c-9e2f-0a1b2c3d4e5f".to_string(),
             name: "win-box".to_string(),
+            description: "Windows build box".to_string(),
             sigil: "wss://dsh.example.com/sigil".to_string(),
             public_key: PublicKey::parse(
                 "ed25519:d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
@@ -242,6 +273,56 @@ mod tests {
         assert!(text.contains("public_key = \"ed25519:d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a\""));
         assert!(text.contains("private_key = \"ed25519:9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60\""));
         assert_eq!(toml::from_str::<Config>(&text).expect("decodes"), config);
+    }
+
+    #[test]
+    fn description_round_trips_and_is_omitted_when_empty() {
+        let mut config = sample();
+        let text = config.to_toml().expect("encodes");
+        assert!(text.contains("description = \"Windows build box\""));
+        assert_eq!(toml::from_str::<Config>(&text).expect("decodes"), config);
+
+        config.description = String::new();
+        let text = config.to_toml().expect("encodes");
+        assert!(
+            !text.contains("description"),
+            "an absent description must not appear in the file: {text}"
+        );
+        let reloaded = toml::from_str::<Config>(&text).expect("decodes");
+        assert!(reloaded.description.is_empty());
+        assert_eq!(reloaded, config);
+    }
+
+    #[test]
+    fn description_is_bounded_by_the_wire_limit() {
+        let mut config = sample();
+
+        // The bound counts bytes, not characters, so 2048 two-byte characters
+        // already fill it exactly.
+        config.description = "ü".repeat(MAX_DESCRIPTION_BYTES / 2);
+        assert_eq!(config.description.len(), MAX_DESCRIPTION_BYTES);
+        config.validate().expect("4096 bytes is still legal");
+
+        config.description.push('x');
+        assert_eq!(config.description.len(), MAX_DESCRIPTION_BYTES + 1);
+        let error = config.validate().expect_err("4097 bytes is over the limit");
+        assert!(matches!(&error, ConfigError::BadDescription(_)));
+        assert_eq!(
+            error.to_string(),
+            "invalid description: must be at most 4096 bytes, found 4097"
+        );
+    }
+
+    #[test]
+    fn a_nul_in_the_description_is_a_config_error() {
+        let mut config = sample();
+        config.description = "build\0box".to_string();
+        let error = config.validate().expect_err("a NUL cannot cross the wire");
+        assert!(matches!(&error, ConfigError::BadDescription(_)));
+        assert_eq!(
+            error.to_string(),
+            "invalid description: must not contain a NUL byte"
+        );
     }
 
     #[test]
@@ -313,6 +394,10 @@ mod tests {
         let config = Config::load(&path).expect("an older config still loads");
         assert!(config.shells.is_empty());
         assert!(config.deny_roots.is_empty());
+        assert!(
+            config.description.is_empty(),
+            "a config without a description loads with none"
+        );
     }
 
     #[test]

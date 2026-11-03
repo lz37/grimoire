@@ -13,19 +13,7 @@
 version = 1
 
 [sandbox]
-read = [
-  ".",
-  "$JAVA_HOME",
-  "$HOME/.m2/repository",
-  "$HOME/.gradle/caches",
-  "/usr",
-  "/nix/store",
-]
-write = [
-  "target",
-  "build",
-  "$HOME/.m2/repository",
-  "$HOME/.gradle/caches",
-]
+read = [".", "$JAVA_HOME", "$HOME/.m2/repository", "$HOME/.gradle/caches", "/usr", "/nix/store"]
+write = ["target", "build", "$HOME/.m2/repository", "$HOME/.gradle/caches"]
 network = false
 shell = "bash"

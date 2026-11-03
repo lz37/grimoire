@@ -8,13 +8,8 @@
  * shapes must map to the target's own spelling, not ours.
  */
 import { describe, expect, it } from 'vitest'
-import {
-  formatFsPath,
-  parseFsPath,
-  parseFsReadPath,
-  parseFsSearchPath,
-  parsePathSelector,
-} from '#src/tools/fs/path'
+import { parsePathSelector } from 'sigil'
+import { formatFsPath, parseFsPath, parseFsReadPath, parseFsSearchPath } from '#src/tools/fs/path'
 
 /** Parse one path and fail the test unless it is accepted. */
 function accept(value: string): { node: string; path: string; workspace?: string } {

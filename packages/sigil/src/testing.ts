@@ -82,6 +82,8 @@ export interface FakeNodeOptions {
   readonly keys: KeyMaterial
   readonly nodeId?: string
   readonly name?: string
+  /** Notes the node publishes in `hello`; omitted means it has none. */
+  readonly description?: string
   /** Advertised key, defaulting to the identity's own public key. */
   readonly pubkey?: string
   /** Bytes to sign instead of the real auth payload, to fail possession. */
@@ -132,6 +134,7 @@ export function connectFakeNode(options: FakeNodeOptions): FakeNode {
     arch: 'x86_64',
     shells: { bash: { available: true, path: '/bin/bash' } },
     capabilities: ['node.ping'],
+    description: options.description ?? '',
   }
   socket.on('open', () => {
     socket.send(JSON.stringify(hello))

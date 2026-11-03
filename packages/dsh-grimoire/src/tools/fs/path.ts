@@ -29,11 +29,12 @@
  * A trailing `:selector` is split off the whole path before the parse and sent
  * as the node's `selectorFallback`. The node opens the literal path first, so a
  * file genuinely named `notes:12` still reads as itself; only when the literal
- * path is absent does the selector apply. Only selector suffixes recognized
- * here are split off — anything else stays part of the literal path, because a
- * guess about an unknown suffix would corrupt a real filename.
+ * path is absent does the selector apply. The grammar itself lives in sigil, so
+ * every readable resource splits the same forms; anything unrecognized stays
+ * part of the literal path, because a guess about an unknown suffix would
+ * corrupt a real filename.
  */
-import { isNodeName, isWorkspaceName } from 'sigil'
+import { isNodeName, isWorkspaceName, parsePathSelector } from 'sigil'
 
 /** Root of the target-filesystem namespace. */
 export const RES_FS_ROOT = 'res://fs'
@@ -94,82 +95,10 @@ export type FsReadPathResult =
   | { readonly ok: true; readonly target: FsReadTarget }
   | { readonly ok: false; readonly reason: FsPathReason; readonly detail: string }
 
-/** One path with its selector split off. */
-export interface PathSelector {
-  /** The path without the selector. */
-  readonly path: string
-  /** The raw suffix, including its leading colon. */
-  readonly selector: string
-}
-
-/** A trailing colon whose remainder has no slash, so a drive colon never matches. */
-const SELECTOR_SUFFIX = /:([^/:]*)$/u
-const RAW = /^:raw$/u
-const OPEN = /^:$/u
-const TAIL = /^:-(\d+)$/u
-const ONE_LINE = /^:(\d+)$/u
-const RANGE = /^:(\d+)-(\d+)$/u
-const FROM = /^:(\d+)-$/u
-const COUNT = /^:(\d+)\+(\d+)$/u
 /** A bare drive letter starts an absolute Windows path; anything else is POSIX. */
 const DRIVE = /^[A-Za-z]:/u
 const LONG_PREFIX_UNIX = '//?/'
 const LONG_PREFIX_WINDOWS = '\\\\?\\'
-
-/**
- * Whether every decimal group in a recognized selector form is a usable number.
- * @param selector - a suffix already known to match one numeric form.
- * @returns whether each group is a safe integer of at least 1.
- */
-function numbers(selector: string): boolean {
-  const groups = selector
-    .slice(1)
-    .split(/[+-]/u)
-    .filter((group) => group.length > 0)
-  return groups.every((group) => {
-    const parsed = Number(group)
-    return Number.isSafeInteger(parsed) && parsed >= 1
-  })
-}
-
-/** {@link numbers} for the single-number forms (`:N`, `:A-`, `:-N`). */
-function number(selector: string): boolean {
-  return numbers(selector)
-}
-
-/**
- * Split a recognized `:selector` suffix off a path.
- *
- * Only the forms the contract documents are split: `:raw`, a bare `:`, a single
- * line, `:A-B`, `:A+count`, `:A-`, and `:-count`. A suffix that does not parse
- * stays in the path, so the node reports it as the literal filename it is.
- *
- * What the selector NAMES is deliberately not computed here: the node applies
- * it only after the literal path is absent, and the literal path must be read
- * with exactly the window the model requested. Turning the suffix into an
- * `offset`/`limit` on this side would let a filename like `notes.txt:2-3` steal
- * its own file's window.
- *
- * @param value - the path as the model wrote it.
- * @returns the split path and selector, or undefined when none was recognized.
- */
-export function parsePathSelector(value: string): PathSelector | undefined {
-  const match = SELECTOR_SUFFIX.exec(value)
-  if (match === null) return undefined
-  const path = value.slice(0, match.index)
-  if (path.length === 0) return undefined
-  const selector = match[0]
-  if (RAW.test(selector) || OPEN.test(selector)) return { path, selector }
-  // Every remaining form is digits in fixed positions; a zero is not a line or
-  // a count, so the suffix falls through to the literal filename it may be.
-  if (TAIL.test(selector) || ONE_LINE.test(selector) || FROM.test(selector)) {
-    return number(selector) ? { path, selector } : undefined
-  }
-  if (COUNT.test(selector) || RANGE.test(selector)) {
-    return numbers(selector) ? { path, selector } : undefined
-  }
-  return undefined
-}
 
 /** One refusal, with a detail the model can act on. */
 function refuse(reason: FsPathReason, detail: string): FsPathResult {

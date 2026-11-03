@@ -64,6 +64,9 @@ export function evaluateHello(hello: Hello, trusted: readonly TrustedKey[]): Hel
       arch: hello.arch,
       capabilities: hello.capabilities,
       shells: hello.shells,
+      // Notes are the node's own prose, stored verbatim and never interpreted
+      // as routing or authorization input.
+      description: hello.description,
     },
   }
 }

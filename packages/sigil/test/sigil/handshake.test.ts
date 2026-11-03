@@ -6,6 +6,7 @@ import { evaluateHello } from '#sigil/sigil/handshake'
 import {
   CLOSE_UNAUTHORIZED,
   CLOSE_VERSION_MISMATCH,
+  MAX_DESCRIPTION_BYTES,
   PROTOCOL_VERSION,
   type Hello,
 } from '#sigil/protocol.gen'
@@ -29,6 +30,7 @@ function hello(overrides: Partial<Hello> = {}): Hello {
     arch: 'x86_64',
     shells: {},
     capabilities: [],
+    description: '',
     ...overrides,
   }
 }
@@ -39,6 +41,13 @@ function decodedFrame(raw: unknown): NodeFrame {
   expect(result.ok, JSON.stringify(raw)).toBe(true)
   if (!result.ok) throw new Error(result.detail)
   return result.frame
+}
+
+/** {@link decodedFrame} narrowed to the hello frame. */
+function decodedHello(raw: unknown): Hello {
+  const frame = decodedFrame(raw)
+  if (frame.type !== 'hello') throw new Error(`expected a hello frame, got ${frame.type}`)
+  return frame
 }
 
 describe('handshake evaluation', () => {
@@ -58,8 +67,21 @@ describe('handshake evaluation', () => {
         arch: 'x86_64',
         capabilities: [],
         shells: {},
+        description: '',
       },
     })
+  })
+
+  it('carries the node description into the identity untouched', () => {
+    const raw = keypair()
+    const trusted = parseTrustedKeys([{ name: 'workstation', key: formatPublicKey(raw) }])
+    const text = 'Linux host\nrun make check before pushing'
+    const verdict = evaluateHello(
+      hello({ pubkey: formatPublicKey(raw), description: text }),
+      trusted,
+    )
+    if (!verdict.ok) throw new Error(verdict.detail)
+    expect(verdict.identity.description).toBe(text)
   })
 
   it('a peer cannot take over another alias by self-reporting it', () => {
@@ -141,9 +163,30 @@ describe('node frame decoding', () => {
       { ...complete, capabilities: ['ok', 1] },
       { ...complete, capabilities: 'node.ping' },
       { ...complete, os: null },
+      { ...complete, description: null },
+      { ...complete, description: 1 },
+      { ...complete, description: 'ok\0nul' },
+      { ...complete, description: 'a'.repeat(MAX_DESCRIPTION_BYTES + 1) },
     ]) {
       expect(decodeNodeFrame(broken).ok, JSON.stringify(broken)).toBe(false)
     }
+  })
+
+  it('a hello description is optional on the wire but text when present', () => {
+    const complete = hello()
+    // A node built before the field existed still handshakes: the gate applies
+    // the same default the Rust decoder gets from `#[serde(default)]`.
+    const { description: _absent, ...older } = complete
+    expect(decodedHello(older).description).toBe('')
+
+    const text = 'Windows box\nrun pwsh, not bash'
+    expect(decodedHello({ ...complete, description: text }).description).toBe(text)
+
+    // The bound is on bytes, not characters: 1365 three-byte characters fit
+    // (4095), and one more overflows.
+    const fits = '漢'.repeat(Math.floor(MAX_DESCRIPTION_BYTES / 3))
+    expect(decodeNodeFrame({ ...complete, description: fits }).ok).toBe(true)
+    expect(decodeNodeFrame({ ...complete, description: `${fits}漢` }).ok).toBe(false)
   })
 
   it('auth frames carry only a signature', () => {

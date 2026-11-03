@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import {
   formatMcpToolPath,
+  formatNodeDescriptionPath,
   formatWorkspacePath,
   isMcpServerName,
   isWorkspaceName,
   nodeNameMatcher,
   parseMcpToolPath,
+  parseNodeDescriptionPath,
   parseNodeListPath,
   parseNodeStatusPath,
   parseWorkspaceListPath,
@@ -43,6 +45,7 @@ describe('res://node paths', () => {
       'res://node/alpha/extra',
       'res://node/alpha/meta/extra',
       'res://node/alpha/status',
+      'res://node/alpha/description',
       'res://node/*/meta',
       'res://node/alpha/META',
       'res://node/Alpha/meta',
@@ -78,6 +81,42 @@ describe('res://node paths', () => {
     ]) {
       expect(parseNodeStatusPath(path), path).toBeUndefined()
     }
+  })
+
+  it('description accepts exactly one node description resource', () => {
+    expect(parseNodeDescriptionPath('res://node/alpha/description')).toEqual({ name: 'alpha' })
+    expect(parseNodeDescriptionPath('res://node/build-1.x_y-z/description')).toEqual({
+      name: 'build-1.x_y-z',
+    })
+    for (const path of [
+      'res://node/alpha',
+      'res://node/description',
+      'res://node/*',
+      'res://node/al*/description',
+      'res://node/al?ha/description',
+      'res://node/alpha/meta',
+      'res://node/alpha/status',
+      'res://node/alpha/description/extra',
+      'res://node/alpha/description/status',
+      'res://node/alpha/DESCRIPTION',
+      'res://node/Alpha/description',
+      'res://node/alpha beta/description',
+      'res://node/alpha%2Fbeta/description',
+      'res://node/../description',
+      'res://node/./description',
+      'res://node//description',
+      'res://node/',
+      'node/alpha/description',
+    ]) {
+      expect(parseNodeDescriptionPath(path), path).toBeUndefined()
+    }
+  })
+
+  it('formats the description address node metadata reports', () => {
+    expect(formatNodeDescriptionPath('alpha')).toBe('res://node/alpha/description')
+    expect(parseNodeDescriptionPath(formatNodeDescriptionPath('build-1.x_y-z'))).toEqual({
+      name: 'build-1.x_y-z',
+    })
   })
 
   it('globs anchor at both ends', () => {

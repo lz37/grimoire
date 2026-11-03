@@ -126,6 +126,9 @@ const NODE_CASES: readonly NodeCase[] = [
         pubkey: PUBKEY,
         os: 'windows',
         arch: 'x86_64',
+        // The shared fixture predates the field, so the gate's default is what
+        // an older node's frame yields; the Rust decoder agrees via `serde`.
+        description: '',
         shells: {
           pwsh: { available: true, path: 'C:\\Program Files\\PowerShell\\7\\pwsh.exe' },
           bash: { available: false },

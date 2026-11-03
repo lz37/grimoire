@@ -138,6 +138,12 @@ export const ED25519_PREFIX = "ed25519:" as const;
 
 export const NODE_NAME_REGEX = "^[a-z0-9._-]+$" as const;
 
+/** Longest `hello.description` a node may advertise, in bytes. */
+export const MAX_DESCRIPTION_BYTES = 4096;
+
+/** Longest `NodeMeta.description_summary` a listing keeps, in UTF-8 bytes. */
+export const MAX_DESCRIPTION_SUMMARY_BYTES = 256;
+
 /** Human-readable close reason. Never machine-parsed. */
 export function closeReason(code: number): string {
   switch (code) {
@@ -195,7 +201,12 @@ export type Heartbeat = { ping_interval_ms: number, pong_timeout_ms: number, };
 /**
  * First frame from weaved: machine identity and its advertised surface.
  */
-export type Hello = { "type": "hello", protocol_version: string, node_id: string, name: string, pubkey: PublicKey, os: string, arch: string, shells: { [key in string]: ShellInfo }, capabilities: Array<string>, };
+export type Hello = { "type": "hello", protocol_version: string, node_id: string, name: string,
+/**
+ * Operator-written prose about this machine. Empty when the config has
+ * none; `default` keeps a node built before the field existed readable.
+ */
+description: string, pubkey: PublicKey, os: string, arch: string, shells: { [key in string]: ShellInfo }, capabilities: Array<string>, };
 
 /**
  * Fresh nonce sigil asks the node to sign.
@@ -253,7 +264,18 @@ export type ProtocolError = { code: ErrorCode, message: string, data?: unknown, 
  * What the registry retains per node. `last_seen` is an ISO 8601 timestamp
  * produced by sigil.
  */
-export type NodeMeta = { node_id: string, name: string, os: string, arch: string, status: NodeStatus, capabilities: Array<string>, shells: { [key in string]: ShellInfo }, last_seen: string, };
+export type NodeMeta = { node_id: string, name: string, os: string, arch: string, status: NodeStatus, capabilities: Array<string>, shells: { [key in string]: ShellInfo }, last_seen: string,
+/**
+ * First non-empty line of the node's `hello.description`, trimmed and cut
+ * on a character boundary at `MAX_DESCRIPTION_SUMMARY_BYTES`; empty when
+ * the node advertises no description. A listing never carries the prose.
+ */
+description_summary: string,
+/**
+ * Resource address that reads the full description without the node being
+ * online: `res://node/<name>/description`.
+ */
+description_resource: string, };
 
 /**
  * `fs.stat` parameters. `path` is a target-native absolute path unless

@@ -49,7 +49,15 @@ interface Plane {
 /** Admit one online node under the given identity. */
 function admit(registry: NodeRegistry, nodeId: string, name: string): void {
   registry.admit(
-    { node_id: nodeId, name, os: 'linux', arch: 'x86_64', capabilities: [], shells: {} },
+    {
+      node_id: nodeId,
+      name,
+      os: 'linux',
+      arch: 'x86_64',
+      capabilities: [],
+      shells: {},
+      description: '',
+    },
     new Date('2026-10-30T00:00:00.000Z'),
   )
 }
@@ -358,6 +366,7 @@ describe('job_output', () => {
         arch: 'x86_64',
         capabilities: [],
         shells: {},
+        description: '',
       },
       new Date('2026-10-30T00:00:00.000Z'),
     )

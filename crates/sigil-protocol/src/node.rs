@@ -35,6 +35,11 @@ pub fn validate_node_name(name: &str) -> Result<(), NodeNameError> {
     }
 }
 
+/// Longest `NodeMeta.description_summary` sigil keeps, in bytes. The summary is
+/// the node's first non-empty description line, trimmed and cut on a character
+/// boundary, so a listing never carries the whole prose.
+pub const MAX_DESCRIPTION_SUMMARY_BYTES: usize = 256;
+
 /// Connection state of a registered node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -74,6 +79,13 @@ pub struct NodeMeta {
     pub capabilities: Vec<String>,
     pub shells: BTreeMap<String, ShellInfo>,
     pub last_seen: String,
+    /// First non-empty line of the node's `hello.description`, trimmed and cut
+    /// on a character boundary at `MAX_DESCRIPTION_SUMMARY_BYTES`; empty when
+    /// the node advertises no description. A listing never carries the prose.
+    pub description_summary: String,
+    /// Resource address that reads the full description without the node being
+    /// online: `res://node/<name>/description`.
+    pub description_resource: String,
 }
 
 #[cfg(test)]
@@ -117,10 +129,21 @@ mod tests {
             capabilities: Vec::new(),
             shells: BTreeMap::new(),
             last_seen: "2026-10-28T09:15:00Z".to_string(),
+            description_summary: "Build box for the dsh link".to_string(),
+            description_resource: "res://node/win-box/description".to_string(),
         };
         let value = serde_json::to_value(&meta).expect("serialises");
         assert_eq!(value["status"], "online");
         assert_eq!(value["last_seen"], "2026-10-28T09:15:00Z");
         assert_eq!(value["shells"], serde_json::json!({}));
+        assert_eq!(value["description_summary"], "Build box for the dsh link");
+        assert_eq!(
+            value["description_resource"],
+            "res://node/win-box/description"
+        );
+        assert!(
+            value.get("description").is_none(),
+            "no full prose in a listing"
+        );
     }
 }

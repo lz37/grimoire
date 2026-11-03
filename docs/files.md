@@ -1,6 +1,6 @@
 # Files
 
-Four tools: `read`, `write`, `edit`, and `read_image`. Remote filesystem calls take a full `res://fs` address and run on the node, never here. `read` also accepts an embedded `res://docs` page, which needs no node; `write`, `edit`, and `read_image` do not.
+Four tools: `read`, `write`, `edit`, and `read_image`. Remote filesystem calls take a full `res://fs` address and run on the node, never here. `read` also accepts an embedded `res://docs` page and a node's `res://node/<name>/description`; both are answered locally from the plugin and the registry, so neither needs an online node. `write`, `edit`, and `read_image` accept neither form.
 
 ## Path forms
 
@@ -32,7 +32,7 @@ res://fs/<node>/ws/<workspace>               the workspace root itself
 
 Line-numbered text. `offset` is 1-based and defaults to 1; `limit` defaults to 2000, which is also the maximum. Reading is UTF-8 text only and never starts a language server.
 
-Filesystem result fields: `path` (the node's canonical absolute path), `offset`, `lines` (`[{number, text}]`), `totalLines`, `version`, `resolved_as`, and `workspace` when the node tied the path to one. After reading, call `edit` normally: the host observation policy carries `version` automatically; you do not pass it as an argument. Embedded document results have only the window fields.
+Filesystem result fields: `path` (the node's canonical absolute path), `offset`, `lines` (`[{number, text}]`), `totalLines`, `version`, `resolved_as`, and `workspace` when the node tied the path to one. After reading, call `edit` normally: the host observation policy carries `version` automatically; you do not pass it as an argument. Embedded document and node-description results carry the window fields and no filesystem `version`.
 
 ### Line selectors
 
@@ -51,7 +51,7 @@ Append one to `file_path`:
 { "file_path": "res://fs/alpha/ws/web/src/app.ts:50-80" }
 ```
 
-A selector applies only when no file has that whole literal name, so a real `notes:12` still reads as itself. `resolved_as` tells you which happened: `literal` or `lines`. Groups must be integers of at least 1; anything else stays part of the filename. If the returned window stops before `totalLines` because of the line or byte cap, continue with `offset` set to the next unread line.
+A selector applies only when no file has that whole literal name, so a real `notes:12` still reads as itself. `resolved_as` tells you which happened: `literal` or `lines`. Groups must be integers of at least 1; anything else stays part of the filename. If the returned window stops before `totalLines` because of the line or byte cap, continue with `offset` set to the next unread line. Node description reads (`res://node/<name>/description`) accept the same selectors; they return `path`, `offset`, `lines`, and `totalLines`.
 
 ## write
 

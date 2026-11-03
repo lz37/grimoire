@@ -42,14 +42,17 @@ pub use export::{DEFAULT_EXPORT_PATH, protocol_ts};
 pub use frame::{
     Auth, Cancel, Challenge, Event, FRAME_TYPE_AUTH, FRAME_TYPE_CANCEL, FRAME_TYPE_CHALLENGE,
     FRAME_TYPE_EVENT, FRAME_TYPE_HELLO, FRAME_TYPE_REQUEST, FRAME_TYPE_RESPONSE,
-    FRAME_TYPE_WELCOME, Heartbeat, Hello, REASON_METHOD_UNKNOWN, Request, Response, ShellInfo,
-    SigilToWeaved, WeavedToSigil, Welcome,
+    FRAME_TYPE_WELCOME, Heartbeat, Hello, MAX_DESCRIPTION_BYTES, REASON_METHOD_UNKNOWN, Request,
+    Response, ShellInfo, SigilToWeaved, WeavedToSigil, Welcome,
 };
 pub use keys::{
     ED25519_KEY_BYTES, ED25519_KEY_HEX_LEN, ED25519_PREFIX, KeyError, PrivateKey, PublicKey,
     decode_lower_hex, encode_lower_hex,
 };
-pub use node::{NODE_NAME_REGEX, NodeMeta, NodeNameError, NodeStatus, validate_node_name};
+pub use node::{
+    MAX_DESCRIPTION_SUMMARY_BYTES, NODE_NAME_REGEX, NodeMeta, NodeNameError, NodeStatus,
+    validate_node_name,
+};
 pub use nonce::{AuthSignature, Base64ValueError, NONCE_BYTES, Nonce, SIGNATURE_BYTES};
 pub use rpc::{
     DETAIL_EMPTY, DETAIL_IMAGE_TOO_LARGE, DETAIL_IMAGE_TYPE_MISMATCH, DETAIL_NOT_A_REGULAR_FILE,

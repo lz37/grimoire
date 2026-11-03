@@ -136,7 +136,15 @@ function plane(
 ): Plane {
   const registry = new NodeRegistry()
   registry.admit(
-    { node_id: 'node-1', name: 'alpha', os: 'linux', arch: 'x86_64', capabilities: [], shells: {} },
+    {
+      node_id: 'node-1',
+      name: 'alpha',
+      os: 'linux',
+      arch: 'x86_64',
+      capabilities: [],
+      shells: {},
+      description: '',
+    },
     new Date('2026-10-30T00:00:00.000Z'),
   )
   const saved: Plane['saved'] = []

@@ -66,6 +66,9 @@ fn hello_fixture_matches_the_handshake_contract() {
     );
     assert_eq!(hello.os, "windows");
     assert_eq!(hello.arch, "x86_64");
+    // This shared fixture deliberately predates descriptions: a node built
+    // before the field existed must still hand shake, with no prose.
+    assert_eq!(hello.description, "");
     assert!(hello.capabilities.is_empty());
     assert_eq!(hello.shells.len(), 2);
     assert!(hello.shells["pwsh"].available);
