@@ -42,12 +42,18 @@ import { FsVersion } from '@deepseek-ai/dsh-fs'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import { documentAt, DOCUMENT_URIS, DOCS_ROOT, isDocsPath } from '#src/resources/docs/docs'
-import { fail, isSigilError } from '#src/errors'
+import { fail } from '#src/errors'
+import {
+  isSigilError,
+  METHOD_FS_READ,
+  type FsReadParams,
+  type ReadResolution,
+  formatWorkspacePath,
+  isWorkspaceName,
+} from 'sigil'
 import { isAbsentPath } from '#src/tools/fs/errors'
 import { parseFsReadPath } from '#src/tools/fs/path'
 import { remoteTarget, resolveRemoteNode, type RemoteFsDeps } from '#src/tools/remote'
-import { METHOD_FS_READ, type FsReadParams, type ReadResolution } from '#src/protocol.gen'
-import { formatWorkspacePath, isWorkspaceName } from '#src/resources/res-path'
 
 /** Model-visible tool name; it replaces the native `read` in every agent scope. */
 export const READ_TOOL_NAME = 'read'

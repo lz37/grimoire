@@ -16,8 +16,7 @@
  */
 import { afterEach, describe, expect, it } from 'vitest'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
-import { SigilError } from '#src/errors'
-import type { Request, WeavedToSigil } from '#src/protocol.gen'
+import { SigilError, type Request, type WeavedToSigil, NodeRegistry } from 'sigil'
 import { externalJobId, parseJobAddress } from '#src/tools/jobs/id'
 import {
   createJobTools,
@@ -28,8 +27,7 @@ import {
   type PublicJob,
 } from '#src/tools/jobs/tool'
 import type { RemoteLink } from '#src/tools/remote'
-import { NodeRegistry } from '#src/sigil/registry'
-import { connectFakeNode, keypair, type FakeNode } from '../../support/harness.js'
+import { connectFakeNode, keypair, type FakeNode } from 'sigil/testing'
 import { startPlugin, type PluginHost } from '../../support/plugin.js'
 
 /** One recorded request, as the stub node received it. */

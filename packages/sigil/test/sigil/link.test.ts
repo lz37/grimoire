@@ -8,8 +8,8 @@
  */
 import { sign } from 'node:crypto'
 import { afterEach, describe, expect, it } from 'vitest'
-import { parseTrustedKeys, type TrustedKey } from '#src/sigil/auth'
-import { MAX_IN_FLIGHT_REQUESTS } from '#src/sigil/link'
+import { parseTrustedKeys, type TrustedKey } from '#sigil/sigil/auth'
+import { MAX_IN_FLIGHT_REQUESTS } from '#sigil/sigil/link'
 import {
   CLOSE_NAME_CONFLICT,
   CLOSE_REPLACED,
@@ -19,8 +19,8 @@ import {
   METHOD_NODE_PING,
   METHOD_SHELL_RUN,
   type Request as NodeRequest,
-} from '#src/protocol.gen'
-import type { HeartbeatBudget } from '#src/sigil/link'
+} from '#sigil/protocol.gen'
+import type { HeartbeatBudget } from '#sigil/sigil/link'
 import {
   connectFakeNode,
   keypair,
@@ -31,7 +31,7 @@ import {
   type FakeNodeOptions,
   type KeyMaterial,
   type SigilHarness,
-} from '../support/harness.js'
+} from '#sigil/testing'
 
 const harnesses: SigilHarness[] = []
 const nodes: FakeNode[] = []

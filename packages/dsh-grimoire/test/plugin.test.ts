@@ -10,6 +10,7 @@
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import type { Context } from '@deepseek-ai/cordis'
+import { HarnessError } from '@deepseek-ai/dsh-llm'
 import type { WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -19,7 +20,7 @@ import {
   HEARTBEAT_PONG_TIMEOUT_MS,
   SIGIL_WS_PATH,
   type NodeMeta,
-} from '#src/protocol.gen'
+} from 'sigil'
 import {
   connectFakeNode,
   keypair,
@@ -28,7 +29,7 @@ import {
   type FakeNode,
   type FakeNodeOptions,
   type LogLine,
-} from './support/harness.js'
+} from 'sigil/testing'
 
 /** The `list` result the tool's JSON schema declares. */
 interface NodeListResult {
@@ -282,9 +283,13 @@ describe('plugin over a real socket', () => {
 
     const meta = await callList(host, 'res://node/workstation/meta')
     expect(meta.nodes[0]).toMatchObject({ node_id: 'node-1', name: 'workstation' })
-    await expect(callList(host, 'res://node/alpha/meta')).rejects.toMatchObject({
-      code: 'node_unknown',
-    })
+    // `res` decides this one locally, so `fail()` already raised a dsh
+    // `HarnessError`: the boundary must rethrow it unchanged instead of wrapping
+    // it a second time.
+    const unknown = await callList(host, 'res://node/alpha/meta').catch((error: unknown) => error)
+    expect(unknown).toBeInstanceOf(HarnessError)
+    expect(unknown).toMatchObject({ code: 'node_unknown' })
+    expect((unknown as { cause?: unknown }).cause).toBeUndefined()
   })
 
   it('advertises the configured heartbeat in welcome', async () => {

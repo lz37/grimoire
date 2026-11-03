@@ -24,8 +24,8 @@
  */
 import { afterEach, describe, expect, it } from 'vitest'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
-import type { ErrorCode, Request, WeavedToSigil } from '#src/protocol.gen'
-import { connectFakeNode, keypair, sleep, waitFor, type FakeNode } from '../../support/harness.js'
+import type { ErrorCode, Request, WeavedToSigil } from 'sigil'
+import { connectFakeNode, keypair, sleep, waitFor, type FakeNode } from 'sigil/testing'
 import { startPlugin, type FakeAgent, type PluginHost } from '../../support/plugin.js'
 
 const keys = keypair()

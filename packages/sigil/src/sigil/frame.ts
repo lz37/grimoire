@@ -11,8 +11,8 @@
  * `cancel` arriving from a node is a protocol violation, and the caller closes
  * 4006.
  */
-import type { Frame, Hello, ProtocolError } from '#src/protocol.gen'
-import { isNodeName } from '#src/resources/res-path'
+import type { Frame, Hello, ProtocolError } from '#sigil/protocol.gen'
+import { isNodeName } from '#sigil/resources/res-path'
 
 /** The subset of the protocol frame union a node may send. */
 export type NodeFrame = Extract<Frame, { type: 'hello' | 'auth' | 'response' | 'event' }>

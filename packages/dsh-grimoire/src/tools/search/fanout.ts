@@ -1,9 +1,14 @@
 /** Bounded fan-out and deterministic aggregation for `res search`. */
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
-import { describeError, isSigilError, SigilError } from '#src/errors'
+import {
+  describeError,
+  isSigilError,
+  SigilError,
+  METHOD_SEARCH_GLOB,
+  METHOD_SEARCH_GREP,
+  type NodeRegistry,
+} from 'sigil'
 import type { RemoteLink } from '#src/tools/remote'
-import { METHOD_SEARCH_GLOB, METHOD_SEARCH_GREP } from '#src/protocol.gen'
-import type { NodeRegistry } from '#src/sigil/registry'
 import {
   planSearchScopes,
   type PlannedSearchRoot,

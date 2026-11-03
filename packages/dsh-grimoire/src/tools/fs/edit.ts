@@ -35,7 +35,8 @@
 import { FsVersion } from '@deepseek-ai/dsh-fs'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
-import { fail, isSigilError } from '#src/errors'
+import { fail } from '#src/errors'
+import { isSigilError, METHOD_FS_EDIT, type FsEditParams } from 'sigil'
 import { editFailure } from '#src/tools/fs/errors'
 import { parseFsPath } from '#src/tools/fs/path'
 import {
@@ -54,7 +55,6 @@ import {
   type LspFormatReport,
   type LspSyncReceipt,
 } from '#src/tools/lsp/tool'
-import { METHOD_FS_EDIT, type FsEditParams } from '#src/protocol.gen'
 import { reportMutation } from '#src/tools/hooks'
 
 /** Model-visible tool name; it replaces the native `edit` in every agent scope. */

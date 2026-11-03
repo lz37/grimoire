@@ -1,7 +1,7 @@
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { NodeMeta } from '#src/protocol.gen'
-import { connectFakeNode, keypair, type FakeNode, type KeyMaterial } from '../support/harness.js'
+import type { NodeMeta } from 'sigil'
+import { connectFakeNode, keypair, type FakeNode, type KeyMaterial } from 'sigil/testing'
 import { startPlugin, type PluginHost } from '../support/plugin.js'
 
 const EXEC = { signal: new AbortController().signal } as unknown as ToolRunContext

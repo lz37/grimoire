@@ -34,17 +34,19 @@
  */
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
-import { SigilError, isSigilError } from '#src/errors'
-import { parseFsSearchPath } from '#src/tools/fs/path'
-import { resolveRemoteNode, type RemoteFsDeps } from '#src/tools/remote'
 import {
+  SigilError,
+  isSigilError,
   MAX_SEARCH_RESULTS,
   METHOD_SEARCH_GLOB,
   METHOD_SEARCH_GREP,
   type SearchGlobParams,
   type SearchGrepParams,
-} from '#src/protocol.gen'
-import { formatWorkspacePath, isWorkspaceName } from '#src/resources/res-path'
+  formatWorkspacePath,
+  isWorkspaceName,
+} from 'sigil'
+import { parseFsSearchPath } from '#src/tools/fs/path'
+import { resolveRemoteNode, type RemoteFsDeps } from '#src/tools/remote'
 import { validateGlobResult, validateGrepResult } from '#src/tools/search/wire'
 export { REASON_INVALID_RESULT } from '#src/tools/search/wire'
 

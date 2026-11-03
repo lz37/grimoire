@@ -28,8 +28,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { FsTargetKey, type FsTarget } from '@deepseek-ai/dsh-fs'
 import { fail } from '#src/errors'
 import { formatFsPath } from '#src/tools/fs/path'
-import type { LinkRequestOptions } from '#src/sigil/link'
-import type { NodeRegistry } from '#src/sigil/registry'
+import type { LinkRequestOptions, NodeRegistry } from 'sigil'
 
 /**
  * The link face one filesystem call needs: exactly one request/response.

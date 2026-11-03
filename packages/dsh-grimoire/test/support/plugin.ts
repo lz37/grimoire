@@ -17,8 +17,8 @@ import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { Config, apply } from '#src/index'
 import type { AgentToolScope } from '#src/tools/install'
-import { SIGIL_WS_PATH } from '#src/protocol.gen'
-import { recordingLogger, type LogLine } from './harness.js'
+import { SIGIL_WS_PATH } from 'sigil'
+import { recordingLogger, type LogLine } from 'sigil/testing'
 
 /** What one agent scope may mask and register. */
 interface Layer {

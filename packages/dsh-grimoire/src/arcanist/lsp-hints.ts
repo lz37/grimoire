@@ -50,19 +50,20 @@ import {
   type ServerDeclaration,
   type ServerDeclarations,
 } from '#src/arcanist/presets'
-import { describeError, isSigilError } from '#src/errors'
 import {
+  describeError,
+  isSigilError,
   METHOD_FS_READ,
   METHOD_FS_STAT,
   METHOD_SEARCH_GLOB,
   METHOD_WORKSPACE_STATUS,
-} from '#src/protocol.gen'
+  formatWorkspacePath,
+} from 'sigil'
 import type {
   MutationSucceededEvent,
   RemoteToolHooks,
   WorkspaceOpenedEvent,
 } from '#src/tools/hooks'
-import { formatWorkspacePath } from '#src/resources/res-path'
 
 /** The label every hint starts with; the model must never mistake it for a change. */
 export const LSP_HINT_LABEL = 'LSP CONFIG EXAMPLE — NOT APPLIED'

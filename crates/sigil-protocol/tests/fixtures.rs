@@ -315,7 +315,7 @@ struct Fixture {
 
 /// Every shared fixture with its direction and outcome.
 ///
-/// `packages/dsh-grimoire/test/protocol-fixtures.test.ts` keeps the same table
+/// `packages/sigil/test/sigil/protocol-fixtures.test.ts` keeps the same table
 /// for the TypeScript gate, so a fixture added to one side alone fails a test.
 const SHARED_FIXTURES: &[Fixture] = &[
     Fixture {

@@ -20,7 +20,7 @@
  * generated from the protocol crate) so the registry, the wire handshake, and
  * these paths can never disagree about what a legal name is.
  */
-import { NODE_NAME_REGEX } from '#src/protocol.gen'
+import { NODE_NAME_REGEX } from '#sigil/protocol.gen'
 
 /** Root of the registry-only node namespace. */
 export const RES_NODE_ROOT = 'res://node'

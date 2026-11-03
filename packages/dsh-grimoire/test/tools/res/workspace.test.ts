@@ -10,9 +10,10 @@
  * `ws_unknown`, and why nothing here ever appends a message to a conversation.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { HarnessError } from '@deepseek-ai/dsh-llm'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
-import type { ErrorCode, Request, WeavedToSigil } from '#src/protocol.gen'
-import { connectFakeNode, keypair, type FakeNode } from '../../support/harness.js'
+import { SigilError, type ErrorCode, type Request, type WeavedToSigil } from 'sigil'
+import { connectFakeNode, keypair, type FakeNode } from 'sigil/testing'
 import { startPlugin, type FakeAgent, type PluginHost } from '../../support/plugin.js'
 
 const keys = keypair()
@@ -314,9 +315,58 @@ describe('workspace failures and side effects', () => {
     )
     await node.welcome
 
-    await expect(
-      tool.execute({ action: 'open', path: 'res://fs/alpha/abs/home/zero/proj' }, EXEC),
-    ).rejects.toMatchObject({ code: 'ws_path_taken', data })
+    // The global boundary: the node's coded failure reaches dsh as a
+    // `HarnessError` with the same code and `data`, and the SDK error as cause.
+    const exec = { ...EXEC, token: Symbol('call') } as ToolRunContext
+    const failure = await tool
+      .execute({ action: 'open', path: 'res://fs/alpha/abs/home/zero/proj' }, exec)
+      .catch((error: unknown) => error)
+    expect(failure).toBeInstanceOf(HarnessError)
+    if (!(failure instanceof HarnessError)) throw new Error('expected a HarnessError')
+    expect(failure).toMatchObject({ name: 'SigilError', code: 'ws_path_taken', data })
+    expect(failure.cause).toBeInstanceOf(SigilError)
+
+    const content = tool.finalizeContent?.(exec, {
+      isError: true,
+      error: {
+        message: failure.message,
+        info: { name: 'SigilError', code: 'ws_path_taken' },
+      },
+      content: [{ type: 'text', text: `Error: ${failure.message}` }],
+    })
+    const detail = content?.at(-1)
+    expect(detail).toMatchObject({ type: 'text' })
+    if (detail?.type === 'text') {
+      expect(detail.text).toContain('ws_path_taken')
+      expect(detail.text).toContain('"parent_basename": "zero_proj"')
+      expect(detail.text).toContain('"basename_hash": "proj-0123456789abcdef"')
+    }
+  })
+
+  it('drops pending details when the result lifecycle cleans up first', async () => {
+    const { host, tool } = await serve()
+    const node = serveNode(host, (request) =>
+      err(request, 'ws_unknown', 'no workspace named proj', { name: 'proj' }),
+    )
+    await node.welcome
+
+    const exec = { ...EXEC, token: Symbol('call') } as ToolRunContext
+    const failure = await tool
+      .execute({ action: 'status', path: 'res://ws/alpha/proj/status' }, exec)
+      .catch((error: unknown) => error)
+    if (!(failure instanceof HarnessError)) throw new Error('expected a HarnessError')
+    const result = {
+      isError: true as const,
+      error: {
+        message: failure.message,
+        info: { name: 'SigilError', code: 'ws_unknown' },
+      },
+      content: [{ type: 'text' as const, text: `Error: ${failure.message}` }],
+    }
+
+    host.events.emit('tools/result', exec, result)
+
+    expect(tool.finalizeContent?.(exec, result)).toBeUndefined()
   })
 
   it('fails as node_unknown and node_offline instead of answering locally', async () => {

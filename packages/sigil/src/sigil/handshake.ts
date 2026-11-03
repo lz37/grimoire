@@ -12,10 +12,10 @@
  * logs and meta only: it cannot rename the peer or take over another alias, and
  * a self-report that disagrees with configuration is not an auth failure.
  */
-import type { Hello } from '#src/protocol.gen'
-import { CLOSE_UNAUTHORIZED, CLOSE_VERSION_MISMATCH, PROTOCOL_VERSION } from '#src/protocol.gen'
-import { findTrustedKey, parsePublicKey, type TrustedKey } from '#src/sigil/auth'
-import type { NodeIdentity } from '#src/sigil/registry'
+import type { Hello } from '#sigil/protocol.gen'
+import { CLOSE_UNAUTHORIZED, CLOSE_VERSION_MISMATCH, PROTOCOL_VERSION } from '#sigil/protocol.gen'
+import { findTrustedKey, parsePublicKey, type TrustedKey } from '#sigil/sigil/auth'
+import type { NodeIdentity } from '#sigil/sigil/registry'
 
 /** Verdict on one `hello` frame. */
 export type HelloVerdict =

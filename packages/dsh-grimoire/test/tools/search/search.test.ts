@@ -11,9 +11,10 @@
  * malformed answer is an upstream fault instead of a partial result.
  */
 import { afterEach, describe, expect, it } from 'vitest'
+import { HarnessError } from '@deepseek-ai/dsh-llm'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
-import type { ErrorCode, Request, WeavedToSigil } from '#src/protocol.gen'
-import { connectFakeNode, keypair, waitFor, type FakeNode } from '../../support/harness.js'
+import { isSigilError, type ErrorCode, type Request, type WeavedToSigil } from 'sigil'
+import { connectFakeNode, keypair, waitFor, type FakeNode } from 'sigil/testing'
 import { startPlugin, type PluginHost } from '../../support/plugin.js'
 
 const keys = keypair()
@@ -278,12 +279,30 @@ describe('remote glob', () => {
     )
     await node.welcome
 
-    const failure = (await glob
-      .execute({ path: 'res://fs/alpha/ws/proj', pattern: '*' }, EXEC)
-      .catch((error: unknown) => error)) as { code?: string; data?: unknown; cause?: unknown }
+    const exec = { ...EXEC, token: Symbol('call') } as ToolRunContext
+    const failure = await glob
+      .execute({ path: 'res://fs/alpha/ws/proj', pattern: '*' }, exec)
+      .catch((error: unknown) => error)
+    expect(failure).toBeInstanceOf(HarnessError)
+    if (!(failure instanceof HarnessError)) throw new Error('expected a HarnessError')
     expect(failure.code).toBe('ws_unknown')
-    expect(failure.data).toEqual({ name: 'proj' })
-    expect(failure.cause).toMatchObject({ code: 'ws_unknown', data: { name: 'proj' } })
+    expect(failure).toMatchObject({ data: { name: 'proj' } })
+    expect(isSigilError(failure.cause)).toBe(true)
+    if (!isSigilError(failure.cause)) throw new Error('expected the SigilError cause')
+    expect(failure.cause.data).toEqual({ name: 'proj' })
+
+    const content = glob.finalizeContent?.(exec, {
+      isError: true,
+      error: {
+        message: failure.message,
+        info: { name: 'SigilError', code: 'ws_unknown' },
+      },
+      content: [{ type: 'text', text: `Error: ${failure.message}` }],
+    })
+    expect(content?.at(-1)).toEqual({
+      type: 'text',
+      text: 'Sigil error details (ws_unknown):\n{\n  "name": "proj"\n}',
+    })
   })
 
   it('rejects a malformed answer as an upstream fault', async () => {

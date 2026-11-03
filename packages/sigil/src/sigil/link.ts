@@ -22,9 +22,9 @@
  * holds. A close reason is short and machine-irrelevant; the diagnostic detail
  * (which includes the full public key on a rejected handshake) goes to the log.
  */
-import type { Logger } from '@deepseek-ai/cordis'
 import { WebSocket, type RawData } from 'ws'
-import type { SigilToWeaved } from '#src/protocol.gen'
+import type { SigilLogger } from '#sigil/logger'
+import type { SigilToWeaved } from '#sigil/protocol.gen'
 import {
   CLOSE_BAD_FRAME,
   CLOSE_NAME_CONFLICT,
@@ -34,7 +34,7 @@ import {
   METHOD_NODE_PING,
   PROTOCOL_VERSION,
   closeReason,
-} from '#src/protocol.gen'
+} from '#sigil/protocol.gen'
 import {
   authPayload,
   createNonce,
@@ -43,13 +43,13 @@ import {
   formatPublicKey,
   verifyAuth,
   type TrustedKey,
-} from '#src/sigil/auth'
-import { SigilError, describeError } from '#src/errors'
-import { decodeNodeMessage, type NodeFrame, type RequestEvent } from '#src/sigil/frame'
-import { evaluateHello } from '#src/sigil/handshake'
-import { PendingRequests, type CancelReason } from '#src/sigil/pending'
-import type { NodeIdentity, NodeRegistry, NodeReplacement } from '#src/sigil/registry'
-import { createUlid } from '#src/sigil/ulid'
+} from '#sigil/sigil/auth'
+import { SigilError, describeError } from '#sigil/errors'
+import { decodeNodeMessage, type NodeFrame, type RequestEvent } from '#sigil/sigil/frame'
+import { evaluateHello } from '#sigil/sigil/handshake'
+import { PendingRequests, type CancelReason } from '#sigil/sigil/pending'
+import type { NodeIdentity, NodeRegistry, NodeReplacement } from '#sigil/sigil/registry'
+import { createUlid } from '#sigil/sigil/ulid'
 
 /** Handshake phases this link can be in. */
 type Phase = 'hello' | 'auth' | 'ready' | 'closed'
@@ -94,7 +94,7 @@ export interface SigilLinkOptions {
   /** Heartbeat budget, both enforced here and advertised in `welcome`. */
   readonly heartbeat: HeartbeatBudget
   /** Logger for handshake rejections and transitions. */
-  readonly log: Logger
+  readonly log: SigilLogger
   /** Clock, injectable for tests and for consistent timestamps. */
   readonly now: () => Date
   /**

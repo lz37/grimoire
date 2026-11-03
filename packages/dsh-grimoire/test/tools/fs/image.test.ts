@@ -13,7 +13,7 @@
 import { describe, expect, it } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
-import { SigilError } from '#src/errors'
+import { SigilError, type LinkRequestOptions, NodeRegistry, IMAGE_CHUNK_BYTES } from 'sigil'
 import {
   createReadImageTool,
   formatImageReadOutput,
@@ -26,9 +26,6 @@ import {
   type SavedImage,
 } from '#src/tools/fs/image'
 import type { RemoteLink } from '#src/tools/remote'
-import type { LinkRequestOptions } from '#src/sigil/link'
-import { NodeRegistry } from '#src/sigil/registry'
-import { IMAGE_CHUNK_BYTES } from '#src/protocol.gen'
 
 /** One fragment the stub node sends on the request's own id. */
 interface StreamFragment {

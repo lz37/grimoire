@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
-import { SigilError } from '#src/errors'
-import type { RequestEvent } from '#src/sigil/frame'
-import { PendingRequests, type CancelReason, type PendingOptions } from '#src/sigil/pending'
+import { SigilError } from '#sigil/errors'
+import type { RequestEvent } from '#sigil/sigil/frame'
+import { PendingRequests, type CancelReason, type PendingOptions } from '#sigil/sigil/pending'
 
 function request(id: string, overrides: Partial<PendingOptions> = {}): PendingOptions {
   return { id, method: 'node.ping', deadlineMs: 1000, ...overrides }

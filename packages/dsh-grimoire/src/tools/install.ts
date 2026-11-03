@@ -38,10 +38,10 @@
  * unload waits for it to settle. It never exists for an agent whose tools are not
  * installed, so a background notice cannot outlive the surface that produced it.
  */
-import type { Logger } from '@deepseek-ai/cordis'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
-import { describeError } from '#src/errors'
+import type { SigilToolErrorBoundary } from '#src/tools/harness'
+import { describeError, type SigilLogger } from 'sigil'
 
 /** The tool-registry face one agent scope exposes to the installer. */
 export interface AgentToolScope {
@@ -83,7 +83,9 @@ export interface AgentToolTarget {
 /** What the installer needs from its owner. */
 export interface RemoteToolInstallerOptions {
   /** Receives one line per scope change; never model-facing. */
-  readonly log: Logger
+  readonly log: SigilLogger
+  /** Adapts tool failures and projects their structured details. */
+  readonly errorBoundary: SigilToolErrorBoundary
   /** The definitions every scope registers; one set, no per-agent copies. */
   readonly definitions: readonly ToolDefinition[]
   /** Additional dsh built-ins to hide; never an arbitrary-tool allowlist. */
@@ -120,7 +122,7 @@ interface Installation {
 
 /** Per-agent installation of the remote tool surface. */
 export class RemoteToolInstaller {
-  readonly #log: Logger
+  readonly #log: SigilLogger
   readonly #definitions: readonly ToolDefinition[]
   readonly #names: readonly string[]
   readonly #maskNames: readonly string[]
@@ -132,8 +134,10 @@ export class RemoteToolInstaller {
 
   constructor(options: RemoteToolInstallerOptions) {
     this.#log = options.log
-    this.#definitions = options.definitions
-    this.#names = options.definitions.map((definition) => definition.name)
+    // The Agent boundary shares the plugin's capture store with global `res`;
+    // dsh's per-call token keeps concurrent scopes isolated.
+    this.#definitions = options.definitions.map(options.errorBoundary.adapt)
+    this.#names = this.#definitions.map((definition) => definition.name)
     this.#maskNames = [...new Set([...this.#names, ...(options.maskedNames ?? [])])]
     this.#createBackground = options.createBackground
   }

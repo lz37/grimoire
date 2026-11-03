@@ -8,7 +8,7 @@ import {
   parseWorkspaceListPath,
   parseWorkspacePath,
   parseWorkspaceStatusPath,
-} from '#src/resources/res-path'
+} from '#sigil/resources/res-path'
 
 describe('res://node paths', () => {
   it('list accepts the bare registry root', () => {

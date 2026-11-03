@@ -10,7 +10,7 @@ import {
   parsePublicKey,
   parseTrustedKeys,
   verifyAuth,
-} from '#src/sigil/auth'
+} from '#sigil/sigil/auth'
 
 const NODE_ID = '8f14e45f-6a1b-4d3c-9e2f-0a1b2c3d4e5f'
 /** Payload pinned by `crates/sigil-protocol/src/auth.rs` for nonce 0x00..=0x1f. */

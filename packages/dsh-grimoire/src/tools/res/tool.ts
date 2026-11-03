@@ -37,12 +37,9 @@ import {
   METHOD_WORKSPACE_STATUS,
   type NodeMeta,
   type WorkspaceInfo,
-} from '#src/protocol.gen'
-import { fail, isSigilError, SigilError } from '#src/errors'
-import { parseFsPath } from '#src/tools/fs/path'
-import type { SigilLink } from '#src/sigil/link'
-import type { RemoteToolHooks } from '#src/tools/hooks'
-import {
+  isSigilError,
+  SigilError,
+  type SigilLink,
   RES_WS_ROOT,
   formatWorkspacePath,
   isWorkspaceName,
@@ -51,8 +48,11 @@ import {
   parseWorkspaceListPath,
   parseWorkspacePath,
   parseWorkspaceStatusPath,
-} from '#src/resources/res-path'
-import type { NodeRegistry } from '#src/sigil/registry'
+  type NodeRegistry,
+} from 'sigil'
+import { fail } from '#src/errors'
+import { parseFsPath } from '#src/tools/fs/path'
+import type { RemoteToolHooks } from '#src/tools/hooks'
 import { executeSearchFanout, type SearchFanoutConfig } from '#src/tools/search/fanout'
 import type { WorkspaceCatalog } from '#src/resources/workspace-catalog'
 

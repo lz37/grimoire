@@ -36,8 +36,9 @@
  */
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
-import { fail, isSigilError } from '#src/errors'
+import { fail } from '#src/errors'
 import {
+  isSigilError,
   JOB_OUTPUT_MAX_WAIT_MS,
   METHOD_JOB_KILL,
   METHOD_JOB_LIST,
@@ -46,7 +47,7 @@ import {
   type JobKillOutcome,
   type JobStatus,
   type ShellKind,
-} from '#src/protocol.gen'
+} from 'sigil'
 import { externalJobId, parseJobAddress } from '#src/tools/jobs/id'
 import { resolveRemoteNode, type RemoteNodeDeps } from '#src/tools/remote'
 

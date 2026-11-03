@@ -16,11 +16,12 @@
  * failure is ever retried: a write whose answer was lost may have landed.
  */
 import { afterEach, describe, expect, it } from 'vitest'
+import { HarnessError } from '@deepseek-ai/dsh-llm'
 import { FsError, type FsObservation, type FsTarget } from '@deepseek-ai/dsh-fs'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
-import type { ErrorCode, Request, WeavedToSigil } from '#src/protocol.gen'
-import { connectFakeNode, keypair, waitFor, type FakeNode } from '../../support/harness.js'
+import { SigilError, type ErrorCode, type Request, type WeavedToSigil } from 'sigil'
+import { connectFakeNode, keypair, waitFor, type FakeNode } from 'sigil/testing'
 import { startPlugin, type PluginHost } from '../../support/plugin.js'
 
 const keys = keypair()
@@ -307,9 +308,20 @@ describe('remote write failures', () => {
     )
     await node.welcome
 
-    await expect(
-      tool.execute({ file_path: 'res://fs/alpha/abs/srv/x', content: 'x' }, EXEC),
-    ).rejects.toMatchObject({ code: 'path_denied' })
+    // The Agent boundary retags the SDK failure as a dsh `HarnessError` without
+    // losing what the node said, and keeps the SDK error as the cause.
+    const failure = await tool
+      .execute({ file_path: 'res://fs/alpha/abs/srv/x', content: 'x' }, EXEC)
+      .catch((error: unknown) => error)
+    expect(failure).toBeInstanceOf(HarnessError)
+    expect(failure).not.toBeInstanceOf(SigilError)
+    expect(failure).toMatchObject({
+      name: 'SigilError',
+      code: 'path_denied',
+      data: { reason: 'deny_root' },
+    })
+    expect((failure as HarnessError).message).toBe('path_denied: /srv is outside deny_roots')
+    expect((failure as { cause?: unknown }).cause).toBeInstanceOf(SigilError)
     // A policy denial says nothing about presence, so nothing is observed.
     expect(seen).toEqual([])
   })

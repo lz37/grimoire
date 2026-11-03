@@ -53,18 +53,20 @@ import { FsVersion } from '@deepseek-ai/dsh-fs'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { defineTool, type ToolDefinition, type ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
-import { SigilError, fail, isSigilError } from '#src/errors'
-import { parseFsPath } from '#src/tools/fs/path'
-import { remoteTarget, resolveRemoteNode, type RemoteFsDeps } from '#src/tools/remote'
-import type { RequestEvent } from '#src/sigil/frame'
+import { fail } from '#src/errors'
 import {
+  SigilError,
+  isSigilError,
+  type RequestEvent,
   DETAIL_IMAGE_TOO_LARGE,
   IMAGE_CHUNK_BYTES,
   MAX_IMAGE_BYTES,
   METHOD_FS_IMAGE,
   type FsImageParams,
   type ImageMediaType,
-} from '#src/protocol.gen'
+} from 'sigil'
+import { parseFsPath } from '#src/tools/fs/path'
+import { remoteTarget, resolveRemoteNode, type RemoteFsDeps } from '#src/tools/remote'
 
 /** Model-visible tool name; it replaces the native `read_image` in every scope. */
 export const READ_IMAGE_TOOL_NAME = 'read_image'

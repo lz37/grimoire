@@ -1,14 +1,14 @@
 import { generateKeyPairSync } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
-import { formatPublicKey, parseTrustedKeys } from '#src/sigil/auth'
-import { decodeNodeFrame, decodeNodeMessage, type NodeFrame } from '#src/sigil/frame'
-import { evaluateHello } from '#src/sigil/handshake'
+import { formatPublicKey, parseTrustedKeys } from '#sigil/sigil/auth'
+import { decodeNodeFrame, decodeNodeMessage, type NodeFrame } from '#sigil/sigil/frame'
+import { evaluateHello } from '#sigil/sigil/handshake'
 import {
   CLOSE_UNAUTHORIZED,
   CLOSE_VERSION_MISMATCH,
   PROTOCOL_VERSION,
   type Hello,
-} from '#src/protocol.gen'
+} from '#sigil/protocol.gen'
 
 const NODE_ID = '8f14e45f-6a1b-4d3c-9e2f-0a1b2c3d4e5f'
 

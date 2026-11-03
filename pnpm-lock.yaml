@@ -196,6 +196,9 @@ importers:
       diff:
         specifier: ^9.0.0
         version: 9.0.0
+      sigil:
+        specifier: workspace:*
+        version: link:../sigil
       ws:
         specifier: ^8.22.0
         version: 8.22.0
@@ -239,6 +242,25 @@ importers:
       unplugin-macros:
         specifier: 0.23.4
         version: 0.23.4(esbuild@0.28.2)(rolldown@1.2.15)(vite@8.3.5(@types/node@24.19.2)(esbuild@0.28.2))(vitest@5.0.5(@types/node@24.19.2)(vite@8.3.5(@types/node@24.19.2)(esbuild@0.28.2)))
+      vitest:
+        specifier: 5.0.5
+        version: 5.0.5(@types/node@24.19.2)(vite@8.3.5(@types/node@24.19.2)(esbuild@0.28.2))
+
+  packages/sigil:
+    dependencies:
+      ws:
+        specifier: ^8.22.0
+        version: 8.22.0
+    devDependencies:
+      '@types/node':
+        specifier: ^24.0.0
+        version: 24.19.2
+      '@types/ws':
+        specifier: ^8.5.12
+        version: 8.18.2
+      typescript:
+        specifier: 7.0.2
+        version: 7.0.2
       vitest:
         specifier: 5.0.5
         version: 5.0.5(@types/node@24.19.2)(vite@8.3.5(@types/node@24.19.2)(esbuild@0.28.2))

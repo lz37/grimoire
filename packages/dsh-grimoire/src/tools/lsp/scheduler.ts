@@ -42,7 +42,13 @@
  */
 import type { Logger } from '@deepseek-ai/cordis'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
-import { describeError, isSigilError } from '#src/errors'
+import {
+  describeError,
+  isSigilError,
+  METHOD_LSP_DIAGNOSTICS,
+  type LspDiagnosticsParams,
+  formatWorkspacePath,
+} from 'sigil'
 import { wireReason } from '#src/tools/fs/errors'
 import type { RemoteFsDeps, RemoteLink } from '#src/tools/remote'
 import {
@@ -56,9 +62,7 @@ import {
   type LspServerFindings,
   type LspSyncReceipt,
 } from '#src/tools/lsp/tool'
-import { METHOD_LSP_DIAGNOSTICS, type LspDiagnosticsParams } from '#src/protocol.gen'
 import type { RemoteToolHooks } from '#src/tools/hooks'
-import { formatWorkspacePath } from '#src/resources/res-path'
 
 /**
  * How long a mutation waits for its diagnostics before reporting the file

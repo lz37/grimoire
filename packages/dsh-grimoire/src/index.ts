@@ -42,26 +42,28 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import z from '@deepseek-ai/schemastery'
 import { WebSocketServer } from 'ws'
 import { createArcanist } from '#src/arcanist/runtime'
-import { parseTrustedKeys } from '#src/sigil/auth'
-import { describeError } from '#src/errors'
-import { SigilLink, type HeartbeatBudget } from '#src/sigil/link'
 import {
+  describeError,
+  parseTrustedKeys,
+  SigilLink,
+  type HeartbeatBudget,
   HEARTBEAT_PING_INTERVAL_MS,
   HEARTBEAT_PONG_TIMEOUT_MS,
   MAX_FRAME_BYTES,
   SIGIL_WS_PATH,
-} from '#src/protocol.gen'
+  NodeRegistry,
+} from 'sigil'
 import { createEditTool } from '#src/tools/fs/edit'
 import { createReadImageTool } from '#src/tools/fs/image'
 import { JobCursors, createJobTools } from '#src/tools/jobs/tool'
 import { LspSchedulers } from '#src/tools/lsp/scheduler'
 import { createLspTool } from '#src/tools/lsp/tool'
 import { createReadTool } from '#src/tools/fs/read'
-import { NodeRegistry } from '#src/sigil/registry'
 import { createGlobTool, createGrepTool } from '#src/tools/search/tool'
 import type { SearchFanoutConfig } from '#src/tools/search/fanout'
 import { createShellTool } from '#src/tools/shell/tool'
 import { createResTool } from '#src/tools/res/tool'
+import { SigilToolErrorBoundary } from '#src/tools/harness'
 import { RemoteToolInstaller, type AgentToolTarget } from '#src/tools/install'
 import { MASKED_TOOL_NAMES } from '#src/tools/policy'
 import { createWriteTool } from '#src/tools/fs/write'
@@ -216,6 +218,13 @@ export function apply(ctx: Context, config?: Config): void {
   }
   const registry = new NodeRegistry()
   const catalog = new WorkspaceCatalog()
+  const toolErrors = new SigilToolErrorBoundary()
+  ctx.on('tools/result', (exec) => {
+    toolErrors.clear(exec.token)
+  })
+  ctx.effect(() => () => {
+    toolErrors.clearAll()
+  })
   /** Per-agent read cursors, one family per live agent and external job id. */
   const jobCursors = new JobCursors()
   /** Live links, by node id, for the `status` action. */
@@ -330,14 +339,17 @@ export function apply(ctx: Context, config?: Config): void {
     }
   })
 
+  // The global and Agent boundaries share one token-keyed failure projector.
   ctx.tools.register(
-    createResTool({
-      registry,
-      catalog,
-      search,
-      linkFor: (nodeId) => links.get(nodeId),
-      hooks: arcanist.hooks,
-    }),
+    toolErrors.adapt(
+      createResTool({
+        registry,
+        catalog,
+        search,
+        linkFor: (nodeId) => links.get(nodeId),
+        hooks: arcanist.hooks,
+      }),
+    ),
   )
 
   const linkFor = (nodeId: string): SigilLink | undefined => links.get(nodeId)
@@ -363,6 +375,7 @@ export function apply(ctx: Context, config?: Config): void {
 
   const installer = new RemoteToolInstaller({
     log,
+    errorBoundary: toolErrors,
     maskedNames: MASKED_TOOL_NAMES,
     definitions: [
       createReadTool({ registry, linkFor, ctx }),

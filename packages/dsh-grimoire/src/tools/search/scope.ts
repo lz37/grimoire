@@ -34,10 +34,8 @@
  * node, then workspace, then path, so two identical scopes always produce the
  * same plan.
  */
-import { SigilError } from '#src/errors'
+import { SigilError, isNameGlob, isWorkspaceName, nodeNameMatcher, type NodeRegistry } from 'sigil'
 import { FS_FORM_ABS, FS_FORM_WS, RES_FS_ROOT, parseFsSearchPath } from '#src/tools/fs/path'
-import { isNameGlob, isWorkspaceName, nodeNameMatcher } from '#src/resources/res-path'
-import type { NodeRegistry } from '#src/sigil/registry'
 import type { WorkspaceCatalog } from '#src/resources/workspace-catalog'
 
 /** Machine budget for one `res search` call. */

@@ -36,18 +36,20 @@
 import { HarnessError } from '@deepseek-ai/dsh-llm'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
-import { fail, isSigilError, type SigilError } from '#src/errors'
-import { parseFsWorkdirPath } from '#src/tools/fs/path'
-import type { SigilLink } from '#src/sigil/link'
+import { fail } from '#src/errors'
 import {
+  isSigilError,
+  type SigilError,
+  type SigilLink,
   METHOD_SHELL_RUN,
   METHOD_SHELL_START,
   type ShellKind,
   type ShellRunParams,
   type ShellRunResult,
   type ShellStartParams,
-} from '#src/protocol.gen'
-import type { NodeRegistry } from '#src/sigil/registry'
+  type NodeRegistry,
+} from 'sigil'
+import { parseFsWorkdirPath } from '#src/tools/fs/path'
 import { externalJobId } from '#src/tools/jobs/id'
 import { ShellStreamTails, type ShellOutput } from '#src/tools/shell/stream'
 

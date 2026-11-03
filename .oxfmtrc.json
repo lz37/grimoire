@@ -4,5 +4,5 @@
   "semi": false,
   "singleQuote": true,
   "trailingComma": "all",
-  "ignorePatterns": ["crates/**/fixtures/invalid/**", "packages/dsh-grimoire/src/protocol.gen.ts"]
+  "ignorePatterns": ["crates/**/fixtures/invalid/**", "packages/sigil/src/protocol.gen.ts"]
 }

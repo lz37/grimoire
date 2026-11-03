@@ -10,11 +10,14 @@
  */
 import { describe, expect, it } from 'vitest'
 import type { Logger } from '@deepseek-ai/cordis'
-import type { LinkRequestOptions } from '#src/sigil/link'
+import {
+  type LinkRequestOptions,
+  SigilError,
+  METHOD_SEARCH_GLOB,
+  METHOD_WORKSPACE_STATUS,
+} from 'sigil'
 import type { RemoteLink } from '#src/tools/remote'
-import { SigilError } from '#src/errors'
 import { LspConfigHints } from '#src/arcanist/lsp-hints'
-import { METHOD_SEARCH_GLOB, METHOD_WORKSPACE_STATUS } from '#src/protocol.gen'
 import type { MutationSucceededEvent, WorkspaceOpenedEvent } from '#src/tools/hooks'
 
 const ROOT = '/home/zero/proj'

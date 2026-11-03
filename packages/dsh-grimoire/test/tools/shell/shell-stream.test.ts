@@ -7,7 +7,7 @@
  * is what the failure message and the rendered markers are built from.
  */
 import { describe, expect, it } from 'vitest'
-import type { RequestEvent } from '#src/sigil/frame'
+import type { RequestEvent } from 'sigil'
 import { SHELL_STREAM_TAIL_BYTES, ShellStreamTails } from '#src/tools/shell/stream'
 
 const ID = '01K00000000000000000000000'

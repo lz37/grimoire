@@ -38,8 +38,12 @@ import { snapshotJsonValue, type JsonValue } from '@deepseek-ai/dsh-util-values'
 import { fail } from '#src/errors'
 import { parseFsPath } from '#src/tools/fs/path'
 import { resolveRemoteNode, type RemoteNodeDeps } from '#src/tools/remote'
-import { METHOD_LSP_DIAGNOSTICS, type LspDiagnosticsParams, type LspSync } from '#src/protocol.gen'
-import { formatWorkspacePath } from '#src/resources/res-path'
+import {
+  METHOD_LSP_DIAGNOSTICS,
+  type LspDiagnosticsParams,
+  type LspSync,
+  formatWorkspacePath,
+} from 'sigil'
 
 /** Model-visible tool name; it has no native counterpart to replace. */
 export const LSP_TOOL_NAME = 'lsp'

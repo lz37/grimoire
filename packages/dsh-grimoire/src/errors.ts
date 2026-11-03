@@ -1,12 +1,15 @@
 /**
- * The one failure type the link internals throw.
+ * The one failure helper this plugin owns.
  *
- * Its `code` is drawn from the frozen wire error table, so a failure raised
- * while talking to a node reaches the model with the same identifier weaved
- * would have reported for it — no private vocabulary to translate.
+ * The link's own failure type lives in the `sigil` SDK, which must run without
+ * dsh and therefore throws an ordinary `Error` carrying the wire code. `fail()`
+ * is the opposite direction: a condition this plugin decides locally — a bad
+ * argument, an unusable node, a malformed answer — raised as the `HarnessError`
+ * the dsh registry routes on. A failure a node reported is not re-raised here;
+ * the registration boundary retags it (see `#src/tools/harness`).
  */
 import { HarnessError } from '@deepseek-ai/dsh-llm'
-import type { ErrorCode } from '#src/protocol.gen'
+import type { SigilFailureCode } from 'sigil'
 
 /**
  * Raise one tool failure coded with the wire identifier for that condition.
@@ -21,55 +24,6 @@ import type { ErrorCode } from '#src/protocol.gen'
  * @param message - model-facing detail; free-form and never parsed.
  * @returns never; the failure is thrown.
  */
-export function fail(code: ErrorCode, message: string): never {
+export function fail(code: SigilFailureCode, message: string): never {
   throw new HarnessError(message, code)
-}
-
-/**
- * Failure identifiers this side can produce.
- *
- * Failures decided here use the small set the link owns — `timeout`,
- * `node_offline`, `cancelled`, `overloaded`. A failure a node reported is
- * re-raised with that node's own wire code, so `path_invalid` stays
- * `path_invalid` instead of collapsing into `upstream_error`: the model needs to
- * know which repair applies.
- */
-export type SigilFailureCode = ErrorCode
-
-/** Internal failure carrying a wire-stable code. */
-export class SigilError extends HarnessError {
-  readonly code: SigilFailureCode
-  /**
-   * The node's structured `data` body, when it sent one. It is the machine-readable
-   * half of a wire error: `precondition_failed` says WHICH guard failed only in
-   * `data.reason`, and a missing path says so only in `data.reason` as well. Kept
-   * opaque and never parsed here; a caller that needs the discriminator narrows it.
-   */
-  readonly data: unknown
-
-  /**
-   * @param code - wire-stable failure identifier.
-   * @param message - human-readable detail; free-form and never parsed.
-   * @param options - optional underlying cause and the node's structured error body.
-   */
-  constructor(
-    code: SigilFailureCode,
-    message: string,
-    options: { readonly cause?: unknown; readonly data?: unknown } = {},
-  ) {
-    super(message, code, options.cause === undefined ? undefined : { cause: options.cause })
-    this.name = 'SigilError'
-    this.code = code
-    this.data = options.data
-  }
-}
-
-/** Whether the value is a {@link SigilError}. */
-export function isSigilError(value: unknown): value is SigilError {
-  return value instanceof SigilError
-}
-
-/** One message for a log line, from a thrown value of any shape. */
-export function describeError(value: unknown): string {
-  return value instanceof Error ? value.message : String(value)
 }

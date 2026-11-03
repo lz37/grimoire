@@ -18,14 +18,14 @@
 
 ## 0. 命名
 
-| 名字         | 含义                                                                                         | 是否给模型看                     |
-| ------------ | -------------------------------------------------------------------------------------------- | -------------------------------- |
-| **Grimoire** | org / repo / 文档伞名                                                                        | 否                               |
-| **weaved**   | 每台执行机上的常驻节点代理                                                                   | 仅通过 `res://node/...` 间接看到 |
-| **sigil**    | dsh 侧的汇聚层；**目标上是独立 SDK**（§2.1），插件只是它的 dsh 适配；同时是网络路径 `/sigil` | 否                               |
-| **Arcanist** | 模型上下文/提示词适配层，与 sigil 对接；不是 agent 本体                                      | 否                               |
-| **Weave**    | 内部协议名                                                                                   | **否**                           |
-| **`res://`** | 模型唯一的资源命名空间                                                                       | 是                               |
+| 名字         | 含义                                                                                 | 是否给模型看                     |
+| ------------ | ------------------------------------------------------------------------------------ | -------------------------------- |
+| **Grimoire** | org / repo / 文档伞名                                                                | 否                               |
+| **weaved**   | 每台执行机上的常驻节点代理                                                           | 仅通过 `res://node/...` 间接看到 |
+| **sigil**    | dsh 侧的汇聚层；**独立 SDK**（§2.1），插件只是它的 dsh 适配；同时是网络路径 `/sigil` | 否                               |
+| **Arcanist** | 模型上下文/提示词适配层，与 sigil 对接；不是 agent 本体                              | 否                               |
+| **Weave**    | 内部协议名                                                                           | **否**                           |
+| **`res://`** | 模型唯一的资源命名空间                                                               | 是                               |
 
 规则：
 
@@ -44,7 +44,7 @@
 - Node（机器）和 Workspace（项目级 LSP/MCP 生命周期单元）都是 agent 可并列操作的资源。
 - 工具面固定，不随 node/workspace/MCP 数量增长。
 - 资源细节通过 `res://` 懒加载；变更以 append 消息通知模型，不改 system prompt / tool schema。
-- **sigil 目标上是独立 SDK，不是插件内部组件**：连接、认证、握手、注册表与请求生命周期归 SDK；插件只做 dsh 侧的适配。边界与验收见 §2.1。
+- **sigil 是独立 SDK，不是插件内部组件**：连接、认证、握手、注册表与请求生命周期归 SDK；插件只做 dsh 侧的适配。边界与验收见 §2.1。
 - 只支持 dsh web profile；不做 TUI/headless。
 - 传输反向：weaved 主动连 dsh，只有 dsh 需要可达。
 - dsh 只提供 HTTP；HTTPS 由用户反代解决，插件支持反代后的 WebSocket。
@@ -82,7 +82,7 @@ flowchart LR
 - **weaved 是节点 owner**：本机 fs、shell、进程、LSP、MCP 生命周期都在 weaved 侧。
 - **模型执行不落本机**：除非本机也注册了 weaved。dsh 自身的 session/skills/attachment 属于宿主内部，不走模型工具路径。
 
-### 2.1 sigil 作为独立 SDK（目标契约，未实现）
+### 2.1 sigil 作为独立 SDK（已实现，2026-11-03）
 
 **目标**：`sigil` 从“插件目录里的一组模块”变成**不依赖 dsh 的聚合层 SDK**。帧、认证、握手、连接表、请求生命周期、注册表与资源地址语法都归 SDK；插件只保留把 SDK 接到 dsh 工具面与 Arcanist 的适配。
 
@@ -106,17 +106,18 @@ flowchart LR
 
 **硬约束**：
 
-- SDK 的 `package.json` **不依赖任何 `@deepseek-ai/*`**。日志用自带的窄接口（`warn / info / debug`），插件把 dsh 的 Logger 适配进去；
+- SDK 的 `package.json` **不依赖任何 `@deepseek-ai/*`**。日志用自带的窄接口（`warn / info / debug / error`），插件把 dsh 的 Logger 适配进去；
 - SDK 不 import `#src/tools/*`、`#src/arcanist/*`、`#src/index`，也不暴露 Cordis `Context`；
 - SDK 的对外面只有四个动作：建连（喂入传输与信任表）、查表（按别名取连接与状态）、发请求（方法 + 载荷 + deadline + 取消信号）、订阅事件（上线、下线、身份替换）。工具语义不进 SDK；
 - 地址语法与错误码若在两侧都需要，以 SDK 为唯一来源，插件引用它而不是复制一份。
 
-**现状基线（2026-11-02）**：
+**实现位置（2026-11-03）**：
 
-- 已接近：`src/sigil/{frame,handshake,auth,registry,pending,link,ulid}.ts` 已自成一组，外部只通过 `#src/sigil/*` 引用它，没有反向依赖；
-- 仍在插件侧但应随 SDK 走：`#src/protocol.gen.ts`（协议生成物）、`#src/resources/res-path.ts`（地址语法）、`#src/errors.ts`（协议错误与工具错误混在一处，需要拆）；
-- 唯一的外部框架耦合：`link.ts` 只 `import type { Logger } from '@deepseek-ai/cordis'`，替换为一个窄接口即可；其余外部依赖只有 `ws` 与 `node:crypto`；
-- 消费方 8 个模块：`src/index.ts`、`tools/fs/image.ts`、`tools/remote.ts`、`tools/res/tool.ts`、`tools/search/{fanout,scope}.ts`、`tools/shell/{stream,tool}.ts`。迁移时逐个改引用，不改语义。
+- 私有 workspace 包 `packages/sigil` 持有 `src/sigil/{frame,handshake,auth,registry,pending,link,ulid}.ts`、`src/protocol.gen.ts`、`src/resources/res-path.ts` 与协议错误；生产根入口只导出宿主需要的 SDK 面，`pending` 仍是 `SigilLink` 私有关联表；
+- SDK 运行时只依赖 `ws`，没有 `@deepseek-ai/*` 源码或包依赖；`SigilLogger` 是窄日志接口，`SigilError` 是普通 `Error`，保留 `code`、`data` 与 `cause`；
+- `sigil/testing` 单独导出真实 loopback 传输、密钥与日志测试助手，不进入生产根入口；SDK 测试经 Vitest alias 直接执行源码；
+- 插件通过 `sigil` 包引用协议、地址与连接实现，只保留 dsh 配置、工具、Arcanist、attachment 与展示适配；全局 `res` 和 Agent 工具注册边界都把 SDK `SigilError` 转为保留 `code`/`data`/`cause` 的 `HarnessError`，`fail()` 与 `FsError` 不变；
+- `crates/sigil-protocol` 的 TypeScript 输出与 drift 测试指向 `packages/sigil/src/protocol.gen.ts`。
 
 **验收（达成判据）**：
 
@@ -1070,7 +1071,7 @@ res://docs/search
 | weaved         | `gone`                | job/workspace 等已随 weaved 重启消失；job 查询的 `data.reason` 为 `job_unknown`                                                                                                |
 | weaved         | `upstream_error`      | 上游 MCP/LSP/命令自身错误，或 `fs.image` 读前读后文件变化（`data.reason: file_changed`）；原始 errno 放 `data`                                                                 |
 
-- `error.data` 只放结构化补充（可用 shell、limit、尝试过的路径等），模型只看分类后的 code。
+- `error.data` 只放结构化补充（可用 shell、limit、尝试过的路径等）。程序仍按 code 路由，不解析 message；dsh 适配层同时把 data 以额外 text block 投影给模型，默认 JSON 缩进编码，超过 16 KiB 显式截断，无法编码时保留原错误内容而不制造新失败。
 - `fs.image` 的分片序列、base64、字节数或 `lost` 校验失败是 `bad_frame`；response 元数据不合约是 `upstream_error`。类型/大小失败不新增错误码：复用 `path_invalid` + `data.reason: illegal_on_target`，`data.detail` ∈ `empty | unsupported_image_type | not_an_image | image_type_mismatch | image_too_large | not_a_regular_file`。
 - 分工：`node_*` 与 `grant_denied` 由 sigil 在路由前判；`ws_*` / `path_*` / 能力类由 weaved 判，sigil 不重复校验。唯一例外是 `res://docs/...`：内置文档不存在、或把 docs 当作 `write`/`edit`/`read_image` 目标，由 sigil 在本地判 `path_invalid`，`message` 说明属于哪一种，不复用 weaved 的 `data.reason` 取值。远程文件的存在性始终由 weaved 判，sigil 不探测节点也不探测宿主磁盘。
 
@@ -1193,6 +1194,22 @@ v0 的安全边界只做“机器身份”，不做人类在场验证。
 - 行为测试覆盖：压缩结束后再次成功触发会重发同组、`compaction/prune` 不重置、既有 Agent 回填订阅、在飞探测不被取消、只清目标 Agent 的历史，以及 close/reopen、dispose、node identity replacement 的既有规则不变。完整门禁通过：Rust fmt/clippy 与 453 项测试，`pnpm check`，以及 Node 35 个测试文件的 460 项测试。
 - 真实 dsh `0.2.1-rc.2` + standard Agent + weaved + 受控 loopback Anthropic provider 验收 15/15：实际 `/compact` 产生 start/summary/end，旧示例从 surface 压缩后，同组示例重新投递；单独真实 `compaction/prune` 不重发。内存 session、模型请求与持久化 JSONL 的记录一致；验收未使用手工 Cordis emit。
 
+### 当前实现：sigil 独立 SDK（2026-11-03）
+
+- §2.1 的独立 SDK 边界已落地为 `packages/sigil`；协议生成物、认证、握手、连接与请求生命周期、注册表、资源地址和协议错误均迁出插件。dsh 专属的 `fail()`、工具策略、Arcanist 与 attachment 仍归 `packages/dsh-grimoire`。
+- 全局 `res` 与 Agent 工具注册都会把 SDK 的普通 `SigilError` 适配为 dsh `HarnessError`，保留既有 code、message、结构化 data 与诊断 cause；原生 `HarnessError`/`FsError` 不变。
+- 删除两侧 `lib` 后的干净构建通过；Rust fmt/clippy 与 453 项测试、`pnpm check`、Node 35 个测试文件的 460 项测试通过，其中 SDK 8 个文件 114 项、插件 27 个文件 346 项。Rust TypeScript 生成物 drift 测试已指向 SDK 包。
+- 真实 dsh `0.2.1-rc.2`（dsh-headless 标准 agent-loop）+ 真实 weaved + 受控 loopback provider 验收 19/19、8 次模型发起的工具调用：`res list/status` 与远程 `read` 成功，全局 `res` 和 Agent `glob` 的 `ws_unknown` 都经 `HarnessError` 保留 code；停掉 weaved 后远程 `read` 返回 `node_unknown`，没有读取同路径本机文件。dsh 该版本的失败 envelope 只序列化 `name`/`code`，结构化 `data` 仍保留在内部错误对象，不把该宿主限制记作 SDK 数据丢失。
+
+### 当前实现补充：SigilError.data 模型投影（2026-11-03）
+
+- 新增共享 `SigilToolErrorBoundary`，全局 `res` 与 Agent installer 注入同一实例；`SigilError → HarnessError` 的 code/message/data/cause 适配不变，成功结果的 `output.render`、LSP 诊断和 UI presentation 路径不变。
+- `execute` 只在 `data !== undefined` 时按 dsh `exec.token` 保存 `{code,message,data}` 窄快照。`finalizeContent` 核对最终失败的 code/message 后追加一个 text block；模型看到编码后的详情，而不是依赖 dsh 内部 `error.info`。默认编码器输出缩进 JSON 并在 16 KiB 处显式标记截断，也可通过 `SigilFailureContentEncoder` 注入其它投影。
+- 捕获只消费一次；`tools/result` 对跳过 finalizer 的路径兜底按 token 删除，插件卸载 `clearAll()`。渲染完成后局部详情引用置为 `undefined`，Map 不保存 Error/cause。编码或既有 finalizer 失败时保留 dsh 原错误内容，不用投影异常替换工具失败。
+- 行为测试覆盖 data 文本可见、take-once、主动清理、并发异序完成、插件卸载批量清理、替换错误不串数据、自定义编码器、超长截断、循环数据降级，以及全局 `res` 和 Agent `glob` 的真实 socket 路径；定向 4 个测试文件 54 项测试通过。
+- 完整门禁通过：Rust fmt/clippy 与 453 项测试，`pnpm check`，以及 Node 36 个测试文件的 470 项测试，其中 SDK 8 个文件 114 项、插件 28 个文件 356 项。
+- 真实 dsh `0.2.1-rc.2` + standard Agent + 真实 weaved + 受控 loopback provider 验收 21/21：5 次 provider 请求、4 次模型工具调用；全局 `res` 的 `ws_path_taken` 带出 existing/name/path/reason/suggestions，Agent `glob` 的 `ws_unknown` 带出节点实际 known/name/reason。两次成功的 `res list/open` 不附加详情，失败会话均保留普通错误与详情两个 text block，无本机 fallback。
+
 ### M0：通道与资源
 
 - dsh plugin 注册 `/sigil` upgrade；
@@ -1237,7 +1254,7 @@ v0 的安全边界只做“机器身份”，不做人类在场验证。
 | 主题       | 结论                                                                                                                                                                                                                                                                                                                                                              |
 | ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 实现路线   | 替换 dsh 的工具实现，不替换 `ctx.fs`/`ctx.shell`/`ctx.jobs` 能力后端                                                                                                                                                                                                                                                                                              |
-| sigil 形态 | **目标上是独立 SDK**（§2.1）：帧、认证、注册表、请求生命周期与 `res://` 地址语法归 SDK，不依赖任何 `@deepseek-ai/*`；插件只做 dsh 侧适配。现状仍全部在插件包内，属未实现                                                                                                                                                                                          |
+| sigil 形态 | **独立 SDK**（§2.1）：帧、认证、注册表、请求生命周期与 `res://` 地址语法归 SDK，不依赖任何 `@deepseek-ai/*`；插件只做 dsh 侧适配。实现位于 `packages/sigil`，插件只保留 dsh 适配                                                                                                                                                                                  |
 | 本机执行   | 模型侧 fs/shell/skill/MCP 一律不走本机；dsh 内置按 §4.0 逐项 `inherit \| replace \| disabled \| excluded`，`disabled` 是带解锁条件的临时状态，`excluded` 是永久排除且继续屏蔽宿主（有 reason、无 unlock）                                                                                                                                                         |
 | 内置策略   | 只管理 dsh 内置；`replace`/`disabled`/`excluded` 先屏蔽宿主再注册；disabled 与 excluded 都带开发者可见 reason，只有 disabled 带 unlock；注册失败回滚 Grimoire 注册、保留宿主屏蔽与原生工具，新 Agent 创建失败；回填失败显式报错；卸载保留 disabled/excluded 屏蔽到 Agent 销毁；其它插件工具不隐藏、不默认拒绝、不拦截（§4.0）                                     |
 | PTC        | `run_code` 是 dsh 保留名，当前对每个 Agent 强制 native（临时）；解锁路线 A（本地 PTC 无宿主 fs/cwd/env 与任意 Node 内置能力，真实敌意 fs sentinel 验收）或 B（weaved `code.run`：必需 `res://fs` workdir、runtime/env/deadline/cancel/进程回收、不自动下载）；同名替换需 dsh 上游扩展点，否则改用新工具名（§4.0）                                                 |
@@ -1272,7 +1289,6 @@ v0 的安全边界只做“机器身份”，不做人类在场验证。
 9. 其余 `disabled` 项（`workflow`、`schedule_*`）的解锁判据以 §4.0 表格为准，具体实现形状待定；`working_directory` 与 `str_replace_editor` 是 `excluded`，不再列为未决。
 10. 宿主侧自动加载的 `AGENTS.md` 一类上下文文件在远程 profile 下如何处置（第二步 §5.11）：目前它是策略管不到的注入面。
 11. `config.apply` 的 UI 形态（面板按钮 / 对话内确认）；两种都必须人批，形态待定（第二步 §8）。
-12. sigil SDK 抽离的落地顺序与包名：§2.1 只定了边界与验收，先抽协议与传输、还是先拆 `errors` 与 `res-path` 未定；拆仓与独立发版同样未定。
 
 ## 15. 术语速查
 

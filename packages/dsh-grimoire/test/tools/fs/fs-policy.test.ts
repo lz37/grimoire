@@ -23,11 +23,10 @@ import { Context } from '@deepseek-ai/cordis'
 import { apply as applyObservationPolicy } from '@deepseek-ai/dsh-fs-observation-policy'
 import type { FsObservation, FsTarget } from '@deepseek-ai/dsh-fs'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
-import { SigilError } from '#src/errors'
+import { SigilError, NodeRegistry } from 'sigil'
 import { createEditTool } from '#src/tools/fs/edit'
 import type { RemoteLink } from '#src/tools/remote'
 import { createReadTool } from '#src/tools/fs/read'
-import { NodeRegistry } from '#src/sigil/registry'
 import { createWriteTool } from '#src/tools/fs/write'
 
 /** One recorded request, as a stub node received it. */

@@ -17,9 +17,10 @@
  */
 import { afterEach, describe, expect, it } from 'vitest'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
-import type { Request } from '#src/protocol.gen'
+import type { Request } from 'sigil'
 import { RemoteToolInstaller } from '#src/tools/install'
-import { connectFakeNode, keypair, recordingLogger, type FakeNode } from '../support/harness.js'
+import { SigilToolErrorBoundary } from '#src/tools/harness'
+import { connectFakeNode, keypair, recordingLogger, type FakeNode } from 'sigil/testing'
 import { FakeToolRegistry, startPlugin, type PluginHost } from '../support/plugin.js'
 
 const keys = keypair()
@@ -229,7 +230,11 @@ describe('per-Agent read installation', () => {
     const registry = new FakeToolRegistry()
     registry.ptcByDefault = true
     const target = { id: 'agent-1', tools: registry.scope('agent-1') }
-    const options = { log: recordingLogger([]), definitions: [] }
+    const options = {
+      log: recordingLogger([]),
+      errorBoundary: new SigilToolErrorBoundary(),
+      definitions: [],
+    }
     const first = new RemoteToolInstaller(options)
     first.install(target)
     expect(registry.nativeCalls).toEqual(['agent-1'])

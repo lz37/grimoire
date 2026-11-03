@@ -1,13 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
-import type { Request, WeavedToSigil } from '#src/protocol.gen'
-import {
-  connectFakeNode,
-  keypair,
-  waitFor,
-  type FakeNode,
-  type KeyMaterial,
-} from '../../support/harness.js'
+import type { Request, WeavedToSigil } from 'sigil'
+import { connectFakeNode, keypair, waitFor, type FakeNode, type KeyMaterial } from 'sigil/testing'
 import { startPlugin, type PluginHost, type PluginHostOptions } from '../../support/plugin.js'
 
 const EXEC = { signal: new AbortController().signal } as unknown as ToolRunContext

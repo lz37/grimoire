@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { SigilError } from '#src/errors'
-import { NodeRegistry } from '#src/sigil/registry'
+import { SigilError, NodeRegistry } from 'sigil'
 import { planSearchScopes, type SearchScopeConfig } from '#src/tools/search/scope'
 import { WorkspaceCatalog } from '#src/resources/workspace-catalog'
 

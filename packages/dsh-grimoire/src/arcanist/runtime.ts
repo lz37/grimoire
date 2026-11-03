@@ -26,7 +26,7 @@ import type { Logger } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { LspConfigHints } from '#src/arcanist/lsp-hints'
-import { describeError } from '#src/errors'
+import { describeError } from 'sigil'
 import type { RemoteToolHooks } from '#src/tools/hooks'
 
 /** What Arcanist may ask about the live Agents: who exists right now. */

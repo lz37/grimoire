@@ -1,7 +1,8 @@
-//! Deterministic TypeScript export entrypoint for the dsh plugin.
+//! Deterministic TypeScript export entrypoint for the sigil TS package.
 //!
-//! Writes `packages/dsh-grimoire/src/protocol.gen.ts` from the Rust protocol
-//! definitions. Default target is the plugin module; pass a path or `--stdout`.
+//! Writes `packages/sigil/src/protocol.gen.ts` from the Rust protocol
+//! definitions. Default target is the sigil package module; pass a path or
+//! `--stdout`.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -16,7 +17,7 @@ USAGE:
     export-protocol-ts [--stdout] [PATH]
 
 ARGS:
-    PATH    Target file (default: packages/dsh-grimoire/src/protocol.gen.ts)
+    PATH    Target file (default: packages/sigil/src/protocol.gen.ts)
 
 OPTIONS:
     --stdout    Print the module instead of writing a file

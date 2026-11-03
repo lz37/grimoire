@@ -1,10 +1,11 @@
 //! The committed TypeScript module must be exactly what this crate generates.
 //!
-//! `packages/dsh-grimoire/src/protocol.gen.ts` is a checked-in artifact of
-//! [`sigil_protocol::protocol_ts`]. If the two drift, the plugin type-checks
-//! against a contract the Rust side no longer speaks, so the comparison is made
-//! against the file on disk: any change to a wire type that was not regenerated
-//! fails `cargo test` instead of waiting for a runtime surprise.
+//! `packages/sigil/src/protocol.gen.ts` is a checked-in artifact of
+//! [`sigil_protocol::protocol_ts`]. If the two drift, the TypeScript consumers
+//! type-check against a contract the Rust side no longer speaks, so the
+//! comparison is made against the file on disk: any change to a wire type that
+//! was not regenerated fails `cargo test` instead of waiting for a runtime
+//! surprise.
 
 use std::path::PathBuf;
 

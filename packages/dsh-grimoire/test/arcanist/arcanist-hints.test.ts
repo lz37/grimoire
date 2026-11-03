@@ -17,9 +17,9 @@ import { afterEach, describe, expect, it } from 'vitest'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { Config } from '#src/index'
-import type { Request, WeavedToSigil } from '#src/protocol.gen'
+import type { Request, WeavedToSigil } from 'sigil'
 import { LSP_HINT_LABEL, parseWorkspaceConfig } from '#src/arcanist/lsp-hints'
-import { connectFakeNode, keypair, sleep, waitFor, type FakeNode } from '../support/harness.js'
+import { connectFakeNode, keypair, sleep, waitFor, type FakeNode } from 'sigil/testing'
 import { startPlugin, type FakeAgent, type PluginHost } from '../support/plugin.js'
 
 const keys = keypair()
