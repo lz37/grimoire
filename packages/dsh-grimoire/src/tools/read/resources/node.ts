@@ -21,6 +21,7 @@ import {
   parseNodeListPath,
 } from 'sigil'
 import { fail } from '#src/errors'
+import { assertNodeGrant, grantForAgent } from '#src/grant'
 import { jsonNode } from '#src/resources/node-format'
 import type {
   NodeCollectionReadPlan,
@@ -133,6 +134,7 @@ function parseNodeTarget(target: ReadTarget): NodeReadPlan | undefined {
 function readDescription(plan: NodeDescriptionReadPlan, context: ReadContext): TextReadValue {
   const description = context.deps.registry.description(plan.node)
   if (description === undefined) fail('node_unknown', `no node is registered as ${plan.node}`)
+  assertNodeGrant(context.exec.agent, context.deps.grants, plan.node)
   return windowText(plan, description, CONTENT_TYPES['node-description'])
 }
 
@@ -147,22 +149,30 @@ function readDescription(plan: NodeDescriptionReadPlan, context: ReadContext): T
 function readMeta(plan: NodeMetaReadPlan, context: ReadContext): TextReadValue {
   const meta = context.deps.registry.findByName(plan.node)
   if (meta === undefined) fail('node_unknown', `no node is registered as ${plan.node}`)
+  assertNodeGrant(context.exec.agent, context.deps.grants, plan.node)
   return windowText(plan, canonicalJsonText(jsonNode(meta)), CONTENT_TYPES['node-meta'])
 }
 
 /**
- * Read every registry entry as canonical JSON.
+ * Read every granted registry entry as canonical JSON.
  *
  * The collection is what this process holds right now, online and offline
- * alike; it never filters to live links, because an offline node's metadata is
- * still the address its description answers on.
+ * alike, narrowed to the nodes the calling Agent may address; it never filters
+ * to live links, because an offline node's metadata is still the address its
+ * description answers on.
  *
  * @param plan - the collection address plus the requested window.
  * @param context - registry owner of the entries.
  * @returns the line-numbered JSON window.
  */
 function readCollection(plan: NodeCollectionReadPlan, context: ReadContext): TextReadValue {
-  const nodes: JsonValue = context.deps.registry.list().map(jsonNode)
+  const granted = new Set(
+    grantForAgent(context.exec.agent, context.deps.grants)?.nodes.map((node) => node.name) ?? [],
+  )
+  const nodes: JsonValue = context.deps.registry
+    .list()
+    .filter((meta) => granted.has(meta.name))
+    .map(jsonNode)
   return windowText(plan, canonicalJsonText({ nodes }), CONTENT_TYPES['node-collection'])
 }
 

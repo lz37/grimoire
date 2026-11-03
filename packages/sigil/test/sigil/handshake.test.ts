@@ -106,7 +106,7 @@ describe('handshake evaluation', () => {
     const raw = keypair()
     const trusted = parseTrustedKeys([{ name: 'workstation', key: formatPublicKey(raw) }])
     const verdict = evaluateHello(
-      hello({ protocol_version: '1', pubkey: formatPublicKey(raw) }),
+      hello({ protocol_version: '2', pubkey: formatPublicKey(raw) }),
       trusted,
     )
     expect(verdict).toMatchObject({ ok: false, code: CLOSE_VERSION_MISMATCH })

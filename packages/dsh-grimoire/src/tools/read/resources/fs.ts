@@ -33,6 +33,7 @@
 import { FsVersion } from '@deepseek-ai/dsh-fs'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import { fail } from '#src/errors'
+import { grantRootsFor } from '#src/grant'
 import { isAbsentPath } from '#src/tools/fs/errors'
 import { parseFsReadPath, RES_FS_ROOT } from '#src/tools/fs/path'
 import { remoteTarget, resolveRemoteNode } from '#src/tools/remote'
@@ -169,6 +170,10 @@ function readResult(raw: unknown, node: string): FsReadValue {
  */
 async function readText(plan: FsReadPlan, { deps, exec }: ReadContext): Promise<FsReadValue> {
   const node = resolveRemoteNode(deps, plan.node)
+  // Local authorization comes before the request, so an Agent that was never
+  // granted this node learns that without a frame reaching it. The roots travel
+  // with the call because only the node can canonicalize a path.
+  const grantRoots = grantRootsFor(exec.agent, deps.grants, node.name)
   // Identity is the form plus the literal path, never the selector: a selector
   // is a second candidate for the node, not a second file, and a
   // workspace-relative path is not the absolute path it may resolve to.
@@ -185,6 +190,7 @@ async function readText(plan: FsReadPlan, { deps, exec }: ReadContext): Promise<
     answer = await node.link.request(METHOD_FS_READ, params, {
       deadlineMs: READ_DEADLINE_MS,
       signal: exec.signal,
+      grantRoots,
       ...(exec.agent === undefined ? {} : { agent: String(exec.agent.id) }),
     })
   } catch (error) {
@@ -193,7 +199,10 @@ async function readText(plan: FsReadPlan, { deps, exec }: ReadContext): Promise<
       // path is not there, which is what authorizes a guarded create. A denial, a
       // timeout, or a dead socket says nothing about presence and is not recorded.
       if (isAbsentPath(error)) deps.ctx.emit('fs/observed', target, { kind: 'absent' }, exec)
-      fail(error.code, `${plan.node}: ${error.message}`)
+      // The node's own code, structured body, and cause survive untouched: `data`
+      // is what tells the model which repair applies — a `grant_denied` names the
+      // node and reason — and collapsing it into a bare message would lose it.
+      throw error
     }
     throw error
   }

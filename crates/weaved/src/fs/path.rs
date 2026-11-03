@@ -4,10 +4,12 @@
 //! The tail of a path is opaque: nothing here percent-decodes, normalizes
 //! Unicode, or rewrites `..`. Validation only rejects strings the target cannot
 //! name at all, `canonicalize` lets the OS resolve the rest (following
-//! symlinks), and every policy check runs on the canonical result — so a denied
-//!  cannot be reached through a symlink or a `..` segment.
+//! symlinks), and every policy check runs on the canonical result — so neither
+//! a denied path nor one outside every grant root can be reached through a
+//! symlink or a `..` segment.
 
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::json;
 use sigil_protocol::{ErrorCode, ProtocolError};
@@ -116,16 +118,51 @@ fn kind_name(kind: std::io::ErrorKind) -> &'static str {
     }
 }
 
-/// Roots the node refuses to read, as configured. Empty by default.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Roots the node refuses to read, as configured, plus the grant roots one
+/// request declared. Empty and unrestricted by default.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DenyRoots {
-    roots: Vec<PathBuf>,
+    roots: Arc<[PathBuf]>,
+    /// Resolved grant roots for one request. `None` means this policy does not
+    /// confine targets beyond its deny roots; `Some` — including an explicitly
+    /// empty list — confines them to exactly those roots.
+    grants: Option<Arc<[PathBuf]>>,
+}
+
+impl Default for DenyRoots {
+    fn default() -> Self {
+        Self {
+            roots: Arc::from(Vec::new()),
+            grants: None,
+        }
+    }
 }
 
 impl DenyRoots {
     pub fn new(roots: impl IntoIterator<Item = String>) -> Self {
         Self {
             roots: roots.into_iter().map(PathBuf::from).collect(),
+            grants: None,
+        }
+    }
+
+    /// A copy of this policy that also requires every target to lie at or below
+    /// one of `grants`.
+    ///
+    /// The grants are resolved once, exactly like deny roots: a symlinked root
+    /// matches the place it points at, and a root that does not exist yet is
+    /// compared lexically. An explicitly empty list grants nothing, so every
+    /// target is refused; a caller that means "no grant restriction" must keep
+    /// the policy it already has instead of calling this.
+    pub fn scoped(&self, grants: impl IntoIterator<Item = String>) -> Self {
+        let resolved: Vec<PathBuf> = grants
+            .into_iter()
+            .map(PathBuf::from)
+            .map(|root| resolve_root(&root))
+            .collect();
+        Self {
+            roots: Arc::clone(&self.roots),
+            grants: Some(Arc::from(resolved)),
         }
     }
 
@@ -152,6 +189,22 @@ impl DenyRoots {
     /// instead of canonicalizing each root per entry.
     pub fn resolved(&self) -> Vec<PathBuf> {
         self.roots.iter().map(|root| resolve_root(root)).collect()
+    }
+
+    /// The resolved grant roots when this policy confines targets and
+    /// `canonical` lies outside every one of them; `None` when the target is
+    /// allowed by the grant policy, including when there is no grant policy.
+    ///
+    /// The grants are already resolved, so this compares component-wise against
+    /// exactly the places they name. Containment is inclusive: a grant root is
+    /// itself a legal target. An explicitly empty grant list contains no root,
+    /// so nothing is granted and every target is returned as ungranted.
+    pub fn ungranted(&self, canonical: &Path) -> Option<&[PathBuf]> {
+        let grants = self.grants.as_deref()?;
+        if grants.iter().any(|root| within(canonical, root)) {
+            return None;
+        }
+        Some(grants)
     }
 }
 
@@ -361,6 +414,41 @@ mod tests {
         assert_eq!(
             roots.denied(&canonical_dir.join("not-yet").join("x")),
             Some(canonical_dir.join("not-yet"))
+        );
+    }
+
+    #[test]
+    fn grant_roots_confine_to_the_places_they_resolve_to() {
+        let dir = crate::test_support::temp_dir("grant-roots");
+        let allowed = dir.join("allowed");
+        let elsewhere = dir.join("elsewhere");
+        std::fs::create_dir_all(&allowed).expect("mkdir allowed");
+        std::fs::create_dir_all(&elsewhere).expect("mkdir elsewhere");
+        let inside = allowed.join("a.ts");
+        std::fs::write(&inside, "x").expect("write");
+
+        let allowed = std::fs::canonicalize(&allowed).expect("canonical allowed");
+        let inside = std::fs::canonicalize(&inside).expect("canonical inside");
+        let outside = std::fs::canonicalize(&elsewhere).expect("canonical elsewhere");
+        let policy = DenyRoots::default().scoped([allowed.to_string_lossy().into_owned()]);
+
+        // The root itself and anything under it are granted; component-wise
+        // containment keeps a sibling with a longer name out.
+        assert_eq!(policy.ungranted(&allowed), None);
+        assert_eq!(policy.ungranted(&inside), None);
+        assert_eq!(
+            policy.ungranted(&outside.join("a.ts")),
+            Some(std::slice::from_ref(&allowed))
+        );
+        // A policy without grants imposes no confinement at all; an explicit
+        // empty list grants nothing, so even a path below no root is ungranted.
+        assert_eq!(DenyRoots::default().ungranted(&inside), None);
+        let empty = DenyRoots::default().scoped(Vec::<String>::new());
+        assert!(
+            empty
+                .ungranted(&inside)
+                .is_some_and(|roots| roots.is_empty()),
+            "an explicit empty grant list must grant nothing"
         );
     }
 

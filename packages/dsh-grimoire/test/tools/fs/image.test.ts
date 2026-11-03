@@ -18,6 +18,7 @@ import { describe, expect, it } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { SigilError, type LinkRequestOptions, NodeRegistry, IMAGE_CHUNK_BYTES } from 'sigil'
+import type { GrantTable } from '#src/grant'
 import {
   formatImageReadOutput,
   IMAGE_REASON_ATTACHMENTS_UNAVAILABLE,
@@ -53,6 +54,8 @@ interface Call {
   readonly deadlineMs: number
   readonly agent: string | undefined
   readonly events: boolean
+  /** Roots the caller's grant resolved to on this node. */
+  readonly grantRoots?: readonly string[]
 }
 
 /** The plane one test runs against. */
@@ -136,6 +139,7 @@ function plane(
   options: {
     readonly store?: ImageAttachmentStore | null
     readonly llm?: ImageRouteResolver | null
+    readonly grants?: GrantTable
   } = {},
 ): Plane {
   const registry = new NodeRegistry()
@@ -181,6 +185,7 @@ function plane(
         deadlineMs: requestOptions.deadlineMs,
         agent: requestOptions.agent,
         events: requestOptions.onEvent !== undefined,
+        grantRoots: requestOptions.grantRoots,
       })
       const answer = reply(record)
       for (const fragment of answer.fragments ?? []) {
@@ -202,6 +207,7 @@ function plane(
     tool: createReadTool({
       registry,
       linkFor: (nodeId) => (nodeId === 'node-1' ? link : undefined),
+      grants: options.grants ?? GRANT,
       ctx,
     }),
     calls,
@@ -225,6 +231,9 @@ function imagePath(path: string): string {
 function imageResult(path: string, mediaType: string, bytes: number, chunks: number): unknown {
   return { path, media_type: mediaType, bytes, chunks, version: 'v1' }
 }
+
+/** The broad grant these tests run under: the one node they connect, rooted at `/`. */
+const GRANT: GrantTable = { default: { nodes: [{ name: 'alpha', roots: ['/'] }] } }
 
 /** Base64 of one byte slice, in the padded standard alphabet the node uses. */
 function base64(bytes: Uint8Array): string {
@@ -286,6 +295,8 @@ describe('remote image reads', () => {
     expect(call?.deadlineMs).toBe(60_000)
     expect(call?.agent).toBe('agent-1')
     expect(call?.events).toBe(true)
+    // The node canonicalizes the path; this side can only state the roots.
+    expect(call?.grantRoots).toEqual(['/'])
 
     expect(bus.saved).toHaveLength(1)
     expect(bus.saved[0]?.mediaType).toBe('image/png')
@@ -680,5 +691,19 @@ describe('image failures never store or observe', () => {
       code: 'path_invalid',
     })
     expect(observations(bus)).toHaveLength(0)
+  })
+
+  it('refuses an ungranted node before any image request', async () => {
+    const bus = plane(() => ({ result: imageResult('/home/zero/shot.png', 'image/png', 0, 0) }), {
+      grants: {},
+    })
+    await expect(
+      bus.tool.execute({ file_path: imagePath('res://fs/alpha/abs/home/zero/shot.png') }, EXEC),
+    ).rejects.toMatchObject({
+      code: 'grant_denied',
+      data: { node: 'alpha', reason: 'no_grant' },
+    })
+    expect(bus.calls).toEqual([])
+    expect(bus.saved).toEqual([])
   })
 })

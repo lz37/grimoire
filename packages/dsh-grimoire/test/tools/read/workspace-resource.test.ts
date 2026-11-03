@@ -91,6 +91,7 @@ function serve(reply: (method: string) => unknown): {
   const deps = {
     registry,
     linkFor: (nodeId: string) => (nodeId === ALPHA.node_id ? link : undefined),
+    grants: { default: { nodes: [{ name: 'alpha', roots: ['/'] }] } },
   } as unknown as RemoteFsDeps
   return { context: { deps, exec: EXEC }, calls }
 }

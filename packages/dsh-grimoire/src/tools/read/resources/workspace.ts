@@ -22,6 +22,7 @@ import {
   type WorkspaceInfo,
 } from 'sigil'
 import { fail } from '#src/errors'
+import { assertNodeGrant } from '#src/grant'
 import { jsonWorkspace, workspaceList } from '#src/resources/workspace-format'
 import { resolveRemoteNode, type RemoteNode } from '#src/tools/remote'
 import { canonicalJsonText, narrowText, windowText } from '#src/tools/read/window'
@@ -108,6 +109,7 @@ async function readWorkspaceList(
   context: ReadContext,
 ): Promise<readonly WorkspaceInfo[]> {
   const remote = resolveRemoteNode(context.deps, node)
+  assertNodeGrant(context.exec.agent, context.deps.grants, node)
   return workspaceList(await requestWorkspaceList(remote, context), node)
 }
 

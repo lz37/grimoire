@@ -231,6 +231,7 @@ describe('explicit lsp diagnostics', () => {
 
     // No workspace key at all: an absolute path is associated by the node.
     expect(node.requests[0]?.params).toEqual({ path: '/home/zero/src/a.rs', wait_ms: 1000 })
+    expect(node.requests[0]?.grant_roots).toEqual(['/'])
     expect(value).toEqual({
       resource: 'res://fs/alpha/abs/home/zero/src/a.rs',
       workspace: 'res://ws/alpha/proj',
@@ -320,6 +321,7 @@ describe('diagnostics after a write', () => {
     // The query itself keeps the background contract: a 60 s RPC deadline around
     // the node's own 1 s publish wait.
     expect(diagnosticsRequest(node, 'rust-analyzer').deadline_ms).toBe(60_000)
+    expect(diagnosticsRequest(node, 'rust-analyzer').grant_roots).toEqual(['/'])
     // The model-facing text is the confirmation followed by those findings.
     const text = render(write, args, value)
     expect(text).toContain('Updated file')

@@ -58,9 +58,19 @@ function registryWithOfflineAlpha(): NodeRegistry {
 }
 
 /** The context one node read is allowed to use, without any link at all. */
-function contextOf(registry: NodeRegistry): ReadContext {
+function contextOf(
+  registry: NodeRegistry,
+  grants: ReadContext['deps']['grants'] = {
+    default: {
+      nodes: [
+        { name: 'alpha', roots: ['/'] },
+        { name: 'beta', roots: ['/'] },
+      ],
+    },
+  },
+): ReadContext {
   return {
-    deps: { registry } as unknown as ReadContext['deps'],
+    deps: { registry, grants } as unknown as ReadContext['deps'],
     exec: { signal: new AbortController().signal } as unknown as ToolRunContext,
   }
 }
@@ -231,6 +241,20 @@ describe('metadata reads', () => {
     expect(parsed.nodes.map((node) => node.name)).toEqual(['alpha', 'beta'])
     expect(parsed.nodes.map((node) => node.status)).toEqual(['offline', 'online'])
     expect(value.content_type).toBe('application/json')
+  })
+
+  it('hides ungranted nodes from the collection and refuses their metadata', async () => {
+    const registry = registryWith(ALPHA, BETA)
+    const grants = { default: { nodes: [{ name: 'alpha', roots: ['/'] }] } }
+    const value = (await nodeReadResource.read(
+      planOf('res://node'),
+      contextOf(registry, grants),
+    )) as TextReadValue
+    const parsed = JSON.parse(textOf(value)) as { nodes: readonly { name: string }[] }
+    expect(parsed.nodes.map((node) => node.name)).toEqual(['alpha'])
+    expect(() =>
+      nodeReadResource.read(planOf('res://node/beta/meta'), contextOf(registry, grants)),
+    ).toThrow(expect.objectContaining({ code: 'grant_denied' }))
   })
 })
 

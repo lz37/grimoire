@@ -24,10 +24,10 @@ mod tests {
 
     const NODE_ID: &str = "8f14e45f-6a1b-4d3c-9e2f-0a1b2c3d4e5f";
     /// Hex of `auth_payload` for a nonce of raw bytes `0x00..=0x1f`, [`NODE_ID`]
-    /// and protocol version `"0"`; also pinned by `fixtures/valid/auth_payload.json`.
+    /// and protocol version `"1"`; also pinned by `fixtures/valid/auth_payload.json`.
     const PAYLOAD_HEX: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\
 38663134653435662d366131622d346433632d396532662d3061316232633364346535663\
-0";
+1";
 
     fn nonce() -> Nonce {
         let mut raw = [0u8; NONCE_BYTES];
@@ -49,7 +49,7 @@ mod tests {
             &payload[NONCE_BYTES..NONCE_BYTES + NODE_ID.len()],
             NODE_ID.as_bytes()
         );
-        assert_eq!(&payload[NONCE_BYTES + NODE_ID.len()..], b"0");
+        assert_eq!(&payload[NONCE_BYTES + NODE_ID.len()..], b"1");
         assert_eq!(crate::keys::encode_lower_hex(&payload), PAYLOAD_HEX);
     }
 
@@ -74,7 +74,7 @@ mod tests {
             base,
             auth_payload(&nonce(), "8f14e45f-0000-4000-8000-000000000000", "0")
         );
-        assert_ne!(base, auth_payload(&nonce(), NODE_ID, "1"));
+        assert_ne!(base, auth_payload(&nonce(), NODE_ID, "2"));
         assert_ne!(
             base,
             auth_payload(&Nonce::from_bytes([1u8; NONCE_BYTES]), NODE_ID, "0")

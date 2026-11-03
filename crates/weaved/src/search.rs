@@ -886,6 +886,27 @@ mod tests {
     }
 
     #[test]
+    fn a_root_outside_every_grant_root_is_refused() {
+        let root = tree("search-granted-root");
+        let src = root.join("src");
+        let granted = DenyRoots::default().scoped([path::display(&src)]);
+
+        // A granted root is searched, and every match is below it: a walk can
+        // never name something the same policy would refuse.
+        let result = run_glob(&glob_params(&src, "*.rs", 10), &granted).expect("a granted walk");
+        assert_eq!(glob_paths(&src, &result), vec!["c.rs", "deep/d.rs"]);
+
+        let error = run_glob(&glob_params(&root, "*.rs", 10), &granted)
+            .expect_err("a root outside the grant is not searched");
+        assert_eq!(error.code.as_str(), "grant_denied");
+        assert_eq!(error.reason(), Some("grant_root"));
+
+        let error = run_grep(&grep_params(&root, "fn a", 10), &granted)
+            .expect_err("grep resolves the same root");
+        assert_eq!(error.code.as_str(), "grant_denied");
+    }
+
+    #[test]
     fn grep_reports_stable_ordered_lines_without_terminators() {
         let root = tree("search-grep-order");
         let denied = deny(&root, "secret");
@@ -1055,6 +1076,7 @@ mod tests {
                 params,
                 agent: None,
                 session: None,
+                grant_roots: Some(vec![std::env::temp_dir().to_string_lossy().into_owned()]),
                 deadline_ms: 5_000,
             },
             out,

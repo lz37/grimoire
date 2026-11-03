@@ -365,7 +365,7 @@ describe('remote read failures', () => {
     ).rejects.toMatchObject({ code: 'node_offline' })
   })
 
-  it('passes a node error code through unchanged', async () => {
+  it('passes a node error code and message through unchanged', async () => {
     const { host, tool } = await serve()
     const node = serveNode(host, (request) =>
       err(request, 'path_denied', '/etc is outside deny_roots'),
@@ -374,7 +374,10 @@ describe('remote read failures', () => {
 
     await expect(
       tool.execute({ file_path: 'res://fs/alpha/abs/etc/passwd' }, EXEC),
-    ).rejects.toMatchObject({ code: 'path_denied', message: expect.stringContaining('alpha') })
+    ).rejects.toMatchObject({
+      code: 'path_denied',
+      message: expect.stringContaining('/etc is outside deny_roots'),
+    })
   })
 
   it('rejects a malformed node answer as an upstream fault', async () => {

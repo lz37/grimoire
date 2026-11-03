@@ -27,6 +27,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { FsTargetKey, type FsTarget } from '@deepseek-ai/dsh-fs'
 import { fail } from '#src/errors'
+import type { GrantTable } from '#src/grant'
 import { formatFsPath } from '#src/tools/fs/path'
 import type { LinkRequestOptions, NodeRegistry } from 'sigil'
 
@@ -63,6 +64,15 @@ export interface RemoteNodeDeps {
   readonly registry: NodeRegistry
   /** Live link for a node id, when one is attached. */
   readonly linkFor: (nodeId: string) => RemoteLink | undefined
+  /**
+   * Deployment grants, by Agent preset or id, plus the `default` entry.
+   *
+   * A tool that addresses a node reads the calling Agent's grant from here and
+   * refuses locally when the node is not granted. A filesystem tool treats an
+   * absent table as "no Agent has a grant"; node-addressed tools call
+   * `assertNodeGrant` before resolving a link.
+   */
+  readonly grants?: GrantTable
 }
 
 /** Everything a remote filesystem tool reads from its owner. */

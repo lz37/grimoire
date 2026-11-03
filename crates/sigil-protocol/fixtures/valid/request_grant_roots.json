@@ -1,0 +1,9 @@
+{
+  "type": "request",
+  "id": "01JBQ6Z3K8V7Q2N4M5X6P7R8S9",
+  "method": "fs.read",
+  "params": {},
+  "agent": "agent-7f3",
+  "grant_roots": ["/srv/work", "/srv/lib"],
+  "deadline_ms": 5000
+}

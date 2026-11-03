@@ -1942,6 +1942,7 @@ mod tests {
                 params,
                 agent: None,
                 session: None,
+                grant_roots: Some(vec![std::env::temp_dir().to_string_lossy().into_owned()]),
                 deadline_ms,
             },
             out,

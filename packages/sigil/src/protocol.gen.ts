@@ -2,7 +2,7 @@
 // Regenerate with: cargo run -p sigil-protocol --bin export-protocol-ts
 // NodeNext-safe: one self-contained ESM module, types plus constants, no relative paths.
 
-export const PROTOCOL_VERSION = "0" as const;
+export const PROTOCOL_VERSION = "1" as const;
 
 export const SIGIL_WS_PATH = "/sigil" as const;
 
@@ -230,7 +230,16 @@ export type Request = { "type": "request", id: string, method: string,
 /**
  * Method parameters; the method's payload type says what they are.
  */
-params: unknown, agent?: string, session?: string, deadline_ms: number, };
+params: unknown, agent?: string, session?: string,
+/**
+ * Grant roots this call is confined to, as the caller declared them. The
+ * node resolves them and refuses a target that lies outside every one. On a
+ * path-bearing method (`fs.*`, `search.*`, `workspace.open`,
+ * `workspace.reload`, `shell.*`, `lsp.diagnostics`) an omitted list is
+ * treated as an empty grant: no path is allowed. Name-addressed methods may
+ * omit it because they carry no path.
+ */
+grant_roots?: Array<string>, deadline_ms: number, };
 
 /**
  * One streaming fragment of the request `id`. `seq` is monotonically
@@ -947,7 +956,7 @@ arguments?: Record<string, unknown>, };
  * Stable error identifier. Codes are never reused; `message` is free-form and
  * must not be parsed.
  */
-export type ErrorCode = "node_unknown" | "node_offline" | "node_degraded" | "unauthorized" | "name_conflict" | "ws_unknown" | "ws_name_taken" | "ws_path_taken" | "target_required" | "scope_invalid" | "scope_too_broad" | "scope_empty" | "timeout" | "cancelled" | "version_mismatch" | "bad_frame" | "overloaded" | "ws_not_started" | "path_invalid" | "path_denied" | "shell_unavailable" | "lsp_unavailable" | "mcp_unavailable" | "gone" | "upstream_error" | "precondition_failed" | "edit_no_match" | "edit_ambiguous";
+export type ErrorCode = "node_unknown" | "node_offline" | "node_degraded" | "unauthorized" | "name_conflict" | "ws_unknown" | "ws_name_taken" | "ws_path_taken" | "target_required" | "scope_invalid" | "scope_too_broad" | "scope_empty" | "timeout" | "cancelled" | "version_mismatch" | "bad_frame" | "overloaded" | "ws_not_started" | "path_invalid" | "path_denied" | "grant_denied" | "shell_unavailable" | "lsp_unavailable" | "mcp_unavailable" | "gone" | "upstream_error" | "precondition_failed" | "edit_no_match" | "edit_ambiguous";
 
 /**
  * Connection state of a registered node.

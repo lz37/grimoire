@@ -75,6 +75,13 @@ import {
   type NodeRegistry,
 } from 'sigil'
 import { fail } from '#src/errors'
+import {
+  assertNodeGrant,
+  grantForAgent,
+  grantRootsFor,
+  type GrantSubject,
+  type GrantTable,
+} from '#src/grant'
 import { jsonNode } from '#src/resources/node-format'
 import { jsonWorkspace, workspaceInfo, workspaceList } from '#src/resources/workspace-format'
 import { parseFsPath } from '#src/tools/fs/path'
@@ -133,6 +140,16 @@ export interface ResToolDeps {
   /** Live link for a node id, when one is attached. */
   readonly linkFor: (nodeId: string) => SigilLink | undefined
   /**
+   * Deployment grant table.
+   *
+   * Every action that addresses a node checks the caller's grant for it first:
+   * `list` shows only granted nodes, and `status`, `open`, `close`, `reload`,
+   * `search`, `mcp.*` and `call` refuse an ungranted node before a frame. The
+   * actions that resolve a filesystem path (`open`, `reload`, `search`) also send
+   * the granted roots, because the node is the authority on what a path means.
+   */
+  readonly grants?: GrantTable
+  /**
    * Arcanist's hook surface, when this deployment wants configuration hints.
    *
    * `open` reports the workspace the node registered and `close` ends the open
@@ -144,6 +161,19 @@ export interface ResToolDeps {
 /** Internal per-node ordering for catalog-mutating workspace requests. */
 interface ResToolRuntime extends ResToolDeps {
   serialize<T>(node: string, task: () => Promise<T>): Promise<T>
+}
+
+/**
+ * The running call every action forwards.
+ *
+ * `agent` is the audit label that rides the frame; `subject` is the Agent itself,
+ * which is what grant resolution reads. They are separate because a label is a
+ * string and a grant needs the preset/identity the Agent carries.
+ */
+interface ResCall {
+  readonly signal: AbortSignal
+  readonly agent: string | undefined
+  readonly subject: GrantSubject | undefined
 }
 
 /**
@@ -183,6 +213,8 @@ function resolveNode(
  * @param method - the wire method.
  * @param params - that method's parameters.
  * @param exec - the running call: its signal and, when known, its agent label.
+ * @param grantRoots - the caller's granted roots on this node, for the actions
+ *   that open or walk a filesystem path; omitted for name-addressed requests.
  * @returns the node's answer, unvalidated.
  * @throws HarnessError the node's own code, or `node_unknown`/`node_offline`.
  */
@@ -191,13 +223,19 @@ async function requestNode(
   node: string,
   method: string,
   params: unknown,
-  exec: { readonly signal: AbortSignal; readonly agent: string | undefined },
+  exec: ResCall,
+  grantRoots?: readonly string[],
 ): Promise<unknown> {
   const { link } = resolveNode(deps, node)
+  // Membership first, before the frame: a name-addressed action carries no path,
+  // so this is the whole local decision for it. Path-bearing callers have already
+  // resolved their roots with `grantRootsFor`, which subsumes this check.
+  assertNodeGrant(exec.subject, deps.grants, node)
   try {
     return await link.request(method, params, {
       deadlineMs: deadlineFor(method),
       signal: exec.signal,
+      ...(grantRoots === undefined ? {} : { grantRoots }),
       ...(exec.agent === undefined ? {} : { agent: exec.agent }),
     })
   } catch (error) {
@@ -223,7 +261,7 @@ function deadlineFor(method: string): number {
 }
 
 /** Registry-only reads: everything, a name glob, or one exact node's metadata. */
-function listNodes(deps: ResToolDeps, path: string): JsonValue {
+function listNodes(deps: ResToolDeps, path: string, subject: GrantSubject | undefined): JsonValue {
   const selector = parseNodeListPath(path)
   if (selector === undefined) {
     fail(
@@ -234,9 +272,17 @@ function listNodes(deps: ResToolDeps, path: string): JsonValue {
   if (selector.kind === 'meta') {
     const meta = deps.registry.findByName(selector.name)
     if (meta === undefined) fail('node_unknown', `no node is registered as ${selector.name}`)
+    // One node's metadata is reachable only for a node the grant names, exactly
+    // like the actions that address it.
+    assertNodeGrant(subject, deps.grants, selector.name)
     return { action: 'list', path, total: 1, nodes: [jsonNode(meta)] }
   }
-  const nodes = deps.registry.list(selector.kind === 'glob' ? selector.glob : undefined)
+  // The registry is local, but it is not the caller's to enumerate: a row exists
+  // only for a granted node. A caller with no grant sees an empty collection.
+  const granted = new Set(grantForAgent(subject, deps.grants)?.nodes.map((node) => node.name) ?? [])
+  const nodes = deps.registry
+    .list(selector.kind === 'glob' ? selector.glob : undefined)
+    .filter((meta) => granted.has(meta.name))
   return {
     action: 'list',
     path,
@@ -263,7 +309,7 @@ function listNodes(deps: ResToolDeps, path: string): JsonValue {
 async function listWorkspaces(
   deps: ResToolRuntime,
   path: string,
-  exec: { readonly signal: AbortSignal; readonly agent: string | undefined },
+  exec: ResCall,
 ): Promise<JsonValue> {
   const selector = parseWorkspaceListPath(path)
   if (selector === undefined) {
@@ -301,11 +347,7 @@ async function listWorkspaces(
 }
 
 /** Ping one online node, then report its current metadata. */
-async function statusNode(
-  deps: ResToolDeps,
-  path: string,
-  signal: AbortSignal,
-): Promise<JsonValue> {
+async function statusNode(deps: ResToolDeps, path: string, call: ResCall): Promise<JsonValue> {
   const name = parseNodeStatusPath(path)
   if (name === undefined) {
     fail(
@@ -314,8 +356,9 @@ async function statusNode(
     )
   }
   const { meta, link } = resolveNode(deps, name)
+  assertNodeGrant(call.subject, deps.grants, name)
   try {
-    await link.ping(NODE_PING_DEADLINE_MS, signal)
+    await link.ping(NODE_PING_DEADLINE_MS, call.signal)
   } catch (error) {
     if (isSigilError(error)) fail(error.code, `${name}: ${error.message}`)
     throw error
@@ -333,11 +376,7 @@ async function statusNode(
  * @param exec - the running call.
  * @returns the workspace descriptor, in the node's spelling.
  */
-async function statusWorkspace(
-  deps: ResToolDeps,
-  path: string,
-  exec: { readonly signal: AbortSignal; readonly agent: string | undefined },
-): Promise<JsonValue> {
+async function statusWorkspace(deps: ResToolDeps, path: string, exec: ResCall): Promise<JsonValue> {
   const ref = parseWorkspaceStatusPath(path)
   if (ref === undefined) {
     fail(
@@ -375,7 +414,7 @@ async function changeWorkspace(
   action: 'close' | 'reload',
   deps: ResToolRuntime,
   path: string,
-  exec: { readonly signal: AbortSignal; readonly agent: string | undefined },
+  exec: ResCall,
 ): Promise<JsonValue> {
   const ref = parseWorkspacePath(path)
   if (ref === undefined) {
@@ -387,8 +426,12 @@ async function changeWorkspace(
   const method = action === 'close' ? METHOD_WORKSPACE_CLOSE : METHOD_WORKSPACE_RELOAD
   return deps.serialize(ref.node, async () => {
     const nodeId = resolveNode(deps, ref.node).meta.node_id
+    // A reload re-reads the root and restarts its services, so it walks a
+    // filesystem path exactly like open and must carry the same roots.
+    const grantRoots =
+      action === 'reload' ? grantRootsFor(exec.subject, deps.grants, ref.node) : undefined
     const info = workspaceInfo(
-      await requestNode(deps, ref.node, method, { name: ref.name }, exec),
+      await requestNode(deps, ref.node, method, { name: ref.name }, exec, grantRoots),
       ref.node,
     )
     if (action === 'close') {
@@ -553,7 +596,7 @@ async function mcpLifecycle(
   deps: ResToolDeps,
   ws: unknown,
   servers: unknown,
-  exec: { readonly signal: AbortSignal; readonly agent: string | undefined },
+  exec: ResCall,
 ): Promise<JsonValue> {
   const ref = mcpWorkspace(action, ws)
   const selected = mcpServerSelection(action, servers)
@@ -582,7 +625,7 @@ async function listMcpTools(
   deps: ResToolDeps,
   ws: unknown,
   servers: unknown,
-  exec: { readonly signal: AbortSignal; readonly agent: string | undefined },
+  exec: ResCall,
 ): Promise<JsonValue> {
   const ref = mcpWorkspace('mcp.list', ws)
   const selected = mcpServerSelection('mcp.list', servers)
@@ -634,11 +677,7 @@ async function listMcpTools(
  * running (or has not been enumerated) is `mcp_unavailable`, and a name the
  * catalog does not contain is `path_invalid`. No placeholder schema is built.
  */
-async function describeMcpTool(
-  deps: ResToolDeps,
-  path: string,
-  exec: { readonly signal: AbortSignal; readonly agent: string | undefined },
-): Promise<JsonValue> {
+async function describeMcpTool(deps: ResToolDeps, path: string, exec: ResCall): Promise<JsonValue> {
   const ref = parseMcpToolPath(path)
   if (ref === undefined) {
     fail(
@@ -666,7 +705,7 @@ async function callMcpTool(
   deps: ResToolDeps,
   path: string,
   argumentsValue: unknown,
-  exec: { readonly signal: AbortSignal; readonly agent: string | undefined },
+  exec: ResCall,
 ): Promise<JsonValue> {
   const ref = parseMcpToolPath(path)
   if (ref === undefined) {
@@ -715,7 +754,7 @@ async function callMcpTool(
 async function openWorkspace(
   deps: ResToolRuntime,
   args: { readonly path: string; readonly name?: string },
-  exec: { readonly signal: AbortSignal; readonly agent: string | undefined },
+  exec: ResCall,
 ): Promise<JsonValue> {
   const parsed = parseFsPath(args.path)
   if (!parsed.ok) fail('path_invalid', `open ${parsed.detail}`)
@@ -733,6 +772,10 @@ async function openWorkspace(
   }
   return deps.serialize(parsed.target.node, async () => {
     const resolved = resolveNode(deps, parsed.target.node)
+    // A workspace root is a filesystem path, so the caller must hold a grant for
+    // this node before the node is asked to register anything. The roots travel
+    // with the request: the node canonicalizes the directory and decides.
+    const grantRoots = grantRootsFor(exec.subject, deps.grants, parsed.target.node)
     const info = workspaceInfo(
       await requestNode(
         deps,
@@ -743,6 +786,7 @@ async function openWorkspace(
           ...(args.name === undefined ? {} : { name: args.name }),
         },
         exec,
+        grantRoots,
       ),
       parsed.target.node,
     )
@@ -758,6 +802,9 @@ async function openWorkspace(
         link: resolved.link,
         workspace: info.name,
         root: info.path,
+        // The open was authorized against exactly these roots; a hint probe
+        // reuses them instead of resolving the agent's grant a second time.
+        grantRoots,
       })
     }
     return {
@@ -886,6 +933,7 @@ export function createResTool(deps: ResToolDeps): ToolDefinition {
       const call = {
         signal: exec.signal,
         agent: exec.agent === undefined ? undefined : String(exec.agent.id),
+        subject: exec.agent,
       }
       if (args.action === 'search') {
         if (typeof args.scope !== 'string' && !Array.isArray(args.scope)) {
@@ -940,8 +988,8 @@ export function createResTool(deps: ResToolDeps): ToolDefinition {
           ? listWorkspaces(runtime, path, call)
           : statusWorkspace(deps, path, call)
       }
-      if (args.action === 'list') return listNodes(deps, path)
-      return statusNode(deps, path, call.signal)
+      if (args.action === 'list') return listNodes(deps, path, call.subject)
+      return statusNode(deps, path, call)
     },
   })
 }

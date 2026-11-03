@@ -45,6 +45,7 @@ import { HarnessError } from '@deepseek-ai/dsh-llm'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import { fail } from '#src/errors'
+import { assertNodeGrant, grantRootsFor, type GrantTable } from '#src/grant'
 import {
   isSigilError,
   type SigilError,
@@ -112,6 +113,8 @@ export interface ShellToolDeps {
   readonly registry: NodeRegistry
   /** Live link for a node id, when one is attached. */
   readonly linkFor: (nodeId: string) => SigilLink | undefined
+  /** Per-Agent node grants; a shell may only run on a granted node. */
+  readonly grants?: GrantTable
 }
 
 /** One shell tool's arguments, after schema validation. */
@@ -706,6 +709,8 @@ export function createShellTool(deps: ShellToolDeps): ToolDefinition {
       const plan = planShell(args)
       const meta = deps.registry.findByName(plan.node)
       if (meta === undefined) fail('node_unknown', `no node is registered as ${plan.node}`)
+      assertNodeGrant(exec.agent, deps.grants, plan.node)
+      const grantRoots = grantRootsFor(exec.agent, deps.grants, plan.node)
       if (meta.status !== 'online') fail('node_offline', `node ${plan.node} is offline`)
       const link = deps.linkFor(meta.node_id)
       if (link === undefined) fail('node_offline', `node ${plan.node} has no live link`)
@@ -727,6 +732,7 @@ export function createShellTool(deps: ShellToolDeps): ToolDefinition {
           started = await link.request(METHOD_SHELL_START, start, {
             deadlineMs: SHELL_START_DEADLINE_MS,
             signal: exec.signal,
+            grantRoots,
             ...(exec.agent === undefined ? {} : { agent: String(exec.agent.id) }),
           })
         } catch (error) {
@@ -781,6 +787,7 @@ export function createShellTool(deps: ShellToolDeps): ToolDefinition {
         answer = await link.request(METHOD_SHELL_RUN, params, {
           deadlineMs: plan.timeoutMs + SHELL_CLEANUP_GRACE_MS,
           signal: exec.signal,
+          grantRoots,
           onEvent: (event) => tails.accept(event),
           ...(exec.agent === undefined ? {} : { agent: String(exec.agent.id) }),
         })

@@ -66,7 +66,7 @@
 | **上下文资源**          | `AGENTS.md` 与 skills。它们是**资源**，不是 system prompt 的一部分                                           |
 | **去重寿命**            | 一条“已经说过”的记账被保留的时长。规则见 §7                                                                  |
 
-**三个易混词**：第一步的 `scope` 专指 `res search` 的名字 glob（错误码 `scope_invalid` / `scope_too_broad` / `scope_empty`）；本文用 **grant** 指 Agent 的授权范围（错误码 `grant_denied`，请求字段 `grant_root`），用 **tier** 指技能层级（`tier: global | node | ws`）。三者不混用，文档与代码都不复用同一个词。
+**三个易混词**：第一步的 `scope` 专指 `res search` 的名字 glob（错误码 `scope_invalid` / `scope_too_broad` / `scope_empty`）；本文用 **grant** 指 Agent 的授权范围（错误码 `grant_denied`，请求字段 `grant_roots`），用 **tier** 指技能层级（`tier: global | node | ws`）。三者不混用，文档与代码都不复用同一个词。
 
 **模型可见文本一律英文**：工具结果、append 通知、`res open` 推送内容、错误 `message`、索引标签全部英文。这是既有约定（`res://docs` 只读英文、LSP 提示的标签 `LSP CONFIG EXAMPLE — NOT APPLIED`），目的是让模型侧只有一种语言，不随部署语言漂移。**凡是会原样进入模型上下文的示例（推送、通知、工具结果）一律写英文**，否则实现会照抄中文；本文内部的图表标签、配置注释与伪代码注释不受此限。身份替换通知此前是中文，2026-11-02 已改为英文（`packages/dsh-grimoire/src/index.ts`），本文件与它的示例保持一致。
 
@@ -196,8 +196,9 @@ grant 长得像它，性质完全不同：
 
 **契约**：
 
-- `fs.*` 的判定是“canonical 目标必须在 grant 的根之下”，越界即 `grant_denied`；
-- `shell`/`lsp`/`mcp` 的判定是“node 必须在 grant 内”。**不假装 workspace 级**，除非节点报告了可用的 `sandbox`；
+- `fs.*` 的判定是“canonical 目标必须在 grant 的根之下”，越界即 `grant_denied`；protocol `"1"` 的路径类请求必须携带 `request.grant_roots`，缺失按空 grant 处理（所有目标越界），不回退到节点自身策略；显式空数组同样一个根都不授予；旧 `"0"` 节点在握手阶段以 `4002` 拒绝；
+- `workspace.open` / `workspace.reload` 同样受本次请求的 `grant_roots` 约束：根不在 grant 内即 `grant_denied`，不注册、不发现服务；
+- `shell`/`lsp`/`mcp` 的判定是“node 必须在 grant 内”。`shell` 的 workdir 与 `lsp.diagnostics` 的 file path 还随请求携带 `grant_roots`，由节点 canonical 化后复核；`shell` 命令本身仍可越出 roots，process 门另设。`mcp` 是纯 node 级动作，**不假装 workspace 级**，除非节点报告了可用的 `sandbox`；
 - **起进程的操作单独设门**：一个只有 `fs` 权限的 grant，如果还留着 `mcp.start` / `res call`，它就能启动一个自己做任意事的 server，等于拿回 node 级权限。契约上必须把“起进程”与“读路径”当作两类权限，不能靠前者推导后者。
 
 ### 3.4 判定位置
@@ -607,7 +608,7 @@ Windows 节点的 POSIX 环境由**运维配置**决定，可能是 Git Bash、M
 | §3.5       | 配置示例提示的去重寿命改写为“压缩后重新生效”                                                                     |
 | §4 表      | `bash` / `pwsh` 改为 `excluded`；新增 `shell` 说明；`skill` 解锁条件改写                                         |
 | §4.5 / §6  | 提示的生命周期补一句，指向本文 §7                                                                                |
-| §8.5       | 通用约束增加 `grant_root` 与两阶段确认的说明                                                                     |
+| §8.5       | 通用约束增加 `grant_roots` 与两阶段确认的说明                                                                    |
 | §10        | 增加 `grant_denied` 行，说明与 `path_denied` 的优先级，并增加 global skill 不存在的 dsh 本地 `path_invalid` 例外 |
 | §11        | 增加全局技能的存储位置                                                                                           |
 | §12        | 审批从“没有”改为“保护面 + `config.apply`”，并声明只做能力授权、不做身份验证                                      |

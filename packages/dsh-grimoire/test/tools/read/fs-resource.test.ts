@@ -11,7 +11,8 @@ import { Context } from '@deepseek-ai/cordis'
 import type { FsObservation, FsTarget } from '@deepseek-ai/dsh-fs'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
-import { NodeRegistry, SigilError } from 'sigil'
+import { NodeRegistry, SigilError, type LinkRequestOptions } from 'sigil'
+import type { GrantTable } from '#src/grant'
 import { fsReadResource } from '#src/tools/read/resources/fs'
 import type { FsReadPlan, FsReadValue, ReadTarget } from '#src/tools/read/types'
 import type { RemoteFsDeps, RemoteLink } from '#src/tools/remote'
@@ -20,7 +21,12 @@ import type { RemoteFsDeps, RemoteLink } from '#src/tools/remote'
 interface Call {
   readonly method: string
   readonly params: Record<string, unknown>
+  /** Roots the caller's grant resolved to on this node. */
+  readonly grantRoots?: readonly string[]
 }
+
+/** The broad grant these tests run under: the one node they connect, rooted at `/`. */
+const GRANT: GrantTable = { default: { nodes: [{ name: 'alpha', roots: ['/'] }] } }
 
 /** One observation the adapter emitted. */
 interface Observed {
@@ -39,7 +45,7 @@ interface Plane {
  * Build one node-backed plane.
  * @param answer - what the stub node returns, or the `SigilError` it throws.
  */
-function plane(answer: () => unknown): Plane {
+function plane(answer: () => unknown, grants: GrantTable = GRANT): Plane {
   const ctx = new Context()
   const registry = new NodeRegistry()
   registry.admit(
@@ -56,10 +62,14 @@ function plane(answer: () => unknown): Plane {
   )
   const calls: Call[] = []
   const link: RemoteLink = {
-    async request<Result>(method: string, params: unknown): Promise<Result> {
+    async request<Result>(
+      method: string,
+      params: unknown,
+      options: LinkRequestOptions,
+    ): Promise<Result> {
       const record =
         typeof params === 'object' && params !== null ? (params as Record<string, unknown>) : {}
-      calls.push({ method, params: record })
+      calls.push({ method, params: record, grantRoots: options.grantRoots })
       return answer() as Result
     },
   }
@@ -70,6 +80,7 @@ function plane(answer: () => unknown): Plane {
   const deps: RemoteFsDeps = {
     registry,
     linkFor: (nodeId: string) => (nodeId === 'node-1' ? link : undefined),
+    grants,
     ctx,
   }
   return { deps, calls, observed }
@@ -178,6 +189,7 @@ describe('fs read resource', () => {
           limit: 10,
           workspace: 'demo',
         },
+        grantRoots: ['/'],
       },
     ])
     expect(value).toMatchObject({
@@ -290,5 +302,52 @@ describe('fs read resource', () => {
     })
     expect(fsReadResource.narrow(noVersion, plan)).toBeUndefined()
     expect(fsReadResource.narrow(unknownResolution, plan)).toBeUndefined()
+  })
+
+  it('sends the caller’s granted roots with the read', async () => {
+    const bus = plane(() => result())
+    await fsReadResource.read(planOf('res://fs/alpha/abs/home/zero/notes.txt'), {
+      deps: bus.deps,
+      exec: exec(),
+    })
+    // A workspace-relative path cannot be checked here, so the node receives the
+    // roots and canonicalizes the target itself.
+    expect(bus.calls[0]?.grantRoots).toEqual(['/'])
+  })
+
+  it('refuses an ungranted node before any frame', async () => {
+    const bus = plane(() => result(), {})
+    await expect(
+      fsReadResource.read(planOf('res://fs/alpha/abs/home/zero/notes.txt'), {
+        deps: bus.deps,
+        exec: exec(),
+      }),
+    ).rejects.toMatchObject({
+      code: 'grant_denied',
+      data: { node: 'alpha', reason: 'no_grant' },
+    })
+    expect(bus.calls).toEqual([])
+    expect(bus.observed).toEqual([])
+  })
+
+  it('keeps the structured data of a node-side denial', async () => {
+    const bus = plane(() => {
+      throw new SigilError('grant_denied', 'the canonical target is outside the granted roots', {
+        data: { node: 'alpha', reason: 'grant_root', path: '/srv/private/x' },
+      })
+    })
+
+    // The node's own denial reaches the caller with its `data` intact; nothing is
+    // collapsed into a bare message, and a denial is never recorded as absence.
+    await expect(
+      fsReadResource.read(planOf('res://fs/alpha/abs/srv/private/x'), {
+        deps: bus.deps,
+        exec: exec(),
+      }),
+    ).rejects.toMatchObject({
+      code: 'grant_denied',
+      data: { node: 'alpha', reason: 'grant_root', path: '/srv/private/x' },
+    })
+    expect(bus.observed).toEqual([])
   })
 })

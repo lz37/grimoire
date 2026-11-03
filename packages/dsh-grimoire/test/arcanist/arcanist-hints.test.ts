@@ -242,6 +242,51 @@ describe('LSP configuration hints', () => {
     expect(agent.injected).toHaveLength(1)
   })
 
+  it('confines every path probe to the roots the triggering call proved', async () => {
+    const { host, agent, res, write } = await serve()
+    const seen: Array<{ readonly method: string; readonly roots: readonly string[] | undefined }> =
+      []
+    const node = serveNode(host, (request) => {
+      seen.push({ method: request.method, roots: request.grant_roots })
+      const path = pathOf(request)
+      if (request.method === 'workspace.open') return ok(request, workspace(path))
+      if (request.method === 'workspace.status') return ok(request, workspace())
+      if (request.method === 'search.glob') return ok(request, glob(['Cargo.toml']))
+      if (request.method === 'fs.write') {
+        return ok(request, {
+          path,
+          operation: 'created',
+          version: 'v1',
+          before: null,
+          after: 'fn main() {}\n',
+          workspace: 'proj',
+        })
+      }
+      return configReply(request, undefined)
+    })
+    await node.welcome
+
+    await res.execute(openArgs(), execFor(agent))
+    await waitFor(() => agent.injected.length === 1)
+    await write.execute(
+      { file_path: 'res://fs/alpha/abs/home/zero/proj/main.rs', content: 'fn main() {}\n' },
+      execFor(agent),
+    )
+    // The mutation trigger resolves its root from `workspace.status`, which the
+    // open trigger never needs: its first appearance proves the second probe ran.
+    await waitFor(() => seen.some((entry) => entry.method === 'workspace.status'))
+
+    // The deployment grants this agent `/` on the node, the open and the write
+    // resolved it, and every hint probe reuses exactly that snapshot.
+    const pathCalls = seen.filter((entry) => entry.method !== 'workspace.status')
+    expect(pathCalls.length).toBeGreaterThan(0)
+    for (const entry of pathCalls) expect(entry.roots).toEqual(['/'])
+    // The lookup is addressed by node and name, never by path, so it carries none.
+    for (const entry of seen.filter((probe) => probe.method === 'workspace.status')) {
+      expect(entry.roots).toBeUndefined()
+    }
+  })
+
   it('delivers a group again after the agent compaction ends', async () => {
     const { host, agent, res } = await serve({ existingAgent: true })
     const node = serveNode(host, (request) => {

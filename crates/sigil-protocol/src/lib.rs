@@ -14,7 +14,7 @@
 //!
 //! Encoding rules ([`version`], [`keys`], [`nonce`]):
 //!
-//! - `protocol_version` is the string `"0"`.
+//! - `protocol_version` is the string `"1"`.
 //! - Public and private keys are `ed25519:` followed by 64 lowercase hex characters.
 //! - Nonces are 32 random bytes in standard padded base64.
 //! - Signatures are 64 raw Ed25519 bytes in standard padded base64.

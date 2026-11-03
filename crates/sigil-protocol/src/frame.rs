@@ -110,6 +110,15 @@ pub struct Request {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub session: Option<String>,
+    /// Grant roots this call is confined to, as the caller declared them. The
+    /// node resolves them and refuses a target that lies outside every one. On a
+    /// path-bearing method (`fs.*`, `search.*`, `workspace.open`,
+    /// `workspace.reload`, `shell.*`, `lsp.diagnostics`) an omitted list is
+    /// treated as an empty grant: no path is allowed. Name-addressed methods may
+    /// omit it because they carry no path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub grant_roots: Option<Vec<String>>,
     pub deadline_ms: u64,
 }
 
@@ -304,7 +313,7 @@ pub enum SigilToWeaved {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rpc::METHOD_NODE_PING;
+    use crate::rpc::{METHOD_FS_READ, METHOD_NODE_PING};
     use crate::version::PROTOCOL_VERSION;
 
     fn public_key() -> PublicKey {
@@ -381,6 +390,7 @@ mod tests {
             params: serde_json::json!({}),
             agent: None,
             session: None,
+            grant_roots: None,
             deadline_ms: 5_000,
         };
         let value =
@@ -391,6 +401,10 @@ mod tests {
         assert_eq!(value["deadline_ms"], 5_000u64);
         assert!(value.get("agent").is_none());
         assert!(value.get("session").is_none());
+        assert!(
+            value.get("grant_roots").is_none(),
+            "a request without grants must not claim any"
+        );
 
         let labelled = Request {
             agent: Some("agent-7f3".to_string()),
@@ -400,6 +414,27 @@ mod tests {
         let value = serde_json::to_value(SigilToWeaved::Request(labelled)).expect("serialises");
         assert_eq!(value["agent"], "agent-7f3");
         assert_eq!(value["session"], "sess-2a1");
+    }
+
+    #[test]
+    fn requests_carry_grant_roots_when_they_have_them() {
+        let request = Request {
+            id: "01JBQ6Z3K8V7Q2N4M5X6P7R8S9".to_string(),
+            method: METHOD_FS_READ.to_string(),
+            params: serde_json::json!({}),
+            agent: Some("agent-7f3".to_string()),
+            session: None,
+            grant_roots: Some(vec!["/srv/work".to_string(), "/srv/lib".to_string()]),
+            deadline_ms: 5_000,
+        };
+        let value =
+            serde_json::to_value(SigilToWeaved::Request(request.clone())).expect("serialises");
+        assert_eq!(
+            value["grant_roots"],
+            serde_json::json!(["/srv/work", "/srv/lib"])
+        );
+        let decoded: SigilToWeaved = serde_json::from_value(value).expect("grant roots round trip");
+        assert_eq!(decoded, SigilToWeaved::Request(request));
     }
 
     #[test]

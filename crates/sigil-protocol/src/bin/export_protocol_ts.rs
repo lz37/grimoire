@@ -108,7 +108,7 @@ mod tests {
         run([path.display().to_string()]).expect("writes");
         let written = std::fs::read_to_string(&path).expect("reads back");
         assert_eq!(written, protocol_ts());
-        assert!(written.contains("export const PROTOCOL_VERSION = \"0\" as const;"));
+        assert!(written.contains("export const PROTOCOL_VERSION = \"1\" as const;"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

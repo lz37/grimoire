@@ -718,6 +718,7 @@ mod tests {
             params: serde_json::json!({}),
             agent: None,
             session: None,
+            grant_roots: None,
             deadline_ms: 5_000,
         };
         let heartbeat = Heartbeat {
@@ -1582,6 +1583,7 @@ mod tests {
                     params: serde_json::json!({}),
                     agent: None,
                     session: None,
+                    grant_roots: None,
                     deadline_ms: 5_000,
                 })),
                 FRAME_TYPE_REQUEST,

@@ -15,6 +15,7 @@ import { Context } from '@deepseek-ai/cordis'
 import type { WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import type { GrantTable } from '#src/grant'
 import { Config, apply } from '#src/index'
 import type { AgentToolScope } from '#src/tools/install'
 import { SIGIL_WS_PATH } from 'sigil'
@@ -26,9 +27,21 @@ interface Layer {
   readonly restrictions: Array<{ readonly deny: readonly string[] }>
 }
 
+/** What a test may attach to one fake Agent at creation. */
+export interface FakeAgentOptions {
+  /** Preset name the session header reports, the table's preferred lookup key. */
+  readonly agentPreset?: string
+}
+
 /** One live fake agent: identity plus the scoped registry face. */
 export interface FakeAgent {
   readonly id: string
+  /** The session face grant resolution reads: only the preset header matters here. */
+  readonly session: {
+    readonly header: {
+      readonly agentPreset?: string
+    }
+  }
   readonly ctx: {
     readonly tools: AgentToolScope
     on(
@@ -149,6 +162,11 @@ export interface PluginHost {
   readonly url: string
   readonly logs: LogLine[]
   /**
+   * The grant table this deployment was started with, so a test can resolve an
+   * Agent's grant through the same data the tools read.
+   */
+  readonly grants: GrantTable
+  /**
    * The real cordis event plane the plugin dispatches on. A test registers
    * `fs/observed` or `fs/write-intent` listeners here exactly as a host plugin
    * would, and they resolve with the framework's own ordering.
@@ -157,7 +175,7 @@ export interface PluginHost {
   /** What one agent resolves by name. */
   tool(agent: string, name: string): ToolDefinition | undefined
   /** Create and announce one agent; a listener failure rejects creation. */
-  createAgent(id: string): FakeAgent
+  createAgent(id: string, options?: FakeAgentOptions): FakeAgent
   /** Return one existing agent without announcing its creation again. */
   agent(id: string): FakeAgent | undefined
   /** Announce one agent's disposal and forget it. */
@@ -178,6 +196,13 @@ export interface PluginHostOptions {
   /** Optional language-server overrides, e.g. `{ formatOnWrite: true }`. */
   readonly lsp?: Partial<Config['lsp']>
   /**
+   * Deployment grants. Absent means the broad test default: every trusted node
+   * rooted at `/`, under the table's `default` key, so a legacy test that calls a
+   * tool without a live Agent keeps reaching the node it connected. Pass `{}` to
+   * start a deployment where no Agent has any grant.
+   */
+  readonly grants?: GrantTable
+  /**
    * Optional services this deployment mounts, exposed to the plugin through
    * `ctx.get(name)`. `attachments` and `llm` are the two optional services the
    * remote surface reads; a host that omits them must reach the plugin's own
@@ -186,9 +211,26 @@ export interface PluginHostOptions {
   readonly services?: Readonly<Record<string, unknown>>
 }
 
+/**
+ * The widest grant a test deployment needs: every trusted node, rooted at `/`.
+ *
+ * Legacy tool tests call a remote tool without a live Agent, so their calls
+ * resolve the table's `default` entry. That entry may only name nodes the test
+ * actually connected, which is why it is built from the trust list rather than
+ * invented.
+ */
+function broadTestGrant(trusted: Config['trusted']): GrantTable {
+  return {
+    default: {
+      nodes: trusted.map((entry) => ({ name: entry.name, roots: ['/'] })),
+    },
+  }
+}
+
 /** Start the plugin against the stand-in registry and a real HTTP server. */
 export async function startPlugin(options: PluginHostOptions): Promise<PluginHost> {
   const logs: LogLine[] = []
+  const grants = options.grants ?? broadTestGrant(options.trusted)
   const registry = new FakeToolRegistry()
   for (const definition of options.tools ?? []) registry.global.set(definition.name, definition)
   const routes: WebUpgradeRoute[] = []
@@ -202,7 +244,7 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
    */
   const events = new Context()
 
-  const agentFor = (id: string): FakeAgent => {
+  const agentFor = (id: string, agentOptions: FakeAgentOptions = {}): FakeAgent => {
     const injected: UserMessage[] = []
     const listeners = new Map<
       string,
@@ -210,6 +252,10 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
     >()
     return {
       id,
+      session: {
+        header:
+          agentOptions.agentPreset === undefined ? {} : { agentPreset: agentOptions.agentPreset },
+      },
       ctx: {
         tools: registry.scope(id),
         on: (event, listener) => {
@@ -276,6 +322,7 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
       trusted: options.trusted,
       search: options.search,
       lsp: { configHints: false, ...options.lsp },
+      grants,
     }),
   )
 
@@ -291,11 +338,12 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
     registry,
     url: `ws://127.0.0.1:${address.port}${SIGIL_WS_PATH}`,
     logs,
+    grants,
     events,
     tool: (agent, name) => registry.visible(agent).get(name),
     agent: (id) => agents.get(id),
-    createAgent(id) {
-      const agent = agentFor(id)
+    createAgent(id, agentOptions) {
+      const agent = agentFor(id, agentOptions)
       agents.set(id, agent)
       try {
         dispatch('agent/created', { agent })

@@ -1,6 +1,6 @@
 {
   "type": "hello",
-  "protocol_version": "0",
+  "protocol_version": "1",
   "node_id": "8f14e45f-6a1b-4d3c-9e2f-0a1b2c3d4e5f",
   "name": "win-box",
   "pubkey": "ed25519:d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",

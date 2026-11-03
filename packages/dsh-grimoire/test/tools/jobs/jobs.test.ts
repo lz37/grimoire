@@ -17,6 +17,7 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { SigilError, type Request, type WeavedToSigil, NodeRegistry } from 'sigil'
+import type { GrantTable } from '#src/grant'
 import { externalJobId, parseJobAddress } from '#src/tools/jobs/id'
 import {
   createJobTools,
@@ -63,6 +64,15 @@ function admit(registry: NodeRegistry, nodeId: string, name: string): void {
 }
 
 /**
+ * The broad grant these unit planes use: every node they admit, root `/`.
+ * @param names - registry names the test may address.
+ * @returns a table the default subject can use.
+ */
+function grantsFor(...names: string[]): GrantTable {
+  return { default: { nodes: names.map((name) => ({ name, roots: ['/'] })) } }
+}
+
+/**
  * Build one plane over one node.
  * @param answer - what the stub node returns for one request, or the error it
  *   throws.
@@ -91,6 +101,7 @@ function plane(
     registry,
     linkFor: (nodeId) => (nodeId === 'node-1' ? link : undefined),
     cursors: new JobCursors(),
+    grants: grantsFor(nodeName),
   })
   const byName = new Map(tools.map((tool) => [tool.name, tool]))
   return {
@@ -376,6 +387,7 @@ describe('job_output', () => {
       registry,
       linkFor: () => undefined,
       cursors: new JobCursors(),
+      grants: grantsFor('alpha'),
     }).find((definition) => definition.name === 'job_output')
     if (tool === undefined) throw new Error('no job_output tool')
     await expect(tool.execute({ job_id: JOB_ID }, execFor())).rejects.toMatchObject({
@@ -412,10 +424,12 @@ describe('job_list', () => {
       },
     })
     const tools = new Map(
-      createJobTools({ registry, linkFor, cursors: new JobCursors() }).map((tool) => [
-        tool.name,
-        tool,
-      ]),
+      createJobTools({
+        registry,
+        linkFor,
+        cursors: new JobCursors(),
+        grants: grantsFor('alpha', 'beta'),
+      }).map((tool) => [tool.name, tool]),
     )
     const list = tools.get('job_list')
     if (list === undefined) throw new Error('no job_list tool')
@@ -436,6 +450,38 @@ describe('job_list', () => {
     ])
   })
 
+  it('does not list or address nodes outside the grant', async () => {
+    const registry = new NodeRegistry()
+    admit(registry, 'node-1', 'alpha')
+    admit(registry, 'node-2', 'beta')
+    const calls: string[] = []
+    const linkFor = (nodeId: string): RemoteLink => ({
+      async request<Result>(method: string): Promise<Result> {
+        calls.push(`${nodeId}:${method}`)
+        return { jobs: [wireJob()] } as Result
+      },
+    })
+    const tools = new Map(
+      createJobTools({
+        registry,
+        linkFor,
+        cursors: new JobCursors(),
+        grants: { default: { nodes: [{ name: 'alpha', roots: ['/'] }] } },
+      }).map((tool) => [tool.name, tool]),
+    )
+    const list = tools.get('job_list')
+    const output = tools.get('job_output')
+    if (list === undefined || output === undefined) throw new Error('job tools missing')
+
+    const jobs = (await list.execute({}, execFor())) as PublicJob[]
+    expect(jobs.map((job) => job.id)).toEqual([JOB_ID])
+    expect(calls).toEqual(['node-1:job.list'])
+    await expect(
+      output.execute({ job_id: externalJobId('beta', RAW_JOB_ID) }, execFor()),
+    ).rejects.toMatchObject({ code: 'grant_denied' })
+    expect(calls).toEqual(['node-1:job.list'])
+  })
+
   it('fails rather than silently omitting an online node that errors', async () => {
     const registry = new NodeRegistry()
     admit(registry, 'node-1', 'alpha')
@@ -450,6 +496,7 @@ describe('job_list', () => {
       registry,
       linkFor,
       cursors: new JobCursors(),
+      grants: grantsFor('alpha', 'beta'),
     }).find((definition) => definition.name === 'job_list')
     if (list === undefined) throw new Error('no job_list tool')
     await expect(list.execute({}, execFor())).rejects.toMatchObject({ code: 'timeout' })

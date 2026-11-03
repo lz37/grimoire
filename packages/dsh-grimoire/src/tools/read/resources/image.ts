@@ -52,6 +52,7 @@ import { FsVersion } from '@deepseek-ai/dsh-fs'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import { fail } from '#src/errors'
+import { grantRootsFor } from '#src/grant'
 import {
   SigilError,
   isSigilError,
@@ -694,6 +695,7 @@ export async function readFsImage(
     )
   }
   const node = resolveRemoteNode(deps, plan.node)
+  const grantRoots = grantRootsFor(exec.agent, deps.grants, node.name)
   const store = serviceOf<ImageAttachmentStore>(deps.ctx, 'attachments')
   if (store === undefined) {
     refuseCapability(
@@ -718,6 +720,7 @@ export async function readFsImage(
     answer = await node.link.request(METHOD_FS_IMAGE, params, {
       deadlineMs: IMAGE_DEADLINE_MS,
       signal: exec.signal,
+      grantRoots,
       onEvent: (event) => {
         stream.accept(event)
       },

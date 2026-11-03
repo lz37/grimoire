@@ -717,6 +717,21 @@ mod tests {
             .reason(),
             Some(path::REASON_NOT_FOUND)
         );
+
+        // A request's grant roots narrow the very same check: a sample outside
+        // the one granted tree is refused with its own code, one inside is served.
+        let granted = dir.join("granted");
+        std::fs::create_dir_all(&granted).expect("mkdir");
+        let inside = write_sample(&granted, "inside.png", &png(vec![0; 4]));
+        let policy = DenyRoots::default().scoped([granted.to_string_lossy().into_owned()]);
+        assert_eq!(
+            read(&params(&sample), &policy)
+                .expect_err("outside the grant root")
+                .code
+                .as_str(),
+            "grant_denied"
+        );
+        read(&params(&inside), &policy).expect("inside the grant root");
     }
 
     #[test]

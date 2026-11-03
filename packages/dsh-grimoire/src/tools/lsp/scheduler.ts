@@ -120,6 +120,8 @@ export interface LspDiagnosticsJob extends DiagnosticsTarget {
    * deepest open root, which may be a nested workspace this file merely lives in.
    */
   readonly workspace?: string
+  /** Roots the mutation was authorized against; the node re-checks the path. */
+  readonly grantRoots: readonly string[]
   /** Server the mutation queued the document version for. */
   readonly server: string
   /** Document version that server will see. */
@@ -310,6 +312,7 @@ export class LspScheduler {
         await job.link.request(METHOD_LSP_DIAGNOSTICS, params, {
           deadlineMs: LSP_DIAGNOSTICS_DEADLINE_MS,
           signal: controller.signal,
+          grantRoots: job.grantRoots,
           agent: this.#agentId,
         }),
         job.node,
@@ -422,6 +425,8 @@ export interface MutationDiagnosticsChange {
    * re-associate an absolute path with a deeper nested root.
    */
   readonly workspace?: string
+  /** Roots the mutation was authorized against; the node re-checks the path. */
+  readonly grantRoots: readonly string[]
   /** Path the request sent: relative to {@link workspace}, or absolute. */
   readonly requestPath: string
   /** The node's own canonical path, used when no workspace was named. */
@@ -466,6 +471,7 @@ export async function mutationDiagnostics(
     filePath: change.filePath,
     workspacePath,
     requestPath,
+    grantRoots: change.grantRoots,
     ...(workspace === undefined ? {} : { workspace }),
     server: receipt.server,
     version: receipt.version,

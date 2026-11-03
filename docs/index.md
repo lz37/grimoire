@@ -60,6 +60,24 @@ The surface does not grow with the number of nodes or workspaces. Discover detai
 - **Offline nodes are discoverable.** `res list res://node` reports `offline` nodes too. Anything that has to execute fails with `node_offline`; registry reads such as `res://node/<name>/description` still answer.
 - **Errors are structured codes**, not prose. Remote RPC failures use wire codes; guarded filesystem operations can also surface native `FS_*` codes. See `res://docs/files` and the list at the end of `res://docs/nodes`.
 
+## Agent grants
+
+`grants` is an optional deployment table. It limits which nodes one Agent may address and, for path-bearing calls, which roots it may touch. Keys are tried as the Agent's `agentPreset`, then its id, then `default`; a present but malformed entry grants nothing instead of falling through to a broader one. An Agent with no matching entry has no grant, and `res list` shows it no nodes.
+
+```json
+{
+  "grants": {
+    "default": {
+      "nodes": [{ "name": "workstation", "roots": ["/srv/project"] }]
+    }
+  }
+}
+```
+
+Each node entry is `{ "name": ..., "roots": [...] }`; roots are absolute paths in the node's own spelling, and an empty `roots` list allows node-level actions but no path. The plugin rejects a root that is relative or contains a `..` segment. Weaved canonicalizes each root and the target, refuses a target outside every root, and then applies the node's configured `deny_roots`; there is no separate per-path allowlist on the node. A path-bearing request that omits its roots is treated as an empty grant, not as the node's broader default. `res open` does not widen a grant.
+
+Grants currently cover remote filesystem paths (`read`, `write`, `edit`, `glob`, `grep`, image reads), `shell` workdir and `lsp` file paths, node membership for jobs/MCP, and Arcanist workspace-root discovery. They do **not** sandbox a command once `shell` is allowed, and there is no separate process-start capability yet: a granted shell can still read outside its roots on that node. Treat this as a routing and mis-target guard, not a container boundary.
+
 ## Not implemented yet
 
 `lsp` currently exposes only language-server diagnostics as an explicit action; format-on-write is part of `write`/`edit`, not a separate LSP action. Navigation and file-changing LSP actions such as rename and code actions are not available. MCP tools are available through `res` lifecycle, discovery, detail, and call actions; resources, prompts, MRTR follow-ups, and MCP tasks are not exposed. `res://result/<id>` is recognized by `read` but result snapshots are not implemented yet; reading one fails instead of returning invented content. `read` returns text windows and, with an explicit `:img`, image attachments; it does not open SQLite/database files, extract PDFs, enumerate archives, or decode video, and there is no `:conflicts` selector — run a node command for those formats. See `res://docs/workspaces` and `res://docs/files`.

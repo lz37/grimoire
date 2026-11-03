@@ -18,6 +18,7 @@ import {
   METHOD_FS_STAT,
   METHOD_NODE_PING,
   METHOD_SHELL_RUN,
+  PROTOCOL_VERSION,
   type Request as NodeRequest,
 } from '#sigil/protocol.gen'
 import type { HeartbeatBudget } from '#sigil/sigil/link'
@@ -73,7 +74,7 @@ describe('node link over a real socket', () => {
     expect(welcome).toMatchObject({
       type: 'welcome',
       node_id: 'node-1',
-      protocol_version: '0',
+      protocol_version: PROTOCOL_VERSION,
       heartbeat: { ping_interval_ms: 40, pong_timeout_ms: 90 },
     })
     expect(sigil.registry.findByName('alpha')).toMatchObject({

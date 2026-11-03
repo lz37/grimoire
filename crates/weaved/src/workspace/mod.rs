@@ -194,6 +194,7 @@ impl Registry {
             (workspace.path.clone(), workspace.registration)
         };
 
+        ensure_allowed(&root, deny)?;
         let services = Services::discover(&root, deny)?;
 
         let mut guard = self.write();
@@ -1210,6 +1211,25 @@ mod tests {
             Some(reloaded.id),
             "the registry reports the generation it just assigned"
         );
+    }
+
+    #[test]
+    fn a_reload_outside_the_grant_is_refused_before_discovery() {
+        let dir = project("ws-reload-grant", Some(r#"{"servers":{"one":{}}}"#), None);
+        let registry = Registry::new();
+        let opened = registry
+            .open(&open(&dir), &DenyRoots::default())
+            .expect("open");
+        let before = registry.identity(&opened.name).expect("registered");
+        let other = dir.join("other");
+        std::fs::create_dir_all(&other).expect("mkdir");
+        let deny = DenyRoots::default().scoped(vec![other.to_string_lossy().into_owned()]);
+
+        let error = registry
+            .reload(&named(&opened.name), &deny)
+            .expect_err("reload outside the grant");
+        assert_eq!(error.code.as_str(), "grant_denied");
+        assert_eq!(registry.identity(&opened.name), Some(before));
     }
 
     #[test]

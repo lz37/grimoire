@@ -42,6 +42,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import z from '@deepseek-ai/schemastery'
 import { WebSocketServer } from 'ws'
 import { createArcanist } from '#src/arcanist/runtime'
+import type { GrantTable } from '#src/grant'
 import {
   describeError,
   parseTrustedKeys,
@@ -127,6 +128,16 @@ export interface Config {
   readonly search: SearchFanoutConfig
   /** Language-server behavior applied to `write` and `edit`. */
   readonly lsp: LspConfig
+  /**
+   * Node grants by Agent preset or id, plus the `default` entry.
+   *
+   * Every filesystem, search, and resource call resolves the calling Agent's
+   * roots from this table; an Agent with no entry (and no application-attached
+   * grant) is refused before its request reaches a node. Kept as validated data
+   * rather than a schema of node names, because node names are deployment
+   * aliases and roots are node-native paths.
+   */
+  readonly grants: GrantTable
 }
 
 /** Runtime configuration schema for the sigil plugin. */
@@ -180,6 +191,11 @@ export const Config: z<any, Config> = z.object({
       },
     )
     .default({}),
+  // Grants are deployment data keyed by Agent preset or id, not a fixed schema:
+  // node names are aliases and roots are target-native paths. `#src/grant`
+  // validates every entry before it authorizes anything, so an arbitrary value
+  // here can never widen access.
+  grants: z.any().default({}),
 })
 
 /**
@@ -207,6 +223,9 @@ export function apply(ctx: Context, config?: Config): void {
   }
   const formatOnWrite = config?.lsp.formatOnWrite ?? false
   const configHints = config?.lsp.configHints ?? true
+  // Validated when a call resolves, not here: a malformed entry fails that call
+  // closed instead of preventing the plugin from serving the rest.
+  const grants: GrantTable = config?.grants ?? {}
   const search: SearchFanoutConfig = {
     maxMachines: config?.search.maxMachines ?? 8,
     fraction: config?.search.fraction === undefined ? 0.5 : config.search.fraction,
@@ -345,6 +364,7 @@ export function apply(ctx: Context, config?: Config): void {
         registry,
         catalog,
         search,
+        grants,
         linkFor: (nodeId) => links.get(nodeId),
         hooks: arcanist.hooks,
       }),
@@ -364,6 +384,7 @@ export function apply(ctx: Context, config?: Config): void {
   const mutationDeps = {
     registry,
     linkFor,
+    grants,
     ctx,
     // The deployment decides whether mutations ask for formatting; the model never
     // does, so its tool arguments carry no such switch.
@@ -377,14 +398,14 @@ export function apply(ctx: Context, config?: Config): void {
     errorBoundary: toolErrors,
     maskedNames: MASKED_TOOL_NAMES,
     definitions: [
-      createReadTool({ registry, linkFor, ctx }),
+      createReadTool({ registry, linkFor, ctx, grants }),
       createWriteTool(mutationDeps),
       createEditTool(mutationDeps),
-      createLspTool({ registry, linkFor }),
-      createShellTool({ registry, linkFor }),
-      createGlobTool({ registry, linkFor, ctx }),
-      createGrepTool({ registry, linkFor, ctx }),
-      ...createJobTools({ registry, linkFor, cursors: jobCursors }),
+      createLspTool({ registry, linkFor, grants }),
+      createShellTool({ registry, linkFor, grants }),
+      createGlobTool({ registry, linkFor, ctx, grants }),
+      createGrepTool({ registry, linkFor, ctx, grants }),
+      ...createJobTools({ registry, linkFor, cursors: jobCursors, grants }),
     ],
     createBackground: (agent) => {
       const inject = agent.inject

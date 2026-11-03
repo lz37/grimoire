@@ -217,6 +217,7 @@ mod tests {
             params: serde_json::json!({}),
             agent: Some("agent-7f3".to_string()),
             session: Some("sess-2a1".to_string()),
+            grant_roots: None,
             deadline_ms: 5_000,
         })
     }
@@ -364,7 +365,7 @@ mod tests {
         let auth = sent(session.on_frame(challenge()));
         assert!(matches!(auth, WeavedToSigil::Auth(_)));
         assert_eq!(
-            session.on_frame(welcome(NODE_ID, "1")),
+            session.on_frame(welcome(NODE_ID, "2")),
             Action::Close {
                 code: CLOSE_VERSION_MISMATCH
             }

@@ -732,7 +732,7 @@ sequenceDiagram
 - weaved 遇到传输错误、异常断开或服务端关停（`4005`）时自动重连；backoff 从 1s 增至最多 30s，带 jitter，认证进入 ready 后重置。`4001` / `4002` / `4003` / `4006` / `4007` 是终止性关闭，退出进程；尤其 `4003` 不得重连抢回顶替者。任何 request 都不排队重放。
 - 关闭码：`4001` 未认证、`4002` 版本不兼容、`4003` 被顶替、`4004` 过载、`4005` 服务端关停、`4006` 帧非法、`4007` 名字冲突。
 - 断线：未完成 request 直接失败（`node_offline`），不排队重放；write/edit 自动重试一律不做。
-- 当前 `protocol_version` 为字符串 `"0"`，只在 hello 出现；路径 `/sigil` 精确匹配。
+- 当前 `protocol_version` 为字符串 `"1"`，只在 hello 出现；路径 `/sigil` 精确匹配。`"1"` 相对 `"0"` 只增加 `request.grant_roots`；`"0"` 节点在握手即 `4002` 拒绝，不允许静默忽略调用方的授权范围。
 
 ### 8.4 weaved RPC 方法（v0）
 
@@ -1115,6 +1115,15 @@ v0 的安全边界只做“机器身份”，不做人类在场验证。
 - **策略的覆盖面**：§4.0 的继承/替换/禁用策略只管理 dsh 内置工具，它既不是对任意第三方插件工具的 allowlist，也不是 deny 或拦截装置。Grimoire 不隐藏、不默认拒绝、不代理其它插件注册的工具；这些工具是否可用由用户与对应插件自己决定。因此上面“模型执行不落本机”的保证覆盖 Grimoire 管理的 dsh 内置工具，不覆盖第三方工具自带的本机执行能力。
 
 ## 13. 里程碑（建议）
+
+### 当前实现：Agent grant 与 fs/search 强制执行（2026-11-04）
+
+- 插件配置新增可选 `grants` 表：键可为 `default`、Agent preset 或 Agent id；值按 node 名给出 `roots`。未匹配 keyed entry 的 root Agent 只拿 `default`，没有 `default` 就没有 grant；subagent（`session.header.origin: subagent` 或 `delegationDepth`）通过 `parentSession` 与 `ctx.agents.get` 解析父 Agent，取自己的 entry（或继承父 grant）后与父 grant 收窄，不能扩宽；父不可解析时 fail closed。`res list` 只看到授权节点，直接访问未授权节点在 dsh 侧返回 `grant_denied`，不落到 weaved。
+- `Request` 增加 `grant_roots`，`protocol_version` 升为 `"1"`；dsh 发送当前 Agent 的节点 roots。插件拒绝相对路径和含 `..` 的 root；weaved 对 root 与目标做 canonical 化，先判 grant、再判配置的 `deny_roots`，越界即拒绝。路径类请求缺少 `grant_roots` 按空 grant 处理，不回退到节点默认策略。
+- fs 的 `read`/`write`/`edit`（含 `:img`）、`res search`、`shell` 的 workdir、`lsp.diagnostics` 的 file path、`job_output`/`job_kill`/`job_list`、MCP node 成员检查、Arcanist 的 workspace 根探测均使用 grant；`workspace.reload` 也携带 grant roots；`workspace.list`/`open`、`read res://node`、`read res://node/<name>/...`、`read res://ws/<node>` 与 `res://node` 集合只暴露已授权节点。`shell` 内的命令仍可越出 grant roots，process 授权门见下方“未实现”。
+- 新增 `grant_denied` 错误码；协议 TypeScript 生成物与共享 fixtures 已更新。既有 fixture 的 `protocol_version` 全部升为 `"1"`，旧 `"0"` 会被 weaved 拒绝。
+- 测试：Rust **576 项**、Node **606 项**（sigil 134 + 插件 472）全部通过；`cargo fmt`、`cargo clippy`、`pnpm check` 通过。本切片未新增真实 dsh 端到端；grant 本身由 dsh 侧执行，weaved 侧用 Rust 单元/集成测试覆盖。
+- 未实现：process grant、sandbox、非 fs 工具策略；这些仍按 step-3 后续里程碑处理。
 
 ### 当前实现补充：`read :img` 与多段 selector（2026-11-04）
 

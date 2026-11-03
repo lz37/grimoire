@@ -215,6 +215,18 @@ impl NodeBackend {
         )
     }
 
+    /// The path policy one request runs under: the configured deny roots, plus
+    /// the grant roots that request declared for the chosen node.
+    ///
+    /// A path-bearing request must declare its grants. An absent list is treated
+    /// as an empty grant — no root is allowed — so a missing field can never fall
+    /// back to the node's broader configured policy. An explicit empty list has
+    /// the same meaning.
+    fn policy(&self, request: &Request) -> DenyRoots {
+        let roots = request.grant_roots.as_deref().unwrap_or(&[]);
+        self.deny.scoped(roots.iter().cloned())
+    }
+
     /// Queue one written document for every language server that handles it.
     ///
     /// `ordered` is the mutation slot the caller still holds, which is what makes the
@@ -371,78 +383,93 @@ impl Backend for NodeBackend {
     fn execute(&self, request: &Request) -> Terminal {
         match request.method.as_str() {
             METHOD_NODE_PING => Terminal::Ok(serde_json::json!({})),
-            METHOD_FS_STAT => encode(decode::<FsStatParams>(request).and_then(|mut params| {
-                let explicit = params.workspace.clone();
-                params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
-                let mut result = fs::stat(&params, &self.deny)?;
-                result.workspace = associated(explicit, &self.workspaces, &result.path);
-                Ok(result)
-            })),
-            METHOD_FS_READ => encode(decode::<FsReadParams>(request).and_then(|mut params| {
-                let explicit = params.workspace.clone();
-                params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
-                let mut result = fs::read(&params, &self.deny)?;
-                result.workspace = associated(explicit, &self.workspaces, &result.path);
-                Ok(result)
-            })),
+            METHOD_FS_STAT => {
+                let policy = self.policy(request);
+                encode(decode::<FsStatParams>(request).and_then(|mut params| {
+                    let explicit = params.workspace.clone();
+                    params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
+                    let mut result = fs::stat(&params, &policy)?;
+                    result.workspace = associated(explicit, &self.workspaces, &result.path);
+                    Ok(result)
+                }))
+            }
+            METHOD_FS_READ => {
+                let policy = self.policy(request);
+                encode(decode::<FsReadParams>(request).and_then(|mut params| {
+                    let explicit = params.workspace.clone();
+                    params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
+                    let mut result = fs::read(&params, &policy)?;
+                    result.workspace = associated(explicit, &self.workspaces, &result.path);
+                    Ok(result)
+                }))
+            }
             // A write, its language-server sync and its formatter pass are one
             // critical section: the version queued for the server is the version
             // whose bytes this call put on disk, and no later write can slip between
             // them. Neither a receipt nor a formatting outcome can fail a mutation
             // that already landed.
-            METHOD_FS_WRITE => encode(decode::<FsWriteParams>(request).and_then(|mut params| {
-                let explicit = params.workspace.clone();
-                params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
-                let wants_format = params.format == Some(true);
-                let budget = Duration::from_millis(request.deadline_ms);
-                let ordered = fs::mutate::exclusive();
-                let mut result = fs::mutate::write_ordered(&params, &self.deny, &ordered)?;
-                result.workspace = associated(explicit, &self.workspaces, &result.path);
-                let settled = self.settle(
-                    result.workspace.as_deref(),
-                    &result.path,
-                    &result.after,
-                    wants_format,
-                    budget,
-                    &ordered,
-                );
-                if let Some(version) = settled.version {
-                    result.version = version;
-                }
-                result.after = settled.text;
-                result.lsp = settled.receipts;
-                result.format = settled.format;
-                Ok(result)
-            })),
-            METHOD_FS_EDIT => encode(decode::<FsEditParams>(request).and_then(|mut params| {
-                let explicit = params.workspace.clone();
-                params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
-                let wants_format = params.format == Some(true);
-                let budget = Duration::from_millis(request.deadline_ms);
-                let ordered = fs::mutate::exclusive();
-                let mut result = fs::mutate::edit_ordered(&params, &self.deny, &ordered)?;
-                result.workspace = associated(explicit, &self.workspaces, &result.path);
-                let settled = self.settle(
-                    result.workspace.as_deref(),
-                    &result.path,
-                    &result.after,
-                    wants_format,
-                    budget,
-                    &ordered,
-                );
-                if let Some(version) = settled.version {
-                    result.version = version;
-                }
-                result.after = settled.text;
-                result.lsp = settled.receipts;
-                result.format = settled.format;
-                Ok(result)
-            })),
-            METHOD_WORKSPACE_OPEN => encode(
-                decode::<WorkspaceOpenParams>(request)
-                    .and_then(|params| self.workspaces.open(&params, &self.deny))
-                    .map(|info| self.decorate(info)),
-            ),
+            METHOD_FS_WRITE => {
+                let policy = self.policy(request);
+                encode(decode::<FsWriteParams>(request).and_then(|mut params| {
+                    let explicit = params.workspace.clone();
+                    params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
+                    let wants_format = params.format == Some(true);
+                    let budget = Duration::from_millis(request.deadline_ms);
+                    let ordered = fs::mutate::exclusive();
+                    let mut result = fs::mutate::write_ordered(&params, &policy, &ordered)?;
+                    result.workspace = associated(explicit, &self.workspaces, &result.path);
+                    let settled = self.settle(
+                        result.workspace.as_deref(),
+                        &result.path,
+                        &result.after,
+                        wants_format,
+                        budget,
+                        &ordered,
+                    );
+                    if let Some(version) = settled.version {
+                        result.version = version;
+                    }
+                    result.after = settled.text;
+                    result.lsp = settled.receipts;
+                    result.format = settled.format;
+                    Ok(result)
+                }))
+            }
+            METHOD_FS_EDIT => {
+                let policy = self.policy(request);
+                encode(decode::<FsEditParams>(request).and_then(|mut params| {
+                    let explicit = params.workspace.clone();
+                    params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
+                    let wants_format = params.format == Some(true);
+                    let budget = Duration::from_millis(request.deadline_ms);
+                    let ordered = fs::mutate::exclusive();
+                    let mut result = fs::mutate::edit_ordered(&params, &policy, &ordered)?;
+                    result.workspace = associated(explicit, &self.workspaces, &result.path);
+                    let settled = self.settle(
+                        result.workspace.as_deref(),
+                        &result.path,
+                        &result.after,
+                        wants_format,
+                        budget,
+                        &ordered,
+                    );
+                    if let Some(version) = settled.version {
+                        result.version = version;
+                    }
+                    result.after = settled.text;
+                    result.lsp = settled.receipts;
+                    result.format = settled.format;
+                    Ok(result)
+                }))
+            }
+            METHOD_WORKSPACE_OPEN => {
+                let policy = self.policy(request);
+                encode(
+                    decode::<WorkspaceOpenParams>(request)
+                        .and_then(|params| self.workspaces.open(&params, &policy))
+                        .map(|info| self.decorate(info)),
+                )
+            }
             // A closed or reloaded workspace loses the servers the old
             // configuration started; the next matching operation starts one again.
             METHOD_WORKSPACE_CLOSE => {
@@ -457,8 +484,9 @@ impl Backend for NodeBackend {
                 }))
             }
             METHOD_WORKSPACE_RELOAD => {
+                let policy = self.policy(request);
                 encode(decode::<WorkspaceNameParams>(request).and_then(|params| {
-                    let reloaded = self.workspaces.reload(&params, &self.deny)?;
+                    let reloaded = self.workspaces.reload(&params, &policy)?;
                     self.lsp.stop_workspace(&params.name);
                     // A reload is a new generation: the processes started from the
                     // configuration it replaced belong to the previous one.
@@ -487,43 +515,50 @@ impl Backend for NodeBackend {
 
     fn stream(&self, task: StreamTask) -> Option<BoxFuture<'static, Terminal>> {
         match task.request.method.as_str() {
-            METHOD_SHELL_RUN => Some(shell::run(
-                task,
-                Arc::clone(&self.shells),
-                Arc::clone(&self.deny),
-                Arc::clone(&self.workspaces),
-            )),
+            METHOD_SHELL_RUN => {
+                let policy = Arc::new(self.policy(&task.request));
+                Some(shell::run(
+                    task,
+                    Arc::clone(&self.shells),
+                    policy,
+                    Arc::clone(&self.workspaces),
+                ))
+            }
             // A search streams no events but needs the stop latch and the relative
             // deadline: a tree walk cannot be interrupted from `execute`, which has
             // no way to ask whether the request still matters.
-            METHOD_SEARCH_GLOB => Some(search::glob(
-                task,
-                Arc::clone(&self.deny),
-                Arc::clone(&self.workspaces),
-            )),
-            METHOD_SEARCH_GREP => Some(search::grep(
-                task,
-                Arc::clone(&self.deny),
-                Arc::clone(&self.workspaces),
-            )),
+            METHOD_SEARCH_GLOB => {
+                let policy = Arc::new(self.policy(&task.request));
+                Some(search::glob(task, policy, Arc::clone(&self.workspaces)))
+            }
+            METHOD_SEARCH_GREP => {
+                let policy = Arc::new(self.policy(&task.request));
+                Some(search::grep(task, policy, Arc::clone(&self.workspaces)))
+            }
             // Diagnostics stream no events but need the stop latch and the relative
             // deadline: `wait_ms` bounds one server's wait inside a call whose
             // overall budget and cancellation are the request's own.
-            METHOD_LSP_DIAGNOSTICS => Some(lsp::diagnostics(
-                task,
-                Arc::clone(&self.workspaces),
-                Arc::clone(&self.lsp),
-                Arc::clone(&self.deny),
-            )),
+            METHOD_LSP_DIAGNOSTICS => {
+                let policy = Arc::new(self.policy(&task.request));
+                Some(lsp::diagnostics(
+                    task,
+                    Arc::clone(&self.workspaces),
+                    Arc::clone(&self.lsp),
+                    policy,
+                ))
+            }
             // A background job is spawned and registered inside this short future;
             // its output is not part of this request, so no events are sent.
-            METHOD_SHELL_START => Some(shell::start_job(
-                task,
-                Arc::clone(&self.shells),
-                Arc::clone(&self.deny),
-                Arc::clone(&self.workspaces),
-                Arc::clone(&self.jobs),
-            )),
+            METHOD_SHELL_START => {
+                let policy = Arc::new(self.policy(&task.request));
+                Some(shell::start_job(
+                    task,
+                    Arc::clone(&self.shells),
+                    policy,
+                    Arc::clone(&self.workspaces),
+                    Arc::clone(&self.jobs),
+                ))
+            }
             // Output is a read with an optional wait: no events, but the stop latch
             // and the relative deadline both apply.
             METHOD_JOB_OUTPUT => Some(job::output(task, Arc::clone(&self.jobs))),
@@ -563,11 +598,10 @@ impl Backend for NodeBackend {
             )),
             // The image bytes are the events, so this request owns its stream, its
             // stop latch and its deadline.
-            METHOD_FS_IMAGE => Some(fs::image::image(
-                task,
-                Arc::clone(&self.deny),
-                Arc::clone(&self.workspaces),
-            )),
+            METHOD_FS_IMAGE => {
+                let policy = Arc::new(self.policy(&task.request));
+                Some(fs::image::image(task, policy, Arc::clone(&self.workspaces)))
+            }
             _ => None,
         }
     }
@@ -806,6 +840,7 @@ mod tests {
             params,
             agent: None,
             session: None,
+            grant_roots: Some(vec![std::env::temp_dir().to_string_lossy().into_owned()]),
             deadline_ms,
         }
     }
@@ -895,6 +930,97 @@ mod tests {
         let read: FsReadResult = serde_json::from_value(value).expect("read result shape");
         assert_eq!(read.lines.len(), 2);
         assert_eq!(read.total_lines, 3);
+    }
+
+    #[test]
+    fn a_request_scopes_fs_to_its_grant_roots() {
+        let dir = temp_dir("exec-grant");
+        let allowed = dir.join("allowed");
+        std::fs::create_dir_all(&allowed).expect("mkdir");
+        let inside = allowed.join("a.ts");
+        std::fs::write(&inside, "one\n").expect("write");
+        let outside = dir.join("b.ts");
+        std::fs::write(&outside, "two\n").expect("write");
+        let backend = NodeBackend::new(DenyRoots::default(), Arc::new(Shells::detect()));
+
+        let mut scoped = request(
+            "1",
+            METHOD_FS_STAT,
+            serde_json::json!({ "path": inside.to_string_lossy() }),
+            5_000,
+        );
+        scoped.grant_roots = Some(vec![allowed.to_string_lossy().into_owned()]);
+        assert!(matches!(backend.execute(&scoped), Terminal::Ok(_)));
+
+        scoped.id = "2".to_string();
+        scoped.params = serde_json::json!({ "path": outside.to_string_lossy() });
+        let Terminal::Err(error) = backend.execute(&scoped) else {
+            panic!("a path outside every grant root must fail");
+        };
+        assert_eq!(error.code.as_str(), "grant_denied");
+        assert_eq!(error.reason(), Some("grant_root"));
+
+        // A path-bearing request that forgets its grants is confined to nothing;
+        // it must not fall back to the node's configured policy.
+        let mut missing = request(
+            "3",
+            METHOD_FS_STAT,
+            serde_json::json!({ "path": outside.to_string_lossy() }),
+            5_000,
+        );
+        missing.grant_roots = None;
+        let Terminal::Err(error) = backend.execute(&missing) else {
+            panic!("an omitted grant list must deny every target");
+        };
+        assert_eq!(error.code.as_str(), "grant_denied");
+
+        // An explicitly empty list grants nothing, even for a path the previous
+        // request was allowed to see.
+        let mut empty = request(
+            "4",
+            METHOD_FS_STAT,
+            serde_json::json!({ "path": inside.to_string_lossy() }),
+            5_000,
+        );
+        empty.grant_roots = Some(Vec::new());
+        let Terminal::Err(error) = backend.execute(&empty) else {
+            panic!("an empty grant list must deny every target");
+        };
+        assert_eq!(error.code.as_str(), "grant_denied");
+    }
+
+    #[test]
+    fn a_request_scopes_workspace_registration_to_its_grant_roots() {
+        let dir = temp_dir("exec-grant-workspace");
+        let allowed = dir.join("allowed");
+        std::fs::create_dir_all(&allowed).expect("mkdir allowed");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&outside).expect("mkdir outside");
+        let backend = NodeBackend::new(DenyRoots::default(), Arc::new(Shells::detect()));
+
+        let mut open = request(
+            "1",
+            METHOD_WORKSPACE_OPEN,
+            serde_json::json!({ "name": "proj", "path": outside.to_string_lossy() }),
+            5_000,
+        );
+        open.grant_roots = Some(vec![allowed.to_string_lossy().into_owned()]);
+        let Terminal::Err(error) = backend.execute(&open) else {
+            panic!("a root outside every grant must not open");
+        };
+        assert_eq!(error.code.as_str(), "grant_denied");
+        assert!(
+            backend.workspaces.list().workspaces.is_empty(),
+            "a refused open must not register the workspace"
+        );
+
+        open.params = serde_json::json!({ "name": "proj", "path": allowed.to_string_lossy() });
+        let Terminal::Ok(value) = backend.execute(&open) else {
+            panic!("a granted root must open");
+        };
+        let info: WorkspaceInfo = serde_json::from_value(value).expect("workspace shape");
+        assert_eq!(info.name, "proj");
+        assert_eq!(backend.workspaces.list().workspaces.len(), 1);
     }
 
     #[test]

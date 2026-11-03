@@ -534,6 +534,7 @@ mod tests {
             params,
             agent: Some("agent-7f3".to_string()),
             session: Some("sess-2a1".to_string()),
+            grant_roots: Some(vec![std::env::temp_dir().to_string_lossy().into_owned()]),
             deadline_ms,
         }
     }

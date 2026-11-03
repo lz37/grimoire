@@ -46,6 +46,7 @@ import {
   isWorkspaceName,
 } from 'sigil'
 import { parseFsSearchPath } from '#src/tools/fs/path'
+import { grantRootsFor } from '#src/grant'
 import { resolveRemoteNode, type RemoteFsDeps } from '#src/tools/remote'
 import { validateGlobResult, validateGrepResult } from '#src/tools/search/wire'
 export { REASON_INVALID_RESULT } from '#src/tools/search/wire'
@@ -521,6 +522,7 @@ export function createGlobTool(deps: SearchToolDeps): ToolDefinition {
     async execute(args: GlobArguments, exec): Promise<GlobValue> {
       const plan = planSearch('glob', args)
       const node = resolveRemoteNode(deps, plan.node)
+      const grantRoots = grantRootsFor(exec.agent, deps.grants, node.name)
       const params: SearchGlobParams = {
         path: plan.path,
         pattern: args.pattern,
@@ -532,6 +534,7 @@ export function createGlobTool(deps: SearchToolDeps): ToolDefinition {
         answer = await node.link.request(METHOD_SEARCH_GLOB, params, {
           deadlineMs: SEARCH_DEADLINE_MS,
           signal: exec.signal,
+          grantRoots,
           ...(exec.agent === undefined ? {} : { agent: String(exec.agent.id) }),
         })
       } catch (error) {
@@ -682,6 +685,7 @@ export function createGrepTool(deps: SearchToolDeps): ToolDefinition {
         failSearch('bad_frame', 'include must be a non-empty glob when given')
       }
       const node = resolveRemoteNode(deps, plan.node)
+      const grantRoots = grantRootsFor(exec.agent, deps.grants, node.name)
       const params: SearchGrepParams = {
         path: plan.path,
         pattern: args.pattern,
@@ -695,6 +699,7 @@ export function createGrepTool(deps: SearchToolDeps): ToolDefinition {
         answer = await node.link.request(METHOD_SEARCH_GREP, params, {
           deadlineMs: SEARCH_DEADLINE_MS,
           signal: exec.signal,
+          grantRoots,
           ...(exec.agent === undefined ? {} : { agent: String(exec.agent.id) }),
         })
       } catch (error) {

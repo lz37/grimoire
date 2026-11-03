@@ -42,6 +42,7 @@ import { FsVersion, type FsWriteIntent } from '@deepseek-ai/dsh-fs'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import { fail } from '#src/errors'
+import { grantRootsFor } from '#src/grant'
 import { isSigilError, METHOD_FS_WRITE, type FsWriteParams, type Precondition } from 'sigil'
 import { writeFailure } from '#src/tools/fs/errors'
 import { parseFsPath } from '#src/tools/fs/path'
@@ -262,6 +263,9 @@ export function createWriteTool(deps: RemoteMutationDeps): ToolDefinition {
       const parsed = parseFsPath(args.file_path)
       if (!parsed.ok) fail('path_invalid', `write ${parsed.detail}`)
       const node = resolveRemoteNode(deps, parsed.target.node)
+      // Authorization precedes the intent waterfall and the frame: an ungranted
+      // Agent is refused here, with its structured `data` intact.
+      const grantRoots = grantRootsFor(exec.agent, deps.grants, node.name)
       const target = remoteTarget(node, parsed.target)
       const intent = await deps.ctx.waterfall('fs/write-intent', target, exec, () => undefined)
       const params: FsWriteParams = {
@@ -278,6 +282,7 @@ export function createWriteTool(deps: RemoteMutationDeps): ToolDefinition {
         answer = await node.link.request(METHOD_FS_WRITE, params, {
           deadlineMs: WRITE_DEADLINE_MS,
           signal: exec.signal,
+          grantRoots,
           ...(exec.agent === undefined ? {} : { agent: String(exec.agent.id) }),
         })
       } catch (error) {
@@ -305,6 +310,9 @@ export function createWriteTool(deps: RemoteMutationDeps): ToolDefinition {
         link: node.link,
         workspace: parsed.target.workspace ?? outcome.workspace,
         resultPath: outcome.path,
+        // The mutation was authorized against exactly these roots; a hint probe
+        // reuses them instead of resolving the agent's grant a second time.
+        grantRoots,
       })
       // A receipt means the node already handed this exact version to a server,
       // so the diagnostics for what was just written can be fetched without
@@ -316,6 +324,7 @@ export function createWriteTool(deps: RemoteMutationDeps): ToolDefinition {
         node: node.name,
         filePath: target.displayPath,
         ...(parsed.target.workspace === undefined ? {} : { workspace: parsed.target.workspace }),
+        grantRoots,
         requestPath: parsed.target.path,
         resultPath: outcome.path,
         ...(outcome.workspace === undefined ? {} : { associated: outcome.workspace }),

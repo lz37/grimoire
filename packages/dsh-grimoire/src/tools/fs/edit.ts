@@ -36,6 +36,7 @@ import { FsVersion } from '@deepseek-ai/dsh-fs'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import { fail } from '#src/errors'
+import { grantRootsFor } from '#src/grant'
 import { isSigilError, METHOD_FS_EDIT, type FsEditParams } from 'sigil'
 import { editFailure } from '#src/tools/fs/errors'
 import { parseFsPath } from '#src/tools/fs/path'
@@ -240,6 +241,9 @@ export function createEditTool(deps: RemoteMutationDeps): ToolDefinition {
       const parsed = parseFsPath(args.file_path)
       if (!parsed.ok) fail('path_invalid', `edit ${parsed.detail}`)
       const node = resolveRemoteNode(deps, parsed.target.node)
+      // Authorization precedes the intent waterfall: an ungranted Agent gets no
+      // policy answer and no frame, and the denial keeps its structured `data`.
+      const grantRoots = grantRootsFor(exec.agent, deps.grants, node.name)
       const target = remoteTarget(node, parsed.target)
       const guard = await deps.ctx.waterfall('fs/edit-intent', target, exec, () => undefined)
       const params: FsEditParams = {
@@ -258,6 +262,7 @@ export function createEditTool(deps: RemoteMutationDeps): ToolDefinition {
         answer = await node.link.request(METHOD_FS_EDIT, params, {
           deadlineMs: EDIT_DEADLINE_MS,
           signal: exec.signal,
+          grantRoots,
           ...(exec.agent === undefined ? {} : { agent: String(exec.agent.id) }),
         })
       } catch (error) {
@@ -283,6 +288,9 @@ export function createEditTool(deps: RemoteMutationDeps): ToolDefinition {
         link: node.link,
         workspace: parsed.target.workspace ?? outcome.workspace,
         resultPath: outcome.path,
+        // The mutation was authorized against exactly these roots; a hint probe
+        // reuses them instead of resolving the agent's grant a second time.
+        grantRoots,
       })
       // Same receipt contract as `write`: when the node queued this exact
       // document version for a server and named the workspace, ask that server
@@ -293,6 +301,7 @@ export function createEditTool(deps: RemoteMutationDeps): ToolDefinition {
         node: node.name,
         filePath: target.displayPath,
         ...(parsed.target.workspace === undefined ? {} : { workspace: parsed.target.workspace }),
+        grantRoots,
         requestPath: parsed.target.path,
         resultPath: outcome.path,
         ...(outcome.workspace === undefined ? {} : { associated: outcome.workspace }),

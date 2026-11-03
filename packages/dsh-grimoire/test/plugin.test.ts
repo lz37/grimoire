@@ -120,9 +120,18 @@ async function servePlugin(config: Config): Promise<PluginHost> {
   return host
 }
 
+/** The broad per-test grant the socket scenarios need to address their nodes. */
+function broadGrants(trusted: Config['trusted']): Config['grants'] {
+  return {
+    default: {
+      nodes: trusted.map((entry) => ({ name: entry.name, roots: ['/'] })),
+    },
+  }
+}
+
 /** Start the plugin with one trust list, validated the way the loader would. */
 async function serveTrusted(trusted: Config['trusted']): Promise<PluginHost> {
-  return servePlugin(Config({ trusted }))
+  return servePlugin(Config({ trusted, grants: broadGrants(trusted) }))
 }
 
 /** A stub context that only records what the plugin registers on it. */
@@ -197,6 +206,7 @@ describe('plugin configuration', () => {
       // configuration hints start on, because a workspace with no servers is
       // otherwise silent about why `lsp` finds nothing.
       lsp: { formatOnWrite: false, configHints: true },
+      grants: {},
     })
   })
 

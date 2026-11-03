@@ -9,15 +9,18 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { connectFakeNode, keypair, type FakeNode, type KeyMaterial } from 'sigil/testing'
-import { startPlugin, type PluginHost } from '../../support/plugin.js'
+import { startPlugin, type PluginHost, type PluginHostOptions } from '../../support/plugin.js'
 
 const hosts: PluginHost[] = []
 const nodes: FakeNode[] = []
 const EXEC = { signal: new AbortController().signal } as unknown as ToolRunContext
 
 /** One started plugin and the `res` tool an agent scope resolves. */
-async function serve(key: KeyMaterial): Promise<{ host: PluginHost; tool: ToolDefinition }> {
-  const host = await startPlugin({ trusted: [{ name: 'alpha', key: key.publicKey }] })
+async function serve(
+  key: KeyMaterial,
+  grants?: PluginHostOptions['grants'],
+): Promise<{ host: PluginHost; tool: ToolDefinition }> {
+  const host = await startPlugin({ trusted: [{ name: 'alpha', key: key.publicKey }], grants })
   hosts.push(host)
   const agent = host.createAgent('agent-1')
   const tool = host.tool(agent.id, 'res')
@@ -105,5 +108,33 @@ describe('node description projection', () => {
     expect(summary).toBe(`${'x'.repeat(250)}${'é'.repeat(3)}`)
     expect(Buffer.byteLength(summary, 'utf8')).toBe(256)
     expect(summary).not.toContain('\uFFFD')
+  })
+
+  it('lists and describes only nodes the caller was granted', async () => {
+    const key = keypair()
+    const { host, tool } = await serve(key, {})
+    const node = await connect(host, key, 'alpha node')
+
+    // The registry is local, but it is not the caller's to enumerate: without a
+    // grant the listing is empty.
+    const all = (await tool.execute({ action: 'list', path: 'res://node' }, EXEC)) as {
+      nodes: NodeRow[]
+    }
+    expect(all.nodes).toEqual([])
+
+    // One node's metadata and status are refused before the node is addressed.
+    await expect(
+      tool.execute({ action: 'list', path: 'res://node/alpha/meta' }, EXEC),
+    ).rejects.toMatchObject({
+      code: 'grant_denied',
+      data: { node: 'alpha', reason: 'no_grant' },
+    })
+    await expect(
+      tool.execute({ action: 'status', path: 'res://node/alpha/status' }, EXEC),
+    ).rejects.toMatchObject({
+      code: 'grant_denied',
+      data: { node: 'alpha', reason: 'no_grant' },
+    })
+    expect(node.requests).toEqual([])
   })
 })

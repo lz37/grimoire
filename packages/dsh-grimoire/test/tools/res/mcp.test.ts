@@ -13,7 +13,7 @@ import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import type { ErrorCode, Request, WeavedToSigil } from 'sigil'
 import { connectFakeNode, keypair, type FakeNode } from 'sigil/testing'
-import { startPlugin, type PluginHost } from '../../support/plugin.js'
+import { startPlugin, type PluginHost, type PluginHostOptions } from '../../support/plugin.js'
 
 const keys = keypair()
 const alphaKeys = keypair()
@@ -39,8 +39,11 @@ const FULL_TOOL = {
 }
 
 /** Start one plugin and return the one `res` tool agent-1 resolves. */
-async function serve(trusted = TRUSTED): Promise<{ host: PluginHost; tool: ToolDefinition }> {
-  const host = await startPlugin({ trusted })
+async function serve(
+  trusted = TRUSTED,
+  grants?: PluginHostOptions['grants'],
+): Promise<{ host: PluginHost; tool: ToolDefinition }> {
+  const host = await startPlugin({ trusted, grants })
   hosts.push(host)
   const agent = host.createAgent('agent-1')
   const tool = host.tool(agent.id, 'res')
@@ -461,5 +464,28 @@ describe('MCP failures and routing boundaries', () => {
     ).rejects.toMatchObject({ code: 'node_unknown' })
     expect(alpha.requests).toHaveLength(1)
     expect(beta.requests).toHaveLength(1)
+  })
+
+  it('refuses mcp actions and call on an ungranted node before any frame', async () => {
+    const { host, tool } = await serve(TRUSTED, {})
+    const node = serveNode(host, (request) => ok(request, { content: [], servers: [] }))
+    await node.welcome
+
+    // Name-addressed actions need no path roots, but they still need the node in
+    // the caller's grant; nothing reaches the node when it is not.
+    const actions = [
+      { action: 'mcp.start', ws: 'res://ws/alpha/proj' },
+      { action: 'mcp.stop', ws: 'res://ws/alpha/proj' },
+      { action: 'mcp.restart', ws: 'res://ws/alpha/proj' },
+      { action: 'mcp.list', ws: 'res://ws/alpha/proj' },
+      { action: 'call', path: 'res://mcp/alpha/proj/docs/read%20file' },
+    ]
+    for (const args of actions) {
+      await expect(tool.execute(args, EXEC)).rejects.toMatchObject({
+        code: 'grant_denied',
+        data: { node: 'alpha', reason: 'no_grant' },
+      })
+    }
+    expect(node.requests).toEqual([])
   })
 })

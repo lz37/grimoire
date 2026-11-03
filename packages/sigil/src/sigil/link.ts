@@ -122,6 +122,13 @@ export interface LinkRequestOptions {
   readonly agent?: string
   /** Audit label: which session issued the call. Never changes node behavior. */
   readonly session?: string
+  /**
+   * Grant roots this call is confined to, resolved by the node. Omitted leaves
+   * the node's configured policy alone; a present list, including an explicit
+   * empty one, confines the call to exactly those roots — so `[]` denies every
+   * target. dsh sends the agent's roots on every `fs.*`/`search.*` call.
+   */
+  readonly grantRoots?: readonly string[]
 }
 
 /** Read one WebSocket payload as UTF-8 text. */
@@ -197,7 +204,7 @@ export class SigilLink {
     params: unknown,
     options: LinkRequestOptions,
   ): Promise<Result> {
-    const { deadlineMs, signal, onEvent, agent, session } = options
+    const { deadlineMs, signal, onEvent, agent, session, grantRoots } = options
     if (this.#phase !== 'ready' || this.#nodeId === undefined) {
       throw new SigilError('node_offline', 'the node link is not established')
     }
@@ -233,6 +240,7 @@ export class SigilLink {
         deadline_ms: deadlineMs,
         ...(agent === undefined ? {} : { agent }),
         ...(session === undefined ? {} : { session }),
+        ...(grantRoots === undefined ? {} : { grant_roots: [...grantRoots] }),
       })
     } catch (error) {
       // The socket refused the frame, so no answer can arrive: fail this and

@@ -1,7 +1,12 @@
 //! Protocol constants: version, endpoint path, heartbeat budget and close codes.
 
 /// Wire protocol version carried by `hello`/`welcome` and signed during auth.
-pub const PROTOCOL_VERSION: &str = "0";
+///
+/// Version `1` adds `request.grant_roots` confinement. Path-bearing methods
+/// treat an omitted list as an empty grant, so no request can fall back to the
+/// node's broader policy. A node that still speaks `0` is refused at the
+/// handshake rather than allowed to ignore a grant the caller declared.
+pub const PROTOCOL_VERSION: &str = "1";
 
 /// Exact WebSocket path served by the dsh plugin.
 pub const SIGIL_WS_PATH: &str = "/sigil";
@@ -84,15 +89,16 @@ mod tests {
 
     #[test]
     fn only_the_current_version_is_compatible() {
-        assert!(is_compatible_version("0"));
-        assert!(!is_compatible_version("1"));
+        assert!(is_compatible_version("1"));
+        assert!(!is_compatible_version("0"));
+        assert!(!is_compatible_version("2"));
         assert!(!is_compatible_version(""));
     }
 
     #[test]
     fn endpoint_and_heartbeat_are_frozen() {
         assert_eq!(SIGIL_WS_PATH, "/sigil");
-        assert_eq!(PROTOCOL_VERSION, "0");
+        assert_eq!(PROTOCOL_VERSION, "1");
         assert_eq!(HEARTBEAT_PING_INTERVAL_MS, 20_000);
         assert_eq!(HEARTBEAT_PONG_TIMEOUT_MS, 45_000);
         const { assert!(HEARTBEAT_PONG_TIMEOUT_MS > HEARTBEAT_PING_INTERVAL_MS) }

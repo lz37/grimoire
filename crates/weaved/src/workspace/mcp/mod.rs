@@ -342,6 +342,7 @@ mod tests {
             params,
             agent: None,
             session: None,
+            grant_roots: None,
             deadline_ms,
         }
     }
