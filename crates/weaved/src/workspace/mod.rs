@@ -5,10 +5,11 @@
 //! configuration lists. Opening one reads two files and starts nothing: every
 //! service is reported `stopped`, and no `command`, `args` or `url` becomes a
 //! process. A language server is started by the first operation that needs one,
-//! never by opening, and its live status is layered on top of this registry's
-//! record by whoever owns that lifecycle; each format lives in its own module —
-//! `lsp/` and `mcp.rs` — and this module owns only the registry, the name and
-//! root rules, and the file-reading helper they share.
+//! an MCP server only by `mcp.start`, and neither by opening; their live statuses
+//! are layered on top of this registry's record by whoever owns that lifecycle.
+//! Each format lives in its own module — `lsp/` and `mcp/` — and this module owns
+//! only the registry, the name and root rules, and the file-reading helper they
+//! share.
 //!
 //! State is memory-only and lives as long as the process. A link that drops and
 //! comes back finds the same registry; a restarted weaved starts empty, so a
@@ -28,7 +29,7 @@
 //!   keep the semantics they already had, and `deny_roots` still applies.
 
 pub mod lsp;
-mod mcp;
+pub mod mcp;
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -46,6 +47,7 @@ use crate::fs::ensure_allowed;
 use crate::fs::path::{self, DenyRoots};
 
 pub use self::lsp::{LspRuntime, LspServer};
+pub use self::mcp::{McpRuntime, McpServer, McpWorkspace};
 
 /// `data.reason` for a configuration file whose shape this node cannot list.
 pub const REASON_CONFIG_INVALID: &str = "config_invalid";
@@ -55,6 +57,19 @@ pub const REASON_CONFIG_UNREADABLE: &str = "config_unreadable";
 
 /// `data.reason` for a workspace-relative path that climbs out with `..`.
 pub const REASON_ESCAPES_WORKSPACE: &str = "escapes_workspace";
+
+/// One workspace record and the identity of the registration it describes.
+///
+/// A close and a reopen of the same name, and a reload, all produce a new
+/// identity. That is what lets a service runtime end exactly the servers it
+/// started and never a newer registration's: the name is not the identity.
+#[derive(Debug, Clone)]
+pub struct Registration {
+    /// Identity of this registration, distinct from a later one under the name.
+    pub id: u64,
+    /// The workspace as the registry describes it.
+    pub info: WorkspaceInfo,
+}
 
 /// Every workspace this process knows, keyed by name.
 ///
@@ -77,7 +92,7 @@ struct Workspace {
     /// Configured servers, with everything needed to start the one this slice
     /// runs. Their wire status is `stopped` here: this registry starts nothing.
     lsp: Vec<LspServer>,
-    mcp: Vec<WorkspaceService>,
+    mcp: Vec<McpServer>,
 }
 
 impl Workspace {
@@ -91,7 +106,7 @@ impl Workspace {
             path: self.display.clone(),
             status: WorkspaceStatus::Stopped,
             lsp: self.lsp.iter().map(LspServer::service).collect(),
-            mcp: self.mcp.clone(),
+            mcp: self.mcp.iter().map(McpServer::service).collect(),
         }
     }
 }
@@ -146,23 +161,31 @@ impl Registry {
 
     /// Forget `params.name`. Its files stay reachable by absolute path; only the
     /// name stops resolving.
-    pub fn close(&self, params: &WorkspaceNameParams) -> Result<WorkspaceInfo, ProtocolError> {
+    ///
+    /// The answer carries the identity of the registration that stopped, so the
+    /// services it started can be ended without ending a newer registration's.
+    pub fn close(&self, params: &WorkspaceNameParams) -> Result<Registration, ProtocolError> {
         let mut guard = self.write();
         let Some(workspace) = guard.remove(&params.name) else {
             return Err(unknown(&params.name, &guard));
         };
-        Ok(workspace.info(&params.name))
+        Ok(Registration {
+            info: workspace.info(&params.name),
+            id: workspace.registration,
+        })
     }
 
     /// Re-read the configuration of an existing workspace.
     ///
     /// The new configuration is parsed in full before the registry is touched, so
-    /// a reload that fails leaves the previous service list exactly as it was.
+    /// a reload that fails leaves the previous service list exactly as it was and
+    /// changes no identity. A reload that takes effect is a new registration: the
+    /// processes started from the configuration it replaced are not this one's.
     pub fn reload(
         &self,
         params: &WorkspaceNameParams,
         deny: &DenyRoots,
-    ) -> Result<WorkspaceInfo, ProtocolError> {
+    ) -> Result<Registration, ProtocolError> {
         let (root, registration) = {
             let guard = self.read();
             let workspace = guard
@@ -185,7 +208,14 @@ impl Registry {
         }
         workspace.lsp = services.lsp;
         workspace.mcp = services.mcp;
-        Ok(workspace.info(&params.name))
+        // A reload is a new generation: the processes started from the previous
+        // configuration belong to an identity that no longer describes the
+        // workspace, so a later stop of the old one cannot end the new one's.
+        workspace.registration = self.next_registration.fetch_add(1, Ordering::Relaxed);
+        Ok(Registration {
+            info: workspace.info(&params.name),
+            id: workspace.registration,
+        })
     }
 
     /// One workspace as it is right now.
@@ -226,6 +256,29 @@ impl Registry {
         let guard = self.read();
         let workspace = guard.get(name).ok_or_else(|| unknown(name, &guard))?;
         Ok(workspace.path.clone())
+    }
+
+    /// The MCP servers one workspace configures, with the identity of the
+    /// registration they belong to and the root every child is started in.
+    pub fn mcp(&self, name: &str) -> Result<McpWorkspace, ProtocolError> {
+        let guard = self.read();
+        let workspace = guard.get(name).ok_or_else(|| unknown(name, &guard))?;
+        Ok(McpWorkspace {
+            name: name.to_string(),
+            registration: workspace.registration,
+            root: workspace.path.clone(),
+            servers: workspace.mcp.clone(),
+        })
+    }
+
+    /// The identity of one workspace's current registration.
+    ///
+    /// A live service state is only this registration's, so a status overlay asks
+    /// which generation the record it is describing belongs to.
+    pub fn identity(&self, name: &str) -> Option<u64> {
+        self.read()
+            .get(name)
+            .map(|workspace| workspace.registration)
     }
 
     /// The LSP servers one workspace configures, in name order.
@@ -507,7 +560,7 @@ fn unknown(name: &str, workspaces: &BTreeMap<String, Workspace>) -> ProtocolErro
 #[derive(Debug, Default)]
 struct Services {
     lsp: Vec<LspServer>,
-    mcp: Vec<WorkspaceService>,
+    mcp: Vec<McpServer>,
 }
 
 impl Services {
@@ -757,8 +810,16 @@ mod tests {
     #[test]
     fn duplicate_mcp_configuration_names_are_rejected_without_registering() {
         let dir = project("ws-mcp-conflict", None, None);
-        std::fs::write(dir.join("mcp.json"), r#"{"mcpServers":{"visible":{}}}"#).expect("write");
-        std::fs::write(dir.join(".mcp.json"), r#"{"mcpServers":{"hidden":{}}}"#).expect("write");
+        std::fs::write(
+            dir.join("mcp.json"),
+            r#"{"mcpServers":{"visible":{"command":"fake"}}}"#,
+        )
+        .expect("write");
+        std::fs::write(
+            dir.join(".mcp.json"),
+            r#"{"mcpServers":{"hidden":{"command":"fake"}}}"#,
+        )
+        .expect("write");
         let registry = Registry::new();
 
         let error = registry
@@ -773,7 +834,11 @@ mod tests {
     fn the_visible_configuration_name_is_the_fallback() {
         let dir = project("ws-fallback", None, None);
         std::fs::write(dir.join("lsp.json"), r#"{"servers":{"tsgo":{}}}"#).expect("write");
-        std::fs::write(dir.join("mcp.json"), r#"{"mcpServers":{"filesystem":{}}}"#).expect("write");
+        std::fs::write(
+            dir.join("mcp.json"),
+            r#"{"mcpServers":{"filesystem":{"command":"fake"}}}"#,
+        )
+        .expect("write");
 
         let info = Registry::new()
             .open(&open(&dir), &DenyRoots::default())
@@ -820,6 +885,69 @@ mod tests {
             .open(&open(&dir), &DenyRoots::default())
             .expect_err("mcp shape");
         assert_eq!(error.reason(), Some(REASON_CONFIG_INVALID));
+    }
+
+    #[test]
+    fn an_mcp_entry_that_cannot_be_a_stdio_server_keeps_the_workspace_closed() {
+        let dir = project(
+            "ws-mcp-command",
+            None,
+            Some(r#"{"mcpServers":{"filesystem":{}}}"#),
+        );
+        let registry = Registry::new();
+        let error = registry
+            .open(&open(&dir), &DenyRoots::default())
+            .expect_err("an entry with no command");
+        assert_eq!(error.code.as_str(), "upstream_error");
+        assert_eq!(error.reason(), Some(REASON_CONFIG_INVALID));
+        assert!(
+            registry.list().workspaces.is_empty(),
+            "an unusable entry must not look like a workspace with no servers"
+        );
+    }
+
+    #[test]
+    fn the_mcp_selection_names_each_configured_server_and_its_generation() {
+        let dir = project(
+            "ws-mcp-selection",
+            None,
+            Some(
+                r#"{"mcpServers":{
+                    "one":{"command":"one","args":["--a"]},
+                    "two":{"command":"two"}
+                }}"#,
+            ),
+        );
+        let registry = Registry::new();
+        let opened = registry
+            .open(&open(&dir), &DenyRoots::default())
+            .expect("open");
+
+        let selection = registry.mcp(&opened.name).expect("mcp selection");
+        assert_eq!(
+            selection.registration,
+            registry.identity(&opened.name).expect("registered"),
+            "the selection carries the generation its servers belong to"
+        );
+        assert_eq!(
+            selection.root,
+            std::fs::canonicalize(&dir).expect("canonical root")
+        );
+        assert_eq!(
+            selection
+                .servers
+                .iter()
+                .map(|server| server.name.as_str())
+                .collect::<Vec<_>>(),
+            ["one", "two"],
+            "the wire order is configuration order"
+        );
+        assert_eq!(selection.servers[0].command, "one");
+        assert_eq!(selection.servers[0].args, ["--a"]);
+        assert!(selection.servers[1].args.is_empty());
+
+        let error = registry.mcp("nope").expect_err("unknown workspace");
+        assert_eq!(error.code.as_str(), "ws_unknown");
     }
 
     #[cfg(unix)]
@@ -1069,31 +1197,45 @@ mod tests {
         let opened = registry
             .open(&open(&dir), &DenyRoots::default())
             .expect("open");
+        let before = registry.identity(&opened.name).expect("registered");
 
         std::fs::write(
             dir.join(".lsp.json"),
             r#"{"servers":{"two":{},"three":{"disabled":true}}}"#,
         )
         .expect("write");
-        std::fs::write(dir.join(".mcp.json"), r#"{"mcpServers":{"filesystem":{}}}"#)
-            .expect("write");
+        std::fs::write(
+            dir.join(".mcp.json"),
+            r#"{"mcpServers":{"filesystem":{"command":"fake"}}}"#,
+        )
+        .expect("write");
 
         let reloaded = registry
             .reload(&named(&opened.name), &DenyRoots::default())
             .expect("reload");
         assert_eq!(
             reloaded
+                .info
                 .lsp
                 .iter()
                 .map(|service| service.server.as_str())
                 .collect::<Vec<_>>(),
             ["two"]
         );
-        assert_eq!(reloaded.mcp[0].server, "filesystem");
-        assert_eq!(reloaded.path, opened.path);
+        assert_eq!(reloaded.info.mcp[0].server, "filesystem");
+        assert_eq!(reloaded.info.path, opened.path);
         assert_eq!(
             registry.status(&named(&opened.name)).expect("status"),
-            reloaded
+            reloaded.info
+        );
+        assert_ne!(
+            reloaded.id, before,
+            "a reload is a new generation, so an old stop cannot end its servers"
+        );
+        assert_eq!(
+            registry.identity(&opened.name),
+            Some(reloaded.id),
+            "the registry reports the generation it just assigned"
         );
     }
 
@@ -1121,7 +1263,7 @@ mod tests {
         let reloaded = registry
             .reload(&named(&opened.name), &DenyRoots::default())
             .expect("reload");
-        assert!(reloaded.lsp.is_empty());
+        assert!(reloaded.info.lsp.is_empty());
     }
 
     #[cfg(unix)]
@@ -1184,8 +1326,13 @@ mod tests {
             .open(&open(&dir), &DenyRoots::default())
             .expect("open");
 
+        let registered = registry.identity(&opened.name).expect("registered");
         let closed = registry.close(&named(&opened.name)).expect("close");
-        assert_eq!(closed, opened);
+        assert_eq!(closed.info, opened);
+        assert_eq!(
+            closed.id, registered,
+            "closing reports which generation stopped resolving"
+        );
         assert!(registry.list().workspaces.is_empty());
 
         let error = registry.status(&named(&opened.name)).expect_err("closed");

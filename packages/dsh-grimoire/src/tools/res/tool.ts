@@ -16,6 +16,17 @@
  * an empty collection, not a remembered one — and a workspace another session
  * closed is reported gone by the node itself.
  *
+ * `mcp.start`, `mcp.stop`, `mcp.restart` and `mcp.list` take exactly one
+ * workspace address plus an optional server list; omitting it selects every
+ * configured server and an empty list selects none. `mcp.list` reads the tools
+ * the selected *running* servers enumerated, projected to address, name and
+ * short description. One tool's full native description is `list` on
+ * `res://mcp/<node>/<workspace>/<server>/<tool>`, and `call` on that same
+ * address executes it and returns the server's own result object. None of
+ * `mcp.list`, tool detail or `call` starts a server: an unstarted server is
+ * `mcp_unavailable`, and a tool the current instance did not enumerate is not
+ * guessed at.
+ *
  * `open` is the only action that takes a filesystem path: the workspace root as
  * `res://fs/<node>/abs/...`, plus an optional name. It registers the root and
  * reads its `.lsp.json`/`.mcp.json` names; it starts no process, which is why
@@ -30,19 +41,33 @@
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import {
+  METHOD_MCP_CALL,
+  METHOD_MCP_DESCRIBE,
+  METHOD_MCP_LIST,
+  METHOD_MCP_RESTART,
+  METHOD_MCP_START,
+  METHOD_MCP_STOP,
   METHOD_WORKSPACE_CLOSE,
   METHOD_WORKSPACE_LIST,
   METHOD_WORKSPACE_OPEN,
   METHOD_WORKSPACE_RELOAD,
   METHOD_WORKSPACE_STATUS,
   type NodeMeta,
+  type McpCallParams,
+  type McpServersParams,
+  type McpToolParams,
   type WorkspaceInfo,
+  type WorkspaceRef,
   isSigilError,
   SigilError,
   type SigilLink,
+  RES_MCP_ROOT,
   RES_WS_ROOT,
+  formatMcpToolPath,
   formatWorkspacePath,
+  isMcpServerName,
   isWorkspaceName,
+  parseMcpToolPath,
   parseNodeListPath,
   parseNodeStatusPath,
   parseWorkspaceListPath,
@@ -64,6 +89,12 @@ export const NODE_PING_DEADLINE_MS = 5000
 export const WORKSPACE_DEADLINE_MS = 10_000
 /** Relative deadline for workspace open, including canonicalization and config I/O. */
 export const WORKSPACE_OPEN_DEADLINE_MS = 60_000
+/** Relative deadline for MCP start, stop and restart, which may spawn a process. */
+export const MCP_LIFECYCLE_DEADLINE_MS = 60_000
+/** Relative deadline for MCP catalog enumeration and exact tool detail. */
+export const MCP_LIST_DEADLINE_MS = 30_000
+/** Relative deadline for one MCP tool call; the server may be slow. */
+export const MCP_CALL_DEADLINE_MS = 120_000
 
 /**
  * What `open` states about starting, in one line the model can act on.
@@ -77,7 +108,18 @@ export const WORKSPACE_START_HINT =
   'opening registers the root and reads .lsp.json/.mcp.json only: no LSP or MCP process is started here, so every service reports "stopped". Start servers on the node itself; "reload" re-reads the configuration and still starts nothing.'
 
 /** One action the tool exposes. */
-export type ResAction = 'list' | 'status' | 'open' | 'close' | 'reload' | 'search'
+export type ResAction =
+  | 'list'
+  | 'status'
+  | 'open'
+  | 'close'
+  | 'reload'
+  | 'search'
+  | 'call'
+  | 'mcp.start'
+  | 'mcp.stop'
+  | 'mcp.restart'
+  | 'mcp.list'
 
 /** Everything the tool reads from its owner. */
 export interface ResToolDeps {
@@ -241,10 +283,10 @@ function jsonWorkspace(node: string, info: WorkspaceInfo): JsonValue {
 /**
  * Send one request to one node and hand back its raw answer.
  *
- * Every `workspace.*` call is the same three steps — resolve the node, send one
- * request within the workspace deadline, and re-raise a node failure with its own
- * code — so the narrowing of the answer stays in each caller that knows which
- * shape it asked for.
+ * Every remote action is the same three steps — resolve the node, send one
+ * request within that method's deadline, and re-raise a node failure with its
+ * own code — so the narrowing of the answer stays in each caller that knows
+ * which shape it asked for.
  *
  * @param deps - registry and live links.
  * @param node - node name taken from the path.
@@ -264,8 +306,7 @@ async function requestNode(
   const { link } = resolveNode(deps, node)
   try {
     return await link.request(method, params, {
-      deadlineMs:
-        method === METHOD_WORKSPACE_OPEN ? WORKSPACE_OPEN_DEADLINE_MS : WORKSPACE_DEADLINE_MS,
+      deadlineMs: deadlineFor(method),
       signal: exec.signal,
       ...(exec.agent === undefined ? {} : { agent: exec.agent }),
     })
@@ -278,6 +319,17 @@ async function requestNode(
     }
     throw error
   }
+}
+
+/** The relative deadline one wire method is sent with. */
+function deadlineFor(method: string): number {
+  if (method === METHOD_WORKSPACE_OPEN) return WORKSPACE_OPEN_DEADLINE_MS
+  if (method === METHOD_MCP_START || method === METHOD_MCP_STOP || method === METHOD_MCP_RESTART) {
+    return MCP_LIFECYCLE_DEADLINE_MS
+  }
+  if (method === METHOD_MCP_LIST || method === METHOD_MCP_DESCRIBE) return MCP_LIST_DEADLINE_MS
+  if (method === METHOD_MCP_CALL) return MCP_CALL_DEADLINE_MS
+  return WORKSPACE_DEADLINE_MS
 }
 
 /** Registry-only reads: everything, a name glob, or one exact node's metadata. */
@@ -468,6 +520,294 @@ async function changeWorkspace(
 }
 
 /**
+ * Parse the `ws` a `mcp.*` action names.
+ *
+ * It is the same exact workspace address `close` and `reload` take, so one
+ * spelling selects one workspace on one node and nothing here can drift to a
+ * different node or a glob.
+ *
+ * @param action - the action name, for the failure text.
+ * @param ws - the model-supplied address.
+ * @returns the parsed node and workspace.
+ */
+function mcpWorkspace(action: string, ws: unknown): WorkspaceRef {
+  if (typeof ws !== 'string') {
+    fail('bad_frame', `${action} needs ws as res://ws/<node>/<workspace>`)
+  }
+  const ref = parseWorkspacePath(ws)
+  if (ref === undefined) {
+    fail(
+      'path_invalid',
+      `${action} accepts exactly one workspace, res://ws/<node>/<workspace>, not ${JSON.stringify(ws)}`,
+    )
+  }
+  return ref
+}
+
+/**
+ * Read the optional `servers` selector.
+ *
+ * Omitted means every configured server, and an empty array means none — the
+ * two are different requests, so the field is forwarded only when supplied.
+ * Every name must be addressable as a `res://mcp` segment; the node remains the
+ * authority on whether that server is configured.
+ *
+ * @param action - the action name, for the failure text.
+ * @param servers - the model-supplied selector.
+ * @returns the selector, or undefined when omitted.
+ */
+function mcpServerSelection(action: string, servers: unknown): readonly string[] | undefined {
+  if (servers === undefined) return undefined
+  if (!Array.isArray(servers)) {
+    fail(
+      'bad_frame',
+      `${action} servers must be an array of MCP server names, or omitted to select every server`,
+    )
+  }
+  const names: string[] = []
+  for (const server of servers) {
+    if (typeof server !== 'string' || !isMcpServerName(server)) {
+      fail(
+        'bad_frame',
+        `${action} servers must be MCP server names — lowercase letters, digits, ".", "_" and "-" — not ${JSON.stringify(server)}`,
+      )
+    }
+    names.push(server)
+  }
+  return names
+}
+
+/** Build one `McpServersParams` payload, including an explicitly empty selection. */
+function mcpServersParams(
+  workspace: string,
+  servers: readonly string[] | undefined,
+): McpServersParams {
+  return { workspace, ...(servers === undefined ? {} : { servers: [...servers] }) }
+}
+
+/** Narrow one `McpLifecycleResult` to the states the model is shown. */
+function serverStates(action: string, raw: unknown): JsonValue {
+  if (
+    typeof raw !== 'object' ||
+    raw === null ||
+    !('servers' in raw) ||
+    !Array.isArray(raw.servers)
+  ) {
+    fail('upstream_error', `${action} answer is not a server-state list`)
+  }
+  const states: JsonValue[] = raw.servers.map((entry: unknown) => {
+    if (
+      typeof entry !== 'object' ||
+      entry === null ||
+      !('server' in entry) ||
+      !('status' in entry) ||
+      typeof entry.server !== 'string' ||
+      typeof entry.status !== 'string'
+    ) {
+      fail('upstream_error', `${action} answer has a malformed server state`)
+    }
+    const error = 'error' in entry ? entry.error : undefined
+    return {
+      server: entry.server,
+      status: entry.status,
+      ...(error === undefined ? {} : { error: error as JsonValue }),
+    }
+  })
+  return states
+}
+
+/**
+ * Project one native MCP tool into the compact catalog entry.
+ *
+ * Only the copyable address, the tool's own name and its short description
+ * travel here; the full `inputSchema` stays behind the exact address so a list
+ * never carries every schema.
+ */
+function projectMcpTool(ref: WorkspaceRef, server: string, raw: unknown): JsonValue {
+  if (
+    typeof raw !== 'object' ||
+    raw === null ||
+    !('name' in raw) ||
+    typeof raw.name !== 'string' ||
+    raw.name.length === 0
+  ) {
+    fail('upstream_error', `mcp.list answer has a tool without a name on ${server}`)
+  }
+  const description = 'description' in raw ? raw.description : undefined
+  if (description !== undefined && typeof description !== 'string') {
+    fail('upstream_error', `mcp.list answer has a non-string description for ${server}/${raw.name}`)
+  }
+  return {
+    address: formatMcpToolPath({
+      node: ref.node,
+      workspace: ref.name,
+      server,
+      tool: raw.name,
+    }),
+    name: raw.name,
+    ...(description === undefined ? {} : { description }),
+  }
+}
+
+/** An MCP answer the model reads as an object, never as a stringified copy. */
+function mcpObject(what: string, path: string, raw: unknown): JsonValue {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    fail('upstream_error', `${what} ${path} answer is not a JSON object`)
+  }
+  return raw as unknown as JsonValue
+}
+
+/** Start, stop or restart the selected servers of exactly one workspace. */
+async function mcpLifecycle(
+  action: 'mcp.start' | 'mcp.stop' | 'mcp.restart',
+  deps: ResToolDeps,
+  ws: unknown,
+  servers: unknown,
+  exec: { readonly signal: AbortSignal; readonly agent: string | undefined },
+): Promise<JsonValue> {
+  const ref = mcpWorkspace(action, ws)
+  const selected = mcpServerSelection(action, servers)
+  const method =
+    action === 'mcp.start'
+      ? METHOD_MCP_START
+      : action === 'mcp.stop'
+        ? METHOD_MCP_STOP
+        : METHOD_MCP_RESTART
+  const raw = await requestNode(deps, ref.node, method, mcpServersParams(ref.name, selected), exec)
+  return {
+    action,
+    ws: formatWorkspacePath(ref),
+    servers: serverStates(action, raw),
+  }
+}
+
+/**
+ * Enumerate the selected running servers' tools as the compact catalog.
+ *
+ * Nothing is started here: an unstarted server answers `mcp_unavailable`, and
+ * the node owns that decision. An empty tool list is a successful enumeration,
+ * not a failure and not a reason to guess at other servers.
+ */
+async function listMcpTools(
+  deps: ResToolDeps,
+  ws: unknown,
+  servers: unknown,
+  exec: { readonly signal: AbortSignal; readonly agent: string | undefined },
+): Promise<JsonValue> {
+  const ref = mcpWorkspace('mcp.list', ws)
+  const selected = mcpServerSelection('mcp.list', servers)
+  const raw = await requestNode(
+    deps,
+    ref.node,
+    METHOD_MCP_LIST,
+    mcpServersParams(ref.name, selected),
+    exec,
+  )
+  if (
+    typeof raw !== 'object' ||
+    raw === null ||
+    !('servers' in raw) ||
+    !Array.isArray(raw.servers)
+  ) {
+    fail('upstream_error', 'mcp.list answer is not a server catalog')
+  }
+  const catalogs: JsonValue[] = raw.servers.map((entry: unknown) => {
+    if (
+      typeof entry !== 'object' ||
+      entry === null ||
+      !('server' in entry) ||
+      typeof entry.server !== 'string'
+    ) {
+      fail('upstream_error', 'mcp.list answer has a malformed server catalog')
+    }
+    const server = entry.server
+    if (!isMcpServerName(server)) {
+      fail(
+        'upstream_error',
+        `mcp.list answer names server ${JSON.stringify(server)}, which no res://mcp address can carry`,
+      )
+    }
+    const tools = 'tools' in entry ? entry.tools : undefined
+    if (!Array.isArray(tools)) {
+      fail('upstream_error', `mcp.list answer has no tool list for ${server}`)
+    }
+    const projected: JsonValue[] = tools.map((tool: unknown) => projectMcpTool(ref, server, tool))
+    return { server, tools: projected }
+  })
+  return { action: 'mcp.list', ws: formatWorkspacePath(ref), servers: catalogs }
+}
+
+/**
+ * Read one exact tool's full native description.
+ *
+ * The detail is whatever this instance already enumerated: a server that is not
+ * running (or has not been enumerated) is `mcp_unavailable`, and a name the
+ * catalog does not contain is `path_invalid`. No placeholder schema is built.
+ */
+async function describeMcpTool(
+  deps: ResToolDeps,
+  path: string,
+  exec: { readonly signal: AbortSignal; readonly agent: string | undefined },
+): Promise<JsonValue> {
+  const ref = parseMcpToolPath(path)
+  if (ref === undefined) {
+    fail(
+      'path_invalid',
+      `list accepts one exact MCP tool, res://mcp/<node>/<workspace>/<server>/<tool>, not ${JSON.stringify(path)}`,
+    )
+  }
+  const params: McpToolParams = {
+    workspace: ref.workspace,
+    server: ref.server,
+    tool: ref.tool,
+  }
+  const raw = await requestNode(deps, ref.node, METHOD_MCP_DESCRIBE, params, exec)
+  return mcpObject('mcp.describe', path, raw)
+}
+
+/**
+ * Execute one exact tool and return the server's own result object.
+ *
+ * `isError` inside that object is a successful RPC result — the server ran and
+ * reported a tool failure — so it is returned untouched. Only a protocol or
+ * transport failure becomes a tool error here.
+ */
+async function callMcpTool(
+  deps: ResToolDeps,
+  path: string,
+  argumentsValue: unknown,
+  exec: { readonly signal: AbortSignal; readonly agent: string | undefined },
+): Promise<JsonValue> {
+  const ref = parseMcpToolPath(path)
+  if (ref === undefined) {
+    fail(
+      'path_invalid',
+      `call accepts one exact MCP tool, res://mcp/<node>/<workspace>/<server>/<tool>, not ${JSON.stringify(path)}`,
+    )
+  }
+  let toolArguments: Record<string, unknown>
+  if (argumentsValue === undefined) {
+    toolArguments = {}
+  } else if (
+    typeof argumentsValue === 'object' &&
+    argumentsValue !== null &&
+    !Array.isArray(argumentsValue)
+  ) {
+    toolArguments = argumentsValue as Record<string, unknown>
+  } else {
+    fail('bad_frame', 'call arguments must be a JSON object')
+  }
+  const params: McpCallParams = {
+    workspace: ref.workspace,
+    server: ref.server,
+    tool: ref.tool,
+    arguments: toolArguments,
+  }
+  const raw = await requestNode(deps, ref.node, METHOD_MCP_CALL, params, exec)
+  return mcpObject('mcp.call', path, raw)
+}
+
+/**
  * Register one workspace root on a node.
  *
  * The path is the root as an absolute `res://fs/<node>/abs/...` address: a
@@ -565,19 +905,47 @@ export function createResTool(deps: ResToolDeps): ToolDefinition {
   return defineTool({
     name: RES_TOOL_NAME,
     description:
-      'Address remote nodes and workspaces. action "list" reads res://node, res://node/<name-glob>, res://node/<name>/meta, res://ws/<node>, or res://ws/<node>/<workspace>/meta. action "status" pings one node or reads one workspace lifecycle. action "open" registers an absolute workspace root without starting LSP/MCP; action "close" and "reload" accept res://ws/<node>/<workspace>. action "search" fans glob or grep out over an explicit res://fs scope or scope array, with bounded machines, roots, concurrency, and deadline. Workspace answers always come from the node; sigil keeps a name/root mirror only for scope expansion. Nothing executes or searches on the local machine.',
+      'Address remote nodes and workspaces. action "list" reads res://node, res://node/<name-glob>, res://node/<name>/meta, res://ws/<node>, res://ws/<node>/<workspace>/meta, or one exact MCP tool description at res://mcp/<node>/<workspace>/<server>/<tool>. action "status" pings one node or reads one workspace lifecycle. action "open" registers an absolute workspace root without starting LSP/MCP; action "close" and "reload" accept res://ws/<node>/<workspace>. action "search" fans glob or grep out over an explicit res://fs scope or scope array, with bounded machines, roots, concurrency, and deadline. actions "mcp.start", "mcp.stop" and "mcp.restart" control one workspace\'s configured MCP servers, and "mcp.list" enumerates the tools of its running servers; none of them starts a server implicitly. action "call" executes one exact MCP tool address and returns the server\'s own result object. Workspace answers always come from the node; sigil keeps a name/root mirror only for scope expansion. Nothing executes or searches on the local machine.',
     parameters: {
       action: {
         type: 'string',
         required: true,
-        enum: ['list', 'status', 'open', 'close', 'reload', 'search'],
+        enum: [
+          'list',
+          'status',
+          'open',
+          'close',
+          'reload',
+          'search',
+          'mcp.start',
+          'mcp.stop',
+          'mcp.restart',
+          'mcp.list',
+          'call',
+        ],
         description:
-          "list for the node registry or one node's workspaces; status to ping one node or read one workspace's lifecycle; open to register a workspace root; close or reload one workspace; search to fan out over an explicit scope.",
+          "list for the node registry, one node's workspaces, or one exact MCP tool description; status to ping one node or read one workspace's lifecycle; open to register a workspace root; close or reload one workspace; search to fan out over an explicit scope; mcp.start, mcp.stop or mcp.restart to control one workspace's MCP servers; mcp.list to enumerate their running tools; call to execute one exact MCP tool.",
       },
       path: {
         type: 'string',
         description:
-          'Required for every action except search: res://node, res://node/<name-glob>, res://node/<name>/meta, res://ws/<node> or res://ws/<node>/<workspace>/meta for list; res://node/<exact-name>/status or res://ws/<node>/<workspace>/status for status; res://fs/<node>/abs/<absolute-directory> for open; res://ws/<node>/<workspace> for close and reload.',
+          'Required for list, status, open, close, reload and call: res://node, res://node/<name-glob>, res://node/<name>/meta, res://ws/<node> or res://ws/<node>/<workspace>/meta for list; res://mcp/<node>/<workspace>/<server>/<tool> for a full tool description and for call; res://node/<exact-name>/status or res://ws/<node>/<workspace>/status for status; res://fs/<node>/abs/<absolute-directory> for open; res://ws/<node>/<workspace> for close and reload.',
+      },
+      ws: {
+        type: 'string',
+        description:
+          'mcp.start, mcp.stop, mcp.restart and mcp.list only, required: exactly one workspace address, res://ws/<node>/<workspace>.',
+      },
+      servers: {
+        type: 'array',
+        items: { type: 'string' },
+        description:
+          'mcp.start, mcp.stop, mcp.restart and mcp.list only: MCP server names to select. Omit it to select every configured server; pass an empty array to select none.',
+      },
+      arguments: {
+        type: 'object',
+        additionalProperties: true,
+        description: 'call only: the JSON object passed to the MCP tool unchanged; defaults to {}.',
       },
       scope: {
         oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }],
@@ -621,7 +989,8 @@ export function createResTool(deps: ResToolDeps): ToolDefinition {
       schema: { type: 'json' },
       render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
     },
-    isConcurrencySafe: (args) => args.action === 'list' || args.action === 'search',
+    isConcurrencySafe: (args) =>
+      args.action === 'list' || args.action === 'search' || args.action === 'mcp.list',
     async execute(args, exec) {
       const { path } = args
       const call = {
@@ -648,10 +1017,30 @@ export function createResTool(deps: ResToolDeps): ToolDefinition {
           call,
         )
       }
+      if (
+        args.action === 'mcp.start' ||
+        args.action === 'mcp.stop' ||
+        args.action === 'mcp.restart'
+      ) {
+        return mcpLifecycle(args.action, deps, args.ws, args.servers, call)
+      }
+      if (args.action === 'mcp.list') return listMcpTools(deps, args.ws, args.servers, call)
+      if (args.action === 'call') {
+        if (typeof path !== 'string') {
+          fail('bad_frame', 'call needs path as res://mcp/<node>/<workspace>/<server>/<tool>')
+        }
+        return callMcpTool(deps, path, args.arguments, call)
+      }
       if (typeof path !== 'string') fail('bad_frame', `${args.action} needs path`)
       if (args.action === 'open') return openWorkspace(runtime, { path, name: args.name }, call)
       if (args.action === 'close' || args.action === 'reload') {
         return changeWorkspace(args.action, runtime, path, call)
+      }
+      if (
+        args.action === 'list' &&
+        (path === RES_MCP_ROOT || path.startsWith(`${RES_MCP_ROOT}/`))
+      ) {
+        return describeMcpTool(deps, path, call)
       }
       // The namespace decides the resource family before the action does: a
       // `res://ws` path is never a node query and a `res://node` path is never a

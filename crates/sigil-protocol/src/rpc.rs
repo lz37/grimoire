@@ -50,6 +50,17 @@
 //! one and the magic number when there is not, and a file whose declared type and
 //! content disagree is refused rather than guessed at.
 //!
+//! The MCP slice adds the `mcp.*` family. `mcp.start`, `mcp.stop` and
+//! `mcp.restart` act on selected servers of one workspace and answer with one
+//! state each, so a server that failed to start is reported next to the servers
+//! that did. `mcp.list` enumerates the tools of servers that are already
+//! running, `mcp.describe` returns one tool's own JSON, and `mcp.call` runs one
+//! tool. None of them starts a server implicitly: the catalog and the tool
+//! description are observations of the current connection instance, so their
+//! absence is `mcp_unavailable` rather than a reason to spawn one. Catalog
+//! entries and call results are the upstream MCP objects as sent, not a second
+//! schema declared here.
+//!
 //! These are contract shapes only: this module declares and validates them.
 //! Weaved answers every method above; whether a given node can is advertised in
 //! `hello.capabilities`, so a payload type existing here is never proof that a
@@ -99,6 +110,18 @@ pub const METHOD_SEARCH_GLOB: &str = "search.glob";
 pub const METHOD_SEARCH_GREP: &str = "search.grep";
 /// Report the diagnostics a workspace language server published for one path.
 pub const METHOD_LSP_DIAGNOSTICS: &str = "lsp.diagnostics";
+/// Start the selected MCP servers of one workspace.
+pub const METHOD_MCP_START: &str = "mcp.start";
+/// Stop the selected MCP servers of one workspace.
+pub const METHOD_MCP_STOP: &str = "mcp.stop";
+/// Replace the selected MCP servers with freshly started processes.
+pub const METHOD_MCP_RESTART: &str = "mcp.restart";
+/// Enumerate the tools of the selected running MCP servers.
+pub const METHOD_MCP_LIST: &str = "mcp.list";
+/// Describe one tool of one running, enumerated MCP server.
+pub const METHOD_MCP_DESCRIBE: &str = "mcp.describe";
+/// Call one tool of one running MCP server.
+pub const METHOD_MCP_CALL: &str = "mcp.call";
 
 /// Most results one `search.*` call may return.
 ///
@@ -991,6 +1014,97 @@ pub struct LspDiagnosticsResult {
     pub servers: Vec<LspServerDiagnostics>,
 }
 
+/// Parameters of `mcp.start`, `mcp.stop`, `mcp.restart` and `mcp.list`: one
+/// workspace and which of its configured MCP servers are selected.
+///
+/// `servers` absent means every server the workspace configures; an empty array
+/// means none, which is a successful call that changes nothing. The two are
+/// different requests, so the field distinguishes "all" from "none" instead of
+/// collapsing both into an empty list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServersParams {
+    /// Workspace whose MCP servers are selected.
+    pub workspace: String,
+    /// Servers to act on, by their configured names; absent selects every one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub servers: Option<Vec<String>>,
+}
+
+/// One MCP server's state after `mcp.start`, `mcp.stop` or `mcp.restart`.
+///
+/// `status` is the same [`WorkspaceStatus`] a workspace reports for its MCP
+/// servers. `error` is per server, so one server that failed to start or stop is
+/// reported next to the servers whose calls succeeded, and the others' results
+/// stay intact.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpServerState {
+    pub server: String,
+    pub status: WorkspaceStatus,
+    /// Why this server did not reach the requested state; absent on success.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ProtocolError>,
+}
+
+/// `mcp.start`, `mcp.stop` and `mcp.restart` result: one state per selected
+/// server, in the order the workspace configures them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpLifecycleResult {
+    pub workspace: String,
+    pub servers: Vec<McpServerState>,
+}
+
+/// One running MCP server's enumerated tool catalog.
+///
+/// `tools` holds that server's own `tools/list` `Tool` objects unchanged, so
+/// `name`, `description`, `inputSchema` and every field this crate has never
+/// heard of reach the caller verbatim. There is no second, hand-maintained MCP
+/// schema here: the catalog is the upstream's JSON.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpServerTools {
+    pub server: String,
+    pub tools: Vec<serde_json::Value>,
+}
+
+/// `mcp.list` result: one catalog per selected server that is running.
+///
+/// A server that enumerated zero tools is a valid empty catalog, distinct from a
+/// server that was never enumerated; `mcp.list` never starts a stopped server,
+/// so naming one is `mcp_unavailable` rather than an implicit start.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpListResult {
+    pub workspace: String,
+    pub servers: Vec<McpServerTools>,
+}
+
+/// Parameters of `mcp.describe`: the one tool whose full description is wanted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpToolParams {
+    /// Workspace whose MCP server holds the tool.
+    pub workspace: String,
+    /// Configured server name.
+    pub server: String,
+    /// Tool name as the server's catalog spells it.
+    pub tool: String,
+}
+
+/// Parameters of `mcp.call`: the tool to run and the arguments to run it with.
+///
+/// `arguments` is the JSON object the tool's `inputSchema` describes, passed
+/// through as given; absent means `{}`, so a tool that takes no arguments needs
+/// no empty object on the wire. A tool-level `isError` result is still a
+/// successful call — it is the upstream's answer, not a transport failure.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpCallParams {
+    /// Workspace whose MCP server holds the tool.
+    pub workspace: String,
+    /// Configured server name.
+    pub server: String,
+    /// Tool name as the server's catalog spells it.
+    pub tool: String,
+    #[serde(default)]
+    pub arguments: serde_json::Map<String, serde_json::Value>,
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -1018,6 +1132,12 @@ mod tests {
         assert_eq!(METHOD_SEARCH_GLOB, "search.glob");
         assert_eq!(METHOD_SEARCH_GREP, "search.grep");
         assert_eq!(METHOD_LSP_DIAGNOSTICS, "lsp.diagnostics");
+        assert_eq!(METHOD_MCP_START, "mcp.start");
+        assert_eq!(METHOD_MCP_STOP, "mcp.stop");
+        assert_eq!(METHOD_MCP_RESTART, "mcp.restart");
+        assert_eq!(METHOD_MCP_LIST, "mcp.list");
+        assert_eq!(METHOD_MCP_DESCRIBE, "mcp.describe");
+        assert_eq!(METHOD_MCP_CALL, "mcp.call");
         assert_eq!(MAX_SEARCH_RESULTS, 1_000);
     }
 
@@ -2311,6 +2431,161 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<FsImageResult>(&text).expect("parses"),
             result
+        );
+    }
+
+    #[test]
+    fn mcp_selection_distinguishes_every_server_from_none() {
+        assert_eq!(
+            to_json(McpServersParams {
+                workspace: "proj".to_string(),
+                servers: None,
+            }),
+            json!({ "workspace": "proj" })
+        );
+        assert_eq!(
+            to_json(McpServersParams {
+                workspace: "proj".to_string(),
+                servers: Some(Vec::new()),
+            }),
+            json!({ "workspace": "proj", "servers": [] })
+        );
+        assert_eq!(
+            to_json(McpServersParams {
+                workspace: "proj".to_string(),
+                servers: Some(vec!["git".to_string(), "codegraph".to_string()]),
+            }),
+            json!({ "workspace": "proj", "servers": ["git", "codegraph"] })
+        );
+        let absent: McpServersParams =
+            serde_json::from_str(r#"{"workspace":"proj"}"#).expect("servers is optional");
+        assert_eq!(absent.servers, None);
+        let none: McpServersParams = serde_json::from_str(r#"{"workspace":"proj","servers":[]}"#)
+            .expect("an empty selection is a selection");
+        assert_eq!(none.servers, Some(Vec::new()));
+    }
+
+    #[test]
+    fn mcp_lifecycle_reports_each_server_state_and_keeps_partial_success() {
+        assert_eq!(
+            to_json(McpLifecycleResult {
+                workspace: "proj".to_string(),
+                servers: vec![
+                    McpServerState {
+                        server: "git".to_string(),
+                        status: WorkspaceStatus::Running,
+                        error: None,
+                    },
+                    McpServerState {
+                        server: "codegraph".to_string(),
+                        status: WorkspaceStatus::Stopped,
+                        error: Some(ProtocolError::new(ErrorCode::UpstreamError, "spawn failed")),
+                    },
+                ],
+            }),
+            json!({
+                "workspace": "proj",
+                "servers": [
+                    { "server": "git", "status": "running" },
+                    {
+                        "server": "codegraph",
+                        "status": "stopped",
+                        "error": { "code": "upstream_error", "message": "spawn failed" },
+                    },
+                ],
+            })
+        );
+        // A stop that leaves nothing running is a successful result, not an error.
+        assert_eq!(
+            to_json(McpLifecycleResult {
+                workspace: "proj".to_string(),
+                servers: Vec::new(),
+            }),
+            json!({ "workspace": "proj", "servers": [] })
+        );
+    }
+
+    #[test]
+    fn mcp_catalog_passes_native_tool_objects_through() {
+        let tool = json!({
+            "name": "status",
+            "description": "Show the working tree status",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "short": { "type": "boolean" } },
+            },
+            "outputSchema": { "type": "object" },
+            "annotations": { "readOnlyHint": true },
+            "futureField": { "kept": true },
+        });
+        assert_eq!(
+            to_json(McpServerTools {
+                server: "git".to_string(),
+                tools: vec![tool.clone()],
+            }),
+            json!({ "server": "git", "tools": [tool] })
+        );
+        // An empty successful enumeration is a valid catalog.
+        assert_eq!(
+            to_json(McpListResult {
+                workspace: "proj".to_string(),
+                servers: vec![McpServerTools {
+                    server: "git".to_string(),
+                    tools: Vec::new(),
+                }],
+            }),
+            json!({
+                "workspace": "proj",
+                "servers": [{ "server": "git", "tools": [] }],
+            })
+        );
+    }
+
+    #[test]
+    fn mcp_describe_and_call_name_one_tool_and_default_to_no_arguments() {
+        assert_eq!(
+            to_json(McpToolParams {
+                workspace: "proj".to_string(),
+                server: "git".to_string(),
+                tool: "status".to_string(),
+            }),
+            json!({ "workspace": "proj", "server": "git", "tool": "status" })
+        );
+        let omitted: McpCallParams =
+            serde_json::from_str(r#"{"workspace":"proj","server":"git","tool":"status"}"#)
+                .expect("arguments defaults to an empty object");
+        assert!(omitted.arguments.is_empty());
+        assert_eq!(
+            to_json(omitted),
+            json!({
+                "workspace": "proj",
+                "server": "git",
+                "tool": "status",
+                "arguments": {},
+            })
+        );
+        let mut arguments = serde_json::Map::new();
+        arguments.insert("path".to_string(), json!("src"));
+        arguments.insert("short".to_string(), json!(true));
+        let supplied = McpCallParams {
+            workspace: "proj".to_string(),
+            server: "git".to_string(),
+            tool: "status".to_string(),
+            arguments,
+        };
+        assert_eq!(
+            to_json(supplied.clone()),
+            json!({
+                "workspace": "proj",
+                "server": "git",
+                "tool": "status",
+                "arguments": { "path": "src", "short": true },
+            })
+        );
+        let text = serde_json::to_string(&supplied).expect("serialises");
+        assert_eq!(
+            serde_json::from_str::<McpCallParams>(&text).expect("parses"),
+            supplied
         );
     }
 }

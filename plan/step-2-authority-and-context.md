@@ -9,6 +9,8 @@
 > 3. **异构**：一台机器上可能存在多个执行环境（Windows 原生、多个 WSL 发行版、长期 devcontainer），而 `bash` / `pwsh` 两个工具名在同一会话里并存时，谁对应哪台机器并没有规则。
 >
 > 本文逐条给出这三类的契约，并修正第一步中与之直接冲突的冻结行。**冲突以本文为准**，具体被取代的条目见 §9。
+>
+> **目标契约补充（2026-11-03，保护面删除）**：§4.3、§4.4、§5.3 与 §10 明确主 Agent 可主动发起删除、三层 skill 的统一删除语义及审批绑定；本文仍未实现，不改变第一步 §13 的任何实现记录。
 
 ---
 
@@ -26,16 +28,15 @@
 
 本文不改变第一步的完成状态。以下各项在第一步里仍未实现或仍未决，**不会因为本文存在而被视为完成**：
 
-| 第一步项                                                                                                | 当前状态                                                          |
-| ------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
-| MCP 进程生命周期（start / stop / restart / call，第一步 §7）                                            | 只解析配置，没有进程；`mcp.list` 与 `call` 一律 `mcp_unavailable` |
-| LSP 导航类 action（definition / references / hover / symbols / rename / code_actions，第一步 §14.2 #3） | 只实现 `diagnostics` 与 format-on-write                           |
-| Windows Job Object、Android 设备扩展位（第一步 §13 M4）                                                 | 未开始                                                            |
-| PTC 解锁路线 A / B（第一步 §4.0）                                                                       | 未选，仍对所有 Agent 强制 native                                  |
-| 每 Agent 的并发配额与公平性（第一步 §14.2 #6）                                                          | 未决                                                              |
-| `.agents/skills` 的远程读取语义（第一步 §14.2 #8）                                                      | 只当普通文件读；`skill` 工具仍 `disabled`                         |
-| `authorize(request)` 钩子（第一步 §12）                                                                 | 恒真，不承载任何判定                                              |
-| weaved 侧 `deny_roots` 之外的策略（第一步 §14.2 #1）                                                    | 未做                                                              |
+| 第一步项                                                                                                | 当前状态                                  |
+| ------------------------------------------------------------------------------------------------------- | ----------------------------------------- |
+| LSP 导航类 action（definition / references / hover / symbols / rename / code_actions，第一步 §14.2 #3） | 只实现 `diagnostics` 与 format-on-write   |
+| Windows Job Object、Android 设备扩展位（第一步 §13 M4）                                                 | 未开始                                    |
+| PTC 解锁路线 A / B（第一步 §4.0）                                                                       | 未选，仍对所有 Agent 强制 native          |
+| 每 Agent 的并发配额与公平性（第一步 §14.2 #6）                                                          | 未决                                      |
+| `.agents/skills` 的远程读取语义（第一步 §14.2 #8）                                                      | 只当普通文件读；`skill` 工具仍 `disabled` |
+| `authorize(request)` 钩子（第一步 §12）                                                                 | 恒真，不承载任何判定                      |
+| weaved 侧 `deny_roots` 之外的策略（第一步 §14.2 #1）                                                    | 未做                                      |
 
 **本文的条目一律排在它依赖的前置项之后。** 依赖关系：
 
@@ -43,7 +44,7 @@
 | ------------------------------- | -------------------------------------------------------------------------------- |
 | §2（node = 执行环境）           | 无，可直接做                                                                     |
 | §3 的 `fs.*` 部分（grant 判定） | M1c 的 canonical 与 observation（已实现）                                        |
-| §3 的 shell / lsp / mcp 部分    | 节点沙箱后端（本文新增）；MCP 生命周期（**未实现**）                             |
+| §3 的 shell / lsp / mcp 部分    | 节点沙箱后端（本文新增）；MCP 生命周期（第一步 §13 已实现）                      |
 | §4（保护面与 `config.apply`）   | 能修改保护面的写路径（M1c 已实现）；一个审批面（本文新增，第一步 §1.2 原本排除） |
 | §5（`AGENTS.md` 与 skills）     | `res open`（已实现）；`skill` 工具的解锁仍属第一步 §14.2 #8                      |
 | §6（shell 收敛）                | M1b 的 `shell.run`（已实现）                                                     |
@@ -268,21 +269,23 @@ grant 长得像它，性质完全不同：
 修改保护面内容的唯一入口是一个显式操作：
 
 ```text
-config.apply { node?, ws?, path, content | patch, reason }
+config.apply { node?, ws?, path, content | patch | { delete: true }, reason }
 ```
 
-- **必须人批**：弹出确认，展示将要写入的差异；拒绝则不落盘；
+- **必须人批**：弹出确认，展示将要写入或删除的差异；拒绝则不落盘；
 - **必须留审计**：谁在什么时候批了什么，事后可查；
 - **不可由 shell 触达**：它不是命令，只是插件操作，走 sigil → dsh 的既有 HTTP 面；
-- **只能由主 Agent 发起**：subagent 只能向主 Agent 申请，最终仍需人批；
+- **主 Agent 可以主动发起**：不需要 subagent 存在，也不要求先有 subagent 申请；subagent 只能向主 Agent 申请，由主 Agent 决定是否发起，最终仍需人批；
+- `content`、`patch` 与 `{ delete: true }` 互斥；删除与写入共用同一保护面判定、审批和审计路径，不新增 `res delete` 或专用 skill 工具；
+- `res://docs/...` 不是 `config.apply` 的目标：docs 在编译期内置到包中、永久只读；`content` / `patch` / `delete` 都由 sigil 本地返回 `path_invalid`，不进入审批，也不写入 storage domain；
 - 参数里不含凭据；`reason` 是给人看的，不参与判定。
 
 ### 4.4 确认必须在落盘之前
 
 两阶段，不可合并：
 
-1. 解析目标，判定属于保护面 → **不写盘**，返回 `needs_approval` 与将要写入的差异；
-2. 人批之后，携带审批令牌再发一次，才真正落盘。
+1. 解析目标，判定属于保护面 → **不写盘**，返回 `needs_approval` 与将要写入或删除的差异；
+2. 人批之后，携带审批令牌再发一次，才真正落盘。令牌必须绑定操作类型、规范化目标以及预览时的版本/hash；目标内容或递归成员发生变化时令牌失效，必须重新走第一阶段。删除的预览必须列出递归范围，不允许只展示顶层路径。
 
 **理由**：先写再问等于事后审查。文件已经变了，watcher 已经读到，下一次 `res open` 可能已经把它当作配置读进去。而且第一步已经冻结了 `write`/`edit` 走 diff、read-before-write 与审批逻辑，这个两阶段与它天然一致，不需要第二套确认界面。
 
@@ -373,7 +376,8 @@ res://skill/ws/<node>/<workspace>/<name>       workspace 级技能
 - `<name>` 与其他资源名同字符集 `[a-z0-9._-]`。
 - **解析在 weaved**：节点级 = `<home>/.agents/skills/<name>/SKILL.md`，ws 级 = `<workspace 根>/.agents/skills/<name>/SKILL.md`。home 由节点自己解析，地址里不出现 `~`；`abs/` 的三种形态（posix / 盘符 / UNC）保持不变，**不新增 `~` 形态**。
 - **全局正文由 dsh 侧提供**（storage domain）：`read res://skill/global/<name>` 不需要任何节点在线，与 `res://docs` 同一类。
-- **写一律拒绝**：三层都属于指令面，`write` / `edit` 直接拒，改动走 `config.apply`（§4）。
+- **直接写删一律拒绝**：三层都属于指令面，`write` / `edit` 与 shell 直接删除都不得生效；新增、改动和删除统一走 `config.apply`（§4）。
+- **删除整个技能**：`path` 使用上表对应的技能项目地址；global 由 dsh 删除 storage domain 中该技能的完整记录/bundle，零节点在线也可执行，node/ws 由 weaved 按 §3.4、§3.5 校验 canonical containment 与符号链接后删除对应 `.agents/skills/<name>/` 整个目录，只删 `SKILL.md` 不算成功。成功后从对应索引移除并使该资源的去重/hash 记录失效；后续 `open` 不再推送，`read` 返回 `path_invalid` + `data.reason: not_found`。已经进入会话历史或摘要的正文不回溯删除。
 - **同名不合并、不静默覆盖**：索引里三条都列出并带 `tier`，由模型自己选。与第一步 §3.3“撞名不静默 `_2`”是同一条原则。
 - **索引条目**：`{ name, description, tier, address }`。每个索引块另带一次该层的正文目录（`res://fs/<node>/ws/<ws>/.agents/skills` 之类）供 `grep` / `glob` 使用，不逐条重复。
 - `res://skill` 只列三层入口，**不递归 fan-out**；真正给模型看的索引由 `res open` 推送（§5.4）。
@@ -591,22 +595,22 @@ Windows 节点的 POSIX 环境由**运维配置**决定，可能是 Git Bash、M
 
 ## 9. 对第一步的具体修订
 
-| 第一步位置 | 修改                                                                        |
-| ---------- | --------------------------------------------------------------------------- |
-| 文件头     | 增加本文的取代声明                                                          |
-| §1.2       | 删除“不做审批 UI / 人类 presence”，改为指向本文 §4                          |
-| §3.1       | node 增加 `machine`、`isolation`、`sandbox` 三个字段与说明                  |
-| §3.2       | 增加“grant 不是 current”一段，并补“同一份文件不双挂”                        |
-| §3.4       | `res://skill` 改为三层 tier 语法；`res://cmd` 不再声明                      |
-| §3.5       | 配置示例提示的去重寿命改写为“压缩后重新生效”                                |
-| §4 表      | `bash` / `pwsh` 改为 `excluded`；新增 `shell` 说明；`skill` 解锁条件改写    |
-| §4.5 / §6  | 提示的生命周期补一句，指向本文 §7                                           |
-| §8.5       | 通用约束增加 `grant_root` 与两阶段确认的说明                                |
-| §10        | 增加 `grant_denied` 行，并说明与 `path_denied` 的优先级                     |
-| §11        | 增加全局技能的存储位置                                                      |
-| §12        | 审批从“没有”改为“保护面 + `config.apply`”，并声明只做能力授权、不做身份验证 |
-| §14.1      | 修改受影响的行；新增一行指向本文                                            |
-| §14.2      | 勾掉 `.agents` 结构与 `skill` 解锁；新增本文列出的待定项                    |
+| 第一步位置 | 修改                                                                                                             |
+| ---------- | ---------------------------------------------------------------------------------------------------------------- |
+| 文件头     | 增加本文的取代声明                                                                                               |
+| §1.2       | 删除“不做审批 UI / 人类 presence”，改为指向本文 §4                                                               |
+| §3.1       | node 增加 `machine`、`isolation`、`sandbox` 三个字段与说明                                                       |
+| §3.2       | 增加“grant 不是 current”一段，并补“同一份文件不双挂”                                                             |
+| §3.4       | `res://skill` 改为三层 tier 语法；`res://cmd` 不再声明                                                           |
+| §3.5       | 配置示例提示的去重寿命改写为“压缩后重新生效”                                                                     |
+| §4 表      | `bash` / `pwsh` 改为 `excluded`；新增 `shell` 说明；`skill` 解锁条件改写                                         |
+| §4.5 / §6  | 提示的生命周期补一句，指向本文 §7                                                                                |
+| §8.5       | 通用约束增加 `grant_root` 与两阶段确认的说明                                                                     |
+| §10        | 增加 `grant_denied` 行，说明与 `path_denied` 的优先级，并增加 global skill 不存在的 dsh 本地 `path_invalid` 例外 |
+| §11        | 增加全局技能的存储位置                                                                                           |
+| §12        | 审批从“没有”改为“保护面 + `config.apply`”，并声明只做能力授权、不做身份验证                                      |
+| §14.1      | 修改受影响的行；新增一行指向本文                                                                                 |
+| §14.2      | 勾掉 `.agents` 结构与 `skill` 解锁；新增本文列出的待定项                                                         |
 
 ---
 
@@ -617,6 +621,7 @@ Windows 节点的 POSIX 环境由**运维配置**决定，可能是 Git Bash、M
 - **grant**：越界返回 `grant_denied`；子 Agent 只能收窄；`open` 不扩权；软链逃逸被拒（Linux 用 `openat2` 的真实用例）；Windows 大小写变体不绕过保护判定。
 - **isolation / sandbox**：声明与报告不一致时显示问题；`sandbox: none` 且 grant 要求 workspace 级 shell 时 fail closed；`isolation: container` 时 ws 级判定退化为逻辑检查。
 - **保护面**：`write` / `edit` 被拒；shell 侧 deny-write 生效；文件系统类 MCP 被同一套规则覆盖；`config.apply` 两阶段在拒绝时不落盘。
+- **保护面删除**：没有 subagent 时主 Agent 也能主动删除 global skill，人批前与拒绝后均不删除；global 在零节点在线时可删；审批后目标版本/hash 或递归成员变化会拒绝旧令牌；node/ws 删除整个 bundle 且符号链接不能越界；删除后索引、`open` 推送与 `read` 的不存在结果一致。`res://docs/...` 的 `content` / `patch` / `delete` 均直接 `path_invalid`，不进入审批。
 - **上下文**：`open` 返回规则正文与技能索引；重复 `open` 不重复推送；hash 变化后重推；压缩后重推；未 open 路径的提示；来源包装存在。
 - **shell**：省略 `shell` 时按节点 OS 解析；结果回显实际家族；`bash`/`pwsh` 内置被屏蔽；Windows 节点配置错误时可从 `node.info` 看出。
 - **去重寿命**：压缩后 LSP 配置示例会重发；接受偶发重复的用例被记录为已知行为。

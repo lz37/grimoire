@@ -6,15 +6,15 @@
 >
 > **目标契约修订（2026-10-29）**：以下四条是**目标契约**，不是对当前实现的宣称——(1) 节点地址别名必来自 dsh 配置 `trusted[].name`，`hello.name` 不决定路由；(2) 同一别名换 `node_id` 视为身份替换，必须向存活 Agent 通知；(3) `abs/` 与 `ws/` 双路径都合法，`abs/` 按目标机 canonical 路径关联已 open workspace，文件访问不自动注册 workspace；(4) `res://docs` 是 `read` 的内置只读分支，不依赖节点在线。
 >
-> 当前实现包括 §13 记载的 M3c 与 M2b：`trusted[].name` 配置别名、离线身份替换通知、workspace open/list/status/reload/close、`ws/` 路径与绝对路径最深 open 根关联、单节点 glob/grep、跨节点 `res search`、内置 `res://docs` 均已完成；M2b 的 LSP diagnostics 与 format-on-write 也已完成。MCP 进程生命周期仍未启动。§13 的历史验收记录保持原样，不按本修订改写。
+> 当前实现包括 §13 记载的 M3c 与 M2b：`trusted[].name` 配置别名、离线身份替换通知、workspace open/list/status/reload/close、`ws/` 路径与绝对路径最深 open 根关联、单节点 glob/grep、跨节点 `res search`、内置 `res://docs` 均已完成；M2b 的 LSP diagnostics 与 format-on-write 也已完成。MCP 手动生命周期、tools 目录/详情与调用已完成。§13 的历史验收记录保持原样，不按本修订改写。
 >
-> **实现参照补充（2026-10-29）**：本轮只细化资源发现、描述有效性、跨节点寻址与 shell 边界这四类契约，同样属于**目标契约**，不改写 §13 的历史验收。工具集合、`res` 的 `action` 判别联合（含 `mcp.*`）、kind-first 地址语法，以及节点 `/meta`（观测 metadata）与 `/status`（真实 ping）的不同含义全部保持不变：不新增 `do`、`describe`、`res read`，不给文件/`bash` 等工具加独立 `node` 参数，也不让 URI 与参数争夺“目标来源”。当前 `res` 注册 `list | status | open | close | reload`；MCP 动作仍属于后续里程碑。
+> **实现参照补充（2026-10-29）**：本轮只细化资源发现、描述有效性、跨节点寻址与 shell 边界这四类契约，同样属于**目标契约**，不改写 §13 的历史验收。工具集合、`res` 的 `action` 判别联合（含 `mcp.*`）、kind-first 地址语法，以及节点 `/meta`（观测 metadata）与 `/status`（真实 ping）的不同含义全部保持不变：不新增 `do`、`describe`、`res read`，不给文件/`bash` 等工具加独立 `node` 参数，也不让 URI 与参数争夺“目标来源”。当前 `res` 注册 `list | status | open | close | reload | mcp.start | mcp.stop | mcp.restart | mcp.list | call`；通用 `list` 同时承担精确 MCP 工具详情。
 >
 > **dsh 内置工具策略（2026-10-30，目标契约）**：§4 与 §4.0 冻结“逐项 `inherit | replace | disabled | excluded`”的策略、当前的 `replace`/`disabled`/`excluded` 清单、失败与卸载语义，以及 PTC 的临时例外与解锁路线。它属于**目标契约**：`disabled` 一律是带原因与可观测解锁条件的临时状态，`excluded` 则永久排除且继续屏蔽宿主实现；两者都只覆盖 dsh 内置工具，不为第三方插件工具建立 allowlist、默认拒绝或拦截。`read_image` 与三个 `job_*` 工具转入 `replace`，远程 jobs 与图片分片的线协议见 §8.9。§13 仍是最新实现记录，本次不追加验收条目。
 >
 > **LSP diagnostics 首片目标契约（2026-10-29）**：weaved 的 LSP/MCP 配置与生命周期分别归 `workspace/lsp/`、`workspace/mcp.rs` 专用模块；服务按 node + workspace 共享，不按 Agent 复制。首片只实现 `lsp diagnostics`；内置 `rust-analyzer`、`typescript-language-server`、`eslint` presets，与 workspace `.lsp.json` 按 server、按字段合并，后者覆盖前者；`rootMarkers` 只过滤显式 open 根内的适用性，绝对路径与 `..` 均为配置错误。多个匹配 server 对同一文档版本并行分析，custom server 也可凭显式 `command` 执行。服务默认懒启动：成功的 `write`/`edit` 或显式 diagnostics 查询可启动；写后诊断在 500ms 内附入工具结果，超时后由同一任务 append 给发起修改的 Agent，每个 server/version 只交付一次；显式查询可同步等待。无版本 publish 必须经 250ms settle，不能立即冒充新版本。`open`/`read`/shell 不主动启动或重扫，失败写入不触发。本切片不新增 weaved 全局 LSP 配置或 lazy 开关；其它 LSP action 与 MCP 生命周期不因该切片自动获得实现。
 
-> **第二步取代（2026-11-02，目标契约）**：`step-2-authority-and-context.md` 定义了授权（节点作用域、保护面与 `config.apply`）、上下文（`AGENTS.md` 与 skills 三级）与工具面收敛（`shell` 取代 `bash`/`pwsh`）三组契约，并修正本文与之直接冲突的冻结条目。**冲突以第二步为准**；本文只做了最小化的指向与改写，未改变任何实现状态。第二步 §0.1 列出了本文仍未完成的部分（MCP 生命周期、LSP 导航、M4、PTC、并发配额、`.agents` 远程语义、`authorize` 钩子）。
+> **第二步取代（2026-11-02，目标契约）**：`step-2-authority-and-context.md` 定义了授权（节点作用域、保护面与 `config.apply`）、上下文（`AGENTS.md` 与 skills 三级）与工具面收敛（`shell` 取代 `bash`/`pwsh`）三组契约，并修正本文与之直接冲突的冻结条目。**冲突以第二步为准**；本文只做了最小化的指向与改写，未改变任何实现状态。第二步 §0.1 列出了本文仍未完成的部分（LSP 导航、M4、PTC、并发配额、`.agents` 远程语义、`authorize` 钩子）。
 
 ## 0. 命名
 
@@ -243,6 +243,7 @@ res://docs/...
 规则：
 
 - 资源名（node / workspace / server / skill）限制 `[a-z0-9._-]`；node 段必须等于 §3.1 的配置别名 `trusted[].name`，其余资源的展示信息放 meta。workspace 名还不得是 `.` 或 `..`，避免与路径段混淆。
+- MCP 地址的最后一段是工具名，单独做百分号解码；任何非空且不含 NUL 的名字都可逆寻址，包括 `.` 与 `..`。这里的点号只是工具名，不参与文件系统 traversal；node/workspace/server 段仍按普通资源名与路径段规则校验。
 - `skill` 的第二段是 **tier**（`global | node | ws`），保留字；节点别名不得取这三个值，冲突在配置校验时拒绝。三层基数固定（kind 之后 2 / 3 / 4 段），`read` 不按段数猜意图；集合地址是项目地址去掉 `<name>`。详见第二步 §5.3。
 - `res://cmd/...` 不再声明：commands 是人的入口，不向模型暴露，v0 也不实现远程形态（第二步 §5.9）。
 - `fs` 下只有两个 form：`ws/` 和 `abs/`。form 之后是**不透明尾段**，解析器不再拆分，也**不做百分号编码**：中文、空格、`[`、`]`、`#`、`?`、`%` 一律原样。`[ ]` 在 Next.js 路由目录里是常态，绝不能编码。
@@ -298,7 +299,7 @@ res://docs/...
 | `res list res://node/<node>/meta`                       | 保持现有单节点 metadata 语义（§4.4）：观测信息，不等同于实时 ping。                                                                                                                                                                                                                                       |
 | `res mcp.list`（用现有 `ws` 与 `servers` 选择服务）     | 向**已运行**的目标 MCP server 枚举实际工具并刷新该实例的目录；给模型的默认投影是工具地址、名字和短描述，不是所有工具的完整 schema。                                                                                                                                                                       |
 | `res list res://mcp/<node>/<workspace>/<server>/<tool>` | 按准确工具地址读取**本次连接实例**已经发现的单工具完整描述：原始 `name`、`description`（若有）、`inputSchema`，以及上游提供时的 `outputSchema`、annotations。缩写签名不能当完整 schema 用。                                                                                                               |
-| `res call` 的准确 MCP 工具地址                          | 执行被寻址的那一个工具，不是列举、不是取帮助。不把工具名按下划线拆成自造的通用动词，不引入参数名前缀匹配或静默改写；参数与结果的 wire 包装仍是 §14.2 的未决项，本轮不发明第二套 RPC。                                                                                                                     |
+| `res call` 的准确 MCP 工具地址                          | 执行被寻址的那一个工具，不是列举、不是取帮助。不把工具名按下划线拆成自造的通用动词，不引入参数名前缀匹配或静默改写；`arguments` 为 JSON object，原生参数与结果编码见 §7。                                                                                                                                 |
 
 发现链（全部使用已有语法）：
 
@@ -308,7 +309,7 @@ res { "action": "list",      "path": "res://ws/dev" }                           
 res { "action": "mcp.start", "ws": "res://ws/dev/proj", "servers": ["git"] }    # 显式启动
 res { "action": "mcp.list",  "ws": "res://ws/dev/proj", "servers": ["git"] }    # 该实例的实际工具目录
 res { "action": "list",      "path": "res://mcp/dev/proj/git/status" }          # 单工具完整描述
-res { "action": "call",      "path": "res://mcp/dev/proj/git/status", ... }     # 执行，参数编码见 §14.2
+res { "action": "call",      "path": "res://mcp/dev/proj/git/status", ... }     # 执行，参数编码见 §7
 ```
 
 - `res://node` 是全部节点的集合地址，`res://ws/<node>` 是**该节点** workspace 的集合地址；对集合的 list 逐级展开，不改变每个 workspace 属于哪个节点，也不顺带 `open` 任何 workspace。
@@ -494,7 +495,7 @@ res { "action": "mcp.start", "ws": "res://ws/win-box/proj", "servers": ["filesys
 - `mcp.*` / `start` / `stop` 不带 `servers` = 全部，带名单 = 指定 server。
 - `mcp.list` 只枚举**已运行**实例的实际工具，默认投影是地址 + 名字 + 短描述，不是全量 schema；未启动时回 `mcp_unavailable`，不隐式 spawn。
 - `res list res://mcp/<node>/<workspace>/<server>/<tool>` 读该实例已发现的单工具完整描述（`name` / `description` / `inputSchema`，上游提供时还有 `outputSchema` / annotations）。
-- `call` 走 `res://mcp/...` 的准确工具地址执行那一个工具；参数与结果编码在 MCP 实现时再定。分工与状态见 §3.6。
+- `call` 走 `res://mcp/...` 的准确工具地址执行那一个工具；`arguments` 为 JSON object，缺省 `{}`，返回原生 `CallToolResult`，详见 §7。分工与状态见 §3.6。
 
 ### 4.5 `lsp` 工具
 
@@ -618,12 +619,16 @@ res stop <ws>
 ## 7. MCP
 
 - **weaved 维护所有本机 MCP**；本机（dsh 宿主、Arcanist 适配层与 sigil 插件）不允许 stdio MCP，也不允许配置。
-- 启动时 disable 所有 `dsh-mcp-client` 行；检测到本地 MCP 配置时警告并忽略（TBD 是否直接报错）。
-- workspace 配置认 `.mcp.json` / `mcp.json`；同时存在 → 报错，不合并；只有一个时读取该文件。
-- 默认 open 不启动；`res mcp.start` 手动启动；`res mcp.stop` / `mcp.restart`。
+- 启动时 disable 所有 `dsh-mcp-client-*` 行；检测到本地 MCP 配置时警告并忽略（TBD 是否直接报错）。
+- workspace 配置认 `.mcp.json` / `mcp.json`；同时存在 → 报错，不合并；只有一个时读取该文件。每项必须有非空 `command`，`args` 默认为空数组，`env` 默认为空对象；不经 shell，子进程 cwd 为 workspace 根。
+- 默认 open 不启动；`res mcp.start` 手动启动并完成 initialize，但不枚举工具；`res mcp.stop` / `mcp.restart` 显式停止或替换实例。健康实例上的重复 start、已停止实例上的 stop 都是幂等操作；restart 总是产生新实例。
 - 不隐式 spawn：未启动服务上的 `mcp.list`、工具详情与 `call` 一律 `mcp_unavailable`，并提示先 `res mcp.start`；三种状态（配置可发现 / 描述已发现 / 服务可调用）与目录失效规则见 §3.6。idle 回收 TBD。
+- `mcp.list` 枚举当前实例的全部 tools 分页；空目录是成功结果。`notifications/tools/list_changed` 把当前实例目录标为需要重新枚举；目录由 weaved 持有并绑定真实连接实例，sigil 不维护第二份 schema 缓存。
+- 内部 `mcp.describe` 返回单个原生 Tool JSON，供通用 `res list <精确工具地址>` 使用；它不是新模型动作。当前实例未枚举或目录已失效时返回 `mcp_unavailable`，已枚举但精确名称不存在时返回 `path_invalid`。
+- `res call <精确工具地址>` 的 `arguments` 是 JSON object，缺省为 `{}`；dsh 参数 schema 对其他类型返回既有 `INVALID_ARGS`，绕过模型 schema 的 wire 非 object 由 weaved 返回 `bad_frame`。RPC 与 `res` 数据结果直接保留上游 `CallToolResult` 的 `content`、`structuredContent`、`isError`、`_meta` 等字段，不包一层 `{ action, path, result }`；上游工具用 `isError: true` 报告执行失败仍是成功的 MCP 响应，协议、传输与进程失败才映射为 Grimoire 错误。调用不要求先读描述。
 - 只支持 tools；resources/prompts TBD。
-- MCP server 的 env/secret：只读节点本机环境；配置里允许 `${VAR}` 展开，不跨机传 secret。
+- MCP server 的 env/secret：只读节点本机环境；配置里的 env value 允许 `${VAR}` 展开，缺失变量使该 server 启动失败；command、args 不做变量展开，配置值不跨机传 secret。
+- 客户端协议、stdio 传输与 tools 分页复用官方 Rust SDK `rmcp`；仓库只实现配置、workspace 生命周期、目录状态与 sigil/res 适配，不另写一套 MCP JSON-RPC client。
 
 ## 8. 传输与协议
 
@@ -732,7 +737,7 @@ fs.image
 shell.run  shell.start
 job.list  job.get  job.output  job.kill
 workspace.open  workspace.close  workspace.reload  workspace.status  workspace.list
-mcp.list  mcp.start  mcp.stop  mcp.call
+mcp.list  mcp.start  mcp.stop  mcp.restart  mcp.describe  mcp.call
 lsp.start  lsp.stop  lsp.request
 # 后期：device.*
 ```
@@ -1073,7 +1078,7 @@ res://docs/search
 
 - `error.data` 只放结构化补充（可用 shell、limit、尝试过的路径等）。程序仍按 code 路由，不解析 message；dsh 适配层同时把 data 以额外 text block 投影给模型，默认 JSON 缩进编码，超过 16 KiB 显式截断，无法编码时保留原错误内容而不制造新失败。
 - `fs.image` 的分片序列、base64、字节数或 `lost` 校验失败是 `bad_frame`；response 元数据不合约是 `upstream_error`。类型/大小失败不新增错误码：复用 `path_invalid` + `data.reason: illegal_on_target`，`data.detail` ∈ `empty | unsupported_image_type | not_an_image | image_type_mismatch | image_too_large | not_a_regular_file`。
-- 分工：`node_*` 与 `grant_denied` 由 sigil 在路由前判；`ws_*` / `path_*` / 能力类由 weaved 判，sigil 不重复校验。唯一例外是 `res://docs/...`：内置文档不存在、或把 docs 当作 `write`/`edit`/`read_image` 目标，由 sigil 在本地判 `path_invalid`，`message` 说明属于哪一种，不复用 weaved 的 `data.reason` 取值。远程文件的存在性始终由 weaved 判，sigil 不探测节点也不探测宿主磁盘。
+- 分工：`node_*` 与 `grant_denied` 由 sigil 在路由前判；`ws_*` / `path_*` / 能力类由 weaved 判，sigil 不重复校验。本地资源有两类例外：`res://docs/...` 的内置文档不存在、或把 docs 当作 `write`/`edit`/`read_image` 目标，由 sigil 在本地判 `path_invalid`，`message` 说明属于哪一种，不复用 weaved 的 `data.reason` 取值；`res://skill/global/<name>` 不存在时由 dsh 插件判 `path_invalid` + `data.reason: not_found`，不需要任何节点在线。远程文件的存在性始终由 weaved 判，sigil 不探测节点也不探测宿主磁盘。
 
 ## 11. 状态与持久化
 
@@ -1210,6 +1215,14 @@ v0 的安全边界只做“机器身份”，不做人类在场验证。
 - 完整门禁通过：Rust fmt/clippy 与 453 项测试，`pnpm check`，以及 Node 36 个测试文件的 470 项测试，其中 SDK 8 个文件 114 项、插件 28 个文件 356 项。
 - 真实 dsh `0.2.1-rc.2` + standard Agent + 真实 weaved + 受控 loopback provider 验收 21/21：5 次 provider 请求、4 次模型工具调用；全局 `res` 的 `ws_path_taken` 带出 existing/name/path/reason/suggestions，Agent `glob` 的 `ws_unknown` 带出节点实际 known/name/reason。两次成功的 `res list/open` 不附加详情，失败会话均保留普通错误与详情两个 text block，无本机 fallback。
 
+### 当前实现：MCP 手动生命周期与 tools 调用（2026-11-03）
+
+- weaved 使用官方 Rust `rmcp 3.8.0` client 执行协议握手、请求、分页与取消；transport 外层的被动 tap 按 request id 找回 SDK 已接受的原始响应帧，不改变协议决策。保留上限与 rmcp 同为 16 MiB/frame，连接内最多保留 64 MiB；所需原帧被淘汰时显式返回 `mcp_frame_unavailable`，不回退成有损类型。workspace `.mcp.json`/`mcp.json` 仍同时存在即报错、缺失即空配置；每个 server 声明 `command`、可选 `args`/`env`/`cwd`/`disabled`，不经过 shell，环境变量只展开节点环境。open 只注册 stopped 配置，只有 `mcp.start` 拉起真实 stdio 子进程；stop/restart/close/reload 与自发断链都会取消客户端并回收子进程。
+- workspace registration 同时持有 LSP 与 MCP 生命周期，身份沿用既有 `(node_id, workspace)` 路径、配置与停止代际；`RunningService` 持有启动实例、工具目录与连接取消句柄。stop、restart、restart 配置变化、client/server `notifications/tools/list_changed` 和成功 reload 都使目录失效；`mcp.list` 不启动进程，只枚举 running 实例并刷新目录，未运行、目录失效或初始化失败按相应 reason 返回 `mcp_unavailable`。
+- `res mcp.start/mcp.stop/mcp.restart/mcp.list` 复用 `res` 的 `ws`/`servers` 选择器；精确工具地址复用通用 `list` 读取原生完整 Tool，`call` 接收 object `arguments`（缺省 `{}`）并透传原生 `CallToolResult`，包括 `content`、`structuredContent`、`isError`、annotations 与下游元数据；`isError` 是工具结果，不是 transport 失败。resources、prompts、MRTR follow-ups 与 tasks 未暴露。
+- 协议导出、Rust/TypeScript 共源 fixture 与解析测试同步覆盖六个 MCP 方法。完整门禁通过：workspace clippy 零错误、Rust 536 项（协议 92 + weaved 444）、`pnpm check`、Node 37 个文件 486 项（sigil SDK 8 文件 119 项 + 插件 29 文件 367 项）。
+- 真实验收使用 dsh `0.2.1-rc.2` standard Agent、真实 weaved WebSocket、受控 loopback model provider，以及官方 TypeScript `@modelcontextprotocol/sdk 1.32.2` 的直接 `node server.mjs` stdio 子进程。最终 114/114 assertions、40 次模型发起的工具调用；覆盖未启动三类失败、显式 start、目录/完整详情、原生 success/isError、未知 Tool/CallToolResult 扩展字段、缺失 `content`、点号工具、restart 后重新枚举、stop、close、reload、handshake 中停止与断链无本机 fallback。5 个 probe 与 2 个 slow MCP 子进程均在对应生命周期边界退出，临时 harness 与进程已清理。
+
 ### M0：通道与资源
 
 - dsh plugin 注册 `/sigil` upgrade；
@@ -1281,7 +1294,7 @@ v0 的安全边界只做“机器身份”，不做人类在场验证。
 1. weaved 侧策略：`deny_roots` 之外要不要 allowlist / destructive 判定，与审计门禁一起做。
 2. 人工/生物审计的形状：`pending` 状态怎么被放行。
 3. LSP：多 server 的 navigation primary 判据；navigation / symbols / rename / code_actions 的参数、结果及文件修改语义。
-4. MCP：idle 回收、resources/prompts、`res call` 的参数与结果编码（未启动服务的 `mcp.list`/详情/`call` 不隐式 spawn，见 §3.6、§7）。
+4. MCP：idle 回收、resources/prompts（未启动服务的 `mcp.list`/详情/`call` 不隐式 spawn，见 §3.6、§7；`res call` 参数与原生结果编码已定）。
 5. PTC：解锁路线 A/B 未选；同名 `run_code` 需要 dsh 上游扩展点（§4.0）。
 6. 每 agent 的并发配额与公平性。
 7. 首个节点怎么装（人类安装 vs 通过已有节点部署）。

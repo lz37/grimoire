@@ -30,11 +30,12 @@ use sigil_protocol::{
     ErrorCode, FormatStatus, FsEditParams, FsReadParams, FsStatParams, FsWriteParams, JobGetParams,
     JobKillParams, LspFormat, LspSync, METHOD_FS_EDIT, METHOD_FS_IMAGE, METHOD_FS_READ,
     METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_JOB_GET, METHOD_JOB_KILL, METHOD_JOB_LIST,
-    METHOD_JOB_OUTPUT, METHOD_LSP_DIAGNOSTICS, METHOD_NODE_PING, METHOD_SEARCH_GLOB,
-    METHOD_SEARCH_GREP, METHOD_SHELL_RUN, METHOD_SHELL_START, METHOD_WORKSPACE_CLOSE,
-    METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS,
-    ProtocolError, REASON_METHOD_UNKNOWN, Request, Response, WeavedToSigil, WorkspaceInfo,
-    WorkspaceNameParams, WorkspaceOpenParams,
+    METHOD_JOB_OUTPUT, METHOD_LSP_DIAGNOSTICS, METHOD_MCP_CALL, METHOD_MCP_DESCRIBE,
+    METHOD_MCP_LIST, METHOD_MCP_RESTART, METHOD_MCP_START, METHOD_MCP_STOP, METHOD_NODE_PING,
+    METHOD_SEARCH_GLOB, METHOD_SEARCH_GREP, METHOD_SHELL_RUN, METHOD_SHELL_START,
+    METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, METHOD_WORKSPACE_RELOAD,
+    METHOD_WORKSPACE_STATUS, ProtocolError, REASON_METHOD_UNKNOWN, Request, Response,
+    WeavedToSigil, WorkspaceInfo, WorkspaceNameParams, WorkspaceOpenParams,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
@@ -44,7 +45,7 @@ use crate::job::{self, JobManager};
 use crate::search;
 use crate::session::Surface;
 use crate::shell::{self, Shells};
-use crate::workspace::{self, LspRuntime, Registry, lsp};
+use crate::workspace::{self, LspRuntime, McpRuntime, Registry, lsp, mcp};
 
 /// High-level capabilities this build answers, as `hello.capabilities` advertises them.
 ///
@@ -57,8 +58,19 @@ use crate::workspace::{self, LspRuntime, Registry, lsp};
 /// a promise about the method, not about any workspace having started a server.
 /// `image` says `fs.image` streams bytes, which `fs` alone does not promise: the
 /// rest of `fs.*` is text. `job` says `shell.start` and the `job.*` family are
-/// answered by a job table that outlives a single link.
-pub const CAPABILITIES: [&str; 7] = ["fs", "image", "job", "lsp", "search", "shell", "workspace"];
+/// answered by a job table that outlives a single link. `mcp` says the `mcp.*`
+/// family is answered, which is a promise about the methods and not about any
+/// workspace having started a server.
+pub const CAPABILITIES: [&str; 8] = [
+    "fs",
+    "image",
+    "job",
+    "lsp",
+    "mcp",
+    "search",
+    "shell",
+    "workspace",
+];
 
 /// The single terminal outcome of one request.
 #[derive(Debug, Clone)]
@@ -149,9 +161,9 @@ impl Default for StopSignal {
     }
 }
 
-/// The M1 backend plus the workspace registry, its language-server services and the
-/// process-wide job table: `node.ping`, `fs.*`, `shell.run`, `shell.start`, `job.*`,
-/// `workspace.*` and `lsp.diagnostics`.
+/// The M1 backend plus the workspace registry, its language-server and MCP
+/// services and the process-wide job table: `node.ping`, `fs.*`, `shell.run`,
+/// `shell.start`, `job.*`, `workspace.*`, `lsp.diagnostics` and the `mcp.*` family.
 #[derive(Debug)]
 pub struct NodeBackend {
     deny: Arc<DenyRoots>,
@@ -166,6 +178,9 @@ pub struct NodeBackend {
     /// shared by every agent and every link. They belong to the process, so a link
     /// that drops does not stop them.
     lsp: Arc<LspRuntime>,
+    /// The MCP servers those workspaces have started, shared the same way and
+    /// ending with the process.
+    mcp: Arc<McpRuntime>,
 }
 
 /// What one landed mutation settles to, once its bytes and its servers agree.
@@ -188,6 +203,7 @@ impl NodeBackend {
             jobs: Arc::new(JobManager::new()),
             workspaces: Arc::new(Registry::new()),
             lsp: Arc::new(LspRuntime::new()),
+            mcp: Arc::new(McpRuntime::new()),
         }
     }
 
@@ -318,15 +334,22 @@ impl NodeBackend {
         settled
     }
 
-    /// Layer the live language-server statuses over one workspace record.
+    /// Layer the live service statuses over one workspace record.
     ///
     /// The registry reports what was configured; a server that has been started
     /// since is `running`, one that failed or exited is `degraded`, and the workspace
-    /// status is the worst of them. An MCP server is never started in this slice, so
-    /// its entry stays `stopped`.
+    /// status is the worst of them. An MCP status is only asked of the registration
+    /// this record belongs to: a runtime entry left over from a closed or reloaded
+    /// generation describes a workspace that no longer exists.
     fn decorate(&self, mut info: WorkspaceInfo) -> WorkspaceInfo {
         for service in &mut info.lsp {
             service.status = self.lsp.service_status(&info.name, &service.server);
+        }
+        let registration = self.workspaces.identity(&info.name);
+        if let Some(registration) = registration {
+            for service in &mut info.mcp {
+                service.status = self.mcp.status(&info.name, registration, &service.server);
+            }
         }
         info.status = workspace::aggregate(&info.lsp, &info.mcp);
         info
@@ -426,14 +449,21 @@ impl Backend for NodeBackend {
                 encode(decode::<WorkspaceNameParams>(request).and_then(|params| {
                     let closed = self.workspaces.close(&params)?;
                     self.lsp.stop_workspace(&params.name);
-                    Ok(closed)
+                    // Only the registration that was closed ends its MCP servers; a
+                    // close that arrives after the name was reopened leaves the new
+                    // one's processes alone.
+                    self.mcp.closed(&params.name, closed.id);
+                    Ok(closed.info)
                 }))
             }
             METHOD_WORKSPACE_RELOAD => {
                 encode(decode::<WorkspaceNameParams>(request).and_then(|params| {
                     let reloaded = self.workspaces.reload(&params, &self.deny)?;
                     self.lsp.stop_workspace(&params.name);
-                    Ok(self.decorate(reloaded))
+                    // A reload is a new generation: the processes started from the
+                    // configuration it replaced belong to the previous one.
+                    self.mcp.reloaded(&params.name, reloaded.id);
+                    Ok(self.decorate(reloaded.info))
                 }))
             }
             METHOD_WORKSPACE_STATUS => encode(
@@ -497,6 +527,40 @@ impl Backend for NodeBackend {
             // Output is a read with an optional wait: no events, but the stop latch
             // and the relative deadline both apply.
             METHOD_JOB_OUTPUT => Some(job::output(task, Arc::clone(&self.jobs))),
+            // The `mcp.*` family talks to a child process and can wait for a
+            // handshake, a pagination walk or a tool: every one of them needs the
+            // stop latch and the relative deadline, and a dropped call is what makes
+            // the SDK send `notifications/cancelled` upstream.
+            METHOD_MCP_START => Some(mcp::start(
+                task,
+                Arc::clone(&self.workspaces),
+                Arc::clone(&self.mcp),
+            )),
+            METHOD_MCP_STOP => Some(mcp::stop(
+                task,
+                Arc::clone(&self.workspaces),
+                Arc::clone(&self.mcp),
+            )),
+            METHOD_MCP_RESTART => Some(mcp::restart(
+                task,
+                Arc::clone(&self.workspaces),
+                Arc::clone(&self.mcp),
+            )),
+            METHOD_MCP_LIST => Some(mcp::list(
+                task,
+                Arc::clone(&self.workspaces),
+                Arc::clone(&self.mcp),
+            )),
+            METHOD_MCP_DESCRIBE => Some(mcp::describe(
+                task,
+                Arc::clone(&self.workspaces),
+                Arc::clone(&self.mcp),
+            )),
+            METHOD_MCP_CALL => Some(mcp::call(
+                task,
+                Arc::clone(&self.workspaces),
+                Arc::clone(&self.mcp),
+            )),
             // The image bytes are the events, so this request owns its stream, its
             // stop latch and its deadline.
             METHOD_FS_IMAGE => Some(fs::image::image(
@@ -1842,5 +1906,176 @@ mod tests {
             "a cancel ends the wait instead of running it out"
         );
         assert!(dispatcher.cancel("d1").is_none(), "settled exactly once");
+    }
+
+    /// The `mcp.*` family is answered by the streaming path, names the configured
+    /// servers, and starts nothing by itself.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_methods_are_streamed_and_start_nothing_on_their_own() {
+        let dir = temp_dir("exec-mcp");
+        let marker = dir.join("started");
+        std::fs::write(
+            dir.join(".mcp.json"),
+            serde_json::json!({
+                "mcpServers": {
+                    "filesystem": {
+                        "command": "sh",
+                        "args": ["-c", format!("touch {}", marker.display())],
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .expect("write mcp config");
+
+        let backend = NodeBackend::new(DenyRoots::default(), Arc::new(Shells::detect()));
+        let info = opened(&backend, &dir);
+        assert_eq!(info.mcp[0].server, "filesystem");
+        assert_eq!(
+            info.mcp[0].status,
+            sigil_protocol::WorkspaceStatus::Stopped,
+            "opening names the server and starts nothing"
+        );
+        assert_eq!(info.status, sigil_protocol::WorkspaceStatus::Stopped);
+
+        // Listing a configured but stopped server is `mcp_unavailable`: the method
+        // never starts one.
+        let terminal = streamed(
+            &backend,
+            request(
+                "l1",
+                METHOD_MCP_LIST,
+                serde_json::json!({ "workspace": info.name }),
+                5_000,
+            ),
+        )
+        .await;
+        let Terminal::Err(error) = terminal else {
+            panic!("listing a stopped server must fail: {terminal:?}");
+        };
+        assert_eq!(error.code.as_str(), "mcp_unavailable");
+
+        // An unknown selection is a broken request naming the servers that exist.
+        let terminal = streamed(
+            &backend,
+            request(
+                "s1",
+                METHOD_MCP_START,
+                serde_json::json!({ "workspace": info.name, "servers": ["nope"] }),
+                5_000,
+            ),
+        )
+        .await;
+        let Terminal::Err(error) = terminal else {
+            panic!("an unknown server must fail: {terminal:?}");
+        };
+        assert_eq!(error.code.as_str(), "bad_frame");
+        assert_eq!(
+            error.data.expect("structured data")["known"],
+            serde_json::json!(["filesystem"])
+        );
+
+        // Stopping what is not running is the state the caller asked for.
+        let Terminal::Ok(value) = streamed(
+            &backend,
+            request(
+                "s2",
+                METHOD_MCP_STOP,
+                serde_json::json!({ "workspace": info.name }),
+                5_000,
+            ),
+        )
+        .await
+        else {
+            panic!("an idempotent stop must succeed");
+        };
+        let stopped: sigil_protocol::McpLifecycleResult =
+            serde_json::from_value(value).expect("lifecycle shape");
+        assert_eq!(
+            stopped.servers[0].status,
+            sigil_protocol::WorkspaceStatus::Stopped
+        );
+
+        assert!(
+            !marker.exists(),
+            "no mcp method may run a configured command without a start"
+        );
+
+        // Closing the workspace forgets the name; the registry has no live state
+        // left to describe.
+        assert!(matches!(
+            backend.execute(&request(
+                "w1",
+                METHOD_WORKSPACE_CLOSE,
+                serde_json::json!({ "name": info.name }),
+                5_000,
+            )),
+            Terminal::Ok(_)
+        ));
+        assert!(backend.workspaces.identity(&info.name).is_none());
+    }
+
+    /// A real child process is started by `mcp.start`, and one that cannot speak
+    /// the protocol is reported per server instead of failing the call.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_real_child_that_cannot_handshake_is_one_servers_failure() {
+        let dir = temp_dir("exec-mcp-real");
+        std::fs::write(
+            dir.join(".mcp.json"),
+            serde_json::json!({
+                "mcpServers": {
+                    "broken": { "command": "sh", "args": ["-c", "exit 1"] }
+                }
+            })
+            .to_string(),
+        )
+        .expect("write mcp config");
+
+        let backend = NodeBackend::new(DenyRoots::default(), Arc::new(Shells::detect()));
+        let info = opened(&backend, &dir);
+        let Terminal::Ok(value) = streamed(
+            &backend,
+            request(
+                "s1",
+                METHOD_MCP_START,
+                serde_json::json!({ "workspace": info.name }),
+                5_000,
+            ),
+        )
+        .await
+        else {
+            panic!("starting a broken server is a per-server outcome");
+        };
+        let started: sigil_protocol::McpLifecycleResult =
+            serde_json::from_value(value).expect("lifecycle shape");
+        assert_eq!(
+            started.servers[0].status,
+            sigil_protocol::WorkspaceStatus::Degraded
+        );
+        assert_eq!(
+            started.servers[0]
+                .error
+                .as_ref()
+                .and_then(sigil_protocol::ProtocolError::reason),
+            Some("mcp_start_failed")
+        );
+
+        let Terminal::Ok(value) = backend.execute(&request(
+            "w1",
+            METHOD_WORKSPACE_STATUS,
+            serde_json::json!({ "name": info.name }),
+            5_000,
+        )) else {
+            panic!("status must succeed");
+        };
+        let status: WorkspaceInfo = serde_json::from_value(value).expect("workspace shape");
+        assert_eq!(
+            status.mcp[0].status,
+            sigil_protocol::WorkspaceStatus::Degraded,
+            "the workspace reports the failure it owns"
+        );
+        assert_eq!(status.status, sigil_protocol::WorkspaceStatus::Degraded);
     }
 }

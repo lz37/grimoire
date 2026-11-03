@@ -19,8 +19,9 @@ use crate::rpc::{
     JOB_OUTPUT_MAX_WAIT_MS, JOB_OUTPUT_MIN_BYTES, JobChannel, JobKillOutcome, JobStatus,
     MAX_IMAGE_BYTES, MAX_RETAINED_JOBS, MAX_SEARCH_RESULTS, METHOD_FS_EDIT, METHOD_FS_IMAGE,
     METHOD_FS_READ, METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_JOB_GET, METHOD_JOB_KILL,
-    METHOD_JOB_LIST, METHOD_JOB_OUTPUT, METHOD_LSP_DIAGNOSTICS, METHOD_NODE_PING,
-    METHOD_SEARCH_GLOB, METHOD_SEARCH_GREP, METHOD_SHELL_RUN, METHOD_SHELL_START,
+    METHOD_JOB_LIST, METHOD_JOB_OUTPUT, METHOD_LSP_DIAGNOSTICS, METHOD_MCP_CALL,
+    METHOD_MCP_DESCRIBE, METHOD_MCP_LIST, METHOD_MCP_RESTART, METHOD_MCP_START, METHOD_MCP_STOP,
+    METHOD_NODE_PING, METHOD_SEARCH_GLOB, METHOD_SEARCH_GREP, METHOD_SHELL_RUN, METHOD_SHELL_START,
     METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, METHOD_WORKSPACE_RELOAD,
     METHOD_WORKSPACE_STATUS, REASON_CURSOR_AHEAD, REASON_FILE_CHANGED, REASON_JOB_CAPACITY,
     REASON_JOB_UNKNOWN, ReadResolution, ShellKind, WorkspaceStatus, WriteOperation,
@@ -209,6 +210,12 @@ pub fn model() -> Model {
             text_constant("METHOD_SEARCH_GLOB", METHOD_SEARCH_GLOB),
             text_constant("METHOD_SEARCH_GREP", METHOD_SEARCH_GREP),
             text_constant("METHOD_LSP_DIAGNOSTICS", METHOD_LSP_DIAGNOSTICS),
+            text_constant("METHOD_MCP_START", METHOD_MCP_START),
+            text_constant("METHOD_MCP_STOP", METHOD_MCP_STOP),
+            text_constant("METHOD_MCP_RESTART", METHOD_MCP_RESTART),
+            text_constant("METHOD_MCP_LIST", METHOD_MCP_LIST),
+            text_constant("METHOD_MCP_DESCRIBE", METHOD_MCP_DESCRIBE),
+            text_constant("METHOD_MCP_CALL", METHOD_MCP_CALL),
             TsConst {
                 name: "MAX_SEARCH_RESULTS",
                 doc: Some("Most results one `search.*` call may return."),
@@ -1166,6 +1173,115 @@ pub fn model() -> Model {
                     ),
                 ],
             },
+            TsObject {
+                name: "McpServersParams",
+                doc: Some("`mcp.start`, `mcp.stop`, `mcp.restart` and `mcp.list` parameters."),
+                fields: vec![
+                    documented(
+                        required("workspace", TsType::String),
+                        "Workspace whose MCP servers are selected.",
+                    ),
+                    documented(
+                        optional("servers", TsType::Array(Box::new(TsType::String))),
+                        "Servers to act on; absent selects every configured one, an empty \
+                         array selects none.",
+                    ),
+                ],
+            },
+            TsObject {
+                name: "McpServerState",
+                doc: Some("One MCP server's state after a lifecycle call."),
+                fields: vec![
+                    required("server", TsType::String),
+                    documented(
+                        required("status", TsType::Ref("WorkspaceStatus")),
+                        "The workspace status this server reached.",
+                    ),
+                    documented(
+                        optional("error", TsType::Ref("ProtocolError")),
+                        "Why this server did not reach the requested state; absent on success.",
+                    ),
+                ],
+            },
+            TsObject {
+                name: "McpLifecycleResult",
+                doc: Some("`mcp.start`, `mcp.stop` and `mcp.restart` result."),
+                fields: vec![
+                    required("workspace", TsType::String),
+                    documented(
+                        required(
+                            "servers",
+                            TsType::Array(Box::new(TsType::Ref("McpServerState"))),
+                        ),
+                        "One state per selected server, in configured order.",
+                    ),
+                ],
+            },
+            TsObject {
+                name: "McpServerTools",
+                doc: Some("One running MCP server's enumerated tool catalog."),
+                fields: vec![
+                    required("server", TsType::String),
+                    documented(
+                        required("tools", TsType::Array(Box::new(TsType::Unknown))),
+                        "`tools/list` Tool objects exactly as this server sent them.",
+                    ),
+                ],
+            },
+            TsObject {
+                name: "McpListResult",
+                doc: Some("`mcp.list` result; an empty catalog is valid."),
+                fields: vec![
+                    required("workspace", TsType::String),
+                    documented(
+                        required(
+                            "servers",
+                            TsType::Array(Box::new(TsType::Ref("McpServerTools"))),
+                        ),
+                        "One catalog per selected server that is running.",
+                    ),
+                ],
+            },
+            TsObject {
+                name: "McpToolParams",
+                doc: Some("`mcp.describe` parameters."),
+                fields: vec![
+                    documented(
+                        required("workspace", TsType::String),
+                        "Workspace whose MCP server holds the tool.",
+                    ),
+                    documented(
+                        required("server", TsType::String),
+                        "Configured server name.",
+                    ),
+                    documented(
+                        required("tool", TsType::String),
+                        "Tool name as the server's catalog spells it.",
+                    ),
+                ],
+            },
+            TsObject {
+                name: "McpCallParams",
+                doc: Some("`mcp.call` parameters."),
+                fields: vec![
+                    documented(
+                        required("workspace", TsType::String),
+                        "Workspace whose MCP server holds the tool.",
+                    ),
+                    documented(
+                        required("server", TsType::String),
+                        "Configured server name.",
+                    ),
+                    documented(
+                        required("tool", TsType::String),
+                        "Tool name as the server's catalog spells it.",
+                    ),
+                    documented(
+                        optional("arguments", TsType::Map(Box::new(TsType::Unknown))),
+                        "Arguments object the tool's `inputSchema` describes; absent means `{}`.",
+                    ),
+                ],
+            },
         ],
         unions: vec![
             TsUnion {
@@ -1500,10 +1616,12 @@ mod tests {
         FsWriteResult, ImageMediaType, JobChannel, JobChunk, JobGetParams, JobInfo, JobKillOutcome,
         JobKillParams, JobKillResult, JobListResult, JobOutputParams, JobOutputResult, JobStatus,
         LspDiagnosticsParams, LspDiagnosticsResult, LspFormat, LspServerDiagnostics, LspSync,
-        Precondition, SearchGlobParams, SearchGlobResult, SearchGrepParams, SearchGrepResult,
-        SearchLineMatch, SearchPathMatch, ShellKind, ShellRunParams, ShellRunResult,
-        ShellStartParams, ShellStartResult, WorkspaceInfo, WorkspaceListResult,
-        WorkspaceNameParams, WorkspaceOpenParams, WorkspaceService, WorkspaceStatus,
+        McpCallParams, McpLifecycleResult, McpListResult, McpServerState, McpServerTools,
+        McpServersParams, McpToolParams, Precondition, SearchGlobParams, SearchGlobResult,
+        SearchGrepParams, SearchGrepResult, SearchLineMatch, SearchPathMatch, ShellKind,
+        ShellRunParams, ShellRunResult, ShellStartParams, ShellStartResult, WorkspaceInfo,
+        WorkspaceListResult, WorkspaceNameParams, WorkspaceOpenParams, WorkspaceService,
+        WorkspaceStatus,
     };
     use crate::version::{
         CLOSE_BAD_FRAME, CLOSE_NAME_CONFLICT, CLOSE_OVERLOADED, CLOSE_REPLACED, CLOSE_SHUTDOWN,
@@ -2094,6 +2212,76 @@ mod tests {
                     workspace: None,
                 }),
             ),
+            (
+                "McpServersParams",
+                to_json(McpServersParams {
+                    workspace: "proj".to_string(),
+                    servers: Some(vec!["git".to_string()]),
+                }),
+            ),
+            (
+                "McpServerState",
+                to_json(McpServerState {
+                    server: "codegraph".to_string(),
+                    status: WorkspaceStatus::Degraded,
+                    error: Some(ProtocolError::new(
+                        ErrorCode::UpstreamError,
+                        "initialize timed out",
+                    )),
+                }),
+            ),
+            (
+                "McpLifecycleResult",
+                to_json(McpLifecycleResult {
+                    workspace: "proj".to_string(),
+                    servers: vec![McpServerState {
+                        server: "git".to_string(),
+                        status: WorkspaceStatus::Running,
+                        error: None,
+                    }],
+                }),
+            ),
+            (
+                "McpServerTools",
+                to_json(McpServerTools {
+                    server: "git".to_string(),
+                    tools: vec![serde_json::json!({
+                        "name": "status",
+                        "description": "Show the working tree status",
+                        "inputSchema": { "type": "object" },
+                    })],
+                }),
+            ),
+            (
+                "McpListResult",
+                to_json(McpListResult {
+                    workspace: "proj".to_string(),
+                    servers: vec![McpServerTools {
+                        server: "git".to_string(),
+                        tools: Vec::new(),
+                    }],
+                }),
+            ),
+            (
+                "McpToolParams",
+                to_json(McpToolParams {
+                    workspace: "proj".to_string(),
+                    server: "git".to_string(),
+                    tool: "status".to_string(),
+                }),
+            ),
+            (
+                "McpCallParams",
+                to_json(McpCallParams {
+                    workspace: "proj".to_string(),
+                    server: "git".to_string(),
+                    tool: "status".to_string(),
+                    arguments: serde_json::Map::from_iter([(
+                        "short".to_string(),
+                        serde_json::json!(true),
+                    )]),
+                }),
+            ),
         ]
     }
 
@@ -2249,6 +2437,52 @@ mod tests {
                 "{object_name}.{field_name} must not accept an unrelated value"
             );
         }
+    }
+
+    fn generated_field<'a>(model: &'a Model, object: &str, field: &str) -> &'a TsField {
+        model
+            .objects
+            .iter()
+            .find(|candidate| candidate.name == object)
+            .unwrap_or_else(|| panic!("no generated object named {object}"))
+            .fields
+            .iter()
+            .find(|candidate| candidate.name == field)
+            .unwrap_or_else(|| panic!("{object} has no field {field}"))
+    }
+
+    #[test]
+    fn mcp_catalog_and_call_fields_passthrough_native_json() {
+        let model = model();
+        let tools = generated_field(&model, "McpServerTools", "tools");
+        assert_eq!(
+            render_type(&tools.ty),
+            "Array<unknown>",
+            "catalog entries are the server's own Tool objects, not a generated schema"
+        );
+        let arguments = generated_field(&model, "McpCallParams", "arguments");
+        assert!(arguments.optional, "absent arguments must decode as `{{}}`");
+        assert_eq!(
+            render_type(&arguments.ty),
+            "Record<string, unknown>",
+            "arguments are the tool's own JSON object"
+        );
+        assert!(kind_matches(
+            &model,
+            &arguments.ty,
+            &Value::Object(Map::new())
+        ));
+        assert!(!kind_matches(
+            &model,
+            &arguments.ty,
+            &Value::Array(Vec::new())
+        ));
+        let servers = generated_field(&model, "McpServersParams", "servers");
+        assert!(
+            servers.optional,
+            "omitting servers selects every configured one"
+        );
+        assert_eq!(render_type(&servers.ty), "Array<string>");
     }
 
     #[test]

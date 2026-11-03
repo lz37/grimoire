@@ -6,8 +6,9 @@
 //! payload shapes (`fs.*`, `shell.run`), the M2a `workspace.*` shapes with the
 //! optional workspace binding on `fs.*` and `shell.run`, the M3a `search.*` pair,
 //! the `lsp.diagnostics` method with its per-server write/edit receipts, the
-//! `shell.start` and `job.*` background-job family, the `fs.image` byte stream, and
-//! the node metadata a registry exposes. [`export`] turns those Rust definitions
+//! `shell.start` and `job.*` background-job family, the `fs.image` byte stream, the
+//! `mcp.*` lifecycle, catalog, description and call family, and the node metadata a
+//! registry exposes. [`export`] turns those Rust definitions
 //! into the TypeScript declarations the plugin consumes, so there is exactly one
 //! hand-written copy of the contract.
 //!
@@ -21,7 +22,7 @@
 //!
 //! The RPC surface is frozen as shapes ([`rpc`]). Weaved answers `fs.*`,
 //! `shell.run`, `shell.start`, the `job.*` family, the M2a `workspace.*` family, the
-//! M3a `search.*` pair and `lsp.diagnostics`; a node says so in
+//! M3a `search.*` pair, `lsp.diagnostics` and the `mcp.*` family; a node says so in
 //! `hello.capabilities`, so no caller may assume a node supports a method just
 //! because its payload type exists.
 
@@ -61,13 +62,15 @@ pub use rpc::{
     LspDiagnosticsParams, LspDiagnosticsResult, LspFormat, LspServerDiagnostics, LspSync,
     MAX_IMAGE_BYTES, MAX_RETAINED_JOBS, MAX_SEARCH_RESULTS, METHOD_FS_EDIT, METHOD_FS_IMAGE,
     METHOD_FS_READ, METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_JOB_GET, METHOD_JOB_KILL,
-    METHOD_JOB_LIST, METHOD_JOB_OUTPUT, METHOD_LSP_DIAGNOSTICS, METHOD_NODE_PING,
-    METHOD_SEARCH_GLOB, METHOD_SEARCH_GREP, METHOD_SHELL_RUN, METHOD_SHELL_START,
+    METHOD_JOB_LIST, METHOD_JOB_OUTPUT, METHOD_LSP_DIAGNOSTICS, METHOD_MCP_CALL,
+    METHOD_MCP_DESCRIBE, METHOD_MCP_LIST, METHOD_MCP_RESTART, METHOD_MCP_START, METHOD_MCP_STOP,
+    METHOD_NODE_PING, METHOD_SEARCH_GLOB, METHOD_SEARCH_GREP, METHOD_SHELL_RUN, METHOD_SHELL_START,
     METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, METHOD_WORKSPACE_RELOAD,
-    METHOD_WORKSPACE_STATUS, Precondition, REASON_CURSOR_AHEAD, REASON_FILE_CHANGED,
-    REASON_JOB_CAPACITY, REASON_JOB_UNKNOWN, ReadResolution, SearchGlobParams, SearchGlobResult,
-    SearchGrepParams, SearchGrepResult, SearchLineMatch, SearchPathMatch, ShellKind,
-    ShellRunParams, ShellRunResult, ShellStartParams, ShellStartResult, WorkspaceInfo,
+    METHOD_WORKSPACE_STATUS, McpCallParams, McpLifecycleResult, McpListResult, McpServerState,
+    McpServerTools, McpServersParams, McpToolParams, Precondition, REASON_CURSOR_AHEAD,
+    REASON_FILE_CHANGED, REASON_JOB_CAPACITY, REASON_JOB_UNKNOWN, ReadResolution, SearchGlobParams,
+    SearchGlobResult, SearchGrepParams, SearchGrepResult, SearchLineMatch, SearchPathMatch,
+    ShellKind, ShellRunParams, ShellRunResult, ShellStartParams, ShellStartResult, WorkspaceInfo,
     WorkspaceListResult, WorkspaceNameParams, WorkspaceOpenParams, WorkspaceService,
     WorkspaceStatus, WriteOperation,
 };

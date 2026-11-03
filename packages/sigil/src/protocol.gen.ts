@@ -69,6 +69,18 @@ export const METHOD_SEARCH_GREP = "search.grep" as const;
 
 export const METHOD_LSP_DIAGNOSTICS = "lsp.diagnostics" as const;
 
+export const METHOD_MCP_START = "mcp.start" as const;
+
+export const METHOD_MCP_STOP = "mcp.stop" as const;
+
+export const METHOD_MCP_RESTART = "mcp.restart" as const;
+
+export const METHOD_MCP_LIST = "mcp.list" as const;
+
+export const METHOD_MCP_DESCRIBE = "mcp.describe" as const;
+
+export const METHOD_MCP_CALL = "mcp.call" as const;
+
 /** Most results one `search.*` call may return. */
 export const MAX_SEARCH_RESULTS = 1000;
 
@@ -691,6 +703,66 @@ export interface LspDiagnosticsResult {
   version: number;
   /** One answer per matching server, in declared order. */
   servers: Array<LspServerDiagnostics>;
+}
+
+/** `mcp.start`, `mcp.stop`, `mcp.restart` and `mcp.list` parameters. */
+export interface McpServersParams {
+  /** Workspace whose MCP servers are selected. */
+  workspace: string;
+  /** Servers to act on; absent selects every configured one, an empty array selects none. */
+  servers?: Array<string>;
+}
+
+/** One MCP server's state after a lifecycle call. */
+export interface McpServerState {
+  server: string;
+  /** The workspace status this server reached. */
+  status: WorkspaceStatus;
+  /** Why this server did not reach the requested state; absent on success. */
+  error?: ProtocolError;
+}
+
+/** `mcp.start`, `mcp.stop` and `mcp.restart` result. */
+export interface McpLifecycleResult {
+  workspace: string;
+  /** One state per selected server, in configured order. */
+  servers: Array<McpServerState>;
+}
+
+/** One running MCP server's enumerated tool catalog. */
+export interface McpServerTools {
+  server: string;
+  /** `tools/list` Tool objects exactly as this server sent them. */
+  tools: Array<unknown>;
+}
+
+/** `mcp.list` result; an empty catalog is valid. */
+export interface McpListResult {
+  workspace: string;
+  /** One catalog per selected server that is running. */
+  servers: Array<McpServerTools>;
+}
+
+/** `mcp.describe` parameters. */
+export interface McpToolParams {
+  /** Workspace whose MCP server holds the tool. */
+  workspace: string;
+  /** Configured server name. */
+  server: string;
+  /** Tool name as the server's catalog spells it. */
+  tool: string;
+}
+
+/** `mcp.call` parameters. */
+export interface McpCallParams {
+  /** Workspace whose MCP server holds the tool. */
+  workspace: string;
+  /** Configured server name. */
+  server: string;
+  /** Tool name as the server's catalog spells it. */
+  tool: string;
+  /** Arguments object the tool's `inputSchema` describes; absent means `{}`. */
+  arguments?: Record<string, unknown>;
 }
 
 /** Stable error identifier; codes are never reused. */

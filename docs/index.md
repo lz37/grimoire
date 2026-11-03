@@ -64,7 +64,7 @@ The surface does not grow with the number of nodes or workspaces. Discover detai
 
 ## Not implemented yet
 
-`lsp` currently exposes only language-server diagnostics as an explicit action; format-on-write is part of `write`/`edit`, not a separate LSP action. Navigation and file-changing LSP actions such as rename and code actions are not available. There is no MCP tool: a workspace can report `.mcp.json` entries, but no MCP server is started or addressable.
+`lsp` currently exposes only language-server diagnostics as an explicit action; format-on-write is part of `write`/`edit`, not a separate LSP action. Navigation and file-changing LSP actions such as rename and code actions are not available. MCP tools are available through `res` lifecycle, discovery, detail, and call actions; resources, prompts, MRTR follow-ups, and MCP tasks are not exposed. See `res://docs/workspaces`.
 
 ## Host built-ins that Grimoire permanently excludes
 

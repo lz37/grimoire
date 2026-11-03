@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import {
+  formatMcpToolPath,
   formatWorkspacePath,
+  isMcpServerName,
   isWorkspaceName,
   nodeNameMatcher,
+  parseMcpToolPath,
   parseNodeListPath,
   parseNodeStatusPath,
   parseWorkspaceListPath,
@@ -189,6 +192,102 @@ describe('res://ws resources', () => {
     }
     for (const name of ['Proj', 'a b', 'a/b', 'a*b', '..', '.', '', 'proj:1']) {
       expect(isWorkspaceName(name), name).toBe(false)
+    }
+  })
+})
+
+describe('res://mcp resources', () => {
+  it('parses one exact tool on one workspace-owned server', () => {
+    expect(parseMcpToolPath('res://mcp/alpha/proj/git/status')).toEqual({
+      node: 'alpha',
+      workspace: 'proj',
+      server: 'git',
+      tool: 'status',
+    })
+    expect(parseMcpToolPath('res://mcp/build-1.x_y-z/a.b_c-1/filesystem/read_file')).toEqual({
+      node: 'build-1.x_y-z',
+      workspace: 'a.b_c-1',
+      server: 'filesystem',
+      tool: 'read_file',
+    })
+  })
+
+  it('decodes exactly the percent-encoded tool segment', () => {
+    expect(parseMcpToolPath('res://mcp/alpha/proj/git/read%20file')?.tool).toBe('read file')
+    expect(parseMcpToolPath('res://mcp/alpha/proj/git/a%2Fb')?.tool).toBe('a/b')
+    expect(parseMcpToolPath('res://mcp/alpha/proj/git/100%25')?.tool).toBe('100%')
+    expect(parseMcpToolPath('res://mcp/alpha/proj/git/what%3F')?.tool).toBe('what?')
+    expect(parseMcpToolPath('res://mcp/alpha/proj/git/hash%23tag')?.tool).toBe('hash#tag')
+    expect(parseMcpToolPath('res://mcp/alpha/proj/git/%E4%B8%AD%E6%96%87')?.tool).toBe('中文')
+    expect(parseMcpToolPath('res://mcp/alpha/proj/git/.')?.tool).toBe('.')
+    expect(parseMcpToolPath('res://mcp/alpha/proj/git/..')?.tool).toBe('..')
+    expect(parseMcpToolPath('res://mcp/alpha/proj/git/%2E')?.tool).toBe('.')
+    expect(parseMcpToolPath('res://mcp/alpha/proj/git/%2E%2E')?.tool).toBe('..')
+    // The node, workspace and server segments are names, never encoded names.
+    expect(parseMcpToolPath('res://mcp/%61lpha/proj/git/status')).toBeUndefined()
+    expect(parseMcpToolPath('res://mcp/alpha/pro%20j/git/status')).toBeUndefined()
+    expect(parseMcpToolPath('res://mcp/alpha/proj/g%69t/status')).toBeUndefined()
+  })
+
+  it('formats an address that parses back to the same tool', () => {
+    for (const tool of [
+      'status',
+      'read file',
+      'a/b',
+      '100%',
+      'what?',
+      'hash#tag',
+      '中文',
+      '.',
+      '..',
+    ]) {
+      const ref = { node: 'alpha', workspace: 'proj', server: 'git', tool }
+      const address = formatMcpToolPath(ref)
+      expect(address.startsWith('res://mcp/alpha/proj/git/'), address).toBe(true)
+      expect(parseMcpToolPath(address), address).toEqual(ref)
+    }
+    expect(formatMcpToolPath({ node: 'a', workspace: 'b', server: 'c', tool: 'read file' })).toBe(
+      'res://mcp/a/b/c/read%20file',
+    )
+  })
+
+  it('rejects malformed addresses instead of guessing at a tool', () => {
+    for (const path of [
+      'res://mcp',
+      'res://mcp/',
+      'res://mcp/alpha',
+      'res://mcp/alpha/proj',
+      'res://mcp/alpha/proj/git',
+      'res://mcp/alpha/proj/git/status/extra',
+      'res://mcp//proj/git/status',
+      'res://mcp/alpha//git/status',
+      'res://mcp/alpha/proj//status',
+      'res://mcp/alpha/proj/git/',
+      'res://mcp/Alpha/proj/git/status',
+      'res://mcp/alpha/Proj/git/status',
+      'res://mcp/alpha/proj/Git/status',
+      'res://mcp/al*/proj/git/status',
+      'res://mcp/alpha/proj/../git/status',
+      'res://mcp/alpha/proj/git/../status',
+      'res://mcp/alpha/proj/git/%',
+      'res://mcp/alpha/proj/git/%2',
+      'res://mcp/alpha/proj/git/%ZZ',
+      'res://mcp/alpha/proj/git/%C0%AF',
+      'res://mcp/alpha/proj/git/%00',
+      'res://mcpx/alpha/proj/git/status',
+      'res://ws/alpha/proj',
+      '',
+    ]) {
+      expect(parseMcpToolPath(path), path).toBeUndefined()
+    }
+  })
+
+  it('shares the resource-name alphabet with server segments', () => {
+    for (const name of ['git', 'a.b_c-1', 'x', '0']) {
+      expect(isMcpServerName(name), name).toBe(true)
+    }
+    for (const name of ['Git', 'a b', 'a/b', 'a*b', '..', '.', '', 'git:1', 'git*']) {
+      expect(isMcpServerName(name), name).toBe(false)
     }
   })
 })

@@ -1,5 +1,6 @@
 /**
- * Canonical `res://node` and `res://ws` resources, and name globbing.
+ * Canonical `res://node`, `res://ws` and `res://mcp` resources, and name
+ * globbing.
  *
  * A node exposes exactly two resources, and the path says which one is meant:
  * `res://node/<name>/meta` is registry metadata, `res://node/<name>/status` is
@@ -19,6 +20,14 @@
  * Node and workspace names come from one authority (`NODE_NAME_REGEX`,
  * generated from the protocol crate) so the registry, the wire handshake, and
  * these paths can never disagree about what a legal name is.
+ *
+ * An MCP tool is addressed under the node and workspace that own the server:
+ * `res://mcp/<node>/<workspace>/<server>/<tool>`, with nothing after the tool
+ * name. The first three segments carry the same resource-name alphabet; the
+ * tool segment is percent-encoded because MCP tool names are not limited to it
+ * (a name may contain spaces, slashes, `%`, `?` or `#`), and only that segment
+ * is decoded. The address is the one spelling a discovered tool is reported
+ * with, so a model copies it back into `list` or `call` without re-quoting.
  */
 import { NODE_NAME_REGEX } from '#sigil/protocol.gen'
 
@@ -27,6 +36,9 @@ export const RES_NODE_ROOT = 'res://node'
 
 /** Root of the workspace namespace. */
 export const RES_WS_ROOT = 'res://ws'
+
+/** Root of the MCP tool namespace. */
+export const RES_MCP_ROOT = 'res://mcp'
 
 /** Trailing segment selecting one node's registry metadata. */
 export const NODE_META_SUFFIX = 'meta'
@@ -43,6 +55,8 @@ export const WORKSPACE_STATUS_SUFFIX = 'status'
 const NAME = new RegExp(NODE_NAME_REGEX)
 const PREFIX = `${RES_NODE_ROOT}/`
 const WS_PREFIX = `${RES_WS_ROOT}/`
+const MCP_PREFIX = `${RES_MCP_ROOT}/`
+
 /** Name globs add only `*` and `?` to the legal name alphabet. */
 const GLOB = /^[a-z0-9._*?-]+$/
 
@@ -63,6 +77,18 @@ export interface WorkspaceRef {
   readonly node: string
   /** Workspace name, unique within that node. */
   readonly name: string
+}
+
+/** One exactly-named MCP tool on one workspace-owned server. */
+export interface McpToolRef {
+  /** Registry name of the node that owns the workspace. */
+  readonly node: string
+  /** Workspace name, unique within that node. */
+  readonly workspace: string
+  /** MCP server name as the workspace configuration declares it. */
+  readonly server: string
+  /** Tool name as the server reports it, decoded from the address segment. */
+  readonly tool: string
 }
 
 /** Whether the value is a legal registry name. */
@@ -102,16 +128,32 @@ export function isWorkspaceName(value: string): boolean {
 }
 
 /**
+ * Whether the value is a legal MCP server name.
+ *
+ * A server is one resource-name segment in a `res://mcp` address, so it uses
+ * the same alphabet as a node or workspace name; `.` and `..` are never names.
+ *
+ * @param value - candidate server name.
+ * @returns whether it can be addressed as `res://mcp/.../<server>/<tool>`.
+ */
+export function isMcpServerName(value: string): boolean {
+  return NAME.test(value) && value !== '.' && value !== '..'
+}
+
+/**
  * Split a path under one resource root into non-empty, non-traversal segments.
  * @param prefix - the root plus its trailing slash, e.g. `res://ws/`.
  * @param path - candidate path.
  * @returns the segments, or undefined when the path is outside the root.
  */
-function segmentsUnder(prefix: string, path: string): string[] | undefined {
+function segmentsUnder(prefix: string, path: string, allowDotTool = false): string[] | undefined {
   if (!path.startsWith(prefix)) return undefined
   const segments = path.slice(prefix.length).split('/')
-  for (const segment of segments) {
-    if (segment.length === 0 || segment === '.' || segment === '..') return undefined
+  for (const [index, segment] of segments.entries()) {
+    const dotTool =
+      allowDotTool && index === segments.length - 1 && (segment === '.' || segment === '..')
+    if (segment.length === 0 || (!dotTool && (segment === '.' || segment === '..')))
+      return undefined
   }
   return segments
 }
@@ -206,6 +248,60 @@ export function parseWorkspaceStatusPath(path: string): WorkspaceRef | undefined
  */
 export function formatWorkspacePath(ref: WorkspaceRef): string {
   return `${RES_WS_ROOT}/${ref.node}/${ref.name}`
+}
+
+/**
+ * Decode one percent-encoded MCP tool segment.
+ *
+ * Only the tool segment is encoded: node, workspace and server names are
+ * resource names, while a tool name may contain anything the server chose. A
+ * malformed escape, an empty name, `.`/`..`, or an embedded NUL is rejected
+ * rather than repaired, so a bad address never silently names another tool.
+ *
+ * @param segment - the raw fourth segment.
+ * @returns the decoded tool name, or undefined when the segment is not one.
+ */
+function decodeMcpToolName(segment: string): string | undefined {
+  let name: string
+  try {
+    name = decodeURIComponent(segment)
+  } catch {
+    return undefined
+  }
+  if (name.length === 0) return undefined
+  if (name.includes('\0')) return undefined
+  return name
+}
+
+/**
+ * Parse one exact MCP tool address.
+ * @param path - `res://mcp/<node>/<workspace>/<server>/<tool>`, with nothing after the tool.
+ * @returns the decoded reference, or undefined for any other path.
+ */
+export function parseMcpToolPath(path: string): McpToolRef | undefined {
+  const segments = segmentsUnder(MCP_PREFIX, path, true)
+  if (segments === undefined || segments.length !== 4) return undefined
+  const [node, workspace, server, encoded] = segments
+  if (!isNodeName(node) || !isWorkspaceName(workspace) || !isMcpServerName(server)) {
+    return undefined
+  }
+  const tool = decodeMcpToolName(encoded)
+  if (tool === undefined) return undefined
+  return { node, workspace, server, tool }
+}
+
+/**
+ * Address one MCP tool the way the model writes it.
+ *
+ * The tool segment is percent-encoded, so a name containing spaces, `/`, `%`,
+ * `?` or `#` still reads back unchanged. The address is what `mcp.list`
+ * reports, so the model can copy it into `list` or `call` as-is.
+ *
+ * @param ref - the node, workspace, server and tool name.
+ * @returns the `res://mcp/<node>/<workspace>/<server>/<tool>` spelling.
+ */
+export function formatMcpToolPath(ref: McpToolRef): string {
+  return `${RES_MCP_ROOT}/${ref.node}/${ref.workspace}/${ref.server}/${encodeURIComponent(ref.tool)}`
 }
 
 /** Compile a name glob into an anchored matcher (`*` any run, `?` one char). */
