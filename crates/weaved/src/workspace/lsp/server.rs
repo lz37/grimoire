@@ -1,74 +1,157 @@
-//! One language-server process: the actor that owns its stdin, the documents it
+//! One language-server process: the session that owns its wire, the documents it
 //! has been told about, and the answers it publishes.
 //!
-//! A workspace has one of these per configured server that may run, created the first
-//! time something needs it and shared by every agent that writes there afterwards. The
-//! shape is a single actor thread per server, so each server's wire has exactly one
-//! writer and exactly one reader:
+//! A workspace has one of these per configured server that may run, created the
+//! first time something needs it and shared by every agent that writes there
+//! afterwards. The transport is [`async_lsp`]: its [`MainLoop`] frames the messages,
+//! matches every answer to the request that asked, answers what the server asks back
+//! and keeps exactly one writer on the pipe. What stays here is what a library
+//! cannot decide for us — when a document may be sent (never before the handshake),
+//! what a published snapshot means for [`Docs`], and how a session ends:
 //!
-//! * **Ordered enqueue.** Writers hand `Sync` events to one channel while they hold
-//!   the filesystem mutation slot, so the order of events is the order their bytes
-//!   landed in. The actor never reorders them, and every server of one workspace is
-//!   handed the same document version.
-//! * **Non-blocking for writers.** Queueing is a `send`: a write neither waits for
-//!   the server to initialise nor for a diagnosis. Only an explicit
-//!   `lsp.diagnostics` waits, and it waits on a version, never on a clock.
+//! * **Ordered enqueue.** Writers hand one document version to one mutex while they
+//!   hold the filesystem mutation slot, so the order of events is the order their
+//!   bytes landed in. The gate never reorders them, and every server of one
+//!   workspace is handed the same version.
+//! * **Non-blocking for writers.** Queueing is a `send` into the loop's own queue: a
+//!   write neither waits for the server to initialise nor for a diagnosis. Only an
+//!   explicit `lsp.diagnostics` waits, and it waits on a version, never on a clock.
 //! * **Answers, always.** A server that asks the client something — registration,
 //!   progress, workspace configuration — gets an answer immediately. A session that
 //!   ignored one would stall behind its own request and never publish again.
-//! * **One end of life.** A crash, a close and a dropped weaved all take the same
-//!   path: the process group is killed, the child reaped, both threads joined, and
-//!   every waiter of *this* server answered `lsp_unavailable` instead of hanging;
-//!   another server's waiters are untouched.
+//! * **One end of life.** A crash, a close, a dropped weaved and a formatting request
+//!   that timed out all take the same path: the process group is killed, the child
+//!   reaped, the session ended, and every waiter of *this* server answered
+//!   `lsp_unavailable` instead of hanging; another server's waiters are untouched.
+//!   A timed-out request is ended here because the main loop would otherwise hold it
+//!   until a response that is never coming.
+//!
+//! The façade is synchronous because its callers are: the filesystem side queues a
+//! version while holding the mutation slot, so nothing on that path may await. Each
+//! server therefore owns one runtime and one thread for its main loop, and the
+//! façade waits on plain channels — every call that returns is bounded by its own
+//! budget, and none of them needs a runtime.
 
 use std::collections::{HashSet, VecDeque};
+use std::future::ready;
 use std::io;
-use std::path::Path;
+use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use super::config::LspServer;
-use super::docs::Docs;
-use super::{REASON_LSP_EXITED, rpc};
+use async_lsp::lsp_types as lsp;
+use async_lsp::router::Router;
+use async_lsp::{
+    AnyNotification, AnyRequest, Error as LspError, MainLoop, ResponseError, ServerSocket,
+};
+use futures_util::io::{AsyncRead, AsyncWrite, BufReader, BufWriter};
 use serde_json::{Value, json};
 use sigil_protocol::{ErrorCode, ProtocolError};
+use tokio::runtime::{Builder as RuntimeBuilder, Handle};
+use tokio::sync::Notify;
+
+use super::config::LspServer;
+use super::docs::Docs;
+use super::frame::Guarded;
+use super::{REASON_LSP_EXITED, process};
 
 /// How long a server may take to answer `initialize` before it is given up on.
 const INIT_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// How long a server may take to answer `shutdown` before it is killed.
+/// How long a server may take to answer `shutdown` before it is killed, and how long
+/// the session is given to end after `exit` inside the same budget.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// One queued or observed event, in the order the channel received it.
-enum Event {
-    /// A document version that is already on disk and must be queued.
-    Sync {
-        uri: String,
-        text: String,
-        version: u64,
-        /// Language id this document is opened with; the id follows the file, so it
-        /// travels with the document rather than with the server.
-        language_id: String,
-    },
-    /// Ask the server to format one open document, and answer with its edits.
-    Format {
-        uri: String,
-        options: Value,
-        /// Budget for the round trip, measured from the moment the actor reads it.
-        timeout: Duration,
-        reply: Sender<Result<FormatAnswer, ProtocolError>>,
-    },
-    /// Stop the process, politely if it is still answering.
-    Shutdown,
-    /// Stop now: a dropped handle whose process is already being killed.
-    Abort,
-    /// One decoded message from the server.
-    Message(Value),
-    /// The server's stdout ended or could not be read.
-    Closed,
+/// Slack for handing an answer back over a channel, on top of a request's own budget.
+const HANDOVER: Duration = Duration::from_secs(1);
+
+// The three requests and six notifications this client sends. Their parameters stay
+// JSON objects rather than `lsp-types` structs on purpose: a document version is a
+// `u64` here and `lsp-types` would truncate it to an `i32`, and the handshake has to
+// keep carrying the `rootUri` that `lsp-types` deprecates. The capability tree, which
+// is the part worth typing, is [`lsp::ClientCapabilities`]. The empty enums are the
+// marker types these traits are implemented on; nothing is ever constructed.
+
+/// This client's `initialize`.
+enum Initialize {}
+impl lsp::request::Request for Initialize {
+    type Params = Value;
+    type Result = Value;
+    const METHOD: &'static str = "initialize";
+}
+
+/// This client's `textDocument/formatting`; the edits stay raw for the caller to
+/// parse, so a server's unusual answer is reported by this node's own parser.
+enum Formatting {}
+impl lsp::request::Request for Formatting {
+    type Params = Value;
+    type Result = Value;
+    const METHOD: &'static str = "textDocument/formatting";
+}
+
+/// The polite stop.
+enum Shutdown {}
+impl lsp::request::Request for Shutdown {
+    type Params = Value;
+    type Result = Value;
+    const METHOD: &'static str = "shutdown";
+}
+
+enum Initialized {}
+impl lsp::notification::Notification for Initialized {
+    type Params = Value;
+    const METHOD: &'static str = "initialized";
+}
+
+enum DidOpenTextDocument {}
+impl lsp::notification::Notification for DidOpenTextDocument {
+    type Params = Value;
+    const METHOD: &'static str = "textDocument/didOpen";
+}
+
+enum DidChangeTextDocument {}
+impl lsp::notification::Notification for DidChangeTextDocument {
+    type Params = Value;
+    const METHOD: &'static str = "textDocument/didChange";
+}
+
+enum DidSaveTextDocument {}
+impl lsp::notification::Notification for DidSaveTextDocument {
+    type Params = Value;
+    const METHOD: &'static str = "textDocument/didSave";
+}
+
+enum DidChangeConfiguration {}
+impl lsp::notification::Notification for DidChangeConfiguration {
+    type Params = Value;
+    const METHOD: &'static str = "workspace/didChangeConfiguration";
+}
+
+/// `textDocument/publishDiagnostics`, whose parameters stay raw JSON on purpose.
+///
+/// `lsp-types`' own `PublishDiagnosticsParams` types `version` as `Option<i32>`, and a
+/// document version here is a `u64`: decoding through it would reject a version above
+/// `i32::MAX` — and a decode failure inside the router ends the session — while a
+/// version that survived as a signed number would read back as "no version", which
+/// attaches one write's diagnostics to another. Typing the payload would also make a
+/// server's unexpected diagnostic shape a session-ending error, where this client has
+/// always dropped what it does not understand. [`Client::publish`] is therefore the
+/// only decoder: it reads `uri` and `version` (as `u64`) and hands the diagnostics
+/// through unchanged.
+enum PublishDiagnostics {}
+impl lsp::notification::Notification for PublishDiagnostics {
+    type Params = Value;
+    const METHOD: &'static str = "textDocument/publishDiagnostics";
+}
+
+enum Exit {}
+impl lsp::notification::Notification for Exit {
+    type Params = Value;
+    const METHOD: &'static str = "exit";
 }
 
 /// What one formatting round trip came to.
@@ -86,39 +169,98 @@ pub(crate) enum FormatAnswer {
 /// A running (or starting) language server for one workspace.
 pub(crate) struct Server {
     name: String,
-    /// The actor's inbox: one ordered channel, so the order events are sent in is
-    /// the order the server sees them. [`Event::Abort`] is how a dropped handle ends
-    /// the thread.
-    tasks: Sender<Event>,
+    /// Where this session's requests and notifications go; queuing into it never
+    /// waits for the wire.
+    socket: ServerSocket,
+    /// The runtime the main loop runs on, for the work that has to happen there.
+    handle: Handle,
+    /// The handshake gate: what may be sent, and what is queued until then.
+    gate: Arc<Gate>,
     /// The child, when this server is a real process rather than a test peer.
-    process: Option<Arc<super::process::Process>>,
+    process: Option<Arc<process::Process>>,
     docs: Arc<Docs>,
-    /// Shared with the actor, which clears it when the session ends.
+    /// Cleared when the session ends, so a status read needs no lock on the wire.
     alive: Arc<AtomicBool>,
+    /// Ends the main loop without waiting for the child to speak again.
+    stop: Arc<Notify>,
     thread: Mutex<Option<JoinHandle<()>>>,
-    /// Set when the actor has ended, so a stop can bound its wait instead of
-    /// blocking on a server that never answers.
+    /// Signalled once, when the session ended and its child was reaped.
     finished: Mutex<Receiver<()>>,
+}
+
+/// Where a session's two pipes come from.
+///
+/// A child's pipes are registered with a reactor, so they can only be created
+/// inside the session's own runtime — never on the thread that asks for a server,
+/// which may be a plain blocking caller with no runtime at all.
+enum Pipes {
+    /// The configured program, started by the session itself.
+    Spawn {
+        command: String,
+        args: Vec<String>,
+        root: PathBuf,
+    },
+    /// Two ends a test already holds.
+    #[cfg(test)]
+    Given {
+        reader: Box<dyn AsyncRead + Send + Unpin>,
+        writer: Box<dyn AsyncWrite + Send + Unpin>,
+    },
+}
+
+/// A session's open ends: the child when there is one, its stdout and its stdin.
+type Ends = (
+    Option<Arc<process::Process>>,
+    Box<dyn AsyncRead + Send + Unpin>,
+    Box<dyn AsyncWrite + Send + Unpin>,
+);
+
+impl Pipes {
+    /// Open the session's ends, in the session's runtime.
+    fn open(self) -> io::Result<Ends> {
+        match self {
+            Pipes::Spawn {
+                command,
+                args,
+                root,
+            } => {
+                let (process, writer, reader) = process::start(&command, &args, &root)?;
+                Ok((Some(Arc::new(process)), reader, writer))
+            }
+            #[cfg(test)]
+            Pipes::Given { reader, writer } => Ok((None, reader, writer)),
+        }
+    }
+}
+
+/// What the session thread hands back once the pipes it owns are open.
+struct Started {
+    handle: Handle,
+    process: Option<Arc<process::Process>>,
 }
 
 impl Server {
     /// Start the configured program for one workspace.
+    ///
+    /// The program is spawned by the session's own runtime, so a caller needs no
+    /// runtime of its own, and a program that cannot be started is this call's error
+    /// rather than a later write's.
     pub fn spawn(
         name: &str,
         root: &Path,
         config: &LspServer,
         docs: Arc<Docs>,
     ) -> io::Result<Arc<Self>> {
-        let (process, stdin, stdout) = super::process::start(config.program(), &config.args, root)?;
-        let process = Arc::new(process);
         Self::build(
             name,
             root,
             config,
             docs,
-            Some(Arc::clone(&process)),
-            stdin,
-            stdout,
+            Pipes::Spawn {
+                command: config.program().to_string(),
+                args: config.args.clone(),
+                root: root.to_path_buf(),
+            },
         )
     }
 
@@ -133,10 +275,10 @@ impl Server {
         root: &Path,
         config: &LspServer,
         docs: Arc<Docs>,
-        reader: Box<dyn io::Read + Send>,
-        writer: Box<dyn io::Write + Send>,
+        reader: Box<dyn AsyncRead + Send + Unpin>,
+        writer: Box<dyn AsyncWrite + Send + Unpin>,
     ) -> io::Result<Arc<Self>> {
-        Self::build(name, root, config, docs, None, writer, reader)
+        Self::build(name, root, config, docs, Pipes::Given { reader, writer })
     }
 
     fn build(
@@ -144,45 +286,68 @@ impl Server {
         root: &Path,
         config: &LspServer,
         docs: Arc<Docs>,
-        process: Option<Arc<super::process::Process>>,
-        writer: Box<dyn io::Write + Send>,
-        reader: Box<dyn io::Read + Send>,
+        pipes: Pipes,
     ) -> io::Result<Arc<Self>> {
-        let (tasks, inbox) = mpsc::channel();
-        let (finished, ended) = mpsc::channel();
+        let root_uri = super::file_uri(root).unwrap_or_default();
+        let folder = root
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| config.name.clone());
+        let gate = Arc::new(Gate::new());
         let alive = Arc::new(AtomicBool::new(true));
-        let reading = tasks.clone();
-        thread::Builder::new()
-            .name(format!("lsp-{name}-read"))
-            .spawn(move || read_loop(reader, reading))?;
-        let session = Session::new(
-            name,
-            root,
-            config,
-            docs.clone(),
-            inbox,
-            writer,
-            Arc::clone(&alive),
-            process.clone(),
-        );
+        let stop = Arc::new(Notify::new());
+        let (main_loop, socket) = client_loop(name, &root_uri, &folder, config, Arc::clone(&docs));
+
+        let (finished, ended) = mpsc::channel();
+        let (started, handle) = mpsc::channel();
+        let session = Session {
+            name: name.to_string(),
+            root_uri: root_uri.clone(),
+            folder: folder.clone(),
+            init_options: config.init_options.clone().unwrap_or(Value::Null),
+            settings: config.settings.clone(),
+            docs: Arc::clone(&docs),
+            socket: socket.clone(),
+            gate: Arc::clone(&gate),
+            alive: Arc::clone(&alive),
+            stop: Arc::clone(&stop),
+            pipes: Some(pipes),
+            process: None,
+            finished,
+        };
         let thread = thread::Builder::new()
             .name(format!("lsp-{name}"))
-            .spawn(move || {
-                drive(session);
-                let _ = finished.send(());
-            })?;
+            .spawn(move || session.serve(main_loop, started))?;
+        // A program that cannot be started is reported by `spawn`, not by a session
+        // that would fail later on the write that needed it.
+        let Started { handle, process } = match handle.recv() {
+            Ok(Ok(started)) => started,
+            Ok(Err(error)) => {
+                let _ = thread.join();
+                return Err(error);
+            }
+            Err(_) => {
+                let _ = thread.join();
+                return Err(io::Error::other(format!(
+                    "language server {name} ended before it started"
+                )));
+            }
+        };
         Ok(Arc::new(Self {
             name: name.to_string(),
-            tasks,
+            socket,
+            handle,
+            gate,
             process,
             docs,
             alive,
+            stop,
             thread: Mutex::new(Some(thread)),
             finished: Mutex::new(ended),
         }))
     }
 
-    /// Whether the actor thread is still driving the process.
+    /// Whether the session is still driving the process.
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::SeqCst)
     }
@@ -190,74 +355,147 @@ impl Server {
     /// Queue one document version. `false` means nothing was queued, so no
     /// receipt may be reported for it.
     pub fn enqueue(&self, uri: String, text: String, version: u64, language_id: String) -> bool {
-        self.tasks
-            .send(Event::Sync {
+        self.gate.enqueue(
+            &self.socket,
+            Document {
                 uri,
                 text,
                 version,
                 language_id,
-            })
-            .is_ok()
+            },
+        )
     }
 
     /// Ask this server to format one document it already holds.
     ///
     /// The caller holds the mutation slot and has just queued the exact version it
-    /// wants formatted, so the actor is asked directly rather than through a second
-    /// queue. `timeout` bounds the round trip: a formatter that does not answer is
-    /// this call's `timeout`, never an open wait. `Ok(FormatAnswer::Unsupported)`
-    /// means the server never claimed it could format and nothing was sent.
+    /// wants formatted, so the request is answered by the same session that received
+    /// it. `timeout` bounds the whole round trip, handshake included: a formatter
+    /// that does not answer is this call's `timeout`, never an open wait.
+    /// `Ok(FormatAnswer::Unsupported)` means the server never claimed it could format
+    /// and nothing was sent.
+    ///
+    /// A timed-out request costs the session: the main loop keeps every request it
+    /// sent until its response arrives, so a request this call abandoned would sit in
+    /// that map for as long as the session lived. The timeout therefore ends the
+    /// session here — killing its child when there is one — while the caller only ever
+    /// sees [`format_timeout`], and a later call starts a fresh server lazily.
     pub fn format(
         &self,
         uri: String,
         options: Value,
         timeout: Duration,
     ) -> Result<FormatAnswer, ProtocolError> {
-        let (reply, answer) = mpsc::channel();
-        if self
-            .tasks
-            .send(Event::Format {
-                uri,
-                options,
-                timeout,
-                reply,
-            })
-            .is_err()
-        {
-            return Err(unavailable(&self.name, REASON_LSP_EXITED));
+        let deadline = Instant::now() + timeout;
+        // Nothing may be sent before the handshake, and whether this server can
+        // format at all is only known once it answered.
+        match self.gate.settle(deadline) {
+            None => return Err(format_timeout(&self.name, timeout)),
+            Some(None) => return Err(unavailable(&self.name, REASON_LSP_EXITED)),
+            Some(Some(capabilities)) if !supports_formatting(&capabilities) => {
+                return Ok(FormatAnswer::Unsupported);
+            }
+            Some(Some(_)) => {}
         }
-        // The actor answers within `timeout` on every path, so the extra second only
-        // covers handing the answer back.
-        match answer.recv_timeout(timeout + Duration::from_secs(1)) {
-            Ok(outcome) => outcome,
-            Err(_) => Err(format_timeout(&self.name, timeout)),
+        if !self.gate.opened(&uri) {
+            return Err(ProtocolError::new(
+                ErrorCode::LspUnavailable,
+                format!(
+                    "language server {} has not been given this document",
+                    self.name
+                ),
+            )
+            .with_data(json!({
+                "reason": REASON_LSP_EXITED,
+                "server": self.name,
+                "uri": uri,
+            })));
+        }
+        let params = json!({ "textDocument": { "uri": uri }, "options": options });
+        let budget = deadline.saturating_duration_since(Instant::now());
+        let (reply, answer) = mpsc::channel();
+        let socket = self.socket.clone();
+        let name = self.name.clone();
+        self.handle.spawn(async move {
+            let outcome = tokio::time::timeout(budget, socket.request::<Formatting>(params)).await;
+            let _ = reply.send(outcome);
+        });
+        match answer.recv_timeout(budget + HANDOVER) {
+            Ok(Ok(Ok(edits))) => Ok(FormatAnswer::Edits(edits)),
+            Ok(Ok(Err(LspError::Response(error)))) => Err(format_error(&name, &error)),
+            // The request is still unanswered, either because its own budget expired
+            // or because the task that carried it never reported back. The session's
+            // loop would keep it, so this end of life takes the request with it.
+            Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.end_now();
+                Err(format_timeout(&name, timeout))
+            }
+            // A session that stopped between the request and its answer.
+            Ok(Ok(Err(_))) => Err(unavailable(&name, REASON_LSP_EXITED)),
+            // The request task was dropped with its runtime without answering.
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(unavailable(&name, REASON_LSP_EXITED)),
         }
     }
 
-    /// Answer every waiter and stop the process, then wait for the threads.
+    /// Answer every waiter and stop the process, then wait for the session.
     ///
-    /// The actor sends `shutdown`, then `exit`, then kills whatever is left, so a
-    /// server that honours the protocol ends cleanly and one that does not still
-    /// ends. Waiting here bounds a reload or a close to about [`SHUTDOWN_TIMEOUT`].
+    /// A server that finished its handshake is asked to shut down, then told to
+    /// exit; one that is still starting has nothing to answer politely, so it is
+    /// killed at once instead of holding up the close, the reload or the reconnect
+    /// that asked for it. Waiting here is bounded by [`SHUTDOWN_TIMEOUT`].
     pub fn shutdown(&self) {
-        let _ = self.tasks.send(Event::Shutdown);
-        // A server that is still starting never sees the request; killing it is
-        // what releases the actor, so the wait here is bounded rather than open.
-        let ended = self
-            .finished
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .recv_timeout(SHUTDOWN_TIMEOUT);
-        if ended.is_err()
-            && let Some(process) = &self.process
-        {
-            process.kill();
+        if !self.ready() {
+            self.end_now();
+            self.join();
+            return;
+        }
+        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+        self.stop_politely(deadline);
+        if !self.ended(deadline) {
+            self.end_now();
         }
         self.join();
+    }
+
+    /// Whether the session got through its handshake.
+    fn ready(&self) -> bool {
+        matches!(&self.gate.lock().state, WireState::Ready { .. })
+    }
+
+    /// Ask the server to shut down, then tell it to exit, inside `deadline`.
+    ///
+    /// The child still ends itself: `exit` is what makes it close its stdout, and
+    /// that end of stream is what ends the main loop.
+    fn stop_politely(&self, deadline: Instant) {
+        let (asked, answered) = mpsc::channel();
+        let socket = self.socket.clone();
+        let budget = deadline.saturating_duration_since(Instant::now());
+        self.handle.spawn(async move {
+            let answered = tokio::time::timeout(budget, socket.request::<Shutdown>(Value::Null));
+            if matches!(answered.await, Ok(Ok(_))) {
+                let _ = socket.notify::<Exit>(Value::Null);
+            }
+            let _ = asked.send(());
+        });
+        let _ =
+            answered.recv_timeout(deadline.saturating_duration_since(Instant::now()) + HANDOVER);
+    }
+
+    /// Wait, until `deadline`, for the session to end on its own.
+    fn ended(&self, deadline: Instant) -> bool {
+        self.finished
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .is_ok()
+    }
+
+    /// End the session now: kill the tree and wake the main loop.
+    fn end_now(&self) {
         if let Some(process) = &self.process {
             process.kill();
-            process.reap();
         }
+        self.stop.notify_one();
     }
 
     fn join(&self) {
@@ -274,367 +512,423 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        // Kill first: an actor blocked writing into a pipe that nobody reads is
-        // released by the peer's death, not by the closed channel.
-        if let Some(process) = &self.process {
-            process.kill();
-        }
-        let _ = self.tasks.send(Event::Abort);
+        // Kill first: a session blocked writing into a pipe that nobody reads is
+        // released by the peer's death, not by a closed channel.
+        self.end_now();
         self.join();
-        if let Some(process) = &self.process {
-            process.reap();
-        }
         // Anything still waiting on this server will never be published for.
         self.docs
             .fail_server(&self.name, &unavailable(&self.name, REASON_LSP_EXITED));
     }
 }
 
-/// Read framed messages until the stream ends or the actor is gone.
-fn read_loop(mut reader: Box<dyn io::Read + Send>, tasks: Sender<Event>) {
-    let mut reader = io::BufReader::new(&mut reader);
-    loop {
-        match rpc::read_message(&mut reader) {
-            Ok(Some(message)) => {
-                if tasks.send(Event::Message(message)).is_err() {
-                    return;
-                }
-            }
-            // A truncated message and a clean end both mean this server can no
-            // longer be spoken to.
-            Ok(None) | Err(_) => {
-                let _ = tasks.send(Event::Closed);
-                return;
-            }
-        }
-    }
+/// Build the main loop and the socket its client service is reached through.
+fn client_loop(
+    name: &str,
+    root_uri: &str,
+    folder: &str,
+    config: &LspServer,
+    docs: Arc<Docs>,
+) -> (MainLoop<Router<Client>>, ServerSocket) {
+    let client = Client {
+        name: name.to_string(),
+        root_uri: root_uri.to_string(),
+        folder: folder.to_string(),
+        settings: config.settings.clone(),
+        docs,
+    };
+    let mut router = Router::new(client);
+    router.notification::<PublishDiagnostics>(|client, params| {
+        client.publish(&params);
+        ControlFlow::Continue(())
+    });
+    // Everything a server may ask is answered: a client that ignored a request would
+    // stall the session behind it and never see another publish.
+    router.unhandled_request(|client, request: AnyRequest| {
+        let result = answer(
+            &request.method,
+            &request.params,
+            &client.root_uri,
+            &client.folder,
+            client.settings.as_ref(),
+        );
+        ready(Ok(result))
+    });
+    // A notification this client does not act on — logs, progress, `$/` traffic — is
+    // read and dropped rather than treated as a broken session.
+    router.unhandled_notification(|_, _: AnyNotification| ControlFlow::Continue(()));
+    // Nothing here emits a loopback event, so this only keeps a stray one from
+    // ending the session.
+    router.unhandled_event(|_, _| ControlFlow::Continue(()));
+    MainLoop::new_client(|_server| router)
 }
 
-/// Run the session to its end, whatever that end is.
-fn drive(mut session: Session) {
-    if session.initialize() {
-        loop {
-            let event = match session.backlog.pop_front() {
-                Some(event) => event,
-                None => match session.inbox.recv() {
-                    Ok(event) => event,
-                    Err(_) => break,
-                },
-            };
-            match event {
-                Event::Message(message) => {
-                    if session.note(message).is_err() {
-                        break;
-                    }
-                }
-                Event::Sync {
-                    uri,
-                    text,
-                    version,
-                    language_id,
-                } => {
-                    if session
-                        .synchronize(&uri, &text, version, &language_id)
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-                // The reply channel is answered on every path, including a session
-                // that ends while the request is in flight: a dropped sender is the
-                // caller's `unavailable`, never an open wait.
-                Event::Format {
-                    uri,
-                    options,
-                    timeout,
-                    reply,
-                } => {
-                    let outcome = session.format(&uri, &options, timeout);
-                    let _ = reply.send(outcome);
-                }
-                Event::Shutdown => {
-                    let _ = session.stop_politely();
-                    break;
-                }
-                Event::Abort | Event::Closed => break,
-            }
-        }
-    }
-    session.finish();
-}
-
-/// One server's conversation: the wire on one side, [`Docs`] on the other.
+/// One session's whole life: the handshake, the main loop, and its end.
 struct Session {
     name: String,
     root_uri: String,
     folder: String,
-    writer: Box<dyn io::Write + Send>,
-    inbox: Receiver<Event>,
-    /// Events that arrived while the handshake owned the loop.
-    backlog: VecDeque<Event>,
-    docs: Arc<Docs>,
-    next_id: u64,
-    opened: HashSet<String>,
-    alive: Arc<AtomicBool>,
-    process: Option<Arc<super::process::Process>>,
-    /// `initializationOptions` from the workspace, or `null` when it wrote none.
     init_options: Value,
-    /// Settings pushed after the handshake and served as `workspace/configuration`.
     settings: Option<Value>,
-    /// The `capabilities` object the server answered `initialize` with.
-    capabilities: Value,
+    docs: Arc<Docs>,
+    socket: ServerSocket,
+    gate: Arc<Gate>,
+    alive: Arc<AtomicBool>,
+    stop: Arc<Notify>,
+    /// Where this session's two pipes come from, opened inside its own runtime.
+    pipes: Option<Pipes>,
+    process: Option<Arc<process::Process>>,
+    finished: Sender<()>,
 }
 
 impl Session {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        name: &str,
-        root: &Path,
-        config: &LspServer,
-        docs: Arc<Docs>,
-        inbox: Receiver<Event>,
-        writer: Box<dyn io::Write + Send>,
-        alive: Arc<AtomicBool>,
-        process: Option<Arc<super::process::Process>>,
-    ) -> Self {
-        let root_uri = super::file_uri(root).unwrap_or_else(|_| String::new());
-        let folder = root
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| config.name.clone());
-        Self {
-            name: name.to_string(),
-            root_uri,
-            folder,
-            writer,
-            inbox,
-            backlog: VecDeque::new(),
-            docs,
-            next_id: 0,
-            opened: HashSet::new(),
-            alive,
-            process,
-            init_options: config.init_options.clone().unwrap_or(Value::Null),
-            settings: config.settings.clone(),
-            capabilities: Value::Null,
+    /// Run this session on its own runtime, on its own thread.
+    fn serve(self, main_loop: MainLoop<Router<Client>>, started: Sender<io::Result<Started>>) {
+        let runtime = match RuntimeBuilder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .thread_name(format!("lsp-{}", self.name))
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                let _ = started.send(Err(io::Error::new(
+                    error.kind(),
+                    format!("cannot start a runtime for {}: {error}", self.name),
+                )));
+                // There is no loop to reap with: the tree is ended here and the
+                // kill-on-drop wrapper takes the handle with it.
+                self.abandon();
+                return;
+            }
+        };
+        let handle = runtime.handle().clone();
+        runtime.block_on(self.drive(main_loop, started, handle));
+    }
+
+    /// Drive the transport and the handshake together, then end the session.
+    async fn drive(
+        mut self,
+        main_loop: MainLoop<Router<Client>>,
+        started: Sender<io::Result<Started>>,
+        handle: Handle,
+    ) {
+        let pipes = self
+            .pipes
+            .take()
+            .expect("a session's pipes are opened once");
+        let (process, reader, writer) = match pipes.open() {
+            Ok(open) => open,
+            Err(error) => {
+                // The program could not be started at all: the caller is told before
+                // any document is queued for it.
+                let _ = started.send(Err(error));
+                self.abandon();
+                return;
+            }
+        };
+        self.process = process;
+        // A caller that is already gone waits for nothing; the session still runs to
+        // its own end, which kills and reaps the child.
+        let _ = started.send(Ok(Started {
+            handle,
+            process: self.process.clone(),
+        }));
+        let handshake = Handshake {
+            socket: self.socket.clone(),
+            gate: Arc::clone(&self.gate),
+            stop: Arc::clone(&self.stop),
+            root_uri: self.root_uri.clone(),
+            folder: self.folder.clone(),
+            init_options: self.init_options.clone(),
+            settings: self.settings.clone(),
+        };
+        let handshaking = tokio::spawn(handshake.run());
+        {
+            let running =
+                main_loop.run(Guarded::new(BufReader::new(reader)), BufWriter::new(writer));
+            tokio::pin!(running);
+            let stopping = self.stop.notified();
+            tokio::pin!(stopping);
+            // The loop ends when the child's stdout ends; a stop ends it without
+            // waiting for a peer that no longer speaks.
+            tokio::select! {
+                _ = &mut running => {}
+                () = &mut stopping => {}
+            }
         }
+        // The handshake must not promote a session this end of life has ended.
+        handshaking.abort();
+        let _ = handshaking.await;
+        self.end().await;
     }
 
-    fn id(&mut self) -> u64 {
-        self.next_id += 1;
-        self.next_id
+    /// End of life for every exit: no waiter may outlive the server that answers it,
+    /// and no child process may outlive this session.
+    async fn end(self) {
+        if let Some(process) = &self.process
+            && let Some(mut child) = process.take()
+        {
+            // `start_kill` is ignored so a group that already died still reaches
+            // `wait`, which is what reaps the whole tree.
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+        }
+        self.gate.end();
+        // Only this server's waiters end: another server in the same workspace is
+        // still free to answer its own.
+        self.docs
+            .fail_server(&self.name, &unavailable(&self.name, REASON_LSP_EXITED));
+        self.alive.store(false, Ordering::SeqCst);
+        let _ = self.finished.send(());
     }
 
-    fn send(&mut self, message: Value) -> io::Result<()> {
-        rpc::write_message(&mut self.writer, &message)
+    /// End a session that never got a runtime to run on.
+    fn abandon(self) {
+        if let Some(process) = &self.process {
+            process.kill();
+        }
+        self.gate.end();
+        self.docs
+            .fail_server(&self.name, &unavailable(&self.name, REASON_LSP_EXITED));
+        self.alive.store(false, Ordering::SeqCst);
+        let _ = self.finished.send(());
     }
+}
 
-    /// The handshake. `true` means the session may serve requests.
-    ///
-    /// Only document syncs may wait behind an unanswered handshake: a `didOpen`
-    /// before `initialized` is not something a server has to accept, so those are
-    /// queued for after it. Everything that ends a session ends it here too — a peer
-    /// that closed its stream will never answer, and a close or a reload told this
-    /// actor to stop — because sitting out the rest of [`INIT_TIMEOUT`] would hold a
-    /// workspace close, a reload or a reconnect for a server that never started.
-    fn initialize(&mut self) -> bool {
-        let id = self.id();
+/// The handshake: one `initialize`, then what a server expects after it.
+struct Handshake {
+    socket: ServerSocket,
+    gate: Arc<Gate>,
+    stop: Arc<Notify>,
+    root_uri: String,
+    folder: String,
+    init_options: Value,
+    settings: Option<Value>,
+}
+
+impl Handshake {
+    /// `initialize`, `initialized`, and the workspace's declaration; afterwards the
+    /// documents that were queued meanwhile go out in order.
+    async fn run(self) {
         let params = json!({
             "processId": null,
             "clientInfo": { "name": "weaved", "version": env!("CARGO_PKG_VERSION") },
             "rootUri": self.root_uri,
             "workspaceFolders": [{ "uri": self.root_uri, "name": self.folder }],
-            "capabilities": capabilities(),
+            "capabilities": serde_json::to_value(capabilities())
+                .expect("the client capabilities are serializable"),
             "initializationOptions": self.init_options,
         });
-        if self.send(rpc::request(id, "initialize", params)).is_err() {
-            return false;
-        }
-        let deadline = Instant::now() + INIT_TIMEOUT;
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return false;
-            }
-            match self.inbox.recv_timeout(left) {
-                Ok(Event::Message(message)) => {
-                    if rpc::answers(&message, id) {
-                        if message.get("error").is_some() {
-                            return false;
-                        }
-                        // What this server says it can do decides whether a
-                        // format-on-write has a formatter at all.
-                        self.capabilities = message
-                            .get("result")
-                            .and_then(|result| result.get("capabilities"))
-                            .cloned()
-                            .unwrap_or(Value::Null);
-                        break;
-                    }
-                    if self.note(message).is_err() {
-                        return false;
-                    }
-                }
-                // Documents and formatting requests queued while the server was
-                // starting wait their turn: a `didOpen` before `initialized` is not
-                // something a server has to accept.
-                Ok(event @ (Event::Sync { .. } | Event::Format { .. })) => {
-                    self.backlog.push_back(event)
-                }
-                // A peer that stopped producing messages, and a caller that asked
-                // this session to stop, both mean no handshake answer is coming.
-                Ok(Event::Closed | Event::Shutdown | Event::Abort) => return false,
-                // The channel is empty for longer than the handshake may take, or
-                // nobody can send into it any more.
-                Err(_) => return false,
-            }
-        }
-        if self
-            .send(rpc::notification("initialized", json!({})))
-            .is_err()
-        {
-            return false;
+        let answer =
+            tokio::time::timeout(INIT_TIMEOUT, self.socket.request::<Initialize>(params)).await;
+        let Ok(Ok(result)) = answer else {
+            return self.give_up();
+        };
+        // What this server says it can do decides whether a format-on-write has a
+        // formatter at all.
+        let capabilities = result.get("capabilities").cloned().unwrap_or(Value::Null);
+        if self.socket.notify::<Initialized>(json!({})).is_err() {
+            return self.give_up();
         }
         // The workspace's declaration reaches a server that pulls configuration and
         // one that waits to be pushed through the same object.
-        match &self.settings {
-            Some(settings) => self
-                .send(rpc::notification(
-                    "workspace/didChangeConfiguration",
-                    json!({ "settings": settings }),
-                ))
-                .is_ok(),
-            None => true,
-        }
-    }
-
-    /// Whether this server advertised a document formatter.
-    ///
-    /// `documentFormattingProvider` is either a boolean or an options object; either
-    /// is a yes. Anything else — including a server that never answered a handshake —
-    /// is a no, and the caller moves on to the next entry rather than asking.
-    fn supports_formatting(&self) -> bool {
-        matches!(
-            self.capabilities.get("documentFormattingProvider"),
-            Some(Value::Bool(true)) | Some(Value::Object(_))
-        )
-    }
-
-    /// Ask this server to format one document it has been given.
-    ///
-    /// The document must already be open: the caller queued the version it wants
-    /// formatted before it asked, so the server is looking at exactly those bytes.
-    /// Publishes and server-initiated requests that arrive during the wait are handled
-    /// as usual — a session that ignored them would stall behind its own question.
-    fn format(
-        &mut self,
-        uri: &str,
-        options: &Value,
-        timeout: Duration,
-    ) -> Result<FormatAnswer, ProtocolError> {
-        if !self.supports_formatting() {
-            return Ok(FormatAnswer::Unsupported);
-        }
-        if !self.opened.contains(uri) {
-            return Err(ProtocolError::new(
-                ErrorCode::LspUnavailable,
-                format!(
-                    "language server {} has not been given this document",
-                    self.name
-                ),
-            )
-            .with_data(json!({
-                "reason": super::REASON_LSP_EXITED,
-                "server": self.name,
-                "uri": uri,
-            })));
-        }
-        let id = self.id();
-        let request = rpc::request(
-            id,
-            "textDocument/formatting",
-            json!({ "textDocument": { "uri": uri }, "options": options }),
-        );
-        if self.send(request).is_err() {
-            return Err(unavailable(&self.name, REASON_LSP_EXITED));
-        }
-        let deadline = Instant::now() + timeout;
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(format_timeout(&self.name, timeout));
-            }
-            match self.inbox.recv_timeout(left) {
-                Ok(Event::Message(message)) => {
-                    if rpc::answers(&message, id) {
-                        return match message.get("error") {
-                            Some(error) => Err(format_error(&self.name, error)),
-                            None => Ok(FormatAnswer::Edits(
-                                message.get("result").cloned().unwrap_or(Value::Null),
-                            )),
-                        };
-                    }
-                    if self.note(message).is_err() {
-                        return Err(unavailable(&self.name, REASON_LSP_EXITED));
-                    }
-                }
-                // Anything else queued for this server arrived after the version
-                // being formatted and has to be handled in order once the answer is
-                // in hand; the loop above drains the backlog first.
-                Ok(event @ (Event::Sync { .. } | Event::Format { .. })) => {
-                    self.backlog.push_back(event)
-                }
-                Ok(Event::Closed | Event::Abort) => {
-                    return Err(unavailable(&self.name, REASON_LSP_EXITED));
-                }
-                // A stop is not this request's answer, but nothing will answer it.
-                Ok(Event::Shutdown) => {
-                    self.backlog.push_back(Event::Shutdown);
-                    return Err(unavailable(&self.name, REASON_LSP_EXITED));
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    return Err(format_timeout(&self.name, timeout));
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(unavailable(&self.name, REASON_LSP_EXITED));
-                }
-            }
-        }
-    }
-
-    /// One message from the server.
-    fn note(&mut self, message: Value) -> io::Result<()> {
-        let method = message
-            .get("method")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let Some(method) = method else {
-            // A response to something this session sent. The handshake, the polite
-            // stop and a formatting request each wait for theirs in their own loop.
-            return Ok(());
-        };
-        if let Some(id) = message.get("id").cloned() {
-            // A request from the server. Answering is not optional: the server
-            // blocks on it, and so would every publish behind it.
-            let params = message.get("params").cloned().unwrap_or(Value::Null);
-            let result = answer(
-                &method,
-                &params,
-                &self.root_uri,
-                &self.folder,
-                self.settings.as_ref(),
-            );
-            return self.send(rpc::response(id, result));
-        }
-        if method == "textDocument/publishDiagnostics"
-            && let Some(params) = message.get("params")
+        if let Some(settings) = &self.settings
+            && self
+                .socket
+                .notify::<DidChangeConfiguration>(json!({ "settings": settings }))
+                .is_err()
         {
-            self.publish(params);
+            return self.give_up();
         }
-        Ok(())
+        self.gate.ready(&self.socket, capabilities);
     }
 
+    /// End a session whose handshake never completed.
+    ///
+    /// A server that refused, stopped answering or closed its stream has no session
+    /// to serve, and one still starting cannot be stopped politely: the loop is told
+    /// to end and the session's own end of life kills and reaps the child.
+    fn give_up(self) {
+        self.stop.notify_one();
+    }
+}
+
+/// What may be sent, and when.
+///
+/// A language server must not see a document before its `initialized`, so documents
+/// queued during the handshake wait here. Everything the façade needs is decided
+/// under this one lock, which is what keeps the order of what was queued the order of
+/// what is sent.
+struct Gate {
+    wire: Mutex<Wire>,
+    /// Wakes a caller waiting for the handshake to settle.
+    settled: Condvar,
+}
+
+struct Wire {
+    state: WireState,
+    /// Documents queued while the handshake was still running.
+    pending: VecDeque<Document>,
+    /// Documents this process has been told about.
+    opened: HashSet<String>,
+}
+
+enum WireState {
+    /// The handshake is still running: nothing but the handshake may be sent.
+    Starting,
+    /// It completed, and this is the `capabilities` the server answered with.
+    Ready { capabilities: Value },
+    /// The session ended.
+    Ended,
+}
+
+/// One document version that is already on disk.
+struct Document {
+    uri: String,
+    text: String,
+    version: u64,
+    /// Language id this document is opened with; the id follows the file, so it
+    /// travels with the document rather than with the server.
+    language_id: String,
+}
+
+impl Gate {
+    fn new() -> Self {
+        Self {
+            wire: Mutex::new(Wire {
+                state: WireState::Starting,
+                pending: VecDeque::new(),
+                opened: HashSet::new(),
+            }),
+            settled: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Wire> {
+        self.wire
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Queue one document version, or send it when the handshake is already done.
+    fn enqueue(&self, socket: &ServerSocket, document: Document) -> bool {
+        let mut wire = self.lock();
+        match wire.state {
+            WireState::Starting => {
+                wire.pending.push_back(document);
+                true
+            }
+            WireState::Ready { .. } => send_document(socket, &mut wire, &document),
+            WireState::Ended => false,
+        }
+    }
+
+    /// Whether this server was given this document.
+    fn opened(&self, uri: &str) -> bool {
+        self.lock().opened.contains(uri)
+    }
+
+    /// The handshake completed: what was queued goes out now, in order.
+    fn ready(&self, socket: &ServerSocket, capabilities: Value) {
+        let mut wire = self.lock();
+        if matches!(wire.state, WireState::Ended) {
+            // The session ended while its handshake was finishing.
+            return;
+        }
+        wire.state = WireState::Ready { capabilities };
+        while let Some(document) = wire.pending.pop_front() {
+            if !send_document(socket, &mut wire, &document) {
+                wire.state = WireState::Ended;
+                wire.pending.clear();
+                break;
+            }
+        }
+        drop(wire);
+        self.settled.notify_all();
+    }
+
+    /// Wait for the handshake to settle, bounded by `deadline`.
+    ///
+    /// `None` is a handshake that has not finished by then; `Some(None)` is a session
+    /// that ended instead of answering; `Some(Some(..))` carries the server's
+    /// `capabilities`.
+    fn settle(&self, deadline: Instant) -> Option<Option<Value>> {
+        let mut wire = self.lock();
+        loop {
+            match &wire.state {
+                WireState::Starting => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return None;
+                    }
+                    wire = self
+                        .settled
+                        .wait_timeout(wire, left)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .0;
+                }
+                WireState::Ready { capabilities } => return Some(Some(capabilities.clone())),
+                WireState::Ended => return Some(None),
+            }
+        }
+    }
+
+    /// End the gate: nothing else will be sent, and every wait ends.
+    fn end(&self) {
+        let mut wire = self.lock();
+        wire.state = WireState::Ended;
+        wire.pending.clear();
+        drop(wire);
+        self.settled.notify_all();
+    }
+}
+
+/// Queue one document version: `didOpen` the first time this process sees it,
+/// `didChange` with the whole text afterwards, then `didSave`.
+fn send_document(socket: &ServerSocket, wire: &mut Wire, document: &Document) -> bool {
+    let uri = document.uri.as_str();
+    let first = wire.opened.insert(document.uri.clone());
+    let opened = if first {
+        socket.notify::<DidOpenTextDocument>(json!({
+            "textDocument": {
+                "uri": uri,
+                "languageId": document.language_id,
+                "version": document.version,
+                "text": document.text,
+            }
+        }))
+    } else {
+        socket.notify::<DidChangeTextDocument>(json!({
+            "textDocument": { "uri": uri, "version": document.version },
+            // Full sync: one change carrying the whole document.
+            "contentChanges": [{ "text": document.text }],
+        }))
+    };
+    if opened.is_err() {
+        return false;
+    }
+    socket
+        .notify::<DidSaveTextDocument>(json!({ "textDocument": { "uri": uri } }))
+        .is_ok()
+}
+
+/// Everything a server may ask this client, at the wire's far end.
+struct Client {
+    name: String,
+    root_uri: String,
+    folder: String,
+    settings: Option<Value>,
+    docs: Arc<Docs>,
+}
+
+impl Client {
     /// Record one published snapshot, per document version.
+    ///
+    /// `version` is read as a `u64` from the raw payload, so a version above
+    /// `i32::MAX` is filed under exactly the number the server named; `as_u64` is
+    /// `None` only for a payload that names no version at all, which is then held and
+    /// settled as the guess it is. The diagnostics travel to the caller untouched.
     fn publish(&self, params: &Value) {
         let Some(uri) = params.get("uri").and_then(Value::as_str) else {
             return;
@@ -645,101 +939,6 @@ impl Session {
         };
         self.docs
             .publish(uri, &self.name, version, diagnostics.clone());
-    }
-
-    /// Queue one document version: `didOpen` the first time this process sees it,
-    /// `didChange` with the whole text afterwards, then `didSave`.
-    fn synchronize(
-        &mut self,
-        uri: &str,
-        text: &str,
-        version: u64,
-        language_id: &str,
-    ) -> io::Result<()> {
-        let first = self.opened.insert(uri.to_string());
-        if first {
-            self.send(rpc::notification(
-                "textDocument/didOpen",
-                json!({
-                    "textDocument": {
-                        "uri": uri,
-                        "languageId": language_id,
-                        "version": version,
-                        "text": text,
-                    }
-                }),
-            ))?;
-        } else {
-            self.send(rpc::notification(
-                "textDocument/didChange",
-                json!({
-                    "textDocument": { "uri": uri, "version": version },
-                    // Full sync: one change carrying the whole document.
-                    "contentChanges": [{ "text": text }],
-                }),
-            ))?;
-        }
-        self.send(rpc::notification(
-            "textDocument/didSave",
-            json!({ "textDocument": { "uri": uri } }),
-        ))
-    }
-
-    /// Ask the server to shut down, then tell it to exit. A server that stops
-    /// answering is simply killed by the caller.
-    fn stop_politely(&mut self) -> bool {
-        let id = self.id();
-        if self
-            .send(rpc::request(id, "shutdown", Value::Null))
-            .is_err()
-        {
-            return false;
-        }
-        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
-        let mut exit_sent = false;
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return false;
-            }
-            match self.inbox.recv_timeout(left) {
-                Ok(Event::Message(message)) => {
-                    if rpc::answers(&message, id) {
-                        if self.send(rpc::notification("exit", Value::Null)).is_err() {
-                            return false;
-                        }
-                        // Do not kill the child before it has had a chance to read
-                        // the notification. stdout closing is its observable EOF;
-                        // the same deadline still bounds a peer that ignores exit.
-                        exit_sent = true;
-                        continue;
-                    }
-                    let _ = self.note(message);
-                }
-                // Documents, formatting requests and repeated stops queued for a
-                // server that is going away are dropped; a formatting caller's reply
-                // channel closes with them and becomes `lsp_unavailable`.
-                Ok(Event::Sync { .. } | Event::Format { .. } | Event::Shutdown) => {}
-                // Once exit was sent, EOF proves the peer read it and ended. Before
-                // that point it only proves the peer can no longer answer shutdown.
-                Ok(Event::Closed | Event::Abort) => return exit_sent,
-                Err(_) => return false,
-            }
-        }
-    }
-
-    /// End of life for every exit: no waiter may outlive the server that answers
-    /// it, and no child process may outlive this one.
-    fn finish(&mut self) {
-        // Only this server's waiters end: another server in the same workspace is
-        // still free to answer its own.
-        self.docs
-            .fail_server(&self.name, &unavailable(&self.name, REASON_LSP_EXITED));
-        if let Some(process) = &self.process {
-            process.kill();
-            process.reap();
-        }
-        self.alive.store(false, Ordering::SeqCst);
     }
 }
 
@@ -782,31 +981,60 @@ fn answer(
 /// document version into `publishDiagnostics`, and a diagnosis is only attached to
 /// a version because of it. Full synchronisation is declared as the static
 /// behaviour this session performs.
-fn capabilities() -> Value {
-    json!({
-        "general": { "positionEncodings": ["utf-16"] },
-        "workspace": { "workspaceFolders": true },
-        "window": { "workDoneProgress": true },
-        "textDocument": {
-            "synchronization": {
-                "dynamicRegistration": false,
-                "didSave": true,
-                "willSave": false
-            },
+fn capabilities() -> lsp::ClientCapabilities {
+    lsp::ClientCapabilities {
+        general: Some(lsp::GeneralClientCapabilities {
+            position_encodings: Some(vec![lsp::PositionEncodingKind::UTF16]),
+            ..Default::default()
+        }),
+        workspace: Some(lsp::WorkspaceClientCapabilities {
+            workspace_folders: Some(true),
+            ..Default::default()
+        }),
+        window: Some(lsp::WindowClientCapabilities {
+            work_done_progress: Some(true),
+            ..Default::default()
+        }),
+        text_document: Some(lsp::TextDocumentClientCapabilities {
+            synchronization: Some(lsp::TextDocumentSyncClientCapabilities {
+                dynamic_registration: Some(false),
+                did_save: Some(true),
+                will_save: Some(false),
+                ..Default::default()
+            }),
             // Formatting is requested per mutation, never registered dynamically;
             // saying so is what makes a server include it in its capabilities.
-            "formatting": {
-                "dynamicRegistration": false
-            },
-            "publishDiagnostics": {
-                "relatedInformation": true,
-                "versionSupport": true,
-                "codeDescriptionSupport": true,
-                "dataSupport": true,
-                "tagSupport": { "valueSet": [1, 2] }
-            }
-        }
-    })
+            formatting: Some(lsp::DocumentFormattingClientCapabilities {
+                dynamic_registration: Some(false),
+            }),
+            publish_diagnostics: Some(lsp::PublishDiagnosticsClientCapabilities {
+                related_information: Some(true),
+                tag_support: Some(lsp::TagSupport {
+                    value_set: vec![
+                        lsp::DiagnosticTag::UNNECESSARY,
+                        lsp::DiagnosticTag::DEPRECATED,
+                    ],
+                }),
+                version_support: Some(true),
+                code_description_support: Some(true),
+                data_support: Some(true),
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// Whether a server's answer advertised a document formatter.
+///
+/// `documentFormattingProvider` is either a boolean or an options object; either is
+/// a yes. Anything else — including a server that never answered a handshake — is a
+/// no, and the caller moves on to the next entry rather than asking.
+fn supports_formatting(capabilities: &Value) -> bool {
+    matches!(
+        capabilities.get("documentFormattingProvider"),
+        Some(Value::Bool(true)) | Some(Value::Object(_))
+    )
 }
 
 /// `lsp_unavailable` for a server that is gone.
@@ -838,22 +1066,19 @@ pub(crate) fn format_timeout(server: &str, timeout: Duration) -> ProtocolError {
 }
 
 /// `upstream_error` for a formatter that answered with an error object.
-pub(crate) fn format_error(server: &str, error: &Value) -> ProtocolError {
-    let message = error
-        .get("message")
-        .and_then(Value::as_str)
-        .unwrap_or("the formatter answered an error");
+pub(crate) fn format_error(server: &str, error: &ResponseError) -> ProtocolError {
     let mut failed = ProtocolError::new(
         ErrorCode::UpstreamError,
-        format!("language server {server} could not format this document: {message}"),
+        format!(
+            "language server {server} could not format this document: {}",
+            error.message
+        ),
     );
-    let mut data = json!({
+    let data = json!({
         "reason": super::format::REASON_LSP_FORMAT_FAILED,
         "server": server,
+        "code": error.code,
     });
-    if let Some(code) = error.get("code") {
-        data["code"] = code.clone();
-    }
     failed.data = Some(data);
     failed
 }
@@ -864,7 +1089,8 @@ mod tests {
 
     use std::time::Instant;
 
-    use crate::workspace::lsp::{docs::Wait, test_server::Peer};
+    use crate::workspace::lsp::docs::Wait;
+    use crate::workspace::lsp::test_server::{Hands, Peer};
 
     const URI: &str = "file:///work/proj/src/main.rs";
     const DISPLAY: &str = "/work/proj/src/main.rs";
@@ -882,10 +1108,7 @@ mod tests {
         }
     }
 
-    fn attach(
-        root: &Path,
-        hands: crate::workspace::lsp::test_server::Hands,
-    ) -> (Arc<Docs>, Arc<Server>) {
+    fn attach(root: &Path, hands: Hands) -> (Arc<Docs>, Arc<Server>) {
         let docs = Arc::new(Docs::new());
         let server = Server::attach(
             "rust-analyzer",
@@ -923,17 +1146,18 @@ while IFS= read -r line; do
         continue
     fi
     body=$(dd bs=1 count="$length" 2>/dev/null)
+    id=$(printf '%s' "$body" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
     case $body in
         *'"method":"initialize"'*)
             printf 'initialize\n' >> "$log"
-            send '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}}'
+            send "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"capabilities\":{}}}"
             ;;
         *'"method":"initialized"'*)
             printf 'initialized\n' >> "$log"
             ;;
         *'"method":"shutdown"'*)
             printf 'shutdown\n' >> "$log"
-            send '{"jsonrpc":"2.0","id":2,"result":null}'
+            send "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":null}"
             # Make an immediate post-exit kill deterministic: the notification
             # remains unread until after this delay.
             sleep 0.1
@@ -990,7 +1214,7 @@ done
             peer.expect_initialize();
             peer.expect("initialized");
             // The document queued while the handshake was running comes first: it
-            // was in the channel before any of these questions.
+            // was in the gate before any of these questions.
             let open = peer.expect("textDocument/didOpen");
             assert_eq!(open["params"]["textDocument"]["uri"], URI);
             assert_eq!(open["params"]["textDocument"]["version"], 1);
@@ -1086,6 +1310,74 @@ done
         server.shutdown();
     }
 
+    /// A document version above `i32::MAX` reaches [`Docs`] as exactly the number the
+    /// server named.
+    ///
+    /// The publish payload is decoded here, not by `lsp-types`, whose own
+    /// `PublishDiagnosticsParams` types `version` as `Option<i32>`. A version that
+    /// were decoded through that — or refused, or truncated to a signed number —
+    /// would arrive as "no version", be held as a guess and then settle against the
+    /// version that is current, *answering* the waiter below instead of superseding
+    /// it. The superseding number in the error is the proof: it is the server's u64.
+    #[tokio::test]
+    async fn a_publish_version_above_i32_max_reaches_the_documents_as_the_same_u64() {
+        // `i32::MAX + 1`: the first version that cannot be a `i32`, and one whose
+        // bit pattern would read back as a negative number if it were narrowed.
+        const ABOVE: u64 = 2_147_483_648;
+
+        let root = crate::test_support::temp_dir("lsp-u64-version");
+        let (hands, peer) = Peer::pair();
+        let (docs, server) = attach(&root, hands);
+        // The publish must arrive while the waiter below exists: a versioned publish
+        // that finds nobody is filed and answers no one.
+        let (release, go) = std::sync::mpsc::channel::<()>();
+        let driven = std::thread::spawn(move || {
+            let mut peer = peer;
+            peer.expect_initialize();
+            peer.expect("initialized");
+            peer.expect("textDocument/didOpen");
+            peer.expect("textDocument/didSave");
+            go.recv().expect("the test releases the publish");
+            peer.publish(URI, Some(ABOVE), json!([{ "message": "boom" }]));
+            peer
+        });
+
+        let version = docs.begin(URI, DISPLAY);
+        assert_eq!(version, 1);
+        assert!(server.enqueue(
+            URI.to_string(),
+            "fn main() {}\n".to_string(),
+            version,
+            "rust".to_string()
+        ));
+        let Wait::Pending { receiver, .. } = docs.wait(URI, "rust-analyzer", version) else {
+            panic!("nothing was published yet");
+        };
+        release.send(()).expect("the peer is still reading");
+
+        let error = receiver.await.expect("waiter").expect_err("superseded");
+        assert_eq!(error.code, ErrorCode::Gone);
+        let data = error.data.expect("data");
+        assert_eq!(
+            data["reason"],
+            crate::workspace::lsp::REASON_STALE_LSP_VERSION
+        );
+        assert_eq!(data["version"], version, "the waiter asked for version 1");
+        assert_eq!(
+            data["current"], ABOVE,
+            "the exact u64 the server named is what reached the documents"
+        );
+        // Filed under that number, not a narrowed one: this node never queued it, so
+        // it cannot be waited for.
+        assert!(matches!(
+            docs.wait(URI, "rust-analyzer", ABOVE),
+            Wait::Unknown
+        ));
+
+        drop(driven.join().expect("peer"));
+        server.shutdown();
+    }
+
     #[tokio::test]
     async fn a_stream_that_ends_answers_waiters_and_marks_the_server_dead() {
         let root = crate::test_support::temp_dir("lsp-stream-end");
@@ -1106,22 +1398,22 @@ done
         // A peer that closed its stream will never answer, so the session must end
         // at once instead of sitting out the rest of the handshake timeout.
         let started = Instant::now();
-        let error = tokio::time::timeout(std::time::Duration::from_secs(2), receiver)
+        let error = tokio::time::timeout(Duration::from_secs(2), receiver)
             .await
             .expect("a closed peer must not wait out the handshake")
             .expect("waiter")
             .expect_err("no server");
-        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(error.code, ErrorCode::LspUnavailable);
         assert_eq!(error.data.expect("data")["reason"], REASON_LSP_EXITED);
 
         let ended = Instant::now();
         while server.is_alive() {
             assert!(
-                ended.elapsed() < std::time::Duration::from_secs(5),
-                "the actor ends with its stream"
+                ended.elapsed() < Duration::from_secs(5),
+                "the session ends with its stream"
             );
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         server.shutdown();
     }
@@ -1149,7 +1441,7 @@ done
         let started = Instant::now();
         server.shutdown();
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(2),
             "a stop must not sit out the handshake of a server that never answered"
         );
         assert!(!server.is_alive());
@@ -1180,13 +1472,35 @@ done
         let started = Instant::now();
         drop(server);
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(2),
             "a dropped handle must not sit out the handshake it started"
         );
         let error = receiver.await.expect("waiter").expect_err("no server");
         assert_eq!(error.code, ErrorCode::LspUnavailable);
         assert_eq!(error.data.expect("data")["reason"], REASON_LSP_EXITED);
         drop(peer);
+    }
+
+    /// A declared body this node will not buffer is refused before it is allocated:
+    /// the peer sends the header block and never the body, and the session still
+    /// ends without waiting for it.
+    #[tokio::test]
+    async fn an_oversized_content_length_ends_the_session_before_the_body() {
+        let root = crate::test_support::temp_dir("lsp-oversized");
+        let (hands, mut peer) = Peer::pair();
+        let (_docs, server) = attach(&root, hands);
+        peer.expect("initialize");
+        peer.write_raw(b"Content-Length: 33554433\r\n\r\n");
+
+        let started = Instant::now();
+        while server.is_alive() {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "the guard refuses the frame instead of buffering its body"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        server.shutdown();
     }
 
     /// One workspace declaration reaches the server on every channel it may use.
@@ -1264,7 +1578,7 @@ done
             let server = Arc::clone(&server);
             move || {
                 server
-                    .format(uri, options, std::time::Duration::from_secs(5))
+                    .format(uri, options, Duration::from_secs(5))
                     .map(|answer| match answer {
                         FormatAnswer::Edits(value) => value,
                         FormatAnswer::Unsupported => panic!("the server advertised formatting"),
@@ -1282,5 +1596,62 @@ done
 
         drop(peer);
         drop(server);
+    }
+
+    /// A formatter that never answers must cost its session, and only its session.
+    ///
+    /// The main loop holds every request it sent until the response arrives, so an
+    /// abandoned request is only released when the loop itself is. The timeout ends
+    /// the session it timed out on — the child with it — instead of leaving the
+    /// request behind in a session that keeps serving; the next call starts a fresh
+    /// server. The caller still sees the same `timeout`, never a failed write.
+    #[tokio::test]
+    async fn a_formatting_timeout_ends_the_session_that_holds_the_request() {
+        let root = crate::test_support::temp_dir("lsp-format-timeout");
+        let (hands, mut peer) = Peer::pair();
+        let (docs, server) = attach(&root, hands);
+        let version = docs.begin(URI, DISPLAY);
+        assert!(server.enqueue(
+            URI.to_string(),
+            "fn main() {}\n".to_string(),
+            version,
+            "rust".to_string()
+        ));
+        // The handshake completes first: a server that may not be asked yet is a
+        // different timeout, with nothing sent.
+        peer.expect_initialize_with(json!({ "documentFormattingProvider": true }));
+        peer.expect("initialized");
+        peer.expect("textDocument/didOpen");
+        peer.expect("textDocument/didSave");
+
+        // Short enough to keep the test quick, long enough that the request reaches
+        // the wire before the budget it is given runs out.
+        let timed = Duration::from_secs(1);
+        let formatting = std::thread::spawn({
+            let server = Arc::clone(&server);
+            move || server.format(URI.to_string(), json!({}), timed)
+        });
+        // The request reaches the wire; the peer takes it and never answers.
+        peer.expect("textDocument/formatting");
+        let error = formatting
+            .join()
+            .expect("format thread")
+            .err()
+            .expect("the formatter never answered");
+        assert_eq!(error.code, ErrorCode::Timeout);
+        assert_eq!(
+            error.reason(),
+            Some(crate::workspace::lsp::format::REASON_LSP_FORMAT_FAILED)
+        );
+
+        // Session termination is the observable that matters: once the loop is gone,
+        // so is the outgoing map that would otherwise hold this request for the whole
+        // life of the session.
+        assert!(
+            server.ended(Instant::now() + Duration::from_secs(5)),
+            "a timed-out formatting request must end its session"
+        );
+        assert!(!server.is_alive());
+        server.join();
     }
 }

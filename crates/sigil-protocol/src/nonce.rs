@@ -8,6 +8,7 @@ use std::fmt;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 /// Raw nonce length in bytes.
 pub const NONCE_BYTES: usize = 32;
@@ -38,8 +39,10 @@ fn decode_std(text: &str, expected: usize) -> Result<Vec<u8>, Base64ValueError> 
 }
 
 /// The per-connection challenge nonce.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(try_from = "String", into = "String")]
+// The wire form is standard padded base64, not 32 raw bytes.
+#[ts(type = "string")]
 pub struct Nonce([u8; NONCE_BYTES]);
 
 impl Nonce {
@@ -84,8 +87,10 @@ impl TryFrom<String> for Nonce {
 }
 
 /// The Ed25519 signature over the authentication payload.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(try_from = "String", into = "String")]
+// The wire form is standard padded base64, not 64 raw bytes.
+#[ts(type = "string")]
 pub struct AuthSignature([u8; SIGNATURE_BYTES]);
 
 impl AuthSignature {

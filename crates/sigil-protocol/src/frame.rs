@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use serde_json::Value;
+use ts_rs::{Config, TS};
 
 use crate::error::ProtocolError;
 use crate::keys::PublicKey;
@@ -37,15 +38,17 @@ pub const FRAME_TYPE_CANCEL: &str = "cancel";
 pub const REASON_METHOD_UNKNOWN: &str = "method_unknown";
 
 /// One shell known to a node. M0a publishes an empty map.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ShellInfo {
     pub available: bool,
+    // Omitted, not null, when the node does not know the path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub path: Option<String>,
 }
 
 /// First frame from weaved: machine identity and its advertised surface.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct Hello {
     pub protocol_version: String,
     pub node_id: String,
@@ -58,26 +61,26 @@ pub struct Hello {
 }
 
 /// Fresh nonce sigil asks the node to sign.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct Challenge {
     pub nonce: Nonce,
 }
 
 /// Proof of private-key possession.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct Auth {
     pub signature: AuthSignature,
 }
 
 /// Heartbeat budget advertised by sigil, in milliseconds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct Heartbeat {
     pub ping_interval_ms: u64,
     pub pong_timeout_ms: u64,
 }
 
 /// Acceptance frame; the connection is authenticated afterwards.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct Welcome {
     pub node_id: String,
     pub protocol_version: String,
@@ -85,14 +88,18 @@ pub struct Welcome {
 }
 
 /// One call from sigil. `deadline_ms` is relative to receipt.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct Request {
     pub id: String,
     pub method: String,
+    /// Method parameters; the method's payload type says what they are.
+    #[ts(type = "unknown")]
     pub params: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub session: Option<String>,
     pub deadline_ms: u64,
 }
@@ -100,19 +107,20 @@ pub struct Request {
 /// One streaming fragment of the request `id`. `seq` is monotonically
 /// increasing within one `(id, stream)` pair; `lost` marks output the node had
 /// to drop or could not decode.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct Event {
     pub id: String,
     pub stream: String,
     pub seq: u64,
     pub data: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub lost: Option<bool>,
 }
 
 /// Sigil withdrawing request `id`. A node answers the first cancel for a live
 /// request with a terminal `cancelled` response; repeating one is not an error.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct Cancel {
     pub id: String,
     pub reason: String,
@@ -155,18 +163,59 @@ impl Response {
     }
 }
 
-#[derive(Serialize)]
-struct ResponseOkRef<'a> {
+/// Successful terminal answer to one request.
+#[derive(Serialize, TS)]
+#[ts(rename = "ResponseOk")]
+pub(crate) struct ResponseOkRef<'a> {
     id: &'a str,
+    // Wire form: the literal `true`, not any boolean.
+    #[ts(type = "true")]
     ok: bool,
+    #[ts(type = "unknown")]
     result: &'a Value,
 }
 
-#[derive(Serialize)]
-struct ResponseErrRef<'a> {
+/// Failed terminal answer to one request.
+#[derive(Serialize, TS)]
+#[ts(rename = "ResponseErr")]
+pub(crate) struct ResponseErrRef<'a> {
     id: &'a str,
+    // Wire form: the literal `false`, not any boolean.
+    #[ts(type = "false")]
     ok: bool,
     error: &'a ProtocolError,
+}
+
+/// The response body is hand-written (above), so its TypeScript declaration is
+/// hand-written too: the two serialisation shapes this module actually emits.
+/// Every field still comes from [`ResponseOkRef`] and [`ResponseErrRef`], so the
+/// declaration cannot describe a body the serialiser does not produce.
+impl TS for Response {
+    type WithoutGenerics = Self;
+    type OptionInnerType = Self;
+
+    fn docs() -> Option<String> {
+        Some(ts_rs::format_docs(&[
+            " Terminal answer to exactly one request: success carries `result`, failure carries \
+             `error`.",
+        ]))
+    }
+
+    fn name(_: &Config) -> String {
+        "Response".to_owned()
+    }
+
+    fn decl(cfg: &Config) -> String {
+        format!("type Response = {};", Self::inline(cfg))
+    }
+
+    fn inline(cfg: &Config) -> String {
+        format!(
+            "{} | {}",
+            <ResponseOkRef<'static> as TS>::name(cfg),
+            <ResponseErrRef<'static> as TS>::name(cfg)
+        )
+    }
 }
 
 impl Serialize for Response {
@@ -224,7 +273,7 @@ impl<'de> Deserialize<'de> for Response {
 }
 
 /// Frames weaved sends to sigil.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WeavedToSigil {
     Hello(Hello),
@@ -234,7 +283,7 @@ pub enum WeavedToSigil {
 }
 
 /// Frames sigil sends to weaved.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SigilToWeaved {
     Challenge(Challenge),

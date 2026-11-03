@@ -1,88 +1,69 @@
 //! Starting one language-server child and making sure it does not outlive this
 //! process.
 //!
-//! A language server is a child of *weaved*, not of the request that needed it,
-//! so nothing about a request's end can be what reaps it. The rules:
+//! A language server is a child of *weaved*, not of the request that needed it, so
+//! nothing about a request's end can be what reaps it. The rules:
 //!
-//! * **Its own group.** On Unix the child leads a new session, so the servers a
-//!   language server starts for itself — `rust-analyzer` runs a proc-macro
-//!   server — are in that group too. A single `kill(-pgid)` ends the tree, and
-//!   the guard that owns the group also kills on drop, so a weaved that exits
-//!   normally leaves nothing behind.
+//! * **Its own group.** `process-wrap` starts the child as the leader of a new
+//!   process group on Unix and inside its own Job Object on Windows, so the servers
+//!   a language server starts for itself — `rust-analyzer` runs a proc-macro server
+//!   — end with it: one `killpg` here, one job termination there. The guard also
+//!   kills on drop, so a weaved that exits normally leaves nothing behind.
 //! * **Pipes, no shell.** The program is a path or a bare `PATH` name; arguments
 //!   travel as an argument vector, so a workspace path with a space or a quote in
 //!   it cannot become a second command.
 //! * **No inherited stderr.** A language server logs generously; its stderr goes
 //!   to the null device so a full pipe cannot block it.
+//!
+//! The child belongs to whoever takes it ([`Process::take`]) and stays killable
+//! from any thread without a runtime ([`Process::kill`]), so a dropped handle can
+//! always end the tree even while the session's own thread is blocked on the wire.
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::Stdio;
+use std::sync::{Mutex, MutexGuard};
 
-/// A started child, killable from any thread and reaped by whoever owns the wait.
+use futures_util::io::{AsyncRead, AsyncWrite};
+#[cfg(windows)]
+use process_wrap::tokio::JobObject;
+#[cfg(unix)]
+use process_wrap::tokio::ProcessGroup;
+use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
+use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+
+/// A started child, killable from any thread and reaped by whoever takes it.
 #[derive(Debug)]
 pub(crate) struct Process {
-    /// The child's process group: its own pid, negated, for `kill(-pgid)`.
-    #[cfg(unix)]
-    group: i32,
-    /// The handle to reap; taken out once, at end of life.
-    child: Mutex<Option<Child>>,
-    done: AtomicBool,
+    /// The handle to reap, taken out once, at end of life.
+    child: Mutex<Option<Box<dyn ChildWrapper>>>,
 }
 
 impl Process {
-    fn new(child: Child) -> Self {
-        #[cfg(unix)]
-        let group = -i32::try_from(child.id()).expect("a pid fits in an i32");
+    fn new(child: Box<dyn ChildWrapper>) -> Self {
         Self {
-            #[cfg(unix)]
-            group,
             child: Mutex::new(Some(child)),
-            done: AtomicBool::new(false),
         }
     }
 
-    /// End the whole tree, once. Calling this after [`Process::reap`] is harmless.
+    /// End the whole tree, once. Harmless once the child was taken to be reaped.
     pub fn kill(&self) {
-        if self.done.load(Ordering::SeqCst) {
-            return;
-        }
-        #[cfg(unix)]
-        {
-            // SAFETY: kill(2) with a negative pid addresses a process group and
-            // touches no memory of ours. An already-dead group is an error we
-            // ignore on purpose.
-            unsafe {
-                libc::kill(self.group, libc::SIGKILL);
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            // Windows has no group kill in this slice; the child itself dies, and
-            // its own children are left to the Job Object work in M4.
-            let mut child = self
-                .child
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(child) = child.as_mut() {
-                let _ = child.kill();
-            }
+        if let Some(child) = self.lock().as_mut() {
+            // An already-empty group is an error we ignore on purpose: the child is
+            // either gone or was never spawned.
+            let _ = child.start_kill();
         }
     }
 
-    /// Reap the child so no zombie is left for init, then stop being killable.
-    pub fn reap(&self) {
-        let child = self
-            .child
+    /// Take the child so its owner can kill and reap it.
+    pub fn take(&self) -> Option<Box<dyn ChildWrapper>> {
+        self.lock().take()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Option<Box<dyn ChildWrapper>>> {
+        self.child
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        if let Some(mut child) = child {
-            let _ = child.wait();
-        }
-        self.done.store(true, Ordering::SeqCst);
     }
 }
 
@@ -108,22 +89,32 @@ pub(crate) fn program(command: &str, root: &Path) -> PathBuf {
     named.to_path_buf()
 }
 
-/// The process guard and the two pipes its actor consumes.
-pub(crate) type ProcessPipes = (Process, Box<dyn io::Write + Send>, Box<dyn io::Read + Send>);
+/// The process guard and the two pipes its session consumes.
+pub(crate) type ProcessPipes = (
+    Process,
+    Box<dyn AsyncWrite + Send + Unpin>,
+    Box<dyn AsyncRead + Send + Unpin>,
+);
 
 /// Start `command` with `args` in `root`, returning the process guard, its stdin
 /// and its stdout. The caller owns the pipes and the guard.
+///
+/// This must run inside the runtime that will drive the pipes: a child's ends are
+/// registered with that runtime's reactor, so a caller with no runtime could not
+/// poll them.
 pub(crate) fn start(command: &str, args: &[String], root: &Path) -> io::Result<ProcessPipes> {
     let program = program(command, root);
-    let mut spawned = Command::new(&program);
-    spawned
-        .args(args)
-        .current_dir(root)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    configure_tree(&mut spawned);
-    let mut child = spawned.spawn().map_err(|error| {
+    let mut wrap = CommandWrap::with_new(&program, |spawned| {
+        spawned
+            .args(args)
+            .current_dir(root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+    });
+    configure_tree(&mut wrap);
+    wrap.wrap(KillOnDrop);
+    let mut child = wrap.spawn().map_err(|error| {
         io::Error::new(
             error.kind(),
             format!(
@@ -133,29 +124,34 @@ pub(crate) fn start(command: &str, args: &[String], root: &Path) -> io::Result<P
             ),
         )
     })?;
-    let stdin = child.stdin.take().expect("stdin is piped");
-    let stdout = child.stdout.take().expect("stdout is piped");
-    Ok((Process::new(child), Box::new(stdin), Box::new(stdout)))
+    let stdin = child.stdin().take().expect("stdin is piped");
+    let stdout = child.stdout().take().expect("stdout is piped");
+    Ok((
+        Process::new(child),
+        Box::new(stdin.compat_write()),
+        Box::new(stdout.compat()),
+    ))
 }
 
-/// A new process group (Unix: a new session) for the child, so its subtree can be
-/// ended with one signal.
+/// Make the child the leader of a new process group, so its subtree can be ended
+/// with one signal.
 #[cfg(unix)]
-fn configure_tree(command: &mut Command) {
-    use std::os::unix::process::CommandExt;
-    command.process_group(0);
+fn configure_tree(wrap: &mut CommandWrap) {
+    wrap.wrap(ProcessGroup::leader());
 }
 
-/// On Windows a new group keeps the daemon's own Ctrl-C out of the child, which is
-/// what this slice needs; the Job Object that would end its subtree is M4.
+/// Give the child its own Job Object, which owns its whole subtree: terminating the
+/// job ends everything the language server started.
+///
+/// No creation flags are added on top: the job's own ones are what make the job
+/// assignable, and nothing here needs the daemon's Ctrl-C kept out of the child.
 #[cfg(windows)]
-fn configure_tree(command: &mut Command) {
-    use std::os::windows::process::CommandExt;
-    command.creation_flags(0x0000_0200);
+fn configure_tree(wrap: &mut CommandWrap) {
+    wrap.wrap(JobObject);
 }
 
 #[cfg(not(any(unix, windows)))]
-fn configure_tree(_command: &mut Command) {}
+fn configure_tree(_wrap: &mut CommandWrap) {}
 
 #[cfg(test)]
 mod tests {
@@ -182,16 +178,33 @@ mod tests {
         );
     }
 
-    /// A child that ignores its stdin must still die when the guard is dropped,
-    /// and its reaping must not hang.
+    /// A child that ignores its stdin must still die when the guard ends it, and its
+    /// reaping must not hang.
     #[cfg(unix)]
     #[test]
-    fn dropping_the_guard_ends_the_child() {
+    fn a_killed_child_is_reapable_and_leaves_nothing_behind() {
         let dir = crate::test_support::temp_dir("lsp-process");
-        let (process, _stdin, _stdout) =
-            start("sleep", &["30".to_string()], &dir).expect("start sleep");
-        process.kill();
-        process.reap();
-        assert!(process.done.load(Ordering::SeqCst));
+        // A child's pipes belong to a reactor, so the session's own runtime is what
+        // starts it — exactly as the session thread does it.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime to start and reap the child in");
+        runtime.block_on(async {
+            let (process, _stdin, _stdout) =
+                start("sleep", &["30".to_string()], &dir).expect("start sleep");
+            process.kill();
+            let mut child = process.take().expect("the child is still owned here");
+            // A group that already died reports an error from `start_kill`; asking
+            // for the wait directly is what reaps it either way.
+            let _ = child.start_kill();
+            let status = child.wait().await.expect("reap");
+            assert!(!status.success(), "the guard killed it: {status:?}");
+            assert!(
+                process.take().is_none(),
+                "the child was already taken to be reaped"
+            );
+            process.kill();
+        });
     }
 }

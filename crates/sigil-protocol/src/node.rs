@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 use crate::frame::ShellInfo;
 
@@ -35,7 +36,7 @@ pub fn validate_node_name(name: &str) -> Result<(), NodeNameError> {
 }
 
 /// Connection state of a registered node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeStatus {
     Online,
@@ -63,7 +64,7 @@ impl NodeStatus {
 
 /// What the registry retains per node. `last_seen` is an ISO 8601 timestamp
 /// produced by sigil.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct NodeMeta {
     pub node_id: String,
     pub name: String,

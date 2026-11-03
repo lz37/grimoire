@@ -380,9 +380,10 @@ impl Docs {
     /// The task holds the shared state rather than [`Docs`], so a workspace torn down
     /// while a payload is settling ends when the last window does, and a task whose
     /// observation was retired by a later publish finds nothing to do.
-    /// The language-server actor is a blocking thread, not a Tokio task. A short
-    /// sleeping thread therefore owns the window; using `Handle::try_current` here
-    /// would silently leave every real unversioned publish unsettled.
+    /// A short sleeping thread owns the window: the publish arrives from a
+    /// language-server session, and a session that ends must not cancel the window
+    /// that settles what it already published — a task would die with that session's
+    /// runtime.
     fn schedule(&self, observation: Observation) {
         let settle = self.settle;
         let state = Arc::clone(&self.state);

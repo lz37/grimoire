@@ -1,67 +1,118 @@
 //! A controlled language server for the tests in this module.
 //!
-//! It is a socket end, not a process: the session under test drives the same
-//! pipes a spawned child would give it, and the test writes the same frames a
-//! real server would. That makes the protocol — handshake order, document sync,
-//! publishes, server-to-client requests — exactly reproducible, and the real
-//! spawn path stays a thin, separately tested hand-over.
+//! It is a pipe end, not a process: the session under test drives the same two pipes
+//! a spawned child would give it, and the test writes the same bytes a real server
+//! would. That makes the protocol — handshake order, document sync, publishes,
+//! server-to-client requests — exactly reproducible, and the real spawn path stays a
+//! thin, separately tested hand-over.
+//!
+//! The fixture speaks the wire itself on purpose: it is the side that has to
+//! misbehave — answer late, answer never, send a header block with no body — so it
+//! frames its own messages instead of borrowing the client's transport. Nothing here
+//! is compiled into the daemon.
 //!
 //! The peer answers nothing on its own: every response a test observes is one the
 //! test wrote, in the order the client sent it.
 
-use std::io::{Read, Write};
-use std::net::Shutdown;
-use std::os::unix::net::UnixStream;
+use std::io;
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
+use futures_util::io::{AsyncRead, AsyncWrite as FuturesAsyncWrite};
 use serde_json::{Value, json};
-
-use super::rpc;
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
+use tokio::sync::{mpsc as tokio_mpsc, oneshot};
+use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 /// How long a test waits for the client to send the message it expects.
 const PATIENCE: Duration = Duration::from_secs(10);
 
+/// How much the peer may write before its end has to be read. Every message in these
+/// tests is far smaller than this.
+const PIPE: usize = 64 * 1024;
+
 /// The two ends a session needs, as a child process's stdin and stdout would be.
 pub(crate) struct Hands {
-    pub reader: Box<dyn Read + Send>,
-    pub writer: Box<dyn Write + Send>,
+    pub reader: Box<dyn AsyncRead + Send + Unpin>,
+    pub writer: Box<dyn FuturesAsyncWrite + Send + Unpin>,
+}
+
+/// One thing the test wants written to the client.
+enum Outgoing {
+    /// A framed message.
+    Message(Value),
+    /// Bytes as they are, so a test can send a header block with no body.
+    Raw(Vec<u8>),
 }
 
 /// The test's end of the wire.
 pub(crate) struct Peer {
-    stream: UnixStream,
+    outgoing: tokio_mpsc::UnboundedSender<Outgoing>,
     incoming: Receiver<Value>,
+    /// Dropped to end the peer, which closes the session's end of the pipe.
+    closed: Option<oneshot::Sender<()>>,
 }
 
 impl Peer {
     /// A pair: the session's ends, and the peer that drives the other side.
     pub(crate) fn pair() -> (Hands, Self) {
-        let (session, peer) = UnixStream::pair().expect("socket pair");
-        let mut reading = peer.try_clone().expect("clone the peer");
+        let (session, peer) = tokio::io::duplex(PIPE);
+        let (session_reader, session_writer) = tokio::io::split(session);
+        let (peer_reader, mut peer_writer) = tokio::io::split(peer);
         let (sender, incoming) = mpsc::channel();
+        let (outgoing, outbox) = tokio_mpsc::unbounded_channel();
+        let (closed, mut closing) = oneshot::channel();
         std::thread::spawn(move || {
-            let mut buffered = std::io::BufReader::new(&mut reading);
-            loop {
-                match rpc::read_message(&mut buffered) {
-                    Ok(Some(message)) => {
-                        if sender.send(message).is_err() {
-                            return;
-                        }
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread().build() else {
+                return;
+            };
+            runtime.block_on(async move {
+                let mut reader = BufReader::new(peer_reader);
+                let mut outbox = outbox;
+                loop {
+                    tokio::select! {
+                        biased;
+                        // The test said what the client must see, or that it is done.
+                        _ = &mut closing => return,
+                        out = outbox.recv() => match out {
+                            Some(Outgoing::Message(message)) => {
+                                if write_frame(&mut peer_writer, &message).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Some(Outgoing::Raw(bytes)) => {
+                                if peer_writer.write_all(&bytes).await.is_err()
+                                    || peer_writer.flush().await.is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            None => return,
+                        },
+                        // The client said something.
+                        frame = read_frame(&mut reader) => match frame {
+                            Ok(Some(message)) => {
+                                if sender.send(message).is_err() {
+                                    return;
+                                }
+                            }
+                            Ok(None) | Err(_) => return,
+                        },
                     }
-                    Ok(None) | Err(_) => return,
                 }
-            }
+            });
         });
-        let reader = session.try_clone().expect("clone the session");
         (
             Hands {
-                reader: Box::new(reader),
-                writer: Box::new(session),
+                reader: Box::new(session_reader.compat()),
+                writer: Box::new(session_writer.compat_write()),
             },
             Self {
-                stream: peer,
+                outgoing,
                 incoming,
+                closed: Some(closed),
             },
         )
     }
@@ -141,7 +192,17 @@ impl Peer {
 
     /// Write one message to the client.
     pub(crate) fn send(&mut self, message: Value) {
-        rpc::write_message(&mut self.stream, &message).expect("write to the client");
+        self.outgoing
+            .send(Outgoing::Message(message))
+            .expect("the peer is still running");
+    }
+
+    /// Write bytes to the client as they are, so a test can send a header block with
+    /// no body behind it.
+    pub(crate) fn write_raw(&mut self, bytes: &[u8]) {
+        self.outgoing
+            .send(Outgoing::Raw(bytes.to_vec()))
+            .expect("the peer is still running");
     }
 
     /// Publish diagnostics for one document version.
@@ -166,10 +227,81 @@ impl Peer {
 impl Drop for Peer {
     /// End the connection, as a server process exiting would.
     ///
-    /// The reading thread holds a clone of this socket, and a clone keeps the
-    /// connection open; shutting the connection down is what makes the session's
-    /// stdout reach end of stream, which is the whole point of dropping a peer.
+    /// The peer's thread holds the reading half and is told to stop; dropping the
+    /// writing half is what makes the session's stdout reach end of stream, which is
+    /// the whole point of dropping a peer.
     fn drop(&mut self) {
-        let _ = self.stream.shutdown(Shutdown::Both);
+        self.closed.take();
     }
+}
+
+/// Read one framed message, or `None` when the stream ended between messages.
+async fn read_frame<R>(reader: &mut R) -> io::Result<Option<Value>>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut length: Option<usize> = None;
+    let mut seen_any = false;
+    loop {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line).await?;
+        if read == 0 {
+            return if seen_any {
+                Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "the message ended inside its headers",
+                ))
+            } else {
+                Ok(None)
+            };
+        }
+        seen_any = true;
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        let Some((name, value)) = trimmed.split_once(':') else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("not an LSP header line: {trimmed:?}"),
+            ));
+        };
+        if name.trim().eq_ignore_ascii_case("content-length") {
+            let parsed: usize = value.trim().parse().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Content-Length is not a number: {:?}", value.trim()),
+                )
+            })?;
+            length = Some(parsed);
+        }
+    }
+    let Some(length) = length else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the message has no Content-Length header",
+        ));
+    };
+    let mut body = vec![0u8; length];
+    reader.read_exact(&mut body).await?;
+    serde_json::from_slice(&body).map(Some).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("the message body is not JSON: {error}"),
+        )
+    })
+}
+
+/// Write one framed message.
+async fn write_frame<W>(writer: &mut W, message: &Value) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let body = serde_json::to_vec(message)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    writer
+        .write_all(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes())
+        .await?;
+    writer.write_all(&body).await?;
+    writer.flush().await
 }

@@ -29,6 +29,11 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+#[cfg(windows)]
+use process_wrap::tokio::JobObject;
+#[cfg(unix)]
+use process_wrap::tokio::ProcessGroup;
+use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
 use rmcp::model::{ClientCapabilities, ClientConfig, Implementation};
 use rmcp::service::{
     ClientInitializeError, MaybeSendFuture, NotificationContext, RoleClient, RunningService,
@@ -41,7 +46,6 @@ use sigil_protocol::{ErrorCode, ProtocolError};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::process::Child;
 
 use crate::fs::path;
 
@@ -91,34 +95,36 @@ pub(crate) struct Started {
     pub(crate) service: RunningService<RoleClient, ToolClient>,
     /// `None` when the peer is in-process (the tests' fixture), which has no child
     /// to end.
-    pub(crate) child: Option<Child>,
+    pub(crate) child: Option<Box<dyn ChildWrapper>>,
 }
 
 /// Start `server` in `root` and complete the `initialize` handshake.
 ///
 /// A failure here is one server's failure and carries the reason it could not be
 /// started, because the caller reports it next to the servers that did start. A
-/// future dropped mid-handshake drops the child with it: `kill_on_drop` is the
-/// guarantee that an abandoned start leaves no process behind.
+/// future dropped mid-handshake drops the child with it: `KillOnDrop` is the
+/// guarantee that an abandoned start leaves no process behind, and the wrappers
+/// make the child the root of its own tree so that "no process" means the tree too.
 pub(crate) async fn connect(
     server: &McpServer,
     root: &Path,
     catalog: Arc<Catalog>,
     tap: Arc<Tap>,
 ) -> Result<Started, ProtocolError> {
-    let mut command = tokio::process::Command::new(&server.command);
-    command
-        .args(&server.args)
-        .current_dir(root)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        // A server that logs generously must not fill a pipe nobody drains.
-        .stderr(Stdio::null())
-        // An abandoned handshake leaves no process behind.
-        .kill_on_drop(true);
-    for (key, value) in &server.env {
-        command.env(key.as_str(), value.as_str());
-    }
+    let mut command = CommandWrap::with_new(server.command.as_str(), |process| {
+        process
+            .args(&server.args)
+            .current_dir(root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            // A server that logs generously must not fill a pipe nobody drains.
+            .stderr(Stdio::null());
+        for (key, value) in &server.env {
+            process.env(key.as_str(), value.as_str());
+        }
+    });
+    command.wrap(KillOnDrop);
+    configure_tree(&mut command);
     let mut child = command.spawn().map_err(|error| {
         start_failure(
             server,
@@ -126,14 +132,18 @@ pub(crate) async fn connect(
             format!("cannot run {}: {error}", server.command),
         )
     })?;
-    let Some(stdin) = child.stdin.take() else {
+    let Some(stdin) = child.stdin().take() else {
+        // A server nobody can talk to is ended here rather than left to the drop of
+        // a child that may already have started a tree of its own.
+        let _ = child.start_kill();
         return Err(start_failure(
             server,
             root,
             format!("{} has no stdin pipe", server.command),
         ));
     };
-    let Some(stdout) = child.stdout.take() else {
+    let Some(stdout) = child.stdout().take() else {
+        let _ = child.start_kill();
         return Err(start_failure(
             server,
             root,
@@ -144,13 +154,35 @@ pub(crate) async fn connect(
         RecordedRead::new(stdout, Arc::clone(&tap)),
         RecordedWrite::new(stdin, tap),
     );
-    let service = handshake(transport, catalog)
-        .await
-        .map_err(|error| start_failure(server, root, format!("initialize failed: {error}")))?;
+    let service = match handshake(transport, catalog).await {
+        Ok(service) => service,
+        // A start that never completed ends its tree here: the future that owned it
+        // is about to return an error, and the drop that follows only reaches the
+        // leader.
+        Err(error) => {
+            let _ = child.start_kill();
+            return Err(start_failure(
+                server,
+                root,
+                format!("initialize failed: {error}"),
+            ));
+        }
+    };
     Ok(Started {
         service,
         child: Some(child),
     })
+}
+
+/// Make the server the root of the tree this connection owns: the leader of its
+/// own process group on Unix, the root of its own job object on Windows.
+fn configure_tree(command: &mut CommandWrap) {
+    #[cfg(unix)]
+    command.wrap(ProcessGroup::leader());
+    #[cfg(windows)]
+    command.wrap(JobObject);
+    #[cfg(not(any(unix, windows)))]
+    let _ = command;
 }
 
 /// Complete the SDK handshake over one transport and finish configuring the client.
@@ -181,14 +213,17 @@ where
     Ok(service)
 }
 
-/// Let one child exit on its own, then end it if it did not.
+/// Let one child exit on its own, then end its tree.
 ///
 /// Closing the transport already sent end-of-input, which is how an MCP server is
-/// asked to stop; a child that ignores it is killed rather than leaked. Whoever
-/// takes the child out of the slot reaps it, so an explicit close and the
-/// supervision of a connection that ended on its own cannot race for the same
-/// process.
-pub(crate) async fn end_child(child: &std::sync::Mutex<Option<Child>>, patience: Duration) {
+/// asked to stop; whatever the server does with that, its tree does not outlive the
+/// connection. Whoever takes the child out of the slot reaps it, so an explicit
+/// close and the supervision of a connection that ended on its own cannot race for
+/// the same process.
+pub(crate) async fn end_child(
+    child: &std::sync::Mutex<Option<Box<dyn ChildWrapper>>>,
+    patience: Duration,
+) {
     let Some(child) = child
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -199,11 +234,125 @@ pub(crate) async fn end_child(child: &std::sync::Mutex<Option<Child>>, patience:
     reap(child, patience).await;
 }
 
-/// Give one owned child the same bounded chance to exit, then kill it.
-pub(crate) async fn reap(mut child: Child, patience: Duration) {
-    if tokio::time::timeout(patience, child.wait()).await.is_err() {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
+/// Give one owned child its bounded chance to end, then kill its tree.
+///
+/// End-of-input is how an MCP server is asked to stop, so the leader gets the
+/// patience to exit on its own. While this connection still owns the leader's
+/// identity, the tree kill then reaches whatever that leader started: the wrapper
+/// signals the group (`killpg` on Unix, `TerminateJobObject` on Windows), not just
+/// a pid that may no longer exist. An id whose ownership cannot be proven is never
+/// signalled. The second wait is bounded so a process that cannot die does not
+/// hold the close open.
+///
+/// On Unix that order is not a detail. A process-group id *is* the leader's pid, and
+/// a pid is the kernel's to hand out again the moment it is reaped: waiting the
+/// leader to death first and signalling its group afterwards would, in the gap
+/// between the two, aim at a group this connection never made. [`wait_leader`]
+/// therefore watches the exit without taking it — `WNOWAIT` reports it and leaves
+/// the leader a zombie, so its pid, and with it its group id, stays reserved — and
+/// the status is only taken by the final wait, once the group has been signalled.
+pub(crate) async fn reap(mut child: Box<dyn ChildWrapper>, patience: Duration) {
+    #[cfg(unix)]
+    let leader = wait_leader(child.id().map(|pid| pid as libc::pid_t), patience).await;
+    #[cfg(not(unix))]
+    {
+        // A job object is a handle rather than a number, so waiting here cannot make
+        // the kill below address anything but this child's own tree.
+        let _ = tokio::time::timeout(patience, child.wait()).await;
+    }
+    // The one case with no tree this connection may signal: an id nothing reserves
+    // any more, because the leader was reaped elsewhere or was never observed.
+    #[cfg(unix)]
+    let reserved = matches!(leader, Leader::Reserved | Leader::Running);
+    #[cfg(not(unix))]
+    let reserved = true;
+    if reserved {
+        let _ = child.start_kill();
+    }
+    let _ = tokio::time::timeout(patience, child.wait()).await;
+}
+
+/// How long one poll of a leader's exit waits before asking again.
+#[cfg(unix)]
+const LEADER_POLL: Duration = Duration::from_millis(10);
+
+/// What watching one leader's exit, without reaping it, established.
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+enum Leader {
+    /// Exited and still unreaped: its pid — and with it its process-group id — is
+    /// still reserved for this child, so a group kill is still addressed to it.
+    Reserved,
+    /// Nothing reserves this numeric id any more: it was reaped elsewhere, or was
+    /// never observed, so a signal addressed to it is no longer this child's.
+    Unreserved,
+    /// Still running when the patience ran out, which is what the kill is for.
+    Running,
+}
+
+/// Watch `pid` until it exits, without taking its exit status.
+///
+/// `waitid` with `WNOWAIT` reports the exit and leaves the child waitable, which is
+/// the whole point: [`reap`] may only signal the group while the leader's pid keeps
+/// the group id reserved. The loop is bounded by `patience`, so a leader that will
+/// not exit cannot hold the close open, and a missing id or a `waitid` this host
+/// cannot use is answered conservatively rather than retried without end.
+#[cfg(unix)]
+async fn wait_leader(pid: Option<libc::pid_t>, patience: Duration) -> Leader {
+    let Some(pid) = pid else {
+        // No id was ever observed, so no id can be shown to still be this child's:
+        // no numeric group is signalled, and only the final bounded wait remains.
+        return Leader::Unreserved;
+    };
+    let deadline = tokio::time::Instant::now() + patience;
+    loop {
+        match unreaped_exit(pid) {
+            Ok(true) => return Leader::Reserved,
+            // No unreaped child carries this id, so its group id is the kernel's to
+            // hand out again: the kill is skipped rather than aimed at a number that
+            // may name something else by now. Any other error leaves ownership just
+            // as unproven, so it fails closed too instead of becoming a licence to kill.
+            Err(_) => return Leader::Unreserved,
+            // The leader is still running; keep polling until the bounded deadline.
+            Ok(false) => {}
+        }
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            return Leader::Running;
+        }
+        tokio::time::sleep(left.min(LEADER_POLL)).await;
+    }
+}
+
+/// Whether `pid` has exited and is still waitable, asked without reaping it.
+///
+/// `WNOWAIT` is the "without reaping it" half: the exit is reported and the child
+/// stays a zombie, so its pid — the process-group id [`reap`] is about to signal —
+/// stays reserved until a real wait takes the status.
+#[cfg(unix)]
+fn unreaped_exit(pid: libc::pid_t) -> std::io::Result<bool> {
+    loop {
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        // SAFETY: `info` is a zeroed, correctly aligned `siginfo_t` that `waitid`
+        // fills before it returns success; the flags ask for a report that consumes
+        // no exit status, so the later `wait` still sees this child.
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result == 0 {
+            // SAFETY: a successful `waitid` initialized `info`. Under `WNOHANG` a
+            // zero `si_pid` is the report that nothing has exited yet.
+            return Ok(unsafe { info.assume_init_ref().si_pid() } != 0);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EINTR) {
+            return Err(error);
+        }
     }
 }
 
@@ -405,27 +554,53 @@ mod tests {
         assert_eq!(data["upstream"]["code"], -32602);
     }
 
-    /// One child, started the way a real server is and left to the slot the
-    /// manager hands the supervisor.
-    async fn orphan(script: &str) -> (u32, Arc<std::sync::Mutex<Option<Child>>>) {
-        let child = tokio::process::Command::new("sh")
-            .arg("-c")
-            .arg(script)
-            // `exec` keeps the pid this test watches the only process involved.
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("start a stand-in child");
+    type ChildSlot = Arc<std::sync::Mutex<Option<Box<dyn ChildWrapper>>>>;
+
+    /// One child, started the way a real server is — wrapped in its own tree, with
+    /// kill-on-drop — and left to the slot the manager hands the supervisor.
+    fn orphan(script: &str) -> (u32, ChildSlot) {
+        let mut command = CommandWrap::with_new("sh", |process| {
+            process
+                .arg("-c")
+                .arg(script)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+        });
+        command.wrap(KillOnDrop);
+        configure_tree(&mut command);
+        let child = command.spawn().expect("start a stand-in child");
         let pid = child.id().expect("a child has a pid");
         (pid, Arc::new(std::sync::Mutex::new(Some(child))))
+    }
+
+    /// Whether a pid of this user's still exists. Signal 0 checks without touching
+    /// the process, which is the only portable question here.
+    #[cfg(unix)]
+    fn alive(pid: i32) -> bool {
+        // SAFETY: kill(2) with signal 0 delivers nothing and touches no memory.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    /// The pid a stand-in wrote, once the file exists.
+    #[cfg(unix)]
+    async fn read_pid(path: &std::path::Path) -> i32 {
+        for _ in 0..250 {
+            if let Ok(text) = std::fs::read_to_string(path)
+                && let Ok(pid) = text.trim().parse::<i32>()
+            {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the stand-in never wrote its pid");
     }
 
     #[tokio::test]
     async fn a_connection_that_ends_on_its_own_reaps_its_child_exactly_once() {
         use crate::workspace::mcp::test_server::eventually;
 
-        let (pid, slot) = orphan("exec sleep 30").await;
+        let (pid, slot) = orphan("exec sleep 30");
         let tap = Arc::new(Tap::new());
         // The supervision the manager arms when it installs an instance.
         let supervising = Arc::clone(&slot);
@@ -452,7 +627,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_child_that_already_exited_is_reaped_without_waiting_for_the_bound() {
-        let (_pid, slot) = orphan("exec true").await;
+        let (_pid, slot) = orphan("exec true");
         tokio::time::sleep(Duration::from_millis(50)).await;
         let started = std::time::Instant::now();
         end_child(&slot, Duration::from_secs(10)).await;
@@ -463,5 +638,93 @@ mod tests {
         assert!(slot.lock().expect("the child slot").is_none());
         // A second reaper finds nothing: a close that loses the race does nothing.
         end_child(&slot, Duration::from_millis(50)).await;
+    }
+
+    /// A server can exit first thing and leave a helper behind. Close must end the
+    /// tree, not only the leader it will find already reaped.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_close_kills_what_the_leader_left_behind() {
+        use crate::workspace::mcp::test_server::eventually;
+
+        let dir = crate::test_support::temp_dir("mcp-orphan-tree");
+        let pidfile = dir.join("helper");
+        // The leader starts a helper that keeps the group alive and exits at once,
+        // so the pid this test watches belongs to a process its parent is no longer
+        // there to end.
+        let (_leader, slot) = orphan(&format!(
+            "sleep 30 & printf '%s' \"$!\" > '{}'; exit 0",
+            pidfile.display()
+        ));
+        let helper = read_pid(&pidfile).await;
+        assert!(
+            alive(helper),
+            "the helper outlives the leader that started it"
+        );
+
+        end_child(&slot, Duration::from_millis(150)).await;
+
+        eventually("the helper to be killed with its group", || !alive(helper)).await;
+        assert!(slot.lock().expect("the child slot").is_none());
+    }
+
+    /// Close must learn that the leader exited without taking its exit status: only a
+    /// status still waiting to be taken keeps the pid — and with it the process-group
+    /// id — reserved for this child, which is the one thing that makes the group kill
+    /// that follows address this tree rather than an unrelated group that reused the
+    /// number.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_exited_leader_is_observed_without_taking_its_status() {
+        use crate::workspace::mcp::test_server::eventually;
+
+        let dir = crate::test_support::temp_dir("mcp-unreaped-leader");
+        let pidfile = dir.join("helper");
+        let (leader, slot) = orphan(&format!(
+            "sleep 30 & printf '%s' \"$!\" > '{}'; exit 0",
+            pidfile.display()
+        ));
+        let leader = i32::try_from(leader).expect("a pid fits");
+        let helper = read_pid(&pidfile).await;
+
+        eventually("the leader to become a zombie", || {
+            matches!(unreaped_exit(leader), Ok(true))
+        })
+        .await;
+        let started = std::time::Instant::now();
+        assert_eq!(
+            wait_leader(Some(leader), Duration::from_secs(10)).await,
+            Leader::Reserved,
+            "an exited leader is reported at once, not after the patience it never needed"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(
+            matches!(unreaped_exit(leader), Ok(true)),
+            "observing the exit left the status for the wait that follows"
+        );
+
+        end_child(&slot, Duration::from_millis(150)).await;
+
+        eventually("the helper to be killed with its group", || !alive(helper)).await;
+        // `ECHILD` is the proof that the final wait, not the observation, took the
+        // status: only then does the id stop naming a child of this process.
+        assert!(
+            unreaped_exit(leader).is_err(),
+            "the final wait takes the leader's status"
+        );
+        assert!(slot.lock().expect("the child slot").is_none());
+    }
+
+    /// Without an id nothing can be shown to reserve a group, so no grace wait or
+    /// numeric group signal is attempted; only the caller's bounded reaping remains.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_leader_with_no_id_is_not_waited_for() {
+        let started = std::time::Instant::now();
+        assert_eq!(
+            wait_leader(None, Duration::from_secs(30)).await,
+            Leader::Unreserved
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

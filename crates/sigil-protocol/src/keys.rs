@@ -6,6 +6,7 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 /// Prefix for every encoded Ed25519 key.
 pub const ED25519_PREFIX: &str = "ed25519:";
@@ -75,8 +76,10 @@ fn parse_key_bytes(text: &str) -> Result<[u8; ED25519_KEY_BYTES], KeyError> {
 }
 
 /// A node public key: the machine identity on the wire.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(try_from = "String", into = "String")]
+// The wire form is the encoded string, not the 32 raw bytes.
+#[ts(type = "string")]
 pub struct PublicKey([u8; ED25519_KEY_BYTES]);
 
 impl PublicKey {
@@ -133,8 +136,12 @@ impl std::str::FromStr for PublicKey {
 }
 
 /// A node private key. Only ever stored in the 0600 config file.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Config only: never sent on the wire.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(try_from = "String", into = "String")]
+// The wire form is the encoded string, not the 32 raw bytes.
+#[ts(type = "string")]
 pub struct PrivateKey([u8; ED25519_KEY_BYTES]);
 
 impl PrivateKey {

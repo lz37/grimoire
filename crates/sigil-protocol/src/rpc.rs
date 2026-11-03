@@ -67,6 +67,7 @@
 //! particular node answers it.
 
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 use crate::error::ProtocolError;
 
@@ -185,7 +186,7 @@ pub const REASON_JOB_CAPACITY: &str = "job_capacity";
 pub const REASON_CURSOR_AHEAD: &str = "cursor_ahead";
 
 /// What kind of entry a path names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum EntryKind {
     File,
@@ -209,17 +210,18 @@ impl EntryKind {
 
 /// `fs.stat` parameters. `path` is a target-native absolute path unless
 /// `workspace` names a workspace, in which case it is workspace-relative.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct FsStatParams {
     pub path: String,
     /// Workspace `path` is relative to; absent keeps `path` absolute.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub workspace: Option<String>,
 }
 
 /// `fs.stat` result. `version` is an opaque string the caller echoes back as a
 /// precondition; it is never compared or parsed by sigil.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct FsStatResult {
     /// Canonical target-native absolute path, as weaved resolved it.
     pub path: String,
@@ -230,9 +232,11 @@ pub struct FsStatResult {
     pub version: String,
     /// Modification time in milliseconds since the Unix epoch, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub mtime_ms: Option<i64>,
     /// Workspace the node associated with this path, when any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub workspace: Option<String>,
 }
 
@@ -241,7 +245,7 @@ pub struct FsStatResult {
 /// `selector_fallback` carries only the raw `:...` suffix of a path the model
 /// wrote; weaved tries the literal path first and falls back to the suffix only
 /// when the literal path does not exist.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct FsReadParams {
     pub path: String,
     /// Raw `:...` selector suffix, when the caller split one off.
@@ -250,6 +254,7 @@ pub struct FsReadParams {
         default,
         skip_serializing_if = "Option::is_none"
     )]
+    #[ts(optional)]
     pub selector_fallback: Option<String>,
     /// 1-based first line to return.
     pub offset: u64,
@@ -257,11 +262,12 @@ pub struct FsReadParams {
     pub limit: u64,
     /// Workspace `path` is relative to; absent keeps `path` absolute.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub workspace: Option<String>,
 }
 
 /// One numbered line of a file.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct FsReadLine {
     /// 1-based line number in the file.
     pub number: u64,
@@ -270,7 +276,7 @@ pub struct FsReadLine {
 }
 
 /// How a read resolved the path it was given.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum ReadResolution {
     /// The path was a real file; no selector was applied.
@@ -293,7 +299,7 @@ impl ReadResolution {
 }
 
 /// `fs.read` result. `totalLines` keeps the native read field spelling.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct FsReadResult {
     pub path: String,
     /// 1-based number of the first returned line.
@@ -307,11 +313,12 @@ pub struct FsReadResult {
     pub resolved_as: ReadResolution,
     /// Workspace the node associated with this path, when any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub workspace: Option<String>,
 }
 
 /// A condition a write or edit must satisfy before it is applied.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Precondition {
     /// The path must not exist yet.
@@ -321,14 +328,16 @@ pub enum Precondition {
 }
 
 /// `fs.write` parameters. The whole file is replaced.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct FsWriteParams {
     pub path: String,
     pub content: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub precondition: Option<Precondition>,
     /// Workspace `path` is relative to; absent keeps `path` absolute.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub workspace: Option<String>,
     /// Ask the workspace's language servers to format the new bytes.
     ///
@@ -339,11 +348,12 @@ pub struct FsWriteParams {
     /// syncs that. A formatter that is unsupported, slow or broken never fails the
     /// write and never loses it — the given bytes stay on disk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub format: Option<bool>,
 }
 
 /// What a write did to the path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum WriteOperation {
     Created,
@@ -370,7 +380,7 @@ impl WriteOperation {
 /// once, and each server was handed that one revision. A caller that wants the
 /// diagnostics for what it just changed passes the receipts to
 /// `lsp.diagnostics` instead of racing the servers' own reads of the file.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct LspSync {
     /// Language server the version was queued for, as the workspace names it.
     pub server: String,
@@ -379,7 +389,7 @@ pub struct LspSync {
 }
 
 /// What one formatting pass did to the bytes that were written.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum FormatStatus {
     /// The server returned edits that changed the document; the file holds them.
@@ -413,18 +423,19 @@ impl FormatStatus {
 /// same server is what the error describes. `after` on the result is the final
 /// bytes either way, so a failed pass is visible as an observation about those
 /// bytes and never as a second write outcome.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct LspFormat {
     /// Language server that performed — or failed — the pass.
     pub server: String,
     pub status: FormatStatus,
     /// Why the pass failed. Set only for [`FormatStatus::Failed`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub error: Option<ProtocolError>,
 }
 
 /// `fs.write` result. `before` is `null` when the file did not exist.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct FsWriteResult {
     pub path: String,
     pub operation: WriteOperation,
@@ -436,26 +447,30 @@ pub struct FsWriteResult {
     pub after: String,
     /// Workspace the node associated with this path, when any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub workspace: Option<String>,
     /// Receipts for the language servers this new version is queued for.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lsp: Vec<LspSync>,
     /// The formatting pass this write asked for, when a server could perform one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub format: Option<LspFormat>,
 }
 
 /// `fs.edit` parameters. The whole file is read, edited and written back.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct FsEditParams {
     pub path: String,
     pub old_string: String,
     pub new_string: String,
     pub replace_all: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub precondition: Option<Precondition>,
     /// Workspace `path` is relative to; absent keeps `path` absolute.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub workspace: Option<String>,
     /// Ask the workspace's language servers to format the edited file.
     ///
@@ -463,11 +478,12 @@ pub struct FsEditParams {
     /// formatter's result is written afterwards when it differs, and no formatting
     /// outcome can turn a successful edit into a failed one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub format: Option<bool>,
 }
 
 /// `fs.edit` result. `before` and `after` are the whole file, not the delta.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct FsEditResult {
     pub path: String,
     /// Version of the file after the edit, for the next precondition.
@@ -479,17 +495,19 @@ pub struct FsEditResult {
     pub after: String,
     /// Workspace the node associated with this path, when any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub workspace: Option<String>,
     /// Receipts for the language servers this new version is queued for.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lsp: Vec<LspSync>,
     /// The formatting pass this edit asked for, when a server could perform one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub format: Option<LspFormat>,
 }
 
 /// Which shell runs a command. The node must advertise it in `hello.shells`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum ShellKind {
     Bash,
@@ -511,7 +529,7 @@ impl ShellKind {
 
 /// `shell.run` parameters. `workdir` is required and is a target-native path
 /// unless `workspace` names a workspace, in which case it is relative to it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ShellRunParams {
     pub shell: ShellKind,
     pub command: String,
@@ -520,15 +538,17 @@ pub struct ShellRunParams {
     pub timeout_ms: u64,
     /// Workspace `workdir` is relative to; absent keeps `workdir` absolute.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub workspace: Option<String>,
 }
 
 /// `shell.run` result. `exit_code` is `null` when a signal ended the process,
 /// and `signal` then names it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ShellRunResult {
     pub exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub signal: Option<String>,
     pub stdout: String,
     pub stderr: String,
@@ -543,17 +563,18 @@ pub struct ShellRunResult {
 /// until it ends by itself or a `job.kill` stops its process group. `workdir` is a
 /// target-native path unless `workspace` names a workspace, in which case it is
 /// relative to that registered root, exactly as for `shell.run`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ShellStartParams {
     pub shell: ShellKind,
     pub command: String,
     pub workdir: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub workspace: Option<String>,
 }
 
 /// `shell.start` result: the job that now owns the command, and where it runs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ShellStartResult {
     pub job_id: String,
     /// Canonical target-native absolute working directory of the job.
@@ -561,7 +582,7 @@ pub struct ShellStartResult {
 }
 
 /// Lifecycle state of one background job.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum JobStatus {
     /// The process group is alive.
@@ -604,7 +625,7 @@ impl JobStatus {
 }
 
 /// Which pipe one output chunk came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum JobChannel {
     Stdout,
@@ -630,41 +651,44 @@ impl JobChannel {
 /// the caller gave it: the node does not rewrite either. `started_at` and
 /// `finished_at` are Unix epoch milliseconds. `detail` is human-readable text that
 /// describes how a failed or killed job ended, and is never machine-parsed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct JobInfo {
     pub id: String,
     pub kind: ShellKind,
     pub label: String,
     pub status: JobStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub detail: Option<String>,
     pub started_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub finished_at: Option<i64>,
 }
 
 /// `job.list` result, oldest admission first.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct JobListResult {
     pub jobs: Vec<JobInfo>,
 }
 
 /// Parameters of `job.get`: the job id alone.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct JobGetParams {
     pub job_id: String,
 }
 
 /// `job.kill` parameters. `reason` is audit text; the node stops the group either way.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct JobKillParams {
     pub job_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub reason: Option<String>,
 }
 
 /// What a kill request did to one job.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "kebab-case")]
 pub enum JobKillOutcome {
     /// The group was asked to stop; the job will settle as `killed`.
@@ -687,7 +711,7 @@ impl JobKillOutcome {
 }
 
 /// `job.kill` result: what this call did, and the job's state afterwards.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct JobKillResult {
     pub outcome: JobKillOutcome,
     pub job: JobInfo,
@@ -700,14 +724,18 @@ pub struct JobKillResult {
 /// [`JOB_OUTPUT_MIN_BYTES`]..=[`JOB_OUTPUT_MAX_BYTES`]; absent means
 /// [`JOB_OUTPUT_DEFAULT_BYTES`]. `wait_ms` waits for the job's terminal state and
 /// never kills it; absent means "answer with what is retained now".
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct JobOutputParams {
     pub job_id: String,
+    // Serde reads an absent cursor as `0`; the answer always carries one.
     #[serde(default)]
+    #[ts(optional = nullable)]
     pub from_seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub limit_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub wait_ms: Option<u64>,
 }
 
@@ -715,7 +743,7 @@ pub struct JobOutputParams {
 ///
 /// `seq` is one sequence over both pipes: it increases by one per chunk in the
 /// order the node read them, so `stdout` and `stderr` interleave as they happened.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct JobChunk {
     pub seq: u64,
     pub channel: JobChannel,
@@ -728,7 +756,7 @@ pub struct JobChunk {
 /// answer is missing something: the job dropped older chunks to stay bounded, the
 /// caller's cursor was behind what is still retained, or bytes were not decodable
 /// as UTF-8. `job` is the lifecycle state the chunks were read under.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct JobOutputResult {
     pub job: JobInfo,
     pub chunks: Vec<JobChunk>,
@@ -738,15 +766,16 @@ pub struct JobOutputResult {
 
 /// `fs.image` parameters. `path` follows the `fs.*` rule: a target-native absolute
 /// path when `workspace` is absent, and a path relative to that workspace otherwise.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct FsImageParams {
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub workspace: Option<String>,
 }
 
 /// The four image types `fs.image` serves, as media-type strings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub enum ImageMediaType {
     #[serde(rename = "image/png")]
     Png,
@@ -779,7 +808,7 @@ impl ImageMediaType {
 /// [`IMAGE_CHUNK_BYTES`], rounded up, so a caller can tell that it reassembled the
 /// whole file. `version` is the opaque observation token of the bytes that were
 /// streamed: a file that changed between the two reads of it is refused instead.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct FsImageResult {
     pub path: String,
     pub media_type: ImageMediaType,
@@ -787,11 +816,12 @@ pub struct FsImageResult {
     pub chunks: u64,
     pub version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub workspace: Option<String>,
 }
 
 /// Lifecycle state of one workspace on the node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceStatus {
     /// Known but not running; no process is held for it.
@@ -817,7 +847,7 @@ impl WorkspaceStatus {
 }
 
 /// One LSP or MCP server a workspace manages.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct WorkspaceService {
     /// Server name as the workspace configuration spells it.
     pub server: String,
@@ -825,7 +855,7 @@ pub struct WorkspaceService {
 }
 
 /// One workspace as the node reports it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct WorkspaceInfo {
     /// Unique workspace name; the selector `fs.*` and `shell.run` accept.
     pub name: String,
@@ -840,25 +870,26 @@ pub struct WorkspaceInfo {
 
 /// `workspace.open` parameters. Reusing a registered name or canonical root is
 /// rejected as `ws_name_taken` or `ws_path_taken`; open is not idempotent.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct WorkspaceOpenParams {
     /// Target-native root directory of the workspace.
     pub path: String,
     /// Explicit name; absent lets the node derive one from `path`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub name: Option<String>,
 }
 
 /// Parameters of `workspace.close`, `workspace.reload` and
 /// `workspace.status`: the workspace `name` alone.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct WorkspaceNameParams {
     pub name: String,
 }
 
 /// `workspace.list` result. `open`, `close`, `reload` and `status` all answer
 /// with a single [`WorkspaceInfo`] instead.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct WorkspaceListResult {
     pub workspaces: Vec<WorkspaceInfo>,
 }
@@ -872,26 +903,27 @@ pub struct WorkspaceListResult {
 /// basename at any depth, so `*.rs` means the same as `**/*.rs`. A pattern that is
 /// absolute, carries a NUL byte or any `..` segment is a broken request: each of
 /// those is a way to mean something other than "below this root".
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct SearchGlobParams {
     pub path: String,
     pub pattern: String,
     /// Workspace `path` is relative to; absent keeps `path` absolute.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub workspace: Option<String>,
     /// Maximum matches to return; must be in `1..=`[`MAX_SEARCH_RESULTS`].
     pub max_results: u64,
 }
 
 /// One entry `search.glob` matched. `path` is the target-native absolute path.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct SearchPathMatch {
     pub path: String,
     pub kind: EntryKind,
 }
 
 /// `search.glob` result. `path` is the canonical root the walk started at.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct SearchGlobResult {
     pub path: String,
     /// Matches ordered by `path`.
@@ -900,6 +932,7 @@ pub struct SearchGlobResult {
     pub truncated: bool,
     /// Workspace the node associated with `path`, when any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub workspace: Option<String>,
 }
 
@@ -915,27 +948,30 @@ pub struct SearchGlobResult {
 /// rules as [`SearchGlobParams::pattern`]: a positive pattern only, so `*.rs`
 /// means every Rust file at any depth and `crates/*/src` means that shape below
 /// the root. It is a filter, never an escape: it cannot reach outside the root.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct SearchGrepParams {
     pub path: String,
     pub pattern: String,
     /// Root-relative glob selecting the files to read; absent reads every file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub include: Option<String>,
     /// Workspace `path` is relative to; absent keeps `path` absolute.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub workspace: Option<String>,
     /// Maximum line matches to return; must be in `1..=`[`MAX_SEARCH_RESULTS`].
     pub max_results: u64,
     /// Match using Unicode simple case folding; absent means case-sensitive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub ignore_case: Option<bool>,
 }
 
 /// One matching line of one file. `path` is the target-native absolute path,
 /// `line` is 1-based, and `text` is the line without either terminator, so a
 /// CRLF file's `\r` is not part of it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct SearchLineMatch {
     pub path: String,
     pub line: u64,
@@ -943,7 +979,7 @@ pub struct SearchLineMatch {
 }
 
 /// `search.grep` result. `path` is the canonical root the walk started at.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct SearchGrepResult {
     pub path: String,
     /// Matches ordered by `path`, then by `line`.
@@ -952,6 +988,7 @@ pub struct SearchGrepResult {
     pub truncated: bool,
     /// Workspace the node associated with `path`, when any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub workspace: Option<String>,
 }
 
@@ -969,16 +1006,20 @@ pub struct SearchGrepResult {
 /// version, not the RPC deadline: the request's own `deadline_ms` still bounds
 /// the whole call. An expired per-server wait gives that server a `timeout`
 /// error and empty diagnostics; it never substitutes an older version.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct LspDiagnosticsParams {
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub workspace: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub server: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub version: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub wait_ms: Option<u64>,
 }
 
@@ -990,11 +1031,14 @@ pub struct LspDiagnosticsParams {
 /// set instead when this server had nothing to report for the version — it was
 /// not running, refused the file, or failed before publishing — so one failed
 /// server leaves the other answers intact rather than failing the whole call.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct LspServerDiagnostics {
     pub server: String,
+    // The server's own `publishDiagnostics` objects, passed through untyped.
+    #[ts(type = "Array<unknown>")]
     pub diagnostics: Vec<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub error: Option<ProtocolError>,
 }
 
@@ -1006,7 +1050,7 @@ pub struct LspServerDiagnostics {
 /// own write. `servers` holds one answer per matching language server in the
 /// workspace's declared order, so a partial answer is visible per server rather
 /// than collapsed into one overall failure.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct LspDiagnosticsResult {
     pub workspace: String,
     pub path: String,
@@ -1021,12 +1065,13 @@ pub struct LspDiagnosticsResult {
 /// means none, which is a successful call that changes nothing. The two are
 /// different requests, so the field distinguishes "all" from "none" instead of
 /// collapsing both into an empty list.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct McpServersParams {
     /// Workspace whose MCP servers are selected.
     pub workspace: String,
     /// Servers to act on, by their configured names; absent selects every one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub servers: Option<Vec<String>>,
 }
 
@@ -1036,18 +1081,19 @@ pub struct McpServersParams {
 /// servers. `error` is per server, so one server that failed to start or stop is
 /// reported next to the servers whose calls succeeded, and the others' results
 /// stay intact.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct McpServerState {
     pub server: String,
     pub status: WorkspaceStatus,
     /// Why this server did not reach the requested state; absent on success.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub error: Option<ProtocolError>,
 }
 
 /// `mcp.start`, `mcp.stop` and `mcp.restart` result: one state per selected
 /// server, in the order the workspace configures them.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct McpLifecycleResult {
     pub workspace: String,
     pub servers: Vec<McpServerState>,
@@ -1059,9 +1105,11 @@ pub struct McpLifecycleResult {
 /// `name`, `description`, `inputSchema` and every field this crate has never
 /// heard of reach the caller verbatim. There is no second, hand-maintained MCP
 /// schema here: the catalog is the upstream's JSON.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct McpServerTools {
     pub server: String,
+    // The server's own `tools/list` objects, passed through untyped.
+    #[ts(type = "Array<unknown>")]
     pub tools: Vec<serde_json::Value>,
 }
 
@@ -1070,14 +1118,14 @@ pub struct McpServerTools {
 /// A server that enumerated zero tools is a valid empty catalog, distinct from a
 /// server that was never enumerated; `mcp.list` never starts a stopped server,
 /// so naming one is `mcp_unavailable` rather than an implicit start.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct McpListResult {
     pub workspace: String,
     pub servers: Vec<McpServerTools>,
 }
 
 /// Parameters of `mcp.describe`: the one tool whose full description is wanted.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct McpToolParams {
     /// Workspace whose MCP server holds the tool.
     pub workspace: String,
@@ -1093,7 +1141,7 @@ pub struct McpToolParams {
 /// through as given; absent means `{}`, so a tool that takes no arguments needs
 /// no empty object on the wire. A tool-level `isError` result is still a
 /// successful call — it is the upstream's answer, not a transport failure.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct McpCallParams {
     /// Workspace whose MCP server holds the tool.
     pub workspace: String,
@@ -1101,7 +1149,9 @@ pub struct McpCallParams {
     pub server: String,
     /// Tool name as the server's catalog spells it.
     pub tool: String,
+    /// The tool's own argument object; read as `{}` when absent.
     #[serde(default)]
+    #[ts(type = "Record<string, unknown>", optional = nullable)]
     pub arguments: serde_json::Map<String, serde_json::Value>,
 }
 

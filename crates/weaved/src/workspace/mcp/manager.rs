@@ -32,6 +32,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
+use process_wrap::tokio::ChildWrapper;
 use rmcp::model::{
     CallToolRequest, CallToolRequestParams, CancelledNotificationParam, ClientRequest, RequestId,
     ServerResult,
@@ -41,7 +42,6 @@ use rmcp::service::{
 };
 use serde_json::{Map, Value, json};
 use sigil_protocol::{ErrorCode, McpServerState, McpServerTools, ProtocolError, WorkspaceStatus};
-use tokio::process::Child;
 use tokio::sync::watch;
 
 use super::catalog::Catalog;
@@ -472,9 +472,10 @@ impl McpRuntime {
 impl Drop for McpRuntime {
     /// A dropped runtime closes every child it still owns.
     ///
-    /// The close is a cancellation, not a wait: drop cannot await, and the SDK's
-    /// own drop path ends the process while `kill_on_drop` reaps it. Nothing here
-    /// keeps a child alive past the runtime that started it.
+    /// The close is a cancellation, not a wait: drop cannot await, so each instance
+    /// kills its server's whole tree and leaves the leader's reaping to the
+    /// `KillOnDrop` wrapper. Nothing here keeps a child alive past the runtime that
+    /// started it.
     fn drop(&mut self) {
         let book = std::mem::take(&mut *self.lock());
         for (_, workspace) in book.entries {
@@ -831,7 +832,7 @@ struct Instance {
     /// is in-process. Shared with the supervisor, which ends it when the connection
     /// ends on its own; whoever takes it out first reaps it, so the two paths cannot
     /// race for one process.
-    child: Arc<Mutex<Option<Child>>>,
+    child: Arc<Mutex<Option<Box<dyn ChildWrapper>>>>,
 }
 
 impl Instance {
@@ -882,8 +883,10 @@ impl Instance {
 
     /// End the connection without waiting for the cleanup to finish.
     ///
-    /// Dropping the child is what ends it: the process was started with
-    /// `kill_on_drop`, so nothing outlives the connection that owned it.
+    /// The tree is killed here rather than left to the drop of the child: dropping
+    /// it only reaches the leader, so a helper the server started would outlive the
+    /// connection. The drop that follows still collects the leader, so nothing
+    /// outlives the connection that owned it.
     fn cancel(&self) {
         let child = self.take_child();
         self.catalog.invalidate();
@@ -891,11 +894,13 @@ impl Instance {
         if let Some(service) = self.lock().take() {
             service.cancellation_token().cancel();
         }
-        drop(child);
+        if let Some(mut child) = child {
+            let _ = child.start_kill();
+        }
     }
 
     /// Take the child out of the slot, for whichever path ends this instance.
-    fn take_child(&self) -> Option<Child> {
+    fn take_child(&self) -> Option<Box<dyn ChildWrapper>> {
         self.child
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -917,7 +922,7 @@ impl Instance {
 /// bounded chance to exit that a stop would give it, and then killed. An explicit
 /// close ends the connection the same way, so both paths take the child out of the
 /// same slot and exactly one of them reaps it.
-fn supervise(tap: Arc<Tap>, child: Arc<Mutex<Option<Child>>>, patience: Duration) {
+fn supervise(tap: Arc<Tap>, child: Arc<Mutex<Option<Box<dyn ChildWrapper>>>>, patience: Duration) {
     tokio::spawn(async move {
         tap.ended().await;
         client::end_child(&child, patience).await;

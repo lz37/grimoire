@@ -2,10 +2,11 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use ts_rs::TS;
 
 /// Stable error identifier. Codes are never reused; `message` is free-form and
 /// must not be parsed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
     NodeUnknown,
@@ -122,11 +123,14 @@ impl ErrorCode {
 }
 
 /// Body of a failed response: `{ code, message, data? }`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct ProtocolError {
     pub code: ErrorCode,
     pub message: String,
+    // `data` is the upstream's own JSON; the generated type says so rather than
+    // declaring a second schema for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "unknown")]
     pub data: Option<Value>,
 }
 

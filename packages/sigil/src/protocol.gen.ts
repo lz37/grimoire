@@ -160,716 +160,833 @@ export function closeReason(code: number): string {
   }
 }
 
-/** `ed25519:` followed by 64 lowercase hex characters (32 raw bytes). */
+/**
+ * A node public key: the machine identity on the wire.
+ */
 export type PublicKey = string;
 
-/** `ed25519:` followed by 64 lowercase hex characters. Config only. */
+/**
+ * A node private key. Only ever stored in the 0600 config file.
+ *
+ * Config only: never sent on the wire.
+ */
 export type PrivateKey = string;
 
-/** Standard padded base64 of 32 raw random bytes. */
+/**
+ * The per-connection challenge nonce.
+ */
 export type Nonce = string;
 
-/** Standard padded base64 of 64 raw Ed25519 signature bytes. */
+/**
+ * The Ed25519 signature over the authentication payload.
+ */
 export type AuthSignature = string;
 
-/** A shell known to the node. */
-export interface ShellInfo {
-  available: boolean;
-  path?: string;
-}
+/**
+ * One shell known to a node. M0a publishes an empty map.
+ */
+export type ShellInfo = { available: boolean, path?: string, };
 
-/** Heartbeat budget advertised in `welcome`, in milliseconds. */
-export interface Heartbeat {
-  ping_interval_ms: number;
-  pong_timeout_ms: number;
-}
+/**
+ * Heartbeat budget advertised by sigil, in milliseconds.
+ */
+export type Heartbeat = { ping_interval_ms: number, pong_timeout_ms: number, };
 
-/** First frame from weaved: machine identity and advertised surface. */
-export interface Hello {
-  /** Frame discriminator. */
-  type: "hello";
-  protocol_version: string;
-  node_id: string;
-  name: string;
-  pubkey: PublicKey;
-  os: string;
-  arch: string;
-  shells: Record<string, ShellInfo>;
-  capabilities: Array<string>;
-}
+/**
+ * First frame from weaved: machine identity and its advertised surface.
+ */
+export type Hello = { "type": "hello", protocol_version: string, node_id: string, name: string, pubkey: PublicKey, os: string, arch: string, shells: { [key in string]: ShellInfo }, capabilities: Array<string>, };
 
-/** Fresh nonce sigil asks the node to sign. */
-export interface Challenge {
-  type: "challenge";
-  nonce: Nonce;
-}
+/**
+ * Fresh nonce sigil asks the node to sign.
+ */
+export type Challenge = { "type": "challenge", nonce: Nonce, };
 
-/** Proof of private-key possession. */
-export interface Auth {
-  type: "auth";
-  signature: AuthSignature;
-}
+/**
+ * Proof of private-key possession.
+ */
+export type Auth = { "type": "auth", signature: AuthSignature, };
 
-/** Acceptance frame; the connection is authenticated afterwards. */
-export interface Welcome {
-  type: "welcome";
-  node_id: string;
-  protocol_version: string;
-  heartbeat: Heartbeat;
-}
+/**
+ * Acceptance frame; the connection is authenticated afterwards.
+ */
+export type Welcome = { "type": "welcome", node_id: string, protocol_version: string, heartbeat: Heartbeat, };
 
-/** One call from sigil. `deadline_ms` is relative to receipt. */
-export interface Request {
-  type: "request";
-  id: string;
-  method: string;
-  /** Method parameters. */
-  params: unknown;
-  agent?: string;
-  session?: string;
-  deadline_ms: number;
-}
+/**
+ * One call from sigil. `deadline_ms` is relative to receipt.
+ */
+export type Request = { "type": "request", id: string, method: string,
+/**
+ * Method parameters; the method's payload type says what they are.
+ */
+params: unknown, agent?: string, session?: string, deadline_ms: number, };
 
-/** One streaming fragment of a request. `seq` increases within one stream. */
-export interface Event {
-  type: "event";
-  id: string;
-  stream: string;
-  seq: number;
-  data: string;
-  /** Set when the node dropped or could not decode part of the stream. */
-  lost?: boolean;
-}
+/**
+ * One streaming fragment of the request `id`. `seq` is monotonically
+ * increasing within one `(id, stream)` pair; `lost` marks output the node had
+ * to drop or could not decode.
+ */
+export type Event = { "type": "event", id: string, stream: string, seq: number, data: string, lost?: boolean, };
 
-/** Sigil withdrawing a request. Repeats are not an error. */
-export interface Cancel {
-  type: "cancel";
-  id: string;
-  reason: string;
-}
+/**
+ * Sigil withdrawing request `id`. A node answers the first cancel for a live
+ * request with a terminal `cancelled` response; repeating one is not an error.
+ */
+export type Cancel = { "type": "cancel", id: string, reason: string, };
 
-/** Successful terminal answer to one request. */
-export interface ResponseOk {
-  type: "response";
-  id: string;
-  ok: true;
-  result: unknown;
-}
+/**
+ * Successful terminal answer to one request.
+ */
+export type ResponseOk = { "type": "response", id: string, ok: true, result: unknown, };
 
-/** Failed terminal answer to one request. */
-export interface ResponseErr {
-  type: "response";
-  id: string;
-  ok: false;
-  error: ProtocolError;
-}
+/**
+ * Failed terminal answer to one request.
+ */
+export type ResponseErr = { "type": "response", id: string, ok: false, error: ProtocolError, };
 
-/** Structured error body. `code` is stable; `message` must not be parsed. */
-export interface ProtocolError {
-  code: ErrorCode;
-  message: string;
-  data?: unknown;
-}
+/**
+ * Body of a failed response: `{ code, message, data? }`.
+ */
+export type ProtocolError = { code: ErrorCode, message: string, data?: unknown, };
 
-/** What the sigil registry retains per node. `last_seen` is ISO 8601. */
-export interface NodeMeta {
-  node_id: string;
-  name: string;
-  os: string;
-  arch: string;
-  status: NodeStatus;
-  capabilities: Array<string>;
-  shells: Record<string, ShellInfo>;
-  last_seen: string;
-}
+/**
+ * What the registry retains per node. `last_seen` is an ISO 8601 timestamp
+ * produced by sigil.
+ */
+export type NodeMeta = { node_id: string, name: string, os: string, arch: string, status: NodeStatus, capabilities: Array<string>, shells: { [key in string]: ShellInfo }, last_seen: string, };
 
-/** `fs.stat` parameters. */
-export interface FsStatParams {
-  /** Absolute path, or workspace-relative when `workspace` is set. */
-  path: string;
-  /** Workspace name `path` is relative to; absent keeps `path` absolute. */
-  workspace?: string;
-}
+/**
+ * `fs.stat` parameters. `path` is a target-native absolute path unless
+ * `workspace` names a workspace, in which case it is workspace-relative.
+ */
+export type FsStatParams = { path: string,
+/**
+ * Workspace `path` is relative to; absent keeps `path` absolute.
+ */
+workspace?: string, };
 
-/** `fs.stat` result. */
-export interface FsStatResult {
-  /** Canonical target-native absolute path, as the node resolved it. */
-  path: string;
-  kind: EntryKind;
-  /** Size in bytes; 0 for a directory. */
-  size: number;
-  /** Opaque observation token for preconditions, not a timestamp. */
-  version: string;
-  mtime_ms?: number;
-  /** Workspace the node associated with this path, when any. */
-  workspace?: string;
-}
+/**
+ * `fs.stat` result. `version` is an opaque string the caller echoes back as a
+ * precondition; it is never compared or parsed by sigil.
+ */
+export type FsStatResult = {
+/**
+ * Canonical target-native absolute path, as weaved resolved it.
+ */
+path: string, kind: EntryKind,
+/**
+ * Size in bytes. `0` for directories.
+ */
+size: number,
+/**
+ * Opaque observation token for preconditions; not a timestamp.
+ */
+version: string,
+/**
+ * Modification time in milliseconds since the Unix epoch, when known.
+ */
+mtime_ms?: number,
+/**
+ * Workspace the node associated with this path, when any.
+ */
+workspace?: string, };
 
-/** `fs.read` parameters. */
-export interface FsReadParams {
-  path: string;
-  /** Raw `:...` path suffix; tried only when the literal path is absent. */
-  selectorFallback?: string;
-  /** 1-based first line. */
-  offset: number;
-  /** Positive line count. */
-  limit: number;
-  /** Workspace name `path` is relative to; absent keeps `path` absolute. */
-  workspace?: string;
-}
+/**
+ * `fs.read` parameters. `offset` is 1-based and `limit` is a positive count.
+ *
+ * `selector_fallback` carries only the raw `:...` suffix of a path the model
+ * wrote; weaved tries the literal path first and falls back to the suffix only
+ * when the literal path does not exist.
+ */
+export type FsReadParams = { path: string,
+/**
+ * Raw `:...` selector suffix, when the caller split one off.
+ */
+selectorFallback?: string,
+/**
+ * 1-based first line to return.
+ */
+offset: number,
+/**
+ * Maximum number of lines to return; must be positive.
+ */
+limit: number,
+/**
+ * Workspace `path` is relative to; absent keeps `path` absolute.
+ */
+workspace?: string, };
 
-/** One numbered line of a file. */
-export interface FsReadLine {
-  /** 1-based line number. */
-  number: number;
-  /** Line text without its terminator. */
-  text: string;
-}
+/**
+ * One numbered line of a file.
+ */
+export type FsReadLine = {
+/**
+ * 1-based line number in the file.
+ */
+number: number,
+/**
+ * Line text without its terminator.
+ */
+text: string, };
 
-/** `fs.read` result. */
-export interface FsReadResult {
-  path: string;
-  /** 1-based number of the first line. */
-  offset: number;
-  lines: Array<FsReadLine>;
-  /** Lines in the file, not the number returned. */
-  totalLines: number;
-  version: string;
-  resolved_as: ReadResolution;
-  /** Workspace the node associated with this path, when any. */
-  workspace?: string;
-}
+/**
+ * `fs.read` result. `totalLines` keeps the native read field spelling.
+ */
+export type FsReadResult = { path: string,
+/**
+ * 1-based number of the first returned line.
+ */
+offset: number, lines: Array<FsReadLine>,
+/**
+ * Number of lines in the file, not the number returned.
+ */
+totalLines: number,
+/**
+ * Opaque observation token for preconditions.
+ */
+version: string, resolved_as: ReadResolution,
+/**
+ * Workspace the node associated with this path, when any.
+ */
+workspace?: string, };
+
+/**
+ * `fs.write` parameters. The whole file is replaced.
+ */
+export type FsWriteParams = { path: string, content: string, precondition?: Precondition,
+/**
+ * Workspace `path` is relative to; absent keeps `path` absolute.
+ */
+workspace?: string,
+/**
+ * Ask the workspace's language servers to format the new bytes.
+ *
+ * Absent, `null` and `false` all mean the write lands exactly as sent, so an
+ * older caller's request keeps its old behaviour byte for byte. `true` adds one
+ * `textDocument/formatting` round trip inside the same mutation: the node writes
+ * the given bytes, syncs them, formats them, writes the formatter's result and
+ * syncs that. A formatter that is unsupported, slow or broken never fails the
+ * write and never loses it — the given bytes stay on disk.
+ */
+format?: boolean, };
+
+/**
+ * One language server a written or edited document version was queued for.
+ *
+ * A result carries one receipt per server that accepted the version, and every
+ * receipt from one call names the same `version`: the bytes reached the disk
+ * once, and each server was handed that one revision. A caller that wants the
+ * diagnostics for what it just changed passes the receipts to
+ * `lsp.diagnostics` instead of racing the servers' own reads of the file.
+ */
+export type LspSync = {
+/**
+ * Language server the version was queued for, as the workspace names it.
+ */
+server: string,
+/**
+ * Document version the server will see; monotonic per path.
+ */
+version: number, };
+
+/**
+ * One formatting pass a write or edit performed, and what came of it.
+ *
+ * A result carries this only when the mutation asked for formatting *and* a
+ * matching server advertised `documentFormattingProvider`: a workspace with no
+ * formatter omits the field rather than reporting a pass that never happened.
+ * `server` is always present, including for [`FormatStatus::Failed`], because the
+ * same server is what the error describes. `after` on the result is the final
+ * bytes either way, so a failed pass is visible as an observation about those
+ * bytes and never as a second write outcome.
+ */
+export type LspFormat = {
+/**
+ * Language server that performed — or failed — the pass.
+ */
+server: string, status: FormatStatus,
+/**
+ * Why the pass failed. Set only for [`FormatStatus::Failed`].
+ */
+error?: ProtocolError, };
+
+/**
+ * `fs.write` result. `before` is `null` when the file did not exist.
+ */
+export type FsWriteResult = { path: string, operation: WriteOperation,
+/**
+ * Version of the file after the write, for the next precondition.
+ */
+version: string,
+/**
+ * Previous contents; `null` when the write created the file.
+ */
+before: string | null,
+/**
+ * Final contents: what was written, or the formatter's result on top of it.
+ */
+after: string,
+/**
+ * Workspace the node associated with this path, when any.
+ */
+workspace?: string,
+/**
+ * Receipts for the language servers this new version is queued for.
+ */
+lsp?: Array<LspSync>,
+/**
+ * The formatting pass this write asked for, when a server could perform one.
+ */
+format?: LspFormat, };
+
+/**
+ * `fs.edit` parameters. The whole file is read, edited and written back.
+ */
+export type FsEditParams = { path: string, old_string: string, new_string: string, replace_all: boolean, precondition?: Precondition,
+/**
+ * Workspace `path` is relative to; absent keeps `path` absolute.
+ */
+workspace?: string,
+/**
+ * Ask the workspace's language servers to format the edited file.
+ *
+ * The same contract as [`FsWriteParams::format`]: the edit lands first, the
+ * formatter's result is written afterwards when it differs, and no formatting
+ * outcome can turn a successful edit into a failed one.
+ */
+format?: boolean, };
+
+/**
+ * `fs.edit` result. `before` and `after` are the whole file, not the delta.
+ */
+export type FsEditResult = { path: string,
+/**
+ * Version of the file after the edit, for the next precondition.
+ */
+version: string,
+/**
+ * How many occurrences were replaced.
+ */
+replacements: number, before: string,
+/**
+ * Final contents: the edited file, or the formatter's result on top of it.
+ */
+after: string,
+/**
+ * Workspace the node associated with this path, when any.
+ */
+workspace?: string,
+/**
+ * Receipts for the language servers this new version is queued for.
+ */
+lsp?: Array<LspSync>,
+/**
+ * The formatting pass this edit asked for, when a server could perform one.
+ */
+format?: LspFormat, };
+
+/**
+ * `shell.run` parameters. `workdir` is required and is a target-native path
+ * unless `workspace` names a workspace, in which case it is relative to it.
+ */
+export type ShellRunParams = { shell: ShellKind, command: string, workdir: string,
+/**
+ * Relative budget for the command itself, in milliseconds.
+ */
+timeout_ms: number,
+/**
+ * Workspace `workdir` is relative to; absent keeps `workdir` absolute.
+ */
+workspace?: string, };
+
+/**
+ * `shell.run` result. `exit_code` is `null` when a signal ended the process,
+ * and `signal` then names it.
+ */
+export type ShellRunResult = { exit_code: number | null, signal?: string, stdout: string, stderr: string,
+/**
+ * Set when stream output beyond the node's buffer was dropped.
+ */
+stdout_lost: boolean, stderr_lost: boolean, };
+
+/**
+ * `shell.start` parameters.
+ *
+ * The spawn half of `shell.run` without a command budget: a background job runs
+ * until it ends by itself or a `job.kill` stops its process group. `workdir` is a
+ * target-native path unless `workspace` names a workspace, in which case it is
+ * relative to that registered root, exactly as for `shell.run`.
+ */
+export type ShellStartParams = { shell: ShellKind, command: string, workdir: string, workspace?: string, };
+
+/**
+ * `shell.start` result: the job that now owns the command, and where it runs.
+ */
+export type ShellStartResult = { job_id: string,
+/**
+ * Canonical target-native absolute working directory of the job.
+ */
+workdir: string, };
+
+/**
+ * One job as the node reports it.
+ *
+ * `kind` is the shell that runs the command and `label` is the command text, as
+ * the caller gave it: the node does not rewrite either. `started_at` and
+ * `finished_at` are Unix epoch milliseconds. `detail` is human-readable text that
+ * describes how a failed or killed job ended, and is never machine-parsed.
+ */
+export type JobInfo = { id: string, kind: ShellKind, label: string, status: JobStatus, detail?: string, started_at: number, finished_at?: number, };
+
+/**
+ * `job.list` result, oldest admission first.
+ */
+export type JobListResult = { jobs: Array<JobInfo>, };
+
+/**
+ * Parameters of `job.get`: the job id alone.
+ */
+export type JobGetParams = { job_id: string, };
+
+/**
+ * `job.output` parameters.
+ *
+ * `from_seq` is the cursor the previous answer returned as `next_seq`; absent
+ * means `0`. `limit_bytes` bounds the text this call returns and must lie in
+ * [`JOB_OUTPUT_MIN_BYTES`]..=[`JOB_OUTPUT_MAX_BYTES`]; absent means
+ * [`JOB_OUTPUT_DEFAULT_BYTES`]. `wait_ms` waits for the job's terminal state and
+ * never kills it; absent means "answer with what is retained now".
+ */
+export type JobOutputParams = { job_id: string, from_seq?: number, limit_bytes?: number, wait_ms?: number, };
+
+/**
+ * One retained chunk of a job's output.
+ *
+ * `seq` is one sequence over both pipes: it increases by one per chunk in the
+ * order the node read them, so `stdout` and `stderr` interleave as they happened.
+ */
+export type JobChunk = { seq: number, channel: JobChannel, text: string, };
+
+/**
+ * `job.output` result.
+ *
+ * `next_seq` is the cursor to pass as `from_seq` next time, and `lossy` says this
+ * answer is missing something: the job dropped older chunks to stay bounded, the
+ * caller's cursor was behind what is still retained, or bytes were not decodable
+ * as UTF-8. `job` is the lifecycle state the chunks were read under.
+ */
+export type JobOutputResult = { job: JobInfo, chunks: Array<JobChunk>, next_seq: number, lossy: boolean, };
+
+/**
+ * `job.kill` parameters. `reason` is audit text; the node stops the group either way.
+ */
+export type JobKillParams = { job_id: string, reason?: string, };
+
+/**
+ * `job.kill` result: what this call did, and the job's state afterwards.
+ */
+export type JobKillResult = { outcome: JobKillOutcome, job: JobInfo, };
+
+/**
+ * `fs.image` parameters. `path` follows the `fs.*` rule: a target-native absolute
+ * path when `workspace` is absent, and a path relative to that workspace otherwise.
+ */
+export type FsImageParams = { path: string, workspace?: string, };
+
+/**
+ * `fs.image` result, sent after exactly `chunks` `image` events.
+ *
+ * `bytes` is the file's size and `chunks` its length divided by
+ * [`IMAGE_CHUNK_BYTES`], rounded up, so a caller can tell that it reassembled the
+ * whole file. `version` is the opaque observation token of the bytes that were
+ * streamed: a file that changed between the two reads of it is refused instead.
+ */
+export type FsImageResult = { path: string, media_type: ImageMediaType, bytes: number, chunks: number, version: string, workspace?: string, };
+
+/**
+ * One LSP or MCP server a workspace manages.
+ */
+export type WorkspaceService = {
+/**
+ * Server name as the workspace configuration spells it.
+ */
+server: string, status: WorkspaceStatus, };
+
+/**
+ * One workspace as the node reports it.
+ */
+export type WorkspaceInfo = {
+/**
+ * Unique workspace name; the selector `fs.*` and `shell.run` accept.
+ */
+name: string,
+/**
+ * Canonical target-native root directory of the workspace.
+ */
+path: string, status: WorkspaceStatus,
+/**
+ * Language servers configured for the workspace.
+ */
+lsp: Array<WorkspaceService>,
+/**
+ * MCP servers configured for the workspace.
+ */
+mcp: Array<WorkspaceService>, };
+
+/**
+ * `workspace.open` parameters. Reusing a registered name or canonical root is
+ * rejected as `ws_name_taken` or `ws_path_taken`; open is not idempotent.
+ */
+export type WorkspaceOpenParams = {
+/**
+ * Target-native root directory of the workspace.
+ */
+path: string,
+/**
+ * Explicit name; absent lets the node derive one from `path`.
+ */
+name?: string, };
+
+/**
+ * Parameters of `workspace.close`, `workspace.reload` and
+ * `workspace.status`: the workspace `name` alone.
+ */
+export type WorkspaceNameParams = { name: string, };
+
+/**
+ * `workspace.list` result. `open`, `close`, `reload` and `status` all answer
+ * with a single [`WorkspaceInfo`] instead.
+ */
+export type WorkspaceListResult = { workspaces: Array<WorkspaceInfo>, };
+
+/**
+ * `search.glob` parameters.
+ *
+ * `path` is the root the walk starts at: a target-native absolute directory, or
+ * a directory relative to `workspace` when that is set. `pattern` is a glob over
+ * the root-relative path, spelled with `/` separators, so `src/**\/*.ts` means
+ * the same thing on every target; a pattern with no `/` at all matches the
+ * basename at any depth, so `*.rs` means the same as `**\/*.rs`. A pattern that is
+ * absolute, carries a NUL byte or any `..` segment is a broken request: each of
+ * those is a way to mean something other than "below this root".
+ */
+export type SearchGlobParams = { path: string, pattern: string,
+/**
+ * Workspace `path` is relative to; absent keeps `path` absolute.
+ */
+workspace?: string,
+/**
+ * Maximum matches to return; must be in `1..=`[`MAX_SEARCH_RESULTS`].
+ */
+max_results: number, };
+
+/**
+ * One entry `search.glob` matched. `path` is the target-native absolute path.
+ */
+export type SearchPathMatch = { path: string, kind: EntryKind, };
+
+/**
+ * `search.glob` result. `path` is the canonical root the walk started at.
+ */
+export type SearchGlobResult = { path: string,
+/**
+ * Matches ordered by `path`.
+ */
+matches: Array<SearchPathMatch>,
+/**
+ * The walk stopped at `max_results`; more entries may match.
+ */
+truncated: boolean,
+/**
+ * Workspace the node associated with `path`, when any.
+ */
+workspace?: string, };
+
+/**
+ * `search.grep` parameters.
+ *
+ * `path` is a target-native absolute file or directory, or one relative to
+ * `workspace` when that is set. `pattern` is a Rust regular expression matched
+ * against one line at a time; an empty pattern or one that does not compile is a
+ * broken request. A file whose bytes are not UTF-8 text, or that contains a NUL
+ * byte, is skipped as binary rather than reported line by line.
+ *
+ * `include` narrows which files are read, using the same root-relative glob
+ * rules as [`SearchGlobParams::pattern`]: a positive pattern only, so `*.rs`
+ * means every Rust file at any depth and `crates/*\/src` means that shape below
+ * the root. It is a filter, never an escape: it cannot reach outside the root.
+ */
+export type SearchGrepParams = { path: string, pattern: string,
+/**
+ * Root-relative glob selecting the files to read; absent reads every file.
+ */
+include?: string,
+/**
+ * Workspace `path` is relative to; absent keeps `path` absolute.
+ */
+workspace?: string,
+/**
+ * Maximum line matches to return; must be in `1..=`[`MAX_SEARCH_RESULTS`].
+ */
+max_results: number,
+/**
+ * Match using Unicode simple case folding; absent means case-sensitive.
+ */
+ignore_case?: boolean, };
+
+/**
+ * One matching line of one file. `path` is the target-native absolute path,
+ * `line` is 1-based, and `text` is the line without either terminator, so a
+ * CRLF file's `\r` is not part of it.
+ */
+export type SearchLineMatch = { path: string, line: number, text: string, };
+
+/**
+ * `search.grep` result. `path` is the canonical root the walk started at.
+ */
+export type SearchGrepResult = { path: string,
+/**
+ * Matches ordered by `path`, then by `line`.
+ */
+matches: Array<SearchLineMatch>,
+/**
+ * The search stopped at `max_results`; more lines may match.
+ */
+truncated: boolean,
+/**
+ * Workspace the node associated with `path`, when any.
+ */
+workspace?: string, };
+
+/**
+ * `lsp.diagnostics` parameters.
+ *
+ * `path` follows the `fs.*` rule: a target-native absolute path when `workspace`
+ * is absent, and a path relative to that registered workspace otherwise. An
+ * absolute path needs no guessed workspace: the node associates it with the
+ * deepest open workspace root that contains it, exactly as `fs.write` does.
+ *
+ * `server` and `version` pin the answer to write or edit receipts. Absent
+ * `server` means every language server the node associates with this document;
+ * absent `version` means "the newest version the node holds". `wait_ms` is the
+ * budget the node may spend waiting for those servers to publish for that
+ * version, not the RPC deadline: the request's own `deadline_ms` still bounds
+ * the whole call. An expired per-server wait gives that server a `timeout`
+ * error and empty diagnostics; it never substitutes an older version.
+ */
+export type LspDiagnosticsParams = { path: string, workspace?: string, server?: string, version?: number, wait_ms?: number, };
+
+/**
+ * One language server's answer for the requested document version.
+ *
+ * `diagnostics` is that server's `publishDiagnostics` objects exactly as it sent
+ * them: positions, ranges, severities, codes and tags keep their LSP spelling,
+ * and a field this crate has never heard of still reaches the caller. `error` is
+ * set instead when this server had nothing to report for the version — it was
+ * not running, refused the file, or failed before publishing — so one failed
+ * server leaves the other answers intact rather than failing the whole call.
+ */
+export type LspServerDiagnostics = { server: string, diagnostics: Array<unknown>, error?: ProtocolError, };
+
+/**
+ * `lsp.diagnostics` result.
+ *
+ * `workspace` and `path` are the resolved workspace name and canonical
+ * target-native absolute path. `version` is the document version every entry
+ * describes, so a caller that passed receipts can tell whether it waited for its
+ * own write. `servers` holds one answer per matching language server in the
+ * workspace's declared order, so a partial answer is visible per server rather
+ * than collapsed into one overall failure.
+ */
+export type LspDiagnosticsResult = { workspace: string, path: string, version: number, servers: Array<LspServerDiagnostics>, };
+
+/**
+ * Parameters of `mcp.start`, `mcp.stop`, `mcp.restart` and `mcp.list`: one
+ * workspace and which of its configured MCP servers are selected.
+ *
+ * `servers` absent means every server the workspace configures; an empty array
+ * means none, which is a successful call that changes nothing. The two are
+ * different requests, so the field distinguishes "all" from "none" instead of
+ * collapsing both into an empty list.
+ */
+export type McpServersParams = {
+/**
+ * Workspace whose MCP servers are selected.
+ */
+workspace: string,
+/**
+ * Servers to act on, by their configured names; absent selects every one.
+ */
+servers?: Array<string>, };
+
+/**
+ * One MCP server's state after `mcp.start`, `mcp.stop` or `mcp.restart`.
+ *
+ * `status` is the same [`WorkspaceStatus`] a workspace reports for its MCP
+ * servers. `error` is per server, so one server that failed to start or stop is
+ * reported next to the servers whose calls succeeded, and the others' results
+ * stay intact.
+ */
+export type McpServerState = { server: string, status: WorkspaceStatus,
+/**
+ * Why this server did not reach the requested state; absent on success.
+ */
+error?: ProtocolError, };
+
+/**
+ * `mcp.start`, `mcp.stop` and `mcp.restart` result: one state per selected
+ * server, in the order the workspace configures them.
+ */
+export type McpLifecycleResult = { workspace: string, servers: Array<McpServerState>, };
+
+/**
+ * One running MCP server's enumerated tool catalog.
+ *
+ * `tools` holds that server's own `tools/list` `Tool` objects unchanged, so
+ * `name`, `description`, `inputSchema` and every field this crate has never
+ * heard of reach the caller verbatim. There is no second, hand-maintained MCP
+ * schema here: the catalog is the upstream's JSON.
+ */
+export type McpServerTools = { server: string, tools: Array<unknown>, };
+
+/**
+ * `mcp.list` result: one catalog per selected server that is running.
+ *
+ * A server that enumerated zero tools is a valid empty catalog, distinct from a
+ * server that was never enumerated; `mcp.list` never starts a stopped server,
+ * so naming one is `mcp_unavailable` rather than an implicit start.
+ */
+export type McpListResult = { workspace: string, servers: Array<McpServerTools>, };
+
+/**
+ * Parameters of `mcp.describe`: the one tool whose full description is wanted.
+ */
+export type McpToolParams = {
+/**
+ * Workspace whose MCP server holds the tool.
+ */
+workspace: string,
+/**
+ * Configured server name.
+ */
+server: string,
+/**
+ * Tool name as the server's catalog spells it.
+ */
+tool: string, };
+
+/**
+ * Parameters of `mcp.call`: the tool to run and the arguments to run it with.
+ *
+ * `arguments` is the JSON object the tool's `inputSchema` describes, passed
+ * through as given; absent means `{}`, so a tool that takes no arguments needs
+ * no empty object on the wire. A tool-level `isError` result is still a
+ * successful call — it is the upstream's answer, not a transport failure.
+ */
+export type McpCallParams = {
+/**
+ * Workspace whose MCP server holds the tool.
+ */
+workspace: string,
+/**
+ * Configured server name.
+ */
+server: string,
+/**
+ * Tool name as the server's catalog spells it.
+ */
+tool: string,
+/**
+ * The tool's own argument object; read as `{}` when absent.
+ */
+arguments?: Record<string, unknown>, };
+
+/**
+ * Stable error identifier. Codes are never reused; `message` is free-form and
+ * must not be parsed.
+ */
+export type ErrorCode = "node_unknown" | "node_offline" | "node_degraded" | "unauthorized" | "name_conflict" | "ws_unknown" | "ws_name_taken" | "ws_path_taken" | "target_required" | "scope_invalid" | "scope_too_broad" | "scope_empty" | "timeout" | "cancelled" | "version_mismatch" | "bad_frame" | "overloaded" | "ws_not_started" | "path_invalid" | "path_denied" | "shell_unavailable" | "lsp_unavailable" | "mcp_unavailable" | "gone" | "upstream_error" | "precondition_failed" | "edit_no_match" | "edit_ambiguous";
+
+/**
+ * Connection state of a registered node.
+ */
+export type NodeStatus = "online" | "offline" | "degraded";
+
+/**
+ * What kind of entry a path names.
+ */
+export type EntryKind = "file" | "directory" | "other";
+
+/**
+ * How a read resolved the path it was given.
+ */
+export type ReadResolution = "literal" | "lines";
+
+/**
+ * What a write did to the path.
+ */
+export type WriteOperation = "created" | "updated";
+
+/**
+ * What one formatting pass did to the bytes that were written.
+ */
+export type FormatStatus = "formatted" | "unchanged" | "failed";
+
+/**
+ * Which shell runs a command. The node must advertise it in `hello.shells`.
+ */
+export type ShellKind = "bash" | "pwsh";
+
+/**
+ * Lifecycle state of one workspace on the node.
+ */
+export type WorkspaceStatus = "stopped" | "running" | "degraded";
+
+/**
+ * Lifecycle state of one background job.
+ */
+export type JobStatus = "running" | "stopping" | "completed" | "killed" | "failed";
+
+/**
+ * Which pipe one output chunk came from.
+ */
+export type JobChannel = "stdout" | "stderr";
+
+/**
+ * What a kill request did to one job.
+ */
+export type JobKillOutcome = "cancellation-requested" | "already-finished";
+
+/**
+ * The four image types `fs.image` serves, as media-type strings.
+ */
+export type ImageMediaType = "image/png" | "image/jpeg" | "image/webp" | "image/gif";
 
 /** The path must not exist yet. */
-export interface PreconditionAbsent {
-  kind: "absent";
-}
+export type PreconditionAbsent = { "kind": "absent" };
 
 /** The path must still be at exactly this version. */
-export interface PreconditionVersion {
-  kind: "version";
-  version: string;
-}
+export type PreconditionVersion = { "kind": "version", version: string, };
 
-/** `fs.write` parameters. The whole file is replaced. */
-export interface FsWriteParams {
-  path: string;
-  /** Whole new file contents. */
-  content: string;
-  precondition?: Precondition;
-  /** Workspace name `path` is relative to; absent keeps `path` absolute. */
-  workspace?: string;
-  /** Ask the workspace formatter to format the new bytes; absent means never. */
-  format?: boolean;
-}
-
-/** One server a written or edited version was queued for. */
-export interface LspSync {
-  /** Language server the version was queued for. */
-  server: string;
-  /** Document version the server will see. */
-  version: number;
-}
-
-/** One formatting pass a write or edit performed. */
-export interface LspFormat {
-  /** Language server that performed or failed the pass. */
-  server: string;
-  status: FormatStatus;
-  /** Why the pass failed; set only for a failed status. */
-  error?: ProtocolError;
-}
-
-/** `fs.write` result. */
-export interface FsWriteResult {
-  path: string;
-  operation: WriteOperation;
-  /** Version after the write, for the next precondition. */
-  version: string;
-  /** Previous contents; null when the write created the file. */
-  before: string | null;
-  /** Final contents, including the formatter's result. */
-  after: string;
-  /** Workspace the node associated with this path, when any. */
-  workspace?: string;
-  /** Receipts for the language servers this new version is queued for. */
-  lsp?: Array<LspSync>;
-  /** The formatting pass this write asked for, when a server could perform one. */
-  format?: LspFormat;
-}
-
-/** `fs.edit` parameters. The whole file is read, edited and written back. */
-export interface FsEditParams {
-  path: string;
-  old_string: string;
-  new_string: string;
-  replace_all: boolean;
-  precondition?: Precondition;
-  /** Workspace name `path` is relative to; absent keeps `path` absolute. */
-  workspace?: string;
-  /** Ask the workspace formatter to format the edited file; absent means never. */
-  format?: boolean;
-}
-
-/** `fs.edit` result. */
-export interface FsEditResult {
-  path: string;
-  version: string;
-  /** How many occurrences were replaced. */
-  replacements: number;
-  /** Whole file before the edit. */
-  before: string;
-  /** Final contents, including the formatter's result. */
-  after: string;
-  /** Workspace the node associated with this path, when any. */
-  workspace?: string;
-  /** Receipts for the language servers this new version is queued for. */
-  lsp?: Array<LspSync>;
-  /** The formatting pass this edit asked for, when a server could perform one. */
-  format?: LspFormat;
-}
-
-/** `shell.run` parameters. `workdir` is a required target-native directory. */
-export interface ShellRunParams {
-  /** Shell to run; the node must advertise it in `hello.shells`. */
-  shell: ShellKind;
-  command: string;
-  /** Required target-native working directory. */
-  workdir: string;
-  /** Budget for the command itself, in milliseconds. */
-  timeout_ms: number;
-  /** Workspace name `workdir` is relative to; absent keeps it absolute. */
-  workspace?: string;
-}
-
-/** `shell.run` result. */
-export interface ShellRunResult {
-  /** Null when a signal ended the process; `signal` then names it. */
-  exit_code: number | null;
-  signal?: string;
-  stdout: string;
-  stderr: string;
-  /** Set when the node dropped buffered stdout. */
-  stdout_lost: boolean;
-  stderr_lost: boolean;
-}
-
-/** `shell.start` parameters. The command runs as a job, with no command budget. */
-export interface ShellStartParams {
-  /** Shell to run; the node must advertise it in `hello.shells`. */
-  shell: ShellKind;
-  command: string;
-  /** Target-native working directory, or workspace-relative when `workspace` is set. */
-  workdir: string;
-  /** Workspace name `workdir` is relative to; absent keeps it absolute. */
-  workspace?: string;
-}
-
-/** `shell.start` result: the job that owns the command. */
-export interface ShellStartResult {
-  /** `<shell>-` followed by 16 lowercase hex characters. */
-  job_id: string;
-  /** Canonical target-native absolute working directory. */
-  workdir: string;
-}
-
-/** One background job as the node reports it. */
-export interface JobInfo {
-  id: string;
-  /** Shell that runs the command. */
-  kind: ShellKind;
-  /** Command text as the caller gave it; not rewritten. */
-  label: string;
-  status: JobStatus;
-  /** Human-readable account of a failed or killed job; never parsed. */
-  detail?: string;
-  /** Unix epoch milliseconds when the job was admitted. */
-  started_at: number;
-  /** Unix epoch milliseconds when the job settled. */
-  finished_at?: number;
-}
-
-/** `job.list` result, oldest admission first. */
-export interface JobListResult {
-  jobs: Array<JobInfo>;
-}
-
-/** `job.get` parameters. */
-export interface JobGetParams {
-  job_id: string;
-}
-
-/** `job.output` parameters: a cursor, a byte budget and an optional wait. */
-export interface JobOutputParams {
-  job_id: string;
-  /** Cursor the previous answer returned; absent means 0. */
-  from_seq?: number;
-  /** Most text bytes to return; 16 KiB..256 KiB, default 64 KiB. */
-  limit_bytes?: number;
-  /** Wait for the terminal state; at most 600000 ms, never kills the job. */
-  wait_ms?: number;
-}
-
-/** One retained chunk of a job's output. */
-export interface JobChunk {
-  /** One sequence over both pipes, in the order the node read them. */
-  seq: number;
-  channel: JobChannel;
-  text: string;
-}
-
-/** `job.output` result. */
-export interface JobOutputResult {
-  /** Lifecycle state the chunks were read under. */
-  job: JobInfo;
-  chunks: Array<JobChunk>;
-  /** Cursor to pass as `from_seq` next time. */
-  next_seq: number;
-  /** Set when dropped chunks, a stale cursor or bad bytes lost output. */
-  lossy: boolean;
-}
-
-/** `job.kill` parameters. */
-export interface JobKillParams {
-  job_id: string;
-  /** Audit text for the kill; the group is stopped either way. */
-  reason?: string;
-}
-
-/** `job.kill` result: what this call did, and the state afterwards. */
-export interface JobKillResult {
-  outcome: JobKillOutcome;
-  job: JobInfo;
-}
-
-/** `fs.image` parameters. */
-export interface FsImageParams {
-  /** Absolute path, or workspace-relative when `workspace` is set. */
-  path: string;
-  /** Workspace name `path` is relative to; absent keeps `path` absolute. */
-  workspace?: string;
-}
-
-/** `fs.image` result, sent after exactly `chunks` `image` events. */
-export interface FsImageResult {
-  /** Canonical target-native absolute path. */
-  path: string;
-  media_type: ImageMediaType;
-  /** Image size in bytes. */
-  bytes: number;
-  /** Number of `image` events that carried the bytes. */
-  chunks: number;
-  /** Opaque observation token for the bytes that were streamed. */
-  version: string;
-  /** Workspace the node associated with this path, when any. */
-  workspace?: string;
-}
-
-/** One LSP or MCP server a workspace manages. */
-export interface WorkspaceService {
-  server: string;
-  status: WorkspaceStatus;
-}
-
-/** One workspace as the node reports it; `open`, `close`, `reload` and `status` answer with it. */
-export interface WorkspaceInfo {
-  /** Unique name; the selector `fs.*` and `shell.run` accept. */
-  name: string;
-  /** Canonical target-native root directory. */
-  path: string;
-  status: WorkspaceStatus;
-  lsp: Array<WorkspaceService>;
-  mcp: Array<WorkspaceService>;
-}
-
-/** `workspace.open` parameters. */
-export interface WorkspaceOpenParams {
-  /** Target-native root directory of the workspace. */
-  path: string;
-  /** Explicit name; absent lets the node derive one from `path`. */
-  name?: string;
-}
-
-/** `workspace.close`, `workspace.reload` and `workspace.status` parameters. */
-export interface WorkspaceNameParams {
-  name: string;
-}
-
-/** `workspace.list` result. */
-export interface WorkspaceListResult {
-  workspaces: Array<WorkspaceInfo>;
-}
-
-/** `search.glob` parameters. `pattern` is a glob over the root-relative path; not absolute, no `..`. */
-export interface SearchGlobParams {
-  /** Absolute root directory, or workspace-relative when `workspace` is set. */
-  path: string;
-  /** Glob over the `/`-separated root-relative path; no `/` matches the basename at any depth. */
-  pattern: string;
-  /** Workspace name `path` is relative to; absent keeps `path` absolute. */
-  workspace?: string;
-  /** Maximum matches to return; 1 to `MAX_SEARCH_RESULTS`. */
-  max_results: number;
-}
-
-/** One entry `search.glob` matched. */
-export interface SearchPathMatch {
-  /** Target-native absolute path of the entry. */
-  path: string;
-  /** What the entry is; a symlink is `other` and is never followed. */
-  kind: EntryKind;
-}
-
-/** `search.glob` result. */
-export interface SearchGlobResult {
-  /** Canonical target-native root the walk started at. */
-  path: string;
-  /** Matches ordered by `path`. */
-  matches: Array<SearchPathMatch>;
-  /** Set when the walk stopped at `max_results`; more entries may match. */
-  truncated: boolean;
-  /** Workspace the node associated with `path`, when any. */
-  workspace?: string;
-}
-
-/** `search.grep` parameters. `pattern` is a Rust regular expression matched per line. */
-export interface SearchGrepParams {
-  /** Absolute file or directory, or workspace-relative when `workspace` is set. */
-  path: string;
-  /** Regular expression matched against one line at a time. */
-  pattern: string;
-  /** Positive root-relative glob selecting files; absent reads every file. */
-  include?: string;
-  /** Workspace name `path` is relative to; absent keeps `path` absolute. */
-  workspace?: string;
-  /** Maximum line matches to return; 1 to `MAX_SEARCH_RESULTS`. */
-  max_results: number;
-  /** Match using Unicode simple case folding; absent means case-sensitive. */
-  ignore_case?: boolean;
-}
-
-/** One matching line of one file. */
-export interface SearchLineMatch {
-  /** Target-native absolute path of the file. */
-  path: string;
-  /** 1-based line number in the file. */
-  line: number;
-  /** Line text without its terminator, so no trailing `\r` on a CRLF file. */
-  text: string;
-}
-
-/** `search.grep` result. */
-export interface SearchGrepResult {
-  /** Canonical target-native root the search started at. */
-  path: string;
-  /** Matches ordered by `path`, then by `line`. */
-  matches: Array<SearchLineMatch>;
-  /** Set when the search stopped at `max_results`; more lines may match. */
-  truncated: boolean;
-  /** Workspace the node associated with `path`, when any. */
-  workspace?: string;
-}
-
-/** `lsp.diagnostics` parameters. */
-export interface LspDiagnosticsParams {
-  /** Target-native absolute path, or one relative to `workspace`. */
-  path: string;
-  /** Workspace name `path` is relative to; absent keeps `path` absolute. */
-  workspace?: string;
-  /** Server to wait on; absent means every server tracking this path. */
-  server?: string;
-  /** Document version to wait for; absent means the newest one. */
-  version?: number;
-  /** Budget to wait for a publish, not the RPC deadline. */
-  wait_ms?: number;
-}
-
-/** One server's answer for the requested version. */
-export interface LspServerDiagnostics {
-  server: string;
-  /** `publishDiagnostics` objects exactly as this server sent them. */
-  diagnostics: Array<unknown>;
-  /** Set when this server had nothing to report for the version. */
-  error?: ProtocolError;
-}
-
-/** `lsp.diagnostics` result. */
-export interface LspDiagnosticsResult {
-  /** Workspace name the diagnostics belong to. */
-  workspace: string;
-  /** Canonical target-native absolute path. */
-  path: string;
-  /** Document version every entry describes. */
-  version: number;
-  /** One answer per matching server, in declared order. */
-  servers: Array<LspServerDiagnostics>;
-}
-
-/** `mcp.start`, `mcp.stop`, `mcp.restart` and `mcp.list` parameters. */
-export interface McpServersParams {
-  /** Workspace whose MCP servers are selected. */
-  workspace: string;
-  /** Servers to act on; absent selects every configured one, an empty array selects none. */
-  servers?: Array<string>;
-}
-
-/** One MCP server's state after a lifecycle call. */
-export interface McpServerState {
-  server: string;
-  /** The workspace status this server reached. */
-  status: WorkspaceStatus;
-  /** Why this server did not reach the requested state; absent on success. */
-  error?: ProtocolError;
-}
-
-/** `mcp.start`, `mcp.stop` and `mcp.restart` result. */
-export interface McpLifecycleResult {
-  workspace: string;
-  /** One state per selected server, in configured order. */
-  servers: Array<McpServerState>;
-}
-
-/** One running MCP server's enumerated tool catalog. */
-export interface McpServerTools {
-  server: string;
-  /** `tools/list` Tool objects exactly as this server sent them. */
-  tools: Array<unknown>;
-}
-
-/** `mcp.list` result; an empty catalog is valid. */
-export interface McpListResult {
-  workspace: string;
-  /** One catalog per selected server that is running. */
-  servers: Array<McpServerTools>;
-}
-
-/** `mcp.describe` parameters. */
-export interface McpToolParams {
-  /** Workspace whose MCP server holds the tool. */
-  workspace: string;
-  /** Configured server name. */
-  server: string;
-  /** Tool name as the server's catalog spells it. */
-  tool: string;
-}
-
-/** `mcp.call` parameters. */
-export interface McpCallParams {
-  /** Workspace whose MCP server holds the tool. */
-  workspace: string;
-  /** Configured server name. */
-  server: string;
-  /** Tool name as the server's catalog spells it. */
-  tool: string;
-  /** Arguments object the tool's `inputSchema` describes; absent means `{}`. */
-  arguments?: Record<string, unknown>;
-}
-
-/** Stable error identifier; codes are never reused. */
-export type ErrorCode =
-  | "node_unknown"
-  | "node_offline"
-  | "node_degraded"
-  | "unauthorized"
-  | "name_conflict"
-  | "ws_unknown"
-  | "ws_name_taken"
-  | "ws_path_taken"
-  | "target_required"
-  | "scope_invalid"
-  | "scope_too_broad"
-  | "scope_empty"
-  | "timeout"
-  | "cancelled"
-  | "version_mismatch"
-  | "bad_frame"
-  | "overloaded"
-  | "ws_not_started"
-  | "path_invalid"
-  | "path_denied"
-  | "shell_unavailable"
-  | "lsp_unavailable"
-  | "mcp_unavailable"
-  | "gone"
-  | "upstream_error"
-  | "precondition_failed"
-  | "edit_no_match"
-  | "edit_ambiguous";
-
-export type NodeStatus =
-  | "online"
-  | "offline"
-  | "degraded";
-
-/** What kind of entry a path names. */
-export type EntryKind =
-  | "file"
-  | "directory"
-  | "other";
-
-/** How a read resolved the path it was given. */
-export type ReadResolution =
-  | "literal"
-  | "lines";
-
-/** What a write did to the path. */
-export type WriteOperation =
-  | "created"
-  | "updated";
-
-/** What one formatting pass did to the written bytes. */
-export type FormatStatus =
-  | "formatted"
-  | "unchanged"
-  | "failed";
-
-/** Shells a node can run a command in. */
-export type ShellKind =
-  | "bash"
-  | "pwsh";
-
-/** Lifecycle state of one workspace on the node. */
-export type WorkspaceStatus =
-  | "stopped"
-  | "running"
-  | "degraded";
-
-/** Lifecycle state of one background job. */
-export type JobStatus =
-  | "running"
-  | "stopping"
-  | "completed"
-  | "killed"
-  | "failed";
-
-/** Which pipe one output chunk came from. */
-export type JobChannel =
-  | "stdout"
-  | "stderr";
-
-/** What a kill request did to one job. */
-export type JobKillOutcome =
-  | "cancellation-requested"
-  | "already-finished";
-
-/** The four image types `fs.image` serves. */
-export type ImageMediaType =
-  | "image/png"
-  | "image/jpeg"
-  | "image/webp"
-  | "image/gif";
-
-/** A condition a write or edit must satisfy before it is applied. */
+/**
+ * A condition a write or edit must satisfy before it is applied.
+ */
 export type Precondition = PreconditionAbsent | PreconditionVersion;
 
-/** Discriminate on `ok`. */
+/**
+ * Terminal answer to exactly one request: success carries `result`, failure carries `error`.
+ */
 export type Response = ResponseOk | ResponseErr;
 
-/** Frames sigil sends to weaved. */
-export type SigilToWeaved = Challenge | Welcome | Request | Cancel;
+/**
+ * Frames sigil sends to weaved.
+ */
+export type SigilToWeaved = { "type": "challenge" } & Challenge | { "type": "welcome" } & Welcome | { "type": "request" } & Request | { "type": "cancel" } & Cancel;
 
-/** Frames weaved sends to sigil. */
-export type WeavedToSigil = Hello | Auth | Response | Event;
+/**
+ * Frames weaved sends to sigil.
+ */
+export type WeavedToSigil = { "type": "hello" } & Hello | { "type": "auth" } & Auth | { "type": "response" } & Response | { "type": "event" } & Event;
 
 /** Every frame; discriminate on `type`. */
-export type Frame = Hello | Challenge | Auth | Welcome | Request | Response | Event | Cancel;
+export type Frame = WeavedToSigil | SigilToWeaved;

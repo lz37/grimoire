@@ -11,12 +11,13 @@
 //!   result, so a chatty command neither grows the node's memory nor the final
 //!   frame. `shell.start` keeps no tail at all: its output belongs to the job and
 //!   is bounded there ([`crate::job`]).
-//! * **One process tree.** The child starts a new session, a stop signals the
-//!   whole group (SIGTERM, then SIGKILL once the job's grace has passed), and the
-//!   guard owning the group also kills on drop: a link that dies mid-command
-//!   leaves no orphan behind. A background job outlives the link on purpose, so
-//!   its group is owned by the job record, where a kill and the attach it raced
-//!   meet under one lock.
+//! * **One process tree.** Every child is spawned through `process-wrap`: the
+//!   leader of its own process group on Unix, the root of its own job object on
+//!   Windows. A stop signals the whole group (SIGTERM, then SIGKILL once the job's
+//!   grace has passed), and the guard owning the group also kills on drop: a link
+//!   that dies mid-command leaves no orphan behind. A background job outlives the
+//!   link on purpose, so its group is owned by the job record, where a kill and the
+//!   attach it raced meet under one lock.
 //! * **The command budget is not the transport budget.** `timeout_ms` kills the
 //!   command and reports what it printed; `request.deadline_ms` is the caller's
 //!   backstop and is answered with the plain `timeout` of the dispatcher. A
@@ -36,13 +37,17 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
+#[cfg(windows)]
+use process_wrap::tokio::JobObject;
+#[cfg(unix)]
+use process_wrap::tokio::ProcessGroup;
+use process_wrap::tokio::{ChildWrapper, CommandWrap};
 use serde_json::json;
 use sigil_protocol::{
     ErrorCode, Event, JobChannel, JobKillParams, JobStatus, ProtocolError, ShellInfo, ShellKind,
     ShellRunParams, ShellRunResult, ShellStartParams, ShellStartResult, WeavedToSigil,
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -218,7 +223,6 @@ async fn background(
     }
 
     let mut command = command_for(program, params.shell, &params.command, &workdir);
-    configure_tree(&mut command);
     // Capacity is decided before anything is started: a start this node is going
     // to refuse must be refused while it still has no side effect, so the answer
     // `overloaded` can never leave a process, a pump or an orphaned group behind.
@@ -226,13 +230,14 @@ async fn background(
         Ok(reservation) => reservation,
         Err(error) => return Terminal::Err(error),
     };
-    let mut child = match command.spawn() {
+    let child = match command.spawn() {
         Ok(child) => child,
         // Dropping the reservation returns the slot, and the record it displaced
         // with it: a failed spawn costs the node nothing.
         Err(error) => return Terminal::Err(spawn_error(program, &error)),
     };
-    let tree = Tree::new(&child);
+    let mut child = ChildGuard::new(child);
+    let tree = Tree::new(&*child);
 
     // Commit and attach are one uninterrupted step: a cancel cannot settle the
     // request between them, so an admitted job always has its process, and a kill
@@ -240,8 +245,8 @@ async fn background(
     let job = reservation.commit();
     job.attach_tree(tree);
 
-    let stdout = child.stdout.take().expect("stdout is piped");
-    let stderr = child.stderr.take().expect("stderr is piped");
+    let stdout = child.stdout().take().expect("stdout is piped");
+    let stderr = child.stderr().take().expect("stderr is piped");
     let pumps = Pumps {
         stdout: tokio::spawn(pump_job(stdout, Arc::clone(&job), JobChannel::Stdout)),
         stderr: tokio::spawn(pump_job(stderr, Arc::clone(&job), JobChannel::Stderr)),
@@ -274,21 +279,27 @@ async fn background(
 
 /// The command line of one shell invocation: the shell's own flag, the command,
 /// the resolved directory, piped output and the documented environment only.
-fn command_for(program: &Path, shell: ShellKind, command: &str, workdir: &Path) -> Command {
-    let mut process = Command::new(program);
-    process
-        .arg(shell_flag(shell))
-        .arg(command)
-        .current_dir(workdir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    process.env_clear();
-    for (key, value) in base_env() {
-        process.env(key, value);
-    }
-    process
+///
+/// [`ChildGuard`] ends an abandoned command without making job-object destruction
+/// a kill on Windows, and [`configure_tree`] makes the child the leader of its own
+/// group (Unix) or the root of a job object (Windows), which is what an explicit
+/// stop signals.
+fn command_for(program: &Path, shell: ShellKind, command: &str, workdir: &Path) -> CommandWrap {
+    let mut wrapped = CommandWrap::with_new(program, |process| {
+        process
+            .arg(shell_flag(shell))
+            .arg(command)
+            .current_dir(workdir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        process.env_clear();
+        for (key, value) in base_env() {
+            process.env(key, value);
+        }
+    });
+    configure_tree(&mut wrapped);
+    wrapped
 }
 
 /// A named workspace makes `workdir` relative to its registered root; the joined
@@ -306,13 +317,80 @@ fn resolve_workdir(
     directory(&workdir, deny)
 }
 
+/// Own a spawned tree until its leader's outcome is known.
+///
+/// Unlike `KillOnDrop + JobObject`, dropping this guard after a normal exit does
+/// not close a kill-on-close Windows job and kill descendants that may lawfully
+/// outlive the leader. Every abnormal or abandoned path stays armed; a path that
+/// has either observed a natural exit or already killed the tree disarms it.
+struct ChildGuard {
+    child: Box<dyn ChildWrapper>,
+    armed: bool,
+}
+
+impl ChildGuard {
+    fn new(child: Box<dyn ChildWrapper>) -> Self {
+        Self { child, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn finish(mut self, _natural_exit: bool, _killed: bool) {
+        // Unix has already signalled the numeric group through `Tree`; repeating
+        // that after reaping would only open a PGID-reuse window. Windows signals
+        // the still-owned job object here, then disarms the drop path.
+        #[cfg(windows)]
+        if !_natural_exit || _killed {
+            let _ = self.child.start_kill();
+        }
+        self.armed = false;
+    }
+}
+
+impl std::ops::Deref for ChildGuard {
+    type Target = dyn ChildWrapper;
+
+    fn deref(&self) -> &Self::Target {
+        self.child.as_ref()
+    }
+}
+
+impl std::ops::DerefMut for ChildGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.child.as_mut()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.child.start_kill();
+        }
+    }
+}
+
+/// Wait for the leader of a wrapped command, not for everything it started.
+///
+/// The wrapper's own `wait` also reaps the command's whole group, which is the
+/// wrong question here: a group may lawfully outlive its leader, and a job must
+/// report `stopping` the moment the leader is gone instead of waiting for the last
+/// writer of its pipes. The group is [`Tree`]'s to clean up, so the leader's own
+/// wait is the one to use; tokio keeps its status, so a second call answers the
+/// same exit.
+async fn wait_leader(child: &mut dyn ChildWrapper) -> io::Result<ExitStatus> {
+    child.inner_mut().wait().await
+}
+
 /// The supervisor of one background job: reap the leader, clean up the group, and
 /// settle the record only after every pipe has reached EOF.
 ///
 /// A job outlives the link that started it, so this task is owned by the runtime,
 /// not by a [`crate::exec::Dispatcher`]: dropping the link must not kill it.
-async fn supervise(mut child: Child, job: Arc<Job>, mut pumps: Pumps) {
-    let status = child.wait().await;
+async fn supervise(mut child: ChildGuard, job: Arc<Job>, mut pumps: Pumps) {
+    let status = wait_leader(&mut *child).await;
+    let natural_exit = status.is_ok();
     match &status {
         // The leader is gone but the group is not reclaimed yet: the job is
         // `stopping` for the whole drain window, and the group stays reachable so a
@@ -339,6 +417,7 @@ async fn supervise(mut child: Child, job: Arc<Job>, mut pumps: Pumps) {
             Some(format!("cannot wait for the command: {error}")),
         ),
     }
+    child.finish(natural_exit, job.status() == JobStatus::Killed);
 }
 
 /// Read one pipe of a background job to EOF, handing each decoded piece to the job.
@@ -388,16 +467,16 @@ async fn start(
     };
 
     let mut command = command_for(program, params.shell, &params.command, &workdir);
-    configure_tree(&mut command);
 
-    let mut child = match command.spawn() {
+    let child = match command.spawn() {
         Ok(child) => child,
         Err(error) => return Terminal::Err(spawn_error(program, &error)),
     };
-    let mut tree = Tree::new(&child);
+    let mut child = ChildGuard::new(child);
+    let mut tree = Tree::new(&*child);
 
-    let stdout = child.stdout.take().expect("stdout is piped");
-    let stderr = child.stderr.take().expect("stderr is piped");
+    let stdout = child.stdout().take().expect("stdout is piped");
+    let stderr = child.stderr().take().expect("stderr is piped");
     let stdout_tail = Arc::new(Mutex::new(Tail::default()));
     let stderr_tail = Arc::new(Mutex::new(Tail::default()));
     let mut pumps = Pumps {
@@ -419,19 +498,22 @@ async fn start(
 
     let budget = Duration::from_millis(params.timeout_ms.max(1));
     let deadline = Duration::from_millis(request.deadline_ms);
-    let end = wait_for(&mut child, &stop, budget, deadline).await;
+    let end = wait_for(&mut *child, &stop, budget, deadline).await;
 
     match &end {
         // The command exited on its own. A process it started may legitimately
         // outlive it, so the group is left alone.
         End::Exit(Ok(_)) => tree.disarm(),
-        // Anything else ends the command: kill the tree, then reap the leader so
-        // nothing is left for init to collect.
+        // Anything else ends the command: kill the whole group, then reap the
+        // leader so nothing is left for init to collect. The group is already gone,
+        // so the guard is disarmed rather than sending a second signal.
         _ => {
-            tree.kill();
-            let _ = child.wait().await;
+            let _ = child.start_kill();
+            let _ = wait_leader(&mut *child).await;
+            tree.disarm();
         }
     }
+    child.disarm();
     // Every event must be out before the terminal frame, so the readers are
     // drained here rather than left to race the response.
     pumps.drain().await;
@@ -494,7 +576,7 @@ enum End {
 }
 
 async fn wait_for(
-    child: &mut Child,
+    child: &mut dyn ChildWrapper,
     stop: &StopSignal,
     budget: Duration,
     deadline: Duration,
@@ -504,7 +586,7 @@ async fn wait_for(
         () = stop.stopped() => End::Stopped,
         () = tokio::time::sleep(deadline) => End::Deadline,
         () = tokio::time::sleep(budget) => End::CommandTimeout,
-        status = child.wait() => End::Exit(status),
+        status = wait_leader(child) => End::Exit(status),
     }
 }
 
@@ -719,10 +801,18 @@ impl Utf8Stream {
 
 /// Owns the process group of one command, and kills it when nobody else did.
 ///
-/// `shell.run` holds one for the duration of the call; `shell.start` hands it to
-/// the job, where it lives under the same lock as the job's status so a kill and
-/// the group it raced cannot miss each other. A stop is two signals: SIGTERM, then
-/// SIGKILL once the job's grace has passed.
+/// The group itself is [`configure_tree`]'s doing; this guard is what signals it
+/// after the child is out of reach: `shell.run` holds one for the duration of the
+/// call (so a request dropped mid-command still ends the tree), and `shell.start`
+/// hands it to the job, where it lives under the same lock as the job's status so a
+/// kill and the group it raced cannot miss each other. A stop is two signals:
+/// SIGTERM, then SIGKILL once the job's grace has passed. Both name the group, not
+/// the leader, so a kill that lands after the leader exited still reaches the
+/// processes holding the pipes.
+///
+/// The child itself belongs to the supervisor, which is waiting on it, so a stop
+/// cannot go through the wrapper's `signal`: naming the group is what lets a kill
+/// land while nobody can hand over the child.
 #[derive(Debug, Default)]
 pub(crate) struct Tree {
     #[cfg(unix)]
@@ -733,11 +823,11 @@ pub(crate) struct Tree {
 }
 
 impl Tree {
-    pub(crate) fn new(child: &Child) -> Self {
+    pub(crate) fn new(child: &dyn ChildWrapper) -> Self {
         #[cfg(unix)]
         {
-            // `setsid` made the child a session and group leader: its pid is the
-            // group id, which `kill(-id)` addresses.
+            // `ProcessGroup::leader` made the child the leader of its own group on
+            // the way to exec, so its pid is the group id `kill(-id)` addresses.
             Self {
                 group: child.id().map(|pid| -(pid as i32)),
                 terminating: false,
@@ -746,8 +836,9 @@ impl Tree {
         #[cfg(not(unix))]
         {
             let _ = child;
-            // Windows has no group kill in this slice; `kill_on_drop` covers the
-            // shell itself and the Job Object is M4.
+            // Windows has no numeric group for this guard to retain: ChildGuard
+            // keeps the wrapped child and its job object until the outcome decides
+            // whether an explicit tree kill is owed.
             Self {}
         }
     }
@@ -806,29 +897,28 @@ impl Drop for Tree {
     }
 }
 
+/// Make the child the root of a process tree a stop can signal as a whole.
+///
+/// The wrappers do the platform work: `ProcessGroup::leader` starts the child in a
+/// new group of its own (`setpgid` before exec, so its pid is the group id), and on
+/// Windows the job object owns every process the child starts, so ending the child
+/// ends the tree instead of only the leader.
 #[cfg(unix)]
-fn configure_tree(command: &mut Command) {
-    // SAFETY: setsid(2) is async-signal-safe and only affects the child between
-    // fork and exec.
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+fn configure_tree(command: &mut CommandWrap) {
+    command.wrap(ProcessGroup::leader());
 }
 
 #[cfg(windows)]
-fn configure_tree(command: &mut Command) {
-    // A new process group keeps Ctrl-C out of the daemon's own group. Killing the
-    // tree needs a Job Object, which is M4.
-    command.creation_flags(0x0000_0200);
+fn configure_tree(command: &mut CommandWrap) {
+    // The job object replaces the old `CREATE_NEW_PROCESS_GROUP` flag and gives
+    // explicit stops one tree-wide `start_kill`. KillOnDrop is deliberately absent:
+    // ChildGuard owns that decision, so closing a naturally finished leader does
+    // not kill descendants through JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
+    command.wrap(JobObject);
 }
 
 #[cfg(not(any(unix, windows)))]
-fn configure_tree(_command: &mut Command) {}
+fn configure_tree(_command: &mut CommandWrap) {}
 
 fn shell_flag(shell: ShellKind) -> &'static str {
     match shell {
@@ -1400,9 +1490,8 @@ mod tests {
             .reserve(ShellKind::Bash, command.clone())
             .expect("a free slot");
         let mut line = command_for(program, ShellKind::Bash, &command, &dir);
-        configure_tree(&mut line);
         let mut child = line.spawn().expect("the command starts");
-        let tree = Tree::new(&child);
+        let tree = Tree::new(&*child);
 
         // The window under test: the job is registered, the group is not attached.
         let job = reservation.commit();
@@ -1416,7 +1505,7 @@ mod tests {
         assert_eq!(job.status(), JobStatus::Stopping);
 
         job.attach_tree(tree);
-        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        let status = tokio::time::timeout(Duration::from_secs(5), wait_leader(&mut *child))
             .await
             .expect("attach must deliver the stop the kill could not")
             .expect("the leader is reaped");

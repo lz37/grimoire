@@ -9,15 +9,15 @@
 //!   server, since several servers may analyse one file — and the two operations other
 //!   code has on them: queue a written version for all of them, and answer an explicit
 //!   `lsp.diagnostics` per server.
-//! * [`server`] is the actor behind one server of one workspace — the handshake, the
-//!   document sync, the publishes it collects, and one end of life for a crash, a
-//!   close and a dropped weaved.
+//! * [`server`] is the session behind one server of one workspace — the handshake,
+//!   the document sync, the publishes it collects, and one end of life for a crash, a
+//!   close and a dropped weaved. Its transport is `async-lsp`; [`frame`] is the one
+//!   limit that transport cannot enforce for itself.
 //! * [`docs`] holds the versions and the published snapshots, and is what a query
 //!   waits on.
 //! * [`format`] resolves the `FormattingOptions` a formatter is handed and applies
 //!   the edits it answers with, in UTF-16 coordinates.
-//! * [`rpc`] is the base protocol on its own, and [`process`] is how a child is
-//!   started so it can always be ended.
+//! * [`process`] is how a child is started so it can always be ended.
 //!
 //! Nothing here executes anything on the dsh host, and nothing is downloaded: a
 //! server that is not installed is reported, never fetched.
@@ -25,9 +25,9 @@
 mod config;
 mod docs;
 mod format;
+mod frame;
 mod manager;
 mod process;
-mod rpc;
 mod server;
 
 #[cfg(test)]

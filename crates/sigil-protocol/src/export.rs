@@ -1,30 +1,50 @@
 //! Deterministic TypeScript declarations generated from these Rust wire types.
 //!
-//! The model below is the one place the TypeScript surface is described; the
-//! tests serialise real Rust values and assert that every generated field is
-//! exactly what the Rust types emit, so the generated module cannot drift from
-//! the wire contract.
+//! The wire types are the only description of the TypeScript surface: every
+//! declaration emitted here is `ts_rs::TS`'s output for a real Rust type,
+//! derived next to that type's `Serialize`. A field cannot be added, renamed or
+//! retyped for TypeScript without changing what the protocol sends, and a wire
+//! type cannot change without changing the generated module.
+//!
+//! What is hand-written here is what is not a type: the constants table, the
+//! `closeReason` helper generated from [`crate::version::close_reason`], the
+//! `Frame` alias, and the one discriminator each frame gets from the direction
+//! enum's internal tagging. Everything else is ordered ts-rs output.
 
-use crate::error::{ErrorCode, REASON_ALREADY_EXISTS, REASON_STALE_VERSION};
+use ts_rs::{Config, TS};
+
+use crate::error::{ErrorCode, ProtocolError, REASON_ALREADY_EXISTS, REASON_STALE_VERSION};
 use crate::frame::{
-    FRAME_TYPE_AUTH, FRAME_TYPE_CANCEL, FRAME_TYPE_CHALLENGE, FRAME_TYPE_EVENT, FRAME_TYPE_HELLO,
-    FRAME_TYPE_REQUEST, FRAME_TYPE_RESPONSE, FRAME_TYPE_WELCOME, REASON_METHOD_UNKNOWN,
+    Auth, Cancel, Challenge, Event, FRAME_TYPE_AUTH, FRAME_TYPE_CANCEL, FRAME_TYPE_CHALLENGE,
+    FRAME_TYPE_EVENT, FRAME_TYPE_HELLO, FRAME_TYPE_REQUEST, FRAME_TYPE_RESPONSE,
+    FRAME_TYPE_WELCOME, Heartbeat, Hello, REASON_METHOD_UNKNOWN, Request, Response, ResponseErrRef,
+    ResponseOkRef, ShellInfo, SigilToWeaved, WeavedToSigil, Welcome,
 };
-use crate::keys::ED25519_PREFIX;
-use crate::node::{NODE_NAME_REGEX, NodeStatus};
+use crate::keys::{ED25519_PREFIX, PrivateKey, PublicKey};
+use crate::node::{NODE_NAME_REGEX, NodeMeta, NodeStatus};
+use crate::nonce::{AuthSignature, Nonce};
 use crate::rpc::{
     DETAIL_EMPTY, DETAIL_IMAGE_TOO_LARGE, DETAIL_IMAGE_TYPE_MISMATCH, DETAIL_NOT_A_REGULAR_FILE,
-    DETAIL_NOT_AN_IMAGE, DETAIL_UNSUPPORTED_IMAGE_TYPE, EntryKind, FormatStatus, IMAGE_CHUNK_BYTES,
-    ImageMediaType, JOB_OUTPUT_CACHE_BYTES, JOB_OUTPUT_DEFAULT_BYTES, JOB_OUTPUT_MAX_BYTES,
-    JOB_OUTPUT_MAX_WAIT_MS, JOB_OUTPUT_MIN_BYTES, JobChannel, JobKillOutcome, JobStatus,
+    DETAIL_NOT_AN_IMAGE, DETAIL_UNSUPPORTED_IMAGE_TYPE, EntryKind, FormatStatus, FsEditParams,
+    FsEditResult, FsImageParams, FsImageResult, FsReadLine, FsReadParams, FsReadResult,
+    FsStatParams, FsStatResult, FsWriteParams, FsWriteResult, IMAGE_CHUNK_BYTES, ImageMediaType,
+    JOB_OUTPUT_CACHE_BYTES, JOB_OUTPUT_DEFAULT_BYTES, JOB_OUTPUT_MAX_BYTES, JOB_OUTPUT_MAX_WAIT_MS,
+    JOB_OUTPUT_MIN_BYTES, JobChannel, JobChunk, JobGetParams, JobInfo, JobKillOutcome,
+    JobKillParams, JobKillResult, JobListResult, JobOutputParams, JobOutputResult, JobStatus,
+    LspDiagnosticsParams, LspDiagnosticsResult, LspFormat, LspServerDiagnostics, LspSync,
     MAX_IMAGE_BYTES, MAX_RETAINED_JOBS, MAX_SEARCH_RESULTS, METHOD_FS_EDIT, METHOD_FS_IMAGE,
     METHOD_FS_READ, METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_JOB_GET, METHOD_JOB_KILL,
     METHOD_JOB_LIST, METHOD_JOB_OUTPUT, METHOD_LSP_DIAGNOSTICS, METHOD_MCP_CALL,
     METHOD_MCP_DESCRIBE, METHOD_MCP_LIST, METHOD_MCP_RESTART, METHOD_MCP_START, METHOD_MCP_STOP,
     METHOD_NODE_PING, METHOD_SEARCH_GLOB, METHOD_SEARCH_GREP, METHOD_SHELL_RUN, METHOD_SHELL_START,
     METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, METHOD_WORKSPACE_RELOAD,
-    METHOD_WORKSPACE_STATUS, REASON_CURSOR_AHEAD, REASON_FILE_CHANGED, REASON_JOB_CAPACITY,
-    REASON_JOB_UNKNOWN, ReadResolution, ShellKind, WorkspaceStatus, WriteOperation,
+    METHOD_WORKSPACE_STATUS, McpCallParams, McpLifecycleResult, McpListResult, McpServerState,
+    McpServerTools, McpServersParams, McpToolParams, Precondition, REASON_CURSOR_AHEAD,
+    REASON_FILE_CHANGED, REASON_JOB_CAPACITY, REASON_JOB_UNKNOWN, ReadResolution, SearchGlobParams,
+    SearchGlobResult, SearchGrepParams, SearchGrepResult, SearchLineMatch, SearchPathMatch,
+    ShellKind, ShellRunParams, ShellRunResult, ShellStartParams, ShellStartResult, WorkspaceInfo,
+    WorkspaceListResult, WorkspaceNameParams, WorkspaceOpenParams, WorkspaceService,
+    WorkspaceStatus, WriteOperation,
 };
 use crate::version::{
     CLOSE_BAD_FRAME, CLOSE_NAME_CONFLICT, CLOSE_OVERLOADED, CLOSE_REPLACED, CLOSE_SHUTDOWN,
@@ -41,1438 +61,218 @@ const GENERATED_HEADER: &str = "\
 // NodeNext-safe: one self-contained ESM module, types plus constants, no relative paths.
 ";
 
-/// A TypeScript type expression.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TsType {
-    String,
-    Number,
-    Boolean,
-    BooleanLiteral(bool),
-    StringLiteral(&'static str),
-    Unknown,
-    Array(Box<TsType>),
-    Map(Box<TsType>),
-    Ref(&'static str),
-    /// `T | null`, for a field the wire sends as JSON `null` rather than omitting.
-    Nullable(Box<TsType>),
+/// One exported constant, rendered as `export const NAME = value`.
+#[derive(Debug, Clone, Copy)]
+struct Constant {
+    name: &'static str,
+    doc: Option<&'static str>,
+    value: ConstantValue,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TsField {
-    pub name: &'static str,
-    pub doc: Option<&'static str>,
-    pub ty: TsType,
-    pub optional: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TsObject {
-    pub name: &'static str,
-    pub doc: Option<&'static str>,
-    pub fields: Vec<TsField>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TsAlias {
-    pub name: &'static str,
-    pub doc: Option<&'static str>,
-    pub ty: TsType,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum UnionMember {
-    /// Reference to another generated type.
-    Type(&'static str),
-    /// String literal member.
-    Literal(&'static str),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TsUnion {
-    pub name: &'static str,
-    pub doc: Option<&'static str>,
-    pub members: Vec<UnionMember>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TsConstant {
+#[derive(Debug, Clone, Copy)]
+enum ConstantValue {
     Text(&'static str),
     Number(u64),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TsConst {
-    pub name: &'static str,
-    pub doc: Option<&'static str>,
-    pub value: TsConstant,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Model {
-    pub constants: Vec<TsConst>,
-    pub aliases: Vec<TsAlias>,
-    pub objects: Vec<TsObject>,
-    pub unions: Vec<TsUnion>,
-}
-
-fn required(name: &'static str, ty: TsType) -> TsField {
-    TsField {
+const fn text(name: &'static str, value: &'static str) -> Constant {
+    Constant {
         name,
         doc: None,
-        ty,
-        optional: false,
+        value: ConstantValue::Text(value),
     }
 }
 
-fn optional(name: &'static str, ty: TsType) -> TsField {
-    TsField {
+const fn number(name: &'static str, value: u64) -> Constant {
+    Constant {
         name,
         doc: None,
-        ty,
-        optional: true,
+        value: ConstantValue::Number(value),
     }
 }
 
-fn documented(mut field: TsField, doc: &'static str) -> TsField {
-    field.doc = Some(doc);
-    field
+const fn documented(mut constant: Constant, doc: &'static str) -> Constant {
+    constant.doc = Some(doc);
+    constant
 }
 
-fn text_constant(name: &'static str, value: &'static str) -> TsConst {
-    TsConst {
-        name,
-        doc: None,
-        value: TsConstant::Text(value),
-    }
-}
+/// The exported constants. Order is the emitted order and must stay stable.
+const CONSTANTS: &[Constant] = &[
+    text("PROTOCOL_VERSION", PROTOCOL_VERSION),
+    text("SIGIL_WS_PATH", SIGIL_WS_PATH),
+    documented(
+        number("HEARTBEAT_PING_INTERVAL_MS", HEARTBEAT_PING_INTERVAL_MS),
+        "Milliseconds between sigil WebSocket pings.",
+    ),
+    documented(
+        number("HEARTBEAT_PONG_TIMEOUT_MS", HEARTBEAT_PONG_TIMEOUT_MS),
+        "Milliseconds without a pong before the link is considered dead.",
+    ),
+    documented(
+        number("MAX_FRAME_BYTES", MAX_FRAME_BYTES as u64),
+        "Largest JSON text message accepted on the sigil WebSocket link.",
+    ),
+    number("CLOSE_UNAUTHORIZED", CLOSE_UNAUTHORIZED as u64),
+    number("CLOSE_VERSION_MISMATCH", CLOSE_VERSION_MISMATCH as u64),
+    number("CLOSE_REPLACED", CLOSE_REPLACED as u64),
+    number("CLOSE_OVERLOADED", CLOSE_OVERLOADED as u64),
+    number("CLOSE_SHUTDOWN", CLOSE_SHUTDOWN as u64),
+    number("CLOSE_BAD_FRAME", CLOSE_BAD_FRAME as u64),
+    number("CLOSE_NAME_CONFLICT", CLOSE_NAME_CONFLICT as u64),
+    text("METHOD_NODE_PING", METHOD_NODE_PING),
+    text("METHOD_FS_STAT", METHOD_FS_STAT),
+    text("METHOD_FS_READ", METHOD_FS_READ),
+    text("METHOD_FS_WRITE", METHOD_FS_WRITE),
+    text("METHOD_FS_EDIT", METHOD_FS_EDIT),
+    text("METHOD_SHELL_RUN", METHOD_SHELL_RUN),
+    text("METHOD_SHELL_START", METHOD_SHELL_START),
+    text("METHOD_JOB_LIST", METHOD_JOB_LIST),
+    text("METHOD_JOB_GET", METHOD_JOB_GET),
+    text("METHOD_JOB_OUTPUT", METHOD_JOB_OUTPUT),
+    text("METHOD_JOB_KILL", METHOD_JOB_KILL),
+    text("METHOD_FS_IMAGE", METHOD_FS_IMAGE),
+    text("METHOD_WORKSPACE_OPEN", METHOD_WORKSPACE_OPEN),
+    text("METHOD_WORKSPACE_CLOSE", METHOD_WORKSPACE_CLOSE),
+    text("METHOD_WORKSPACE_RELOAD", METHOD_WORKSPACE_RELOAD),
+    text("METHOD_WORKSPACE_STATUS", METHOD_WORKSPACE_STATUS),
+    text("METHOD_WORKSPACE_LIST", METHOD_WORKSPACE_LIST),
+    text("METHOD_SEARCH_GLOB", METHOD_SEARCH_GLOB),
+    text("METHOD_SEARCH_GREP", METHOD_SEARCH_GREP),
+    text("METHOD_LSP_DIAGNOSTICS", METHOD_LSP_DIAGNOSTICS),
+    text("METHOD_MCP_START", METHOD_MCP_START),
+    text("METHOD_MCP_STOP", METHOD_MCP_STOP),
+    text("METHOD_MCP_RESTART", METHOD_MCP_RESTART),
+    text("METHOD_MCP_LIST", METHOD_MCP_LIST),
+    text("METHOD_MCP_DESCRIBE", METHOD_MCP_DESCRIBE),
+    text("METHOD_MCP_CALL", METHOD_MCP_CALL),
+    documented(
+        number("MAX_SEARCH_RESULTS", MAX_SEARCH_RESULTS),
+        "Most results one `search.*` call may return.",
+    ),
+    documented(
+        number("MAX_RETAINED_JOBS", MAX_RETAINED_JOBS),
+        "Most jobs one node retains; the oldest settled one is evicted.",
+    ),
+    documented(
+        number("JOB_OUTPUT_CACHE_BYTES", JOB_OUTPUT_CACHE_BYTES),
+        "Bytes of both pipes one job retains before dropping the oldest.",
+    ),
+    documented(
+        number("JOB_OUTPUT_MIN_BYTES", JOB_OUTPUT_MIN_BYTES),
+        "Smallest `limit_bytes` a `job.output` call may ask for.",
+    ),
+    documented(
+        number("JOB_OUTPUT_DEFAULT_BYTES", JOB_OUTPUT_DEFAULT_BYTES),
+        "`limit_bytes` a `job.output` call gets when it asks for none.",
+    ),
+    documented(
+        number("JOB_OUTPUT_MAX_BYTES", JOB_OUTPUT_MAX_BYTES),
+        "Largest `limit_bytes` a `job.output` call may ask for.",
+    ),
+    documented(
+        number("JOB_OUTPUT_MAX_WAIT_MS", JOB_OUTPUT_MAX_WAIT_MS),
+        "Longest `wait_ms` a `job.output` call may ask for.",
+    ),
+    documented(
+        number("MAX_IMAGE_BYTES", MAX_IMAGE_BYTES),
+        "Largest image `fs.image` will read.",
+    ),
+    documented(
+        number("IMAGE_CHUNK_BYTES", IMAGE_CHUNK_BYTES),
+        "Raw bytes per `fs.image` event, each base64-encoded on its own.",
+    ),
+    text("REASON_METHOD_UNKNOWN", REASON_METHOD_UNKNOWN),
+    text("REASON_ALREADY_EXISTS", REASON_ALREADY_EXISTS),
+    text("REASON_STALE_VERSION", REASON_STALE_VERSION),
+    text("DETAIL_NOT_A_REGULAR_FILE", DETAIL_NOT_A_REGULAR_FILE),
+    text("DETAIL_EMPTY", DETAIL_EMPTY),
+    text(
+        "DETAIL_UNSUPPORTED_IMAGE_TYPE",
+        DETAIL_UNSUPPORTED_IMAGE_TYPE,
+    ),
+    text("DETAIL_NOT_AN_IMAGE", DETAIL_NOT_AN_IMAGE),
+    text("DETAIL_IMAGE_TYPE_MISMATCH", DETAIL_IMAGE_TYPE_MISMATCH),
+    text("DETAIL_IMAGE_TOO_LARGE", DETAIL_IMAGE_TOO_LARGE),
+    text("REASON_FILE_CHANGED", REASON_FILE_CHANGED),
+    text("REASON_JOB_UNKNOWN", REASON_JOB_UNKNOWN),
+    text("REASON_JOB_CAPACITY", REASON_JOB_CAPACITY),
+    text("REASON_CURSOR_AHEAD", REASON_CURSOR_AHEAD),
+    text("ED25519_PREFIX", ED25519_PREFIX),
+    text("NODE_NAME_REGEX", NODE_NAME_REGEX),
+];
 
-fn close_constant(name: &'static str, value: u16) -> TsConst {
-    TsConst {
-        name,
-        doc: None,
-        value: TsConstant::Number(u64::from(value)),
-    }
-}
-
-fn string_array() -> TsType {
-    TsType::Array(Box::new(TsType::String))
-}
-
-fn shells_map() -> TsType {
-    TsType::Map(Box::new(TsType::Ref("ShellInfo")))
-}
-
-/// The generated surface. Order is the emitted order and must stay stable.
-pub fn model() -> Model {
-    Model {
-        constants: vec![
-            text_constant("PROTOCOL_VERSION", PROTOCOL_VERSION),
-            text_constant("SIGIL_WS_PATH", SIGIL_WS_PATH),
-            TsConst {
-                name: "HEARTBEAT_PING_INTERVAL_MS",
-                doc: Some("Milliseconds between sigil WebSocket pings."),
-                value: TsConstant::Number(HEARTBEAT_PING_INTERVAL_MS),
-            },
-            TsConst {
-                name: "HEARTBEAT_PONG_TIMEOUT_MS",
-                doc: Some("Milliseconds without a pong before the link is considered dead."),
-                value: TsConstant::Number(HEARTBEAT_PONG_TIMEOUT_MS),
-            },
-            TsConst {
-                name: "MAX_FRAME_BYTES",
-                doc: Some("Largest JSON text message accepted on the sigil WebSocket link."),
-                value: TsConstant::Number(MAX_FRAME_BYTES as u64),
-            },
-            close_constant("CLOSE_UNAUTHORIZED", CLOSE_UNAUTHORIZED),
-            close_constant("CLOSE_VERSION_MISMATCH", CLOSE_VERSION_MISMATCH),
-            close_constant("CLOSE_REPLACED", CLOSE_REPLACED),
-            close_constant("CLOSE_OVERLOADED", CLOSE_OVERLOADED),
-            close_constant("CLOSE_SHUTDOWN", CLOSE_SHUTDOWN),
-            close_constant("CLOSE_BAD_FRAME", CLOSE_BAD_FRAME),
-            close_constant("CLOSE_NAME_CONFLICT", CLOSE_NAME_CONFLICT),
-            text_constant("METHOD_NODE_PING", METHOD_NODE_PING),
-            text_constant("METHOD_FS_STAT", METHOD_FS_STAT),
-            text_constant("METHOD_FS_READ", METHOD_FS_READ),
-            text_constant("METHOD_FS_WRITE", METHOD_FS_WRITE),
-            text_constant("METHOD_FS_EDIT", METHOD_FS_EDIT),
-            text_constant("METHOD_SHELL_RUN", METHOD_SHELL_RUN),
-            text_constant("METHOD_SHELL_START", METHOD_SHELL_START),
-            text_constant("METHOD_JOB_LIST", METHOD_JOB_LIST),
-            text_constant("METHOD_JOB_GET", METHOD_JOB_GET),
-            text_constant("METHOD_JOB_OUTPUT", METHOD_JOB_OUTPUT),
-            text_constant("METHOD_JOB_KILL", METHOD_JOB_KILL),
-            text_constant("METHOD_FS_IMAGE", METHOD_FS_IMAGE),
-            text_constant("METHOD_WORKSPACE_OPEN", METHOD_WORKSPACE_OPEN),
-            text_constant("METHOD_WORKSPACE_CLOSE", METHOD_WORKSPACE_CLOSE),
-            text_constant("METHOD_WORKSPACE_RELOAD", METHOD_WORKSPACE_RELOAD),
-            text_constant("METHOD_WORKSPACE_STATUS", METHOD_WORKSPACE_STATUS),
-            text_constant("METHOD_WORKSPACE_LIST", METHOD_WORKSPACE_LIST),
-            text_constant("METHOD_SEARCH_GLOB", METHOD_SEARCH_GLOB),
-            text_constant("METHOD_SEARCH_GREP", METHOD_SEARCH_GREP),
-            text_constant("METHOD_LSP_DIAGNOSTICS", METHOD_LSP_DIAGNOSTICS),
-            text_constant("METHOD_MCP_START", METHOD_MCP_START),
-            text_constant("METHOD_MCP_STOP", METHOD_MCP_STOP),
-            text_constant("METHOD_MCP_RESTART", METHOD_MCP_RESTART),
-            text_constant("METHOD_MCP_LIST", METHOD_MCP_LIST),
-            text_constant("METHOD_MCP_DESCRIBE", METHOD_MCP_DESCRIBE),
-            text_constant("METHOD_MCP_CALL", METHOD_MCP_CALL),
-            TsConst {
-                name: "MAX_SEARCH_RESULTS",
-                doc: Some("Most results one `search.*` call may return."),
-                value: TsConstant::Number(MAX_SEARCH_RESULTS),
-            },
-            TsConst {
-                name: "MAX_RETAINED_JOBS",
-                doc: Some("Most jobs one node retains; the oldest settled one is evicted."),
-                value: TsConstant::Number(MAX_RETAINED_JOBS),
-            },
-            TsConst {
-                name: "JOB_OUTPUT_CACHE_BYTES",
-                doc: Some("Bytes of both pipes one job retains before dropping the oldest."),
-                value: TsConstant::Number(JOB_OUTPUT_CACHE_BYTES),
-            },
-            TsConst {
-                name: "JOB_OUTPUT_MIN_BYTES",
-                doc: Some("Smallest `limit_bytes` a `job.output` call may ask for."),
-                value: TsConstant::Number(JOB_OUTPUT_MIN_BYTES),
-            },
-            TsConst {
-                name: "JOB_OUTPUT_DEFAULT_BYTES",
-                doc: Some("`limit_bytes` a `job.output` call gets when it asks for none."),
-                value: TsConstant::Number(JOB_OUTPUT_DEFAULT_BYTES),
-            },
-            TsConst {
-                name: "JOB_OUTPUT_MAX_BYTES",
-                doc: Some("Largest `limit_bytes` a `job.output` call may ask for."),
-                value: TsConstant::Number(JOB_OUTPUT_MAX_BYTES),
-            },
-            TsConst {
-                name: "JOB_OUTPUT_MAX_WAIT_MS",
-                doc: Some("Longest `wait_ms` a `job.output` call may ask for."),
-                value: TsConstant::Number(JOB_OUTPUT_MAX_WAIT_MS),
-            },
-            TsConst {
-                name: "MAX_IMAGE_BYTES",
-                doc: Some("Largest image `fs.image` will read."),
-                value: TsConstant::Number(MAX_IMAGE_BYTES),
-            },
-            TsConst {
-                name: "IMAGE_CHUNK_BYTES",
-                doc: Some("Raw bytes per `fs.image` event, each base64-encoded on its own."),
-                value: TsConstant::Number(IMAGE_CHUNK_BYTES),
-            },
-            text_constant("REASON_METHOD_UNKNOWN", REASON_METHOD_UNKNOWN),
-            text_constant("REASON_ALREADY_EXISTS", REASON_ALREADY_EXISTS),
-            text_constant("REASON_STALE_VERSION", REASON_STALE_VERSION),
-            text_constant("DETAIL_NOT_A_REGULAR_FILE", DETAIL_NOT_A_REGULAR_FILE),
-            text_constant("DETAIL_EMPTY", DETAIL_EMPTY),
-            text_constant(
-                "DETAIL_UNSUPPORTED_IMAGE_TYPE",
-                DETAIL_UNSUPPORTED_IMAGE_TYPE,
-            ),
-            text_constant("DETAIL_NOT_AN_IMAGE", DETAIL_NOT_AN_IMAGE),
-            text_constant("DETAIL_IMAGE_TYPE_MISMATCH", DETAIL_IMAGE_TYPE_MISMATCH),
-            text_constant("DETAIL_IMAGE_TOO_LARGE", DETAIL_IMAGE_TOO_LARGE),
-            text_constant("REASON_FILE_CHANGED", REASON_FILE_CHANGED),
-            text_constant("REASON_JOB_UNKNOWN", REASON_JOB_UNKNOWN),
-            text_constant("REASON_JOB_CAPACITY", REASON_JOB_CAPACITY),
-            text_constant("REASON_CURSOR_AHEAD", REASON_CURSOR_AHEAD),
-            text_constant("ED25519_PREFIX", ED25519_PREFIX),
-            text_constant("NODE_NAME_REGEX", NODE_NAME_REGEX),
-        ],
-        aliases: vec![
-            TsAlias {
-                name: "PublicKey",
-                doc: Some("`ed25519:` followed by 64 lowercase hex characters (32 raw bytes)."),
-                ty: TsType::String,
-            },
-            TsAlias {
-                name: "PrivateKey",
-                doc: Some("`ed25519:` followed by 64 lowercase hex characters. Config only."),
-                ty: TsType::String,
-            },
-            TsAlias {
-                name: "Nonce",
-                doc: Some("Standard padded base64 of 32 raw random bytes."),
-                ty: TsType::String,
-            },
-            TsAlias {
-                name: "AuthSignature",
-                doc: Some("Standard padded base64 of 64 raw Ed25519 signature bytes."),
-                ty: TsType::String,
-            },
-        ],
-        objects: vec![
-            TsObject {
-                name: "ShellInfo",
-                doc: Some("A shell known to the node."),
-                fields: vec![
-                    required("available", TsType::Boolean),
-                    optional("path", TsType::String),
-                ],
-            },
-            TsObject {
-                name: "Heartbeat",
-                doc: Some("Heartbeat budget advertised in `welcome`, in milliseconds."),
-                fields: vec![
-                    required("ping_interval_ms", TsType::Number),
-                    required("pong_timeout_ms", TsType::Number),
-                ],
-            },
-            TsObject {
-                name: "Hello",
-                doc: Some("First frame from weaved: machine identity and advertised surface."),
-                fields: vec![
-                    documented(
-                        required("type", TsType::StringLiteral(FRAME_TYPE_HELLO)),
-                        "Frame discriminator.",
-                    ),
-                    required("protocol_version", TsType::String),
-                    required("node_id", TsType::String),
-                    required("name", TsType::String),
-                    required("pubkey", TsType::Ref("PublicKey")),
-                    required("os", TsType::String),
-                    required("arch", TsType::String),
-                    required("shells", shells_map()),
-                    required("capabilities", string_array()),
-                ],
-            },
-            TsObject {
-                name: "Challenge",
-                doc: Some("Fresh nonce sigil asks the node to sign."),
-                fields: vec![
-                    required("type", TsType::StringLiteral(FRAME_TYPE_CHALLENGE)),
-                    required("nonce", TsType::Ref("Nonce")),
-                ],
-            },
-            TsObject {
-                name: "Auth",
-                doc: Some("Proof of private-key possession."),
-                fields: vec![
-                    required("type", TsType::StringLiteral(FRAME_TYPE_AUTH)),
-                    required("signature", TsType::Ref("AuthSignature")),
-                ],
-            },
-            TsObject {
-                name: "Welcome",
-                doc: Some("Acceptance frame; the connection is authenticated afterwards."),
-                fields: vec![
-                    required("type", TsType::StringLiteral(FRAME_TYPE_WELCOME)),
-                    required("node_id", TsType::String),
-                    required("protocol_version", TsType::String),
-                    required("heartbeat", TsType::Ref("Heartbeat")),
-                ],
-            },
-            TsObject {
-                name: "Request",
-                doc: Some("One call from sigil. `deadline_ms` is relative to receipt."),
-                fields: vec![
-                    required("type", TsType::StringLiteral(FRAME_TYPE_REQUEST)),
-                    required("id", TsType::String),
-                    required("method", TsType::String),
-                    documented(required("params", TsType::Unknown), "Method parameters."),
-                    optional("agent", TsType::String),
-                    optional("session", TsType::String),
-                    required("deadline_ms", TsType::Number),
-                ],
-            },
-            TsObject {
-                name: "Event",
-                doc: Some(
-                    "One streaming fragment of a request. `seq` increases within one stream.",
-                ),
-                fields: vec![
-                    required("type", TsType::StringLiteral(FRAME_TYPE_EVENT)),
-                    required("id", TsType::String),
-                    required("stream", TsType::String),
-                    required("seq", TsType::Number),
-                    required("data", TsType::String),
-                    documented(
-                        optional("lost", TsType::Boolean),
-                        "Set when the node dropped or could not decode part of the stream.",
-                    ),
-                ],
-            },
-            TsObject {
-                name: "Cancel",
-                doc: Some("Sigil withdrawing a request. Repeats are not an error."),
-                fields: vec![
-                    required("type", TsType::StringLiteral(FRAME_TYPE_CANCEL)),
-                    required("id", TsType::String),
-                    required("reason", TsType::String),
-                ],
-            },
-            TsObject {
-                name: "ResponseOk",
-                doc: Some("Successful terminal answer to one request."),
-                fields: vec![
-                    required("type", TsType::StringLiteral(FRAME_TYPE_RESPONSE)),
-                    required("id", TsType::String),
-                    required("ok", TsType::BooleanLiteral(true)),
-                    required("result", TsType::Unknown),
-                ],
-            },
-            TsObject {
-                name: "ResponseErr",
-                doc: Some("Failed terminal answer to one request."),
-                fields: vec![
-                    required("type", TsType::StringLiteral(FRAME_TYPE_RESPONSE)),
-                    required("id", TsType::String),
-                    required("ok", TsType::BooleanLiteral(false)),
-                    required("error", TsType::Ref("ProtocolError")),
-                ],
-            },
-            TsObject {
-                name: "ProtocolError",
-                doc: Some("Structured error body. `code` is stable; `message` must not be parsed."),
-                fields: vec![
-                    required("code", TsType::Ref("ErrorCode")),
-                    required("message", TsType::String),
-                    optional("data", TsType::Unknown),
-                ],
-            },
-            TsObject {
-                name: "NodeMeta",
-                doc: Some("What the sigil registry retains per node. `last_seen` is ISO 8601."),
-                fields: vec![
-                    required("node_id", TsType::String),
-                    required("name", TsType::String),
-                    required("os", TsType::String),
-                    required("arch", TsType::String),
-                    required("status", TsType::Ref("NodeStatus")),
-                    required("capabilities", string_array()),
-                    required("shells", shells_map()),
-                    required("last_seen", TsType::String),
-                ],
-            },
-            TsObject {
-                name: "FsStatParams",
-                doc: Some("`fs.stat` parameters."),
-                fields: vec![
-                    documented(
-                        required("path", TsType::String),
-                        "Absolute path, or workspace-relative when `workspace` is set.",
-                    ),
-                    documented(
-                        optional("workspace", TsType::String),
-                        "Workspace name `path` is relative to; absent keeps `path` absolute.",
-                    ),
-                ],
-            },
-            TsObject {
-                name: "FsStatResult",
-                doc: Some("`fs.stat` result."),
-                fields: vec![
-                    documented(
-                        required("path", TsType::String),
-                        "Canonical target-native absolute path, as the node resolved it.",
-                    ),
-                    required("kind", TsType::Ref("EntryKind")),
-                    documented(
-                        required("size", TsType::Number),
-                        "Size in bytes; 0 for a directory.",
-                    ),
-                    documented(
-                        required("version", TsType::String),
-                        "Opaque observation token for preconditions, not a timestamp.",
-                    ),
-                    optional("mtime_ms", TsType::Number),
-                    documented(
-                        optional("workspace", TsType::String),
-                        "Workspace the node associated with this path, when any.",
-                    ),
-                ],
-            },
-            TsObject {
-                name: "FsReadParams",
-                doc: Some("`fs.read` parameters."),
-                fields: vec![
-                    required("path", TsType::String),
-                    documented(
-                        optional("selectorFallback", TsType::String),
-                        "Raw `:...` path suffix; tried only when the literal path is absent.",
-                    ),
-                    documented(required("offset", TsType::Number), "1-based first line."),
-                    documented(required("limit", TsType::Number), "Positive line count."),
-                    documented(
-                        optional("workspace", TsType::String),
-                        "Workspace name `path` is relative to; absent keeps `path` absolute.",
-                    ),
-                ],
-            },
-            TsObject {
-                name: "FsReadLine",
-                doc: Some("One numbered line of a file."),
-                fields: vec![
-                    documented(required("number", TsType::Number), "1-based line number."),
-                    documented(
-                        required("text", TsType::String),
-                        "Line text without its terminator.",
-                    ),
-                ],
-            },
-            TsObject {
-                name: "FsReadResult",
-                doc: Some("`fs.read` result."),
-                fields: vec![
-                    required("path", TsType::String),
-                    documented(
-                        required("offset", TsType::Number),
-                        "1-based number of the first line.",
-                    ),
-                    required("lines", TsType::Array(Box::new(TsType::Ref("FsReadLine")))),
-                    documented(
-                        required("totalLines", TsType::Number),
-                        "Lines in the file, not the number returned.",
-                    ),
-                    required("version", TsType::String),
-                    required("resolved_as", TsType::Ref("ReadResolution")),
-                    documented(
-                        optional("workspace", TsType::String),
-                        "Workspace the node associated with this path, when any.",
-                    ),
-                ],
-            },
-            TsObject {
-                name: "PreconditionAbsent",
-                doc: Some("The path must not exist yet."),
-                fields: vec![required("kind", TsType::StringLiteral("absent"))],
-            },
-            TsObject {
-                name: "PreconditionVersion",
-                doc: Some("The path must still be at exactly this version."),
-                fields: vec![
-                    required("kind", TsType::StringLiteral("version")),
-                    required("version", TsType::String),
-                ],
-            },
-            TsObject {
-                name: "FsWriteParams",
-                doc: Some("`fs.write` parameters. The whole file is replaced."),
-                fields: vec![
-                    required("path", TsType::String),
-                    documented(
-                        required("content", TsType::String),
-                        "Whole new file contents.",
-                    ),
-                    optional("precondition", TsType::Ref("Precondition")),
-                    documented(
-                        optional("workspace", TsType::String),
-                        "Workspace name `path` is relative to; absent keeps `path` absolute.",
-                    ),
-                    documented(
-                        optional("format", TsType::Boolean),
-                        "Ask the workspace formatter to format the new bytes; absent means never.",
-                    ),
-                ],
-            },
-            TsObject {
-                name: "LspSync",
-                doc: Some("One server a written or edited version was queued for."),
-                fields: vec![
-                    documented(
-                        required("server", TsType::String),
-                        "Language server the version was queued for.",
-                    ),
-                    documented(
-                        required("version", TsType::Number),
-                        "Document version the server will see.",
-                    ),
-                ],
-            },
-            TsObject {
-                name: "LspFormat",
-                doc: Some("One formatting pass a write or edit performed."),
-                fields: vec![
-                    documented(
-                        required("server", TsType::String),
-                        "Language server that performed or failed the pass.",
-                    ),
-                    required("status", TsType::Ref("FormatStatus")),
-                    documented(
-                        optional("error", TsType::Ref("ProtocolError")),
-                        "Why the pass failed; set only for a failed status.",
-                    ),
-                ],
-            },
-            TsObject {
-                name: "FsWriteResult",
-                doc: Some("`fs.write` result."),
-                fields: vec![
-                    required("path", TsType::String),
-                    required("operation", TsType::Ref("WriteOperation")),
-                    documented(
-                        required("version", TsType::String),
-                        "Version after the write, for the next precondition.",
-                    ),
-                    documented(
-                        required("before", TsType::Nullable(Box::new(TsType::String))),
-                        "Previous contents; null when the write created the file.",
-                    ),
-                    documented(
-                        required("after", TsType::String),
-                        "Final contents, including the formatter's result.",
-                    ),
-                    documented(
-                        optional("workspace", TsType::String),
-                        "Workspace the node associated with this path, when any.",
-                    ),
-                    documented(
-                        optional("lsp", TsType::Array(Box::new(TsType::Ref("LspSync")))),
-                        "Receipts for the language servers this new version is queued for.",
-                    ),
-                    documented(
-                        optional("format", TsType::Ref("LspFormat")),
-                        "The formatting pass this write asked for, when a server could perform one.",
-                    ),
-                ],
-            },
-            TsObject {
-                name: "FsEditParams",
-                doc: Some("`fs.edit` parameters. The whole file is read, edited and written back."),
-                fields: vec![
-                    required("path", TsType::String),
-                    required("old_string", TsType::String),
-                    required("new_string", TsType::String),
-                    required("replace_all", TsType::Boolean),
-                    optional("precondition", TsType::Ref("Precondition")),
-                    documented(
-                        optional("workspace", TsType::String),
-                        "Workspace name `path` is relative to; absent keeps `path` absolute.",
-                    ),
-                    documented(
-                        optional("format", TsType::Boolean),
-                        "Ask the workspace formatter to format the edited file; absent means never.",
-                    ),
-                ],
-            },
-            TsObject {
-                name: "FsEditResult",
-                doc: Some("`fs.edit` result."),
-                fields: vec![
-                    required("path", TsType::String),
-                    required("version", TsType::String),
-                    documented(
-                        required("replacements", TsType::Number),
-                        "How many occurrences were replaced.",
-                    ),
-                    documented(
-                        required("before", TsType::String),
-                        "Whole file before the edit.",
-                    ),
-                    documented(
-                        required("after", TsType::String),
-                        "Final contents, including the formatter's result.",
-                    ),
-                    documented(
-                        optional("workspace", TsType::String),
-                        "Workspace the node associated with this path, when any.",
-                    ),
-                    documented(
-                        optional("lsp", TsType::Array(Box::new(TsType::Ref("LspSync")))),
-                        "Receipts for the language servers this new version is queued for.",
-                    ),
-                    documented(
-                        optional("format", TsType::Ref("LspFormat")),
-                        "The formatting pass this edit asked for, when a server could perform one.",
-                    ),
-                ],
-            },
-            TsObject {
-                name: "ShellRunParams",
-                doc: Some(
-                    "`shell.run` parameters. `workdir` is a required target-native directory.",
-                ),
-                fields: vec![
-                    documented(
-                        required("shell", TsType::Ref("ShellKind")),
-                        "Shell to run; the node must advertise it in `hello.shells`.",
-                    ),
-                    required("command", TsType::String),
-                    documented(
-                        required("workdir", TsType::String),
-                        "Required target-native working directory.",
-                    ),
-                    documented(
-                        required("timeout_ms", TsType::Number),
-                        "Budget for the command itself, in milliseconds.",
-                    ),
-                    documented(
-                        optional("workspace", TsType::String),
-                        "Workspace name `workdir` is relative to; absent keeps it absolute.",
-                    ),
-                ],
-            },
-            TsObject {
-                name: "ShellRunResult",
-                doc: Some("`shell.run` result."),
-                fields: vec![
-                    documented(
-                        required("exit_code", TsType::Nullable(Box::new(TsType::Number))),
-                        "Null when a signal ended the process; `signal` then names it.",
-                    ),
-                    optional("signal", TsType::String),
-                    required("stdout", TsType::String),
-                    required("stderr", TsType::String),
-                    documented(
-                        required("stdout_lost", TsType::Boolean),
-                        "Set when the node dropped buffered stdout.",
-                    ),
-                    required("stderr_lost", TsType::Boolean),
-                ],
-            },
-            TsObject {
-                name: "ShellStartParams",
-                doc: Some(
-                    "`shell.start` parameters. The command runs as a job, with no command budget.",
-                ),
-                fields: vec![
-                    documented(
-                        required("shell", TsType::Ref("ShellKind")),
-                        "Shell to run; the node must advertise it in `hello.shells`.",
-                    ),
-                    required("command", TsType::String),
-                    documented(
-                        required("workdir", TsType::String),
-                        "Target-native working directory, or workspace-relative when `workspace` is set.",
-                    ),
-                    documented(
-                        optional("workspace", TsType::String),
-                        "Workspace name `workdir` is relative to; absent keeps it absolute.",
-                    ),
-                ],
-            },
-            TsObject {
-                name: "ShellStartResult",
-                doc: Some("`shell.start` result: the job that owns the command."),
-                fields: vec![
-                    documented(
-                        required("job_id", TsType::String),
-                        "`<shell>-` followed by 16 lowercase hex characters.",
-                    ),
-                    documented(
-                        required("workdir", TsType::String),
-                        "Canonical target-native absolute working directory.",
-                    ),
-                ],
-            },
-            TsObject {
-                name: "JobInfo",
-                doc: Some("One background job as the node reports it."),
-                fields: vec![
-                    required("id", TsType::String),
-                    documented(
-                        required("kind", TsType::Ref("ShellKind")),
-                        "Shell that runs the command.",
-                    ),
-                    documented(
-                        required("label", TsType::String),
-                        "Command text as the caller gave it; not rewritten.",
-                    ),
-                    required("status", TsType::Ref("JobStatus")),
-                    documented(
-                        optional("detail", TsType::String),
-                        "Human-readable account of a failed or killed job; never parsed.",
-                    ),
-                    documented(
-                        required("started_at", TsType::Number),
-                        "Unix epoch milliseconds when the job was admitted.",
-                    ),
-                    documented(
-                        optional("finished_at", TsType::Number),
-                        "Unix epoch milliseconds when the job settled.",
-                    ),
-                ],
-            },
-            TsObject {
-                name: "JobListResult",
-                doc: Some("`job.list` result, oldest admission first."),
-                fields: vec![required(
-                    "jobs",
-                    TsType::Array(Box::new(TsType::Ref("JobInfo"))),
-                )],
-            },
-            TsObject {
-                name: "JobGetParams",
-                doc: Some("`job.get` parameters."),
-                fields: vec![required("job_id", TsType::String)],
-            },
-            TsObject {
-                name: "JobOutputParams",
-                doc: Some("`job.output` parameters: a cursor, a byte budget and an optional wait."),
-                fields: vec![
-                    required("job_id", TsType::String),
-                    documented(
-                        optional("from_seq", TsType::Number),
-                        "Cursor the previous answer returned; absent means 0.",
-                    ),
-                    documented(
-                        optional("limit_bytes", TsType::Number),
-                        "Most text bytes to return; 16 KiB..256 KiB, default 64 KiB.",
-                    ),
-                    documented(
-                        optional("wait_ms", TsType::Number),
-                        "Wait for the terminal state; at most 600000 ms, never kills the job.",
-                    ),
-                ],
-            },
-            TsObject {
-                name: "JobChunk",
-                doc: Some("One retained chunk of a job's output."),
-                fields: vec![
-                    documented(
-                        required("seq", TsType::Number),
-                        "One sequence over both pipes, in the order the node read them.",
-                    ),
-                    required("channel", TsType::Ref("JobChannel")),
-                    required("text", TsType::String),
-                ],
-            },
-            TsObject {
-                name: "JobOutputResult",
-                doc: Some("`job.output` result."),
-                fields: vec![
-                    documented(
-                        required("job", TsType::Ref("JobInfo")),
-                        "Lifecycle state the chunks were read under.",
-                    ),
-                    required("chunks", TsType::Array(Box::new(TsType::Ref("JobChunk")))),
-                    documented(
-                        required("next_seq", TsType::Number),
-                        "Cursor to pass as `from_seq` next time.",
-                    ),
-                    documented(
-                        required("lossy", TsType::Boolean),
-                        "Set when dropped chunks, a stale cursor or bad bytes lost output.",
-                    ),
-                ],
-            },
-            TsObject {
-                name: "JobKillParams",
-                doc: Some("`job.kill` parameters."),
-                fields: vec![
-                    required("job_id", TsType::String),
-                    documented(
-                        optional("reason", TsType::String),
-                        "Audit text for the kill; the group is stopped either way.",
-                    ),
-                ],
-            },
-            TsObject {
-                name: "JobKillResult",
-                doc: Some("`job.kill` result: what this call did, and the state afterwards."),
-                fields: vec![
-                    required("outcome", TsType::Ref("JobKillOutcome")),
-                    required("job", TsType::Ref("JobInfo")),
-                ],
-            },
-            TsObject {
-                name: "FsImageParams",
-                doc: Some("`fs.image` parameters."),
-                fields: vec![
-                    documented(
-                        required("path", TsType::String),
-                        "Absolute path, or workspace-relative when `workspace` is set.",
-                    ),
-                    documented(
-                        optional("workspace", TsType::String),
-                        "Workspace name `path` is relative to; absent keeps `path` absolute.",
-                    ),
-                ],
-            },
-            TsObject {
-                name: "FsImageResult",
-                doc: Some("`fs.image` result, sent after exactly `chunks` `image` events."),
-                fields: vec![
-                    documented(
-                        required("path", TsType::String),
-                        "Canonical target-native absolute path.",
-                    ),
-                    required("media_type", TsType::Ref("ImageMediaType")),
-                    documented(required("bytes", TsType::Number), "Image size in bytes."),
-                    documented(
-                        required("chunks", TsType::Number),
-                        "Number of `image` events that carried the bytes.",
-                    ),
-                    documented(
-                        required("version", TsType::String),
-                        "Opaque observation token for the bytes that were streamed.",
-                    ),
-                    documented(
-                        optional("workspace", TsType::String),
-                        "Workspace the node associated with this path, when any.",
-                    ),
-                ],
-            },
-            TsObject {
-                name: "WorkspaceService",
-                doc: Some("One LSP or MCP server a workspace manages."),
-                fields: vec![
-                    required("server", TsType::String),
-                    required("status", TsType::Ref("WorkspaceStatus")),
-                ],
-            },
-            TsObject {
-                name: "WorkspaceInfo",
-                doc: Some(
-                    "One workspace as the node reports it; `open`, `close`, `reload` and \
-                     `status` answer with it.",
-                ),
-                fields: vec![
-                    documented(
-                        required("name", TsType::String),
-                        "Unique name; the selector `fs.*` and `shell.run` accept.",
-                    ),
-                    documented(
-                        required("path", TsType::String),
-                        "Canonical target-native root directory.",
-                    ),
-                    required("status", TsType::Ref("WorkspaceStatus")),
-                    required(
-                        "lsp",
-                        TsType::Array(Box::new(TsType::Ref("WorkspaceService"))),
-                    ),
-                    required(
-                        "mcp",
-                        TsType::Array(Box::new(TsType::Ref("WorkspaceService"))),
-                    ),
-                ],
-            },
-            TsObject {
-                name: "WorkspaceOpenParams",
-                doc: Some("`workspace.open` parameters."),
-                fields: vec![
-                    documented(
-                        required("path", TsType::String),
-                        "Target-native root directory of the workspace.",
-                    ),
-                    documented(
-                        optional("name", TsType::String),
-                        "Explicit name; absent lets the node derive one from `path`.",
-                    ),
-                ],
-            },
-            TsObject {
-                name: "WorkspaceNameParams",
-                doc: Some(
-                    "`workspace.close`, `workspace.reload` and `workspace.status` parameters.",
-                ),
-                fields: vec![required("name", TsType::String)],
-            },
-            TsObject {
-                name: "WorkspaceListResult",
-                doc: Some("`workspace.list` result."),
-                fields: vec![required(
-                    "workspaces",
-                    TsType::Array(Box::new(TsType::Ref("WorkspaceInfo"))),
-                )],
-            },
-            TsObject {
-                name: "SearchGlobParams",
-                doc: Some(
-                    "`search.glob` parameters. `pattern` is a glob over the root-relative path; \
-                     not absolute, no `..`.",
-                ),
-                fields: vec![
-                    documented(
-                        required("path", TsType::String),
-                        "Absolute root directory, or workspace-relative when `workspace` is set.",
-                    ),
-                    documented(
-                        required("pattern", TsType::String),
-                        "Glob over the `/`-separated root-relative path; no `/` matches the \
-                         basename at any depth.",
-                    ),
-                    documented(
-                        optional("workspace", TsType::String),
-                        "Workspace name `path` is relative to; absent keeps `path` absolute.",
-                    ),
-                    documented(
-                        required("max_results", TsType::Number),
-                        "Maximum matches to return; 1 to `MAX_SEARCH_RESULTS`.",
-                    ),
-                ],
-            },
-            TsObject {
-                name: "SearchPathMatch",
-                doc: Some("One entry `search.glob` matched."),
-                fields: vec![
-                    documented(
-                        required("path", TsType::String),
-                        "Target-native absolute path of the entry.",
-                    ),
-                    documented(
-                        required("kind", TsType::Ref("EntryKind")),
-                        "What the entry is; a symlink is `other` and is never followed.",
-                    ),
-                ],
-            },
-            TsObject {
-                name: "SearchGlobResult",
-                doc: Some("`search.glob` result."),
-                fields: vec![
-                    documented(
-                        required("path", TsType::String),
-                        "Canonical target-native root the walk started at.",
-                    ),
-                    documented(
-                        required(
-                            "matches",
-                            TsType::Array(Box::new(TsType::Ref("SearchPathMatch"))),
-                        ),
-                        "Matches ordered by `path`.",
-                    ),
-                    documented(
-                        required("truncated", TsType::Boolean),
-                        "Set when the walk stopped at `max_results`; more entries may match.",
-                    ),
-                    documented(
-                        optional("workspace", TsType::String),
-                        "Workspace the node associated with `path`, when any.",
-                    ),
-                ],
-            },
-            TsObject {
-                name: "SearchGrepParams",
-                doc: Some(
-                    "`search.grep` parameters. `pattern` is a Rust regular expression matched per line.",
-                ),
-                fields: vec![
-                    documented(
-                        required("path", TsType::String),
-                        "Absolute file or directory, or workspace-relative when `workspace` is set.",
-                    ),
-                    documented(
-                        required("pattern", TsType::String),
-                        "Regular expression matched against one line at a time.",
-                    ),
-                    documented(
-                        optional("include", TsType::String),
-                        "Positive root-relative glob selecting files; absent reads every file.",
-                    ),
-                    documented(
-                        optional("workspace", TsType::String),
-                        "Workspace name `path` is relative to; absent keeps `path` absolute.",
-                    ),
-                    documented(
-                        required("max_results", TsType::Number),
-                        "Maximum line matches to return; 1 to `MAX_SEARCH_RESULTS`.",
-                    ),
-                    documented(
-                        optional("ignore_case", TsType::Boolean),
-                        "Match using Unicode simple case folding; absent means case-sensitive.",
-                    ),
-                ],
-            },
-            TsObject {
-                name: "SearchLineMatch",
-                doc: Some("One matching line of one file."),
-                fields: vec![
-                    documented(
-                        required("path", TsType::String),
-                        "Target-native absolute path of the file.",
-                    ),
-                    documented(
-                        required("line", TsType::Number),
-                        "1-based line number in the file.",
-                    ),
-                    documented(
-                        required("text", TsType::String),
-                        "Line text without its terminator, so no trailing `\\r` on a CRLF file.",
-                    ),
-                ],
-            },
-            TsObject {
-                name: "SearchGrepResult",
-                doc: Some("`search.grep` result."),
-                fields: vec![
-                    documented(
-                        required("path", TsType::String),
-                        "Canonical target-native root the search started at.",
-                    ),
-                    documented(
-                        required(
-                            "matches",
-                            TsType::Array(Box::new(TsType::Ref("SearchLineMatch"))),
-                        ),
-                        "Matches ordered by `path`, then by `line`.",
-                    ),
-                    documented(
-                        required("truncated", TsType::Boolean),
-                        "Set when the search stopped at `max_results`; more lines may match.",
-                    ),
-                    documented(
-                        optional("workspace", TsType::String),
-                        "Workspace the node associated with `path`, when any.",
-                    ),
-                ],
-            },
-            TsObject {
-                name: "LspDiagnosticsParams",
-                doc: Some("`lsp.diagnostics` parameters."),
-                fields: vec![
-                    documented(
-                        required("path", TsType::String),
-                        "Target-native absolute path, or one relative to `workspace`.",
-                    ),
-                    documented(
-                        optional("workspace", TsType::String),
-                        "Workspace name `path` is relative to; absent keeps `path` absolute.",
-                    ),
-                    documented(
-                        optional("server", TsType::String),
-                        "Server to wait on; absent means every server tracking this path.",
-                    ),
-                    documented(
-                        optional("version", TsType::Number),
-                        "Document version to wait for; absent means the newest one.",
-                    ),
-                    documented(
-                        optional("wait_ms", TsType::Number),
-                        "Budget to wait for a publish, not the RPC deadline.",
-                    ),
-                ],
-            },
-            TsObject {
-                name: "LspServerDiagnostics",
-                doc: Some("One server's answer for the requested version."),
-                fields: vec![
-                    required("server", TsType::String),
-                    documented(
-                        required("diagnostics", TsType::Array(Box::new(TsType::Unknown))),
-                        "`publishDiagnostics` objects exactly as this server sent them.",
-                    ),
-                    documented(
-                        optional("error", TsType::Ref("ProtocolError")),
-                        "Set when this server had nothing to report for the version.",
-                    ),
-                ],
-            },
-            TsObject {
-                name: "LspDiagnosticsResult",
-                doc: Some("`lsp.diagnostics` result."),
-                fields: vec![
-                    documented(
-                        required("workspace", TsType::String),
-                        "Workspace name the diagnostics belong to.",
-                    ),
-                    documented(
-                        required("path", TsType::String),
-                        "Canonical target-native absolute path.",
-                    ),
-                    documented(
-                        required("version", TsType::Number),
-                        "Document version every entry describes.",
-                    ),
-                    documented(
-                        required(
-                            "servers",
-                            TsType::Array(Box::new(TsType::Ref("LspServerDiagnostics"))),
-                        ),
-                        "One answer per matching server, in declared order.",
-                    ),
-                ],
-            },
-            TsObject {
-                name: "McpServersParams",
-                doc: Some("`mcp.start`, `mcp.stop`, `mcp.restart` and `mcp.list` parameters."),
-                fields: vec![
-                    documented(
-                        required("workspace", TsType::String),
-                        "Workspace whose MCP servers are selected.",
-                    ),
-                    documented(
-                        optional("servers", TsType::Array(Box::new(TsType::String))),
-                        "Servers to act on; absent selects every configured one, an empty \
-                         array selects none.",
-                    ),
-                ],
-            },
-            TsObject {
-                name: "McpServerState",
-                doc: Some("One MCP server's state after a lifecycle call."),
-                fields: vec![
-                    required("server", TsType::String),
-                    documented(
-                        required("status", TsType::Ref("WorkspaceStatus")),
-                        "The workspace status this server reached.",
-                    ),
-                    documented(
-                        optional("error", TsType::Ref("ProtocolError")),
-                        "Why this server did not reach the requested state; absent on success.",
-                    ),
-                ],
-            },
-            TsObject {
-                name: "McpLifecycleResult",
-                doc: Some("`mcp.start`, `mcp.stop` and `mcp.restart` result."),
-                fields: vec![
-                    required("workspace", TsType::String),
-                    documented(
-                        required(
-                            "servers",
-                            TsType::Array(Box::new(TsType::Ref("McpServerState"))),
-                        ),
-                        "One state per selected server, in configured order.",
-                    ),
-                ],
-            },
-            TsObject {
-                name: "McpServerTools",
-                doc: Some("One running MCP server's enumerated tool catalog."),
-                fields: vec![
-                    required("server", TsType::String),
-                    documented(
-                        required("tools", TsType::Array(Box::new(TsType::Unknown))),
-                        "`tools/list` Tool objects exactly as this server sent them.",
-                    ),
-                ],
-            },
-            TsObject {
-                name: "McpListResult",
-                doc: Some("`mcp.list` result; an empty catalog is valid."),
-                fields: vec![
-                    required("workspace", TsType::String),
-                    documented(
-                        required(
-                            "servers",
-                            TsType::Array(Box::new(TsType::Ref("McpServerTools"))),
-                        ),
-                        "One catalog per selected server that is running.",
-                    ),
-                ],
-            },
-            TsObject {
-                name: "McpToolParams",
-                doc: Some("`mcp.describe` parameters."),
-                fields: vec![
-                    documented(
-                        required("workspace", TsType::String),
-                        "Workspace whose MCP server holds the tool.",
-                    ),
-                    documented(
-                        required("server", TsType::String),
-                        "Configured server name.",
-                    ),
-                    documented(
-                        required("tool", TsType::String),
-                        "Tool name as the server's catalog spells it.",
-                    ),
-                ],
-            },
-            TsObject {
-                name: "McpCallParams",
-                doc: Some("`mcp.call` parameters."),
-                fields: vec![
-                    documented(
-                        required("workspace", TsType::String),
-                        "Workspace whose MCP server holds the tool.",
-                    ),
-                    documented(
-                        required("server", TsType::String),
-                        "Configured server name.",
-                    ),
-                    documented(
-                        required("tool", TsType::String),
-                        "Tool name as the server's catalog spells it.",
-                    ),
-                    documented(
-                        optional("arguments", TsType::Map(Box::new(TsType::Unknown))),
-                        "Arguments object the tool's `inputSchema` describes; absent means `{}`.",
-                    ),
-                ],
-            },
-        ],
-        unions: vec![
-            TsUnion {
-                name: "ErrorCode",
-                doc: Some("Stable error identifier; codes are never reused."),
-                members: ErrorCode::ALL
-                    .iter()
-                    .map(|code| UnionMember::Literal(code.as_str()))
-                    .collect(),
-            },
-            TsUnion {
-                name: "NodeStatus",
-                doc: None,
-                members: NodeStatus::ALL
-                    .iter()
-                    .map(|status| UnionMember::Literal(status.as_str()))
-                    .collect(),
-            },
-            TsUnion {
-                name: "EntryKind",
-                doc: Some("What kind of entry a path names."),
-                members: EntryKind::ALL
-                    .iter()
-                    .map(|kind| UnionMember::Literal(kind.as_str()))
-                    .collect(),
-            },
-            TsUnion {
-                name: "ReadResolution",
-                doc: Some("How a read resolved the path it was given."),
-                members: ReadResolution::ALL
-                    .iter()
-                    .map(|resolution| UnionMember::Literal(resolution.as_str()))
-                    .collect(),
-            },
-            TsUnion {
-                name: "WriteOperation",
-                doc: Some("What a write did to the path."),
-                members: WriteOperation::ALL
-                    .iter()
-                    .map(|operation| UnionMember::Literal(operation.as_str()))
-                    .collect(),
-            },
-            TsUnion {
-                name: "FormatStatus",
-                doc: Some("What one formatting pass did to the written bytes."),
-                members: FormatStatus::ALL
-                    .iter()
-                    .map(|status| UnionMember::Literal(status.as_str()))
-                    .collect(),
-            },
-            TsUnion {
-                name: "ShellKind",
-                doc: Some("Shells a node can run a command in."),
-                members: ShellKind::ALL
-                    .iter()
-                    .map(|shell| UnionMember::Literal(shell.as_str()))
-                    .collect(),
-            },
-            TsUnion {
-                name: "WorkspaceStatus",
-                doc: Some("Lifecycle state of one workspace on the node."),
-                members: WorkspaceStatus::ALL
-                    .iter()
-                    .map(|status| UnionMember::Literal(status.as_str()))
-                    .collect(),
-            },
-            TsUnion {
-                name: "JobStatus",
-                doc: Some("Lifecycle state of one background job."),
-                members: JobStatus::ALL
-                    .iter()
-                    .map(|status| UnionMember::Literal(status.as_str()))
-                    .collect(),
-            },
-            TsUnion {
-                name: "JobChannel",
-                doc: Some("Which pipe one output chunk came from."),
-                members: JobChannel::ALL
-                    .iter()
-                    .map(|channel| UnionMember::Literal(channel.as_str()))
-                    .collect(),
-            },
-            TsUnion {
-                name: "JobKillOutcome",
-                doc: Some("What a kill request did to one job."),
-                members: JobKillOutcome::ALL
-                    .iter()
-                    .map(|outcome| UnionMember::Literal(outcome.as_str()))
-                    .collect(),
-            },
-            TsUnion {
-                name: "ImageMediaType",
-                doc: Some("The four image types `fs.image` serves."),
-                members: ImageMediaType::ALL
-                    .iter()
-                    .map(|media_type| UnionMember::Literal(media_type.as_str()))
-                    .collect(),
-            },
-            TsUnion {
-                name: "Precondition",
-                doc: Some("A condition a write or edit must satisfy before it is applied."),
-                members: vec![
-                    UnionMember::Type("PreconditionAbsent"),
-                    UnionMember::Type("PreconditionVersion"),
-                ],
-            },
-            TsUnion {
-                name: "Response",
-                doc: Some("Discriminate on `ok`."),
-                members: vec![
-                    UnionMember::Type("ResponseOk"),
-                    UnionMember::Type("ResponseErr"),
-                ],
-            },
-            TsUnion {
-                name: "SigilToWeaved",
-                doc: Some("Frames sigil sends to weaved."),
-                members: vec![
-                    UnionMember::Type("Challenge"),
-                    UnionMember::Type("Welcome"),
-                    UnionMember::Type("Request"),
-                    UnionMember::Type("Cancel"),
-                ],
-            },
-            TsUnion {
-                name: "WeavedToSigil",
-                doc: Some("Frames weaved sends to sigil."),
-                members: vec![
-                    UnionMember::Type("Hello"),
-                    UnionMember::Type("Auth"),
-                    UnionMember::Type("Response"),
-                    UnionMember::Type("Event"),
-                ],
-            },
-            TsUnion {
-                name: "Frame",
-                doc: Some("Every frame; discriminate on `type`."),
-                members: vec![
-                    UnionMember::Type("Hello"),
-                    UnionMember::Type("Challenge"),
-                    UnionMember::Type("Auth"),
-                    UnionMember::Type("Welcome"),
-                    UnionMember::Type("Request"),
-                    UnionMember::Type("Response"),
-                    UnionMember::Type("Event"),
-                    UnionMember::Type("Cancel"),
-                ],
-            },
-        ],
-    }
-}
+/// Doc of the `Frame` alias, which is not a Rust type.
+const FRAME_DOC: &str = "Every frame; discriminate on `type`.";
 
 fn ts_string_literal(value: &str) -> String {
     let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
     format!("\"{escaped}\"")
 }
 
-fn render_type(ty: &TsType) -> String {
-    match ty {
-        TsType::String => "string".to_string(),
-        TsType::Number => "number".to_string(),
-        TsType::Boolean => "boolean".to_string(),
-        TsType::BooleanLiteral(value) => value.to_string(),
-        TsType::StringLiteral(value) => ts_string_literal(value),
-        TsType::Unknown => "unknown".to_string(),
-        TsType::Array(inner) => format!("Array<{}>", render_type(inner)),
-        TsType::Map(inner) => format!("Record<string, {}>", render_type(inner)),
-        TsType::Ref(name) => (*name).to_string(),
-        TsType::Nullable(inner) => format!("{} | null", render_type(inner)),
+/// The one ts-rs configuration this module is generated with.
+///
+/// `u64`/`i64` wire values are JSON numbers, so `number` is their TypeScript
+/// type; ts-rs's default (`bigint`) would describe a value the protocol never
+/// sends.
+fn ts_config() -> Config {
+    Config::new().with_large_int("number")
+}
+
+/// `ts-rs` copies doc text verbatim into a `/** ... */` block, so a `*/` inside
+/// a doc line ends the comment early and leaves the rest of that line as code.
+/// Glob documentation (`src/**/*.ts`) contains exactly that.
+///
+/// Every doc body `ts-rs` writes ends with a ` */` line, and this module's
+/// synthetic constants docs are one-liners, so the terminator of each comment is
+/// unambiguous: escape the `*/` occurrences before it and keep it.
+fn escape_comment_terminators(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("/**") {
+        let (head, tail) = rest.split_at(start);
+        out.push_str(head);
+        let end = match tail.find("\n */") {
+            Some(end) => end + 4,
+            None => match tail.find("*/") {
+                Some(end) => end + 2,
+                None => {
+                    out.push_str(tail);
+                    return out;
+                }
+            },
+        };
+        out.push_str(&escape_comment_body(&tail[..end]));
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Escape the `*/` occurrences inside one comment, keeping its terminator.
+fn escape_comment_body(comment: &str) -> String {
+    match comment.rfind("*/") {
+        Some(end) => format!("{}*/", comment[..end].replace("*/", "*\\/")),
+        None => comment.to_owned(),
     }
 }
 
-fn push_doc(out: &mut String, doc: Option<&'static str>) {
+fn push_doc(out: &mut String, doc: Option<&str>) {
     if let Some(doc) = doc {
         out.push_str("/** ");
-        out.push_str(doc);
+        out.push_str(&doc.replace("*/", "*\\/"));
         out.push_str(" */\n");
     }
 }
 
-fn push_constant(out: &mut String, constant: &TsConst) {
+fn push_constant(out: &mut String, constant: &Constant) {
     push_doc(out, constant.doc);
-    match &constant.value {
-        TsConstant::Text(value) => {
-            out.push_str(&format!(
-                "export const {} = {} as const;\n",
-                constant.name,
-                ts_string_literal(value)
-            ));
-        }
-        TsConstant::Number(value) => {
+    match constant.value {
+        ConstantValue::Text(value) => out.push_str(&format!(
+            "export const {} = {} as const;\n",
+            constant.name,
+            ts_string_literal(value)
+        )),
+        ConstantValue::Number(value) => {
             out.push_str(&format!("export const {} = {value};\n", constant.name));
         }
     }
@@ -1481,17 +281,17 @@ fn push_constant(out: &mut String, constant: &TsConst) {
 
 /// `closeReason()` is generated from the same Rust table as the close codes, so
 /// implementations never keep a second copy of the reason text.
-fn push_close_reason(out: &mut String, model: &Model) {
+fn push_close_reason(out: &mut String) {
     out.push_str("/** Human-readable close reason. Never machine-parsed. */\n");
     out.push_str("export function closeReason(code: number): string {\n  switch (code) {\n");
-    for constant in &model.constants {
-        let TsConstant::Number(value) = &constant.value else {
+    for constant in CONSTANTS {
+        let ConstantValue::Number(value) = constant.value else {
             continue;
         };
         if !constant.name.starts_with("CLOSE_") {
             continue;
         }
-        let code = u16::try_from(*value).unwrap_or_default();
+        let code = u16::try_from(value).unwrap_or_default();
         out.push_str(&format!(
             "    case {value}:\n      return {};\n",
             ts_string_literal(close_reason(code))
@@ -1503,92 +303,274 @@ fn push_close_reason(out: &mut String, model: &Model) {
     ));
 }
 
-fn push_alias(out: &mut String, alias: &TsAlias) {
-    push_doc(out, alias.doc);
+/// Emit one type exactly as `ts-rs` describes it: its doc comment, then
+/// `export type Name = ...;`.
+fn push_type<T: TS>(out: &mut String, cfg: &Config) {
+    if let Some(docs) = T::docs() {
+        out.push_str(&escape_comment_terminators(&docs));
+    }
+    out.push_str("export ");
+    out.push_str(&escape_comment_terminators(&T::decl(cfg)));
+    out.push('\n');
+    out.push('\n');
+}
+
+/// The object body `ts-rs` derives for `T`, with `type` added as its first
+/// field.
+///
+/// A frame's `type` discriminator is not a Rust field: serde adds it from the
+/// direction enum's `tag = "type"`. The declarations below keep the frames
+/// self-contained (a frame interface carries the discriminator its union member
+/// has on the wire), so the tag is spliced into the derived body.
+fn tagged_body<T: TS>(cfg: &Config, tag: &str) -> String {
+    let body = T::inline(cfg);
+    let open = body
+        .find('{')
+        .unwrap_or_else(|| panic!("{} is not a named-field object", std::any::type_name::<T>()));
+    let close = body
+        .rfind('}')
+        .unwrap_or_else(|| panic!("{} is not a named-field object", std::any::type_name::<T>()));
+    let fields = body[open + 1..close].trim();
+    if fields.is_empty() {
+        format!("{{ \"type\": {} }}", ts_string_literal(tag))
+    } else {
+        format!("{{ \"type\": {}, {fields} }}", ts_string_literal(tag))
+    }
+}
+
+/// Emit one frame interface: the derived body plus its wire discriminator.
+fn push_tagged<T: TS>(out: &mut String, cfg: &Config, tag: &str) {
+    if let Some(docs) = T::docs() {
+        out.push_str(&escape_comment_terminators(&docs));
+    }
     out.push_str(&format!(
         "export type {} = {};\n\n",
-        alias.name,
-        render_type(&alias.ty)
+        T::name(cfg),
+        escape_comment_terminators(&tagged_body::<T>(cfg, tag))
     ));
 }
 
-fn push_object(out: &mut String, object: &TsObject) {
-    push_doc(out, object.doc);
-    out.push_str(&format!("export interface {} {{\n", object.name));
-    for field in &object.fields {
-        if let Some(doc) = field.doc {
-            out.push_str(&format!("  /** {doc} */\n"));
-        }
-        let question = if field.optional { "?" } else { "" };
-        out.push_str(&format!(
-            "  {}{question}: {};\n",
-            field.name,
-            render_type(&field.ty)
-        ));
-    }
-    out.push_str("}\n\n");
+/// One variant of an internally tagged enum, as `ts-rs` derived it.
+struct TaggedVariant {
+    /// TypeScript name of the variant, e.g. `PreconditionVersion`.
+    alias: String,
+    /// The discriminator value the variant carries on the wire.
+    discriminator: String,
+    /// The object body derived for the variant.
+    body: String,
 }
 
-fn push_union(out: &mut String, union: &TsUnion) {
-    push_doc(out, union.doc);
-    let references_only = union
-        .members
-        .iter()
-        .all(|member| matches!(member, UnionMember::Type(_)));
-    if references_only {
-        let members: Vec<String> = union
-            .members
-            .iter()
-            .map(|member| match member {
-                UnionMember::Type(name) => (*name).to_string(),
-                UnionMember::Literal(value) => ts_string_literal(value),
-            })
-            .collect();
+/// `PascalCase` of a wire spelling: the tag `version` names `Version`.
+fn pascal_case(value: &str) -> String {
+    value
+        .split(['_', '-'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().chain(chars).collect::<String>(),
+                None => String::new(),
+            }
+        })
+        .collect()
+}
+
+/// Split the derived form of an internally tagged enum into one entry per
+/// variant.
+///
+/// `ts-rs` renders such an enum as a union of variant objects, which is exactly
+/// the shape this module exposes with one name per variant. The bodies are taken
+/// verbatim from `ts-rs`; only the names are added, so a variant cannot be
+/// renamed or retyped here. A variant body that is no longer one tagged object
+/// (say, a variant that gains a union-typed field) fails the assertion instead of
+/// emitting a wrong alias.
+fn tagged_variants<T: TS>(cfg: &Config, prefix: &str, tag: &str) -> Vec<TaggedVariant> {
+    let type_name = std::any::type_name::<T>();
+    let inline = T::inline(cfg);
+    let mut variants = Vec::new();
+    for member in inline.split(" | ") {
+        let body = member.trim();
+        let needle = format!("\"{tag}\": ");
+        assert_eq!(
+            body.matches(needle.as_str()).count(),
+            1,
+            "{type_name} is not a single `{tag}`-tagged object: {body}"
+        );
+        let discriminator = body
+            .split_once(needle.as_str())
+            .and_then(|(_, rest)| rest.strip_prefix('"'))
+            .and_then(|rest| rest.split('"').next())
+            .unwrap_or_else(|| panic!("{type_name} has an unreadable `{tag}`: {body}"));
+        variants.push(TaggedVariant {
+            alias: format!("{prefix}{}", pascal_case(discriminator)),
+            discriminator: discriminator.to_owned(),
+            body: body.to_owned(),
+        });
+    }
+    assert!(!variants.is_empty(), "{type_name} has no variants to name");
+    variants
+}
+
+/// Variant docs `ts-rs` does not surface. `ts-rs` keeps only container and field
+/// docs, so these two lines (the doc comments on `rpc::Precondition`'s variants)
+/// live here, like the constant docs; the bodies beside them are derived.
+fn precondition_variant_doc(discriminator: &str) -> Option<&'static str> {
+    match discriminator {
+        "absent" => Some("The path must not exist yet."),
+        "version" => Some("The path must still be at exactly this version."),
+        _ => None,
+    }
+}
+
+/// `Precondition` is internally tagged, so `ts-rs` derives its variants inline.
+/// The protocol publishes one name per variant, so the derived bodies are lifted
+/// into named aliases and the union is rebuilt from those names.
+fn push_precondition(out: &mut String, cfg: &Config) {
+    let variants = tagged_variants::<Precondition>(cfg, "Precondition", "kind");
+    let mut aliases = Vec::with_capacity(variants.len());
+    for variant in &variants {
+        push_doc(out, precondition_variant_doc(&variant.discriminator));
         out.push_str(&format!(
             "export type {} = {};\n\n",
-            union.name,
-            members.join(" | ")
+            variant.alias,
+            escape_comment_terminators(&variant.body)
         ));
-        return;
+        aliases.push(variant.alias.clone());
     }
-    out.push_str(&format!("export type {} =\n", union.name));
-    let last = union.members.len().saturating_sub(1);
-    for (index, member) in union.members.iter().enumerate() {
-        let rendered = match member {
-            UnionMember::Type(name) => (*name).to_string(),
-            UnionMember::Literal(value) => ts_string_literal(value),
-        };
-        let terminator = if index == last { ";" } else { "" };
-        out.push_str(&format!("  | {rendered}{terminator}\n"));
+    if let Some(docs) = Precondition::docs() {
+        out.push_str(&escape_comment_terminators(&docs));
     }
-    out.push('\n');
+    out.push_str(&format!(
+        "export type Precondition = {};\n\n",
+        aliases.join(" | ")
+    ));
+}
+
+/// Every type the module exports, in emitted order.
+fn push_declarations(out: &mut String, cfg: &Config) {
+    // Encoded keys, nonces and signatures are strings on the wire.
+    push_type::<PublicKey>(out, cfg);
+    push_type::<PrivateKey>(out, cfg);
+    push_type::<Nonce>(out, cfg);
+    push_type::<AuthSignature>(out, cfg);
+
+    // Handshake and frame payloads.
+    push_type::<ShellInfo>(out, cfg);
+    push_type::<Heartbeat>(out, cfg);
+    push_tagged::<Hello>(out, cfg, FRAME_TYPE_HELLO);
+    push_tagged::<Challenge>(out, cfg, FRAME_TYPE_CHALLENGE);
+    push_tagged::<Auth>(out, cfg, FRAME_TYPE_AUTH);
+    push_tagged::<Welcome>(out, cfg, FRAME_TYPE_WELCOME);
+    push_tagged::<Request>(out, cfg, FRAME_TYPE_REQUEST);
+    push_tagged::<Event>(out, cfg, FRAME_TYPE_EVENT);
+    push_tagged::<Cancel>(out, cfg, FRAME_TYPE_CANCEL);
+    push_tagged::<ResponseOkRef<'static>>(out, cfg, FRAME_TYPE_RESPONSE);
+    push_tagged::<ResponseErrRef<'static>>(out, cfg, FRAME_TYPE_RESPONSE);
+    push_type::<ProtocolError>(out, cfg);
+    push_type::<NodeMeta>(out, cfg);
+
+    // Per-call payloads.
+    push_type::<FsStatParams>(out, cfg);
+    push_type::<FsStatResult>(out, cfg);
+    push_type::<FsReadParams>(out, cfg);
+    push_type::<FsReadLine>(out, cfg);
+    push_type::<FsReadResult>(out, cfg);
+    push_type::<FsWriteParams>(out, cfg);
+    push_type::<LspSync>(out, cfg);
+    push_type::<LspFormat>(out, cfg);
+    push_type::<FsWriteResult>(out, cfg);
+    push_type::<FsEditParams>(out, cfg);
+    push_type::<FsEditResult>(out, cfg);
+    push_type::<ShellRunParams>(out, cfg);
+    push_type::<ShellRunResult>(out, cfg);
+    push_type::<ShellStartParams>(out, cfg);
+    push_type::<ShellStartResult>(out, cfg);
+    push_type::<JobInfo>(out, cfg);
+    push_type::<JobListResult>(out, cfg);
+    push_type::<JobGetParams>(out, cfg);
+    push_type::<JobOutputParams>(out, cfg);
+    push_type::<JobChunk>(out, cfg);
+    push_type::<JobOutputResult>(out, cfg);
+    push_type::<JobKillParams>(out, cfg);
+    push_type::<JobKillResult>(out, cfg);
+    push_type::<FsImageParams>(out, cfg);
+    push_type::<FsImageResult>(out, cfg);
+    push_type::<WorkspaceService>(out, cfg);
+    push_type::<WorkspaceInfo>(out, cfg);
+    push_type::<WorkspaceOpenParams>(out, cfg);
+    push_type::<WorkspaceNameParams>(out, cfg);
+    push_type::<WorkspaceListResult>(out, cfg);
+    push_type::<SearchGlobParams>(out, cfg);
+    push_type::<SearchPathMatch>(out, cfg);
+    push_type::<SearchGlobResult>(out, cfg);
+    push_type::<SearchGrepParams>(out, cfg);
+    push_type::<SearchLineMatch>(out, cfg);
+    push_type::<SearchGrepResult>(out, cfg);
+    push_type::<LspDiagnosticsParams>(out, cfg);
+    push_type::<LspServerDiagnostics>(out, cfg);
+    push_type::<LspDiagnosticsResult>(out, cfg);
+    push_type::<McpServersParams>(out, cfg);
+    push_type::<McpServerState>(out, cfg);
+    push_type::<McpLifecycleResult>(out, cfg);
+    push_type::<McpServerTools>(out, cfg);
+    push_type::<McpListResult>(out, cfg);
+    push_type::<McpToolParams>(out, cfg);
+    push_type::<McpCallParams>(out, cfg);
+
+    // Wire enums: literal unions.
+    push_type::<ErrorCode>(out, cfg);
+    push_type::<NodeStatus>(out, cfg);
+    push_type::<EntryKind>(out, cfg);
+    push_type::<ReadResolution>(out, cfg);
+    push_type::<WriteOperation>(out, cfg);
+    push_type::<FormatStatus>(out, cfg);
+    push_type::<ShellKind>(out, cfg);
+    push_type::<WorkspaceStatus>(out, cfg);
+    push_type::<JobStatus>(out, cfg);
+    push_type::<JobChannel>(out, cfg);
+    push_type::<JobKillOutcome>(out, cfg);
+    push_type::<ImageMediaType>(out, cfg);
+
+    // Unions of the payloads above.
+    push_precondition(out, cfg);
+    push_type::<Response>(out, cfg);
+    push_type::<SigilToWeaved>(out, cfg);
+    push_type::<WeavedToSigil>(out, cfg);
+
+    push_doc(out, Some(FRAME_DOC));
+    out.push_str(&format!(
+        "export type Frame = {} | {};\n\n",
+        <WeavedToSigil as TS>::name(cfg),
+        <SigilToWeaved as TS>::name(cfg)
+    ));
 }
 
 /// Render the generated TypeScript module. Deterministic: same input, same bytes.
 pub fn protocol_ts() -> String {
-    let model = model();
+    let cfg = ts_config();
     let mut out = String::new();
     out.push_str(GENERATED_HEADER);
     out.push('\n');
-    for constant in &model.constants {
+    for constant in CONSTANTS {
         push_constant(&mut out, constant);
     }
-    push_close_reason(&mut out, &model);
-    for alias in &model.aliases {
-        push_alias(&mut out, alias);
-    }
-    for object in &model.objects {
-        push_object(&mut out, object);
-    }
-    for union in &model.unions {
-        push_union(&mut out, union);
-    }
+    push_close_reason(&mut out);
+    push_declarations(&mut out, &cfg);
     while out.ends_with("\n\n") {
         out.pop();
     }
     if !out.ends_with('\n') {
         out.push('\n');
     }
+    // ts-rs pads some multiline declarations with spaces before the newline.
+    // Keep its declarations verbatim otherwise, but never emit diff-unclean
+    // trailing whitespace into the generated source.
+    out = out
+        .lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n");
+    out.push('\n');
     out
 }
 
@@ -1597,17 +579,16 @@ mod tests {
     use std::collections::BTreeMap;
 
     use serde::Serialize;
-    use serde_json::{Map, Value};
+    use serde::de::DeserializeOwned;
+    use serde_json::Value;
 
     use super::*;
     use crate::error::{ErrorCode, ProtocolError};
     use crate::frame::{
-        Auth, Cancel, Challenge, Event, FRAME_TYPE_AUTH, FRAME_TYPE_CANCEL, FRAME_TYPE_CHALLENGE,
-        FRAME_TYPE_EVENT, FRAME_TYPE_HELLO, FRAME_TYPE_REQUEST, FRAME_TYPE_RESPONSE,
-        FRAME_TYPE_WELCOME, Heartbeat, Hello, REASON_METHOD_UNKNOWN, Request, Response, ShellInfo,
+        Auth, Cancel, Challenge, Event, Heartbeat, Hello, Request, Response, ShellInfo,
         SigilToWeaved, WeavedToSigil, Welcome,
     };
-    use crate::keys::PublicKey;
+    use crate::keys::{ED25519_KEY_BYTES, PublicKey};
     use crate::node::{NodeMeta, NodeStatus};
     use crate::nonce::{AuthSignature, NONCE_BYTES, Nonce, SIGNATURE_BYTES};
     use crate::rpc::{
@@ -1617,11 +598,11 @@ mod tests {
         JobKillParams, JobKillResult, JobListResult, JobOutputParams, JobOutputResult, JobStatus,
         LspDiagnosticsParams, LspDiagnosticsResult, LspFormat, LspServerDiagnostics, LspSync,
         McpCallParams, McpLifecycleResult, McpListResult, McpServerState, McpServerTools,
-        McpServersParams, McpToolParams, Precondition, SearchGlobParams, SearchGlobResult,
-        SearchGrepParams, SearchGrepResult, SearchLineMatch, SearchPathMatch, ShellKind,
-        ShellRunParams, ShellRunResult, ShellStartParams, ShellStartResult, WorkspaceInfo,
-        WorkspaceListResult, WorkspaceNameParams, WorkspaceOpenParams, WorkspaceService,
-        WorkspaceStatus,
+        McpServersParams, McpToolParams, Precondition, ReadResolution, SearchGlobParams,
+        SearchGlobResult, SearchGrepParams, SearchGrepResult, SearchLineMatch, SearchPathMatch,
+        ShellKind, ShellRunParams, ShellRunResult, ShellStartParams, ShellStartResult,
+        WorkspaceInfo, WorkspaceListResult, WorkspaceNameParams, WorkspaceOpenParams,
+        WorkspaceService, WorkspaceStatus, WriteOperation,
     };
     use crate::version::{
         CLOSE_BAD_FRAME, CLOSE_NAME_CONFLICT, CLOSE_OVERLOADED, CLOSE_REPLACED, CLOSE_SHUTDOWN,
@@ -1634,6 +615,10 @@ mod tests {
 
     fn to_json<T: Serialize>(value: T) -> Value {
         serde_json::to_value(value).expect("sample serialises")
+    }
+
+    fn accepts<T: DeserializeOwned>(value: &Value) -> bool {
+        serde_json::from_value::<T>(value.clone()).is_ok()
     }
 
     fn public_key() -> PublicKey {
@@ -1685,9 +670,36 @@ mod tests {
         }
     }
 
-    /// One serialised Rust value per generated object, so field names and value
-    /// kinds are checked against the real types.
-    fn samples() -> Vec<(&'static str, Value)> {
+    fn job(status: JobStatus) -> JobInfo {
+        JobInfo {
+            id: "bash-0123456789abcdef".to_string(),
+            kind: ShellKind::Bash,
+            label: "pnpm dev".to_string(),
+            status,
+            detail: None,
+            started_at: 1_761_800_000_000,
+            finished_at: None,
+        }
+    }
+
+    /// One serialised Rust value per generated object, with the deserialiser for
+    /// that same Rust type so the declaration can be checked against serde in
+    /// both directions.
+    struct Sample {
+        name: &'static str,
+        json: Value,
+        accepts: fn(&Value) -> bool,
+    }
+
+    fn sample<T: Serialize + DeserializeOwned + 'static>(name: &'static str, value: T) -> Sample {
+        Sample {
+            name,
+            json: to_json(value),
+            accepts: accepts::<T>,
+        }
+    }
+
+    fn samples() -> Vec<Sample> {
         let request = Request {
             id: REQUEST_ID.to_string(),
             method: METHOD_NODE_PING.to_string(),
@@ -1700,75 +712,83 @@ mod tests {
             ping_interval_ms: HEARTBEAT_PING_INTERVAL_MS,
             pong_timeout_ms: HEARTBEAT_PONG_TIMEOUT_MS,
         };
+        let diagnostics = || {
+            serde_json::json!({
+                "range": {
+                    "start": { "line": 4, "character": 8 },
+                    "end": { "line": 4, "character": 12 },
+                },
+                "severity": 1,
+                "source": "rust-analyzer",
+                "message": "mismatched types",
+            })
+        };
         vec![
-            (
+            sample(
                 "ShellInfo",
-                to_json(ShellInfo {
+                ShellInfo {
                     available: true,
                     path: Some("/bin/bash".to_string()),
+                },
+            ),
+            sample("Heartbeat", heartbeat),
+            sample("Hello", WeavedToSigil::Hello(hello())),
+            sample(
+                "Challenge",
+                SigilToWeaved::Challenge(Challenge {
+                    nonce: Nonce::from_bytes([9u8; NONCE_BYTES]),
                 }),
             ),
-            ("Heartbeat", to_json(heartbeat)),
-            ("Hello", to_json(WeavedToSigil::Hello(hello()))),
-            (
-                "Challenge",
-                to_json(SigilToWeaved::Challenge(Challenge {
-                    nonce: Nonce::from_bytes([9u8; NONCE_BYTES]),
-                })),
-            ),
-            (
+            sample(
                 "Auth",
-                to_json(WeavedToSigil::Auth(Auth {
+                WeavedToSigil::Auth(Auth {
                     signature: AuthSignature::from_bytes([4u8; SIGNATURE_BYTES]),
-                })),
+                }),
             ),
-            (
+            sample(
                 "Welcome",
-                to_json(SigilToWeaved::Welcome(Welcome {
+                SigilToWeaved::Welcome(Welcome {
                     node_id: NODE_ID.to_string(),
                     protocol_version: PROTOCOL_VERSION.to_string(),
                     heartbeat,
-                })),
+                }),
             ),
-            ("Request", to_json(SigilToWeaved::Request(request))),
-            (
+            sample("Request", SigilToWeaved::Request(request)),
+            sample(
                 "Event",
-                to_json(WeavedToSigil::Event(Event {
+                WeavedToSigil::Event(Event {
                     id: REQUEST_ID.to_string(),
                     stream: "stdout".to_string(),
                     seq: 12,
                     data: "pnpm build\n".to_string(),
                     lost: None,
-                })),
+                }),
             ),
-            (
+            sample(
                 "Cancel",
-                to_json(SigilToWeaved::Cancel(Cancel {
+                SigilToWeaved::Cancel(Cancel {
                     id: REQUEST_ID.to_string(),
                     reason: "timeout".to_string(),
-                })),
+                }),
             ),
-            (
+            sample(
                 "ResponseOk",
-                to_json(WeavedToSigil::Response(Response::ok(
-                    REQUEST_ID,
-                    serde_json::json!({}),
-                ))),
+                WeavedToSigil::Response(Response::ok(REQUEST_ID, serde_json::json!({}))),
             ),
-            (
+            sample(
                 "ResponseErr",
-                to_json(WeavedToSigil::Response(Response::err(
+                WeavedToSigil::Response(Response::err(
                     REQUEST_ID,
                     ProtocolError::upstream(REASON_METHOD_UNKNOWN, "unknown method"),
-                ))),
+                )),
             ),
-            (
+            sample(
                 "ProtocolError",
-                to_json(ProtocolError::new(ErrorCode::Timeout, "deadline exceeded")),
+                ProtocolError::new(ErrorCode::Timeout, "deadline exceeded"),
             ),
-            (
+            sample(
                 "NodeMeta",
-                to_json(NodeMeta {
+                NodeMeta {
                     node_id: NODE_ID.to_string(),
                     name: "win-box".to_string(),
                     os: "windows".to_string(),
@@ -1777,46 +797,46 @@ mod tests {
                     capabilities: Vec::new(),
                     shells: BTreeMap::new(),
                     last_seen: "2026-10-28T09:15:00Z".to_string(),
-                }),
+                },
             ),
-            (
+            sample(
                 "FsStatParams",
-                to_json(FsStatParams {
+                FsStatParams {
                     path: "/home/dev/proj/src/a.ts".to_string(),
                     workspace: Some("proj".to_string()),
-                }),
+                },
             ),
-            (
+            sample(
                 "FsStatResult",
-                to_json(FsStatResult {
+                FsStatResult {
                     path: "/home/dev/proj/src/a.ts".to_string(),
                     kind: EntryKind::File,
                     size: 42,
                     version: "v1".to_string(),
                     mtime_ms: Some(1_761_800_000_000),
                     workspace: None,
-                }),
+                },
             ),
-            (
+            sample(
                 "FsReadParams",
-                to_json(FsReadParams {
+                FsReadParams {
                     path: "/home/dev/proj/src/a.ts".to_string(),
                     selector_fallback: Some(":10-20".to_string()),
                     offset: 10,
                     limit: 11,
                     workspace: None,
-                }),
+                },
             ),
-            (
+            sample(
                 "FsReadLine",
-                to_json(FsReadLine {
+                FsReadLine {
                     number: 10,
                     text: "const answer = 42".to_string(),
-                }),
+                },
             ),
-            (
+            sample(
                 "FsReadResult",
-                to_json(FsReadResult {
+                FsReadResult {
                     path: "/home/dev/proj/src/a.ts".to_string(),
                     offset: 10,
                     lines: vec![FsReadLine {
@@ -1827,18 +847,11 @@ mod tests {
                     version: "v1".to_string(),
                     resolved_as: ReadResolution::Lines,
                     workspace: None,
-                }),
+                },
             ),
-            ("PreconditionAbsent", to_json(Precondition::Absent)),
-            (
-                "PreconditionVersion",
-                to_json(Precondition::Version {
-                    version: "v1".to_string(),
-                }),
-            ),
-            (
+            sample(
                 "FsWriteParams",
-                to_json(FsWriteParams {
+                FsWriteParams {
                     path: "/home/dev/proj/src/a.ts".to_string(),
                     content: "hello\n".to_string(),
                     precondition: Some(Precondition::Version {
@@ -1846,37 +859,46 @@ mod tests {
                     }),
                     workspace: None,
                     format: Some(true),
-                }),
+                },
             ),
-            (
+            sample(
+                "LspSync",
+                LspSync {
+                    server: "rust-analyzer".to_string(),
+                    version: 2,
+                },
+            ),
+            sample(
+                "LspFormat",
+                LspFormat {
+                    server: "rust-analyzer".to_string(),
+                    status: FormatStatus::Unchanged,
+                    error: None,
+                },
+            ),
+            sample(
                 "FsWriteResult",
-                to_json(FsWriteResult {
+                FsWriteResult {
                     path: "/home/dev/proj/src/a.ts".to_string(),
                     operation: WriteOperation::Updated,
                     version: "v2".to_string(),
                     before: Some("hi\n".to_string()),
                     after: "hello\n".to_string(),
                     workspace: None,
-                    lsp: vec![
-                        LspSync {
-                            server: "rust-analyzer".to_string(),
-                            version: 2,
-                        },
-                        LspSync {
-                            server: "typescript-language-server".to_string(),
-                            version: 2,
-                        },
-                    ],
+                    lsp: vec![LspSync {
+                        server: "rust-analyzer".to_string(),
+                        version: 2,
+                    }],
                     format: Some(LspFormat {
                         server: "rust-analyzer".to_string(),
                         status: FormatStatus::Formatted,
                         error: None,
                     }),
-                }),
+                },
             ),
-            (
+            sample(
                 "FsEditParams",
-                to_json(FsEditParams {
+                FsEditParams {
                     path: "/home/dev/proj/src/a.ts".to_string(),
                     old_string: "42".to_string(),
                     new_string: "43".to_string(),
@@ -1884,11 +906,11 @@ mod tests {
                     precondition: None,
                     workspace: None,
                     format: Some(true),
-                }),
+                },
             ),
-            (
+            sample(
                 "FsEditResult",
-                to_json(FsEditResult {
+                FsEditResult {
                     path: "/home/dev/proj/src/a.ts".to_string(),
                     version: "v2".to_string(),
                     replacements: 1,
@@ -1901,78 +923,169 @@ mod tests {
                         status: FormatStatus::Failed,
                         error: Some(ProtocolError::upstream(
                             "lsp_format_failed",
-                            "the formatter answered an error",
+                            "formatter exited",
                         )),
                     }),
-                }),
+                },
             ),
-            (
+            sample(
                 "ShellRunParams",
-                to_json(ShellRunParams {
+                ShellRunParams {
                     shell: ShellKind::Bash,
                     command: "pnpm build".to_string(),
                     workdir: "/home/dev/proj".to_string(),
                     timeout_ms: 120_000,
                     workspace: None,
-                }),
+                },
             ),
-            (
+            sample(
                 "ShellRunResult",
-                to_json(ShellRunResult {
+                ShellRunResult {
                     exit_code: Some(0),
                     signal: None,
                     stdout: "done\n".to_string(),
                     stderr: String::new(),
                     stdout_lost: false,
                     stderr_lost: false,
-                }),
+                },
             ),
-            (
+            sample(
+                "ShellStartParams",
+                ShellStartParams {
+                    shell: ShellKind::Bash,
+                    command: "pnpm dev".to_string(),
+                    workdir: "/home/dev/proj".to_string(),
+                    workspace: Some("proj".to_string()),
+                },
+            ),
+            sample(
+                "ShellStartResult",
+                ShellStartResult {
+                    job_id: "bash-0123456789abcdef".to_string(),
+                    workdir: "/home/dev/proj".to_string(),
+                },
+            ),
+            sample("JobInfo", job(JobStatus::Failed)),
+            sample(
+                "JobListResult",
+                JobListResult {
+                    jobs: vec![job(JobStatus::Running)],
+                },
+            ),
+            sample(
+                "JobGetParams",
+                JobGetParams {
+                    job_id: "bash-0123456789abcdef".to_string(),
+                },
+            ),
+            sample(
+                "JobOutputParams",
+                JobOutputParams {
+                    job_id: "bash-0123456789abcdef".to_string(),
+                    from_seq: 12,
+                    limit_bytes: Some(65_536),
+                    wait_ms: Some(1_000),
+                },
+            ),
+            sample(
+                "JobChunk",
+                JobChunk {
+                    seq: 12,
+                    channel: JobChannel::Stderr,
+                    text: "bad\n".to_string(),
+                },
+            ),
+            sample(
+                "JobOutputResult",
+                JobOutputResult {
+                    job: job(JobStatus::Completed),
+                    chunks: vec![JobChunk {
+                        seq: 12,
+                        channel: JobChannel::Stdout,
+                        text: "ready\n".to_string(),
+                    }],
+                    next_seq: 13,
+                    lossy: false,
+                },
+            ),
+            sample(
+                "JobKillParams",
+                JobKillParams {
+                    job_id: "bash-0123456789abcdef".to_string(),
+                    reason: Some("user asked".to_string()),
+                },
+            ),
+            sample(
+                "JobKillResult",
+                JobKillResult {
+                    outcome: JobKillOutcome::CancellationRequested,
+                    job: job(JobStatus::Stopping),
+                },
+            ),
+            sample(
+                "FsImageParams",
+                FsImageParams {
+                    path: "/home/dev/proj/logo.png".to_string(),
+                    workspace: Some("proj".to_string()),
+                },
+            ),
+            sample(
+                "FsImageResult",
+                FsImageResult {
+                    path: "/home/dev/proj/logo.png".to_string(),
+                    media_type: ImageMediaType::Png,
+                    bytes: 5_242_880,
+                    chunks: 20,
+                    version: "v1".to_string(),
+                    workspace: None,
+                },
+            ),
+            sample(
                 "WorkspaceService",
-                to_json(WorkspaceService {
+                WorkspaceService {
                     server: "rust-analyzer".to_string(),
                     status: WorkspaceStatus::Running,
-                }),
+                },
             ),
-            ("WorkspaceInfo", to_json(workspace_info())),
-            (
+            sample("WorkspaceInfo", workspace_info()),
+            sample(
                 "WorkspaceOpenParams",
-                to_json(WorkspaceOpenParams {
+                WorkspaceOpenParams {
                     path: "/home/dev/proj".to_string(),
                     name: Some("proj".to_string()),
-                }),
+                },
             ),
-            (
+            sample(
                 "WorkspaceNameParams",
-                to_json(WorkspaceNameParams {
+                WorkspaceNameParams {
                     name: "proj".to_string(),
-                }),
+                },
             ),
-            (
+            sample(
                 "WorkspaceListResult",
-                to_json(WorkspaceListResult {
+                WorkspaceListResult {
                     workspaces: vec![workspace_info()],
-                }),
+                },
             ),
-            (
+            sample(
                 "SearchGlobParams",
-                to_json(SearchGlobParams {
+                SearchGlobParams {
                     path: "/home/dev/proj".to_string(),
                     pattern: "src/**/*.ts".to_string(),
                     workspace: Some("proj".to_string()),
                     max_results: 200,
-                }),
+                },
             ),
-            (
+            sample(
                 "SearchPathMatch",
-                to_json(SearchPathMatch {
+                SearchPathMatch {
                     path: "/home/dev/proj/src/a.ts".to_string(),
                     kind: EntryKind::File,
-                }),
+                },
             ),
-            (
+            sample(
                 "SearchGlobResult",
-                to_json(SearchGlobResult {
+                SearchGlobResult {
                     path: "/home/dev/proj".to_string(),
                     matches: vec![SearchPathMatch {
                         path: "/home/dev/proj/src/a.ts".to_string(),
@@ -1980,30 +1093,30 @@ mod tests {
                     }],
                     truncated: false,
                     workspace: Some("proj".to_string()),
-                }),
+                },
             ),
-            (
+            sample(
                 "SearchGrepParams",
-                to_json(SearchGrepParams {
+                SearchGrepParams {
                     path: "src".to_string(),
                     pattern: "TODO|FIXME".to_string(),
                     include: Some("*.[ch]".to_string()),
                     workspace: Some("proj".to_string()),
                     max_results: 50,
                     ignore_case: Some(true),
-                }),
+                },
             ),
-            (
+            sample(
                 "SearchLineMatch",
-                to_json(SearchLineMatch {
+                SearchLineMatch {
                     path: "/home/dev/proj/src/a.ts".to_string(),
                     line: 7,
                     text: "// TODO: drop this".to_string(),
-                }),
+                },
             ),
-            (
+            sample(
                 "SearchGrepResult",
-                to_json(SearchGrepResult {
+                SearchGrepResult {
                     path: "/home/dev/proj".to_string(),
                     matches: vec![SearchLineMatch {
                         path: "/home/dev/proj/src/a.ts".to_string(),
@@ -2012,67 +1125,36 @@ mod tests {
                     }],
                     truncated: true,
                     workspace: None,
-                }),
+                },
             ),
-            (
-                "LspSync",
-                to_json(LspSync {
-                    server: "rust-analyzer".to_string(),
-                    version: 2,
-                }),
-            ),
-            (
-                "LspFormat",
-                to_json(LspFormat {
-                    server: "rust-analyzer".to_string(),
-                    status: FormatStatus::Unchanged,
-                    error: None,
-                }),
-            ),
-            (
+            sample(
                 "LspDiagnosticsParams",
-                to_json(LspDiagnosticsParams {
+                LspDiagnosticsParams {
                     path: "src/a.rs".to_string(),
                     workspace: Some("proj".to_string()),
                     server: Some("rust-analyzer".to_string()),
                     version: Some(2),
                     wait_ms: Some(2_000),
-                }),
+                },
             ),
-            (
+            sample(
                 "LspServerDiagnostics",
-                to_json(LspServerDiagnostics {
+                LspServerDiagnostics {
                     server: "rust-analyzer".to_string(),
-                    diagnostics: vec![serde_json::json!({
-                        "range": {
-                            "start": { "line": 4, "character": 8 },
-                            "end": { "line": 4, "character": 12 },
-                        },
-                        "severity": 1,
-                        "source": "rust-analyzer",
-                        "message": "mismatched types",
-                    })],
+                    diagnostics: vec![diagnostics()],
                     error: None,
-                }),
+                },
             ),
-            (
+            sample(
                 "LspDiagnosticsResult",
-                to_json(LspDiagnosticsResult {
+                LspDiagnosticsResult {
                     workspace: "proj".to_string(),
                     path: "/home/dev/proj/src/a.rs".to_string(),
                     version: 2,
                     servers: vec![
                         LspServerDiagnostics {
                             server: "rust-analyzer".to_string(),
-                            diagnostics: vec![serde_json::json!({
-                                "range": {
-                                    "start": { "line": 4, "character": 8 },
-                                    "end": { "line": 4, "character": 12 },
-                                },
-                                "severity": 1,
-                                "source": "rust-analyzer",
-                                "message": "mismatched types",
-                            })],
+                            diagnostics: vec![diagnostics()],
                             error: None,
                         },
                         LspServerDiagnostics {
@@ -2084,195 +1166,69 @@ mod tests {
                             )),
                         },
                     ],
-                }),
+                },
             ),
-            (
-                "ShellStartParams",
-                to_json(ShellStartParams {
-                    shell: ShellKind::Bash,
-                    command: "pnpm dev".to_string(),
-                    workdir: "/home/dev/proj".to_string(),
-                    workspace: Some("proj".to_string()),
-                }),
-            ),
-            (
-                "ShellStartResult",
-                to_json(ShellStartResult {
-                    job_id: "bash-0123456789abcdef".to_string(),
-                    workdir: "/home/dev/proj".to_string(),
-                }),
-            ),
-            (
-                "JobInfo",
-                to_json(JobInfo {
-                    id: "bash-0123456789abcdef".to_string(),
-                    kind: ShellKind::Bash,
-                    label: "pnpm dev".to_string(),
-                    status: JobStatus::Failed,
-                    detail: Some("exit code 1".to_string()),
-                    started_at: 1_761_800_000_000,
-                    finished_at: Some(1_761_800_012_345),
-                }),
-            ),
-            (
-                "JobListResult",
-                to_json(JobListResult {
-                    jobs: vec![JobInfo {
-                        id: "pwsh-0123456789abcdef".to_string(),
-                        kind: ShellKind::Pwsh,
-                        label: "Get-ChildItem".to_string(),
-                        status: JobStatus::Running,
-                        detail: None,
-                        started_at: 1_761_800_000_000,
-                        finished_at: None,
-                    }],
-                }),
-            ),
-            (
-                "JobGetParams",
-                to_json(JobGetParams {
-                    job_id: "bash-0123456789abcdef".to_string(),
-                }),
-            ),
-            (
-                "JobOutputParams",
-                to_json(JobOutputParams {
-                    job_id: "bash-0123456789abcdef".to_string(),
-                    from_seq: 12,
-                    limit_bytes: Some(65_536),
-                    wait_ms: Some(1_000),
-                }),
-            ),
-            (
-                "JobChunk",
-                to_json(JobChunk {
-                    seq: 12,
-                    channel: JobChannel::Stderr,
-                    text: "bad\n".to_string(),
-                }),
-            ),
-            (
-                "JobOutputResult",
-                to_json(JobOutputResult {
-                    job: JobInfo {
-                        id: "bash-0123456789abcdef".to_string(),
-                        kind: ShellKind::Bash,
-                        label: "pnpm dev".to_string(),
-                        status: JobStatus::Completed,
-                        detail: None,
-                        started_at: 1_761_800_000_000,
-                        finished_at: Some(1_761_800_012_345),
-                    },
-                    chunks: vec![JobChunk {
-                        seq: 12,
-                        channel: JobChannel::Stdout,
-                        text: "ready\n".to_string(),
-                    }],
-                    next_seq: 13,
-                    lossy: false,
-                }),
-            ),
-            (
-                "JobKillParams",
-                to_json(JobKillParams {
-                    job_id: "bash-0123456789abcdef".to_string(),
-                    reason: Some("user asked".to_string()),
-                }),
-            ),
-            (
-                "JobKillResult",
-                to_json(JobKillResult {
-                    outcome: JobKillOutcome::CancellationRequested,
-                    job: JobInfo {
-                        id: "bash-0123456789abcdef".to_string(),
-                        kind: ShellKind::Bash,
-                        label: "pnpm dev".to_string(),
-                        status: JobStatus::Stopping,
-                        detail: None,
-                        started_at: 1_761_800_000_000,
-                        finished_at: None,
-                    },
-                }),
-            ),
-            (
-                "FsImageParams",
-                to_json(FsImageParams {
-                    path: "/home/dev/proj/logo.png".to_string(),
-                    workspace: Some("proj".to_string()),
-                }),
-            ),
-            (
-                "FsImageResult",
-                to_json(FsImageResult {
-                    path: "/home/dev/proj/logo.png".to_string(),
-                    media_type: ImageMediaType::Png,
-                    bytes: 5_242_880,
-                    chunks: 20,
-                    version: "v1".to_string(),
-                    workspace: None,
-                }),
-            ),
-            (
+            sample(
                 "McpServersParams",
-                to_json(McpServersParams {
+                McpServersParams {
                     workspace: "proj".to_string(),
                     servers: Some(vec!["git".to_string()]),
-                }),
+                },
             ),
-            (
+            sample(
                 "McpServerState",
-                to_json(McpServerState {
+                McpServerState {
                     server: "codegraph".to_string(),
                     status: WorkspaceStatus::Degraded,
                     error: Some(ProtocolError::new(
                         ErrorCode::UpstreamError,
                         "initialize timed out",
                     )),
-                }),
+                },
             ),
-            (
+            sample(
                 "McpLifecycleResult",
-                to_json(McpLifecycleResult {
+                McpLifecycleResult {
                     workspace: "proj".to_string(),
                     servers: vec![McpServerState {
                         server: "git".to_string(),
                         status: WorkspaceStatus::Running,
                         error: None,
                     }],
-                }),
+                },
             ),
-            (
+            sample(
                 "McpServerTools",
-                to_json(McpServerTools {
+                McpServerTools {
                     server: "git".to_string(),
                     tools: vec![serde_json::json!({
                         "name": "status",
                         "description": "Show the working tree status",
                         "inputSchema": { "type": "object" },
                     })],
-                }),
+                },
             ),
-            (
+            sample(
                 "McpListResult",
-                to_json(McpListResult {
+                McpListResult {
                     workspace: "proj".to_string(),
                     servers: vec![McpServerTools {
                         server: "git".to_string(),
                         tools: Vec::new(),
                     }],
-                }),
+                },
             ),
-            (
+            sample(
                 "McpToolParams",
-                to_json(McpToolParams {
+                McpToolParams {
                     workspace: "proj".to_string(),
                     server: "git".to_string(),
                     tool: "status".to_string(),
-                }),
+                },
             ),
-            (
+            sample(
                 "McpCallParams",
-                to_json(McpCallParams {
+                McpCallParams {
                     workspace: "proj".to_string(),
                     server: "git".to_string(),
                     tool: "status".to_string(),
@@ -2280,271 +1236,651 @@ mod tests {
                         "short".to_string(),
                         serde_json::json!(true),
                     )]),
-                }),
+                },
             ),
         ]
     }
 
-    fn kind_matches(model: &Model, ty: &TsType, value: &Value) -> bool {
-        match ty {
-            TsType::String => value.is_string(),
-            TsType::Number => value.is_number(),
-            TsType::Boolean => value.is_boolean(),
-            TsType::BooleanLiteral(expected) => value.as_bool() == Some(*expected),
-            TsType::StringLiteral(expected) => value.as_str() == Some(*expected),
-            TsType::Unknown => true,
-            TsType::Array(inner) => value
-                .as_array()
-                .map(|items| items.iter().all(|item| kind_matches(model, inner, item)))
-                .unwrap_or(false),
-            TsType::Map(inner) => value
-                .as_object()
-                .map(|entries| {
-                    entries
-                        .values()
-                        .all(|entry| kind_matches(model, inner, entry))
-                })
-                .unwrap_or(false),
-            TsType::Nullable(inner) => value.is_null() || kind_matches(model, inner, value),
-            TsType::Ref(name) => {
-                if let Some(alias) = model.aliases.iter().find(|alias| alias.name == *name) {
-                    return kind_matches(model, &alias.ty, value);
+    /// Declarations the sample table does not cover: string aliases, literal
+    /// unions, the tagged-variant aliases, and the unions built from the objects
+    /// above. Each is asserted by its own test.
+    const DEDICATED_TEST_DECLARATIONS: &[&str] = &[
+        "PublicKey",
+        "PrivateKey",
+        "Nonce",
+        "AuthSignature",
+        "ErrorCode",
+        "NodeStatus",
+        "EntryKind",
+        "ReadResolution",
+        "WriteOperation",
+        "FormatStatus",
+        "ShellKind",
+        "WorkspaceStatus",
+        "JobStatus",
+        "JobChannel",
+        "JobKillOutcome",
+        "ImageMediaType",
+        "PreconditionAbsent",
+        "PreconditionVersion",
+        "Precondition",
+        "Response",
+        "SigilToWeaved",
+        "WeavedToSigil",
+        "Frame",
+    ];
+
+    /// The declaration of `name` in `module`, without `export` or its trailing `;`.
+    fn declaration<'a>(module: &'a str, name: &str) -> &'a str {
+        let needle = format!("export type {name} = ");
+        let start = module
+            .find(&needle)
+            .unwrap_or_else(|| panic!("no declaration for {name}"));
+        let rest = &module[start + "export ".len()..];
+        // Declarations are separated by a blank line, and neither a ts-rs doc
+        // comment nor a field list can contain one.
+        let end = rest.find("\n\n").unwrap_or(rest.len());
+        let body = rest[..end].trim();
+        body.strip_suffix(';').unwrap_or(body).trim()
+    }
+
+    /// The declared type of one field, e.g. `string | null`.
+    fn field_type(decl: &str, field: &str) -> String {
+        let text: Vec<char> = strip_comments(decl).chars().collect();
+        let needle: Vec<char> = field.chars().collect();
+        let mut start = 0;
+        while start + needle.len() <= text.len() {
+            if text[start..start + needle.len()] == needle[..] {
+                let mut before = start;
+                while before > 0 && text[before - 1].is_whitespace() {
+                    before -= 1;
                 }
-                if let Some(union) = model.unions.iter().find(|union| union.name == *name) {
-                    if union
-                        .members
-                        .iter()
-                        .all(|member| matches!(member, UnionMember::Literal(_)))
-                    {
-                        let Some(text) = value.as_str() else {
-                            return false;
-                        };
-                        return union.members.iter().any(|member| {
-                            matches!(member, UnionMember::Literal(literal) if *literal == text)
-                        });
+                let at_field_start = before == 0 || matches!(text[before - 1], '{' | ',');
+                let mut after = start + needle.len();
+                while after < text.len() && text[after].is_whitespace() {
+                    after += 1;
+                }
+                if after < text.len() && text[after] == '?' {
+                    after += 1;
+                    while after < text.len() && text[after].is_whitespace() {
+                        after += 1;
                     }
-                    // A union of generated objects: one member must accept it whole.
-                    return union.members.iter().any(|member| match member {
-                        UnionMember::Type(target) => {
-                            match model.objects.iter().find(|object| object.name == *target) {
-                                Some(object) => value.as_object().is_some_and(|map| {
-                                    object_mismatch(model, object, map).is_none()
-                                }),
-                                None => {
-                                    panic!("generated TypeScript refers to unknown type {target}")
-                                }
-                            }
+                }
+                if at_field_start && after < text.len() && text[after] == ':' {
+                    after += 1;
+                    while after < text.len() && text[after].is_whitespace() {
+                        after += 1;
+                    }
+                    let mut depth = 0usize;
+                    let mut end = after;
+                    while end < text.len() {
+                        match text[end] {
+                            '<' | '(' | '[' | '{' => depth += 1,
+                            '>' | ')' | ']' => depth = depth.saturating_sub(1),
+                            '}' if depth == 0 => break,
+                            '}' => depth -= 1,
+                            ',' if depth == 0 => break,
+                            _ => {}
                         }
-                        UnionMember::Literal(_) => false,
-                    });
+                        end += 1;
+                    }
+                    return text[after..end]
+                        .iter()
+                        .collect::<String>()
+                        .trim()
+                        .to_string();
                 }
-                if let Some(object) = model.objects.iter().find(|object| object.name == *name) {
-                    return value
-                        .as_object()
-                        .is_some_and(|map| object_mismatch(model, object, map).is_none());
-                }
-                panic!("generated TypeScript refers to unknown type {name}");
             }
+            start += 1;
         }
+        panic!("no field {field} in {decl}")
     }
 
-    /// Why one serialised value is not an instance of one generated object.
-    fn object_mismatch(
-        model: &Model,
-        object: &TsObject,
-        map: &Map<String, Value>,
-    ) -> Option<String> {
-        for field in &object.fields {
-            match map.get(field.name) {
-                Some(field_value) if !kind_matches(model, &field.ty, field_value) => {
-                    return Some(format!(
-                        "{}.{} does not match the generated type",
-                        object.name, field.name
-                    ));
-                }
-                None if !field.optional => {
-                    return Some(format!(
-                        "{}.{} is optional in TypeScript but required by Rust",
-                        object.name, field.name
-                    ));
-                }
-                _ => {}
+    /// Every `export type Name = ...` name in the module, in emitted order.
+    fn declared_names(module: &str) -> Vec<String> {
+        let needle = "export type ";
+        let mut names = Vec::new();
+        let mut rest = module;
+        while let Some(start) = rest.find(needle) {
+            rest = &rest[start + needle.len()..];
+            let end = rest
+                .find(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+                .unwrap_or(rest.len());
+            names.push(rest[..end].to_string());
+        }
+        names
+    }
+
+    fn strip_comments(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(start) = rest.find("/**") {
+            out.push_str(&rest[..start]);
+            match rest[start..].find("*/") {
+                Some(end) => rest = &rest[start + end + 2..],
+                None => return out,
             }
         }
-        for key in map.keys() {
-            if !object.fields.iter().any(|field| field.name == key.as_str()) {
-                return Some(format!(
-                    "{}.{key} is emitted by Rust but missing from the generated type",
-                    object.name
-                ));
+        out.push_str(rest);
+        out
+    }
+
+    /// The fields `ts-rs` declared inside a top-level object literal, and
+    /// whether each was marked optional.
+    fn declared_fields(decl: &str) -> Vec<(String, bool)> {
+        let text: Vec<char> = strip_comments(decl).chars().collect();
+        let mut fields = Vec::new();
+        let mut depth = 0usize;
+        let mut at_field_start = false;
+        let mut index = 0usize;
+        while index < text.len() {
+            let ch = text[index];
+            match ch {
+                '{' => {
+                    depth += 1;
+                    at_field_start = depth == 1;
+                    index += 1;
+                }
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    at_field_start = false;
+                    index += 1;
+                }
+                ',' if depth == 1 => {
+                    at_field_start = true;
+                    index += 1;
+                }
+                '|' if depth == 0 => {
+                    at_field_start = false;
+                    index += 1;
+                }
+                ch if ch.is_whitespace() => index += 1,
+                _ if at_field_start && (ch.is_alphanumeric() || ch == '_' || ch == '"') => {
+                    let (name, mut next) = read_field_name(&text, index);
+                    while next < text.len() && text[next].is_whitespace() {
+                        next += 1;
+                    }
+                    if next < text.len() && text[next] == ':' {
+                        let optional = name.ends_with('?');
+                        fields.push((name.trim_end_matches('?').to_string(), optional));
+                        index = next + 1;
+                    } else {
+                        index += 1;
+                    }
+                    at_field_start = false;
+                }
+                _ => {
+                    at_field_start = false;
+                    index += 1;
+                }
             }
         }
-        None
+        fields
+    }
+
+    /// Read a field name (bare or quoted) starting at `start`, returning it with
+    /// a trailing `?` when the field is optional.
+    fn read_field_name(text: &[char], start: usize) -> (String, usize) {
+        let mut index = start;
+        let mut name = String::new();
+        if text[index] == '"' {
+            index += 1;
+            while index < text.len() && text[index] != '"' {
+                name.push(text[index]);
+                index += 1;
+            }
+            index += 1;
+        } else {
+            while index < text.len()
+                && (text[index].is_alphanumeric() || text[index] == '_' || text[index] == '$')
+            {
+                name.push(text[index]);
+                index += 1;
+            }
+        }
+        while index < text.len() && text[index].is_whitespace() {
+            index += 1;
+        }
+        if index < text.len() && text[index] == '?' {
+            name.push('?');
+            index += 1;
+        }
+        (name, index)
     }
 
     #[test]
-    fn generated_model_matches_rust_serialisation() {
-        let model = model();
-        let samples = samples();
-        for (name, value) in &samples {
-            let object = model
-                .objects
-                .iter()
-                .find(|object| object.name == *name)
-                .unwrap_or_else(|| panic!("no generated object named {name}"));
-            let map = value
+    fn generated_declarations_match_rust_serialisation() {
+        let module = protocol_ts();
+        for sample in samples() {
+            let decl = declaration(&module, sample.name);
+            let fields = declared_fields(decl);
+            assert!(
+                !fields.is_empty(),
+                "{} declares no fields: {decl}",
+                sample.name
+            );
+            let object = sample
+                .json
                 .as_object()
-                .unwrap_or_else(|| panic!("sample for {name} is not a JSON object"));
-            if let Some(mismatch) = object_mismatch(&model, object, map) {
-                panic!("sample for {name} is not generated by the model: {mismatch}");
+                .unwrap_or_else(|| panic!("sample for {} is not a JSON object", sample.name));
+            for key in object.keys() {
+                assert!(
+                    fields.iter().any(|(field, _)| field == key),
+                    "{}.{key} is emitted by Rust but missing from the generated type: {decl}",
+                    sample.name
+                );
+            }
+            for (field, optional) in &fields {
+                if object.contains_key(field) {
+                    continue;
+                }
+                assert!(
+                    optional,
+                    "{}.{field} is absent from the serialised sample but not declared optional: \
+                     {decl}",
+                    sample.name
+                );
+            }
+            for (field, optional) in &fields {
+                if !optional {
+                    continue;
+                }
+                let mut sparse = object.clone();
+                sparse.remove(field);
+                assert!(
+                    (sample.accepts)(&Value::Object(sparse)),
+                    "{}.{field} is declared optional but serde rejects the value without it",
+                    sample.name
+                );
             }
         }
-        assert_eq!(
-            samples.len(),
-            model.objects.len(),
-            "every generated object has a sample"
-        );
     }
 
     #[test]
-    fn nullable_fields_accept_null_and_their_inner_type() {
-        let model = model();
-        let cases = [
-            ("FsWriteResult", "before", Value::String("hi\n".into())),
-            ("ShellRunResult", "exit_code", Value::Number(1.into())),
+    fn every_emitted_declaration_is_covered_by_a_test() {
+        let module = protocol_ts();
+        let names = declared_names(&module);
+        assert!(!names.is_empty(), "the module declares no types");
+        for name in &names {
+            let sampled = samples().iter().any(|sample| sample.name == name.as_str());
+            let checked = DEDICATED_TEST_DECLARATIONS.contains(&name.as_str());
+            assert!(sampled || checked, "no test covers the {name} declaration");
+        }
+        for sample in samples() {
+            assert!(
+                names.iter().any(|name| name.as_str() == sample.name),
+                "{} is sampled but not declared",
+                sample.name
+            );
+        }
+        for name in DEDICATED_TEST_DECLARATIONS {
+            assert!(
+                names.iter().any(|declared| declared == name),
+                "{name} is asserted by a test but not declared"
+            );
+        }
+    }
+
+    #[test]
+    fn frame_discriminants_match_serde_and_their_declarations() {
+        let module = protocol_ts();
+        let heartbeat = Heartbeat {
+            ping_interval_ms: HEARTBEAT_PING_INTERVAL_MS,
+            pong_timeout_ms: HEARTBEAT_PONG_TIMEOUT_MS,
+        };
+        let cases: [(&str, Value, &str); 8] = [
+            (
+                "Hello",
+                to_json(WeavedToSigil::Hello(hello())),
+                FRAME_TYPE_HELLO,
+            ),
+            (
+                "Challenge",
+                to_json(SigilToWeaved::Challenge(Challenge {
+                    nonce: Nonce::from_bytes([9u8; NONCE_BYTES]),
+                })),
+                FRAME_TYPE_CHALLENGE,
+            ),
+            (
+                "Auth",
+                to_json(WeavedToSigil::Auth(Auth {
+                    signature: AuthSignature::from_bytes([4u8; SIGNATURE_BYTES]),
+                })),
+                FRAME_TYPE_AUTH,
+            ),
+            (
+                "Welcome",
+                to_json(SigilToWeaved::Welcome(Welcome {
+                    node_id: NODE_ID.to_string(),
+                    protocol_version: PROTOCOL_VERSION.to_string(),
+                    heartbeat,
+                })),
+                FRAME_TYPE_WELCOME,
+            ),
+            (
+                "Request",
+                to_json(SigilToWeaved::Request(Request {
+                    id: REQUEST_ID.to_string(),
+                    method: METHOD_NODE_PING.to_string(),
+                    params: serde_json::json!({}),
+                    agent: None,
+                    session: None,
+                    deadline_ms: 5_000,
+                })),
+                FRAME_TYPE_REQUEST,
+            ),
+            (
+                "ResponseOk",
+                to_json(WeavedToSigil::Response(Response::ok(
+                    REQUEST_ID,
+                    serde_json::json!({}),
+                ))),
+                FRAME_TYPE_RESPONSE,
+            ),
+            (
+                "ResponseErr",
+                to_json(WeavedToSigil::Response(Response::err(
+                    REQUEST_ID,
+                    ProtocolError::new(ErrorCode::Timeout, "deadline exceeded"),
+                ))),
+                FRAME_TYPE_RESPONSE,
+            ),
+            (
+                "Event",
+                to_json(WeavedToSigil::Event(Event {
+                    id: REQUEST_ID.to_string(),
+                    stream: "stdout".to_string(),
+                    seq: 12,
+                    data: "pnpm build\n".to_string(),
+                    lost: None,
+                })),
+                FRAME_TYPE_EVENT,
+            ),
         ];
-        for (object_name, field_name, inner) in cases {
-            let object = model
-                .objects
-                .iter()
-                .find(|object| object.name == object_name)
-                .unwrap_or_else(|| panic!("no generated object named {object_name}"));
-            let field = object
-                .fields
-                .iter()
-                .find(|field| field.name == field_name)
-                .unwrap_or_else(|| panic!("{object_name} has no field {field_name}"));
-            assert!(
-                kind_matches(&model, &field.ty, &Value::Null),
-                "{object_name}.{field_name} must be able to carry JSON null"
+        for (name, json, frame_type) in cases {
+            assert_eq!(
+                json.get("type").and_then(Value::as_str),
+                Some(frame_type),
+                "{name} serialises with the wrong discriminant"
             );
+            let decl = declaration(&module, name);
             assert!(
-                kind_matches(&model, &field.ty, &inner),
-                "{object_name}.{field_name} must accept its own type"
-            );
-            assert!(
-                !kind_matches(&model, &field.ty, &Value::Array(Vec::new())),
-                "{object_name}.{field_name} must not accept an unrelated value"
+                decl.contains(&format!("\"type\": {}", ts_string_literal(frame_type))),
+                "{name} does not declare its `type` discriminant: {decl}"
             );
         }
-    }
-
-    fn generated_field<'a>(model: &'a Model, object: &str, field: &str) -> &'a TsField {
-        model
-            .objects
-            .iter()
-            .find(|candidate| candidate.name == object)
-            .unwrap_or_else(|| panic!("no generated object named {object}"))
-            .fields
-            .iter()
-            .find(|candidate| candidate.name == field)
-            .unwrap_or_else(|| panic!("{object} has no field {field}"))
-    }
-
-    #[test]
-    fn mcp_catalog_and_call_fields_passthrough_native_json() {
-        let model = model();
-        let tools = generated_field(&model, "McpServerTools", "tools");
         assert_eq!(
-            render_type(&tools.ty),
-            "Array<unknown>",
-            "catalog entries are the server's own Tool objects, not a generated schema"
+            to_json(SigilToWeaved::Cancel(Cancel {
+                id: REQUEST_ID.to_string(),
+                reason: "timeout".to_string(),
+            }))["type"],
+            Value::String(FRAME_TYPE_CANCEL.to_string())
         );
-        let arguments = generated_field(&model, "McpCallParams", "arguments");
-        assert!(arguments.optional, "absent arguments must decode as `{{}}`");
+
+        let weaved = declaration(&module, "WeavedToSigil");
+        for member in ["Hello", "Auth", "Response", "Event"] {
+            assert!(
+                weaved.contains(member),
+                "WeavedToSigil does not name {member}: {weaved}"
+            );
+        }
+        let sigil = declaration(&module, "SigilToWeaved");
+        for member in ["Challenge", "Welcome", "Request", "Cancel"] {
+            assert!(
+                sigil.contains(member),
+                "SigilToWeaved does not name {member}: {sigil}"
+            );
+        }
         assert_eq!(
-            render_type(&arguments.ty),
-            "Record<string, unknown>",
-            "arguments are the tool's own JSON object"
+            declaration(&module, "Frame"),
+            "type Frame = WeavedToSigil | SigilToWeaved"
         );
-        assert!(kind_matches(
-            &model,
-            &arguments.ty,
-            &Value::Object(Map::new())
-        ));
-        assert!(!kind_matches(
-            &model,
-            &arguments.ty,
-            &Value::Array(Vec::new())
-        ));
-        let servers = generated_field(&model, "McpServersParams", "servers");
-        assert!(
-            servers.optional,
-            "omitting servers selects every configured one"
+        assert_eq!(
+            declaration(&module, "Response"),
+            "type Response = ResponseOk | ResponseErr"
         );
-        assert_eq!(render_type(&servers.ty), "Array<string>");
     }
 
     #[test]
-    fn every_generated_name_appears_in_the_module() {
-        let text = protocol_ts();
-        let model = model();
-        for constant in &model.constants {
-            assert!(
-                text.contains(&format!("export const {} ", constant.name)),
-                "missing constant {}",
-                constant.name
+    fn encoded_values_are_declared_as_strings() {
+        let module = protocol_ts();
+        for name in ["PublicKey", "PrivateKey", "Nonce", "AuthSignature"] {
+            assert_eq!(
+                declaration(&module, name),
+                format!("type {name} = string"),
+                "{name} is a string on the wire"
             );
         }
-        for alias in &model.aliases {
-            assert!(
-                text.contains(&format!("export type {} = ", alias.name)),
-                "missing alias"
-            );
-        }
-        for object in &model.objects {
-            assert!(
-                text.contains(&format!("export interface {} {{", object.name)),
-                "missing object {}",
-                object.name
-            );
-        }
-        for union in &model.unions {
-            assert!(
-                text.contains(&format!("export type {} =", union.name)),
-                "missing union {}",
-                union.name
-            );
-        }
-        assert!(text.contains("export function closeReason(code: number): string {"));
+        assert!(to_json(public_key()).is_string());
+        assert!(
+            to_json(PrivateKey::from_bytes([1u8; ED25519_KEY_BYTES])).is_string(),
+            "a private key serialises as its encoded string"
+        );
+        assert!(to_json(Nonce::from_bytes([1u8; NONCE_BYTES])).is_string());
+        assert!(to_json(AuthSignature::from_bytes([1u8; SIGNATURE_BYTES])).is_string());
+        assert!(
+            to_json(SigilToWeaved::Challenge(Challenge {
+                nonce: Nonce::from_bytes([1u8; NONCE_BYTES]),
+            }))
+            .get("nonce")
+            .is_some_and(Value::is_string)
+        );
     }
 
     #[test]
-    fn frame_union_covers_every_frame_with_its_discriminant() {
-        let text = protocol_ts();
-        assert!(text.contains(
-            "export type Frame = Hello | Challenge | Auth | Welcome | Request | Response | Event | \
-             Cancel;"
-        ));
-        assert!(
-            text.contains("export type SigilToWeaved = Challenge | Welcome | Request | Cancel;")
+    fn wire_enums_declare_exactly_the_values_serde_emits() {
+        let module = protocol_ts();
+        fn literals<T: Serialize>(name: &str, decl: &str, values: &[T]) {
+            for value in values {
+                let json = serde_json::to_value(value).expect("variant serialises");
+                let literal = json
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{name} variant is not a string"));
+                assert!(
+                    decl.contains(&ts_string_literal(literal)),
+                    "{name} does not declare the {literal} literal: {decl}"
+                );
+            }
+        }
+        let decl = declaration(&module, "ErrorCode");
+        literals("ErrorCode", decl, &ErrorCode::ALL);
+        let decl = declaration(&module, "NodeStatus");
+        literals("NodeStatus", decl, &NodeStatus::ALL);
+        let decl = declaration(&module, "EntryKind");
+        literals("EntryKind", decl, &EntryKind::ALL);
+        let decl = declaration(&module, "ReadResolution");
+        literals("ReadResolution", decl, &ReadResolution::ALL);
+        let decl = declaration(&module, "WriteOperation");
+        literals("WriteOperation", decl, &WriteOperation::ALL);
+        let decl = declaration(&module, "FormatStatus");
+        literals("FormatStatus", decl, &FormatStatus::ALL);
+        let decl = declaration(&module, "ShellKind");
+        literals("ShellKind", decl, &ShellKind::ALL);
+        let decl = declaration(&module, "WorkspaceStatus");
+        literals("WorkspaceStatus", decl, &WorkspaceStatus::ALL);
+        let decl = declaration(&module, "JobStatus");
+        literals("JobStatus", decl, &JobStatus::ALL);
+        let decl = declaration(&module, "JobChannel");
+        literals("JobChannel", decl, &JobChannel::ALL);
+        let decl = declaration(&module, "JobKillOutcome");
+        literals("JobKillOutcome", decl, &JobKillOutcome::ALL);
+        let decl = declaration(&module, "ImageMediaType");
+        literals("ImageMediaType", decl, &ImageMediaType::ALL);
+    }
+
+    #[test]
+    fn precondition_variants_keep_their_wire_tag_fields_and_names() {
+        let module = protocol_ts();
+        let cfg = ts_config();
+        let derived = tagged_variants::<Precondition>(&cfg, "Precondition", "kind");
+        let cases = [
+            (
+                "PreconditionAbsent",
+                to_json(Precondition::Absent),
+                vec!["kind"],
+            ),
+            (
+                "PreconditionVersion",
+                to_json(Precondition::Version {
+                    version: "v1".to_string(),
+                }),
+                vec!["kind", "version"],
+            ),
+        ];
+        for (alias, json, expected_fields) in cases {
+            let tag = json["kind"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{alias} sample has no `kind`"));
+            let decl = declaration(&module, alias);
+            assert!(
+                decl.contains(&format!("\"kind\": {}", ts_string_literal(tag))),
+                "{alias} does not declare its `{tag}` tag: {decl}"
+            );
+            let fields: Vec<String> = declared_fields(decl)
+                .into_iter()
+                .map(|(field, _)| field)
+                .collect();
+            let expected: Vec<String> = expected_fields
+                .iter()
+                .map(|field| (*field).to_string())
+                .collect();
+            assert_eq!(fields, expected, "{alias} field list");
+            // The body is the one `ts-rs` derived for that variant, not a copy.
+            let variant = derived
+                .iter()
+                .find(|variant| variant.alias == alias)
+                .unwrap_or_else(|| panic!("no derived variant named {alias}"));
+            assert_eq!(variant.discriminator, tag);
+            assert_eq!(
+                decl,
+                format!(
+                    "type {alias} = {}",
+                    escape_comment_terminators(&variant.body)
+                )
+            );
+        }
+        assert_eq!(
+            declaration(&module, "Precondition"),
+            "type Precondition = PreconditionAbsent | PreconditionVersion"
         );
-        assert!(text.contains("export type WeavedToSigil = Hello | Auth | Response | Event;"));
-        for discriminant in [
-            FRAME_TYPE_HELLO,
-            FRAME_TYPE_CHALLENGE,
-            FRAME_TYPE_AUTH,
-            FRAME_TYPE_WELCOME,
-            FRAME_TYPE_REQUEST,
-            FRAME_TYPE_RESPONSE,
-            FRAME_TYPE_EVENT,
-            FRAME_TYPE_CANCEL,
+        // The declared shapes are what serde accepts, tag included.
+        for value in [
+            serde_json::json!({ "kind": "absent" }),
+            serde_json::json!({ "kind": "version", "version": "v1" }),
         ] {
-            assert!(
-                text.contains(&format!("  type: {}", ts_string_literal(discriminant))),
-                "frame type {discriminant} is not a literal discriminant"
+            assert!(accepts::<Precondition>(&value), "{value} must deserialise");
+        }
+        assert!(
+            !accepts::<Precondition>(&serde_json::json!({ "kind": "stale" })),
+            "an unknown tag must not deserialise"
+        );
+    }
+
+    #[test]
+    fn nullable_fields_are_not_optional() {
+        let module = protocol_ts();
+        let cases = [
+            ("FsWriteResult", "before", "string | null"),
+            ("ShellRunResult", "exit_code", "number | null"),
+        ];
+        for (object, field, expected) in cases {
+            let decl = declaration(&module, object);
+            let declared = declared_fields(decl)
+                .into_iter()
+                .find(|(name, _)| name == field)
+                .unwrap_or_else(|| panic!("{object} has no field {field}"));
+            assert!(!declared.1, "{object}.{field} is sent as null, not omitted");
+            assert_eq!(
+                field_type(decl, field),
+                expected,
+                "{object}.{field} must carry JSON null"
             );
         }
+        let before = to_json(FsWriteResult {
+            path: "/home/dev/proj/src/a.ts".to_string(),
+            operation: WriteOperation::Created,
+            version: "v1".to_string(),
+            before: None,
+            after: "hello\n".to_string(),
+            workspace: None,
+            lsp: Vec::new(),
+            format: None,
+        });
+        assert_eq!(before["before"], Value::Null);
+        let signal = to_json(ShellRunResult {
+            exit_code: None,
+            signal: Some("SIGTERM".to_string()),
+            stdout: String::new(),
+            stderr: String::new(),
+            stdout_lost: false,
+            stderr_lost: false,
+        });
+        assert_eq!(signal["exit_code"], Value::Null);
+    }
+
+    #[test]
+    fn json_passthrough_fields_stay_untyped() {
+        let module = protocol_ts();
+        let type_of = |object: &str, field: &str| field_type(declaration(&module, object), field);
+        assert_eq!(type_of("Request", "params"), "unknown");
+        assert_eq!(type_of("ProtocolError", "data"), "unknown");
+        assert_eq!(
+            type_of("LspServerDiagnostics", "diagnostics"),
+            "Array<unknown>"
+        );
+        assert_eq!(type_of("McpServerTools", "tools"), "Array<unknown>");
+        assert_eq!(
+            type_of("McpCallParams", "arguments"),
+            "Record<string, unknown>"
+        );
+        // The passthrough really is the caller's JSON, not a re-serialised shape.
+        let error = ProtocolError::new(ErrorCode::Timeout, "deadline exceeded")
+            .with_data(serde_json::json!({ "any": ["shape", 1, null] }));
+        assert_eq!(
+            to_json(&error)["data"],
+            serde_json::json!({ "any": ["shape", 1, null] })
+        );
+        let call = McpCallParams {
+            workspace: "proj".to_string(),
+            server: "git".to_string(),
+            tool: "status".to_string(),
+            arguments: serde_json::Map::new(),
+        };
+        assert_eq!(to_json(&call)["arguments"], serde_json::json!({}));
+        let tools = McpServerTools {
+            server: "git".to_string(),
+            tools: vec![serde_json::json!({ "name": "status" })],
+        };
+        assert_eq!(to_json(&tools)["tools"][0]["name"], "status");
+    }
+
+    #[test]
+    fn large_integers_are_typescript_numbers() {
+        let module = protocol_ts();
+        assert!(
+            !module.contains("bigint"),
+            "u64/i64 wire values are JSON numbers, not bigint"
+        );
+        for (object, field) in [
+            ("Request", "deadline_ms"),
+            ("FsStatResult", "size"),
+            ("JobInfo", "started_at"),
+            ("LspDiagnosticsResult", "version"),
+        ] {
+            assert_eq!(
+                field_type(declaration(&module, object), field),
+                "number",
+                "{object}.{field} must be a number"
+            );
+        }
+        let event = to_json(WeavedToSigil::Event(Event {
+            id: REQUEST_ID.to_string(),
+            stream: "stdout".to_string(),
+            seq: u64::MAX,
+            data: String::new(),
+            lost: None,
+        }));
+        assert!(event["seq"].is_number(), "u64 travels as a JSON number");
     }
 
     #[test]
@@ -2559,6 +1895,10 @@ mod tests {
             CLOSE_BAD_FRAME,
             CLOSE_NAME_CONFLICT,
         ] {
+            assert!(CONSTANTS.iter().any(|constant| {
+                constant.name.starts_with("CLOSE_")
+                    && matches!(constant.value, ConstantValue::Number(value) if value == u64::from(code))
+            }));
             assert!(
                 text.contains(&format!(
                     "    case {code}:\n      return {};",
@@ -2568,6 +1908,26 @@ mod tests {
             );
         }
         assert!(text.contains("    default:\n      return \"closed\";"));
+    }
+
+    #[test]
+    fn constants_carry_the_values_the_rust_side_sends() {
+        let text = protocol_ts();
+        assert!(text.contains(&format!(
+            "export const PROTOCOL_VERSION = {} as const;",
+            ts_string_literal(PROTOCOL_VERSION)
+        )));
+        assert!(text.contains(&format!(
+            "export const MAX_FRAME_BYTES = {MAX_FRAME_BYTES};"
+        )));
+        assert!(text.contains(&format!(
+            "export const REASON_METHOD_UNKNOWN = {} as const;",
+            ts_string_literal(REASON_METHOD_UNKNOWN)
+        )));
+        for constant in CONSTANTS {
+            let prefix = format!("export const {} = ", constant.name);
+            assert!(text.contains(&prefix), "missing constant {}", constant.name);
+        }
     }
 
     #[test]
@@ -2583,8 +1943,25 @@ mod tests {
         );
         assert!(!first.contains("require("), "generated module must be ESM");
         assert!(!first.contains("TODO"));
+        assert!(
+            !first.contains("JsonValue"),
+            "serde_json values are declared as `unknown`, never as an undeclared alias"
+        );
+        // A `*/` anywhere but the end of a doc line ends that comment early and
+        // leaves the rest of the line as code.
         for line in first.lines() {
-            assert!(line.len() <= 120, "line too long for review: {line}");
+            assert_eq!(line, line.trim_end(), "trailing whitespace: {line}");
+            if let Some(position) = line.find("*/") {
+                assert_eq!(
+                    position + 2,
+                    line.len(),
+                    "`*/` inside a doc comment would end it early: {line}"
+                );
+            }
         }
+        assert!(
+            first.contains("src/**\\/*.ts"),
+            "a glob in a doc comment must be escaped, not left to close the comment"
+        );
     }
 }

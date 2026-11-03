@@ -652,8 +652,8 @@ impl WorkspaceLsp {
     fn attach(
         &self,
         config: &LspServer,
-        reader: Box<dyn std::io::Read + Send>,
-        writer: Box<dyn std::io::Write + Send>,
+        reader: Box<dyn futures_util::io::AsyncRead + Send + Unpin>,
+        writer: Box<dyn futures_util::io::AsyncWrite + Send + Unpin>,
     ) -> std::io::Result<()> {
         let server = Server::attach(
             &config.name,

@@ -1223,6 +1223,23 @@ v0 的安全边界只做“机器身份”，不做人类在场验证。
 - 协议导出、Rust/TypeScript 共源 fixture 与解析测试同步覆盖六个 MCP 方法。完整门禁通过：workspace clippy 零错误、Rust 536 项（协议 92 + weaved 444）、`pnpm check`、Node 37 个文件 486 项（sigil SDK 8 文件 119 项 + 插件 29 文件 367 项）。
 - 真实验收使用 dsh `0.2.1-rc.2` standard Agent、真实 weaved WebSocket、受控 loopback model provider，以及官方 TypeScript `@modelcontextprotocol/sdk 1.32.2` 的直接 `node server.mjs` stdio 子进程。最终 114/114 assertions、40 次模型发起的工具调用；覆盖未启动三类失败、显式 start、目录/完整详情、原生 success/isError、未知 Tool/CallToolResult 扩展字段、缺失 `content`、点号工具、restart 后重新枚举、stop、close、reload、handshake 中停止与断链无本机 fallback。5 个 probe 与 2 个 slow MCP 子进程均在对应生命周期边界退出，临时 harness 与进程已清理。
 
+- 生命周期复审后，shell guard 持有子进程直到自然退出结果已确定；显式停止仍杀整棵树，但正常退出的后台命令不再误杀其独立后代。Unix 在 wait 前发组信号，Windows 在显式停止时先杀 Job Object 再等待；LSP format 超时关闭持有未决请求的服务会话；MCP Unix 使用 `waitid(WNOWAIT)` 证明 leader 已退出且仍归本连接所有后才发组信号，再执行回收，Windows 后代也在 leader 等待前回收。协议生成器同时移除 `ts-rs` 产生的行尾空格，drift 测试继续保证 Rust/TypeScript 共源。
+- 最终门禁通过：workspace clippy 零错误、Rust 549 项（协议 97 + weaved 452）、`pnpm check`、Node 37 个文件 486 项（sigil SDK 8 文件 119 项 + 插件 29 文件 367 项），`git diff --check` 无错误。修复后的真实 sigil/weaved 验收 8/8，覆盖真实 shell、rust-analyzer E0308、Node MCP 原生工具目录与调用及 workspace 停止回收。
+
+### 当前实现补充：协议 DTO 与进程/LSP 基础设施重写（2026-11-03）
+
+- `sigil-protocol` 的线协议 DTO 统一由 `ts-rs 12.0.1` 从 Rust 类型导出；`export-protocol-ts` 只保留方法常量、协议常量、末尾 union 与既有单文件头尾，不再维护第二套逐字段 TypeScript 接口模型。`packages/sigil/src/protocol.gen.ts` 仍是唯一 TypeScript 生成物，Rust/TypeScript 共源 fixtures 与生成物 drift 检查保留。
+- shell、LSP 与 MCP 的子进程统一经 `process-wrap 10.0.1` 创建和回收：Unix 使用独立进程组，Windows 配置 Job Object；既有 stdout/stderr 流序、有界 tail、timeout/cancel、LSP 懒启动与 MCP stop/restart/close 语义保持不变。MCP 的 `rmcp` 协议边界与原始响应投影不变，只替换其 stdio child/process 所有权。
+- LSP 通用 client/session 改由 `async-lsp 0.2.4` 驱动，删除本地手写 JSON-RPC dispatcher；保留 Content-Length frame 编解码、文档版本、publishDiagnostics settle、format-on-write 和多 server 隔离。受控 peer 与真实进程共用同一 client/session 路径，测试 peer 不再依赖生产 RPC 实现。
+- 完整门禁通过：Rust fmt、workspace clippy 零警告、540 项 Rust 测试（协议 91 + weaved 449）；`pnpm check` 与 Node 37 个文件 486 项测试（sigil SDK 8 文件 119 项 + 插件 29 文件 367 项）。
+- 真实验收通过 8 组断言：实际 sigil WebSocket 与 weaved 握手/ping、workspace 配置发现、真实 bash 输出、写后 LSP 文档版本、真实 rust-analyzer E0308 诊断、真实 Node MCP stdio 启动与原生 Tool 枚举、CallToolResult 扩展字段透传，以及 stop/workspace.close 回收。该验收直接驱动真实 sigil/weaved RPC，未把它记作 dsh UI 验收；临时 harness 与进程均已清理。
+
+### 当前风险与平台边界（2026-11-03）
+
+- **Windows 后台 kill 是已知功能缺口，不是已验收能力**：运行中的后台任务在 `Tree` 中没有保留可发信号的 Windows Job Object/group 状态；`ChildGuard` 只在 supervision 完成或 abandoned 清理时取得该 Job Object，因此 `job.kill` 不能可靠停止仍在运行的 Windows 后台进程树。M4 的 Windows 项在修正 `Tree`/`ChildGuard` 的所有权共享、让 kill 路径取得活动 Job Object，并通过后代进程实测前不得标记完成。
+- **Windows 进程路径尚未运行验收**：本轮真实 sigil/weaved、bash、rust-analyzer 与 Node MCP 验收均在 Linux 上执行；Windows Job Object、pwsh 前台 timeout/cancel、后台 kill，以及 LSP/MCP stop/restart/close 只有代码与单元覆盖，没有真实 Windows 结果。不得把 Linux 门禁通过表述为 Windows 已验收。
+- **Unix MCP 的保守回收可能遗留后代**：`waitid(..., WNOWAIT)` 不受支持、leader 没有可证明的 id，或连接已失去 leader 所有权时，清理会跳过数值进程组信号，避免误杀复用 PGID 的无关进程；leader 的后续 wait 仍有界，但后代可能存活。需要支持这些环境时，应补充可证明所有权的平台句柄/进程组机制与故障注入验收，不能退回盲目 `killpg`。
+
 ### M0：通道与资源
 
 - dsh plugin 注册 `/sigil` upgrade；
@@ -1302,6 +1319,7 @@ v0 的安全边界只做“机器身份”，不做人类在场验证。
 9. 其余 `disabled` 项（`workflow`、`schedule_*`）的解锁判据以 §4.0 表格为准，具体实现形状待定；`working_directory` 与 `str_replace_editor` 是 `excluded`，不再列为未决。
 10. 宿主侧自动加载的 `AGENTS.md` 一类上下文文件在远程 profile 下如何处置（第二步 §5.11）：目前它是策略管不到的注入面。
 11. `config.apply` 的 UI 形态（面板按钮 / 对话内确认）；两种都必须人批，形态待定（第二步 §8）。
+12. Windows 后台 `job.kill` 的 Job Object 所有权修正与真实 Windows 验收，见 §13“当前风险与平台边界”；完成前 M4 Windows 项不得标记完成。
 
 ## 15. 术语速查
 
