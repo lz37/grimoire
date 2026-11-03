@@ -1,0 +1,68 @@
+# TARGET SAMPLE / init template.
+# `{{ ... }}` values are filled by `weaved init`; every active placeholder is
+# inside a TOML string, so this file is valid TOML before rendering.
+#
+# Linux container (Docker/Podman/Kubernetes). The container is already the
+# isolation boundary, so `isolation = "container"`.
+# `weaved init` does not know any workspace root.
+#
+# `backend = "none"` means read/write below are policy intent, not kernel
+# enforcement. If `weaved init` proves bwrap works, switch to `bwrap`.
+# Do not treat "we are in a container" as proof of safety: the container may be
+# privileged, share host namespaces, or mount the host root.
+
+node_id = "{{ node_id }}"
+name = "{{ node_name }}"
+sigil = "{{ sigil_url }}"
+public_key = "{{ public_key }}"
+private_key = "{{ private_key }}"
+
+# Model-visible node notes. Keep under 4 KiB; never put secrets here.
+# Example: Linux container; container boundary; bwrap may be unavailable.
+description = """
+{{ description }}
+"""
+
+machine = "{{ machine }}"
+isolation = "container"
+deny_roots = []
+
+[sandbox]
+backend = "none"
+# backend = "bwrap"   # only when `weaved init` verifies user namespaces
+network = false
+global_shell = false
+
+read = [
+  "/usr",
+  "/etc",
+  "/nix/store",
+  "{{ home }}/.cargo",
+  "{{ home }}/.rustup",
+  # "/srv/proj",                 # example: add a project root after init
+]
+write = [
+  "/tmp",
+  "{{ home }}/.cargo/registry",
+  # "/srv/proj",                 # example: add a project root after init
+]
+
+# Optional per-workspace ceiling. init does not emit this block.
+# [sandbox.workspaces."/srv/proj"]
+# read = [
+#   "/srv/proj",
+#   "/usr",
+#   "/nix/store",
+#   "{{ home }}/.cargo",
+#   "{{ home }}/.rustup",
+# ]
+# write = [
+#   "/srv/proj/target",
+#   "{{ home }}/.cargo/registry",
+# ]
+# network = false
+# shell = ["bash"]
+
+[shells]
+bash = "{{ shell_bash }}"
+sh = "{{ shell_sh }}"

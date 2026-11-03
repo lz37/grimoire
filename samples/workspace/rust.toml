@@ -1,0 +1,26 @@
+# TARGET SAMPLE — workspace-side policy.
+# Commit this as `<ws>/.weaved.toml`.
+#
+# This can only narrow the node and Agent grants. `$HOME` and `$JAVA_HOME` are
+# expanded by the node, canonicalized, and checked against the node allowlist.
+# A missing variable or an entry outside the allowlist rejects `res open`.
+#
+# `shell = true` would mean the node's default family; naming one is explicit.
+# Omitting `shell` means no shell in this workspace.
+
+version = 1
+
+[sandbox]
+read = [
+  ".",
+  "$HOME/.rustup",
+  "$HOME/.cargo",
+  "/usr",
+  "/nix/store",
+]
+write = [
+  "target",
+  "$HOME/.cargo/registry",
+]
+network = false
+shell = "bash"

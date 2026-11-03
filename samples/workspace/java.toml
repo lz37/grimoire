@@ -1,0 +1,31 @@
+# TARGET SAMPLE — workspace-side policy.
+# Commit this as `<ws>/.weaved.toml`.
+#
+# This can only narrow the node and Agent grants. `$JAVA_HOME` and `$HOME` are
+# expanded by the node, canonicalized, and checked against the node allowlist.
+# A missing variable or an entry outside the allowlist rejects `res open`.
+#
+# `$HOME/.m2/repository` is read/write here; `$HOME/.m2/settings.xml` is not,
+# so Maven credentials are not readable by default. If a private repository
+# needs settings, provide a project-local settings file or add it explicitly to
+# the node policy.
+
+version = 1
+
+[sandbox]
+read = [
+  ".",
+  "$JAVA_HOME",
+  "$HOME/.m2/repository",
+  "$HOME/.gradle/caches",
+  "/usr",
+  "/nix/store",
+]
+write = [
+  "target",
+  "build",
+  "$HOME/.m2/repository",
+  "$HOME/.gradle/caches",
+]
+network = false
+shell = "bash"

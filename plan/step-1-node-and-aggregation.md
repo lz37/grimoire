@@ -15,6 +15,8 @@
 > **LSP diagnostics 首片目标契约（2026-10-29）**：weaved 的 LSP/MCP 配置与生命周期分别归 `workspace/lsp/`、`workspace/mcp.rs` 专用模块；服务按 node + workspace 共享，不按 Agent 复制。首片只实现 `lsp diagnostics`；内置 `rust-analyzer`、`typescript-language-server`、`eslint` presets，与 workspace `.lsp.json` 按 server、按字段合并，后者覆盖前者；`rootMarkers` 只过滤显式 open 根内的适用性，绝对路径与 `..` 均为配置错误。多个匹配 server 对同一文档版本并行分析，custom server 也可凭显式 `command` 执行。服务默认懒启动：成功的 `write`/`edit` 或显式 diagnostics 查询可启动；写后诊断在 500ms 内附入工具结果，超时后由同一任务 append 给发起修改的 Agent，每个 server/version 只交付一次；显式查询可同步等待。无版本 publish 必须经 250ms settle，不能立即冒充新版本。`open`/`read`/shell 不主动启动或重扫，失败写入不触发。本切片不新增 weaved 全局 LSP 配置或 lazy 开关；其它 LSP action 与 MCP 生命周期不因该切片自动获得实现。
 
 > **第二步取代（2026-11-02，目标契约）**：`step-2-authority-and-context.md` 定义了授权（节点作用域、保护面与 `config.apply`）、上下文（`AGENTS.md` 与 skills 三级）与工具面收敛（`shell` 取代 `bash`/`pwsh`）三组契约，并修正本文与之直接冲突的冻结条目。**冲突以第二步为准**；本文只做了最小化的指向与改写，未改变任何实现状态。第二步 §0.1 列出了本文仍未完成的部分（LSP 导航、M4、PTC、并发配额、`.agents` 远程语义、`authorize` 钩子）。
+>
+> **第三步补充（2026-11-03，目标契约）**：`step-3-execution-and-resource-views.md` 细化执行环境与授权、node description、shell 与 direnv、devcontainer provisioning，并定义统一 `res://` read view 与 `res://result/<id>` 结果快照。与本文冲突的条目以第三步为准；本文只做最小指向，不改变任何实现状态。
 
 ## 0. 命名
 
@@ -1315,6 +1317,7 @@ v0 的安全边界只做“机器身份”，不做人类在场验证。
 | 文档       | `docs/**/*.md` 编译期内嵌；`read res://docs` 返回根索引；只读英文、不依赖节点；不加 `res read` 动作；索引分开列出永久排除与临时不可用的内置（§9.4）                                                                                                                                                                                                               |
 | 命名       | URI 用配置别名 `name`，`node_id` 只在 meta 与替换通知；撞名报错不静默 `_2`；job 公共 id 为 `<alias>:<weaved-id>`，wire 只传 raw id                                                                                                                                                                                                                                |
 | 第二步取代 | 授权、上下文与工具面以 `step-2-authority-and-context.md` 为准：node 是执行环境（一台机器可有多个 node）、grant 不是游标、保护面只走 `config.apply`、`AGENTS.md` 与 skills 三级并在 `res open` 时推送、`shell` 取代 `bash`/`pwsh`、去重状态寿命不得超过消息寿命。本文中与之冲突的条目以第二步为准                                                                  |
+| 第三步补充 | 执行环境、node description、shell/direnv、devcontainer provisioning、统一 `res://` read view 与 `res://result/<id>` 结果快照以 `step-3-execution-and-resource-views.md` 为准；本文中与之冲突的条目以第三步为准                                                                                                                                                    |
 
 ### 14.2 未决
 

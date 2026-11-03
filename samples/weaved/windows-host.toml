@@ -1,0 +1,68 @@
+# TARGET SAMPLE / init template.
+# `{{ ... }}` values are filled by `weaved init`; every active placeholder is
+# inside a TOML string, so this file is valid TOML before rendering.
+#
+# `weaved init` initializes a node, not a workspace. It does not know any
+# project root. Add project roots below explicitly after init.
+#
+# Windows host. `mxc` is the intended sandbox backend; current weaved has no
+# Windows sandbox implementation yet.
+
+node_id = "{{ node_id }}"
+name = "{{ node_name }}"
+sigil = "{{ sigil_url }}"
+public_key = "{{ public_key }}"
+private_key = "{{ private_key }}"
+
+# Model-visible node notes. Keep under 4 KiB; never put secrets here.
+# Example: Windows host; pwsh/cmd; Git Bash optional; C:\ paths; no WSL interop.
+description = """
+{{ description }}
+"""
+
+machine = "{{ machine }}"
+isolation = "none"
+deny_roots = []
+
+[sandbox]
+backend = "mxc"
+network = false
+global_shell = false
+
+read = [
+  'C:\Windows',
+  'C:\Program Files',
+  'C:\Program Files (x86)',
+  '{{ home }}\.rustup',
+  '{{ home }}\.cargo',
+  '{{ home }}\.m2',
+  # 'C:\work\proj',              # example: add a project root after init
+]
+write = [
+  '{{ tmp }}',
+  '{{ home }}\.cargo\registry',
+  '{{ home }}\.m2\repository',
+  # 'C:\work\proj',              # example: add a project root after init
+]
+
+# Optional per-workspace ceiling. init does not emit this block.
+# The key is a literal TOML key, so Windows backslashes stay literal.
+# [sandbox.workspaces.'C:\work\proj']
+# read = [
+#   'C:\work\proj',
+#   'C:\Windows',
+#   'C:\Program Files',
+#   '{{ home }}\.rustup',
+#   '{{ home }}\.cargo',
+# ]
+# write = [
+#   'C:\work\proj\target',
+#   '{{ home }}\.cargo\registry',
+# ]
+# network = false
+# shell = ["pwsh"]
+
+[shells]
+pwsh = '{{ shell_pwsh }}'
+cmd = '{{ shell_cmd }}'
+# bash = '{{ shell_bash }}'    # optional POSIX environment

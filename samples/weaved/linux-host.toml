@@ -1,0 +1,68 @@
+# TARGET SAMPLE / init template.
+# `{{ ... }}` values are filled by `weaved init`; every active placeholder is
+# inside a TOML string, so this file is valid TOML before rendering.
+#
+# `weaved init` initializes a node, not a workspace. It does not know any
+# project root. Add project roots below explicitly, or pass a work root to init
+# if that option is added later. Do not put a workspace path in this template.
+
+node_id = "{{ node_id }}"
+name = "{{ node_name }}"
+sigil = "{{ sigil_url }}"
+public_key = "{{ public_key }}"
+private_key = "{{ private_key }}"
+
+# Model-visible node notes. Keep under 4 KiB; never put secrets here.
+# Example: Linux host; bwrap; Nix/Rust/Java; no host-wide network by default.
+description = """
+{{ description }}
+"""
+
+machine = "{{ machine }}"
+isolation = "none"
+deny_roots = []
+
+[sandbox]
+backend = "bwrap"
+network = false
+global_shell = false
+
+read = [
+  "/usr",
+  "/etc",
+  "/nix/store",
+  "/run/current-system/sw",
+  "{{ home }}/.rustup",
+  "{{ home }}/.cargo",
+  "{{ home }}/.m2",
+  # "/srv/proj",                 # example: add a project root after init
+]
+write = [
+  "/tmp",
+  "{{ home }}/.cargo/registry",
+  "{{ home }}/.m2/repository",
+  # "/srv/proj",                 # example: add a project root after init
+]
+
+# Optional per-workspace ceiling. init does not emit this block; add it after
+# the workspace exists and the operator has decided to widen this node.
+# [sandbox.workspaces."/srv/proj"]
+# read = [
+#   "/srv/proj",
+#   "/usr",
+#   "/nix/store",
+#   "{{ home }}/.rustup",
+#   "{{ home }}/.cargo",
+# ]
+# write = [
+#   "/srv/proj/target",
+#   "{{ home }}/.cargo/registry",
+# ]
+# network = false
+# shell = ["bash"]
+
+[shells]
+bash = "{{ shell_bash }}"
+sh = "{{ shell_sh }}"
+# zsh = "{{ shell_zsh }}"     # init uncomments when zsh is detected
+# fish = "{{ shell_fish }}"   # target extension; current ShellKind is bash/pwsh
