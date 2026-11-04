@@ -38,6 +38,14 @@
 //! Every one of them runs on the streaming request path, inside the caller's
 //! relative deadline and stop latch, so a handshake, a pagination walk, a describe
 //! and a call are all bounded and all cancellable.
+//!
+//! Reclamation is the one lifecycle step no request asks for: when the node's
+//! config sets `[mcp] idle_ms`, a ticker in the serving path asks
+//! [`McpRuntime::reclaim`] for the servers that sat unused past that threshold,
+//! and the node then emits one `notify` frame per server it ended. A server with
+//! an operation in flight is never reclaimed, and the next `mcp.list`,
+//! `mcp.describe` or `mcp.call` answers `mcp_unavailable` with
+//! `data.reason: "idle_stopped"` until something starts it again.
 
 mod catalog;
 mod client;
@@ -75,6 +83,10 @@ pub const REASON_INVALID_PARAMS: &str = "invalid_params";
 
 /// `data.reason` for an operation that needs a running server and has none.
 pub const REASON_MCP_STOPPED: &str = "mcp_stopped";
+
+/// `data.reason` for an operation that needs a server the node's idle ticker
+/// ended because `[mcp] idle_ms` passed without a request touching it.
+pub const REASON_MCP_IDLE_STOPPED: &str = "idle_stopped";
 
 /// `data.reason` for a describe before the server listed its tools, and for one
 /// after a `tools/list_changed` invalidated the catalog.
@@ -126,6 +138,18 @@ pub struct McpWorkspace {
     pub servers: Vec<McpServer>,
     /// Effective policy every child of this generation runs under.
     pub access: crate::sandbox::WorkspaceAccess,
+}
+
+/// One server the idle ticker ended.
+///
+/// This is exactly what one `mcp_idle_stopped` notice carries: the workspace the
+/// server was registered in, the server's configured name, and how long it went
+/// unused before the node ended it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdleStop {
+    pub workspace: String,
+    pub server: String,
+    pub idle_ms: u64,
 }
 
 /// Answer one `mcp.start`.

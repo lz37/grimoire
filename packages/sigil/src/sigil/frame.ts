@@ -9,17 +9,21 @@
  *
  * Only node-to-sigil frames are accepted. A `challenge`, `welcome`, `request`, or
  * `cancel` arriving from a node is a protocol violation, and the caller closes
- * 4006.
+ * 4006. `notify` is the one node frame that answers no request: it is a notice
+ * about something the node did, never a `response`.
  */
 import { MAX_DESCRIPTION_BYTES } from '#sigil/protocol.gen'
 import type { Frame, Hello, ProtocolError } from '#sigil/protocol.gen'
 import { isNodeName } from '#sigil/resources/res-path'
 
 /** The subset of the protocol frame union a node may send. */
-export type NodeFrame = Extract<Frame, { type: 'hello' | 'auth' | 'response' | 'event' }>
+export type NodeFrame = Extract<Frame, { type: 'hello' | 'auth' | 'response' | 'event' | 'notify' }>
 
 /** One streaming fragment of an in-flight request, as a node sends it. */
 export type RequestEvent = Extract<NodeFrame, { type: 'event' }>
+
+/** One unsolicited notice, as a node sends it. It answers no request. */
+export type NodeNotice = Extract<NodeFrame, { type: 'notify' }>
 
 /** Decoded frame, or the reason the bytes are not one. */
 export type FrameDecode =
@@ -159,6 +163,24 @@ function decodeEvent(record: Record<string, unknown>): FrameDecode {
 }
 
 /**
+ * A notice is the one node frame that answers nothing: it names what happened and
+ * carries its own payload, so the gate checks the two halves and leaves the
+ * payload to the kind's consumer.
+ */
+function decodeNotify(record: Record<string, unknown>): FrameDecode {
+  const { kind } = record
+  if (!isIdentifier(kind)) {
+    return bad('notify.kind must be a non-empty string of at most 256 characters')
+  }
+  // The Rust type is `Value`, so any JSON is acceptable here; only the field's
+  // presence is part of the frame's shape.
+  if (!('data' in record)) {
+    return bad('notify must carry a data payload')
+  }
+  return { ok: true, frame: { type: 'notify', kind, data: record.data } }
+}
+
+/**
  * Validate one parsed JSON value as a node frame.
  * @param raw - `JSON.parse` output from the socket, of any shape.
  * @returns the frame, or the reason it is not one.
@@ -180,6 +202,8 @@ export function decodeNodeFrame(raw: unknown): FrameDecode {
       return decodeResponse(record)
     case 'event':
       return decodeEvent(record)
+    case 'notify':
+      return decodeNotify(record)
     case undefined:
       return bad('frame.type is required')
     default:

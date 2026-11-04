@@ -51,6 +51,7 @@ import {
 } from '#src/approval/request'
 import { createApprovalsTool } from '#src/approval/tool'
 import type { GrantTable } from '#src/grant'
+import { asMcpIdleStop, deliverMcpIdleStopped } from '#src/notices/mcp-idle'
 import {
   RESULT_MAX_BYTES_PER_AGENT,
   RESULT_TTL_MS,
@@ -65,6 +66,7 @@ import {
   HEARTBEAT_PING_INTERVAL_MS,
   HEARTBEAT_PONG_TIMEOUT_MS,
   MAX_FRAME_BYTES,
+  type NodeNotice,
   SIGIL_WS_PATH,
   NodeRegistry,
 } from 'sigil'
@@ -319,6 +321,28 @@ export function apply(ctx: Context, config?: Config): void {
    */
   const approvals = new ApprovalQueue()
   /**
+   * The one way a plugin-originated message reaches an agent's conversation.
+   *
+   * Everything that talks to an agent on its own — an approval decision, a node
+   * identity replacement, an MCP server the node reclaimed — uses this door, so a
+   * later change to how messages are labelled or delivered happens once.
+   * Delivery is best-effort: an agent that has gone away must not turn an
+   * undeliverable notice into a second failure.
+   */
+  const injectAgentMessage = (agentId: string, text: string): boolean => {
+    const target = ctx.agents.list().find((agent) => String(agent.id) === agentId)
+    if (target?.inject === undefined) return false
+    try {
+      target.inject(
+        createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }),
+      )
+      return true
+    } catch (error) {
+      log.warn(`sigil: cannot deliver message to agent ${agentId}: ${describeError(error)}`)
+      return false
+    }
+  }
+  /**
    * What every approval path shares: the queue, the prompt budget, the context
    * the seam is resolved from, and the one way a notice reaches an agent.
    *
@@ -330,21 +354,33 @@ export function apply(ctx: Context, config?: Config): void {
     queue: approvals,
     promptMs: config?.approval.promptMs ?? APPROVAL_PROMPT_MS,
     ctx,
-    inject: (agentId, text) => {
-      const target = ctx.agents.list().find((agent) => String(agent.id) === agentId)
-      if (target?.inject === undefined) return false
-      try {
-        target.inject(
-          createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }),
-        )
-        return true
-      } catch (error) {
-        log.warn(
-          `sigil: cannot deliver approval message to agent ${agentId}: ${describeError(error)}`,
-        )
-        return false
-      }
-    },
+    inject: injectAgentMessage,
+  }
+
+  /**
+   * Deliver one unsolicited node notice to the agents it concerns.
+   *
+   * A notice names its node by id while a grant names it by registry name, so the
+   * notice is resolved through the registry first. Reclamation is the node's own
+   * decision: this side only tells the agents that could have used the server, and
+   * never starts it again itself.
+   */
+  const deliverNotice = (link: SigilLink, notice: NodeNotice): void => {
+    const idle = asMcpIdleStop(notice)
+    if (idle === undefined) return
+    const nodeId = link.nodeId
+    const node = nodeId === undefined ? undefined : registry.get(nodeId)?.name
+    if (node === undefined) {
+      log.warn(`sigil: dropping ${notice.kind} notice from an unregistered node`)
+      return
+    }
+    deliverMcpIdleStopped({
+      agents: ctx.agents.list(),
+      grants,
+      node,
+      stop: idle,
+      inject: injectAgentMessage,
+    })
   }
 
   /**
@@ -428,6 +464,15 @@ export function apply(ctx: Context, config?: Config): void {
           },
           onDetach: (nodeId, detached) => {
             if (links.get(nodeId) === detached) links.delete(nodeId)
+          },
+          // A notice answers no request: it is delivered to the agents that could
+          // have used what it describes, and settles nothing.
+          onNotify: (notifying, notice) => {
+            try {
+              deliverNotice(notifying, notice)
+            } catch (error) {
+              log.warn(`sigil: cannot deliver ${notice.kind} notice: ${describeError(error)}`)
+            }
           },
           onClosed: (closed) => {
             accepted.delete(closed)

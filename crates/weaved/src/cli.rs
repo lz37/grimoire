@@ -7,19 +7,23 @@ pub const USAGE: &str = "\
 weaved — node agent for the dsh sigil link
 
 USAGE:
-    weaved [--config PATH]
-    weaved init --sigil URL [--config PATH] [--name NAME] [--force]
+    weaved [--config PATH] [--state-dir PATH]
+    weaved init --sigil URL [--config PATH] [--state-dir PATH] [--name NAME] [--force]
     weaved --help | --version
 
 ARGS:
-    init    Create a config with a new node id and Ed25519 key pair, then print the
-            public key as a Cordis YAML config.trusted entry for the dsh plugin
+    init    Create a node identity in the state directory and print a config
+            skeleton on stdout. The config file itself is never written by weaved:
+            save the skeleton where --config points, then start the node.
 
 OPTIONS:
-    --config PATH   Config file (default: $WEAVED_CONFIG, then the platform default)
-    --sigil URL     WebSocket URL of the plugin endpoint, e.g. wss://dsh.example.com/sigil
-    --name NAME     Registry name, [a-z0-9._-]+ (default: sanitized hostname)
-    --force         Overwrite an existing config. This issues a new key: a new node.
+    --config PATH      Config file (default: $WEAVED_CONFIG, then the platform default)
+    --state-dir PATH   Identity and runtime state (default: $WEAVED_STATE_DIR, then
+                       $XDG_STATE_HOME/weaved or ~/.local/state/weaved; on Windows
+                       %LOCALAPPDATA%\\weaved). Keep it on persistent storage.
+    --sigil URL        WebSocket URL of the plugin endpoint, e.g. wss://dsh.example.com/sigil
+    --name NAME        Registry name, [a-z0-9._-]+ (default: sanitized hostname)
+    --force            Replace an existing identity. This issues a new key: a new node.
 ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,11 +37,13 @@ pub enum Command {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunOptions {
     pub config: Option<PathBuf>,
+    pub state_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InitOptions {
     pub config: Option<PathBuf>,
+    pub state_dir: Option<PathBuf>,
     pub sigil: String,
     pub name: Option<String>,
     pub force: bool,
@@ -58,6 +64,7 @@ pub enum CliError {
 pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Command, CliError> {
     let mut iter = args.into_iter();
     let mut config: Option<PathBuf> = None;
+    let mut state_dir: Option<PathBuf> = None;
     let mut init = false;
     let mut sigil: Option<String> = None;
     let mut name: Option<String> = None;
@@ -77,6 +84,9 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Command, CliEr
             "-V" | "--version" => return Ok(Command::Version),
             "init" if !init => init = true,
             "--config" => config = Some(PathBuf::from(next_value(&mut iter, "--config")?)),
+            "--state-dir" => {
+                state_dir = Some(PathBuf::from(next_value(&mut iter, "--state-dir")?));
+            }
             "--force" if init => force = true,
             "--sigil" if init => sigil = Some(utf8_value(&mut iter, "--sigil")?),
             "--name" if init => name = Some(utf8_value(&mut iter, "--name")?),
@@ -85,12 +95,13 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Command, CliEr
     }
 
     if !init {
-        return Ok(Command::Run(RunOptions { config }));
+        return Ok(Command::Run(RunOptions { config, state_dir }));
     }
 
     let sigil = sigil.ok_or(CliError::MissingSigil)?;
     Ok(Command::Init(InitOptions {
         config,
+        state_dir,
         sigil,
         name,
         force,
@@ -120,15 +131,39 @@ mod tests {
     }
 
     #[test]
-    fn bare_run_uses_the_platform_config() {
+    fn bare_run_uses_the_platform_config_and_state_directory() {
         assert_eq!(
             parse(args(&[])),
-            Ok(Command::Run(RunOptions { config: None }))
+            Ok(Command::Run(RunOptions {
+                config: None,
+                state_dir: None
+            }))
         );
         assert_eq!(
             parse(args(&["--config", "/etc/weaved/config.toml"])),
             Ok(Command::Run(RunOptions {
-                config: Some(PathBuf::from("/etc/weaved/config.toml"))
+                config: Some(PathBuf::from("/etc/weaved/config.toml")),
+                state_dir: None,
+            }))
+        );
+        assert_eq!(
+            parse(args(&[
+                "--config",
+                "/etc/weaved/config.toml",
+                "--state-dir",
+                "/var/lib/weaved",
+            ])),
+            Ok(Command::Run(RunOptions {
+                config: Some(PathBuf::from("/etc/weaved/config.toml")),
+                state_dir: Some(PathBuf::from("/var/lib/weaved")),
+            }))
+        );
+        // The flag order does not matter.
+        assert_eq!(
+            parse(args(&["--state-dir", "/var/lib/weaved"])),
+            Ok(Command::Run(RunOptions {
+                config: None,
+                state_dir: Some(PathBuf::from("/var/lib/weaved")),
             }))
         );
     }
@@ -140,6 +175,8 @@ mod tests {
                 "init",
                 "--config",
                 "/tmp/weaved.toml",
+                "--state-dir",
+                "/tmp/weaved-state",
                 "--sigil",
                 "wss://dsh.example.com/sigil",
                 "--name",
@@ -148,6 +185,7 @@ mod tests {
             ])),
             Ok(Command::Init(InitOptions {
                 config: Some(PathBuf::from("/tmp/weaved.toml")),
+                state_dir: Some(PathBuf::from("/tmp/weaved-state")),
                 sigil: "wss://dsh.example.com/sigil".to_string(),
                 name: Some("win-box".to_string()),
                 force: true,

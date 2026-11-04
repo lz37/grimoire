@@ -135,7 +135,8 @@ impl std::str::FromStr for PublicKey {
     }
 }
 
-/// A node private key. Only ever stored in the 0600 config file.
+/// A node private key. Only ever stored in the node's 0600 identity file
+/// (`<state-dir>/identity.toml`), never in the operator's config.
 ///
 /// Config only: never sent on the wire.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

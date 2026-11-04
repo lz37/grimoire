@@ -1,7 +1,10 @@
-//! On-disk config: one TOML file with the node id, name, plugin URL and key pair
-//! (0600), plus the optional policy the node applies to itself.
+//! On-disk config: the operator's declaration of one node — its name, plugin
+//! URL, and the optional policy the node applies to itself.
 //!
 //! ```toml
+//! name = "win-box"
+//! sigil = "wss://dsh.example.com/sigil"
+//!
 //! description = "Windows build box"              # optional, at most 4096 bytes
 //! deny_roots = ["/srv/private"]                  # optional, refused as an entry point
 //!
@@ -13,8 +16,14 @@
 //! No section is required: a config written before they existed loads with no
 //! description and the platform defaults (`/bin/bash` on Unix, `pwsh.exe` on
 //! Windows).
+//!
+//! Nothing here is written by weaved. The node's identity — `node_id` and the
+//! key pair — lives in `<state-dir>/identity.toml` (0600) instead, so this file
+//! can be a read-only mount. The three identity fields are still *read* when a
+//! config written before that split supplies them; [`Config::legacy_identity`]
+//! hands them to the identity loader, which moves them into the state directory
+//! once and only prints a warning on that first run.
 
-use std::io::Write;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -26,7 +35,14 @@ use crate::sandbox::{EnvironmentConfig, Isolation, SandboxConfig};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
-    pub node_id: String,
+    /// Identity fields: read as a compatibility input and never required.
+    ///
+    /// A config without them is the current shape, because the node's identity
+    /// lives in `<state-dir>/identity.toml`. A config that still carries them is
+    /// what `weaved init` wrote before that split; the loader moves them into the
+    /// state directory on the first start and ignores them afterwards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
     pub name: String,
     /// Operator-written prose about this machine, advertised in `hello` and
     /// readable as `res://node/<name>/description` while the node is offline.
@@ -46,8 +62,12 @@ pub struct Config {
     #[serde(default)]
     pub environment: EnvironmentConfig,
     pub sigil: String,
-    pub public_key: PublicKey,
-    pub private_key: PrivateKey,
+    /// The legacy half of the key pair; see [`Config::legacy_identity`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<PublicKey>,
+    /// The legacy half of the key pair; see [`Config::legacy_identity`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_key: Option<PrivateKey>,
     /// Absolute target paths `fs.stat`/`fs.read` must refuse. Empty by default;
     /// matched against the canonical path, so a symlink cannot slip past.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -57,6 +77,53 @@ pub struct Config {
     /// written before shells existed keeps working unchanged.
     #[serde(default, skip_serializing_if = "ShellConfig::is_empty")]
     pub shells: ShellConfig,
+    /// `[mcp]`: how long the node may leave an MCP server unused before ending
+    /// it. Omitted means `idle_ms = 0`, which never reclaims anything.
+    #[serde(default, skip_serializing_if = "McpConfig::is_empty")]
+    pub mcp: McpConfig,
+}
+
+/// Lifecycle policy for the MCP servers workspaces start.
+///
+/// ```toml
+/// [mcp]
+/// idle_ms = 900000    # 15 minutes; 0 (the default) never reclaims
+/// ```
+///
+/// Reclamation is opt-in because an MCP server is started deliberately: ending
+/// one is a permission the operator grants, not a default. `mcp.start` starts a
+/// reclaimed server again, and a call that lands after the reclaim answers
+/// `mcp_unavailable` with `data.reason: "idle_stopped"`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpConfig {
+    #[serde(default, skip_serializing_if = "is_disabled")]
+    pub idle_ms: u64,
+}
+
+impl McpConfig {
+    /// Longest threshold the node accepts, in milliseconds. A typo must not park
+    /// reclamation a year out.
+    pub const MAX_IDLE_MS: u64 = 86_400_000;
+
+    /// True when nothing is configured, so the table can be left out of the file.
+    pub fn is_empty(&self) -> bool {
+        self.idle_ms == 0
+    }
+}
+
+fn is_disabled(idle_ms: &u64) -> bool {
+    *idle_ms == 0
+}
+
+/// The identity fields a config may still carry from before the state-directory
+/// split. All three are optional because any subset of them is a shape an older
+/// file can have; the loader decides what it can honour.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LegacyIdentity {
+    pub node_id: Option<String>,
+    pub public_key: Option<PublicKey>,
+    pub private_key: Option<PrivateKey>,
 }
 
 /// Which binaries run each shell family. A shell that is configured but missing
@@ -115,13 +182,6 @@ pub enum ConfigError {
         path: String,
         source: std::io::Error,
     },
-    #[error("{path} already exists; refusing to overwrite (pass --force for a new node identity)")]
-    Exists { path: String },
-    #[error("cannot write {path}: {source}")]
-    Write {
-        path: String,
-        source: std::io::Error,
-    },
     // The parser's own rendering echoes the offending document lines, which can
     // include the private key; only its bare message is retained.
     #[error("cannot parse {path}: {reason}")]
@@ -148,6 +208,8 @@ pub enum ConfigError {
     BadDirenvBin(String),
     #[error("invalid direnv timeout {0}: expected 1..=300000 milliseconds")]
     BadDirenvTimeout(u64),
+    #[error("invalid mcp.idle_ms {0}: expected 0 (off) or 1..=86400000 milliseconds")]
+    BadMcpIdle(u64),
     #[error("invalid node name: {0}")]
     Name(#[from] NodeNameError),
 }
@@ -167,9 +229,14 @@ impl Config {
     }
 
     /// Reject values the wire contract cannot carry, before any connection.
+    ///
+    /// The identity fields are optional; a config that carries a `node_id` still
+    /// has to carry a UUID, because it is handed to the identity loader and that
+    /// value becomes the node's wire identity.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        uuid::Uuid::parse_str(&self.node_id)
-            .map_err(|_| ConfigError::BadNodeId(self.node_id.clone()))?;
+        if let Some(node_id) = &self.node_id {
+            uuid::Uuid::parse_str(node_id).map_err(|_| ConfigError::BadNodeId(node_id.clone()))?;
+        }
         validate_node_name(&self.name)?;
         validate_description(&self.description)?;
         if self.machine.contains('\0') {
@@ -179,6 +246,7 @@ impl Config {
         }
         validate_sandbox(&self.sandbox)?;
         validate_environment(&self.environment)?;
+        validate_mcp(&self.mcp)?;
         // A relative deny root would be resolved against the process working
         // directory and silently protect nothing, so it is a config error.
         for root in &self.deny_roots {
@@ -204,6 +272,31 @@ impl Config {
     pub fn to_toml(&self) -> Result<String, ConfigError> {
         Ok(toml::to_string(self)?)
     }
+
+    /// The identity fields this config still carries, or `None` when it carries
+    /// none of them (the current shape).
+    ///
+    /// The result is a compatibility input, not a decision: the identity loader
+    /// uses it only when the state directory holds no identity yet, and it never
+    /// overwrites one that already exists.
+    pub fn legacy_identity(&self) -> Option<LegacyIdentity> {
+        let legacy = LegacyIdentity {
+            node_id: self.node_id.clone(),
+            public_key: self.public_key.clone(),
+            private_key: self.private_key.clone(),
+        };
+        (legacy.node_id.is_some() || legacy.public_key.is_some() || legacy.private_key.is_some())
+            .then_some(legacy)
+    }
+}
+
+/// `idle_ms = 0` disables reclamation, which is the default; every other value
+/// is a real threshold, bounded so a typo cannot outlive the process.
+fn validate_mcp(mcp: &McpConfig) -> Result<(), ConfigError> {
+    if mcp.idle_ms > McpConfig::MAX_IDLE_MS {
+        return Err(ConfigError::BadMcpIdle(mcp.idle_ms));
+    }
+    Ok(())
 }
 
 fn validate_environment(environment: &EnvironmentConfig) -> Result<(), ConfigError> {
@@ -274,75 +367,6 @@ fn validate_description(description: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
-/// Write the config with mode 0600, creating parent directories as needed.
-///
-/// The default refuses to overwrite: re-initialising replaces the key pair and
-/// therefore the node identity, which must be an explicit choice.
-pub fn write(path: &Path, config: &Config, force: bool) -> Result<(), ConfigError> {
-    let text = config.to_toml()?;
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        create_parent_dir(parent)?;
-    }
-
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true);
-    if force {
-        options.create(true).truncate(true);
-    } else {
-        options.create_new(true);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-
-    let mut file = options.open(path).map_err(|source| match source.kind() {
-        std::io::ErrorKind::AlreadyExists => ConfigError::Exists {
-            path: display(path),
-        },
-        _ => ConfigError::Write {
-            path: display(path),
-            source,
-        },
-    })?;
-
-    // An existing file may have wider permissions than we asked for.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(
-            |source| ConfigError::Write {
-                path: display(path),
-                source,
-            },
-        )?;
-    }
-
-    file.write_all(text.as_bytes())
-        .and_then(|()| file.sync_all())
-        .map_err(|source| ConfigError::Write {
-            path: display(path),
-            source,
-        })
-}
-
-fn create_parent_dir(parent: &Path) -> Result<(), ConfigError> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(parent).map_err(|source| ConfigError::Write {
-        path: display(parent),
-        source,
-    })
-}
-
 fn display(path: &Path) -> String {
     path.display().to_string()
 }
@@ -353,9 +377,16 @@ mod tests {
     use crate::test_support;
     use sigil_protocol::{PrivateKey, PublicKey};
 
+    /// Write a config text to a scratch file and return its path.
+    fn write_sample(text: &str) -> std::path::PathBuf {
+        let path = test_support::temp_dir("config-sample").join("weaved.toml");
+        std::fs::write(&path, text).expect("writes");
+        path
+    }
+
     fn sample() -> Config {
         Config {
-            node_id: "8f14e45f-6a1b-4d3c-9e2f-0a1b2c3d4e5f".to_string(),
+            node_id: Some("8f14e45f-6a1b-4d3c-9e2f-0a1b2c3d4e5f".to_string()),
             name: "win-box".to_string(),
             description: "Windows build box".to_string(),
             machine: "desk-1".to_string(),
@@ -363,16 +394,21 @@ mod tests {
             sandbox: SandboxConfig::default(),
             environment: EnvironmentConfig::default(),
             sigil: "wss://dsh.example.com/sigil".to_string(),
-            public_key: PublicKey::parse(
-                "ed25519:d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
-            )
-            .expect("valid public key"),
-            private_key: PrivateKey::parse(
-                "ed25519:9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
-            )
-            .expect("valid private key"),
+            public_key: Some(
+                PublicKey::parse(
+                    "ed25519:d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+                )
+                .expect("valid public key"),
+            ),
+            private_key: Some(
+                PrivateKey::parse(
+                    "ed25519:9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+                )
+                .expect("valid private key"),
+            ),
             deny_roots: Vec::new(),
             shells: ShellConfig::default(),
+            mcp: McpConfig::default(),
         }
     }
 
@@ -490,6 +526,40 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn mcp_idle_reclamation_is_opt_in_and_bounded() {
+        let mut config = sample();
+        assert!(
+            !config.to_toml().expect("encodes").contains("[mcp]"),
+            "reclamation is off unless the operator asks for it"
+        );
+
+        config.mcp = McpConfig { idle_ms: 900_000 };
+        let text = config.to_toml().expect("encodes");
+        assert!(text.contains("[mcp]"));
+        assert!(text.contains("idle_ms = 900000"));
+        assert_eq!(toml::from_str::<Config>(&text).expect("decodes"), config);
+        config.validate().expect("15 minutes is a legal threshold");
+
+        // A day is the longest threshold a node accepts.
+        config.mcp = McpConfig {
+            idle_ms: McpConfig::MAX_IDLE_MS,
+        };
+        config.validate().expect("a day is still legal");
+
+        config.mcp = McpConfig {
+            idle_ms: McpConfig::MAX_IDLE_MS + 1,
+        };
+        let error = config
+            .validate()
+            .expect_err("a longer threshold is refused");
+        assert!(matches!(error, ConfigError::BadMcpIdle(value) if value == 86_400_001));
+        assert_eq!(
+            error.to_string(),
+            "invalid mcp.idle_ms 86400001: expected 0 (off) or 1..=86400000 milliseconds"
+        );
+    }
+
     /// The shape a config written before shells existed has: no table at all.
     #[test]
     fn a_config_without_a_shell_table_loads_with_the_platform_defaults() {
@@ -528,47 +598,79 @@ mod tests {
         ));
     }
 
+    /// The current shape: the operator's declaration alone. The node's identity
+    /// lives in the state directory, so these fields are absent and the config
+    /// still loads and validates.
     #[test]
-    fn write_then_load_round_trips_with_owner_only_permissions() {
-        let dir = test_support::temp_dir("config-roundtrip");
+    fn a_config_without_identity_fields_loads() {
+        let dir = test_support::temp_dir("config-no-identity");
         let path = dir.join("weaved.toml");
-        let config = sample();
-        write(&path, &config, false).expect("writes");
-        assert_eq!(Config::load(&path).expect("loads"), config);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path)
-                .expect("metadata")
-                .permissions()
-                .mode();
-            assert_eq!(mode & 0o777, 0o600, "config must be owner read/write only");
+        let text = concat!(
+            "name = \"win-box\"\n",
+            "sigil = \"wss://dsh.example.com/sigil\"\n",
+        );
+        std::fs::write(&path, text).expect("writes");
+
+        let config = Config::load(&path).expect("a keyless config loads");
+        config.validate().expect("a keyless config is valid");
+        assert_eq!(config.node_id, None);
+        assert_eq!(config.public_key, None);
+        assert_eq!(config.private_key, None);
+        assert!(
+            config.legacy_identity().is_none(),
+            "an absent identity is not a compatibility input"
+        );
+
+        // And it is written back without inventing any identity field.
+        let encoded = config.to_toml().expect("encodes");
+        for field in ["node_id", "public_key", "private_key"] {
+            assert!(
+                !encoded.contains(field),
+                "{field} must not appear in a keyless config: {encoded}"
+            );
         }
+        assert_eq!(toml::from_str::<Config>(&encoded).expect("decodes"), config);
     }
 
     #[test]
-    fn existing_config_is_not_overwritten_without_force() {
-        let dir = test_support::temp_dir("config-exists");
+    fn a_legacy_config_keeps_its_identity_fields_readable() {
+        let config = sample();
+        let legacy = config.legacy_identity().expect("identity fields present");
+        assert_eq!(
+            legacy.node_id.as_deref(),
+            Some(config.node_id.as_deref().unwrap())
+        );
+        assert_eq!(legacy.public_key, config.public_key);
+        assert_eq!(legacy.private_key, config.private_key);
+
+        let text = config.to_toml().expect("encodes");
+        assert!(text.contains("node_id = "));
+        assert!(text.contains("public_key = "));
+        assert!(text.contains("private_key = "));
+        assert_eq!(Config::load(&write_sample(&text)).expect("loads"), config);
+    }
+
+    #[test]
+    fn a_partial_legacy_identity_is_still_a_config_that_loads() {
+        // Rejecting a half identity is the identity loader's job: it can say
+        // where the keys should live. The config itself only refuses a bad UUID.
+        let dir = test_support::temp_dir("config-partial-identity");
         let path = dir.join("weaved.toml");
-        write(&path, &sample(), false).expect("first write");
-        let before = std::fs::read_to_string(&path).expect("reads");
-
-        let mut other = sample();
-        other.name = "other-box".to_string();
-        let error = write(&path, &other, false).expect_err("refuses to overwrite");
-        assert!(matches!(error, ConfigError::Exists { .. }));
-        assert_eq!(std::fs::read_to_string(&path).expect("reads"), before);
-
-        write(&path, &other, true).expect("force overwrites");
-        assert_eq!(Config::load(&path).expect("loads").name, "other-box");
-    }
-
-    #[test]
-    fn parent_directories_are_created() {
-        let dir = test_support::temp_dir("config-parents");
-        let path = dir.join("nested").join("deeper").join("weaved.toml");
-        write(&path, &sample(), false).expect("writes");
-        assert!(path.exists());
+        std::fs::write(
+            &path,
+            concat!(
+                "name = \"win-box\"\n",
+                "sigil = \"wss://dsh.example.com/sigil\"\n",
+                "public_key = \"ed25519:d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a\"\n",
+            ),
+        )
+        .expect("writes");
+        let config = Config::load(&path).expect("loads");
+        let legacy = config
+            .legacy_identity()
+            .expect("the key is a compatibility input");
+        assert!(legacy.private_key.is_none());
+        assert!(legacy.node_id.is_none());
     }
 
     #[test]
@@ -577,7 +679,7 @@ mod tests {
         let path = dir.join("weaved.toml");
 
         let mut config = sample();
-        config.node_id = "not-a-uuid".to_string();
+        config.node_id = Some("not-a-uuid".to_string());
         std::fs::write(&path, config.to_toml().expect("encodes")).expect("writes");
         assert!(matches!(
             Config::load(&path),

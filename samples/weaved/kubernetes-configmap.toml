@@ -1,0 +1,65 @@
+# SAMPLE node config for Kubernetes (or any container platform that mounts a
+# read-only ConfigMap). Copy it into the ConfigMap and edit it there.
+# `weaved` never writes this file, so a ConfigMap mount is exactly what it wants.
+# Replace the `{{ ... }}` placeholders with this machine's values.
+#
+# Two roots, mounted separately:
+#
+#   config  /etc/weaved/weaved.toml         ConfigMap, readOnly
+#   state   /var/lib/weaved/identity.toml   Secret (pre-created) or PVC, writable
+#
+#   args: ["--config", "/etc/weaved/weaved.toml", "--state-dir", "/var/lib/weaved"]
+#
+# Identity is not in this file. `weaved init` writes only the state directory and
+# prints a skeleton like this one on stdout:
+#
+#   weaved init --sigil wss://dsh.example.com/sigil --name k8s-rust \
+#       --state-dir /tmp/weaved-state > weaved.toml
+#   kubectl create secret generic weaved-identity \
+#       --from-file=identity.toml=/tmp/weaved-state/identity.toml
+#
+# A Secret mount is read-only; weaved only reads an existing `identity.toml`, so
+# that works. It cannot *create* one there, so the Secret must exist before the
+# first start. A PVC works for creation too. An `emptyDir` does not: it is erased
+# with the pod, the node generates a new key, and the sigil sees a new node.
+
+name = "{{ node_name }}"
+sigil = "{{ sigil_url }}"
+
+# Model-visible node notes. Keep under 4 KiB; never put secrets here.
+description = """
+{{ description }}
+"""
+
+machine = "{{ machine }}"
+isolation = "container"
+deny_roots = []
+
+[sandbox]
+# The pod is the isolation boundary. `bwrap` is usually unavailable in a
+# container without extra privileges; keep `none` unless it is proven here.
+backend = "none"
+# Pods share a network namespace, so this is intent, not a kernel restriction.
+network = false
+# `shell` outside a workspace stays closed: grant one workspace at a time.
+global_shell = false
+
+read = [
+  "/usr",
+  "/etc",
+  "/nix/store",
+  # "/workspace",                # example: the mounted project root
+]
+write = [
+  "/tmp",
+  # "/workspace/target",         # example: a build directory in the mounted volume
+]
+
+# Optional MCP lifecycle: end a server after this long unused. Omitted means 0,
+# which never reclaims; the operator opts in.
+# [mcp]
+# idle_ms = 900000
+
+[shells]
+bash = "{{ shell_bash }}"
+sh = "{{ shell_sh }}"

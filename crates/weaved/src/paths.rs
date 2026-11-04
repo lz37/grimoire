@@ -1,14 +1,25 @@
-//! Config path resolution: `--config`, then `WEAVED_CONFIG`, then the platform default.
+//! Path resolution: `--config`/`--state-dir`, then the environment, then the
+//! platform default.
+//!
+//! Two unrelated roots are resolved here because they follow one rule and differ
+//! only in their platform defaults. The configuration file is a read-only
+//! declaration the operator writes; the state directory holds the node identity
+//! and the runtime state weaved writes itself, so it has to be writable even when
+//! the config is mounted read-only.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-/// Environment variable that overrides the platform default.
+/// Environment variable that overrides the platform default config path.
 pub const WEAVED_CONFIG_ENV: &str = "WEAVED_CONFIG";
-/// Directory name used under the platform config root.
+/// Environment variable that overrides the platform default state directory.
+pub const WEAVED_STATE_DIR_ENV: &str = "WEAVED_STATE_DIR";
+/// Directory name used under the platform config and state roots.
 pub const WEAVED_DIR: &str = "weaved";
 /// Config file name.
 pub const CONFIG_FILE_NAME: &str = "config.toml";
+/// Identity file name inside the state directory.
+pub const IDENTITY_FILE_NAME: &str = "identity.toml";
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ConfigPathError {
@@ -19,14 +30,25 @@ pub enum ConfigPathError {
     NoDefault,
 }
 
-/// Precedence is fixed by the contract; empty overrides are ignored. The platform
-/// default is only computed when no override exists, so `--config` works even
-/// where `HOME`/`XDG_CONFIG_HOME` are unset.
-pub fn resolve(
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum StateDirError {
+    #[error(
+        "cannot determine a default state directory; pass --state-dir, set \
+         WEAVED_STATE_DIR, or set XDG_STATE_HOME/HOME"
+    )]
+    NoDefault,
+}
+
+/// The precedence both roots use: an explicit flag wins, then a non-empty
+/// environment override, then the platform default.
+///
+/// The default is a closure so it runs only when nothing overrides it: `--config`
+/// and `--state-dir` keep working where `HOME`/`XDG_*` are unset.
+fn resolve_path<E>(
     explicit: Option<&Path>,
     env_override: Option<&OsStr>,
-    platform_default: impl FnOnce() -> Result<PathBuf, ConfigPathError>,
-) -> Result<PathBuf, ConfigPathError> {
+    platform_default: impl FnOnce() -> Result<PathBuf, E>,
+) -> Result<PathBuf, E> {
     if let Some(path) = explicit {
         return Ok(path.to_path_buf());
     }
@@ -38,10 +60,36 @@ pub fn resolve(
     platform_default()
 }
 
+/// Resolve a path root with [`resolve_path`]'s precedence.
+pub fn resolve(
+    explicit: Option<&Path>,
+    env_override: Option<&OsStr>,
+    platform_default: impl FnOnce() -> Result<PathBuf, ConfigPathError>,
+) -> Result<PathBuf, ConfigPathError> {
+    resolve_path(explicit, env_override, platform_default)
+}
+
+/// [`resolve`] for the state directory, with its own default and its own error:
+/// a node may start with `--config` alone, so the two messages must not claim
+/// the other flag is the answer.
+pub fn resolve_state_dir(
+    explicit: Option<&Path>,
+    env_override: Option<&OsStr>,
+    platform_default: impl FnOnce() -> Result<PathBuf, StateDirError>,
+) -> Result<PathBuf, StateDirError> {
+    resolve_path(explicit, env_override, platform_default)
+}
+
 /// Resolve the config path for this process.
 pub fn config_path(explicit: Option<&Path>) -> Result<PathBuf, ConfigPathError> {
     let env_override = std::env::var_os(WEAVED_CONFIG_ENV);
     resolve(explicit, env_override.as_deref(), platform_default)
+}
+
+/// Resolve the state directory for this process.
+pub fn state_dir_path(explicit: Option<&Path>) -> Result<PathBuf, StateDirError> {
+    let env_override = std::env::var_os(WEAVED_STATE_DIR_ENV);
+    resolve_state_dir(explicit, env_override.as_deref(), platform_state_default)
 }
 
 #[cfg(unix)]
@@ -65,6 +113,24 @@ pub fn platform_default() -> Result<PathBuf, ConfigPathError> {
 #[cfg(not(any(unix, windows)))]
 pub fn platform_default() -> Result<PathBuf, ConfigPathError> {
     Err(ConfigPathError::NoDefault)
+}
+
+#[cfg(unix)]
+pub fn platform_state_default() -> Result<PathBuf, StateDirError> {
+    unix_state_default(
+        std::env::var_os("XDG_STATE_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+#[cfg(windows)]
+pub fn platform_state_default() -> Result<PathBuf, StateDirError> {
+    windows_state_default(std::env::var_os("LOCALAPPDATA").as_deref())
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn platform_state_default() -> Result<PathBuf, StateDirError> {
+    Err(StateDirError::NoDefault)
 }
 
 /// root uses the system path, everyone else the per-user XDG path.
@@ -109,6 +175,43 @@ pub fn windows_default(
     }
 }
 
+/// `$XDG_STATE_HOME/weaved`, else `~/.local/state/weaved`.
+///
+/// There is deliberately no root branch: the frozen contract names these two
+/// locations only, and a root node that wants a machine-wide directory passes
+/// `--state-dir` (or a service unit does). Guessing `/var/lib` here would put a
+/// second identity somewhere an operator cannot predict.
+#[cfg(any(unix, test))]
+pub fn unix_state_default(
+    xdg_state_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Result<PathBuf, StateDirError> {
+    if let Some(xdg) = xdg_state_home
+        && !xdg.is_empty()
+    {
+        return Ok(PathBuf::from(xdg).join(WEAVED_DIR));
+    }
+    if let Some(home) = home
+        && !home.is_empty()
+    {
+        return Ok(PathBuf::from(home)
+            .join(".local")
+            .join("state")
+            .join(WEAVED_DIR));
+    }
+    Err(StateDirError::NoDefault)
+}
+
+/// `%LOCALAPPDATA%\weaved`: the per-account directory a service also gets, which
+/// is what makes a service and a console run share one identity.
+#[cfg(any(windows, test))]
+pub fn windows_state_default(localappdata: Option<&OsStr>) -> Result<PathBuf, StateDirError> {
+    match localappdata {
+        Some(root) if !root.is_empty() => Ok(PathBuf::from(root).join(WEAVED_DIR)),
+        _ => Err(StateDirError::NoDefault),
+    }
+}
+
 #[cfg(unix)]
 fn is_root() -> bool {
     // SAFETY: geteuid has no preconditions and cannot fail.
@@ -128,6 +231,10 @@ mod tests {
 
     fn platform() -> Result<PathBuf, ConfigPathError> {
         Ok(PathBuf::from("/etc/weaved/config.toml"))
+    }
+
+    fn state_platform() -> Result<PathBuf, StateDirError> {
+        Ok(PathBuf::from("/srv/state/weaved"))
     }
 
     #[test]
@@ -159,6 +266,32 @@ mod tests {
     }
 
     #[test]
+    fn the_state_directory_follows_the_same_precedence() {
+        assert_eq!(
+            resolve_state_dir(
+                Some(Path::new("/var/lib/weaved-a")),
+                Some(OsStr::new("/var/lib/weaved-b")),
+                || panic!("the platform default must not be computed"),
+            ),
+            Ok(PathBuf::from("/var/lib/weaved-a"))
+        );
+        assert_eq!(
+            resolve_state_dir(None, Some(OsStr::new("/var/lib/weaved-b")), || panic!(
+                "the platform default must not be computed"
+            ),),
+            Ok(PathBuf::from("/var/lib/weaved-b"))
+        );
+        assert_eq!(
+            resolve_state_dir(None, Some(OsStr::new("")), state_platform),
+            Ok(PathBuf::from("/srv/state/weaved"))
+        );
+        assert_eq!(
+            resolve_state_dir(None, None, state_platform),
+            Ok(PathBuf::from("/srv/state/weaved"))
+        );
+    }
+
+    #[test]
     fn root_uses_the_system_path() {
         let path = unix_default(
             Some(OsStr::new("/home/u/.config")),
@@ -185,6 +318,51 @@ mod tests {
         assert_eq!(
             unix_default(None, None, false),
             Err(ConfigPathError::NoDefault)
+        );
+    }
+
+    #[test]
+    fn the_unix_state_directory_uses_xdg_state_then_local_state() {
+        let xdg = unix_state_default(
+            Some(OsStr::new("/home/u/.local/state")),
+            Some(OsStr::new("/home/u")),
+        )
+        .expect("xdg state path");
+        assert_eq!(xdg, Path::new("/home/u/.local/state/weaved"));
+
+        // An empty XDG_STATE_HOME is "unset", exactly like the config variable.
+        let home = unix_state_default(Some(OsStr::new("")), Some(OsStr::new("/home/u")))
+            .expect("home state path");
+        assert_eq!(home, Path::new("/home/u/.local/state/weaved"));
+
+        let home = unix_state_default(None, Some(OsStr::new("/home/u"))).expect("home state path");
+        assert_eq!(home, Path::new("/home/u/.local/state/weaved"));
+
+        assert_eq!(
+            unix_state_default(None, None),
+            Err(StateDirError::NoDefault)
+        );
+    }
+
+    #[test]
+    fn the_state_directory_is_not_the_config_directory() {
+        // Two roots, two defaults: protecting one must not be mistaken for the other.
+        let config = unix_default(
+            Some(OsStr::new("/home/u/.config")),
+            Some(OsStr::new("/home/u")),
+            false,
+        )
+        .expect("config");
+        let state = unix_state_default(
+            Some(OsStr::new("/home/u/.local/state")),
+            Some(OsStr::new("/home/u")),
+        )
+        .expect("state");
+        assert_ne!(config.parent(), Some(state.as_path()));
+        assert_eq!(state, Path::new("/home/u/.local/state").join(WEAVED_DIR));
+        assert_eq!(
+            state.join(IDENTITY_FILE_NAME),
+            Path::new("/home/u/.local/state/weaved/identity.toml")
         );
     }
 
@@ -220,5 +398,20 @@ mod tests {
             windows_default(None, None, false),
             Err(ConfigPathError::NoDefault)
         );
+    }
+
+    #[test]
+    fn the_windows_state_directory_is_local_appdata() {
+        let state = windows_state_default(Some(OsStr::new(r"C:\Users\zero\AppData\Local")))
+            .expect("state path");
+        assert_eq!(
+            state,
+            Path::new(r"C:\Users\zero\AppData\Local").join(WEAVED_DIR)
+        );
+        assert_eq!(
+            windows_state_default(Some(OsStr::new(""))),
+            Err(StateDirError::NoDefault)
+        );
+        assert_eq!(windows_state_default(None), Err(StateDirError::NoDefault));
     }
 }

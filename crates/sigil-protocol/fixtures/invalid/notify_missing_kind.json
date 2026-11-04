@@ -1,0 +1,8 @@
+{
+  "type": "notify",
+  "data": {
+    "workspace": "proj",
+    "server": "docs",
+    "idle_ms": 900000
+  }
+}

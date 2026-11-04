@@ -23,10 +23,14 @@
 //! that named it. Names follow the platform's own case rule — ASCII
 //! case-insensitive on Windows and macOS, exact on the other Unix filesystems.
 //!
-//! The node's configuration directory is the one protected entry that is not
-//! fixed: `--config` and `WEAVED_CONFIG` decide which file this process reads,
-//! and that file grants authority, so the directory protected here is the one
-//! the process actually loaded. [`set_config_path`] records it once at startup.
+//! Two of the protected entries are not fixed, and both are recorded once at
+//! startup because a request must never be able to move them:
+//!
+//! * `--config` and `WEAVED_CONFIG` decide which file this process reads, and that
+//!   file grants authority. [`set_config_path`] records it.
+//! * `--state-dir` and `WEAVED_STATE_DIR` decide where the private key lives. A
+//!   writable key is a replaceable identity, so [`set_state_dir`] records the
+//!   state directory too.
 
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
@@ -60,10 +64,16 @@ const HINT: &str = "ask the human to approve or edit this configuration";
 /// The configuration file this process loaded, recorded once at startup.
 ///
 /// `--config` and `WEAVED_CONFIG` move the file this node reads away from the
-/// platform default, and that file carries the private key, the deny roots and
-/// the sandbox settings, so protecting the default directory while the process
-/// reads another one would leave the real authority input writable.
+/// platform default, and that file carries the deny roots and the sandbox
+/// settings, so protecting the default directory while the process reads another
+/// one would leave the real authority input writable.
 static CONFIG_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+/// The state directory this process loaded, recorded once at startup.
+///
+/// It holds the node identity: `identity.toml` with the private key and the
+/// `node_id`. An Agent that could write there could replace the node.
+static STATE_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// Record the configuration path this process resolved.
 ///
@@ -81,21 +91,36 @@ pub fn set_config_path(path: &Path) {
     let _ = CONFIG_PATH.set(absolute);
 }
 
+/// Record the state directory this process resolved.
+///
+/// Same contract as [`set_config_path`]: called once before the first request,
+/// the first call wins, and a process that never calls it — `init`, every unit
+/// test that does not care — falls back to the platform-default directory.
+pub fn set_state_dir(path: &Path) {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let _ = STATE_DIR.set(absolute);
+}
+
 /// The recorded configuration path, or the platform default when none was set.
 fn recorded_config() -> Option<&'static Path> {
     CONFIG_PATH.get().map(PathBuf::as_path)
 }
 
-/// Whether `path` may not be written by an Agent.
-pub fn is_protected(path: &Path) -> bool {
-    is_protected_at(path, recorded_config())
+/// The recorded state directory, or the platform default when none was set.
+fn recorded_state() -> Option<&'static Path> {
+    STATE_DIR.get().map(PathBuf::as_path)
 }
 
-/// [`is_protected`] against a given configuration path, so the rule can be
-/// tested without mutating the process-wide record.
-fn is_protected_at(path: &Path, config: Option<&Path>) -> bool {
+/// Whether `path` may not be written by an Agent.
+pub fn is_protected(path: &Path) -> bool {
+    is_protected_at(path, recorded_config(), recorded_state())
+}
+
+/// [`is_protected`] against a given configuration path and state directory, so
+/// the rule can be tested without mutating the process-wide records.
+fn is_protected_at(path: &Path, config: Option<&Path>, state: Option<&Path>) -> bool {
     has_protected_name(path)
-        || protected_paths_at(config)
+        || protected_paths_at(config, state)
             .iter()
             .any(|candidate| crate::sandbox::contains(candidate, path))
 }
@@ -159,12 +184,12 @@ pub(crate) fn ensure_mutable(path: &Path) -> Result<(), ProtocolError> {
 /// compared in: canonical where the directory already exists, so a request that
 /// resolved through a symlinked home still matches.
 pub fn protected_paths() -> Vec<PathBuf> {
-    protected_paths_at(recorded_config())
+    protected_paths_at(recorded_config(), recorded_state())
 }
 
-/// [`protected_paths`] against a given configuration path, for tests and for a
-/// caller that knows which file was loaded.
-fn protected_paths_at(config: Option<&Path>) -> Vec<PathBuf> {
+/// [`protected_paths`] against a given configuration path and state directory,
+/// for tests and for a caller that knows which of both it loaded.
+fn protected_paths_at(config: Option<&Path>, state: Option<&Path>) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Some(home) = std::env::var_os("HOME") {
         let home = PathBuf::from(home);
@@ -178,6 +203,7 @@ fn protected_paths_at(config: Option<&Path>) -> Vec<PathBuf> {
         out.push(PathBuf::from(config).join("direnv"));
     }
     out.extend(node_config_dirs(config));
+    out.extend(state_dirs(state));
     dedup(out)
         .into_iter()
         .map(|path| {
@@ -228,6 +254,38 @@ fn node_config_dirs(config: Option<&Path>) -> Vec<PathBuf> {
 #[cfg(not(any(unix, windows)))]
 fn node_config_dirs(config: Option<&Path>) -> Vec<PathBuf> {
     config.map_or_else(Vec::new, dir_of)
+}
+
+/// The directory holding the node's identity and runtime state.
+///
+/// A recorded directory replaces the platform default: the identity is only ever
+/// in the directory the process actually resolved. Windows keeps both defaults
+/// protected for the same reason it does for the config — the account decides
+/// which one is read.
+#[cfg(unix)]
+fn state_dirs(state: Option<&Path>) -> Vec<PathBuf> {
+    match state {
+        Some(state) => vec![state.to_path_buf()],
+        None => state_default(crate::paths::platform_state_default()),
+    }
+}
+
+#[cfg(windows)]
+fn state_dirs(state: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = state_default(crate::paths::windows_state_default(
+        std::env::var_os("LOCALAPPDATA").as_deref(),
+    ));
+    out.extend(state.map(Path::to_path_buf));
+    dedup(out)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn state_dirs(state: Option<&Path>) -> Vec<PathBuf> {
+    state.map(Path::to_path_buf).into_iter().collect()
+}
+
+fn state_default(default: Result<PathBuf, crate::paths::StateDirError>) -> Vec<PathBuf> {
+    default.map(|dir| vec![dir]).unwrap_or_default()
 }
 
 /// The directory a configuration file lives in.
@@ -342,16 +400,16 @@ mod tests {
     fn the_protected_directories_and_everything_below_them_are_refused() {
         // Explicitly `None`: the platform default is the answer while no config
         // path was recorded, and the recorded one has its own test below.
-        let paths = protected_paths_at(None);
+        let paths = protected_paths_at(None, None);
         assert!(
             !paths.is_empty(),
             "HOME or the platform config dir must resolve"
         );
         for path in &paths {
-            assert!(is_protected_at(path, None), "{}", path::display(path));
+            assert!(is_protected_at(path, None, None), "{}", path::display(path));
             let below = path.join("allow/07497677abcdef");
             assert!(
-                is_protected_at(&below, None),
+                is_protected_at(&below, None, None),
                 "{} must be protected",
                 path::display(&below)
             );
@@ -366,7 +424,7 @@ mod tests {
         let Some(dir) = config.parent().map(Path::to_path_buf) else {
             return;
         };
-        let paths = protected_paths_at(None);
+        let paths = protected_paths_at(None, None);
         assert!(
             paths.contains(&dir),
             "{} is not among {:?}",
@@ -377,7 +435,7 @@ mod tests {
         // name rule alone must not answer this.
         let file = dir.join(crate::paths::CONFIG_FILE_NAME);
         assert!(!has_protected_name(&file));
-        assert!(is_protected_at(&file, None));
+        assert!(is_protected_at(&file, None, None));
     }
 
     #[test]
@@ -390,7 +448,7 @@ mod tests {
 
         // `--config`/`WEAVED_CONFIG` moved the file: its own directory replaces
         // the platform default, and everything in it is refused.
-        let paths = protected_paths_at(Some(&config));
+        let paths = protected_paths_at(Some(&config), None);
         assert!(
             paths
                 .iter()
@@ -399,12 +457,16 @@ mod tests {
             paths,
             path::display(&node_dir)
         );
-        assert!(is_protected_at(&config, Some(&config)));
-        assert!(is_protected_at(&node_dir, Some(&config)));
-        assert!(is_protected_at(&node_dir.join("other.toml"), Some(&config)));
+        assert!(is_protected_at(&config, Some(&config), None));
+        assert!(is_protected_at(&node_dir, Some(&config), None));
+        assert!(is_protected_at(
+            &node_dir.join("other.toml"),
+            Some(&config),
+            None
+        ));
         // Without the record this directory is ordinary: the protection follows
         // the file the process loaded, and nothing else.
-        assert!(!is_protected_at(&config, None));
+        assert!(!is_protected_at(&config, None, None));
     }
 
     #[test]
@@ -430,6 +492,76 @@ mod tests {
             refusal(&dir.join("other.toml")).reason(),
             Some("protected_config")
         );
+    }
+
+    #[test]
+    fn the_state_directory_and_the_identity_inside_it_are_protected() {
+        let state = workspace("protect-state");
+        let identity = state.join(crate::paths::IDENTITY_FILE_NAME);
+        std::fs::write(&identity, b"private key\n").expect("seed");
+
+        // The directory a node actually resolved replaces the platform default
+        // for the same reason the config file does: the identity is only there.
+        assert!(
+            protected_paths_at(None, Some(&state))
+                .iter()
+                .any(|candidate| crate::sandbox::contains(candidate, &identity)),
+            "{:?} does not cover {}",
+            protected_paths_at(None, Some(&state)),
+            path::display(&identity)
+        );
+        assert!(is_protected_at(&identity, None, Some(&state)));
+        assert!(is_protected_at(&state, None, Some(&state)));
+        assert!(is_protected_at(
+            &state.join("runtime/jobs.db"),
+            None,
+            Some(&state)
+        ));
+        // The name alone does not protect it: protection follows the record.
+        assert!(!has_protected_name(&identity));
+        assert!(!is_protected_at(&identity, None, None));
+    }
+
+    #[test]
+    fn recording_the_state_directory_moves_it_into_the_protected_list() {
+        let state = workspace("protect-state-recorded");
+        std::fs::create_dir_all(state.join("runtime")).expect("state dir");
+
+        set_state_dir(&state);
+
+        assert!(
+            protected_paths()
+                .iter()
+                .any(|candidate| crate::sandbox::contains(candidate, &state)),
+            "{:?} does not cover {}",
+            protected_paths(),
+            path::display(&state)
+        );
+        assert!(is_protected(&state.join(crate::paths::IDENTITY_FILE_NAME)));
+    }
+
+    #[test]
+    fn the_state_directory_is_protected_even_when_the_config_is_elsewhere() {
+        let config_dir = workspace("protect-state-and-config");
+        let config = config_dir.join(crate::paths::CONFIG_FILE_NAME);
+        std::fs::write(&config, b"name = \"win-box\"\n").expect("seed");
+        let state = workspace("protect-state-other");
+        std::fs::write(state.join(crate::paths::IDENTITY_FILE_NAME), b"key\n").expect("seed");
+
+        assert!(is_protected_at(&config, Some(&config), Some(&state)));
+        assert!(is_protected_at(
+            &state.join(crate::paths::IDENTITY_FILE_NAME),
+            Some(&config),
+            Some(&state)
+        ));
+        // Neither record covers the other's directory by accident.
+        let other = workspace("protect-state-ordinary");
+        std::fs::write(other.join("notes.md"), b"hello\n").expect("seed");
+        assert!(!is_protected_at(
+            &other.join("notes.md"),
+            Some(&config),
+            Some(&state)
+        ));
     }
 
     #[test]

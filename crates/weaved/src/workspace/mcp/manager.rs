@@ -49,9 +49,10 @@ use super::client::{self, Started, ToolClient};
 use super::config::McpServer;
 use super::tap::Tap;
 use super::{
-    McpWorkspace, REASON_MCP_CALL_FAILED, REASON_MCP_ENCODE_FAILED, REASON_MCP_FRAME_UNAVAILABLE,
-    REASON_MCP_LIST_FAILED, REASON_MCP_NOT_LISTED, REASON_MCP_STOP_INCOMPLETE, REASON_MCP_STOPPED,
-    REASON_MCP_UNKNOWN_TOOL, REASON_MCP_UNSUPPORTED, REASON_STALE_REGISTRATION,
+    IdleStop, McpWorkspace, REASON_MCP_CALL_FAILED, REASON_MCP_ENCODE_FAILED,
+    REASON_MCP_FRAME_UNAVAILABLE, REASON_MCP_IDLE_STOPPED, REASON_MCP_LIST_FAILED,
+    REASON_MCP_NOT_LISTED, REASON_MCP_STOP_INCOMPLETE, REASON_MCP_STOPPED, REASON_MCP_UNKNOWN_TOOL,
+    REASON_MCP_UNSUPPORTED, REASON_STALE_REGISTRATION,
 };
 
 /// How long one stop waits for a child to end before it settles for cancellation.
@@ -230,16 +231,19 @@ impl McpRuntime {
         workspace: &McpWorkspace,
         selected: &[&McpServer],
     ) -> Result<Vec<McpServerTools>, ProtocolError> {
-        let mut instances = Vec::with_capacity(selected.len());
+        // Every selected server is claimed before the first walk starts, so a
+        // server whose answer will be part of this result cannot be reclaimed
+        // halfway through producing it.
+        let mut claims = Vec::with_capacity(selected.len());
         for config in selected {
-            instances.push((*config, self.instance(workspace, config)?));
+            claims.push((*config, self.enter(workspace, config)?));
         }
-        let mut servers = Vec::with_capacity(instances.len());
-        for (config, instance) in instances {
-            let _walk = instance.walk.lock().await;
+        let mut servers = Vec::with_capacity(claims.len());
+        for (config, active) in claims {
+            let _walk = active.instance().walk.lock().await;
             servers.push(McpServerTools {
                 server: config.name.clone(),
-                tools: enumerate(&instance, config).await?,
+                tools: enumerate(active.instance(), config).await?,
             });
         }
         Ok(servers)
@@ -256,7 +260,8 @@ impl McpRuntime {
         config: &McpServer,
         name: &str,
     ) -> Result<Value, ProtocolError> {
-        let instance = self.instance(workspace, config)?;
+        let active = self.enter(workspace, config)?;
+        let instance = active.instance();
         let Some(tools) = instance.catalog.snapshot() else {
             return Err(not_listed(workspace, config));
         };
@@ -287,7 +292,10 @@ impl McpRuntime {
         name: &str,
         arguments: Map<String, Value>,
     ) -> Result<Value, ProtocolError> {
-        let instance = self.instance(workspace, config)?;
+        // The claim is held until the call settles, so a server with a call in
+        // flight is never reclaimed and its caller always gets an answer.
+        let active = self.enter(workspace, config)?;
+        let instance = active.instance();
         let request = ClientRequest::CallToolRequest(CallToolRequest::new(
             CallToolRequestParams::new(name.to_string()).with_arguments(arguments),
         ));
@@ -330,6 +338,28 @@ impl McpRuntime {
             Some(entry) if entry.registration == registration => entry.status(server),
             _ => WorkspaceStatus::Stopped,
         }
+    }
+
+    /// End every running server that has gone `idle` or longer without an
+    /// operation, and report each one so the node can announce it.
+    ///
+    /// The threshold is the caller's, because it is a policy of the process
+    /// ([`crate::config::McpConfig`]) rather than of a workspace. A server with an
+    /// operation in flight is skipped: its caller is still waiting for an answer.
+    /// Registrations that ended concurrently contribute nothing, because ending a
+    /// generation already took their instances.
+    pub async fn reclaim(&self, idle: Duration) -> Vec<IdleStop> {
+        if idle.is_zero() {
+            return Vec::new();
+        }
+        let now = tokio::time::Instant::now();
+        // Snapshot the entries and release the map lock: ending a server awaits.
+        let entries: Vec<Arc<WorkspaceMcp>> = self.lock().entries.values().cloned().collect();
+        let mut stopped = Vec::new();
+        for entry in entries {
+            stopped.extend(entry.reclaim(idle, now).await);
+        }
+        stopped
     }
 
     /// `workspace.close`: the registration that left the registry ends its servers.
@@ -458,15 +488,20 @@ impl McpRuntime {
             .and_then(|entry| entry.slots().slots.get(server).cloned()))
     }
 
-    /// The running instance of one selected server, or why there is none.
-    fn instance(
-        &self,
-        workspace: &McpWorkspace,
-        config: &McpServer,
-    ) -> Result<Arc<Instance>, ProtocolError> {
-        self.slot_for(workspace, &config.name)?
-            .and_then(|slot| slot.running())
-            .ok_or_else(|| stopped(workspace, config))
+    /// One operation's claim on the running instance of one configured server, or
+    /// why there is none.
+    ///
+    /// The claim is what keeps the idle ticker away: it increments the slot's
+    /// in-flight count under the same lock the reclaimer decides with, and touches
+    /// the idle clock both when it starts and when it ends.
+    fn enter(&self, workspace: &McpWorkspace, config: &McpServer) -> Result<Active, ProtocolError> {
+        match self.slot_for(workspace, &config.name)? {
+            Some(slot) => {
+                let absent = slot.absent();
+                Slot::enter(&slot).ok_or_else(|| stopped(workspace, config, absent))
+            }
+            None => Err(stopped(workspace, config, Absent::Stopped)),
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Book> {
@@ -496,6 +531,43 @@ impl Drop for McpRuntime {
 enum Lifecycle {
     Start,
     Restart,
+}
+
+/// Why a configured server has no running instance to answer an operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Absent {
+    /// Never started, or stopped by an operator.
+    Stopped,
+    /// Ended by the idle ticker after `[mcp] idle_ms`, and not started since.
+    IdleStopped,
+}
+
+/// One operation's claim on a running server.
+///
+/// While it exists the idle ticker skips the server, so an operation that has an
+/// instance always keeps it for as long as it needs it. Dropping the claim ends
+/// the operation: the idle clock restarts and the server becomes reclaimable.
+struct Active {
+    slot: Arc<Slot>,
+    instance: Arc<Instance>,
+}
+
+impl Active {
+    fn instance(&self) -> &Arc<Instance> {
+        &self.instance
+    }
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        // Same order the claim took them (slot, then the instance's clock), so a
+        // concurrent claim and a concurrent drop cannot deadlock on each other.
+        let mut state = self.slot.lock();
+        state.in_flight = state.in_flight.saturating_sub(1);
+        // The server was used until this instant, whatever the operation's
+        // duration: the idle window starts when the last use ends.
+        self.instance.touch();
+    }
 }
 
 /// One workspace registration's slots, keyed by configured server name.
@@ -606,7 +678,10 @@ impl WorkspaceMcp {
         if !self.live() {
             return Err(stale_registration_of(self));
         }
-        if slot.running().is_some() {
+        if let Some(running) = slot.running() {
+            // A duplicate start is a use: the caller asked for this server to be
+            // up, so the idle clock starts again from here.
+            running.touch();
             // A running process answers the request, but only for a generation that
             // still exists.
             if !self.live() {
@@ -707,6 +782,36 @@ impl WorkspaceMcp {
         }
     }
 
+    /// Reclaim every server of this generation that went idle past `idle`.
+    ///
+    /// The slot list is cloned under the state lock and the lock released before
+    /// anything awaits, so one slow server's stop cannot hold up the scan.
+    async fn reclaim(&self, idle: Duration, now: tokio::time::Instant) -> Vec<IdleStop> {
+        if !self.live() {
+            // A close or reload already took the instances; nothing of this
+            // generation is running and nothing about it is worth announcing.
+            return Vec::new();
+        }
+        let slots: Vec<(String, Arc<Slot>)> = self
+            .slots()
+            .slots
+            .iter()
+            .map(|(name, slot)| (name.clone(), Arc::clone(slot)))
+            .collect();
+        let mut stopped = Vec::new();
+        for (server, slot) in slots {
+            let Some(unused) = slot.reclaim(idle, now).await else {
+                continue;
+            };
+            stopped.push(IdleStop {
+                workspace: self.name.clone(),
+                server,
+                idle_ms: u64::try_from(unused.as_millis()).unwrap_or(u64::MAX),
+            });
+        }
+        stopped
+    }
+
     /// Take every instance out and close them one by one.
     async fn close_all(&self) {
         for instance in self.end() {
@@ -768,6 +873,13 @@ struct SlotState {
     instance: Option<Arc<Instance>>,
     /// Why the last start failed, cleared by the next stop or successful start.
     failure: Option<ProtocolError>,
+    /// Operations running through `instance` right now. A server with one is never
+    /// reclaimed: its caller is still waiting for an answer.
+    in_flight: usize,
+    /// True once the idle ticker ended this slot's server, until something starts
+    /// it again. It is what makes the next answer say `idle_stopped` rather than
+    /// the plain `mcp_stopped` of a server nobody ever started.
+    idle_stopped: bool,
 }
 
 impl Slot {
@@ -801,23 +913,91 @@ impl Slot {
         let mut state = self.lock();
         state.instance = Some(instance);
         state.failure = None;
+        state.idle_stopped = false;
     }
 
     fn clear(&self) {
         let mut state = self.lock();
         state.instance = None;
         state.failure = None;
+        state.idle_stopped = false;
     }
 
     fn take(&self) -> Option<Arc<Instance>> {
         self.lock().instance.take()
     }
 
+    /// Why this slot has no running instance.
+    fn absent(&self) -> Absent {
+        if self.lock().idle_stopped {
+            Absent::IdleStopped
+        } else {
+            Absent::Stopped
+        }
+    }
+
+    /// Begin one operation on this slot's running instance.
+    ///
+    /// Returning `None` means the server is not running; the caller reports the
+    /// reason from [`Slot::absent`]. The claim increments the in-flight count and
+    /// touches the idle clock under one lock, so a concurrent reclaim either sees
+    /// the operation and skips the server, or took the instance first and this
+    /// claim finds nothing.
+    fn enter(slot: &Arc<Slot>) -> Option<Active> {
+        let mut state = slot.lock();
+        let instance = match &state.instance {
+            Some(instance) if instance.is_alive() => Arc::clone(instance),
+            _ => return None,
+        };
+        state.in_flight += 1;
+        instance.touch();
+        Some(Active {
+            slot: Arc::clone(slot),
+            instance,
+        })
+    }
+
+    /// End this slot's server when it went `idle` without being used, and report
+    /// how long it sat unused.
+    ///
+    /// The transition lock is the same one start, stop and restart hold, so a
+    /// reclaim never races a deliberate lifecycle change. The decision is made
+    /// under the state lock the claim path uses, and the instance is taken there,
+    /// so an operation either holds its claim already or arrives to find the
+    /// server gone.
+    async fn reclaim(&self, idle: Duration, now: tokio::time::Instant) -> Option<Duration> {
+        let _transition = self.transition.lock().await;
+        let (instance, unused) = {
+            let mut state = self.lock();
+            let instance = state.instance.as_ref()?;
+            if !instance.is_alive() || state.in_flight > 0 {
+                return None;
+            }
+            let unused = instance.idle_for(now);
+            if unused < idle {
+                return None;
+            }
+            let instance = state.instance.take().expect("checked immediately above");
+            state.idle_stopped = true;
+            (instance, unused)
+        };
+        // The stop every other stop takes. A cleanup that does not confirm is not
+        // an answer to anybody: this reclaim reports itself, not its cleanup.
+        instance.close().await;
+        Some(unused)
+    }
+
     /// Stop one server, if this slot has one.
     async fn stop(&self, config: &McpServer) -> McpServerState {
         let _transition = self.transition.lock().await;
         let previous = self.take();
-        self.lock().failure = None;
+        {
+            let mut slot = self.lock();
+            slot.failure = None;
+            // An operator stop clears the ticker's mark: the next answer describes
+            // the stop that actually happened.
+            slot.idle_stopped = false;
+        }
         let error = match previous {
             Some(instance) => instance.close().await,
             None => None,
@@ -832,6 +1012,9 @@ struct Instance {
     catalog: Arc<Catalog>,
     tap: Arc<Tap>,
     peer: Peer<RoleClient>,
+    /// When an operation last started or ended on this instance. The idle ticker
+    /// compares it with `[mcp] idle_ms`; a start sets it.
+    touched: Mutex<tokio::time::Instant>,
     /// One catalog walk at a time: a second concurrent walk would only interleave
     /// two enumerations of the same list.
     walk: tokio::sync::Mutex<()>,
@@ -852,10 +1035,33 @@ impl Instance {
             catalog,
             tap,
             peer,
+            touched: Mutex::new(tokio::time::Instant::now()),
             walk: tokio::sync::Mutex::new(()),
             service: Mutex::new(Some(started.service)),
             child: Arc::new(Mutex::new(started.child)),
         }
+    }
+
+    /// Record that the server was used just now.
+    ///
+    /// Every `mcp.*` operation that reaches an instance touches it, and so does a
+    /// duplicate `mcp.start`/`mcp.restart` of one that is already up: the point of
+    /// the clock is "when did a caller last ask for this server", not "when did the
+    /// process last do a byte of work".
+    fn touch(&self) {
+        *self
+            .touched
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = tokio::time::Instant::now();
+    }
+
+    /// How long this instance has gone without being used, as of `now`.
+    fn idle_for(&self, now: tokio::time::Instant) -> Duration {
+        let touched = *self
+            .touched
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        now.saturating_duration_since(touched)
     }
 
     /// Whether the process behind this instance is still connected.
@@ -1088,19 +1294,36 @@ fn state(server: &str, status: WorkspaceStatus, error: Option<ProtocolError>) ->
     }
 }
 
-fn stopped(workspace: &McpWorkspace, config: &McpServer) -> ProtocolError {
-    ProtocolError::new(
-        ErrorCode::McpUnavailable,
-        format!(
-            "MCP server {} is not running in workspace {:?}; mcp.list, mcp.describe and mcp.call never start one",
-            config.name, workspace.name
-        ),
-    )
-    .with_data(json!({
-        "reason": REASON_MCP_STOPPED,
-        "workspace": workspace.name,
-        "server": config.name,
-    }))
+fn stopped(workspace: &McpWorkspace, config: &McpServer, absent: Absent) -> ProtocolError {
+    match absent {
+        Absent::Stopped => ProtocolError::new(
+            ErrorCode::McpUnavailable,
+            format!(
+                "MCP server {} is not running in workspace {:?}; mcp.list, mcp.describe and mcp.call never start one",
+                config.name, workspace.name
+            ),
+        )
+        .with_data(json!({
+            "reason": REASON_MCP_STOPPED,
+            "workspace": workspace.name,
+            "server": config.name,
+        })),
+        // The server the caller addressed is the right one; it is only gone
+        // because the node reclaimed it, and saying so is what tells the caller to
+        // start it again instead of looking for a configuration mistake.
+        Absent::IdleStopped => ProtocolError::new(
+            ErrorCode::McpUnavailable,
+            format!(
+                "MCP server {} in workspace {:?} was stopped after being idle for longer than the node's [mcp] idle_ms; run mcp.start to start it again",
+                config.name, workspace.name
+            ),
+        )
+        .with_data(json!({
+            "reason": REASON_MCP_IDLE_STOPPED,
+            "workspace": workspace.name,
+            "server": config.name,
+        })),
+    }
 }
 
 fn not_listed(workspace: &McpWorkspace, config: &McpServer) -> ProtocolError {
@@ -1340,6 +1563,187 @@ mod tests {
             "opening, listing, describing and calling must not start a process"
         );
         assert_eq!(handle.open(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_idle_server_is_reclaimed_and_says_so_afterwards() {
+        let harness = Harness::new();
+        let handle = harness.server("alpha", Fixture::default());
+        let (_registry, workspace) = project("mcp-idle-reclaim", &["alpha"]);
+        let server = &workspace.servers[0];
+        harness
+            .runtime
+            .start(&workspace, &[server])
+            .await
+            .expect("start");
+
+        // Freeze the clock after the handshake: from here the only time that
+        // passes is the time this test advances.
+        tokio::time::pause();
+        assert!(
+            harness
+                .runtime
+                .reclaim(Duration::from_secs(60))
+                .await
+                .is_empty(),
+            "a server that was just started has not been idle"
+        );
+
+        tokio::time::advance(Duration::from_secs(61)).await;
+        let stopped = harness.runtime.reclaim(Duration::from_secs(60)).await;
+        assert_eq!(
+            stopped,
+            vec![IdleStop {
+                workspace: "proj".to_string(),
+                server: "alpha".to_string(),
+                idle_ms: 61_000,
+            }]
+        );
+        eventually("the idle stop ends the fixture connection", || {
+            handle.open() == 0
+        })
+        .await;
+
+        // The server the caller addresses still exists; it is only gone because
+        // the node reclaimed it, and the answer says exactly that.
+        let error = harness
+            .runtime
+            .list(&workspace, &[server])
+            .await
+            .expect_err("the server was reclaimed");
+        assert_eq!(error.code.as_str(), "mcp_unavailable");
+        assert_eq!(error.reason(), Some(REASON_MCP_IDLE_STOPPED));
+
+        let error = harness
+            .runtime
+            .call(&workspace, server, "echo", arguments(&[]))
+            .await
+            .expect_err("the server was reclaimed");
+        assert_eq!(error.code.as_str(), "mcp_unavailable");
+        assert_eq!(error.reason(), Some(REASON_MCP_IDLE_STOPPED));
+        assert_eq!(handle.calls(), 0, "a reclaimed server cannot answer a call");
+
+        // Starting it again is the whole recovery: the mark is cleared and the
+        // server answers as before.
+        harness
+            .runtime
+            .start(&workspace, &[server])
+            .await
+            .expect("start again");
+        assert_eq!(handle.initializes(), 2, "a new process was started");
+        harness
+            .runtime
+            .list(&workspace, &[server])
+            .await
+            .expect("the restarted server lists again");
+    }
+
+    /// A call in flight is the one thing reclamation must never take: its caller
+    /// is still waiting for an answer.
+    #[tokio::test]
+    async fn a_server_with_a_call_in_flight_is_skipped_and_reclaimed_later() {
+        let harness = Harness::new();
+        let handle = harness.server(
+            "alpha",
+            Fixture::default().slow_calls(Duration::from_millis(300)),
+        );
+        let (_registry, workspace) = project("mcp-idle-busy", &["alpha"]);
+        let server = &workspace.servers[0];
+        harness
+            .runtime
+            .start(&workspace, &[server])
+            .await
+            .expect("start");
+
+        let runtime = Arc::clone(&harness.runtime);
+        let calling_workspace = workspace.clone();
+        let calling_server = server.clone();
+        let call = tokio::spawn(async move {
+            runtime
+                .call(&calling_workspace, &calling_server, "echo", Map::new())
+                .await
+        });
+
+        // The fixture holds the call for 300 ms; this lands inside that window.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            harness
+                .runtime
+                .reclaim(Duration::from_nanos(1))
+                .await
+                .is_empty(),
+            "a call in flight keeps its server alive"
+        );
+
+        call.await.expect("call task").expect("the call completes");
+        assert_eq!(handle.calls(), 1, "the caller got its answer");
+        assert_eq!(handle.open(), 1, "the server was not ended mid-call");
+
+        // The call is over, and the same trivial threshold now has something to
+        // reclaim: the idle window restarted when the call ended.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let stopped = harness.runtime.reclaim(Duration::from_nanos(1)).await;
+        assert_eq!(stopped.len(), 1);
+        assert_eq!(stopped[0].server, "alpha");
+    }
+
+    /// Every operation that reaches a server restarts its idle window, so a busy
+    /// server is never reclaimed and a used one is not reclaimed too early.
+    #[tokio::test]
+    async fn using_a_server_restarts_its_idle_window() {
+        let harness = Harness::new();
+        harness.server("alpha", Fixture::default());
+        let (_registry, workspace) = project("mcp-idle-touch", &["alpha"]);
+        let server = &workspace.servers[0];
+        harness
+            .runtime
+            .start(&workspace, &[server])
+            .await
+            .expect("start");
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(50)).await;
+        // A list is a use: the window starts again here, not at the start.
+        harness
+            .runtime
+            .list(&workspace, &[server])
+            .await
+            .expect("list");
+        tokio::time::advance(Duration::from_secs(50)).await;
+        assert!(
+            harness
+                .runtime
+                .reclaim(Duration::from_secs(60))
+                .await
+                .is_empty(),
+            "50 s of a 60 s window, counted from the list"
+        );
+
+        // describe and call are uses as well.
+        harness
+            .runtime
+            .describe(&workspace, server, "echo")
+            .await
+            .expect("describe");
+        harness
+            .runtime
+            .call(&workspace, server, "echo", arguments(&[]))
+            .await
+            .expect("call");
+        tokio::time::advance(Duration::from_secs(59)).await;
+        assert!(
+            harness
+                .runtime
+                .reclaim(Duration::from_secs(60))
+                .await
+                .is_empty(),
+            "59 s of a 60 s window, counted from the call"
+        );
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let stopped = harness.runtime.reclaim(Duration::from_secs(60)).await;
+        assert_eq!(stopped.len(), 1);
+        assert_eq!(stopped[0].idle_ms, 61_000);
     }
 
     #[tokio::test]

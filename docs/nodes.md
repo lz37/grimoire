@@ -110,6 +110,33 @@ The registry is also a readable resource, so `read` can return the same records 
 - `capabilities` tells you which method families the node serves. Treat a missing capability as "do not call it". `job` gates `shell.start` and `job_*`; `image` gates `read ...:img` / `fs.image`; a node without them still serves text `fs` and foreground shell calls.
 - `description_summary` is the node's own note about what the machine is for. It guides your choice between nodes and never grants anything; read the full text when the summary is not enough.
 
+## Config and identity
+
+A node has two filesystem roots, and weaved writes only one of them:
+
+| content                                                                                                 | location                                                                               | writer                           |
+| ------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- | -------------------------------- |
+| config: `name`, `sigil`, `description`, `deny_roots`, `[sandbox]`, `[shells]`, `[environment]`, `[mcp]` | `weaved.toml`; `--config` > `WEAVED_CONFIG` > the platform default                     | operator                         |
+| identity: `node_id` and the Ed25519 key pair, 0600 on Unix                                              | `<state-dir>/identity.toml`; `--state-dir` > `WEAVED_STATE_DIR` > the platform default | `weaved init` or the first start |
+| runtime state                                                                                           | `<state-dir>/`                                                                         | weaved                           |
+
+Platform defaults: config is `/etc/weaved/config.toml` for root on Unix and `$XDG_CONFIG_HOME/weaved/config.toml` or `~/.config/weaved/config.toml` otherwise; state is `$XDG_STATE_HOME/weaved` or `~/.local/state/weaved`. On Windows both are per account — `%APPDATA%\weaved\config.toml` (`%PROGRAMDATA%` for a service) and `%LOCALAPPDATA%\weaved`.
+
+The config can be read-only, so a config without identity fields is a valid node: the first start creates the identity in the state directory. A config that still carries `node_id`, `public_key`, or `private_key` is read as a compatibility input — the first start moves those into `identity.toml` and prints one warning, and later starts ignore them and never overwrite the existing identity. `weaved init` writes only the state directory — creating it with mode 0700 and `identity.toml` with 0600 on Unix — and prints a config skeleton on stdout; it never writes the config, so a config path this account cannot write is reported without failing the identity creation.
+
+The state directory is protected against Agent `write`, `edit`, and `delete` exactly like the config directory, because a writable private key is a replaceable node. See `res://docs/files`.
+
+## Deployment
+
+| deployment      | config                                                                                                    | state                                                                                                                     | notes                                                                                                                                                                                                                       |
+| --------------- | --------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| bare host       | `/etc/weaved/config.toml` (root) or `~/.config/weaved/config.toml`                                        | `~/.local/state/weaved`, or an explicit `--state-dir /var/lib/weaved` in a systemd unit                                   | one identity per machine; the unit passes the same `--config`/`--state-dir` the operator used with `init`                                                                                                                   |
+| Windows service | `%PROGRAMDATA%\weaved\config.toml` when the account is `SYSTEM`, otherwise `%APPDATA%\weaved\config.toml` | `%LOCALAPPDATA%\weaved`                                                                                                   | run `weaved init` as the account the service runs as, so the service finds the identity it trusts; `sc.exe create weaved ...` per the service docs                                                                          |
+| Docker / Podman | a file baked into the image or bind-mounted, passed with `--config`                                       | a named volume or host directory mounted at `/var/lib/weaved`, passed with `--state-dir`                                  | a bind-mounted config may be `:ro`; the state mount must be writable and survive the container. See `samples/weaved/linux-container.toml`.                                                                                  |
+| Kubernetes      | ConfigMap mounted at `/etc/weaved`, `--config /etc/weaved/weaved.toml`                                    | a Secret holding a pre-created `identity.toml`, or a PVC, mounted at `/var/lib/weaved` with `--state-dir /var/lib/weaved` | ConfigMaps and Secrets are read-only: weaved reads an existing identity there but cannot create one. Create it once with `weaved init` and `kubectl create secret generic`. See `samples/weaved/kubernetes-configmap.toml`. |
+
+An `emptyDir` for the state directory is not persistent: every pod restart or replacement erases it, the node generates a new key pair, and the sigil sees a **new node** — every grant has to be re-issued, and the old connection may keep the name until it drops. Deploy on an `emptyDir` only if you explicitly accept that identity churn per restart; a PVC or a Secret does not have this problem.
+
 ## Common errors
 
 | Code           | Meaning                                                      |

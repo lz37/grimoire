@@ -50,7 +50,7 @@ use crate::fs::path::{self, DenyRoots};
 use crate::sandbox::{NodePolicy, WorkspaceAccess};
 
 pub use self::lsp::{LspRuntime, LspServer};
-pub use self::mcp::{McpRuntime, McpServer, McpWorkspace};
+pub use self::mcp::{IdleStop, McpRuntime, McpServer, McpWorkspace};
 
 /// `data.reason` for a configuration file whose shape this node cannot list.
 pub const REASON_CONFIG_INVALID: &str = "config_invalid";

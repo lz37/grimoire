@@ -47,7 +47,7 @@ use crate::sandbox::NodePolicy;
 use crate::search;
 use crate::session::Surface;
 use crate::shell::{self, Shells};
-use crate::workspace::{self, LspRuntime, McpRuntime, Registry, lsp, mcp};
+use crate::workspace::{self, IdleStop, LspRuntime, McpRuntime, Registry, lsp, mcp};
 
 /// High-level capabilities this build answers, as `hello.capabilities` advertises them.
 ///
@@ -91,6 +91,18 @@ pub trait Backend: Send + Sync {
     fn stream(&self, task: StreamTask) -> Option<BoxFuture<'static, Terminal>> {
         let _ = task;
         None
+    }
+
+    /// End every MCP server that has gone `idle` without an operation, and report
+    /// each one so the serving path can announce it.
+    ///
+    /// The reclamation policy is the node's (`[mcp] idle_ms`), so the threshold is
+    /// passed in rather than baked into the backend. A backend with no MCP services
+    /// reclaims nothing, which is the default: the serving path can ask any
+    /// backend without knowing what it implements.
+    fn reclaim_idle(&self, idle: Duration) -> BoxFuture<'static, Vec<IdleStop>> {
+        let _ = idle;
+        Box::pin(async { Vec::new() })
     }
 
     /// What `hello` advertises beyond the node identity.
@@ -668,6 +680,11 @@ impl Backend for NodeBackend {
                 .map(|capability| (*capability).to_string())
                 .collect(),
         }
+    }
+
+    fn reclaim_idle(&self, idle: Duration) -> BoxFuture<'static, Vec<IdleStop>> {
+        let mcp = Arc::clone(&self.mcp);
+        Box::pin(async move { mcp.reclaim(idle).await })
     }
 }
 

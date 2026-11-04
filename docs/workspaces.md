@@ -171,6 +171,12 @@ The data result is the native MCP `CallToolResult`, including `content`, optiona
 
 `mcp.list`, exact-tool detail, and `call` never start a server. A stopped server returns `mcp_unavailable`; detail also returns that code until the current instance has been enumerated. `notifications/tools/list_changed`, stop, restart, and a successful reload invalidate the catalog, so detail requires a fresh `mcp.list`. An enumerated but unknown exact tool is `path_invalid`. Resources, prompts, MRTR follow-ups, and MCP tasks are not exposed. The final tool segment is percent-decoded independently; `.` and `..` are literal tool names, never filesystem traversal.
 
+### Idle reclaim
+
+A node whose config sets `[mcp] idle_ms` ends the MCP servers nobody used for that long, so an opted-in node does not keep every started server alive forever. The default is `0`, which never reclaims, and the longest accepted threshold is `86400000` (one day). `mcp.list`, `mcp.describe`, `mcp.call`, `mcp.start`, and `mcp.restart` all count as use; a server with a call still in flight is never reclaimed, and the idle window restarts when that call answers.
+
+After a reclaim, `mcp.list`, `mcp.describe` and `mcp.call` on that server answer `mcp_unavailable` with `data.reason: "idle_stopped"` — the server the address names still exists, it is just not running — until something calls `mcp.start` again. The node also sends one unsolicited `notify` frame per reclaimed server, `{ "type": "notify", "kind": "mcp_idle_stopped", "data": { "workspace", "server", "idle_ms" } }`, which answers no request. The plugin delivers it once, as a labelled user-source message (`[mcp idle stopped] ...`), to every live agent whose grant covers that node; it never starts the server again on the model's behalf.
+
 ## Ordering and budgets
 
 Calls that change one node's workspace catalog (`open`, `close`, `reload`) are serialized per node, so two of them never race. `list` and `status` are ordinary reads. Deadlines: 10 seconds for `list`/`status`/`close`/`reload`, 60 seconds for `open`.

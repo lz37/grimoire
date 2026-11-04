@@ -32,3 +32,9 @@ uuid.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+
+[dev-dependencies]
+# `tokio::time::pause`/`advance`, which the idle-reclamation tests use to make the
+# ticker's schedule exact instead of wall-clock dependent. `full` does not include
+# `test-util`; this unifies the feature into test builds only.
+tokio = { version = "1", features = ["full", "test-util"] }

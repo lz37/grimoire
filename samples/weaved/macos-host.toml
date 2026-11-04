@@ -1,15 +1,18 @@
-# TARGET SAMPLE / init template.
-# `{{ ... }}` values are filled by `weaved init`; every active placeholder is
-# inside a TOML string, so this file is valid TOML before rendering.
+# SAMPLE node config. Copy it to the node's config path and edit it there.
+# `weaved` never writes this file, so it may live on a read-only mount.
+# Replace the `{{ ... }}` placeholders with this machine's values; every one is
+# inside a TOML string, so the file is valid TOML before you do.
+#
+# The node identity is NOT in this file. `node_id` and the Ed25519 key pair live
+# in `<state-dir>/identity.toml` (mode 0600), created by `weaved init` or by the
+# first start. Keep that directory on persistent storage: a new identity is a new
+# node the sigil has to trust again.
 #
 # macOS uses Seatbelt (`sandbox-exec`) as the sandbox backend.
 # `weaved init` does not know any workspace root; add project roots explicitly.
 
-node_id = "{{ node_id }}"
 name = "{{ node_name }}"
 sigil = "{{ sigil_url }}"
-public_key = "{{ public_key }}"
-private_key = "{{ private_key }}"
 
 # Model-visible node notes. Keep under 4 KiB; never put secrets here.
 # Example: macOS host; Seatbelt; Homebrew; zsh/default shell.

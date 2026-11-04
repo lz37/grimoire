@@ -113,7 +113,7 @@ These paths cannot be changed directly by `write`, `edit`, or `delete`:
 
 - `.weaved.toml`, `.mcp.json`, `.lsp.json`, and `AGENTS.md`, at any depth.
 - every path below an `.agents` directory.
-- the node's own weaved configuration directory.
+- the node's own weaved configuration directory, and its state directory (`<state-dir>`, which holds `identity.toml` and the node's private key — a writable key is a replaceable node).
 - direnv's approval and configuration directories (`~/.local/share/direnv`, `~/.config/direnv`, and their `XDG_*` equivalents).
 
 They decide which roots a child may read or write, which servers run on the next mutation, and which rules later sessions read, so touching one is a request rather than a write. A `write`, `edit`, or `delete` aimed at one must carry `reason`: a non-empty, human-facing sentence saying why. The argument is ignored for ordinary files, and a missing or empty value fails with `reason_required`.

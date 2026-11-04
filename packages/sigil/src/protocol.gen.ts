@@ -83,6 +83,8 @@ export const METHOD_MCP_DESCRIBE = "mcp.describe" as const;
 
 export const METHOD_MCP_CALL = "mcp.call" as const;
 
+export const NOTIFY_MCP_IDLE_STOPPED = "mcp_idle_stopped" as const;
+
 /** Most results one `search.*` call may return. */
 export const MAX_SEARCH_RESULTS = 1000;
 
@@ -177,7 +179,8 @@ export function closeReason(code: number): string {
 export type PublicKey = string;
 
 /**
- * A node private key. Only ever stored in the 0600 config file.
+ * A node private key. Only ever stored in the node's 0600 identity file
+ * (`<state-dir>/identity.toml`), never in the operator's config.
  *
  * Config only: never sent on the wire.
  */
@@ -258,6 +261,20 @@ grant_capabilities?: Array<ProcessCapability>, deadline_ms: number, };
  * to drop or could not decode.
  */
 export type Event = { "type": "event", id: string, stream: string, seq: number, data: string, lost?: boolean, };
+
+/**
+ * One unsolicited notice from weaved, about something the node did on its own.
+ *
+ * A notice answers no request and carries no request id, so it can never be
+ * mistaken for a `response`: `kind` names the notice and `data` carries its
+ * payload, whose shape that kind owns. Notices are best-effort — one emitted
+ * while no link exists is not replayed to the next link.
+ */
+export type Notify = { "type": "notify", kind: string,
+/**
+ * The notice's payload; the kind's own contract says what it holds.
+ */
+data: unknown, };
 
 /**
  * Sigil withdrawing request `id`. A node answers the first cancel for a live
@@ -1226,7 +1243,7 @@ export type SigilToWeaved = { "type": "challenge" } & Challenge | { "type": "wel
 /**
  * Frames weaved sends to sigil.
  */
-export type WeavedToSigil = { "type": "hello" } & Hello | { "type": "auth" } & Auth | { "type": "response" } & Response | { "type": "event" } & Event;
+export type WeavedToSigil = { "type": "hello" } & Hello | { "type": "auth" } & Auth | { "type": "response" } & Response | { "type": "event" } & Event | { "type": "notify" } & Notify;
 
 /** Every frame; discriminate on `type`. */
 export type Frame = WeavedToSigil | SigilToWeaved;

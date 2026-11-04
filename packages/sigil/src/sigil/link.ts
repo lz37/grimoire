@@ -45,7 +45,12 @@ import {
   type TrustedKey,
 } from '#sigil/sigil/auth'
 import { SigilError, describeError } from '#sigil/errors'
-import { decodeNodeMessage, type NodeFrame, type RequestEvent } from '#sigil/sigil/frame'
+import {
+  decodeNodeMessage,
+  type NodeFrame,
+  type NodeNotice,
+  type RequestEvent,
+} from '#sigil/sigil/frame'
 import { evaluateHello } from '#sigil/sigil/handshake'
 import { PendingRequests, type CancelReason } from '#sigil/sigil/pending'
 import type { NodeIdentity, NodeRegistry, NodeReplacement } from '#sigil/sigil/registry'
@@ -106,6 +111,16 @@ export interface SigilLinkOptions {
   readonly onIdentityReplaced: (replacement: NodeReplacement) => void
   /** Called after the admitted node goes offline, to retract the live link. */
   readonly onDetach: (nodeId: string, link: SigilLink) => void
+  /**
+   * Called for every `notify` frame a ready link receives.
+   *
+   * A notice answers no request and carries no request id, so it can never settle
+   * a pending call: it is delivered here instead, once, in arrival order. A
+   * throw from this handler is logged rather than turned into a close — a notice
+   * is information, and failing the link over it would lose the requests it does
+   * answer.
+   */
+  readonly onNotify?: (link: SigilLink, notice: NodeNotice) => void
   /** Called once when the socket is closed, admitted or not. */
   readonly onClosed: (link: SigilLink) => void
 }
@@ -348,6 +363,10 @@ export class SigilLink {
           this.#onEvent(frame)
           return
         }
+        if (frame.type === 'notify') {
+          this.#onNotify(frame)
+          return
+        }
         this.#closeWith(CLOSE_BAD_FRAME, `unexpected ${frame.type} frame after welcome`)
         return
       default:
@@ -459,6 +478,27 @@ export class SigilLink {
   #onEvent(frame: RequestEvent): void {
     if (!this.#pending.emit(frame.id, frame)) {
       this.#options.log.warn(`sigil: ignoring event for unknown request ${frame.id}`)
+    }
+  }
+
+  /**
+   * Deliver one unsolicited notice to the owner, once.
+   *
+   * The frame is also a liveness signal — the node is talking — but it settles
+   * nothing: there is no request id to settle with.
+   */
+  #onNotify(notice: NodeNotice): void {
+    const nodeId = this.#nodeId
+    const generation = this.#generation
+    if (nodeId !== undefined && generation !== undefined) {
+      this.#options.registry.touch(nodeId, generation, this.#options.now())
+    }
+    try {
+      this.#options.onNotify?.(this, notice)
+    } catch (error) {
+      this.#options.log.warn(
+        `sigil: node ${String(this.#nodeId)} notice ${notice.kind} could not be delivered: ${describeError(error)}`,
+      )
     }
   }
 

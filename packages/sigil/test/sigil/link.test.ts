@@ -10,6 +10,7 @@ import { sign } from 'node:crypto'
 import { afterEach, describe, expect, it } from 'vitest'
 import { parseTrustedKeys, type TrustedKey } from '#sigil/sigil/auth'
 import { MAX_IN_FLIGHT_REQUESTS } from '#sigil/sigil/link'
+import type { NodeNotice } from '#sigil/sigil/frame'
 import {
   CLOSE_NAME_CONFLICT,
   CLOSE_REPLACED,
@@ -18,6 +19,7 @@ import {
   METHOD_FS_STAT,
   METHOD_NODE_PING,
   METHOD_SHELL_RUN,
+  NOTIFY_MCP_IDLE_STOPPED,
   PROTOCOL_VERSION,
   type Request as NodeRequest,
 } from '#sigil/protocol.gen'
@@ -32,6 +34,7 @@ import {
   type FakeNodeOptions,
   type KeyMaterial,
   type SigilHarness,
+  type SigilHarnessOptions,
 } from '#sigil/testing'
 
 const harnesses: SigilHarness[] = []
@@ -46,8 +49,13 @@ function trust(name: string, keys: KeyMaterial): TrustedKey[] {
 async function serving(
   heartbeat: HeartbeatBudget,
   trusted: readonly TrustedKey[],
+  onNotify?: SigilHarnessOptions['onNotify'],
 ): Promise<SigilHarness> {
-  const served = await startSigil({ heartbeat, trusted })
+  const served = await startSigil({
+    heartbeat,
+    trusted,
+    ...(onNotify === undefined ? {} : { onNotify }),
+  })
   harnesses.push(served)
   return served
 }
@@ -417,5 +425,38 @@ describe('generic requests', () => {
       sigil.links.get('node-1')!.request(METHOD_SHELL_RUN, { shell: 'pwsh' }, { deadlineMs: 5000 }),
     ).rejects.toMatchObject({ code: 'shell_unavailable' })
     expect(node.cancels).toEqual([])
+  })
+
+  it('delivers a notice once and never settles a request with it', async () => {
+    const notices: NodeNotice[] = []
+    const keys = keypair()
+    const sigil = await serving(
+      { pingIntervalMs: 1000, pongTimeoutMs: 5000 },
+      trust('alpha', keys),
+      (_link, notice) => notices.push(notice),
+    )
+    // A node that leaves requests unanswered until the test answers them.
+    const node = connect({ url: sigil.url, keys, answer: () => {} })
+    await node.welcome
+    const link = sigil.links.get('node-1')!
+    let settled = false
+    const ping = link.ping(10_000).finally(() => {
+      settled = true
+    })
+    await waitFor(() => node.requests.length === 1)
+
+    const notice: NodeNotice = {
+      type: 'notify',
+      kind: NOTIFY_MCP_IDLE_STOPPED,
+      data: { workspace: 'proj', server: 'docs', idle_ms: 900_000 },
+    }
+    node.send(notice)
+    await waitFor(() => notices.length === 1)
+    expect(notices).toEqual([notice])
+    expect(settled, 'a notice answers no request').toBe(false)
+
+    node.send({ type: 'response', id: node.requests[0].id, ok: true, result: {} })
+    await expect(ping).resolves.toBeUndefined()
+    expect(notices, 'one notice is one delivery').toHaveLength(1)
   })
 })

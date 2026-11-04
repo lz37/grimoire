@@ -6,8 +6,9 @@
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sigil_protocol::{
-    AuthSignature, ErrorCode, METHOD_NODE_PING, Nonce, ProtocolError, REASON_METHOD_UNKNOWN,
-    Response, SigilToWeaved, WeavedToSigil, auth_payload, decode_lower_hex, encode_lower_hex,
+    AuthSignature, ErrorCode, METHOD_NODE_PING, NOTIFY_MCP_IDLE_STOPPED, Nonce, ProtocolError,
+    REASON_METHOD_UNKNOWN, Response, SigilToWeaved, WeavedToSigil, auth_payload, decode_lower_hex,
+    encode_lower_hex,
 };
 
 const HELLO: &str = include_str!("../fixtures/valid/hello.json");
@@ -21,6 +22,7 @@ const RESPONSE_OK: &str = include_str!("../fixtures/valid/response_ok.json");
 const RESPONSE_ERR: &str = include_str!("../fixtures/valid/response_err.json");
 const EVENT: &str = include_str!("../fixtures/valid/event.json");
 const EVENT_LOST: &str = include_str!("../fixtures/valid/event_lost.json");
+const NOTIFY: &str = include_str!("../fixtures/valid/notify.json");
 const CANCEL: &str = include_str!("../fixtures/valid/cancel.json");
 const AUTH_PAYLOAD: &str = include_str!("../fixtures/valid/auth_payload.json");
 
@@ -42,6 +44,8 @@ const EVENT_NEGATIVE_SEQ: &str = include_str!("../fixtures/invalid/event_negativ
 const EVENT_BAD_LOST: &str = include_str!("../fixtures/invalid/event_bad_lost.json");
 const CANCEL_MISSING_REASON: &str = include_str!("../fixtures/invalid/cancel_missing_reason.json");
 const CANCEL_BAD_ID: &str = include_str!("../fixtures/invalid/cancel_bad_id.json");
+const NOTIFY_MISSING_KIND: &str = include_str!("../fixtures/invalid/notify_missing_kind.json");
+const NOTIFY_MISSING_DATA: &str = include_str!("../fixtures/invalid/notify_missing_data.json");
 const BAD_JSON: &str = include_str!("../fixtures/invalid/bad_json.json");
 const TRAILING_GARBAGE: &str = include_str!("../fixtures/invalid/trailing_garbage.json");
 
@@ -225,6 +229,22 @@ fn cancel_fixture_withdraws_a_request() {
 }
 
 #[test]
+fn notify_fixture_names_the_server_it_reclaimed() {
+    let frame: WeavedToSigil = serde_json::from_str(NOTIFY).expect("notify parses");
+    let WeavedToSigil::Notify(notify) = frame else {
+        panic!("expected a notify frame");
+    };
+    assert_eq!(notify.kind, NOTIFY_MCP_IDLE_STOPPED);
+    assert_eq!(notify.data["workspace"], "proj");
+    assert_eq!(notify.data["server"], "docs");
+    assert_eq!(notify.data["idle_ms"], 900_000u64);
+
+    // A notice answers no request, so it carries no request id to correlate.
+    let value: Value = serde_json::from_str(NOTIFY).expect("valid JSON");
+    assert!(value.get("id").is_none());
+}
+
+#[test]
 fn auth_payload_fixture_matches_rust_construction() {
     let fixture: Value = serde_json::from_str(AUTH_PAYLOAD).expect("payload fixture parses");
     let nonce = Nonce::parse(fixture["nonce"].as_str().expect("nonce string")).expect("nonce");
@@ -275,6 +295,16 @@ fn invalid_streaming_fixtures_are_rejected() {
 }
 
 #[test]
+fn invalid_notice_fixtures_are_rejected() {
+    // A notice names what happened and carries its payload; either half missing
+    // is not a notice the sigil could deliver.
+    assert_rejected::<WeavedToSigil>("notify_missing_kind", NOTIFY_MISSING_KIND);
+    assert_rejected::<WeavedToSigil>("notify_missing_data", NOTIFY_MISSING_DATA);
+    // A notice is only legal in the node direction.
+    assert!(serde_json::from_str::<SigilToWeaved>(NOTIFY).is_err());
+}
+
+#[test]
 fn unknown_frame_type_fixture_carries_no_known_tag() {
     // `event` and `cancel` are M1 frames now; the unknown-type case is a tag no
     // side sends, which must fail to deserialize in both directions.
@@ -312,7 +342,7 @@ impl Direction {
     /// The direction a frame tag belongs to; `None` for a type no side sends.
     fn of_type_tag(tag: &str) -> Option<Self> {
         match tag {
-            "hello" | "auth" | "response" | "event" => Some(Direction::WeavedToSigil),
+            "hello" | "auth" | "response" | "event" | "notify" => Some(Direction::WeavedToSigil),
             "challenge" | "welcome" | "request" | "cancel" => Some(Direction::SigilToWeaved),
             _ => None,
         }
@@ -386,6 +416,11 @@ const SHARED_FIXTURES: &[Fixture] = &[
     },
     Fixture {
         path: "valid/event_lost.json",
+        direction: Direction::WeavedToSigil,
+        accepts: true,
+    },
+    Fixture {
+        path: "valid/notify.json",
         direction: Direction::WeavedToSigil,
         accepts: true,
     },
@@ -472,6 +507,16 @@ const SHARED_FIXTURES: &[Fixture] = &[
     Fixture {
         path: "invalid/cancel_bad_id.json",
         direction: Direction::SigilToWeaved,
+        accepts: false,
+    },
+    Fixture {
+        path: "invalid/notify_missing_kind.json",
+        direction: Direction::WeavedToSigil,
+        accepts: false,
+    },
+    Fixture {
+        path: "invalid/notify_missing_data.json",
+        direction: Direction::WeavedToSigil,
         accepts: false,
     },
 ];

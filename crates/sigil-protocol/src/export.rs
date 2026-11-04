@@ -16,10 +16,10 @@ use ts_rs::{Config, TS};
 use crate::error::{ErrorCode, ProtocolError, REASON_ALREADY_EXISTS, REASON_STALE_VERSION};
 use crate::frame::{
     Auth, Cancel, Challenge, Event, FRAME_TYPE_AUTH, FRAME_TYPE_CANCEL, FRAME_TYPE_CHALLENGE,
-    FRAME_TYPE_EVENT, FRAME_TYPE_HELLO, FRAME_TYPE_REQUEST, FRAME_TYPE_RESPONSE,
-    FRAME_TYPE_WELCOME, Heartbeat, Hello, MAX_DESCRIPTION_BYTES, ProcessCapability,
-    REASON_METHOD_UNKNOWN, Request, Response, ResponseErrRef, ResponseOkRef, ShellInfo,
-    SigilToWeaved, WeavedToSigil, Welcome,
+    FRAME_TYPE_EVENT, FRAME_TYPE_HELLO, FRAME_TYPE_NOTIFY, FRAME_TYPE_REQUEST, FRAME_TYPE_RESPONSE,
+    FRAME_TYPE_WELCOME, Heartbeat, Hello, MAX_DESCRIPTION_BYTES, NOTIFY_MCP_IDLE_STOPPED, Notify,
+    ProcessCapability, REASON_METHOD_UNKNOWN, Request, Response, ResponseErrRef, ResponseOkRef,
+    ShellInfo, SigilToWeaved, WeavedToSigil, Welcome,
 };
 use crate::keys::{ED25519_PREFIX, PrivateKey, PublicKey};
 use crate::node::{MAX_DESCRIPTION_SUMMARY_BYTES, NODE_NAME_REGEX, NodeMeta, NodeStatus};
@@ -148,6 +148,7 @@ const CONSTANTS: &[Constant] = &[
     text("METHOD_MCP_LIST", METHOD_MCP_LIST),
     text("METHOD_MCP_DESCRIBE", METHOD_MCP_DESCRIBE),
     text("METHOD_MCP_CALL", METHOD_MCP_CALL),
+    text("NOTIFY_MCP_IDLE_STOPPED", NOTIFY_MCP_IDLE_STOPPED),
     documented(
         number("MAX_SEARCH_RESULTS", MAX_SEARCH_RESULTS),
         "Most results one `search.*` call may return.",
@@ -481,6 +482,7 @@ fn push_declarations(out: &mut String, cfg: &Config) {
     push_tagged::<Welcome>(out, cfg, FRAME_TYPE_WELCOME);
     push_tagged::<Request>(out, cfg, FRAME_TYPE_REQUEST);
     push_tagged::<Event>(out, cfg, FRAME_TYPE_EVENT);
+    push_tagged::<Notify>(out, cfg, FRAME_TYPE_NOTIFY);
     push_tagged::<Cancel>(out, cfg, FRAME_TYPE_CANCEL);
     push_tagged::<ResponseOkRef<'static>>(out, cfg, FRAME_TYPE_RESPONSE);
     push_tagged::<ResponseErrRef<'static>>(out, cfg, FRAME_TYPE_RESPONSE);
@@ -611,8 +613,8 @@ mod tests {
     use super::*;
     use crate::error::{ErrorCode, ProtocolError};
     use crate::frame::{
-        Auth, Cancel, Challenge, Event, Heartbeat, Hello, ProcessCapability, Request, Response,
-        ShellInfo, SigilToWeaved, WeavedToSigil, Welcome,
+        Auth, Cancel, Challenge, Event, Heartbeat, Hello, Notify, ProcessCapability, Request,
+        Response, ShellInfo, SigilToWeaved, WeavedToSigil, Welcome,
     };
     use crate::keys::{ED25519_KEY_BYTES, PublicKey};
     use crate::node::{NodeMeta, NodeStatus};
@@ -796,6 +798,17 @@ mod tests {
                     seq: 12,
                     data: "pnpm build\n".to_string(),
                     lost: None,
+                }),
+            ),
+            sample(
+                "Notify",
+                WeavedToSigil::Notify(Notify {
+                    kind: NOTIFY_MCP_IDLE_STOPPED.to_string(),
+                    data: serde_json::json!({
+                        "workspace": "proj",
+                        "server": "docs",
+                        "idle_ms": 900_000,
+                    }),
                 }),
             ),
             sample(
@@ -1633,7 +1646,7 @@ mod tests {
             ping_interval_ms: HEARTBEAT_PING_INTERVAL_MS,
             pong_timeout_ms: HEARTBEAT_PONG_TIMEOUT_MS,
         };
-        let cases: [(&str, Value, &str); 8] = [
+        let cases: [(&str, Value, &str); 9] = [
             (
                 "Hello",
                 to_json(WeavedToSigil::Hello(hello())),
@@ -1703,6 +1716,14 @@ mod tests {
                 })),
                 FRAME_TYPE_EVENT,
             ),
+            (
+                "Notify",
+                to_json(WeavedToSigil::Notify(Notify {
+                    kind: NOTIFY_MCP_IDLE_STOPPED.to_string(),
+                    data: serde_json::json!({ "server": "docs" }),
+                })),
+                FRAME_TYPE_NOTIFY,
+            ),
         ];
         for (name, json, frame_type) in cases {
             assert_eq!(
@@ -1725,7 +1746,7 @@ mod tests {
         );
 
         let weaved = declaration(&module, "WeavedToSigil");
-        for member in ["Hello", "Auth", "Response", "Event"] {
+        for member in ["Hello", "Auth", "Response", "Event", "Notify"] {
             assert!(
                 weaved.contains(member),
                 "WeavedToSigil does not name {member}: {weaved}"

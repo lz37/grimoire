@@ -1,0 +1,9 @@
+{
+  "type": "notify",
+  "kind": "mcp_idle_stopped",
+  "data": {
+    "workspace": "proj",
+    "server": "docs",
+    "idle_ms": 900000
+  }
+}

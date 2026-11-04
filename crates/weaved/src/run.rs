@@ -17,26 +17,29 @@
 //! and the reconnect below is weaved's answer to it.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use sigil_protocol::{
-    CLOSE_BAD_FRAME, ErrorCode, MAX_FRAME_BYTES, PROTOCOL_VERSION, ProtocolError, Response,
-    WeavedToSigil, close_reason,
+    CLOSE_BAD_FRAME, ErrorCode, MAX_FRAME_BYTES, NOTIFY_MCP_IDLE_STOPPED, Notify, PROTOCOL_VERSION,
+    ProtocolError, Response, WeavedToSigil, close_reason,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::{WebSocketStream, connect_async};
 
 use crate::config::Config;
 use crate::exec::{Backend, Dispatcher, NodeBackend, cancelled};
-use crate::identity::Identity;
+use crate::identity::NodeIdentity;
 use crate::reconnect::{
     LinkEnd, Reconnector, Retry, is_permanent_connect_error, is_terminal_close,
 };
 use crate::session::{Action, Phase, Session};
+use crate::workspace::IdleStop;
 
 /// Terminal frames buffered between request tasks and the socket.
 ///
@@ -49,8 +52,6 @@ pub(crate) const REASON_RESPONSE_TOO_LARGE: &str = "response_too_large";
 
 #[derive(Debug, thiserror::Error)]
 pub enum RunError {
-    #[error("public key in config does not match the private key")]
-    KeyMismatch,
     /// The config names an endpoint that no retry can ever reach.
     #[error("cannot connect to {url}: {source}")]
     BadEndpoint {
@@ -62,29 +63,21 @@ pub enum RunError {
     Encode(#[from] serde_json::Error),
 }
 
-/// Derive the identity and refuse a config whose key halves disagree.
-///
-/// This runs exactly once, before the first connection: a key that does not
-/// match cannot start working after a retry, so a reconnect must never re-read
-/// it as though the problem could have gone away.
-fn identity_for(config: &Config) -> Result<Identity, RunError> {
-    let identity = Identity::from_private_key(&config.private_key);
-    if identity.public_key() != config.public_key {
-        return Err(RunError::KeyMismatch);
-    }
-    Ok(identity)
-}
-
 /// Connect until the sigil says not to, or the config can never work.
-pub async fn run(config: &Config) -> Result<(), RunError> {
-    let identity = identity_for(config)?;
+///
+/// The identity is loaded before this is called: it lives in the state directory,
+/// not in the config, so nothing here can derive or repair one.
+pub async fn run(config: &Config, node: &NodeIdentity) -> Result<(), RunError> {
     install_crypto_provider();
 
     let backend: Arc<dyn Backend> = Arc::new(NodeBackend::from_config(config));
     let surface = backend.surface();
     eprintln!(
         "weaved: connecting to {} as node {} ({}), public key {}",
-        config.sigil, config.node_id, config.name, config.public_key
+        config.sigil,
+        node.node_id(),
+        config.name,
+        node.public_key()
     );
     eprintln!(
         "weaved: advertising {}; shells: {}",
@@ -101,7 +94,7 @@ pub async fn run(config: &Config) -> Result<(), RunError> {
     );
     let mut reconnector = Reconnector::new();
     loop {
-        let end = attempt(config, &identity, Arc::clone(&backend)).await?;
+        let end = attempt(config, node, Arc::clone(&backend)).await?;
         eprintln!("weaved: {}", end.describe());
         match reconnector.step(&end, random_unit()) {
             Retry::Stop => return Ok(()),
@@ -117,7 +110,7 @@ pub async fn run(config: &Config) -> Result<(), RunError> {
 /// ended; the caller decides whether to come back.
 async fn attempt(
     config: &Config,
-    identity: &Identity,
+    node: &NodeIdentity,
     backend: Arc<dyn Backend>,
 ) -> Result<LinkEnd, RunError> {
     let (mut socket, _response) = match connect_async(config.sigil.as_str()).await {
@@ -139,14 +132,18 @@ async fn attempt(
     };
 
     let mut session = Session::new(
-        identity.clone(),
-        config.node_id.clone(),
+        node.identity().clone(),
+        node.node_id().to_string(),
         config.name.clone(),
         config.description.clone(),
         backend.surface(),
     );
     let (out, mut outbound) = mpsc::channel(OUTBOUND_CAPACITY);
-    let mut dispatcher = Dispatcher::new(out, backend);
+    // The outbound channel is the link's single write path, so the idle ticker
+    // queues its notices there instead of writing the socket itself: a notice can
+    // never overtake an answer, and it stops as soon as the link does.
+    let notices = out.clone();
+    let mut dispatcher = Dispatcher::new(out, Arc::clone(&backend));
 
     if let Some(end) = deliver(send_frame(&mut socket, session.start()).await, false)? {
         return Ok(end);
@@ -154,6 +151,7 @@ async fn attempt(
     eprintln!("weaved: hello sent (protocol {})", PROTOCOL_VERSION);
 
     let mut ready = false;
+    let mut reclaimer = Reclaimer::new(config.mcp.idle_ms);
     loop {
         // `biased` keeps answers and cancellations ahead of new work: a pending
         // terminal frame is never delayed by more reading.
@@ -227,6 +225,110 @@ async fn attempt(
                 "weaved: authenticated; heartbeat ping {} ms / pong timeout {} ms",
                 heartbeat.ping_interval_ms, heartbeat.pong_timeout_ms
             );
+            // Reclamation is opt-in and, like the notice it produces, only runs on
+            // an authenticated link: a `notify` before the welcome would be a frame
+            // the sigil has no phase for.
+            reclaimer.arm(Arc::clone(&backend), notices.clone());
+            if let Some(idle) = reclaimer.threshold() {
+                eprintln!(
+                    "weaved: reclaiming MCP servers idle for {} ms, checking every {} ms",
+                    idle.as_millis(),
+                    reclaim_period(idle).as_millis()
+                );
+            }
+        }
+    }
+}
+
+/// Shortest and longest interval the idle ticker may sleep between scans.
+///
+/// It scans a quarter of the threshold, so a server is ended within a quarter of
+/// it past due; the bounds keep a day-long threshold from sleeping for six hours
+/// and a tiny one from spinning.
+const RECLAIM_PERIOD_MIN: Duration = Duration::from_millis(50);
+const RECLAIM_PERIOD_MAX: Duration = Duration::from_secs(60);
+
+/// How often the idle ticker scans, for one threshold.
+fn reclaim_period(idle: Duration) -> Duration {
+    (idle / 4).clamp(RECLAIM_PERIOD_MIN, RECLAIM_PERIOD_MAX)
+}
+
+/// The one frame a reclaim produces: a notice, never a response.
+///
+/// It carries no request id, so a sigil can never mistake it for the answer to a
+/// call it made; the payload names exactly which server of which workspace ended
+/// and how long it sat unused.
+fn idle_stopped_notice(stop: &IdleStop) -> WeavedToSigil {
+    WeavedToSigil::Notify(Notify {
+        kind: NOTIFY_MCP_IDLE_STOPPED.to_string(),
+        data: json!({
+            "workspace": stop.workspace,
+            "server": stop.server,
+            "idle_ms": stop.idle_ms,
+        }),
+    })
+}
+
+/// The idle reclamation policy of one link.
+///
+/// It exists for the whole link so the threshold can be logged once, but it spawns
+/// its task only when a ready link arms it: a `notify` is meaningless before the
+/// welcome, and the notice belongs to the link that produced it. `[mcp] idle_ms = 0`
+/// arms nothing at all, so an opted-out node never even looks at the clock.
+struct Reclaimer {
+    /// The threshold, or `None` when this node does not reclaim.
+    idle: Option<Duration>,
+    /// The ticker, once armed; aborted when the link ends.
+    task: Option<JoinHandle<()>>,
+}
+
+impl Reclaimer {
+    /// Read the threshold; no task yet.
+    fn new(idle_ms: u64) -> Self {
+        Self {
+            idle: (idle_ms > 0).then(|| Duration::from_millis(idle_ms)),
+            task: None,
+        }
+    }
+
+    /// The threshold this link reclaims at, or `None` when it does not.
+    fn threshold(&self) -> Option<Duration> {
+        self.idle
+    }
+
+    /// Start the ticker for this link. Arming twice is a no-op.
+    fn arm(&mut self, backend: Arc<dyn Backend>, out: mpsc::Sender<WeavedToSigil>) {
+        let Some(idle) = self.idle else {
+            return;
+        };
+        if self.task.is_some() {
+            return;
+        }
+        let period = reclaim_period(idle);
+        self.task = Some(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(period).await;
+                for stop in backend.reclaim_idle(idle).await {
+                    eprintln!(
+                        "weaved: MCP server {} in workspace {:?} stopped after {} ms idle",
+                        stop.server, stop.workspace, stop.idle_ms
+                    );
+                    // One notice per reclaimed server, queued behind whatever this
+                    // link is already writing. A closed channel means the link is
+                    // gone, and there is nobody left to tell.
+                    if out.send(idle_stopped_notice(&stop)).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }));
+    }
+}
+
+impl Drop for Reclaimer {
+    fn drop(&mut self) {
+        if let Some(handle) = self.task.take() {
+            handle.abort();
         }
     }
 }
@@ -379,7 +481,6 @@ fn install_crypto_provider() {
 
 #[cfg(test)]
 mod tests {
-    use std::future::Future;
     use std::time::Duration;
 
     use base64::Engine;
@@ -430,7 +531,7 @@ mod tests {
             sandbox.write = vec!["/tmp".to_string()];
         }
         Config {
-            node_id: "8f14e45f-6a1b-4d3c-9e2f-0a1b2c3d4e5f".to_string(),
+            node_id: Some("8f14e45f-6a1b-4d3c-9e2f-0a1b2c3d4e5f".to_string()),
             name: "win-box".to_string(),
             description: "Windows build box".to_string(),
             machine: String::new(),
@@ -438,11 +539,29 @@ mod tests {
             sandbox,
             environment: crate::sandbox::EnvironmentConfig::default(),
             sigil: "ws://127.0.0.1:9/sigil".to_string(),
-            public_key,
-            private_key,
+            public_key: Some(public_key),
+            private_key: Some(private_key),
             deny_roots: Vec::new(),
             shells: crate::config::ShellConfig::default(),
+            mcp: crate::config::McpConfig::default(),
         }
+    }
+
+    /// The identity the loopback fixtures sign with. It goes through the same
+    /// legacy path the first start of an old config takes, so the tests exercise
+    /// the identity they hand the loop rather than a parallel constructor.
+    fn node_for(config: &Config) -> crate::identity::NodeIdentity {
+        let legacy = config
+            .legacy_identity()
+            .expect("the fixture config carries its identity");
+        crate::identity::NodeIdentity::from_legacy(&legacy).expect("identity halves agree")
+    }
+
+    /// The node id every loopback fixture uses.
+    fn node_id() -> String {
+        matching_config()
+            .node_id
+            .expect("the fixture config carries its node id")
     }
 
     fn config_for(address: std::net::SocketAddr) -> Config {
@@ -562,12 +681,15 @@ mod tests {
     }
 
     async fn drive_with(config: &Config, backend: Arc<dyn Backend>) -> LinkEnd {
-        let identity = identity_for(config).expect("keys agree");
-        timeout_link(attempt(config, &identity, backend)).await
+        drive_within(config, backend, Duration::from_secs(30)).await
     }
 
-    async fn timeout_link(link: impl Future<Output = Result<LinkEnd, RunError>>) -> LinkEnd {
-        tokio::time::timeout(Duration::from_secs(30), link)
+    /// The same driver with an explicit budget, for tests that advance a paused
+    /// clock past the default: the budget is a deadline on that same clock, so it
+    /// must be longer than the virtual time the test expects to pass.
+    async fn drive_within(config: &Config, backend: Arc<dyn Backend>, budget: Duration) -> LinkEnd {
+        let node = node_for(config);
+        tokio::time::timeout(budget, attempt(config, &node, backend))
             .await
             .expect("the link must end, not hang")
             .expect("the link ends without a local error")
@@ -613,24 +735,139 @@ mod tests {
         path
     }
 
-    #[test]
-    fn matching_keys_are_accepted() {
-        let config = matching_config();
-        let identity = identity_for(&config).expect("keys agree");
-        assert_eq!(identity.public_key(), config.public_key);
+    /// A backend whose idle scan reports a fixed list of reclaimed servers, so the
+    /// link's notice path is observable without an MCP child process.
+    struct Reclaims {
+        stops: std::sync::Mutex<Vec<IdleStop>>,
+        scans: Arc<std::sync::atomic::AtomicUsize>,
     }
 
-    #[test]
-    fn mismatched_config_keys_are_refused_before_connecting() {
-        let other = Identity::generate().expect("entropy available");
-        let mut config = matching_config();
-        config.public_key = other.public_key();
-        let error = identity_for(&config).expect_err("keys disagree");
-        assert!(matches!(&error, RunError::KeyMismatch));
+    impl Backend for Reclaims {
+        fn execute(&self, request: &Request) -> Terminal {
+            assert_eq!(request.method, METHOD_NODE_PING, "only pings are sent");
+            Terminal::Ok(serde_json::json!({}))
+        }
+
+        fn reclaim_idle(
+            &self,
+            _idle: Duration,
+        ) -> futures_util::future::BoxFuture<'static, Vec<IdleStop>> {
+            self.scans.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // One reclaim per stop the test queued: a second scan finds nothing,
+            // which is what makes "exactly one notice" observable.
+            let stops = std::mem::take(&mut *self.stops.lock().expect("stops lock"));
+            Box::pin(async move { stops })
+        }
+    }
+
+    fn reclaim_backend(
+        stops: Vec<IdleStop>,
+    ) -> (Arc<dyn Backend>, Arc<std::sync::atomic::AtomicUsize>) {
+        let scans = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let backend: Arc<dyn Backend> = Arc::new(Reclaims {
+            stops: std::sync::Mutex::new(stops),
+            scans: Arc::clone(&scans),
+        });
+        (backend, scans)
+    }
+
+    fn reclaimed(workspace: &str, server: &str, idle_ms: u64) -> IdleStop {
+        IdleStop {
+            workspace: workspace.to_string(),
+            server: server.to_string(),
+            idle_ms,
+        }
+    }
+
+    /// A reclaimed server is announced once, on the live link, as a `notify` — and
+    /// the notice is not an answer: the next frame the link writes is the response
+    /// to a request the sigil sent.
+    #[tokio::test]
+    async fn an_idle_reclaim_sends_one_notify_frame() {
+        let (listener, address) = bind().await;
+        let node_id = node_id();
+        let (backend, scans) = reclaim_backend(vec![reclaimed("proj", "docs", 61_000)]);
+
+        let server = tokio::spawn(async move {
+            let mut socket = handshake(&listener, &node_id).await;
+            // Freeze time once the link is up: from here the ticker's interval is
+            // what the test advances, not wall-clock time.
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(61)).await;
+
+            let (text, frame) = next_text(&mut socket).await;
+            let WeavedToSigil::Notify(notify) = frame else {
+                panic!("an idle reclaim must be a notify, got {frame:?}");
+            };
+            assert_eq!(notify.kind, NOTIFY_MCP_IDLE_STOPPED);
+            assert_eq!(
+                notify.data,
+                serde_json::json!({ "workspace": "proj", "server": "docs", "idle_ms": 61_000 })
+            );
+            assert!(
+                !text.contains("\"id\""),
+                "a notice carries no request id: {text}"
+            );
+
+            send(
+                &mut socket,
+                SigilToWeaved::Request(request(
+                    "r1",
+                    METHOD_NODE_PING,
+                    serde_json::json!({}),
+                    5_000,
+                )),
+            )
+            .await;
+            let Response::Ok { id, .. } = response(next_frame(&mut socket).await) else {
+                panic!("the ping must still be answered");
+            };
+            assert_eq!(id, "r1");
+            assert!(
+                scans.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+                "the ticker scanned at least once"
+            );
+            close(&mut socket).await;
+        });
+
+        let mut config = config_for(address);
+        config.mcp = crate::config::McpConfig { idle_ms: 60_000 };
+        let end = drive_within(&config, backend, Duration::from_secs(300)).await;
+        assert!(!end.reconnects(), "a replaced link is terminal");
+        server.await.expect("server task");
+    }
+
+    /// `[mcp] idle_ms = 0` starts no ticker at all: an hour of virtual time passes
+    /// and the node never asks its backend to reclaim anything.
+    #[tokio::test]
+    async fn a_node_with_reclamation_off_never_scans() {
+        let (listener, address) = bind().await;
+        let node_id = node_id();
+
+        let server = tokio::spawn(async move {
+            let mut socket = handshake(&listener, &node_id).await;
+            tokio::time::pause();
+            // An hour is far past any threshold a wrong implementation would have
+            // armed from `idle_ms = 0`.
+            tokio::time::advance(Duration::from_secs(3_600)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            close(&mut socket).await;
+        });
+
+        let (backend, scans) = reclaim_backend(vec![reclaimed("proj", "docs", 61_000)]);
+        let end = drive_within(
+            &config_for(address),
+            backend,
+            Duration::from_secs(2 * 3_600),
+        )
+        .await;
+        assert!(!end.reconnects(), "a replaced link is terminal");
         assert_eq!(
-            error.to_string(),
-            "public key in config does not match the private key"
+            scans.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "reclamation is opt-in"
         );
+        server.await.expect("server task");
     }
 
     #[test]
@@ -784,7 +1021,7 @@ mod tests {
     #[tokio::test]
     async fn a_dropped_link_is_retried_and_a_replaced_link_stops() {
         let (listener, address) = bind().await;
-        let node_id = matching_config().node_id;
+        let node_id = node_id();
 
         let server = tokio::spawn(async move {
             // Link one: authenticate, then vanish without a close frame.
@@ -809,7 +1046,9 @@ mod tests {
         });
 
         // Generous bound: the point is that the loop returns, not how fast.
-        tokio::time::timeout(Duration::from_secs(30), run(&config_for(address)))
+        let config = config_for(address);
+        let node = node_for(&config);
+        tokio::time::timeout(Duration::from_secs(30), run(&config, &node))
             .await
             .expect("a transient loss must reconnect, not hang")
             .expect("a replaced link is a clean stop");
@@ -821,7 +1060,7 @@ mod tests {
     #[tokio::test]
     async fn real_files_are_read_over_the_wire() {
         let (listener, address) = bind().await;
-        let node_id = matching_config().node_id;
+        let node_id = node_id();
         let path = sample_file("wire-read");
         let served = path.to_string_lossy().into_owned();
 
@@ -926,7 +1165,7 @@ mod tests {
     #[tokio::test]
     async fn real_files_are_written_and_edited_over_the_wire() {
         let (listener, address) = bind().await;
-        let node_id = matching_config().node_id;
+        let node_id = node_id();
         let dir = temp_dir("wire-write");
         let path = dir.join("a.ts");
         let served = path.to_string_lossy().into_owned();
@@ -1075,7 +1314,7 @@ mod tests {
     #[tokio::test]
     async fn the_socket_answers_while_a_file_read_is_running() {
         let (listener, address) = bind().await;
-        let node_id = matching_config().node_id;
+        let node_id = node_id();
         let served = sample_file("wire-responsive")
             .to_string_lossy()
             .into_owned();
@@ -1121,7 +1360,7 @@ mod tests {
     #[tokio::test]
     async fn a_denied_root_is_refused_over_the_wire() {
         let (listener, address) = bind().await;
-        let node_id = matching_config().node_id;
+        let node_id = node_id();
         let dir = temp_dir("wire-denied");
         let path = dir.join("secret.ts");
         std::fs::write(&path, "secret\n").expect("write");
@@ -1163,7 +1402,7 @@ mod tests {
     #[tokio::test]
     async fn a_cancel_settles_the_request_exactly_once() {
         let (listener, address) = bind().await;
-        let node_id = matching_config().node_id;
+        let node_id = node_id();
         let served = sample_file("wire-cancel").to_string_lossy().into_owned();
 
         let server = tokio::spawn(async move {
@@ -1223,7 +1462,7 @@ mod tests {
     #[tokio::test]
     async fn a_deadline_settles_the_request_exactly_once() {
         let (listener, address) = bind().await;
-        let node_id = matching_config().node_id;
+        let node_id = node_id();
         let served = sample_file("wire-deadline").to_string_lossy().into_owned();
 
         let server = tokio::spawn(async move {
@@ -1394,7 +1633,7 @@ mod tests {
     #[tokio::test]
     async fn a_command_streams_both_pipes_then_settles_once() {
         let (listener, address) = bind().await;
-        let node_id = matching_config().node_id;
+        let node_id = node_id();
         let workdir = temp_dir("shell-stream").to_string_lossy().into_owned();
 
         let server = tokio::spawn(async move {
@@ -1447,7 +1686,7 @@ mod tests {
     #[tokio::test]
     async fn undecodable_bytes_are_replaced_and_marked_lost() {
         let (listener, address) = bind().await;
-        let node_id = matching_config().node_id;
+        let node_id = node_id();
         let workdir = temp_dir("shell-bytes").to_string_lossy().into_owned();
 
         let server = tokio::spawn(async move {
@@ -1488,7 +1727,7 @@ mod tests {
     #[tokio::test]
     async fn a_nonzero_exit_is_a_result_not_an_error() {
         let (listener, address) = bind().await;
-        let node_id = matching_config().node_id;
+        let node_id = node_id();
         let workdir = temp_dir("shell-exit").to_string_lossy().into_owned();
 
         let server = tokio::spawn(async move {
@@ -1523,7 +1762,7 @@ mod tests {
     #[tokio::test]
     async fn a_signalled_command_reports_its_signal() {
         let (listener, address) = bind().await;
-        let node_id = matching_config().node_id;
+        let node_id = node_id();
         let workdir = temp_dir("shell-signal").to_string_lossy().into_owned();
 
         let server = tokio::spawn(async move {
@@ -1559,7 +1798,7 @@ mod tests {
     #[tokio::test]
     async fn malformed_shell_params_are_a_bad_frame() {
         let (listener, address) = bind().await;
-        let node_id = matching_config().node_id;
+        let node_id = node_id();
 
         let server = tokio::spawn(async move {
             let mut socket = handshake(&listener, &node_id).await;
@@ -1593,7 +1832,7 @@ mod tests {
     #[tokio::test]
     async fn the_workdir_and_the_documented_environment_are_all_it_gets() {
         let (listener, address) = bind().await;
-        let node_id = matching_config().node_id;
+        let node_id = node_id();
         let dir = temp_dir("shell-env");
         let workdir = dir.to_string_lossy().into_owned();
         let canonical = std::fs::canonicalize(&dir)
@@ -1664,7 +1903,7 @@ mod tests {
     #[tokio::test]
     async fn an_absent_shell_is_refused_with_the_available_list() {
         let (listener, address) = bind().await;
-        let node_id = matching_config().node_id;
+        let node_id = node_id();
         let workdir = temp_dir("shell-absent").to_string_lossy().into_owned();
 
         let server = tokio::spawn(async move {
@@ -1711,7 +1950,7 @@ mod tests {
     #[tokio::test]
     async fn an_unusable_workdir_is_refused_before_the_command_runs() {
         let (listener, address) = bind().await;
-        let node_id = matching_config().node_id;
+        let node_id = node_id();
         let dir = temp_dir("shell-workdir");
         let file = dir.join("a.txt");
         std::fs::write(&file, "not a directory\n").expect("write");
@@ -1757,7 +1996,7 @@ mod tests {
     #[tokio::test]
     async fn a_command_timeout_keeps_its_output_and_kills_the_tree() {
         let (listener, address) = bind().await;
-        let node_id = matching_config().node_id;
+        let node_id = node_id();
         let dir = temp_dir("shell-timeout");
         let workdir = dir.to_string_lossy().into_owned();
         let marker = dir.join("late.txt");
@@ -1807,7 +2046,7 @@ mod tests {
     #[tokio::test]
     async fn a_cancel_settles_a_command_once_and_kills_the_tree() {
         let (listener, address) = bind().await;
-        let node_id = matching_config().node_id;
+        let node_id = node_id();
         let dir = temp_dir("shell-cancel");
         let workdir = dir.to_string_lossy().into_owned();
         let marker = dir.join("late.txt");
@@ -1894,7 +2133,7 @@ mod tests {
     #[tokio::test]
     async fn a_missed_transport_deadline_still_kills_the_command() {
         let (listener, address) = bind().await;
-        let node_id = matching_config().node_id;
+        let node_id = node_id();
         let workdir = temp_dir("shell-deadline").to_string_lossy().into_owned();
 
         let server = tokio::spawn(async move {
@@ -1933,7 +2172,7 @@ mod tests {
     #[tokio::test]
     async fn large_output_streams_in_full_and_keeps_a_bounded_tail() {
         let (listener, address) = bind().await;
-        let node_id = matching_config().node_id;
+        let node_id = node_id();
         let workdir = temp_dir("shell-large").to_string_lossy().into_owned();
 
         let server = tokio::spawn(async move {
@@ -1980,7 +2219,7 @@ mod tests {
     #[tokio::test]
     async fn a_dropped_link_kills_the_running_command() {
         let (listener, address) = bind().await;
-        let node_id = matching_config().node_id;
+        let node_id = node_id();
         let dir = temp_dir("shell-abandoned");
         let workdir = dir.to_string_lossy().into_owned();
         let marker = dir.join("late.txt");
@@ -2083,7 +2322,7 @@ mod tests {
     #[tokio::test]
     async fn workspaces_are_opened_listed_reloaded_and_closed_over_the_wire() {
         let (listener, address) = bind().await;
-        let node_id = matching_config().node_id;
+        let node_id = node_id();
         let parent = temp_dir("wire-workspace");
         let root = parent.join("proj");
         let other = parent.join("other");
@@ -2362,7 +2601,7 @@ mod tests {
     #[tokio::test]
     async fn workspace_relative_files_and_commands_are_routed_over_the_wire() {
         let (listener, address) = bind().await;
-        let node_id = matching_config().node_id;
+        let node_id = node_id();
         let parent = temp_dir("wire-workspace-routing");
         let outer = parent.join("proj");
         let inner = outer.join("inner");
@@ -2568,7 +2807,7 @@ mod tests {
     #[tokio::test]
     async fn searches_walk_a_real_tree_for_both_roots_and_budgets() {
         let (listener, address) = bind().await;
-        let node_id = matching_config().node_id;
+        let node_id = node_id();
         let parent = temp_dir("wire-search");
         let root = parent.join("proj");
         let fixtures: [(&str, &[u8]); 8] = [
@@ -2861,7 +3100,7 @@ mod tests {
     #[tokio::test]
     async fn a_background_job_is_started_listed_read_and_killed() {
         let (listener, address) = bind().await;
-        let node_id = matching_config().node_id;
+        let node_id = node_id();
         let workdir = temp_dir("job-wire").to_string_lossy().into_owned();
         let canonical = std::fs::canonicalize(&workdir)
             .expect("canonical workdir")
@@ -3039,7 +3278,7 @@ mod tests {
     #[tokio::test]
     async fn a_job_survives_a_dropped_link_and_is_visible_to_the_next_one() {
         let (listener, address) = bind().await;
-        let node_id = matching_config().node_id;
+        let node_id = node_id();
         let workdir = temp_dir("job-survives").to_string_lossy().into_owned();
 
         let server = tokio::spawn(async move {
@@ -3122,7 +3361,9 @@ mod tests {
             close(&mut second).await;
         });
 
-        tokio::time::timeout(Duration::from_secs(30), run(&config_for(address)))
+        let config = config_for(address);
+        let node = node_for(&config);
+        tokio::time::timeout(Duration::from_secs(30), run(&config, &node))
             .await
             .expect("the reconnect must happen, not hang")
             .expect("the link ends cleanly");
@@ -3180,7 +3421,7 @@ mod tests {
     #[tokio::test]
     async fn an_oversized_job_list_is_refused_and_the_link_keeps_answering() {
         let (listener, address) = bind().await;
-        let node_id = matching_config().node_id;
+        let node_id = node_id();
         let workdir = temp_dir("job-frame-limit").to_string_lossy().into_owned();
         // Twenty-four 100 KiB labels: each command is spawnable, the aggregate
         // snapshot exceeds the frame limit without any single oversized request.
@@ -3280,7 +3521,7 @@ mod tests {
     #[tokio::test]
     async fn a_finished_job_settles_with_its_exit_and_sends_no_push() {
         let (listener, address) = bind().await;
-        let node_id = matching_config().node_id;
+        let node_id = node_id();
         let workdir = temp_dir("job-settle").to_string_lossy().into_owned();
 
         let server = tokio::spawn(async move {
@@ -3357,7 +3598,7 @@ mod tests {
     #[tokio::test]
     async fn an_image_streams_its_bytes_as_base64_chunks_then_describes_them() {
         let (listener, address) = bind().await;
-        let node_id = matching_config().node_id;
+        let node_id = node_id();
         let dir = temp_dir("image-wire");
         let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
         bytes.extend(std::iter::repeat_n(0x5Au8, 300 * 1024));

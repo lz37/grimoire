@@ -1,0 +1,195 @@
+/**
+ * `mcp_idle_stopped` notices: what the plugin does with the one frame a node
+ * sends when it reclaims an MCP server nobody used.
+ *
+ * The unit cases pin the two halves separately — reading the payload, and
+ * choosing the audience — so a malformed payload never becomes a sentence and a
+ * grant never becomes a guess. The plugin case runs the real `apply` over a real
+ * socket: a fake node sends the notice, and the assertions are what the agents
+ * actually received.
+ */
+import { afterEach, describe, expect, it } from 'vitest'
+import { connectFakeNode, keypair, type FakeNode, waitFor } from 'sigil/testing'
+import { NOTIFY_MCP_IDLE_STOPPED, type NodeNotice } from 'sigil'
+import type { GrantTable } from '#src/grant'
+import {
+  MCP_IDLE_STOPPED_LABEL,
+  type McpIdleStop,
+  asMcpIdleStop,
+  deliverMcpIdleStopped,
+  mcpIdleStoppedText,
+} from '#src/notices/mcp-idle'
+import { startPlugin, type PluginHost } from '../support/plugin.js'
+
+const hosts: PluginHost[] = []
+const nodes: FakeNode[] = []
+
+afterEach(async () => {
+  await Promise.all(hosts.splice(0).map(async (host) => host.close()))
+  for (const node of nodes.splice(0)) node.close()
+})
+
+/** One notice with an arbitrary payload, as a socket would deliver it. */
+function notice(kind: string, data: unknown): NodeNotice {
+  return { type: 'notify', kind, data }
+}
+
+const RECLAIM: McpIdleStop = { workspace: 'proj', server: 'docs', idleMs: 900_000 }
+
+describe('reading an idle-stop payload', () => {
+  it('accepts the payload the node writes', () => {
+    expect(
+      asMcpIdleStop(
+        notice(NOTIFY_MCP_IDLE_STOPPED, { workspace: 'proj', server: 'docs', idle_ms: 900_000 }),
+      ),
+    ).toEqual(RECLAIM)
+  })
+
+  it('drops kinds and payloads it cannot render', () => {
+    const unknownKind = notice('mcp_restarted_elsewhere', {
+      workspace: 'proj',
+      server: 'docs',
+      idle_ms: 1,
+    })
+    expect(asMcpIdleStop(unknownKind)).toBeUndefined()
+    expect(asMcpIdleStop(notice(NOTIFY_MCP_IDLE_STOPPED, null))).toBeUndefined()
+    expect(asMcpIdleStop(notice(NOTIFY_MCP_IDLE_STOPPED, []))).toBeUndefined()
+    // Each required field, missing or of the wrong type, is a payload this build
+    // cannot describe honestly.
+    for (const data of [
+      { server: 'docs', idle_ms: 1 },
+      { workspace: 'proj', idle_ms: 1 },
+      { workspace: 'proj', server: 'docs' },
+      { workspace: '', server: 'docs', idle_ms: 1 },
+      { workspace: 'proj', server: 7, idle_ms: 1 },
+      { workspace: 'proj', server: 'docs', idle_ms: -1 },
+      { workspace: 'proj', server: 'docs', idle_ms: 1.5 },
+    ]) {
+      expect(asMcpIdleStop(notice(NOTIFY_MCP_IDLE_STOPPED, data)), JSON.stringify(data)).toBe(
+        undefined,
+      )
+    }
+  })
+
+  it('labels the message and names the exact action that undoes it', () => {
+    const text = mcpIdleStoppedText('alpha', RECLAIM)
+    expect(text.startsWith(`${MCP_IDLE_STOPPED_LABEL} `)).toBe(true)
+    expect(text).toContain('"docs"')
+    expect(text).toContain('"proj"')
+    expect(text).toContain('900000 ms')
+    expect(text).toContain('`mcp.start`')
+    expect(text).toContain('res://ws/alpha/proj')
+  })
+})
+
+describe('choosing the audience', () => {
+  const grants: GrantTable = {
+    'agent-1': { nodes: [{ name: 'alpha', roots: [] }] },
+    'agent-2': { nodes: [{ name: 'beta', roots: [] }] },
+  }
+
+  it('delivers once, and only to agents whose grant covers the node', () => {
+    const received: Array<{ id: string; text: string }> = []
+    const delivered = deliverMcpIdleStopped({
+      agents: [{ id: 'agent-1' }, { id: 'agent-2' }, { id: 'agent-3' }],
+      grants,
+      node: 'alpha',
+      stop: RECLAIM,
+      inject: (agentId, text) => {
+        received.push({ id: agentId, text })
+        return true
+      },
+    })
+    expect(delivered).toEqual(['agent-1'])
+    expect(received).toHaveLength(1)
+    expect(received[0]?.text).toBe(mcpIdleStoppedText('alpha', RECLAIM))
+  })
+
+  it('reports nobody when the agent is already gone', () => {
+    const delivered = deliverMcpIdleStopped({
+      agents: [{ id: 'agent-1' }],
+      grants,
+      node: 'alpha',
+      stop: RECLAIM,
+      inject: () => false,
+    })
+    expect(delivered).toEqual([])
+  })
+})
+
+describe('a notice over a live link', () => {
+  it('injects one labelled message into every covered agent, once per reclaim', async () => {
+    const keys = keypair()
+    const host = await startPlugin({
+      trusted: [{ name: 'alpha', key: keys.publicKey }],
+      grants: {
+        'agent-1': { nodes: [{ name: 'alpha', roots: [] }] },
+        'agent-2': { nodes: [{ name: 'beta', roots: [] }] },
+      },
+    })
+    hosts.push(host)
+    const covered = host.createAgent('agent-1')
+    const other = host.createAgent('agent-2')
+
+    const node = connectFakeNode({ url: host.url, keys, nodeId: 'node-1', name: 'self-reported' })
+    nodes.push(node)
+    await node.welcome
+
+    node.send(
+      notice(NOTIFY_MCP_IDLE_STOPPED, { workspace: 'proj', server: 'docs', idle_ms: 900_000 }),
+    )
+    await waitFor(() => covered.injected.length === 1)
+    expect(covered.injected[0]).toMatchObject({
+      role: 'user',
+      source: { kind: 'user' },
+    })
+    expect(covered.injected[0]?.content).toEqual([
+      { type: 'text', text: mcpIdleStoppedText('alpha', RECLAIM) },
+    ])
+    expect(other.injected, 'a grant that does not name the node is not told').toHaveLength(0)
+
+    // A second reclaimed server is a second notice: the frame is the once-only
+    // mark, so nothing here is deduplicated by content.
+    node.send(
+      notice(NOTIFY_MCP_IDLE_STOPPED, { workspace: 'proj', server: 'search', idle_ms: 60_000 }),
+    )
+    await waitFor(() => covered.injected.length === 2)
+    expect(covered.injected[1]?.content).toEqual([
+      {
+        type: 'text',
+        text: mcpIdleStoppedText('alpha', {
+          workspace: 'proj',
+          server: 'search',
+          idleMs: 60_000,
+        }),
+      },
+    ])
+    expect(other.injected).toHaveLength(0)
+  })
+
+  it('ignores a notice whose payload this build cannot read', async () => {
+    const keys = keypair()
+    const host = await startPlugin({ trusted: [{ name: 'alpha', key: keys.publicKey }] })
+    hosts.push(host)
+    const agent = host.createAgent('agent-1')
+
+    const node = connectFakeNode({ url: host.url, keys, nodeId: 'node-1', name: 'self-reported' })
+    nodes.push(node)
+    await node.welcome
+
+    node.send(notice(NOTIFY_MCP_IDLE_STOPPED, { server: 'docs' }))
+    node.send(notice('mcp_something_new', { anything: true }))
+    // A later, well-formed reclaim proves the two were processed and dropped
+    // rather than queued behind them.
+    node.send(
+      notice(NOTIFY_MCP_IDLE_STOPPED, { workspace: 'proj', server: 'docs', idle_ms: 5_000 }),
+    )
+    await waitFor(() => agent.injected.length === 1)
+    expect(agent.injected[0]?.content).toEqual([
+      {
+        type: 'text',
+        text: mcpIdleStoppedText('alpha', { workspace: 'proj', server: 'docs', idleMs: 5_000 }),
+      },
+    ])
+  })
+})

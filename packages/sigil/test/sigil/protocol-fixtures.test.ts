@@ -39,6 +39,7 @@ import {
   HEARTBEAT_PING_INTERVAL_MS,
   HEARTBEAT_PONG_TIMEOUT_MS,
   METHOD_NODE_PING,
+  NOTIFY_MCP_IDLE_STOPPED,
   PROTOCOL_VERSION,
   REASON_METHOD_UNKNOWN,
 } from '#sigil/protocol.gen'
@@ -67,6 +68,7 @@ function directionOfType(type: unknown): Direction | undefined {
     case 'auth':
     case 'response':
     case 'event':
+    case 'notify':
       return 'weaved_to_sigil'
     case 'challenge':
     case 'welcome':
@@ -198,6 +200,20 @@ const NODE_CASES: readonly NodeCase[] = [
         data: '\ufffd',
         lost: true,
       })
+    },
+  },
+  {
+    file: 'notify.json',
+    direction: 'weaved_to_sigil',
+    verify: (frame) => {
+      expect(frame).toEqual({
+        type: 'notify',
+        kind: NOTIFY_MCP_IDLE_STOPPED,
+        data: { workspace: 'proj', server: 'docs', idle_ms: 900000 },
+      })
+      if (frame.type !== 'notify') throw new Error('expected a notify frame')
+      // A notice answers no request, so there is no id to correlate with one.
+      expect(frame).not.toHaveProperty('id')
     },
   },
 ]
@@ -363,6 +379,18 @@ const INVALID_CASES: readonly InvalidCase[] = [
     file: 'cancel_bad_id.json',
     direction: 'sigil_to_weaved',
     outcome: { detail: 'frame type "cancel" is not sent by a node' },
+  },
+  {
+    file: 'notify_missing_kind.json',
+    direction: 'weaved_to_sigil',
+    outcome: {
+      detail: 'notify.kind must be a non-empty string of at most 256 characters',
+    },
+  },
+  {
+    file: 'notify_missing_data.json',
+    direction: 'weaved_to_sigil',
+    outcome: { detail: 'notify must carry a data payload' },
   },
 ]
 

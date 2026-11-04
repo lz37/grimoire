@@ -1,5 +1,5 @@
-//! Wire frames: handshake, requests, streaming events, cancellation, and
-//! terminal responses.
+//! Wire frames: handshake, requests, streaming events, cancellation, terminal
+//! responses, and unsolicited notices.
 //!
 //! Every frame is one JSON text message with a `type` discriminator. The
 //! direction enums ([`WeavedToSigil`], [`SigilToWeaved`]) carry that discriminator
@@ -33,6 +33,13 @@ pub const FRAME_TYPE_RESPONSE: &str = "response";
 pub const FRAME_TYPE_EVENT: &str = "event";
 /// `type` value of a cancel frame.
 pub const FRAME_TYPE_CANCEL: &str = "cancel";
+/// `type` value of an unsolicited notice frame.
+pub const FRAME_TYPE_NOTIFY: &str = "notify";
+
+/// `kind` of the notice a node sends when it ended one MCP server that stayed
+/// idle past its `[mcp] idle_ms` threshold. `data` carries `workspace`, `server`
+/// and `idle_ms`.
+pub const NOTIFY_MCP_IDLE_STOPPED: &str = "mcp_idle_stopped";
 
 /// `error.data.reason` returned for an unsupported method.
 pub const REASON_METHOD_UNKNOWN: &str = "method_unknown";
@@ -173,6 +180,20 @@ pub struct Event {
 pub struct Cancel {
     pub id: String,
     pub reason: String,
+}
+
+/// One unsolicited notice from weaved, about something the node did on its own.
+///
+/// A notice answers no request and carries no request id, so it can never be
+/// mistaken for a `response`: `kind` names the notice and `data` carries its
+/// payload, whose shape that kind owns. Notices are best-effort — one emitted
+/// while no link exists is not replayed to the next link.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct Notify {
+    pub kind: String,
+    /// The notice's payload; the kind's own contract says what it holds.
+    #[ts(type = "unknown")]
+    pub data: Value,
 }
 
 /// Terminal answer to exactly one request: success carries `result`, failure
@@ -329,6 +350,7 @@ pub enum WeavedToSigil {
     Auth(Auth),
     Response(Response),
     Event(Event),
+    Notify(Notify),
 }
 
 /// Frames sigil sends to weaved.
@@ -611,6 +633,32 @@ mod tests {
     }
 
     #[test]
+    fn notices_carry_a_kind_and_a_payload_without_a_request_id() {
+        let original = WeavedToSigil::Notify(Notify {
+            kind: NOTIFY_MCP_IDLE_STOPPED.to_string(),
+            data: serde_json::json!({
+                "workspace": "proj",
+                "server": "docs",
+                "idle_ms": 900_000,
+            }),
+        });
+        let value = serde_json::to_value(&original).expect("serialises");
+        assert_eq!(value["type"], FRAME_TYPE_NOTIFY);
+        assert_eq!(value["kind"], NOTIFY_MCP_IDLE_STOPPED);
+        assert_eq!(value["data"]["server"], "docs");
+        assert_eq!(value["data"]["idle_ms"], 900_000);
+        assert!(
+            value.get("id").is_none(),
+            "a notice answers no request, so it must not look like one"
+        );
+
+        let decoded: WeavedToSigil =
+            serde_json::from_str(&serde_json::to_string(&original).expect("serialises"))
+                .expect("parses");
+        assert_eq!(decoded, original);
+    }
+
+    #[test]
     fn malformed_frames_are_rejected() {
         // Unknown frame type.
         assert!(serde_json::from_str::<SigilToWeaved>(r#"{"type":"telemetry","id":"x"}"#).is_err());
@@ -626,6 +674,18 @@ mod tests {
                 r#"{"type":"cancel","id":"x","reason":"timeout"}"#
             )
             .is_err()
+        );
+        // A notice is a node-direction frame, and both halves are required.
+        assert!(
+            serde_json::from_str::<SigilToWeaved>(
+                r#"{"type":"notify","kind":"mcp_idle_stopped","data":{}}"#
+            )
+            .is_err()
+        );
+        assert!(serde_json::from_str::<WeavedToSigil>(r#"{"type":"notify","data":{}}"#).is_err());
+        assert!(
+            serde_json::from_str::<WeavedToSigil>(r#"{"type":"notify","kind":"mcp_idle_stopped"}"#)
+                .is_err()
         );
         // A weaved-direction frame is not a valid sigil-direction frame.
         assert!(

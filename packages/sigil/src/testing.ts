@@ -215,6 +215,8 @@ export interface SigilHarnessOptions {
   readonly trusted: SigilLinkOptions['trusted']
   readonly heartbeat: HeartbeatBudget
   readonly now?: () => Date
+  /** Receives every notice an admitted link delivers, as a host would. */
+  readonly onNotify?: SigilLinkOptions['onNotify']
 }
 
 /** Start a real HTTP + WebSocket server wired the way the plugin wires it. */
@@ -245,6 +247,7 @@ export async function startSigil(options: SigilHarnessOptions): Promise<SigilHar
         onDetach: (nodeId, detached) => {
           if (links.get(nodeId) === detached) links.delete(nodeId)
         },
+        onNotify: options.onNotify,
         onClosed: (closed) => {
           accepted.delete(closed)
         },
