@@ -281,6 +281,7 @@ res://docs/...
 - 无 fs watch：文件内容/配置变化不会自动通知；模型需 `read` 或 `res reload`。后台 job 的完成、失败或取消同样不是资源变更通知，不 append、不 followup（§4.7）。
 - **目录失效通知**只说必要事实：受影响的完整资源地址、变化类型（例如 `mcp_server_restarted`、`node_replaced`）以及“需重新发现”的提示。不附整棵工具树、不附全量 schema，也不是新的 frame；继续走 append 消息，不改 system prompt / tool schema，不引入 fs watch（§3.6）。
 - 空闲 agent 可以等到下一轮；关键变化（目标节点掉线）可考虑 `followup`，TBD。
+- **当前实现**：本节只有“同一别名换 `node_id` 的身份替换通知”落地（§13 M1d）。节点上线/下线、workspace start/stop、LSP/MCP 状态、`reload` 后的变化、目录失效通知**均未实现**：模型必须用 `res list` / `res status` 现查。MCP idle 回收的事件通知见第三步。
 
 ### 3.6 资源发现与描述
 
@@ -1029,6 +1030,25 @@ event  { "type": "event", "id": "01JB...", "stream": "image",
 --config > WEAVED_CONFIG > 平台默认
 ```
 
+### 9.1.1 配置、身份与状态（目标契约）
+
+配置是可被只读挂载的**声明**；身份与运行期状态是 weaved 自己写的东西。两者分开，容器部署才成立（ConfigMap 只读，Secret 不可写）。
+
+| 内容                                                                                     | 位置                                   | 谁写                     |
+| ---------------------------------------------------------------------------------------- | -------------------------------------- | ------------------------ |
+| 配置（`name`、`sigil`、`deny_roots`、`[sandbox]`、`[shells]`、`[environment]`、`[mcp]`） | `weaved.toml`，按 §9.1 解析            | operator                 |
+| 身份（`node_id`、公私钥）                                                                | `<state-dir>/identity.toml`，权限 0600 | `weaved init` / 首次运行 |
+| 运行期状态                                                                               | `<state-dir>/`                         | weaved                   |
+
+`<state-dir>` 解析：`--state-dir` > `WEAVED_STATE_DIR` > 平台默认（Linux/macOS `$XDG_STATE_HOME/weaved` 或 `~/.local/state/weaved`；Windows `%LOCALAPPDATA%\weaved`）。容器推荐显式挂载 volume/PVC；`emptyDir` 每次重启换身份，必须由部署者显式接受。
+
+规则：
+
+- 配置只读也必须能启动；配置里不再写私钥。
+- 旧配置里的 `private_key` / `node_id` 作为兼容输入读取，首次启动迁移到 state dir 并输出一次性告警；不静默复制、不覆盖已有 identity。
+- 保护面（第三步 §2）必须同时覆盖 `<state-dir>`：私钥可写等于身份可换。
+- `weaved init` 只写 state dir，不写 `weaved.toml`；在不可写的配置路径上必须报错，而不是部分成功。
+
 ### 9.2 init
 
 ```sh
@@ -1106,6 +1126,7 @@ res://docs/search
 | weaved         | `gone`                | job/workspace 等已随 weaved 重启消失；job 查询的 `data.reason` 为 `job_unknown`                                                                                                |
 | weaved         | `upstream_error`      | 上游 MCP/LSP/命令自身错误，或 `fs.image` 读前读后文件变化（`data.reason: file_changed`）；原始 errno 放 `data`                                                                 |
 
+- 插件补充的 `data.reason`（不新增错误码）：`path_invalid` 带 `not_your_request`（`approvals` 处理不属于自己的请求）；`path_denied` 带 `approval_rejected` / `approval_cancelled` / `approval_unavailable` / `approval_expired` / `subagent_cannot_approve`；`upstream_error` 带 `commitment_unbound`（申请前无法绑定版本或规划摘要）。
 - `error.data` 只放结构化补充（可用 shell、limit、尝试过的路径等）。程序仍按 code 路由，不解析 message；dsh 适配层同时把 data 以额外 text block 投影给模型，默认 JSON 缩进编码，超过 16 KiB 显式截断，无法编码时保留原错误内容而不制造新失败。
 - `fs.image` 的分片序列、base64、字节数或 `lost` 校验失败是 `bad_frame`；response 元数据不合约是 `upstream_error`。类型/大小失败不新增错误码：复用 `path_invalid` + `data.reason: illegal_on_target`，`data.detail` ∈ `empty | unsupported_image_type | not_an_image | image_type_mismatch | image_too_large | not_a_regular_file`。
 - 分工：`node_*` 与 `grant_denied` 由 sigil 在路由前判；`ws_*` / `path_*` / 能力类由 weaved 判，sigil 不重复校验。`reason_required` 与 `approval_pending` 由 dsh 插件产生，但保护面的**判定**来自节点：插件不保留清单副本，先看节点返回的 `path_denied` + `data.reason: "protected_config"`，再决定报 `reason_required`（缺 `reason`）还是进审批队列（`approval_pending`）；两侧同形、不复用第二个 code。本地资源有两类例外：`res://docs/...` 的内置文档不存在、或把 docs 当作 `write`/`edit`/`delete`/`read ...:img` 目标，由 sigil 在本地判 `path_invalid`，`message` 说明属于哪一种，不复用 weaved 的 `data.reason` 取值；`res://skill/global/<name>` 不存在时由 dsh 插件判 `path_invalid` + `data.reason: not_found`，不需要任何节点在线。远程文件的存在性始终由 weaved 判，sigil 不探测节点也不探测宿主磁盘。

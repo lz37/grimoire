@@ -209,6 +209,21 @@ grant 长得像它，性质完全不同：
 - sigil 可以做**词法预检**，只作为快速失败：明显不在任何根之下的路径直接拒绝，减少一次跨机往返。预检不构成判定，也不能因为预检通过就跳过 weaved 的检查。
 - grant 超集关系（父/子 Agent）在 sigil 侧判定即可，因为它只涉及 node 名与配置，不涉及路径语义。
 
+**统一判定（目标契约）**：每个请求只经过一次判定，分两段，形状相同：
+
+```text
+Request { method, params, grant_roots, grant_capabilities }
+  ├─ dsh 段（声明字符串）：node grant → capability → Allow | Deny(grant_denied)
+  └─ weaved 段（canonical）：deny_roots → workspace policy → 保护面
+                              → Allow | Deny(path_denied | ws_config_denied | protected_config)
+```
+
+- **方法策略表是唯一入口**：每个 `METHOD_*` 必须登记 `capability`（可选）、`paths`（从 params 取出的全部可触达路径）、`workspace`（是否需要 workspace 上下文）、`mutation`（是否串行化并进入保护面判定）。未登记的方法不得分派。
+- **漂移测试**：`METHOD_*` 常量集合与策略表 key 集合必须完全相等；新增方法漏登记即 CI 失败，而不是等下一次安全讨论。
+- 判定结果只有三种：`Allow`、`Deny { code, data }`、`NeedsApproval { tool, target, params }`。`NeedsApproval` 由插件在收到 `protected_config` 后产生（第二步 §4），不是 weaved 的返回。
+- 拒绝码归属不变：`grant_denied`/`process_not_granted` 属于 dsh 段；`path_denied`/`ws_config_denied` 属于 weaved 段。
+- 词法预检（上一条）保留为快速失败，不改变判定归属。
+
 ### 3.5 符号链接与硬链接
 
 三个威胁必须一起处理：
@@ -367,7 +382,7 @@ grant 长得像它，性质完全不同：
 
 - 仍然只做机器身份，**不引入人类在场验证**；审批缝里的决定是**能力授权**，不是身份验证，两者不能互相替代；
 - 保护操作的判定与承诺在插件侧，weaved 只看到 `approval` 这个请求 id，并拒绝任何没有它的保护目标；
-- `authorize(request)` 不再是恒真钩子：它承载 grant 与保护面判定；
+- 保护面的判定与 grant 判定由 §3.4 的单一判定承担：dsh 段判 grant 与 capability，weaved 段判 canonical 目标、workspace 策略与保护面；不存在第二个恒真旁路钩子；
 - 第一步预留的 `pending` 连接状态保持原样，本文不消费它。
 
 ---
