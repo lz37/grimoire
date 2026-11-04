@@ -23,6 +23,7 @@ mod identity;
 mod init;
 mod job;
 mod paths;
+mod protect;
 mod reconnect;
 mod run;
 mod sandbox;
@@ -114,6 +115,11 @@ fn run_command(options: &cli::RunOptions) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Before the first request can be served, and before the file is read: the
+    // configuration this node loaded is the one an Agent must not rewrite, so the
+    // protected directory follows `--config`/`WEAVED_CONFIG` instead of the
+    // platform default it may not use at all.
+    protect::set_config_path(&path);
     let config = match config::Config::load(&path) {
         Ok(config) => config,
         Err(error) => {

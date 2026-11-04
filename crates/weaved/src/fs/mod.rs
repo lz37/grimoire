@@ -1,5 +1,5 @@
-//! Target-native filesystem operations behind `fs.stat`, `fs.read`, `fs.write`
-//! and `fs.edit`.
+//! Target-native filesystem operations behind `fs.stat`, `fs.read`, `fs.write`,
+//! `fs.edit` and `fs.delete`.
 //!
 //! Three rules shape this module:
 //!
@@ -18,6 +18,11 @@
 //! only ever lands through an atomic rename of a fully written temp file, so a
 //! reader sees the old file or the new one and never a partial one.
 //!
+//! [`delete`] applies the same policy before it removes anything and adds the one
+//! rule a removal needs: the entry is what is deleted, never what a symlink at it
+//! names, and a tree is enumerated and refused as a whole before the first
+//! unlink.
+//!
 //! [`image`] is the one byte stream: it applies the same path policy, refuses a
 //! file over its own size bound, and streams the bytes as base64 frames whose
 //! count and version describe exactly what was sent.
@@ -26,6 +31,7 @@
 //! `invalid_argument`, and a malformed `offset`/`limit`/selector is a broken
 //! request rather than a filesystem outcome.
 
+pub mod delete;
 pub mod image;
 pub mod mutate;
 pub mod path;
@@ -443,6 +449,7 @@ mod tests {
             precondition: None,
             workspace: None,
             format: None,
+            approval: None,
         };
         let error = crate::fs::mutate::write(&params, &policy).expect_err("outside");
         assert_eq!(error.code, ErrorCode::GrantDenied);

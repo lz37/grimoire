@@ -337,6 +337,9 @@ impl Sandbox {
                     ));
                 }
                 let mut out = Vec::new();
+                // Resolved once: the same list drives the read-only overlays and
+                // the empty tmpfs mounts below.
+                let protected = crate::protect::protected_paths();
                 out.push("--die-with-parent".to_string());
                 if !self.network {
                     out.push("--unshare-net".to_string());
@@ -368,9 +371,12 @@ impl Sandbox {
                         out.push(display(&policy));
                     }
                 }
-                for path in protected_directories() {
+                for path in &self.write {
+                    push_protected_mounts(&mut out, path, &protected);
+                }
+                for path in &protected {
                     out.push("--tmpfs".to_string());
-                    out.push(display(&path));
+                    out.push(display(path));
                 }
                 if self
                     .read
@@ -707,22 +713,101 @@ fn find_program(name: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-/// Directories a sandboxed child sees as empty, so it can neither read nor
-/// rewrite the human's direnv approval state.
-fn protected_directories() -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    if let Some(home) = std::env::var_os("HOME") {
-        let home = PathBuf::from(home);
-        out.push(home.join(".local/share/direnv"));
-        out.push(home.join(".config/direnv"));
+/// Directory entries one writable root may be walked looking for protected
+/// paths. A writable root can be a whole home directory, so the walk is
+/// deliberately not exhaustive: see [`push_protected_mounts`].
+const PROTECTED_WALK_ENTRIES: usize = 4096;
+
+/// Overlay the protected paths a writable root exposes with read-only binds.
+///
+/// A writable bind is a hole in the protection `fs.write` enforces: a shell can
+/// write anything it can reach. The overlay closes the hole for the paths whose
+/// position is known — the direnv and node-config directories — and for every
+/// entry the protection predicate names at any depth, which is the only way to
+/// find a `.weaved.toml`, `.mcp.json`, `.lsp.json`, `AGENTS.md` or `.agents`
+/// directory whose depth the policy does not fix.
+///
+/// Two limits are deliberate. The walk visits at most
+/// [`PROTECTED_WALK_ENTRIES`] entries per root and stops there: this is defence
+/// in depth for paths `fs.write` already refuses, not an audit. Root-level
+/// configuration names are bound unconditionally, so neither the bound nor the
+/// walk can leave one of them writable. A path that disappears between the walk
+/// and the exec makes bwrap fail closed rather than start a child without the
+/// overlay.
+fn push_protected_mounts(out: &mut Vec<String>, root: &Path, protected: &[PathBuf]) {
+    for path in protected {
+        if contains(root, path) && path.exists() {
+            push_ro_bind(out, path);
+        }
     }
-    if let Some(data) = std::env::var_os("XDG_DATA_HOME") {
-        out.push(PathBuf::from(data).join("direnv"));
+    walk_protected(out, root, protected, PROTECTED_WALK_ENTRIES);
+    push_root_names(out, root);
+}
+
+/// Bind every protected entry reachable from `root`, depth-first, until
+/// `budget` entries have been visited.
+fn walk_protected(out: &mut Vec<String>, root: &Path, protected: &[PathBuf], mut budget: usize) {
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if budget == 0 {
+                return;
+            }
+            budget -= 1;
+            let path = entry.path();
+            let covered = crate::protect::has_protected_name(&path)
+                || protected.iter().any(|candidate| contains(candidate, &path));
+            if covered {
+                push_ro_bind(out, &path);
+            } else if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                pending.push(path);
+            }
+        }
     }
-    if let Some(config) = std::env::var_os("XDG_CONFIG_HOME") {
-        out.push(PathBuf::from(config).join("direnv"));
+}
+
+/// The root-level configuration names a child must not be able to create.
+///
+/// An absent name is bound from `/dev/null`, which is how bwrap spells "this
+/// file exists, is empty, and cannot be written" — the same trick the
+/// workspace-policy pass uses for `.weaved.toml`. Only root level gets this:
+/// inventing the same placeholder at every depth would be a different policy.
+fn push_root_names(out: &mut Vec<String>, root: &Path) {
+    if !root.is_dir() {
+        // A bind root that is a file has no names below it to create, and
+        // bwrap cannot make a mount point inside one.
+        return;
     }
-    out
+    for name in crate::protect::ROOT_NAMES {
+        let path = root.join(name);
+        if path.exists() {
+            push_ro_bind(out, &path);
+        } else {
+            push_mount(out, "/dev/null", &path);
+        }
+    }
+}
+
+fn push_ro_bind(out: &mut Vec<String>, path: &Path) {
+    push_mount(out, &display(path), path);
+}
+
+/// One `--ro-bind`, unless the same source and target are already mounted.
+/// Duplicates are harmless to bwrap but hide which rule produced which mount.
+fn push_mount(out: &mut Vec<String>, source: &str, target: &Path) {
+    let target = display(target);
+    if out
+        .windows(3)
+        .any(|window| window[0] == "--ro-bind" && window[1] == source && window[2] == target)
+    {
+        return;
+    }
+    out.push("--ro-bind".to_string());
+    out.push(source.to_string());
+    out.push(target);
 }
 
 fn display(path: &Path) -> String {
@@ -920,6 +1005,155 @@ mod tests {
                 && window[2] == display(&policy)),
             "{args:?}"
         );
+    }
+
+    /// Whether the argv mounts `source` over `target` read-only.
+    fn bound(args: &[String], source: &str, target: &str) -> bool {
+        args.windows(3)
+            .any(|window| window[0] == "--ro-bind" && window[1] == source && window[2] == target)
+    }
+
+    /// A temp directory in the one spelling the sandbox accepts: a root whose
+    /// canonical path differs is refused as changed after it was resolved.
+    fn canonical_dir(label: &str) -> PathBuf {
+        std::fs::canonicalize(crate::test_support::temp_dir(label)).expect("canonical temp dir")
+    }
+
+    #[test]
+    fn a_writable_root_overlays_protected_entries_read_only() {
+        let dir = canonical_dir("sandbox-protected-overlay");
+        std::fs::write(dir.join(".mcp.json"), "{}\n").unwrap();
+        std::fs::write(dir.join("AGENTS.md"), "# rules\n").unwrap();
+        std::fs::create_dir_all(dir.join(".agents/skills/review")).unwrap();
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        std::fs::write(dir.join("nested/.lsp.json"), "{}\n").unwrap();
+        std::fs::write(dir.join("a.txt"), "ordinary\n").unwrap();
+        let sandbox = Sandbox {
+            backend: SandboxBackend::Bwrap,
+            network: true,
+            read: Vec::new(),
+            write: vec![dir.clone()],
+            env: BTreeMap::new(),
+            bwrap: Some(PathBuf::from("/fake/bwrap")),
+        };
+        let (_, args) = sandbox
+            .command(Path::new("/bin/true"), &[], &dir)
+            .expect("argv");
+        for path in [
+            dir.join(".mcp.json"),
+            dir.join("AGENTS.md"),
+            dir.join(".agents"),
+            dir.join("nested/.lsp.json"),
+        ] {
+            assert!(
+                bound(&args, &display(&path), &display(&path)),
+                "{} is not bound read-only: {args:?}",
+                display(&path)
+            );
+        }
+        // The root itself and every ordinary entry under it stay writable.
+        assert!(args.windows(3).any(|window| window[0] == "--bind-try"
+            && window[1] == display(&dir)
+            && window[2] == display(&dir)));
+        assert!(
+            !args
+                .windows(3)
+                .any(|window| window[0] == "--ro-bind" && window[2] == display(&dir))
+        );
+        assert!(
+            !args
+                .windows(3)
+                .any(|window| window[2] == display(&dir.join("a.txt"))
+                    || window[2] == display(&dir.join("nested")))
+        );
+    }
+
+    #[test]
+    fn an_absent_config_name_at_a_writable_root_is_bound_from_dev_null() {
+        let dir = canonical_dir("sandbox-protected-absent");
+        let sandbox = Sandbox {
+            backend: SandboxBackend::Bwrap,
+            network: true,
+            read: Vec::new(),
+            write: vec![dir.clone()],
+            env: BTreeMap::new(),
+            bwrap: Some(PathBuf::from("/fake/bwrap")),
+        };
+        let (_, args) = sandbox
+            .command(Path::new("/bin/true"), &[], &dir)
+            .expect("argv");
+        for name in crate::protect::ROOT_NAMES {
+            let path = dir.join(name);
+            assert!(
+                bound(&args, "/dev/null", &display(&path)),
+                "{name} is not blocked: {args:?}"
+            );
+        }
+        // The workspace-policy pass and the root-name pass must not both bind
+        // the same mount point: one rule, one mount.
+        let duplicates = args
+            .windows(3)
+            .filter(|window| {
+                window[0] == "--ro-bind" && window[2] == display(&dir.join(".weaved.toml"))
+            })
+            .count();
+        assert_eq!(duplicates, 1, "{args:?}");
+    }
+
+    #[test]
+    fn an_existing_protected_root_name_is_bound_from_itself_not_dev_null() {
+        let dir = canonical_dir("sandbox-protected-existing");
+        let lsp = dir.join(".lsp.json");
+        std::fs::write(&lsp, "{}\n").unwrap();
+        let sandbox = Sandbox {
+            backend: SandboxBackend::Bwrap,
+            network: true,
+            read: Vec::new(),
+            write: vec![dir.clone()],
+            env: BTreeMap::new(),
+            bwrap: Some(PathBuf::from("/fake/bwrap")),
+        };
+        let (_, args) = sandbox
+            .command(Path::new("/bin/true"), &[], &dir)
+            .expect("argv");
+        assert!(bound(&args, &display(&lsp), &display(&lsp)), "{args:?}");
+        assert!(!bound(&args, "/dev/null", &display(&lsp)), "{args:?}");
+    }
+
+    #[test]
+    fn a_named_protected_directory_under_a_writable_root_is_bound() {
+        let dir = canonical_dir("sandbox-protected-directory");
+        let approval = dir.join("direnv");
+        std::fs::create_dir_all(&approval).unwrap();
+        let mut argv = Vec::new();
+        push_protected_mounts(&mut argv, &dir, std::slice::from_ref(&approval));
+        assert!(
+            bound(&argv, &display(&approval), &display(&approval)),
+            "{argv:?}"
+        );
+        assert!(
+            !argv.windows(3).any(|window| window[0] == "--ro-bind"
+                && window[2] == display(&dir.join("direnv-elsewhere"))),
+            "{argv:?}"
+        );
+    }
+
+    #[test]
+    fn a_full_walk_budget_leaves_root_level_names_bound() {
+        let dir = canonical_dir("sandbox-walk-budget");
+        std::fs::write(dir.join(".mcp.json"), "{}\n").unwrap();
+        std::fs::create_dir_all(dir.join(".agents/skills")).unwrap();
+        let mut walked = Vec::new();
+        walk_protected(&mut walked, &dir, &[], 0);
+        assert!(walked.is_empty(), "{walked:?}");
+        push_root_names(&mut walked, &dir);
+        let mcp = dir.join(".mcp.json");
+        assert!(bound(&walked, &display(&mcp), &display(&mcp)), "{walked:?}");
+        assert!(bound(
+            &walked,
+            "/dev/null",
+            &display(&dir.join(".lsp.json"))
+        ));
     }
 
     #[test]

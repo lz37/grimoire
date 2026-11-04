@@ -27,15 +27,16 @@ use futures_util::future::BoxFuture;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sigil_protocol::{
-    ErrorCode, FormatStatus, FsEditParams, FsReadParams, FsStatParams, FsWriteParams, JobGetParams,
-    JobKillParams, LspFormat, LspSync, METHOD_FS_EDIT, METHOD_FS_IMAGE, METHOD_FS_READ,
-    METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_JOB_GET, METHOD_JOB_KILL, METHOD_JOB_LIST,
-    METHOD_JOB_OUTPUT, METHOD_LSP_DIAGNOSTICS, METHOD_MCP_CALL, METHOD_MCP_DESCRIBE,
-    METHOD_MCP_LIST, METHOD_MCP_RESTART, METHOD_MCP_START, METHOD_MCP_STOP, METHOD_NODE_PING,
-    METHOD_SEARCH_GLOB, METHOD_SEARCH_GREP, METHOD_SHELL_RUN, METHOD_SHELL_START,
-    METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, METHOD_WORKSPACE_RELOAD,
-    METHOD_WORKSPACE_STATUS, ProcessCapability, ProtocolError, REASON_METHOD_UNKNOWN, Request,
-    Response, ShellKind, WeavedToSigil, WorkspaceInfo, WorkspaceNameParams, WorkspaceOpenParams,
+    ErrorCode, FormatStatus, FsDeleteParams, FsEditParams, FsReadParams, FsStatParams,
+    FsWriteParams, JobGetParams, JobKillParams, LspFormat, LspSync, METHOD_FS_DELETE,
+    METHOD_FS_EDIT, METHOD_FS_IMAGE, METHOD_FS_READ, METHOD_FS_STAT, METHOD_FS_WRITE,
+    METHOD_JOB_GET, METHOD_JOB_KILL, METHOD_JOB_LIST, METHOD_JOB_OUTPUT, METHOD_LSP_DIAGNOSTICS,
+    METHOD_MCP_CALL, METHOD_MCP_DESCRIBE, METHOD_MCP_LIST, METHOD_MCP_RESTART, METHOD_MCP_START,
+    METHOD_MCP_STOP, METHOD_NODE_PING, METHOD_SEARCH_GLOB, METHOD_SEARCH_GREP, METHOD_SHELL_RUN,
+    METHOD_SHELL_START, METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN,
+    METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS, ProcessCapability, ProtocolError,
+    REASON_METHOD_UNKNOWN, Request, Response, ShellKind, WeavedToSigil, WorkspaceInfo,
+    WorkspaceNameParams, WorkspaceOpenParams,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
@@ -331,6 +332,10 @@ impl NodeBackend {
     /// that fails for a filesystem reason is treated the same way — the mutation
     /// already happened, and rewriting the file again is a second operation whose
     /// failure is not the first one's.
+    ///
+    /// The final write carries the caller's `approval` unchanged: the pass rewrites
+    /// the same path the caller just mutated, so a target that was protected and
+    /// approved once must not be refused the second time.
     #[allow(clippy::too_many_arguments)]
     fn settle(
         &self,
@@ -340,6 +345,7 @@ impl NodeBackend {
         wants_format: bool,
         allow_lsp: bool,
         budget: Duration,
+        approval: Option<&str>,
         ordered: &fs::mutate::Exclusive,
     ) -> Settled {
         let mut settled = Settled {
@@ -387,6 +393,7 @@ impl NodeBackend {
             precondition: None,
             workspace: None,
             format: None,
+            approval: approval.map(str::to_string),
         };
         match fs::mutate::write_ordered(&params, &self.deny, ordered) {
             Ok(rewritten) => {
@@ -499,6 +506,7 @@ impl Backend for NodeBackend {
                         wants_format,
                         allow_lsp,
                         budget,
+                        params.approval.as_deref(),
                         &ordered,
                     );
                     if let Some(version) = settled.version {
@@ -529,6 +537,7 @@ impl Backend for NodeBackend {
                         wants_format,
                         allow_lsp,
                         budget,
+                        params.approval.as_deref(),
                         &ordered,
                     );
                     if let Some(version) = settled.version {
@@ -537,6 +546,20 @@ impl Backend for NodeBackend {
                     result.after = settled.text;
                     result.lsp = settled.receipts;
                     result.format = settled.format;
+                    Ok(result)
+                }))
+            }
+            METHOD_FS_DELETE => {
+                let policy = self.policy(request);
+                encode(decode::<FsDeleteParams>(request).and_then(|mut params| {
+                    let explicit = params.workspace.clone();
+                    params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
+                    // The tree is enumerated, refused or removed under the same
+                    // slot a write holds: no mutation of this process can see it
+                    // half gone, and none can recreate an entry mid-walk.
+                    let ordered = fs::mutate::exclusive();
+                    let mut result = fs::delete::delete_ordered(&params, &policy, &ordered)?;
+                    result.workspace = associated(explicit, &self.workspaces, &result.path);
                     Ok(result)
                 }))
             }
@@ -1323,6 +1346,75 @@ mod tests {
             "one\nTWO\n"
         );
         assert!(dispatcher.cancel("e").is_none(), "both slots are settled");
+    }
+
+    /// The approval travels through the real dispatcher: a protected write is
+    /// refused without it, lands with it, and the result echoes it under the
+    /// field name `fs.delete` already uses.
+    #[tokio::test]
+    async fn a_protected_write_needs_the_approval_the_result_echoes() {
+        let dir = temp_dir("exec-approval");
+        let path = dir.join("AGENTS.md");
+        std::fs::write(&path, "rules\n").expect("seed");
+        let served = path.to_string_lossy().into_owned();
+        let (out, mut answers) = mpsc::channel(8);
+        let mut dispatcher = Dispatcher::new(
+            out,
+            Arc::new(NodeBackend::new(
+                DenyRoots::default(),
+                Arc::new(Shells::detect()),
+            )),
+        );
+
+        dispatcher.spawn(request(
+            "denied",
+            METHOD_FS_WRITE,
+            serde_json::json!({ "path": served, "content": "hijacked\n" }),
+            10_000,
+        ));
+        let frame = timeout(Duration::from_secs(5), answers.recv())
+            .await
+            .expect("refusal answer")
+            .expect("frame");
+        let Response::Err { id, error } = response(frame) else {
+            panic!("an unapproved protected write must be refused");
+        };
+        assert_eq!(id, "denied");
+        assert_eq!(error.code.as_str(), "path_denied");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read file"),
+            "rules\n"
+        );
+
+        dispatcher.spawn(request(
+            "approved",
+            METHOD_FS_WRITE,
+            serde_json::json!({
+                "path": served,
+                "content": "approved rules\n",
+                "approval": "req-9",
+            }),
+            10_000,
+        ));
+        let frame = timeout(Duration::from_secs(5), answers.recv())
+            .await
+            .expect("approved answer")
+            .expect("frame");
+        let Response::Ok { id, result } = response(frame) else {
+            panic!("an approved protected write must land");
+        };
+        assert_eq!(id, "approved");
+        let written: sigil_protocol::FsWriteResult =
+            serde_json::from_value(result).expect("write result shape");
+        assert_eq!(written.approved_by.as_deref(), Some("req-9"));
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read file"),
+            "approved rules\n"
+        );
+        assert!(
+            dispatcher.cancel("approved").is_none(),
+            "the slot is settled"
+        );
     }
 
     /// Cancelling a real write settles it with the cancel only: the blocking

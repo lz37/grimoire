@@ -65,6 +65,17 @@
 //! Weaved answers every method above; whether a given node can is advertised in
 //! `hello.capabilities`, so a payload type existing here is never proof that a
 //! particular node answers it.
+//!
+//! The deletion slice adds `fs.delete`: one entry, or one whole directory tree
+//! when `recursive` is set. The node enumerates the tree before removing
+//! anything, refuses a protected target or descendant as a whole, bounds the walk
+//! at [`MAX_DELETE_ENTRIES`], and reports per-entry failures next to the entries
+//! that are gone instead of aborting halfway through. `approval` carries the
+//! request id of an approval the plugin already obtained; the node cannot verify
+//! that decision, so the field is an audit echo and never an authorization token.
+//! `fs.write` and `fs.edit` carry the same `approval` with the same meaning and
+//! echo it as `approved_by`, so a protected target can be mutated only with an
+//! approval the plugin chose to obtain.
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -81,6 +92,8 @@ pub const METHOD_FS_READ: &str = "fs.read";
 pub const METHOD_FS_WRITE: &str = "fs.write";
 /// Replace text inside one file under a version precondition.
 pub const METHOD_FS_EDIT: &str = "fs.edit";
+/// Remove one entry, or one directory tree, from the node.
+pub const METHOD_FS_DELETE: &str = "fs.delete";
 /// Run one command in a fresh shell.
 pub const METHOD_SHELL_RUN: &str = "shell.run";
 /// Register one command as a background job and answer with its id.
@@ -156,6 +169,14 @@ pub const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
 /// Raw bytes per `fs.image` event; each frame carries this many bytes' worth of
 /// standard padded base64, independently encoded.
 pub const IMAGE_CHUNK_BYTES: u64 = 256 * 1024;
+
+/// Most entries one `fs.delete` call may enumerate.
+///
+/// The whole target tree is walked before anything is removed, and a tree larger
+/// than this is refused as `path_invalid` with `data.reason:
+/// "too_many_entries"` without deleting anything: a bound the caller cannot see
+/// must not turn into a half-removed tree.
+pub const MAX_DELETE_ENTRIES: u32 = 10_000;
 
 // The image-specific `data.detail` values. Every one of them travels with
 // `path_invalid` and `data.reason = "illegal_on_target"`, exactly like the `fs.read`
@@ -350,6 +371,18 @@ pub struct FsWriteParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub format: Option<bool>,
+    /// Opaque request id of an approval the plugin already obtained, echoed back on
+    /// the result.
+    ///
+    /// The same contract as [`FsDeleteParams::approval`]: a string on the wire proves
+    /// nothing, and the node cannot verify that a human decided anything. The plugin
+    /// is the authority boundary; this field only carries the request id so the audit
+    /// trail survives on the caller side. When it is absent, a protected target is
+    /// refused exactly as before; when it is present, the protected-surface refusal
+    /// is skipped while the grant roots and deny roots still apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub approval: Option<String>,
 }
 
 /// What a write did to the path.
@@ -456,6 +489,10 @@ pub struct FsWriteResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub format: Option<LspFormat>,
+    /// The request id this call carried in `approval`, echoed for audit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub approved_by: Option<String>,
 }
 
 /// `fs.edit` parameters. The whole file is read, edited and written back.
@@ -480,6 +517,15 @@ pub struct FsEditParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub format: Option<bool>,
+    /// Opaque request id of an approval the plugin already obtained, echoed back on
+    /// the result.
+    ///
+    /// The same contract as [`FsWriteParams::approval`]: absent keeps the previous
+    /// behaviour and a protected target is refused, present skips the
+    /// protected-surface refusal while the grant roots and deny roots still apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub approval: Option<String>,
 }
 
 /// `fs.edit` result. `before` and `after` are the whole file, not the delta.
@@ -504,6 +550,133 @@ pub struct FsEditResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub format: Option<LspFormat>,
+    /// The request id this call carried in `approval`, echoed for audit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub approved_by: Option<String>,
+}
+
+/// What one removed entry was.
+///
+/// A symlink is reported as [`DeletedKind::Link`] and was itself removed: the
+/// link is the entry, so deleting one never resolves, follows or touches what it
+/// names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum DeletedKind {
+    File,
+    Dir,
+    Link,
+}
+
+impl DeletedKind {
+    /// Every kind, in emitted order.
+    pub const ALL: [Self; 3] = [Self::File, Self::Dir, Self::Link];
+
+    /// The wire spelling, which is also the generated TypeScript literal.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Dir => "dir",
+            Self::Link => "link",
+        }
+    }
+}
+
+/// `fs.delete` parameters. The path names one entry; `recursive` widens it to the
+/// whole tree below a directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct FsDeleteParams {
+    pub path: String,
+    /// Remove a directory and everything below it.
+    ///
+    /// Absent, `null` and `false` all mean "one entry": a file, a symlink, or a
+    /// directory that is already empty. A non-empty directory without this flag is
+    /// refused as `path_invalid` with `data.reason: "not_empty"`, and nothing is
+    /// removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub recursive: Option<bool>,
+    /// Workspace `path` is relative to; absent keeps `path` absolute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub workspace: Option<String>,
+    /// Opaque request id of an approval the plugin already obtained, echoed back on
+    /// the result.
+    ///
+    /// The node cannot verify that a human decided anything: a string on the wire
+    /// proves nothing, and there is deliberately no signature or token scheme here.
+    /// The plugin is the authority boundary — it decides when to ask — and this
+    /// field only carries the request id so the audit trail survives on the caller
+    /// side. When it is absent, a protected target is refused exactly as before;
+    /// when it is present, the protected-surface refusal is skipped while the
+    /// grant roots and deny roots still apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub approval: Option<String>,
+    /// `data.preview.sha256` of the removal scope this call was approved for.
+    ///
+    /// A protected refusal reports the plan the call would have carried out, and
+    /// that digest identifies the scope. When the caller sends it back, the node
+    /// rebuilds the plan and refuses with `precondition_failed` and
+    /// `data.reason: "stale_preview"` — removing nothing — unless the digest
+    /// still matches, so an approval cannot be carried out against a tree that
+    /// grew or shrank after the human saw it. Absent is the unguarded call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub expected: Option<String>,
+}
+
+/// One entry the node removed, as it saw it before removal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct DeletedEntry {
+    /// Canonical target-native absolute path of the removed entry.
+    pub path: String,
+    pub kind: DeletedKind,
+    /// Size in bytes for a regular file; absent for a directory or a symlink,
+    /// whose own bytes are not content the caller asked about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub bytes: Option<u64>,
+}
+
+/// One entry the node did not remove, and why.
+///
+/// A failure is reported next to the entries that were removed rather than
+/// aborting the call: a tree that is partly gone is described as it is, and the
+/// caller can retry exactly the paths named here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct DeleteFailure {
+    /// Canonical target-native absolute path that stayed in place.
+    pub path: String,
+    /// Why it was not removed, in the node's own words.
+    pub reason: String,
+}
+
+/// `fs.delete` result.
+///
+/// `deleted` lists every entry that is gone, deepest first, and `count` is its
+/// length: a directory appears once it is empty, after the entries that were
+/// inside it. `failed` lists what was left behind. A refused call — a protected
+/// target or descendant, a missing path, a non-empty directory without
+/// `recursive`, or a tree over [`MAX_DELETE_ENTRIES`] — removes nothing and fails
+/// as a whole instead of answering here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct FsDeleteResult {
+    /// Canonical target-native absolute path of the requested entry.
+    pub path: String,
+    pub deleted: Vec<DeletedEntry>,
+    /// Number of entries removed, equal to `deleted.len()`.
+    pub count: u32,
+    pub failed: Vec<DeleteFailure>,
+    /// Workspace the node associated with this path, when any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub workspace: Option<String>,
+    /// The request id this call carried in `approval`, echoed for audit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub approved_by: Option<String>,
 }
 
 /// Which shell runs a command. The node must advertise it in `hello.shells`.
@@ -1253,6 +1426,7 @@ mod tests {
         assert_eq!(METHOD_FS_READ, "fs.read");
         assert_eq!(METHOD_FS_WRITE, "fs.write");
         assert_eq!(METHOD_FS_EDIT, "fs.edit");
+        assert_eq!(METHOD_FS_DELETE, "fs.delete");
         assert_eq!(METHOD_SHELL_RUN, "shell.run");
         assert_eq!(METHOD_WORKSPACE_OPEN, "workspace.open");
         assert_eq!(METHOD_WORKSPACE_CLOSE, "workspace.close");
@@ -1391,6 +1565,7 @@ mod tests {
                 precondition: None,
                 workspace: None,
                 format: None,
+                approval: None,
             }),
             json!({ "path": "/tmp/new.txt", "content": "hello\n" })
         );
@@ -1408,6 +1583,7 @@ mod tests {
                 workspace: None,
                 lsp: Vec::new(),
                 format: None,
+                approved_by: None,
             }),
             json!({
                 "path": "/tmp/new.txt",
@@ -1427,6 +1603,7 @@ mod tests {
                 workspace: None,
                 lsp: Vec::new(),
                 format: None,
+                approved_by: None,
             })["before"],
             json!("hi\n")
         );
@@ -1445,6 +1622,7 @@ mod tests {
                 }),
                 workspace: None,
                 format: None,
+                approval: None,
             }),
             json!({
                 "path": "/home/dev/proj/src/a.ts",
@@ -1464,6 +1642,7 @@ mod tests {
                 workspace: None,
                 lsp: Vec::new(),
                 format: None,
+                approved_by: None,
             }),
             json!({
                 "path": "/home/dev/proj/src/a.ts",
@@ -1472,6 +1651,219 @@ mod tests {
                 "before": "42",
                 "after": "43",
             })
+        );
+    }
+
+    #[test]
+    fn delete_shapes_report_what_left_and_what_stayed() {
+        assert_eq!(MAX_DELETE_ENTRIES, 10_000);
+        assert_eq!(
+            to_json(FsDeleteParams {
+                path: "/home/dev/proj/tmp".to_string(),
+                recursive: None,
+                workspace: None,
+                approval: None,
+                expected: None,
+            }),
+            json!({ "path": "/home/dev/proj/tmp" })
+        );
+        assert_eq!(
+            to_json(FsDeleteParams {
+                path: "tmp".to_string(),
+                recursive: Some(true),
+                workspace: Some("proj".to_string()),
+                approval: Some("req-9".to_string()),
+                expected: Some("00ff".to_string()),
+            }),
+            json!({
+                "path": "tmp",
+                "recursive": true,
+                "workspace": "proj",
+                "approval": "req-9",
+                "expected": "00ff",
+            })
+        );
+        assert_eq!(
+            to_json(FsDeleteResult {
+                path: "/home/dev/proj/tmp".to_string(),
+                deleted: vec![
+                    DeletedEntry {
+                        path: "/home/dev/proj/tmp/a.txt".to_string(),
+                        kind: DeletedKind::File,
+                        bytes: Some(12),
+                    },
+                    DeletedEntry {
+                        path: "/home/dev/proj/tmp/link".to_string(),
+                        kind: DeletedKind::Link,
+                        bytes: None,
+                    },
+                    DeletedEntry {
+                        path: "/home/dev/proj/tmp".to_string(),
+                        kind: DeletedKind::Dir,
+                        bytes: None,
+                    },
+                ],
+                count: 3,
+                failed: vec![DeleteFailure {
+                    path: "/home/dev/proj/tmp/locked".to_string(),
+                    reason: "permission denied".to_string(),
+                }],
+                workspace: None,
+                approved_by: None,
+            }),
+            json!({
+                "path": "/home/dev/proj/tmp",
+                "deleted": [
+                    { "path": "/home/dev/proj/tmp/a.txt", "kind": "file", "bytes": 12 },
+                    { "path": "/home/dev/proj/tmp/link", "kind": "link" },
+                    { "path": "/home/dev/proj/tmp", "kind": "dir" },
+                ],
+                "count": 3,
+                "failed": [
+                    {
+                        "path": "/home/dev/proj/tmp/locked",
+                        "reason": "permission denied",
+                    },
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn delete_shapes_round_trip_through_the_wire() {
+        let params = FsDeleteParams {
+            path: "tmp".to_string(),
+            recursive: Some(false),
+            workspace: Some("proj".to_string()),
+            approval: Some("req-9".to_string()),
+            expected: Some("ab".repeat(32)),
+        };
+        let text = serde_json::to_string(&params).expect("serialises");
+        assert_eq!(
+            serde_json::from_str::<FsDeleteParams>(&text).expect("parses"),
+            params
+        );
+        // An older caller's request has no `approval` or `expected` and still
+        // parses.
+        assert_eq!(
+            serde_json::from_str::<FsDeleteParams>(r#"{"path":"/tmp/x"}"#).expect("parses"),
+            FsDeleteParams {
+                path: "/tmp/x".to_string(),
+                recursive: None,
+                workspace: None,
+                approval: None,
+                expected: None,
+            }
+        );
+
+        let result = FsDeleteResult {
+            path: "/home/dev/proj/tmp".to_string(),
+            deleted: vec![DeletedEntry {
+                path: "/home/dev/proj/tmp/a.txt".to_string(),
+                kind: DeletedKind::File,
+                bytes: Some(0),
+            }],
+            count: 1,
+            failed: Vec::new(),
+            workspace: Some("proj".to_string()),
+            approved_by: Some("req-9".to_string()),
+        };
+        let text = serde_json::to_string(&result).expect("serialises");
+        assert_eq!(
+            serde_json::from_str::<FsDeleteResult>(&text).expect("parses"),
+            result
+        );
+    }
+
+    #[test]
+    fn write_and_edit_carry_the_same_approval_as_delete() {
+        // Absent: exactly the body an older caller sends.
+        assert_eq!(
+            to_json(FsWriteParams {
+                path: "a.ts".to_string(),
+                content: "x\n".to_string(),
+                precondition: None,
+                workspace: None,
+                format: None,
+                approval: None,
+            }),
+            json!({ "path": "a.ts", "content": "x\n" })
+        );
+        assert_eq!(
+            to_json(FsEditParams {
+                path: "a.ts".to_string(),
+                old_string: "x".to_string(),
+                new_string: "y".to_string(),
+                replace_all: false,
+                precondition: None,
+                workspace: None,
+                format: None,
+                approval: None,
+            }),
+            json!({
+                "path": "a.ts",
+                "old_string": "x",
+                "new_string": "y",
+                "replace_all": false,
+            })
+        );
+
+        // Present: one key, spelled the way `fs.delete` spells it.
+        assert_eq!(
+            to_json(FsWriteParams {
+                path: "a.ts".to_string(),
+                content: "x\n".to_string(),
+                precondition: None,
+                workspace: None,
+                format: None,
+                approval: Some("req-9".to_string()),
+            })["approval"],
+            json!("req-9")
+        );
+        assert_eq!(
+            to_json(FsEditParams {
+                path: "a.ts".to_string(),
+                old_string: "x".to_string(),
+                new_string: "y".to_string(),
+                replace_all: false,
+                precondition: None,
+                workspace: None,
+                format: None,
+                approval: Some("req-9".to_string()),
+            })["approval"],
+            json!("req-9")
+        );
+
+        // The echo uses the delete field name and is omitted when the request
+        // carried no approval.
+        assert_eq!(
+            to_json(FsWriteResult {
+                path: "a.ts".to_string(),
+                operation: WriteOperation::Created,
+                version: "v1".to_string(),
+                before: None,
+                after: "x\n".to_string(),
+                workspace: None,
+                lsp: Vec::new(),
+                format: None,
+                approved_by: Some("req-9".to_string()),
+            })["approved_by"],
+            json!("req-9")
+        );
+        assert_eq!(
+            to_json(FsEditResult {
+                path: "a.ts".to_string(),
+                version: "v2".to_string(),
+                replacements: 1,
+                before: "x\n".to_string(),
+                after: "y\n".to_string(),
+                workspace: None,
+                lsp: Vec::new(),
+                format: None,
+                approved_by: None,
+            })
+            .get("approved_by"),
+            None
         );
     }
 
@@ -1736,6 +2128,7 @@ mod tests {
                 precondition: None,
                 workspace: None,
                 format: None,
+                approval: None,
             })
             .expect("serialises"),
             r#"{"path":"a.ts","old_string":"42","new_string":"43","replace_all":false}"#
@@ -1767,6 +2160,7 @@ mod tests {
                 precondition: None,
                 workspace: Some("proj".to_string()),
                 format: None,
+                approval: None,
             }),
             json!({
                 "path": "src/a.ts",
@@ -1825,6 +2219,7 @@ mod tests {
                 workspace: Some("proj".to_string()),
                 lsp: Vec::new(),
                 format: None,
+                approved_by: None,
             }),
             json!({
                 "path": "src/a.ts",
@@ -1846,6 +2241,7 @@ mod tests {
                 workspace: None,
                 lsp: Vec::new(),
                 format: None,
+                approved_by: None,
             })
             .get("workspace")
             .is_none()
@@ -1993,6 +2389,7 @@ mod tests {
                 workspace: Some("proj".to_string()),
                 lsp: Vec::new(),
                 format: None,
+                approved_by: None,
             }),
             json!({
                 "path": "src/a.ts",
@@ -2024,6 +2421,7 @@ mod tests {
                     },
                 ],
                 format: None,
+                approved_by: None,
             }),
             json!({
                 "path": "src/a.ts",
@@ -2085,6 +2483,7 @@ mod tests {
                 precondition: None,
                 workspace: None,
                 format: Some(true),
+                approval: None,
             }),
             json!({ "path": "a.ts", "content": "let x=1\n", "format": true })
         );
@@ -2097,6 +2496,7 @@ mod tests {
                 precondition: None,
                 workspace: None,
                 format: None,
+                approval: None,
             }),
             json!({
                 "path": "a.ts",
@@ -2121,6 +2521,7 @@ mod tests {
                     status: FormatStatus::Formatted,
                     error: None,
                 }),
+                approved_by: None,
             })["format"],
             json!({ "server": "typescript-language-server", "status": "formatted" })
         );
@@ -2145,6 +2546,7 @@ mod tests {
                     "the formatter answered an error",
                 )),
             }),
+            approved_by: None,
         });
         assert_eq!(failed["format"]["status"], json!("failed"));
         assert_eq!(failed["format"]["server"], json!("rust-analyzer"));

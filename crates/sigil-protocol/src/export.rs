@@ -26,26 +26,27 @@ use crate::node::{MAX_DESCRIPTION_SUMMARY_BYTES, NODE_NAME_REGEX, NodeMeta, Node
 use crate::nonce::{AuthSignature, Nonce};
 use crate::rpc::{
     DETAIL_EMPTY, DETAIL_IMAGE_TOO_LARGE, DETAIL_IMAGE_TYPE_MISMATCH, DETAIL_NOT_A_REGULAR_FILE,
-    DETAIL_NOT_AN_IMAGE, DETAIL_UNSUPPORTED_IMAGE_TYPE, EntryKind, EnvironmentStatus, FormatStatus,
-    FsEditParams, FsEditResult, FsImageParams, FsImageResult, FsReadLine, FsReadParams,
-    FsReadResult, FsStatParams, FsStatResult, FsWriteParams, FsWriteResult, IMAGE_CHUNK_BYTES,
-    ImageMediaType, JOB_OUTPUT_CACHE_BYTES, JOB_OUTPUT_DEFAULT_BYTES, JOB_OUTPUT_MAX_BYTES,
-    JOB_OUTPUT_MAX_WAIT_MS, JOB_OUTPUT_MIN_BYTES, JobChannel, JobChunk, JobGetParams, JobInfo,
-    JobKillOutcome, JobKillParams, JobKillResult, JobListResult, JobOutputParams, JobOutputResult,
-    JobStatus, LspDiagnosticsParams, LspDiagnosticsResult, LspFormat, LspServerDiagnostics,
-    LspSync, MAX_IMAGE_BYTES, MAX_RETAINED_JOBS, MAX_SEARCH_RESULTS, METHOD_FS_EDIT,
-    METHOD_FS_IMAGE, METHOD_FS_READ, METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_JOB_GET,
-    METHOD_JOB_KILL, METHOD_JOB_LIST, METHOD_JOB_OUTPUT, METHOD_LSP_DIAGNOSTICS, METHOD_MCP_CALL,
-    METHOD_MCP_DESCRIBE, METHOD_MCP_LIST, METHOD_MCP_RESTART, METHOD_MCP_START, METHOD_MCP_STOP,
-    METHOD_NODE_PING, METHOD_SEARCH_GLOB, METHOD_SEARCH_GREP, METHOD_SHELL_RUN, METHOD_SHELL_START,
-    METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, METHOD_WORKSPACE_RELOAD,
-    METHOD_WORKSPACE_STATUS, McpCallParams, McpLifecycleResult, McpListResult, McpServerState,
-    McpServerTools, McpServersParams, McpToolParams, Precondition, REASON_CURSOR_AHEAD,
-    REASON_FILE_CHANGED, REASON_JOB_CAPACITY, REASON_JOB_UNKNOWN, ReadResolution, SearchGlobParams,
-    SearchGlobResult, SearchGrepParams, SearchGrepResult, SearchLineMatch, SearchPathMatch,
-    ShellKind, ShellRunParams, ShellRunResult, ShellStartParams, ShellStartResult,
-    WorkspaceEnvironment, WorkspaceInfo, WorkspaceListResult, WorkspaceNameParams,
-    WorkspaceOpenParams, WorkspaceService, WorkspaceStatus, WriteOperation,
+    DETAIL_NOT_AN_IMAGE, DETAIL_UNSUPPORTED_IMAGE_TYPE, DeleteFailure, DeletedEntry, DeletedKind,
+    EntryKind, EnvironmentStatus, FormatStatus, FsDeleteParams, FsDeleteResult, FsEditParams,
+    FsEditResult, FsImageParams, FsImageResult, FsReadLine, FsReadParams, FsReadResult,
+    FsStatParams, FsStatResult, FsWriteParams, FsWriteResult, IMAGE_CHUNK_BYTES, ImageMediaType,
+    JOB_OUTPUT_CACHE_BYTES, JOB_OUTPUT_DEFAULT_BYTES, JOB_OUTPUT_MAX_BYTES, JOB_OUTPUT_MAX_WAIT_MS,
+    JOB_OUTPUT_MIN_BYTES, JobChannel, JobChunk, JobGetParams, JobInfo, JobKillOutcome,
+    JobKillParams, JobKillResult, JobListResult, JobOutputParams, JobOutputResult, JobStatus,
+    LspDiagnosticsParams, LspDiagnosticsResult, LspFormat, LspServerDiagnostics, LspSync,
+    MAX_DELETE_ENTRIES, MAX_IMAGE_BYTES, MAX_RETAINED_JOBS, MAX_SEARCH_RESULTS, METHOD_FS_DELETE,
+    METHOD_FS_EDIT, METHOD_FS_IMAGE, METHOD_FS_READ, METHOD_FS_STAT, METHOD_FS_WRITE,
+    METHOD_JOB_GET, METHOD_JOB_KILL, METHOD_JOB_LIST, METHOD_JOB_OUTPUT, METHOD_LSP_DIAGNOSTICS,
+    METHOD_MCP_CALL, METHOD_MCP_DESCRIBE, METHOD_MCP_LIST, METHOD_MCP_RESTART, METHOD_MCP_START,
+    METHOD_MCP_STOP, METHOD_NODE_PING, METHOD_SEARCH_GLOB, METHOD_SEARCH_GREP, METHOD_SHELL_RUN,
+    METHOD_SHELL_START, METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN,
+    METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS, McpCallParams, McpLifecycleResult,
+    McpListResult, McpServerState, McpServerTools, McpServersParams, McpToolParams, Precondition,
+    REASON_CURSOR_AHEAD, REASON_FILE_CHANGED, REASON_JOB_CAPACITY, REASON_JOB_UNKNOWN,
+    ReadResolution, SearchGlobParams, SearchGlobResult, SearchGrepParams, SearchGrepResult,
+    SearchLineMatch, SearchPathMatch, ShellKind, ShellRunParams, ShellRunResult, ShellStartParams,
+    ShellStartResult, WorkspaceEnvironment, WorkspaceInfo, WorkspaceListResult,
+    WorkspaceNameParams, WorkspaceOpenParams, WorkspaceService, WorkspaceStatus, WriteOperation,
 };
 use crate::version::{
     CLOSE_BAD_FRAME, CLOSE_NAME_CONFLICT, CLOSE_OVERLOADED, CLOSE_REPLACED, CLOSE_SHUTDOWN,
@@ -125,6 +126,7 @@ const CONSTANTS: &[Constant] = &[
     text("METHOD_FS_READ", METHOD_FS_READ),
     text("METHOD_FS_WRITE", METHOD_FS_WRITE),
     text("METHOD_FS_EDIT", METHOD_FS_EDIT),
+    text("METHOD_FS_DELETE", METHOD_FS_DELETE),
     text("METHOD_SHELL_RUN", METHOD_SHELL_RUN),
     text("METHOD_SHELL_START", METHOD_SHELL_START),
     text("METHOD_JOB_LIST", METHOD_JOB_LIST),
@@ -181,6 +183,10 @@ const CONSTANTS: &[Constant] = &[
     documented(
         number("IMAGE_CHUNK_BYTES", IMAGE_CHUNK_BYTES),
         "Raw bytes per `fs.image` event, each base64-encoded on its own.",
+    ),
+    documented(
+        number("MAX_DELETE_ENTRIES", MAX_DELETE_ENTRIES as u64),
+        "Most entries one `fs.delete` call may enumerate before it refuses.",
     ),
     text("REASON_METHOD_UNKNOWN", REASON_METHOD_UNKNOWN),
     text("REASON_ALREADY_EXISTS", REASON_ALREADY_EXISTS),
@@ -493,6 +499,10 @@ fn push_declarations(out: &mut String, cfg: &Config) {
     push_type::<FsWriteResult>(out, cfg);
     push_type::<FsEditParams>(out, cfg);
     push_type::<FsEditResult>(out, cfg);
+    push_type::<FsDeleteParams>(out, cfg);
+    push_type::<DeletedEntry>(out, cfg);
+    push_type::<DeleteFailure>(out, cfg);
+    push_type::<FsDeleteResult>(out, cfg);
     push_type::<ShellRunParams>(out, cfg);
     push_type::<ShellRunResult>(out, cfg);
     push_type::<ShellStartParams>(out, cfg);
@@ -535,6 +545,7 @@ fn push_declarations(out: &mut String, cfg: &Config) {
     push_type::<EntryKind>(out, cfg);
     push_type::<ReadResolution>(out, cfg);
     push_type::<WriteOperation>(out, cfg);
+    push_type::<DeletedKind>(out, cfg);
     push_type::<FormatStatus>(out, cfg);
     push_type::<ShellKind>(out, cfg);
     push_type::<ProcessCapability>(out, cfg);
@@ -607,10 +618,11 @@ mod tests {
     use crate::node::{NodeMeta, NodeStatus};
     use crate::nonce::{AuthSignature, NONCE_BYTES, Nonce, SIGNATURE_BYTES};
     use crate::rpc::{
-        EntryKind, FormatStatus, FsEditParams, FsEditResult, FsImageParams, FsImageResult,
-        FsReadLine, FsReadParams, FsReadResult, FsStatParams, FsStatResult, FsWriteParams,
-        FsWriteResult, ImageMediaType, JobChannel, JobChunk, JobGetParams, JobInfo, JobKillOutcome,
-        JobKillParams, JobKillResult, JobListResult, JobOutputParams, JobOutputResult, JobStatus,
+        DeleteFailure, DeletedEntry, DeletedKind, EntryKind, FormatStatus, FsDeleteParams,
+        FsDeleteResult, FsEditParams, FsEditResult, FsImageParams, FsImageResult, FsReadLine,
+        FsReadParams, FsReadResult, FsStatParams, FsStatResult, FsWriteParams, FsWriteResult,
+        ImageMediaType, JobChannel, JobChunk, JobGetParams, JobInfo, JobKillOutcome, JobKillParams,
+        JobKillResult, JobListResult, JobOutputParams, JobOutputResult, JobStatus,
         LspDiagnosticsParams, LspDiagnosticsResult, LspFormat, LspServerDiagnostics, LspSync,
         McpCallParams, McpLifecycleResult, McpListResult, McpServerState, McpServerTools,
         McpServersParams, McpToolParams, Precondition, ReadResolution, SearchGlobParams,
@@ -883,6 +895,7 @@ mod tests {
                     }),
                     workspace: None,
                     format: Some(true),
+                    approval: Some("req-9".to_string()),
                 },
             ),
             sample(
@@ -918,6 +931,7 @@ mod tests {
                         status: FormatStatus::Formatted,
                         error: None,
                     }),
+                    approved_by: None,
                 },
             ),
             sample(
@@ -930,6 +944,7 @@ mod tests {
                     precondition: None,
                     workspace: None,
                     format: Some(true),
+                    approval: None,
                 },
             ),
             sample(
@@ -950,6 +965,57 @@ mod tests {
                             "formatter exited",
                         )),
                     }),
+                    approved_by: None,
+                },
+            ),
+            sample(
+                "FsDeleteParams",
+                FsDeleteParams {
+                    path: "tmp".to_string(),
+                    recursive: Some(true),
+                    workspace: Some("proj".to_string()),
+                    approval: Some("req-9".to_string()),
+                    expected: Some(
+                        "4046d72f6c0882b7447283aad1072976544236bf7e8fa7ef6ceac30868ecf257"
+                            .to_string(),
+                    ),
+                },
+            ),
+            sample(
+                "DeletedEntry",
+                DeletedEntry {
+                    path: "/home/dev/proj/tmp/a.txt".to_string(),
+                    kind: DeletedKind::File,
+                    bytes: Some(12),
+                },
+            ),
+            sample(
+                "DeleteFailure",
+                DeleteFailure {
+                    path: "/home/dev/proj/tmp/locked".to_string(),
+                    reason: "permission denied".to_string(),
+                },
+            ),
+            sample(
+                "FsDeleteResult",
+                FsDeleteResult {
+                    path: "/home/dev/proj/tmp".to_string(),
+                    deleted: vec![
+                        DeletedEntry {
+                            path: "/home/dev/proj/tmp/a.txt".to_string(),
+                            kind: DeletedKind::File,
+                            bytes: Some(12),
+                        },
+                        DeletedEntry {
+                            path: "/home/dev/proj/tmp".to_string(),
+                            kind: DeletedKind::Dir,
+                            bytes: None,
+                        },
+                    ],
+                    count: 2,
+                    failed: Vec::new(),
+                    workspace: Some("proj".to_string()),
+                    approved_by: None,
                 },
             ),
             sample(
@@ -1290,6 +1356,7 @@ mod tests {
         "EntryKind",
         "ReadResolution",
         "WriteOperation",
+        "DeletedKind",
         "FormatStatus",
         "ShellKind",
         "ProcessCapability",
@@ -1732,6 +1799,8 @@ mod tests {
         literals("ReadResolution", decl, &ReadResolution::ALL);
         let decl = declaration(&module, "WriteOperation");
         literals("WriteOperation", decl, &WriteOperation::ALL);
+        let decl = declaration(&module, "DeletedKind");
+        literals("DeletedKind", decl, &DeletedKind::ALL);
         let decl = declaration(&module, "FormatStatus");
         literals("FormatStatus", decl, &FormatStatus::ALL);
         let decl = declaration(&module, "ShellKind");
@@ -1874,6 +1943,7 @@ mod tests {
             workspace: None,
             lsp: Vec::new(),
             format: None,
+            approved_by: None,
         });
         assert_eq!(before["before"], Value::Null);
         let signal = to_json(ShellRunResult {

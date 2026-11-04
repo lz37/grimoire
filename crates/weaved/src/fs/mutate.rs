@@ -22,6 +22,11 @@
 //!
 //! A target whose bytes are not UTF-8 text has no representable `before`, so
 //! overwriting it blindly is refused instead of reporting a lossy diff.
+//!
+//! `approval` is the one exception to the protected-surface rule: when the caller
+//! supplies the request id of an approval the plugin already obtained, the
+//! protection refusal is skipped — grant roots and deny roots are not. The node
+//! cannot verify that decision; see [`FsWriteParams::approval`].
 
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{ErrorKind, Write as _};
@@ -34,8 +39,10 @@ use sigil_protocol::{
     ProtocolError, REASON_ALREADY_EXISTS, REASON_STALE_VERSION, WriteOperation,
 };
 
+use super::delete::MAX_APPROVAL_CHARS;
 use super::path::{self, DenyRoots};
 use super::{ensure_allowed, invalid_param, not_a_file, not_utf8};
+use crate::protect::ensure_mutable;
 
 /// How far a chain of dangling symlinks is followed before it is called a loop.
 const MAX_SYMLINK_DEPTH: u32 = 32;
@@ -80,9 +87,12 @@ pub(crate) fn write_ordered(
     deny: &DenyRoots,
     _ordered: &Exclusive,
 ) -> Result<FsWriteResult, ProtocolError> {
+    let approval = checked_approval(&params.path, params.approval.as_deref())?;
+    let check_protection = approval.is_none();
+
     let requested = path::validate(&params.path)?;
     let guard = Guard::of(params.precondition.as_ref());
-    let target = resolve(&requested, deny, MAX_SYMLINK_DEPTH)?;
+    let target = resolve(&requested, deny, MAX_SYMLINK_DEPTH, check_protection)?;
     guard.observe(&target)?;
     let display = path::display(&target.path);
 
@@ -109,6 +119,7 @@ pub(crate) fn write_ordered(
         workspace: None,
         lsp: Vec::new(),
         format: None,
+        approved_by: approval.map(str::to_string),
     })
 }
 
@@ -126,8 +137,10 @@ pub(crate) fn edit_ordered(
     deny: &DenyRoots,
     _ordered: &Exclusive,
 ) -> Result<FsEditResult, ProtocolError> {
-    // Both are request defects, never filesystem outcomes, and both are checked
+    // Request defects, never filesystem outcomes, and all of them are checked
     // before the path is even looked at.
+    let approval = checked_approval(&params.path, params.approval.as_deref())?;
+    let check_protection = approval.is_none();
     if params.old_string.is_empty() {
         return Err(invalid_param("fs.edit", "old_string", "must not be empty"));
     }
@@ -141,7 +154,7 @@ pub(crate) fn edit_ordered(
 
     let requested = path::validate(&params.path)?;
     let guard = Guard::of(params.precondition.as_ref());
-    let target = resolve(&requested, deny, MAX_SYMLINK_DEPTH)?;
+    let target = resolve(&requested, deny, MAX_SYMLINK_DEPTH, check_protection)?;
     guard.observe(&target)?;
     let display = path::display(&target.path);
 
@@ -184,7 +197,36 @@ pub(crate) fn edit_ordered(
         workspace: None,
         lsp: Vec::new(),
         format: None,
+        approved_by: approval.map(str::to_string),
     })
+}
+
+/// The request id this call carried, after checking it is a plausible one.
+///
+/// An approval is opaque to the node, so only its transport-level shape is
+/// checked: it is a non-empty string of at most [`MAX_APPROVAL_CHARS`] characters
+/// with no NUL. Anything else is a broken request (`path_invalid` with
+/// `illegal_on_target`), not a filesystem outcome. `fs.delete` applies the same
+/// rule to the same field.
+fn checked_approval<'a>(
+    raw: &str,
+    approval: Option<&'a str>,
+) -> Result<Option<&'a str>, ProtocolError> {
+    let Some(value) = approval else {
+        return Ok(None);
+    };
+    if !value.is_empty() && !value.contains('\0') && value.chars().count() <= MAX_APPROVAL_CHARS {
+        return Ok(Some(value));
+    }
+    let display = path::display(Path::new(raw));
+    Err(path::invalid(
+        format!("{display}: approval must be 1 to {MAX_APPROVAL_CHARS} characters with no NUL"),
+        json!({
+            "reason": path::REASON_ILLEGAL_ON_TARGET,
+            "detail": "approval",
+            "path": display,
+        }),
+    ))
 }
 
 /// The one mutation lock, recovered if a panicking test or bug poisoned it.
@@ -209,14 +251,27 @@ struct Target {
 /// check and the rename both apply to the file the caller meant. A path that
 /// does not exist is resolved through its canonical parent, and only then is
 /// the file name appended.
-fn resolve(raw: &Path, deny: &DenyRoots, depth: u32) -> Result<Target, ProtocolError> {
+///
+/// `check_protection` is what a valid `approval` turns off: the protected
+/// surface is skipped, while the request's grant roots and the configured deny
+/// roots are applied either way.
+fn resolve(
+    raw: &Path,
+    deny: &DenyRoots,
+    depth: u32,
+    check_protection: bool,
+) -> Result<Target, ProtocolError> {
     let display = path::display(raw);
-    ensure_mutable(raw)?;
+    if check_protection {
+        ensure_mutable(raw)?;
+    }
     match std::fs::canonicalize(raw) {
         Ok(canonical) => {
             let display = path::display(&canonical);
             ensure_allowed(&canonical, deny)?;
-            ensure_mutable(&canonical)?;
+            if check_protection {
+                ensure_mutable(&canonical)?;
+            }
             let metadata = std::fs::metadata(&canonical)
                 .map_err(|error| path::from_io(&display, "stat", &error))?;
             if metadata.is_dir() {
@@ -230,7 +285,9 @@ fn resolve(raw: &Path, deny: &DenyRoots, depth: u32) -> Result<Target, ProtocolE
                 existing: Some(metadata),
             })
         }
-        Err(error) if path::is_missing(&error) => absent(raw, &display, deny, depth),
+        Err(error) if path::is_missing(&error) => {
+            absent(raw, &display, deny, depth, check_protection)
+        }
         Err(error) => Err(path::from_io(&display, "resolve", &error)),
     }
 }
@@ -241,6 +298,7 @@ fn absent(
     display: &str,
     deny: &DenyRoots,
     depth: u32,
+    check_protection: bool,
 ) -> Result<Target, ProtocolError> {
     // A dangling symlink is not an absent path: the entry exists, and a rename
     // would replace the link instead of creating the file it names. Opening the
@@ -263,7 +321,7 @@ fn absent(
                 Some(parent) if !link.is_absolute() => parent.join(link),
                 _ => link,
             };
-            return resolve(&resolved, deny, depth - 1);
+            return resolve(&resolved, deny, depth - 1, check_protection);
         }
         // An entry that exists yet does not canonicalize is a vanishing path,
         // not a place to create: renaming on top of it would destroy an
@@ -285,7 +343,9 @@ fn absent(
     let parent_display = path::display(&canonical_parent);
     ensure_allowed(&canonical_parent, deny)?;
     let target = canonical_parent.join(name);
-    ensure_mutable(&target)?;
+    if check_protection {
+        ensure_mutable(&target)?;
+    }
     let metadata = std::fs::metadata(&canonical_parent)
         .map_err(|error| path::from_io(&parent_display, "stat", &error))?;
     if !metadata.is_dir() {
@@ -303,56 +363,6 @@ fn absent(
         path: target,
         existing: None,
     })
-}
-
-/// Refuse to mutate direnv's approval state, direnv's config, or a workspace
-/// authorization file.
-///
-/// direnv stores approvals as one file per approved `.envrc` below the `allow`
-/// directory, so protecting only the directory name would miss every marker it
-/// contains. `.weaved.toml` is the workspace's authorization input: an Agent
-/// that can rewrite it and then `reload` could widen its own effective policy.
-fn ensure_mutable(path: &Path) -> Result<(), ProtocolError> {
-    let workspace_policy = path
-        .file_name()
-        .is_some_and(|name| name == std::ffi::OsStr::new(".weaved.toml"));
-    let protected = protected_paths();
-    if workspace_policy
-        || protected
-            .iter()
-            .any(|candidate| path == candidate || path.starts_with(candidate))
-    {
-        return Err(ProtocolError::new(
-            ErrorCode::PathDenied,
-            "configuration that grants or approves execution is protected from Agent writes",
-        )
-        .with_data(json!({
-            "reason": "protected_config",
-            "path": path::display(path),
-            "hint": "ask the human to approve or edit this configuration",
-        })));
-    }
-    Ok(())
-}
-
-fn protected_paths() -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    if let Some(home) = std::env::var_os("HOME") {
-        let home = PathBuf::from(home);
-        out.push(home.join(".local/share/direnv"));
-        out.push(home.join(".config/direnv"));
-    }
-    if let Some(data) = std::env::var_os("XDG_DATA_HOME") {
-        out.push(PathBuf::from(data).join("direnv"));
-    }
-    if let Some(config) = std::env::var_os("XDG_CONFIG_HOME") {
-        out.push(PathBuf::from(config).join("direnv"));
-    }
-    out.into_iter()
-        .map(|path| {
-            crate::sandbox::resolve_path(&path.to_string_lossy(), Path::new("/")).unwrap_or(path)
-        })
-        .collect()
 }
 
 /// The single component a path being created must end with. `..` and the root
@@ -675,6 +685,7 @@ mod tests {
             precondition: None,
             workspace: None,
             format: None,
+            approval: None,
         }
     }
 
@@ -687,6 +698,7 @@ mod tests {
             precondition: None,
             workspace: None,
             format: None,
+            approval: None,
         }
     }
 
@@ -705,19 +717,76 @@ mod tests {
 
     // ---- fs.write -------------------------------------------------------
 
+    /// A protected target is refused through the real mutation path, before
+    /// anything is opened, with the frozen refusal shape rather than a
+    /// filesystem error.
+    fn refusal<T>(result: Result<T, ProtocolError>, path: &Path) {
+        let error = failure(result, "path_denied");
+        assert_eq!(data(&error)["reason"], "protected_config", "{error:?}");
+        assert_eq!(error.data.as_ref().unwrap()["path"], path::display(path));
+    }
+
+    fn refused_write(path: &Path) -> Result<FsWriteResult, ProtocolError> {
+        write(&write_params(path, "hijacked"), &DenyRoots::default())
+    }
+
+    fn refused_edit(path: &Path) -> Result<FsEditResult, ProtocolError> {
+        edit(
+            &edit_params(path, "original", "hijacked", false),
+            &DenyRoots::default(),
+        )
+    }
+
     #[test]
-    fn direnv_approval_and_config_files_cannot_be_mutated() {
-        for path in protected_paths() {
-            let error = ensure_mutable(&path).expect_err("protected");
-            assert_eq!(error.code, ErrorCode::PathDenied);
-            assert_eq!(error.reason(), Some("protected_config"));
-            let marker = path.join("07497677abcdef");
-            ensure_mutable(&marker).expect_err("an approval marker is protected");
+    fn every_protected_name_is_refused_through_fs_write_and_fs_edit() {
+        let dir = temp_dir("mutate-protected-names");
+        let skill = dir.join(".agents/skills/review/SKILL.md");
+        std::fs::create_dir_all(skill.parent().unwrap()).expect("skills dir");
+        for path in [".weaved.toml", ".mcp.json", ".lsp.json", "AGENTS.md"]
+            .map(|name| dir.join(name))
+            .into_iter()
+            .chain([skill.clone()])
+        {
+            std::fs::write(&path, "original\n").expect("seed");
+            refusal(refused_write(&path), &path);
+            refusal(refused_edit(&path), &path);
+            assert_eq!(bytes(&path), b"original\n".to_vec(), "{path:?} unchanged");
         }
-        let policy = temp_dir("mutate-workspace-policy").join(".weaved.toml");
-        ensure_mutable(&policy).expect_err("the workspace policy is protected");
-        let ordinary = temp_dir("mutate-ordinary").join("a.txt");
-        ensure_mutable(&ordinary).expect("an ordinary path is mutable");
+        assert_eq!(
+            entries(&dir),
+            vec![
+                ".agents",
+                ".lsp.json",
+                ".mcp.json",
+                ".weaved.toml",
+                "AGENTS.md"
+            ],
+            "a refused mutation must leave no temp file"
+        );
+    }
+
+    #[test]
+    fn an_absent_protected_name_cannot_be_created_by_fs_write() {
+        let dir = temp_dir("mutate-protected-absent");
+        for name in [".mcp.json", ".lsp.json", "AGENTS.md"] {
+            let path = dir.join(name);
+            refusal(refused_write(&path), &path);
+            assert!(!path.exists(), "{name} must not come into existence");
+        }
+        assert!(entries(&dir).is_empty(), "{:?}", entries(&dir));
+    }
+
+    #[test]
+    fn an_ordinary_path_through_the_same_path_is_mutable() {
+        let dir = temp_dir("mutate-ordinary");
+        let path = dir.join("a.txt");
+        write(&write_params(&path, "original"), &DenyRoots::default()).expect("create");
+        edit(
+            &edit_params(&path, "original", "changed", false),
+            &DenyRoots::default(),
+        )
+        .expect("edit an ordinary file");
+        assert_eq!(bytes(&path), b"changed".to_vec());
     }
 
     #[test]
@@ -1352,6 +1421,7 @@ mod tests {
                     precondition: None,
                     workspace: None,
                     format: None,
+                    approval: None,
                 },
                 &DenyRoots::default(),
             ),
@@ -1360,5 +1430,187 @@ mod tests {
 
         assert_eq!(data(&error)["detail"], "no_file_name");
         assert!(entries(&dir).is_empty());
+    }
+
+    // ---- approval -------------------------------------------------------
+
+    /// Write params carrying one approval request id.
+    fn approving_write(path: &Path, content: &str, approval: Option<&str>) -> FsWriteParams {
+        FsWriteParams {
+            approval: approval.map(str::to_string),
+            ..write_params(path, content)
+        }
+    }
+
+    /// Edit params carrying one approval request id.
+    fn approving_edit(path: &Path, old: &str, new: &str, approval: Option<&str>) -> FsEditParams {
+        FsEditParams {
+            approval: approval.map(str::to_string),
+            ..edit_params(path, old, new, false)
+        }
+    }
+
+    #[test]
+    fn an_approved_write_and_edit_reach_the_protected_surface() {
+        let dir = temp_dir("approval-protected");
+        let config = dir.join(".weaved.toml");
+        std::fs::write(&config, "grants = []\n").expect("seed");
+        let rules = dir.join("AGENTS.md");
+        std::fs::write(&rules, "be careful\n").expect("seed");
+
+        let written = write(
+            &approving_write(&config, "grants = [\"/tmp\"]\n", Some("req-9")),
+            &DenyRoots::default(),
+        )
+        .expect("approved write");
+        assert_eq!(written.approved_by.as_deref(), Some("req-9"));
+        assert_eq!(bytes(&config), b"grants = [\"/tmp\"]\n".to_vec());
+
+        let edited = edit(
+            &approving_edit(&rules, "be careful", "be precise", Some("req-10")),
+            &DenyRoots::default(),
+        )
+        .expect("approved edit");
+        assert_eq!(edited.approved_by.as_deref(), Some("req-10"));
+        assert_eq!(bytes(&rules), b"be precise\n".to_vec());
+    }
+
+    #[test]
+    fn an_approval_never_bypasses_the_grant_roots() {
+        let dir = temp_dir("approval-grant");
+        let allowed = dir.join("allowed");
+        std::fs::create_dir_all(&allowed).expect("mkdir");
+        let inside = allowed.join(".lsp.json");
+        std::fs::write(&inside, "{}\n").expect("seed");
+        let outside = dir.join("AGENTS.md");
+        std::fs::write(&outside, "rules\n").expect("seed");
+        let policy = DenyRoots::default().scoped([text(&allowed)]);
+
+        // The grant is satisfied, so the protected surface is the only refusal
+        // left — and the approval lifts exactly that one.
+        let written = write(&approving_write(&inside, "{}\n\n", Some("req-9")), &policy)
+            .expect("approved write inside the grant");
+        assert_eq!(written.approved_by.as_deref(), Some("req-9"));
+
+        let error = failure(
+            write(
+                &approving_write(&outside, "rewritten\n", Some("req-9")),
+                &policy,
+            ),
+            "grant_denied",
+        );
+        assert_eq!(error.reason(), Some("grant_root"));
+        assert_eq!(bytes(&outside), b"rules\n".to_vec());
+
+        let error = failure(
+            edit(
+                &approving_edit(&outside, "rules", "rewritten", Some("req-9")),
+                &policy,
+            ),
+            "grant_denied",
+        );
+        assert_eq!(error.reason(), Some("grant_root"));
+        assert_eq!(bytes(&outside), b"rules\n".to_vec());
+    }
+
+    #[test]
+    fn an_approval_never_bypasses_the_deny_roots() {
+        let dir = temp_dir("approval-deny");
+        let config = dir.join(".mcp.json");
+        std::fs::write(&config, "{}\n").expect("seed");
+        let deny = DenyRoots::new([text(&dir)]);
+
+        let error = failure(
+            write(&approving_write(&config, "{}\n\n", Some("req-9")), &deny),
+            "path_denied",
+        );
+        assert_eq!(error.reason(), Some("deny_root"));
+
+        let error = failure(
+            edit(&approving_edit(&config, "{}", "{ }", Some("req-9")), &deny),
+            "path_denied",
+        );
+        assert_eq!(error.reason(), Some("deny_root"));
+        assert_eq!(bytes(&config), b"{}\n".to_vec());
+    }
+
+    #[test]
+    fn an_approval_must_be_a_plausible_request_id() {
+        let dir = temp_dir("approval-shape");
+        let config = dir.join(".weaved.toml");
+        std::fs::write(&config, "original\n").expect("seed");
+        let too_long = "x".repeat(MAX_APPROVAL_CHARS + 1);
+        let nul = "req\0-9";
+
+        for approval in ["", too_long.as_str(), nul] {
+            let error = failure(
+                write(
+                    &approving_write(&config, "hijacked\n", Some(approval)),
+                    &DenyRoots::default(),
+                ),
+                "path_invalid",
+            );
+            assert_eq!(
+                error.reason(),
+                Some(path::REASON_ILLEGAL_ON_TARGET),
+                "{approval:?}"
+            );
+            assert_eq!(data(&error)["detail"], "approval");
+            assert_eq!(data(&error)["path"], path::display(&config));
+
+            let error = failure(
+                edit(
+                    &approving_edit(&config, "original", "hijacked", Some(approval)),
+                    &DenyRoots::default(),
+                ),
+                "path_invalid",
+            );
+            assert_eq!(
+                error.reason(),
+                Some(path::REASON_ILLEGAL_ON_TARGET),
+                "{approval:?}"
+            );
+            assert_eq!(data(&error)["detail"], "approval");
+        }
+        assert_eq!(bytes(&config), b"original\n".to_vec());
+
+        // The bound is inclusive: a full-length id is still a plausible one.
+        let longest = "x".repeat(MAX_APPROVAL_CHARS);
+        let written = write(
+            &approving_write(&config, "long\n", Some(&longest)),
+            &DenyRoots::default(),
+        )
+        .expect("full-length approval");
+        assert_eq!(written.approved_by.as_deref(), Some(longest.as_str()));
+    }
+
+    #[test]
+    fn an_ordinary_write_and_edit_never_echo_an_approval() {
+        let (dir, path) = file("approval-ordinary", b"one\n");
+
+        let written = write(&write_params(&path, "two\n"), &DenyRoots::default()).expect("write");
+        assert_eq!(written.operation, WriteOperation::Updated);
+        assert_eq!(written.approved_by, None);
+        assert_eq!(bytes(&path), b"two\n".to_vec());
+
+        let edited = edit(
+            &edit_params(&path, "two", "three", false),
+            &DenyRoots::default(),
+        )
+        .expect("edit");
+        assert_eq!(edited.replacements, 1);
+        assert_eq!(edited.approved_by, None);
+        assert_eq!(bytes(&path), b"three\n".to_vec());
+
+        // An ordinary file needs no approval, and one that is present changes
+        // nothing beyond the echo.
+        let written = write(
+            &approving_write(&path, "four\n", Some("req-11")),
+            &DenyRoots::default(),
+        )
+        .expect("ordinary write with an approval");
+        assert_eq!(written.approved_by.as_deref(), Some("req-11"));
+        assert_eq!(bytes(&path), b"four\n".to_vec());
+        assert_eq!(entries(&dir), vec!["a.ts"]);
     }
 }

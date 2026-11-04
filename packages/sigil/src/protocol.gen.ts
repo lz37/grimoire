@@ -39,6 +39,8 @@ export const METHOD_FS_WRITE = "fs.write" as const;
 
 export const METHOD_FS_EDIT = "fs.edit" as const;
 
+export const METHOD_FS_DELETE = "fs.delete" as const;
+
 export const METHOD_SHELL_RUN = "shell.run" as const;
 
 export const METHOD_SHELL_START = "shell.start" as const;
@@ -107,6 +109,9 @@ export const MAX_IMAGE_BYTES = 8388608;
 
 /** Raw bytes per `fs.image` event, each base64-encoded on its own. */
 export const IMAGE_CHUNK_BYTES = 262144;
+
+/** Most entries one `fs.delete` call may enumerate before it refuses. */
+export const MAX_DELETE_ENTRIES = 10000;
 
 export const REASON_METHOD_UNKNOWN = "method_unknown" as const;
 
@@ -405,7 +410,19 @@ workspace?: string,
  * syncs that. A formatter that is unsupported, slow or broken never fails the
  * write and never loses it — the given bytes stay on disk.
  */
-format?: boolean, };
+format?: boolean,
+/**
+ * Opaque request id of an approval the plugin already obtained, echoed back on
+ * the result.
+ *
+ * The same contract as [`FsDeleteParams::approval`]: a string on the wire proves
+ * nothing, and the node cannot verify that a human decided anything. The plugin
+ * is the authority boundary; this field only carries the request id so the audit
+ * trail survives on the caller side. When it is absent, a protected target is
+ * refused exactly as before; when it is present, the protected-surface refusal
+ * is skipped while the grant roots and deny roots still apply.
+ */
+approval?: string, };
 
 /**
  * One language server a written or edited document version was queued for.
@@ -474,7 +491,11 @@ lsp?: Array<LspSync>,
 /**
  * The formatting pass this write asked for, when a server could perform one.
  */
-format?: LspFormat, };
+format?: LspFormat,
+/**
+ * The request id this call carried in `approval`, echoed for audit.
+ */
+approved_by?: string, };
 
 /**
  * `fs.edit` parameters. The whole file is read, edited and written back.
@@ -491,7 +512,16 @@ workspace?: string,
  * formatter's result is written afterwards when it differs, and no formatting
  * outcome can turn a successful edit into a failed one.
  */
-format?: boolean, };
+format?: boolean,
+/**
+ * Opaque request id of an approval the plugin already obtained, echoed back on
+ * the result.
+ *
+ * The same contract as [`FsWriteParams::approval`]: absent keeps the previous
+ * behaviour and a protected target is refused, present skips the
+ * protected-surface refusal while the grant roots and deny roots still apply.
+ */
+approval?: string, };
 
 /**
  * `fs.edit` result. `before` and `after` are the whole file, not the delta.
@@ -520,7 +550,113 @@ lsp?: Array<LspSync>,
 /**
  * The formatting pass this edit asked for, when a server could perform one.
  */
-format?: LspFormat, };
+format?: LspFormat,
+/**
+ * The request id this call carried in `approval`, echoed for audit.
+ */
+approved_by?: string, };
+
+/**
+ * `fs.delete` parameters. The path names one entry; `recursive` widens it to the
+ * whole tree below a directory.
+ */
+export type FsDeleteParams = { path: string,
+/**
+ * Remove a directory and everything below it.
+ *
+ * Absent, `null` and `false` all mean "one entry": a file, a symlink, or a
+ * directory that is already empty. A non-empty directory without this flag is
+ * refused as `path_invalid` with `data.reason: "not_empty"`, and nothing is
+ * removed.
+ */
+recursive?: boolean,
+/**
+ * Workspace `path` is relative to; absent keeps `path` absolute.
+ */
+workspace?: string,
+/**
+ * Opaque request id of an approval the plugin already obtained, echoed back on
+ * the result.
+ *
+ * The node cannot verify that a human decided anything: a string on the wire
+ * proves nothing, and there is deliberately no signature or token scheme here.
+ * The plugin is the authority boundary — it decides when to ask — and this
+ * field only carries the request id so the audit trail survives on the caller
+ * side. When it is absent, a protected target is refused exactly as before;
+ * when it is present, the protected-surface refusal is skipped while the
+ * grant roots and deny roots still apply.
+ */
+approval?: string,
+/**
+ * `data.preview.sha256` of the removal scope this call was approved for.
+ *
+ * A protected refusal reports the plan the call would have carried out, and
+ * that digest identifies the scope. When the caller sends it back, the node
+ * rebuilds the plan and refuses with `precondition_failed` and
+ * `data.reason: "stale_preview"` — removing nothing — unless the digest
+ * still matches, so an approval cannot be carried out against a tree that
+ * grew or shrank after the human saw it. Absent is the unguarded call.
+ */
+expected?: string, };
+
+/**
+ * One entry the node removed, as it saw it before removal.
+ */
+export type DeletedEntry = {
+/**
+ * Canonical target-native absolute path of the removed entry.
+ */
+path: string, kind: DeletedKind,
+/**
+ * Size in bytes for a regular file; absent for a directory or a symlink,
+ * whose own bytes are not content the caller asked about.
+ */
+bytes?: number, };
+
+/**
+ * One entry the node did not remove, and why.
+ *
+ * A failure is reported next to the entries that were removed rather than
+ * aborting the call: a tree that is partly gone is described as it is, and the
+ * caller can retry exactly the paths named here.
+ */
+export type DeleteFailure = {
+/**
+ * Canonical target-native absolute path that stayed in place.
+ */
+path: string,
+/**
+ * Why it was not removed, in the node's own words.
+ */
+reason: string, };
+
+/**
+ * `fs.delete` result.
+ *
+ * `deleted` lists every entry that is gone, deepest first, and `count` is its
+ * length: a directory appears once it is empty, after the entries that were
+ * inside it. `failed` lists what was left behind. A refused call — a protected
+ * target or descendant, a missing path, a non-empty directory without
+ * `recursive`, or a tree over [`MAX_DELETE_ENTRIES`] — removes nothing and fails
+ * as a whole instead of answering here.
+ */
+export type FsDeleteResult = {
+/**
+ * Canonical target-native absolute path of the requested entry.
+ */
+path: string, deleted: Array<DeletedEntry>,
+/**
+ * Number of entries removed, equal to `deleted.len()`.
+ */
+count: number, failed: Array<DeleteFailure>,
+/**
+ * Workspace the node associated with this path, when any.
+ */
+workspace?: string,
+/**
+ * The request id this call carried in `approval`, echoed for audit.
+ */
+approved_by?: string, };
 
 /**
  * `shell.run` parameters. `workdir` is required and is a target-native path
@@ -997,6 +1133,15 @@ export type ReadResolution = "literal" | "lines";
  * What a write did to the path.
  */
 export type WriteOperation = "created" | "updated";
+
+/**
+ * What one removed entry was.
+ *
+ * A symlink is reported as [`DeletedKind::Link`] and was itself removed: the
+ * link is the entry, so deleting one never resolves, follows or touches what it
+ * names.
+ */
+export type DeletedKind = "file" | "dir" | "link";
 
 /**
  * What one formatting pass did to the bytes that were written.
