@@ -1160,6 +1160,16 @@ v0 的安全边界只做“机器身份”，不做人类在场验证。
 
 ## 13. 里程碑（建议）
 
+### 当前实现：判定收口、存储拆分与 MCP 回收（2026-11-05）
+
+- **判定收口**：新增 `crates/weaved/src/authorize.rs`，27 个 `METHOD_*` 各有一行 `MethodPolicy`（`capability`/`paths`/`workspace`/`mutation`/`streaming`）。`execute` 与流式入口各自只判定一次：capability 先于路径，缺少 `grant_roots` 是空 grant；未登记方法按 `method_unknown` 拒绝，不再落到 `None`。`shell.rs`/LSP/MCP 里重复的 capability 检查删除；`sigil-protocol::METHODS` 与策略表由 drift test 保证完全相等。插件侧新增 `authorizeCall`，是唯一组合“节点解析 + grant roots + capability”的地方，所有工具不再各自拼。
+- **配置/身份/状态拆分**：配置只读、可 ConfigMap 挂载；`<state-dir>/identity.toml`（0600，目录 0700）持有 `node_id` 与密钥。`<state-dir>` 解析为 `--state-dir` > `WEAVED_STATE_DIR` > 平台默认（`$XDG_STATE_HOME/weaved` 或 `~/.local/state/weaved`；Windows `%LOCALAPPDATA%\weaved`）。旧配置里的身份字段仍可读，首次启动迁移一次并告警，之后永不覆盖；`weaved init` 只写 state dir，配置骨架走 stdout，配置路径不可写时只报告不失败。保护面覆盖 `<state-dir>`（私钥可写等于身份可换）。
+- **MCP idle 回收**：节点配置 `[mcp] idle_ms`（默认 0，上限 24h）。`mcp.list`/`describe`/`call`/`start`/`restart` 刷新使用时间，在飞调用持有 claim、不会被中途回收；回收走既有 stop 路径，之后 `mcp.list`/`call` 返回 `mcp_unavailable` + `data.reason: idle_stopped`。
+- **新增非请求帧**：`WeavedToSigil::Notify { type: "notify", kind, data }`，没有 `id`，不会被误读为响应；`kind = "mcp_idle_stopped"`，载荷 `{workspace, server, idle_ms}`。插件按 grant 过滤后注入带标签消息 `[mcp idle stopped] …`，不 `followup`、不唤醒空闲 Agent；与审批通知共用同一个注入出口。
+- **真实 E2E（dsh `0.2.1-rc.2` headless + 真实 weaved + 回环 OpenAI-completions stub + 组合的 answerer）**：8 组场景通过——`res list`/`status` 在线；远程读/写/回读字节一致；保护写缺 `reason` → `reason_required` 且磁盘未变；带 `reason` 无 answerer → `approval_unavailable`，`policy: never` → `approval_rejected`；`allowed-once` 恰好落盘一次，且 answerer 在提问后改写文件会让重试以 `stale_version` 失败（外部修改保留）；`delete` 递归删除 4 项、受保护目标拒绝、受保护树整体拒绝、批准后恰好一次；shell 仅失败时带 `protected_write_hint`；MCP idle 回收后注入通知且后续调用 `idle_stopped`。附带的 authorize 漏斗验证：grant 外写入/读取与 `res open` 均 `grant_denied`。
+- **E2E 暴露的两条使用约束（非产品缺陷）**：节点配置文件的**整个父目录**受保护，测试 fixture 不能放在配置同目录；`dsh --patch` 必须放在应用参数之前。另：`protected_config` 是节点与插件之间的判别字段，**永不进入模型可见结果**（模型看到的是 `reason_required` 与 `approval_*`）。
+- 门禁：Rust 710 项（protocol 86+3+19+1 + weaved 601，含生成物 drift）、Node 719 项（SDK 138 + 插件 581）；`cargo fmt`、严格 clippy、`pnpm check` 全部通过。
+
 ### 当前实现：保护面、`delete` 与保护变更申请（2026-11-05）
 
 - 保护清单在 weaved：任意深度 `.weaved.toml`/`.mcp.json`/`.lsp.json`/`AGENTS.md`、任意 `.agents` 路径段、节点配置目录、direnv 的 allow/config 目录。节点配置目录按启动时**实际解析**的 `--config`/`WEAVED_CONFIG`/平台默认路径记录（`OnceLock`），不再固定为平台默认值。判定同时检查请求拼写与 canonical 目标；Windows 与 macOS 按 ASCII 大小写折叠，其余 Unix 精确匹配。
@@ -1171,7 +1181,7 @@ v0 的安全边界只做“机器身份”，不做人类在场验证。
 - 预览按操作分型（write 内容摘要 + sha、edit 逐对 old/new、delete 成员集合）并渲染进 seam 的 `displayReason`（每条模型文本 800 字符、20 个成员、总计 4000 字符，可截断）；审计理由只含系统语句与 canonical 目标，不含内容。
 - shell：失败且输出命中保护名或 `Read-only file system` 时追加 `protected_write_hint` 与一行固定提示，退出码、信号、输出不变。
 - 危险开关：节点 `weaved.toml` 的 `[protect] enforce`（默认 `true`；缺表或缺字段即开启，非布尔值或未知键是配置错误，只有节点配置能写）。开关在读取配置后、开始服务前记录一次，关闭后清单本身不变（`is_protected` 仍为真），但 `ensure_mutable` 对任何目标返回成功、bwrap 不再产出保护面只读覆盖/`/dev/null` 占位/direnv 与节点配置目录的 `tmpfs`，因此保护目标上的 `write`/`edit`/`delete` 是普通写入：没有拒绝，也就没有 `reason`、预览与审批请求。`<state-dir>` 保护随之一起关闭。插件侧不改：`protected_write_hint` 仍是对失败命令输出的文本匹配，不由该开关决定。
-- 未实现/不主张：独立 `config.apply` 入口、`backend = "none"` 下的 shell 写入、任意深度新建 `AGENTS.md`、结果审计落盘、真实 dsh E2E（本轮只有单测与集成门禁；pinned dsh `0.2.1-rc.2` 的开发依赖不含 approval 服务，运行时是否提供取决于部署）。
+- 未实现/不主张：独立 `config.apply` 入口、`backend = "none"` 下的 shell 写入、任意深度新建 `AGENTS.md`、结果审计落盘。真实 dsh 端到端见本节上方的 2026-11-05「判定收口、存储拆分与 MCP 回收」条目；pinned dsh `0.2.1-rc.2` 的开发依赖不含 approval 服务，E2E 组合了一个回环 answerer，运行时是否提供取决于部署。
 - 门禁：Rust 661 项（protocol 106 + weaved 555，含生成物 drift 测试）、Node 698 项（SDK 134 + 插件 564）；`cargo fmt`、严格 clippy、`pnpm check` 全部通过。
 
 ### 当前实现：执行环境、sandbox、进程 grant 与 direnv（2026-11-04）
