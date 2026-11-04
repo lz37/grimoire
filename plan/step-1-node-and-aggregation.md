@@ -1116,6 +1116,19 @@ v0 的安全边界只做“机器身份”，不做人类在场验证。
 
 ## 13. 里程碑（建议）
 
+### 当前实现：执行环境、sandbox、进程 grant 与 direnv（2026-11-04）
+
+- 节点配置新增 `machine`、`isolation`、`[sandbox]`（`backend`、`network`、`global_shell`、`read`、`write`、静态 `workspaces`）以及 `[environment]`（`direnv`、`direnv_bin`、`direnv_timeout_ms`）。`[shells]` 扩到 `bash`/`sh`/`zsh`/`fish`/`pwsh`/`cmd`；协议 `ShellKind` 同步扩展。
+- workspace 只读隐藏 `.weaved.toml`（`version = 1`）：相对路径按 root 解析，`$HOME`/`${NAME}` 由节点展开，缺失变量报错；`read`/`write`/`network`/`shell`/`environment` 只能在节点 ceiling 内收窄。越界在注册前返回 `ws_config_denied`，workspace 不进入 registry。
+- Linux `backend = "bwrap"` 把 shell/LSP/MCP 子进程放入只读/可写 bind 集合，`network = false` 时 `--unshare-net`，并隐藏 direnv allow/config 目录；workspace 环境用 `--setenv` 在命名空间内设置，不加载到 bwrap 宿主进程；写挂载覆盖的 `.weaved.toml` 以只读 bind 回挂，启动前重新核对 mount 目标，避免符号链接替换逃逸。`seatbelt`/`mxc` 在未实现的平台 fail closed。`backend = "none"` 保留策略声明但不做内核强制。
+- shell 在 workspace 内默认关闭，只有 `.weaved.toml` 声明 `shell` 才启用；workspace 外需要 `global_shell = true`。shell/LSP/MCP 都使用 effective workspace policy；`shell=true` 取节点平台默认家族，列表只收窄家族集合。
+- `Request` 增加 `grant_capabilities`（`shell`/`lsp`/`mcp`），路径 roots 不再隐含起进程权限。`shell.run`/`shell.start`、`lsp.diagnostics`、`mcp.start`/`mcp.restart`/`mcp.call` 缺 capability 返回 `grant_denied`/`process_not_granted`；`write`/`edit` 没有 `lsp` capability 时仍落盘但不启动/排队语言服务器。dsh 侧 grant 表新增可选 `capabilities`，subagent 收窄同样取交集。
+- direnv：`open` 阻塞执行 `direnv export json`，默认 30s、节点上限 300000ms，且不超过调用 deadline 减 2s；成功环境注入 shell/LSP/MCP，MCP 显式 `env` 覆盖；空输出和 null（unset）条目视为合法，失败返回 `environment_unsupported`/`environment_timeout`/`environment_untrusted`/`environment_invalid`，不注入旧环境。超时会杀整个 direnv 进程组，避免后代持有管道让请求永久阻塞。`open.direnv=false` 进入 repair 模式；workspace `direnv=false` 是永久 opt-out。`write`/`edit` 拒绝 direnv allow/config 和 `.weaved.toml`，bwrap 子进程看不到这些目录，且 `.weaved.toml` 不能是符号链接。
+- `workspace.open` 新增 `direnv`、`timeout_ms`；`WorkspaceInfo` 新增 `environment: { direnv, status }`。插件 `res open`、`workspace-format` 已同步。
+- 测试：Rust **612 项**（sigil 82 + protocol 集成 3/17/1 + weaved 509）、Node **628 项**（sigil 134 + 插件 494）通过；`cargo clippy --workspace --all-targets -- -D warnings`、`pnpm check`、`pnpm test` 通过。新增 bwrap argv/env/mount、workspace policy/atomic open、shell 家族/global gate、fs-only process denial、direnv timeout/untrusted/null/empty/opt-out、shell env 注入、protected config 与 MCP call capability 测试。
+- 真实 dsh **0.2.1-rc.2** + standard Agent + LitellM `deepseek-v4.1-flash` + 真实 weaved E2E 通过：`res list` 看到 online 节点；`shell` 返回 `e2e-ok`；grant 外 workdir 返回 `grant_denied`；5000 行输出生成 `res://result/<id>`，`read :4701-5001` 返回尾部 301 行；只有 `lsp` capability 的 grant 对 shell 返回 `grant_denied/process_not_granted`；direnv 环境使 `$GRIMOIRE_E2E_ENV` 为 `direnv-ok` 且 open 报 `environment.resolved`；bwrap 下 `/home/zerozawa/code` 不可见，`/proc/net/dev` 只有 `lo` 与表头。NixOS 的 `/bin/bash` 在 bwrap 内按 canonical store path 执行；dev shell 已加入 `bubblewrap`。隔离 profile、weaved 配置与临时 key 已删除。
+- 未实现：真实 macOS Seatbelt / Windows mxc、`res://skill`、devcontainer provisioning、跨重启 environment 状态。
+
 ### 当前实现：结果快照 `res://result/<id>`（2026-11-04）
 
 - 新增 dsh 侧 `ResultStore`：每个 Agent 独立，id 为 18 字节随机 base64url；只保存完整文本投影，不保存 typed JSON 或二进制。TTL 默认 1 小时、每次 read 滑动；每 Agent 默认 64 MiB，超限按 LRU 淘汰；单条超过预算抛 `result_too_large`，不截断保存。
@@ -1132,7 +1145,7 @@ v0 的安全边界只做“机器身份”，不做人类在场验证。
 - fs 的 `read`/`write`/`edit`（含 `:img`）、`res search`、`shell` 的 workdir、`lsp.diagnostics` 的 file path、`job_output`/`job_kill`/`job_list`、MCP node 成员检查、Arcanist 的 workspace 根探测均使用 grant；`workspace.reload` 也携带 grant roots；`workspace.list`/`open`、`read res://node`、`read res://node/<name>/...`、`read res://ws/<node>` 与 `res://node` 集合只暴露已授权节点。`shell` 内的命令仍可越出 grant roots，process 授权门见下方“未实现”。
 - 新增 `grant_denied` 错误码；协议 TypeScript 生成物与共享 fixtures 已更新。既有 fixture 的 `protocol_version` 全部升为 `"1"`，旧 `"0"` 会被 weaved 拒绝。
 - 测试：Rust **576 项**、Node **606 项**（sigil 134 + 插件 472）全部通过；`cargo fmt`、`cargo clippy`、`pnpm check` 通过。本切片未新增真实 dsh 端到端；grant 本身由 dsh 侧执行，weaved 侧用 Rust 单元/集成测试覆盖。
-- 未实现：process grant、sandbox、非 fs 工具策略；这些仍按 step-3 后续里程碑处理。
+- 未实现：process grant、sandbox、非 fs 工具策略；这些仍按 step-3 后续里程碑处理。（2026-11-04 后续切片已实现 process grant、sandbox 与 direnv，见本节上方记录。）
 
 ### 当前实现补充：`read :img` 与多段 selector（2026-11-04）
 

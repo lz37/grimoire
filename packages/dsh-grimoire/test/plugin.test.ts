@@ -125,7 +125,11 @@ async function servePlugin(config: Config): Promise<PluginHost> {
 function broadGrants(trusted: Config['trusted']): Config['grants'] {
   return {
     default: {
-      nodes: trusted.map((entry) => ({ name: entry.name, roots: ['/'] })),
+      nodes: trusted.map((entry) => ({
+        name: entry.name,
+        roots: ['/'],
+        capabilities: ['shell', 'lsp', 'mcp'] as const,
+      })),
     },
   }
 }

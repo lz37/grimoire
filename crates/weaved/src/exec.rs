@@ -34,14 +34,15 @@ use sigil_protocol::{
     METHOD_MCP_LIST, METHOD_MCP_RESTART, METHOD_MCP_START, METHOD_MCP_STOP, METHOD_NODE_PING,
     METHOD_SEARCH_GLOB, METHOD_SEARCH_GREP, METHOD_SHELL_RUN, METHOD_SHELL_START,
     METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, METHOD_WORKSPACE_RELOAD,
-    METHOD_WORKSPACE_STATUS, ProtocolError, REASON_METHOD_UNKNOWN, Request, Response,
-    WeavedToSigil, WorkspaceInfo, WorkspaceNameParams, WorkspaceOpenParams,
+    METHOD_WORKSPACE_STATUS, ProcessCapability, ProtocolError, REASON_METHOD_UNKNOWN, Request,
+    Response, ShellKind, WeavedToSigil, WorkspaceInfo, WorkspaceNameParams, WorkspaceOpenParams,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
 use crate::fs::{self, DenyRoots};
 use crate::job::{self, JobManager};
+use crate::sandbox::NodePolicy;
 use crate::search;
 use crate::session::Surface;
 use crate::shell::{self, Shells};
@@ -181,6 +182,8 @@ pub struct NodeBackend {
     /// The MCP servers those workspaces have started, shared the same way and
     /// ending with the process.
     mcp: Arc<McpRuntime>,
+    /// The node ceiling child processes run under.
+    policy: Arc<NodePolicy>,
 }
 
 /// What one landed mutation settles to, once its bytes and its servers agree.
@@ -196,22 +199,41 @@ struct Settled {
 }
 
 impl NodeBackend {
+    #[cfg(test)]
     pub fn new(deny: DenyRoots, shells: Arc<Shells>) -> Self {
+        Self::with_policy(deny, shells, NodePolicy::default())
+    }
+
+    pub fn with_policy(deny: DenyRoots, shells: Arc<Shells>, policy: NodePolicy) -> Self {
         Self {
             deny: Arc::new(deny),
             shells,
             jobs: Arc::new(JobManager::new()),
-            workspaces: Arc::new(Registry::new()),
+            workspaces: Arc::new(Registry::with_policy(policy.clone())),
             lsp: Arc::new(LspRuntime::new()),
             mcp: Arc::new(McpRuntime::new()),
+            policy: Arc::new(policy),
         }
     }
 
-    /// The backend a config resolves to: its deny roots and its shells.
+    /// The backend a config resolves to: its deny roots, its shells and its
+    /// execution policy.
     pub fn from_config(config: &crate::config::Config) -> Self {
-        Self::new(
+        let shells = Arc::new(Shells::resolve(&config.shells));
+        let available: Vec<_> = ShellKind::ALL
+            .into_iter()
+            .filter(|shell| shells.path(*shell).is_some())
+            .collect();
+        let policy = NodePolicy::new(
+            config.sandbox.clone(),
+            available,
+            crate::shell::platform_default(),
+        )
+        .with_environment(config.environment.clone());
+        Self::with_policy(
             DenyRoots::new(config.deny_roots.clone()),
-            Arc::new(Shells::resolve(&config.shells)),
+            Arc::clone(&shells),
+            policy,
         )
     }
 
@@ -225,6 +247,33 @@ impl NodeBackend {
     fn policy(&self, request: &Request) -> DenyRoots {
         let roots = request.grant_roots.as_deref().unwrap_or(&[]);
         self.deny.scoped(roots.iter().cloned())
+    }
+
+    /// Refuse a call that asks this node to start a process it was not granted.
+    ///
+    /// Path roots describe what a call may touch; they never imply permission to
+    /// start a shell, language server, or MCP server. The absence of the whole field
+    /// is an empty capability set, not an unrestricted one.
+    pub(crate) fn require_capability(
+        request: &Request,
+        capability: ProcessCapability,
+    ) -> Result<(), ProtocolError> {
+        let granted = request.grant_capabilities.as_deref().unwrap_or(&[]);
+        if granted.contains(&capability) {
+            return Ok(());
+        }
+        Err(ProtocolError::new(
+            ErrorCode::GrantDenied,
+            format!(
+                "this call was not granted the {} process capability",
+                capability.as_str()
+            ),
+        )
+        .with_data(serde_json::json!({
+            "reason": "process_not_granted",
+            "capability": capability.as_str(),
+            "granted": granted.iter().map(|value| value.as_str()).collect::<Vec<_>>(),
+        })))
     }
 
     /// Queue one written document for every language server that handles it.
@@ -253,10 +302,14 @@ impl NodeBackend {
         let Ok(servers) = self.workspaces.lsp_servers(workspace) else {
             return Vec::new();
         };
+        let Ok(access) = self.workspaces.access(workspace) else {
+            return Vec::new();
+        };
         self.lsp.synced(
             workspace,
             &root,
             &servers,
+            &access,
             std::path::Path::new(path),
             text,
             ordered,
@@ -278,22 +331,28 @@ impl NodeBackend {
     /// that fails for a filesystem reason is treated the same way — the mutation
     /// already happened, and rewriting the file again is a second operation whose
     /// failure is not the first one's.
+    #[allow(clippy::too_many_arguments)]
     fn settle(
         &self,
         workspace: Option<&str>,
         display: &str,
         text: &str,
         wants_format: bool,
+        allow_lsp: bool,
         budget: Duration,
         ordered: &fs::mutate::Exclusive,
     ) -> Settled {
         let mut settled = Settled {
             text: text.to_string(),
             version: None,
-            receipts: self.synced(workspace, display, text, ordered),
+            receipts: if allow_lsp {
+                self.synced(workspace, display, text, ordered)
+            } else {
+                Vec::new()
+            },
             format: None,
         };
-        if !wants_format {
+        if !wants_format || !allow_lsp {
             return settled;
         }
         let Some(workspace) = workspace else {
@@ -305,11 +364,15 @@ impl NodeBackend {
         let Ok(servers) = self.workspaces.lsp_servers(workspace) else {
             return settled;
         };
+        let Ok(access) = self.workspaces.access(workspace) else {
+            return settled;
+        };
         let path = std::path::Path::new(display);
         let outcome = self.lsp.formatted(
             workspace,
             &root,
             &servers,
+            &access,
             lsp::FormatSource { path, text },
             budget,
             ordered,
@@ -379,6 +442,15 @@ impl NodeBackend {
     }
 }
 
+/// Module-level form of [`NodeBackend::require_capability`], used by the
+/// streaming modules that answer process-start methods outside this file.
+pub(crate) fn require_capability(
+    request: &Request,
+    capability: ProcessCapability,
+) -> Result<(), ProtocolError> {
+    NodeBackend::require_capability(request, capability)
+}
+
 impl Backend for NodeBackend {
     fn execute(&self, request: &Request) -> Terminal {
         match request.method.as_str() {
@@ -414,6 +486,8 @@ impl Backend for NodeBackend {
                     let explicit = params.workspace.clone();
                     params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
                     let wants_format = params.format == Some(true);
+                    let allow_lsp =
+                        crate::exec::require_capability(request, ProcessCapability::Lsp).is_ok();
                     let budget = Duration::from_millis(request.deadline_ms);
                     let ordered = fs::mutate::exclusive();
                     let mut result = fs::mutate::write_ordered(&params, &policy, &ordered)?;
@@ -423,6 +497,7 @@ impl Backend for NodeBackend {
                         &result.path,
                         &result.after,
                         wants_format,
+                        allow_lsp,
                         budget,
                         &ordered,
                     );
@@ -441,6 +516,8 @@ impl Backend for NodeBackend {
                     let explicit = params.workspace.clone();
                     params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
                     let wants_format = params.format == Some(true);
+                    let allow_lsp =
+                        crate::exec::require_capability(request, ProcessCapability::Lsp).is_ok();
                     let budget = Duration::from_millis(request.deadline_ms);
                     let ordered = fs::mutate::exclusive();
                     let mut result = fs::mutate::edit_ordered(&params, &policy, &ordered)?;
@@ -450,6 +527,7 @@ impl Backend for NodeBackend {
                         &result.path,
                         &result.after,
                         wants_format,
+                        allow_lsp,
                         budget,
                         &ordered,
                     );
@@ -466,7 +544,13 @@ impl Backend for NodeBackend {
                 let policy = self.policy(request);
                 encode(
                     decode::<WorkspaceOpenParams>(request)
-                        .and_then(|params| self.workspaces.open(&params, &policy))
+                        .and_then(|params| {
+                            self.workspaces.open_with_deadline(
+                                &params,
+                                &policy,
+                                Some(Duration::from_millis(request.deadline_ms)),
+                            )
+                        })
                         .map(|info| self.decorate(info)),
                 )
             }
@@ -486,7 +570,11 @@ impl Backend for NodeBackend {
             METHOD_WORKSPACE_RELOAD => {
                 let policy = self.policy(request);
                 encode(decode::<WorkspaceNameParams>(request).and_then(|params| {
-                    let reloaded = self.workspaces.reload(&params, &policy)?;
+                    let reloaded = self.workspaces.reload_with_deadline(
+                        &params,
+                        &policy,
+                        Some(Duration::from_millis(request.deadline_ms)),
+                    )?;
                     self.lsp.stop_workspace(&params.name);
                     // A reload is a new generation: the processes started from the
                     // configuration it replaced belong to the previous one.
@@ -522,6 +610,7 @@ impl Backend for NodeBackend {
                     Arc::clone(&self.shells),
                     policy,
                     Arc::clone(&self.workspaces),
+                    Arc::clone(&self.policy),
                 ))
             }
             // A search streams no events but needs the stop latch and the relative
@@ -557,6 +646,7 @@ impl Backend for NodeBackend {
                     policy,
                     Arc::clone(&self.workspaces),
                     Arc::clone(&self.jobs),
+                    Arc::clone(&self.policy),
                 ))
             }
             // Output is a read with an optional wait: no events, but the stop latch
@@ -841,6 +931,7 @@ mod tests {
             agent: None,
             session: None,
             grant_roots: Some(vec![std::env::temp_dir().to_string_lossy().into_owned()]),
+            grant_capabilities: Some(sigil_protocol::ProcessCapability::ALL.to_vec()),
             deadline_ms,
         }
     }
@@ -1036,6 +1127,34 @@ mod tests {
         };
         assert_eq!(error.code.as_str(), "bad_frame");
         assert_eq!(error.reason(), Some("invalid_params"));
+    }
+
+    #[tokio::test]
+    async fn lsp_and_mcp_starts_require_their_process_capabilities() {
+        let backend = NodeBackend::new(DenyRoots::default(), Arc::new(Shells::detect()));
+        for (method, params) in [
+            (
+                METHOD_LSP_DIAGNOSTICS,
+                serde_json::json!({ "path": "/tmp/does-not-matter.rs" }),
+            ),
+            (METHOD_MCP_START, serde_json::json!({ "workspace": "proj" })),
+        ] {
+            let mut request = request(method, method, params, 5_000);
+            request.grant_capabilities = None;
+            let terminal = backend
+                .stream(StreamTask {
+                    request,
+                    out: mpsc::channel(4).0,
+                    stop: StopSignal::new(),
+                })
+                .expect("streams")
+                .await;
+            let Terminal::Err(error) = terminal else {
+                panic!("{method} without its capability must be refused");
+            };
+            assert_eq!(error.code, ErrorCode::GrantDenied, "{method}");
+            assert_eq!(error.reason(), Some("process_not_granted"), "{method}");
+        }
     }
 
     #[tokio::test]
@@ -1494,6 +1613,11 @@ mod tests {
             serde_json::json!({ "servers": config }).to_string(),
         )
         .expect("write lsp config");
+        std::fs::write(
+            dir.join(".weaved.toml"),
+            "version = 1\n[sandbox]\nread = [\".\"]\nwrite = [\".\"]\nshell = \"bash\"\n",
+        )
+        .expect("write workspace policy");
 
         let backend = NodeBackend::new(DenyRoots::default(), Arc::new(Shells::detect()));
         let info = opened(&backend, &dir);
@@ -1600,6 +1724,41 @@ mod tests {
             versions.push(receipt.version);
         }
         assert_eq!(versions, vec![1, 2], "versions are monotonic per document");
+
+        // A write call without the LSP capability still lands but starts no
+        // language server: the process gate is not implied by a path grant.
+        let marker = dir.join("lsp-started");
+        let no_lsp = lsp_project(
+            "exec-lsp-no-capability",
+            serde_json::json!({ "rust-analyzer": {
+                "command": "sh",
+                "args": ["-c", format!("touch {}", marker.display())],
+                "fileTypes": [".rs"],
+            } }),
+        );
+        let no_lsp = opened(&backend, &no_lsp);
+        let mut write = request(
+            "w-nocap",
+            METHOD_FS_WRITE,
+            serde_json::json!({
+                "path": "src/a.rs",
+                "content": "fn main() {}\n",
+                "workspace": no_lsp.name,
+            }),
+            5_000,
+        );
+        write.grant_capabilities = None;
+        let Terminal::Ok(result) = backend.execute(&write) else {
+            panic!("the write itself must still succeed");
+        };
+        let written: sigil_protocol::FsWriteResult =
+            serde_json::from_value(result).expect("write shape");
+        assert!(written.lsp.is_empty());
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            !marker.exists(),
+            "a path grant cannot start a language server"
+        );
 
         // A file no configured server handles is written and not queued.
         let Terminal::Ok(result) = backend.execute(&request(

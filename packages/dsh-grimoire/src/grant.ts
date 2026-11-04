@@ -24,6 +24,7 @@
  * cannot be widened by `/srv/proj/../etc`.
  */
 import { SigilError } from 'sigil'
+import type { ProcessCapability } from 'sigil'
 
 /**
  * One node and the roots an Agent may reach on it.
@@ -46,6 +47,13 @@ export interface GrantNode {
    * actions that take no path (`list`, `status`, `close`, `mcp.*`, `call`).
    */
   readonly roots: readonly string[]
+  /**
+   * Process-start capabilities granted on that node. Path roots never imply
+   * these: a grant that can read and write a directory still cannot start a
+   * shell, language server, or MCP server unless the capability is named here.
+   * Omitted means none.
+   */
+  readonly capabilities?: readonly ProcessCapability[]
 }
 
 /** The nodes one Agent may reach, and the roots within each. */
@@ -136,8 +144,23 @@ export function asGrant(value: unknown): Grant | undefined {
       if (typeof root !== 'string' || !isAbsoluteRoot(root)) return undefined
       if (!acceptedRoots.includes(root)) acceptedRoots.push(root)
     }
+    const declaredCapabilities = 'capabilities' in node ? node.capabilities : []
+    if (!Array.isArray(declaredCapabilities)) return undefined
+    if (
+      !declaredCapabilities.every(
+        (capability) => capability === 'shell' || capability === 'lsp' || capability === 'mcp',
+      )
+    ) {
+      return undefined
+    }
     seen.add(name)
-    accepted.push({ name, roots: acceptedRoots })
+    accepted.push({
+      name,
+      roots: acceptedRoots,
+      ...(declaredCapabilities.length === 0
+        ? {}
+        : { capabilities: [...new Set(declaredCapabilities as readonly ProcessCapability[])] }),
+    })
   }
   return { nodes: accepted }
 }
@@ -302,8 +325,16 @@ export function narrowGrant(parent: Grant, child: Grant): Grant | undefined {
         isAbsoluteRoot(root) &&
         parentNode.roots.some((parentRoot) => rootContains(parentRoot, root)),
     )
-    if (roots.length === 0) continue
-    nodes.push({ name: childNode.name, roots })
+    const parentCapabilities = parentNode.capabilities ?? []
+    const capabilities = (childNode.capabilities ?? []).filter((capability) =>
+      parentCapabilities.includes(capability),
+    )
+    if (roots.length === 0 && capabilities.length === 0) continue
+    nodes.push({
+      name: childNode.name,
+      roots,
+      ...(capabilities.length === 0 ? {} : { capabilities }),
+    })
   }
   return nodes.length === 0 ? undefined : { nodes }
 }
@@ -405,4 +436,58 @@ export function grantRootsFor(
     )
   }
   return entry.roots
+}
+
+/** Model-facing denial detail for a missing process-start capability. */
+export interface ProcessGrantDenial {
+  /** Node name the call was refused on. */
+  readonly node: string
+  /** Stable discriminator for this denial class. */
+  readonly reason: 'process_not_granted'
+  /** Capability the call needed. */
+  readonly capability: ProcessCapability
+}
+
+/**
+ * Resolve the process-start capabilities granted on one node.
+ *
+ * Path roots do not imply these. An entry without a `capabilities` list grants
+ * none, so callers that start a process must use {@link assertProcessGrant}
+ * before building the request.
+ *
+ * @param agent - the calling Agent.
+ * @param grants - deployment grant table.
+ * @param node - registry name of the node.
+ * @returns the granted capabilities, or an empty list.
+ */
+export function processCapabilitiesFor(
+  agent: GrantSubject | undefined,
+  grants: GrantTable | undefined,
+  node: string,
+): readonly ProcessCapability[] {
+  return grantNodeFor(agent, grants, node).capabilities ?? []
+}
+
+/**
+ * Require one process-start capability on a node.
+ *
+ * @param agent - the calling Agent.
+ * @param grants - deployment grant table.
+ * @param node - registry name of the node.
+ * @param capability - capability the request will need.
+ * @throws SigilError `grant_denied` when the node grant lacks it.
+ */
+export function assertProcessGrant(
+  agent: GrantSubject | undefined,
+  grants: GrantTable | undefined,
+  node: string,
+  capability: ProcessCapability,
+): void {
+  if (processCapabilitiesFor(agent, grants, node).includes(capability)) return
+  const who = agent === undefined ? 'the caller' : `agent ${agent.id}`
+  throw new SigilError(
+    'grant_denied',
+    `${who} is not granted the ${capability} process capability on node ${node}`,
+    { data: { node, reason: 'process_not_granted', capability } satisfies ProcessGrantDenial },
+  )
 }

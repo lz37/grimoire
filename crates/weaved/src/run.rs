@@ -419,10 +419,24 @@ mod tests {
         )
         .expect("valid private key");
         let public_key = Identity::from_private_key(&private_key).public_key();
+        let mut sandbox = crate::sandbox::SandboxConfig {
+            global_shell: true,
+            network: true,
+            ..crate::sandbox::SandboxConfig::default()
+        };
+        #[cfg(unix)]
+        {
+            sandbox.read = vec!["/tmp".to_string()];
+            sandbox.write = vec!["/tmp".to_string()];
+        }
         Config {
             node_id: "8f14e45f-6a1b-4d3c-9e2f-0a1b2c3d4e5f".to_string(),
             name: "win-box".to_string(),
             description: "Windows build box".to_string(),
+            machine: String::new(),
+            isolation: crate::sandbox::Isolation::None,
+            sandbox,
+            environment: crate::sandbox::EnvironmentConfig::default(),
             sigil: "ws://127.0.0.1:9/sigil".to_string(),
             public_key,
             private_key,
@@ -535,6 +549,7 @@ mod tests {
             agent: Some("agent-7f3".to_string()),
             session: Some("sess-2a1".to_string()),
             grant_roots: Some(vec![std::env::temp_dir().to_string_lossy().into_owned()]),
+            grant_capabilities: Some(sigil_protocol::ProcessCapability::ALL.to_vec()),
             deadline_ms,
         }
     }
@@ -2037,8 +2052,8 @@ mod tests {
             );
             assert_eq!(
                 hello.shells.keys().collect::<Vec<_>>(),
-                ["bash", "pwsh"],
-                "both shells are always described"
+                ["bash", "cmd", "fish", "pwsh", "sh", "zsh"],
+                "every shell family is always described"
             );
             #[cfg(unix)]
             {
@@ -2357,6 +2372,13 @@ mod tests {
         std::fs::create_dir_all(&sibling).expect("create");
         std::fs::write(inner.join("deep.ts"), "deep\n").expect("write");
         std::fs::write(sibling.join("a.ts"), "sibling\n").expect("write");
+        for root in [&outer, &inner] {
+            std::fs::write(
+                root.join(".weaved.toml"),
+                "version = 1\n[sandbox]\nread = [\".\"]\nwrite = [\".\"]\nshell = \"bash\"\n",
+            )
+            .expect("write workspace policy");
+        }
 
         let outer_path = std::fs::canonicalize(&outer)
             .expect("canonical outer")

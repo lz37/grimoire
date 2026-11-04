@@ -1077,6 +1077,7 @@ mod tests {
                 agent: None,
                 session: None,
                 grant_roots: Some(vec![std::env::temp_dir().to_string_lossy().into_owned()]),
+                grant_capabilities: Some(sigil_protocol::ProcessCapability::ALL.to_vec()),
                 deadline_ms: 5_000,
             },
             out,

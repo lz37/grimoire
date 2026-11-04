@@ -2,18 +2,18 @@
 
 One tool: `shell`. Every call runs on the node named by its `workdir`. Nothing runs on the machine hosting dsh, and there is no local fallback when every node is offline.
 
-`shell` takes an optional `shell` argument that picks the family: `bash` runs `bash -c`, `pwsh` runs `pwsh -Command`. Omit it and the node resolves the family from its own OS: `windows` gives `pwsh`, every other OS gives `bash`. The canonical result and presentation metadata report the family that actually ran; foreground output and background acknowledgements also include a model-visible `[shell: bash]` or `[shell: pwsh]` line.
+`shell` takes an optional `shell` argument that picks the family: `bash`, `sh`, `zsh`, and `fish` run `-c`; `pwsh` runs `-Command`; `cmd` runs `/C`. Omit it and the node resolves the family from its own OS: `windows` gives `pwsh`, every other OS gives `bash`. The canonical result and presentation metadata report the family that actually ran; foreground output and background acknowledgements also include a model-visible `[shell: <family>]` line.
 
 ## Arguments
 
-| Field               | Notes                                                             |
-| ------------------- | ----------------------------------------------------------------- |
-| `description`       | required, 5–10 words, active voice; shown in the UI               |
-| `command`           | required; the command line passed to that shell                   |
-| `workdir`           | required: the directory the command runs in, on the target node   |
-| `shell`             | optional: `bash` or `pwsh`. Omitted, the node resolves it from OS |
-| `timeout_ms`        | foreground budget for the command; default 120000, maximum 600000 |
-| `run_in_background` | optional; `true` starts a job and returns immediately. See below. |
+| Field               | Notes                                                                                          |
+| ------------------- | ---------------------------------------------------------------------------------------------- |
+| `description`       | required, 5–10 words, active voice; shown in the UI                                            |
+| `command`           | required; the command line passed to that shell                                                |
+| `workdir`           | required: the directory the command runs in, on the target node                                |
+| `shell`             | optional: `bash`, `sh`, `zsh`, `fish`, `pwsh`, or `cmd`. Omitted, the node resolves it from OS |
+| `timeout_ms`        | foreground budget for the command; default 120000, maximum 600000                              |
+| `run_in_background` | optional; `true` starts a job and returns immediately. See below.                              |
 
 `workdir` takes the same two path forms as files:
 
@@ -90,7 +90,7 @@ Background:
 }
 ```
 
-- `resolved_as` is `bash` or `pwsh` and names the family that actually interpreted the command. Read it before blaming the command for a syntax error: when you omitted `shell`, the node chose, and this field says what it chose. A background result carries it too, and the job's `kind` is the same value.
+- `resolved_as` is one of `bash`, `sh`, `zsh`, `fish`, `pwsh`, or `cmd` and names the family that actually interpreted the command. Read it before blaming the command for a syntax error: when you omitted `shell`, the node chose, and this field says what it chose. A background result carries it too, and the job's `kind` is the same value.
 - `exit_code` is the process exit code, or `null` when a signal ended it; `signal` is present exactly then.
 - `stdout` and `stderr` are already reduced to their tails by the node. `stdout_lost` / `stderr_lost` say whether anything was dropped, so a non-zero exit plus `true` means the reason may be above the returned window.
 - A background result has no exit code and no output. Use `job_output` with `jobId` to read it, `job_list` to rediscover jobs, and `job_kill` to stop it (`res://docs/jobs`).
@@ -100,7 +100,7 @@ Background:
 
 - **Fresh shell per foreground call.** No `cd` or exported variable persists between calls. Background jobs do persist after the call returns and are addressed by `jobId`, not by a shell session. Encode state in the command or on disk.
 - **`cd` is not a workdir.** A call without `workdir` fails with `target_required`; do not compensate with `cd` when a workdir exists. The workdir is also the only routing input: there is no node argument, a malformed address is `path_invalid`, and a workdir that names a node nobody registered is `node_unknown`.
-- **Minimal environment.** Only basic variables are set. Activate inside the command: `direnv exec . pnpm test`, `nix develop -c cargo test`, `source .venv/bin/activate && pytest`.
+- **Minimal base environment, plus the workspace's resolved direnv export.** Only basic variables are set, then a workspace opened with direnv active overlays its exported environment. Explicit MCP `env` overrides direnv for MCP children. Activate other toolchains inside the command when the workspace did not resolve them: `nix develop -c cargo test`, `source .venv/bin/activate && pytest`.
 - **Timeout kills the process group (foreground only).** On expiry the node terminates the whole group and the call fails with `timeout`; the error includes output produced so far. Do not treat it as a successful exit or blindly retry a command that may already have had side effects. Background jobs have no command timeout; stop them with `job_kill`.
 - **No interactive input.** Do not call `sudo` prompts, pagers, or editors that wait on stdin. Pass non-interactive flags (`-y`, `--no-pager`).
 
@@ -110,6 +110,8 @@ Background:
 | ---------------------------------------- | --------------------------------------------------------------------------------------------- |
 | `target_required`                        | no `workdir`                                                                                  |
 | `shell_unavailable`                      | the named family, or the node's OS default, is not available there; `data.available` lists it |
+| `grant_denied`                           | the Agent lacks the `shell` process capability, or the workdir is outside its grant           |
+| `path_denied`                            | the node's sandbox policy refuses that workdir                                                |
 | `path_invalid`                           | the workdir is malformed, or not a directory the node will use                                |
 | `node_unknown`                           | the workdir names a node that is not registered                                               |
 | `path_denied`                            | the node refuses that workdir                                                                 |

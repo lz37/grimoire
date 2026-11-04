@@ -19,8 +19,10 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use sigil_protocol::{
-    MAX_DESCRIPTION_BYTES, NodeNameError, PrivateKey, PublicKey, validate_node_name,
+    MAX_DESCRIPTION_BYTES, NodeNameError, PrivateKey, PublicKey, ShellKind, validate_node_name,
 };
+
+use crate::sandbox::{EnvironmentConfig, Isolation, SandboxConfig};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
@@ -32,6 +34,17 @@ pub struct Config {
     /// config written before descriptions existed keeps loading.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
+    /// Human-facing machine grouping. It never appears in an address or a tool
+    /// argument and never participates in routing or authorization.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub machine: String,
+    /// Where this node already runs. This is a report, not a permission check.
+    #[serde(default)]
+    pub isolation: Isolation,
+    #[serde(default)]
+    pub sandbox: SandboxConfig,
+    #[serde(default)]
+    pub environment: EnvironmentConfig,
     pub sigil: String,
     pub public_key: PublicKey,
     pub private_key: PrivateKey,
@@ -46,28 +59,52 @@ pub struct Config {
     pub shells: ShellConfig,
 }
 
-/// Which binaries run `bash` and `pwsh`. A shell that is configured but missing
+/// Which binaries run each shell family. A shell that is configured but missing
 /// (or not executable) is advertised as unavailable rather than attempted.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ShellConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sh: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zsh: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fish: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pwsh: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cmd: Option<String>,
 }
 
 impl ShellConfig {
     /// True when the table carries no override, so it can be left out of the file.
     pub fn is_empty(&self) -> bool {
-        self.bash.is_none() && self.pwsh.is_none()
+        self.bash.is_none()
+            && self.sh.is_none()
+            && self.zsh.is_none()
+            && self.fish.is_none()
+            && self.pwsh.is_none()
+            && self.cmd.is_none()
     }
 
-    /// The configured paths, named for error messages.
-    pub fn paths(&self) -> [(&'static str, Option<&str>); 2] {
-        [
-            ("bash", self.bash.as_deref()),
-            ("pwsh", self.pwsh.as_deref()),
-        ]
+    pub fn get(&self, shell: ShellKind) -> Option<&str> {
+        match shell {
+            ShellKind::Bash => self.bash.as_deref(),
+            ShellKind::Sh => self.sh.as_deref(),
+            ShellKind::Zsh => self.zsh.as_deref(),
+            ShellKind::Fish => self.fish.as_deref(),
+            ShellKind::Pwsh => self.pwsh.as_deref(),
+            ShellKind::Cmd => self.cmd.as_deref(),
+        }
+    }
+
+    pub fn paths(&self) -> Vec<(&'static str, Option<&str>)> {
+        ShellKind::ALL
+            .into_iter()
+            .map(|shell| (shell.as_str(), self.get(shell)))
+            .collect()
     }
 }
 
@@ -99,6 +136,18 @@ pub enum ConfigError {
     BadShell { shell: String, path: String },
     #[error("invalid description: {0}")]
     BadDescription(String),
+    #[error("invalid machine name: {0}")]
+    BadMachine(String),
+    #[error("invalid sandbox path for {field}: {path:?}")]
+    BadSandboxPath { field: String, path: String },
+    #[error("invalid sandbox workspace root {0:?}: expected an absolute target path")]
+    BadWorkspaceRoot(String),
+    #[error("invalid sandbox shell policy: {0}")]
+    BadSandboxShell(String),
+    #[error("invalid direnv executable {0:?}: expected an absolute path")]
+    BadDirenvBin(String),
+    #[error("invalid direnv timeout {0}: expected 1..=300000 milliseconds")]
+    BadDirenvTimeout(u64),
     #[error("invalid node name: {0}")]
     Name(#[from] NodeNameError),
 }
@@ -123,6 +172,13 @@ impl Config {
             .map_err(|_| ConfigError::BadNodeId(self.node_id.clone()))?;
         validate_node_name(&self.name)?;
         validate_description(&self.description)?;
+        if self.machine.contains('\0') {
+            return Err(ConfigError::BadMachine(
+                "must not contain a NUL byte".to_string(),
+            ));
+        }
+        validate_sandbox(&self.sandbox)?;
+        validate_environment(&self.environment)?;
         // A relative deny root would be resolved against the process working
         // directory and silently protect nothing, so it is a config error.
         for root in &self.deny_roots {
@@ -148,6 +204,57 @@ impl Config {
     pub fn to_toml(&self) -> Result<String, ConfigError> {
         Ok(toml::to_string(self)?)
     }
+}
+
+fn validate_environment(environment: &EnvironmentConfig) -> Result<(), ConfigError> {
+    if let Some(bin) = &environment.direnv_bin
+        && (bin.is_empty() || bin.contains('\0') || !Path::new(bin).is_absolute())
+    {
+        return Err(ConfigError::BadDirenvBin(bin.clone()));
+    }
+    if environment.direnv_timeout_ms == 0
+        || environment.direnv_timeout_ms > crate::sandbox::MAX_ENVIRONMENT_TIMEOUT_MS
+    {
+        return Err(ConfigError::BadDirenvTimeout(environment.direnv_timeout_ms));
+    }
+    Ok(())
+}
+
+/// Sandbox paths are absolute target paths. They are not expanded here: node
+/// config is written by the operator for this machine, while workspace files
+/// may use `$HOME` and are expanded at open time.
+fn validate_sandbox(sandbox: &SandboxConfig) -> Result<(), ConfigError> {
+    let check = |field: &str, raw: &str| -> Result<(), ConfigError> {
+        if raw.is_empty() || raw.contains('\0') || !Path::new(raw).is_absolute() {
+            return Err(ConfigError::BadSandboxPath {
+                field: field.to_string(),
+                path: raw.to_string(),
+            });
+        }
+        Ok(())
+    };
+    for path in &sandbox.read {
+        check("sandbox.read", path)?;
+    }
+    for path in &sandbox.write {
+        check("sandbox.write", path)?;
+    }
+    for (root, ceiling) in &sandbox.workspaces {
+        if root.is_empty() || root.contains('\0') || !Path::new(root).is_absolute() {
+            return Err(ConfigError::BadWorkspaceRoot(root.clone()));
+        }
+        for path in ceiling.read.iter().flatten() {
+            check("sandbox.workspaces.read", path)?;
+        }
+        for path in ceiling.write.iter().flatten() {
+            check("sandbox.workspaces.write", path)?;
+        }
+        if let Some(spec) = &ceiling.shell {
+            spec.families(ShellKind::Bash, None)
+                .map_err(ConfigError::BadSandboxShell)?;
+        }
+    }
+    Ok(())
 }
 
 /// A description is a `String`, so it is already valid UTF-8; what it can still
@@ -251,6 +358,10 @@ mod tests {
             node_id: "8f14e45f-6a1b-4d3c-9e2f-0a1b2c3d4e5f".to_string(),
             name: "win-box".to_string(),
             description: "Windows build box".to_string(),
+            machine: "desk-1".to_string(),
+            isolation: Isolation::None,
+            sandbox: SandboxConfig::default(),
+            environment: EnvironmentConfig::default(),
             sigil: "wss://dsh.example.com/sigil".to_string(),
             public_key: PublicKey::parse(
                 "ed25519:d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
@@ -350,6 +461,7 @@ mod tests {
         config.shells = ShellConfig {
             bash: Some("/bin/bash".to_string()),
             pwsh: Some("/opt/microsoft/powershell/7/pwsh".to_string()),
+            ..ShellConfig::default()
         };
         let text = config.to_toml().expect("encodes");
         assert!(text.contains("[shells]"));
@@ -361,7 +473,7 @@ mod tests {
         let mut config = sample();
         config.shells = ShellConfig {
             bash: Some("bin/bash".to_string()),
-            pwsh: None,
+            ..ShellConfig::default()
         };
         assert!(matches!(
             config.validate(),
@@ -369,8 +481,8 @@ mod tests {
         ));
 
         config.shells = ShellConfig {
-            bash: None,
             pwsh: Some(String::new()),
+            ..ShellConfig::default()
         };
         assert!(matches!(
             config.validate(),

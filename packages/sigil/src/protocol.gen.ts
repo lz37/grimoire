@@ -239,7 +239,13 @@ params: unknown, agent?: string, session?: string,
  * treated as an empty grant: no path is allowed. Name-addressed methods may
  * omit it because they carry no path.
  */
-grant_roots?: Array<string>, deadline_ms: number, };
+grant_roots?: Array<string>,
+/**
+ * Process-start capabilities granted for this call. Omitted means none:
+ * a name-addressed call cannot start a shell, language server, or MCP
+ * server by implication from its path roots.
+ */
+grant_capabilities?: Array<ProcessCapability>, deadline_ms: number, };
 
 /**
  * One streaming fragment of the request `id`. `seq` is monotonically
@@ -682,7 +688,11 @@ lsp: Array<WorkspaceService>,
 /**
  * MCP servers configured for the workspace.
  */
-mcp: Array<WorkspaceService>, };
+mcp: Array<WorkspaceService>,
+/**
+ * Environment resolution for this registration, when one was considered.
+ */
+environment?: WorkspaceEnvironment, };
 
 /**
  * `workspace.open` parameters. Reusing a registered name or canonical root is
@@ -696,7 +706,17 @@ path: string,
 /**
  * Explicit name; absent lets the node derive one from `path`.
  */
-name?: string, };
+name?: string,
+/**
+ * Whether to resolve direnv for this open. Absent means `true`; `false`
+ * registers the workspace with the base environment, for repair.
+ */
+direnv?: boolean,
+/**
+ * Requested direnv budget in milliseconds. The node caps it at its own
+ * configured limit; it never exceeds 300000.
+ */
+timeout_ms?: number, };
 
 /**
  * Parameters of `workspace.close`, `workspace.reload` and
@@ -956,7 +976,7 @@ arguments?: Record<string, unknown>, };
  * Stable error identifier. Codes are never reused; `message` is free-form and
  * must not be parsed.
  */
-export type ErrorCode = "node_unknown" | "node_offline" | "node_degraded" | "unauthorized" | "name_conflict" | "ws_unknown" | "ws_name_taken" | "ws_path_taken" | "target_required" | "scope_invalid" | "scope_too_broad" | "scope_empty" | "timeout" | "cancelled" | "version_mismatch" | "bad_frame" | "overloaded" | "ws_not_started" | "path_invalid" | "path_denied" | "grant_denied" | "shell_unavailable" | "lsp_unavailable" | "mcp_unavailable" | "gone" | "upstream_error" | "precondition_failed" | "edit_no_match" | "edit_ambiguous";
+export type ErrorCode = "node_unknown" | "node_offline" | "node_degraded" | "unauthorized" | "name_conflict" | "ws_unknown" | "ws_name_taken" | "ws_path_taken" | "ws_config_denied" | "environment_unsupported" | "environment_timeout" | "environment_untrusted" | "environment_invalid" | "target_required" | "scope_invalid" | "scope_too_broad" | "scope_empty" | "timeout" | "cancelled" | "version_mismatch" | "bad_frame" | "overloaded" | "ws_not_started" | "path_invalid" | "path_denied" | "grant_denied" | "shell_unavailable" | "lsp_unavailable" | "mcp_unavailable" | "gone" | "upstream_error" | "precondition_failed" | "edit_no_match" | "edit_ambiguous";
 
 /**
  * Connection state of a registered node.
@@ -986,7 +1006,22 @@ export type FormatStatus = "formatted" | "unchanged" | "failed";
 /**
  * Which shell runs a command. The node must advertise it in `hello.shells`.
  */
-export type ShellKind = "bash" | "pwsh";
+export type ShellKind = "bash" | "sh" | "zsh" | "fish" | "pwsh" | "cmd";
+
+/**
+ * A capability that starts a process, separate from path grants.
+ *
+ * A grant that only names roots may read and write files, but starting a shell,
+ * a language server, or an MCP server is a different permission: each of those
+ * can perform work the path grant does not describe.
+ */
+export type ProcessCapability = "shell" | "lsp" | "mcp";
+
+/**
+ * Whether a workspace's execution environment was resolved or deliberately
+ * skipped for this registration.
+ */
+export type EnvironmentStatus = "resolved" | "skipped";
 
 /**
  * Lifecycle state of one workspace on the node.
@@ -1012,6 +1047,15 @@ export type JobKillOutcome = "cancellation-requested" | "already-finished";
  * The four image types `fs.image` serves, as media-type strings.
  */
 export type ImageMediaType = "image/png" | "image/jpeg" | "image/webp" | "image/gif";
+
+/**
+ * The environment result carried by a workspace registration.
+ */
+export type WorkspaceEnvironment = {
+/**
+ * Whether direnv is active for this workspace.
+ */
+direnv: boolean, status: EnvironmentStatus, };
 
 /** The path must not exist yet. */
 export type PreconditionAbsent = { "kind": "absent" };

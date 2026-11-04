@@ -110,17 +110,28 @@ pub(crate) async fn connect(
     root: &Path,
     catalog: Arc<Catalog>,
     tap: Arc<Tap>,
+    sandbox: &crate::sandbox::Sandbox,
 ) -> Result<Started, ProtocolError> {
-    let mut command = CommandWrap::with_new(server.command.as_str(), |process| {
+    let mut env = sandbox.env.clone();
+    env.extend(server.env.clone());
+    let (program, args) =
+        sandbox.command_with_env(Path::new(&server.command), &server.args, root, &env)?;
+    let process_env = !sandbox.is_bwrap();
+    let mut command = CommandWrap::with_new(&program, |process| {
         process
-            .args(&server.args)
+            .args(&args)
             .current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             // A server that logs generously must not fill a pipe nobody drains.
             .stderr(Stdio::null());
-        for (key, value) in &server.env {
-            process.env(key.as_str(), value.as_str());
+        if process_env {
+            for (key, value) in &sandbox.env {
+                process.env(key.as_str(), value.as_str());
+            }
+            for (key, value) in &server.env {
+                process.env(key.as_str(), value.as_str());
+            }
         }
     });
     command.wrap(KillOnDrop);

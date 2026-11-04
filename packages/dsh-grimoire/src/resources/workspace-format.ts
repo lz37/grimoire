@@ -49,13 +49,32 @@ export function workspaceInfo(raw: unknown, node: string): WorkspaceInfo {
   }
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw))
     malformed('a non-object result')
-  const { name, path, status, lsp, mcp } = raw as Record<string, unknown>
+  const { name, path, status, lsp, mcp, environment } = raw as Record<string, unknown>
   if (typeof name !== 'string' || !isWorkspaceName(name)) malformed('no valid workspace name')
   if (typeof path !== 'string' || path.length === 0) malformed('no workspace path')
   if (status !== 'stopped' && status !== 'running' && status !== 'degraded') {
     malformed('an invalid workspace status')
   }
-  return { name, path, status, lsp: services(lsp), mcp: services(mcp) }
+  let resolvedEnvironment: WorkspaceInfo['environment']
+  if (environment !== undefined) {
+    if (typeof environment !== 'object' || environment === null || Array.isArray(environment)) {
+      malformed('a malformed environment')
+    }
+    const { direnv, status: environmentStatus } = environment as Record<string, unknown>
+    if (typeof direnv !== 'boolean') malformed('an environment without direnv')
+    if (environmentStatus !== 'resolved' && environmentStatus !== 'skipped') {
+      malformed('an invalid environment status')
+    }
+    resolvedEnvironment = { direnv, status: environmentStatus }
+  }
+  return {
+    name,
+    path,
+    status,
+    lsp: services(lsp),
+    mcp: services(mcp),
+    ...(resolvedEnvironment === undefined ? {} : { environment: resolvedEnvironment }),
+  }
 }
 
 /**
@@ -95,5 +114,6 @@ export function jsonWorkspace(node: string, info: WorkspaceInfo): JsonValue {
     status: info.status,
     lsp: info.lsp.map((service) => ({ server: service.server, status: service.status })),
     mcp: info.mcp.map((service) => ({ server: service.server, status: service.status })),
+    ...(info.environment === undefined ? {} : { environment: info.environment }),
   }
 }

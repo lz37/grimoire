@@ -200,6 +200,38 @@ describe('workspace actions over the wire', () => {
     expect('name' in params).toBe(false)
   })
 
+  it('passes direnv and timeout on open, and refuses an out-of-range timeout', async () => {
+    const { host, tool } = await serve()
+    const node = serveNode(host, (request) => ok(request, workspace('proj')))
+    await node.welcome
+
+    await tool.execute(
+      {
+        action: 'open',
+        path: 'res://fs/alpha/abs/home/zero/proj',
+        direnv: false,
+        timeout_ms: 5_000,
+      },
+      EXEC,
+    )
+    expect(node.requests[0]?.params).toEqual({
+      path: '/home/zero/proj',
+      direnv: false,
+      timeout_ms: 5_000,
+    })
+    await expect(
+      tool.execute(
+        {
+          action: 'open',
+          path: 'res://fs/alpha/abs/home/zero/proj',
+          timeout_ms: 400_000,
+        },
+        EXEC,
+      ),
+    ).rejects.toMatchObject({ code: 'bad_frame' })
+    expect(node.requests).toHaveLength(1)
+  })
+
   it('refuses an open path that is not the absolute root, and a name it could not address', async () => {
     const { host, tool } = await serve()
     const node = serveNode(host, (request) => ok(request, workspace('proj')))

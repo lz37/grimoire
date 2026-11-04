@@ -222,7 +222,11 @@ export interface PluginHostOptions {
 function broadTestGrant(trusted: Config['trusted']): GrantTable {
   return {
     default: {
-      nodes: trusted.map((entry) => ({ name: entry.name, roots: ['/'] })),
+      nodes: trusted.map((entry) => ({
+        name: entry.name,
+        roots: ['/'],
+        capabilities: ['shell', 'lsp', 'mcp'] as const,
+      })),
     },
   }
 }

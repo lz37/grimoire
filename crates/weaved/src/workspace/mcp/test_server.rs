@@ -245,7 +245,11 @@ impl Fixtures {
     pub fn runtime(self: &Arc<Self>) -> McpRuntime {
         let fixtures = Arc::clone(self);
         let connect: Connect = Arc::new(
-            move |server: McpServer, _root: PathBuf, catalog: Arc<Catalog>, tap: Arc<Tap>| {
+            move |server: McpServer,
+                  _root: PathBuf,
+                  catalog: Arc<Catalog>,
+                  tap: Arc<Tap>,
+                  _sandbox: crate::sandbox::Sandbox| {
                 let fixtures = Arc::clone(&fixtures);
                 Box::pin(async move { fixtures.start(&server.command, catalog, tap).await })
             },
@@ -358,6 +362,8 @@ pub(crate) fn project_with(label: &str, entries: Value) -> (Arc<Registry>, McpWo
             &WorkspaceOpenParams {
                 path: dir.to_string_lossy().into_owned(),
                 name: Some("proj".to_string()),
+                direnv: None,
+                timeout_ms: None,
             },
             &DenyRoots::default(),
         )

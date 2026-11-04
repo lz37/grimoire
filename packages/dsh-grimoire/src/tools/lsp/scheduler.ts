@@ -47,6 +47,7 @@ import {
   isSigilError,
   METHOD_LSP_DIAGNOSTICS,
   type LspDiagnosticsParams,
+  type ProcessCapability,
   formatWorkspacePath,
 } from 'sigil'
 import { wireReason } from '#src/tools/fs/errors'
@@ -122,6 +123,8 @@ export interface LspDiagnosticsJob extends DiagnosticsTarget {
   readonly workspace?: string
   /** Roots the mutation was authorized against; the node re-checks the path. */
   readonly grantRoots: readonly string[]
+  /** Process capabilities the mutation carried, so the query may start LSP. */
+  readonly grantCapabilities: readonly ProcessCapability[]
   /** Server the mutation queued the document version for. */
   readonly server: string
   /** Document version that server will see. */
@@ -313,6 +316,7 @@ export class LspScheduler {
           deadlineMs: LSP_DIAGNOSTICS_DEADLINE_MS,
           signal: controller.signal,
           grantRoots: job.grantRoots,
+          grantCapabilities: job.grantCapabilities,
           agent: this.#agentId,
         }),
         job.node,
@@ -427,6 +431,8 @@ export interface MutationDiagnosticsChange {
   readonly workspace?: string
   /** Roots the mutation was authorized against; the node re-checks the path. */
   readonly grantRoots: readonly string[]
+  /** Process capabilities the mutation carried, so diagnostics may start LSP. */
+  readonly grantCapabilities: readonly ProcessCapability[]
   /** Path the request sent: relative to {@link workspace}, or absolute. */
   readonly requestPath: string
   /** The node's own canonical path, used when no workspace was named. */
@@ -472,6 +478,7 @@ export async function mutationDiagnostics(
     workspacePath,
     requestPath,
     grantRoots: change.grantRoots,
+    grantCapabilities: change.grantCapabilities,
     ...(workspace === undefined ? {} : { workspace }),
     server: receipt.server,
     version: receipt.version,

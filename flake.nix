@@ -76,6 +76,7 @@
           packages =
             (with pkgs; [
               jq
+              bubblewrap
               alejandra
               deadnix
               statix

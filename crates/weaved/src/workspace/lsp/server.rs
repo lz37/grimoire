@@ -199,6 +199,7 @@ enum Pipes {
         command: String,
         args: Vec<String>,
         root: PathBuf,
+        sandbox: crate::sandbox::Sandbox,
     },
     /// Two ends a test already holds.
     #[cfg(test)]
@@ -223,8 +224,9 @@ impl Pipes {
                 command,
                 args,
                 root,
+                sandbox,
             } => {
-                let (process, writer, reader) = process::start(&command, &args, &root)?;
+                let (process, writer, reader) = process::start(&command, &args, &root, &sandbox)?;
                 Ok((Some(Arc::new(process)), reader, writer))
             }
             #[cfg(test)]
@@ -250,6 +252,7 @@ impl Server {
         root: &Path,
         config: &LspServer,
         docs: Arc<Docs>,
+        access: &crate::sandbox::WorkspaceAccess,
     ) -> io::Result<Arc<Self>> {
         Self::build(
             name,
@@ -260,6 +263,7 @@ impl Server {
                 command: config.program().to_string(),
                 args: config.args.clone(),
                 root: root.to_path_buf(),
+                sandbox: access.sandbox(),
             },
         )
     }
@@ -1089,6 +1093,7 @@ mod tests {
 
     use std::time::Instant;
 
+    use crate::workspace::WorkspaceAccess;
     use crate::workspace::lsp::docs::Wait;
     use crate::workspace::lsp::test_server::{Hands, Peer};
 
@@ -1179,7 +1184,14 @@ done
             log.to_string_lossy().into_owned(),
         ];
         let docs = Arc::new(Docs::new());
-        let server = Server::spawn("rust-analyzer", &root, &config, docs).expect("spawn helper");
+        let server = Server::spawn(
+            "rust-analyzer",
+            &root,
+            &config,
+            docs,
+            &WorkspaceAccess::unrestricted(),
+        )
+        .expect("spawn helper");
         let initialized = (0..200).any(|_| {
             if std::fs::read_to_string(&log)
                 .expect("read event log")

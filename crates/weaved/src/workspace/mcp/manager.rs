@@ -74,6 +74,7 @@ pub(crate) type Connect = Arc<
             PathBuf,
             Arc<Catalog>,
             Arc<Tap>,
+            crate::sandbox::Sandbox,
         ) -> BoxFuture<'static, Result<Started, ProtocolError>>
         + Send
         + Sync,
@@ -136,8 +137,14 @@ impl McpRuntime {
 
     fn process_connect() -> Connect {
         Arc::new(
-            |server: McpServer, root: PathBuf, catalog: Arc<Catalog>, tap: Arc<Tap>| {
-                Box::pin(async move { client::connect(&server, &root, catalog, tap).await })
+            |server: McpServer,
+             root: PathBuf,
+             catalog: Arc<Catalog>,
+             tap: Arc<Tap>,
+             sandbox: crate::sandbox::Sandbox| {
+                Box::pin(
+                    async move { client::connect(&server, &root, catalog, tap, &sandbox).await },
+                )
             },
         )
     }
@@ -496,6 +503,7 @@ struct WorkspaceMcp {
     name: String,
     root: PathBuf,
     registration: u64,
+    access: crate::sandbox::WorkspaceAccess,
     state: Mutex<WorkspaceState>,
     /// Latched when the generation ends, so a handshake still in flight is
     /// abandoned instead of installed.
@@ -514,6 +522,7 @@ impl WorkspaceMcp {
             name: workspace.name.clone(),
             root: workspace.root.clone(),
             registration: workspace.registration,
+            access: workspace.access.clone(),
             state: Mutex::new(WorkspaceState {
                 live: true,
                 slots: BTreeMap::new(),
@@ -666,6 +675,7 @@ impl WorkspaceMcp {
                 self.root.clone(),
                 Arc::clone(&catalog),
                 Arc::clone(&tap),
+                self.access.sandbox(),
             ) => Some(started),
         };
         let Some(started) = started else {
@@ -1969,6 +1979,8 @@ mod tests {
                 &WorkspaceOpenParams {
                     path: workspace.root.to_string_lossy().into_owned(),
                     name: Some(workspace.name.clone()),
+                    direnv: None,
+                    timeout_ms: None,
                 },
                 &DenyRoots::default(),
             )

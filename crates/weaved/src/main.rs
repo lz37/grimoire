@@ -25,6 +25,7 @@ mod job;
 mod paths;
 mod reconnect;
 mod run;
+mod sandbox;
 mod search;
 mod session;
 mod shell;
@@ -156,6 +157,10 @@ mod tests {
             node_id: "8f14e45f-6a1b-4d3c-9e2f-0a1b2c3d4e5f".to_string(),
             name: "win-box".to_string(),
             description: String::new(),
+            machine: String::new(),
+            isolation: crate::sandbox::Isolation::None,
+            sandbox: crate::sandbox::SandboxConfig::default(),
+            environment: crate::sandbox::EnvironmentConfig::default(),
             sigil: "wss://dsh.example.com/sigil".to_string(),
             public_key,
             private_key,

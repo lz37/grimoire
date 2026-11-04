@@ -96,6 +96,31 @@ pub struct Welcome {
     pub heartbeat: Heartbeat,
 }
 
+/// A capability that starts a process, separate from path grants.
+///
+/// A grant that only names roots may read and write files, but starting a shell,
+/// a language server, or an MCP server is a different permission: each of those
+/// can perform work the path grant does not describe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessCapability {
+    Shell,
+    Lsp,
+    Mcp,
+}
+
+impl ProcessCapability {
+    pub const ALL: [Self; 3] = [Self::Shell, Self::Lsp, Self::Mcp];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Shell => "shell",
+            Self::Lsp => "lsp",
+            Self::Mcp => "mcp",
+        }
+    }
+}
+
 /// One call from sigil. `deadline_ms` is relative to receipt.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct Request {
@@ -119,6 +144,12 @@ pub struct Request {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub grant_roots: Option<Vec<String>>,
+    /// Process-start capabilities granted for this call. Omitted means none:
+    /// a name-addressed call cannot start a shell, language server, or MCP
+    /// server by implication from its path roots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub grant_capabilities: Option<Vec<ProcessCapability>>,
     pub deadline_ms: u64,
 }
 
@@ -391,6 +422,7 @@ mod tests {
             agent: None,
             session: None,
             grant_roots: None,
+            grant_capabilities: None,
             deadline_ms: 5_000,
         };
         let value =
@@ -425,6 +457,7 @@ mod tests {
             agent: Some("agent-7f3".to_string()),
             session: None,
             grant_roots: Some(vec!["/srv/work".to_string(), "/srv/lib".to_string()]),
+            grant_capabilities: Some(vec![ProcessCapability::Shell, ProcessCapability::Lsp]),
             deadline_ms: 5_000,
         };
         let value =
@@ -432,6 +465,10 @@ mod tests {
         assert_eq!(
             value["grant_roots"],
             serde_json::json!(["/srv/work", "/srv/lib"])
+        );
+        assert_eq!(
+            value["grant_capabilities"],
+            serde_json::json!(["shell", "lsp"])
         );
         let decoded: SigilToWeaved = serde_json::from_value(value).expect("grant roots round trip");
         assert_eq!(decoded, SigilToWeaved::Request(request));

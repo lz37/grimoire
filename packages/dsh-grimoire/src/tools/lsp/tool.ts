@@ -36,7 +36,12 @@
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { snapshotJsonValue, type JsonValue } from '@deepseek-ai/dsh-util-values'
 import { fail } from '#src/errors'
-import { assertNodeGrant, grantRootsFor } from '#src/grant'
+import {
+  assertNodeGrant,
+  assertProcessGrant,
+  grantRootsFor,
+  processCapabilitiesFor,
+} from '#src/grant'
 import { parseFsPath } from '#src/tools/fs/path'
 import { resolveRemoteNode, type RemoteNodeDeps } from '#src/tools/remote'
 import {
@@ -721,7 +726,9 @@ export function createLspTool(deps: RemoteNodeDeps): ToolDefinition {
       const parsed = parseFsPath(args.file_path)
       if (!parsed.ok) fail('path_invalid', `lsp ${parsed.detail}`)
       assertNodeGrant(exec.agent, deps.grants, parsed.target.node)
+      assertProcessGrant(exec.agent, deps.grants, parsed.target.node, 'lsp')
       const grantRoots = grantRootsFor(exec.agent, deps.grants, parsed.target.node)
+      const grantCapabilities = processCapabilitiesFor(exec.agent, deps.grants, parsed.target.node)
       const node = resolveRemoteNode(deps, parsed.target.node)
       // An explicit query pins nothing: the node fans out to every server
       // tracking the path and uses its newest version, starting lazily those the
@@ -738,6 +745,7 @@ export function createLspTool(deps: RemoteNodeDeps): ToolDefinition {
           deadlineMs: LSP_DIAGNOSTICS_DEADLINE_MS,
           signal: exec.signal,
           grantRoots,
+          grantCapabilities,
           ...(exec.agent === undefined ? {} : { agent: String(exec.agent.id) }),
         }),
         node.name,

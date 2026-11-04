@@ -211,10 +211,12 @@ struct Target {
 /// the file name appended.
 fn resolve(raw: &Path, deny: &DenyRoots, depth: u32) -> Result<Target, ProtocolError> {
     let display = path::display(raw);
+    ensure_mutable(raw)?;
     match std::fs::canonicalize(raw) {
         Ok(canonical) => {
             let display = path::display(&canonical);
             ensure_allowed(&canonical, deny)?;
+            ensure_mutable(&canonical)?;
             let metadata = std::fs::metadata(&canonical)
                 .map_err(|error| path::from_io(&display, "stat", &error))?;
             if metadata.is_dir() {
@@ -282,6 +284,8 @@ fn absent(
         .map_err(|error| path::from_io(&parent_display, "resolve", &error))?;
     let parent_display = path::display(&canonical_parent);
     ensure_allowed(&canonical_parent, deny)?;
+    let target = canonical_parent.join(name);
+    ensure_mutable(&target)?;
     let metadata = std::fs::metadata(&canonical_parent)
         .map_err(|error| path::from_io(&parent_display, "stat", &error))?;
     if !metadata.is_dir() {
@@ -296,9 +300,59 @@ fn absent(
     }
 
     Ok(Target {
-        path: canonical_parent.join(name),
+        path: target,
         existing: None,
     })
+}
+
+/// Refuse to mutate direnv's approval state, direnv's config, or a workspace
+/// authorization file.
+///
+/// direnv stores approvals as one file per approved `.envrc` below the `allow`
+/// directory, so protecting only the directory name would miss every marker it
+/// contains. `.weaved.toml` is the workspace's authorization input: an Agent
+/// that can rewrite it and then `reload` could widen its own effective policy.
+fn ensure_mutable(path: &Path) -> Result<(), ProtocolError> {
+    let workspace_policy = path
+        .file_name()
+        .is_some_and(|name| name == std::ffi::OsStr::new(".weaved.toml"));
+    let protected = protected_paths();
+    if workspace_policy
+        || protected
+            .iter()
+            .any(|candidate| path == candidate || path.starts_with(candidate))
+    {
+        return Err(ProtocolError::new(
+            ErrorCode::PathDenied,
+            "configuration that grants or approves execution is protected from Agent writes",
+        )
+        .with_data(json!({
+            "reason": "protected_config",
+            "path": path::display(path),
+            "hint": "ask the human to approve or edit this configuration",
+        })));
+    }
+    Ok(())
+}
+
+fn protected_paths() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        out.push(home.join(".local/share/direnv"));
+        out.push(home.join(".config/direnv"));
+    }
+    if let Some(data) = std::env::var_os("XDG_DATA_HOME") {
+        out.push(PathBuf::from(data).join("direnv"));
+    }
+    if let Some(config) = std::env::var_os("XDG_CONFIG_HOME") {
+        out.push(PathBuf::from(config).join("direnv"));
+    }
+    out.into_iter()
+        .map(|path| {
+            crate::sandbox::resolve_path(&path.to_string_lossy(), Path::new("/")).unwrap_or(path)
+        })
+        .collect()
 }
 
 /// The single component a path being created must end with. `..` and the root
@@ -650,6 +704,21 @@ mod tests {
     }
 
     // ---- fs.write -------------------------------------------------------
+
+    #[test]
+    fn direnv_approval_and_config_files_cannot_be_mutated() {
+        for path in protected_paths() {
+            let error = ensure_mutable(&path).expect_err("protected");
+            assert_eq!(error.code, ErrorCode::PathDenied);
+            assert_eq!(error.reason(), Some("protected_config"));
+            let marker = path.join("07497677abcdef");
+            ensure_mutable(&marker).expect_err("an approval marker is protected");
+        }
+        let policy = temp_dir("mutate-workspace-policy").join(".weaved.toml");
+        ensure_mutable(&policy).expect_err("the workspace policy is protected");
+        let ordinary = temp_dir("mutate-ordinary").join("a.txt");
+        ensure_mutable(&ordinary).expect("an ordinary path is mutable");
+    }
 
     #[test]
     fn write_creates_a_file_with_exact_bytes() {

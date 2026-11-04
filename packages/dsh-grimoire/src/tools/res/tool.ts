@@ -73,14 +73,17 @@ import {
   parseWorkspacePath,
   parseWorkspaceStatusPath,
   type NodeRegistry,
+  type ProcessCapability,
 } from 'sigil'
 import { fail } from '#src/errors'
 import { needsResult, prepareResultText, resultPreview } from '#src/results/preview'
 import { ResultTooLargeError, resultUri, type ResultStore } from '#src/results/store'
 import {
   assertNodeGrant,
+  assertProcessGrant,
   grantForAgent,
   grantRootsFor,
+  processCapabilitiesFor,
   type GrantSubject,
   type GrantTable,
 } from '#src/grant'
@@ -229,6 +232,8 @@ async function requestNode(
   params: unknown,
   exec: ResCall,
   grantRoots?: readonly string[],
+  grantCapabilities?: readonly ProcessCapability[],
+  deadlineMs?: number,
 ): Promise<unknown> {
   const { link } = resolveNode(deps, node)
   // Membership first, before the frame: a name-addressed action carries no path,
@@ -237,9 +242,10 @@ async function requestNode(
   assertNodeGrant(exec.subject, deps.grants, node)
   try {
     return await link.request(method, params, {
-      deadlineMs: deadlineFor(method),
+      deadlineMs: deadlineMs ?? deadlineFor(method),
       signal: exec.signal,
       ...(grantRoots === undefined ? {} : { grantRoots }),
+      ...(grantCapabilities === undefined ? {} : { grantCapabilities }),
       ...(exec.agent === undefined ? {} : { agent: exec.agent }),
     })
   } catch (error) {
@@ -610,7 +616,17 @@ async function mcpLifecycle(
       : action === 'mcp.stop'
         ? METHOD_MCP_STOP
         : METHOD_MCP_RESTART
-  const raw = await requestNode(deps, ref.node, method, mcpServersParams(ref.name, selected), exec)
+  const processStart = action !== 'mcp.stop'
+  if (processStart) assertProcessGrant(exec.subject, deps.grants, ref.node, 'mcp')
+  const raw = await requestNode(
+    deps,
+    ref.node,
+    method,
+    mcpServersParams(ref.name, selected),
+    exec,
+    undefined,
+    processStart ? processCapabilitiesFor(exec.subject, deps.grants, ref.node) : undefined,
+  )
   return {
     action,
     ws: formatWorkspacePath(ref),
@@ -737,7 +753,18 @@ async function callMcpTool(
     tool: ref.tool,
     arguments: toolArguments,
   }
-  const raw = await requestNode(deps, ref.node, METHOD_MCP_CALL, params, exec)
+  // A tool call runs inside the server process. Without the node's process
+  // grant, a caller could reach a server another agent started.
+  assertProcessGrant(exec.subject, deps.grants, ref.node, 'mcp')
+  const raw = await requestNode(
+    deps,
+    ref.node,
+    METHOD_MCP_CALL,
+    params,
+    exec,
+    undefined,
+    processCapabilitiesFor(exec.subject, deps.grants, ref.node),
+  )
   const value = mcpObject('mcp.call', path, raw)
   if (deps.results !== undefined && exec.agent !== undefined) {
     const text = prepareResultText(JSON.stringify(value, null, 2))
@@ -771,7 +798,12 @@ async function callMcpTool(
  */
 async function openWorkspace(
   deps: ResToolRuntime,
-  args: { readonly path: string; readonly name?: string },
+  args: {
+    readonly path: string
+    readonly name?: string
+    readonly direnv?: boolean
+    readonly timeout_ms?: number
+  },
   exec: ResCall,
 ): Promise<JsonValue> {
   const parsed = parseFsPath(args.path)
@@ -788,6 +820,12 @@ async function openWorkspace(
       `name must be a workspace name — lowercase letters, digits, ".", "_" and "-" — because it is addressed as res://ws/<node>/<name>, not ${JSON.stringify(args.name)}`,
     )
   }
+  if (
+    args.timeout_ms !== undefined &&
+    (!Number.isInteger(args.timeout_ms) || args.timeout_ms <= 0 || args.timeout_ms > 300_000)
+  ) {
+    fail('bad_frame', 'timeout_ms must be an integer in 1..=300000 milliseconds')
+  }
   return deps.serialize(parsed.target.node, async () => {
     const resolved = resolveNode(deps, parsed.target.node)
     // A workspace root is a filesystem path, so the caller must hold a grant for
@@ -802,9 +840,15 @@ async function openWorkspace(
         {
           path: parsed.target.path,
           ...(args.name === undefined ? {} : { name: args.name }),
+          ...(args.direnv === undefined ? {} : { direnv: args.direnv }),
+          ...(args.timeout_ms === undefined ? {} : { timeout_ms: args.timeout_ms }),
         },
         exec,
         grantRoots,
+        undefined,
+        args.timeout_ms === undefined
+          ? WORKSPACE_OPEN_DEADLINE_MS
+          : Math.min(305_000, Math.max(WORKSPACE_OPEN_DEADLINE_MS, args.timeout_ms + 5_000)),
       ),
       parsed.target.node,
     )
@@ -939,6 +983,16 @@ export function createResTool(deps: ResToolDeps): ToolDefinition {
         description:
           'open only: the workspace name to register, if the node\'s derived name is not the one to use. Must be a resource name (lowercase letters, digits, ".", "_", "-").',
       },
+      direnv: {
+        type: 'boolean',
+        description:
+          'open only: whether to resolve direnv for this open. Omit for true; false registers the workspace with the base environment for repair.',
+      },
+      timeout_ms: {
+        type: 'integer',
+        description:
+          'open only: direnv budget in milliseconds, at most 300000 and no more than the node limit.',
+      },
     },
     output: {
       schema: { type: 'json' },
@@ -998,7 +1052,17 @@ export function createResTool(deps: ResToolDeps): ToolDefinition {
         return callMcpTool(deps, path, args.arguments, call, args)
       }
       if (typeof path !== 'string') fail('bad_frame', `${args.action} needs path`)
-      if (args.action === 'open') return openWorkspace(runtime, { path, name: args.name }, call)
+      if (args.action === 'open')
+        return openWorkspace(
+          runtime,
+          {
+            path,
+            name: args.name,
+            direnv: args.direnv,
+            timeout_ms: args.timeout_ms,
+          },
+          call,
+        )
       if (args.action === 'close' || args.action === 'reload') {
         return changeWorkspace(args.action, runtime, path, call)
       }

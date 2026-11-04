@@ -47,7 +47,7 @@ Result:
 }
 ```
 
-`list` is registry-only: it contacts no node and works with every node offline. `last_seen` is the last time a frame from that node arrived. Each row carries the node's `os` and its `shells` map, so `res list` is also how you choose a shell family before calling `shell` rather than after a `shell_unavailable`. Rows also carry `description_summary` and `description_resource`; the full description is a separate read, described below.
+`list` is registry-only: it contacts no node and works with every node offline. `last_seen` is the last time a frame from that node arrived. Each row carries the node's `os` and its `shells` map, so `res list` is also how you choose a shell family before calling `shell` rather than after a `shell_unavailable`. The map always describes all six protocol families (`bash`, `sh`, `zsh`, `fish`, `pwsh`, `cmd`) even when only some are available; the example above abbreviates it. Rows also carry `description_summary` and `description_resource`; the full description is a separate read, described below.
 
 ## status
 

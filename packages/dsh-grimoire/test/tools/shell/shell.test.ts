@@ -360,6 +360,27 @@ describe('remote shell failures', () => {
     expect(node.requests).toHaveLength(0)
   })
 
+  it('refuses a path-only grant the shell process capability', async () => {
+    const host = await startPlugin({
+      trusted: TRUSTED,
+      grants: { default: { nodes: [{ name: 'alpha', roots: ['/'] }] } },
+    })
+    hosts.push(host)
+    const agent = host.createAgent('agent-1')
+    const shell = host.tool(agent.id, 'shell')
+    if (shell === undefined) throw new Error('the agent scope has no shell tool')
+    const node = serveNode(host, (request) => ok(request, run()))
+    await node.welcome
+
+    await expect(
+      shell.execute({ ...BUILD, workdir: 'res://fs/alpha/abs/home/dev/proj' }, EXEC),
+    ).rejects.toMatchObject({
+      code: 'grant_denied',
+      data: { reason: 'process_not_granted', capability: 'shell' },
+    })
+    expect(node.requests).toHaveLength(0)
+  })
+
   it('refuses a node outside the agent grant before any request', async () => {
     const host = await startPlugin({
       trusted: TRUSTED,
@@ -468,7 +489,7 @@ describe('remote shell failures', () => {
     const answers: unknown[] = [
       // The answer must name a family the protocol knows, or it is not a run.
       run({ resolved_as: undefined }),
-      run({ resolved_as: 'zsh' }),
+      run({ resolved_as: 'nushell' }),
       run({ stdout_lost: 'no' }),
       run({ exit_code: null }),
       run({ signal: 'SIGTERM' }),

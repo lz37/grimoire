@@ -35,11 +35,14 @@ Result:
       "path": "/home/dev/web",
       "status": "stopped",
       "lsp": [],
-      "mcp": []
+      "mcp": [],
+      "environment": { "direnv": false, "status": "skipped" }
     }
   ]
 }
 ```
+
+`environment` is present when the node considered one. `status` is `resolved` when direnv exported an environment for this registration, or `skipped` when no resolution ran.
 
 `path` is the node's own spelling of the root. Always copy it back from here rather than reconstructing it. `list` asks the node, so an offline node is `node_offline`. No name globs: workspaces are enumerated, not matched.
 
@@ -66,11 +69,37 @@ Registers an absolute directory as a workspace. The address is the root itself, 
 { "action": "open", "path": "res://fs/alpha/abs/home/dev/web", "name": "web-app" }
 ```
 
+```json
+{
+  "action": "open",
+  "path": "res://fs/alpha/abs/home/dev/web",
+  "direnv": false,
+  "timeout_ms": 5000
+}
+```
+
 `name` is optional: without it the node derives one from the directory name. Supply it when two roots would collide or when you want a stable address.
 
-Opening reads the workspace's own `.lsp.json`/`.mcp.json`, and nothing more: the undotted `lsp.json` and `mcp.json` are never read, even when the dotted file is absent, so they cannot stand in for one. Opening starts no language server and no MCP server, so services are reported as `stopped`. A workspace with no configuration file therefore lists no language servers — there is no built-in table. A later successful matching `write`/`edit` or explicit `lsp diagnostics` call can lazily start language servers; see `res://docs/lsp`. MCP servers start only through an explicit `mcp.start`; see the MCP section below.
+`direnv` defaults to true. When the node enables direnv, `open` blocks until `direnv export json` finishes and injects the result into later shell/LSP/MCP children. Pass `direnv: false` to register the workspace in repair mode without resolving it. `timeout_ms` is the direnv budget; it is capped by the node's configured limit and never exceeds 300000.
 
-The result repeats the descriptor plus a `start_hint` reminding you of exactly that. Deadline is 60 seconds; `open` canonicalizes the root on the node.
+Opening reads the workspace's own hidden configuration: `.lsp.json`, `.mcp.json`, and optionally `.weaved.toml`. The undotted `lsp.json` and `mcp.json` are never read, even when the dotted file is absent, so they cannot stand in for one. `.weaved.toml` can only narrow the node's `[sandbox]` read/write/network ceiling and declare a shell and direnv; it cannot grant anything. A policy outside the ceiling fails `open` with `ws_config_denied`, registers nothing, and leaves no start hint. Opening starts no language server and no MCP server, so services are reported as `stopped`. A workspace with no configuration file therefore lists no language servers — there is no built-in table. A later successful matching `write`/`edit` or explicit `lsp diagnostics` call can lazily start language servers; see `res://docs/lsp`. MCP servers start only through an explicit `mcp.start`; see the MCP section below.
+
+```toml
+version = 1
+
+[sandbox]
+read = [".", "$HOME/.rustup", "$HOME/.cargo"]
+write = ["target", "$HOME/.cargo/registry"]
+network = false
+shell = "bash"
+
+[environment]
+direnv = true
+```
+
+Relative policy paths are relative to the workspace root. `$HOME` and `${HOME}` are expanded by the node; a missing variable is an error. Shell names refer to the node's `[shells]` table, never absolute executables. Omitting `shell` keeps the shell closed; `shell = true` asks for the node's platform default, while a list narrows the allowed families.
+
+The result repeats the descriptor plus a `start_hint` reminding you of exactly that. The transport deadline is 60 seconds normally, or the requested direnv budget plus 5 seconds when `timeout_ms` is larger; `open` canonicalizes the root on the node.
 
 ## status
 
@@ -153,6 +182,11 @@ Calls that change one node's workspace catalog (`open`, `close`, `reload`) are s
 | `ws_path_taken`                 | `open` on a root already registered under another name                          |
 | `path_invalid`                  | wrong address shape for the action, or a root that is not an absolute directory |
 | `path_denied`                   | the node refuses to canonicalize or read that root                              |
+| `ws_config_denied`              | `.weaved.toml` asks for paths, network, or a shell outside the node ceiling     |
+| `environment_unsupported`       | direnv is requested where the node cannot run it                                |
+| `environment_timeout`           | `direnv export json` exceeded the configured budget                             |
+| `environment_untrusted`         | the workspace `.envrc` has not been approved by a human                         |
+| `environment_invalid`           | direnv failed or returned malformed output                                      |
 | `node_unknown` / `node_offline` | see `res://docs/nodes`                                                          |
 
 ## Limits

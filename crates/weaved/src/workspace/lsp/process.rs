@@ -102,8 +102,20 @@ pub(crate) type ProcessPipes = (
 /// This must run inside the runtime that will drive the pipes: a child's ends are
 /// registered with that runtime's reactor, so a caller with no runtime could not
 /// poll them.
-pub(crate) fn start(command: &str, args: &[String], root: &Path) -> io::Result<ProcessPipes> {
-    let program = program(command, root);
+pub(crate) fn start(
+    command: &str,
+    args: &[String],
+    root: &Path,
+    sandbox: &crate::sandbox::Sandbox,
+) -> io::Result<ProcessPipes> {
+    let configured = program(command, root);
+    let env = sandbox.env.clone();
+    let (program, args) = sandbox
+        .command_with_env(&configured, args, root, &env)
+        .map_err(|error| {
+            io::Error::other(format!("cannot confine the server: {}", error.message))
+        })?;
+    let process_env = !sandbox.is_bwrap();
     let mut wrap = CommandWrap::with_new(&program, |spawned| {
         spawned
             .args(args)
@@ -111,6 +123,11 @@ pub(crate) fn start(command: &str, args: &[String], root: &Path) -> io::Result<P
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        if process_env {
+            for (key, value) in &env {
+                spawned.env(key, value);
+            }
+        }
     });
     configure_tree(&mut wrap);
     wrap.wrap(KillOnDrop);
@@ -191,8 +208,13 @@ mod tests {
             .build()
             .expect("a runtime to start and reap the child in");
         runtime.block_on(async {
-            let (process, _stdin, _stdout) =
-                start("sleep", &["30".to_string()], &dir).expect("start sleep");
+            let (process, _stdin, _stdout) = start(
+                "sleep",
+                &["30".to_string()],
+                &dir,
+                &crate::sandbox::Sandbox::none(),
+            )
+            .expect("start sleep");
             process.kill();
             let mut child = process.take().expect("the child is still owned here");
             // A group that already died reports an error from `start_kill`; asking

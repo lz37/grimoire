@@ -507,23 +507,43 @@ pub struct FsEditResult {
 }
 
 /// Which shell runs a command. The node must advertise it in `hello.shells`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum ShellKind {
     Bash,
+    Sh,
+    Zsh,
+    Fish,
     Pwsh,
+    Cmd,
 }
 
 impl ShellKind {
     /// Every shell, in emitted order.
-    pub const ALL: [Self; 2] = [Self::Bash, Self::Pwsh];
+    pub const ALL: [Self; 6] = [
+        Self::Bash,
+        Self::Sh,
+        Self::Zsh,
+        Self::Fish,
+        Self::Pwsh,
+        Self::Cmd,
+    ];
 
     /// The wire spelling, which is also the generated TypeScript literal.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Bash => "bash",
+            Self::Sh => "sh",
+            Self::Zsh => "zsh",
+            Self::Fish => "fish",
             Self::Pwsh => "pwsh",
+            Self::Cmd => "cmd",
         }
+    }
+
+    /// Parse a configured family name.
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|shell| shell.as_str() == name)
     }
 }
 
@@ -868,6 +888,38 @@ pub struct WorkspaceService {
     pub status: WorkspaceStatus,
 }
 
+/// Whether a workspace's execution environment was resolved or deliberately
+/// skipped for this registration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum EnvironmentStatus {
+    /// `direnv export json` succeeded and its environment is available to
+    /// child processes of this workspace.
+    Resolved,
+    /// No environment resolution ran: direnv is disabled, the workspace opted
+    /// out, or the open explicitly skipped it.
+    Skipped,
+}
+
+impl EnvironmentStatus {
+    pub const ALL: [Self; 2] = [Self::Resolved, Self::Skipped];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Resolved => "resolved",
+            Self::Skipped => "skipped",
+        }
+    }
+}
+
+/// The environment result carried by a workspace registration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WorkspaceEnvironment {
+    /// Whether direnv is active for this workspace.
+    pub direnv: bool,
+    pub status: EnvironmentStatus,
+}
+
 /// One workspace as the node reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct WorkspaceInfo {
@@ -880,6 +932,10 @@ pub struct WorkspaceInfo {
     pub lsp: Vec<WorkspaceService>,
     /// MCP servers configured for the workspace.
     pub mcp: Vec<WorkspaceService>,
+    /// Environment resolution for this registration, when one was considered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub environment: Option<WorkspaceEnvironment>,
 }
 
 /// `workspace.open` parameters. Reusing a registered name or canonical root is
@@ -892,6 +948,16 @@ pub struct WorkspaceOpenParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub name: Option<String>,
+    /// Whether to resolve direnv for this open. Absent means `true`; `false`
+    /// registers the workspace with the base environment, for repair.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub direnv: Option<bool>,
+    /// Requested direnv budget in milliseconds. The node caps it at its own
+    /// configured limit; it never exceeds 300000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub timeout_ms: Option<u64>,
 }
 
 /// Parameters of `workspace.close`, `workspace.reload` and
@@ -1570,6 +1636,8 @@ mod tests {
             to_json(WorkspaceOpenParams {
                 path: "/home/dev/proj".to_string(),
                 name: None,
+                direnv: None,
+                timeout_ms: None,
             }),
             json!({ "path": "/home/dev/proj" })
         );
@@ -1577,8 +1645,15 @@ mod tests {
             to_json(WorkspaceOpenParams {
                 path: "/home/dev/proj".to_string(),
                 name: Some("proj".to_string()),
+                direnv: Some(false),
+                timeout_ms: Some(5_000),
             }),
-            json!({ "path": "/home/dev/proj", "name": "proj" })
+            json!({
+                "path": "/home/dev/proj",
+                "name": "proj",
+                "direnv": false,
+                "timeout_ms": 5000
+            })
         );
         assert_eq!(
             to_json(WorkspaceNameParams {
@@ -1598,6 +1673,10 @@ mod tests {
                 server: "codegraph".to_string(),
                 status: WorkspaceStatus::Stopped,
             }],
+            environment: Some(WorkspaceEnvironment {
+                direnv: false,
+                status: EnvironmentStatus::Skipped,
+            }),
         };
         assert_eq!(
             to_json(info.clone()),
@@ -1607,6 +1686,7 @@ mod tests {
                 "status": "degraded",
                 "lsp": [{ "server": "rust-analyzer", "status": "running" }],
                 "mcp": [{ "server": "codegraph", "status": "stopped" }],
+                "environment": { "direnv": false, "status": "skipped" },
             })
         );
         assert_eq!(
@@ -1620,6 +1700,7 @@ mod tests {
                     "status": "degraded",
                     "lsp": [{ "server": "rust-analyzer", "status": "running" }],
                     "mcp": [{ "server": "codegraph", "status": "stopped" }],
+                    "environment": { "direnv": false, "status": "skipped" },
                 }],
             })
         );

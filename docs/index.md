@@ -12,7 +12,7 @@ Everything you address lives in the `res://` namespace. Remote execution never f
 | `res://docs/workspaces` | list, open, status, reload, and close workspaces                          |
 | `res://docs/files`      | read, write, edit files and read images; `res://fs` paths; line selectors |
 | `res://docs/lsp`        | language-server diagnostics and format-on-write                           |
-| `res://docs/shell`      | `shell` on a node, foreground or background, `bash` or `pwsh`             |
+| `res://docs/shell`      | `shell` on a node, foreground or background, one of six families          |
 | `res://docs/jobs`       | background job output, listing, and cancellation                          |
 | `res://docs/search`     | single-node `glob` and `grep`, and cross-node `res search`                |
 
@@ -56,7 +56,7 @@ The surface does not grow with the number of nodes or workspaces. Discover detai
 
 - **Node names** are lowercase letters, digits, `.`, `_`, `-`. They come from dsh configuration, not from the node's self-report.
 - **Workspace names** use the same alphabet. They are unique per node.
-- **No implicit target.** Remote filesystem calls — `read` on `res://fs` (including `read ...:img`), `write`, `edit`, `lsp`, `shell`, `glob`, and `grep` — take a full `res://fs/<node>/...` address. There is no default node and no fallback to this machine: an address that names no node is `node_unknown`, and a missing shell workdir is `target_required`. `shell` is one tool for every family: its optional `shell` argument selects `bash` or `pwsh`, omitting it lets the node pick from its OS (`windows` → `pwsh`, otherwise `bash`), and the result's `resolved_as` reports which one ran. Built-in `res://docs` reads, `res://node` metadata reads, and `res://node/<name>/description` reads are the separate node-free exceptions. Job ids carry the node alias as their `<alias>:<job-id>` prefix, so `job_output` and `job_kill` resolve their node from the id; `job_list` queries every online node and takes no target.
+- **No implicit target.** Remote filesystem calls — `read` on `res://fs` (including `read ...:img`), `write`, `edit`, `lsp`, `shell`, `glob`, and `grep` — take a full `res://fs/<node>/...` address. There is no default node and no fallback to this machine: an address that names no node is `node_unknown`, and a missing shell workdir is `target_required`. `shell` is one tool for every family: its optional `shell` argument selects `bash`, `sh`, `zsh`, `fish`, `pwsh`, or `cmd`; omitting it lets the node pick from its OS (`windows` → `pwsh`, otherwise `bash`), and the result's `resolved_as` reports which one ran. Built-in `res://docs` reads, `res://node` metadata reads, and `res://node/<name>/description` reads are the separate node-free exceptions. Job ids carry the node alias as their `<alias>:<job-id>` prefix, so `job_output` and `job_kill` resolve their node from the id; `job_list` queries every online node and takes no target.
 - **Offline nodes are discoverable.** `res list res://node` reports `offline` nodes too. Anything that has to execute fails with `node_offline`; registry reads such as `res://node/<name>/description` still answer.
 - **Errors are structured codes**, not prose. Remote RPC failures use wire codes; guarded filesystem operations can also surface native `FS_*` codes. See `res://docs/files` and the list at the end of `res://docs/nodes`.
 
@@ -68,15 +68,31 @@ The surface does not grow with the number of nodes or workspaces. Discover detai
 {
   "grants": {
     "default": {
-      "nodes": [{ "name": "workstation", "roots": ["/srv/project"] }]
+      "nodes": [
+        {
+          "name": "workstation",
+          "roots": ["/srv/project"],
+          "capabilities": ["shell", "lsp"]
+        }
+      ]
     }
   }
 }
 ```
 
-Each node entry is `{ "name": ..., "roots": [...] }`; roots are absolute paths in the node's own spelling, and an empty `roots` list allows node-level actions but no path. The plugin rejects a root that is relative or contains a `..` segment. Weaved canonicalizes each root and the target, refuses a target outside every root, and then applies the node's configured `deny_roots`; there is no separate per-path allowlist on the node. A path-bearing request that omits its roots is treated as an empty grant, not as the node's broader default. `res open` does not widen a grant.
+Each node entry is `{ "name": ..., "roots": [...], "capabilities": [...] }`; roots are absolute paths in the node's own spelling, and an empty `roots` list allows node-level actions but no path. The optional `capabilities` list is `shell`, `lsp`, and `mcp`; omitted means none. Path roots never imply a process capability: a grant that can read a project still cannot start a shell, language server, or MCP server unless that capability is named. The plugin rejects a root that is relative or contains a `..` segment. Weaved canonicalizes each root and the target, refuses a target outside every root, and then applies the node's configured `deny_roots`; there is no separate per-path allowlist on the node. A path-bearing request that omits its roots is treated as an empty grant, not as the node's broader default. `res open` does not widen a grant.
 
-Grants currently cover remote filesystem paths (`read`, `write`, `edit`, `glob`, `grep`, image reads), `shell` workdir and `lsp` file paths, node membership for jobs/MCP, and Arcanist workspace-root discovery. They do **not** sandbox a command once `shell` is allowed, and there is no separate process-start capability yet: a granted shell can still read outside its roots on that node. Treat this as a routing and mis-target guard, not a container boundary.
+Process starts are separately checked on both sides. A path-only grant can read/write files but `shell.run`, `shell.start`, `lsp.diagnostics`, `mcp.start`, `mcp.restart`, and `mcp.call` return `grant_denied` with `data.reason: "process_not_granted"`. A write carrying an LSP capability may start language servers; the same write without it still lands, but starts none.
+
+Grants cover remote filesystem paths (`read`, `write`, `edit`, `glob`, `grep`, image reads), `shell` workdir and `lsp` file paths, node membership for jobs/MCP, and Arcanist workspace-root discovery. They are a routing and mis-target boundary, not a container: once `shell` is allowed, the command's own absolute paths are bounded by the node's sandbox policy, not by `roots`.
+
+## Execution environment
+
+Node policy lives in `weaved.toml` under `[sandbox]`: `read`, `write`, `network`, `global_shell`, and optional static `[sandbox.workspaces."<root>"]` ceilings. A workspace may carry a hidden `.weaved.toml`; it can only narrow the node ceiling and cannot grant anything. `shell` is closed inside a workspace unless `.weaved.toml` declares `shell`; outside every workspace it requires `global_shell = true`. Opening a workspace whose policy asks for paths, network, or a family outside the node ceiling fails with `ws_config_denied` and registers nothing.
+
+On Linux, `backend = "bwrap"` confines shell/LSP/MCP children to the effective read roots, mounts write roots read-write, unshares the network when `network = false`, and hides direnv's approval/config directories. `backend = "none"` keeps the policy as declared intent without kernel enforcement. A requested backend that is unavailable or unimplemented on this build fails the process start instead of silently running unsandboxed.
+
+Direnv is opt-in per node with `[environment] direnv = true`. A workspace inherits it unless `.weaved.toml` sets `[environment] direnv = false`. `res open` resolves direnv before registering and injects the exported environment into later shell/LSP/MCP children; explicit MCP `env` wins. A slow, failed, unapproved, or malformed `.envrc` fails `open` with `environment_timeout`, `environment_untrusted`, or `environment_invalid`; it never reuses an older environment. `res open` accepts `direnv: false` for repair mode, and `timeout_ms` up to the node's configured limit (never above 300000). direnv runs in the trusted host environment, not inside the child sandbox. Agent `write`/`edit` cannot modify `~/.local/share/direnv/allow`, `~/.config/direnv/direnv.toml`, or their `XDG_*` equivalents.
 
 ## Result snapshots
 

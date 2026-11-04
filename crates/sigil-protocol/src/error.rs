@@ -17,6 +17,16 @@ pub enum ErrorCode {
     WsUnknown,
     WsNameTaken,
     WsPathTaken,
+    /// A workspace policy asks for access the node policy does not allow.
+    WsConfigDenied,
+    /// direnv is requested where the node cannot run it.
+    EnvironmentUnsupported,
+    /// `direnv export json` exceeded its budget.
+    EnvironmentTimeout,
+    /// The workspace's `.envrc` has not been approved by a human.
+    EnvironmentUntrusted,
+    /// direnv returned something this node cannot use as an environment.
+    EnvironmentInvalid,
     TargetRequired,
     ScopeInvalid,
     ScopeTooBroad,
@@ -60,7 +70,7 @@ pub const REASON_STALE_VERSION: &str = "stale_version";
 
 impl ErrorCode {
     /// Every code, in wire-registry order.
-    pub const ALL: [ErrorCode; 29] = [
+    pub const ALL: [ErrorCode; 34] = [
         ErrorCode::NodeUnknown,
         ErrorCode::NodeOffline,
         ErrorCode::NodeDegraded,
@@ -69,6 +79,11 @@ impl ErrorCode {
         ErrorCode::WsUnknown,
         ErrorCode::WsNameTaken,
         ErrorCode::WsPathTaken,
+        ErrorCode::WsConfigDenied,
+        ErrorCode::EnvironmentUnsupported,
+        ErrorCode::EnvironmentTimeout,
+        ErrorCode::EnvironmentUntrusted,
+        ErrorCode::EnvironmentInvalid,
         ErrorCode::TargetRequired,
         ErrorCode::ScopeInvalid,
         ErrorCode::ScopeTooBroad,
@@ -103,6 +118,11 @@ impl ErrorCode {
             ErrorCode::WsUnknown => "ws_unknown",
             ErrorCode::WsNameTaken => "ws_name_taken",
             ErrorCode::WsPathTaken => "ws_path_taken",
+            ErrorCode::WsConfigDenied => "ws_config_denied",
+            ErrorCode::EnvironmentUnsupported => "environment_unsupported",
+            ErrorCode::EnvironmentTimeout => "environment_timeout",
+            ErrorCode::EnvironmentUntrusted => "environment_untrusted",
+            ErrorCode::EnvironmentInvalid => "environment_invalid",
             ErrorCode::TargetRequired => "target_required",
             ErrorCode::ScopeInvalid => "scope_invalid",
             ErrorCode::ScopeTooBroad => "scope_too_broad",
@@ -194,7 +214,7 @@ mod tests {
         spellings.sort_unstable();
         spellings.dedup();
         assert_eq!(spellings.len(), ErrorCode::ALL.len());
-        assert_eq!(spellings.len(), 29);
+        assert_eq!(spellings.len(), 34);
     }
 
     #[test]

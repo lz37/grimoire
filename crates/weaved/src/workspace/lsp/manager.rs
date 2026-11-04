@@ -46,6 +46,7 @@ use crate::exec::{StreamTask, Terminal, cancelled, deadline_error, decode, encod
 use crate::fs::ensure_allowed;
 use crate::fs::mutate::Exclusive;
 use crate::fs::path::{self, DenyRoots};
+use crate::sandbox::WorkspaceAccess;
 use crate::workspace::Registry;
 
 use super::config::LspServer;
@@ -137,11 +138,13 @@ impl LspRuntime {
     /// nothing was queued — no entry handles the path, or no process could be started
     /// — and the caller then sends no receipt: the write itself already succeeded and
     /// must not fail because a language server did not.
+    #[allow(clippy::too_many_arguments)]
     pub fn synced(
         &self,
         workspace: &str,
         root: &Path,
         servers: &[LspServer],
+        access: &WorkspaceAccess,
         path: &Path,
         text: &str,
         _ordered: &Exclusive,
@@ -156,7 +159,7 @@ impl LspRuntime {
         let Ok(uri) = file_uri(path) else {
             return Vec::new();
         };
-        let service = self.workspace(workspace, root);
+        let service = self.workspace(workspace, root, access);
         let mut live = Vec::with_capacity(matching.len());
         for config in matching {
             // A server that cannot start queues nothing; the others still do.
@@ -196,11 +199,13 @@ impl LspRuntime {
     /// Nothing here can fail the mutation. The returned `text` is what the file
     /// should hold — the input unchanged when no server could format it — and the
     /// returned report is present only when a server actually performed a pass.
+    #[allow(clippy::too_many_arguments)]
     pub fn formatted(
         &self,
         workspace: &str,
         root: &Path,
         servers: &[LspServer],
+        access: &WorkspaceAccess,
         source: FormatSource<'_>,
         budget: Duration,
         _ordered: &Exclusive,
@@ -220,7 +225,7 @@ impl LspRuntime {
         let Ok(uri) = file_uri(path) else {
             return unchanged(text);
         };
-        let service = self.workspace(workspace, root);
+        let service = self.workspace(workspace, root, access);
         let options = super::format::options_for(root, path, text).to_json();
         let deadline = Instant::now() + budget;
         for config in matching {
@@ -314,11 +319,13 @@ impl LspRuntime {
     /// waits for the version a receipt named without queueing anything. Only two
     /// things fail the whole call: no server may serve the path (`lsp_unavailable`),
     /// and a version that was superseded or never queued (`gone`).
+    #[allow(clippy::too_many_arguments)]
     pub async fn diagnostics(
         &self,
         workspace: &str,
         root: &Path,
         servers: &[LspServer],
+        access: &WorkspaceAccess,
         path: &Path,
         version: Option<u64>,
         wait: Duration,
@@ -333,7 +340,7 @@ impl LspRuntime {
         }
         let uri = file_uri(path)?;
         let display = path::display(path);
-        let service = self.workspace(workspace, root);
+        let service = self.workspace(workspace, root, access);
 
         // Start what can start, and queue one version for all of them.
         let prepared = {
@@ -376,12 +383,12 @@ impl LspRuntime {
         })
     }
 
-    fn workspace(&self, name: &str, root: &Path) -> Arc<WorkspaceLsp> {
+    fn workspace(&self, name: &str, root: &Path, access: &WorkspaceAccess) -> Arc<WorkspaceLsp> {
         let mut services = self.lock();
         Arc::clone(
             services
                 .entry(name.to_string())
-                .or_insert_with(|| Arc::new(WorkspaceLsp::new(name, root))),
+                .or_insert_with(|| Arc::new(WorkspaceLsp::new(name, root, access.clone()))),
         )
     }
 
@@ -409,6 +416,7 @@ impl Drop for LspRuntime {
 struct WorkspaceLsp {
     name: String,
     root: PathBuf,
+    access: WorkspaceAccess,
     docs: Arc<Docs>,
     servers: Mutex<BTreeMap<String, Slot>>,
 }
@@ -436,10 +444,11 @@ struct Prepared {
 }
 
 impl WorkspaceLsp {
-    fn new(name: &str, root: &Path) -> Self {
+    fn new(name: &str, root: &Path, access: WorkspaceAccess) -> Self {
         Self {
             name: name.to_string(),
             root: root.to_path_buf(),
+            access,
             docs: Arc::new(Docs::new()),
             servers: Mutex::new(BTreeMap::new()),
         }
@@ -476,7 +485,13 @@ impl WorkspaceLsp {
         slot.server = None;
         // The actor carries the *server's* name, not the workspace's: publishes,
         // waiter failures and error bodies are all keyed by it.
-        match Server::spawn(&config.name, &self.root, config, Arc::clone(&self.docs)) {
+        match Server::spawn(
+            &config.name,
+            &self.root,
+            config,
+            Arc::clone(&self.docs),
+            &self.access,
+        ) {
             Ok(server) => {
                 slot.failure = None;
                 slot.server = Some(Arc::clone(&server));
@@ -710,6 +725,11 @@ async fn answer(
         Ok(params) => params,
         Err(error) => return Terminal::Err(error),
     };
+    if let Err(error) =
+        crate::exec::require_capability(&request, sigil_protocol::ProcessCapability::Lsp)
+    {
+        return Terminal::Err(error);
+    }
     // A request withdrawn before this task started must not start a server or
     // queue a document version: the loop that withdrew it already answered
     // `cancelled`, and a version queued for nobody would only age a receipt.
@@ -741,8 +761,17 @@ async fn query(
     let (workspace, path) = target(params, registry, deny)?;
     let root = registry.root(&workspace)?;
     let servers = configured(registry, &workspace, &path, params.server.as_deref())?;
+    let access = registry.access(&workspace)?;
     let answer = services
-        .diagnostics(&workspace, &root, &servers, &path, params.version, wait)
+        .diagnostics(
+            &workspace,
+            &root,
+            &servers,
+            &access,
+            &path,
+            params.version,
+            wait,
+        )
         .await?;
     Ok(LspDiagnosticsResult {
         workspace,
@@ -921,6 +950,10 @@ mod tests {
     const SERVER: &str = "rust-analyzer";
     const OTHER: &str = "eslint";
 
+    fn access() -> WorkspaceAccess {
+        WorkspaceAccess::unrestricted()
+    }
+
     /// One configured entry. Attached peers never run this program; the restart test
     /// does, and a path that cannot exist keeps that test the same on a machine
     /// where rust-analyzer is installed.
@@ -966,7 +999,7 @@ mod tests {
         config: &LspServer,
         hands: Hands,
     ) -> Arc<WorkspaceLsp> {
-        let service = services.workspace("proj", root);
+        let service = services.workspace("proj", root, &access());
         service
             .attach(config, hands.reader, hands.writer)
             .expect("attach the peer");
@@ -979,6 +1012,7 @@ mod tests {
             "proj",
             root,
             &[config()],
+            &access(),
             file,
             "fn main() {}\n",
             &crate::fs::mutate::exclusive(),
@@ -1052,6 +1086,7 @@ mod tests {
                 "proj",
                 &root,
                 &[config()],
+                &access(),
                 &file,
                 None,
                 Duration::from_millis(5_000),
@@ -1096,6 +1131,7 @@ mod tests {
                 "proj",
                 &root,
                 &[config()],
+                &access(),
                 &file,
                 Some(1),
                 Duration::from_millis(5_000),
@@ -1169,13 +1205,21 @@ mod tests {
         });
 
         let ordered = crate::fs::mutate::exclusive();
-        let receipts =
-            services.synced("proj", &root, &[config()], &file, "fn main(){}\n", &ordered);
+        let receipts = services.synced(
+            "proj",
+            &root,
+            &[config()],
+            &access(),
+            &file,
+            "fn main(){}\n",
+            &ordered,
+        );
         assert_eq!(receipts.len(), 1);
         let outcome = services.formatted(
             "proj",
             &root,
             &[config()],
+            &access(),
             FormatSource {
                 path: &file,
                 text: "fn main(){}\n",
@@ -1214,11 +1258,20 @@ mod tests {
         });
 
         let ordered = crate::fs::mutate::exclusive();
-        services.synced("proj", &root, &[config()], &file, "fn main(){}\n", &ordered);
+        services.synced(
+            "proj",
+            &root,
+            &[config()],
+            &access(),
+            &file,
+            "fn main(){}\n",
+            &ordered,
+        );
         let outcome = services.formatted(
             "proj",
             &root,
             &[config()],
+            &access(),
             FormatSource {
                 path: &file,
                 text: "fn main(){}\n",
@@ -1257,11 +1310,20 @@ mod tests {
         });
 
         let ordered = crate::fs::mutate::exclusive();
-        services.synced("proj", &root, &[config()], &file, "fn main(){}\n", &ordered);
+        services.synced(
+            "proj",
+            &root,
+            &[config()],
+            &access(),
+            &file,
+            "fn main(){}\n",
+            &ordered,
+        );
         let outcome = services.formatted(
             "proj",
             &root,
             &[config()],
+            &access(),
             FormatSource {
                 path: &file,
                 text: "fn main(){}\n",
@@ -1301,11 +1363,20 @@ mod tests {
         });
 
         let ordered = crate::fs::mutate::exclusive();
-        services.synced("proj", &root, &[config()], &file, "fn main(){}\n", &ordered);
+        services.synced(
+            "proj",
+            &root,
+            &[config()],
+            &access(),
+            &file,
+            "fn main(){}\n",
+            &ordered,
+        );
         let outcome = services.formatted(
             "proj",
             &root,
             &[config()],
+            &access(),
             FormatSource {
                 path: &file,
                 text: "fn main(){}\n",
@@ -1360,11 +1431,20 @@ mod tests {
 
         let ordered = crate::fs::mutate::exclusive();
         let servers = [config(), second_config];
-        services.synced("proj", &root, &servers, &file, "fn main(){}\n", &ordered);
+        services.synced(
+            "proj",
+            &root,
+            &servers,
+            &access(),
+            &file,
+            "fn main(){}\n",
+            &ordered,
+        );
         let outcome = services.formatted(
             "proj",
             &root,
             &servers,
+            &access(),
             FormatSource {
                 path: &file,
                 text: "fn main(){}\n",
@@ -1406,6 +1486,7 @@ mod tests {
                 "proj",
                 &root,
                 &[config()],
+                &access(),
                 &file,
                 Some(9),
                 Duration::from_millis(50),
@@ -1441,6 +1522,7 @@ mod tests {
                 "proj",
                 &root,
                 &[config()],
+                &access(),
                 &file,
                 Some(receipt.version),
                 Duration::from_millis(5_000),
@@ -1581,6 +1663,7 @@ mod tests {
                         "proj",
                         &root,
                         &[config()],
+                        &access(),
                         &file,
                         Some(2),
                         Duration::from_secs(10),
@@ -1652,6 +1735,7 @@ mod tests {
                 "proj",
                 &root,
                 &[config()],
+                &access(),
                 &file,
                 None,
                 Duration::from_millis(50),
@@ -1681,6 +1765,7 @@ mod tests {
                     "proj",
                     &root,
                     &[other.clone()],
+                    &access(),
                     &file,
                     "fn main() {}\n",
                     &crate::fs::mutate::exclusive(),
@@ -1697,6 +1782,7 @@ mod tests {
                 "proj",
                 &root,
                 &[other],
+                &access(),
                 &file,
                 None,
                 Duration::from_millis(50),
@@ -1710,7 +1796,7 @@ mod tests {
     fn one_workspace_keeps_one_service_and_versions_only_grow() {
         let (root, file) = project("lsp-version-order");
         let services = LspRuntime::new();
-        let service = services.workspace("proj", &root);
+        let service = services.workspace("proj", &root, &access());
         let uri = file_uri(&file).expect("uri");
         let display = path::display(&file);
         let mut last = 0;
@@ -1719,7 +1805,10 @@ mod tests {
             assert!(version > last, "versions never go backwards");
             last = version;
         }
-        assert!(Arc::ptr_eq(&service, &services.workspace("proj", &root)));
+        assert!(Arc::ptr_eq(
+            &service,
+            &services.workspace("proj", &root, &access())
+        ));
         assert_eq!(service.status(SERVER), WorkspaceStatus::Stopped);
     }
 
@@ -1735,6 +1824,7 @@ mod tests {
                     "proj",
                     &root,
                     &[config()],
+                    &access(),
                     &notes,
                     "text\n",
                     &crate::fs::mutate::exclusive(),
@@ -1797,8 +1887,15 @@ mod tests {
                         let text = format!("// writer {index}\n");
                         std::fs::write(&file, &text).expect("write");
                         let on_disk = std::fs::read_to_string(&file).expect("read");
-                        let receipts =
-                            services.synced("proj", &root, &[config()], &file, &on_disk, &ordered);
+                        let receipts = services.synced(
+                            "proj",
+                            &root,
+                            &[config()],
+                            &access(),
+                            &file,
+                            &on_disk,
+                            &ordered,
+                        );
                         drop(ordered);
                         (receipts[0].version, on_disk)
                     })
@@ -1843,7 +1940,7 @@ mod tests {
         let (hands, publishing) = Peer::pair();
         let (other_hands, silent) = Peer::pair();
         let services = LspRuntime::new();
-        let service = services.workspace("proj", &root);
+        let service = services.workspace("proj", &root, &access());
         service
             .attach(&typescript, hands.reader, hands.writer)
             .expect("attach typescript");
@@ -1855,6 +1952,7 @@ mod tests {
             "proj",
             &root,
             &[typescript.clone(), eslint.clone()],
+            &access(),
             &file,
             "fn main() {}\n",
             &crate::fs::mutate::exclusive(),
@@ -1901,6 +1999,7 @@ mod tests {
                 "proj",
                 &root,
                 &[typescript.clone(), eslint.clone()],
+                &access(),
                 &file,
                 Some(version),
                 Duration::from_millis(200),
@@ -1943,6 +2042,7 @@ mod tests {
                 agent: None,
                 session: None,
                 grant_roots: Some(vec![std::env::temp_dir().to_string_lossy().into_owned()]),
+                grant_capabilities: Some(sigil_protocol::ProcessCapability::ALL.to_vec()),
                 deadline_ms,
             },
             out,
@@ -1969,6 +2069,8 @@ mod tests {
                 &sigil_protocol::WorkspaceOpenParams {
                     path: path::display(&root),
                     name: Some("proj".to_string()),
+                    direnv: None,
+                    timeout_ms: None,
                 },
                 &DenyRoots::default(),
             )
@@ -1976,7 +2078,7 @@ mod tests {
         let services = Arc::new(LspRuntime::new());
         let (hands, peer) = Peer::pair();
         services
-            .workspace("proj", &root)
+            .workspace("proj", &root, &access())
             .attach(&config(), hands.reader, hands.writer)
             .expect("attach the peer");
         (root, services, Arc::new(registry), peer)
@@ -2124,7 +2226,7 @@ mod tests {
         assert_eq!(error.code, ErrorCode::Cancelled);
         // Nothing was read or queued for a request that never had a caller: no
         // document version, and so no waiter that could outlive it.
-        let service = services.workspace("proj", &root);
+        let service = services.workspace("proj", &root, &access());
         assert!(
             service.docs.current(&uri).is_none(),
             "a withdrawn request queues no document version"

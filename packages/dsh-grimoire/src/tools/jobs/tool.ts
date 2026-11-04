@@ -65,7 +65,14 @@ export const JOB_CALL_DEADLINE_MS = 15_000
 const JOB_STATUSES: readonly JobStatus[] = ['running', 'stopping', 'completed', 'killed', 'failed']
 
 /** The shells a job can be, and therefore the `kind` a snapshot carries. */
-const JOB_KINDS: Record<ShellKind, true> = { bash: true, pwsh: true }
+const JOB_KINDS: Record<ShellKind, true> = {
+  bash: true,
+  sh: true,
+  zsh: true,
+  fish: true,
+  pwsh: true,
+  cmd: true,
+}
 
 /** Whether a value names a shell a job can have. */
 function isShellKind(value: unknown): value is ShellKind {

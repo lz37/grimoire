@@ -12,10 +12,12 @@ import { keypair } from 'sigil/testing'
 import {
   asGrant,
   assertNodeGrant,
+  assertProcessGrant,
   grantForAgent,
   grantNodeFor,
   grantRootsFor,
   narrowGrant,
+  processCapabilitiesFor,
   type Grant,
   type GrantSubject,
   type GrantTable,
@@ -289,11 +291,46 @@ describe('narrowGrant', () => {
 })
 
 describe('plugin grant table', () => {
+  it('does not derive a process capability from path roots', () => {
+    const table: GrantTable = { default: { nodes: [{ name: 'alpha', roots: ['/'] }] } }
+    expect(processCapabilitiesFor(undefined, table, 'alpha')).toEqual([])
+    expect(() => assertProcessGrant(undefined, table, 'alpha', 'shell')).toThrowError(
+      expect.objectContaining({
+        code: 'grant_denied',
+        data: { node: 'alpha', reason: 'process_not_granted', capability: 'shell' },
+      }),
+    )
+  })
+
+  it('parses and intersects process capabilities without widening them', () => {
+    const parsed = asGrant({
+      nodes: [{ name: 'alpha', roots: ['/'], capabilities: ['shell', 'shell', 'mcp'] }],
+    })
+    expect(parsed).toEqual({
+      nodes: [{ name: 'alpha', roots: ['/'], capabilities: ['shell', 'mcp'] }],
+    })
+    const narrowed = narrowGrant(
+      { nodes: [{ name: 'alpha', roots: ['/'], capabilities: ['shell'] }] },
+      { nodes: [{ name: 'alpha', roots: ['/srv'], capabilities: ['shell', 'mcp'] }] },
+    )
+    expect(narrowed).toEqual({
+      nodes: [{ name: 'alpha', roots: ['/srv'], capabilities: ['shell'] }],
+    })
+  })
+
   it('gives every trusted node to the broad test default', async () => {
     const host = await startPlugin({ trusted: TRUSTED })
     hosts.push(host)
     const agent = host.createAgent('agent-1')
-    expect(grantForAgent(agent, host.grants)).toEqual(grant(['/']))
+    expect(grantForAgent(agent, host.grants)).toEqual({
+      nodes: [
+        {
+          name: 'alpha',
+          roots: ['/'],
+          capabilities: ['shell', 'lsp', 'mcp'],
+        },
+      ],
+    })
     expect(grantRootsFor(agent, host.grants, 'alpha')).toEqual(['/'])
   })
 

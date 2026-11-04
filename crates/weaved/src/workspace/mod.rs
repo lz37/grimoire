@@ -28,8 +28,10 @@
 //!   root and then resolved by the same `fs` code as an absolute one; symlinks
 //!   keep the semantics they already had, and `deny_roots` still applies.
 
+pub mod environment;
 pub mod lsp;
 pub mod mcp;
+pub mod policy;
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -45,6 +47,7 @@ use sigil_protocol::{
 
 use crate::fs::ensure_allowed;
 use crate::fs::path::{self, DenyRoots};
+use crate::sandbox::{NodePolicy, WorkspaceAccess};
 
 pub use self::lsp::{LspRuntime, LspServer};
 pub use self::mcp::{McpRuntime, McpServer, McpWorkspace};
@@ -79,6 +82,7 @@ pub struct Registration {
 pub struct Registry {
     workspaces: RwLock<BTreeMap<String, Workspace>>,
     next_registration: AtomicU64,
+    policy: std::sync::Arc<NodePolicy>,
 }
 
 /// One registered workspace. `path` is the canonical root used for uniqueness
@@ -93,6 +97,8 @@ struct Workspace {
     /// runs. Their wire status is `stopped` here: this registry starts nothing.
     lsp: Vec<LspServer>,
     mcp: Vec<McpServer>,
+    /// Effective policy after `.weaved.toml` narrowed the node ceiling.
+    access: WorkspaceAccess,
 }
 
 impl Workspace {
@@ -107,14 +113,29 @@ impl Workspace {
             status: WorkspaceStatus::Stopped,
             lsp: self.lsp.iter().map(LspServer::service).collect(),
             mcp: self.mcp.iter().map(McpServer::service).collect(),
+            environment: Some(sigil_protocol::WorkspaceEnvironment {
+                direnv: self.access.direnv,
+                status: self.access.environment,
+            }),
         }
     }
 }
 
 impl Registry {
-    /// An empty registry. Every process start begins with one.
+    /// An empty registry with the permissive in-process policy. Real nodes use
+    /// [`Registry::with_policy`].
+    #[cfg(test)]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An empty registry whose opens are checked against `policy`.
+    pub fn with_policy(policy: NodePolicy) -> Self {
+        Self {
+            workspaces: RwLock::new(BTreeMap::new()),
+            next_registration: AtomicU64::new(0),
+            policy: std::sync::Arc::new(policy),
+        }
     }
 
     /// Register `params.path` under `params.name` (or its basename).
@@ -124,10 +145,23 @@ impl Registry {
     /// already registered name or canonical root is refused rather than
     /// replaced: a silent re-point would make every other agent's cached name
     /// describe a different directory.
+    #[cfg(test)]
     pub fn open(
         &self,
         params: &WorkspaceOpenParams,
         deny: &DenyRoots,
+    ) -> Result<WorkspaceInfo, ProtocolError> {
+        self.open_with_deadline(params, deny, None)
+    }
+
+    /// Register with an optional caller deadline. The direnv budget is clamped
+    /// below it, so a blocking open cannot register after its caller has already
+    /// answered `timeout`.
+    pub fn open_with_deadline(
+        &self,
+        params: &WorkspaceOpenParams,
+        deny: &DenyRoots,
+        request_deadline: Option<std::time::Duration>,
     ) -> Result<WorkspaceInfo, ProtocolError> {
         let canonical = canonical_root(&params.path, deny)?;
         let display = path::display(&canonical);
@@ -144,6 +178,14 @@ impl Registry {
         conflict(&self.read(), &name, &canonical)?;
 
         let services = Services::discover(&canonical, deny)?;
+        let access = policy::load(
+            &canonical,
+            deny,
+            &self.policy,
+            params.direnv,
+            params.timeout_ms,
+            request_deadline,
+        )?;
 
         let mut guard = self.write();
         conflict(&guard, &name, &canonical)?;
@@ -153,6 +195,7 @@ impl Registry {
             registration: self.next_registration.fetch_add(1, Ordering::Relaxed),
             lsp: services.lsp,
             mcp: services.mcp,
+            access,
         };
         let info = workspace.info(&name);
         guard.insert(name, workspace);
@@ -181,10 +224,22 @@ impl Registry {
     /// a reload that fails leaves the previous service list exactly as it was and
     /// changes no identity. A reload that takes effect is a new registration: the
     /// processes started from the configuration it replaced are not this one's.
+    #[cfg(test)]
     pub fn reload(
         &self,
         params: &WorkspaceNameParams,
         deny: &DenyRoots,
+    ) -> Result<Registration, ProtocolError> {
+        self.reload_with_deadline(params, deny, None)
+    }
+
+    /// Re-read a workspace with an optional caller deadline, used by requests
+    /// whose direnv resolution can block.
+    pub fn reload_with_deadline(
+        &self,
+        params: &WorkspaceNameParams,
+        deny: &DenyRoots,
+        request_deadline: Option<std::time::Duration>,
     ) -> Result<Registration, ProtocolError> {
         let (root, registration) = {
             let guard = self.read();
@@ -196,6 +251,7 @@ impl Registry {
 
         ensure_allowed(&root, deny)?;
         let services = Services::discover(&root, deny)?;
+        let access = policy::load(&root, deny, &self.policy, None, None, request_deadline)?;
 
         let mut guard = self.write();
         let Some(workspace) = guard.get_mut(&params.name) else {
@@ -209,6 +265,7 @@ impl Registry {
         }
         workspace.lsp = services.lsp;
         workspace.mcp = services.mcp;
+        workspace.access = access;
         // A reload is a new generation: the processes started from the previous
         // configuration belong to an identity that no longer describes the
         // workspace, so a later stop of the old one cannot end the new one's.
@@ -269,7 +326,25 @@ impl Registry {
             registration: workspace.registration,
             root: workspace.path.clone(),
             servers: workspace.mcp.clone(),
+            access: workspace.access.clone(),
         })
+    }
+
+    /// The effective policy of one workspace.
+    pub fn access(&self, name: &str) -> Result<WorkspaceAccess, ProtocolError> {
+        let guard = self.read();
+        let workspace = guard.get(name).ok_or_else(|| unknown(name, &guard))?;
+        Ok(workspace.access.clone())
+    }
+
+    /// The deepest registered workspace containing `candidate`, with its policy.
+    pub fn access_for_path(&self, candidate: &Path) -> Option<(String, WorkspaceAccess)> {
+        let guard = self.read();
+        guard
+            .iter()
+            .filter(|(_, workspace)| path::contains(Path::new(&workspace.display), candidate))
+            .max_by_key(|(_, workspace)| workspace.path.components().count())
+            .map(|(name, workspace)| (name.clone(), workspace.access.clone()))
     }
 
     /// The identity of one workspace's current registration.
@@ -672,6 +747,8 @@ mod tests {
         WorkspaceOpenParams {
             path: path.to_string_lossy().into_owned(),
             name: None,
+            direnv: None,
+            timeout_ms: None,
         }
     }
 
@@ -679,6 +756,8 @@ mod tests {
         WorkspaceOpenParams {
             path: path.to_string_lossy().into_owned(),
             name: Some(name.to_string()),
+            direnv: None,
+            timeout_ms: None,
         }
     }
 
@@ -702,6 +781,113 @@ mod tests {
 
     fn names(infos: &[WorkspaceInfo]) -> Vec<&str> {
         infos.iter().map(|info| info.name.as_str()).collect()
+    }
+
+    fn policy(
+        read: Vec<String>,
+        write: Vec<String>,
+        workspaces: BTreeMap<String, crate::sandbox::WorkspaceCeiling>,
+        shells: &[sigil_protocol::ShellKind],
+    ) -> NodePolicy {
+        NodePolicy::new(
+            crate::sandbox::SandboxConfig {
+                backend: crate::sandbox::SandboxBackend::None,
+                network: true,
+                global_shell: false,
+                read,
+                write,
+                workspaces,
+            },
+            shells.iter().copied(),
+            sigil_protocol::ShellKind::Bash,
+        )
+    }
+
+    #[test]
+    fn a_workspace_policy_outside_the_node_ceiling_is_refused_atomically() {
+        let dir = project("ws-policy-denied", None, None);
+        std::fs::write(
+            dir.join(".weaved.toml"),
+            "version = 1\n[sandbox]\nread = [\"/\"]\n",
+        )
+        .expect("write policy");
+        let root = path::display(&std::fs::canonicalize(&dir).expect("canonical"));
+        let registry = Registry::with_policy(policy(
+            vec![root.clone()],
+            vec![root],
+            BTreeMap::new(),
+            &[sigil_protocol::ShellKind::Bash],
+        ));
+        let error = registry
+            .open(&open(&dir), &DenyRoots::default())
+            .expect_err("outside the ceiling");
+        assert_eq!(error.code, ErrorCode::WsConfigDenied);
+        assert!(registry.list().workspaces.is_empty());
+    }
+
+    #[test]
+    fn an_absent_workspace_policy_inherits_paths_but_not_a_shell() {
+        let dir = project("ws-policy-inherit", None, None);
+        let root = std::fs::canonicalize(&dir).expect("canonical");
+        let registry = Registry::with_policy(policy(
+            vec![path::display(&root)],
+            vec![path::display(&root)],
+            BTreeMap::new(),
+            &[sigil_protocol::ShellKind::Bash],
+        ));
+        let info = registry
+            .open(&open(&dir), &DenyRoots::default())
+            .expect("open");
+        let access = registry.access(&info.name).expect("access");
+        assert_eq!(access.read, vec![root]);
+        assert!(access.shells.is_empty());
+    }
+
+    #[test]
+    fn a_static_workspace_ceiling_replaces_the_top_level_for_that_root() {
+        let dir = project("ws-policy-static", None, None);
+        let root = std::fs::canonicalize(&dir).expect("canonical");
+        let display = path::display(&root);
+        let ceiling = crate::sandbox::WorkspaceCeiling {
+            read: Some(vec![display.clone()]),
+            write: Some(vec![display.clone()]),
+            network: None,
+            shell: None,
+        };
+        let registry = Registry::with_policy(policy(
+            Vec::new(),
+            Vec::new(),
+            BTreeMap::from([(display, ceiling)]),
+            &[sigil_protocol::ShellKind::Bash],
+        ));
+        let info = registry
+            .open(&open(&dir), &DenyRoots::default())
+            .expect("open");
+        let access = registry.access(&info.name).expect("access");
+        assert_eq!(access.read, vec![root.clone()]);
+        assert_eq!(access.write, vec![root]);
+    }
+
+    #[test]
+    fn a_workspace_shell_must_be_available_on_the_node() {
+        let dir = project("ws-policy-shell", None, None);
+        std::fs::write(
+            dir.join(".weaved.toml"),
+            "version = 1\n[sandbox]\nshell = \"pwsh\"\n",
+        )
+        .expect("write policy");
+        let root = path::display(&std::fs::canonicalize(&dir).expect("canonical"));
+        let registry = Registry::with_policy(policy(
+            vec![root.clone()],
+            vec![root],
+            BTreeMap::new(),
+            &[sigil_protocol::ShellKind::Bash],
+        ));
+        let error = registry
+            .open(&open(&dir), &DenyRoots::default())
+            .expect_err("unavailable shell");
+        assert_eq!(error.code, ErrorCode::ShellUnavailable);
+        assert!(registry.list().workspaces.is_empty());
     }
 
     #[test]
@@ -1147,6 +1333,8 @@ mod tests {
                 &WorkspaceOpenParams {
                     path: "relative/proj".to_string(),
                     name: None,
+                    direnv: None,
+                    timeout_ms: None,
                 },
                 &DenyRoots::default(),
             )

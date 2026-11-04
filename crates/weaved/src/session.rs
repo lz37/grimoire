@@ -218,6 +218,7 @@ mod tests {
             agent: Some("agent-7f3".to_string()),
             session: Some("sess-2a1".to_string()),
             grant_roots: None,
+            grant_capabilities: None,
             deadline_ms: 5_000,
         })
     }

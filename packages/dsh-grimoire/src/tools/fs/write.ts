@@ -42,7 +42,7 @@ import { FsVersion, type FsWriteIntent } from '@deepseek-ai/dsh-fs'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import { fail } from '#src/errors'
-import { grantRootsFor } from '#src/grant'
+import { processCapabilitiesFor, grantRootsFor } from '#src/grant'
 import { isSigilError, METHOD_FS_WRITE, type FsWriteParams, type Precondition } from 'sigil'
 import { writeFailure } from '#src/tools/fs/errors'
 import { parseFsPath } from '#src/tools/fs/path'
@@ -266,6 +266,7 @@ export function createWriteTool(deps: RemoteMutationDeps): ToolDefinition {
       // Authorization precedes the intent waterfall and the frame: an ungranted
       // Agent is refused here, with its structured `data` intact.
       const grantRoots = grantRootsFor(exec.agent, deps.grants, node.name)
+      const grantCapabilities = processCapabilitiesFor(exec.agent, deps.grants, node.name)
       const target = remoteTarget(node, parsed.target)
       const intent = await deps.ctx.waterfall('fs/write-intent', target, exec, () => undefined)
       const params: FsWriteParams = {
@@ -283,6 +284,7 @@ export function createWriteTool(deps: RemoteMutationDeps): ToolDefinition {
           deadlineMs: WRITE_DEADLINE_MS,
           signal: exec.signal,
           grantRoots,
+          grantCapabilities,
           ...(exec.agent === undefined ? {} : { agent: String(exec.agent.id) }),
         })
       } catch (error) {
@@ -325,6 +327,7 @@ export function createWriteTool(deps: RemoteMutationDeps): ToolDefinition {
         filePath: target.displayPath,
         ...(parsed.target.workspace === undefined ? {} : { workspace: parsed.target.workspace }),
         grantRoots,
+        grantCapabilities,
         requestPath: parsed.target.path,
         resultPath: outcome.path,
         ...(outcome.workspace === undefined ? {} : { associated: outcome.workspace }),

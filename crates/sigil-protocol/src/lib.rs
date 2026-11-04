@@ -42,8 +42,8 @@ pub use export::{DEFAULT_EXPORT_PATH, protocol_ts};
 pub use frame::{
     Auth, Cancel, Challenge, Event, FRAME_TYPE_AUTH, FRAME_TYPE_CANCEL, FRAME_TYPE_CHALLENGE,
     FRAME_TYPE_EVENT, FRAME_TYPE_HELLO, FRAME_TYPE_REQUEST, FRAME_TYPE_RESPONSE,
-    FRAME_TYPE_WELCOME, Heartbeat, Hello, MAX_DESCRIPTION_BYTES, REASON_METHOD_UNKNOWN, Request,
-    Response, ShellInfo, SigilToWeaved, WeavedToSigil, Welcome,
+    FRAME_TYPE_WELCOME, Heartbeat, Hello, MAX_DESCRIPTION_BYTES, ProcessCapability,
+    REASON_METHOD_UNKNOWN, Request, Response, ShellInfo, SigilToWeaved, WeavedToSigil, Welcome,
 };
 pub use keys::{
     ED25519_KEY_BYTES, ED25519_KEY_HEX_LEN, ED25519_PREFIX, KeyError, PrivateKey, PublicKey,
@@ -56,16 +56,16 @@ pub use node::{
 pub use nonce::{AuthSignature, Base64ValueError, NONCE_BYTES, Nonce, SIGNATURE_BYTES};
 pub use rpc::{
     DETAIL_EMPTY, DETAIL_IMAGE_TOO_LARGE, DETAIL_IMAGE_TYPE_MISMATCH, DETAIL_NOT_A_REGULAR_FILE,
-    DETAIL_NOT_AN_IMAGE, DETAIL_UNSUPPORTED_IMAGE_TYPE, EntryKind, FormatStatus, FsEditParams,
-    FsEditResult, FsImageParams, FsImageResult, FsReadLine, FsReadParams, FsReadResult,
-    FsStatParams, FsStatResult, FsWriteParams, FsWriteResult, IMAGE_CHUNK_BYTES, ImageMediaType,
-    JOB_OUTPUT_CACHE_BYTES, JOB_OUTPUT_DEFAULT_BYTES, JOB_OUTPUT_MAX_BYTES, JOB_OUTPUT_MAX_WAIT_MS,
-    JOB_OUTPUT_MIN_BYTES, JobChannel, JobChunk, JobGetParams, JobInfo, JobKillOutcome,
-    JobKillParams, JobKillResult, JobListResult, JobOutputParams, JobOutputResult, JobStatus,
-    LspDiagnosticsParams, LspDiagnosticsResult, LspFormat, LspServerDiagnostics, LspSync,
-    MAX_IMAGE_BYTES, MAX_RETAINED_JOBS, MAX_SEARCH_RESULTS, METHOD_FS_EDIT, METHOD_FS_IMAGE,
-    METHOD_FS_READ, METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_JOB_GET, METHOD_JOB_KILL,
-    METHOD_JOB_LIST, METHOD_JOB_OUTPUT, METHOD_LSP_DIAGNOSTICS, METHOD_MCP_CALL,
+    DETAIL_NOT_AN_IMAGE, DETAIL_UNSUPPORTED_IMAGE_TYPE, EntryKind, EnvironmentStatus, FormatStatus,
+    FsEditParams, FsEditResult, FsImageParams, FsImageResult, FsReadLine, FsReadParams,
+    FsReadResult, FsStatParams, FsStatResult, FsWriteParams, FsWriteResult, IMAGE_CHUNK_BYTES,
+    ImageMediaType, JOB_OUTPUT_CACHE_BYTES, JOB_OUTPUT_DEFAULT_BYTES, JOB_OUTPUT_MAX_BYTES,
+    JOB_OUTPUT_MAX_WAIT_MS, JOB_OUTPUT_MIN_BYTES, JobChannel, JobChunk, JobGetParams, JobInfo,
+    JobKillOutcome, JobKillParams, JobKillResult, JobListResult, JobOutputParams, JobOutputResult,
+    JobStatus, LspDiagnosticsParams, LspDiagnosticsResult, LspFormat, LspServerDiagnostics,
+    LspSync, MAX_IMAGE_BYTES, MAX_RETAINED_JOBS, MAX_SEARCH_RESULTS, METHOD_FS_EDIT,
+    METHOD_FS_IMAGE, METHOD_FS_READ, METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_JOB_GET,
+    METHOD_JOB_KILL, METHOD_JOB_LIST, METHOD_JOB_OUTPUT, METHOD_LSP_DIAGNOSTICS, METHOD_MCP_CALL,
     METHOD_MCP_DESCRIBE, METHOD_MCP_LIST, METHOD_MCP_RESTART, METHOD_MCP_START, METHOD_MCP_STOP,
     METHOD_NODE_PING, METHOD_SEARCH_GLOB, METHOD_SEARCH_GREP, METHOD_SHELL_RUN, METHOD_SHELL_START,
     METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, METHOD_WORKSPACE_RELOAD,
@@ -73,9 +73,9 @@ pub use rpc::{
     McpServerTools, McpServersParams, McpToolParams, Precondition, REASON_CURSOR_AHEAD,
     REASON_FILE_CHANGED, REASON_JOB_CAPACITY, REASON_JOB_UNKNOWN, ReadResolution, SearchGlobParams,
     SearchGlobResult, SearchGrepParams, SearchGrepResult, SearchLineMatch, SearchPathMatch,
-    ShellKind, ShellRunParams, ShellRunResult, ShellStartParams, ShellStartResult, WorkspaceInfo,
-    WorkspaceListResult, WorkspaceNameParams, WorkspaceOpenParams, WorkspaceService,
-    WorkspaceStatus, WriteOperation,
+    ShellKind, ShellRunParams, ShellRunResult, ShellStartParams, ShellStartResult,
+    WorkspaceEnvironment, WorkspaceInfo, WorkspaceListResult, WorkspaceNameParams,
+    WorkspaceOpenParams, WorkspaceService, WorkspaceStatus, WriteOperation,
 };
 pub use version::{
     CLOSE_BAD_FRAME, CLOSE_NAME_CONFLICT, CLOSE_OVERLOADED, CLOSE_REPLACED, CLOSE_SHUTDOWN,

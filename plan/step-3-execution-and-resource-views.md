@@ -46,10 +46,11 @@
 | 目标                                         | 当前代码                                                                                                                                                               |
 | -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | node `description`                           | 已实现；registry 文本与 `read res://node/<name>/description`                                                                                                           |
-| node `[sandbox]` / `machine` / `isolation`   | 无；只有 `deny_roots` 与 `[shells] bash/pwsh`                                                                                                                          |
-| workspace `.weaved.toml`                     | 无；只读 `.lsp.json` / `.mcp.json`                                                                                                                                     |
-| shell 默认 ws 级、`global_shell`、ws `shell` | 无；当前 `shell` 可直接用任意 `abs/` workdir                                                                                                                           |
-| direnv                                       | 无                                                                                                                                                                     |
+| node `[sandbox]` / `machine` / `isolation`   | 已实现节点配置；Linux bwrap 执行，macOS/Windows backend 为 fail-closed stub                                                                                            |
+| workspace `.weaved.toml`                     | 已实现：只读隐藏文件、相对路径/环境变量展开、节点 ceiling 检查、原子 open                                                                                              |
+| shell 默认 ws 级、`global_shell`、ws `shell` | 已实现；workspace 内默认无 shell，ws 外需 `global_shell`，家族选择覆盖六种协议 shell                                                                                   |
+| direnv                                       | 已实现 Linux：open 阻塞解析、超时/未信任/非法输出、环境注入、allow/config 保护；其它平台 fail closed                                                                   |
+| process grant                                | 已实现：`grant_capabilities` 独立于 roots；shell/LSP/MCP 起进程前复核                                                                                                  |
 | 隐藏配置文件唯一性                           | 已实现；可见 `lsp.json` / `mcp.json` 被忽略                                                                                                                            |
 | 统一 `:selector`                             | 已实现 `read` 的 fs/docs/node description/node meta/ws meta/result；含 `:raw`、单行、区间、`:A+count`、开区间、tail、逗号多区间与 `:img`；`skill`、MCP descriptor 未接 |
 | `read ...:img`                               | 已实现；`read_image` 宿主内置转 `excluded`，图片只经显式后缀读取、无嗅探                                                                                               |
