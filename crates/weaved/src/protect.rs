@@ -31,6 +31,13 @@
 //! * `--state-dir` and `WEAVED_STATE_DIR` decide where the private key lives. A
 //!   writable key is a replaceable identity, so [`set_state_dir`] records the
 //!   state directory too.
+//!
+//! One thing is settable, and only from node config: `[protect] enforce = false`
+//! turns the whole list off for the process. [`set_enforcement`] records that,
+//! and an unrecorded switch enforces, so a config that never heard of the table
+//! keeps the list on. The list itself is compiled in and does not change with
+//! the switch — [`is_protected`] and [`protected_paths`] keep answering what is
+//! protected; the switch decides whether the node acts on the answer.
 
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
@@ -75,6 +82,28 @@ static CONFIG_PATH: OnceLock<PathBuf> = OnceLock::new();
 /// `node_id`. An Agent that could write there could replace the node.
 static STATE_DIR: OnceLock<PathBuf> = OnceLock::new();
 
+/// Whether this node applies the list at all, recorded once at startup.
+///
+/// `[protect] enforce = false` in node config is the only writer. Nothing is
+/// recorded until [`set_enforcement`] runs, and an unrecorded switch enforces:
+/// `init`, every unit test that does not care, and a config that omits the table
+/// all keep the list on rather than silently off.
+static ENFORCE: OnceLock<bool> = OnceLock::new();
+
+/// Record whether this node enforces the protection list.
+///
+/// Same contract as [`set_config_path`]: called once before the first request is
+/// served, and the first call wins, so no request can turn enforcement on or off
+/// while the node is running. A process that never calls it enforces.
+pub fn set_enforcement(enforce: bool) {
+    let _ = ENFORCE.set(enforce);
+}
+
+/// Whether the node enforces the list. `true` until something records otherwise.
+pub fn enforced() -> bool {
+    ENFORCE.get().copied().unwrap_or(true)
+}
+
 /// Record the configuration path this process resolved.
 ///
 /// Called once, before the first request can be served; the first call wins and
@@ -112,6 +141,10 @@ fn recorded_state() -> Option<&'static Path> {
 }
 
 /// Whether `path` may not be written by an Agent.
+///
+/// This is the list's answer, not the node's: it stays `true` on a node that set
+/// `[protect] enforce = false`. [`enforced`] is what decides whether the answer
+/// is acted on, and [`ensure_mutable`] is where the two meet.
 pub fn is_protected(path: &Path) -> bool {
     is_protected_at(path, recorded_config(), recorded_state())
 }
@@ -167,8 +200,22 @@ const fn folds_ascii_case() -> bool {
 /// There is deliberately no `approved` argument: a human approval is a property
 /// of the request that asked, so the RPC caller that knows about approvals is
 /// the one that decides whether to call this at all.
+///
+/// The node's `[protect] enforce` switch is applied here, so every `fs.write`,
+/// `fs.edit` and `fs.delete` that asks this question gets the same answer: on a
+/// node that turned the list off, a protected target is an ordinary target and
+/// the call succeeds without a request.
 pub(crate) fn ensure_mutable(path: &Path) -> Result<(), ProtocolError> {
-    if !is_protected(path) {
+    refuse(path, is_protected(path), enforced())
+}
+
+/// The refusal itself, given both of its inputs: whether the target is protected
+/// and whether the node enforces the list.
+///
+/// Split from [`ensure_mutable`] so the two can be tested apart: the switch
+/// never changes what [`is_protected`] answers, only what is done about it.
+fn refuse(path: &Path, protected: bool, enforce: bool) -> Result<(), ProtocolError> {
+    if !enforce || !protected {
         return Ok(());
     }
     Err(
@@ -645,5 +692,85 @@ mod tests {
         }
         assert!(is_protected(&dir.join(".AGENTS/Skills/a/SKILL.md")));
         assert!(!is_protected(&dir.join("src/main.rs")));
+    }
+
+    #[test]
+    fn a_process_that_records_no_switch_enforces_the_list() {
+        // No test records a value, so this is the answer every fresh process
+        // gets before the config is read — and the answer a config that omits
+        // `[protect]` leaves in place. It is the only guard on the default.
+        assert!(enforced());
+        let dir = workspace("protect-switch-default");
+        assert_eq!(
+            refusal(&dir.join(".mcp.json")).reason(),
+            Some("protected_config")
+        );
+        assert_eq!(
+            refusal(&dir.join(".agents/skills/review/SKILL.md")).reason(),
+            Some("protected_config")
+        );
+    }
+
+    #[test]
+    fn the_switch_turns_the_refusal_off_for_every_protected_shape() {
+        let dir = workspace("protect-switch-refusal");
+        for path in [
+            dir.join(".weaved.toml"),
+            dir.join(".mcp.json"),
+            dir.join(".lsp.json"),
+            dir.join("nested/AGENTS.md"),
+            dir.join(".agents"),
+            dir.join("sub/.agents/skills/a/SKILL.md"),
+        ] {
+            assert_eq!(
+                refuse(&path, is_protected(&path), true)
+                    .unwrap_err()
+                    .reason(),
+                Some("protected_config"),
+                "{} must be refused while the list is enforced",
+                path::display(&path)
+            );
+            refuse(&path, is_protected(&path), false).unwrap_or_else(|_| {
+                panic!(
+                    "{} must be an ordinary target once enforcement is off",
+                    path::display(&path)
+                )
+            });
+        }
+    }
+
+    #[test]
+    fn the_switch_does_not_change_what_is_protected() {
+        // The list is compiled in and still answers `true`; only the action taken
+        // on that answer changes. This keeps `is_protected` and the sandbox
+        // overlay on one shared definition.
+        let dir = workspace("protect-switch-list");
+        let target = dir.join(".lsp.json");
+        assert!(has_protected_name(&target));
+        assert!(is_protected_at(&target, None, None));
+        refuse(&target, is_protected(&target), false).expect("off means writable");
+        assert!(has_protected_name(&target), "the list itself is unchanged");
+        assert!(!is_protected_at(&dir.join("src/main.rs"), None, None));
+    }
+
+    #[test]
+    fn the_state_directory_protection_follows_the_switch() {
+        let state = workspace("protect-switch-state");
+        let identity = state.join(crate::paths::IDENTITY_FILE_NAME);
+        std::fs::write(&identity, b"private key\n").expect("seed");
+        let protected = is_protected_at(&identity, None, Some(&state));
+        assert!(protected, "the state directory is on the list");
+
+        assert_eq!(
+            refuse(&identity, protected, true).unwrap_err().reason(),
+            Some("protected_config")
+        );
+        refuse(&identity, protected, false).expect("off covers the state directory too");
+        // The neighbour rule proves the switch is not simply "everything is
+        // mutable": the same call still refuses while enforcement is on.
+        let ordinary = state.join("runtime/jobs.db");
+        assert!(!is_protected_at(&ordinary, None, None));
+        refuse(&ordinary, is_protected_at(&ordinary, None, None), true)
+            .expect("an ordinary path never needed the switch");
     }
 }

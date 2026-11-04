@@ -162,6 +162,11 @@ fn run_command(options: &cli::RunOptions) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // The protection list is on unless this node's own config turned it off, and
+    // the switch has to be recorded before the first request can consult it. A
+    // workspace file cannot reach it: `.weaved.toml` has no such table, so only
+    // the file this process loaded decides.
+    protect::set_enforcement(config.protect.enforce);
     // The identity is loaded before the backend is built: a node that cannot
     // sign has nothing to advertise, and a legacy key pair is moved into the
     // state directory before the first connection.
@@ -243,6 +248,7 @@ mod tests {
             deny_roots: Vec::new(),
             shells: crate::config::ShellConfig::default(),
             mcp: crate::config::McpConfig::default(),
+            protect: crate::config::ProtectConfig::default(),
         }
     }
 

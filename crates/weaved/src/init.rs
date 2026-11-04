@@ -81,6 +81,7 @@ pub fn init(options: &InitOptions) -> Result<InitReport, InitError> {
         deny_roots: Vec::new(),
         shells: crate::config::ShellConfig::default(),
         mcp: crate::config::McpConfig::default(),
+        protect: crate::config::ProtectConfig::default(),
     };
     let skeleton = skeleton(&config, &state_dir)?;
 

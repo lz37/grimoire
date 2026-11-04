@@ -295,6 +295,24 @@ impl Sandbox {
         args: &[String],
         root: &Path,
     ) -> Result<(PathBuf, Vec<String>), ProtocolError> {
+        self.command_when(program, args, root, crate::protect::enforced())
+    }
+
+    /// [`Sandbox::command`] under an explicit protection switch.
+    ///
+    /// The switch is the node's own `[protect] enforce`: with it off the child
+    /// sees the read and write roots exactly as declared, and none of the mounts
+    /// that exist only to enforce the protection list — the policy overlay, the
+    /// read-only overlays, the `/dev/null` placeholders and the direnv/config
+    /// `tmpfs` — are emitted. Taking it as an argument keeps both branches
+    /// reachable in one test process, where the recorded switch cannot move.
+    fn command_when(
+        &self,
+        program: &Path,
+        args: &[String],
+        root: &Path,
+        enforce: bool,
+    ) -> Result<(PathBuf, Vec<String>), ProtocolError> {
         match self.backend {
             SandboxBackend::None => Ok((program.to_path_buf(), args.to_vec())),
             SandboxBackend::Bwrap => {
@@ -337,9 +355,6 @@ impl Sandbox {
                     ));
                 }
                 let mut out = Vec::new();
-                // Resolved once: the same list drives the read-only overlays and
-                // the empty tmpfs mounts below.
-                let protected = crate::protect::protected_paths();
                 out.push("--die-with-parent".to_string());
                 if !self.network {
                     out.push("--unshare-net".to_string());
@@ -358,25 +373,35 @@ impl Sandbox {
                     out.push(display(path));
                     out.push(display(path));
                 }
-                for ancestor in root.ancestors() {
-                    let policy = ancestor.join(".weaved.toml");
-                    let writable = self.write.iter().any(|path| policy.starts_with(path));
-                    if writable {
-                        out.push("--ro-bind".to_string());
-                        if policy.exists() {
+                // Everything below exists only to enforce the protection list, so
+                // a node with `[protect] enforce = false` emits none of it: the
+                // workspace policy is left as the writable root made it, no
+                // protected entry is overlaid, no `/dev/null` placeholder blocks a
+                // name, and the direnv/config directories are not emptied.
+                if enforce {
+                    // Resolved once: the same list drives the read-only overlays
+                    // and the empty tmpfs mounts.
+                    let protected = crate::protect::protected_paths();
+                    for ancestor in root.ancestors() {
+                        let policy = ancestor.join(".weaved.toml");
+                        let writable = self.write.iter().any(|path| policy.starts_with(path));
+                        if writable {
+                            out.push("--ro-bind".to_string());
+                            if policy.exists() {
+                                out.push(display(&policy));
+                            } else {
+                                out.push("/dev/null".to_string());
+                            }
                             out.push(display(&policy));
-                        } else {
-                            out.push("/dev/null".to_string());
                         }
-                        out.push(display(&policy));
                     }
-                }
-                for path in &self.write {
-                    push_protected_mounts(&mut out, path, &protected);
-                }
-                for path in &protected {
-                    out.push("--tmpfs".to_string());
-                    out.push(display(path));
+                    for path in &self.write {
+                        push_protected_mounts(&mut out, path, &protected);
+                    }
+                    for path in &protected {
+                        out.push("--tmpfs".to_string());
+                        out.push(display(path));
+                    }
                 }
                 if self
                     .read
@@ -1154,6 +1179,81 @@ mod tests {
             "/dev/null",
             &display(&dir.join(".lsp.json"))
         ));
+    }
+
+    /// A writable root holding one entry of every protected shape: an existing
+    /// protected file, an `.agents` tree, and the root-level names that do not
+    /// exist yet.
+    fn protected_tree(label: &str) -> PathBuf {
+        let dir = canonical_dir(label);
+        std::fs::write(dir.join(".mcp.json"), "{}\n").unwrap();
+        std::fs::write(dir.join("AGENTS.md"), "# rules\n").unwrap();
+        std::fs::create_dir_all(dir.join(".agents/skills/review")).unwrap();
+        dir
+    }
+
+    fn sandbox_over(dir: &Path) -> Sandbox {
+        Sandbox {
+            backend: SandboxBackend::Bwrap,
+            network: true,
+            read: Vec::new(),
+            write: vec![dir.to_path_buf()],
+            env: BTreeMap::new(),
+            bwrap: Some(PathBuf::from("/fake/bwrap")),
+        }
+    }
+
+    #[test]
+    fn an_unenforced_sandbox_emits_no_protection_mounts() {
+        let dir = protected_tree("sandbox-unenforced");
+        let sandbox = sandbox_over(&dir);
+        let (_, args) = sandbox
+            .command_when(Path::new("/bin/true"), &[], &dir, false)
+            .expect("argv");
+
+        // Nothing that exists only to enforce the list: no read-only overlay, no
+        // `/dev/null` placeholder, no tmpfs of a protected directory.
+        for flag in ["--ro-bind", "--tmpfs", "/dev/null"] {
+            assert!(
+                !args.iter().any(|argument| argument.as_str() == flag),
+                "{flag} must not appear when enforcement is off: {args:?}"
+            );
+        }
+        // The ordinary mounts and the namespace setup are untouched.
+        assert!(
+            args.windows(3).any(|window| window[0] == "--bind-try"
+                && window[1] == display(&dir)
+                && window[2] == display(&dir)),
+            "{args:?}"
+        );
+        assert!(args.windows(2).any(|window| window[0] == "--proc"));
+        assert!(args.windows(2).any(|window| window[0] == "--dev"));
+        assert!(args.iter().any(|argument| argument == "--die-with-parent"));
+    }
+
+    #[test]
+    fn the_plain_command_uses_the_recorded_switch() {
+        let dir = protected_tree("sandbox-enforce-recorded");
+        let sandbox = sandbox_over(&dir);
+        let (_, default_args) = sandbox
+            .command(Path::new("/bin/true"), &[], &dir)
+            .expect("argv");
+        let (_, enforced_args) = sandbox
+            .command_when(Path::new("/bin/true"), &[], &dir, true)
+            .expect("argv");
+        // Nothing recorded a switch in this process, so the default must be the
+        // enforcing branch: this is the same equality a fresh start gets.
+        assert_eq!(default_args, enforced_args);
+        let mcp = dir.join(".mcp.json");
+        assert!(bound(&default_args, &display(&mcp), &display(&mcp)));
+
+        // With the switch off the same tree loses exactly those mounts, so the
+        // switch — not the tree — decides.
+        let (_, off_args) = sandbox
+            .command_when(Path::new("/bin/true"), &[], &dir, false)
+            .expect("argv");
+        assert_ne!(default_args, off_args);
+        assert!(!bound(&off_args, &display(&mcp), &display(&mcp)));
     }
 
     #[test]

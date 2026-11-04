@@ -114,11 +114,11 @@ The registry is also a readable resource, so `read` can return the same records 
 
 A node has two filesystem roots, and weaved writes only one of them:
 
-| content                                                                                                 | location                                                                               | writer                           |
-| ------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- | -------------------------------- |
-| config: `name`, `sigil`, `description`, `deny_roots`, `[sandbox]`, `[shells]`, `[environment]`, `[mcp]` | `weaved.toml`; `--config` > `WEAVED_CONFIG` > the platform default                     | operator                         |
-| identity: `node_id` and the Ed25519 key pair, 0600 on Unix                                              | `<state-dir>/identity.toml`; `--state-dir` > `WEAVED_STATE_DIR` > the platform default | `weaved init` or the first start |
-| runtime state                                                                                           | `<state-dir>/`                                                                         | weaved                           |
+| content                                                                                                              | location                                                                               | writer                           |
+| -------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- | -------------------------------- |
+| config: `name`, `sigil`, `description`, `deny_roots`, `[sandbox]`, `[shells]`, `[environment]`, `[mcp]`, `[protect]` | `weaved.toml`; `--config` > `WEAVED_CONFIG` > the platform default                     | operator                         |
+| identity: `node_id` and the Ed25519 key pair, 0600 on Unix                                                           | `<state-dir>/identity.toml`; `--state-dir` > `WEAVED_STATE_DIR` > the platform default | `weaved init` or the first start |
+| runtime state                                                                                                        | `<state-dir>/`                                                                         | weaved                           |
 
 Platform defaults: config is `/etc/weaved/config.toml` for root on Unix and `$XDG_CONFIG_HOME/weaved/config.toml` or `~/.config/weaved/config.toml` otherwise; state is `$XDG_STATE_HOME/weaved` or `~/.local/state/weaved`. On Windows both are per account — `%APPDATA%\weaved\config.toml` (`%PROGRAMDATA%` for a service) and `%LOCALAPPDATA%\weaved`.
 

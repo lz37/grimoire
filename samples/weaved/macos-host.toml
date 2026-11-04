@@ -24,6 +24,13 @@ machine = "{{ machine }}"
 isolation = "none"
 deny_roots = []
 
+# The built-in protection list (configuration that grants or approves
+# execution) is enforced by default. This is the dangerous switch that turns it
+# off for the whole node: protected writes then become ordinary writes, and a
+# sandboxed child sees its read and write roots exactly as declared.
+# [protect]
+# enforce = false
+
 [sandbox]
 backend = "seatbelt"
 network = false

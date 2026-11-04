@@ -1034,11 +1034,11 @@ event  { "type": "event", "id": "01JB...", "stream": "image",
 
 配置是可被只读挂载的**声明**；身份与运行期状态是 weaved 自己写的东西。两者分开，容器部署才成立（ConfigMap 只读，Secret 不可写）。
 
-| 内容                                                                                     | 位置                                   | 谁写                     |
-| ---------------------------------------------------------------------------------------- | -------------------------------------- | ------------------------ |
-| 配置（`name`、`sigil`、`deny_roots`、`[sandbox]`、`[shells]`、`[environment]`、`[mcp]`） | `weaved.toml`，按 §9.1 解析            | operator                 |
-| 身份（`node_id`、公私钥）                                                                | `<state-dir>/identity.toml`，权限 0600 | `weaved init` / 首次运行 |
-| 运行期状态                                                                               | `<state-dir>/`                         | weaved                   |
+| 内容                                                                                                  | 位置                                   | 谁写                     |
+| ----------------------------------------------------------------------------------------------------- | -------------------------------------- | ------------------------ |
+| 配置（`name`、`sigil`、`deny_roots`、`[sandbox]`、`[shells]`、`[environment]`、`[mcp]`、`[protect]`） | `weaved.toml`，按 §9.1 解析            | operator                 |
+| 身份（`node_id`、公私钥）                                                                             | `<state-dir>/identity.toml`，权限 0600 | `weaved init` / 首次运行 |
+| 运行期状态                                                                                            | `<state-dir>/`                         | weaved                   |
 
 `<state-dir>` 解析：`--state-dir` > `WEAVED_STATE_DIR` > 平台默认（Linux/macOS `$XDG_STATE_HOME/weaved` 或 `~/.local/state/weaved`；Windows `%LOCALAPPDATA%\weaved`）。容器推荐显式挂载 volume/PVC；`emptyDir` 每次重启换身份，必须由部署者显式接受。
 
@@ -1046,7 +1046,7 @@ event  { "type": "event", "id": "01JB...", "stream": "image",
 
 - 配置只读也必须能启动；配置里不再写私钥。
 - 旧配置里的 `private_key` / `node_id` 作为兼容输入读取，首次启动迁移到 state dir 并输出一次性告警；不静默复制、不覆盖已有 identity。
-- 保护面（第三步 §2）必须同时覆盖 `<state-dir>`：私钥可写等于身份可换。
+- 保护面（第三步 §2）必须同时覆盖 `<state-dir>`：私钥可写等于身份可换。该保护与清单其余各项同属一个开关：节点配置 `[protect] enforce = false` 一并关掉它（第二步 §4.7）。
 - `weaved init` 只写 state dir，不写 `weaved.toml`；在不可写的配置路径上必须报错，而不是部分成功。
 
 ### 9.2 init
@@ -1170,7 +1170,8 @@ v0 的安全边界只做“机器身份”，不做人类在场验证。
 - 承诺绑定：`write`/`edit` 在申请前用 `fs.stat` 取得版本（不存在则 `absent`），作为前置条件随批准调用发送，root 与队列两条路径都绑定；`delete` 以已批准规划摘要作为 `expected`。绑定失败返回 `upstream_error`，不询问、不排队。
 - 预览按操作分型（write 内容摘要 + sha、edit 逐对 old/new、delete 成员集合）并渲染进 seam 的 `displayReason`（每条模型文本 800 字符、20 个成员、总计 4000 字符，可截断）；审计理由只含系统语句与 canonical 目标，不含内容。
 - shell：失败且输出命中保护名或 `Read-only file system` 时追加 `protected_write_hint` 与一行固定提示，退出码、信号、输出不变。
-- 未实现/不主张：`protect` 危险开关、独立 `config.apply` 入口、`backend = "none"` 下的 shell 写入、任意深度新建 `AGENTS.md`、结果审计落盘、真实 dsh E2E（本轮只有单测与集成门禁；pinned dsh `0.2.1-rc.2` 的开发依赖不含 approval 服务，运行时是否提供取决于部署）。
+- 危险开关：节点 `weaved.toml` 的 `[protect] enforce`（默认 `true`；缺表或缺字段即开启，非布尔值或未知键是配置错误，只有节点配置能写）。开关在读取配置后、开始服务前记录一次，关闭后清单本身不变（`is_protected` 仍为真），但 `ensure_mutable` 对任何目标返回成功、bwrap 不再产出保护面只读覆盖/`/dev/null` 占位/direnv 与节点配置目录的 `tmpfs`，因此保护目标上的 `write`/`edit`/`delete` 是普通写入：没有拒绝，也就没有 `reason`、预览与审批请求。`<state-dir>` 保护随之一起关闭。插件侧不改：`protected_write_hint` 仍是对失败命令输出的文本匹配，不由该开关决定。
+- 未实现/不主张：独立 `config.apply` 入口、`backend = "none"` 下的 shell 写入、任意深度新建 `AGENTS.md`、结果审计落盘、真实 dsh E2E（本轮只有单测与集成门禁；pinned dsh `0.2.1-rc.2` 的开发依赖不含 approval 服务，运行时是否提供取决于部署）。
 - 门禁：Rust 661 项（protocol 106 + weaved 555，含生成物 drift 测试）、Node 698 项（SDK 134 + 插件 564）；`cargo fmt`、严格 clippy、`pnpm check` 全部通过。
 
 ### 当前实现：执行环境、sandbox、进程 grant 与 direnv（2026-11-04）

@@ -8,6 +8,9 @@
 //! description = "Windows build box"              # optional, at most 4096 bytes
 //! deny_roots = ["/srv/private"]                  # optional, refused as an entry point
 //!
+//! [protect]                                      # optional; enforcement is on
+//! enforce = false                                # the dangerous switch
+//!
 //! [shells]                                       # optional, platform defaults
 //! bash = "/bin/bash"
 //! pwsh = "/opt/microsoft/powershell/7/pwsh"
@@ -81,6 +84,11 @@ pub struct Config {
     /// it. Omitted means `idle_ms = 0`, which never reclaims anything.
     #[serde(default, skip_serializing_if = "McpConfig::is_empty")]
     pub mcp: McpConfig,
+    /// `[protect]`: whether this node enforces the built-in protection list.
+    /// Omitted means it does. Only this file can say otherwise; a workspace
+    /// carries no such switch.
+    #[serde(default, skip_serializing_if = "ProtectConfig::is_empty")]
+    pub protect: ProtectConfig,
 }
 
 /// Lifecycle policy for the MCP servers workspaces start.
@@ -114,6 +122,53 @@ impl McpConfig {
 
 fn is_disabled(idle_ms: &u64) -> bool {
     *idle_ms == 0
+}
+
+/// Whether this node enforces the built-in protection list.
+///
+/// ```toml
+/// [protect]
+/// enforce = false    # the dangerous switch; omitting the table enforces
+/// ```
+///
+/// The list itself is compiled in and cannot be extended or trimmed from a
+/// workspace: `.weaved.toml` has no such table, so a workspace file can never
+/// reach this switch. Turning enforcement off is a node-level decision that
+/// covers every place the list is applied — the `fs.*` refusal, the read-only
+/// overlay and empty mounts a sandboxed child sees, and the state-directory
+/// protection — because half an enforcement is not a policy anyone can reason
+/// about. With the switch off a protected write is an ordinary write: no
+/// refusal, hence no request and no `reason`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProtectConfig {
+    /// `true` (the default) refuses protected writes; `false` is the switch that
+    /// turns the whole list off for this node.
+    #[serde(default = "enforced_by_default", skip_serializing_if = "is_enforced")]
+    pub enforce: bool,
+}
+
+impl Default for ProtectConfig {
+    fn default() -> Self {
+        Self { enforce: true }
+    }
+}
+
+impl ProtectConfig {
+    /// True when nothing is configured, so the table can be left out of the file.
+    pub fn is_empty(&self) -> bool {
+        self.enforce
+    }
+}
+
+/// An absent `enforce` means the list is on: a file that never heard of this
+/// switch must not read as "protection disabled".
+const fn enforced_by_default() -> bool {
+    true
+}
+
+fn is_enforced(value: &bool) -> bool {
+    *value
 }
 
 /// The identity fields a config may still carry from before the state-directory
@@ -409,6 +464,7 @@ mod tests {
             deny_roots: Vec::new(),
             shells: ShellConfig::default(),
             mcp: McpConfig::default(),
+            protect: ProtectConfig::default(),
         }
     }
 
@@ -558,6 +614,62 @@ mod tests {
             error.to_string(),
             "invalid mcp.idle_ms 86400001: expected 0 (off) or 1..=86400000 milliseconds"
         );
+    }
+
+    #[test]
+    fn the_protection_switch_defaults_on_and_is_omitted_when_on() {
+        let mut config = sample();
+        assert!(
+            config.protect.enforce,
+            "protection is on unless a node says otherwise"
+        );
+        assert!(
+            !config.to_toml().expect("encodes").contains("[protect]"),
+            "the default must not appear in the file"
+        );
+
+        // A config written before the switch existed, and one that spells the
+        // default out, both keep the list on.
+        for text in [
+            "name = \"win-box\"\nsigil = \"wss://dsh.example.com/sigil\"\n",
+            "name = \"win-box\"\nsigil = \"wss://dsh.example.com/sigil\"\n[protect]\nenforce = true\n",
+        ] {
+            let loaded = toml::from_str::<Config>(text).expect("decodes");
+            assert!(loaded.protect.enforce);
+            assert_eq!(loaded.protect, ProtectConfig::default());
+            assert!(loaded.protect.is_empty());
+        }
+
+        config.protect = ProtectConfig { enforce: false };
+        assert!(!config.protect.is_empty());
+        let text = config.to_toml().expect("encodes");
+        assert!(text.contains("[protect]"), "{text}");
+        assert!(text.contains("enforce = false"), "{text}");
+        assert_eq!(toml::from_str::<Config>(&text).expect("decodes"), config);
+    }
+
+    #[test]
+    fn a_malformed_protection_switch_is_a_config_error() {
+        let header = "name = \"win-box\"\nsigil = \"wss://dsh.example.com/sigil\"\n";
+        for section in [
+            "[protect]\nenforce = \"no\"\n",
+            "[protect]\nenforce = 1\n",
+            // The switch is a boolean, never a list of extra protected paths.
+            "[protect]\nadd = [\"/srv\"]\n",
+        ] {
+            let path = write_sample(&format!("{header}{section}"));
+            let error = Config::load(&path).expect_err("must not load");
+            assert!(matches!(error, ConfigError::Parse { .. }), "{error}");
+        }
+
+        // The failure has to describe the value, not just "invalid config": the
+        // switch is a boolean and the message says so.
+        let path = write_sample(&format!("{header}[protect]\nenforce = \"no\"\n"));
+        let ConfigError::Parse { reason, .. } = Config::load(&path).expect_err("must not load")
+        else {
+            panic!("a malformed value is a parse error");
+        };
+        assert!(reason.contains("expected a boolean"), "{reason}");
     }
 
     /// The shape a config written before shells existed has: no table at all.
