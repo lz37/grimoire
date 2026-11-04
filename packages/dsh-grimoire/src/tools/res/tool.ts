@@ -52,7 +52,6 @@ import {
   METHOD_WORKSPACE_OPEN,
   METHOD_WORKSPACE_RELOAD,
   METHOD_WORKSPACE_STATUS,
-  type NodeMeta,
   type McpCallParams,
   type McpServersParams,
   type McpToolParams,
@@ -73,20 +72,12 @@ import {
   parseWorkspacePath,
   parseWorkspaceStatusPath,
   type NodeRegistry,
-  type ProcessCapability,
 } from 'sigil'
+import { authorizeCall, type AuthorizedCall, type AuthorizeNeeds } from '#src/authorize'
 import { fail } from '#src/errors'
 import { needsResult, prepareResultText, resultPreview } from '#src/results/preview'
 import { ResultTooLargeError, resultUri, type ResultStore } from '#src/results/store'
-import {
-  assertNodeGrant,
-  assertProcessGrant,
-  grantForAgent,
-  grantRootsFor,
-  processCapabilitiesFor,
-  type GrantSubject,
-  type GrantTable,
-} from '#src/grant'
+import { assertNodeGrant, grantForAgent, type GrantSubject, type GrantTable } from '#src/grant'
 import { jsonNode } from '#src/resources/node-format'
 import { jsonWorkspace, workspaceInfo, workspaceList } from '#src/resources/workspace-format'
 import { parseFsPath } from '#src/tools/fs/path'
@@ -191,73 +182,70 @@ interface ResCall {
 }
 
 /**
- * Resolve one node name to its registry entry and live link.
+ * The dsh-stage decision for one `res` action.
  *
- * The order is the one the model can act on: unknown name, then offline, then a
- * registry entry that outlived its socket. None of the three falls back to this
- * machine.
+ * A `res` call carries two identities: `agent` is the audit label that rides
+ * the frame, and `subject` is the Agent the grant table is keyed by. Grant
+ * resolution reads the latter, so it is handed to `authorizeCall` as the exec's
+ * `agent` — the field name there is the grant-resolution input, not the label.
  *
- * @param deps - registry and live links.
- * @param name - the node name taken from the path.
- * @returns the admitted node and the socket to send on.
- * @throws HarnessError `node_unknown` or `node_offline`.
+ * @param deps - registry, live links, and the deployment grant table.
+ * @param call - the running call.
+ * @param node - the node name taken from the address.
+ * @param needs - whether the action sends a path or starts a process.
+ * @returns the node to reach and what travels with the frame.
+ * @throws HarnessError `node_unknown`/`node_offline`, or `grant_denied`.
  */
-function resolveNode(
+function authorize(
   deps: ResToolDeps,
-  name: string,
-): { readonly meta: NodeMeta; readonly link: SigilLink } {
-  const meta = deps.registry.findByName(name)
-  if (meta === undefined) fail('node_unknown', `no node is registered as ${name}`)
-  if (meta.status !== 'online') fail('node_offline', `node ${name} is offline`)
-  const link = deps.linkFor(meta.node_id)
-  if (link === undefined) fail('node_offline', `node ${name} has no live link`)
-  return { meta, link }
+  call: ResCall,
+  node: string,
+  needs?: AuthorizeNeeds,
+): AuthorizedCall {
+  return authorizeCall(deps, { agent: call.subject }, node, needs)
 }
 
 /**
- * Send one request to one node and hand back its raw answer.
+ * Send one authorized request to one node and hand back its raw answer.
  *
- * Every remote action is the same three steps — resolve the node, send one
+ * Every remote action is the same three steps — authorize the node, send one
  * request within that method's deadline, and re-raise a node failure with its
  * own code — so the narrowing of the answer stays in each caller that knows
  * which shape it asked for.
  *
- * @param deps - registry and live links.
- * @param node - node name taken from the path.
+ * @param authorized - the node and the grant the action was admitted under.
  * @param method - the wire method.
  * @param params - that method's parameters.
  * @param exec - the running call: its signal and, when known, its agent label.
- * @param grantRoots - the caller's granted roots on this node, for the actions
- *   that open or walk a filesystem path; omitted for name-addressed requests.
+ * @param wire - whether this frame carries the process capabilities, and the
+ *   deadline when the action asks for one.
  * @returns the node's answer, unvalidated.
- * @throws HarnessError the node's own code, or `node_unknown`/`node_offline`.
+ * @throws HarnessError the node's own code.
  */
 async function requestNode(
-  deps: ResToolDeps,
-  node: string,
+  authorized: AuthorizedCall,
   method: string,
   params: unknown,
   exec: ResCall,
-  grantRoots?: readonly string[],
-  grantCapabilities?: readonly ProcessCapability[],
-  deadlineMs?: number,
+  wire: { readonly grantCapabilities?: boolean; readonly deadlineMs?: number } = {},
 ): Promise<unknown> {
-  const { link } = resolveNode(deps, node)
-  // Membership first, before the frame: a name-addressed action carries no path,
-  // so this is the whole local decision for it. Path-bearing callers have already
-  // resolved their roots with `grantRootsFor`, which subsumes this check.
-  assertNodeGrant(exec.subject, deps.grants, node)
+  const { node } = authorized
   try {
-    return await link.request(method, params, {
-      deadlineMs: deadlineMs ?? deadlineFor(method),
+    return await node.link.request(method, params, {
+      deadlineMs: wire.deadlineMs ?? deadlineFor(method),
       signal: exec.signal,
-      ...(grantRoots === undefined ? {} : { grantRoots }),
-      ...(grantCapabilities === undefined ? {} : { grantCapabilities }),
+      // An empty root list means the action addresses no path, so nothing is
+      // sent: an explicit empty restriction would deny every target the node
+      // might resolve.
+      ...(authorized.grantRoots.length === 0 ? {} : { grantRoots: authorized.grantRoots }),
+      ...(wire.grantCapabilities === true
+        ? { grantCapabilities: authorized.grantCapabilities }
+        : {}),
       ...(exec.agent === undefined ? {} : { agent: exec.agent }),
     })
   } catch (error) {
     if (isSigilError(error)) {
-      throw new SigilError(error.code, `${node}: ${error.message}`, {
+      throw new SigilError(error.code, `${node.name}: ${error.message}`, {
         cause: error,
         data: error.data,
       })
@@ -290,7 +278,9 @@ function listNodes(deps: ResToolDeps, path: string, subject: GrantSubject | unde
     const meta = deps.registry.findByName(selector.name)
     if (meta === undefined) fail('node_unknown', `no node is registered as ${selector.name}`)
     // One node's metadata is reachable only for a node the grant names, exactly
-    // like the actions that address it.
+    // like the actions that address it. No frame is involved — an offline node's
+    // metadata is still addressable — so this is the membership check alone, not
+    // a call decision.
     assertNodeGrant(subject, deps.grants, selector.name)
     return { action: 'list', path, total: 1, nodes: [jsonNode(meta)] }
   }
@@ -336,12 +326,14 @@ async function listWorkspaces(
     )
   }
   return deps.serialize(selector.node, async () => {
-    const nodeId = resolveNode(deps, selector.node).meta.node_id
+    // A workspace list names a node and no path: membership is the whole local
+    // decision, and no root or capability rides the frame.
+    const authorized = authorize(deps, exec, selector.node, { paths: false })
     const workspaces = workspaceList(
-      await requestNode(deps, selector.node, METHOD_WORKSPACE_LIST, {}, exec),
+      await requestNode(authorized, METHOD_WORKSPACE_LIST, {}, exec),
       selector.node,
     )
-    deps.catalog.replace(selector.node, nodeId, workspaces)
+    deps.catalog.replace(selector.node, authorized.node.nodeId, workspaces)
     if (selector.kind === 'meta') {
       const info = workspaces.find((workspace) => workspace.name === selector.name)
       if (info === undefined) {
@@ -372,8 +364,15 @@ async function statusNode(deps: ResToolDeps, path: string, call: ResCall): Promi
       `status accepts res://node/<exact-name>/status or res://ws/<node>/<workspace>/status, not ${JSON.stringify(path)}`,
     )
   }
-  const { meta, link } = resolveNode(deps, name)
-  assertNodeGrant(call.subject, deps.grants, name)
+  // The record this call is admitted against, kept as the fallback for a node
+  // that leaves the registry while its ping is in flight.
+  const admitted = deps.registry.findByName(name)
+  const authorized = authorize(deps, call, name, { paths: false })
+  // A ping is the socket's own liveness probe, not a request/response pair, so
+  // it comes from the link the registry holds rather than the narrow request
+  // face the other actions use.
+  const link = deps.linkFor(authorized.node.nodeId)
+  if (link === undefined) fail('node_offline', `node ${name} has no live link`)
   try {
     await link.ping(NODE_PING_DEADLINE_MS, call.signal)
   } catch (error) {
@@ -382,7 +381,8 @@ async function statusNode(deps: ResToolDeps, path: string, call: ResCall): Promi
   }
   // The response frame already refreshed `last_seen` through the link, which is
   // the only writer allowed to do it: it holds the admission fence.
-  const current = deps.registry.get(meta.node_id) ?? meta
+  const current = deps.registry.get(authorized.node.nodeId) ?? admitted
+  if (current === undefined) fail('node_offline', `node ${name} is no longer registered`)
   return { action: 'status', path, node: jsonNode(current) }
 }
 
@@ -401,8 +401,9 @@ async function statusWorkspace(deps: ResToolDeps, path: string, exec: ResCall): 
       `status accepts res://ws/<node>/<workspace>/status, not ${JSON.stringify(path)}`,
     )
   }
+  const authorized = authorize(deps, exec, ref.node, { paths: false })
   const info = workspaceInfo(
-    await requestNode(deps, ref.node, METHOD_WORKSPACE_STATUS, { name: ref.name }, exec),
+    await requestNode(authorized, METHOD_WORKSPACE_STATUS, { name: ref.name }, exec),
     ref.node,
   )
   return {
@@ -442,13 +443,12 @@ async function changeWorkspace(
   }
   const method = action === 'close' ? METHOD_WORKSPACE_CLOSE : METHOD_WORKSPACE_RELOAD
   return deps.serialize(ref.node, async () => {
-    const nodeId = resolveNode(deps, ref.node).meta.node_id
     // A reload re-reads the root and restarts its services, so it walks a
-    // filesystem path exactly like open and must carry the same roots.
-    const grantRoots =
-      action === 'reload' ? grantRootsFor(exec.subject, deps.grants, ref.node) : undefined
+    // filesystem path exactly like open and must carry the same roots. A close
+    // addresses the workspace by name and needs the node grant alone.
+    const authorized = authorize(deps, exec, ref.node, { paths: action === 'reload' })
     const info = workspaceInfo(
-      await requestNode(deps, ref.node, method, { name: ref.name }, exec, grantRoots),
+      await requestNode(authorized, method, { name: ref.name }, exec),
       ref.node,
     )
     if (action === 'close') {
@@ -461,9 +461,9 @@ async function changeWorkspace(
       // invalidated, while every group already appended stays delivered, so a
       // later re-open does not repeat one, and a reload — which shares the
       // generation — never repeats one either.
-      deps.hooks?.workspaceClosed(nodeId, ref.name)
+      deps.hooks?.workspaceClosed(authorized.node.nodeId, ref.name)
     } else {
-      deps.catalog.upsert(ref.node, nodeId, info)
+      deps.catalog.upsert(ref.node, authorized.node.nodeId, info)
     }
     return {
       action,
@@ -628,16 +628,17 @@ async function mcpLifecycle(
         ? METHOD_MCP_STOP
         : METHOD_MCP_RESTART
   const processStart = action !== 'mcp.stop'
-  if (processStart) assertProcessGrant(exec.subject, deps.grants, ref.node, 'mcp')
-  const raw = await requestNode(
-    deps,
-    ref.node,
-    method,
-    mcpServersParams(ref.name, selected),
-    exec,
-    undefined,
-    processStart ? processCapabilitiesFor(exec.subject, deps.grants, ref.node) : undefined,
-  )
+  // Start and restart launch a server process on the node, so they need the
+  // `mcp` process capability; a stop only asks the node to end one. MCP is a
+  // node-level action: it carries no roots, and the capability rides the frame
+  // only when the action starts something.
+  const authorized = authorize(deps, exec, ref.node, {
+    paths: false,
+    require: processStart ? ['mcp'] : [],
+  })
+  const raw = await requestNode(authorized, method, mcpServersParams(ref.name, selected), exec, {
+    grantCapabilities: processStart,
+  })
   return {
     action,
     ws: formatWorkspacePath(ref),
@@ -661,8 +662,7 @@ async function listMcpTools(
   const ref = mcpWorkspace('mcp.list', ws)
   const selected = mcpServerSelection('mcp.list', servers)
   const raw = await requestNode(
-    deps,
-    ref.node,
+    authorize(deps, exec, ref.node, { paths: false }),
     METHOD_MCP_LIST,
     mcpServersParams(ref.name, selected),
     exec,
@@ -721,7 +721,12 @@ async function describeMcpTool(deps: ResToolDeps, path: string, exec: ResCall): 
     server: ref.server,
     tool: ref.tool,
   }
-  const raw = await requestNode(deps, ref.node, METHOD_MCP_DESCRIBE, params, exec)
+  const raw = await requestNode(
+    authorize(deps, exec, ref.node, { paths: false }),
+    METHOD_MCP_DESCRIBE,
+    params,
+    exec,
+  )
   return mcpObject('mcp.describe', path, raw)
 }
 
@@ -766,16 +771,10 @@ async function callMcpTool(
   }
   // A tool call runs inside the server process. Without the node's process
   // grant, a caller could reach a server another agent started.
-  assertProcessGrant(exec.subject, deps.grants, ref.node, 'mcp')
-  const raw = await requestNode(
-    deps,
-    ref.node,
-    METHOD_MCP_CALL,
-    params,
-    exec,
-    undefined,
-    processCapabilitiesFor(exec.subject, deps.grants, ref.node),
-  )
+  const authorized = authorize(deps, exec, ref.node, { paths: false, require: ['mcp'] })
+  const raw = await requestNode(authorized, METHOD_MCP_CALL, params, exec, {
+    grantCapabilities: true,
+  })
   const value = mcpObject('mcp.call', path, raw)
   if (deps.results !== undefined && exec.agent !== undefined) {
     const text = prepareResultText(JSON.stringify(value, null, 2))
@@ -838,15 +837,14 @@ async function openWorkspace(
     fail('bad_frame', 'timeout_ms must be an integer in 1..=300000 milliseconds')
   }
   return deps.serialize(parsed.target.node, async () => {
-    const resolved = resolveNode(deps, parsed.target.node)
     // A workspace root is a filesystem path, so the caller must hold a grant for
     // this node before the node is asked to register anything. The roots travel
     // with the request: the node canonicalizes the directory and decides.
-    const grantRoots = grantRootsFor(exec.subject, deps.grants, parsed.target.node)
+    const authorized = authorize(deps, exec, parsed.target.node)
+    const { node, grantRoots } = authorized
     const info = workspaceInfo(
       await requestNode(
-        deps,
-        parsed.target.node,
+        authorized,
         METHOD_WORKSPACE_OPEN,
         {
           path: parsed.target.path,
@@ -855,15 +853,16 @@ async function openWorkspace(
           ...(args.timeout_ms === undefined ? {} : { timeout_ms: args.timeout_ms }),
         },
         exec,
-        grantRoots,
-        undefined,
-        args.timeout_ms === undefined
-          ? WORKSPACE_OPEN_DEADLINE_MS
-          : Math.min(305_000, Math.max(WORKSPACE_OPEN_DEADLINE_MS, args.timeout_ms + 5_000)),
+        {
+          deadlineMs:
+            args.timeout_ms === undefined
+              ? WORKSPACE_OPEN_DEADLINE_MS
+              : Math.min(305_000, Math.max(WORKSPACE_OPEN_DEADLINE_MS, args.timeout_ms + 5_000)),
+        },
       ),
       parsed.target.node,
     )
-    deps.catalog.upsert(parsed.target.node, resolved.meta.node_id, info)
+    deps.catalog.upsert(parsed.target.node, node.nodeId, info)
     // Arcanist may suggest a configuration in the agent's own conversation. It is
     // fire-and-forget: the registered workspace is the answer, and a hint that is
     // slow, absent or fails changes nothing about it.
@@ -871,8 +870,8 @@ async function openWorkspace(
       deps.hooks?.workspaceOpened({
         agentId: exec.agent,
         node: parsed.target.node,
-        nodeId: resolved.meta.node_id,
-        link: resolved.link,
+        nodeId: node.nodeId,
+        link: node.link,
         workspace: info.name,
         root: info.path,
         // The open was authorized against exactly these roots; a hint probe

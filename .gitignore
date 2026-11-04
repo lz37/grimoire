@@ -7,3 +7,4 @@ private
 packages/*/lib
 *.tsbuildinfo
 node_modules
+target.md

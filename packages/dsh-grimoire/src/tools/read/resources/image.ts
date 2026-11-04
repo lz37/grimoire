@@ -51,8 +51,8 @@ import type { Context } from '@deepseek-ai/cordis'
 import { FsVersion } from '@deepseek-ai/dsh-fs'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
+import { authorizeCall } from '#src/authorize'
 import { fail } from '#src/errors'
-import { grantRootsFor } from '#src/grant'
 import {
   SigilError,
   isSigilError,
@@ -64,7 +64,7 @@ import {
   type FsImageParams,
   type ImageMediaType,
 } from 'sigil'
-import { remoteTarget, resolveRemoteNode } from '#src/tools/remote'
+import { remoteTarget } from '#src/tools/remote'
 import type { FsImageReadPlan, ImageReadValue, ReadContext } from '#src/tools/read/types'
 
 /** Relative deadline for one `fs.image`, matching the documented image budget. */
@@ -694,8 +694,7 @@ export async function readFsImage(
       `cannot read "${requestedPath}": the ${extension} extension does not declare a supported image format; read :img accepts PNG/JPEG/WebP/GIF files, including extension-less files in those formats`,
     )
   }
-  const node = resolveRemoteNode(deps, plan.node)
-  const grantRoots = grantRootsFor(exec.agent, deps.grants, node.name)
+  const { node, grantRoots } = authorizeCall(deps, exec, plan.node)
   const store = serviceOf<ImageAttachmentStore>(deps.ctx, 'attachments')
   if (store === undefined) {
     refuseCapability(

@@ -67,10 +67,9 @@ export interface RemoteNodeDeps {
   /**
    * Deployment grants, by Agent preset or id, plus the `default` entry.
    *
-   * A tool that addresses a node reads the calling Agent's grant from here and
-   * refuses locally when the node is not granted. A filesystem tool treats an
-   * absent table as "no Agent has a grant"; node-addressed tools call
-   * `assertNodeGrant` before resolving a link.
+   * A tool that addresses a node hands this record to `authorizeCall` and
+   * refuses locally when the node is not granted. An absent table means no
+   * Agent has a grant, so every node-addressed call is denied.
    */
   readonly grants?: GrantTable
 }

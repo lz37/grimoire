@@ -34,13 +34,13 @@ use sigil_protocol::{
     METHOD_MCP_CALL, METHOD_MCP_DESCRIBE, METHOD_MCP_LIST, METHOD_MCP_RESTART, METHOD_MCP_START,
     METHOD_MCP_STOP, METHOD_NODE_PING, METHOD_SEARCH_GLOB, METHOD_SEARCH_GREP, METHOD_SHELL_RUN,
     METHOD_SHELL_START, METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN,
-    METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS, ProcessCapability, ProtocolError,
-    REASON_METHOD_UNKNOWN, Request, Response, ShellKind, WeavedToSigil, WorkspaceInfo,
-    WorkspaceNameParams, WorkspaceOpenParams,
+    METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS, ProcessCapability, ProtocolError, Request,
+    Response, ShellKind, WeavedToSigil, WorkspaceInfo, WorkspaceNameParams, WorkspaceOpenParams,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
+use crate::authorize;
 use crate::fs::{self, DenyRoots};
 use crate::job::{self, JobManager};
 use crate::sandbox::NodePolicy;
@@ -238,45 +238,6 @@ impl NodeBackend {
         )
     }
 
-    /// The path policy one request runs under: the configured deny roots, plus
-    /// the grant roots that request declared for the chosen node.
-    ///
-    /// A path-bearing request must declare its grants. An absent list is treated
-    /// as an empty grant — no root is allowed — so a missing field can never fall
-    /// back to the node's broader configured policy. An explicit empty list has
-    /// the same meaning.
-    fn policy(&self, request: &Request) -> DenyRoots {
-        let roots = request.grant_roots.as_deref().unwrap_or(&[]);
-        self.deny.scoped(roots.iter().cloned())
-    }
-
-    /// Refuse a call that asks this node to start a process it was not granted.
-    ///
-    /// Path roots describe what a call may touch; they never imply permission to
-    /// start a shell, language server, or MCP server. The absence of the whole field
-    /// is an empty capability set, not an unrestricted one.
-    pub(crate) fn require_capability(
-        request: &Request,
-        capability: ProcessCapability,
-    ) -> Result<(), ProtocolError> {
-        let granted = request.grant_capabilities.as_deref().unwrap_or(&[]);
-        if granted.contains(&capability) {
-            return Ok(());
-        }
-        Err(ProtocolError::new(
-            ErrorCode::GrantDenied,
-            format!(
-                "this call was not granted the {} process capability",
-                capability.as_str()
-            ),
-        )
-        .with_data(serde_json::json!({
-            "reason": "process_not_granted",
-            "capability": capability.as_str(),
-            "granted": granted.iter().map(|value| value.as_str()).collect::<Vec<_>>(),
-        })))
-    }
-
     /// Queue one written document for every language server that handles it.
     ///
     /// `ordered` is the mutation slot the caller still holds, which is what makes the
@@ -449,108 +410,95 @@ impl NodeBackend {
     }
 }
 
-/// Module-level form of [`NodeBackend::require_capability`], used by the
-/// streaming modules that answer process-start methods outside this file.
-pub(crate) fn require_capability(
-    request: &Request,
-    capability: ProcessCapability,
-) -> Result<(), ProtocolError> {
-    NodeBackend::require_capability(request, capability)
-}
-
 impl Backend for NodeBackend {
     fn execute(&self, request: &Request) -> Terminal {
+        // One decision, before any handler: the method must be registered, the
+        // process capability must be granted, and every path it spells must lie
+        // under a root this call declared. The handlers then run under exactly
+        // that policy instead of recomputing it.
+        let authorized = match authorize::authorize(request, &self.deny) {
+            Ok(authorized) => authorized,
+            Err(error) => return Terminal::Err(error),
+        };
+        let policy = &authorized.policy;
         match request.method.as_str() {
             METHOD_NODE_PING => Terminal::Ok(serde_json::json!({})),
-            METHOD_FS_STAT => {
-                let policy = self.policy(request);
-                encode(decode::<FsStatParams>(request).and_then(|mut params| {
-                    let explicit = params.workspace.clone();
-                    params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
-                    let mut result = fs::stat(&params, &policy)?;
-                    result.workspace = associated(explicit, &self.workspaces, &result.path);
-                    Ok(result)
-                }))
-            }
-            METHOD_FS_READ => {
-                let policy = self.policy(request);
-                encode(decode::<FsReadParams>(request).and_then(|mut params| {
-                    let explicit = params.workspace.clone();
-                    params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
-                    let mut result = fs::read(&params, &policy)?;
-                    result.workspace = associated(explicit, &self.workspaces, &result.path);
-                    Ok(result)
-                }))
-            }
+            METHOD_FS_STAT => encode(decode::<FsStatParams>(request).and_then(|mut params| {
+                let explicit = params.workspace.clone();
+                params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
+                let mut result = fs::stat(&params, policy)?;
+                result.workspace = associated(explicit, &self.workspaces, &result.path);
+                Ok(result)
+            })),
+            METHOD_FS_READ => encode(decode::<FsReadParams>(request).and_then(|mut params| {
+                let explicit = params.workspace.clone();
+                params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
+                let mut result = fs::read(&params, policy)?;
+                result.workspace = associated(explicit, &self.workspaces, &result.path);
+                Ok(result)
+            })),
             // A write, its language-server sync and its formatter pass are one
             // critical section: the version queued for the server is the version
             // whose bytes this call put on disk, and no later write can slip between
             // them. Neither a receipt nor a formatting outcome can fail a mutation
             // that already landed.
-            METHOD_FS_WRITE => {
-                let policy = self.policy(request);
-                encode(decode::<FsWriteParams>(request).and_then(|mut params| {
-                    let explicit = params.workspace.clone();
-                    params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
-                    let wants_format = params.format == Some(true);
-                    let allow_lsp =
-                        crate::exec::require_capability(request, ProcessCapability::Lsp).is_ok();
-                    let budget = Duration::from_millis(request.deadline_ms);
-                    let ordered = fs::mutate::exclusive();
-                    let mut result = fs::mutate::write_ordered(&params, &policy, &ordered)?;
-                    result.workspace = associated(explicit, &self.workspaces, &result.path);
-                    let settled = self.settle(
-                        result.workspace.as_deref(),
-                        &result.path,
-                        &result.after,
-                        wants_format,
-                        allow_lsp,
-                        budget,
-                        params.approval.as_deref(),
-                        &ordered,
-                    );
-                    if let Some(version) = settled.version {
-                        result.version = version;
-                    }
-                    result.after = settled.text;
-                    result.lsp = settled.receipts;
-                    result.format = settled.format;
-                    Ok(result)
-                }))
-            }
-            METHOD_FS_EDIT => {
-                let policy = self.policy(request);
-                encode(decode::<FsEditParams>(request).and_then(|mut params| {
-                    let explicit = params.workspace.clone();
-                    params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
-                    let wants_format = params.format == Some(true);
-                    let allow_lsp =
-                        crate::exec::require_capability(request, ProcessCapability::Lsp).is_ok();
-                    let budget = Duration::from_millis(request.deadline_ms);
-                    let ordered = fs::mutate::exclusive();
-                    let mut result = fs::mutate::edit_ordered(&params, &policy, &ordered)?;
-                    result.workspace = associated(explicit, &self.workspaces, &result.path);
-                    let settled = self.settle(
-                        result.workspace.as_deref(),
-                        &result.path,
-                        &result.after,
-                        wants_format,
-                        allow_lsp,
-                        budget,
-                        params.approval.as_deref(),
-                        &ordered,
-                    );
-                    if let Some(version) = settled.version {
-                        result.version = version;
-                    }
-                    result.after = settled.text;
-                    result.lsp = settled.receipts;
-                    result.format = settled.format;
-                    Ok(result)
-                }))
-            }
+            METHOD_FS_WRITE => encode(decode::<FsWriteParams>(request).and_then(|mut params| {
+                let explicit = params.workspace.clone();
+                params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
+                let wants_format = params.format == Some(true);
+                let allow_lsp =
+                    authorize::require_capability(request, ProcessCapability::Lsp).is_ok();
+                let budget = Duration::from_millis(request.deadline_ms);
+                let ordered = fs::mutate::exclusive();
+                let mut result = fs::mutate::write_ordered(&params, policy, &ordered)?;
+                result.workspace = associated(explicit, &self.workspaces, &result.path);
+                let settled = self.settle(
+                    result.workspace.as_deref(),
+                    &result.path,
+                    &result.after,
+                    wants_format,
+                    allow_lsp,
+                    budget,
+                    params.approval.as_deref(),
+                    &ordered,
+                );
+                if let Some(version) = settled.version {
+                    result.version = version;
+                }
+                result.after = settled.text;
+                result.lsp = settled.receipts;
+                result.format = settled.format;
+                Ok(result)
+            })),
+            METHOD_FS_EDIT => encode(decode::<FsEditParams>(request).and_then(|mut params| {
+                let explicit = params.workspace.clone();
+                params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
+                let wants_format = params.format == Some(true);
+                let allow_lsp =
+                    authorize::require_capability(request, ProcessCapability::Lsp).is_ok();
+                let budget = Duration::from_millis(request.deadline_ms);
+                let ordered = fs::mutate::exclusive();
+                let mut result = fs::mutate::edit_ordered(&params, policy, &ordered)?;
+                result.workspace = associated(explicit, &self.workspaces, &result.path);
+                let settled = self.settle(
+                    result.workspace.as_deref(),
+                    &result.path,
+                    &result.after,
+                    wants_format,
+                    allow_lsp,
+                    budget,
+                    params.approval.as_deref(),
+                    &ordered,
+                );
+                if let Some(version) = settled.version {
+                    result.version = version;
+                }
+                result.after = settled.text;
+                result.lsp = settled.receipts;
+                result.format = settled.format;
+                Ok(result)
+            })),
             METHOD_FS_DELETE => {
-                let policy = self.policy(request);
                 encode(decode::<FsDeleteParams>(request).and_then(|mut params| {
                     let explicit = params.workspace.clone();
                     params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
@@ -558,25 +506,22 @@ impl Backend for NodeBackend {
                     // slot a write holds: no mutation of this process can see it
                     // half gone, and none can recreate an entry mid-walk.
                     let ordered = fs::mutate::exclusive();
-                    let mut result = fs::delete::delete_ordered(&params, &policy, &ordered)?;
+                    let mut result = fs::delete::delete_ordered(&params, policy, &ordered)?;
                     result.workspace = associated(explicit, &self.workspaces, &result.path);
                     Ok(result)
                 }))
             }
-            METHOD_WORKSPACE_OPEN => {
-                let policy = self.policy(request);
-                encode(
-                    decode::<WorkspaceOpenParams>(request)
-                        .and_then(|params| {
-                            self.workspaces.open_with_deadline(
-                                &params,
-                                &policy,
-                                Some(Duration::from_millis(request.deadline_ms)),
-                            )
-                        })
-                        .map(|info| self.decorate(info)),
-                )
-            }
+            METHOD_WORKSPACE_OPEN => encode(
+                decode::<WorkspaceOpenParams>(request)
+                    .and_then(|params| {
+                        self.workspaces.open_with_deadline(
+                            &params,
+                            policy,
+                            Some(Duration::from_millis(request.deadline_ms)),
+                        )
+                    })
+                    .map(|info| self.decorate(info)),
+            ),
             // A closed or reloaded workspace loses the servers the old
             // configuration started; the next matching operation starts one again.
             METHOD_WORKSPACE_CLOSE => {
@@ -591,11 +536,10 @@ impl Backend for NodeBackend {
                 }))
             }
             METHOD_WORKSPACE_RELOAD => {
-                let policy = self.policy(request);
                 encode(decode::<WorkspaceNameParams>(request).and_then(|params| {
                     let reloaded = self.workspaces.reload_with_deadline(
                         &params,
-                        &policy,
+                        policy,
                         Some(Duration::from_millis(request.deadline_ms)),
                     )?;
                     self.lsp.stop_workspace(&params.name);
@@ -620,58 +564,58 @@ impl Backend for NodeBackend {
             METHOD_JOB_KILL => {
                 encode(decode::<JobKillParams>(request).and_then(|params| self.jobs.kill(&params)))
             }
-            other => Terminal::Err(unknown_method(other)),
+            other => Terminal::Err(authorize::unknown_method(other)),
         }
     }
 
     fn stream(&self, task: StreamTask) -> Option<BoxFuture<'static, Terminal>> {
+        // Streaming is a property of the method, not of its params: an
+        // unregistered method is refused here instead of falling through to
+        // `execute`, and a method the table does not mark streaming stays with
+        // `execute`, which runs the same decision.
+        let Some(method) = authorize::policy_for(&task.request.method) else {
+            let error = authorize::unknown_method(&task.request.method);
+            return Some(Box::pin(async move { Terminal::Err(error) }));
+        };
+        if !method.streaming {
+            return None;
+        }
+        let policy = match authorize::authorize(&task.request, &self.deny) {
+            Ok(authorized) => Arc::new(authorized.policy),
+            Err(error) => return Some(Box::pin(async move { Terminal::Err(error) })),
+        };
         match task.request.method.as_str() {
-            METHOD_SHELL_RUN => {
-                let policy = Arc::new(self.policy(&task.request));
-                Some(shell::run(
-                    task,
-                    Arc::clone(&self.shells),
-                    policy,
-                    Arc::clone(&self.workspaces),
-                    Arc::clone(&self.policy),
-                ))
-            }
+            METHOD_SHELL_RUN => Some(shell::run(
+                task,
+                Arc::clone(&self.shells),
+                policy,
+                Arc::clone(&self.workspaces),
+                Arc::clone(&self.policy),
+            )),
             // A search streams no events but needs the stop latch and the relative
             // deadline: a tree walk cannot be interrupted from `execute`, which has
             // no way to ask whether the request still matters.
-            METHOD_SEARCH_GLOB => {
-                let policy = Arc::new(self.policy(&task.request));
-                Some(search::glob(task, policy, Arc::clone(&self.workspaces)))
-            }
-            METHOD_SEARCH_GREP => {
-                let policy = Arc::new(self.policy(&task.request));
-                Some(search::grep(task, policy, Arc::clone(&self.workspaces)))
-            }
+            METHOD_SEARCH_GLOB => Some(search::glob(task, policy, Arc::clone(&self.workspaces))),
+            METHOD_SEARCH_GREP => Some(search::grep(task, policy, Arc::clone(&self.workspaces))),
             // Diagnostics stream no events but need the stop latch and the relative
             // deadline: `wait_ms` bounds one server's wait inside a call whose
             // overall budget and cancellation are the request's own.
-            METHOD_LSP_DIAGNOSTICS => {
-                let policy = Arc::new(self.policy(&task.request));
-                Some(lsp::diagnostics(
-                    task,
-                    Arc::clone(&self.workspaces),
-                    Arc::clone(&self.lsp),
-                    policy,
-                ))
-            }
+            METHOD_LSP_DIAGNOSTICS => Some(lsp::diagnostics(
+                task,
+                Arc::clone(&self.workspaces),
+                Arc::clone(&self.lsp),
+                policy,
+            )),
             // A background job is spawned and registered inside this short future;
             // its output is not part of this request, so no events are sent.
-            METHOD_SHELL_START => {
-                let policy = Arc::new(self.policy(&task.request));
-                Some(shell::start_job(
-                    task,
-                    Arc::clone(&self.shells),
-                    policy,
-                    Arc::clone(&self.workspaces),
-                    Arc::clone(&self.jobs),
-                    Arc::clone(&self.policy),
-                ))
-            }
+            METHOD_SHELL_START => Some(shell::start_job(
+                task,
+                Arc::clone(&self.shells),
+                policy,
+                Arc::clone(&self.workspaces),
+                Arc::clone(&self.jobs),
+                Arc::clone(&self.policy),
+            )),
             // Output is a read with an optional wait: no events, but the stop latch
             // and the relative deadline both apply.
             METHOD_JOB_OUTPUT => Some(job::output(task, Arc::clone(&self.jobs))),
@@ -711,10 +655,7 @@ impl Backend for NodeBackend {
             )),
             // The image bytes are the events, so this request owns its stream, its
             // stop latch and its deadline.
-            METHOD_FS_IMAGE => {
-                let policy = Arc::new(self.policy(&task.request));
-                Some(fs::image::image(task, policy, Arc::clone(&self.workspaces)))
-            }
+            METHOD_FS_IMAGE => Some(fs::image::image(task, policy, Arc::clone(&self.workspaces))),
             _ => None,
         }
     }
@@ -790,10 +731,6 @@ pub(crate) fn decode<T: DeserializeOwned>(request: &Request) -> Result<T, Protoc
         )
         .with_data(serde_json::json!({ "reason": "invalid_params", "field": "params" }))
     })
-}
-
-fn unknown_method(method: &str) -> ProtocolError {
-    ProtocolError::upstream(REASON_METHOD_UNKNOWN, format!("unknown method: {method}"))
 }
 
 /// `timeout` for a request whose relative deadline elapsed.
@@ -940,7 +877,7 @@ mod tests {
 
     use std::path::{Path, PathBuf};
 
-    use sigil_protocol::{FsReadResult, WorkspaceInfo, WorkspaceListResult};
+    use sigil_protocol::{FsReadResult, REASON_METHOD_UNKNOWN, WorkspaceInfo, WorkspaceListResult};
     use tokio::time::timeout;
 
     use crate::fs::DenyRoots;
@@ -989,8 +926,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn ping_succeeds_and_unknown_methods_are_upstream_errors() {
+    #[tokio::test]
+    async fn ping_succeeds_and_unknown_methods_are_upstream_errors() {
         let backend = NodeBackend::new(DenyRoots::default(), Arc::new(Shells::detect()));
         assert!(matches!(
             backend.execute(&request(
@@ -1006,6 +943,21 @@ mod tests {
             backend.execute(&request("2", "fs.list", serde_json::json!({}), 5_000))
         else {
             panic!("unimplemented methods must fail");
+        };
+        assert_eq!(error.code.as_str(), "upstream_error");
+        assert_eq!(error.reason(), Some(REASON_METHOD_UNKNOWN));
+
+        // The streaming entry refuses an unregistered method itself instead of
+        // falling through to `execute`.
+        let streamed = backend
+            .stream(StreamTask {
+                request: request("3", "fs.list", serde_json::json!({}), 5_000),
+                out: mpsc::channel(4).0,
+                stop: StopSignal::new(),
+            })
+            .expect("an unknown method is answered, not owned by execute");
+        let Terminal::Err(error) = streamed.await else {
+            panic!("an unknown method must fail");
         };
         assert_eq!(error.code.as_str(), "upstream_error");
         assert_eq!(error.reason(), Some(REASON_METHOD_UNKNOWN));
@@ -1152,15 +1104,42 @@ mod tests {
         assert_eq!(error.reason(), Some("invalid_params"));
     }
 
+    /// Every process-start method is refused before its work starts when the call
+    /// did not carry the capability — and nothing it would have run has run.
+    #[cfg(unix)]
     #[tokio::test]
-    async fn lsp_and_mcp_starts_require_their_process_capabilities() {
+    async fn process_starts_require_their_process_capabilities() {
+        let dir = temp_dir("exec-capability");
+        let marker = dir.join("started");
+        let touch = format!("touch {}", marker.display());
         let backend = NodeBackend::new(DenyRoots::default(), Arc::new(Shells::detect()));
         for (method, params) in [
+            (
+                METHOD_SHELL_RUN,
+                serde_json::json!({
+                    "shell": "bash",
+                    "command": touch,
+                    "workdir": dir.to_string_lossy(),
+                    "timeout_ms": 5_000,
+                }),
+            ),
+            (
+                METHOD_SHELL_START,
+                serde_json::json!({
+                    "shell": "bash",
+                    "command": touch,
+                    "workdir": dir.to_string_lossy(),
+                }),
+            ),
             (
                 METHOD_LSP_DIAGNOSTICS,
                 serde_json::json!({ "path": "/tmp/does-not-matter.rs" }),
             ),
             (METHOD_MCP_START, serde_json::json!({ "workspace": "proj" })),
+            (
+                METHOD_MCP_CALL,
+                serde_json::json!({ "workspace": "proj", "server": "srv", "tool": "t" }),
+            ),
         ] {
             let mut request = request(method, method, params, 5_000);
             request.grant_capabilities = None;
@@ -1177,6 +1156,29 @@ mod tests {
             };
             assert_eq!(error.code, ErrorCode::GrantDenied, "{method}");
             assert_eq!(error.reason(), Some("process_not_granted"), "{method}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!marker.exists(), "a refused call must start nothing");
+    }
+
+    /// The table's `streaming` flag is the dispatch contract: exactly those
+    /// methods are answered by the stream entry, and each of them is authorized
+    /// there before its handler runs.
+    #[tokio::test]
+    async fn the_streaming_flag_matches_the_stream_entry() {
+        let backend = NodeBackend::new(DenyRoots::default(), Arc::new(Shells::detect()));
+        for (method, policy) in authorize::POLICIES {
+            let request = authorize::representative(method);
+            authorize::authorize(&request, &backend.deny)
+                .unwrap_or_else(|error| panic!("{method} must be admitted: {error:?}"));
+            let streaming = backend
+                .stream(StreamTask {
+                    request,
+                    out: mpsc::channel(4).0,
+                    stop: StopSignal::new(),
+                })
+                .is_some();
+            assert_eq!(streaming, policy.streaming, "{method} streams");
         }
     }
 

@@ -134,11 +134,6 @@ pub fn start(
     registry: Arc<Registry>,
     runtime: Arc<McpRuntime>,
 ) -> BoxFuture<'static, Terminal> {
-    if let Err(error) =
-        crate::exec::require_capability(&task.request, sigil_protocol::ProcessCapability::Mcp)
-    {
-        return Box::pin(async move { Terminal::Err(error) });
-    }
     Box::pin(answer(task, move |params: McpServersParams| async move {
         let workspace = registry.mcp(&params.workspace)?;
         let selected = select(&workspace, params.servers.as_deref())?;
@@ -173,11 +168,6 @@ pub fn restart(
     registry: Arc<Registry>,
     runtime: Arc<McpRuntime>,
 ) -> BoxFuture<'static, Terminal> {
-    if let Err(error) =
-        crate::exec::require_capability(&task.request, sigil_protocol::ProcessCapability::Mcp)
-    {
-        return Box::pin(async move { Terminal::Err(error) });
-    }
     Box::pin(answer(task, move |params: McpServersParams| async move {
         let workspace = registry.mcp(&params.workspace)?;
         let selected = select(&workspace, params.servers.as_deref())?;
@@ -225,11 +215,6 @@ pub fn call(
     registry: Arc<Registry>,
     runtime: Arc<McpRuntime>,
 ) -> BoxFuture<'static, Terminal> {
-    if let Err(error) =
-        crate::exec::require_capability(&task.request, sigil_protocol::ProcessCapability::Mcp)
-    {
-        return Box::pin(async move { Terminal::Err(error) });
-    }
     Box::pin(answer(task, move |params: McpCallParams| async move {
         let workspace = registry.mcp(&params.workspace)?;
         let server = select_one(&workspace, &params.server)?;
@@ -603,30 +588,6 @@ mod tests {
             0,
             "a request that was already withdrawn must not start a process"
         );
-    }
-
-    #[tokio::test]
-    async fn a_call_without_the_mcp_capability_is_denied_before_dispatch() {
-        let harness = Harness::new();
-        let handle = harness.server("alpha", Fixture::default());
-        let (registry, workspace) = project("mcp-call-capability", &["alpha"]);
-        let runtime = Arc::clone(&harness.runtime);
-
-        let mut denied = request(
-            "c5",
-            METHOD_MCP_CALL,
-            call_params(&workspace.name, json!({})),
-            5_000,
-        );
-        denied.grant_capabilities = Some(vec![sigil_protocol::ProcessCapability::Shell]);
-        let (stream, _stop) = task(denied);
-        let terminal = call(stream, registry, runtime).await;
-        let Terminal::Err(error) = terminal else {
-            panic!("a call without mcp capability must fail");
-        };
-        assert_eq!(error.code.as_str(), "grant_denied");
-        assert_eq!(error.reason(), Some("process_not_granted"));
-        assert_eq!(handle.initializes(), 0);
     }
 
     #[tokio::test]

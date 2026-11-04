@@ -8,8 +8,9 @@ import {
   METHOD_SEARCH_GREP,
   type NodeRegistry,
 } from 'sigil'
+import { authorizeCall } from '#src/authorize'
 import type { RemoteLink } from '#src/tools/remote'
-import { grantRootsFor, type GrantSubject, type GrantTable } from '#src/grant'
+import type { GrantSubject, GrantTable } from '#src/grant'
 import {
   planSearchScopes,
   type PlannedSearchRoot,
@@ -197,7 +198,12 @@ export async function executeSearchFanout(
         // is reported as a skipped root, exactly like a root this node cannot serve,
         // and no frame is sent for it. The roots themselves travel with the request
         // because only the node can decide what a path means after canonicalization.
-        const grantRoots = grantRootsFor(exec.subject, deps.grants, root.node)
+        // The plan already pinned this root's node identity by `node_id`, so the
+        // decision here is the grant verdict alone: `link: false` leaves resolution
+        // to the checks below instead of re-resolving the name to a different node.
+        const { grantRoots } = authorizeCall(deps, { agent: exec.subject }, root.node, {
+          link: false,
+        })
         const meta = deps.registry.get(root.nodeId)
         if (meta === undefined || meta.name !== root.node || meta.status !== 'online') {
           throw new SigilError('node_offline', `node ${root.node} is offline or was replaced`)

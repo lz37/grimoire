@@ -35,15 +35,10 @@
  */
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { snapshotJsonValue, type JsonValue } from '@deepseek-ai/dsh-util-values'
+import { authorizeCall } from '#src/authorize'
 import { fail } from '#src/errors'
-import {
-  assertNodeGrant,
-  assertProcessGrant,
-  grantRootsFor,
-  processCapabilitiesFor,
-} from '#src/grant'
 import { parseFsPath } from '#src/tools/fs/path'
-import { resolveRemoteNode, type RemoteNodeDeps } from '#src/tools/remote'
+import type { RemoteNodeDeps } from '#src/tools/remote'
 import {
   METHOD_LSP_DIAGNOSTICS,
   type LspDiagnosticsParams,
@@ -725,11 +720,15 @@ export function createLspTool(deps: RemoteNodeDeps): ToolDefinition {
       }
       const parsed = parseFsPath(args.file_path)
       if (!parsed.ok) fail('path_invalid', `lsp ${parsed.detail}`)
-      assertNodeGrant(exec.agent, deps.grants, parsed.target.node)
-      assertProcessGrant(exec.agent, deps.grants, parsed.target.node, 'lsp')
-      const grantRoots = grantRootsFor(exec.agent, deps.grants, parsed.target.node)
-      const grantCapabilities = processCapabilitiesFor(exec.agent, deps.grants, parsed.target.node)
-      const node = resolveRemoteNode(deps, parsed.target.node)
+      // Authorization precedes the frame: the node grant, then the language
+      // server capability, then the roots this file path is confined to. The
+      // servers themselves stay the node's to start.
+      const { node, grantRoots, grantCapabilities } = authorizeCall(
+        deps,
+        exec,
+        parsed.target.node,
+        { require: ['lsp'] },
+      )
       // An explicit query pins nothing: the node fans out to every server
       // tracking the path and uses its newest version, starting lazily those the
       // workspace declares. A workspace-relative path travels as `workspace` +

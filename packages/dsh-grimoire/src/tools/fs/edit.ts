@@ -41,8 +41,8 @@ import {
   requestProtectedChange,
   type ApprovalDeps,
 } from '#src/approval/request'
+import { authorizeCall } from '#src/authorize'
 import { fail } from '#src/errors'
-import { processCapabilitiesFor, grantRootsFor } from '#src/grant'
 import { isSigilError, METHOD_FS_EDIT, type FsEditParams } from 'sigil'
 import { editFailure } from '#src/tools/fs/errors'
 import { parseFsPath } from '#src/tools/fs/path'
@@ -53,7 +53,7 @@ import {
   withDiagnostics,
   withFormatting,
 } from '#src/tools/fs/present'
-import { remoteTarget, resolveRemoteNode } from '#src/tools/remote'
+import { remoteTarget } from '#src/tools/remote'
 import { mutationDiagnostics, type RemoteMutationDeps } from '#src/tools/lsp/scheduler'
 import {
   formattingNotice,
@@ -259,11 +259,9 @@ export function createEditTool(deps: RemoteMutationDeps & ApprovalDeps): ToolDef
       const replaceAll = args.replace_all ?? false
       const parsed = parseFsPath(args.file_path)
       if (!parsed.ok) fail('path_invalid', `edit ${parsed.detail}`)
-      const node = resolveRemoteNode(deps, parsed.target.node)
       // Authorization precedes the intent waterfall: an ungranted Agent gets no
       // policy answer and no frame, and the denial keeps its structured `data`.
-      const grantRoots = grantRootsFor(exec.agent, deps.grants, node.name)
-      const grantCapabilities = processCapabilitiesFor(exec.agent, deps.grants, node.name)
+      const { node, grantRoots, grantCapabilities } = authorizeCall(deps, exec, parsed.target.node)
       const target = remoteTarget(node, parsed.target)
       const guard = await deps.ctx.waterfall('fs/edit-intent', target, exec, () => undefined)
       const params: FsEditParams = {

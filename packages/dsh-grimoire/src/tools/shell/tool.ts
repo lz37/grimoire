@@ -44,14 +44,9 @@
 import { HarnessError } from '@deepseek-ai/dsh-llm'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
+import { authorizeCall } from '#src/authorize'
 import { fail } from '#src/errors'
-import {
-  assertNodeGrant,
-  assertProcessGrant,
-  grantRootsFor,
-  processCapabilitiesFor,
-  type GrantTable,
-} from '#src/grant'
+import type { GrantTable } from '#src/grant'
 import { needsResult, prepareResultText, resultPreview } from '#src/results/preview'
 import { ResultTooLargeError, resultUri, type ResultStore } from '#src/results/store'
 import {
@@ -882,15 +877,13 @@ export function createShellTool(deps: ShellToolDeps): ToolDefinition {
     isConcurrencySafe: () => true,
     async execute(args: ShellArguments, exec): Promise<ShellToolValue> {
       const plan = planShell(args)
-      const meta = deps.registry.findByName(plan.node)
-      if (meta === undefined) fail('node_unknown', `no node is registered as ${plan.node}`)
-      assertNodeGrant(exec.agent, deps.grants, plan.node)
-      assertProcessGrant(exec.agent, deps.grants, plan.node, 'shell')
-      const grantRoots = grantRootsFor(exec.agent, deps.grants, plan.node)
-      const grantCapabilities = processCapabilitiesFor(exec.agent, deps.grants, plan.node)
-      if (meta.status !== 'online') fail('node_offline', `node ${plan.node} is offline`)
-      const link = deps.linkFor(meta.node_id)
-      if (link === undefined) fail('node_offline', `node ${plan.node} has no live link`)
+      // Authorization precedes the frame: a shell starts a process, so the node
+      // grant and the `shell` capability are asked for together, and the roots
+      // travel with the request for the node to canonicalize the workdir.
+      const { node, grantRoots, grantCapabilities } = authorizeCall(deps, exec, plan.node, {
+        require: ['shell'],
+      })
+      const link = node.link
       // An omitted family stays omitted: the node resolves it from its own OS, and
       // the answer's resolved_as records what it chose.
       const family = plan.shell === undefined ? {} : { shell: plan.shell }

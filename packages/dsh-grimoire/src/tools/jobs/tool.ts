@@ -36,8 +36,9 @@
  */
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
+import { authorizeCall } from '#src/authorize'
 import { fail } from '#src/errors'
-import { assertNodeGrant, grantForAgent } from '#src/grant'
+import { grantForAgent } from '#src/grant'
 import {
   isSigilError,
   JOB_OUTPUT_MAX_WAIT_MS,
@@ -50,7 +51,7 @@ import {
   type ShellKind,
 } from 'sigil'
 import { externalJobId, parseJobAddress } from '#src/tools/jobs/id'
-import { resolveRemoteNode, type RemoteNodeDeps } from '#src/tools/remote'
+import type { RemoteNodeDeps } from '#src/tools/remote'
 
 /** Wait applied when `job_output` asks to wait without naming a budget. */
 export const JOB_WAIT_DEFAULT_MS = 30_000
@@ -519,8 +520,7 @@ export function createJobTools(deps: JobToolDeps): ToolDefinition[] {
     },
     async execute(args, exec): Promise<JobOutputValue> {
       const address = parseJobAddress(args.job_id)
-      const node = resolveRemoteNode(deps, address.node)
-      assertNodeGrant(exec.agent, deps.grants, address.node)
+      const node = authorizeCall(deps, exec, address.node, { paths: false }).node
       const agent = agentLabel(exec)
       const cursor = deps.cursors.cursorFor(agent ?? '', args.job_id)
       const waitMs = waitBudget(args.wait, args.timeout_ms)
@@ -719,8 +719,7 @@ export function createJobTools(deps: JobToolDeps): ToolDefinition[] {
     },
     async execute(args, exec): Promise<JobKillValue> {
       const address = parseJobAddress(args.job_id)
-      const node = resolveRemoteNode(deps, address.node)
-      assertNodeGrant(exec.agent, deps.grants, address.node)
+      const node = authorizeCall(deps, exec, address.node, { paths: false }).node
       const agent = agentLabel(exec)
       let answer: unknown
       try {

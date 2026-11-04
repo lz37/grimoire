@@ -137,6 +137,42 @@ pub const METHOD_MCP_DESCRIBE: &str = "mcp.describe";
 /// Call one tool of one running MCP server.
 pub const METHOD_MCP_CALL: &str = "mcp.call";
 
+/// Every RPC method this protocol version defines.
+///
+/// A node dispatches exactly this set and nothing else: its own method policy
+/// table is checked against this list, so a method added here without a policy (or
+/// a policy for a method that does not exist) fails that test instead of reaching
+/// production.
+pub const METHODS: &[&str] = &[
+    METHOD_NODE_PING,
+    METHOD_FS_STAT,
+    METHOD_FS_READ,
+    METHOD_FS_WRITE,
+    METHOD_FS_EDIT,
+    METHOD_FS_DELETE,
+    METHOD_SHELL_RUN,
+    METHOD_SHELL_START,
+    METHOD_JOB_LIST,
+    METHOD_JOB_GET,
+    METHOD_JOB_OUTPUT,
+    METHOD_JOB_KILL,
+    METHOD_FS_IMAGE,
+    METHOD_WORKSPACE_OPEN,
+    METHOD_WORKSPACE_CLOSE,
+    METHOD_WORKSPACE_RELOAD,
+    METHOD_WORKSPACE_STATUS,
+    METHOD_WORKSPACE_LIST,
+    METHOD_SEARCH_GLOB,
+    METHOD_SEARCH_GREP,
+    METHOD_LSP_DIAGNOSTICS,
+    METHOD_MCP_START,
+    METHOD_MCP_STOP,
+    METHOD_MCP_RESTART,
+    METHOD_MCP_LIST,
+    METHOD_MCP_DESCRIBE,
+    METHOD_MCP_CALL,
+];
+
 /// Most results one `search.*` call may return.
 ///
 /// A larger `max_results` is a broken request (`bad_frame`), not a clamp: the

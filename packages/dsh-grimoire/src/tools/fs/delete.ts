@@ -27,12 +27,12 @@ import {
   requestProtectedChange,
   type ApprovalDeps,
 } from '#src/approval/request'
+import { authorizeCall } from '#src/authorize'
 import { fail } from '#src/errors'
-import { processCapabilitiesFor, grantRootsFor } from '#src/grant'
 import { isSigilError, METHOD_FS_DELETE, type FsDeleteParams } from 'sigil'
 import { wireReason } from '#src/tools/fs/errors'
 import { parseFsPath } from '#src/tools/fs/path'
-import { remoteTarget, resolveRemoteNode } from '#src/tools/remote'
+import { remoteTarget } from '#src/tools/remote'
 import type { RemoteMutationDeps } from '#src/tools/lsp/scheduler'
 
 /** Model-visible tool name; this surface's own removal tool. */
@@ -319,11 +319,9 @@ export function createDeleteTool(deps: RemoteMutationDeps & ApprovalDeps): ToolD
       }
       const parsed = parseFsPath(args.file_path)
       if (!parsed.ok) fail('path_invalid', `delete ${parsed.detail}`)
-      const node = resolveRemoteNode(deps, parsed.target.node)
       // Authorization precedes the frame: an ungranted Agent is refused here,
       // with its structured `data` intact.
-      const grantRoots = grantRootsFor(exec.agent, deps.grants, node.name)
-      const grantCapabilities = processCapabilitiesFor(exec.agent, deps.grants, node.name)
+      const { node, grantRoots, grantCapabilities } = authorizeCall(deps, exec, parsed.target.node)
       const target = remoteTarget(node, parsed.target)
       const params: FsDeleteParams = {
         path: parsed.target.path,

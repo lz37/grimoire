@@ -32,11 +32,11 @@
  */
 import { FsVersion } from '@deepseek-ai/dsh-fs'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
+import { authorizeCall } from '#src/authorize'
 import { fail } from '#src/errors'
-import { grantRootsFor } from '#src/grant'
 import { isAbsentPath } from '#src/tools/fs/errors'
 import { parseFsReadPath, RES_FS_ROOT } from '#src/tools/fs/path'
-import { remoteTarget, resolveRemoteNode } from '#src/tools/remote'
+import { remoteTarget } from '#src/tools/remote'
 import {
   isSigilError,
   METHOD_FS_READ,
@@ -169,11 +169,10 @@ function readResult(raw: unknown, node: string): FsReadValue {
  * @throws HarnessError for an unknown node, a wire failure, or a malformed answer.
  */
 async function readText(plan: FsReadPlan, { deps, exec }: ReadContext): Promise<FsReadValue> {
-  const node = resolveRemoteNode(deps, plan.node)
   // Local authorization comes before the request, so an Agent that was never
   // granted this node learns that without a frame reaching it. The roots travel
   // with the call because only the node can canonicalize a path.
-  const grantRoots = grantRootsFor(exec.agent, deps.grants, node.name)
+  const { node, grantRoots } = authorizeCall(deps, exec, plan.node)
   // Identity is the form plus the literal path, never the selector: a selector
   // is a second candidate for the node, not a second file, and a
   // workspace-relative path is not the absolute path it may resolve to.

@@ -725,11 +725,6 @@ async fn answer(
         Ok(params) => params,
         Err(error) => return Terminal::Err(error),
     };
-    if let Err(error) =
-        crate::exec::require_capability(&request, sigil_protocol::ProcessCapability::Lsp)
-    {
-        return Terminal::Err(error);
-    }
     // A request withdrawn before this task started must not start a server or
     // queue a document version: the loop that withdrew it already answered
     // `cancelled`, and a version queued for nobody would only age a receipt.

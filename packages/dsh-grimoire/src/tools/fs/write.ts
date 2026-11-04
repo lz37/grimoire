@@ -47,8 +47,8 @@ import {
   writePreview,
   type ApprovalDeps,
 } from '#src/approval/request'
+import { authorizeCall } from '#src/authorize'
 import { fail } from '#src/errors'
-import { processCapabilitiesFor, grantRootsFor } from '#src/grant'
 import { isSigilError, METHOD_FS_WRITE, type FsWriteParams, type Precondition } from 'sigil'
 import { writeFailure } from '#src/tools/fs/errors'
 import { parseFsPath } from '#src/tools/fs/path'
@@ -60,7 +60,7 @@ import {
   withDiagnostics,
   withFormatting,
 } from '#src/tools/fs/present'
-import { remoteTarget, resolveRemoteNode } from '#src/tools/remote'
+import { remoteTarget } from '#src/tools/remote'
 import { mutationDiagnostics, type RemoteMutationDeps } from '#src/tools/lsp/scheduler'
 import {
   formattingNotice,
@@ -281,11 +281,9 @@ export function createWriteTool(deps: RemoteMutationDeps & ApprovalDeps): ToolDe
       }
       const parsed = parseFsPath(args.file_path)
       if (!parsed.ok) fail('path_invalid', `write ${parsed.detail}`)
-      const node = resolveRemoteNode(deps, parsed.target.node)
       // Authorization precedes the intent waterfall and the frame: an ungranted
       // Agent is refused here, with its structured `data` intact.
-      const grantRoots = grantRootsFor(exec.agent, deps.grants, node.name)
-      const grantCapabilities = processCapabilitiesFor(exec.agent, deps.grants, node.name)
+      const { node, grantRoots, grantCapabilities } = authorizeCall(deps, exec, parsed.target.node)
       const target = remoteTarget(node, parsed.target)
       const intent = await deps.ctx.waterfall('fs/write-intent', target, exec, () => undefined)
       const params: FsWriteParams = {

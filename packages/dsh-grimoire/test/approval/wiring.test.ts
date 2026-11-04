@@ -8,7 +8,7 @@
  * protected `fs.write` is refused once, approved once, and retried with the id.
  */
 import { afterEach, describe, expect, it } from 'vitest'
-import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
+import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { Request, WeavedToSigil } from 'sigil'
 import { connectFakeNode, keypair, type FakeNode } from 'sigil/testing'
 import { Config } from '#src/index'

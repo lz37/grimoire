@@ -231,11 +231,8 @@ async fn background(
         Ok(params) => params,
         Err(error) => return Terminal::Err(error),
     };
-    if let Err(error) =
-        crate::exec::require_capability(&request, sigil_protocol::ProcessCapability::Shell)
-    {
-        return Terminal::Err(error);
-    }
+    // The process gate is decided once, at the dispatch entry: a call that was
+    // not granted `shell` never reaches this function.
     let deadline = Duration::from_millis(request.deadline_ms.max(1));
     let started = Instant::now();
     let workdir = match resolve_workdir(
@@ -617,11 +614,8 @@ async fn start(
         Ok(params) => params,
         Err(error) => return Terminal::Err(error),
     };
-    if let Err(error) =
-        crate::exec::require_capability(&request, sigil_protocol::ProcessCapability::Shell)
-    {
-        return Terminal::Err(error);
-    }
+    // The process gate is decided once, at the dispatch entry: a call that was
+    // not granted `shell` never reaches this function.
     let workdir = match resolve_workdir(
         &params.workdir,
         params.workspace.as_deref(),
@@ -1797,29 +1791,6 @@ mod tests {
         let result: sigil_protocol::ShellRunResult =
             serde_json::from_value(value).expect("shell result");
         assert_eq!(result.stdout, "from-direnv");
-    }
-
-    /// A grant that can read a path still cannot start a shell unless the
-    /// process capability travels with the call.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_shell_without_its_process_capability_is_refused_before_spawn() {
-        let dir = temp_dir("shell-capability");
-        let (mut task, _rx) = run_task(Some("bash"), "true", &dir);
-        task.request.grant_capabilities = None;
-        let terminal = start(
-            task,
-            &Shells::detect(),
-            &DenyRoots::default(),
-            &Registry::new(),
-            &NodePolicy::default(),
-        )
-        .await;
-        let Terminal::Err(error) = terminal else {
-            panic!("a missing shell capability must be refused");
-        };
-        assert_eq!(error.code, ErrorCode::GrantDenied);
-        assert_eq!(error.reason(), Some("process_not_granted"));
     }
 
     /// One `shell.start` against the given shells set.
