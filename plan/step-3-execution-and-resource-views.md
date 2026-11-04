@@ -20,7 +20,7 @@
 | 被补充   | 第二步 §2 的 node 字段、§3 的 grant 与判定位置、§6 的 shell；第一步 §3.1 的 node 字段、§3.2 的 workspace、§3.4 的 `res://` 语法、§4.2 的 shell、§4.4 的 `res`、§8.5 的请求载荷、§10 的错误码、§14.1 的相关冻结行 |
 | 被细化   | 第二步 §3 的 `allowed` 计算、workspace 只收窄、`open` 不扩权；第二步 §6 的 shell 家族与 workdir；第一步 §4.5 的 read 窗口与 selector                                                                             |
 | 新增     | node description、`direnv` 环境解析、隐藏配置文件的唯一性、统一 `res://` read view、`res://result/<id>` 快照、`res://node/<name>/description`                                                                    |
-| 保持不变 | 反向连接与认证、八种帧与关闭码、固定工具面、无本地 fallback、weaved 是节点 owner、`res://docs` 内置只读、全内存状态边界、`abs/` 三形态、保护面只走 `config.apply`                                                |
+| 保持不变 | 反向连接与认证、八种帧与关闭码、固定工具面、无本地 fallback、weaved 是节点 owner、`res://docs` 内置只读、全内存状态边界、`abs/` 三形态、保护面是 `write`/`edit`/`delete` 请求加人批（第二步 §4）                 |
 
 本文不重述已经冻结的细节。与第一步、第二步冲突的条目，以本文为准；本文只对旧文档做最小化指向与改写。
 
@@ -28,18 +28,18 @@
 
 本文不改变第一步、第二步的完成状态。以下项目仍未实现或仍未决：
 
-| 项目                                                                                 | 当前状态                              |
-| ------------------------------------------------------------------------------------ | ------------------------------------- |
-| LSP 导航 action（definition / references / hover / symbols / rename / code_actions） | 只有 `diagnostics` 与 format-on-write |
-| Windows Job Object、Android 设备扩展位                                               | 未开始                                |
-| PTC 解锁路线 A / B                                                                   | 未选，继续强制 native                 |
-| 每 Agent 并发配额与公平性                                                            | 未决                                  |
-| `.agents/skills` 的远程语义与 `skill` 工具                                           | 只当普通文件读；`skill` 仍 disabled   |
-| `authorize(request)` 钩子                                                            | 恒真                                  |
-| weaved 侧 `deny_roots` 之外的策略                                                    | 本文件新增目标，尚未实现              |
-| 全局 `AGENTS.md` 注入面                                                              | 未解决                                |
-| `config.apply` UI                                                                    | 未定                                  |
-| Windows 后台 `job.kill` 的 Job Object 所有权                                         | 未修复                                |
+| 项目                                                                                 | 当前状态                                                                                        |
+| ------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------- |
+| LSP 导航 action（definition / references / hover / symbols / rename / code_actions） | 只有 `diagnostics` 与 format-on-write                                                           |
+| Windows Job Object、Android 设备扩展位                                               | 未开始                                                                                          |
+| PTC 解锁路线 A / B                                                                   | 未选，继续强制 native                                                                           |
+| 每 Agent 并发配额与公平性                                                            | 未决                                                                                            |
+| `.agents/skills` 的远程语义与 `skill` 工具                                           | 只当普通文件读；`skill` 仍 disabled                                                             |
+| `authorize(request)` 钩子                                                            | 恒真                                                                                            |
+| weaved 侧 `deny_roots` 之外的策略                                                    | 本文件新增目标，尚未实现                                                                        |
+| 全局 `AGENTS.md` 注入面                                                              | 未解决                                                                                          |
+| 保护面审批界面                                                                       | 已定：用 dsh 审批缝与部署方答题器，Grimoire 不自行组合（第二步 §4.4）；队列实现状态见第一步 §13 |
+| Windows 后台 `job.kill` 的 Job Object 所有权                                         | 未修复                                                                                          |
 
 ### 0.2 当前实现缺口
 
@@ -219,7 +219,7 @@ workspacePolicy 必须 ⊆ allowed；否则拒绝 open
 
 - workspace 配置只认隐藏文件：`.lsp.json`、`.mcp.json`、`.weaved.toml`；节点配置仍是 `weaved.toml`。
 - 可见 `lsp.json`、`mcp.json`、`weaved.toml` 不再读取；现有支持删除，不做优先级。
-- `.weaved.toml` 属于授权保护面：`write`/`edit` 拒绝，shell 与文件系统类 MCP 对同一路径 deny-write；修改只走 `config.apply` 人批。
+- `.weaved.toml` 属于授权保护面：`write` / `edit` / `delete` 命中时是**请求**，`reason` 必填、按操作类型出预览、人批后才落盘（第二步 §4.3、§4.4）；wire 上由插件签发的 `approval` 标识该请求，缺失即拒绝。这里**不**主张 shell 或文件系统类 MCP 对同一路径的写入会被拦住：那取决于部署侧（第二步 §4.1 的残留缺口），不是本契约的承诺。
 - `.envrc` 不属于保护面；Agent 可改，但 allow hash 会失效。
 - direnv allow 文件与 direnv 配置必须防写。
 
@@ -332,13 +332,18 @@ fs 继续返回 `version`、`workspace`、`resolved_as`；其它资源不伪造�
 - 本阶段不把 job 输出强行映射成 `:1-300`；cursor 与行 selector 是两种语义。
 - 后续可选增加 `res://job/<id>` 只读视图，但必须解决“输出持续增长”和“保留窗口被淘汰”的快照语义。
 
-### 3.7 `write` / `edit` 排除
+### 3.7 `write` / `edit` / `delete` 排除
 
-- `write` / `edit` 是操作，不是可读资源。
-- 保持结构化、语义化结果：创建/更新、替换次数、版本、诊断/格式化结果。
+- `write` / `edit` / `delete` 是操作，不是可读资源；`delete` 是本轮加入的第三个操作。
+- **selector 平面只属于 `read`**：`write` / `edit` / `delete` 一律不解析尾段 `:`，冒号是字面路径字符，不是读取模式（第一步 §4.1）。
+- 保持结构化、语义化结果，按操作区分：
+  - `write`：创建/更新、版本、诊断/格式化结果；
+  - `edit`：替换次数、命中、版本、诊断/格式化结果；
+  - `delete`：规范化目标路径、实际删除的条目（`deleted`，带 `kind` 与可选字节数）、`count`（等于 `deleted.length`，不是枚举规模）、逐条失败（`failed`，带路径与原因）；删除没有 `version`，也没有前置条件回读。
+- 部分失败如实报告：已删条目与失败条目分开列出，不谎报整体成功；递归成员里出现保护目标时，整次调用在删除任何东西之前被拒，不降级成逐条失败。
 - system value 与 model projection 分开：`edit` 的结构化 value 可以保留 `before` / `after` 供 UI/policy/observation；模型实际看到的是 `output.render` 文本。当前 render 只是确认句，不包含完整文件。
 - OMP-like diff-first projection 是后续增强：模型看到有界 diff 与必要上下文，而不是完整 `before` / `after`；不导入 OMP `EditTool` 包。
-- 不进入 result store，不支持 `:selector`。
+- 不进入 result store。
 
 ---
 
@@ -363,7 +368,7 @@ fs 继续返回 `version`、`workspace`、`resolved_as`；其它资源不伪造�
 | `mcp.call`                           | 完整 `CallToolResult` 或文本投影保存为 result；系统保留 typed value |
 | background job                       | 继续 `job_output` cursor，不重复造 result                           |
 | fs/docs/node/ws/skill/MCP descriptor | 可重读，不使用 result                                               |
-| `write` / `edit`                     | 不进入 result                                                       |
+| `write` / `edit` / `delete`          | 不进入 result                                                       |
 
 ### 4.3 System value 与 model projection
 
@@ -513,7 +518,8 @@ Read more: res://node:301-600
 - `:conflicts`、SQLite/DB、PDF、archive、video 不在 read view 内，不实现也不预埋。
 - JSON 文件按文本读；工具结果 system value 与 model projection 分离。
 - 二进制/图片不强行文本化；图片返回 attachment，不返回 base64。
-- `write`/`edit` 不支持 selector，不进入 result。
+- `write`/`edit`/`delete` 不支持 selector，不进入 result。
+- selector 平面只属于 `read`：`write`/`edit`/`delete` 不解析尾段 `:`，冒号按字面路径字符处理。
 
 ### 9.6 Result
 

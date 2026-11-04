@@ -14,9 +14,11 @@
 >
 > **LSP diagnostics 首片目标契约（2026-10-29）**：weaved 的 LSP/MCP 配置与生命周期分别归 `workspace/lsp/`、`workspace/mcp.rs` 专用模块；服务按 node + workspace 共享，不按 Agent 复制。首片只实现 `lsp diagnostics`；内置 `rust-analyzer`、`typescript-language-server`、`eslint` presets，与 workspace `.lsp.json` 按 server、按字段合并，后者覆盖前者；`rootMarkers` 只过滤显式 open 根内的适用性，绝对路径与 `..` 均为配置错误。多个匹配 server 对同一文档版本并行分析，custom server 也可凭显式 `command` 执行。服务默认懒启动：成功的 `write`/`edit` 或显式 diagnostics 查询可启动；写后诊断在 500ms 内附入工具结果，超时后由同一任务 append 给发起修改的 Agent，每个 server/version 只交付一次；显式查询可同步等待。无版本 publish 必须经 250ms settle，不能立即冒充新版本。`open`/`read`/shell 不主动启动或重扫，失败写入不触发。本切片不新增 weaved 全局 LSP 配置或 lazy 开关；其它 LSP action 与 MCP 生命周期不因该切片自动获得实现。
 
-> **第二步取代（2026-11-02，目标契约）**：`step-2-authority-and-context.md` 定义了授权（节点作用域、保护面与 `config.apply`）、上下文（`AGENTS.md` 与 skills 三级）与工具面收敛（`shell` 取代 `bash`/`pwsh`）三组契约，并修正本文与之直接冲突的冻结条目。**冲突以第二步为准**；本文只做了最小化的指向与改写，未改变任何实现状态。第二步 §0.1 列出了本文仍未完成的部分（LSP 导航、M4、PTC、并发配额、`.agents` 远程语义、`authorize` 钩子）。
+> **第二步取代（2026-11-02，目标契约）**：`step-2-authority-and-context.md` 定义了授权（节点作用域、保护面与审批）、上下文（`AGENTS.md` 与 skills 三级）与工具面收敛（`shell` 取代 `bash`/`pwsh`）三组契约，并修正本文与之直接冲突的冻结条目。**冲突以第二步为准**；本文只做了最小化的指向与改写，未改变任何实现状态。第二步 §0.1 列出了本文仍未完成的部分（LSP 导航、M4、PTC、并发配额、`.agents` 远程语义、`authorize` 钩子）。
 >
 > **第三步补充（2026-11-03，目标契约）**：`step-3-execution-and-resource-views.md` 细化执行环境与授权、node description、shell 与 direnv、devcontainer provisioning，并定义统一 `res://` read view 与 `res://result/<id>` 结果快照。与本文冲突的条目以第三步为准；本文只做最小指向，不改变任何实现状态。
+>
+> **保护面审批与 `delete`（2026-11-05，目标契约）**：新增 Grimoire 自有工具 `delete`（§4.1）与线协议 `fs.delete`；保护面不再有 `config.apply` 这样的独立入口——`fs.write` / `fs.edit` / `fs.delete` 增加插件签发的 `approval`，weaved 无法验证人是否批准，授权边界在插件，字段只携带请求 id 供审计，缺失时保护目标一律拒绝。错误码新增 `reason_required` / `approval_pending`（producer 为 dsh plugin）；`protected_config` 仍复用 `path_denied` + `data.reason`，不是独立错误码。细节以第二步 §4 为准。
 >
 > **图片读取并入 `read`（2026-11-04，目标契约）**：`read_image` 不再是独立工具，宿主内置转 `excluded` 并继续屏蔽；图片读取统一为 `read` 的显式 `:img` 后缀，例如 `res://fs/alpha/ws/web/assets/logo.png:img`。选择只靠显式后缀，不做扩展名或内容嗅探：没有 `:img` 的路径仍按文本读取；`res://docs`、`res://node/...`、`res://ws/...`、`res://result/...` 加 `:img` 是 `path_invalid`。`fs.image` 线协议、8 MiB 上限、256 KiB 分片、attachment 保存与失败分类都不变（§4.8、§8.9）。selector 语法同时补上逗号分隔多区间（`:5-16,960-973`，重叠或相邻区间合并）；`:conflicts`、SQLite/DB、PDF、archive、video 明确不属于 read view，不实现也不预埋。本条取代 §4 表中 `read_image` 的 `replace` 行、2026-10-30 策略注记中“`read_image` 转入 `replace`”的分句，以及 §4.0 末条“只新增 `read_image` 与 `job_*`”的表述；§13 的历史验收记录不改写。
 
@@ -62,7 +64,7 @@
 - 不做本地 stdio MCP。
 - 不做 TUI/headless profile。
 - 不做自动下载 LSP/MCP 二进制。
-- 不做身份验证式的人类 presence（TOTP / WebAuthn / 生物验证 / append-only 审计门禁）；能力授权走第二步 §4 的 `config.apply`（人批、留审计、不落盘前不写）。
+- 不做身份验证式的人类 presence（TOTP / WebAuthn / 生物验证 / append-only 审计门禁）；能力授权走第二步 §4：保护操作本身就是请求（`reason` 必填、人批、留审计、不落盘前不写），决定使用 dsh 的审批缝。
 - 不建立全局工具 allowlist/默认拒绝/调用拦截：§4.0 的策略只覆盖 dsh 内置，第三方插件注册的工具不受管理。
 
 ## 2. 架构
@@ -174,8 +176,8 @@ Workspace 是**项目级 LSP/MCP 的生命周期单元**，不是 weaved 的项�
   .agents/
     skills/
     commands/
-  .mcp.json 或 mcp.json
-  .lsp.json 或 lsp.json
+  .mcp.json
+  .lsp.json
 ```
 
 - weaved 没有项目级配置；只有全局配置。
@@ -364,7 +366,7 @@ Grimoire 只管理 **dsh 内置工具**，逐项维护 `inherit | replace | disa
 | `mcp__*`                                                                    | 不注册   | Grimoire 不注册任何原生 `mcp__*`；MCP 走 `res` 的 `mcp.*` 动作 / `res call`。其它插件注册的 `mcp__*` 不受影响                          |
 
 - 不触达本机执行面的内置（`web_search` / `web_fetch`、`todo` / `goal` / `subagent` / `ask_user` / `present` 等）不在策略表内：Grimoire 既不替换也不屏蔽，保持宿主行为。
-- `shell` 取代 `bash`/`pwsh` 后是 **Grimoire 自有工具**，不是 dsh 内置，因此不进上表的“内置”分类，也没有 `inherit` 语义。它的启停属于自有工具的 per-Agent 启用集（第二步 §6.5）；该机制与“主 Agent 只能派发”的暂缓项共用（第二步 §8）。
+- `shell` 取代 `bash`/`pwsh` 后是 **Grimoire 自有工具**，不是 dsh 内置，因此不进上表的“内置”分类，也没有 `inherit` 语义。它的启停属于自有工具的 per-Agent 启用集（第二步 §6.5）；该机制与“主 Agent 只能派发”的暂缓项共用（第二步 §8）。`delete` 同样是 Grimoire 自有工具（§4.1），不在上表内。
 
 ### 4.0 内置工具策略
 
@@ -394,6 +396,14 @@ Grimoire 只管理 **dsh 内置工具**，逐项维护 `inherit | replace | disa
 - **新文件的关联**：用 canonical 父目录加目标文件名判断归属；父目录不存在仍返回既有文件错误，不隐式 mkdir、不隐式 `open`。没有匹配 workspace 时正常读写，只是不获得项目服务。
 - **docs 分支**：`res://docs/...` 由插件直接返回构建期内嵌的英文 Markdown，不解析 node、不建立连接、不调用 `fs.read`，所以零在线节点也可读，也不产生 `fs/observed`。文件系统特有的 `version` / `resolved_as` 不适用于 docs，不能伪造文件版本去复用 observation。用法：先 `read { "file_path": "res://docs" }` 读索引，再读如 `res://docs/files` 的具体页面（§9.4）。
 - `write`/`edit` 只接受 `res://fs/...`。把 docs 路径当文件目标，或读取不存在的内置文档，都由插件返回 `path_invalid` 并说明属于哪一种，绝不转而探测节点或宿主磁盘。
+- **`delete` 是 Grimoire 自有工具**，与 `shell` 同一类：不是 dsh 内置，所以不进 §4 的 `inherit | replace | disabled | excluded` 策略表，也不参与宿主屏蔽。参数是 `{ file_path, recursive? }`：
+  - `file_path` 只接受 `res://fs/...`；`res://docs/...`、`res://result/...`、`res://skill/...` 等非文件地址由插件返回 `path_invalid`；
+  - **符号链接删除链接本身，绝不跟随**（与 `read`/`write` 的跟随语义相反，写在参数说明与 docs 里）；
+  - 非空目录必须显式 `recursive: true`，否则 `path_invalid` + `data.reason: not_empty`；
+  - **先枚举后变更**：递归成员数受上限约束，超限返回 `path_invalid` + `data.reason: too_many_entries`，不边删边发现；
+  - **部分失败逐项报告**：`deleted`（规范化路径、`kind` 为 `file | dir | link`、可选字节数）与 `failed`（路径 + 原因）分开返回，另有 `count` 等于 `deleted.length`（不是枚举规模）；不谎报整体成功；递归成员里出现保护目标时，整次调用在删除任何东西之前被拒，不降级成逐条失败；
+  - **没有 `version`，也没有前置条件回读**；目标不存在是 `path_invalid` + `data.reason: not_found`，不是幂等成功；
+  - 命中保护面时是**请求**：`reason` 必填（否则 `reason_required`）、人批后才落盘（第二步 §4.3、§4.4）；`approval` 是插件签发的 wire 字段，不在模型参数里（§8.5）。
 
 ### 4.2 Shell
 
@@ -738,7 +748,7 @@ sequenceDiagram
 
 ```text
 node.info  node.ping
-fs.stat  fs.read  fs.readRange  fs.list  fs.write  fs.edit  fs.glob  fs.grep
+fs.stat  fs.read  fs.readRange  fs.list  fs.write  fs.edit  fs.delete  fs.glob  fs.grep
 fs.image
 shell.run  shell.start
 job.list  job.get  job.output  job.kill
@@ -767,7 +777,7 @@ lsp.start  lsp.stop  lsp.request
 - `event.seq` 在 `(id, stream)` 内单调递增；`lost: true` 表示该流有被丢弃或无法解码的字节。`fs.image` 的 `stream` 固定为 `image` 且 `lost` 恒为 false；`job.output` 的序号不是 request event，见 §8.9。
 - `job.output` 的 `chunks[].seq` 是 job 内跨 stdout/stderr 的单一全局序号；`next_seq` 是下一次续读的游标，空窗口时等于本次 `from_seq`（被队首截断时以队首为准）。
 - 请求可携带 `grant_root`：该请求被判定时使用的 canonical 根，由 weaved 在注册 workspace 时给出。它只供 weaved 做包含性复核，不改变 `path` 的语义，也不让 sigil 拿它做路径判定（第二步 §3.4）。
-- 保护面（`mcp.json`、`lsp.json`、weaved 配置、`AGENTS.md`、`.agents/**`）的写入是**两阶段**：首次请求返回 `needs_approval` 与差异且**不落盘**，携带审批令牌的第二次请求才真正写入（第二步 §4.4）。
+- 保护面（`.mcp.json`、`.lsp.json`、weaved 节点配置、dsh 信任数组、`AGENTS.md`、`.agents/**`）上的 `fs.write` / `fs.edit` / `fs.delete` 是**请求**：插件生成预览与承诺、走 dsh 审批缝，只有 `allowed-once` 之后才落盘，申请方不重放（第二步 §4.3、§4.4）。`approval` 是插件签发的可选字段，只携带请求 id：weaved 无法验证人是否批准，**授权边界在插件**；它只跳过保护面拒绝，grant roots 与 `deny_roots` 仍要复核；缺失时保护目标一律拒绝（`path_denied` + `data.reason: "protected_config"`）；空串、超过 128 字符或含 NUL 的非法值是 `path_invalid` + `data.reason: illegal_on_target`；结果用 `approved_by` 原样回显请求 id，未携带时该字段缺席。
 
 `fs.stat`
 
@@ -813,6 +823,17 @@ result { "path": "/home/dev/proj/src/a.ts", "version": "v2", "replacements": 1,
 ```
 
 `before` / `after` 是整文件内容，不是差异；`replace_all: false` 时 `old_string` 必须唯一命中。零命中是 `edit_no_match`，多处命中但未指定 `replace_all: true` 是 `edit_ambiguous`；空 `old_string` 或新旧字符串相同是 `bad_frame`。所有匹配均为字面、字节保真，不做换行归一化。
+
+`fs.delete`（2026-11-05 新增，不属于 M1c 已实现集合）
+
+```json
+params { "path": "/home/dev/proj/build", "recursive": true }
+result { "path": "/home/dev/proj/build",
+         "deleted": [{ "path": "/home/dev/proj/build/out.o", "kind": "file", "bytes": 42 }],
+         "count": 1, "failed": [] }
+```
+
+`kind` 是 `file | dir | link`；**符号链接删除链接本身，绝不跟随**。非空目录未带 `recursive: true` 是 `path_invalid` + `data.reason: not_empty`；目标不存在是 `not_found`；递归成员超过节点上限是 `too_many_entries`。删除前先枚举，`count` 是实际删除条目数（等于 `deleted.length`），不是枚举规模；`failed[]` 是 `{ path, reason }`，`reason` 是该条目或 OS 步骤的自由文本，与 `deleted[]` 同时如实返回，部分失败不谎报整体成功。递归成员里出现保护目标时，整次调用在删除任何东西之前被拒，不降级成逐条失败。删除没有 `version`、没有前置条件，也不产生 observation 版本。M2a 之后与其它 fs 方法一样接受可选 `workspace`；可选 `approval` 见上。
 
 `shell.run`
 
@@ -1045,7 +1066,7 @@ res://docs/search
 - 根索引分开列出**永久排除**的宿主内置（`bash`、`pwsh`、`working_directory`、`str_replace_editor`、`read_image`）与当前临时不可用的宿主内置及各自替代做法（§4.0 的状态表是唯一来源）；`bash`/`pwsh` 的替代是单一 `shell` 工具的可选家族参数，`read_image` 的替代是 `read ...:img`。图片不再有独立工具，因此 `read_image` 不出现在“不可用”清单，只在工具面与 `res://docs/files` 中按 `read ...:img` 说明；已转 `replace` 的 `job_*` 只在 `res://docs/shell` / `res://docs/jobs` 中说明。策略状态变化只改索引页，不新增页面。
 - `read` 对 docs 复用 `file_path` / `offset` / `limit` 与行号窗口；返回路径是请求的 `res://docs` URI，不携带文件系统特有的 `version` / `resolved_as` / `workspace`，也不使用文件 selector。
 - 读取不解析 node、不建立连接、不调用 `fs.read`，所以零在线节点也可读，且不产生 `fs/observed`；不新增 `res read` 动作，也不改 `res` 的动作枚举，`res list` / `res status` / `res call` 都不适用于 docs。
-- 未知文档项、或把 docs 当 `write`/`edit`/`read ...:img` 目标，都由插件返回 `path_invalid`（§10）。面向 Agent 的文档全部命令化；不要“点下一步”。
+- 未知文档项、或把 docs 当 `write`/`edit`/`delete`/`read ...:img` 目标，都由插件返回 `path_invalid`（§10）。面向 Agent 的文档全部命令化；不要“点下一步”。
 
 ## 10. 错误模型（v0 冻结）
 
@@ -1072,8 +1093,10 @@ res://docs/search
 | sigil / weaved | `bad_frame`           | 帧非法，或 `from_seq` 超过 `next_seq`（`data.reason: cursor_ahead`）                                                                                                           |
 | sigil / weaved | `overloaded`          | 在飞请求超限；或 64 个 retained job 全为 `running`/`stopping`，无法再接纳新 job                                                                                                |
 | weaved         | `ws_not_started`      | workspace 未 start                                                                                                                                                             |
-| weaved         | `path_invalid`        | 路径非法/越界/不存在；`data.reason` 区分 `not_found`、`escapes_workspace`、`illegal_on_target`                                                                                 |
-| weaved         | `path_denied`         | 命中 `deny_roots`                                                                                                                                                              |
+| weaved         | `path_invalid`        | 路径非法/越界/不存在；`data.reason` 区分 `not_found`、`escapes_workspace`、`illegal_on_target`，以及 `fs.delete` 的 `not_empty`、`too_many_entries`                            |
+| weaved         | `path_denied`         | 命中 `deny_roots`，或保护目标缺少插件签发的 `approval`（`data.reason: "protected_config"`，沿用既有 message/hint，不是独立错误码）                                             |
+| dsh plugin     | `reason_required`     | 保护面目标缺少 `reason`；不产生预览、不进审批、不落盘。保护面判定来自节点返回的 `protected_config`，插件不保留清单副本                                                         |
+| dsh plugin     | `approval_pending`    | 保护面请求已进入审批队列；`data` 带幂等请求 id，操作尚未执行（`allowed-once` 之后由队列落地，申请方不重放）                                                                    |
 | weaved         | `precondition_failed` | 写入前置条件失败；`data.reason` 为 `already_exists` 或 `stale_version`                                                                                                         |
 | weaved         | `edit_no_match`       | `old_string` 零命中                                                                                                                                                            |
 | weaved         | `edit_ambiguous`      | 未指定 `replace_all` 时多处命中；`data.matches` 为命中数                                                                                                                       |
@@ -1085,7 +1108,7 @@ res://docs/search
 
 - `error.data` 只放结构化补充（可用 shell、limit、尝试过的路径等）。程序仍按 code 路由，不解析 message；dsh 适配层同时把 data 以额外 text block 投影给模型，默认 JSON 缩进编码，超过 16 KiB 显式截断，无法编码时保留原错误内容而不制造新失败。
 - `fs.image` 的分片序列、base64、字节数或 `lost` 校验失败是 `bad_frame`；response 元数据不合约是 `upstream_error`。类型/大小失败不新增错误码：复用 `path_invalid` + `data.reason: illegal_on_target`，`data.detail` ∈ `empty | unsupported_image_type | not_an_image | image_type_mismatch | image_too_large | not_a_regular_file`。
-- 分工：`node_*` 与 `grant_denied` 由 sigil 在路由前判；`ws_*` / `path_*` / 能力类由 weaved 判，sigil 不重复校验。本地资源有两类例外：`res://docs/...` 的内置文档不存在、或把 docs 当作 `write`/`edit`/`read ...:img` 目标，由 sigil 在本地判 `path_invalid`，`message` 说明属于哪一种，不复用 weaved 的 `data.reason` 取值；`res://skill/global/<name>` 不存在时由 dsh 插件判 `path_invalid` + `data.reason: not_found`，不需要任何节点在线。远程文件的存在性始终由 weaved 判，sigil 不探测节点也不探测宿主磁盘。
+- 分工：`node_*` 与 `grant_denied` 由 sigil 在路由前判；`ws_*` / `path_*` / 能力类由 weaved 判，sigil 不重复校验。`reason_required` 与 `approval_pending` 由 dsh 插件产生，但保护面的**判定**来自节点：插件不保留清单副本，先看节点返回的 `path_denied` + `data.reason: "protected_config"`，再决定报 `reason_required`（缺 `reason`）还是进审批队列（`approval_pending`）；两侧同形、不复用第二个 code。本地资源有两类例外：`res://docs/...` 的内置文档不存在、或把 docs 当作 `write`/`edit`/`delete`/`read ...:img` 目标，由 sigil 在本地判 `path_invalid`，`message` 说明属于哪一种，不复用 weaved 的 `data.reason` 取值；`res://skill/global/<name>` 不存在时由 dsh 插件判 `path_invalid` + `data.reason: not_found`，不需要任何节点在线。远程文件的存在性始终由 weaved 判，sigil 不探测节点也不探测宿主磁盘。
 
 ## 11. 状态与持久化
 
@@ -1101,7 +1124,7 @@ res://docs/search
 v0 的安全边界只做“机器身份”，不做人类在场验证。
 
 - 入站认证：Ed25519 公钥必须在 dsh 配置的信任数组里，并通过 nonce 挑战（见 §8.2）。
-- 执行审批：v0 只对**保护面**（`mcp.json`、`lsp.json`、weaved 配置、`AGENTS.md`、`.agents/**`）设门，唯一入口是第二步 §4 的 `config.apply`；其余对已信任节点的操作仍不弹审批、不二次确认。`config.apply` 的人批是**能力授权**，不是身份验证，两者不互相替代。
+- 执行审批：v0 只对**保护面**（`.mcp.json`、`.lsp.json`、weaved 节点配置、dsh 信任数组、`AGENTS.md`、`.agents/**`）设门，其余对已信任节点的操作仍不弹审批、不二次确认。保护操作**本身就是请求**：`write` / `edit` / `delete` 命中保护面时，由 dsh 插件生成按操作类型的预览并把决定交给 dsh 的审批缝（结果封闭为 `allowed-once | rejected | cancelled | unavailable`），`reason` 必填，只有 `allowed-once` 之后才落盘。wire 上保护目标的 `fs.write` / `fs.edit` / `fs.delete` 携带插件签发的 `approval`（请求 id，只用于审计）；weaved 无法验证人是否批准，**授权边界在插件**，字段缺失时一律拒绝（`path_denied` + `data.reason: "protected_config"`）。审批是**能力授权**，不是身份验证，两者不互相替代；Grimoire 不自己实现审批界面或答题器，只消费 dsh 的审批缝（第二步 §4.3、§4.4）。
 - 传输：dsh 只提供 HTTP；至少 localhost/内网/VPN 或用户反代，不允许默认可公网明文。
 - 配置写入口：dsh 不把自己注册成 node，也不向节点开放 SSH 入站；节点到 dsh 只需出站访问 `/sigil`。这样节点上的 agent 没有路径改 dsh 配置，信任数组只有用户能改。
 - 预留缝隙：
@@ -1115,6 +1138,19 @@ v0 的安全边界只做“机器身份”，不做人类在场验证。
 - **策略的覆盖面**：§4.0 的继承/替换/禁用策略只管理 dsh 内置工具，它既不是对任意第三方插件工具的 allowlist，也不是 deny 或拦截装置。Grimoire 不隐藏、不默认拒绝、不代理其它插件注册的工具；这些工具是否可用由用户与对应插件自己决定。因此上面“模型执行不落本机”的保证覆盖 Grimoire 管理的 dsh 内置工具，不覆盖第三方工具自带的本机执行能力。
 
 ## 13. 里程碑（建议）
+
+### 当前实现：保护面、`delete` 与保护变更申请（2026-11-05）
+
+- 保护清单在 weaved：任意深度 `.weaved.toml`/`.mcp.json`/`.lsp.json`/`AGENTS.md`、任意 `.agents` 路径段、节点配置目录、direnv 的 allow/config 目录。节点配置目录按启动时**实际解析**的 `--config`/`WEAVED_CONFIG`/平台默认路径记录（`OnceLock`），不再固定为平台默认值。判定同时检查请求拼写与 canonical 目标；Windows 与 macOS 按 ASCII 大小写折叠，其余 Unix 精确匹配。
+- `fs.write`/`fs.edit`/`fs.delete` 新增 `approval`（不透明请求 id，1..=128 字符、无 NUL，非法值 `path_invalid` + `illegal_on_target`）；它**只**跳过保护面拒绝，grant roots 与 `deny_roots` 仍复核；结果在携带时回显 `approved_by`。`ensure_mutable` 本身不接受批准，节点明确不验证人类决定，授权边界在插件。
+- 新增 `fs.delete`：`{path, recursive?, workspace?, approval?, expected?}` → `{path, deleted[], count, failed[], workspace?, approved_by?}`。目标符号链接按链接删除、从不跟随；非空目录需 `recursive`（否则 `not_empty`）；先完整规划后变更，超过 10000 条整体不删（`too_many_entries`）；删除前逐条复核 kind 与父链 canonical，变化记 `changed` 并跳过；`expected` 是已批准规划摘要，不匹配返回 `precondition_failed` + `stale_preview` 且不删任何条目；部分失败逐条报告；目标本身被删除时插件记录 `fs/observed {kind:'absent'}`。
+- bwrap：writable root 内已存在的保护项以只读 bind 覆盖（每个 root 最多走 4096 项、不进入符号链接目录），根级 `.mcp.json`/`.lsp.json`/`.weaved.toml` 缺失时以 `/dev/null` 阻断创建；direnv 与节点配置目录以 tmpfs 隐藏。`backend = "none"` 不主张任何 shell 侧覆盖。
+- 插件把保护面的 `write`/`edit`/`delete` 当申请：`reason` 必填（`reason_required` 时不产生预览、不进队列、不落盘）；root Agent 直接走 dsh approval seam，只有 `allowed-once` 才用同一份参数落盘；subagent 幂等排队并返回 `approval_pending`，主 Agent 的 `approvals` 只有 `list`/`reject`/`forward`，且只能处理 `mainAgentId` 等于自己的记录；批准后由队列以存储的 grant 与**请求者**归属执行，申请方不重放。四类结果映射为 `path_denied` + `data.reason`（`approval_rejected`/`approval_cancelled`/`approval_unavailable`/`approval_expired`）；`unavailable` 不消费记录；提示等待默认 120000ms、上限 300000ms，超时只结束本次提示，队列另有 24h 兜底。
+- 承诺绑定：`write`/`edit` 在申请前用 `fs.stat` 取得版本（不存在则 `absent`），作为前置条件随批准调用发送，root 与队列两条路径都绑定；`delete` 以已批准规划摘要作为 `expected`。绑定失败返回 `upstream_error`，不询问、不排队。
+- 预览按操作分型（write 内容摘要 + sha、edit 逐对 old/new、delete 成员集合）并渲染进 seam 的 `displayReason`（每条模型文本 800 字符、20 个成员、总计 4000 字符，可截断）；审计理由只含系统语句与 canonical 目标，不含内容。
+- shell：失败且输出命中保护名或 `Read-only file system` 时追加 `protected_write_hint` 与一行固定提示，退出码、信号、输出不变。
+- 未实现/不主张：`protect` 危险开关、独立 `config.apply` 入口、`backend = "none"` 下的 shell 写入、任意深度新建 `AGENTS.md`、结果审计落盘、真实 dsh E2E（本轮只有单测与集成门禁；pinned dsh `0.2.1-rc.2` 的开发依赖不含 approval 服务，运行时是否提供取决于部署）。
+- 门禁：Rust 661 项（protocol 106 + weaved 555，含生成物 drift 测试）、Node 698 项（SDK 134 + 插件 564）；`cargo fmt`、严格 clippy、`pnpm check` 全部通过。
 
 ### 当前实现：执行环境、sandbox、进程 grant 与 direnv（2026-11-04）
 
@@ -1374,7 +1410,7 @@ v0 的安全边界只做“机器身份”，不做人类在场验证。
 | 状态       | v0 全内存；workspace 与 job 随 weaved 重启销毁；dsh 断线/重启不结束 weaved 进程内的 job，公共 job id 由 `<alias>:<weaved-id>` 组成，可跨 dsh 进程解析，不依赖内存路由表                                                                                                                                                                                           |
 | 文档       | `docs/**/*.md` 编译期内嵌；`read res://docs` 返回根索引；只读英文、不依赖节点；不加 `res read` 动作；索引分开列出永久排除与临时不可用的内置（§9.4）                                                                                                                                                                                                               |
 | 命名       | URI 用配置别名 `name`，`node_id` 只在 meta 与替换通知；撞名报错不静默 `_2`；job 公共 id 为 `<alias>:<weaved-id>`，wire 只传 raw id                                                                                                                                                                                                                                |
-| 第二步取代 | 授权、上下文与工具面以 `step-2-authority-and-context.md` 为准：node 是执行环境（一台机器可有多个 node）、grant 不是游标、保护面只走 `config.apply`、`AGENTS.md` 与 skills 三级并在 `res open` 时推送、`shell` 取代 `bash`/`pwsh`、去重状态寿命不得超过消息寿命。本文中与之冲突的条目以第二步为准                                                                  |
+| 第二步取代 | 授权、上下文与工具面以 `step-2-authority-and-context.md` 为准：node 是执行环境（一台机器可有多个 node）、grant 不是游标、保护面是 `write`/`edit`/`delete` 请求加 dsh 审批缝（wire 上为 `approval`）、`AGENTS.md` 与 skills 三级并在 `res open` 时推送、`shell` 取代 `bash`/`pwsh`、去重状态寿命不得超过消息寿命。本文中与之冲突的条目以第二步为准                 |
 | 第三步补充 | 执行环境、node description、shell/direnv、devcontainer provisioning、统一 `res://` read view 与 `res://result/<id>` 结果快照以 `step-3-execution-and-resource-views.md` 为准；本文中与之冲突的条目以第三步为准                                                                                                                                                    |
 
 ### 14.2 未决
@@ -1389,7 +1425,7 @@ v0 的安全边界只做“机器身份”，不做人类在场验证。
 8. 资源变更通知的 followup 策略。（`.agents` skills/commands 的结构已由第二步 §5 确定：skills 三级、`open` 时推送、commands 不给模型；`skill` 的解锁条件改写为“原生 skill 支持 node/workspace 级 scope”。）
 9. 其余 `disabled` 项（`workflow`、`schedule_*`）的解锁判据以 §4.0 表格为准，具体实现形状待定；`working_directory` 与 `str_replace_editor` 是 `excluded`，不再列为未决。
 10. 宿主侧自动加载的 `AGENTS.md` 一类上下文文件在远程 profile 下如何处置（第二步 §5.11）：目前它是策略管不到的注入面。
-11. `config.apply` 的 UI 形态（面板按钮 / 对话内确认）；两种都必须人批，形态待定（第二步 §8）。
+11. **已关闭**：~~`config.apply` 的 UI 形态~~。保护面的决定使用 dsh 的审批缝，界面与答题器由 dsh 与部署方提供，Grimoire 不自行组合答题器，也不提供“总是允许”（第二步 §4.4）。
 12. Windows 后台 `job.kill` 的 Job Object 所有权修正与真实 Windows 验收，见 §13“当前风险与平台边界”；完成前 M4 Windows 项不得标记完成。
 
 ## 15. 术语速查
