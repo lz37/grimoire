@@ -1,0 +1,850 @@
+/**
+ * The one path a protected change takes, for `write`, `edit` and `delete`.
+ *
+ * A node decides what is protected and refuses it as `path_denied` with
+ * `data.reason: protected_config`; this module is what happens next. The
+ * refused call is not retried blindly — the model must first say why the change
+ * is needed, and a human decides. Two callers take two routes:
+ *
+ * - the root agent asks the human directly through dsh's approval seam. The
+ *   seam is an optional service: `ctx.get('approval')` may be absent, in which
+ *   case the change is refused as `approval_unavailable` rather than silently
+ *   allowed or silently ignored;
+ * - a subagent cannot speak for the human's conversation, so the exact call is
+ *   parked in the plugin's {@link ApprovalQueue}, one labelled user-source
+ *   message reaches the main agent, and the subagent is told
+ *   `approval_pending`. The main agent may only list, reject or forward it; on
+ *   `allowed-once` the queue re-issues the stored call with the stored grants,
+ *   and the requester never replays anything itself.
+ *
+ * The seam call is deliberately narrow: its `reason` is a system sentence naming
+ * the action and the target (`protected write: /srv/app/config.json`), while
+ * `displayReason.en` carries what the human has to read — the bounded rendering
+ * of the change itself, then the model's justification. The target is the path
+ * the node resolved, so an audit names the entry that was actually refused.
+ *
+ * Nothing is asked and nothing is parked before the approval is bound to the
+ * state the human will be shown: a `write`/`edit` captures the target's version,
+ * a removal carries the digest of the plan the node reported. A change whose
+ * commitment cannot be observed fails instead of becoming an approval that
+ * applies to whatever the file looks like when the human says yes.
+ *
+ * The human's answer is never consent in itself — it is a message, labelled with
+ * the decision and the request id, and this module maps it to the frozen
+ * `path_denied` reasons and nothing else.
+ *
+ * A prompt that runs out of time is not an answer: `approval_expired` says so.
+ * A forwarded request stays queued and the human may still decide it later; the
+ * root agent parked nothing, so that call has to be made again.
+ */
+import { createHash, randomBytes } from 'node:crypto'
+import type { Context } from '@deepseek-ai/cordis'
+import {
+  isSigilError,
+  METHOD_FS_STAT,
+  SigilError,
+  type Precondition,
+  type ProcessCapability,
+  type SigilFailureCode,
+} from 'sigil'
+import { isSubagent, parentSubject, type GrantSubject } from '#src/grant'
+import type { RemoteNode } from '#src/tools/remote'
+import type { ApprovalQueue } from '#src/approval/queue'
+import { type ApprovalRequestRecord, type ApprovalToolName } from '#src/approval/queue'
+
+/** Default wait for one human answer, matching the frozen prompt budget. */
+export const APPROVAL_PROMPT_MS = 120_000
+
+/** Lowest prompt budget a deployment may configure. */
+export const APPROVAL_PROMPT_MIN_MS = 1_000
+
+/** Highest prompt budget a deployment may configure. */
+export const APPROVAL_PROMPT_MAX_MS = 300_000
+
+/** Label every injected request starts with. */
+export const PROTECTED_REQUEST_LABEL = '[protected change request]'
+
+/** Label an applied request starts with. */
+export const PROTECTED_APPLIED_LABEL = '[protected change applied]'
+
+/** Label a rejected request starts with. */
+export const PROTECTED_REJECTED_LABEL = '[protected change rejected]'
+
+/** Label a request whose post-approval call failed starts with. */
+export const PROTECTED_FAILED_LABEL = '[protected change failed]'
+
+/** Why the node refused a target: the protected-configuration discriminator. */
+const PROTECTED_CONFIG = 'protected_config'
+
+/** Why a node refused a target: it sits inside a configured deny root. */
+const DENY_ROOT = 'deny_root'
+
+/** Why the plugin refused a call: the Agent's grant does not cover it. */
+const GRANT_DENIED = 'grant_denied'
+
+/** The `data.reason` a node answers when the target does not exist. */
+const NOT_FOUND = 'not_found'
+
+/** How long one `fs.stat` may take while binding a request to a version. */
+export const APPROVAL_STAT_DEADLINE_MS = 30_000
+
+/** How much of one model-authored string a preview renders. */
+export const PREVIEW_SNIPPET_MAX = 800
+
+/** How many removal members a preview lists before summarizing the rest. */
+export const PREVIEW_MEMBER_MAX = 20
+
+/** How much rendered preview text one question may carry, in characters. */
+export const PREVIEW_TEXT_MAX = 4_000
+
+/**
+ * How much model-authored text one approval may store or show, in characters.
+ *
+ * A `reason` and a rejection `note` are free text the model wrote and nobody
+ * bounded on the way in; both reach the record, an injected notice, a listing
+ * and the human-facing question, so both are capped once at the boundary.
+ */
+export const MODEL_TEXT_MAX = 2_000
+
+/**
+ * How much room a truncation marker may take inside one bounded block.
+ *
+ * `bounded` appends its marker outside the budget it was given, so a caller that
+ * has to fit a whole text inside one budget reserves this much first.
+ */
+const TRUNCATION_MARKER_MAX = 32
+
+/** How many hex characters identify a payload without becoming the payload. */
+const PREVIEW_DIGEST_CHARS = 12
+
+/**
+ * The two failure codes this plugin introduces.
+ *
+ * Both are local decisions with no wire counterpart, so the generated protocol
+ * union cannot name them. They are cast once here rather than widening the
+ * generated type or editing the Rust protocol: the failure still travels as a
+ * `SigilError` so the registration boundary projects its `data` to the model
+ * exactly like a node-reported failure.
+ */
+const REASON_REQUIRED = 'reason_required' as SigilFailureCode
+const APPROVAL_PENDING = 'approval_pending' as SigilFailureCode
+
+/** What the approval seam may answer. */
+export type ApprovalOutcome = 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'
+
+/** One question to the human, as dsh's approval seam receives it. */
+export interface ApprovalSeamRequest {
+  /** The agent whose conversation the question belongs to. */
+  readonly agent: unknown
+  /** Tool that was refused. */
+  readonly toolName: string
+  /** System sentence naming the protected action, never model content. */
+  readonly reason: string
+  /** Human-facing justification, with the model's own reason appended. */
+  readonly displayReason: { readonly en: string }
+  /** Aborted when the prompt budget runs out. */
+  readonly signal: AbortSignal
+}
+
+/**
+ * The seam this module will call, resolved structurally.
+ *
+ * dsh may or may not mount an approval service; this shape is the whole
+ * contract the plugin needs, so a test can pass a plain object.
+ */
+export interface ApprovalServiceLike {
+  request(request: ApprovalSeamRequest): Promise<unknown>
+}
+
+/** One question, split into its system half and its human-facing half. */
+export interface ApprovalQuestion {
+  /** Tool that was refused, so the seam can name it. */
+  readonly toolName: string
+  /** System sentence naming the protected action; never model content. */
+  readonly reason: string
+  /** Human-facing justification, with the model's own reason appended. */
+  readonly displayReason: { readonly en: string }
+}
+
+/** The plugin-scope state every approval path shares. */
+export interface ApprovalSurface {
+  /** Pending requests, one store for the whole plugin. */
+  readonly queue: ApprovalQueue
+  /** How long one prompt waits before it expires. */
+  readonly promptMs: number
+  /** Plugin context; the approval seam is resolved from it. */
+  readonly ctx: Context
+  /**
+   * Append one labelled user-source message to a live agent.
+   * @returns whether the agent exists and accepted the message.
+   */
+  readonly inject: (agentId: string, text: string) => boolean
+}
+
+/** The optional approval surface a filesystem tool reads from its owner. */
+export interface ApprovalDeps {
+  /** Present when the deployment wired approvals; absent means fail closed. */
+  readonly approval?: ApprovalSurface
+}
+
+/** Everything one protected change needs from the tool that was refused. */
+export interface ProtectedChangeDeps {
+  /** The shared approval surface, when this deployment has one. */
+  readonly approval?: ApprovalSurface
+  /** The node the change targets, already resolved to a live link. */
+  readonly node: RemoteNode
+  /** Wire method the refused call used, e.g. `fs.write`. */
+  readonly method: string
+  /** Grant roots the original call was authorized against. */
+  readonly grantRoots: readonly string[]
+  /** Process capabilities that travelled with the original call. */
+  readonly grantCapabilities: readonly ProcessCapability[]
+}
+
+/** One protected change, ready to be routed. */
+export interface ProtectedChangeInput {
+  /** The tool that was refused. */
+  readonly tool: ApprovalToolName
+  /** Node, method and authorization of the refused call. */
+  readonly deps: ProtectedChangeDeps
+  /** The running call: its agent and, when known, its cancellation. */
+  readonly exec: { readonly agent?: GrantSubject; readonly signal?: AbortSignal }
+  /** Exact wire parameters of the refused call, without `approval`. */
+  readonly params: unknown
+  /** The `res://fs` address the model wrote. */
+  readonly displayPath: string
+  /** What the change would do, built by the tool-specific preview helper. */
+  readonly preview: unknown
+  /** The node's `data` body from the refusal: the canonical target and plan. */
+  readonly refusal?: unknown
+  /**
+   * The model's justification; blank or absent is refused, and a long one is
+   * capped once at the boundary before it is stored or shown.
+   */
+  readonly reason: string | undefined
+  /**
+   * Re-issue the exact same call with one approval id.
+   * @param approvalId - the id the node will see as `approval`.
+   * @param params - the wire parameters, carrying the captured commitment.
+   * @returns the node's answer, exactly as the original call would have.
+   */
+  readonly retry: (approvalId: string, params: unknown) => Promise<unknown>
+}
+
+/** Whether a value is a non-null, non-array object. */
+function isRecordObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/**
+ * Whether a failure is the node's protected-configuration refusal.
+ *
+ * The tool calls use this exact predicate so the routing decision is one rule:
+ * `path_denied` is also the code for a grant or deny-root refusal, and those are
+ * not approval questions.
+ *
+ * @param error - the failure the link raised, after the tool's own mapping.
+ * @returns whether the target was refused because it is protected.
+ */
+export function isProtectedRefusal(error: unknown): error is SigilError {
+  if (!isSigilError(error) || error.code !== 'path_denied') return false
+  const data = error.data
+  return isRecordObject(data) && data.reason === PROTECTED_CONFIG
+}
+
+/**
+ * Resolve the approval seam from a plugin context, if one is mounted.
+ *
+ * @param ctx - the plugin context.
+ * @returns the service, or undefined when the deployment has none.
+ */
+export function approvalService(ctx: unknown): ApprovalServiceLike | undefined {
+  if (typeof ctx !== 'object' || ctx === null) return undefined
+  const get = Reflect.get(ctx, 'get')
+  if (typeof get !== 'function') return undefined
+  let raw: unknown
+  try {
+    raw = Reflect.apply(get, ctx, ['approval'])
+  } catch {
+    return undefined
+  }
+  if (typeof raw !== 'object' || raw === null) return undefined
+  const request = Reflect.get(raw, 'request')
+  return typeof request === 'function' ? (raw as ApprovalServiceLike) : undefined
+}
+
+/**
+ * Build the preview of a refused `write`.
+ *
+ * The preview describes the change without carrying the file: the byte length
+ * and a digest identify the payload, and the human reads the address plus the
+ * model's reason.
+ *
+ * @param displayPath - the `res://fs` address the model wrote.
+ * @param content - the exact content the write would send.
+ * @returns the preview.
+ */
+export function writePreview(displayPath: string, content: string): unknown {
+  return {
+    target: displayPath,
+    bytes: Buffer.byteLength(content, 'utf8'),
+    sha256: createHash('sha256').update(content, 'utf8').digest('hex'),
+  }
+}
+
+/**
+ * Build the preview of a refused `edit`.
+ *
+ * The replacement texts are the change itself, so they are shown; the tool's
+ * contract already treats them as model-authored content, and a human cannot
+ * decide without them.
+ *
+ * @param displayPath - the `res://fs` address the model wrote.
+ * @param oldString - the literal text being replaced.
+ * @param newString - the literal replacement.
+ * @param replaceAll - whether every match is replaced.
+ * @returns the preview.
+ */
+export function editPreview(
+  displayPath: string,
+  oldString: string,
+  newString: string,
+  replaceAll: boolean,
+): unknown {
+  return { target: displayPath, oldString, newString, replaceAll }
+}
+
+/**
+ * Build the preview of a refused `delete`.
+ *
+ * A recursive removal that the node planned carries the node's own preview: the
+ * entries it would remove are the only truthful description, and this side has
+ * never seen the tree.
+ *
+ * @param displayPath - the `res://fs` address the model wrote.
+ * @param recursive - whether the call asked for a tree.
+ * @param refusalData - the node's `data` body from the refusal.
+ * @returns the node's preview when it sent one, else address and recursion.
+ */
+export function deletePreview(
+  displayPath: string,
+  recursive: boolean,
+  refusalData: unknown,
+): unknown {
+  if (isRecordObject(refusalData)) {
+    const preview = refusalData.preview
+    if (isRecordObject(preview)) return preview
+  }
+  return { target: displayPath, recursive }
+}
+
+/** One string field of a preview or parameter object, when it is a non-empty string. */
+function textField(value: unknown, key: string): string | undefined {
+  if (!isRecordObject(value)) return undefined
+  const field = value[key]
+  return typeof field === 'string' && field.length > 0 ? field : undefined
+}
+
+/** One number field of a preview or parameter object, when it is a safe count. */
+function countField(value: unknown, key: string): number | undefined {
+  if (!isRecordObject(value)) return undefined
+  const field = value[key]
+  return typeof field === 'number' && Number.isSafeInteger(field) && field >= 0 ? field : undefined
+}
+
+/**
+ * Bound one rendered block, marking exactly how much was dropped.
+ *
+ * A silent cut is the one thing a preview must not do: a human reading a
+ * truncated removal list has to know it is truncated, or the approval covers a
+ * scope they never saw.
+ *
+ * @param text - the rendered block.
+ * @param max - how many characters may survive.
+ * @returns the block, with a marker when it was cut.
+ */
+function bounded(text: string, max: number): string {
+  if (text.length <= max) return text
+  return `${text.slice(0, max)}\n… [truncated ${text.length - max} chars]`
+}
+
+/**
+ * Cap one model-authored sentence at {@link MODEL_TEXT_MAX}.
+ *
+ * The marker is the same one a bounded preview uses: a reason that was cut says
+ * so, so nobody reads a cut justification as the model's whole argument.
+ *
+ * @param text - the sentence the model wrote, already trimmed.
+ * @returns the sentence, cut and marked when it was too long.
+ */
+export function capModelText(text: string): string {
+  return bounded(text, MODEL_TEXT_MAX)
+}
+
+/**
+ * The digest of a removal scope, when the preview carries one.
+ *
+ * The node computes it over the exact plan the human is shown, so echoing it
+ * back on the approved call is what makes the removal apply to that scope and
+ * nothing else.
+ *
+ * @param preview - the stored preview.
+ * @returns the hex digest, or undefined when there is nothing to bind.
+ */
+export function previewDigest(preview: unknown): string | undefined {
+  return textField(preview, 'sha256')
+}
+
+/**
+ * The canonical target a refusal named, or the model-facing address.
+ *
+ * The node answers a protected refusal with the path it actually resolved, so
+ * that spelling is what an audit, the seam and every notice should name; the
+ * `res://fs` address stays the model-facing form. A refusal that named no path
+ * leaves the address as the only truthful target.
+ *
+ * @param displayPath - the `res://fs` address the model wrote.
+ * @param refusal - the node's `data` body from the refusal.
+ * @returns the canonical target when the node sent one.
+ */
+export function canonicalTarget(displayPath: string, refusal: unknown): string {
+  return textField(refusal, 'path') ?? displayPath
+}
+
+/** The `write` half of a preview: target, size, digest and the content itself. */
+function renderWritePreview(target: string, preview: unknown, params: unknown): string[] {
+  const bytes = countField(preview, 'bytes') ?? countField(params, 'bytes')
+  const digest = previewDigest(preview)
+  const content =
+    isRecordObject(params) && typeof params.content === 'string' ? params.content : undefined
+  return [
+    `Target: ${target}`,
+    `Writes ${bytes ?? '?'} bytes${digest === undefined ? '' : ` (sha256 ${digest.slice(0, PREVIEW_DIGEST_CHARS)})`}`,
+    ...(content === undefined ? [] : ['Content:', bounded(content, PREVIEW_SNIPPET_MAX)]),
+  ]
+}
+
+/** The `edit` half of a preview: the pair the human is deciding about. */
+function renderEditPreview(target: string, preview: unknown, params: unknown): string[] {
+  const before = textField(preview, 'oldString') ?? textField(params, 'old_string')
+  const after = textField(preview, 'newString') ?? textField(params, 'new_string')
+  const replaceAll = isRecordObject(preview) ? preview.replaceAll === true : false
+  return [
+    `Target: ${target}`,
+    replaceAll ? 'Replaces every match.' : 'Replaces one match.',
+    'Old string:',
+    before === undefined ? '(empty)' : bounded(before, PREVIEW_SNIPPET_MAX),
+    'New string:',
+    after === undefined ? '(empty)' : bounded(after, PREVIEW_SNIPPET_MAX),
+  ]
+}
+
+/** The `delete` half of a preview: how much it covers, and which members. */
+function renderDeletePreview(target: string, preview: unknown): string[] {
+  const entries = isRecordObject(preview) && Array.isArray(preview.entries) ? preview.entries : []
+  const count = countField(preview, 'count') ?? (entries.length > 0 ? entries.length : undefined)
+  if (count === undefined) {
+    return [
+      `Target: ${target}`,
+      isRecordObject(preview) && preview.recursive === true
+        ? 'Removes this directory and everything below it.'
+        : 'Removes this entry.',
+      'The node did not report the planned scope.',
+    ]
+  }
+  const members = entries.slice(0, PREVIEW_MEMBER_MAX).flatMap((entry) => {
+    const path = textField(entry, 'path')
+    return path === undefined ? [] : [path]
+  })
+  const more = count - members.length
+  return [
+    `Target: ${target}`,
+    `Removes ${count} ${count === 1 ? 'entry' : 'entries'}.`,
+    ...members,
+    ...(more > 0 ? [`+${more} more`] : []),
+  ]
+}
+
+/**
+ * Render one stored preview for the human deciding about it.
+ *
+ * The seam's `reason` stays a system sentence, so this is the only place the
+ * change itself is described: a human asked to approve a write, an edit or a
+ * removal sees what it would do, bounded so a 4000-character question cannot
+ * become a payload.
+ *
+ * @param tool - the refused tool, which decides the vocabulary.
+ * @param target - the canonical target, or the model-facing address.
+ * @param preview - the stored preview.
+ * @param params - the stored wire parameters, for what the preview omits.
+ * @returns the bounded rendering.
+ */
+export function renderPreview(
+  tool: ApprovalToolName,
+  target: string,
+  preview: unknown,
+  params: unknown,
+): string {
+  const lines =
+    tool === 'write'
+      ? renderWritePreview(target, preview, params)
+      : tool === 'edit'
+        ? renderEditPreview(target, preview, params)
+        : renderDeletePreview(target, preview)
+  return bounded(lines.join('\n'), PREVIEW_TEXT_MAX)
+}
+
+/** The root agent whose conversation can answer for one agent. */
+function rootAgentId(agent: GrantSubject): string | undefined {
+  let current = agent
+  // A cycle or an absurd delegation chain is a broken identity, not something to
+  // follow forever; the requester itself is the last truthful answer.
+  for (let depth = 0; depth < 16 && isSubagent(current); depth += 1) {
+    const parent = parentSubject(current)
+    if (parent !== undefined) {
+      current = parent
+      continue
+    }
+    // The live parent is gone; the durable parent session is the only link left,
+    // and for a root agent's session that id is the agent id.
+    return current.session?.header?.parentSession
+  }
+  return current.id
+}
+
+/** The seam's outcome as the frozen `data.reason` spelling. */
+export type ProtectedDenialReason =
+  | 'approval_rejected'
+  | 'approval_cancelled'
+  | 'approval_unavailable'
+  | 'approval_expired'
+
+/** Closed outcomes, mapped once from the seam's vocabulary to the wire's. */
+const DENIAL_REASON: Record<
+  Exclude<ApprovalOutcome, 'allowed-once'> | 'expired',
+  ProtectedDenialReason
+> = {
+  rejected: 'approval_rejected',
+  cancelled: 'approval_cancelled',
+  unavailable: 'approval_unavailable',
+  expired: 'approval_expired',
+}
+
+/**
+ * Where an expired prompt leaves the request.
+ *
+ * The root agent asks the seam directly and parks nothing, so its expiry leaves
+ * no request behind and the call must be made again from scratch. A forwarded
+ * request is still in the queue, and the human may decide it later.
+ */
+export type ExpiryStanding = 'nothing-queued' | 'still-pending'
+
+/** One `path_denied` body, in the frozen mapping's spelling. */
+export function protectedDenial(
+  reason: ProtectedDenialReason,
+  displayPath: string,
+  requestId: string,
+  tool: ApprovalToolName,
+  standing: ExpiryStanding,
+): SigilError {
+  const expired = [
+    `${tool} on ${displayPath} targets protected configuration and the approval prompt expired`,
+    standing === 'still-pending'
+      ? 'the request is still pending'
+      : 'nothing was applied and no request is queued, so ask again when a human is available',
+  ].join('; ')
+  const messages: Record<ProtectedDenialReason, string> = {
+    approval_rejected: `${tool} on ${displayPath} targets protected configuration and the human rejected the change`,
+    approval_cancelled: `${tool} on ${displayPath} targets protected configuration and the approval prompt was cancelled`,
+    approval_unavailable: `${tool} on ${displayPath} targets protected configuration and no approval service is available`,
+    approval_expired: expired,
+  }
+  return new SigilError('path_denied', messages[reason], {
+    data: { reason, requestId, target: displayPath, tool },
+  })
+}
+
+/** One local failure body for the two codes this plugin adds. */
+function localFailure(
+  code: SigilFailureCode,
+  message: string,
+  data: Record<string, unknown>,
+): SigilError {
+  return new SigilError(code, message, { data })
+}
+
+/** The seam's answer as one of the four contracted outcomes. */
+function normalizeOutcome(value: unknown): ApprovalOutcome {
+  return value === 'allowed-once' || value === 'rejected' || value === 'cancelled'
+    ? value
+    : 'unavailable'
+}
+
+/**
+ * The seam question for one protected target.
+ *
+ * The `reason` is a system sentence naming the action and the target only, never
+ * model content. `displayReason.en` is where a human reads everything they need
+ * to decide: the rendered preview of the change, then the model's justification.
+ *
+ * The justification is capped at the boundary, and the preview is bounded around
+ * it rather than before it: header, preview and justification share one question
+ * budget, so a large change cannot push the model's sentence — or its truncation
+ * marker — past what the human is shown.
+ *
+ * @param tool - the refused tool.
+ * @param target - the canonical target, or the `res://fs` address.
+ * @param reason - the model's justification, already capped.
+ * @param preview - the bounded rendering of the change, when there is one.
+ * @returns the question fields the seam receives.
+ */
+export function seamQuestion(
+  tool: ApprovalToolName,
+  target: string,
+  reason: string,
+  preview?: string,
+): ApprovalQuestion {
+  const header = `Protected target ${target} needs approval for ${tool}.`
+  const justification = `Model reason: ${reason}`
+  const room = Math.max(
+    0,
+    PREVIEW_TEXT_MAX - header.length - justification.length - TRUNCATION_MARKER_MAX - 2,
+  )
+  const lines = [header]
+  if (preview !== undefined && preview.length > 0) lines.push(bounded(preview, room))
+  lines.push(justification)
+  return {
+    toolName: tool,
+    reason: `protected ${tool}: ${target}`,
+    // The budget above already accounts for one marker; this keeps the promise
+    // for a target long enough to leave the preview no room at all.
+    displayReason: { en: bounded(lines.join('\n'), PREVIEW_TEXT_MAX) },
+  }
+}
+
+/**
+ * Ask the human one question, bounded by the prompt budget.
+ *
+ * The timer aborts a controller rather than rejecting the promise, so a service
+ * that ignores the signal still cannot hold the tool call: whichever settles
+ * first — the answer or the abort — is the answer.
+ *
+ * @param surface - the queue's owner: prompt budget and seam resolution.
+ * @param agent - the agent whose conversation the question belongs to.
+ * @param question - the system reason and the human-facing justification.
+ * @returns one outcome, or `expired` when the budget ran out first.
+ */
+export async function askApproval(
+  surface: ApprovalSurface,
+  agent: unknown,
+  question: ApprovalQuestion,
+): Promise<ApprovalOutcome | 'expired'> {
+  const service = approvalService(surface.ctx)
+  if (service === undefined) return 'unavailable'
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), surface.promptMs)
+  const expiry = Promise.withResolvers<'expired'>()
+  controller.signal.addEventListener('abort', () => expiry.resolve('expired'), { once: true })
+  try {
+    const answer = Promise.resolve()
+      .then(() =>
+        service.request({
+          agent,
+          toolName: question.toolName,
+          reason: question.reason,
+          displayReason: question.displayReason,
+          signal: controller.signal,
+        }),
+      )
+      .then(normalizeOutcome, () => 'unavailable' as const)
+    return await Promise.race([answer, expiry.promise])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/** One injected request notification, labelled and self-contained. */
+function requestMessage(record: ApprovalRequestRecord): string {
+  return [
+    `${PROTECTED_REQUEST_LABEL} request ${record.id}: ${record.tool} on ${record.canonicalPath} targets protected configuration and is waiting for a decision.`,
+    `Reason: ${record.reason}`,
+    'Use the approvals tool with action "forward" to ask the human, or "reject" to refuse it.',
+  ].join(' ')
+}
+
+/** One failure for a request that cannot be bound to what the human would see. */
+function commitmentFailure(tool: ApprovalToolName, target: string, detail: string): SigilError {
+  return localFailure(
+    'upstream_error',
+    `${tool} on ${target} cannot be approved: the change commitment could not be bound (${detail})`,
+    { reason: 'commitment_unbound', tool, target },
+  )
+}
+
+/** Whether a failure is the node's "this path does not exist". */
+function isMissingPath(error: unknown): boolean {
+  if (!isSigilError(error) || error.code !== 'path_invalid') return false
+  const data = error.data
+  return isRecordObject(data) && data.reason === NOT_FOUND
+}
+
+/**
+ * Whether a failure is a refusal about authority rather than an observation.
+ *
+ * `grant_denied` says the agent's grant does not cover this node or root, and a
+ * `path_denied` with one of the authority reasons says the target is outside the
+ * roots the node honours or is protected configuration. None of them depends on
+ * the file's current state, so an approval cannot repair any of them.
+ */
+function isAuthorityRefusal(error: unknown): boolean {
+  if (!isSigilError(error)) return false
+  if (error.code === GRANT_DENIED) return true
+  if (error.code !== 'path_denied') return false
+  const data = error.data
+  if (!isRecordObject(data)) return false
+  return data.reason === DENY_ROOT || data.reason === PROTECTED_CONFIG
+}
+
+/**
+ * Observe the target's version so the approved call applies to what the human saw.
+ *
+ * A human takes seconds to minutes to answer, and the file may change in that
+ * window; asking the node for the current version now and sending it as the
+ * precondition makes the approved call fail as stale instead of overwriting a
+ * change nobody agreed to.
+ *
+ * @param input - the refused call, for the node, path, grants and cancellation.
+ * @param target - the canonical target, for the failure message.
+ * @returns the precondition to send.
+ * @throws SigilError `upstream_error` when the version cannot be observed.
+ */
+async function statCommitment(input: ProtectedChangeInput, target: string): Promise<Precondition> {
+  const params = input.params
+  const path = textField(params, 'path')
+  if (path === undefined) {
+    throw commitmentFailure(input.tool, target, 'the refused call names no target path')
+  }
+  const workspace = textField(params, 'workspace')
+  const agent = input.exec.agent
+  let raw: unknown
+  try {
+    raw = await input.deps.node.link.request(
+      METHOD_FS_STAT,
+      { path, ...(workspace === undefined ? {} : { workspace }) },
+      {
+        deadlineMs: APPROVAL_STAT_DEADLINE_MS,
+        ...(input.exec.signal === undefined ? {} : { signal: input.exec.signal }),
+        grantRoots: input.deps.grantRoots,
+        grantCapabilities: input.deps.grantCapabilities,
+        ...(agent === undefined ? {} : { agent: String(agent.id) }),
+      },
+    )
+  } catch (error) {
+    if (isMissingPath(error)) return { kind: 'absent' }
+    // An authority refusal is the answer the model needs: the target is outside
+    // its grant, inside a node deny root, or protected configuration. Reporting
+    // it as a failed commitment would name a repair that cannot change it.
+    if (isAuthorityRefusal(error)) throw error
+    const detail = error instanceof Error ? error.message : String(error)
+    throw commitmentFailure(input.tool, target, `fs.stat failed: ${detail}`)
+  }
+  const version = textField(raw, 'version')
+  if (version === undefined) {
+    throw commitmentFailure(input.tool, target, 'the node answered fs.stat without a version')
+  }
+  return { kind: 'version', version }
+}
+
+/**
+ * The wire parameters the approved call will send.
+ *
+ * A call that already carries a guard keeps it: the policy plane decided it, and
+ * an approval does not overrule the observation policy. Otherwise this side
+ * captures exactly one commitment — a version for `write`/`edit`, the removal
+ * plan's digest for `delete` — so the approval covers the state the human was
+ * shown. Nothing is parked when that capture fails.
+ *
+ * @param input - the refused call.
+ * @param target - the canonical target, for the failure message.
+ * @returns the parameters to store and re-issue.
+ * @throws SigilError `upstream_error` when a version cannot be observed.
+ */
+async function bindCommitment(input: ProtectedChangeInput, target: string): Promise<unknown> {
+  const params = input.params
+  if (!isRecordObject(params)) return params
+  if (input.tool === 'delete') {
+    const digest = previewDigest(input.preview)
+    return digest === undefined || params.expected !== undefined
+      ? params
+      : { ...params, expected: digest }
+  }
+  if (params.precondition !== undefined) return params
+  return { ...params, precondition: await statCommitment(input, target) }
+}
+
+/**
+ * Route one protected refusal.
+ *
+ * @param input - the refused call and how to re-issue it.
+ * @returns the node's answer for an approved change.
+ * @throws SigilError `reason_required`, `approval_pending`, `upstream_error`, or
+ *   `path_denied` with the frozen `data.reason` for every closed outcome.
+ */
+export async function requestProtectedChange(input: ProtectedChangeInput): Promise<unknown> {
+  const { tool, deps, exec, displayPath } = input
+  const written = typeof input.reason === 'string' ? input.reason.trim() : ''
+  if (written.length === 0) {
+    throw localFailure(
+      REASON_REQUIRED,
+      `${tool} on ${displayPath} targets protected configuration; provide a reason describing why this change is needed`,
+      { reason: 'reason_required', protected: displayPath, tool },
+    )
+  }
+  // Capped here, once: this is the value the record, the injected notice, the
+  // listing and the human's question all read.
+  const reason = capModelText(written)
+  const target = canonicalTarget(displayPath, input.refusal)
+  const surface = deps.approval
+  const requestId = randomBytes(12).toString('base64url')
+  if (surface === undefined) {
+    throw protectedDenial('approval_unavailable', target, requestId, tool, 'nothing-queued')
+  }
+  // The commitment binds what the human decides to what the call may do; it is
+  // observed before anything is parked or asked, so an unobservable target is a
+  // failure rather than an approval the node would apply to the wrong state.
+  const params = await bindCommitment(input, target)
+  const agent = exec.agent
+  if (agent !== undefined && isSubagent(agent)) {
+    const mainAgentId = rootAgentId(agent)
+    const { record, created } = surface.queue.enqueue({
+      tool,
+      node: deps.node.name,
+      nodeId: deps.node.nodeId,
+      method: deps.method,
+      params,
+      grantRoots: deps.grantRoots,
+      grantCapabilities: deps.grantCapabilities,
+      displayPath,
+      canonicalPath: target,
+      preview: input.preview,
+      reason,
+      requesterAgentId: agent.id,
+      ...(mainAgentId === undefined ? {} : { mainAgentId }),
+    })
+    // One notification per parked request: an identical retry gets the same id
+    // and must not repeat the message the main agent already has.
+    if (created && record.mainAgentId !== undefined) {
+      surface.inject(record.mainAgentId, requestMessage(record))
+    }
+    throw localFailure(
+      APPROVAL_PENDING,
+      `${tool} on ${target} targets protected configuration; request ${record.id} is waiting for the main agent to forward or reject it`,
+      { reason: 'approval_pending', requestId: record.id, target, tool },
+    )
+  }
+  const preview = renderPreview(tool, target, input.preview, params)
+  const outcome = await askApproval(surface, agent, seamQuestion(tool, target, reason, preview))
+  if (outcome === 'allowed-once') return input.retry(requestId, params)
+  // The root path parks nothing, so an expiry leaves no request to forward.
+  throw protectedDenial(DENIAL_REASON[outcome], target, requestId, tool, 'nothing-queued')
+}

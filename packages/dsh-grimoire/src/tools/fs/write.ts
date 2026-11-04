@@ -41,6 +41,12 @@
 import { FsVersion, type FsWriteIntent } from '@deepseek-ai/dsh-fs'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
+import {
+  isProtectedRefusal,
+  requestProtectedChange,
+  writePreview,
+  type ApprovalDeps,
+} from '#src/approval/request'
 import { fail } from '#src/errors'
 import { processCapabilitiesFor, grantRootsFor } from '#src/grant'
 import { isSigilError, METHOD_FS_WRITE, type FsWriteParams, type Precondition } from 'sigil'
@@ -81,6 +87,14 @@ export const WRITE_DEADLINE_MS = 30_000
 interface WriteArguments {
   readonly file_path: string
   readonly content: string
+  /**
+   * Why this change is needed.
+   *
+   * Only read when the node refuses the target as protected configuration, where
+   * a human needs the model's justification before deciding. It is never written
+   * to the file and never part of the wire request.
+   */
+  readonly reason?: string
 }
 
 /** The outcome one call reports in the wire's own spelling, before renaming. */
@@ -177,7 +191,7 @@ function writeResult(raw: unknown, node: string): WireWriteOutcome {
  * Build the `write` tool definition.
  * @param deps - registry, live links, and the event owner for `fs/observed`.
  */
-export function createWriteTool(deps: RemoteMutationDeps): ToolDefinition {
+export function createWriteTool(deps: RemoteMutationDeps & ApprovalDeps): ToolDefinition {
   return defineTool({
     name: WRITE_TOOL_NAME,
     description:
@@ -193,6 +207,11 @@ export function createWriteTool(deps: RemoteMutationDeps): ToolDefinition {
         type: 'string',
         required: true,
         description: 'Full UTF-8 text content to write.',
+      },
+      reason: {
+        type: 'string',
+        description:
+          'Why this change is needed. Required when the node refuses the target as protected configuration; ignored otherwise and never written to disk.',
       },
     },
     output: {
@@ -278,18 +297,50 @@ export function createWriteTool(deps: RemoteMutationDeps): ToolDefinition {
         // wire's own "never format", which is what an older config keeps.
         ...(deps.formatOnWrite === true ? { format: true } : {}),
       }
+      const send = async (approval: string | undefined, wire: unknown): Promise<unknown> => {
+        const payload = wire as FsWriteParams
+        try {
+          return await node.link.request(
+            METHOD_FS_WRITE,
+            approval === undefined ? payload : { ...payload, approval },
+            {
+              deadlineMs: WRITE_DEADLINE_MS,
+              signal: exec.signal,
+              grantRoots,
+              grantCapabilities,
+              ...(exec.agent === undefined ? {} : { agent: String(exec.agent.id) }),
+            },
+          )
+        } catch (error) {
+          if (isSigilError(error)) throw writeFailure(error, target.displayPath)
+          throw error
+        }
+      }
       let answer: unknown
       try {
-        answer = await node.link.request(METHOD_FS_WRITE, params, {
-          deadlineMs: WRITE_DEADLINE_MS,
-          signal: exec.signal,
-          grantRoots,
-          grantCapabilities,
-          ...(exec.agent === undefined ? {} : { agent: String(exec.agent.id) }),
-        })
+        answer = await send(undefined, params)
       } catch (error) {
-        if (isSigilError(error)) throw writeFailure(error, target.displayPath)
-        throw error
+        // A protected target is a change request, not a failure the model can
+        // retry: the same call is routed through the approval path, which either
+        // re-issues it with an approval id or explains why it cannot.
+        if (!isProtectedRefusal(error)) throw error
+        answer = await requestProtectedChange({
+          tool: 'write',
+          deps: {
+            approval: deps.approval,
+            node,
+            method: METHOD_FS_WRITE,
+            grantRoots,
+            grantCapabilities,
+          },
+          exec,
+          params,
+          displayPath: target.displayPath,
+          preview: writePreview(target.displayPath, args.content),
+          refusal: error.data,
+          reason: args.reason,
+          retry: (approvalId, wire) => send(approvalId, wire),
+        })
       }
       const outcome = writeResult(answer, node.name)
       // The version is the authoritative observation a later guarded write

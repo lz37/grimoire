@@ -211,6 +211,8 @@ describe('plugin configuration', () => {
       // configuration hints start on, because a workspace with no servers is
       // otherwise silent about why `lsp` finds nothing.
       lsp: { formatOnWrite: false, configHints: true },
+      // A protected change waits the frozen two minutes for a human answer.
+      approval: { promptMs: 120_000 },
       grants: {},
       results: {
         ttlMs: RESULT_TTL_MS,

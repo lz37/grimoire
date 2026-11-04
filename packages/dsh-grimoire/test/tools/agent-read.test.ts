@@ -31,6 +31,8 @@ const EXEC = { signal: new AbortController().signal } as unknown as ToolRunConte
 
 /** The names one agent scope registers remotely, in registry order. */
 const REMOTE_TOOLS = [
+  'approvals',
+  'delete',
   'edit',
   'glob',
   'grep',

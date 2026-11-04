@@ -163,6 +163,13 @@ export interface ResToolDeps {
    * generation; both are no-ops for a deployment that passes nothing.
    */
   readonly hooks?: RemoteToolHooks
+  /**
+   * Pending protected changes, when this deployment queues them.
+   *
+   * A closed workspace can no longer be the target of an approved change, so its
+   * parked requests are dropped instead of failing after a human answered.
+   */
+  readonly approval?: { discard(node: string, workspace: string): void }
 }
 
 /** Internal per-node ordering for catalog-mutating workspace requests. */
@@ -446,6 +453,10 @@ async function changeWorkspace(
     )
     if (action === 'close') {
       deps.catalog.remove(ref.node, ref.name)
+      // A closed workspace can no longer be the target of an approved change:
+      // its parked requests are dropped now rather than failing after a human
+      // already answered them.
+      deps.approval?.discard(ref.node, ref.name)
       // A close ends the open generation: probes still running for it are
       // invalidated, while every group already appended stays delivered, so a
       // later re-open does not repeat one, and a reload — which shares the

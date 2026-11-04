@@ -205,8 +205,16 @@ function isGrantSubject(value: unknown): value is GrantSubject {
   return typeof value === 'object' && value !== null && typeof Reflect.get(value, 'id') === 'string'
 }
 
-/** Whether a subject is a subagent rather than a root or a forked root. */
-function isSubagent(agent: GrantSubject): boolean {
+/**
+ * Whether a subject is a subagent rather than a root or a forked root.
+ *
+ * Exported for the approval path: a subagent cannot speak for the human's
+ * conversation, so it must not be routed to the approval seam.
+ *
+ * @param agent - the subject to classify.
+ * @returns whether it is a subagent.
+ */
+export function isSubagent(agent: GrantSubject): boolean {
   const header = agent.session?.header
   return (
     agent.parentAgent !== undefined ||
@@ -219,10 +227,13 @@ function isSubagent(agent: GrantSubject): boolean {
  * Resolve a subagent's live parent from the agent registry, or from an explicit
  * test subject.
  *
+ * Exported for the approval path, which walks this link to the root agent whose
+ * conversation can answer for a parked request.
+ *
  * @param agent - the subject whose parent is wanted.
  * @returns the parent subject, or undefined for a root or an unresolvable link.
  */
-function parentSubject(agent: GrantSubject): GrantSubject | undefined {
+export function parentSubject(agent: GrantSubject): GrantSubject | undefined {
   if (agent.parentAgent !== undefined) return agent.parentAgent
   const header = agent.session?.header
   const parentSession = header?.parentSession

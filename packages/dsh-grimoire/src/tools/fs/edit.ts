@@ -35,6 +35,12 @@
 import { FsVersion } from '@deepseek-ai/dsh-fs'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
+import {
+  editPreview,
+  isProtectedRefusal,
+  requestProtectedChange,
+  type ApprovalDeps,
+} from '#src/approval/request'
 import { fail } from '#src/errors'
 import { processCapabilitiesFor, grantRootsFor } from '#src/grant'
 import { isSigilError, METHOD_FS_EDIT, type FsEditParams } from 'sigil'
@@ -70,6 +76,14 @@ interface EditArguments {
   readonly old_string: string
   readonly new_string: string
   readonly replace_all?: boolean
+  /**
+   * Why this change is needed.
+   *
+   * Only read when the node refuses the target as protected configuration, where
+   * a human needs the model's justification before deciding. It is never part of
+   * the replacement and never part of the wire request.
+   */
+  readonly reason?: string
 }
 
 /** The outcome one call reports in the wire's own spelling, before narrowing. */
@@ -150,7 +164,7 @@ function editResult(raw: unknown, node: string): WireEditOutcome {
  * Build the `edit` tool definition.
  * @param deps - registry, live links, and the event owner for `fs/observed`.
  */
-export function createEditTool(deps: RemoteMutationDeps): ToolDefinition {
+export function createEditTool(deps: RemoteMutationDeps & ApprovalDeps): ToolDefinition {
   return defineTool({
     name: EDIT_TOOL_NAME,
     description:
@@ -176,6 +190,11 @@ export function createEditTool(deps: RemoteMutationDeps): ToolDefinition {
         type: 'boolean',
         description:
           'Replace all matches. Defaults to false; when false, old_string must appear exactly once.',
+      },
+      reason: {
+        type: 'string',
+        description:
+          'Why this change is needed. Required when the node refuses the target as protected configuration; ignored otherwise and never written to disk.',
       },
     },
     output: {
@@ -258,18 +277,50 @@ export function createEditTool(deps: RemoteMutationDeps): ToolDefinition {
         ...(parsed.target.workspace === undefined ? {} : { workspace: parsed.target.workspace }),
         ...(deps.formatOnWrite === true ? { format: true } : {}),
       }
+      const send = async (approval: string | undefined, wire: unknown): Promise<unknown> => {
+        const payload = wire as FsEditParams
+        try {
+          return await node.link.request(
+            METHOD_FS_EDIT,
+            approval === undefined ? payload : { ...payload, approval },
+            {
+              deadlineMs: EDIT_DEADLINE_MS,
+              signal: exec.signal,
+              grantRoots,
+              grantCapabilities,
+              ...(exec.agent === undefined ? {} : { agent: String(exec.agent.id) }),
+            },
+          )
+        } catch (error) {
+          if (isSigilError(error)) throw editFailure(error, guard !== undefined)
+          throw error
+        }
+      }
       let answer: unknown
       try {
-        answer = await node.link.request(METHOD_FS_EDIT, params, {
-          deadlineMs: EDIT_DEADLINE_MS,
-          signal: exec.signal,
-          grantRoots,
-          grantCapabilities,
-          ...(exec.agent === undefined ? {} : { agent: String(exec.agent.id) }),
-        })
+        answer = await send(undefined, params)
       } catch (error) {
-        if (isSigilError(error)) throw editFailure(error, guard !== undefined)
-        throw error
+        // A protected target is a change request, not a failure the model can
+        // retry: the same call is routed through the approval path, which either
+        // re-issues it with an approval id or explains why it cannot.
+        if (!isProtectedRefusal(error)) throw error
+        answer = await requestProtectedChange({
+          tool: 'edit',
+          deps: {
+            approval: deps.approval,
+            node,
+            method: METHOD_FS_EDIT,
+            grantRoots,
+            grantCapabilities,
+          },
+          exec,
+          params,
+          displayPath: target.displayPath,
+          preview: editPreview(target.displayPath, args.old_string, args.new_string, replaceAll),
+          refusal: error.data,
+          reason: args.reason,
+          retry: (approvalId, wire) => send(approvalId, wire),
+        })
       }
       const outcome = editResult(answer, node.name)
       // The edit changed the file, so its new version is the authoritative

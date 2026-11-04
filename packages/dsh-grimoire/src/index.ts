@@ -42,6 +42,14 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import z from '@deepseek-ai/schemastery'
 import { WebSocketServer } from 'ws'
 import { createArcanist } from '#src/arcanist/runtime'
+import { ApprovalQueue } from '#src/approval/queue'
+import {
+  APPROVAL_PROMPT_MAX_MS,
+  APPROVAL_PROMPT_MIN_MS,
+  APPROVAL_PROMPT_MS,
+  type ApprovalSurface,
+} from '#src/approval/request'
+import { createApprovalsTool } from '#src/approval/tool'
 import type { GrantTable } from '#src/grant'
 import {
   RESULT_MAX_BYTES_PER_AGENT,
@@ -60,6 +68,7 @@ import {
   SIGIL_WS_PATH,
   NodeRegistry,
 } from 'sigil'
+import { createDeleteTool } from '#src/tools/fs/delete'
 import { createEditTool } from '#src/tools/fs/edit'
 import { JobCursors, createJobTools } from '#src/tools/jobs/tool'
 import { LspSchedulers } from '#src/tools/lsp/scheduler'
@@ -135,6 +144,14 @@ export interface Config {
   /** Language-server behavior applied to `write` and `edit`. */
   readonly lsp: LspConfig
   /**
+   * Protected-change requests.
+   *
+   * A protected write, edit or delete is a change request: a subagent's is
+   * queued for its main agent, and a main agent's asks the human through dsh's
+   * approval seam. This section owns only how long that question waits.
+   */
+  readonly approval: ApprovalConfig
+  /**
    * Node grants by Agent preset or id, plus the `default` entry.
    *
    * Every filesystem, search, and resource call resolves the calling Agent's
@@ -146,6 +163,18 @@ export interface Config {
   readonly grants: GrantTable
   /** Per-Agent result snapshot limits. */
   readonly results: ResultConfig
+}
+
+/** How long one approval prompt waits for the human. */
+export interface ApprovalConfig {
+  /**
+   * Milliseconds before a prompt expires and the change is refused as
+   * `approval_expired`.
+   *
+   * Expiry is not an answer: a queued request stays pending, and the human may
+   * still forward it later.
+   */
+  readonly promptMs: number
 }
 
 /** Runtime configuration schema for the sigil plugin. */
@@ -198,6 +227,17 @@ export const Config: z<any, Config> = z.object({
         }
       },
     )
+    .default({}),
+  // Protected changes are a decision, not an operation: the defaults are the
+  // frozen prompt budget. A deployment can shorten the wait, never remove it.
+  approval: z
+    .object({
+      promptMs: z
+        .natural()
+        .min(APPROVAL_PROMPT_MIN_MS)
+        .max(APPROVAL_PROMPT_MAX_MS)
+        .default(APPROVAL_PROMPT_MS),
+    })
     .default({}),
   // Grants are deployment data keyed by Agent preset or id, not a fixed schema:
   // node names are aliases and roots are target-native paths. `#src/grant`
@@ -269,6 +309,43 @@ export function apply(ctx: Context, config?: Config): void {
   const accepted = new Set<SigilLink>()
   const log = ctx.logger(name)
   const now = (): Date => new Date()
+
+  /**
+   * Pending protected changes, one store for the plugin process.
+   *
+   * It lives exactly as long as the plugin: a request parked by a subagent is
+   * answerable only while this conversation exists, and unloading the plugin
+   * drops every one rather than letting a reload inherit a decision nobody made.
+   */
+  const approvals = new ApprovalQueue()
+  /**
+   * What every approval path shares: the queue, the prompt budget, the context
+   * the seam is resolved from, and the one way a notice reaches an agent.
+   *
+   * Injection uses the same door the node-identity notice already uses, and is
+   * best-effort: an agent that has gone away must not turn a delivered decision
+   * into a second failure.
+   */
+  const approvalSurface: ApprovalSurface = {
+    queue: approvals,
+    promptMs: config?.approval.promptMs ?? APPROVAL_PROMPT_MS,
+    ctx,
+    inject: (agentId, text) => {
+      const target = ctx.agents.list().find((agent) => String(agent.id) === agentId)
+      if (target?.inject === undefined) return false
+      try {
+        target.inject(
+          createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }),
+        )
+        return true
+      } catch (error) {
+        log.warn(
+          `sigil: cannot deliver approval message to agent ${agentId}: ${describeError(error)}`,
+        )
+        return false
+      }
+    },
+  }
 
   /**
    * Arcanist.
@@ -386,6 +463,8 @@ export function apply(ctx: Context, config?: Config): void {
         results,
         linkFor: (nodeId) => links.get(nodeId),
         hooks: arcanist.hooks,
+        // A closed workspace cannot be the target of an approved change.
+        approval: approvals,
       }),
     ),
   )
@@ -410,6 +489,9 @@ export function apply(ctx: Context, config?: Config): void {
     formatOnWrite,
     hooks: arcanist.hooks,
     lspSchedulerFor: lspSchedulers.for.bind(lspSchedulers),
+    // A protected mutation is a change request: the three fs tools route the
+    // refusal through this surface instead of retrying it themselves.
+    approval: approvalSurface,
   }
 
   const installer = new RemoteToolInstaller({
@@ -420,6 +502,8 @@ export function apply(ctx: Context, config?: Config): void {
       createReadTool({ registry, linkFor, ctx, grants }, results),
       createWriteTool(mutationDeps),
       createEditTool(mutationDeps),
+      createDeleteTool(mutationDeps),
+      createApprovalsTool({ linkFor, approval: approvalSurface }),
       createLspTool({ registry, linkFor, grants }),
       createShellTool({ registry, linkFor, grants, results }),
       createGlobTool({ registry, linkFor, ctx, grants }),
@@ -500,6 +584,9 @@ export function apply(ctx: Context, config?: Config): void {
     // Snapshots belong to the Agent, not to the node or the conversation that
     // produced them; a later Agent reusing an id starts with no old results.
     results.disposeAgent(String(agent.id))
+    // A parked protected change belongs to the two agents that can act on it;
+    // a later agent reusing either id must not inherit a decision it never made.
+    approvals.discardAgent(String(agent.id))
     // A probe that outlived the agent must not deliver into a later agent that
     // reuses the same id.
     for (const listener of agentDisposed) listener(String(agent.id))
@@ -520,6 +607,9 @@ export function apply(ctx: Context, config?: Config): void {
     return async () => {
       await installer.dispose()
       results.dispose()
+      // Pending protected changes are decisions this conversation never made;
+      // unloading the plugin must not leave one answerable by a later reload.
+      approvals.dispose()
     }
   })
 }
