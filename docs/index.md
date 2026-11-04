@@ -4,17 +4,17 @@ Everything you address lives in the `res://` namespace. Remote execution never f
 
 ## Pages
 
-| URI                     | Page                                                                      |
-| ----------------------- | ------------------------------------------------------------------------- |
-| `res://docs`            | this index                                                                |
-| `res://docs/index`      | this index (same content)                                                 |
-| `res://docs/nodes`      | list, inspect, ping, and describe nodes                                   |
-| `res://docs/workspaces` | list, open, status, reload, and close workspaces                          |
-| `res://docs/files`      | read, write, edit files and read images; `res://fs` paths; line selectors |
-| `res://docs/lsp`        | language-server diagnostics and format-on-write                           |
-| `res://docs/shell`      | `shell` on a node, foreground or background, one of six families          |
-| `res://docs/jobs`       | background job output, listing, and cancellation                          |
-| `res://docs/search`     | single-node `glob` and `grep`, and cross-node `res search`                |
+| URI                     | Page                                                                               |
+| ----------------------- | ---------------------------------------------------------------------------------- |
+| `res://docs`            | this index                                                                         |
+| `res://docs/index`      | this index (same content)                                                          |
+| `res://docs/nodes`      | list, inspect, ping, and describe nodes                                            |
+| `res://docs/workspaces` | list, open, status, reload, and close workspaces                                   |
+| `res://docs/files`      | read, write, edit, and delete files; read images; `res://fs` paths; line selectors |
+| `res://docs/lsp`        | language-server diagnostics and format-on-write                                    |
+| `res://docs/shell`      | `shell` on a node, foreground or background, one of six families                   |
+| `res://docs/jobs`       | background job output, listing, and cancellation                                   |
+| `res://docs/search`     | single-node `glob` and `grep`, and cross-node `res search`                         |
 
 Read a page with the `read` tool:
 
@@ -42,6 +42,8 @@ These pages are built into the plugin. They are available even when no node is o
 | `read`       | read a file, docs page, or node/workspace metadata; append `:img` for a remote image |
 | `write`      | create or fully replace a remote text file                                           |
 | `edit`       | replace literal text in a remote file                                                |
+| `delete`     | remove one remote entry, or a directory tree when `recursive` is true                |
+| `approvals`  | relay a subagent's protected-change request: list, reject, or forward it             |
 | `lsp`        | read language-server diagnostics on a node                                           |
 | `shell`      | run a command on a node; the family follows the node OS unless named                 |
 | `job_list`   | list background jobs on the online nodes                                             |
@@ -84,7 +86,7 @@ Each node entry is `{ "name": ..., "roots": [...], "capabilities": [...] }`; roo
 
 Process starts are separately checked on both sides. A path-only grant can read/write files but `shell.run`, `shell.start`, `lsp.diagnostics`, `mcp.start`, `mcp.restart`, and `mcp.call` return `grant_denied` with `data.reason: "process_not_granted"`. A write carrying an LSP capability may start language servers; the same write without it still lands, but starts none.
 
-Grants cover remote filesystem paths (`read`, `write`, `edit`, `glob`, `grep`, image reads), `shell` workdir and `lsp` file paths, node membership for jobs/MCP, and Arcanist workspace-root discovery. They are a routing and mis-target boundary, not a container: once `shell` is allowed, the command's own absolute paths are bounded by the node's sandbox policy, not by `roots`.
+Grants cover remote filesystem paths (`read`, `write`, `edit`, `delete`, `glob`, `grep`, image reads), `shell` workdir and `lsp` file paths, node membership for jobs/MCP, and Arcanist workspace-root discovery. They are a routing and mis-target boundary, not a container: once `shell` is allowed, the command's own absolute paths are bounded by the node's sandbox policy, not by `roots`.
 
 ## Execution environment
 
@@ -92,7 +94,13 @@ Node policy lives in `weaved.toml` under `[sandbox]`: `read`, `write`, `network`
 
 On Linux, `backend = "bwrap"` confines shell/LSP/MCP children to the effective read roots, mounts write roots read-write, unshares the network when `network = false`, and hides direnv's approval/config directories. `backend = "none"` keeps the policy as declared intent without kernel enforcement. A requested backend that is unavailable or unimplemented on this build fails the process start instead of silently running unsandboxed.
 
-Direnv is opt-in per node with `[environment] direnv = true`. A workspace inherits it unless `.weaved.toml` sets `[environment] direnv = false`. `res open` resolves direnv before registering and injects the exported environment into later shell/LSP/MCP children; explicit MCP `env` wins. A slow, failed, unapproved, or malformed `.envrc` fails `open` with `environment_timeout`, `environment_untrusted`, or `environment_invalid`; it never reuses an older environment. `res open` accepts `direnv: false` for repair mode, and `timeout_ms` up to the node's configured limit (never above 300000). direnv runs in the trusted host environment, not inside the child sandbox. Agent `write`/`edit` cannot modify `~/.local/share/direnv/allow`, `~/.config/direnv/direnv.toml`, or their `XDG_*` equivalents.
+Direnv is opt-in per node with `[environment] direnv = true`. A workspace inherits it unless `.weaved.toml` sets `[environment] direnv = false`. `res open` resolves direnv before registering and injects the exported environment into later shell/LSP/MCP children; explicit MCP `env` wins. A slow, failed, unapproved, or malformed `.envrc` fails `open` with `environment_timeout`, `environment_untrusted`, or `environment_invalid`; it never reuses an older environment. `res open` accepts `direnv: false` for repair mode, and `timeout_ms` up to the node's configured limit (never above 300000). direnv runs in the trusted host environment, not inside the child sandbox. Agent `write`/`edit`/`delete` cannot modify `~/.local/share/direnv/allow`, `~/.config/direnv/direnv.toml`, or their `XDG_*` equivalents.
+
+## Protected configuration
+
+`write`, `edit`, and `delete` cannot change `.weaved.toml`, `.mcp.json`, `.lsp.json`, `AGENTS.md`, anything under `.agents/**`, the node's own weaved configuration, or direnv's approval and configuration directories directly. Such a call carries a human-facing `reason` and becomes a request: a root Agent's call blocks on dsh's approval prompt, a subagent's call returns `approval_pending` for the main Agent to relay with `approvals`. The optional `approval.promptMs` setting (default 120000, at most 300000) is how long the human prompt waits before it expires; the request then stays queued. See `res://docs/files`.
+
+`shell` is not an approval path. On a node with a sandbox backend a read-only overlay covers the protected entries a writable root exposes, but it is best-effort: it walks at most 4096 entries per writable root and skips symlinked directories, so a protected name beyond that bound stays writable and the run reports nothing. `write`, `edit`, and `delete` are the durable gate; when the overlay does refuse the write, the failed run reports `protected_write_hint`. On `backend = "none"` there is no overlay.
 
 ## Result snapshots
 

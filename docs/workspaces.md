@@ -99,6 +99,8 @@ direnv = true
 
 Relative policy paths are relative to the workspace root. `$HOME` and `${HOME}` are expanded by the node; a missing variable is an error. Shell names refer to the node's `[shells]` table, never absolute executables. Omitting `shell` keeps the shell closed; `shell = true` asks for the node's platform default, while a list narrows the allowed families.
 
+The workspace's protected files — `.weaved.toml`, `.lsp.json`, `.mcp.json`, `AGENTS.md`, and `.agents/**` — are not writable by `write`, `edit`, or `delete`; changing one is a request a human approves (`res://docs/files`).
+
 The result repeats the descriptor plus a `start_hint` reminding you of exactly that. The transport deadline is 60 seconds normally, or the requested direnv budget plus 5 seconds when `timeout_ms` is larger; `open` canonicalizes the root on the node.
 
 ## status

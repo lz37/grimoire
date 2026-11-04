@@ -1,6 +1,6 @@
 # Files
 
-Three tools: `read`, `write`, and `edit`. Remote filesystem calls take a full `res://fs` address and run on the node, never here. `read` also accepts an embedded `res://docs` page and a node's `res://node/<name>/description`; both are answered locally from the plugin and the registry, so neither needs an online node. `write` and `edit` accept neither form. An image is read through `read` with an explicit `:img` suffix on a `res://fs` path; there is no separate image tool.
+Four tools: `read`, `write`, `edit`, and `delete`. Remote filesystem calls take a full `res://fs` address and run on the node, never here. `read` also accepts an embedded `res://docs` page and a node's `res://node/<name>/description`; both are answered locally from the plugin and the registry, so neither needs an online node. `write`, `edit`, and `delete` accept neither form. An image is read through `read` with an explicit `:img` suffix on a `res://fs` path; there is no separate image tool.
 
 ## Path forms
 
@@ -89,6 +89,41 @@ Result: `path`, `before`, `after` (whole file each time). With format-on-write e
 
 Successful writes and edits in an open workspace can queue diagnostics from every matching language server. Findings that arrive within 500 ms are included in the file result; slower findings are appended to the modifying Agent later. See `res://docs/lsp`.
 
+## delete
+
+```json
+{ "file_path": "res://fs/alpha/ws/web/src/obsolete.ts" }
+```
+
+```json
+{ "file_path": "res://fs/alpha/ws/web/dist", "recursive": true }
+```
+
+Removes one entry, or a directory tree when `recursive` is true. It accepts only a `res://fs` address, in the same `abs` and `ws` forms as `read`; `res://docs`, `res://node/...`, `res://ws/...`, and any other kind are `path_invalid`. There is no selector: `:` is an ordinary path character here, never a line window or `:img`.
+
+A symlink is removed as the link itself and never followed. Without `recursive`, a non-empty directory is refused with `path_invalid` and `data.reason: not_empty`; an empty directory is removed. With `recursive`, the node plans the whole tree before removing anything, so the whole call is refused — and nothing is removed — when the tree holds more than 10 000 entries (`path_invalid` with `data.reason: too_many_entries`). A protected entry anywhere in the tree refuses the whole call as well, so the entire tree counts as a protected change (`Protected configuration` below).
+
+There is no `version` argument and no precondition: a removal is not guarded by an observation, because the target has nothing left to compare against. A path that does not exist is `FS_NOT_FOUND`.
+
+Result: `path` (the node's canonical absolute path), `count`, `deleted`, and `failed`. `deleted` lists every entry that is gone, deepest first, each as `{ path, kind, bytes? }` where `kind` is `file`, `dir`, or `link` and `bytes` is present only for a file. `failed` lists the entries that stayed as `{ path, reason }` with the node's own reason: a removal that fails part-way through a tree reports the survivors instead of aborting, and `count` always equals `deleted.length`.
+
+## Protected configuration
+
+These paths cannot be changed directly by `write`, `edit`, or `delete`:
+
+- `.weaved.toml`, `.mcp.json`, `.lsp.json`, and `AGENTS.md`, at any depth.
+- every path below an `.agents` directory.
+- the node's own weaved configuration directory.
+- direnv's approval and configuration directories (`~/.local/share/direnv`, `~/.config/direnv`, and their `XDG_*` equivalents).
+
+They decide which roots a child may read or write, which servers run on the next mutation, and which rules later sessions read, so touching one is a request rather than a write. A `write`, `edit`, or `delete` aimed at one must carry `reason`: a non-empty, human-facing sentence saying why. The argument is ignored for ordinary files, and a missing or empty value fails with `reason_required`.
+
+A root Agent's request reaches the human through dsh's approval seam, and the tool call blocks until the decision arrives. A subagent cannot prompt: its request returns `approval_pending` with a request id, and the main Agent relays it with the `approvals` tool — `list`, `reject`, or `forward`; it never approves. On approval the approval queue performs the operation, not the requester.
+
+A request can end without a change as `approval_rejected`, `approval_cancelled`, `approval_unavailable`, or `approval_expired`, each reported as `path_denied` with that value in `data.reason`. A prompt that times out is neither approval nor rejection, and nothing is applied. For a subagent's request the parked request survives the expiry and can still be forwarded; for a root Agent's own call nothing was queued, so the call reports `approval_expired` and must be asked again. The seam itself carries no free text: it answers with one of those closed outcomes and nothing else. The only note in the flow belongs to the main Agent's `approvals` call — `reject` may pass a short `note`, which is injected into the requesting Agent as a labelled message; it comments on the refusal, and it is neither part of the tool result nor a grant.
+
+`shell` has no approval path. A command that changes one of these files is not asked about, and it is only partly stopped. On a node with a sandbox backend the protected entries a writable root exposes are overlaid with read-only binds, but that overlay is best-effort: the names at a writable root's top level are bound unconditionally, while deeper entries are found by a walk that visits at most 4096 entries per writable root and does not descend through symlinked directories — so a protected name beyond that bound stays writable from a shell, and a write that succeeds produces no hint. `write`, `edit`, and `delete` remain the durable gate; the overlay is a second line of defence. When it does refuse the write, the failed run carries `protected_write_hint` plus one explanatory line with its exit code and output unchanged (`res://docs/shell`). On `backend = "none"` there is no overlay.
+
 ## Images (`read ...:img`)
 
 ```json
@@ -130,7 +165,10 @@ When the host policy is active, `write` and `edit` require that you read the exi
 | Code                                        | Meaning                                                                                                  |
 | ------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
 | `path_invalid`                              | bad URI shape, `..` or absolute head in a `ws` tail, NUL, `\\?\`, or a path the node says does not exist |
-| `path_denied`                               | the node's filesystem or policy refuses that path                                                        |
+| `path_denied`                               | the node's filesystem or policy refuses that path, or an approval request ended without one              |
+| `FS_NOT_FOUND`                              | the path does not exist on the node                                                                      |
+| `reason_required`                           | a protected `write`, `edit`, or `delete` came without a non-empty `reason`                               |
+| `approval_pending`                          | a subagent's protected change waits for the main Agent to relay it with `approvals`                      |
 | `FS_NOT_OBSERVED`                           | the existing file has not been read under the active host policy                                         |
 | `FS_STALE_VERSION`                          | the file changed after it was read; re-read before retrying                                              |
 | `FS_EDIT_NOT_FOUND`                         | `old_string` is not in the file                                                                          |

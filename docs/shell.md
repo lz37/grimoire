@@ -95,6 +95,7 @@ Background:
 - `stdout` and `stderr` are already reduced to their tails by the node. `stdout_lost` / `stderr_lost` say whether anything was dropped, so a non-zero exit plus `true` means the reason may be above the returned window.
 - A background result has no exit code and no output. Use `job_output` with `jobId` to read it, `job_list` to rediscover jobs, and `job_kill` to stop it (`res://docs/jobs`).
 - `timeout_ms` belongs to foreground calls. It is not sent to the node for a background job and has no effect there; background jobs have no command timeout and are stopped with `job_kill`.
+- A failed foreground run whose output names protected configuration or says `Read-only file system` carries `protected_write_hint`. It adds one explanatory line to the rendered result; `exit_code`, `signal`, `stdout`, and `stderr` stay exactly what the node reported.
 
 ## Rules that bite
 
@@ -103,6 +104,7 @@ Background:
 - **Minimal base environment, plus the workspace's resolved direnv export.** Only basic variables are set, then a workspace opened with direnv active overlays its exported environment. Explicit MCP `env` overrides direnv for MCP children. Activate other toolchains inside the command when the workspace did not resolve them: `nix develop -c cargo test`, `source .venv/bin/activate && pytest`.
 - **Timeout kills the process group (foreground only).** On expiry the node terminates the whole group and the call fails with `timeout`; the error includes output produced so far. Do not treat it as a successful exit or blindly retry a command that may already have had side effects. Background jobs have no command timeout; stop them with `job_kill`.
 - **No interactive input.** Do not call `sudo` prompts, pagers, or editors that wait on stdin. Pass non-interactive flags (`-y`, `--no-pager`).
+- **A shell command is not an approval path.** `shell` cannot request approval per path, and a read-only mount is only a second line of defence: on a node with a sandbox backend the protected entries a writable root exposes are overlaid read-only, but the overlay walks at most 4096 entries per writable root and skips symlinked directories, so a protected name beyond that bound stays writable and no `protected_write_hint` appears. `write`, `edit`, and `delete` remain the durable gate; when the overlay does refuse the write the result carries `protected_write_hint`. On `backend = "none"` there is no overlay, so the command may succeed. Use `write`, `edit`, or `delete` with a `reason` when a human should decide (`res://docs/files`).
 
 ## Common errors
 
