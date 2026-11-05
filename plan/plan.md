@@ -1023,7 +1023,105 @@ interface Runtime {
 - 不做“万能 ResObject”或继承树；
 - 不做隐式装饰器/代理式 AOP；中间件只放在 adapter 的显式包装里。
 
-## 17. 术语
+## 17. Rust 侧改动
+
+weaved 的 RPC 已经是字段式（`workspace`、`path`、`server`、`tool`），地址解析只在 TS 侧。Rust 的改动是：删掉泄漏的地址字段、补缺失的查询能力、删掉安全机制。
+
+### 17.1 不改的部分
+
+- workspace alias / anchor：纯 TS 侧；weaved 只认 `workspace` 名字和 `path`。
+- fs 路径语义：`workspace` + 相对路径、无 workspace 的绝对路径已经成立；去掉 grant 检查即可。
+- `workspace.open` / `status` / `list`：返回 `{name, path, status, lsp, mcp}` 字段，形状不变。
+- MCP `tools/call`、LSP `diagnostics`、shell、job：形状不变。
+- global 层：storage domain 在 TS 侧，Rust 不参与。
+
+### 17.2 协议字段
+
+| DTO                            | 改动                                                                     |
+| ------------------------------ | ------------------------------------------------------------------------ |
+| `NodeMeta`                     | 删除 `description_resource`（唯一的 `res://` 泄漏）；增加 `machine`      |
+| `Hello`                        | 增加 `machine`（若尚未上报）                                             |
+| `NodeMeta.description_summary` | 保留；列表不携带全文                                                     |
+| `node.describe`                | 新增：`{name}` → `{name, description}`；离线时从 registry 保留的全文返回 |
+
+- `NodeMeta` 不再出现任何地址字符串。
+- 全量 description 只在 `node.describe` 或在线 `node.info` 返回。
+
+### 17.3 新 RPC
+
+#### `fs.list`
+
+```text
+params  { workspace?: string, path: string }
+result  { path: string, entries: [{ name, kind: "file"|"dir"|"link", size?: number }], total: number, truncated: boolean }
+```
+
+- 不跟随 symlink；条目的 `kind` 是链接本身。
+- 按名字稳定排序；上限 2000 条，超出 `truncated: true`。
+- `read` 对目录的 entries 就来自这里。
+
+#### LSP 导航
+
+```text
+lsp.definition  { workspace, path, line, column } → { servers: [{ server, locations[], error? }] }
+lsp.references  { workspace, path, line, column, include_declaration } → 同上
+lsp.hover       { workspace, path, line, column } → { servers: [{ server, contents, range?, error? }] }
+```
+
+- `line` / `column` 是 1-based、按字符计；节点侧换算 UTF-16。
+- 只发给已经在跟踪该文档的 server；不懒启动。
+- 多 server fan-out，部分成功是成功。
+- 位置越界按节点策略过滤（无授权层后只剩路径合法性）。
+- `docs.rs` 不存文本：导航请求需要读文件（或给 `docs` 加有界文本缓存）；这是实现时最容易低估的一处。
+
+#### MCP resources
+
+```text
+mcp.resources           { workspace, servers?, cursor? }
+                        → { servers: [{ server, resources[], templates[], next_cursor?, error? }] }
+mcp.resource            { workspace, server, uri }
+                        → { server, contents: [{ uri, mimeType?, text }] }
+```
+
+- `initialize` 解析 `capabilities.resources`（`listChanged`、`subscribe`）；能力缺失时资源操作返回 `mcp_unsupported`，不是空列表。
+- `resources/list_changed` 使资源 catalog 失效，与 `tools/list_changed` 同构。
+- blob 不返回 base64：文本投影为 `[Binary content: mime, base64 length N]`。
+- templates 只列不展开。
+
+### 17.4 通知与版本
+
+| 项            | 改动                                                                                                                  |
+| ------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `notify` kind | 新增 `lsp_exited`（`{workspace, server, reason?}`）、`mcp_catalog_changed`（`{workspace, server, tools, resources}`） |
+| 合并          | 节点侧按 `(workspace, server, kind)` 1s 合并，防崩溃循环                                                              |
+| 协议版本      | 删除 `grant_roots` 后语义变化；升 `"2"`，`"1"` 在握手拒绝，避免新旧插件静默错配                                       |
+
+### 17.5 安全删除（简述）
+
+- 删除 `sandbox.rs`、`protect.rs`、`workspace/policy.rs`。
+- 配置删除 `[sandbox]`、`[protect]`、`deny_roots`、`isolation`；`.weaved.toml` 不再读取。
+- 请求删除 `approval`、`expected`、`grant_roots`、`grant_capabilities`；错误码删除 `grant_denied`、`process_not_granted`、`reason_required`、`approval_pending`、`protected_config`、`path_denied`。
+- `authorize.rs` 收敛为方法分派；`fs.*` 只做路径语法与目标存在性校验。
+- 进程启动不再包装 bwrap/Job Object；LSP/MCP 直接启动。
+
+### 17.6 顺序与验收
+
+1. 安全删除（机械、独立提交）。
+2. `fs.list` + `machine` + `node.describe`（支撑 `read` 目录与 `node` 工具）。
+3. MCP resources。
+4. LSP navigation。
+5. 通知 + 协议版本收尾。
+
+验收：
+
+- `NodeMeta` 序列化不再出现 `res://`；
+- `fs.list` 的 link/排序/上限/truncated 有用例；
+- LSP 导航覆盖非 ASCII 位置的 UTF-16 换算；
+- MCP 无 resources 能力时返回 `mcp_unsupported`；
+- `"1"` 连接被拒绝，`"2"` 完成握手；
+- `cargo fmt`、严格 clippy、`cargo test` 全绿。
+
+## 18. 术语
 
 | 术语      | 含义                                         |
 | --------- | -------------------------------------------- |
