@@ -32,7 +32,7 @@ function render(workspace: WorkspaceSummary): string {
       : `lsp [${workspace.lsp.join(', ')}]`,
   ].filter((part) => part !== undefined)
   const suffix = services.length === 0 ? '' : ` ${services.join(' ')}`
-  return `${workspace.node}/${workspace.name} → ${workspace.path} (${workspace.status})${suffix}`
+  return `node=${workspace.node} workspace=${workspace.name} path=${workspace.path} (${workspace.status})${suffix}`
 }
 
 /** Workspace aliases and lifecycle over the binding port plus workspace RPCs. */

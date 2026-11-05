@@ -549,7 +549,7 @@ describe('open', () => {
     const text = content.map((block) => (block.type === 'text' ? block.text : '')).join('\n')
     // The summary names the alias the model must reuse, and the block follows it
     // as prose rather than as an escaped JSON field.
-    expect(text).toContain(`${NODE}/${WS}`)
+    expect(text).toContain(`node=${NODE} workspace=${WS}`)
     expect(text).toContain('[context push] node=alpha workspace=proj')
     expect(text).toContain('> rule one')
     expect(text).not.toContain('"action"')
