@@ -27,15 +27,18 @@ use futures_util::future::BoxFuture;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sigil_protocol::{
-    ErrorCode, FormatStatus, FsDeleteParams, FsEditParams, FsReadParams, FsStatParams,
-    FsWriteParams, JobGetParams, JobKillParams, LspFormat, LspSync, METHOD_FS_DELETE,
-    METHOD_FS_EDIT, METHOD_FS_IMAGE, METHOD_FS_READ, METHOD_FS_STAT, METHOD_FS_WRITE,
-    METHOD_JOB_GET, METHOD_JOB_KILL, METHOD_JOB_LIST, METHOD_JOB_OUTPUT, METHOD_LSP_DIAGNOSTICS,
-    METHOD_MCP_CALL, METHOD_MCP_DESCRIBE, METHOD_MCP_LIST, METHOD_MCP_RESTART, METHOD_MCP_START,
-    METHOD_MCP_STOP, METHOD_NODE_PING, METHOD_SEARCH_GLOB, METHOD_SEARCH_GREP, METHOD_SHELL_RUN,
-    METHOD_SHELL_START, METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN,
-    METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS, ProtocolError, Request, Response,
-    WeavedToSigil, WorkspaceInfo, WorkspaceNameParams, WorkspaceOpenParams,
+    ErrorCode, FormatStatus, FsDeleteParams, FsEditParams, FsListParams, FsReadParams,
+    FsStatParams, FsWriteParams, JobGetParams, JobKillParams, LspFormat, LspSync, METHOD_FS_DELETE,
+    METHOD_FS_EDIT, METHOD_FS_IMAGE, METHOD_FS_LIST, METHOD_FS_READ, METHOD_FS_STAT,
+    METHOD_FS_WRITE, METHOD_JOB_GET, METHOD_JOB_KILL, METHOD_JOB_LIST, METHOD_JOB_OUTPUT,
+    METHOD_LSP_DEFINITION, METHOD_LSP_DIAGNOSTICS, METHOD_LSP_HOVER, METHOD_LSP_REFERENCES,
+    METHOD_MCP_CALL, METHOD_MCP_DESCRIBE, METHOD_MCP_LIST, METHOD_MCP_RESOURCE,
+    METHOD_MCP_RESOURCES, METHOD_MCP_RESTART, METHOD_MCP_START, METHOD_MCP_STOP,
+    METHOD_NODE_DESCRIBE, METHOD_NODE_PING, METHOD_SEARCH_GLOB, METHOD_SEARCH_GREP,
+    METHOD_SHELL_RUN, METHOD_SHELL_START, METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST,
+    METHOD_WORKSPACE_OPEN, METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS, NodeDescribeParams,
+    NodeDescribeResult, ProtocolError, Request, Response, WeavedToSigil, WorkspaceInfo,
+    WorkspaceNameParams, WorkspaceOpenParams,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
@@ -44,6 +47,7 @@ use crate::authorize;
 use crate::config::EnvironmentConfig;
 use crate::fs;
 use crate::job::{self, JobManager};
+use crate::notices::{Notices, Ready};
 use crate::search;
 use crate::session::Surface;
 use crate::shell::{self, Shells};
@@ -51,8 +55,9 @@ use crate::workspace::{self, IdleStop, LspRuntime, McpRuntime, Registry, lsp, mc
 
 /// High-level capabilities this build answers, as `hello.capabilities` advertises them.
 ///
-/// `node.ping` is baseline protocol behavior rather than a capability, so it is
-/// not listed. `shell` is listed even on a node with no shell installed: the
+/// `node.ping` and `node.describe` are baseline protocol behavior rather than
+/// capabilities, so neither is listed. `fs` covers `fs.list` as well as the
+/// per-file methods. `shell` is listed even on a node with no shell installed: the
 /// capability exists, and `hello.shells` says which shells can actually run.
 /// `workspace` says the `workspace.*` family is answered; it does not promise a
 /// running LSP or MCP service. `search` says `search.glob` and `search.grep` are
@@ -103,6 +108,16 @@ pub trait Backend: Send + Sync {
     fn reclaim_idle(&self, idle: Duration) -> BoxFuture<'static, Vec<IdleStop>> {
         let _ = idle;
         Box::pin(async { Vec::new() })
+    }
+
+    /// Take every notice whose coalescing window has elapsed.
+    ///
+    /// The serving path polls this on its own clock and sends one `notify` frame
+    /// per entry. A backend that produces no notices never answers with one, which
+    /// is the default: the loop can poll any backend without knowing what it
+    /// implements.
+    fn drain_notices(&self) -> Vec<Ready> {
+        Vec::new()
     }
 
     /// What `hello` advertises beyond the node identity.
@@ -196,6 +211,12 @@ pub struct NodeBackend {
     mcp: Arc<McpRuntime>,
     /// Whether `shell.*` may run outside every open workspace.
     global_shell: bool,
+    /// Every notice this process is holding, shared with the runtimes that post.
+    notices: Arc<Notices>,
+    /// This node's registry name, as `node.describe` must confirm it.
+    name: String,
+    /// The operator's prose, which `node.describe` returns in full.
+    description: String,
 }
 
 /// What one landed mutation settles to, once its bytes and its servers agree.
@@ -211,31 +232,51 @@ struct Settled {
 }
 
 impl NodeBackend {
+    /// A backend for tests: no name, no description, no direnv, no shell outside
+    /// a workspace.
     #[cfg(test)]
     pub fn new(shells: Arc<Shells>) -> Self {
-        Self::with_config(shells, EnvironmentConfig::default(), false)
+        Self::with_config(
+            String::new(),
+            String::new(),
+            shells,
+            EnvironmentConfig::default(),
+            false,
+        )
     }
 
     fn with_config(
+        name: String,
+        description: String,
         shells: Arc<Shells>,
         environment: EnvironmentConfig,
         global_shell: bool,
     ) -> Self {
+        let notices = Notices::new();
         Self {
             shells,
             jobs: Arc::new(JobManager::new()),
             workspaces: Arc::new(Registry::with_environment(environment)),
-            lsp: Arc::new(LspRuntime::new()),
-            mcp: Arc::new(McpRuntime::new()),
+            lsp: Arc::new(LspRuntime::with_notices(Arc::clone(&notices))),
+            mcp: Arc::new(McpRuntime::with_notices(Arc::clone(&notices))),
             global_shell,
+            notices,
+            name,
+            description,
         }
     }
 
-    /// The backend a config resolves to: its shells, its environment and its
-    /// shell scope.
+    /// The backend a config resolves to: its identity prose, its shells, its
+    /// environment and its shell scope.
     pub fn from_config(config: &crate::config::Config) -> Self {
         let shells = Arc::new(Shells::resolve(&config.shells));
-        Self::with_config(shells, config.environment.clone(), config.global_shell)
+        Self::with_config(
+            config.name.clone(),
+            config.description.clone(),
+            shells,
+            config.environment.clone(),
+            config.global_shell,
+        )
     }
 
     /// Queue one written document for every language server that handles it.
@@ -413,12 +454,31 @@ impl Backend for NodeBackend {
         }
         match request.method.as_str() {
             METHOD_NODE_PING => Terminal::Ok(serde_json::json!({})),
+            // The one place the full description leaves this node. `name` is the
+            // alias the caller resolved, and it need not equal the name this
+            // config declares, so the field is decoded (a request without one is
+            // a bad frame) and then answered with the truth: the result names the
+            // node that actually answered, which is how a caller routed to the
+            // wrong machine sees the difference.
+            METHOD_NODE_DESCRIBE => {
+                encode(
+                    decode::<NodeDescribeParams>(request).map(|_| NodeDescribeResult {
+                        name: self.name.clone(),
+                        description: self.description.clone(),
+                    }),
+                )
+            }
             METHOD_FS_STAT => encode(decode::<FsStatParams>(request).and_then(|mut params| {
                 let explicit = params.workspace.clone();
                 params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
                 let mut result = fs::stat(&params)?;
                 result.workspace = associated(explicit, &self.workspaces, &result.path);
                 Ok(result)
+            })),
+            METHOD_FS_LIST => encode(decode::<FsListParams>(request).and_then(|mut params| {
+                let explicit = params.workspace.clone();
+                params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
+                fs::list::list(&params)
             })),
             METHOD_FS_READ => encode(decode::<FsReadParams>(request).and_then(|mut params| {
                 let explicit = params.workspace.clone();
@@ -582,6 +642,23 @@ impl Backend for NodeBackend {
                 Arc::clone(&self.workspaces),
                 Arc::clone(&self.lsp),
             )),
+            // Navigation asks only the servers that already hold the document; it
+            // starts nothing, so it needs no registry write and no version queue.
+            METHOD_LSP_DEFINITION => Some(lsp::definition(
+                task,
+                Arc::clone(&self.workspaces),
+                Arc::clone(&self.lsp),
+            )),
+            METHOD_LSP_REFERENCES => Some(lsp::references(
+                task,
+                Arc::clone(&self.workspaces),
+                Arc::clone(&self.lsp),
+            )),
+            METHOD_LSP_HOVER => Some(lsp::hover(
+                task,
+                Arc::clone(&self.workspaces),
+                Arc::clone(&self.lsp),
+            )),
             // A background job is spawned and registered inside this short future;
             // its output is not part of this request, so no events are sent.
             METHOD_SHELL_START => Some(shell::start_job(
@@ -628,6 +705,18 @@ impl Backend for NodeBackend {
                 Arc::clone(&self.workspaces),
                 Arc::clone(&self.mcp),
             )),
+            // Resource pages and reads are upstream calls like a tool call: bounded
+            // by the request's deadline, and dropped when the caller withdraws.
+            METHOD_MCP_RESOURCES => Some(mcp::resources(
+                task,
+                Arc::clone(&self.workspaces),
+                Arc::clone(&self.mcp),
+            )),
+            METHOD_MCP_RESOURCE => Some(mcp::resource(
+                task,
+                Arc::clone(&self.workspaces),
+                Arc::clone(&self.mcp),
+            )),
             // The image bytes are the events, so this request owns its stream, its
             // stop latch and its deadline.
             METHOD_FS_IMAGE => Some(fs::image::image(task, Arc::clone(&self.workspaces))),
@@ -648,6 +737,10 @@ impl Backend for NodeBackend {
     fn reclaim_idle(&self, idle: Duration) -> BoxFuture<'static, Vec<IdleStop>> {
         let mcp = Arc::clone(&self.mcp);
         Box::pin(async move { mcp.reclaim(idle).await })
+    }
+
+    fn drain_notices(&self) -> Vec<Ready> {
+        self.notices.ready(std::time::Instant::now())
     }
 }
 
@@ -857,7 +950,10 @@ mod tests {
 
     use std::path::{Path, PathBuf};
 
-    use sigil_protocol::{FsReadResult, REASON_METHOD_UNKNOWN, WorkspaceInfo, WorkspaceListResult};
+    use sigil_protocol::{
+        FsListResult, FsReadResult, NodeDescribeResult, REASON_METHOD_UNKNOWN, WorkspaceInfo,
+        WorkspaceListResult,
+    };
     use tokio::time::timeout;
 
     use crate::test_support::temp_dir;
@@ -916,9 +1012,12 @@ mod tests {
             Terminal::Ok(_)
         ));
 
-        let Terminal::Err(error) =
-            backend.execute(&request("2", "fs.list", serde_json::json!({}), 5_000))
-        else {
+        let Terminal::Err(error) = backend.execute(&request(
+            "2",
+            "lsp.definition",
+            serde_json::json!({}),
+            5_000,
+        )) else {
             panic!("unimplemented methods must fail");
         };
         assert_eq!(error.code.as_str(), "upstream_error");
@@ -928,7 +1027,7 @@ mod tests {
         // falling through to `execute`.
         let streamed = backend
             .stream(StreamTask {
-                request: request("3", "fs.list", serde_json::json!({}), 5_000),
+                request: request("3", "lsp.rename", serde_json::json!({}), 5_000),
                 out: mpsc::channel(4).0,
                 stop: StopSignal::new(),
             })
@@ -988,6 +1087,119 @@ mod tests {
         };
         assert_eq!(error.code.as_str(), "bad_frame");
         assert_eq!(error.reason(), Some("invalid_params"));
+    }
+
+    #[test]
+    fn node_describe_answers_its_own_name_and_the_full_prose() {
+        let backend = NodeBackend::with_config(
+            "dev".to_string(),
+            "Line one.\nLine two, with the detail a listing must not carry.".to_string(),
+            Arc::new(Shells::detect()),
+            EnvironmentConfig::default(),
+            false,
+        );
+
+        let Terminal::Ok(value) = backend.execute(&request(
+            "d1",
+            METHOD_NODE_DESCRIBE,
+            serde_json::json!({ "name": "dev" }),
+            5_000,
+        )) else {
+            panic!("the node answers for its own name");
+        };
+        let described: NodeDescribeResult = serde_json::from_value(value).expect("describe shape");
+        assert_eq!(described.name, "dev");
+        assert_eq!(
+            described.description,
+            "Line one.\nLine two, with the detail a listing must not carry."
+        );
+
+        // The answer is the node's own truth even when the caller's alias names
+        // something else: the caller sees the difference in `name`.
+        let Terminal::Ok(value) = backend.execute(&request(
+            "d2",
+            METHOD_NODE_DESCRIBE,
+            serde_json::json!({ "name": "other" }),
+            5_000,
+        )) else {
+            panic!("a describe is answered by the node it reached");
+        };
+        let described: NodeDescribeResult = serde_json::from_value(value).expect("describe shape");
+        assert_eq!(
+            described.name, "dev",
+            "the result is the node's own name, not an echo of the request"
+        );
+        assert_eq!(
+            described.description,
+            "Line one.\nLine two, with the detail a listing must not carry."
+        );
+
+        // A request without the field is a broken frame, not an empty answer.
+        let Terminal::Err(error) = backend.execute(&request(
+            "d3",
+            METHOD_NODE_DESCRIBE,
+            serde_json::json!({}),
+            5_000,
+        )) else {
+            panic!("a describe without a name must be refused");
+        };
+        assert_eq!(error.code, ErrorCode::BadFrame);
+    }
+
+    #[test]
+    fn fs_list_routes_a_workspace_relative_path_and_an_absolute_one() {
+        let dir = temp_dir("exec-list");
+        std::fs::create_dir_all(dir.join("src")).expect("create");
+        std::fs::write(dir.join("src").join("b.rs"), "fn b() {}\n").expect("write");
+        std::fs::write(dir.join("src").join("a.rs"), "fn a() {}\n").expect("write");
+        let backend = NodeBackend::new(Arc::new(Shells::detect()));
+        let info = opened(&backend, &dir);
+
+        // Workspace-relative: the same rules `fs.stat` applies.
+        let Terminal::Ok(value) = backend.execute(&request(
+            "l1",
+            METHOD_FS_LIST,
+            serde_json::json!({ "path": "src", "workspace": info.name }),
+            5_000,
+        )) else {
+            panic!("a workspace-relative list must succeed");
+        };
+        let listed: FsListResult = serde_json::from_value(value).expect("list shape");
+        assert_eq!(
+            listed
+                .entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            ["a.rs", "b.rs"]
+        );
+        assert_eq!(listed.total, 2);
+        assert!(!listed.truncated);
+        let root = std::fs::canonicalize(&dir).expect("canonical");
+        assert_eq!(listed.path, crate::fs::path::display(&root.join("src")));
+
+        // Absolute, and the same answer.
+        let Terminal::Ok(value) = backend.execute(&request(
+            "l2",
+            METHOD_FS_LIST,
+            serde_json::json!({ "path": crate::fs::path::display(&root.join("src")) }),
+            5_000,
+        )) else {
+            panic!("an absolute list must succeed");
+        };
+        let absolute: FsListResult = serde_json::from_value(value).expect("list shape");
+        assert_eq!(absolute, listed);
+
+        // A workspace-relative spelling may not climb out of its root.
+        let Terminal::Err(error) = backend.execute(&request(
+            "l3",
+            METHOD_FS_LIST,
+            serde_json::json!({ "path": "../..", "workspace": info.name }),
+            5_000,
+        )) else {
+            panic!("a climbing path must be refused");
+        };
+        assert_eq!(error.reason(), Some("escapes_workspace"));
     }
 
     /// The table's `streaming` flag is the dispatch contract: exactly those

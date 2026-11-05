@@ -1,143 +1,90 @@
 # Search
 
-Three entry points: `glob` and `grep` walk **one concrete root on one node**; `res search` fans the same two forms out over **an explicit scope of roots**.
+Two tools: `glob` lists paths, `grep` searches contents. Both walk **one root on one node**. There is no multi-node search: to search three machines, make three calls.
 
-Use `glob`/`grep` when you already know the node and directory. Use `res search` only when you genuinely need several roots or several machines in one answer.
+Use `glob` when you want names, `grep` when you want text.
+
+## Common fields
+
+| Field       | Notes                                                                    |
+| ----------- | ------------------------------------------------------------------------ |
+| `node`      | Node alias. Falls back to the anchor.                                    |
+| `workspace` | Workspace alias. Falls back to the anchor.                               |
+| `path`      | Required. The root to walk. Relative with a workspace, absolute without. |
+| `pattern`   | Required. A glob for `glob`; a Rust regular expression for `grep`.       |
+
+`path` follows the file path rules (`docs/files.md`): relative and inside the workspace root when one is set, absolute otherwise. The root must exist. A wildcard in `path` is a literal path character, and a path that contains one is usually just not found.
 
 ## glob
 
-| Field     | Notes                                                            |
-| --------- | ---------------------------------------------------------------- |
-| `pattern` | required; glob over the root-relative `/`-separated path         |
-| `path`    | required; one concrete root, no wildcards                        |
-| `limit`   | default 50, maximum 1000; a larger value is refused, not clamped |
-
-A pattern with no `/` matches the basename at any depth, so `*.ts` searches the whole tree; `src/**/*.ts` does not.
-
 ```json
-{ "pattern": "**/*.ts", "path": "res://fs/alpha/ws/web/src" }
+{ "node": "dev", "workspace": "proj", "path": ".", "pattern": "src/**/*.ts" }
 ```
 
 ```json
-{ "pattern": "*.toml", "path": "res://fs/alpha/ws/web", "limit": 200 }
+{
+  "path": "/home/dev/proj",
+  "matches": [
+    { "path": "/home/dev/proj/src/a.ts", "kind": "file" },
+    { "path": "/home/dev/proj/src/lib", "kind": "dir" }
+  ],
+  "truncated": false
+}
 ```
 
-Result: `root` (the node's absolute root), `paths` (absolute on the node, in the node's order), `truncated`, `resource` (the address you wrote), and `workspace` when the node tied the root to one.
+- `pattern` is a glob over the **root-relative** path, spelled with `/` on every target. A pattern with no `/` matches the basename at any depth, so `*.ts` means the same as `**/*.ts`.
+- An absolute pattern, a NUL byte, or a `..` segment is a broken request: each of those is a way to mean something outside the root.
+- `matches` is ordered by path. `kind` is `file`, `dir`, or `link`; links are entries, never followed.
+- `truncated` says the walk stopped at the match budget and more may exist.
 
 ## grep
 
-| Field         | Notes                                                      |
-| ------------- | ---------------------------------------------------------- |
-| `pattern`     | required; regular expression matched one line at a time    |
-| `path`        | required; one concrete file or directory, no wildcards     |
-| `include`     | one glob over root-relative paths; not a list, no negation |
-| `ignore_case` | Unicode simple case folding; default false                 |
-| `limit`       | matching lines; default 50, maximum 1000                   |
-
 ```json
-{ "pattern": "TODO\\([^)]*\\)", "path": "res://fs/alpha/ws/web", "include": "**/*.{ts,tsx}" }
-```
-
-Result: `matches` (`[{path, lineNumber, line}]`, rendered grouped by file), `truncated`, `resource`, and `workspace` when known.
-
-### Wildcards in `path` are refused
-
-`{"pattern": "*.ts", "path": "res://fs/alpha/ws/web/src/*"}` fails with `scope_invalid`. Fanning out across roots is `res search`'s job; silently narrowing or expanding there would search something you did not ask for.
-
-## res search
-
-```json
-{
-  "action": "search",
-  "kind": "grep",
-  "scope": "res://fs/*/ws/*/src",
-  "pattern": "deprecated_api",
-  "include": "**/*.{ts,tsx}",
-  "mode": "matches"
-}
+{ "node": "dev", "workspace": "proj", "path": "src", "pattern": "TODO" }
 ```
 
 ```json
 {
-  "action": "search",
-  "kind": "glob",
-  "scope": ["res://fs/alpha/ws/web", "res://fs/beta/ws/api"],
-  "pattern": "**/package.json",
-  "mode": "count"
+  "path": "/home/dev/proj/src",
+  "matches": [{ "path": "/home/dev/proj/src/a.ts", "line": 12, "text": "  // TODO: retry" }],
+  "truncated": false
 }
 ```
 
-| Field         | Notes                                                                          |
-| ------------- | ------------------------------------------------------------------------------ |
-| `scope`       | required; one address or an array of them                                      |
-| `pattern`     | required; glob or per-line regex, per `kind`                                   |
-| `kind`        | `glob` or `grep`; default `grep`                                               |
-| `mode`        | `matches` (merged) or `count` (one count per root); default `matches`          |
-| `include`     | `grep` only; one root-relative file glob                                       |
-| `ignore_case` | `grep` only; default false                                                     |
-| `limit`       | tightens the **distinct-machine cap**; it can only lower the configured budget |
+- `pattern` is a Rust regular expression matched one line at a time, case-sensitively. An empty pattern or one that does not compile is a broken request.
+- `path` may name one file or a directory. A file named explicitly is read even when it is hidden or matches an ignore rule: you asked for that file, not for a tree it happens to live in.
+- `line` is 1-based, and `text` is the line without its terminator, so a CRLF file's `\r` is not part of it.
+- `mode: "count"` replaces the matching lines with one row per file that matched, carrying its path and match count; `truncated` still says whether the walk stopped early. The default mode is `content`.
 
-### Scope syntax
+## What the walk skips
 
-```text
-res://fs/<node>/ws/<workspace>[/<path>]
-res://fs/<node>/abs/<path>
-```
+- Hidden entries and entries excluded by an ignore file (`.gitignore` and the other ignore files the walk honours) are skipped.
+- Symlinks are never followed, so a match cannot name something a `read` of the same root would refuse.
+- A file that is not UTF-8 text, or that contains a NUL byte, is skipped as binary instead of being reported line by line.
+- A line longer than 8 MiB makes its file unreadable as lines; the file is skipped as binary rather than buffered.
+- Directory entries are visited in path order, so the same tree answers in the same order.
 
-Only the node and workspace segments may contain `*` or `?`. The path tail is literal, and an `abs` root is a whole target path whose node segment must be exact. Duplicates collapse by `(node, workspace, path)`, and roots are searched in a deterministic order.
+## Results and budgets
 
-### Result
-
-```json
-{
-  "action": "search",
-  "kind": "grep",
-  "mode": "matches",
-  "matches": [
-    {
-      "node": "alpha",
-      "workspace": "web",
-      "path": "/home/dev/web/src/a.ts",
-      "line": 42,
-      "text": "old deprecated_api()"
-    }
-  ],
-  "skipped": [
-    {
-      "node": "beta",
-      "workspace": "api",
-      "path": ".",
-      "code": "node_offline",
-      "message": "node beta is offline"
-    }
-  ],
-  "partial": true,
-  "coverage": { "limit": 3, "machines": 2, "roots": 3, "skipped": 1, "truncated": false }
-}
-```
-
-In `count` mode you get `counts` (`[{node, workspace?, path, count, truncated}]`) instead of `matches`. Before concluding anything is absent, check `partial`, `skipped`, and `coverage.truncated`; in `count` mode also check every count row's `truncated`. One root failing never discards another root's answer, and a truncated answer can still have `partial: false`.
-
-## Budgets
-
-The machine budget is the smallest of the configured `maxMachines`, a configured fraction of currently online machines, and your `limit`. A workspace wildcard additionally expands up to `maxRootsPerMachine` roots per node. Offline nodes are still expanded — they show up under `skipped` rather than being hidden.
-
-Over budget fails before any request is sent: `scope_too_broad`. Narrow the node glob, name roots explicitly, or raise the setting.
+- `glob` answers `{ path, matches, truncated, workspace? }`; `grep` answers the same shape with line matches, or count rows in `count` mode. `path` is the canonical root the walk started at; `workspace` is present when the node tied the root to one.
+- One call returns at most 1000 matches. `truncated: true` means there are more; narrow the `path` or the pattern rather than paging.
+- There is no size, mtime, or kind filter on `glob`, and no include-file filter on `grep`.
+- Both tools are bounded and interruptible: a call that is cancelled stops the walk.
 
 ## Common errors
 
-| Code              | Meaning                                                                                      |
-| ----------------- | -------------------------------------------------------------------------------------------- |
-| `scope_invalid`   | wildcard in a forbidden segment, `..`, `//`, a non-`res://fs` address, or a malformed name   |
-| `scope_empty`     | the scope expanded to no root at all, including an exactly named node that is not registered |
-| `scope_too_broad` | the machine or per-node root budget was exceeded                                             |
-| `bad_frame`       | missing or unusable `pattern`, empty `include`, or `limit` out of range                      |
-| `node_offline`    | per-root, reported under `skipped` during a fan-out; fatal for `glob`/`grep`                 |
-| `timeout`         | `glob`/`grep` have a 30-second deadline; a fan-out marks unfinished roots skipped            |
+| Code                            | Meaning                                                                                              |
+| ------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `node_required`                 | No node in the call and none in the anchor.                                                          |
+| `node_unknown` / `node_offline` | Unknown alias, or known but not connected.                                                           |
+| `ws_unknown` / `ws_ambiguous`   | The workspace alias is unknown, or exists on several nodes.                                          |
+| `path_invalid`                  | The root shape is wrong, or the root does not exist.                                                 |
+| `bad_frame`                     | The pattern is malformed: an absolute, NUL-bearing, or `..` glob, or an empty or uncompilable regex. |
+| `timeout` / `cancelled`         | The call's deadline elapsed, or it was cancelled.                                                    |
 
 ## Limits
 
-- `glob` returns paths only; there is no file size, mtime, or kind filter.
-- `grep` reads text files, one line at a time; a match is one line, not a context block.
-- `res search` merges and orders results by node, then workspace, then path, then line number. It does not deduplicate a file reached through two roots.
-- Nothing is searched locally, and searching starts no workspace, language server, or MCP server.
+- One root per call on one node.
+- One pattern per call.
+- At most 1000 matches returned.
+- Ignore rules and hidden-entry rules apply; there is no flag to include them.

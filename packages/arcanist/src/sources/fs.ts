@@ -6,8 +6,15 @@ import { textOutcome } from '#arcanist/render/text'
 import type { EditOp, FsSource, GrepOpts } from '#arcanist/sources/types'
 import type { ToolOutcome } from '#arcanist/tools/outcome'
 
+/**
+ * `fs.stat`'s kind, which is the node's `EntryKind`.
+ *
+ * It is deliberately not the listing's three-value kind: a stat describes what a
+ * *target* is (`file`, `directory`, `other`), while a listing describes a *child*
+ * (`file`, `dir`, `link`). Reading a directory is decided from this one.
+ */
 interface StatResult {
-  readonly kind: 'file' | 'dir' | 'link'
+  readonly kind: 'file' | 'directory' | 'other'
 }
 
 interface ReadLine {
@@ -68,7 +75,7 @@ export function fsSource(rpc: RpcPort): FsSource {
       }
 
       const stat = await rpc.request<StatResult>(scope.node, 'fs.stat', scopeParams(scope, path))
-      if (stat.kind === 'dir') {
+      if (stat.kind === 'directory') {
         const list = await rpc.request<ListResult>(scope.node, 'fs.list', scopeParams(scope, path))
         return textOutcome(list as unknown as Json, renderEntries(list))
       }
@@ -111,10 +118,7 @@ export function fsSource(rpc: RpcPort): FsSource {
         ...scopeParams(scope, path),
         recursive,
       })
-      return textOutcome(
-        result,
-        `deleted ${result.count} entries under ${result.path}`,
-      )
+      return textOutcome(result, `deleted ${result.count} entries under ${result.path}`)
     },
 
     async glob(scope, path, pattern) {

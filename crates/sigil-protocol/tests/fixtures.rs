@@ -6,9 +6,9 @@
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sigil_protocol::{
-    AuthSignature, ErrorCode, METHOD_NODE_PING, NOTIFY_MCP_IDLE_STOPPED, Nonce, ProtocolError,
-    REASON_METHOD_UNKNOWN, Response, SigilToWeaved, WeavedToSigil, auth_payload, decode_lower_hex,
-    encode_lower_hex,
+    AuthSignature, ErrorCode, METHOD_NODE_PING, NOTIFY_MCP_IDLE_STOPPED, Nonce, PROTOCOL_VERSION,
+    ProtocolError, REASON_METHOD_UNKNOWN, Response, SigilToWeaved, WeavedToSigil, auth_payload,
+    decode_lower_hex, encode_lower_hex,
 };
 
 const HELLO: &str = include_str!("../fixtures/valid/hello.json");
@@ -61,7 +61,7 @@ fn hello_fixture_matches_the_handshake_contract() {
     let WeavedToSigil::Hello(hello) = frame else {
         panic!("expected a hello frame");
     };
-    assert_eq!(hello.protocol_version, "1");
+    assert_eq!(hello.protocol_version, PROTOCOL_VERSION);
     assert_eq!(hello.node_id, "8f14e45f-6a1b-4d3c-9e2f-0a1b2c3d4e5f");
     assert_eq!(hello.name, "win-box");
     assert_eq!(
@@ -70,9 +70,10 @@ fn hello_fixture_matches_the_handshake_contract() {
     );
     assert_eq!(hello.os, "windows");
     assert_eq!(hello.arch, "x86_64");
-    // This shared fixture deliberately predates descriptions: a node built
-    // before the field existed must still hand shake, with no prose.
+    // This shared fixture deliberately carries no description: a node that
+    // advertises none must still hand shake, with no prose.
     assert_eq!(hello.description, "");
+    assert_eq!(hello.machine, "desk-1");
     // The agent state root is absolute and platform-defined, so a consumer can
     // address the node tier without knowing the node's account.
     assert_eq!(hello.agents_root.as_deref(), Some(r"C:\Users\dev\.agents"));
@@ -85,6 +86,18 @@ fn hello_fixture_matches_the_handshake_contract() {
     );
     assert!(!hello.shells["bash"].available);
     assert_eq!(hello.shells["bash"].path, None);
+
+    // `machine` is a report, not a requirement: a node that declares no grouping
+    // omits it and still hands shakes, with an empty value.
+    let mut value: Value = serde_json::from_str(HELLO).expect("hello json");
+    value
+        .as_object_mut()
+        .expect("hello object")
+        .remove("machine");
+    let WeavedToSigil::Hello(without) = serde_json::from_value(value).expect("parses") else {
+        panic!("expected a hello frame");
+    };
+    assert_eq!(without.machine, "");
 }
 
 #[test]
@@ -124,7 +137,7 @@ fn welcome_fixture_advertises_the_heartbeat() {
         panic!("expected a welcome frame");
     };
     assert_eq!(welcome.node_id, "8f14e45f-6a1b-4d3c-9e2f-0a1b2c3d4e5f");
-    assert_eq!(welcome.protocol_version, "1");
+    assert_eq!(welcome.protocol_version, PROTOCOL_VERSION);
     assert_eq!(welcome.heartbeat.ping_interval_ms, 20_000);
     assert_eq!(welcome.heartbeat.pong_timeout_ms, 45_000);
 }

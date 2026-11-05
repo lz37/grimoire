@@ -70,7 +70,7 @@ afterEach(async () => {
   for (const host of hosts.splice(0)) await host.close()
 })
 
-/** One started plugin, one agent, and the `res` tool it resolves. */
+/** One started plugin, one agent, and the `workspace` tool it resolves. */
 async function serve(): Promise<{
   host: PluginHost
   agent: ReturnType<PluginHost['createAgent']>
@@ -80,8 +80,8 @@ async function serve(): Promise<{
   const host = await startPlugin({ trusted: [{ name: 'alpha', key: keys.publicKey }] })
   hosts.push(host)
   const agent = host.createAgent('agent-1')
-  const tool = host.tool(agent.id, 'res')
-  if (tool === undefined) throw new Error('the agent scope has no res tool')
+  const tool = host.tool(agent.id, 'workspace')
+  if (tool === undefined) throw new Error('the agent scope has no workspace tool')
   const holder: { node?: FakeNode } = {}
   const node = connectFakeNode({
     url: host.url,
@@ -94,16 +94,33 @@ async function serve(): Promise<{
   return { host, agent, tool, node }
 }
 
-/** One open, with the agent identity the push keys on. */
-async function open(tool: ToolDefinition): Promise<{ context_push?: string }> {
+/** The canonical outcome every adapter tool returns. */
+interface Canonical {
+  readonly value: unknown
+  readonly content: readonly { readonly type: 'text'; readonly text: string }[]
+  readonly isError: boolean
+}
+
+/**
+ * One open, with the agent identity the push keys on, answering its push block.
+ *
+ * The block is the second content part: the first is the workspace summary the
+ * tool always returns, and the push is appended after it only when this Agent
+ * still needs to be told. An empty string therefore means "already delivered".
+ */
+async function open(tool: ToolDefinition): Promise<string> {
   const exec = {
     signal: new AbortController().signal,
     agent: { id: 'agent-1' },
   } as unknown as ToolRunContext
-  return (await tool.execute(
-    { action: 'open', path: 'res://fs/alpha/abs/home/zero/app' },
+  const outcome = (await tool.execute(
+    { action: 'open', node: 'alpha', path: ROOT },
     exec,
-  )) as { context_push?: string }
+  )) as Canonical
+  return outcome.content
+    .slice(1)
+    .map((part) => part.text)
+    .join('\n')
 }
 
 describe('context push and compaction', () => {
@@ -111,28 +128,28 @@ describe('context push and compaction', () => {
     const { agent, tool } = await serve()
 
     const first = await open(tool)
-    expect(first.context_push).toContain(RULE)
+    expect(first).toContain(RULE)
 
     const second = await open(tool)
-    expect(second.context_push).toBeUndefined()
+    expect(second).toBe('')
 
     // The earlier messages are gone from the context the model can see, so the
     // delivery record must go with them.
     agent.emit('compaction/end')
 
     const third = await open(tool)
-    expect(third.context_push).toContain(RULE)
+    expect(third).toContain(RULE)
   })
 
   it('does not let a later agent inherit what a disposed one was told', async () => {
     const { host, tool } = await serve()
-    expect((await open(tool)).context_push).toContain(RULE)
-    expect((await open(tool)).context_push).toBeUndefined()
+    expect(await open(tool)).toContain(RULE)
+    expect(await open(tool)).toBe('')
 
     // An agent that reuses the id must not inherit a decision it never made.
     host.disposeAgent('agent-1')
     host.createAgent('agent-1')
 
-    expect((await open(tool)).context_push).toContain(RULE)
+    expect(await open(tool)).toContain(RULE)
   })
 })

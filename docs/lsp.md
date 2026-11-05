@@ -1,164 +1,179 @@
-# Language server diagnostics and formatting
+# Language servers
 
-The `lsp` tool reads diagnostics from language-server processes running on the selected node. It never starts a language server on the dsh host. Its only explicit action is `diagnostics`; definition, references, hover, symbols, rename, and code actions are not available. Successful writes and edits can also request format-on-write through the plugin configuration described below.
+The `lsp` tool talks to language servers running on the selected node, inside one workspace. It never starts a server on the dsh host. A workspace's servers come from exactly one file, `.lsp.json`.
 
-## Configuration
+## The `lsp` tool
 
-Open the project first (`res://docs/workspaces`). A workspace's language servers come from exactly one file on the node: `.lsp.json`. The undotted `lsp.json` is never read, even when `.lsp.json` is absent, so a workspace that only has `lsp.json` behaves as if it had no configuration file at all. There is no built-in server table and nothing is merged into the file: an entry the file does not write is a server the node does not have.
+| `action`      | Needs                    | Does                                                                |
+| ------------- | ------------------------ | ------------------------------------------------------------------- |
+| `list`        | a workspace              | List the workspace's servers and their lifecycle status.            |
+| `diagnostics` | `path`                   | Return each matching server's diagnostics for that document.        |
+| `definition`  | `path`, `line`, `column` | Return where the symbol is defined, per server.                     |
+| `references`  | `path`, `line`, `column` | Return references, per server. `include_declaration` defaults true. |
+| `hover`       | `path`, `line`, `column` | Return hover text, per server.                                      |
 
-The OMP-style `servers` map names each server and gives it:
+`lsp` needs a workspace, from the call or the anchor; without one it is `target_required`. `path` follows the file rules: relative when `workspace` is set, absolute otherwise. `server` is optional and narrows the call to one configured server.
 
-| Field         | Meaning                                                                                        |
-| ------------- | ---------------------------------------------------------------------------------------------- |
-| `command`     | Program to run. Required for an entry that should ever start.                                  |
-| `args`        | Argument vector, passed without a shell.                                                       |
-| `fileTypes`   | File suffixes (or bare names such as `Dockerfile`) the server handles.                         |
-| `rootMarkers` | Optional files whose presence in the workspace root makes the entry apply.                     |
-| `languageId`  | `textDocument.languageId`; inferred from the extension when omitted.                           |
-| `initOptions` | Object sent verbatim as the handshake's `initializationOptions`.                               |
-| `settings`    | Object pushed as `workspace/didChangeConfiguration` and answered to `workspace/configuration`. |
-| `disabled`    | `true` lists nothing and starts nothing.                                                       |
+`line` and `column` are **1-based and counted in characters**, not bytes and not UTF-16 code units. The node converts the pair to the position LSP speaks by reading the document, so a line with non-ASCII text before the column still addresses the character you meant.
+
+### list
+
+```json
+{ "workspace": "proj" }
+```
+
+```json
+{ "servers": [{ "server": "pyright", "status": "running" }] }
+```
+
+Listing reports what the node has configured and its current lifecycle state, using the same `stopped`/`running`/`degraded` vocabulary as `workspace status`. It starts nothing. A workspace with no `.lsp.json` has no servers, which is a configuration fact, not a broken tool.
+
+### diagnostics
+
+```json
+{ "action": "diagnostics", "workspace": "proj", "path": "src/a.ts" }
+```
+
+```json
+{
+  "workspace": "proj",
+  "path": "/home/dev/proj/src/a.ts",
+  "version": 12,
+  "servers": [
+    {
+      "server": "pyright",
+      "diagnostics": [
+        {
+          "range": {
+            "start": { "line": 4, "character": 10 },
+            "end": { "line": 4, "character": 14 }
+          },
+          "severity": 1,
+          "message": "…"
+        }
+      ]
+    }
+  ]
+}
+```
+
+- Diagnostics reads the file and queues that exact version for every matching server, starting any that are not running. It then waits up to 1000 ms for that version to be published.
+- `version` is the document version every entry describes. Positions inside `diagnostics` keep the server's own LSP spelling: zero-based lines and UTF-16 code units.
+- `servers` holds one entry per matching server, in the workspace's declared order. An entry that could not answer carries `error` and empty `diagnostics`; one failed server never erases another's answer.
+- An empty `diagnostics` array means that server published nothing for the version — not that the query is still running.
+- A wait that expires gives that server `timeout` with `data.reason: "lsp_wait_expired"` rather than another version's results.
+
+### definition, references, hover
+
+```json
+{ "action": "definition", "workspace": "proj", "path": "src/a.ts", "line": 42, "column": 7 }
+```
+
+```json
+{
+  "workspace": "proj",
+  "path": "/home/dev/proj/src/a.ts",
+  "servers": [
+    {
+      "server": "pyright",
+      "locations": [{ "path": "/home/dev/proj/src/a.ts", "line": 8, "column": 5 }]
+    }
+  ]
+}
+```
+
+- Navigation asks only the servers that are already tracking that document. It does not start a server and does not rescan the file. An empty `servers` array means no server tracks the document yet — open or write it first — not that nothing is defined.
+- `locations[]` is a field triple: `{ path, line, column }`, both numbers 1-based and counted in characters. `path` is a target-native absolute path and may be a different file from the one asked about.
+- `references` returns the same shape; `include_declaration` (default `true`) decides whether the symbol's own line is included.
+- `hover` returns `{ path, workspace, servers: [{ server, contents, range?, error? }] }`. `contents` is the server's answer flattened to plain text; `range` is the span the server attributed it to, when it named one, with points 1-based and counted in characters like `locations`.
+- Per-server `error` is local to that server. Partial success is success.
+
+## Configuration: `.lsp.json`
+
+A workspace's servers are exactly what this file declares. The undotted `lsp.json` is never read, even when `.lsp.json` is absent. There is no built-in server table and nothing is merged in from elsewhere.
 
 ```json
 {
   "servers": {
-    "rust-analyzer": {
-      "command": "rust-analyzer",
-      "args": [],
-      "fileTypes": [".rs"],
-      "rootMarkers": ["Cargo.toml"]
-    },
-    "gopls": {
-      "command": "gopls",
-      "args": ["serve"],
-      "fileTypes": [".go"],
-      "rootMarkers": ["go.mod"]
+    "pyright": {
+      "command": "pyright-langserver",
+      "args": ["--stdio"],
+      "fileTypes": [".py"],
+      "languageId": "python",
+      "rootMarkers": ["pyproject.toml"],
+      "initOptions": {},
+      "settings": {}
     }
   }
 }
 ```
 
-`rootMarkers` only filters applicability. Markers are looked for in the opened root itself: never in a parent, and never below it. A marker may be a one-level glob such as `*.cabal` or `*.sln`, matched against the root's own entries; a pattern that would have to descend matches nothing. Absolute markers and `..` are `config_invalid`, and an empty array (or no field) means the entry applies anywhere.
+| Field         | Meaning                                                                                                               |
+| ------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `command`     | Program to run. An entry without one is listed but never run.                                                         |
+| `args`        | Arguments passed unchanged and unquoted.                                                                              |
+| `fileTypes`   | File suffixes this server handles, compared against the file name.                                                    |
+| `languageId`  | The `textDocument.languageId` to declare; omitted means infer it per file.                                            |
+| `rootMarkers` | Files whose presence in the workspace root makes this entry apply. Empty or absent applies anywhere.                  |
+| `initOptions` | Object sent verbatim as the handshake's `initializationOptions`.                                                      |
+| `settings`    | Object sent as `workspace/didChangeConfiguration`, and the answer to the server's `workspace/configuration` requests. |
+| `disabled`    | Boolean; a disabled entry is listed and never started.                                                                |
 
-A relative `command` is resolved from the workspace root, and a bare command is found through the node's `PATH`. Arguments are passed directly, without a shell. Grimoire does not download or install a missing binary: it reports the server as unavailable when something tries to start it. Several matching servers may analyze the same file; each has its own process, receives the same document version, and reports a separate diagnostics or error entry.
+- `rootMarkers` only filters applicability. Markers are looked for in the opened root: never in a parent and never below it. A marker may be a one-level glob such as `*.cabal` or `*.sln` matched against the root's own entries; a pattern that would have to descend matches nothing. An absolute marker or a `..` segment is invalid.
+- A relative `command` is resolved from the workspace root; a bare command is found through the node's `PATH`. The node never downloads or installs a server; a missing binary is reported when something tries to start it.
+- `initOptions` and `settings` must be objects. A bad field is a configuration error naming the file: on `open` it fails the open, and on `reload` the previous configuration and processes stay.
 
-### Example hints from Arcanist
+## Lifecycle
 
-A workspace with no `.lsp.json` has no language servers, which is easy to mistake for a broken `lsp` tool. After a successful `res open`, and after a successful `write`/`edit` that the node associated with a workspace, Arcanist may append one message to that agent suggesting a configuration.
+- Opening or reloading a workspace starts no process. Reloading stops the old servers after the new configuration parses; an invalid reload keeps the old configuration and processes.
+- Each configured server has at most one process per node and workspace, shared by all Agents rather than duplicated per Agent.
+- `diagnostics` may start a matching server; navigation never does.
 
-- The message starts with `LSP CONFIG EXAMPLE — NOT APPLIED`, and it never writes a file or starts a server. It is advice the Agent may choose to act on.
-- It is built from the bundled OMP example table (`packages/dsh-grimoire/src/arcanist/defaults.json`), filtered to the entries whose root markers exist in that workspace and whose file types match the mutated file, minus every language the workspace already declares. Declarations are read from the workspace file itself and count as user intent, `disabled` included. For `open`, a group is dropped when one of its members is declared or a declaration's file types overlap the group's; for a `write`/`edit`, any declaration whose file types cover the file means that language is configured, so nothing is suggested for that trigger. A declared custom server that claims `.rs` therefore hides the bundled `rust-analyzer`. A group of alternatives is shown as an explicit `OR` with one generic sentence per group, never as a combined plan; the Agent decides which one the node can run.
-- The configuration is read through the node (`fs.stat`, then `fs.read`, for `.lsp.json` only; an undotted `lsp.json` is not consulted). A file larger than 256 KiB, longer than 256 lines, or one whose read or JSON parse fails means no hint at all. The shape is validated the way the node validates it — a server entry must be an object, `disabled` a boolean, `command`/`languageId` non-empty strings, `args`/`fileTypes`/`rootMarkers` arrays of non-empty strings, `initOptions`/`settings` objects, and a marker must stay inside the root — and any violation means no hint. Unknown fields are ignored. What the file says selects the message: no file → a complete `{"servers": {…}}` document to create; a file without `servers` → the `servers` object to add at its top level, keeping its other fields; a file with `servers` → only the missing `"name": {…}` members to insert, without the outer `servers` object, so the existing entries are never replaced.
-- A root marker is evidence, not proof of a language. Entries that match only `.git` are not suggested after `open`, because every repository has one; the same entry is still suggested after a `write`/`edit`, where the file type is direct evidence.
-- `command` and `args` in an example are examples. The program must already exist on the node, and its name or path can differ per node.
-- Delivery is deduplicated per Agent, node identity, workspace and group (`alternativeGroup` or the server name), so each Agent keeps its own record. `open` and `write`/`edit` share the group key, so a group is appended at most once per scope while that record stands, and one message marks every group it actually contained. Adoption is irrelevant: after a successful append the group stays delivered even if no configuration is written, and later edits or a `close` + a re-open never repeat it. The record outlives those triggers but not the message it describes: disposing the Agent, replacing that node's identity, or a `compaction/end` session event for that Agent clears it.
-- That reset is scoped to one Agent and one event. Only the compacted Agent's delivered groups are cleared; another Agent's history, the live scopes, pending probes and the node identity state stay as they were, and `compaction/start`, `prune` and `summary` clear nothing. Compaction also cancels no pending probe and retries no failed append, so a probe that lands after the compaction may append one example again — accepted, because an Agent that is never told again is worse than one told twice.
-- A group suppressed by the current declarations was never delivered, so it is not consumed: removing that declaration leaves one future chance. Only a successful append consumes a group. A failed append, an unreadable or invalid configuration, and a probe interrupted by `close`/re-open all release without delivering, and can be retried by a later trigger. A stale probe can neither deliver, nor mark a group delivered, nor disturb a claim created later.
-- Markers and declarations are read again for every hint; nothing is cached across a `write` or `edit`, so a file created by the mutation itself, or a configuration changed under the workspace, is reflected.
+## Format-on-write
 
-This is a dsh plugin behavior, controlled by the plugin configuration `lsp.configHints`:
-
-```yaml
-lsp:
-  configHints: true
-```
-
-It defaults to `true` and is independent of `formatOnWrite`. With `configHints: false` the plugin makes no detection request at all — it does not ask the node for markers, configured servers or configuration files, and appends nothing. The node has no equivalent option and never reads the example table.
-
-### Settings and initialization options
-
-Two optional objects configure a server's own behaviour:
-
-```json
-{
-  "servers": {
-    "typescript-language-server": {
-      "initOptions": { "preferences": { "quotePreference": "single" } },
-      "settings": { "format": { "enable": true }, "lint": { "quiet": false } }
-    }
-  }
-}
-```
-
-`initOptions` is sent verbatim as the handshake's `initializationOptions`. `settings` is sent as `workspace/didChangeConfiguration` once the server is initialized, and is also the answer to that server's own `workspace/configuration` requests — one object for every section it asks about. Each is one field, passed through unchanged; there is no other layer to inherit from or to override. Both must be objects; anything else is a `config_invalid` report naming the file.
-
-Opening or reloading a workspace does not spawn a process. Each configured server has at most one process per node and workspace, shared by all Agents rather than duplicated per Agent.
-
-## Explicit diagnostics
-
-Use a workspace-relative file:
-
-```json
-{
-  "action": "diagnostics",
-  "file_path": "res://fs/alpha/ws/web/src/main.rs"
-}
-```
-
-Or an absolute file already associated with an open workspace:
-
-```json
-{
-  "action": "diagnostics",
-  "file_path": "res://fs/alpha/abs/home/dev/web/src/main.rs"
-}
-```
-
-An explicit query may lazily start every matching server. It waits up to 1000 ms for the current document version; process initialization and the outer RPC have their own deadline. The result includes the full resource and workspace addresses, the shared document version, and a `servers` array. Each server entry contains its own diagnostics or structured error, so one failed server does not erase another server's answer. LSP ranges use zero-based lines and characters:
-
-```json
-{
-  "range": {
-    "start": { "line": 4, "character": 2 },
-    "end": { "line": 4, "character": 8 }
-  },
-  "severity": 1,
-  "message": "..."
-}
-```
-
-An empty diagnostics array means that server published no diagnostics for the shared version. It does not mean the query is still waiting or that another server failed.
-
-Not every server puts the document version into its `publishDiagnostics`. Such a publish cannot be tied to the version it describes, so it is held rather than filed: it never replaces a publish that named a version, a newer version queued for the document drops it, and it only counts as the answer once that server has said nothing newer about the file for 250 ms. A publish that names the version, from a server that does, always answers first. The remaining limit is in the protocol rather than in Grimoire: a settled publish may describe the previous version instead of the current one, so exactness is only guaranteed for servers that name versions.
-
-## Diagnostics after writes
-
-A successful `write` or `edit` of a matching file queues the new full text for every matching server. Diagnostics that arrive within 500 ms are included in that tool result; slower diagnostics are appended to the modifying Agent later, with each server/version delivered exactly once through one channel. A newer write supersedes older pending notifications rather than appending stale results.
-
-A failed write or edit does not start or update a server. Language-server failure never turns a successful file modification into a file error. Ordinary `read` and shell calls do not start or actively rescan a server, although a running rust-analyzer may watch files on its own.
-
-## Formatting after writes
-
-Format-on-write is off by default. Enable it in the plugin configuration:
+Format-on-write is off by default and is enabled in the plugin configuration:
 
 ```yaml
 lsp:
   formatOnWrite: true
 ```
 
-When it is on, a `write` or `edit` inside a workspace asks the node to format the new file. The node performs one pass inside the same mutation that wrote the bytes:
+When it is on, a `write` or `edit` inside a workspace asks the node to format the new bytes inside the same mutation:
 
-1. the given bytes are written and queued for every matching server;
-2. the first configured server that handles the file type and advertised `documentFormattingProvider` is asked for `textDocument/formatting`;
-3. if its edits change the document, the result is written over the file and queued again;
-4. the result's `lsp` receipts always name that final document version, so diagnostics describe the bytes that are actually on disk.
+1. The given bytes are written and queued for every matching server.
+2. The node asks one server that advertises `documentFormattingProvider` for edits.
+3. The formatter's edits are applied and written; the result's `after` is the final content.
+4. The result carries `format: { server, status, error? }`, where `status` is `formatted`, `unchanged`, or `failed`.
 
-The tool result's `after` is the final content, and a short `Formatting:` line reports what the pass did. A file no server can format gets no line at all. A formatter that is slow, broken or returns edits this node cannot apply changes nothing that already succeeded: the bytes as written stay on disk, the receipt still describes them, and the report says the file was written without formatting. Formatting never turns a successful write into a failed one.
+A formatter that is slow, broken, or returns edits the node cannot apply never turns a successful mutation into a failed one: the written bytes stay on disk and the pass reports `failed`. A file no server can format carries no `format` field at all.
 
-The request's `FormattingOptions` are resolved per file, highest priority first:
+`FormattingOptions` are resolved per file, highest priority first:
 
-- `.editorconfig`, read from the file's directory up to the workspace root. The nearest declaration wins, `root = true` ends the walk, and `unset` clears a property an outer file set. `indent_style`, `indent_size` (a number or `tab`) and `tab_width` are honoured; patterns support `*`, `**`, `?`, `[...]` and `{a,b}`. Nothing above the workspace root is read.
-- the indentation the file's own content already uses — the first indented line decides spaces versus tabs, and the greatest common divisor of the indented widths gives the stride.
-- 2 spaces.
+- `.editorconfig` from the file's directory up to the workspace root: the nearest declaration wins, `root = true` ends the walk, and `unset` clears a property an outer file set. `indent_style`, `indent_size` (a number or `tab`), and `tab_width` are honoured; patterns support `*`, `**`, `?`, `[...]`, and `{a,b}`. Nothing above the workspace root is read.
+- Otherwise the file's own indentation is used as a hint.
+- `trimTrailingWhitespace`, `insertFinalNewline`, and `trimFinalNewlines` are always sent as `true`.
 
-`trimTrailingWhitespace`, `insertFinalNewline` and `trimFinalNewlines` are always sent as `true`. Edits are applied in the LSP's own coordinates: zero-based lines and UTF-16 code units, with every offset resolved against the original text, applied from the end backwards. An overlapping, reversed or out-of-range edit is refused rather than guessed at.
+Edits are applied in the LSP's own coordinates — zero-based lines and UTF-16 code units — with every offset resolved against the original text and applied from the end backwards. An overlapping, reversed, or out-of-range edit is refused rather than guessed at.
 
-The node's own deadline still bounds the wait, so a formatter that never answers ends the pass instead of holding the call. Diagnostics keep their existing two channels and budgets for whichever version is current; format-on-write does not delay or change them.
+## Writes and diagnostics
 
-## Lifecycle and errors
+A successful write or edit of a matching file queues the new full text for every matching server and returns one `lsp` receipt per server, all naming the same version. Diagnostics that arrive quickly can be read with `lsp diagnostics`; failing writes neither start nor update a server, and a language-server failure never turns a successful file mutation into a file error.
 
-- `res reload` stops old servers after successfully parsing new configuration; the next matching operation starts them lazily. An invalid reload keeps the old configuration and processes.
-- `res close` removes the workspace and stops its servers. Files are unchanged.
-- `ws_unknown`: no open workspace owns the file. Open one first; Grimoire does not register it implicitly.
-- `lsp_unavailable`: as a top-level error, no matching server is configured or the file type does not match. As a server entry's `error.code`, that server could not start, exited, or produced no result. Install or fix the affected server on the node and retry; other server entries remain usable.
-- `gone` with `stale_lsp_version`: a newer document version superseded the requested diagnostics. Query the current version.
+## Common errors
+
+| Code                            | Meaning                                                              |
+| ------------------------------- | -------------------------------------------------------------------- |
+| `node_required`                 | No node in the call and none in the anchor.                          |
+| `target_required`               | The call resolved no workspace.                                      |
+| `node_unknown` / `node_offline` | Unknown alias, or known but not connected.                           |
+| `ws_unknown` / `ws_ambiguous`   | The workspace alias is unknown, or exists on several nodes.          |
+| `lsp_unavailable`               | The server is not available to answer; `data.reason` says why.       |
+| `upstream_error`                | The configuration is invalid, or a server failed; the file is named. |
+| `timeout` / `cancelled`         | The query deadline elapsed, or the call was cancelled.               |
+
+## Limits
+
+- Diagnostics and navigation only; rename, code actions, symbols, and formatting-as-an-action are not exposed.
+- Diagnostics waits at most 1000 ms for its version; the call's own deadline still applies.
+- Navigation only asks servers already tracking the document.
+- Several servers may analyse one file; each has its own process, its own answer, and its own error entry.

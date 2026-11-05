@@ -14,24 +14,25 @@
  * out. Liveness is proven by the link's own ping watchdog rather than assumed
  * from the registry, with the budget this configuration advertises in `welcome`.
  *
- * The surface is deliberately split by plane. `res` is global because it only
- * describes nodes. `read`, `write`, `edit`, `shell`, `glob`, and `grep`
- * are installed per Agent instead: they replace the inherited local read, file
- * mutations, shell, and file search inside each agent scope, so the model's file
- * access, commands, and searches go to a `res://fs/<node>/...` path on a node and
- * never to this machine, while every other tool stays exactly as the deployment
- * composed it. The plugin registers no global file, shell, or search tool, and a
- * process with no agents gets no remote surface at all — an agent that cannot be
- * served remotely keeps no read, write, edit, shell, or search rather than
- * falling back locally.
+ * The model-facing surface is arcanist's, and it is Agent-scoped. One
+ * process-wide runtime backs the field-based tools — `node`, `workspace`,
+ * `anchor`, `read`, `write`, `edit`, `delete`, `global*`, `result`, `mcp`,
+ * `lsp`, `shell`, `glob`, `grep`, and the three `job_*` tools — and every one of
+ * them is registered into each Agent scope, so an agent that cannot be served
+ * remotely keeps no read, write, edit, shell, or search rather than falling back
+ * to this machine. Nothing is registered globally: a process with no agents has
+ * an empty model surface, and masking the inherited local tools is the closed
+ * state rather than a fallback. The tool descriptions live in the core; this
+ * module only decides what they run against.
  *
- * The remote file tools take part in the host's filesystem policy plane without
- * owning a `ctx.fs`: each call resolves an `FsTarget` whose key is the node
- * identity plus the requested path, asks the `fs/write-intent` or
- * `fs/edit-intent` waterfall what guard to send, and reports the resulting
- * version as `fs/observed`. A deployment's observation policy therefore governs
- * remote files exactly as it governs local ones, and a deployment without one
- * keeps the node's own unguarded behavior.
+ * Two per-Agent facts outlive a call. The anchor table remembers the default
+ * node and workspace each Agent pinned, copied to a subagent at creation so a
+ * delegated conversation starts where its creator was, and the `result`
+ * snapshots belong to the Agent that produced them.
+ *
+ * The remote file tools no longer own an `FsTarget` or a policy plane: the core
+ * addresses a node by field and the node decides what a path means, which is the
+ * field-addressed contract this slice implements.
  */
 import type { IncomingMessage } from 'node:http'
 import type { Duplex } from 'node:stream'
@@ -40,9 +41,13 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import z from '@deepseek-ai/schemastery'
+import { createTools } from 'arcanist'
 import { WebSocketServer } from 'ws'
-import { createArcanist } from '#src/arcanist/runtime'
+import { createArcanistRuntime } from '#src/adapter/runtime'
+import { toDshTool } from '#src/adapter/tool'
+import { createLspHints } from '#src/lsp-hints/runtime'
 import { asMcpIdleStop, deliverMcpIdleStopped } from '#src/notices/mcp-idle'
+import { registerWorkflowSection } from '#src/prompt/workflow'
 import { ContextPush } from '#src/push/context-push'
 import {
   RESULT_MAX_BYTES_PER_AGENT,
@@ -62,21 +67,11 @@ import {
   SIGIL_WS_PATH,
   NodeRegistry,
 } from 'sigil'
-import { createDeleteTool } from '#src/tools/fs/delete'
-import { createEditTool } from '#src/tools/fs/edit'
-import { JobCursors, createJobTools } from '#src/tools/jobs/tool'
-import { LspSchedulers } from '#src/tools/lsp/scheduler'
-import { createLspTool } from '#src/tools/lsp/tool'
-import { createReadTool } from '#src/tools/read/tool'
-import { createGlobTool, createGrepTool } from '#src/tools/search/tool'
 import type { SearchFanoutConfig } from '#src/tools/search/fanout'
-import { createShellTool } from '#src/tools/shell/tool'
 import { ensureStorageDomains, type OpenedStorageDomains } from '#src/storage/global'
-import { createResTool } from '#src/tools/res/tool'
 import { SigilToolErrorBoundary } from '#src/tools/harness'
 import { RemoteToolInstaller, type AgentToolTarget } from '#src/tools/install'
 import { MASKED_TOOL_NAMES } from '#src/tools/policy'
-import { createWriteTool } from '#src/tools/fs/write'
 import { WorkspaceCatalog } from '#src/resources/workspace-catalog'
 
 /** Plugin name registered with the Loader. */
@@ -204,15 +199,18 @@ export const Config: z<any, Config> = z.object({
 })
 
 /**
- * Register the `/sigil` upgrade and the `res` tool, then install the remote
- * `read`/`write`/`edit`/`lsp`/`shell`/`glob`/`grep` and the
- * `job_output`/`job_list`/`job_kill` surface into every
- * Agent scope.
+ * Register the `/sigil` upgrade, build the one arcanist runtime, and install
+ * its tool surface into every Agent scope.
  *
- * `write` and `edit` own one diagnostics scheduler per agent, so a mutation that
- * carries an `lsp` receipt can append a fast server's findings to its own result
- * and deliver a slow one as a later message, without delaying the file result
- * past a short budget or changing it.
+ * Nothing is registered globally: the field-based tools resolve an Agent's
+ * anchor, so they only mean something inside an Agent, and a process with no
+ * agents exposes no remote tool at all. The workflow section is the exception —
+ * it is one prompt block for the whole plugin, not a tool.
+ *
+ * The runtime is process-wide because everything it holds is: the anchor table,
+ * the workspace mirror, the node chains, and the snapshot store describe the
+ * links this process serves, not one conversation. Only the RPC face is per
+ * call, because only it carries the call's signal.
  * @param ctx - context owning the web server, the tool registry, and disposal.
  * @param config - validated patch-row config; `trusted` defaults to empty.
  * @throws Error when a trusted row has no alias, an illegal or duplicate alias,
@@ -230,14 +228,6 @@ export function apply(ctx: Context, config?: Config): void {
   const configHints = config?.lsp.configHints ?? true
   /** Per-Agent result snapshots: in memory, never durable, never logged. */
   const results = new ResultStore(config?.results ?? {})
-  const search: SearchFanoutConfig = {
-    maxMachines: config?.search.maxMachines ?? 8,
-    fraction: config?.search.fraction === undefined ? 0.5 : config.search.fraction,
-    maxRootsPerMachine: config?.search.maxRootsPerMachine ?? 4,
-    concurrency: config?.search.concurrency ?? 4,
-    deadlineMs: config?.search.deadlineMs ?? 30_000,
-    maxResultsPerRoot: config?.search.maxResultsPerRoot ?? 50,
-  }
   const registry = new NodeRegistry()
   const catalog = new WorkspaceCatalog()
   const toolErrors = new SigilToolErrorBoundary()
@@ -247,9 +237,7 @@ export function apply(ctx: Context, config?: Config): void {
   ctx.effect(() => () => {
     toolErrors.clearAll()
   })
-  /** Per-agent read cursors, one family per live agent and external job id. */
-  const jobCursors = new JobCursors()
-  /** Live links, by node id, for the `status` action. */
+  /** Live links, by node id, for routing a registry name to its socket. */
   const links = new Map<string, SigilLink>()
   /** Every accepted socket, admitted or still handshaking, for disposal. */
   const accepted = new Set<SigilLink>()
@@ -258,7 +246,7 @@ export function apply(ctx: Context, config?: Config): void {
 
   // Open the global layer's domains once the storage facility is live. Tool
   // paths resolve them structurally (`ctx.get('storageDomain')`), so a missing
-  // facility simply means `res://global` answers `storage_unavailable`; an open
+  // facility simply means the global tools answer `storage_unavailable`; an open
   // failure is logged and leaves the same behaviour rather than failing the
   // plugin.
   //
@@ -368,7 +356,7 @@ export function apply(ctx: Context, config?: Config): void {
   agentCompacted.add((agentId) => {
     contextPush.compacted(agentId)
   })
-  const arcanist = createArcanist({
+  const lspHints = createLspHints({
     enabled: configHints,
     log,
     agents: { list: () => ctx.agents.list() },
@@ -379,6 +367,40 @@ export function apply(ctx: Context, config?: Config): void {
       agentCompacted.add(listener)
     },
   })
+
+  /**
+   * The one runtime every tool runs on.
+   *
+   * Its inputs are the state this module already owns — the registry and the
+   * live links it fills, the workspace mirror identity replacement clears, the
+   * snapshot store disposal empties, the storage context and the two projections
+   * the old tools reported through. The adapter does the mapping; nothing here
+   * knows a wire method name.
+   */
+  const runtime = createArcanistRuntime({
+    registry,
+    linkFor: (nodeId) => links.get(nodeId),
+    catalog,
+    results,
+    ctx,
+    push: contextPush,
+    formatOnWrite,
+    hooks: lspHints.hooks,
+    log: (message) => log.debug(message),
+  })
+
+  registerWorkflowSection(ctx, (message) => log.warn(message))
+
+  /**
+   * The model-facing definitions, built once.
+   *
+   * One `ToolSpec` becomes one `ToolDefinition` per process, not per Agent: the
+   * adapter is stateless, and the per-call world is resolved inside `execute`
+   * from the Agent's anchor, so every scope can share the same definitions.
+   */
+  const definitions = createTools().map((spec) =>
+    toDshTool(spec, runtime.runtimeFor, (message) => log.debug(message)),
+  )
 
   const server = new WebSocketServer({
     noServer: true,
@@ -414,7 +436,7 @@ export function apply(ctx: Context, config?: Config): void {
             catalog.clearNodeId(replacement.previousNodeId)
             // The previous identity is gone: a hint probe still running for it
             // must neither deliver nor keep a claim alive.
-            arcanist.forgetNode(replacement.previousNodeId)
+            lspHints.forgetNode(replacement.previousNodeId)
             // What the old machine's rules said is not what the new one's say.
             contextPush.forgetNode(replacement.previousNodeId)
             const text = `Node ${replacement.name} replaced: node_id ${replacement.previousNodeId} -> ${replacement.nodeId}. Re-check this node's status and workspace list before continuing.`
@@ -468,77 +490,11 @@ export function apply(ctx: Context, config?: Config): void {
     }
   })
 
-  // The global and Agent boundaries share one token-keyed failure projector.
-  ctx.tools.register(
-    toolErrors.adapt(
-      createResTool({
-        registry,
-        catalog,
-        search,
-        results,
-        linkFor: (nodeId) => links.get(nodeId),
-        // `open` pushes rules and a skill index into the calling conversation; the
-        // global tier comes from this process's storage domain, and the delivery
-        // state is the one compaction and disposal above keep aligned.
-        ctx,
-        push: contextPush,
-        hooks: arcanist.hooks,
-      }),
-    ),
-  )
-
-  const linkFor = (nodeId: string): SigilLink | undefined => links.get(nodeId)
-
-  /**
-   * Per-agent diagnostics.
-   *
-   * The map is only the lookup the mutation tools use; each scheduler is created
-   * with one agent's installation and disposed with it, so a notice can only ever
-   * reach the agent whose write or edit produced it, on either channel.
-   */
-  const lspSchedulers = new LspSchedulers()
-  const mutationDeps = {
-    registry,
-    linkFor,
-    ctx,
-    // The deployment decides whether mutations ask for formatting; the model never
-    // does, so its tool arguments carry no such switch.
-    formatOnWrite,
-    hooks: arcanist.hooks,
-    lspSchedulerFor: lspSchedulers.for.bind(lspSchedulers),
-  }
-
   const installer = new RemoteToolInstaller({
     log,
     errorBoundary: toolErrors,
     maskedNames: MASKED_TOOL_NAMES,
-    definitions: [
-      createReadTool({ registry, linkFor, ctx }, results),
-      createWriteTool(mutationDeps),
-      createEditTool(mutationDeps),
-      createDeleteTool(mutationDeps),
-      createLspTool({ registry, linkFor }),
-      createShellTool({ registry, linkFor, results }),
-      createGlobTool({ registry, linkFor, ctx }),
-      createGrepTool({ registry, linkFor, ctx }),
-      ...createJobTools({ registry, linkFor, cursors: jobCursors }),
-    ],
-    createBackground: (agent) => {
-      const inject = agent.inject
-      if (inject === undefined) return undefined
-      const scheduler = lspSchedulers.create(agent.id, {
-        log,
-        append: (text) => {
-          inject(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }))
-        },
-      })
-      return {
-        dispose: async () => {
-          lspSchedulers.retire(agent.id, scheduler)
-          await scheduler.dispose()
-        },
-      }
-    },
+    definitions,
   })
 
   /**
@@ -562,8 +518,27 @@ export function apply(ctx: Context, config?: Config): void {
     inject: agent.inject.bind(agent),
   })
 
-  /** Install one Agent and keep its dedupe history aligned with its messages. */
+  /**
+   * Install one Agent, inheriting the anchor of whoever created it.
+   *
+   * A subagent is a delegated conversation, not a different operator: it starts
+   * on the node and workspace its creator was already using, because the first
+   * thing a delegate does is normally read what the creator was looking at. The
+   * copy is a whole-set replacement taken from the parent's current anchor, so a
+   * later `anchor` call on either side changes only that side — a delegate can
+   * work elsewhere without moving its creator, and vice versa.
+   */
   const installAgent = (agent: Agent): void => {
+    // `Agent` carries no parent field: runtime ownership is the registry's
+    // question, and `isOwnedBy(child, candidate)` is the one relation that stays
+    // unambiguous when unrelated providers reuse an id. A root Agent owns
+    // nobody, so it inherits nobody's anchor.
+    const parent = ctx.agents
+      .list()
+      .find((candidate) => candidate.id !== agent.id && ctx.agents.isOwnedBy(agent.id, candidate))
+    if (parent !== undefined) {
+      runtime.anchors.replace(String(agent.id), runtime.anchors.get(String(parent.id)))
+    }
     agent.ctx.on('session/event', (_session, event) => {
       // SessionEventMap is merge-extensible: observing compaction does not make
       // this plugin depend on the package that happens to implement it.
@@ -589,11 +564,9 @@ export function apply(ctx: Context, config?: Config): void {
 
   ctx.on('agent/disposed', ({ agent }) => {
     installer.remove(String(agent.id))
-    // Read cursors belong to the reader, not to the job, so they die with it: a
-    // later agent created under the same id must read each job from its own
-    // first chunk instead of inheriting a position it never reached. Nothing of
-    // the disposed agent's family is kept.
-    jobCursors.forget(String(agent.id))
+    // The anchor belongs to the Agent: a later Agent created under the same id
+    // must not inherit a node and workspace it never chose.
+    runtime.anchors.delete(String(agent.id))
     // Snapshots belong to the Agent, not to the node or the conversation that
     // produced them; a later Agent reusing an id starts with no old results.
     results.disposeAgent(String(agent.id))

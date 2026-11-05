@@ -46,6 +46,9 @@ function decodeHello(record: Record<string, unknown>): FrameDecode {
   // backward-compatible default, not a malformed frame. Anything else must be
   // text: `null` is not "no description".
   const description = record.description === undefined ? '' : record.description
+  // `machine` is a report, not a requirement: a node that declares no grouping
+  // omits it, and the empty string is what its row then carries.
+  const machine = record.machine === undefined ? '' : record.machine
   if (typeof protocol_version !== 'string') {
     return bad('hello.protocol_version must be a string')
   }
@@ -72,6 +75,12 @@ function decodeHello(record: Record<string, unknown>): FrameDecode {
   }
   if (description.includes('\0')) {
     return bad('hello.description may not contain a NUL byte')
+  }
+  if (typeof machine !== 'string') {
+    return bad('hello.machine must be a string')
+  }
+  if (machine.includes('\0')) {
+    return bad('hello.machine may not contain a NUL byte')
   }
   // An older node omits the field; a node with a writable agent state reports
   // an absolute path. Absence and "no node tier" are the same fact, so an
@@ -100,6 +109,7 @@ function decodeHello(record: Record<string, unknown>): FrameDecode {
       shells: shells as Hello['shells'],
       capabilities: capabilities,
       description,
+      machine,
       ...(agentsRoot === undefined ? {} : { agents_root: agentsRoot }),
     },
   }

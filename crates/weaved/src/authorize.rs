@@ -13,10 +13,12 @@
 //! row here fails a test instead of reaching production as `method_unknown`.
 
 use sigil_protocol::{
-    METHOD_FS_DELETE, METHOD_FS_EDIT, METHOD_FS_IMAGE, METHOD_FS_READ, METHOD_FS_STAT,
-    METHOD_FS_WRITE, METHOD_JOB_GET, METHOD_JOB_KILL, METHOD_JOB_LIST, METHOD_JOB_OUTPUT,
-    METHOD_LSP_DIAGNOSTICS, METHOD_MCP_CALL, METHOD_MCP_DESCRIBE, METHOD_MCP_LIST,
-    METHOD_MCP_RESTART, METHOD_MCP_START, METHOD_MCP_STOP, METHOD_NODE_PING, METHOD_SEARCH_GLOB,
+    METHOD_FS_DELETE, METHOD_FS_EDIT, METHOD_FS_IMAGE, METHOD_FS_LIST, METHOD_FS_READ,
+    METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_JOB_GET, METHOD_JOB_KILL, METHOD_JOB_LIST,
+    METHOD_JOB_OUTPUT, METHOD_LSP_DEFINITION, METHOD_LSP_DIAGNOSTICS, METHOD_LSP_HOVER,
+    METHOD_LSP_REFERENCES, METHOD_MCP_CALL, METHOD_MCP_DESCRIBE, METHOD_MCP_LIST,
+    METHOD_MCP_RESOURCE, METHOD_MCP_RESOURCES, METHOD_MCP_RESTART, METHOD_MCP_START,
+    METHOD_MCP_STOP, METHOD_NODE_DESCRIBE, METHOD_NODE_PING, METHOD_SEARCH_GLOB,
     METHOD_SEARCH_GREP, METHOD_SHELL_RUN, METHOD_SHELL_START, METHOD_WORKSPACE_CLOSE,
     METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS,
     ProtocolError, REASON_METHOD_UNKNOWN,
@@ -35,7 +37,9 @@ pub struct MethodPolicy {
 /// answered `method_unknown`.
 pub static POLICIES: &[(&str, MethodPolicy)] = &[
     (METHOD_NODE_PING, MethodPolicy { streaming: false }),
+    (METHOD_NODE_DESCRIBE, MethodPolicy { streaming: false }),
     (METHOD_FS_STAT, MethodPolicy { streaming: false }),
+    (METHOD_FS_LIST, MethodPolicy { streaming: false }),
     (METHOD_FS_READ, MethodPolicy { streaming: false }),
     (METHOD_FS_WRITE, MethodPolicy { streaming: false }),
     (METHOD_FS_EDIT, MethodPolicy { streaming: false }),
@@ -55,12 +59,17 @@ pub static POLICIES: &[(&str, MethodPolicy)] = &[
     (METHOD_SEARCH_GLOB, MethodPolicy { streaming: true }),
     (METHOD_SEARCH_GREP, MethodPolicy { streaming: true }),
     (METHOD_LSP_DIAGNOSTICS, MethodPolicy { streaming: true }),
+    (METHOD_LSP_DEFINITION, MethodPolicy { streaming: true }),
+    (METHOD_LSP_REFERENCES, MethodPolicy { streaming: true }),
+    (METHOD_LSP_HOVER, MethodPolicy { streaming: true }),
     (METHOD_MCP_START, MethodPolicy { streaming: true }),
     (METHOD_MCP_STOP, MethodPolicy { streaming: true }),
     (METHOD_MCP_RESTART, MethodPolicy { streaming: true }),
     (METHOD_MCP_LIST, MethodPolicy { streaming: true }),
     (METHOD_MCP_DESCRIBE, MethodPolicy { streaming: true }),
     (METHOD_MCP_CALL, MethodPolicy { streaming: true }),
+    (METHOD_MCP_RESOURCES, MethodPolicy { streaming: true }),
+    (METHOD_MCP_RESOURCE, MethodPolicy { streaming: true }),
 ];
 
 /// The policy registered for `method`, if this node dispatches it at all.
@@ -111,12 +120,17 @@ mod tests {
                         | METHOD_SEARCH_GLOB
                         | METHOD_SEARCH_GREP
                         | METHOD_LSP_DIAGNOSTICS
+                        | METHOD_LSP_DEFINITION
+                        | METHOD_LSP_REFERENCES
+                        | METHOD_LSP_HOVER
                         | METHOD_MCP_START
                         | METHOD_MCP_STOP
                         | METHOD_MCP_RESTART
                         | METHOD_MCP_LIST
                         | METHOD_MCP_DESCRIBE
                         | METHOD_MCP_CALL
+                        | METHOD_MCP_RESOURCES
+                        | METHOD_MCP_RESOURCE
                 ),
                 "{method} streaming flag"
             );
@@ -125,8 +139,8 @@ mod tests {
 
     #[test]
     fn an_unregistered_method_is_refused_before_anything_else() {
-        assert!(policy_for("fs.list").is_none());
-        let error = unknown_method("fs.list");
+        assert!(policy_for("lsp.rename").is_none());
+        let error = unknown_method("lsp.rename");
         assert_eq!(error.reason(), Some(REASON_METHOD_UNKNOWN));
         assert!(policy_for(METHOD_NODE_PING).is_some());
     }

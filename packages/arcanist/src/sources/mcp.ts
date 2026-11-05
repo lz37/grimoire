@@ -14,12 +14,42 @@ interface McpCatalog {
   readonly servers: readonly McpServerRow[]
 }
 
-function renderCatalog(catalog: McpCatalog): string {
+interface McpResourceRow {
+  readonly uri: string
+  readonly mimeType?: string
+}
+
+interface McpTemplateRow {
+  readonly uriTemplate: string
+  readonly name?: string
+}
+
+interface McpResourcesRow {
+  readonly server: string
+  readonly resources?: readonly McpResourceRow[]
+  readonly templates?: readonly McpTemplateRow[]
+  readonly error?: { readonly code?: string; readonly message?: string }
+}
+
+interface McpResources {
+  readonly servers: readonly McpResourcesRow[]
+}
+
+interface McpServerView extends McpServerRow {
+  readonly resources?: readonly McpResourceRow[]
+  readonly templates?: readonly McpTemplateRow[]
+  readonly resourcesError?: string
+}
+
+function renderCatalog(catalog: { readonly servers: readonly McpServerView[] }): string {
   return (
     catalog.servers
       .map((server) => {
         const tools = server.tools?.map((tool) => tool.name).join(', ') ?? ''
-        return `${server.server}: ${tools || '(no tools)'}`
+        const resources = server.resources?.map((resource) => resource.uri).join(', ') ?? ''
+        const error =
+          server.resourcesError === undefined ? '' : ` (resources: ${server.resourcesError})`
+        return `${server.server}: tools [${tools || 'none'}] resources [${resources || 'none'}]${error}`
       })
       .join('\n') || '(no MCP servers)'
   )
@@ -59,7 +89,37 @@ export function mcpSource(rpc: RpcPort): McpSource {
         workspace: scope.workspace,
         ...(server === undefined ? {} : { servers: [server] }),
       })
-      return textOutcome(catalog as unknown as Json, renderCatalog(catalog))
+
+      if (server === undefined) {
+        return textOutcome(catalog as unknown as Json, renderCatalog(catalog))
+      }
+
+      let resources: McpResources | undefined
+      let resourcesError: string | undefined
+      try {
+        resources = await rpc.request<McpResources>(scope.node, 'mcp.resources', {
+          workspace: scope.workspace,
+          servers: [server],
+        })
+      } catch (error) {
+        resourcesError = error instanceof Error ? error.message : String(error)
+      }
+
+      const view: { servers: McpServerView[] } = {
+        servers: catalog.servers.map((row) => {
+          const extra = resources?.servers.find((entry) => entry.server === row.server)
+          return {
+            ...row,
+            ...(extra?.resources === undefined ? {} : { resources: extra.resources }),
+            ...(extra?.templates === undefined ? {} : { templates: extra.templates }),
+            ...(extra?.error === undefined
+              ? {}
+              : { resourcesError: extra.error.message ?? extra.error.code ?? 'unavailable' }),
+            ...(extra === undefined && resourcesError !== undefined ? { resourcesError } : {}),
+          }
+        }),
+      }
+      return textOutcome(view as unknown as Json, renderCatalog(view))
     },
 
     async call(scope, server, tool, args) {

@@ -14,8 +14,25 @@ function summaryValue(workspace: WorkspaceSummary): Json {
   }
 }
 
+/**
+ * One workspace as one line.
+ *
+ * The configured MCP and language servers are part of the answer, not decoration:
+ * `open` is where a model learns that this workspace has anything to offer at
+ * all, and `mcp`/`lsp` both need the alias before they can be asked. A workspace
+ * with neither keeps the shorter line.
+ */
 function render(workspace: WorkspaceSummary): string {
-  return `${workspace.node}/${workspace.name} → ${workspace.path} (${workspace.status})`
+  const services = [
+    workspace.mcp === undefined || workspace.mcp.length === 0
+      ? undefined
+      : `mcp [${workspace.mcp.join(', ')}]`,
+    workspace.lsp === undefined || workspace.lsp.length === 0
+      ? undefined
+      : `lsp [${workspace.lsp.join(', ')}]`,
+  ].filter((part) => part !== undefined)
+  const suffix = services.length === 0 ? '' : ` ${services.join(' ')}`
+  return `${workspace.node}/${workspace.name} → ${workspace.path} (${workspace.status})${suffix}`
 }
 
 /** Workspace aliases and lifecycle over the binding port plus workspace RPCs. */

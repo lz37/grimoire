@@ -31,6 +31,7 @@ function hello(overrides: Partial<Hello> = {}): Hello {
     shells: {},
     capabilities: [],
     description: '',
+    machine: '',
     ...overrides,
   }
 }
@@ -68,8 +69,20 @@ describe('handshake evaluation', () => {
         capabilities: [],
         shells: {},
         description: '',
+        machine: '',
       },
     })
+  })
+
+  it('carries the node machine grouping into the identity untouched', () => {
+    const raw = keypair()
+    const trusted = parseTrustedKeys([{ name: 'workstation', key: formatPublicKey(raw) }])
+    const verdict = evaluateHello(
+      hello({ pubkey: formatPublicKey(raw), machine: 'desk-1' }),
+      trusted,
+    )
+    if (!verdict.ok) throw new Error(verdict.detail)
+    expect(verdict.identity.machine).toBe('desk-1')
   })
 
   it('carries the node description into the identity untouched', () => {
@@ -122,8 +135,11 @@ describe('handshake evaluation', () => {
   it('an incompatible version closes 4002 before trust is even considered', () => {
     const raw = keypair()
     const trusted = parseTrustedKeys([{ name: 'workstation', key: formatPublicKey(raw) }])
+    // `1` is the previous contract: it carried authorization fields this node no
+    // longer honours, so it is refused at the handshake instead of served a
+    // frame shape it cannot act on.
     const verdict = evaluateHello(
-      hello({ protocol_version: '2', pubkey: formatPublicKey(raw) }),
+      hello({ protocol_version: '1', pubkey: formatPublicKey(raw) }),
       trusted,
     )
     expect(verdict).toMatchObject({ ok: false, code: CLOSE_VERSION_MISMATCH })
@@ -204,6 +220,20 @@ describe('node frame decoding', () => {
     const fits = '漢'.repeat(Math.floor(MAX_DESCRIPTION_BYTES / 3))
     expect(decodeNodeFrame({ ...complete, description: fits }).ok).toBe(true)
     expect(decodeNodeFrame({ ...complete, description: `${fits}漢` }).ok).toBe(false)
+  })
+
+  it('a hello machine grouping is optional on the wire but text when present', () => {
+    const complete = hello()
+    // No grouping is a fact, not a missing frame: the gate defaults it to empty.
+    const { machine: _absent, ...older } = complete
+    expect(decodedHello(older).machine).toBe('')
+
+    expect(decodedHello({ ...complete, machine: 'desk-1' }).machine).toBe('desk-1')
+    for (const broken of [null, 1, [], 'a\0b']) {
+      expect(decodeNodeFrame({ ...complete, machine: broken }).ok, JSON.stringify(broken)).toBe(
+        false,
+      )
+    }
   })
 
   it('auth frames carry only a signature', () => {

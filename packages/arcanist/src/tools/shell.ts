@@ -26,7 +26,11 @@ export const shellTool: ToolSpec<ShellArgs> = {
       command: { type: 'string' },
       shell: { type: 'string' },
       run_in_background: { type: 'boolean' },
-      timeout: { type: 'integer', minimum: 1 },
+      timeout: {
+        type: 'integer',
+        minimum: 1,
+        description: 'Foreground budget in milliseconds; the node kills the command at it',
+      },
     },
     required: ['workdir', 'command'],
   },

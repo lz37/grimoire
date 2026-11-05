@@ -17,9 +17,9 @@ use crate::error::{ErrorCode, ProtocolError, REASON_ALREADY_EXISTS, REASON_STALE
 use crate::frame::{
     Auth, Cancel, Challenge, Event, FRAME_TYPE_AUTH, FRAME_TYPE_CANCEL, FRAME_TYPE_CHALLENGE,
     FRAME_TYPE_EVENT, FRAME_TYPE_HELLO, FRAME_TYPE_NOTIFY, FRAME_TYPE_REQUEST, FRAME_TYPE_RESPONSE,
-    FRAME_TYPE_WELCOME, Heartbeat, Hello, MAX_DESCRIPTION_BYTES, NOTIFY_MCP_IDLE_STOPPED, Notify,
-    REASON_METHOD_UNKNOWN, Request, Response, ResponseErrRef, ResponseOkRef, ShellInfo,
-    SigilToWeaved, WeavedToSigil, Welcome,
+    FRAME_TYPE_WELCOME, Heartbeat, Hello, MAX_DESCRIPTION_BYTES, NOTIFY_LSP_EXITED,
+    NOTIFY_MCP_CATALOG_CHANGED, NOTIFY_MCP_IDLE_STOPPED, Notify, REASON_METHOD_UNKNOWN, Request,
+    Response, ResponseErrRef, ResponseOkRef, ShellInfo, SigilToWeaved, WeavedToSigil, Welcome,
 };
 use crate::keys::{ED25519_PREFIX, PrivateKey, PublicKey};
 use crate::node::{MAX_DESCRIPTION_SUMMARY_BYTES, NODE_NAME_REGEX, NodeMeta, NodeStatus};
@@ -28,25 +28,32 @@ use crate::rpc::{
     DETAIL_EMPTY, DETAIL_IMAGE_TOO_LARGE, DETAIL_IMAGE_TYPE_MISMATCH, DETAIL_NOT_A_REGULAR_FILE,
     DETAIL_NOT_AN_IMAGE, DETAIL_UNSUPPORTED_IMAGE_TYPE, DeleteFailure, DeletedEntry, DeletedKind,
     EntryKind, EnvironmentStatus, FormatStatus, FsDeleteParams, FsDeleteResult, FsEditParams,
-    FsEditResult, FsImageParams, FsImageResult, FsReadLine, FsReadParams, FsReadResult,
-    FsStatParams, FsStatResult, FsWriteParams, FsWriteResult, IMAGE_CHUNK_BYTES, ImageMediaType,
-    JOB_OUTPUT_CACHE_BYTES, JOB_OUTPUT_DEFAULT_BYTES, JOB_OUTPUT_MAX_BYTES, JOB_OUTPUT_MAX_WAIT_MS,
-    JOB_OUTPUT_MIN_BYTES, JobChannel, JobChunk, JobGetParams, JobInfo, JobKillOutcome,
-    JobKillParams, JobKillResult, JobListResult, JobOutputParams, JobOutputResult, JobStatus,
-    LspDiagnosticsParams, LspDiagnosticsResult, LspFormat, LspServerDiagnostics, LspSync,
-    MAX_DELETE_ENTRIES, MAX_IMAGE_BYTES, MAX_RETAINED_JOBS, MAX_SEARCH_RESULTS, METHOD_FS_DELETE,
-    METHOD_FS_EDIT, METHOD_FS_IMAGE, METHOD_FS_READ, METHOD_FS_STAT, METHOD_FS_WRITE,
-    METHOD_JOB_GET, METHOD_JOB_KILL, METHOD_JOB_LIST, METHOD_JOB_OUTPUT, METHOD_LSP_DIAGNOSTICS,
-    METHOD_MCP_CALL, METHOD_MCP_DESCRIBE, METHOD_MCP_LIST, METHOD_MCP_RESTART, METHOD_MCP_START,
-    METHOD_MCP_STOP, METHOD_NODE_PING, METHOD_SEARCH_GLOB, METHOD_SEARCH_GREP, METHOD_SHELL_RUN,
-    METHOD_SHELL_START, METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN,
-    METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS, McpCallParams, McpLifecycleResult,
-    McpListResult, McpServerState, McpServerTools, McpServersParams, McpToolParams, Precondition,
-    REASON_CURSOR_AHEAD, REASON_FILE_CHANGED, REASON_JOB_CAPACITY, REASON_JOB_UNKNOWN,
-    ReadResolution, SearchGlobParams, SearchGlobResult, SearchGrepParams, SearchGrepResult,
-    SearchLineMatch, SearchPathMatch, ShellKind, ShellRunParams, ShellRunResult, ShellStartParams,
-    ShellStartResult, WorkspaceEnvironment, WorkspaceInfo, WorkspaceListResult,
-    WorkspaceNameParams, WorkspaceOpenParams, WorkspaceService, WorkspaceStatus, WriteOperation,
+    FsEditResult, FsImageParams, FsImageResult, FsListEntry, FsListParams, FsListResult,
+    FsReadLine, FsReadParams, FsReadResult, FsStatParams, FsStatResult, FsWriteParams,
+    FsWriteResult, IMAGE_CHUNK_BYTES, ImageMediaType, JOB_OUTPUT_CACHE_BYTES,
+    JOB_OUTPUT_DEFAULT_BYTES, JOB_OUTPUT_MAX_BYTES, JOB_OUTPUT_MAX_WAIT_MS, JOB_OUTPUT_MIN_BYTES,
+    JobChannel, JobChunk, JobGetParams, JobInfo, JobKillOutcome, JobKillParams, JobKillResult,
+    JobListResult, JobOutputParams, JobOutputResult, JobStatus, ListEntryKind,
+    LspDiagnosticsParams, LspDiagnosticsResult, LspFormat, LspHoverResult, LspHoverServer,
+    LspLocation, LspLocationsResult, LspLocationsServer, LspPoint, LspPositionParams, LspRange,
+    LspServerDiagnostics, LspSync, MAX_DELETE_ENTRIES, MAX_IMAGE_BYTES, MAX_LIST_ENTRIES,
+    MAX_RETAINED_JOBS, MAX_SEARCH_RESULTS, METHOD_FS_DELETE, METHOD_FS_EDIT, METHOD_FS_IMAGE,
+    METHOD_FS_LIST, METHOD_FS_READ, METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_JOB_GET,
+    METHOD_JOB_KILL, METHOD_JOB_LIST, METHOD_JOB_OUTPUT, METHOD_LSP_DEFINITION,
+    METHOD_LSP_DIAGNOSTICS, METHOD_LSP_HOVER, METHOD_LSP_REFERENCES, METHOD_MCP_CALL,
+    METHOD_MCP_DESCRIBE, METHOD_MCP_LIST, METHOD_MCP_RESOURCE, METHOD_MCP_RESOURCES,
+    METHOD_MCP_RESTART, METHOD_MCP_START, METHOD_MCP_STOP, METHOD_NODE_DESCRIBE, METHOD_NODE_PING,
+    METHOD_SEARCH_GLOB, METHOD_SEARCH_GREP, METHOD_SHELL_RUN, METHOD_SHELL_START,
+    METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, METHOD_WORKSPACE_RELOAD,
+    METHOD_WORKSPACE_STATUS, McpCallParams, McpLifecycleResult, McpListResult, McpResourceContents,
+    McpResourceParams, McpResourceResult, McpResourcesParams, McpResourcesResult,
+    McpServerResources, McpServerState, McpServerTools, McpServersParams, McpToolParams,
+    NodeDescribeParams, NodeDescribeResult, Precondition, REASON_CURSOR_AHEAD, REASON_FILE_CHANGED,
+    REASON_JOB_CAPACITY, REASON_JOB_UNKNOWN, ReadResolution, SearchGlobParams, SearchGlobResult,
+    SearchGrepParams, SearchGrepResult, SearchLineMatch, SearchPathMatch, ShellKind,
+    ShellRunParams, ShellRunResult, ShellStartParams, ShellStartResult, WorkspaceEnvironment,
+    WorkspaceInfo, WorkspaceListResult, WorkspaceNameParams, WorkspaceOpenParams, WorkspaceService,
+    WorkspaceStatus, WriteOperation,
 };
 use crate::version::{
     CLOSE_BAD_FRAME, CLOSE_NAME_CONFLICT, CLOSE_OVERLOADED, CLOSE_REPLACED, CLOSE_SHUTDOWN,
@@ -122,7 +129,9 @@ const CONSTANTS: &[Constant] = &[
     number("CLOSE_BAD_FRAME", CLOSE_BAD_FRAME as u64),
     number("CLOSE_NAME_CONFLICT", CLOSE_NAME_CONFLICT as u64),
     text("METHOD_NODE_PING", METHOD_NODE_PING),
+    text("METHOD_NODE_DESCRIBE", METHOD_NODE_DESCRIBE),
     text("METHOD_FS_STAT", METHOD_FS_STAT),
+    text("METHOD_FS_LIST", METHOD_FS_LIST),
     text("METHOD_FS_READ", METHOD_FS_READ),
     text("METHOD_FS_WRITE", METHOD_FS_WRITE),
     text("METHOD_FS_EDIT", METHOD_FS_EDIT),
@@ -142,13 +151,20 @@ const CONSTANTS: &[Constant] = &[
     text("METHOD_SEARCH_GLOB", METHOD_SEARCH_GLOB),
     text("METHOD_SEARCH_GREP", METHOD_SEARCH_GREP),
     text("METHOD_LSP_DIAGNOSTICS", METHOD_LSP_DIAGNOSTICS),
+    text("METHOD_LSP_DEFINITION", METHOD_LSP_DEFINITION),
+    text("METHOD_LSP_REFERENCES", METHOD_LSP_REFERENCES),
+    text("METHOD_LSP_HOVER", METHOD_LSP_HOVER),
     text("METHOD_MCP_START", METHOD_MCP_START),
     text("METHOD_MCP_STOP", METHOD_MCP_STOP),
     text("METHOD_MCP_RESTART", METHOD_MCP_RESTART),
     text("METHOD_MCP_LIST", METHOD_MCP_LIST),
     text("METHOD_MCP_DESCRIBE", METHOD_MCP_DESCRIBE),
     text("METHOD_MCP_CALL", METHOD_MCP_CALL),
+    text("METHOD_MCP_RESOURCES", METHOD_MCP_RESOURCES),
+    text("METHOD_MCP_RESOURCE", METHOD_MCP_RESOURCE),
     text("NOTIFY_MCP_IDLE_STOPPED", NOTIFY_MCP_IDLE_STOPPED),
+    text("NOTIFY_LSP_EXITED", NOTIFY_LSP_EXITED),
+    text("NOTIFY_MCP_CATALOG_CHANGED", NOTIFY_MCP_CATALOG_CHANGED),
     documented(
         number("MAX_SEARCH_RESULTS", MAX_SEARCH_RESULTS),
         "Most results one `search.*` call may return.",
@@ -188,6 +204,10 @@ const CONSTANTS: &[Constant] = &[
     documented(
         number("MAX_DELETE_ENTRIES", MAX_DELETE_ENTRIES as u64),
         "Most entries one `fs.delete` call may enumerate before it refuses.",
+    ),
+    documented(
+        number("MAX_LIST_ENTRIES", MAX_LIST_ENTRIES as u64),
+        "Most entries one `fs.list` answer carries; `total` still counts them all.",
     ),
     text("REASON_METHOD_UNKNOWN", REASON_METHOD_UNKNOWN),
     text("REASON_ALREADY_EXISTS", REASON_ALREADY_EXISTS),
@@ -488,10 +508,15 @@ fn push_declarations(out: &mut String, cfg: &Config) {
     push_tagged::<ResponseErrRef<'static>>(out, cfg, FRAME_TYPE_RESPONSE);
     push_type::<ProtocolError>(out, cfg);
     push_type::<NodeMeta>(out, cfg);
+    push_type::<NodeDescribeParams>(out, cfg);
+    push_type::<NodeDescribeResult>(out, cfg);
 
     // Per-call payloads.
     push_type::<FsStatParams>(out, cfg);
     push_type::<FsStatResult>(out, cfg);
+    push_type::<FsListParams>(out, cfg);
+    push_type::<FsListEntry>(out, cfg);
+    push_type::<FsListResult>(out, cfg);
     push_type::<FsReadParams>(out, cfg);
     push_type::<FsReadLine>(out, cfg);
     push_type::<FsReadResult>(out, cfg);
@@ -533,6 +558,14 @@ fn push_declarations(out: &mut String, cfg: &Config) {
     push_type::<LspDiagnosticsParams>(out, cfg);
     push_type::<LspServerDiagnostics>(out, cfg);
     push_type::<LspDiagnosticsResult>(out, cfg);
+    push_type::<LspPositionParams>(out, cfg);
+    push_type::<LspPoint>(out, cfg);
+    push_type::<LspRange>(out, cfg);
+    push_type::<LspLocation>(out, cfg);
+    push_type::<LspLocationsServer>(out, cfg);
+    push_type::<LspLocationsResult>(out, cfg);
+    push_type::<LspHoverServer>(out, cfg);
+    push_type::<LspHoverResult>(out, cfg);
     push_type::<McpServersParams>(out, cfg);
     push_type::<McpServerState>(out, cfg);
     push_type::<McpLifecycleResult>(out, cfg);
@@ -540,11 +573,18 @@ fn push_declarations(out: &mut String, cfg: &Config) {
     push_type::<McpListResult>(out, cfg);
     push_type::<McpToolParams>(out, cfg);
     push_type::<McpCallParams>(out, cfg);
+    push_type::<McpResourcesParams>(out, cfg);
+    push_type::<McpServerResources>(out, cfg);
+    push_type::<McpResourcesResult>(out, cfg);
+    push_type::<McpResourceParams>(out, cfg);
+    push_type::<McpResourceContents>(out, cfg);
+    push_type::<McpResourceResult>(out, cfg);
 
     // Wire enums: literal unions.
     push_type::<ErrorCode>(out, cfg);
     push_type::<NodeStatus>(out, cfg);
     push_type::<EntryKind>(out, cfg);
+    push_type::<ListEntryKind>(out, cfg);
     push_type::<ReadResolution>(out, cfg);
     push_type::<WriteOperation>(out, cfg);
     push_type::<DeletedKind>(out, cfg);
@@ -675,6 +715,7 @@ mod tests {
             node_id: NODE_ID.to_string(),
             name: "win-box".to_string(),
             description: "Windows build box for the dsh link".to_string(),
+            machine: "desk-1".to_string(),
             agents_root: Some("C:\\Users\\dev\\.agents".to_string()),
             pubkey: public_key(),
             os: "windows".to_string(),
@@ -843,7 +884,20 @@ mod tests {
                     shells: BTreeMap::new(),
                     last_seen: "2026-10-28T09:15:00Z".to_string(),
                     description_summary: "Windows build box for the dsh link".to_string(),
-                    description_resource: "res://node/win-box/description".to_string(),
+                    machine: "desk-1".to_string(),
+                },
+            ),
+            sample(
+                "NodeDescribeParams",
+                NodeDescribeParams {
+                    name: "win-box".to_string(),
+                },
+            ),
+            sample(
+                "NodeDescribeResult",
+                NodeDescribeResult {
+                    name: "win-box".to_string(),
+                    description: "Windows build box for the dsh link".to_string(),
                 },
             ),
             sample(
@@ -851,6 +905,46 @@ mod tests {
                 FsStatParams {
                     path: "/home/dev/proj/src/a.ts".to_string(),
                     workspace: Some("proj".to_string()),
+                },
+            ),
+            sample(
+                "FsListParams",
+                FsListParams {
+                    path: "src".to_string(),
+                    workspace: Some("proj".to_string()),
+                },
+            ),
+            sample(
+                "FsListEntry",
+                FsListEntry {
+                    name: "a.ts".to_string(),
+                    kind: ListEntryKind::File,
+                    size: Some(42),
+                },
+            ),
+            sample(
+                "FsListResult",
+                FsListResult {
+                    path: "/home/dev/proj/src".to_string(),
+                    entries: vec![
+                        FsListEntry {
+                            name: "a.ts".to_string(),
+                            kind: ListEntryKind::File,
+                            size: Some(42),
+                        },
+                        FsListEntry {
+                            name: "link".to_string(),
+                            kind: ListEntryKind::Link,
+                            size: None,
+                        },
+                        FsListEntry {
+                            name: "src".to_string(),
+                            kind: ListEntryKind::Dir,
+                            size: None,
+                        },
+                    ],
+                    total: 3,
+                    truncated: false,
                 },
             ),
             sample(
@@ -1341,6 +1435,164 @@ mod tests {
                     )]),
                 },
             ),
+            sample(
+                "LspPositionParams",
+                LspPositionParams {
+                    workspace: "proj".to_string(),
+                    path: "src/a.rs".to_string(),
+                    line: 12,
+                    column: 7,
+                    include_declaration: Some(false),
+                },
+            ),
+            sample(
+                "LspPoint",
+                LspPoint {
+                    line: 12,
+                    column: 7,
+                },
+            ),
+            sample(
+                "LspRange",
+                LspRange {
+                    start: LspPoint {
+                        line: 12,
+                        column: 7,
+                    },
+                    end: LspPoint {
+                        line: 12,
+                        column: 10,
+                    },
+                },
+            ),
+            sample(
+                "LspLocation",
+                LspLocation {
+                    path: "/home/dev/proj/src/lib.rs".to_string(),
+                    line: 3,
+                    column: 1,
+                },
+            ),
+            sample(
+                "LspLocationsServer",
+                LspLocationsServer {
+                    server: "rust-analyzer".to_string(),
+                    locations: vec![LspLocation {
+                        path: "/home/dev/proj/src/lib.rs".to_string(),
+                        line: 3,
+                        column: 1,
+                    }],
+                    error: None,
+                },
+            ),
+            sample(
+                "LspLocationsResult",
+                LspLocationsResult {
+                    workspace: "proj".to_string(),
+                    path: "/home/dev/proj/src/a.rs".to_string(),
+                    servers: vec![LspLocationsServer {
+                        server: "rust-analyzer".to_string(),
+                        locations: Vec::new(),
+                        error: None,
+                    }],
+                },
+            ),
+            sample(
+                "LspHoverServer",
+                LspHoverServer {
+                    server: "rust-analyzer".to_string(),
+                    contents: "fn main()".to_string(),
+                    range: Some(LspRange {
+                        start: LspPoint {
+                            line: 12,
+                            column: 7,
+                        },
+                        end: LspPoint {
+                            line: 12,
+                            column: 11,
+                        },
+                    }),
+                    error: None,
+                },
+            ),
+            sample(
+                "LspHoverResult",
+                LspHoverResult {
+                    workspace: "proj".to_string(),
+                    path: "/home/dev/proj/src/a.rs".to_string(),
+                    servers: vec![LspHoverServer {
+                        server: "rust-analyzer".to_string(),
+                        contents: "fn main()".to_string(),
+                        range: None,
+                        error: None,
+                    }],
+                },
+            ),
+            sample(
+                "McpResourcesParams",
+                McpResourcesParams {
+                    workspace: "proj".to_string(),
+                    servers: Some(vec!["docs".to_string()]),
+                    cursor: Some("page-2".to_string()),
+                },
+            ),
+            sample(
+                "McpServerResources",
+                McpServerResources {
+                    server: "docs".to_string(),
+                    resources: vec![serde_json::json!({
+                        "uri": "file:///srv/docs/README.md",
+                        "name": "README",
+                        "mimeType": "text/markdown",
+                    })],
+                    templates: vec![serde_json::json!({
+                        "uriTemplate": "file:///srv/docs/{path}",
+                        "name": "doc",
+                    })],
+                    next_cursor: Some("page-3".to_string()),
+                    error: None,
+                },
+            ),
+            sample(
+                "McpResourcesResult",
+                McpResourcesResult {
+                    workspace: "proj".to_string(),
+                    servers: vec![McpServerResources {
+                        server: "docs".to_string(),
+                        resources: Vec::new(),
+                        templates: Vec::new(),
+                        next_cursor: None,
+                        error: None,
+                    }],
+                },
+            ),
+            sample(
+                "McpResourceParams",
+                McpResourceParams {
+                    workspace: "proj".to_string(),
+                    server: "docs".to_string(),
+                    uri: "file:///srv/docs/README.md".to_string(),
+                },
+            ),
+            sample(
+                "McpResourceContents",
+                McpResourceContents {
+                    uri: "file:///srv/docs/README.md".to_string(),
+                    mime_type: Some("text/markdown".to_string()),
+                    text: Some("# Docs".to_string()),
+                },
+            ),
+            sample(
+                "McpResourceResult",
+                McpResourceResult {
+                    server: "docs".to_string(),
+                    contents: vec![McpResourceContents {
+                        uri: "file:///srv/docs/README.md".to_string(),
+                        mime_type: Some("text/markdown".to_string()),
+                        text: Some("# Docs".to_string()),
+                    }],
+                },
+            ),
         ]
     }
 
@@ -1355,6 +1607,7 @@ mod tests {
         "ErrorCode",
         "NodeStatus",
         "EntryKind",
+        "ListEntryKind",
         "ReadResolution",
         "WriteOperation",
         "DeletedKind",
@@ -1801,6 +2054,8 @@ mod tests {
         literals("NodeStatus", decl, &NodeStatus::ALL);
         let decl = declaration(&module, "EntryKind");
         literals("EntryKind", decl, &EntryKind::ALL);
+        let decl = declaration(&module, "ListEntryKind");
+        literals("ListEntryKind", decl, &ListEntryKind::ALL);
         let decl = declaration(&module, "ReadResolution");
         literals("ReadResolution", decl, &ReadResolution::ALL);
         let decl = declaration(&module, "WriteOperation");
@@ -1972,6 +2227,8 @@ mod tests {
             "Array<unknown>"
         );
         assert_eq!(type_of("McpServerTools", "tools"), "Array<unknown>");
+        assert_eq!(type_of("McpServerResources", "resources"), "Array<unknown>");
+        assert_eq!(type_of("McpServerResources", "templates"), "Array<unknown>");
         assert_eq!(
             type_of("McpCallParams", "arguments"),
             "Record<string, unknown>"

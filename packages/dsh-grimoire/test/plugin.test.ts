@@ -1,132 +1,81 @@
 /**
- * The plugin as the model meets it: configuration in, canonical `res` resources
+ * The plugin as the model meets it: configuration in, field-based tool results
  * out, over a real socket.
  *
- * The cordis side is a stub because what matters here is the plugin's own
- * choices — which heartbeat it advertises, which path grammar it accepts, and
- * which link a node id resolves to after a takeover. The transport, the
- * handshake, and the heartbeat are the real ones.
+ * The cordis side is the shared test host, because the surface is now Agent
+ * scoped: every tool resolves an Agent's anchor, so a test observes what one
+ * Agent can call. What stays plugin-level here is the configuration schema, the
+ * trust list that must be refused before anything is served, the heartbeat the
+ * node is told about, and the routing rules — an alias from configuration, the
+ * registry's offline record, and a same-id takeover — which the `node` and
+ * `workspace` tools report without any `res://` address in sight.
  */
-import { createServer } from 'node:http'
-import type { AddressInfo } from 'node:net'
 import type { Context } from '@deepseek-ai/cordis'
-import { HarnessError } from '@deepseek-ai/dsh-llm'
 import type { WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Config, apply } from '#src/index'
 import { RESULT_MAX_BYTES_PER_AGENT, RESULT_TTL_MS } from '#src/results/store'
-import {
-  HEARTBEAT_PING_INTERVAL_MS,
-  HEARTBEAT_PONG_TIMEOUT_MS,
-  SIGIL_WS_PATH,
-  type NodeMeta,
-} from 'sigil'
+import type { NodeMeta } from 'sigil'
+import { HEARTBEAT_PING_INTERVAL_MS, HEARTBEAT_PONG_TIMEOUT_MS, SIGIL_WS_PATH } from 'sigil'
 import {
   connectFakeNode,
   keypair,
   recordingLogger,
   waitFor,
   type FakeNode,
-  type FakeNodeOptions,
-  type LogLine,
+  type KeyMaterial,
 } from 'sigil/testing'
+import { startPlugin, type FakeAgent, type PluginHost } from './support/plugin.js'
 
-/** The `list` result the tool's JSON schema declares. */
-interface NodeListResult {
-  readonly action: string
-  readonly path: string
-  readonly total: number
-  readonly nodes: NodeMeta[]
+/** The canonical outcome every adapter tool returns. */
+interface Canonical<Value> {
+  readonly value: Value
+  readonly content: readonly { readonly type: 'text'; readonly text: string }[]
+  readonly isError: boolean
 }
 
-/** The `status` result the tool's JSON schema declares. */
-interface NodeStatusResult {
-  readonly action: string
-  readonly path: string
-  readonly node: NodeMeta
+/** One node row as the `node` tool reports it. */
+interface NodeValue {
+  readonly name: string
+  readonly online: boolean
+  readonly nodeId?: string
+  readonly machine?: string
+  readonly capabilities?: readonly string[]
 }
 
-/** Every tool execution in these tests is uncancelled. */
-const EXEC = { signal: new AbortController().signal } as unknown as ToolRunContext
-
-/** A running plugin: its socket endpoint, its registered tool, and its log. */
-interface PluginHost {
-  readonly url: string
-  readonly tool: ToolDefinition
-  readonly logs: LogLine[]
-  close(): Promise<void>
+/** Every tool execution in these tests is uncancelled and belongs to its Agent. */
+function execFor(agent: FakeAgent): ToolRunContext {
+  return {
+    signal: new AbortController().signal,
+    agent,
+    token: Symbol('call'),
+  } as unknown as ToolRunContext
 }
 
 const hosts: PluginHost[] = []
 const nodes: FakeNode[] = []
 
-/** Start the plugin against a stub context and a real HTTP server. */
-async function servePlugin(config: Config): Promise<PluginHost> {
-  const logs: LogLine[] = []
-  const routes: WebUpgradeRoute[] = []
-  const tools: ToolDefinition[] = []
-  const disposers: Array<() => unknown> = []
-  const ctx = {
-    logger: () => recordingLogger(logs),
-    effect: (callback: () => () => unknown) => {
-      disposers.push(callback())
-    },
-    webServer: {
-      registerUpgrade: (route: WebUpgradeRoute) => {
-        routes.push(route)
-        return () => {
-          const index = routes.indexOf(route)
-          if (index >= 0) routes.splice(index, 1)
-        }
-      },
-    },
-    tools: {
-      register: (tool: ToolDefinition) => {
-        tools.push(tool)
-      },
-    },
-    // No agents exist in this test; the remote `read` is installed per agent,
-    // so the global surface here is the `res` tool alone.
-    agents: { list: () => [] },
-    on: () => () => {},
-    // No storage facility is mounted here, so a fiber waiting for one stays
-    // pending and its callback — the global-layer open — never runs.
-    inject: () => undefined,
-  } as unknown as Context
+afterEach(async () => {
+  await Promise.all(hosts.splice(0).map(async (host) => host.close()))
+  for (const node of nodes.splice(0)) node.close()
+})
 
-  apply(ctx, config)
-  expect(routes.map((route) => route.path)).toEqual([SIGIL_WS_PATH])
-  expect(tools).toHaveLength(1)
-
-  const server = createServer()
-  server.on('upgrade', (req, socket, head) => {
-    void routes[0].handler(req, socket, head)
+/** Start the plugin with one trusted alias and one Agent installed. */
+async function serve(
+  options: {
+    readonly heartbeat?: Config['heartbeat']
+    readonly name?: string
+    readonly keys?: KeyMaterial
+  } = {},
+): Promise<{ host: PluginHost; agent: FakeAgent; keys: KeyMaterial }> {
+  const keys = options.keys ?? keypair()
+  const host = await startPlugin({
+    trusted: [{ name: options.name ?? 'alpha', key: keys.publicKey }],
+    heartbeat: options.heartbeat,
   })
-  const listening = Promise.withResolvers<void>()
-  server.listen(0, '127.0.0.1', listening.resolve)
-  await listening.promise
-  const address = server.address() as AddressInfo
-  const host: PluginHost = {
-    url: `ws://127.0.0.1:${address.port}${SIGIL_WS_PATH}`,
-    tool: tools[0],
-    logs,
-    async close() {
-      for (const dispose of disposers) await dispose()
-      const closed = Promise.withResolvers<void>()
-      server.close(() => {
-        closed.resolve()
-      })
-      await closed.promise
-    },
-  }
   hosts.push(host)
-  return host
-}
-
-/** Start the plugin with one trust list, validated the way the loader would. */
-async function serveTrusted(trusted: Config['trusted']): Promise<PluginHost> {
-  return servePlugin(Config({ trusted }))
+  return { host, agent: host.createAgent('agent-1'), keys }
 }
 
 /** A stub context that only records what the plugin registers on it. */
@@ -161,26 +110,48 @@ function stubContext(): {
 }
 
 /** Connect one fake node and track it for teardown. */
-function connect(host: PluginHost, options: Omit<FakeNodeOptions, 'url'>): FakeNode {
-  const created = connectFakeNode({ ...options, url: host.url })
+function connect(
+  host: PluginHost,
+  options: { readonly keys: KeyMaterial; readonly name?: string },
+): FakeNode {
+  const created = connectFakeNode({
+    url: host.url,
+    keys: options.keys,
+    ...(options.name === undefined ? {} : { name: options.name }),
+  })
   nodes.push(created)
   return created
 }
 
-/** Call `list` and hand back its declared shape. */
-async function callList(host: PluginHost, path: string): Promise<NodeListResult> {
-  return (await host.tool.execute({ action: 'list', path }, EXEC)) as NodeListResult
+function tool(host: PluginHost, agent: FakeAgent, name: string): ToolDefinition {
+  const found = host.tool(agent.id, name)
+  if (found === undefined) throw new Error(`${agent.id} cannot resolve ${name}`)
+  return found
 }
 
-/** Call `status` and hand back its declared shape. */
-async function callStatus(host: PluginHost, path: string): Promise<NodeStatusResult> {
-  return (await host.tool.execute({ action: 'status', path }, EXEC)) as NodeStatusResult
+/** Call `node`, with or without a name. */
+async function callNode(
+  host: PluginHost,
+  agent: FakeAgent,
+  name?: string,
+): Promise<Canonical<{ readonly nodes: readonly NodeMeta[] } & NodeValue>> {
+  return (await tool(host, agent, 'node').execute(
+    name === undefined ? {} : { name },
+    execFor(agent),
+  )) as Canonical<{ readonly nodes: readonly NodeMeta[] } & NodeValue>
 }
 
-afterEach(async () => {
-  await Promise.all(hosts.splice(0).map(async (host) => host.close()))
-  for (const node of nodes.splice(0)) node.close()
-})
+/** List the workspaces of one node through the field tool. */
+async function listWorkspaces(
+  host: PluginHost,
+  agent: FakeAgent,
+  node: string,
+): Promise<Canonical<{ readonly workspaces: readonly unknown[] }>> {
+  return (await tool(host, agent, 'workspace').execute(
+    { action: 'list', node },
+    execFor(agent),
+  )) as Canonical<{ readonly workspaces: readonly unknown[] }>
+}
 
 describe('plugin configuration', () => {
   it('fills the protocol heartbeat and aggregate-search defaults', () => {
@@ -275,8 +246,8 @@ describe('plugin configuration', () => {
     for (const [trusted, detail] of cases) {
       const { ctx, routes, tools } = stubContext()
       // `apply` gets the row directly, as if a schema had let it through: the
-      // plugin must refuse the list itself, before the upgrade route or the
-      // `res` tool exists, so nothing is half-served.
+      // plugin must refuse the list itself, before the upgrade route or any
+      // tool exists, so nothing is half-served.
       expect(() => apply(ctx, { trusted, heartbeat } as Config), String(detail)).toThrow(detail)
       expect(routes, String(detail)).toEqual([])
       expect(tools, String(detail)).toEqual([])
@@ -286,31 +257,27 @@ describe('plugin configuration', () => {
 
 describe('plugin over a real socket', () => {
   it('addresses a node by its configured alias, not its self-reported name', async () => {
-    const keys = keypair()
-    const host = await serveTrusted([{ name: 'workstation', key: keys.publicKey }])
+    const { host, agent, keys } = await serve({ name: 'workstation' })
     // The node calls itself `alpha`; the alias in configuration is the address.
     connect(host, { keys, name: 'alpha' })
     await waitFor(() => host.logs.some((line) => line.message.includes('is online')))
 
-    const meta = await callList(host, 'res://node/workstation/meta')
-    expect(meta.nodes[0]).toMatchObject({ node_id: 'node-1', name: 'workstation' })
-    // `res` decides this one locally, so `fail()` already raised a dsh
-    // `HarnessError`: the boundary must rethrow it unchanged instead of wrapping
-    // it a second time.
-    const unknown = await callList(host, 'res://node/alpha/meta').catch((error: unknown) => error)
-    expect(unknown).toBeInstanceOf(HarnessError)
-    expect(unknown).toMatchObject({ code: 'node_unknown' })
-    expect((unknown as { cause?: unknown }).cause).toBeUndefined()
+    const listed = await callNode(host, agent)
+    const rows = listed.value.nodes as unknown as readonly NodeValue[]
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toMatchObject({ name: 'workstation', online: true })
+
+    const info = await callNode(host, agent, 'workstation')
+    expect(info.value).toMatchObject({ name: 'workstation', online: true })
+
+    // The self-reported name is not an address: no record answers to it.
+    await expect(callNode(host, agent, 'alpha')).rejects.toMatchObject({ code: 'node_unknown' })
   })
 
   it('advertises the configured heartbeat in welcome', async () => {
-    const keys = keypair()
-    const host = await servePlugin(
-      Config({
-        trusted: [{ name: 'alpha', key: keys.publicKey }],
-        heartbeat: { pingIntervalMs: 40, pongTimeoutMs: 90 },
-      }),
-    )
+    const { host, keys } = await serve({
+      heartbeat: { pingIntervalMs: 40, pongTimeoutMs: 90 },
+    })
     const node = connect(host, { keys })
     expect((await node.welcome).heartbeat).toEqual({
       ping_interval_ms: 40,
@@ -318,90 +285,54 @@ describe('plugin over a real socket', () => {
     })
   })
 
-  it('lists the registry and one node meta through canonical resources', async () => {
-    const keys = keypair()
-    const host = await serveTrusted([{ name: 'alpha', key: keys.publicKey }])
-    connect(host, { keys })
+  it('reports one node identity and its capabilities through the node tool', async () => {
+    const { host, agent, keys } = await serve()
+    const node = connect(host, { keys })
+    await node.welcome
     await waitFor(() => host.logs.some((line) => line.message.includes('is online')))
 
-    const all = await callList(host, 'res://node')
-    expect(all).toMatchObject({ action: 'list', path: 'res://node', total: 1 })
-    expect(all.nodes[0]).toMatchObject({
-      node_id: 'node-1',
+    const info = await callNode(host, agent, 'alpha')
+    expect(info.value).toMatchObject({
+      nodeId: 'node-1',
       name: 'alpha',
-      // The listing carries the node's own OS and its full shell map, so a
-      // caller can read why an omitted family resolves the way it does.
-      os: 'linux',
-      shells: { bash: { available: true, path: '/bin/bash' } },
-      arch: 'x86_64',
-      status: 'online',
+      online: true,
       capabilities: ['node.ping'],
     })
+    // A registry read answers from this process, so the node hears nothing.
+    expect(node.requests).toHaveLength(0)
 
-    expect((await callList(host, 'res://node/al*')).total).toBe(1)
-    expect(await callList(host, 'res://node/zzz*')).toMatchObject({ total: 0, nodes: [] })
-
-    const meta = await callList(host, 'res://node/alpha/meta')
-    expect(meta).toMatchObject({ action: 'list', total: 1 })
-    expect(meta.nodes[0].node_id).toBe('node-1')
-
-    await expect(callList(host, 'res://node/ghost/meta')).rejects.toMatchObject({
-      code: 'node_unknown',
-    })
-    for (const path of ['res://node/alpha/status', 'res://node/alpha/meta/x', 'res://node']) {
-      if (path === 'res://node') continue
-      await expect(callList(host, path)).rejects.toMatchObject({ code: 'path_invalid' })
-    }
+    await expect(callNode(host, agent, 'ghost')).rejects.toMatchObject({ code: 'node_unknown' })
   })
 
-  it('proves liveness through the canonical status resource', async () => {
-    const keys = keypair()
-    const host = await serveTrusted([{ name: 'alpha', key: keys.publicKey }])
+  it('keeps the record addressable and reports it offline once its socket is gone', async () => {
+    const { host, agent, keys } = await serve()
     const node = connect(host, { keys })
     await node.welcome
+    await waitFor(() => host.logs.some((line) => line.message.includes('is online')))
 
-    const status = await callStatus(host, 'res://node/alpha/status')
-    expect(status).toMatchObject({ action: 'status', path: 'res://node/alpha/status' })
-    expect(status.node).toMatchObject({ node_id: 'node-1', status: 'online' })
-    expect(node.requests.map((request) => request.method)).toEqual(['node.ping'])
-
-    // The bare name is a glob, never an implicit status alias.
-    await expect(callStatus(host, 'res://node/alpha')).rejects.toMatchObject({
-      code: 'path_invalid',
-    })
-    await expect(callStatus(host, 'res://node/ghost/status')).rejects.toMatchObject({
-      code: 'node_unknown',
-    })
-  })
-
-  it('reports a node offline once its socket is gone', async () => {
-    const keys = keypair()
-    const host = await serveTrusted([{ name: 'alpha', key: keys.publicKey }])
-    const node = connect(host, { keys })
-    await node.welcome
+    expect((await callNode(host, agent, 'alpha')).value).toMatchObject({ online: true })
 
     node.close()
     await vi.waitFor(async () => {
-      const meta = await callList(host, 'res://node/alpha/meta')
-      expect(meta.nodes[0].status).toBe('offline')
-    })
-    await expect(callStatus(host, 'res://node/alpha/status')).rejects.toMatchObject({
-      code: 'node_offline',
+      const info = await callNode(host, agent, 'alpha')
+      expect(info.value).toMatchObject({ online: false, nodeId: 'node-1' })
     })
   })
 
-  it('routes status to the replacement after a same-id takeover', async () => {
-    const keys = keypair()
-    const host = await serveTrusted([{ name: 'alpha', key: keys.publicKey }])
-    const first = connect(host, { keys, answer: () => {} })
+  it('routes requests to the replacement after a same-id takeover', async () => {
+    const { host, agent, keys } = await serve()
+    const first = connect(host, { keys, name: 'alpha' })
     await first.welcome
-    const second = connect(host, { keys })
+    const second = connect(host, { keys, name: 'alpha' })
     await second.welcome
     expect((await first.closed).code).toBe(4003)
 
-    const status = await callStatus(host, 'res://node/alpha/status')
-    expect(status.node.status).toBe('online')
-    expect(second.requests).toHaveLength(1)
+    // Anything that reaches the node goes through the live link, so a request is
+    // the observable half of "the replacement owns the alias".
+    const listed = await listWorkspaces(host, agent, 'alpha')
+    expect(listed.value.workspaces).toEqual([])
+    expect(second.requests.map((request) => request.method)).toEqual(['workspace.list'])
     expect(first.requests).toHaveLength(0)
+    expect(SIGIL_WS_PATH).toBe('/sigil')
   })
 })

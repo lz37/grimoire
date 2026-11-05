@@ -62,17 +62,23 @@ pub struct Session {
 
 impl Session {
     /// `description` is the operator's prose from the config, advertised
-    /// verbatim so sigil can answer `res://node/<name>/description` offline.
+    /// verbatim so sigil can answer `node.describe` for this node even while it
+    /// is offline.
+    ///
+    /// `machine` is the operator's grouping, advertised so a listing can group
+    /// several nodes of one physical machine. It routes nothing.
     ///
     /// `agents_root` is not an operator choice: it comes from
     /// [`crate::paths::agents_root`], the platform's own answer, and stays absent
     /// on a platform without writable agent state so no consumer invents a node
     /// tier that does not exist.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         identity: Identity,
         node_id: String,
         name: String,
         description: String,
+        machine: String,
         surface: Surface,
     ) -> Self {
         let hello = Hello {
@@ -80,6 +86,7 @@ impl Session {
             node_id,
             name,
             description,
+            machine,
             agents_root: crate::paths::agents_root().map(|root| crate::fs::path::display(&root)),
             pubkey: identity.public_key(),
             os: std::env::consts::OS.to_string(),
@@ -184,6 +191,7 @@ mod tests {
             Identity::generate().expect("entropy available"),
             NODE_ID.to_string(),
             "win-box".to_string(),
+            String::new(),
             String::new(),
             Surface::default(),
         )
@@ -299,6 +307,7 @@ mod tests {
             NODE_ID.to_string(),
             "win-box".to_string(),
             String::new(),
+            String::new(),
             surface.clone(),
         );
         let WeavedToSigil::Hello(hello) = session.start() else {
@@ -309,12 +318,33 @@ mod tests {
     }
 
     #[test]
+    fn the_configured_machine_reaches_hello() {
+        let session = Session::new(
+            Identity::generate().expect("entropy available"),
+            NODE_ID.to_string(),
+            "win-box".to_string(),
+            String::new(),
+            "desk-1".to_string(),
+            Surface::default(),
+        );
+        let WeavedToSigil::Hello(hello) = session.start() else {
+            panic!("hello must be the first frame");
+        };
+        assert_eq!(hello.machine, "desk-1");
+        assert_eq!(
+            serde_json::to_value(&hello).expect("serialises")["machine"],
+            "desk-1"
+        );
+    }
+
+    #[test]
     fn the_configured_description_reaches_hello() {
         let session = Session::new(
             Identity::generate().expect("entropy available"),
             NODE_ID.to_string(),
             "win-box".to_string(),
             "Line one.\nLine two.".to_string(),
+            String::new(),
             Surface::default(),
         );
         let WeavedToSigil::Hello(hello) = session.start() else {
@@ -375,8 +405,17 @@ mod tests {
         let mut session = new_session();
         let auth = sent(session.on_frame(challenge()));
         assert!(matches!(auth, WeavedToSigil::Auth(_)));
+        // The previous version is refused rather than served a frame shape this
+        // build no longer honours.
         assert_eq!(
-            session.on_frame(welcome(NODE_ID, "2")),
+            session.on_frame(welcome(NODE_ID, "1")),
+            Action::Close {
+                code: CLOSE_VERSION_MISMATCH
+            }
+        );
+        assert_eq!(session.phase(), Phase::AwaitWelcome);
+        assert_eq!(
+            session.on_frame(welcome(NODE_ID, "3")),
             Action::Close {
                 code: CLOSE_VERSION_MISMATCH
             }

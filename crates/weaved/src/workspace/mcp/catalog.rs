@@ -24,6 +24,67 @@ use std::sync::{Mutex, MutexGuard};
 
 use serde_json::Value;
 
+/// What one server declared about its resources during `initialize`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct ResourceCapability {
+    /// The server sends `notifications/resources/list_changed`.
+    pub list_changed: bool,
+    /// The server accepts `resources/subscribe`. Recorded, never used: this client
+    /// does not subscribe on a caller's behalf.
+    pub subscribe: bool,
+}
+
+/// One process's declared resource capability and the generation of its catalogs.
+///
+/// The capability is a fact about the connection, not about this crate's
+/// configuration: a server that never declared `resources` cannot be asked to list
+/// or read one, and the answer to that is `mcp_unsupported`, never an empty list.
+/// The generation exists so `notifications/resources/list_changed` is observed
+/// rather than implied: it is bumped by every invalidation and by nothing else.
+#[derive(Debug, Default)]
+pub(crate) struct Resources {
+    state: Mutex<ResourcesState>,
+}
+
+#[derive(Debug, Default)]
+struct ResourcesState {
+    /// `None` until `initialize` was parsed, and `None` for a server that declared
+    /// no `resources` capability at all.
+    capability: Option<ResourceCapability>,
+    /// Bumped by every `resources/list_changed`.
+    generation: u64,
+}
+
+impl Resources {
+    /// Record what this connection's `initialize` result declared.
+    pub(crate) fn declare(&self, capability: Option<ResourceCapability>) {
+        self.lock().capability = capability;
+    }
+
+    /// What this server declared, or `None` when it declared nothing.
+    pub(crate) fn capability(&self) -> Option<ResourceCapability> {
+        self.lock().capability
+    }
+
+    /// Forget the catalogs because the upstream said they changed.
+    pub(crate) fn invalidate(&self) {
+        let mut state = self.lock();
+        state.generation = state.generation.wrapping_add(1);
+    }
+
+    /// The generation an answer describes.
+    #[cfg(test)]
+    pub(crate) fn generation(&self) -> u64 {
+        self.lock().generation
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ResourcesState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
 /// One server's enumerated tools and the generation they describe.
 #[derive(Debug, Default)]
 pub(crate) struct Catalog {
@@ -84,6 +145,45 @@ mod tests {
     use super::*;
 
     use serde_json::json;
+
+    #[test]
+    fn a_resource_capability_is_what_the_server_declared() {
+        let resources = Resources::default();
+        assert_eq!(
+            resources.capability(),
+            None,
+            "nothing is declared before initialize"
+        );
+        resources.declare(Some(ResourceCapability {
+            list_changed: true,
+            subscribe: false,
+        }));
+        assert_eq!(
+            resources.capability(),
+            Some(ResourceCapability {
+                list_changed: true,
+                subscribe: false,
+            })
+        );
+        // A server that declares `resources: {}` can list and read, and says
+        // nothing about notifications: both flags default to `false`.
+        resources.declare(Some(ResourceCapability::default()));
+        assert_eq!(
+            resources.capability(),
+            Some(ResourceCapability::default()),
+            "an empty declaration is still a declaration"
+        );
+    }
+
+    #[test]
+    fn an_invalidation_bumps_the_generation_and_nothing_else_does() {
+        let resources = Resources::default();
+        let start = resources.generation();
+        resources.declare(Some(ResourceCapability::default()));
+        assert_eq!(resources.generation(), start, "declaring reads no list");
+        resources.invalidate();
+        assert_eq!(resources.generation(), start + 1);
+    }
 
     #[test]
     fn a_catalog_starts_empty_and_only_publishes_what_was_enumerated() {

@@ -61,10 +61,30 @@
 //! entries and call results are the upstream MCP objects as sent, not a second
 //! schema declared here.
 //!
+//! The navigation slice adds `lsp.definition`, `lsp.references` and `lsp.hover`.
+//! Every one of them asks only the language servers that already track the
+//! document — nothing is started for a query — and answers once per server, so a
+//! server that fails leaves the others' answers intact. Positions cross the wire as
+//! 1-based characters and are converted to the UTF-16 code units LSP speaks by the
+//! node, which reads the document text itself.
+//!
+//! The resource slice adds `mcp.resources` and `mcp.resource`. `mcp.resources`
+//! answers one upstream page per server (with its `next_cursor`) plus that
+//! server's templates, which are listed but never expanded. `mcp.resource` reads
+//! one URI: text is passed through, and a binary resource is projected as
+//! `[Binary content: <mime>, <n> base64 chars]` instead of its
+//! bytes. A server that did not declare the `resources` capability answers
+//! `mcp_unsupported` rather than an empty list.
+//!
 //! These are contract shapes only: this module declares and validates them.
 //! Weaved answers every method above; whether a given node can is advertised in
 //! `hello.capabilities`, so a payload type existing here is never proof that a
 //! particular node answers it.
+//!
+//! The listing slice adds `fs.list`: one directory's immediate entries, sorted by
+//! name, with the entry kinds a caller has to tell apart before it opens one.
+//! `node.describe` answers one node's full operator-written description, which a
+//! listing (`NodeMeta`) only ever summarises.
 //!
 //! The deletion slice adds `fs.delete`: one entry, or one whole directory tree
 //! when `recursive` is set. The node enumerates the tree before removing
@@ -80,8 +100,12 @@ use crate::error::ProtocolError;
 
 /// The baseline RPC method. Protocol behavior, not a node capability.
 pub const METHOD_NODE_PING: &str = "node.ping";
+/// Report this node's full name and description.
+pub const METHOD_NODE_DESCRIBE: &str = "node.describe";
 /// Stat one path on the node.
 pub const METHOD_FS_STAT: &str = "fs.stat";
+/// List one directory's immediate entries.
+pub const METHOD_FS_LIST: &str = "fs.list";
 /// Read a line range from one file.
 pub const METHOD_FS_READ: &str = "fs.read";
 /// Create or replace one file under a version precondition.
@@ -120,6 +144,12 @@ pub const METHOD_SEARCH_GLOB: &str = "search.glob";
 pub const METHOD_SEARCH_GREP: &str = "search.grep";
 /// Report the diagnostics a workspace language server published for one path.
 pub const METHOD_LSP_DIAGNOSTICS: &str = "lsp.diagnostics";
+/// Ask the language servers tracking one document where a symbol is defined.
+pub const METHOD_LSP_DEFINITION: &str = "lsp.definition";
+/// Ask the language servers tracking one document where a symbol is referenced.
+pub const METHOD_LSP_REFERENCES: &str = "lsp.references";
+/// Ask the language servers tracking one document for the symbol at a position.
+pub const METHOD_LSP_HOVER: &str = "lsp.hover";
 /// Start the selected MCP servers of one workspace.
 pub const METHOD_MCP_START: &str = "mcp.start";
 /// Stop the selected MCP servers of one workspace.
@@ -132,6 +162,10 @@ pub const METHOD_MCP_LIST: &str = "mcp.list";
 pub const METHOD_MCP_DESCRIBE: &str = "mcp.describe";
 /// Call one tool of one running MCP server.
 pub const METHOD_MCP_CALL: &str = "mcp.call";
+/// List the resources and resource templates of the selected MCP servers.
+pub const METHOD_MCP_RESOURCES: &str = "mcp.resources";
+/// Read one resource from one running MCP server.
+pub const METHOD_MCP_RESOURCE: &str = "mcp.resource";
 
 /// Every RPC method this protocol version defines.
 ///
@@ -141,7 +175,9 @@ pub const METHOD_MCP_CALL: &str = "mcp.call";
 /// production.
 pub const METHODS: &[&str] = &[
     METHOD_NODE_PING,
+    METHOD_NODE_DESCRIBE,
     METHOD_FS_STAT,
+    METHOD_FS_LIST,
     METHOD_FS_READ,
     METHOD_FS_WRITE,
     METHOD_FS_EDIT,
@@ -161,12 +197,17 @@ pub const METHODS: &[&str] = &[
     METHOD_SEARCH_GLOB,
     METHOD_SEARCH_GREP,
     METHOD_LSP_DIAGNOSTICS,
+    METHOD_LSP_DEFINITION,
+    METHOD_LSP_REFERENCES,
+    METHOD_LSP_HOVER,
     METHOD_MCP_START,
     METHOD_MCP_STOP,
     METHOD_MCP_RESTART,
     METHOD_MCP_LIST,
     METHOD_MCP_DESCRIBE,
     METHOD_MCP_CALL,
+    METHOD_MCP_RESOURCES,
+    METHOD_MCP_RESOURCE,
 ];
 
 /// Most results one `search.*` call may return.
@@ -209,6 +250,13 @@ pub const IMAGE_CHUNK_BYTES: u64 = 256 * 1024;
 /// "too_many_entries"` without deleting anything: a bound the caller cannot see
 /// must not turn into a half-removed tree.
 pub const MAX_DELETE_ENTRIES: u32 = 10_000;
+
+/// Most entries one `fs.list` answer carries.
+///
+/// A directory with more entries is answered with its first
+/// [`MAX_LIST_ENTRIES`] names in ascending order and `truncated: true`; `total`
+/// still counts every entry, so a caller can tell how much it did not see.
+pub const MAX_LIST_ENTRIES: u32 = 2000;
 
 // The image-specific `data.detail` values. Every one of them travels with
 // `path_invalid` and `data.reason = "illegal_on_target"`, exactly like the `fs.read`
@@ -261,6 +309,29 @@ impl EntryKind {
     }
 }
 
+/// `node.describe` parameters: the name the caller already resolved.
+///
+/// The answer always names the node that actually answered, so `name` is the
+/// caller's expectation rather than a filter: a caller whose alias resolved to a
+/// different machine sees that in `result.name` instead of being served prose
+/// from a machine it never addressed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct NodeDescribeParams {
+    pub name: String,
+}
+
+/// `node.describe` result: the node's own name and the whole operator-written
+/// description. A listing (`NodeMeta`) only carries
+/// [`crate::MAX_DESCRIPTION_SUMMARY_BYTES`] of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct NodeDescribeResult {
+    /// The name this node declares. It is the answer's own truth, not an echo of
+    /// the request, so a mismatch is visible to the caller.
+    pub name: String,
+    /// The `hello.description` prose, verbatim; empty when the node has none.
+    pub description: String,
+}
+
 /// `fs.stat` parameters. `path` is a target-native absolute path unless
 /// `workspace` names a workspace, in which case it is workspace-relative.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -291,6 +362,72 @@ pub struct FsStatResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub workspace: Option<String>,
+}
+
+/// What one `fs.list` entry is.
+///
+/// Deliberately narrower than [`EntryKind`]: a listing tells a caller whether it
+/// may descend (`dir`), read (`file`), or is looking at a link it must decide
+/// about, and nothing here follows that link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ListEntryKind {
+    File,
+    Dir,
+    Link,
+}
+
+impl ListEntryKind {
+    /// Every kind, in emitted order.
+    pub const ALL: [Self; 3] = [Self::File, Self::Dir, Self::Link];
+
+    /// The wire spelling, which is also the generated TypeScript literal.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Dir => "dir",
+            Self::Link => "link",
+        }
+    }
+}
+
+/// `fs.list` parameters: one directory, with the same `workspace`/`path` rules
+/// `fs.stat` uses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct FsListParams {
+    pub path: String,
+    /// Workspace `path` is relative to; absent keeps `path` absolute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub workspace: Option<String>,
+}
+
+/// One immediate entry of a listed directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct FsListEntry {
+    /// Entry name, never a path: the caller already knows the directory.
+    pub name: String,
+    pub kind: ListEntryKind,
+    /// Size in bytes for a regular file. Absent for a directory and for a link,
+    /// whose own length is not content the caller asked about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub size: Option<u64>,
+}
+
+/// `fs.list` result.
+///
+/// `entries` is sorted by `name` and carries at most [`MAX_LIST_ENTRIES`] of
+/// them; `total` counts every entry in the directory, so `truncated` is exactly
+/// `total > entries.len()`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct FsListResult {
+    /// Canonical target-native absolute path of the listed directory.
+    pub path: String,
+    pub entries: Vec<FsListEntry>,
+    /// Number of entries in the directory, not the number returned.
+    pub total: u32,
+    pub truncated: bool,
 }
 
 /// `fs.read` parameters. `offset` is 1-based and `limit` is a positive count.
@@ -1286,6 +1423,115 @@ pub struct LspDiagnosticsResult {
     pub servers: Vec<LspServerDiagnostics>,
 }
 
+/// Parameters of `lsp.definition`, `lsp.references` and `lsp.hover`.
+///
+/// `path` follows the `fs.*` rule and `workspace` names the registered root it is
+/// relative to; both are required here because a navigation is about one open
+/// project.
+///
+/// `line` and `column` are 1-based and counted in **characters**, not bytes and
+/// not UTF-16 code units: that is what a caller reading a file as text can count.
+/// The node converts the pair to the UTF-16 position LSP speaks by reading the
+/// document, so a line with non-ASCII text before the column still addresses the
+/// character the caller meant.
+///
+/// `include_declaration` is read by `lsp.references` only; absent means `true`,
+/// which is the LSP default. The other two methods ignore it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct LspPositionParams {
+    pub workspace: String,
+    pub path: String,
+    /// 1-based line, counted in characters.
+    pub line: u32,
+    /// 1-based column within that line, counted in characters.
+    pub column: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub include_declaration: Option<bool>,
+}
+
+/// One position inside one file, both numbers 1-based and counted in characters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct LspPoint {
+    pub line: u32,
+    pub column: u32,
+}
+
+/// One range inside one file, in the same spelling as [`LspPoint`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct LspRange {
+    pub start: LspPoint,
+    pub end: LspPoint,
+}
+
+/// One place a server named, as a field triple: the file and its start position.
+///
+/// `path` is a target-native absolute path — the file the server pointed at, which
+/// need not be the document that was asked about. Nothing here is an address a
+/// caller has to parse; the fields are already the values a `read` call takes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct LspLocation {
+    pub path: String,
+    /// 1-based line, counted in characters.
+    pub line: u32,
+    /// 1-based column, counted in characters.
+    pub column: u32,
+}
+
+/// One server's answer to `lsp.definition` or `lsp.references`.
+///
+/// `locations` is empty when the server found nothing, which is a valid answer and
+/// not an error. `error` is set instead when this server could not answer — it was
+/// not tracking the document, its session ended, or it answered with an error — so
+/// one failed server leaves the other answers intact.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct LspLocationsServer {
+    pub server: String,
+    pub locations: Vec<LspLocation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub error: Option<ProtocolError>,
+}
+
+/// Result of `lsp.definition` and `lsp.references`.
+///
+/// `servers` holds one entry per language server that was already tracking the
+/// document, in the workspace's declared order. It is empty when no server tracks
+/// it: nothing is started to answer a query, so an empty list means "ask again
+/// after something has opened this file", not "nothing is defined".
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct LspLocationsResult {
+    pub workspace: String,
+    pub path: String,
+    pub servers: Vec<LspLocationsServer>,
+}
+
+/// One server's answer to `lsp.hover`.
+///
+/// `contents` is the server's hover text flattened to plain text: markup content
+/// keeps its text, and a `MarkedString`/array answer is joined with blank lines, so
+/// the caller renders prose instead of decoding LSP's union. `range` is the span
+/// the server attributed the hover to, when it named one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct LspHoverServer {
+    pub server: String,
+    pub contents: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub range: Option<LspRange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub error: Option<ProtocolError>,
+}
+
+/// Result of `lsp.hover`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct LspHoverResult {
+    pub workspace: String,
+    pub path: String,
+    pub servers: Vec<LspHoverServer>,
+}
+
 /// Parameters of `mcp.start`, `mcp.stop`, `mcp.restart` and `mcp.list`: one
 /// workspace and which of its configured MCP servers are selected.
 ///
@@ -1383,6 +1629,100 @@ pub struct McpCallParams {
     pub arguments: serde_json::Map<String, serde_json::Value>,
 }
 
+/// Parameters of `mcp.resources`: one workspace, which of its servers, and where
+/// in the upstream's own pagination to continue.
+///
+/// `cursor` is the `next_cursor` a previous answer carried, passed back verbatim;
+/// absent starts at the first page. Templates are listed only on that first page,
+/// because they are a description of the server's URI space rather than a list to
+/// page through.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct McpResourcesParams {
+    /// Workspace whose MCP servers are asked.
+    pub workspace: String,
+    /// Servers to ask, by their configured names; absent selects every one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub servers: Option<Vec<String>>,
+    /// Upstream cursor from a previous `next_cursor`; absent asks the first page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cursor: Option<String>,
+}
+
+/// One server's resource page.
+///
+/// `resources` and `templates` are the server's own `resources/list` and
+/// `resources/templates/list` objects, unchanged. A template is listed, never
+/// expanded: the caller decides which URI to build and read. `next_cursor` is the
+/// upstream's own cursor for the next page and absent on the last page.
+///
+/// `error` is per server. A server that did not declare the `resources`
+/// capability answers `mcp_unsupported` here instead of an empty list, so "this
+/// server has no resources" and "this server cannot list resources" stay
+/// distinguishable.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct McpServerResources {
+    pub server: String,
+    // The server's own `resources/list` objects, passed through untyped.
+    #[ts(type = "Array<unknown>")]
+    pub resources: Vec<serde_json::Value>,
+    // The server's own `resources/templates/list` objects, passed through untyped.
+    #[ts(type = "Array<unknown>")]
+    pub templates: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub next_cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub error: Option<ProtocolError>,
+}
+
+/// `mcp.resources` result: one page per selected server that is running.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct McpResourcesResult {
+    pub workspace: String,
+    pub servers: Vec<McpServerResources>,
+}
+
+/// Parameters of `mcp.resource`: one resource URI of one server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct McpResourceParams {
+    /// Workspace whose MCP server holds the resource.
+    pub workspace: String,
+    /// Configured server name.
+    pub server: String,
+    /// The resource URI exactly as the server listed it, or as a template expands it.
+    pub uri: String,
+}
+
+/// One part of a resource's contents.
+///
+/// Text is passed through as the server sent it. A binary part is never returned
+/// as base64: `text` carries one placeholder line,
+/// `[Binary content: <mime>, <n> base64 chars]`, so a caller can
+/// tell what it did not get and how large it was without decoding a payload this
+/// protocol does not carry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct McpResourceContents {
+    pub uri: String,
+    /// The MCP spelling, kept in camelCase like the rest of the upstream's own
+    /// field names (`totalLines`, `selectorFallback` are the other two).
+    #[serde(rename = "mimeType", default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub text: Option<String>,
+}
+
+/// `mcp.resource` result: one server's contents for one URI.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct McpResourceResult {
+    pub server: String,
+    pub contents: Vec<McpResourceContents>,
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -1463,6 +1803,249 @@ mod tests {
             })
         );
         assert_eq!(to_json(EntryKind::Other), json!("other"));
+    }
+
+    #[test]
+    fn list_shapes_carry_names_kinds_and_sizes() {
+        // A listing is one directory plus its immediate entries, so the params
+        // are the same `workspace`/`path` pair `fs.stat` takes.
+        assert_eq!(
+            to_json(FsListParams {
+                path: "/home/dev/proj/src".to_string(),
+                workspace: None,
+            }),
+            json!({ "path": "/home/dev/proj/src" })
+        );
+        assert_eq!(
+            to_json(FsListParams {
+                path: "src".to_string(),
+                workspace: Some("proj".to_string()),
+            }),
+            json!({ "path": "src", "workspace": "proj" })
+        );
+
+        // `size` is a regular file's own bytes; a directory and a link have none.
+        assert_eq!(
+            to_json(FsListEntry {
+                name: "a.ts".to_string(),
+                kind: ListEntryKind::File,
+                size: Some(42),
+            }),
+            json!({ "name": "a.ts", "kind": "file", "size": 42 })
+        );
+        assert_eq!(
+            to_json(FsListEntry {
+                name: "src".to_string(),
+                kind: ListEntryKind::Dir,
+                size: None,
+            }),
+            json!({ "name": "src", "kind": "dir" })
+        );
+        // The kind is the link itself, never what it names.
+        assert_eq!(to_json(ListEntryKind::Link), json!("link"));
+        for kind in ListEntryKind::ALL {
+            assert_eq!(to_json(kind), json!(kind.as_str()));
+        }
+
+        assert_eq!(
+            to_json(FsListResult {
+                path: "/home/dev/proj/src".to_string(),
+                entries: vec![FsListEntry {
+                    name: "a.ts".to_string(),
+                    kind: ListEntryKind::File,
+                    size: Some(42),
+                }],
+                total: 9,
+                truncated: true,
+            }),
+            json!({
+                "path": "/home/dev/proj/src",
+                "entries": [{ "name": "a.ts", "kind": "file", "size": 42 }],
+                "total": 9,
+                "truncated": true,
+            })
+        );
+        assert_eq!(MAX_LIST_ENTRIES, 2000);
+    }
+
+    #[test]
+    fn describe_shapes_carry_the_name_and_the_full_description() {
+        assert_eq!(
+            to_json(NodeDescribeParams {
+                name: "win-box".to_string(),
+            }),
+            json!({ "name": "win-box" })
+        );
+        assert_eq!(
+            to_json(NodeDescribeResult {
+                name: "win-box".to_string(),
+                description: "Two lines.\nSecond line.".to_string(),
+            }),
+            json!({
+                "name": "win-box",
+                "description": "Two lines.\nSecond line.",
+            })
+        );
+        // An empty description is still the field: the caller distinguishes
+        // "no prose" from "no answer".
+        assert_eq!(
+            to_json(NodeDescribeResult {
+                name: "win-box".to_string(),
+                description: String::new(),
+            })["description"],
+            json!("")
+        );
+    }
+
+    #[test]
+    fn navigation_shapes_are_field_triples_with_no_address() {
+        assert_eq!(
+            to_json(LspPositionParams {
+                workspace: "proj".to_string(),
+                path: "src/a.rs".to_string(),
+                line: 3,
+                column: 5,
+                include_declaration: None,
+            }),
+            json!({ "workspace": "proj", "path": "src/a.rs", "line": 3, "column": 5 })
+        );
+        assert_eq!(
+            to_json(LspPositionParams {
+                workspace: "proj".to_string(),
+                path: "src/a.rs".to_string(),
+                line: 3,
+                column: 5,
+                include_declaration: Some(false),
+            })["include_declaration"],
+            json!(false)
+        );
+        assert_eq!(
+            to_json(LspLocation {
+                path: "/home/dev/proj/src/lib.rs".to_string(),
+                line: 3,
+                column: 1,
+            }),
+            json!({ "path": "/home/dev/proj/src/lib.rs", "line": 3, "column": 1 })
+        );
+        let locations = to_json(LspLocationsResult {
+            workspace: "proj".to_string(),
+            path: "/home/dev/proj/src/a.rs".to_string(),
+            servers: vec![
+                LspLocationsServer {
+                    server: "rust-analyzer".to_string(),
+                    locations: Vec::new(),
+                    error: None,
+                },
+                LspLocationsServer {
+                    server: "eslint".to_string(),
+                    locations: Vec::new(),
+                    error: Some(ProtocolError::new(ErrorCode::LspUnavailable, "exited")),
+                },
+            ],
+        });
+        // An empty answer and a failed server are different rows, never collapsed.
+        assert_eq!(locations["servers"][0]["locations"], json!([]));
+        assert!(locations["servers"][0].get("error").is_none());
+        assert_eq!(
+            locations["servers"][1]["error"]["code"],
+            json!("lsp_unavailable")
+        );
+        assert!(!locations.to_string().contains("res://"));
+
+        assert_eq!(
+            to_json(LspHoverResult {
+                workspace: "proj".to_string(),
+                path: "/home/dev/proj/src/a.rs".to_string(),
+                servers: vec![LspHoverServer {
+                    server: "rust-analyzer".to_string(),
+                    contents: "fn main()".to_string(),
+                    range: Some(LspRange {
+                        start: LspPoint { line: 3, column: 1 },
+                        end: LspPoint { line: 3, column: 9 },
+                    }),
+                    error: None,
+                }],
+            })["servers"][0],
+            json!({
+                "server": "rust-analyzer",
+                "contents": "fn main()",
+                "range": {
+                    "start": { "line": 3, "column": 1 },
+                    "end": { "line": 3, "column": 9 },
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn resource_shapes_carry_pages_templates_and_text_only() {
+        assert_eq!(
+            to_json(McpResourcesParams {
+                workspace: "proj".to_string(),
+                servers: None,
+                cursor: None,
+            }),
+            json!({ "workspace": "proj" })
+        );
+        assert_eq!(
+            to_json(McpResourcesParams {
+                workspace: "proj".to_string(),
+                servers: Some(vec!["docs".to_string()]),
+                cursor: Some("page-2".to_string()),
+            }),
+            json!({ "workspace": "proj", "servers": ["docs"], "cursor": "page-2" })
+        );
+        assert_eq!(
+            to_json(McpServerResources {
+                server: "docs".to_string(),
+                resources: vec![json!({ "uri": "file:///a", "name": "a" })],
+                templates: vec![json!({ "uriTemplate": "file:///{p}", "name": "t" })],
+                next_cursor: Some("page-3".to_string()),
+                error: None,
+            }),
+            json!({
+                "server": "docs",
+                "resources": [{ "uri": "file:///a", "name": "a" }],
+                "templates": [{ "uriTemplate": "file:///{p}", "name": "t" }],
+                "next_cursor": "page-3",
+            })
+        );
+        assert_eq!(
+            to_json(McpResourceParams {
+                workspace: "proj".to_string(),
+                server: "docs".to_string(),
+                uri: "file:///a".to_string(),
+            }),
+            json!({ "workspace": "proj", "server": "docs", "uri": "file:///a" })
+        );
+        // A text part carries its text; a binary part carries the placeholder and
+        // never the bytes, because `text` is the only content field there is.
+        assert_eq!(
+            to_json(McpResourceContents {
+                uri: "file:///a.png".to_string(),
+                mime_type: Some("image/png".to_string()),
+                text: Some("[Binary content: image/png, 24 base64 chars]".to_string()),
+            }),
+            json!({
+                "uri": "file:///a.png",
+                "mimeType": "image/png",
+                "text": "[Binary content: image/png, 24 base64 chars]",
+            })
+        );
+        assert_eq!(
+            to_json(McpResourceResult {
+                server: "docs".to_string(),
+                contents: vec![McpResourceContents {
+                    uri: "file:///a".to_string(),
+                    mime_type: None,
+                    text: Some("hi".to_string()),
+                }],
+            }),
+            json!({
+                "server": "docs",
+                "contents": [{ "uri": "file:///a", "text": "hi" }],
+            })
+        );
     }
 
     #[test]

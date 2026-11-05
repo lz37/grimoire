@@ -2,7 +2,7 @@
 // Regenerate with: cargo run -p sigil-protocol --bin export-protocol-ts
 // NodeNext-safe: one self-contained ESM module, types plus constants, no relative paths.
 
-export const PROTOCOL_VERSION = "1" as const;
+export const PROTOCOL_VERSION = "2" as const;
 
 export const SIGIL_WS_PATH = "/sigil" as const;
 
@@ -31,7 +31,11 @@ export const CLOSE_NAME_CONFLICT = 4007;
 
 export const METHOD_NODE_PING = "node.ping" as const;
 
+export const METHOD_NODE_DESCRIBE = "node.describe" as const;
+
 export const METHOD_FS_STAT = "fs.stat" as const;
+
+export const METHOD_FS_LIST = "fs.list" as const;
 
 export const METHOD_FS_READ = "fs.read" as const;
 
@@ -71,6 +75,12 @@ export const METHOD_SEARCH_GREP = "search.grep" as const;
 
 export const METHOD_LSP_DIAGNOSTICS = "lsp.diagnostics" as const;
 
+export const METHOD_LSP_DEFINITION = "lsp.definition" as const;
+
+export const METHOD_LSP_REFERENCES = "lsp.references" as const;
+
+export const METHOD_LSP_HOVER = "lsp.hover" as const;
+
 export const METHOD_MCP_START = "mcp.start" as const;
 
 export const METHOD_MCP_STOP = "mcp.stop" as const;
@@ -83,7 +93,15 @@ export const METHOD_MCP_DESCRIBE = "mcp.describe" as const;
 
 export const METHOD_MCP_CALL = "mcp.call" as const;
 
+export const METHOD_MCP_RESOURCES = "mcp.resources" as const;
+
+export const METHOD_MCP_RESOURCE = "mcp.resource" as const;
+
 export const NOTIFY_MCP_IDLE_STOPPED = "mcp_idle_stopped" as const;
+
+export const NOTIFY_LSP_EXITED = "lsp_exited" as const;
+
+export const NOTIFY_MCP_CATALOG_CHANGED = "mcp_catalog_changed" as const;
 
 /** Most results one `search.*` call may return. */
 export const MAX_SEARCH_RESULTS = 1000;
@@ -114,6 +132,9 @@ export const IMAGE_CHUNK_BYTES = 262144;
 
 /** Most entries one `fs.delete` call may enumerate before it refuses. */
 export const MAX_DELETE_ENTRIES = 10000;
+
+/** Most entries one `fs.list` answer carries; `total` still counts them all. */
+export const MAX_LIST_ENTRIES = 2000;
 
 export const REASON_METHOD_UNKNOWN = "method_unknown" as const;
 
@@ -216,6 +237,13 @@ export type Hello = { "type": "hello", protocol_version: string, node_id: string
  */
 description: string,
 /**
+ * Human-facing machine grouping. Several nodes may report the same value
+ * when one physical machine runs several environments (a container, a WSL
+ * distribution, a VM). It never routes anything; it only lets a listing
+ * group nodes. Empty when the operator declares none.
+ */
+machine: string,
+/**
  * Absolute path of this platform's agent state root: the directory whose
  * `AGENTS.md` and `skills/` are the node tier of the instruction plane.
  *
@@ -296,6 +324,11 @@ export type ProtocolError = { code: ErrorCode, message: string, data?: unknown, 
 /**
  * What the registry retains per node. `last_seen` is an ISO 8601 timestamp
  * produced by sigil.
+ *
+ * The record is fields only: it carries no address and no `res://` resource, so
+ * a consumer never has to parse one to reach the node's full description —
+ * `node.describe` answers that, and `description_summary` is the only prose a
+ * listing shows.
  */
 export type NodeMeta = { node_id: string, name: string, os: string, arch: string, status: NodeStatus, capabilities: Array<string>, shells: { [key in string]: ShellInfo }, last_seen: string,
 /**
@@ -305,10 +338,37 @@ export type NodeMeta = { node_id: string, name: string, os: string, arch: string
  */
 description_summary: string,
 /**
- * Resource address that reads the full description without the node being
- * online: `res://node/<name>/description`.
+ * Human-facing machine grouping the node reported in `hello.machine`, so a
+ * listing can group several nodes of one physical machine. Empty when the
+ * node declares none.
  */
-description_resource: string, };
+machine: string, };
+
+/**
+ * `node.describe` parameters: the name the caller already resolved.
+ *
+ * The answer always names the node that actually answered, so `name` is the
+ * caller's expectation rather than a filter: a caller whose alias resolved to a
+ * different machine sees that in `result.name` instead of being served prose
+ * from a machine it never addressed.
+ */
+export type NodeDescribeParams = { name: string, };
+
+/**
+ * `node.describe` result: the node's own name and the whole operator-written
+ * description. A listing (`NodeMeta`) only carries
+ * [`crate::MAX_DESCRIPTION_SUMMARY_BYTES`] of it.
+ */
+export type NodeDescribeResult = {
+/**
+ * The name this node declares. It is the answer's own truth, not an echo of
+ * the request, so a mismatch is visible to the caller.
+ */
+name: string,
+/**
+ * The `hello.description` prose, verbatim; empty when the node has none.
+ */
+description: string, };
 
 /**
  * `fs.stat` parameters. `path` is a target-native absolute path unless
@@ -345,6 +405,47 @@ mtime_ms?: number,
  * Workspace the node associated with this path, when any.
  */
 workspace?: string, };
+
+/**
+ * `fs.list` parameters: one directory, with the same `workspace`/`path` rules
+ * `fs.stat` uses.
+ */
+export type FsListParams = { path: string,
+/**
+ * Workspace `path` is relative to; absent keeps `path` absolute.
+ */
+workspace?: string, };
+
+/**
+ * One immediate entry of a listed directory.
+ */
+export type FsListEntry = {
+/**
+ * Entry name, never a path: the caller already knows the directory.
+ */
+name: string, kind: ListEntryKind,
+/**
+ * Size in bytes for a regular file. Absent for a directory and for a link,
+ * whose own length is not content the caller asked about.
+ */
+size?: number, };
+
+/**
+ * `fs.list` result.
+ *
+ * `entries` is sorted by `name` and carries at most [`MAX_LIST_ENTRIES`] of
+ * them; `total` counts every entry in the directory, so `truncated` is exactly
+ * `total > entries.len()`.
+ */
+export type FsListResult = {
+/**
+ * Canonical target-native absolute path of the listed directory.
+ */
+path: string, entries: Array<FsListEntry>,
+/**
+ * Number of entries in the directory, not the number returned.
+ */
+total: number, truncated: boolean, };
 
 /**
  * `fs.read` parameters. `offset` is 1-based and `limit` is a positive count.
@@ -964,6 +1065,94 @@ export type LspServerDiagnostics = { server: string, diagnostics: Array<unknown>
 export type LspDiagnosticsResult = { workspace: string, path: string, version: number, servers: Array<LspServerDiagnostics>, };
 
 /**
+ * Parameters of `lsp.definition`, `lsp.references` and `lsp.hover`.
+ *
+ * `path` follows the `fs.*` rule and `workspace` names the registered root it is
+ * relative to; both are required here because a navigation is about one open
+ * project.
+ *
+ * `line` and `column` are 1-based and counted in **characters**, not bytes and
+ * not UTF-16 code units: that is what a caller reading a file as text can count.
+ * The node converts the pair to the UTF-16 position LSP speaks by reading the
+ * document, so a line with non-ASCII text before the column still addresses the
+ * character the caller meant.
+ *
+ * `include_declaration` is read by `lsp.references` only; absent means `true`,
+ * which is the LSP default. The other two methods ignore it.
+ */
+export type LspPositionParams = { workspace: string, path: string,
+/**
+ * 1-based line, counted in characters.
+ */
+line: number,
+/**
+ * 1-based column within that line, counted in characters.
+ */
+column: number, include_declaration?: boolean, };
+
+/**
+ * One position inside one file, both numbers 1-based and counted in characters.
+ */
+export type LspPoint = { line: number, column: number, };
+
+/**
+ * One range inside one file, in the same spelling as [`LspPoint`].
+ */
+export type LspRange = { start: LspPoint, end: LspPoint, };
+
+/**
+ * One place a server named, as a field triple: the file and its start position.
+ *
+ * `path` is a target-native absolute path — the file the server pointed at, which
+ * need not be the document that was asked about. Nothing here is an address a
+ * caller has to parse; the fields are already the values a `read` call takes.
+ */
+export type LspLocation = { path: string,
+/**
+ * 1-based line, counted in characters.
+ */
+line: number,
+/**
+ * 1-based column, counted in characters.
+ */
+column: number, };
+
+/**
+ * One server's answer to `lsp.definition` or `lsp.references`.
+ *
+ * `locations` is empty when the server found nothing, which is a valid answer and
+ * not an error. `error` is set instead when this server could not answer — it was
+ * not tracking the document, its session ended, or it answered with an error — so
+ * one failed server leaves the other answers intact.
+ */
+export type LspLocationsServer = { server: string, locations: Array<LspLocation>, error?: ProtocolError, };
+
+/**
+ * Result of `lsp.definition` and `lsp.references`.
+ *
+ * `servers` holds one entry per language server that was already tracking the
+ * document, in the workspace's declared order. It is empty when no server tracks
+ * it: nothing is started to answer a query, so an empty list means "ask again
+ * after something has opened this file", not "nothing is defined".
+ */
+export type LspLocationsResult = { workspace: string, path: string, servers: Array<LspLocationsServer>, };
+
+/**
+ * One server's answer to `lsp.hover`.
+ *
+ * `contents` is the server's hover text flattened to plain text: markup content
+ * keeps its text, and a `MarkedString`/array answer is joined with blank lines, so
+ * the caller renders prose instead of decoding LSP's union. `range` is the span
+ * the server attributed the hover to, when it named one.
+ */
+export type LspHoverServer = { server: string, contents: string, range?: LspRange, error?: ProtocolError, };
+
+/**
+ * Result of `lsp.hover`.
+ */
+export type LspHoverResult = { workspace: string, path: string, servers: Array<LspHoverServer>, };
+
+/**
  * Parameters of `mcp.start`, `mcp.stop`, `mcp.restart` and `mcp.list`: one
  * workspace and which of its configured MCP servers are selected.
  *
@@ -1065,10 +1254,91 @@ tool: string,
 arguments?: Record<string, unknown>, };
 
 /**
+ * Parameters of `mcp.resources`: one workspace, which of its servers, and where
+ * in the upstream's own pagination to continue.
+ *
+ * `cursor` is the `next_cursor` a previous answer carried, passed back verbatim;
+ * absent starts at the first page. Templates are listed only on that first page,
+ * because they are a description of the server's URI space rather than a list to
+ * page through.
+ */
+export type McpResourcesParams = {
+/**
+ * Workspace whose MCP servers are asked.
+ */
+workspace: string,
+/**
+ * Servers to ask, by their configured names; absent selects every one.
+ */
+servers?: Array<string>,
+/**
+ * Upstream cursor from a previous `next_cursor`; absent asks the first page.
+ */
+cursor?: string, };
+
+/**
+ * One server's resource page.
+ *
+ * `resources` and `templates` are the server's own `resources/list` and
+ * `resources/templates/list` objects, unchanged. A template is listed, never
+ * expanded: the caller decides which URI to build and read. `next_cursor` is the
+ * upstream's own cursor for the next page and absent on the last page.
+ *
+ * `error` is per server. A server that did not declare the `resources`
+ * capability answers `mcp_unsupported` here instead of an empty list, so "this
+ * server has no resources" and "this server cannot list resources" stay
+ * distinguishable.
+ */
+export type McpServerResources = { server: string, resources: Array<unknown>, templates: Array<unknown>, next_cursor?: string, error?: ProtocolError, };
+
+/**
+ * `mcp.resources` result: one page per selected server that is running.
+ */
+export type McpResourcesResult = { workspace: string, servers: Array<McpServerResources>, };
+
+/**
+ * Parameters of `mcp.resource`: one resource URI of one server.
+ */
+export type McpResourceParams = {
+/**
+ * Workspace whose MCP server holds the resource.
+ */
+workspace: string,
+/**
+ * Configured server name.
+ */
+server: string,
+/**
+ * The resource URI exactly as the server listed it, or as a template expands it.
+ */
+uri: string, };
+
+/**
+ * One part of a resource's contents.
+ *
+ * Text is passed through as the server sent it. A binary part is never returned
+ * as base64: `text` carries one placeholder line,
+ * `[Binary content: <mime>, <n> base64 chars]`, so a caller can
+ * tell what it did not get and how large it was without decoding a payload this
+ * protocol does not carry.
+ */
+export type McpResourceContents = { uri: string,
+/**
+ * The MCP spelling, kept in camelCase like the rest of the upstream's own
+ * field names (`totalLines`, `selectorFallback` are the other two).
+ */
+mimeType?: string, text?: string, };
+
+/**
+ * `mcp.resource` result: one server's contents for one URI.
+ */
+export type McpResourceResult = { server: string, contents: Array<McpResourceContents>, };
+
+/**
  * Stable error identifier. Codes are never reused; `message` is free-form and
  * must not be parsed.
  */
-export type ErrorCode = "node_unknown" | "node_offline" | "node_degraded" | "unauthorized" | "name_conflict" | "ws_unknown" | "ws_name_taken" | "ws_path_taken" | "ws_config_denied" | "environment_unsupported" | "environment_timeout" | "environment_untrusted" | "environment_invalid" | "target_required" | "scope_invalid" | "scope_too_broad" | "scope_empty" | "timeout" | "cancelled" | "version_mismatch" | "bad_frame" | "overloaded" | "ws_not_started" | "path_invalid" | "shell_unavailable" | "lsp_unavailable" | "mcp_unavailable" | "gone" | "upstream_error" | "precondition_failed" | "edit_no_match" | "edit_ambiguous";
+export type ErrorCode = "node_unknown" | "node_offline" | "node_degraded" | "unauthorized" | "name_conflict" | "ws_unknown" | "ws_name_taken" | "ws_path_taken" | "ws_config_denied" | "environment_unsupported" | "environment_timeout" | "environment_untrusted" | "environment_invalid" | "target_required" | "scope_invalid" | "scope_too_broad" | "scope_empty" | "timeout" | "cancelled" | "version_mismatch" | "bad_frame" | "overloaded" | "ws_not_started" | "path_invalid" | "shell_unavailable" | "lsp_unavailable" | "mcp_unavailable" | "mcp_unsupported" | "gone" | "upstream_error" | "precondition_failed" | "edit_no_match" | "edit_ambiguous";
 
 /**
  * Connection state of a registered node.
@@ -1079,6 +1349,15 @@ export type NodeStatus = "online" | "offline" | "degraded";
  * What kind of entry a path names.
  */
 export type EntryKind = "file" | "directory" | "other";
+
+/**
+ * What one `fs.list` entry is.
+ *
+ * Deliberately narrower than [`EntryKind`]: a listing tells a caller whether it
+ * may descend (`dir`), read (`file`), or is looking at a link it must decide
+ * about, and nothing here follows that link.
+ */
+export type ListEntryKind = "file" | "dir" | "link";
 
 /**
  * How a read resolved the path it was given.

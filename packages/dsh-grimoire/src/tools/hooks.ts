@@ -21,11 +21,11 @@
  */
 import type { RemoteLink } from '#src/tools/remote'
 
-/** One workspace the node registered, as `res open` answered. */
+/** One workspace the node registered, as `workspace open` answered. */
 export interface WorkspaceOpenedEvent {
   /** The agent whose call opened it. */
   readonly agentId: string
-  /** Registry name, used in messages and `res://ws` addresses. */
+  /** Registry name, named in messages and passed as the `node` field. */
   readonly node: string
   /** Stable identity; the fact is filed under this, not under the name. */
   readonly nodeId: string

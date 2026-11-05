@@ -136,6 +136,7 @@ async fn attempt(
         node.node_id().to_string(),
         config.name.clone(),
         config.description.clone(),
+        config.machine.clone(),
         backend.surface(),
     );
     let (out, mut outbound) = mpsc::channel(OUTBOUND_CAPACITY);
@@ -152,6 +153,7 @@ async fn attempt(
 
     let mut ready = false;
     let mut reclaimer = Reclaimer::new(config.mcp.idle_ms);
+    let mut notifier = Notifier::default();
     loop {
         // `biased` keeps answers and cancellations ahead of new work: a pending
         // terminal frame is never delayed by more reading.
@@ -229,6 +231,10 @@ async fn attempt(
             // an authenticated link: a `notify` before the welcome would be a frame
             // the sigil has no phase for.
             reclaimer.arm(Arc::clone(&backend), notices.clone());
+            // Notices are coalesced in the backend rather than per event, so a crash
+            // loop or a catalog that changes on every request is one frame per
+            // window. The publisher runs for the whole ready phase of this link.
+            notifier.arm(Arc::clone(&backend), notices.clone());
             if let Some(idle) = reclaimer.threshold() {
                 eprintln!(
                     "weaved: reclaiming MCP servers idle for {} ms, checking every {} ms",
@@ -326,6 +332,63 @@ impl Reclaimer {
 }
 
 impl Drop for Reclaimer {
+    fn drop(&mut self) {
+        if let Some(handle) = self.task.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// How often the notice publisher asks the backend what is due.
+///
+/// The coalescing window is a second, so this only has to be short enough that a
+/// mature notice does not wait much longer than its window; it is not a work
+/// interval and costs one mutex acquisition when nothing is pending.
+const NOTICE_PERIOD: Duration = Duration::from_millis(100);
+
+/// The per-link publisher of coalesced notices.
+///
+/// A notice answers no request, so it has no reply to ride on: this ticker is the
+/// only thing that turns the backend's due entries into frames. It runs for the
+/// ready phase of one link, and the backend keeps what it produced while no link
+/// existed, so a reconnect does not lose a notice that is still inside its window.
+#[derive(Default)]
+struct Notifier {
+    task: Option<JoinHandle<()>>,
+}
+
+impl Notifier {
+    /// Start the publisher for this link. Arming twice is a no-op.
+    fn arm(&mut self, backend: Arc<dyn Backend>, out: mpsc::Sender<WeavedToSigil>) {
+        if self.task.is_some() {
+            return;
+        }
+        self.task = Some(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(NOTICE_PERIOD).await;
+                for ready in backend.drain_notices() {
+                    eprintln!(
+                        "weaved: notice {} for workspace {:?} server {:?}",
+                        ready.kind,
+                        ready.data.get("workspace").and_then(|value| value.as_str()),
+                        ready.data.get("server").and_then(|value| value.as_str()),
+                    );
+                    let frame = WeavedToSigil::Notify(Notify {
+                        kind: ready.kind.to_string(),
+                        data: ready.data,
+                    });
+                    // A closed channel means the link is gone; there is nobody left
+                    // to tell, and the next link starts its own publisher.
+                    if out.send(frame).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }));
+    }
+}
+
+impl Drop for Notifier {
     fn drop(&mut self) {
         if let Some(handle) = self.task.take() {
             handle.abort();
@@ -756,6 +819,81 @@ mod tests {
             server: server.to_string(),
             idle_ms,
         }
+    }
+
+    /// A backend whose notice drain reports one ready notice, so the link's notice
+    /// publisher is observable without an MCP child or a language server.
+    struct ReadyNotices {
+        notices: std::sync::Mutex<Vec<crate::notices::Ready>>,
+    }
+
+    impl Backend for ReadyNotices {
+        fn execute(&self, request: &Request) -> Terminal {
+            assert_eq!(request.method, METHOD_NODE_PING, "only pings are sent");
+            Terminal::Ok(serde_json::json!({}))
+        }
+
+        fn drain_notices(&self) -> Vec<crate::notices::Ready> {
+            std::mem::take(&mut *self.notices.lock().expect("notices lock"))
+        }
+    }
+
+    /// A notice the backend is holding is published on the live link as one
+    /// `notify`, and it is not an answer: the link still answers the next request.
+    #[tokio::test]
+    async fn a_ready_notice_is_published_as_one_notify_frame() {
+        let (listener, address) = bind().await;
+        let node_id = node_id();
+        let backend: Arc<dyn Backend> = Arc::new(ReadyNotices {
+            notices: std::sync::Mutex::new(vec![crate::notices::Ready {
+                kind: sigil_protocol::NOTIFY_LSP_EXITED,
+                data: serde_json::json!({
+                    "workspace": "proj",
+                    "server": "rust-analyzer",
+                    "reason": "exited",
+                }),
+            }]),
+        });
+
+        let server = tokio::spawn(async move {
+            let mut socket = handshake(&listener, &node_id).await;
+            // The publisher ticks on its own clock; the paused clock advances it.
+            tokio::time::pause();
+            tokio::time::advance(NOTICE_PERIOD * 2).await;
+
+            let (text, frame) = next_text(&mut socket).await;
+            let WeavedToSigil::Notify(notify) = frame else {
+                panic!("a due notice must be a notify, got {frame:?}");
+            };
+            assert_eq!(notify.kind, sigil_protocol::NOTIFY_LSP_EXITED);
+            assert_eq!(notify.data["workspace"], "proj");
+            assert_eq!(notify.data["server"], "rust-analyzer");
+            assert_eq!(notify.data["reason"], "exited");
+            assert!(!text.contains("\"id\""), "a notice carries no request id");
+
+            send(
+                &mut socket,
+                SigilToWeaved::Request(request(
+                    "r1",
+                    METHOD_NODE_PING,
+                    serde_json::json!({}),
+                    5_000,
+                )),
+            )
+            .await;
+            let Response::Ok { id, .. } = response(next_frame(&mut socket).await) else {
+                panic!("the ping must still be answered");
+            };
+            assert_eq!(id, "r1");
+            close(&mut socket).await;
+        });
+
+        let end = drive_with(&config_for(address), backend).await;
+        assert!(
+            !end.reconnects(),
+            "a local close is not a transport failure"
+        );
+        server.await.expect("server task");
     }
 
     /// A reclaimed server is announced once, on the live link, as a `notify` — and

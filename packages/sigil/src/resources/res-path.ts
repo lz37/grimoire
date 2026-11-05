@@ -223,11 +223,12 @@ export function parseNodeDescriptionPath(path: string): NodeDescriptionRef | und
 }
 
 /**
- * Address one node's description the way the model writes it.
+ * Address one node's description the way a caller writes it.
  *
- * The inverse of {@link parseNodeDescriptionPath}, and the spelling node
- * metadata reports as `description_resource`, so the address in a list row is
- * exactly the one `read` accepts.
+ * The inverse of {@link parseNodeDescriptionPath}. Node metadata no longer
+ * carries this address: `node.describe` answers the full prose as fields, so a
+ * consumer constructs the path only when it deliberately wants the `res://`
+ * form.
  *
  * @param name - the node's registry name.
  * @returns the `res://node/<name>/description` spelling.

@@ -37,7 +37,7 @@ describe('fs source', () => {
 
   it('lists a directory', async () => {
     const { port } = makeRpc((_node, method) => {
-      if (method === 'fs.stat') return { kind: 'dir' }
+      if (method === 'fs.stat') return { kind: 'directory' }
       return {
         path: '.',
         entries: [

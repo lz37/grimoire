@@ -67,6 +67,9 @@ export function evaluateHello(hello: Hello, trusted: readonly TrustedKey[]): Hel
       // Notes are the node's own prose, stored verbatim and never interpreted
       // as routing or authorization input.
       description: hello.description,
+      // The operator's machine grouping, reported as-is; it groups rows and
+      // routes nothing.
+      machine: hello.machine,
       // The node tier's address, when the platform has a writable agent state.
       // Absence is a fact worth keeping absent: it means "no node tier here",
       // never "somewhere else".

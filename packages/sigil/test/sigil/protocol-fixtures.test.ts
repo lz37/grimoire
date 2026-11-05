@@ -128,9 +128,10 @@ const NODE_CASES: readonly NodeCase[] = [
         pubkey: PUBKEY,
         os: 'windows',
         arch: 'x86_64',
-        // The shared fixture predates the field, so the gate's default is what
-        // an older node's frame yields; the Rust decoder agrees via `serde`.
+        // The shared fixture carries no description, so the gate's default is
+        // what a node with no prose yields; the Rust decoder agrees via `serde`.
         description: '',
+        machine: 'desk-1',
         agents_root: 'C:\\Users\\dev\\.agents',
         shells: {
           pwsh: { available: true, path: 'C:\\Program Files\\PowerShell\\7\\pwsh.exe' },

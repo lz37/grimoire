@@ -17,8 +17,8 @@ export type ToolFailureCode = SigilFailureCode | 'result_too_large'
 /**
  * Raise one tool failure coded with the wire identifier for that condition.
  *
- * The registry reports a `HarnessError`'s code to the model and to routing
- * layers, which is why every tool failure — a bad argument, a wire error
+ * The registry routes on a `HarnessError`'s code but renders only its message, so
+ * the code is also written into the text the model reads; which is why every tool failure — a bad argument, a wire error
  * re-raised, a malformed answer — carries the wire code rather than a private
  * one. A filesystem failure that has a native `FsError` code is raised as an
  * `FsError` instead, which is also a `HarnessError`.
@@ -28,5 +28,7 @@ export type ToolFailureCode = SigilFailureCode | 'result_too_large'
  * @returns never; the failure is thrown.
  */
 export function fail(code: ToolFailureCode, message: string): never {
-  throw new HarnessError(message, code)
+  // The code is written into the text because that is the only half of a
+  // `HarnessError` dsh renders: routing sees `code`, the model sees the message.
+  throw new HarnessError(`${code}: ${message}`, code)
 }

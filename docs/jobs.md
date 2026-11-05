@@ -1,141 +1,158 @@
 # Background jobs
 
-`shell` runs in the foreground by default. Add `"run_in_background": true` to start the command as a job and return immediately; the node owns the process and its output from then on. The rest of the call is the same as a foreground one: the optional `shell` argument selects the family, and the node resolves it from its OS when you omit it (`res://docs/shell`).
+`shell` runs in the foreground by default. Add `"run_in_background": true` and the node starts the command as a job, owns the process from then on, and answers immediately:
 
 ```json
 {
-  "description": "Start the dev server",
+  "node": "dev",
+  "workspace": "proj",
+  "workdir": "src",
   "command": "pnpm dev",
-  "workdir": "res://fs/alpha/ws/web",
   "run_in_background": true
 }
 ```
 
 ```json
-{
-  "kind": "background",
-  "jobId": "dev:bash-0123456789abcdef",
-  "cwd": "/home/dev/proj",
-  "resolved_as": "bash"
-}
+{ "resolved_as": "bash", "job_id": "dev:bash-3f9a1c4e7b2d8056", "workdir": "/home/dev/proj/src" }
 ```
 
-`resolved_as` is the family the node actually used, reported the same way as in a foreground result. The job's `kind` carries that value from then on, so a job started without `shell` still tells you whether `bash` or `pwsh` is interpreting it.
+The public `job_id` has the form `<node>:<job>`: the left side routes the call and the right side is the id the node generated — the family it resolved, a dash, and 16 lowercase hex characters. Pass the whole value back verbatim. `job_output` and `job_kill` take no `node`, because the id already names one.
 
-A model-visible job id is `<node-alias>:<weaved-job-id>`, for example `dev:bash-0123456789abcdef`. The left side is the node's configured alias; the right side is the id the node generated, which starts with the family it resolved (`bash-` or `pwsh-`) followed by 16 lowercase hex digits. The node RPC only sees the raw right side; dsh adds the prefix when returning a job and strips it before every call. That is why the id survives a dsh restart: the alias resolves the node, and no in-process routing table is needed.
+A background job is not a resumable shell. It has no command timeout, no stdin, and no session; `job_kill` is how it ends early.
 
-Three tools manage that job. They take these public `job_id` values, not `res://` paths, and the single `shell` tool changed nothing about them: no shell family is passed to `job_output` or `job_kill`, because the family is already fixed on the job.
+## The three tools
 
-| Tool         | Arguments                                        | Returns               |
-| ------------ | ------------------------------------------------ | --------------------- |
-| `job_list`   | none                                             | an array of `JobInfo` |
-| `job_output` | `job_id`, optional `wait`, optional `timeout_ms` | `{ text, job }`       |
-| `job_kill`   | `job_id`, optional `reason`                      | `{ outcome, job }`    |
+| Tool         | Arguments                             | Returns                                  |
+| ------------ | ------------------------------------- | ---------------------------------------- |
+| `job_output` | `job_id`, `from_seq?`, `limit_bytes?` | The job's state plus a window of chunks. |
+| `job_list`   | `node?`, `workspace?`                 | That node's jobs, oldest first.          |
+| `job_kill`   | `job_id`                              | What the kill did, and the job after it. |
 
-`JobInfo` uses the host's camelCase fields:
+`job_list` needs a node, from the call or the anchor; without one it is `node_required`.
 
-```json
-{
-  "id": "dev:bash-0123456789abcdef",
-  "kind": "bash",
-  "label": "pnpm dev",
-  "status": "running",
-  "startedAt": 1761800000000
-}
-```
-
-`kind` is `bash` or `pwsh`, the family the node resolved when the job started — the same value the `shell` result reported as `resolved_as`. The node's raw job id begins with it too (see below). `label` is the command text exactly as you passed it; the node does not rewrite it, and it is not a unique key. `detail` may carry a progress note or the reason the job ended. Times are Unix epoch milliseconds; `finishedAt` is absent until the job ends.
-
-## Statuses
-
-| Status      | Meaning                                                                      |
-| ----------- | ---------------------------------------------------------------------------- |
-| `running`   | the process group is alive                                                   |
-| `stopping`  | termination was requested, or the leader exited and pipes are still draining |
-| `completed` | the process exited 0                                                         |
-| `failed`    | non-zero exit, spawn failure, or another runtime failure                     |
-| `killed`    | `job_kill` terminated it                                                     |
-
-A kill request first moves a `running` job to `stopping`; the final snapshot becomes `killed` after the process group is reclaimed. The `job` returned by `job_kill` may still be `stopping`; `killed` appears on a later `job_output` or `job_list`. A killed job's `detail` reads `killed: <reason>` when a reason was supplied, otherwise `killed by request`; a natural non-zero exit gives `failed` with `exit code N` or the ending signal.
-
-## Reading output
+## job_output
 
 ```json
-{ "job_id": "dev:bash-0123456789abcdef", "wait": true, "timeout_ms": 120000 }
+{ "job_id": "dev:bash-3f9a1c4e7b2d8056" }
 ```
 
 ```json
 {
-  "text": "VITE ready in 412 ms\n",
-  "job": { "id": "dev:bash-0123456789abcdef", "status": "running", "...": "..." }
-}
-```
-
-- Each Agent has its own cursor per job. `job_output` returns only output after that cursor and advances it on success; you do not pass a sequence number.
-- stdout and stderr share one ordered sequence, so the node reads them in arrival order. The rendered `text` writes stdout in that order, then appends one `[stderr]` section when stderr produced anything; it is not a byte-for-byte concatenation of interleaved pipes.
-- When earlier unread output was evicted, the rendered text ends with `[some output was dropped by the node before this read]`.
-- `wait` defaults to `false`: return what is available now. With `wait: true`, the call waits up to `timeout_ms` (default 30000) for the job to reach a terminal status, then returns everything retained after the cursor. A larger budget is capped at 600000. If the job is still running at the timeout, it returns the current output with a `running` job. A wait timeout does not kill the job and is not an error; call again to keep waiting.
-- The rendered answer appends a `[status: ...]` line after the output; use it, not the presence of text, to tell a finished job from a quiet one. With no delta it renders `(no new output)` before that status line.
-- An empty `text` with a `running` job means the job produced no retained output before the answer, not that the process is idle or finished.
-- Output is cached per job, up to 1 MiB. When the cache is full the node drops the oldest chunks. If unread output was dropped, the next `text` starts at the oldest retained chunk and the skipped output is not recoverable; keep polling long-running jobs.
-
-## Listing and stopping
-
-```json
-{}
-```
-
-`job_list` asks every currently online node, prefixes each returned id with that node's alias, and returns the combined array sorted by start time and then by public id. Offline nodes are skipped. If any online node fails, the entire list fails instead of hiding that node's jobs.
-
-```json
-[
-  {
-    "id": "dev:bash-0123456789abcdef",
+  "job": {
+    "id": "dev:bash-3f9a1c4e7b2d8056",
     "kind": "bash",
     "label": "pnpm dev",
     "status": "running",
-    "startedAt": 1761800000000
-  }
-]
+    "started_at": 1762300000000
+  },
+  "chunks": [
+    { "seq": 0, "channel": "stdout", "text": "ready\n" },
+    { "seq": 1, "channel": "stderr", "text": "warn: …\n" }
+  ],
+  "next_seq": 2,
+  "lossy": false
+}
+```
+
+- Output is numbered by **one sequence over both pipes**, in the order the node read it, so `stdout` and `stderr` interleave as they happened. `channel` is `stdout` or `stderr`.
+- `from_seq` is the cursor: absent means `0`, and the value to pass next time is the previous answer's `next_seq`. You never compute a sequence yourself.
+- `limit_bytes` bounds the text this call returns, between 16384 and 262144 bytes; omitted means 65536. A value outside that range is a broken frame.
+- `lossy` says this answer is missing something: the job dropped older chunks to stay bounded, the cursor was behind what is still retained, or bytes were not decodable as UTF-8. A lossy answer can still have `chunks`; it never silently pretends to be complete.
+- A cursor past everything the job produced is a broken frame carrying `from_seq` and `next_seq` in `error.data`.
+
+## job_list
+
+```json
+{ "node": "dev" }
 ```
 
 ```json
-{ "job_id": "dev:bash-0123456789abcdef", "reason": "dev server no longer needed" }
+{
+  "jobs": [
+    {
+      "id": "dev:bash-0000000000000001",
+      "kind": "bash",
+      "label": "pnpm dev",
+      "status": "running",
+      "started_at": 1762300000000
+    },
+    {
+      "id": "dev:pwsh-0000000000000002",
+      "kind": "pwsh",
+      "label": "dotnet watch",
+      "status": "failed",
+      "detail": "exit code 1",
+      "started_at": 1762290000000,
+      "finished_at": 1762290600000
+    }
+  ]
+}
+```
+
+Jobs are listed oldest admission first. `kind` is the shell family the node resolved, the same value the `shell` acknowledgement reported as `resolved_as`. `label` is the command text as given; it is not a unique key. `detail` is human-readable text about how a job ended, never machine-parsed. Times are Unix epoch milliseconds, and `finished_at` is absent until the job settles.
+
+## job_kill
+
+```json
+{ "job_id": "dev:bash-3f9a1c4e7b2d8056" }
 ```
 
 ```json
 {
   "outcome": "cancellation-requested",
-  "job": { "id": "dev:bash-0123456789abcdef", "status": "stopping", "...": "..." }
+  "job": {
+    "id": "dev:bash-3f9a1c4e7b2d8056",
+    "kind": "bash",
+    "label": "pnpm dev",
+    "status": "stopping",
+    "started_at": 1762300000000
+  }
 }
 ```
 
-`outcome` is `cancellation-requested` for a running or already-stopping job, and `already-finished` for a terminal one. Repeating a kill on a stopping job is safe: it stays `cancellation-requested`.
+- `outcome` is `cancellation-requested` for a running or already-stopping job, and `already-finished` for a terminal one.
+- A kill first moves a running job to `stopping`; the terminal snapshot becomes `killed` once the process group is reclaimed. The `job` in the answer may still say `stopping`; `killed` appears on a later `job_output` or `job_list`.
+- Repeating a kill on a stopping job is safe and stays `cancellation-requested`.
+- A job's `detail` reads `killed: <reason>` when a reason was supplied, otherwise `killed by request`. A natural non-zero exit gives `failed` with `exit code N` or the ending signal.
+
+## Statuses
+
+| Status      | Meaning                                                                |
+| ----------- | ---------------------------------------------------------------------- |
+| `running`   | The process group is alive and producing output.                       |
+| `stopping`  | A kill was requested; the group is being stopped or its pipes drained. |
+| `completed` | The command exited with status 0 on its own.                           |
+| `killed`    | The command ended because it was killed.                               |
+| `failed`    | It exited non-zero, ended on a signal, or could not be spawned.        |
 
 ## Lifetime and sharing
 
-- Jobs live in the node agent's process. A dropped dsh connection does not stop them.
-- A dsh process restart does not stop them either, and the public id carries the node alias, so `dev:bash-...` still resolves after restart without any in-memory routing table.
-- The node agent restart loses every job. An old id then fails with `gone` (`job_unknown`); there is no cross-restart recovery.
-- If the alias is now bound to a different node identity (identity replacement), the public id resolves to the new node, which does not hold the old raw id; it fails as `gone`.
-- A direct `job_output` or `job_kill` for a node that is currently offline fails with `node_offline`. An alias that is no longer registered fails with `node_unknown`.
-- Jobs are scoped to the node, not to an Agent. Any Agent connected to the same node can list, read, or kill any job. Use labels and ids to avoid stepping on another Agent's work.
-- The node retains at most 64 jobs. Creating one when full evicts the oldest terminal job. If every retained job is `running` or `stopping`, the start fails with `overloaded` (`job_capacity`).
-- There are no completion notifications. A finished job is not appended to your context and does not interrupt the turn; poll `job_output` or `job_list` when you need it.
-- `job_kill` and a graceful node shutdown terminate the process group. On Windows, full subtree reclamation still depends on the host's Job Object support.
+- Jobs live in the node's weaved process. A dropped dsh connection or a dsh restart does not stop them; the ids resolve to the node again.
+- A weaved restart erases every job. An old id answers `gone` with `data.reason: "job_unknown"`.
+- Jobs are shared by all Agents on a node, not scoped to the Agent that started one. Output is what the job produced, and cursors are per call, so two readers do not consume each other's position.
+- There is no completion notification and no follow-up event. Poll `job_output` (advancing `from_seq`) or `job_list`.
+
+## Budgets
+
+- A node retains at most 64 jobs. Starting one more is `overloaded` with `data.reason: "job_capacity"` and `data.max_jobs`.
+- Each job keeps 1 MiB of output; older chunks are dropped and reported through `lossy`.
+- One `job_output` answer carries at most 256 KiB of text, in chunks of at most 16 KiB.
+- A `job_output` call has its own transport deadline; a slow job is not a slow call.
 
 ## Common errors
 
-| Code                                                      | Meaning                                                                                                                                   |
-| --------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `gone`                                                    | the node no longer holds that raw id (`job_unknown`), including after its restart or an alias identity replacement                        |
-| `overloaded`                                              | 64 retained jobs are all running or stopping (`job_capacity`), or a snapshot exceeds the 2 MiB + 64 KiB wire limit (`response_too_large`) |
-| `bad_frame`                                               | unusable `timeout_ms`, a cursor ahead of retained output, or a job id without `<alias>:`/raw parts                                        |
-| `node_unknown` / `node_offline` / `timeout` / `cancelled` | see `res://docs/nodes`                                                                                                                    |
+| Code                            | Meaning                                                                       |
+| ------------------------------- | ----------------------------------------------------------------------------- |
+| `node_unknown` / `node_offline` | The node in the id, or named by `job_list`, is not reachable.                 |
+| `node_required`                 | `job_list` named no node and the anchor has none.                             |
+| `gone`                          | The node no longer holds that job, including after a weaved restart.          |
+| `overloaded`                    | The node already retains the maximum number of jobs.                          |
+| `bad_frame`                     | The cursor is past the job's next sequence, or `limit_bytes` is out of range. |
+| `timeout` / `cancelled`         | The call's deadline elapsed, or it was cancelled.                             |
 
-## Rules that bite
+## Limits
 
-- Use background jobs for servers and long builds. A foreground call is still bounded by `timeout_ms` and by its request deadline.
-- `timeout_ms` has no effect on a background call: it is not sent to the node. Stop the job with `job_kill` instead.
-- Do not start a detached process with `nohup` or shell redirection just to avoid jobs: the job tools are the supported handle, and the node reclaims the process group on kill.
-- Cancelling the `shell.start` call only cancels spawning. It does not kill the job that was already registered.
+- No stdin: a job is a command line, not an interactive shell.
+- No command timeout: `timeout` on `shell` applies only to foreground calls; use `job_kill`.
+- No completion event: the model learns a job ended by reading its state.
+- Job ids are opaque. Do not construct or parse one beyond passing it back.

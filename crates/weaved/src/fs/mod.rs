@@ -1,5 +1,5 @@
-//! Target-native filesystem operations behind `fs.stat`, `fs.read`, `fs.write`,
-//! `fs.edit` and `fs.delete`.
+//! Target-native filesystem operations behind `fs.stat`, `fs.list`, `fs.read`,
+//! `fs.write`, `fs.edit` and `fs.delete`.
 //!
 //! Three rules shape this module:
 //!
@@ -22,6 +22,9 @@
 //! names, and a tree is enumerated and refused as a whole before the first
 //! unlink.
 //!
+//! [`list`] answers one directory level at a time: the immediate entries, sorted
+//! by name, with the entry's own kind and never a followed link.
+//!
 //! [`image`] is the one byte stream: it applies the same path rules, refuses a
 //! file over its own size bound, and streams the bytes as base64 frames whose
 //! count and version describe exactly what was sent.
@@ -32,6 +35,7 @@
 
 pub mod delete;
 pub mod image;
+pub mod list;
 pub mod mutate;
 pub mod path;
 pub mod read;

@@ -75,8 +75,11 @@ describe('reading an idle-stop payload', () => {
     expect(text).toContain('"docs"')
     expect(text).toContain('"proj"')
     expect(text).toContain('900000 ms')
-    expect(text).toContain('`mcp.start`')
-    expect(text).toContain('res://ws/alpha/proj')
+    expect(text).toContain('`mcp` tool with `{action: "start"')
+    expect(text).toContain('node: "alpha"')
+    expect(text).toContain('workspace: "proj"')
+    expect(text).toContain('server: "docs"')
+    expect(text).toContain('`workspace` tool using `{node: "alpha", name: "proj"}`')
   })
 })
 

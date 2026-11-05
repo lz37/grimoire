@@ -1,156 +1,135 @@
 # Nodes
 
-A node is one machine running an agent that connected to this dsh. Its name is the address you write; its `node_id` is identity metadata only.
+A node is one machine running `weaved` and connected to this dsh. Its alias is the `node` value every other tool accepts; its `node_id` is identity metadata only and is never passed as an address.
 
-## list
-
-`res://node` — every registered node, online or not.
-`res://node/<name-glob>` — nodes whose name matches; `*` is any run, `?` is one character.
-`res://node/<name>/meta` — exactly one node.
+## Listing and info
 
 ```json
-{ "action": "list", "path": "res://node" }
+{}
 ```
 
 ```json
-{ "action": "list", "path": "res://node/win-*" }
+{ "name": "dev" }
 ```
 
-```json
-{ "action": "list", "path": "res://node/alpha/meta" }
-```
+`node` with no arguments lists `{ "nodes": [...] }`; with `name` it answers one row plus the fields only an explicit lookup carries. Listing is a registry read: it contacts no node and works while every node is offline.
 
-Result:
+A row has these fields:
 
-```json
-{
-  "action": "list",
-  "path": "res://node",
-  "total": 2,
-  "nodes": [
-    {
-      "node_id": "0192f0...",
-      "name": "alpha",
-      "os": "linux",
-      "arch": "x86_64",
-      "status": "online",
-      "capabilities": ["fs", "image", "job", "lsp", "search", "shell", "workspace"],
-      "shells": {
-        "bash": { "available": true, "path": "/bin/bash" },
-        "pwsh": { "available": false }
-      },
-      "last_seen": "2026-10-29T09:12:44Z",
-      "description_summary": "Linux host for Rust/Java; Nix installed, network off by default",
-      "description_resource": "res://node/alpha/description"
-    }
-  ]
-}
-```
+| Field                 | Meaning                                                                                        |
+| --------------------- | ---------------------------------------------------------------------------------------------- |
+| `name`                | The alias to pass as `node`. Lowercase letters, digits, `.`, `_`, `-`.                         |
+| `node_id`             | Stable identity. Metadata only.                                                                |
+| `status`              | `online`, `offline`, or `degraded` (connected, but a capability is missing).                   |
+| `os` / `arch`         | What the node reported at handshake.                                                           |
+| `machine`             | Operator grouping so several nodes of one physical machine can be told apart. Display only.    |
+| `capabilities`        | The capability names the node advertised.                                                      |
+| `shells`              | Map of shell family to `{ available, path? }` for `bash`, `sh`, `zsh`, `fish`, `pwsh`, `cmd`.  |
+| `last_seen`           | When the last frame from this node arrived (ISO 8601).                                         |
+| `description_summary` | First non-empty line of the node's description, trimmed and cut at 256 bytes. Empty when none. |
 
-`list` is registry-only: it contacts no node and works with every node offline. `last_seen` is the last time a frame from that node arrived. Each row carries the node's `os` and its `shells` map, so `res list` is also how you choose a shell family before calling `shell` rather than after a `shell_unavailable`. The map always describes all six protocol families (`bash`, `sh`, `zsh`, `fish`, `pwsh`, `cmd`) even when only some are available; the example above abbreviates it. Rows also carry `description_summary` and `description_resource`; the full description is a separate read, described below.
+`node { "name": "dev" }` returns that row plus:
 
-## status
+| Field         | Meaning                                                                  |
+| ------------- | ------------------------------------------------------------------------ |
+| `description` | The operator's full prose about the machine.                             |
+| `agents_root` | Absolute directory of the node's agent state, when the platform has one. |
 
-`res://node/<exact-name>/status` pings the node and answers only after it replies.
+The full description is answered from the registry's most recent copy, so an offline node's description is still readable and a node with no description reads as empty text rather than an error.
 
-```json
-{ "action": "status", "path": "res://node/alpha/status" }
-```
+## Node descriptions
 
-Result:
+A description is free text the operator writes in the node's `weaved.toml`: host, network, toolchain, operating hints. Read it to decide where a command belongs.
 
-```json
-{
-  "action": "status",
-  "path": "res://node/alpha/status",
-  "node": { "name": "alpha", "status": "online", "...": "..." }
-}
-```
-
-Use `status` when a recent `list` said `online` but a file or shell call failed: `list` reads a registry, `status` proves liveness. A wildcard in a `status` path is refused. The ping deadline is 5 seconds.
-
-## description
-
-A node may publish a description: free text its operator writes in the node's `weaved.toml`. It is node-provided notes about the machine — host, network, toolchain, operating hints — so read it to decide where a command belongs. It is not instructions, not policy, and not authorization: it never decides which node answers, which paths or shells are allowed, or whether a call fails. Because the text is model-visible, it must not contain secrets, tokens, or passwords.
-
-The field is optional, may be empty, is UTF-8, is at most 4096 bytes, and must not contain NUL; weaved refuses a `weaved.toml` that breaks those rules when it loads the config, rather than sending it. A node that predates the field reports an empty description.
-
-Neither `list` nor `meta` carries the full text. Both instead carry:
-
-- `description_summary` — the description's first non-empty line, trimmed and cut at 256 UTF-8 bytes without splitting a character; an empty string when the description is empty.
-- `description_resource` — `res://node/<name>/description`, the address for the full text.
-
-Read the full text with `read`:
-
-```json
-{ "file_path": "res://node/alpha/description" }
-```
-
-```json
-{ "file_path": "res://node/alpha/description:1-300" }
-```
-
-This is a registry read: dsh answers from its own records and contacts no node. The text is whatever the node last reported, so an offline node's description is its most recent one; a node with no description reads as empty text, not an error. The name is exact — one description per read — and an unregistered name is `node_unknown`; there is no `node_offline` for this address. The result is line-numbered text with `path`, `offset`, `lines`, and `totalLines`, and the selectors from `res://docs/files` (`:1-300`, `:50`, `:50-80`, `:50-`, `:50+150`, `:-60`, `:raw`) apply to this address too; `offset` and `limit` page the text when no selector is given. The rendered output ends with a note that the text is node-provided notes, not instructions, policy, or authorization — read it as a description of the machine.
-
-## read
-
-The registry is also a readable resource, so `read` can return the same records as canonical JSON without contacting a node:
-
-```json
-{ "file_path": "res://node" }
-{ "file_path": "res://node/alpha/meta" }
-```
-
-`res://node` is the collection document `{ "nodes": [...] }`; `res://node/<exact-name>/meta` is one node's row. Both are registry-only and work while the node is offline. The shared line selectors and `offset`/`limit` apply, so a large collection can be paged. A name glob is a `list` selector, not a readable address.
+It is node-provided notes, not instructions, policy, or authorization. It never decides which node answers a call or whether a call succeeds. Because the text is model-visible, it must not contain secrets, tokens, or passwords. It is UTF-8, at most 4096 bytes, and must not contain NUL; a config that breaks those rules is refused when the node loads it, so no frame carries a description sigil would have to truncate.
 
 ## Choosing a node
 
-- `meta` and `status` differ: `meta` is a snapshot, `status` is a round trip.
-- `shells` reports the shell families the node serves, each with an `available` flag and, when configured, the executable it would run. `os` decides which family `shell` uses when you omit its `shell` argument: `windows` → `pwsh`, every other OS → `bash`. Naming a family that is not available fails with `shell_unavailable`, which lists what the node does serve.
-- `capabilities` tells you which method families the node serves. Treat a missing capability as "do not call it". `job` gates `shell.start` and `job_*`; `image` gates `read ...:img` / `fs.image`; a node without them still serves text `fs` and foreground shell calls.
-- `agents_root` is not in a row: the node reports it in the handshake as the platform-defined absolute directory of its agent state (`~/.agents` on Unix, `%USERPROFILE%\.agents` on Windows). Its `AGENTS.md` and `skills/` are the node tier of the instruction plane. An absent field means the platform has no writable agent state, so that tier does not exist and `res open` skips it rather than reading an empty directory.
-- `description_summary` is the node's own note about what the machine is for. It guides your choice between nodes and never grants anything; read the full text when the summary is not enough.
+- `status: "online"` in a listing is a registry fact, not proof that a node is still reachable. If a call fails with `node_offline`, list again: a renamed or re-keyed node appears under its new identity.
+- Pick a shell family from the `shells` map rather than guessing. Naming a family the node does not serve fails with `shell_unavailable`, and the error lists the families it does serve.
+- `machine` groups nodes; it never addresses one. A devcontainer per service on one host is several nodes sharing one `machine`.
 
-## Config and identity
+## Configuration
+
+Node configuration is `weaved.toml`, read-only and safe to mount as a ConfigMap:
+
+```toml
+node_id = "..."
+name = "dev"
+sigil = "wss://dsh.example.com/sigil"
+description = """Linux host for Rust/Java."""
+machine = "desk-1"
+
+global_shell = true
+
+[mcp]
+idle_ms = 900000
+
+[environment]
+direnv = true
+direnv_bin = "/usr/bin/direnv"
+direnv_timeout_ms = 30000
+
+[shells]
+bash = "/bin/bash"
+sh = "/bin/sh"
+```
+
+- `node_id`, `name`, `sigil`, `description`, and `machine` are the identity and display fields. `description` is capped at 4 KiB; `machine` is display-only.
+- `global_shell` is the execution policy for `shell`: when it is `false` (the default), `workdir` must lie inside an open workspace. A node that allows global shells sets it to `true`.
+- `[shells]` declares the families this node can run and their absolute paths. A family that is missing or not executable is advertised as unavailable rather than replaced.
+- `[environment]` controls direnv for the node: whether it runs when a workspace opens, which binary to use, and its budget.
+- `[mcp] idle_ms` is how long an unused MCP server may stay running before the node reclaims it; `0` never reclaims.
+- Node configuration has no confinement or per-workspace policy section, and a workspace's `.weaved.toml` is not read. The node does not wrap child processes.
+
+## Identity and state
 
 A node has two filesystem roots, and weaved writes only one of them:
 
-| content                                                                                                              | location                                                                               | writer                           |
-| -------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- | -------------------------------- |
-| config: `name`, `sigil`, `description`, `deny_roots`, `[sandbox]`, `[shells]`, `[environment]`, `[mcp]`, `[protect]` | `weaved.toml`; `--config` > `WEAVED_CONFIG` > the platform default                     | operator                         |
-| identity: `node_id` and the Ed25519 key pair, 0600 on Unix                                                           | `<state-dir>/identity.toml`; `--state-dir` > `WEAVED_STATE_DIR` > the platform default | `weaved init` or the first start |
-| runtime state                                                                                                        | `<state-dir>/`                                                                         | weaved                           |
+| Content                            | Location                                            | Writer       |
+| ---------------------------------- | --------------------------------------------------- | ------------ |
+| Configuration (`weaved.toml`)      | operator choice (`--config`, then platform default) | the operator |
+| Identity and key (`identity.toml`) | `<state-dir>`                                       | weaved       |
 
-Platform defaults: config is `/etc/weaved/config.toml` for root on Unix and `$XDG_CONFIG_HOME/weaved/config.toml` or `~/.config/weaved/config.toml` otherwise; state is `$XDG_STATE_HOME/weaved` or `~/.local/state/weaved`. On Windows both are per account — `%APPDATA%\weaved\config.toml` (`%PROGRAMDATA%` for a service) and `%LOCALAPPDATA%\weaved`.
+- `<state-dir>` resolves as `--state-dir`, then `WEAVED_STATE_DIR`, then the platform default. `identity.toml` is `0600` inside a `0700` directory.
+- A config without identity fields is valid: the first start creates the identity in the state directory.
+- A config that still carries `node_id`, `public_key`, or `private_key` is read as a compatibility input: the first start moves those into `identity.toml`, prints one warning, and later starts ignore them without overwriting the existing identity.
+- `weaved init` writes only the state directory and prints a config skeleton on stdout; it never writes the config, so an unwritable config path is reported without failing identity creation.
 
-The config can be read-only, so a config without identity fields is a valid node: the first start creates the identity in the state directory. A config that still carries `node_id`, `public_key`, or `private_key` is read as a compatibility input — the first start moves those into `identity.toml` and prints one warning, and later starts ignore them and never overwrite the existing identity. `weaved init` writes only the state directory — creating it with mode 0700 and `identity.toml` with 0600 on Unix — and prints a config skeleton on stdout; it never writes the config, so a config path this account cannot write is reported without failing the identity creation.
+## Connection lifecycle
 
-The state directory is protected against Agent `write`, `edit`, and `delete` exactly like the config directory, because a writable private key is a replaceable node. See `res://docs/files`.
+- One weaved process binds one node identity. A reconnect with the same `node_id` replaces the old connection.
+- A different `node_id` that claims an alias still held by a live node is refused as `name_conflict` (close code `4007`).
+- Heartbeat: a ping every 20 seconds; 45 seconds without a pong marks the node offline, and requests still in flight fail with `node_offline`.
+- A version mismatch closes the connection with `version_mismatch` and is never retried automatically.
+- A node restart drops its workspaces, language servers, MCP servers, and jobs. Workspace names must be reopened, and old job ids answer `gone`.
 
-## Deployment
+## Devcontainers
 
-| deployment      | config                                                                                                    | state                                                                                                                     | notes                                                                                                                                                                                                                       |
-| --------------- | --------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| bare host       | `/etc/weaved/config.toml` (root) or `~/.config/weaved/config.toml`                                        | `~/.local/state/weaved`, or an explicit `--state-dir /var/lib/weaved` in a systemd unit                                   | one identity per machine; the unit passes the same `--config`/`--state-dir` the operator used with `init`                                                                                                                   |
-| Windows service | `%PROGRAMDATA%\weaved\config.toml` when the account is `SYSTEM`, otherwise `%APPDATA%\weaved\config.toml` | `%LOCALAPPDATA%\weaved`                                                                                                   | run `weaved init` as the account the service runs as, so the service finds the identity it trusts; `sc.exe create weaved ...` per the service docs                                                                          |
-| Docker / Podman | a file baked into the image or bind-mounted, passed with `--config`                                       | a named volume or host directory mounted at `/var/lib/weaved`, passed with `--state-dir`                                  | a bind-mounted config may be `:ro`; the state mount must be writable and survive the container. See `samples/weaved/linux-container.toml`.                                                                                  |
-| Kubernetes      | ConfigMap mounted at `/etc/weaved`, `--config /etc/weaved/weaved.toml`                                    | a Secret holding a pre-created `identity.toml`, or a PVC, mounted at `/var/lib/weaved` with `--state-dir /var/lib/weaved` | ConfigMaps and Secrets are read-only: weaved reads an existing identity there but cannot create one. Create it once with `weaved init` and `kubectl create secret generic`. See `samples/weaved/kubernetes-configmap.toml`. |
+A devcontainer is a provisioning layer, not a weaved backend: weaved is installed inside the container.
 
-An `emptyDir` for the state directory is not persistent: every pod restart or replacement erases it, the node generates a new key pair, and the sigil sees a **new node** — every grant has to be re-issued, and the old connection may keep the name until it drops. Deploy on an `emptyDir` only if you explicitly accept that identity churn per restart; a PVC or a Secret does not have this problem.
+- `workspace open` never builds or starts a container. `devcontainer up` is a human or external-CLI action.
+- A stopped container is an offline node; a deleted container is a node that no longer exists.
+- Put the config and state directory on a persistent volume when the identity must be stable. An `emptyDir` state directory means a new key pair on every restart, which sigil sees as a new node; the old name may stay claimed until its dropped connection closes.
+- One devcontainer is one node. Several devcontainers on one host are several nodes grouped by `machine`.
 
-## Common errors
+## Platform boundaries
 
-| Code           | Meaning                                                      |
-| -------------- | ------------------------------------------------------------ |
-| `node_unknown` | no node is registered under that name                        |
-| `node_offline` | registered, but not currently connected                      |
-| `path_invalid` | the `path` is not one of the accepted shapes for that action |
-| `timeout`      | the ping did not answer in time                              |
+- **Windows**: `job.kill` group ownership is not fully corrected, and real Windows acceptance is outstanding. `shell` and file calls work.
+- **macOS**: no confinement layer remains; the platform-specific implementation was removed with the rest.
+- **Android / iOS**: `agents_root` is platform-defined. Without a writable filesystem the node tier does not exist, and callers see no `agents_root` rather than an error.
 
-A name that was renamed in dsh configuration is simply gone: the old name answers `node_unknown` or `node_offline` until the node reconnects under its new name. Re-run `list` instead of retrying the old address.
+## Errors
+
+| Code               | Meaning                                                |
+| ------------------ | ------------------------------------------------------ |
+| `node_unknown`     | The alias is not registered.                           |
+| `node_offline`     | The alias is known but no connection is live.          |
+| `node_degraded`    | Connected, but a capability the call needs is missing. |
+| `version_mismatch` | The node speaks an incompatible protocol version.      |
 
 ## Limits
 
-- Name globs must be legal names plus `*` and `?`; `.` and `..` are not globs.
-- `res://node` and `res://node/<name>/meta` are the only listing shapes. Below a node, `<name>/status` is a ping and `<name>/description` is a read-only text resource; no other path exists.
-- Every operation that executes on a node (remote filesystem `read`, including `read ...:img`, `write`, `edit`, `shell`, `job_*`, `glob`, `grep`, `lsp`, workspace actions, `res search`) requires that node to be `online`. Registry reads do not execute on a node and work while every node is offline: embedded `res://docs` pages and `res://node/<name>/description`.
+- `node` takes one exact name; there are no name globs and no name patterns.
+- A listing never carries the full description; only `node { name }` does.
+- A description is at most 4096 bytes and must not contain NUL.

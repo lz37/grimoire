@@ -1,7 +1,7 @@
 /**
  * Delivery state of the context push.
  *
- * The push appends rules and a skill index to one `res open` result. Repeating
+ * The push appends rules and a skill index to one `workspace open` result. Repeating
  * that on every later `open` of the same workspace would spend the conversation's
  * attention on text it already has, so delivery is remembered — but only as long
  * as the message it remembers delivering.
@@ -43,7 +43,7 @@ interface Delivered {
 }
 
 /**
- * The push as the `res` tool uses it.
+ * The push as the `workspace` tool uses it.
  *
  * `deliver` answers the block to append to the `open` result, or undefined when
  * this agent already has exactly this content. It never throws for a node or
@@ -78,7 +78,7 @@ function deliveryKey(agentId: string, nodeId: string, workspace: string): string
   return JSON.stringify([agentId, nodeId, workspace])
 }
 
-/** Per-process delivery state for `res open` context pushes. */
+/** Per-process delivery state for `workspace open` context pushes. */
 export class ContextPush implements PushDelivery {
   readonly #delivered = new Map<string, Delivered>()
 

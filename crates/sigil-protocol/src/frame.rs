@@ -41,6 +41,24 @@ pub const FRAME_TYPE_NOTIFY: &str = "notify";
 /// and `idle_ms`.
 pub const NOTIFY_MCP_IDLE_STOPPED: &str = "mcp_idle_stopped";
 
+/// `kind` of the notice a node sends when one language server's session ended.
+/// `data` carries `workspace`, `server` and an optional `reason`.
+///
+/// A workspace close or reload ends its servers deliberately and reports the same
+/// notice: the fact a caller acts on — this server is no longer answering — is the
+/// same either way. A crash loop is one notice per coalescing window, not one per
+/// restart.
+pub const NOTIFY_LSP_EXITED: &str = "lsp_exited";
+
+/// `kind` of the notice a node sends when an MCP server invalidated one of its
+/// catalogs. `data` carries `workspace`, `server`, and the booleans `tools` and
+/// `resources`, which say *which* catalogs the upstream said changed.
+///
+/// The payload carries no catalog contents: a caller that needs them asks
+/// `mcp.list` or `mcp.resources`, which is the same call it would make after
+/// noticing a change in any case.
+pub const NOTIFY_MCP_CATALOG_CHANGED: &str = "mcp_catalog_changed";
+
 /// `error.data.reason` returned for an unsupported method.
 pub const REASON_METHOD_UNKNOWN: &str = "method_unknown";
 
@@ -69,6 +87,12 @@ pub struct Hello {
     /// none; `default` keeps a node built before the field existed readable.
     #[serde(default)]
     pub description: String,
+    /// Human-facing machine grouping. Several nodes may report the same value
+    /// when one physical machine runs several environments (a container, a WSL
+    /// distribution, a VM). It never routes anything; it only lets a listing
+    /// group nodes. Empty when the operator declares none.
+    #[serde(default)]
+    pub machine: String,
     /// Absolute path of this platform's agent state root: the directory whose
     /// `AGENTS.md` and `skills/` are the node tier of the instruction plane.
     ///
@@ -359,6 +383,7 @@ mod tests {
             node_id: "8f14e45f-6a1b-4d3c-9e2f-0a1b2c3d4e5f".to_string(),
             name: "win-box".to_string(),
             description: "Windows build box".to_string(),
+            machine: "desk-1".to_string(),
             agents_root: Some("C:\\Users\\dev\\.agents".to_string()),
             pubkey: public_key(),
             os: "windows".to_string(),
@@ -451,6 +476,26 @@ mod tests {
         let value = serde_json::to_value(SigilToWeaved::Request(labelled)).expect("serialises");
         assert_eq!(value["agent"], "agent-7f3");
         assert_eq!(value["session"], "sess-2a1");
+    }
+
+    /// Every notice kind is one exact spelling, and no two share it: a consumer
+    /// ignores a kind it does not know, so a typo would be a silent no-op.
+    #[test]
+    fn notice_kinds_are_distinct_and_spelled_as_documented() {
+        let kinds = [
+            NOTIFY_MCP_IDLE_STOPPED,
+            NOTIFY_LSP_EXITED,
+            NOTIFY_MCP_CATALOG_CHANGED,
+        ];
+        assert_eq!(
+            kinds,
+            ["mcp_idle_stopped", "lsp_exited", "mcp_catalog_changed"]
+        );
+        let mut sorted = kinds.to_vec();
+        sorted.sort_unstable();
+        let mut unique = sorted.clone();
+        unique.dedup();
+        assert_eq!(unique, sorted, "two notice kinds share a spelling");
     }
 
     #[test]

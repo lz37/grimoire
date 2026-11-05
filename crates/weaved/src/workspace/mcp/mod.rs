@@ -65,8 +65,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use sigil_protocol::{
-    ErrorCode, McpCallParams, McpLifecycleResult, McpListResult, McpServersParams, McpToolParams,
-    ProtocolError,
+    ErrorCode, McpCallParams, McpLifecycleResult, McpListResult, McpResourceParams,
+    McpResourcesParams, McpResourcesResult, McpServersParams, McpToolParams, ProtocolError,
 };
 
 use crate::exec::{StreamTask, Terminal, cancelled, deadline_error, decode, encode};
@@ -103,6 +103,12 @@ pub const REASON_MCP_STOP_INCOMPLETE: &str = "mcp_stop_incomplete";
 
 /// `data.reason` for a `tools/list` that failed.
 pub const REASON_MCP_LIST_FAILED: &str = "mcp_list_failed";
+
+/// `data.reason` for a `resources/list` or `resources/templates/list` that failed.
+pub const REASON_MCP_RESOURCES_FAILED: &str = "mcp_resources_failed";
+
+/// `data.reason` for a `resources/read` that the upstream rejected.
+pub const REASON_MCP_RESOURCE_FAILED: &str = "mcp_resource_failed";
 
 /// `data.reason` for a `tools/call` that the upstream rejected.
 pub const REASON_MCP_CALL_FAILED: &str = "mcp_call_failed";
@@ -233,6 +239,42 @@ pub fn describe(
     }))
 }
 
+/// Answer one `mcp.resources`.
+///
+/// One page per selected server, plus that server's templates on the first page.
+/// A server that is stopped, or that never declared the `resources` capability, is
+/// reported in its own entry: the other servers still answer.
+pub fn resources(
+    task: StreamTask,
+    registry: Arc<Registry>,
+    runtime: Arc<McpRuntime>,
+) -> BoxFuture<'static, Terminal> {
+    Box::pin(answer(task, move |params: McpResourcesParams| async move {
+        let workspace = registry.mcp(&params.workspace)?;
+        let selected = select(&workspace, params.servers.as_deref())?;
+        let servers = runtime
+            .resources(&workspace, &selected, params.cursor)
+            .await?;
+        Ok(McpResourcesResult {
+            workspace: params.workspace,
+            servers,
+        })
+    }))
+}
+
+/// Answer one `mcp.resource`: one URI of one server.
+pub fn resource(
+    task: StreamTask,
+    registry: Arc<Registry>,
+    runtime: Arc<McpRuntime>,
+) -> BoxFuture<'static, Terminal> {
+    Box::pin(answer(task, move |params: McpResourceParams| async move {
+        let workspace = registry.mcp(&params.workspace)?;
+        let server = select_one(&workspace, &params.server)?;
+        runtime.resource(&workspace, server, &params.uri).await
+    }))
+}
+
 /// Answer one `mcp.call`.
 pub fn call(
     task: StreamTask,
@@ -353,8 +395,9 @@ mod tests {
 
     use serde_json::Value;
     use sigil_protocol::{
-        METHOD_MCP_CALL, METHOD_MCP_DESCRIBE, METHOD_MCP_LIST, METHOD_MCP_RESTART,
-        METHOD_MCP_START, METHOD_MCP_STOP, Request, WorkspaceStatus,
+        METHOD_MCP_CALL, METHOD_MCP_DESCRIBE, METHOD_MCP_LIST, METHOD_MCP_RESOURCE,
+        METHOD_MCP_RESOURCES, METHOD_MCP_RESTART, METHOD_MCP_START, METHOD_MCP_STOP,
+        McpResourceResult, McpResourcesResult, Request, WorkspaceStatus,
     };
     use tokio::sync::mpsc;
 
@@ -393,6 +436,215 @@ mod tests {
             "tool": "echo",
             "arguments": arguments,
         })
+    }
+
+    /// Start one fixture through the streaming entry, so every later call in this
+    /// test drives the real dispatch path.
+    async fn started(
+        registry: &Arc<Registry>,
+        runtime: &Arc<McpRuntime>,
+        workspace: &str,
+    ) -> McpLifecycleResult {
+        let (stream, _stop) = task(request(
+            "s1",
+            METHOD_MCP_START,
+            json!({ "workspace": workspace }),
+            5_000,
+        ));
+        let Terminal::Ok(value) = start(stream, Arc::clone(registry), Arc::clone(runtime)).await
+        else {
+            panic!("start must succeed");
+        };
+        serde_json::from_value(value).expect("lifecycle shape")
+    }
+
+    #[tokio::test]
+    async fn resources_answer_a_page_templates_and_both_content_kinds() {
+        const TEXT: &str = "file:///srv/README.md";
+        const BLOB: &str = "file:///srv/logo.png";
+        let harness = Harness::new();
+        harness.server(
+            "alpha",
+            Fixture::default()
+                .listing(&[
+                    json!({ "uri": TEXT, "name": "readme", "mimeType": "text/markdown" }),
+                    json!({ "uri": BLOB, "name": "logo", "mimeType": "image/png" }),
+                ])
+                // One resource per page, so the cursor is exercised.
+                .paged_resources(1)
+                .templates(&[json!({ "uriTemplate": "file:///srv/{path}", "name": "doc" })])
+                .reading(
+                    TEXT,
+                    json!({ "uri": TEXT, "mimeType": "text/markdown", "text": "# Docs" }),
+                )
+                .reading(
+                    BLOB,
+                    json!({ "uri": BLOB, "mimeType": "image/png", "blob": "AAAABBBB" }),
+                ),
+        );
+        // A second server declares the capability and has no resources at all: that
+        // is an empty page, which is not the same answer as "cannot list".
+        harness.server("beta", Fixture::default().listing_nothing());
+        let (registry, workspace) = project("mcp-resources", &["alpha", "beta"]);
+        let runtime = Arc::clone(&harness.runtime);
+        started(&registry, &runtime, &workspace.name).await;
+
+        let (stream, _stop) = task(request(
+            "r1",
+            METHOD_MCP_RESOURCES,
+            json!({ "workspace": workspace.name }),
+            5_000,
+        ));
+        let Terminal::Ok(value) =
+            resources(stream, Arc::clone(&registry), Arc::clone(&runtime)).await
+        else {
+            panic!("a resource page must succeed");
+        };
+        let page: McpResourcesResult = serde_json::from_value(value).expect("resources shape");
+        assert_eq!(page.servers.len(), 2);
+        let alpha = &page.servers[0];
+        assert_eq!(alpha.server, "alpha");
+        assert!(alpha.error.is_none());
+        assert_eq!(alpha.resources.len(), 1, "one page is one page");
+        assert_eq!(alpha.resources[0]["uri"], TEXT);
+        assert_eq!(alpha.resources[0]["name"], "readme");
+        // Templates describe the URI space and are listed once, on the first page.
+        assert_eq!(alpha.templates.len(), 1);
+        assert_eq!(alpha.templates[0]["name"], "doc");
+        assert_eq!(alpha.next_cursor.as_deref(), Some("1"));
+
+        let (stream, _stop) = task(request(
+            "r2",
+            METHOD_MCP_RESOURCES,
+            json!({ "workspace": workspace.name, "cursor": "1" }),
+            5_000,
+        ));
+        let Terminal::Ok(value) =
+            resources(stream, Arc::clone(&registry), Arc::clone(&runtime)).await
+        else {
+            panic!("the next page must succeed");
+        };
+        let second: McpResourcesResult = serde_json::from_value(value).expect("resources shape");
+        assert_eq!(second.servers[0].resources[0]["uri"], BLOB);
+        assert!(
+            second.servers[0].templates.is_empty(),
+            "templates are not re-listed for a later page"
+        );
+        assert_eq!(second.servers[0].next_cursor, None);
+        let beta = &page.servers[1];
+        assert_eq!(beta.server, "beta");
+        assert!(
+            beta.error.is_none(),
+            "declared and empty is not unsupported"
+        );
+        assert!(beta.resources.is_empty());
+        assert_eq!(beta.next_cursor, None);
+
+        // Text is passed through as the server sent it.
+        let (stream, _stop) = task(request(
+            "d1",
+            METHOD_MCP_RESOURCE,
+            json!({ "workspace": workspace.name, "server": "alpha", "uri": TEXT }),
+            5_000,
+        ));
+        let Terminal::Ok(value) =
+            resource(stream, Arc::clone(&registry), Arc::clone(&runtime)).await
+        else {
+            panic!("a text resource must succeed");
+        };
+        let read: McpResourceResult = serde_json::from_value(value).expect("resource shape");
+        assert_eq!(read.server, "alpha");
+        assert_eq!(read.contents.len(), 1);
+        assert_eq!(read.contents[0].uri, TEXT);
+        assert_eq!(read.contents[0].mime_type.as_deref(), Some("text/markdown"));
+        assert_eq!(read.contents[0].text.as_deref(), Some("# Docs"));
+
+        // A binary part is one placeholder line: never the base64 bytes.
+        let (stream, _stop) = task(request(
+            "d2",
+            METHOD_MCP_RESOURCE,
+            json!({ "workspace": workspace.name, "server": "alpha", "uri": BLOB }),
+            5_000,
+        ));
+        let Terminal::Ok(value) =
+            resource(stream, Arc::clone(&registry), Arc::clone(&runtime)).await
+        else {
+            panic!("a binary resource must succeed");
+        };
+        let read: McpResourceResult = serde_json::from_value(value).expect("resource shape");
+        assert_eq!(read.contents[0].mime_type.as_deref(), Some("image/png"));
+        assert_eq!(
+            read.contents[0].text.as_deref(),
+            Some("[Binary content: image/png, 8 base64 chars]")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_without_the_resources_capability_answers_mcp_unsupported() {
+        let harness = Harness::new();
+        // No `resources` capability was declared: not "no resources", but "cannot".
+        harness.server("alpha", Fixture::default());
+        let (registry, workspace) = project("mcp-resources-unsupported", &["alpha"]);
+        let runtime = Arc::clone(&harness.runtime);
+        started(&registry, &runtime, &workspace.name).await;
+
+        let (stream, _stop) = task(request(
+            "r1",
+            METHOD_MCP_RESOURCES,
+            json!({ "workspace": workspace.name }),
+            5_000,
+        ));
+        let Terminal::Ok(value) =
+            resources(stream, Arc::clone(&registry), Arc::clone(&runtime)).await
+        else {
+            panic!("the call succeeds; the server entry carries the failure");
+        };
+        let page: McpResourcesResult = serde_json::from_value(value).expect("resources shape");
+        let error = page.servers[0].error.as_ref().expect("an error");
+        assert_eq!(error.code, ErrorCode::McpUnsupported);
+        assert_eq!(error.reason(), Some(REASON_MCP_UNSUPPORTED));
+        assert!(page.servers[0].resources.is_empty());
+        assert!(page.servers[0].templates.is_empty());
+
+        let (stream, _stop) = task(request(
+            "d1",
+            METHOD_MCP_RESOURCE,
+            json!({ "workspace": workspace.name, "server": "alpha", "uri": "file:///a" }),
+            5_000,
+        ));
+        let Terminal::Err(error) =
+            resource(stream, Arc::clone(&registry), Arc::clone(&runtime)).await
+        else {
+            panic!("one resource read has nowhere to report a per-server failure");
+        };
+        assert_eq!(error.code, ErrorCode::McpUnsupported);
+        assert_eq!(error.reason(), Some(REASON_MCP_UNSUPPORTED));
+    }
+
+    #[tokio::test]
+    async fn both_catalog_changes_inside_one_window_are_one_notice() {
+        let fixtures = Arc::new(test_server::Fixtures::new());
+        let hub = crate::notices::Notices::with_window(Duration::from_millis(200));
+        let runtime = Arc::new(fixtures.runtime_with(Arc::clone(&hub)));
+        let handle = fixtures.server("alpha", Fixture::default());
+        let (registry, workspace) = project("mcp-catalog-notice", &["alpha"]);
+        started(&registry, &runtime, &workspace.name).await;
+
+        // The upstream says both of its catalogs changed. The node coalesces the
+        // two events into one notice that names both, so a caller knows what to
+        // re-fetch without a notice per event.
+        handle.list_changed();
+        handle.resources_changed();
+        // This test runs on a current-thread runtime: the fixture and the client
+        // watcher are tasks on it, so the wait has to yield rather than block.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let ready = hub.ready(std::time::Instant::now());
+        assert_eq!(ready.len(), 1, "{ready:?}");
+        assert_eq!(ready[0].kind, sigil_protocol::NOTIFY_MCP_CATALOG_CHANGED);
+        assert_eq!(ready[0].data["workspace"], workspace.name);
+        assert_eq!(ready[0].data["server"], "alpha");
+        assert_eq!(ready[0].data["tools"], true);
+        assert_eq!(ready[0].data["resources"], true);
     }
 
     #[tokio::test]

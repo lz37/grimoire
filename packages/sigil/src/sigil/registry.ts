@@ -25,7 +25,7 @@
  */
 import { MAX_DESCRIPTION_SUMMARY_BYTES } from '#sigil/protocol.gen'
 import type { Hello, NodeMeta } from '#sigil/protocol.gen'
-import { formatNodeDescriptionPath, nodeNameMatcher } from '#sigil/resources/res-path'
+import { nodeNameMatcher } from '#sigil/resources/res-path'
 
 /**
  * The subset of a `hello` frame that becomes registry metadata.
@@ -39,7 +39,15 @@ import { formatNodeDescriptionPath, nodeNameMatcher } from '#sigil/resources/res
  */
 export type NodeIdentity = Pick<
   Hello,
-  'node_id' | 'name' | 'os' | 'arch' | 'capabilities' | 'shells' | 'description' | 'agents_root'
+  | 'node_id'
+  | 'name'
+  | 'os'
+  | 'arch'
+  | 'capabilities'
+  | 'shells'
+  | 'description'
+  | 'machine'
+  | 'agents_root'
 >
 
 /**
@@ -92,19 +100,19 @@ function snapshot(record: NodeRecord): NodeMeta {
     shells: { ...identity.shells },
     last_seen: record.lastSeen,
     description_summary: summary(identity.description),
-    description_resource: formatNodeDescriptionPath(identity.name),
+    machine: identity.machine,
   }
 }
 
 /**
  * Project a node description into the one line a list row carries.
  *
- * The full text is a resource, not a field: a list of nodes must stay one line
- * per node, so the row keeps the first non-empty line, trimmed, bounded by
- * {@link MAX_DESCRIPTION_SUMMARY_BYTES} UTF-8 bytes. Truncation walks code
- * points, so a multi-byte character is never cut in half — the row is text, and
- * a broken sequence would render as a replacement character that is not in the
- * node's notes.
+ * A list of nodes must stay one line per node, so the row keeps the first
+ * non-empty line, trimmed, bounded by {@link MAX_DESCRIPTION_SUMMARY_BYTES} UTF-8
+ * bytes; the full prose is `node.describe`'s answer, not a listing field.
+ * Truncation walks code points, so a multi-byte character is never cut in half —
+ * the row is text, and a broken sequence would render as a replacement character
+ * that is not in the node's notes.
  *
  * @param description - the node's notes text from its `hello`.
  * @returns the summary line, or `""` when the node configured no text.

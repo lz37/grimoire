@@ -12,8 +12,8 @@
  * **Bounded.** A rule body is cut at {@link RULE_MAX_BYTES}, one skill root
  * contributes at most {@link SKILLS_PER_ROOT} index entries, and a description is
  * cut at {@link SKILL_DESCRIPTION_MAX_CHARS}. Skill *bodies* are never pushed: the
- * index carries a name, a description and a `res://` address, and the model reads
- * the body when it decides the skill applies.
+ * index carries a name, a description and the fields of the file, and the model
+ * reads the body when it decides the skill applies.
  *
  * **Fail soft.** A source that cannot be read contributes a one-line note and
  * nothing else — an `open` that registered a workspace stays successful even when
@@ -27,8 +27,6 @@
  * from the workspace root: the walk root itself is entered even when it is
  * hidden, while its children only need to be visible.
  */
-import { isAbsentPath } from '#src/tools/fs/errors'
-import { formatFsPath, FS_FORM_WS, RES_FS_ROOT } from '#src/tools/fs/path'
 import type { RemoteLink } from '#src/tools/remote'
 import {
   describeError,
@@ -38,6 +36,20 @@ import {
   type FsReadResult,
   type SearchGlobResult,
 } from 'sigil'
+
+/**
+ * Whether one node failure means "that path is not there".
+ *
+ * Absence is a normal outcome for every source here — a workspace without
+ * `AGENTS.md`, a skills directory nobody created — so it must be told apart
+ * from a read that failed. The node says it with `path_invalid` and
+ * `data.reason: "not_found"`; anything else is a failure worth a note.
+ */
+function isAbsentPath(error: unknown): boolean {
+  if (!isSigilError(error) || error.code !== 'path_invalid') return false
+  const data = error.data
+  return typeof data === 'object' && data !== null && Reflect.get(data, 'reason') === 'not_found'
+}
 
 /** Longest rule body pushed, in UTF-8 bytes; the rest stays behind its address. */
 export const RULE_MAX_BYTES = 8 * 1024
@@ -63,12 +75,34 @@ export const PUSH_BUDGET_MS = 10_000
 /** Concurrent description reads, so 64 skills are not one long queue. */
 const DESCRIPTION_CONCURRENCY = 8
 
+/**
+ * Where one pushed entry lives: the fields a follow-up tool call takes.
+ *
+ * There is no address to splice together any more, so the push states the same
+ * three coordinates every field-based tool uses. `path` is relative when
+ * `workspace` is set and absolute otherwise, which is exactly the rule `read`
+ * applies; `node` is absent only for the global tier, which is dsh-side state.
+ */
+export interface PushSource {
+  /** Which tier the entry belongs to. */
+  readonly tier: 'node' | 'ws' | 'global'
+  /** What the entry is. */
+  readonly kind: 'rule' | 'skill'
+  /** Registry alias of the node; absent for the global tier. */
+  readonly node?: string
+  /** Workspace alias; absent for the node and global tiers. */
+  readonly workspace?: string
+  /** Relative when `workspace` is set, absolute otherwise. */
+  readonly path: string
+  /** Skill directory name; absent for rules. */
+  readonly name?: string
+}
+
 /** One rule body as it was read, already bounded. */
-export interface RulePush {
-  /** Which tier the file belongs to. */
+export interface RulePush extends PushSource {
   readonly tier: 'node' | 'ws'
-  /** Complete `res://` address of the file. */
-  readonly address: string
+  readonly kind: 'rule'
+  readonly node: string
   /** UTF-8 bytes of the body after truncation. */
   readonly bytes: number
   /** Body text, truncated at {@link RULE_MAX_BYTES}. */
@@ -78,14 +112,16 @@ export interface RulePush {
 }
 
 /** One nested rule the index names without loading. */
-export interface NestedPush {
-  /** Complete `res://` address of the file. */
-  readonly address: string
+export interface NestedPush extends PushSource {
+  readonly tier: 'ws'
+  readonly kind: 'rule'
+  readonly node: string
+  readonly workspace: string
 }
 
-/** One index entry of the global layer: a path relative to `res://global`. */
+/** One index entry of the dsh-side global layer. */
 export interface SkillEntry {
-  /** Path relative to `res://global`, e.g. `skills/report/SKILL.md`. */
+  /** Path inside the global layer, e.g. `skills/report/SKILL.md`. */
   readonly path: string
 }
 
@@ -112,22 +148,19 @@ export interface SkillStore {
   list(prefix: string): Promise<readonly SkillEntry[]>
   /**
    * One stored file.
-   * @param path - path relative to `res://global`.
+   * @param path - path inside the global layer.
    * @returns the file, or undefined when nothing is stored under that path.
    */
   read(path: string): Promise<SkillFile | undefined>
 }
 
 /** One skill index entry: what it is and where it lives, never its body. */
-export interface SkillPush {
+export interface SkillPush extends PushSource {
+  readonly kind: 'skill'
   /** Directory name below the skills root. */
   readonly name: string
   /** Frontmatter description, empty when the file declares none. */
   readonly description: string
-  /** Which of the three tiers the skill lives in. */
-  readonly tier: 'node' | 'ws' | 'global'
-  /** Complete `res://` address of its `SKILL.md`. */
-  readonly address: string
 }
 
 /** Everything one push gathered, in the order it is rendered. */
@@ -357,7 +390,13 @@ async function readRuleBody(
 /** Read one rule and turn it into a push entry, or the note explaining why not. */
 async function readRule(
   context: LinkContext,
-  source: { readonly tier: 'node' | 'ws'; readonly address: string; readonly label: string },
+  source: {
+    readonly tier: 'node' | 'ws'
+    readonly node: string
+    readonly workspace?: string
+    readonly path: string
+    readonly label: string
+  },
   target: { readonly path: string; readonly workspace?: string },
 ): Promise<{ readonly rule?: RulePush; readonly note?: string }> {
   const answer = await readRuleBody(context, target)
@@ -367,7 +406,10 @@ async function readRule(
   return {
     rule: {
       tier: source.tier,
-      address: source.address,
+      kind: 'rule',
+      node: source.node,
+      ...(source.workspace === undefined ? {} : { workspace: source.workspace }),
+      path: source.path,
       bytes: Buffer.byteLength(answer.value.body, 'utf8'),
       body: answer.value.body,
       truncated: answer.value.truncated,
@@ -482,20 +524,20 @@ async function readDescriptions(
   return answers
 }
 
-/** One skill root: where it is, and how a name below it becomes an address. */
+/** One skill root: where it is, and how a name below it becomes a path. */
 interface SkillRoot {
   /** Tier every entry from this root belongs to. */
   readonly tier: 'node' | 'ws'
   /** Human label for notes. */
   readonly label: string
+  /** Registry alias of the node the root lives on. */
+  readonly node: string
   /** Directory the glob is rooted at, as the node names it. */
   readonly path: string
   /** Workspace a relative root belongs to, when it is relative. */
   readonly workspace?: string
-  /** `res://` address of the directory, for the truncation note. */
-  readonly address: string
-  /** Address of one skill below this root. */
-  readonly addressOf: (name: string) => string
+  /** The entry path one skill name below this root has. */
+  readonly pathOf: (name: string) => string
 }
 
 /**
@@ -539,7 +581,7 @@ async function readSkillRoot(
   const notes: string[] = []
   if (ordered.length > SKILLS_PER_ROOT) {
     notes.push(
-      `${root.label}: ${ordered.length} skills, the first ${SKILLS_PER_ROOT} are indexed — list the rest with search.glob at ${root.address} (*/SKILL.md)`,
+      `${root.label}: ${ordered.length} skills, the first ${SKILLS_PER_ROOT} are indexed — list the rest by searching ${root.tier === 'ws' ? `workspace ${root.workspace}` : `node ${root.node}`} at path ${root.path} for */SKILL.md`,
     )
   }
   const answers = await readDescriptions(
@@ -552,10 +594,13 @@ async function readSkillRoot(
     const answerOfEntry = answers[index]
     if (answerOfEntry?.kind === 'failed') unreadable += 1
     skills.push({
+      tier: root.tier,
+      kind: 'skill',
+      node: root.node,
+      ...(root.workspace === undefined ? {} : { workspace: root.workspace }),
+      path: root.pathOf(entry.name),
       name: entry.name,
       description: answerOfEntry?.kind === 'value' ? answerOfEntry.value : '',
-      tier: root.tier,
-      address: root.addressOf(entry.name),
     })
   }
   if (unreadable > 0) {
@@ -566,7 +611,7 @@ async function readSkillRoot(
   return { skills, notes }
 }
 
-/** The `res://global` skill index, read from the dsh-side store. */
+/** The global-layer skill index, read from the dsh-side store. */
 async function readGlobalSkills(
   store: SkillStore,
 ): Promise<{ readonly skills: readonly SkillPush[]; readonly notes: readonly string[] }> {
@@ -595,7 +640,7 @@ async function readGlobalSkills(
     ordered.length <= SKILLS_PER_ROOT
       ? []
       : [
-          `global skills: ${ordered.length} skills, the first ${SKILLS_PER_ROOT} are indexed — read the rest at res://global/skills/<name>/SKILL.md`,
+          `global skills: ${ordered.length} skills, the first ${SKILLS_PER_ROOT} are indexed — read the rest with the global tool at path skills/<name>/SKILL.md`,
         ]
   // The store is local, so every record is read at once rather than one by one;
   // a rejected read is a note, never a failed push.
@@ -605,10 +650,11 @@ async function readGlobalSkills(
     const answer = answers[index]
     const file = answer?.status === 'fulfilled' ? answer.value : undefined
     return {
+      tier: 'global',
+      kind: 'skill',
+      path: entry.path,
       name: entry.name,
       description: file === undefined ? '' : skillDescription(file.body),
-      tier: 'global',
-      address: `res://global/${entry.path}`,
     }
   })
   if (unreadable > 0) {
@@ -638,19 +684,18 @@ function nestedRules(
     // Only files literally named `AGENTS.md` below some directory; the root rule
     // was read as a body above and never appears as an `a/b` relative path.
     if (relative === undefined || !relative.endsWith('/AGENTS.md')) continue
-    const address = formatFsPath({ node, path: relative, workspace })
-    if (seen.has(address)) continue
-    seen.add(address)
-    nested.push({ address })
+    if (seen.has(relative)) continue
+    seen.add(relative)
+    nested.push({ tier: 'ws', kind: 'rule', node, workspace, path: relative })
   }
   const ordered = nested.toSorted((left, right) =>
-    left.address < right.address ? -1 : left.address > right.address ? 1 : 0,
+    left.path < right.path ? -1 : left.path > right.path ? 1 : 0,
   )
   const notes: string[] =
     ordered.length <= NESTED_RULES_MAX
       ? []
       : [
-          `nested rules: ${ordered.length} found, the first ${NESTED_RULES_MAX} are listed — search the rest below ${RES_FS_ROOT}/${node}/${FS_FORM_WS}/${workspace} (AGENTS.md)`,
+          `nested rules: ${ordered.length} found, the first ${NESTED_RULES_MAX} are listed — search the rest with workspace ${workspace} at path . (AGENTS.md)`,
         ]
   return { nested: ordered.slice(0, NESTED_RULES_MAX), notes }
 }
@@ -682,14 +727,11 @@ export async function gatherPush(input: GatherInput): Promise<Gathered> {
   const skills: SkillPush[] = []
 
   if (agentsRoot !== undefined) {
+    const path = joinRoot(agentsRoot, 'AGENTS.md')
     const answer = await readRule(
       context,
-      {
-        tier: 'node',
-        address: formatFsPath({ node: input.node, path: joinRoot(agentsRoot, 'AGENTS.md') }),
-        label: 'node rules',
-      },
-      { path: joinRoot(agentsRoot, 'AGENTS.md') },
+      { tier: 'node', node: input.node, path, label: 'node rules' },
+      { path },
     )
     nodeRule = answer.rule
     if (answer.note !== undefined) notes.push(answer.note)
@@ -699,7 +741,9 @@ export async function gatherPush(input: GatherInput): Promise<Gathered> {
     context,
     {
       tier: 'ws',
-      address: formatFsPath({ node: input.node, path: 'AGENTS.md', workspace: input.workspace }),
+      node: input.node,
+      workspace: input.workspace,
+      path: 'AGENTS.md',
       label: 'project rules',
     },
     { path: 'AGENTS.md', workspace: input.workspace },
@@ -729,15 +773,10 @@ export async function gatherPush(input: GatherInput): Promise<Gathered> {
   const wsSkills = await readSkillRoot(context, {
     tier: 'ws',
     label: 'workspace skills',
+    node: input.node,
     path: '.agents/skills',
     workspace: input.workspace,
-    address: formatFsPath({ node: input.node, path: '.agents/skills', workspace: input.workspace }),
-    addressOf: (name) =>
-      formatFsPath({
-        node: input.node,
-        path: `.agents/skills/${name}/SKILL.md`,
-        workspace: input.workspace,
-      }),
+    pathOf: (name) => `.agents/skills/${name}/SKILL.md`,
   })
   skills.push(...wsSkills.skills)
   notes.push(...wsSkills.notes)
@@ -747,10 +786,9 @@ export async function gatherPush(input: GatherInput): Promise<Gathered> {
     const nodeSkills = await readSkillRoot(context, {
       tier: 'node',
       label: 'node skills',
+      node: input.node,
       path: root,
-      address: formatFsPath({ node: input.node, path: root }),
-      addressOf: (name) =>
-        formatFsPath({ node: input.node, path: joinRoot(root, `${name}/SKILL.md`) }),
+      pathOf: (name) => joinRoot(root, `${name}/SKILL.md`),
     })
     skills.push(...nodeSkills.skills)
     notes.push(...nodeSkills.notes)

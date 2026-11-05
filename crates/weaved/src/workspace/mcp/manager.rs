@@ -34,24 +34,30 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use process_wrap::tokio::ChildWrapper;
 use rmcp::model::{
-    CallToolRequest, CallToolRequestParams, CancelledNotificationParam, ClientRequest, RequestId,
-    ServerResult,
+    CallToolRequest, CallToolRequestParams, CancelledNotificationParam, ClientRequest,
+    PaginatedRequestParams, ReadResourceRequestParams, RequestId, ResourceContents, ServerResult,
 };
 use rmcp::service::{
     Peer, PeerRequestOptions, RequestHandle, RoleClient, RunningService, ServiceError,
 };
 use serde_json::{Map, Value, json};
-use sigil_protocol::{ErrorCode, McpServerState, McpServerTools, ProtocolError, WorkspaceStatus};
+use sigil_protocol::{
+    ErrorCode, McpResourceContents, McpResourceResult, McpServerResources, McpServerState,
+    McpServerTools, ProtocolError, WorkspaceStatus,
+};
 use tokio::sync::watch;
 
-use super::catalog::Catalog;
+use crate::notices::{NoticeContext, Notices};
+
+use super::catalog::{Catalog, Resources};
 use super::client::{self, Started, ToolClient};
 use super::config::McpServer;
 use super::tap::Tap;
 use super::{
     IdleStop, McpWorkspace, REASON_MCP_CALL_FAILED, REASON_MCP_ENCODE_FAILED,
     REASON_MCP_FRAME_UNAVAILABLE, REASON_MCP_IDLE_STOPPED, REASON_MCP_LIST_FAILED,
-    REASON_MCP_NOT_LISTED, REASON_MCP_STOP_INCOMPLETE, REASON_MCP_STOPPED, REASON_MCP_UNKNOWN_TOOL,
+    REASON_MCP_NOT_LISTED, REASON_MCP_RESOURCE_FAILED, REASON_MCP_RESOURCES_FAILED,
+    REASON_MCP_STOP_INCOMPLETE, REASON_MCP_STOPPED, REASON_MCP_UNKNOWN_TOOL,
     REASON_MCP_UNSUPPORTED, REASON_STALE_REGISTRATION,
 };
 
@@ -74,7 +80,9 @@ pub(crate) type Connect = Arc<
             McpServer,
             PathBuf,
             Arc<Catalog>,
+            Arc<Resources>,
             Arc<Tap>,
+            NoticeContext,
             BTreeMap<String, String>,
         ) -> BoxFuture<'static, Result<Started, ProtocolError>>
         + Send
@@ -89,6 +97,8 @@ pub struct McpRuntime {
     book: Mutex<Book>,
     env: Env,
     connect: Connect,
+    /// Where a catalog invalidation's notice goes.
+    notices: Arc<crate::notices::Notices>,
 }
 
 /// The runtime's registry: live entries, and the highest generation it was told to
@@ -118,9 +128,14 @@ impl Default for McpRuntime {
 }
 
 impl McpRuntime {
-    /// A process with no server started.
+    /// A process with no server started, reporting into a hub nobody reads.
     pub fn new() -> Self {
         Self::with_parts(Self::process_connect(), Self::process_env())
+    }
+
+    /// A process whose servers report catalog changes into `notices`.
+    pub fn with_notices(notices: Arc<crate::notices::Notices>) -> Self {
+        Self::with_notices_and_parts(Self::process_connect(), Self::process_env(), notices)
     }
 
     /// A runtime whose spawner and environment are supplied.
@@ -129,10 +144,20 @@ impl McpRuntime {
     /// so a handshake, a pagination walk and a cancel are reproducible without a
     /// child process on the host.
     pub(crate) fn with_parts(connect: Connect, env: Env) -> Self {
+        Self::with_notices_and_parts(connect, env, crate::notices::Notices::new())
+    }
+
+    /// A runtime whose spawner, environment and notice hub are supplied.
+    pub(crate) fn with_notices_and_parts(
+        connect: Connect,
+        env: Env,
+        notices: Arc<crate::notices::Notices>,
+    ) -> Self {
         Self {
             book: Mutex::new(Book::default()),
             env,
             connect,
+            notices,
         }
     }
 
@@ -141,9 +166,13 @@ impl McpRuntime {
             |server: McpServer,
              root: PathBuf,
              catalog: Arc<Catalog>,
+             resources: Arc<Resources>,
              tap: Arc<Tap>,
+             notice: NoticeContext,
              env: BTreeMap<String, String>| {
-                Box::pin(async move { client::connect(&server, &root, catalog, tap, &env).await })
+                Box::pin(async move {
+                    client::connect(&server, &root, catalog, resources, tap, notice, &env).await
+                })
             },
         )
     }
@@ -444,7 +473,7 @@ impl McpRuntime {
                 return Err(stale_registration(workspace));
             }
         }
-        let fresh = Arc::new(WorkspaceMcp::new(workspace));
+        let fresh = Arc::new(WorkspaceMcp::new(workspace, Arc::clone(&self.notices)));
         let previous = book
             .entries
             .insert(workspace.name.clone(), Arc::clone(&fresh));
@@ -574,6 +603,8 @@ struct WorkspaceMcp {
     root: PathBuf,
     registration: u64,
     environment: crate::workspace::Environment,
+    /// Where this workspace's servers report catalog changes.
+    notices: Arc<Notices>,
     state: Mutex<WorkspaceState>,
     /// Latched when the generation ends, so a handshake still in flight is
     /// abandoned instead of installed.
@@ -587,12 +618,13 @@ struct WorkspaceState {
 }
 
 impl WorkspaceMcp {
-    fn new(workspace: &McpWorkspace) -> Self {
+    fn new(workspace: &McpWorkspace, notices: Arc<Notices>) -> Self {
         Self {
             name: workspace.name.clone(),
             root: workspace.root.clone(),
             registration: workspace.registration,
             environment: workspace.environment.clone(),
+            notices,
             state: Mutex::new(WorkspaceState {
                 live: true,
                 slots: BTreeMap::new(),
@@ -738,7 +770,9 @@ impl WorkspaceMcp {
             }
         };
         let catalog = Arc::new(Catalog::default());
+        let resources = Arc::new(Resources::default());
         let tap = Arc::new(Tap::new());
+        let notice = NoticeContext::new(&self.name, &config.name, Arc::clone(&self.notices));
         let mut closing = self.closing();
         let started = tokio::select! {
             biased;
@@ -747,7 +781,9 @@ impl WorkspaceMcp {
                 resolved,
                 self.root.clone(),
                 Arc::clone(&catalog),
+                Arc::clone(&resources),
                 Arc::clone(&tap),
+                notice,
                 self.environment.env.clone(),
             ) => Some(started),
         };
@@ -759,7 +795,7 @@ impl WorkspaceMcp {
         };
         match started {
             Ok(started) => {
-                let instance = Arc::new(Instance::new(started, catalog, tap));
+                let instance = Arc::new(Instance::new(started, catalog, resources, tap));
                 let supervising = Arc::clone(&instance.child);
                 let connection = Arc::clone(&instance.tap);
                 if self.install(&config.name, Arc::clone(&instance)) {
@@ -1008,6 +1044,8 @@ impl Slot {
 /// peer calls go through, and the child that owns the other end.
 struct Instance {
     catalog: Arc<Catalog>,
+    /// What this connection declared about resources, and its catalog generation.
+    resources: Arc<Resources>,
     tap: Arc<Tap>,
     peer: Peer<RoleClient>,
     /// When an operation last started or ended on this instance. The idle ticker
@@ -1027,10 +1065,16 @@ struct Instance {
 }
 
 impl Instance {
-    fn new(started: Started, catalog: Arc<Catalog>, tap: Arc<Tap>) -> Self {
+    fn new(
+        started: Started,
+        catalog: Arc<Catalog>,
+        resources: Arc<Resources>,
+        tap: Arc<Tap>,
+    ) -> Self {
         let peer = started.service.peer().clone();
         Self {
             catalog,
+            resources,
             tap,
             peer,
             touched: Mutex::new(tokio::time::Instant::now()),
@@ -1446,10 +1490,196 @@ fn frame_unavailable(server: &str, detail: &str) -> ProtocolError {
     }))
 }
 
+impl McpRuntime {
+    /// One page of every selected server's resources, and its templates.
+    ///
+    /// Pagination is the upstream's own: `cursor` is a `next_cursor` this node
+    /// returned earlier, and the answer carries the next one. Templates are listed
+    /// only on the first page — they describe a server's URI space rather than a
+    /// list to page through — and are never expanded into URIs this node invented.
+    ///
+    /// A server that is stopped, or that never declared the `resources` capability,
+    /// is that entry's error: the other servers still answer. `mcp_unsupported` is
+    /// the capability answer, never an empty list.
+    pub async fn resources(
+        &self,
+        workspace: &McpWorkspace,
+        selected: &[&McpServer],
+        cursor: Option<String>,
+    ) -> Result<Vec<McpServerResources>, ProtocolError> {
+        let mut pages = Vec::with_capacity(selected.len());
+        for config in selected {
+            let page = match self.enter(workspace, config) {
+                Ok(active) => resource_page(&active, workspace, config, cursor.clone()).await,
+                Err(error) => failed_page(config, error),
+            };
+            pages.push(page);
+        }
+        Ok(pages)
+    }
+
+    /// Read one resource of one running server.
+    ///
+    /// Text comes back as the server sent it. A binary part is projected as one
+    /// placeholder line naming its type and size, never its base64 bytes: this
+    /// protocol carries text, and a payload it cannot carry must not pretend to.
+    pub async fn resource(
+        &self,
+        workspace: &McpWorkspace,
+        config: &McpServer,
+        uri: &str,
+    ) -> Result<McpResourceResult, ProtocolError> {
+        let active = self.enter(workspace, config)?;
+        let instance = active.instance();
+        if instance.resources.capability().is_none() {
+            return Err(capability_unsupported(workspace, config));
+        }
+        let read = instance
+            .peer
+            .read_resource(ReadResourceRequestParams::new(uri.to_string()))
+            .await
+            .map_err(|error| {
+                client::service_failure(REASON_MCP_RESOURCE_FAILED, &config.name, &error)
+            })?;
+        Ok(McpResourceResult {
+            server: config.name.clone(),
+            contents: read.contents.into_iter().filter_map(content_of).collect(),
+        })
+    }
+}
+
+/// One server's resource page, or the reason it has none to give.
+async fn resource_page(
+    active: &Active,
+    workspace: &McpWorkspace,
+    config: &McpServer,
+    cursor: Option<String>,
+) -> McpServerResources {
+    let instance = active.instance();
+    if instance.resources.capability().is_none() {
+        return failed_page(config, capability_unsupported(workspace, config));
+    }
+    let params = cursor
+        .clone()
+        .map(|cursor| PaginatedRequestParams::default().with_cursor(Some(cursor)));
+    let page = match instance.peer.list_resources(params).await {
+        Ok(page) => page,
+        Err(error) => {
+            return failed_page(
+                config,
+                client::service_failure(REASON_MCP_RESOURCES_FAILED, &config.name, &error),
+            );
+        }
+    };
+    let resources = match encoded(&config.name, page.resources) {
+        Ok(resources) => resources,
+        Err(error) => return failed_page(config, error),
+    };
+    let templates = if cursor.is_none() {
+        match instance.peer.list_all_resource_templates().await {
+            Ok(templates) => match encoded(&config.name, templates) {
+                Ok(templates) => templates,
+                Err(error) => return failed_page(config, error),
+            },
+            Err(error) => {
+                return failed_page(
+                    config,
+                    client::service_failure(REASON_MCP_RESOURCES_FAILED, &config.name, &error),
+                );
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    McpServerResources {
+        server: config.name.clone(),
+        resources,
+        templates,
+        next_cursor: page.next_cursor,
+        error: None,
+    }
+}
+
+/// One server's page with nothing in it but a reason.
+fn failed_page(config: &McpServer, error: ProtocolError) -> McpServerResources {
+    McpServerResources {
+        server: config.name.clone(),
+        resources: Vec::new(),
+        templates: Vec::new(),
+        next_cursor: None,
+        error: Some(error),
+    }
+}
+
+/// The upstream's own objects, as JSON.
+fn encoded<T: serde::Serialize>(server: &str, items: Vec<T>) -> Result<Vec<Value>, ProtocolError> {
+    items
+        .into_iter()
+        .map(|item| serde_json::to_value(item).map_err(|error| encode_failure(server, &error)))
+        .collect()
+}
+
+/// `mcp_unsupported` for a server that never declared the resources capability.
+fn capability_unsupported(workspace: &McpWorkspace, config: &McpServer) -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::McpUnsupported,
+        format!(
+            "MCP server {} in workspace {:?} does not declare the resources capability",
+            config.name, workspace.name
+        ),
+    )
+    .with_data(json!({
+        "reason": REASON_MCP_UNSUPPORTED,
+        "server": config.name,
+        "workspace": workspace.name,
+        "capability": "resources",
+    }))
+}
+
+/// One part of a `resources/read` answer, projected for this protocol.
+///
+/// `ResourceContents` is `#[non_exhaustive]`, so a content kind this build has never
+/// heard of is possible. It is skipped rather than described: its own `uri` is not
+/// reachable through a variant this build does not know, and inventing one would be
+/// worse than saying nothing about it.
+fn content_of(content: ResourceContents) -> Option<McpResourceContents> {
+    match content {
+        ResourceContents::TextResourceContents {
+            uri,
+            mime_type,
+            text,
+            ..
+        } => Some(McpResourceContents {
+            uri,
+            mime_type,
+            text: Some(text),
+        }),
+        ResourceContents::BlobResourceContents {
+            uri,
+            mime_type,
+            blob,
+            ..
+        } => {
+            // The projection, not the bytes: a caller can tell what it did not get
+            // and how large it was without a payload this protocol does not carry.
+            let mime = mime_type
+                .clone()
+                .unwrap_or_else(|| "application/octet-stream".to_string());
+            let chars = blob.chars().count();
+            Some(McpResourceContents {
+                uri,
+                mime_type,
+                text: Some(format!("[Binary content: {mime}, {chars} base64 chars]")),
+            })
+        }
+        _ => None,
+    }
+}
+
 fn encode_failure(server: &str, error: &serde_json::Error) -> ProtocolError {
     ProtocolError::new(
         ErrorCode::UpstreamError,
-        format!("MCP server {server} returned a tool that cannot be encoded: {error}"),
+        format!("MCP server {server} returned an object that cannot be encoded: {error}"),
     )
     .with_data(json!({
         "reason": REASON_MCP_ENCODE_FAILED,

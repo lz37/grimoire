@@ -1,5 +1,5 @@
 /**
- * The in-memory result store behind `res://result/<id>`.
+ * The in-memory result store behind the `result` tool.
  *
  * A snapshot exists only for output a producer could not afford to leave in the
  * conversation. It is scoped to the Agent that produced it, has no durable
@@ -74,11 +74,6 @@ function randomId(): string {
   return randomBytes(18).toString('base64url')
 }
 
-/** The result namespace an id is addressed under. */
-export function resultUri(id: string): string {
-  return `res://result/${id}`
-}
-
 /** Per-Agent immutable result snapshots with sliding TTL and LRU. */
 export class ResultStore {
   readonly #ttlMs: number
@@ -130,6 +125,25 @@ export class ResultStore {
     bucket.bytes += bytes
     this.#evict(bucket)
     return stored
+  }
+
+  /**
+   * Every live snapshot one Agent owns, oldest first.
+   *
+   * This is the listing the `result` tool answers with when no id is given, so
+   * it reports what a read would still find rather than what was ever stored:
+   * expired entries are dropped here exactly as they would be on access, and a
+   * bucket that is empty afterwards is gone from the store. The entries are the
+   * stored values, not copies — a caller renders them and never mutates them.
+   *
+   * @param agent - the Agent whose snapshots are being listed.
+   * @returns the live snapshots in creation order (Map insertion order).
+   */
+  list(agent: string): StoredResult[] {
+    const bucket = this.#buckets.get(agent)
+    if (bucket === undefined) return []
+    this.#expire(bucket, this.#now())
+    return [...bucket.entries.values()]
   }
 
   /**

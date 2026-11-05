@@ -3,7 +3,7 @@
  * LRU eviction, and disposal. The clock is injected so every boundary is exact.
  */
 import { describe, expect, it } from 'vitest'
-import { ResultStore, ResultTooLargeError, resultUri } from '#src/results/store'
+import { ResultStore, ResultTooLargeError } from '#src/results/store'
 
 /** A store whose clock and ids are deterministic for one test. */
 function store(options: { ttlMs?: number; maxBytesPerAgent?: number } = {}) {
@@ -27,7 +27,6 @@ describe('result store', () => {
     const { result } = store()
     const saved = result.save('agent-a', 'line one\nline two')
     expect(saved.id).toMatch(/^id-/)
-    expect(resultUri(saved.id)).toBe(`res://result/${saved.id}`)
     expect(result.read('agent-a', saved.id)).toMatchObject({
       text: 'line one\nline two',
       bytes: 17,

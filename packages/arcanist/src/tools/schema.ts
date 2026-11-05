@@ -1,7 +1,12 @@
 /** A deliberately small JSON Schema subset; the adapter rejects anything else. */
 export type JsonSchema =
   | { readonly type: 'string'; readonly enum?: readonly string[]; readonly description?: string }
-  | { readonly type: 'integer'; readonly minimum?: number; readonly maximum?: number }
+  | {
+      readonly type: 'integer'
+      readonly minimum?: number
+      readonly maximum?: number
+      readonly description?: string
+    }
   | { readonly type: 'boolean' }
   | {
       readonly type: 'object'

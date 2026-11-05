@@ -90,7 +90,7 @@ function splitLongLine(line: string): string[] {
  *
  * A shell line or a JSON string can exceed the read window's per-line byte cap.
  * Wrapping only those lines keeps every stored byte reachable through an ordinary
- * `res://result/<id>:N` selector. The system value is untouched; this is only the
+ * `result` id selector. The system value is untouched; this is only the
  * model-facing text snapshot.
  *
  * @param text - complete model-facing text.
@@ -123,7 +123,7 @@ export function needsResult(text: string): boolean {
  * the model never loses the remainder or advances past text it was not shown.
  *
  * @param text - complete model-facing text.
- * @param uri - the `res://result/<id>` address that holds it.
+ * @param uri - the result snapshot id that holds it.
  * @returns the first window plus the contracted footer.
  */
 export function resultPreview(text: string, uri: string): string {

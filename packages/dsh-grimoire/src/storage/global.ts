@@ -1,5 +1,5 @@
 /**
- * The dsh-side global layer: `res://global` over the `grimoire_files` domain.
+ * The dsh-side global layer: flat keys in the `grimoire_files` domain.
  *
  * The global layer is a flat virtual directory, not a filesystem. Its keys are
  * relative paths (`AGENTS.md`, `skills/<name>/SKILL.md`), its values are
@@ -42,10 +42,17 @@ import { z, type ZodType } from 'zod'
 import { fail } from '#src/errors'
 import { SigilError } from 'sigil'
 
-/** Root of the global layer. */
+/**
+ * Historical: the `res://` identity the retired read view gave the global layer.
+ *
+ * The model addresses this layer by field (`global {file}`) and never by an
+ * address, so nothing model-facing may spell this value. It survives because the
+ * old read view's whitelist helpers and the stored error payloads still use it
+ * as a key; it is not a route.
+ */
 export const GLOBAL_ROOT = 'res://global'
 
-/** Prefix every address under the root carries. */
+/** Historical: the address prefix under {@link GLOBAL_ROOT}; see there. */
 export const GLOBAL_PREFIX = `${GLOBAL_ROOT}/`
 
 /**
@@ -129,7 +136,7 @@ export function isGlobalSkillName(name: string): boolean {
  * whose name is outside the alphabet, a bare `skills/<name>` — names nothing
  * this layer stores.
  *
- * @param path - a path relative to `res://global`, without a leading slash.
+ * @param path - a path inside the global layer, without a leading slash.
  * @returns the key to store or look up, or undefined when the path is not one.
  */
 export function globalFilePath(path: string): string | undefined {
@@ -142,14 +149,14 @@ export function globalFilePath(path: string): string | undefined {
 }
 
 /**
- * Whether one model-written address belongs to the global layer.
+ * Historical: whether one string is the retired `res://global` address form.
  *
- * Addresses are matched on the root and its separator only: this answers "the
- * caller asked for the global layer", not "the path is legal". Legality is
- * {@link globalFilePath}'s and {@link globalRemovalTarget}'s decision.
+ * The model addresses this layer by field now, so nothing calls this on a
+ * model-written value. It stays because the old read view's whitelist tests
+ * still describe the layer by address; it is not a route.
  *
- * @param uri - the address as the model wrote it.
- * @returns whether it names `res://global` or something below it.
+ * @param uri - a candidate address.
+ * @returns whether it is `res://global` or something below it.
  */
 export function isGlobalAddress(uri: string): boolean {
   return uri === GLOBAL_ROOT || uri.startsWith(GLOBAL_PREFIX)
@@ -158,7 +165,7 @@ export function isGlobalAddress(uri: string): boolean {
 /**
  * The relative path one global address names.
  *
- * @param uri - an address below `res://global`.
+ * @param uri - an address below the historical root.
  * @returns the path without the root or its separator, or undefined when the
  *   value is the root itself or not a global address at all.
  */
@@ -179,7 +186,7 @@ export type GlobalRemovalTarget =
  * its whole directory — the unit a human approved. A `SKILL.md` address is not a
  * removal target because the skill, not its manifest, is what disappears.
  *
- * @param path - a path relative to `res://global`.
+ * @param path - a path inside the global layer.
  * @returns the target, or undefined when the path is not removable.
  */
 export function globalRemovalTarget(path: string): GlobalRemovalTarget | undefined {
@@ -192,7 +199,7 @@ export function globalRemovalTarget(path: string): GlobalRemovalTarget | undefin
 
 /** One entry of the flat global directory. */
 export interface GlobalEntry {
-  /** Path relative to `res://global`, e.g. `skills/report/SKILL.md`. */
+  /** Path inside the global layer, e.g. `skills/report/SKILL.md`. */
   readonly path: string
   /** UTF-8 byte length of the stored body. */
   readonly bytes: number
@@ -218,20 +225,20 @@ export interface GlobalStore {
   list(prefix: string): Promise<readonly GlobalEntry[]>
   /**
    * One stored file.
-   * @param path - path relative to `res://global`.
+   * @param path - path inside the global layer.
    * @returns the file, or undefined when nothing is stored under that path.
    */
   read(path: string): Promise<GlobalFile | undefined>
   /**
    * Store one complete body under a whitelisted path.
-   * @param path - path relative to `res://global`; must pass the whitelist.
+   * @param path - path inside the global layer; must pass the whitelist.
    * @param body - the file's complete new text.
    * @returns the stored file, with the version this write produced.
    */
   write(path: string, body: string): Promise<GlobalFile>
   /**
    * Remove one stored key.
-   * @param path - path relative to `res://global`; must pass the whitelist.
+   * @param path - path inside the global layer; must pass the whitelist.
    * @returns whether the key existed.
    */
   remove(path: string): Promise<boolean>
@@ -508,7 +515,7 @@ export class DomainGlobalStore implements GlobalStore {
 
 /** One seed for the in-memory store. */
 export interface MemoryGlobalSeed {
-  /** Path relative to `res://global`; must pass the whitelist. */
+  /** Path inside the global layer; must pass the whitelist. */
   readonly path: string
   /** The file's text. */
   readonly body: string
@@ -536,7 +543,7 @@ export class MemoryGlobalStore implements GlobalStore {
 
   /**
    * Store one file.
-   * @param path - path relative to `res://global`, whitelist enforced.
+   * @param path - path inside the global layer, whitelist enforced.
    * @param body - the file's text.
    * @param updatedAt - write stamp in epoch milliseconds.
    */

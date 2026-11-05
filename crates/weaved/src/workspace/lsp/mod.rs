@@ -6,9 +6,10 @@
 //!   id, and decides which entries may ever start: every enabled entry with a
 //!   `command` whose file types match. Open, reload and listing still start nothing.
 //! * [`manager`] owns the process-wide services — one actor per workspace *and*
-//!   server, since several servers may analyse one file — and the two operations other
-//!   code has on them: queue a written version for all of them, and answer an explicit
-//!   `lsp.diagnostics` per server.
+//!   server, since several servers may analyse one file — and the operations other
+//!   code has on them: queue a written version for all of them, answer an explicit
+//!   `lsp.diagnostics` per server, and ask the servers that already track a document
+//!   for `lsp.definition`, `lsp.references` or `lsp.hover`.
 //! * [`server`] is the session behind one server of one workspace — the handshake,
 //!   the document sync, the publishes it collects, and one end of life for a crash, a
 //!   close and a dropped weaved. Its transport is `async-lsp`; [`frame`] is the one
@@ -17,6 +18,8 @@
 //!   waits on.
 //! * [`format`] resolves the `FormattingOptions` a formatter is handed and applies
 //!   the edits it answers with, in UTF-16 coordinates.
+//! * [`position`] converts between the characters the wire counts and the UTF-16
+//!   units LSP counts, by reading the document text this crate does not store.
 //! * [`process`] is how a child is started so it can always be ended.
 //!
 //! Nothing here executes anything on the dsh host, and nothing is downloaded: a
@@ -27,6 +30,7 @@ mod docs;
 mod format;
 mod frame;
 mod manager;
+mod position;
 mod process;
 mod server;
 
@@ -42,7 +46,12 @@ use crate::fs::path;
 
 pub use self::config::LspServer;
 pub(crate) use self::config::discover;
-pub use self::manager::{FormatSource, LspRuntime, REASON_LSP_EXITED, diagnostics};
+pub use self::manager::{
+    FormatSource, LspRuntime, REASON_LSP_EXITED, REASON_LSP_NAVIGATION_FAILED,
+    REASON_LSP_NAVIGATION_TIMEOUT, REASON_LSP_NOT_TRACKING, REASON_LSP_SESSION_EXITED,
+    REASON_LSP_SESSION_FAILED, REASON_LSP_SESSION_STOPPED, definition, diagnostics, hover,
+    references,
+};
 
 /// `data.reason` for a version that was superseded before its publish arrived.
 ///

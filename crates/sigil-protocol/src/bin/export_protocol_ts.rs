@@ -108,7 +108,12 @@ mod tests {
         run([path.display().to_string()]).expect("writes");
         let written = std::fs::read_to_string(&path).expect("reads back");
         assert_eq!(written, protocol_ts());
-        assert!(written.contains("export const PROTOCOL_VERSION = \"1\" as const;"));
+        // The version is read from the crate, never written out here: one place
+        // owns it, and this assertion fails if the table stops carrying it.
+        assert!(written.contains(&format!(
+            "export const PROTOCOL_VERSION = \"{}\" as const;",
+            sigil_protocol::PROTOCOL_VERSION
+        )));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -178,6 +178,16 @@ impl Peer {
         request
     }
 
+    /// Answer the client's next request, which must be `method`, with `result`.
+    ///
+    /// Returns the request, so a test can assert the parameters it was asked with.
+    pub(crate) fn answer_request(&mut self, method: &str, result: Value) -> Value {
+        let request = self.expect(method);
+        let id = request["id"].clone();
+        self.send(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+        request
+    }
+
     /// Answer the client's `textDocument/formatting` request with an error.
     pub(crate) fn refuse_formatting(&mut self, code: i64, message: &str) -> Value {
         let request = self.expect("textDocument/formatting");

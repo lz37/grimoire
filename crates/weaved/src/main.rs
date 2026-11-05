@@ -23,6 +23,7 @@ mod fs;
 mod identity;
 mod init;
 mod job;
+mod notices;
 mod paths;
 mod reconnect;
 mod run;

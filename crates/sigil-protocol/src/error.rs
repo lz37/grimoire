@@ -41,6 +41,9 @@ pub enum ErrorCode {
     ShellUnavailable,
     LspUnavailable,
     McpUnavailable,
+    /// The MCP server did not declare the capability the call needs, so it cannot
+    /// answer at all — distinct from an empty answer.
+    McpUnsupported,
     Gone,
     UpstreamError,
     /// A write or edit precondition was not satisfied. `data.reason` is
@@ -65,7 +68,7 @@ pub const REASON_STALE_VERSION: &str = "stale_version";
 
 impl ErrorCode {
     /// Every code, in wire-registry order.
-    pub const ALL: [ErrorCode; 32] = [
+    pub const ALL: [ErrorCode; 33] = [
         ErrorCode::NodeUnknown,
         ErrorCode::NodeOffline,
         ErrorCode::NodeDegraded,
@@ -93,6 +96,7 @@ impl ErrorCode {
         ErrorCode::ShellUnavailable,
         ErrorCode::LspUnavailable,
         ErrorCode::McpUnavailable,
+        ErrorCode::McpUnsupported,
         ErrorCode::Gone,
         ErrorCode::UpstreamError,
         ErrorCode::PreconditionFailed,
@@ -130,6 +134,7 @@ impl ErrorCode {
             ErrorCode::ShellUnavailable => "shell_unavailable",
             ErrorCode::LspUnavailable => "lsp_unavailable",
             ErrorCode::McpUnavailable => "mcp_unavailable",
+            ErrorCode::McpUnsupported => "mcp_unsupported",
             ErrorCode::Gone => "gone",
             ErrorCode::UpstreamError => "upstream_error",
             ErrorCode::PreconditionFailed => "precondition_failed",
@@ -205,7 +210,7 @@ mod tests {
         spellings.sort_unstable();
         spellings.dedup();
         assert_eq!(spellings.len(), ErrorCode::ALL.len());
-        assert_eq!(spellings.len(), 32);
+        assert_eq!(spellings.len(), 33);
     }
 
     #[test]

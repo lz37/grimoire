@@ -28,8 +28,10 @@ use tokio::sync::Notify;
 use crate::test_support::temp_dir;
 use crate::workspace::Registry;
 
-use super::catalog::Catalog;
-use super::client::{RecordedRead, RecordedWrite, Started, handshake};
+use crate::notices::NoticeContext;
+
+use super::catalog::{Catalog, Resources};
+use super::client::{CatalogWatcher, RecordedRead, RecordedWrite, Started, handshake};
 use super::config::McpServer;
 use super::manager::{Connect, Env};
 use super::tap::Tap;
@@ -64,6 +66,17 @@ pub(crate) struct Fixture {
     pub initialize_delay: Option<Duration>,
     /// Refuse to come up at all, as a server with a missing dependency would.
     pub refuses: bool,
+    /// The `resources/list` objects, or `None` to declare no resource capability.
+    ///
+    /// `Some(vec![])` is a server that declared `resources` and has none, which is
+    /// a different answer from a server that never declared it.
+    pub resources: Option<Vec<Value>>,
+    /// The `resources/templates/list` objects.
+    pub templates: Vec<Value>,
+    /// The content part `resources/read` answers with, per URI.
+    pub reads: BTreeMap<String, Value>,
+    /// Resources per page; `None` lists them all at once.
+    pub resource_page_size: Option<usize>,
 }
 
 impl Default for Fixture {
@@ -91,6 +104,10 @@ impl Default for Fixture {
             tap_retained: None,
             initialize_delay: None,
             refuses: false,
+            resources: None,
+            templates: Vec::new(),
+            reads: BTreeMap::new(),
+            resource_page_size: None,
         }
     }
 }
@@ -173,6 +190,35 @@ impl Fixture {
         self.refuses = true;
         self
     }
+
+    /// Declare the `resources` capability and list exactly these objects.
+    pub fn listing(mut self, resources: &[Value]) -> Self {
+        self.resources = Some(resources.to_vec());
+        self
+    }
+
+    /// Declare the `resources` capability with no resources at all.
+    pub fn listing_nothing(mut self) -> Self {
+        self.resources = Some(Vec::new());
+        self
+    }
+
+    pub fn templates(mut self, templates: &[Value]) -> Self {
+        self.templates = templates.to_vec();
+        self
+    }
+
+    /// Answer `resources/read` for `uri` with this one content part.
+    pub fn reading(mut self, uri: &str, content: Value) -> Self {
+        self.reads.insert(uri.to_string(), content);
+        self
+    }
+
+    /// One page of this many resources per `resources/list` answer.
+    pub fn paged_resources(mut self, size: usize) -> Self {
+        self.resource_page_size = Some(size);
+        self
+    }
 }
 
 /// What a test observes about one fixture.
@@ -183,12 +229,18 @@ pub(crate) struct Handle {
     cancelled: Arc<AtomicUsize>,
     open: Arc<AtomicUsize>,
     changed: Arc<Notify>,
+    resources_changed: Arc<Notify>,
 }
 
 impl Handle {
     /// Tell the client the tool list changed, as a server does after a deploy.
     pub fn list_changed(&self) {
         self.changed.notify_one();
+    }
+
+    /// Tell the client the resource list changed.
+    pub fn resources_changed(&self) {
+        self.resources_changed.notify_one();
     }
 
     pub fn initializes(&self) -> usize {
@@ -242,27 +294,46 @@ impl Fixtures {
 
     /// A runtime whose spawner is these fixtures and whose environment is theirs.
     pub fn runtime(self: &Arc<Self>) -> McpRuntime {
+        McpRuntime::with_parts(self.connect(), self.values())
+    }
+
+    /// A runtime whose servers report catalog changes into `notices`.
+    pub fn runtime_with(self: &Arc<Self>, notices: Arc<crate::notices::Notices>) -> McpRuntime {
+        McpRuntime::with_notices_and_parts(self.connect(), self.values(), notices)
+    }
+
+    fn connect(self: &Arc<Self>) -> Connect {
         let fixtures = Arc::clone(self);
-        let connect: Connect = Arc::new(
+        Arc::new(
             move |server: McpServer,
                   _root: PathBuf,
                   catalog: Arc<Catalog>,
+                  resources: Arc<Resources>,
                   tap: Arc<Tap>,
+                  notice: NoticeContext,
                   _env: std::collections::BTreeMap<String, String>| {
                 let fixtures = Arc::clone(&fixtures);
-                Box::pin(async move { fixtures.start(&server.command, catalog, tap).await })
+                Box::pin(async move {
+                    fixtures
+                        .start(&server.command, catalog, resources, tap, notice)
+                        .await
+                })
             },
-        );
+        )
+    }
+
+    fn values(self: &Arc<Self>) -> Env {
         let values = Arc::clone(&self.env);
-        let env: Env = Arc::new(move |name: &str| values.lock().unwrap().get(name).cloned());
-        McpRuntime::with_parts(connect, env)
+        Arc::new(move |name: &str| values.lock().unwrap().get(name).cloned())
     }
 
     async fn start(
         &self,
         key: &str,
         catalog: Arc<Catalog>,
+        resources: Arc<Resources>,
         tap: Arc<Tap>,
+        notice: NoticeContext,
     ) -> Result<Started, ProtocolError> {
         let Some(fixture) = guard(&self.behaviours).get(key).cloned() else {
             return Err(failure(
@@ -293,7 +364,7 @@ impl Fixtures {
         );
         // The production handshake, so a fixture connection is configured exactly
         // as a real one is — including the disabled response cache.
-        let service = handshake(transport, catalog)
+        let service = handshake(transport, CatalogWatcher::new(catalog, resources, notice))
             .await
             .map_err(|error| failure(key, format!("handshake failed: {error}")))?;
         Ok(Started {
@@ -398,6 +469,7 @@ async fn serve(fixture: Fixture, handle: Handle, channel: DuplexStream) {
     let (reader, writer) = tokio::io::split(channel);
     let writer: Writer = Arc::new(tokio::sync::Mutex::new(writer));
     let changed = Arc::clone(&handle.changed);
+    let resources_changed = Arc::clone(&handle.resources_changed);
     let mut lines = BufReader::new(reader).lines();
     let mut seen = 0usize;
     loop {
@@ -419,6 +491,12 @@ async fn serve(fixture: Fixture, handle: Handle, channel: DuplexStream) {
                 write_line(&writer, json!({
                     "jsonrpc": "2.0",
                     "method": "notifications/tools/list_changed",
+                })).await;
+            }
+            () = resources_changed.notified() => {
+                write_line(&writer, json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/resources/list_changed",
                 })).await;
             }
         }
@@ -443,12 +521,16 @@ async fn answer(fixture: &Fixture, handle: &Handle, writer: &Writer, line: &str)
             if let Some(delay) = fixture.initialize_delay {
                 tokio::time::sleep(delay).await;
             }
+            let mut capabilities = json!({ "tools": { "listChanged": true } });
+            if fixture.resources.is_some() {
+                capabilities["resources"] = json!({ "listChanged": true, "subscribe": false });
+            }
             respond(
                 writer,
                 id,
                 json!({
                     "protocolVersion": "2025-06-18",
-                    "capabilities": { "tools": { "listChanged": true } },
+                    "capabilities": capabilities,
                     "serverInfo": { "name": "fixture", "version": "0.0.0" },
                 }),
             )
@@ -506,6 +588,45 @@ async fn answer(fixture: &Fixture, handle: &Handle, writer: &Writer, line: &str)
                     });
                 }
                 None => respond(writer, id, result).await,
+            }
+        }
+        "resources/list" => {
+            let Some(resources) = &fixture.resources else {
+                respond_error(writer, id, -32601, "no resources capability".to_string()).await;
+                return;
+            };
+            let cursor = message["params"]["cursor"]
+                .as_str()
+                .and_then(|cursor| cursor.parse::<usize>().ok())
+                .unwrap_or(0);
+            let size = fixture
+                .resource_page_size
+                .unwrap_or_else(|| resources.len().max(1));
+            let start = (cursor * size).min(resources.len());
+            let end = (start + size).min(resources.len());
+            let mut result = json!({ "resources": &resources[start..end] });
+            if end < resources.len() {
+                result["nextCursor"] = json!((cursor + 1).to_string());
+            }
+            respond(writer, id, result).await;
+        }
+        "resources/templates/list" => {
+            if fixture.resources.is_none() {
+                respond_error(writer, id, -32601, "no resources capability".to_string()).await;
+                return;
+            }
+            respond(
+                writer,
+                id,
+                json!({ "resourceTemplates": fixture.templates }),
+            )
+            .await;
+        }
+        "resources/read" => {
+            let uri = message["params"]["uri"].as_str().unwrap_or_default();
+            match fixture.reads.get(uri) {
+                Some(content) => respond(writer, id, json!({ "contents": [content] })).await,
+                None => respond_error(writer, id, -32002, format!("no resource {uri}")).await,
             }
         }
         "notifications/cancelled" => {

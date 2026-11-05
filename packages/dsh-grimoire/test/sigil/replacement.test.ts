@@ -1,12 +1,18 @@
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { NodeMeta } from 'sigil'
 import { connectFakeNode, keypair, type FakeNode, type KeyMaterial } from 'sigil/testing'
 import { startPlugin, type PluginHost } from '../support/plugin.js'
 
 const EXEC = { signal: new AbortController().signal } as unknown as ToolRunContext
 const hosts: PluginHost[] = []
 const nodes: FakeNode[] = []
+
+/** The canonical outcome every adapter tool returns. */
+interface Canonical<Value> {
+  readonly value: Value
+  readonly content: readonly { readonly type: 'text'; readonly text: string }[]
+  readonly isError: boolean
+}
 
 function connect(host: PluginHost, keys: KeyMaterial, nodeId: string): FakeNode {
   const node = connectFakeNode({
@@ -19,15 +25,15 @@ function connect(host: PluginHost, keys: KeyMaterial, nodeId: string): FakeNode 
   return node
 }
 
+/** Wait until the registry reports the node offline, read through the model's tool. */
 async function waitOffline(host: PluginHost, agentId: string): Promise<void> {
-  const tool = host.tool(agentId, 'res')
+  const tool = host.tool(agentId, 'node')
   expect(tool).toBeDefined()
   await vi.waitFor(async () => {
-    const value = (await tool?.execute(
-      { action: 'list', path: 'res://node/workstation/meta' },
-      EXEC,
-    )) as { readonly nodes: NodeMeta[] }
-    expect(value.nodes[0]?.status).toBe('offline')
+    const outcome = (await tool!.execute({ name: 'workstation' }, EXEC)) as Canonical<{
+      readonly online: boolean
+    }>
+    expect(outcome.value.online).toBe(false)
   })
 }
 

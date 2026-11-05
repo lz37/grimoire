@@ -5,8 +5,15 @@ import { textOutcome } from '#arcanist/render/text'
 import type { LspInput, LspOp, LspSource } from '#arcanist/sources/types'
 import type { ToolOutcome } from '#arcanist/tools/outcome'
 
+/**
+ * The `lsp` half of a `workspace.status` answer.
+ *
+ * Each row is a configured server and its state, spelled exactly as the wire
+ * spells it (`server`, `status`); a projection that renamed the field would
+ * report `undefined` where the model needs a server name.
+ */
 interface LspServices {
-  readonly lsp?: readonly { readonly name: string; readonly status?: string }[]
+  readonly lsp?: readonly { readonly server: string; readonly status?: string }[]
 }
 
 function recordOf(value: unknown): Record<string, unknown> | undefined {
@@ -85,11 +92,11 @@ export function lspSource(rpc: RpcPort): LspSource {
       return textOutcome(
         {
           servers: rows.map((row) => ({
-            server: row.name,
+            server: row.server,
             ...(row.status === undefined ? {} : { status: row.status }),
           })),
         },
-        rows.map((row) => `${row.name} (${row.status ?? 'unknown'})`).join('\n') ||
+        rows.map((row) => `${row.server} (${row.status ?? 'unknown'})`).join('\n') ||
           '(no language servers)',
       )
     },
@@ -106,13 +113,15 @@ export function lspSource(rpc: RpcPort): LspSource {
             : op === 'references'
               ? 'lsp.references'
               : 'lsp.hover'
+      // The wire takes the same 1-based character position this tool's schema
+      // documents: the node is what converts it to the LSP's 0-based UTF-16
+      // coordinates, and it needs to read the document to do that. Decrementing
+      // here would ask the node about a line that does not exist.
       const params = {
         workspace: scope.workspace,
         path: input.path,
         ...(input.server === undefined ? {} : { server: input.server }),
-        ...(op === 'diagnostics'
-          ? {}
-          : { line: (input.line ?? 1) - 1, column: (input.column ?? 1) - 1 }),
+        ...(op === 'diagnostics' ? {} : { line: input.line ?? 1, column: input.column ?? 1 }),
         ...(op === 'references' ? { include_declaration: input.includeDeclaration ?? true } : {}),
       }
       const result = await rpc.request<unknown>(scope.node, method, params)

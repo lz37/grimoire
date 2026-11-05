@@ -16,6 +16,7 @@ function identity(overrides: Partial<NodeIdentity> = {}): NodeIdentity {
     capabilities: [],
     shells: {},
     description: '',
+    machine: '',
     ...overrides,
   }
 }
@@ -48,7 +49,7 @@ describe('NodeRegistry', () => {
       shells: {},
       last_seen: AT.toISOString(),
       description_summary: '',
-      description_resource: 'res://node/alpha/description',
+      machine: '',
     })
     expect(generation).toBeGreaterThan(0)
     expect(registry.list()).toEqual([meta])
@@ -240,7 +241,17 @@ describe('node description', () => {
       ),
     )
     expect(meta.description_summary).toBe('Build host; run make check.')
-    expect(meta.description_resource).toBe('res://node/alpha/description')
+  })
+
+  it('carries the machine grouping verbatim so rows can be grouped', () => {
+    const registry = new NodeRegistry()
+    const { meta } = admitted(registry.admit(identity({ machine: 'desk-1' }), AT))
+    expect(meta.machine).toBe('desk-1')
+
+    // A node that declares no grouping still has the field, empty: the row is the
+    // protocol's frozen shape, not a bag of optional keys.
+    const blank = admitted(registry.admit(identity({ node_id: 'node-2', name: 'beta' }), LATER))
+    expect(blank.meta.machine).toBe('')
   })
 
   it('bounds the summary in UTF-8 bytes without splitting a code point', () => {
@@ -284,7 +295,7 @@ describe('node description', () => {
     const renamed = admitted(
       registry.admit(identity({ name: 'beta', description: 'noted' }), LATER),
     )
-    expect(renamed.meta.description_resource).toBe('res://node/beta/description')
+    expect(renamed.meta.name).toBe('beta')
     expect(registry.description('alpha')).toBeUndefined()
     expect(registry.description('beta')).toBe('noted')
   })

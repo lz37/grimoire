@@ -57,7 +57,11 @@ use tokio::sync::Notify;
 use super::config::LspServer;
 use super::docs::Docs;
 use super::frame::Guarded;
-use super::{REASON_LSP_EXITED, process};
+use super::{
+    REASON_LSP_EXITED, REASON_LSP_NAVIGATION_FAILED, REASON_LSP_NAVIGATION_TIMEOUT,
+    REASON_LSP_NOT_TRACKING, REASON_LSP_SESSION_EXITED, REASON_LSP_SESSION_FAILED,
+    REASON_LSP_SESSION_STOPPED, process,
+};
 
 /// How long a server may take to answer `initialize` before it is given up on.
 const INIT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -91,6 +95,51 @@ impl lsp::request::Request for Formatting {
     type Params = Value;
     type Result = Value;
     const METHOD: &'static str = "textDocument/formatting";
+}
+
+/// This client's `textDocument/definition`; the answer stays raw, because a
+/// server may spell it `Location`, `LocationLink`, an array of either, or `null`,
+/// and this crate is the only place that decides what a caller sees.
+enum Definition {}
+impl lsp::request::Request for Definition {
+    type Params = Value;
+    type Result = Value;
+    const METHOD: &'static str = "textDocument/definition";
+}
+
+/// This client's `textDocument/references`, raw for the same reason.
+enum References {}
+impl lsp::request::Request for References {
+    type Params = Value;
+    type Result = Value;
+    const METHOD: &'static str = "textDocument/references";
+}
+
+/// This client's `textDocument/hover`, raw for the same reason.
+enum Hover {}
+impl lsp::request::Request for Hover {
+    type Params = Value;
+    type Result = Value;
+    const METHOD: &'static str = "textDocument/hover";
+}
+
+/// Which navigation a caller is asking one server for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Navigation {
+    Definition,
+    References,
+    Hover,
+}
+
+impl Navigation {
+    /// The LSP method name, taken from the request type so it is spelled once.
+    pub(crate) fn method(self) -> &'static str {
+        match self {
+            Self::Definition => <Definition as lsp::request::Request>::METHOD,
+            Self::References => <References as lsp::request::Request>::METHOD,
+            Self::Hover => <Hover as lsp::request::Request>::METHOD,
+        }
+    }
 }
 
 /// The polite stop.
@@ -254,12 +303,14 @@ impl Server {
         config: &LspServer,
         docs: Arc<Docs>,
         access: &crate::workspace::Environment,
+        notice: crate::notices::NoticeContext,
     ) -> io::Result<Arc<Self>> {
         Self::build(
             name,
             root,
             config,
             docs,
+            notice,
             Pipes::Spawn {
                 command: config.program().to_string(),
                 args: config.args.clone(),
@@ -282,8 +333,16 @@ impl Server {
         docs: Arc<Docs>,
         reader: Box<dyn AsyncRead + Send + Unpin>,
         writer: Box<dyn AsyncWrite + Send + Unpin>,
+        notice: crate::notices::NoticeContext,
     ) -> io::Result<Arc<Self>> {
-        Self::build(name, root, config, docs, Pipes::Given { reader, writer })
+        Self::build(
+            name,
+            root,
+            config,
+            docs,
+            notice,
+            Pipes::Given { reader, writer },
+        )
     }
 
     fn build(
@@ -291,6 +350,7 @@ impl Server {
         root: &Path,
         config: &LspServer,
         docs: Arc<Docs>,
+        notice: crate::notices::NoticeContext,
         pipes: Pipes,
     ) -> io::Result<Arc<Self>> {
         let root_uri = super::file_uri(root).unwrap_or_default();
@@ -307,6 +367,7 @@ impl Server {
         let (started, handle) = mpsc::channel();
         let session = Session {
             name: name.to_string(),
+            notice: notice.clone(),
             root_uri: root_uri.clone(),
             folder: folder.clone(),
             init_options: config.init_options.clone().unwrap_or(Value::Null),
@@ -369,6 +430,86 @@ impl Server {
                 language_id,
             },
         )
+    }
+
+    /// Whether this session is up and was handed `uri`.
+    ///
+    /// A navigation asks only servers for which this is true: a query never starts
+    /// a process, so a document no write has queued yet has no server to ask.
+    pub fn tracks(&self, uri: &str) -> bool {
+        self.is_alive() && self.ready() && self.gate.opened(uri)
+    }
+
+    /// Ask this server one navigation question about a document it already holds.
+    ///
+    /// `position` is the LSP position object (UTF-16, 0-based), `extra` is merged
+    /// into the request's parameters (`references` carries its `context` there),
+    /// and the raw result is handed back for this crate to project.
+    ///
+    /// Nothing is sent to a server that is not ready or does not hold the document:
+    /// the answer is `lsp_unavailable` with `reason: "not_tracking"` instead, so a
+    /// caller can tell "nothing is running" from "nothing was found". A request that
+    /// is not answered inside `timeout` costs the session — the main loop keeps
+    /// every sent request until its response arrives — so the timeout ends it here,
+    /// exactly as a timed-out formatting pass does.
+    pub fn navigate(
+        &self,
+        navigation: Navigation,
+        uri: &str,
+        position: Value,
+        extra: Value,
+        timeout: Duration,
+    ) -> Result<Value, ProtocolError> {
+        // A caller with no budget left must not be charged a session: the request
+        // below would be sent and abandoned, and this end of life would take the
+        // server down for a deadline that had already expired.
+        if timeout.is_zero() {
+            return Err(navigation_timeout(&self.name, navigation, timeout));
+        }
+        let deadline = Instant::now() + timeout;
+        match self.gate.settle(deadline) {
+            None => return Err(navigation_timeout(&self.name, navigation, timeout)),
+            Some(None) => return Err(unavailable(&self.name, REASON_LSP_EXITED)),
+            Some(Some(_)) => {}
+        }
+        if !self.gate.opened(uri) {
+            return Err(not_tracking(&self.name, uri));
+        }
+        let mut params = json!({ "textDocument": { "uri": uri }, "position": position });
+        if let Value::Object(extra) = extra {
+            for (key, value) in extra {
+                params[key] = value;
+            }
+        }
+        let budget = deadline.saturating_duration_since(Instant::now());
+        let (reply, answer) = mpsc::channel();
+        let socket = self.socket.clone();
+        let name = self.name.clone();
+        self.handle.spawn(async move {
+            let requested = async {
+                match navigation {
+                    Navigation::Definition => socket.request::<Definition>(params).await,
+                    Navigation::References => socket.request::<References>(params).await,
+                    Navigation::Hover => socket.request::<Hover>(params).await,
+                }
+            };
+            let outcome = tokio::time::timeout(budget, requested).await;
+            let _ = reply.send(outcome);
+        });
+        match answer.recv_timeout(budget + HANDOVER) {
+            Ok(Ok(Ok(result))) => Ok(result),
+            Ok(Ok(Err(LspError::Response(error)))) => {
+                Err(navigation_error(&name, navigation, &error))
+            }
+            // A request still unanswered costs the session: the loop would keep it
+            // until a response that is never coming.
+            Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.end_now();
+                Err(navigation_timeout(&name, navigation, timeout))
+            }
+            Ok(Ok(Err(_))) => Err(unavailable(&name, REASON_LSP_EXITED)),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(unavailable(&name, REASON_LSP_EXITED)),
+        }
     }
 
     /// Ask this server to format one document it already holds.
@@ -571,6 +712,7 @@ fn client_loop(
 /// One session's whole life: the handshake, the main loop, and its end.
 struct Session {
     name: String,
+    notice: crate::notices::NoticeContext,
     root_uri: String,
     folder: String,
     init_options: Value,
@@ -649,28 +791,31 @@ impl Session {
             settings: self.settings.clone(),
         };
         let handshaking = tokio::spawn(handshake.run());
-        {
+        let reason = {
             let running =
                 main_loop.run(Guarded::new(BufReader::new(reader)), BufWriter::new(writer));
             tokio::pin!(running);
             let stopping = self.stop.notified();
             tokio::pin!(stopping);
             // The loop ends when the child's stdout ends; a stop ends it without
-            // waiting for a peer that no longer speaks.
+            // waiting for a peer that no longer speaks. Which of the two happened is
+            // what the notice reports: a session that ended on its own is a fact a
+            // caller wants, and one we ended is the same fact with a reason.
             tokio::select! {
-                _ = &mut running => {}
-                () = &mut stopping => {}
+                _ = &mut running => REASON_LSP_SESSION_EXITED,
+                () = &mut stopping => REASON_LSP_SESSION_STOPPED,
             }
-        }
+        };
         // The handshake must not promote a session this end of life has ended.
         handshaking.abort();
         let _ = handshaking.await;
-        self.end().await;
+        self.end(reason).await;
     }
 
     /// End of life for every exit: no waiter may outlive the server that answers it,
-    /// and no child process may outlive this session.
-    async fn end(self) {
+    /// no child process may outlive this session, and the link is told that this
+    /// server no longer answers.
+    async fn end(self, reason: &'static str) {
         if let Some(process) = &self.process
             && let Some(mut child) = process.take()
         {
@@ -685,6 +830,8 @@ impl Session {
         self.docs
             .fail_server(&self.name, &unavailable(&self.name, REASON_LSP_EXITED));
         self.alive.store(false, Ordering::SeqCst);
+        self.notice
+            .post(sigil_protocol::NOTIFY_LSP_EXITED, exited(reason));
         let _ = self.finished.send(());
     }
 
@@ -697,6 +844,10 @@ impl Session {
         self.docs
             .fail_server(&self.name, &unavailable(&self.name, REASON_LSP_EXITED));
         self.alive.store(false, Ordering::SeqCst);
+        self.notice.post(
+            sigil_protocol::NOTIFY_LSP_EXITED,
+            exited(REASON_LSP_SESSION_FAILED),
+        );
         let _ = self.finished.send(());
     }
 }
@@ -1042,6 +1193,11 @@ fn supports_formatting(capabilities: &Value) -> bool {
     )
 }
 
+/// The `lsp_exited` notice payload: why this server no longer answers.
+fn exited(reason: &'static str) -> serde_json::Map<String, Value> {
+    serde_json::Map::from_iter([("reason".to_string(), Value::String(reason.to_string()))])
+}
+
 /// `lsp_unavailable` for a server that is gone.
 pub(crate) fn unavailable(server: &str, reason: &str) -> ProtocolError {
     ProtocolError::new(
@@ -1088,6 +1244,55 @@ pub(crate) fn format_error(server: &str, error: &ResponseError) -> ProtocolError
     failed
 }
 
+/// `timeout` for a navigation a server did not answer in its budget.
+fn navigation_timeout(server: &str, navigation: Navigation, timeout: Duration) -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::Timeout,
+        format!(
+            "language server {server} did not answer {} within {} ms",
+            navigation.method(),
+            timeout.as_millis()
+        ),
+    )
+    .with_data(json!({
+        "reason": REASON_LSP_NAVIGATION_TIMEOUT,
+        "server": server,
+        "method": navigation.method(),
+        "timeout_ms": timeout.as_millis() as u64,
+    }))
+}
+
+/// `upstream_error` for a navigation a server answered with an error object.
+fn navigation_error(server: &str, navigation: Navigation, error: &ResponseError) -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::UpstreamError,
+        format!(
+            "language server {server} refused {}: {}",
+            navigation.method(),
+            error.message
+        ),
+    )
+    .with_data(json!({
+        "reason": REASON_LSP_NAVIGATION_FAILED,
+        "server": server,
+        "method": navigation.method(),
+        "code": error.code,
+    }))
+}
+
+/// `lsp_unavailable` for a server that was never handed this document.
+fn not_tracking(server: &str, uri: &str) -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::LspUnavailable,
+        format!("language server {server} does not hold this document"),
+    )
+    .with_data(json!({
+        "reason": REASON_LSP_NOT_TRACKING,
+        "server": server,
+        "uri": uri,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1123,6 +1328,7 @@ mod tests {
             Arc::clone(&docs),
             hands.reader,
             hands.writer,
+            crate::notices::NoticeContext::detached("proj", "rust-analyzer"),
         )
         .expect("attach");
         (docs, server)
@@ -1191,6 +1397,7 @@ done
             &config,
             docs,
             &Environment::skipped(),
+            crate::notices::NoticeContext::detached("proj", "rust-analyzer"),
         )
         .expect("spawn helper");
         let initialized = (0..200).any(|_| {
@@ -1536,6 +1743,7 @@ done
             Arc::clone(&docs),
             hands.reader,
             hands.writer,
+            crate::notices::NoticeContext::detached("proj", "rust-analyzer"),
         )
         .expect("attach");
 

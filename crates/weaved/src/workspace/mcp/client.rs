@@ -42,7 +42,7 @@ use rmcp::service::{
 use rmcp::transport::IntoTransport;
 use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::{ClientCacheConfig, ClientHandler, ServiceError, ServiceExt};
-use serde_json::json;
+use serde_json::{Value, json};
 use sigil_protocol::{ErrorCode, ProtocolError};
 use std::time::Duration;
 
@@ -51,7 +51,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use crate::fs::path;
 
 use super::REASON_MCP_START_FAILED;
-use super::catalog::Catalog;
+use crate::notices::NoticeContext;
+
+use super::catalog::{Catalog, ResourceCapability, Resources};
 use super::config::McpServer;
 use super::tap::Tap;
 
@@ -59,14 +61,43 @@ use super::tap::Tap;
 pub(crate) type ToolClient = CatalogWatcher;
 
 /// One connection's client half.
+///
+/// It watches the two catalogs the upstream can invalidate and reports each
+/// invalidation as one notice, coalesced by the node. Nothing else about a
+/// notification is interpreted: the SDK owns the protocol, and a `list_changed` that
+/// arrives with no client listening is the SDK's to drop.
 #[derive(Debug, Clone)]
 pub(crate) struct CatalogWatcher {
     catalog: Arc<Catalog>,
+    resources: Arc<Resources>,
+    notice: NoticeContext,
 }
 
 impl CatalogWatcher {
-    pub(crate) fn new(catalog: Arc<Catalog>) -> Self {
-        Self { catalog }
+    pub(crate) fn new(
+        catalog: Arc<Catalog>,
+        resources: Arc<Resources>,
+        notice: NoticeContext,
+    ) -> Self {
+        Self {
+            catalog,
+            resources,
+            notice,
+        }
+    }
+
+    /// The resource state this connection declares into.
+    pub(crate) fn resources(&self) -> Arc<Resources> {
+        Arc::clone(&self.resources)
+    }
+
+    /// Report that one of this server's catalogs changed.
+    fn changed(&self, tools: bool, resources: bool) {
+        let mut fields = serde_json::Map::new();
+        fields.insert("tools".to_string(), Value::Bool(tools));
+        fields.insert("resources".to_string(), Value::Bool(resources));
+        self.notice
+            .post(sigil_protocol::NOTIFY_MCP_CATALOG_CHANGED, fields);
     }
 }
 
@@ -79,6 +110,19 @@ impl ClientHandler for CatalogWatcher {
         _context: NotificationContext<RoleClient>,
     ) -> impl Future<Output = ()> + MaybeSendFuture + '_ {
         self.catalog.invalidate();
+        self.changed(true, false);
+        std::future::ready(())
+    }
+
+    /// The upstream invalidated its resource catalog. This client keeps no cached
+    /// resource page, so the only state to move is the generation; the notice is
+    /// what a caller acts on.
+    fn on_resource_list_changed(
+        &self,
+        _context: NotificationContext<RoleClient>,
+    ) -> impl Future<Output = ()> + MaybeSendFuture + '_ {
+        self.resources.invalidate();
+        self.changed(false, true);
         std::future::ready(())
     }
 
@@ -106,11 +150,14 @@ pub(crate) struct Started {
 /// future dropped mid-handshake drops the child with it: `KillOnDrop` is the
 /// guarantee that an abandoned start leaves no process behind, and the wrappers
 /// make the child the root of its own tree so that "no process" means the tree too.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn connect(
     server: &McpServer,
     root: &Path,
     catalog: Arc<Catalog>,
+    resources: Arc<Resources>,
     tap: Arc<Tap>,
+    notice: NoticeContext,
     base_env: &BTreeMap<String, String>,
 ) -> Result<Started, ProtocolError> {
     let program = Path::new(&server.command).to_path_buf();
@@ -163,7 +210,8 @@ pub(crate) async fn connect(
         RecordedRead::new(stdout, Arc::clone(&tap)),
         RecordedWrite::new(stdin, tap),
     );
-    let service = match handshake(transport, catalog).await {
+    let service = match handshake(transport, CatalogWatcher::new(catalog, resources, notice)).await
+    {
         Ok(service) => service,
         // A start that never completed ends its tree here: the future that owned it
         // is about to return an error, and the drop that follows only reaches the
@@ -202,7 +250,7 @@ fn configure_tree(command: &mut CommandWrap) {
 /// the recorder always has the pages the answer is built from.
 pub(crate) async fn handshake<T, E, A>(
     transport: T,
-    catalog: Arc<Catalog>,
+    client: CatalogWatcher,
 ) -> Result<RunningService<RoleClient, ToolClient>, Box<ClientInitializeError>>
 where
     T: IntoTransport<RoleClient, E, A>,
@@ -211,14 +259,23 @@ where
     // Callers report this error as text next to the servers that did start, so the
     // SDK's own handshake error travels boxed rather than inlined into every
     // result on this path.
-    let service = CatalogWatcher::new(catalog)
-        .serve(transport)
-        .await
-        .map_err(Box::new)?;
+    let resources = client.resources();
+    let service = client.serve(transport).await.map_err(Box::new)?;
     service
         .peer()
         .set_response_cache_config(ClientCacheConfig::disabled())
         .await;
+    // What the server said it can do about resources decides whether
+    // `mcp.resources` answers a page or `mcp_unsupported`. A server that declared
+    // nothing declares no capability: absence is not "empty".
+    if let Some(info) = service.peer().peer_info() {
+        resources.declare(info.capabilities.resources.as_ref().map(|declared| {
+            ResourceCapability {
+                list_changed: declared.list_changed.unwrap_or(false),
+                subscribe: declared.subscribe.unwrap_or(false),
+            }
+        }));
+    }
     Ok(service)
 }
 

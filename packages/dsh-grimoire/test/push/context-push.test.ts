@@ -14,7 +14,6 @@
  * compaction reset.
  */
 import { describe, expect, it } from 'vitest'
-import type { Context } from '@deepseek-ai/cordis'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import {
@@ -24,6 +23,9 @@ import {
   type NodeIdentity,
   type SigilLink,
 } from 'sigil'
+import { createTools } from 'arcanist'
+import { createArcanistRuntime } from '#src/adapter/runtime'
+import { toDshTool } from '#src/adapter/tool'
 import { ContextPush, type PushDelivery } from '#src/push/context-push'
 import {
   gatherPush,
@@ -35,7 +37,7 @@ import {
 } from '#src/push/gather'
 import { renderPush } from '#src/push/render'
 import { WorkspaceCatalog } from '#src/resources/workspace-catalog'
-import { createResTool } from '#src/tools/res/tool'
+import { ResultStore } from '#src/results/store'
 import type { RemoteLink } from '#src/tools/remote'
 
 const NODE = 'alpha'
@@ -189,6 +191,7 @@ function registryWith(agentsRoot?: string): NodeRegistry {
     name: NODE,
     os: 'linux',
     arch: 'x86_64',
+    machine: '',
     capabilities: ['fs'],
     shells: {},
     description: '',
@@ -234,7 +237,7 @@ describe('rules', () => {
     const node = new VirtualNode({ [`${AGENTS_ROOT}/AGENTS.md`]: 'Be brief.\nUse tabs.' })
     const text = await pushText(node, { agentsRoot: AGENTS_ROOT })
 
-    expect(text).toContain(`[node rules] res://fs/${NODE}/abs/home/zero/.agents/AGENTS.md · 19 B`)
+    expect(text).toContain(`[node rules] node=${NODE} path=${AGENTS_ROOT}/AGENTS.md · 19 B`)
     // The body is quoted, and the sentence above it says what it is.
     expect(text).toContain('  > Be brief.')
     expect(text).toContain('  > Use tabs.')
@@ -272,12 +275,12 @@ describe('rules', () => {
     })
     const text = await pushText(node)
 
-    expect(text).toContain(`[project rules] res://fs/${NODE}/ws/${WS}/AGENTS.md`)
+    expect(text).toContain(`[project rules] node=${NODE} workspace=${WS} path=AGENTS.md`)
     expect(text).toContain('  > workspace rule')
-    expect(text).toContain(`res://fs/${NODE}/ws/${WS}/web/AGENTS.md`)
-    expect(text).toContain(`res://fs/${NODE}/ws/${WS}/web/api/AGENTS.md`)
+    expect(text).toContain(`  node=${NODE} workspace=${WS} path=web/AGENTS.md`)
+    expect(text).toContain(`  node=${NODE} workspace=${WS} path=web/api/AGENTS.md`)
     // The root rule is the body above it, not a nested entry.
-    expect(text).not.toContain(`  res://fs/${NODE}/ws/${WS}/AGENTS.md\n`)
+    expect(text).not.toContain(`  node=${NODE} workspace=${WS} path=AGENTS.md\n`)
     // Nested bodies stay behind their addresses.
     expect(text).not.toContain('nested rule body must not be pushed')
     const glob = node.calls.find((call) => call.method === 'search.glob')
@@ -295,7 +298,7 @@ describe('rules', () => {
     const text = await pushText(node)
 
     expect(text).toContain('· 8.0 KB')
-    expect(text).toContain(`(truncated; read res://fs/${NODE}/ws/${WS}/AGENTS.md for the rest)`)
+    expect(text).toContain('(truncated; read the same fields for the rest)')
     expect(text).not.toContain('x'.repeat(9 * 1024))
   })
 
@@ -307,7 +310,7 @@ describe('rules', () => {
     const text = await pushText(node, { agentsRoot: AGENTS_ROOT })
 
     expect(text.match(/shared text/gu)).toHaveLength(1)
-    expect(text).toContain('(identical content to res://fs/')
+    expect(text).toContain('(identical content to node=')
   })
 })
 
@@ -326,9 +329,9 @@ describe('skills', () => {
 
     expect(text).toContain('[skills] index only')
     expect(text).toContain('  release · tier ws · desc: cut a tag and generate a changelog')
-    expect(text).toContain(`    res://fs/${NODE}/ws/${WS}/.agents/skills/release/SKILL.md`)
+    expect(text).toContain(`    node=${NODE} workspace=${WS} path=.agents/skills/release/SKILL.md`)
     expect(text).toContain('  fmt · tier node · desc: format to this repo style')
-    expect(text).toContain(`    res://fs/${NODE}/abs/home/zero/.agents/skills/fmt/SKILL.md`)
+    expect(text).toContain(`    node=${NODE} path=${AGENTS_ROOT}/skills/fmt/SKILL.md`)
     // A skill body is never pushed: the address is.
     expect(text).not.toContain('# body')
   })
@@ -372,7 +375,7 @@ describe('skills', () => {
     const text = await pushText(node, { store })
 
     expect(text).toContain('  report · tier global · desc: produce a weekly report')
-    expect(text).toContain('    res://global/skills/report/SKILL.md')
+    expect(text).toContain('    path=skills/report/SKILL.md')
     expect(text).toContain('  damaged · tier global · no description in its frontmatter')
     expect(text).toContain('1 stored SKILL.md records could not be read')
   })
@@ -448,30 +451,38 @@ describe('failures', () => {
 })
 
 describe('open', () => {
-  /** The deps one `res` tool needs, over the registry and the stub link. */
-  function resTool(
+  /** One open's canonical outcome, as the adapter returns it. */
+  interface Opened {
+    readonly value: { readonly node: string; readonly name: string }
+    readonly content: readonly { readonly type: 'text'; readonly text: string }[]
+    readonly isError: boolean
+  }
+
+  /**
+   * One `workspace` tool over the stub node, composed exactly as the plugin does.
+   *
+   * The push is a projection of `workspace open`, so the honest way to test it is
+   * the production path: the adapter's runtime builds the workspace source, with
+   * its push and its fact sink, from the same ports the plugin passes in.
+   */
+  function workspaceTool(
     node: VirtualNode,
     options: { readonly push?: PushDelivery; readonly agentsRoot?: string } = {},
   ): ToolDefinition {
-    const registry = registryWith(options.agentsRoot)
-    const deps = {
-      registry,
-      catalog: new WorkspaceCatalog(),
-      search: {
-        maxMachines: 8,
-        fraction: 0.5,
-        maxRootsPerMachine: 4,
-        concurrency: 4,
-        deadlineMs: 30_000,
-        maxResultsPerRoot: 50,
-      },
-      // The tool wants the socket class; the push only ever calls `request`.
+    const runtime = createArcanistRuntime({
+      registry: registryWith(options.agentsRoot),
+      // The runtime wants the socket class; the push only ever calls `request`.
       linkFor: (nodeId: string) =>
         nodeId === NODE_ID ? (node.link as unknown as SigilLink) : undefined,
-      ctx: { get: () => undefined } as unknown as Context,
+      catalog: new WorkspaceCatalog(),
+      results: new ResultStore(),
+      ctx: { get: () => undefined },
+      log: () => {},
       ...(options.push === undefined ? {} : { push: options.push }),
-    }
-    return createResTool(deps)
+    })
+    const spec = createTools().find((candidate) => candidate.name === 'workspace')
+    if (spec === undefined) throw new Error('the core declared no workspace tool')
+    return toDshTool(spec, runtime.runtimeFor, () => {})
   }
 
   /** One execution that carries an agent, which is what the push keys on. */
@@ -481,21 +492,29 @@ describe('open', () => {
       agent: { id: AGENT },
     }) as unknown as ToolRunContext
 
+  /** The push block one open appended, or the empty string when it appended none. */
+  function pushBlock(opened: Opened): string {
+    return opened.content
+      .slice(1)
+      .map((part) => part.text)
+      .join('\n')
+  }
+
   it('appends the block to the open result and stays successful when every source fails', async () => {
     const node = new VirtualNode()
     node.failing.add('fs.read')
     node.failing.add('search.glob')
-    const tool = resTool(node, { push: new ContextPush() })
+    const tool = workspaceTool(node, { push: new ContextPush() })
 
-    const value = (await tool.execute(
-      { action: 'open', path: `res://fs/${NODE}/abs${ROOT}` },
+    const opened = (await tool.execute(
+      { action: 'open', node: NODE, path: ROOT },
       exec(),
-    )) as { action: string; workspace: { name: string }; context_push?: string }
+    )) as Opened
 
-    expect(value.action).toBe('open')
-    expect(value.workspace.name).toBe(WS)
-    expect(value.context_push).toContain('[push notes]')
-    expect(value.context_push).toContain('fs.read failed — upstream_error')
+    expect(opened.isError).toBe(false)
+    expect(opened.value).toMatchObject({ node: NODE, name: WS })
+    expect(pushBlock(opened)).toContain('[push notes]')
+    expect(pushBlock(opened)).toContain('fs.read failed — upstream_error')
   })
 
   it('keeps the open successful when the delivery itself throws', async () => {
@@ -506,43 +525,46 @@ describe('open', () => {
       forgetAgent: () => undefined,
       forgetNode: () => undefined,
     }
-    const tool = resTool(node, { push })
+    const tool = workspaceTool(node, { push })
 
-    const value = (await tool.execute(
-      { action: 'open', path: `res://fs/${NODE}/abs${ROOT}` },
+    const opened = (await tool.execute(
+      { action: 'open', node: NODE, path: ROOT },
       exec(),
-    )) as { action: string; context_push?: string }
+    )) as Opened
 
-    expect(value.action).toBe('open')
-    expect(value.context_push).toContain('[context push] unavailable — delivery exploded')
+    expect(opened.isError).toBe(false)
+    expect(opened.value).toMatchObject({ node: NODE, name: WS })
+    expect(pushBlock(opened)).toContain('[context push] unavailable — delivery exploded')
   })
 
-  it('renders the block as prose beside the JSON envelope', async () => {
+  it('renders the block as prose beside the workspace summary', async () => {
     const node = new VirtualNode({ [`${ROOT}/AGENTS.md`]: 'rule one' })
-    const tool = resTool(node, { push: new ContextPush() })
-    const value = (await tool.execute(
-      { action: 'open', path: `res://fs/${NODE}/abs${ROOT}` },
+    const tool = workspaceTool(node, { push: new ContextPush() })
+    const opened = (await tool.execute(
+      { action: 'open', node: NODE, path: ROOT },
       exec(),
-    )) as JsonValue
+    )) as Opened
 
-    const content = tool.output?.render({ action: 'open', path: 'x' }, value)
-    const text = content?.[0]?.type === 'text' ? content[0].text : ''
-    expect(text).toContain('"action": "open"')
-    expect(text).not.toContain('context_push')
-    expect(text).toContain('[context push] res://ws/alpha/proj')
+    const content = tool.output?.render({ action: 'open' }, opened as unknown as JsonValue) ?? []
+    const text = content.map((block) => (block.type === 'text' ? block.text : '')).join('\n')
+    // The summary names the alias the model must reuse, and the block follows it
+    // as prose rather than as an escaped JSON field.
+    expect(text).toContain(`${NODE}/${WS}`)
+    expect(text).toContain('[context push] node=alpha workspace=proj')
     expect(text).toContain('> rule one')
+    expect(text).not.toContain('"action"')
   })
 
   it('pushes nothing to a call that carries no agent', async () => {
     const node = new VirtualNode({ [`${ROOT}/AGENTS.md`]: 'rule one' })
-    const tool = resTool(node, { push: new ContextPush() })
+    const tool = workspaceTool(node, { push: new ContextPush() })
 
-    const value = (await tool.execute({ action: 'open', path: `res://fs/${NODE}/abs${ROOT}` }, {
+    const opened = (await tool.execute({ action: 'open', node: NODE, path: ROOT }, {
       signal: new AbortController().signal,
-    } as unknown as ToolRunContext)) as { action: string; context_push?: string }
+    } as unknown as ToolRunContext)) as Opened
 
-    expect(value.action).toBe('open')
-    expect(value.context_push).toBeUndefined()
+    expect(opened.isError).toBe(false)
+    expect(pushBlock(opened)).toBe('')
     expect(node.calls.map((call) => call.method)).toEqual(['workspace.open'])
   })
 })

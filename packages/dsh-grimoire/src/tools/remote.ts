@@ -21,8 +21,9 @@
  * `node_id` rather than the registry name is what makes the key stable: a
  * rename produces a new name for the same identity, and a reinstall produces a
  * new identity, so a stale observation can never admit a write to a
- * different node's file. The display path is the `res://fs` address the model
- * itself writes, so policy diagnostics name something the model can re-read.
+ * different node's file. The display path keeps the historical `res://fs`
+ * spelling only so these diagnostics stay comparable in replay; the model
+ * addresses a file by field and never writes that form.
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { FsTargetKey, type FsTarget } from '@deepseek-ai/dsh-fs'
@@ -86,7 +87,7 @@ export interface RemoteNode {
 }
 
 /**
- * Resolve a `res://fs` node name to its live link.
+ * Historical: resolve a registry node name to its live link for the retired FsTarget layer.
  *
  * The order is the one the model can act on: unknown name, then offline, then a
  * registry entry that outlived its socket. None of the three falls back to this
@@ -124,7 +125,7 @@ export function resolveRemoteNode(deps: RemoteNodeDeps, name: string): RemoteNod
  *
  * @param node - the resolved node.
  * @param target - the parsed path, in the form the model wrote it.
- * @returns the opaque target plus the model-facing `res://fs` address.
+ * @returns the opaque target plus the historical `res://fs` address spelling.
  */
 export function remoteTarget(
   node: RemoteNode,

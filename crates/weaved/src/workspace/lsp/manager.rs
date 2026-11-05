@@ -38,20 +38,22 @@ use std::time::{Duration, Instant};
 use futures_util::future::join_all;
 use serde_json::Value;
 use sigil_protocol::{
-    ErrorCode, FormatStatus, LspDiagnosticsParams, LspDiagnosticsResult, LspFormat,
-    LspServerDiagnostics, LspSync, ProtocolError, WorkspaceStatus,
+    ErrorCode, FormatStatus, LspDiagnosticsParams, LspDiagnosticsResult, LspFormat, LspHoverResult,
+    LspHoverServer, LspLocation, LspLocationsResult, LspLocationsServer, LspPositionParams,
+    LspRange, LspServerDiagnostics, LspSync, ProtocolError, WorkspaceStatus,
 };
 
 use crate::exec::{StreamTask, Terminal, cancelled, deadline_error, decode, encode};
 use crate::fs::mutate::Exclusive;
 use crate::fs::path;
+use crate::notices::{NoticeContext, Notices};
 use crate::workspace::Environment;
 use crate::workspace::Registry;
 
 use super::config::LspServer;
 use super::docs::{Docs, VersionState, Wait};
 use super::file_uri;
-use super::server::{self, Server};
+use super::server::{self, Navigation, Server};
 
 /// How long a query waits for a publish when it names no `wait_ms`.
 pub const DEFAULT_WAIT_MS: u64 = 1_000;
@@ -66,11 +68,38 @@ pub const REASON_LSP_EXITED: &str = "lsp_exited";
 /// `data.reason` for a query whose wait expired with nothing published.
 pub const REASON_LSP_WAIT_EXPIRED: &str = "lsp_wait_expired";
 
+/// `reason` in an `lsp_exited` notice when the peer ended its own session.
+pub const REASON_LSP_SESSION_EXITED: &str = "exited";
+/// `reason` in an `lsp_exited` notice when this node ended the session: a close, a
+/// reload, a stop.
+pub const REASON_LSP_SESSION_STOPPED: &str = "stopped";
+/// `reason` in an `lsp_exited` notice when the session never came up at all.
+pub const REASON_LSP_SESSION_FAILED: &str = "failed";
+/// `data.reason` for a navigation a server was asked about a document it does not
+/// hold. Nothing is started for a query, so this is the honest answer instead.
+pub const REASON_LSP_NOT_TRACKING: &str = "not_tracking";
+/// `data.reason` for a navigation a server did not answer inside its budget.
+pub const REASON_LSP_NAVIGATION_TIMEOUT: &str = "lsp_navigation_timeout";
+/// `data.reason` for a navigation a server answered with an error object.
+pub const REASON_LSP_NAVIGATION_FAILED: &str = "lsp_navigation_failed";
+
 /// `data.reason` for a workspace this node holds no startable server for.
 pub const REASON_LSP_UNCONFIGURED: &str = "lsp_unconfigured";
 
 /// `data.reason` for a server that does not handle the queried file type.
 pub const REASON_LSP_FILE_TYPE: &str = "lsp_file_type";
+
+/// One server's navigation answer, before this crate projects it.
+///
+/// `value` is the server's own result — `null`, a `Location`, a `LocationLink`, an
+/// array of either, or a hover object. `error` is set instead when this server
+/// could not answer, so one failed server leaves the others intact.
+#[derive(Debug, Clone)]
+pub struct ServerNavigation {
+    pub server: String,
+    pub value: Option<Value>,
+    pub error: Option<ProtocolError>,
+}
 
 /// One document version and every server's answer for it.
 #[derive(Debug, Clone, PartialEq)]
@@ -109,9 +138,16 @@ pub struct FormatSource<'a> {
 }
 
 /// Every workspace's language-server services, keyed by workspace name.
-#[derive(Default)]
 pub struct LspRuntime {
     workspaces: Mutex<BTreeMap<String, Arc<WorkspaceLsp>>>,
+    /// Where a session's end-of-life notice goes.
+    notices: Arc<Notices>,
+}
+
+impl Default for LspRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl std::fmt::Debug for LspRuntime {
@@ -123,9 +159,17 @@ impl std::fmt::Debug for LspRuntime {
 }
 
 impl LspRuntime {
-    /// A process with no server started.
+    /// A process with no server started, reporting into a hub nobody reads.
     pub fn new() -> Self {
-        Self::default()
+        Self::with_notices(Notices::new())
+    }
+
+    /// A process whose servers report their end of life into `notices`.
+    pub fn with_notices(notices: Arc<Notices>) -> Self {
+        Self {
+            workspaces: Mutex::new(BTreeMap::new()),
+            notices,
+        }
     }
 
     /// Queue `text`, which is already on disk at `path`, for every server that
@@ -382,13 +426,79 @@ impl LspRuntime {
         })
     }
 
+    /// Ask every server that already tracks the document one navigation question.
+    ///
+    /// `servers` are the workspace's entries that may serve the path, in declared
+    /// order; the ones with a live session holding the document are asked, the rest
+    /// are silent. Nothing is started and no version is queued: a navigation is a
+    /// question about what a server already knows. Each answer is that server's own
+    /// result, and one server's failure is reported next to the others' answers
+    /// rather than failing the call.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn navigation(
+        &self,
+        workspace: &str,
+        root: &Path,
+        servers: &[LspServer],
+        access: &Environment,
+        uri: &str,
+        position: Value,
+        navigation: Navigation,
+        extra: Value,
+        budget: Duration,
+    ) -> Result<Vec<ServerNavigation>, ProtocolError> {
+        let service = self.workspace(workspace, root, access);
+        let tracked = service.tracked(servers, uri);
+        if tracked.is_empty() {
+            return Ok(Vec::new());
+        }
+        let deadline = Instant::now() + budget;
+        let waits: Vec<_> = tracked
+            .into_iter()
+            .map(|(config, server)| {
+                let uri = uri.to_string();
+                let position = position.clone();
+                let extra = extra.clone();
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let name = config.name;
+                async move {
+                    let outcome = tokio::task::spawn_blocking(move || {
+                        server.navigate(navigation, &uri, position, extra, remaining)
+                    })
+                    .await
+                    .map_err(task_failed)?;
+                    Ok(match outcome {
+                        Ok(value) => ServerNavigation {
+                            server: name,
+                            value: Some(value),
+                            error: None,
+                        },
+                        Err(error) => ServerNavigation {
+                            server: name,
+                            value: None,
+                            error: Some(error),
+                        },
+                    })
+                }
+            })
+            .collect();
+        let mut answers = Vec::with_capacity(waits.len());
+        for outcome in join_all(waits).await {
+            answers.push(outcome?);
+        }
+        Ok(answers)
+    }
+
     fn workspace(&self, name: &str, root: &Path, access: &Environment) -> Arc<WorkspaceLsp> {
         let mut services = self.lock();
-        Arc::clone(
-            services
-                .entry(name.to_string())
-                .or_insert_with(|| Arc::new(WorkspaceLsp::new(name, root, access.clone()))),
-        )
+        Arc::clone(services.entry(name.to_string()).or_insert_with(|| {
+            Arc::new(WorkspaceLsp::new(
+                name,
+                root,
+                access.clone(),
+                Arc::clone(&self.notices),
+            ))
+        }))
     }
 
     fn take(&self, name: &str) -> Option<Arc<WorkspaceLsp>> {
@@ -416,6 +526,8 @@ struct WorkspaceLsp {
     name: String,
     root: PathBuf,
     environment: Environment,
+    /// Where this workspace's servers report their end of life.
+    notices: Arc<Notices>,
     docs: Arc<Docs>,
     servers: Mutex<BTreeMap<String, Slot>>,
 }
@@ -443,11 +555,12 @@ struct Prepared {
 }
 
 impl WorkspaceLsp {
-    fn new(name: &str, root: &Path, environment: Environment) -> Self {
+    fn new(name: &str, root: &Path, environment: Environment, notices: Arc<Notices>) -> Self {
         Self {
             name: name.to_string(),
             root: root.to_path_buf(),
             environment,
+            notices,
             docs: Arc::new(Docs::new()),
             servers: Mutex::new(BTreeMap::new()),
         }
@@ -490,6 +603,7 @@ impl WorkspaceLsp {
             config,
             Arc::clone(&self.docs),
             &self.environment,
+            NoticeContext::new(&self.name, &config.name, Arc::clone(&self.notices)),
         ) {
             Ok(server) => {
                 slot.failure = None;
@@ -514,6 +628,24 @@ impl WorkspaceLsp {
                 })))
             }
         }
+    }
+
+    /// The servers of this workspace that already hold `uri`.
+    ///
+    /// A navigation never starts a process, so this is the whole selection: an
+    /// entry with no live session, or one that was never handed the document, is
+    /// simply not asked.
+    fn tracked(&self, configs: &[LspServer], uri: &str) -> Vec<(LspServer, Arc<Server>)> {
+        let servers = self.lock();
+        configs
+            .iter()
+            .filter_map(|config| {
+                let server = servers.get(&config.name)?.server.as_ref()?;
+                server
+                    .tracks(uri)
+                    .then(|| (config.clone(), Arc::clone(server)))
+            })
+            .collect()
     }
 
     /// Start the servers that may answer and, for a versionless query, queue the
@@ -676,6 +808,7 @@ impl WorkspaceLsp {
             Arc::clone(&self.docs),
             reader,
             writer,
+            NoticeContext::new(&self.name, &config.name, Arc::clone(&self.notices)),
         )?;
         self.lock().entry(config.name.clone()).or_default().server = Some(server);
         Ok(())
@@ -745,7 +878,7 @@ async fn query(
     services: &LspRuntime,
 ) -> Result<LspDiagnosticsResult, ProtocolError> {
     let wait = Duration::from_millis(params.wait_ms.unwrap_or(DEFAULT_WAIT_MS).min(MAX_WAIT_MS));
-    let (workspace, path) = target(params, registry)?;
+    let (workspace, path) = target(params.workspace.as_deref(), &params.path, registry)?;
     let root = registry.root(&workspace)?;
     let servers = configured(registry, &workspace, &path, params.server.as_deref())?;
     let environment = registry.environment(&workspace)?;
@@ -776,29 +909,291 @@ async fn query(
     })
 }
 
+/// One `lsp.definition` request.
+pub fn definition(
+    task: StreamTask,
+    registry: Arc<Registry>,
+    services: Arc<LspRuntime>,
+) -> futures_util::future::BoxFuture<'static, Terminal> {
+    Box::pin(navigation(task, registry, services, Navigation::Definition))
+}
+
+/// One `lsp.references` request.
+pub fn references(
+    task: StreamTask,
+    registry: Arc<Registry>,
+    services: Arc<LspRuntime>,
+) -> futures_util::future::BoxFuture<'static, Terminal> {
+    Box::pin(navigation(task, registry, services, Navigation::References))
+}
+
+/// One `lsp.hover` request.
+pub fn hover(
+    task: StreamTask,
+    registry: Arc<Registry>,
+    services: Arc<LspRuntime>,
+) -> futures_util::future::BoxFuture<'static, Terminal> {
+    Box::pin(navigation(task, registry, services, Navigation::Hover))
+}
+
+/// One navigation request: decode, bound it by the caller's deadline, answer.
+///
+/// It lives on the streaming side for the same reason `lsp.diagnostics` does — the
+/// relative deadline and the stop latch — and answers without events.
+async fn navigation(
+    task: StreamTask,
+    registry: Arc<Registry>,
+    services: Arc<LspRuntime>,
+    which: Navigation,
+) -> Terminal {
+    let StreamTask {
+        request,
+        out: _out,
+        stop,
+    } = task;
+    let params: LspPositionParams = match decode(&request) {
+        Ok(params) => params,
+        Err(error) => return Terminal::Err(error),
+    };
+    if stop.is_stopped() {
+        return Terminal::Err(cancelled("cancelled"));
+    }
+    let budget = Duration::from_millis(request.deadline_ms.max(1));
+    tokio::select! {
+        biased;
+        // The loop already answered `cancelled`; this task only stops.
+        () = stop.stopped() => Terminal::Err(cancelled("cancelled")),
+        () = tokio::time::sleep(budget) => Terminal::Err(deadline_error(budget)),
+        outcome = asked(&params, &registry, &services, which, budget) => match outcome {
+            Ok(result) => encode(Ok::<_, ProtocolError>(result)),
+            Err(error) => Terminal::Err(error),
+        },
+    }
+}
+
+/// Resolve the document, convert the position, and project every answer.
+async fn asked(
+    params: &LspPositionParams,
+    registry: &Registry,
+    services: &LspRuntime,
+    which: Navigation,
+    budget: Duration,
+) -> Result<serde_json::Value, ProtocolError> {
+    let (workspace, path) = target(Some(&params.workspace), &params.path, registry)?;
+    let root = registry.root(&workspace)?;
+    let environment = registry.environment(&workspace)?;
+    // No server configured for the file is the same `lsp_unavailable` a query
+    // answers; servers that are merely not running are a silent empty answer.
+    let servers = configured(registry, &workspace, &path, None)?;
+    let uri = file_uri(&path)?;
+    // The caller counts characters; the server counts UTF-16 code units. The
+    // document is the only thing that knows how the two differ.
+    let position = super::position::to_utf16(&path, params.line, params.column)?;
+    let extra = match which {
+        Navigation::References => serde_json::json!({
+            "context": { "includeDeclaration": params.include_declaration.unwrap_or(true) },
+        }),
+        Navigation::Definition | Navigation::Hover => serde_json::json!({}),
+    };
+    let answers = services
+        .navigation(
+            &workspace,
+            &root,
+            &servers,
+            &environment,
+            &uri,
+            position,
+            which,
+            extra,
+            budget,
+        )
+        .await?;
+    let display = path::display(&path);
+    let mut files = super::position::Files::new();
+    let value = match which {
+        Navigation::Definition | Navigation::References => {
+            let servers = answers
+                .iter()
+                .map(|answer| LspLocationsServer {
+                    server: answer.server.clone(),
+                    locations: answer
+                        .value
+                        .as_ref()
+                        .map(|value| locations(&mut files, value))
+                        .unwrap_or_default(),
+                    error: answer.error.clone(),
+                })
+                .collect();
+            encode_navigation(LspLocationsResult {
+                workspace,
+                path: display,
+                servers,
+            })?
+        }
+        Navigation::Hover => {
+            let servers = answers
+                .iter()
+                .map(|answer| match (&answer.value, &answer.error) {
+                    (Some(value), _) => {
+                        let (contents, range) = hovered(&mut files, &path, value);
+                        LspHoverServer {
+                            server: answer.server.clone(),
+                            contents,
+                            range,
+                            error: None,
+                        }
+                    }
+                    (None, error) => LspHoverServer {
+                        server: answer.server.clone(),
+                        contents: String::new(),
+                        range: None,
+                        error: error.clone(),
+                    },
+                })
+                .collect();
+            encode_navigation(LspHoverResult {
+                workspace,
+                path: display,
+                servers,
+            })?
+        }
+    };
+    Ok(value)
+}
+
+/// One server's definition or references answer, projected into field triples.
+///
+/// A server may answer `null`, one `Location`, one `LocationLink`, or an array of
+/// either. A location that is not a `file:` URI has no path to report and is
+/// dropped: this protocol reports files, not opaque addresses.
+fn locations(files: &mut super::position::Files, value: &Value) -> Vec<LspLocation> {
+    let entries: Vec<&Value> = match value {
+        Value::Null => Vec::new(),
+        Value::Array(items) => items.iter().collect(),
+        other => vec![other],
+    };
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        // `Location` names `uri`; `LocationLink` names `targetUri` and gives the
+        // selection inside the target, which is the position a caller jumps to.
+        let (uri, range) = if let Some(uri) = entry.get("uri") {
+            (uri, entry.get("range"))
+        } else if let Some(uri) = entry.get("targetUri") {
+            (
+                uri,
+                entry
+                    .get("targetSelectionRange")
+                    .or_else(|| entry.get("targetRange")),
+            )
+        } else {
+            continue;
+        };
+        let Some(uri) = uri.as_str() else { continue };
+        let Some(target) = file_path(uri) else {
+            continue;
+        };
+        let Some(start) = range.and_then(|range| range.get("start")) else {
+            continue;
+        };
+        let (Some(line), Some(character)) = (
+            start.get("line").and_then(Value::as_u64),
+            start.get("character").and_then(Value::as_u64),
+        ) else {
+            continue;
+        };
+        let point = files.point(&target, line as u32 + 1, character as u32);
+        out.push(LspLocation {
+            path: path::display(&target),
+            line: point.line,
+            column: point.column,
+        });
+    }
+    out
+}
+
+/// One server's hover answer: its text, flattened, and the range it names.
+///
+/// `contents` may be a string, a `MarkupContent`/`MarkedString` object (both carry
+/// `value`), or an array of those; the parts are joined with a blank line. An empty
+/// result means the server found nothing at the position.
+fn hovered(
+    files: &mut super::position::Files,
+    path: &Path,
+    value: &Value,
+) -> (String, Option<LspRange>) {
+    let contents = value.get("contents").and_then(text_of).unwrap_or_default();
+    let range = value.get("range").and_then(|range| {
+        let start = range.get("start")?;
+        let end = range.get("end")?;
+        Some(LspRange {
+            start: files.point(
+                path,
+                start.get("line")?.as_u64()? as u32 + 1,
+                start.get("character")?.as_u64()? as u32,
+            ),
+            end: files.point(
+                path,
+                end.get("line")?.as_u64()? as u32 + 1,
+                end.get("character")?.as_u64()? as u32,
+            ),
+        })
+    });
+    (contents, range)
+}
+
+/// The plain text of one `MarkedString`/`MarkupContent`/string hover part.
+fn text_of(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Array(items) => {
+            let parts: Vec<String> = items.iter().filter_map(text_of).collect();
+            (!parts.is_empty()).then(|| parts.join("\n\n"))
+        }
+        Value::Object(map) => map.get("value")?.as_str().map(str::to_string),
+        _ => None,
+    }
+}
+
+/// The target-native path a `file:` URI names, or `None` for any other scheme.
+fn file_path(uri: &str) -> Option<PathBuf> {
+    url::Url::parse(uri).ok()?.to_file_path().ok()
+}
+
+/// Encode one of this module's own answers.
+fn encode_navigation<T: serde::Serialize>(value: T) -> Result<serde_json::Value, ProtocolError> {
+    serde_json::to_value(value).map_err(|error| {
+        ProtocolError::new(
+            ErrorCode::UpstreamError,
+            format!("cannot encode the navigation answer: {error}"),
+        )
+        .with_data(serde_json::json!({ "reason": "encode_failed" }))
+    })
+}
+
 /// The workspace and the canonical file a query names.
 ///
 /// A named workspace makes `path` relative to its root; a bare path must be absolute
 /// and is associated with the deepest open root that contains it. Either way the file
 /// must exist.
 fn target(
-    params: &LspDiagnosticsParams,
+    workspace: Option<&str>,
+    raw: &str,
     registry: &Registry,
 ) -> Result<(String, PathBuf), ProtocolError> {
-    let joined = match &params.workspace {
-        Some(name) => registry.resolve(name, &params.path)?,
+    let joined = match workspace {
+        Some(name) => registry.resolve(name, raw)?,
         None => {
-            path::validate(&params.path)?;
-            PathBuf::from(&params.path)
+            path::validate(raw)?;
+            PathBuf::from(raw)
         }
     };
-    let canonical = std::fs::canonicalize(&joined)
-        .map_err(|error| path::from_io(&params.path, "resolve", &error))?;
-    let workspace = match &params.workspace {
-        Some(name) => name.clone(),
+    let canonical =
+        std::fs::canonicalize(&joined).map_err(|error| path::from_io(raw, "resolve", &error))?;
+    let workspace = match workspace {
+        Some(name) => name.to_string(),
         None => registry
             .attribute(&path::display(&canonical))
-            .ok_or_else(|| unassociated(&params.path, registry))?,
+            .ok_or_else(|| unassociated(raw, registry))?,
     };
     Ok((workspace, canonical))
 }
@@ -2062,6 +2457,344 @@ mod tests {
             .attach(&config(), hands.reader, hands.writer)
             .expect("attach the peer");
         (root, services, Arc::new(registry), peer)
+    }
+
+    /// One navigation request as the dispatcher hands it to the streaming half.
+    fn navigation_task(
+        id: &str,
+        method: &str,
+        params: serde_json::Value,
+        deadline_ms: u64,
+    ) -> StreamTask {
+        let (out, _events) = tokio::sync::mpsc::channel(8);
+        StreamTask {
+            request: sigil_protocol::Request {
+                id: id.to_string(),
+                method: method.to_string(),
+                params,
+                agent: None,
+                session: None,
+                deadline_ms,
+            },
+            out,
+            stop: crate::exec::StopSignal::new(),
+        }
+    }
+
+    /// Expect the first sync of one document, assert its text, and consume the
+    /// `didSave` that follows it. Returns the version the client queued.
+    fn expect_open(peer: &mut Peer, text: &str) -> u64 {
+        let message = peer.expect("textDocument/didOpen");
+        assert_eq!(message["params"]["textDocument"]["text"], text);
+        let version = message["params"]["textDocument"]["version"]
+            .as_u64()
+            .expect("a version");
+        peer.expect("textDocument/didSave");
+        version
+    }
+
+    /// Wait until the peer has taken the document sync, which is only sent once the
+    /// session is ready: the point where a query may find it tracking the document.
+    fn wait_opened(sync: &std::sync::mpsc::Receiver<()>) {
+        sync.recv_timeout(Duration::from_secs(5))
+            .expect("the client synchronized the document");
+    }
+
+    #[tokio::test]
+    async fn a_character_position_crosses_as_utf16_and_the_answer_comes_back_as_characters() {
+        let (root, services, registry, peer) = served("lsp-navigation-definition");
+        let root = std::fs::canonicalize(&root).expect("canonical root");
+        // The queried character sits after an emoji, so counting characters and
+        // counting UTF-16 units disagree about the column.
+        let document = root.join("src").join("main.rs");
+        let text = "// 😀漢\nfn main() {}\n";
+        std::fs::write(&document, text).expect("write the document");
+        // The answer points into a second file with the same shape: UTF-16 unit 5 is
+        // the `x` after the emoji, whose 1-based character column is 5 — no
+        // conversion would have said 6.
+        let target = root.join("src").join("lib.rs");
+        std::fs::write(&target, "// 😀x\n").expect("write the target");
+        let target_uri = file_uri(&target).expect("target uri");
+
+        let (sync, opened) = std::sync::mpsc::channel();
+        let driven = std::thread::spawn(move || {
+            let mut peer = peer;
+            peer.expect_initialize();
+            peer.expect("initialized");
+            expect_open(&mut peer, "// 😀漢\nfn main() {}\n");
+            sync.send(()).expect("the test is still waiting");
+            let request = peer.answer_request(
+                "textDocument/definition",
+                json!([{
+                    "uri": target_uri,
+                    "range": {
+                        "start": { "line": 0, "character": 5 },
+                        "end": { "line": 0, "character": 6 },
+                    },
+                }]),
+            );
+            (peer, request)
+        });
+
+        // Queue the document the way a write does: only a server holding it may be
+        // asked a navigation question.
+        services.synced(
+            "proj",
+            &root,
+            &[config()],
+            &environment(),
+            &document,
+            text,
+            &crate::fs::mutate::exclusive(),
+        );
+        wait_opened(&opened);
+
+        let task = navigation_task(
+            "n1",
+            sigil_protocol::METHOD_LSP_DEFINITION,
+            json!({ "workspace": "proj", "path": "src/main.rs", "line": 1, "column": 5 }),
+            5_000,
+        );
+        let terminal = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::definition(task, Arc::clone(&registry), Arc::clone(&services)),
+        )
+        .await
+        .expect("the call answers");
+        let (peer, request) = driven.join().expect("peer");
+        // Column 5 of `// 😀漢` is the `漢`: four characters before it, five UTF-16
+        // units (the emoji is two).
+        assert_eq!(
+            request["params"]["position"],
+            json!({ "line": 0, "character": 5 })
+        );
+        let Terminal::Ok(result) = terminal else {
+            panic!("a server that answered is a successful call");
+        };
+        let answer: sigil_protocol::LspLocationsResult =
+            serde_json::from_value(result).expect("locations shape");
+        assert_eq!(answer.workspace, "proj");
+        assert_eq!(answer.path, path::display(&document));
+        assert_eq!(answer.servers.len(), 1);
+        assert_eq!(answer.servers[0].error, None);
+        assert_eq!(
+            answer.servers[0].locations,
+            vec![sigil_protocol::LspLocation {
+                path: path::display(&target),
+                line: 1,
+                column: 5,
+            }]
+        );
+        drop(peer);
+        services.stop_workspace("proj");
+    }
+
+    #[tokio::test]
+    async fn references_carry_the_declaration_flag_and_an_empty_answer_is_not_an_error() {
+        let (root, services, registry, peer) = served("lsp-navigation-references");
+        let root = std::fs::canonicalize(&root).expect("canonical root");
+        let document = root.join("src").join("main.rs");
+        let text = "// 😀漢\nfn main() {}\n";
+        std::fs::write(&document, text).expect("write the document");
+        let (sync, opened) = std::sync::mpsc::channel();
+        let driven = std::thread::spawn(move || {
+            let mut peer = peer;
+            peer.expect_initialize();
+            peer.expect("initialized");
+            expect_open(&mut peer, "// 😀漢\nfn main() {}\n");
+            sync.send(()).expect("the test is still waiting");
+            let request = peer.answer_request("textDocument/references", json!([]));
+            (peer, request)
+        });
+        services.synced(
+            "proj",
+            &root,
+            &[config()],
+            &environment(),
+            &document,
+            text,
+            &crate::fs::mutate::exclusive(),
+        );
+        wait_opened(&opened);
+        let task = navigation_task(
+            "n1",
+            sigil_protocol::METHOD_LSP_REFERENCES,
+            json!({
+                "workspace": "proj",
+                "path": "src/main.rs",
+                "line": 2,
+                "column": 1,
+                "include_declaration": false,
+            }),
+            5_000,
+        );
+        let terminal = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::references(task, Arc::clone(&registry), Arc::clone(&services)),
+        )
+        .await
+        .expect("the call answers");
+        let (peer, request) = driven.join().expect("peer");
+        assert_eq!(
+            request["params"]["context"],
+            json!({ "includeDeclaration": false })
+        );
+        let Terminal::Ok(result) = terminal else {
+            panic!("an empty reference list is a successful answer");
+        };
+        let answer: sigil_protocol::LspLocationsResult =
+            serde_json::from_value(result).expect("locations shape");
+        assert_eq!(answer.servers.len(), 1);
+        assert!(answer.servers[0].locations.is_empty());
+        assert_eq!(answer.servers[0].error, None);
+        drop(peer);
+        services.stop_workspace("proj");
+    }
+
+    #[tokio::test]
+    async fn hover_flattens_markup_and_projects_its_range() {
+        let (root, services, registry, peer) = served("lsp-navigation-hover");
+        let root = std::fs::canonicalize(&root).expect("canonical root");
+        let document = root.join("src").join("main.rs");
+        let text = "fn main() {}\n";
+        std::fs::write(&document, text).expect("write the document");
+        let (sync, opened) = std::sync::mpsc::channel();
+        let driven = std::thread::spawn(move || {
+            let mut peer = peer;
+            peer.expect_initialize();
+            peer.expect("initialized");
+            expect_open(&mut peer, "fn main() {}\n");
+            sync.send(()).expect("the test is still waiting");
+            let request = peer.answer_request(
+                "textDocument/hover",
+                json!({
+                    "contents": { "kind": "markdown", "value": "fn main() -> ()" },
+                    "range": {
+                        "start": { "line": 0, "character": 3 },
+                        "end": { "line": 0, "character": 7 },
+                    },
+                }),
+            );
+            (peer, request)
+        });
+        services.synced(
+            "proj",
+            &root,
+            &[config()],
+            &environment(),
+            &document,
+            text,
+            &crate::fs::mutate::exclusive(),
+        );
+        wait_opened(&opened);
+        let task = navigation_task(
+            "n1",
+            sigil_protocol::METHOD_LSP_HOVER,
+            json!({ "workspace": "proj", "path": "src/main.rs", "line": 1, "column": 4 }),
+            5_000,
+        );
+        let terminal = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::hover(task, Arc::clone(&registry), Arc::clone(&services)),
+        )
+        .await
+        .expect("the call answers");
+        let (peer, _request) = driven.join().expect("peer");
+        let Terminal::Ok(result) = terminal else {
+            panic!("a hover answer is a successful call");
+        };
+        let answer: sigil_protocol::LspHoverResult =
+            serde_json::from_value(result).expect("hover shape");
+        assert_eq!(answer.servers.len(), 1);
+        assert_eq!(answer.servers[0].contents, "fn main() -> ()");
+        assert_eq!(
+            answer.servers[0].range,
+            Some(sigil_protocol::LspRange {
+                start: sigil_protocol::LspPoint { line: 1, column: 4 },
+                end: sigil_protocol::LspPoint { line: 1, column: 8 },
+            })
+        );
+        drop(peer);
+        services.stop_workspace("proj");
+    }
+
+    #[tokio::test]
+    async fn a_document_no_server_holds_answers_an_empty_fan_out() {
+        // No server was ever started for this workspace: a configured entry exists,
+        // so the query is a valid one, and nothing is tracking the document.
+        let (root, _file) = project("lsp-navigation-untracked");
+        std::fs::write(
+            root.join(".lsp.json"),
+            json!({ "servers": { SERVER: {
+                "command": "/nonexistent/rust-analyzer",
+                "fileTypes": [".rs"],
+            } } })
+            .to_string(),
+        )
+        .expect("write the workspace configuration");
+        let registry = Registry::new();
+        registry
+            .open(&sigil_protocol::WorkspaceOpenParams {
+                path: path::display(&root),
+                name: Some("proj".to_string()),
+                direnv: None,
+                timeout_ms: None,
+            })
+            .expect("open the workspace");
+        let registry = Arc::new(registry);
+        let services = Arc::new(LspRuntime::new());
+        let task = navigation_task(
+            "n1",
+            sigil_protocol::METHOD_LSP_DEFINITION,
+            json!({ "workspace": "proj", "path": "src/main.rs", "line": 1, "column": 1 }),
+            5_000,
+        );
+        let terminal = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::definition(task, Arc::clone(&registry), Arc::clone(&services)),
+        )
+        .await
+        .expect("the call answers");
+        let Terminal::Ok(result) = terminal else {
+            panic!("no tracking server is an empty answer, not a failure");
+        };
+        let answer: sigil_protocol::LspLocationsResult =
+            serde_json::from_value(result).expect("locations shape");
+        assert!(answer.servers.is_empty());
+        assert_eq!(
+            services.service_status("proj", SERVER),
+            WorkspaceStatus::Stopped,
+            "a navigation never starts a server"
+        );
+    }
+
+    #[test]
+    fn an_ended_session_posts_one_lsp_exited_notice() {
+        let hub = crate::notices::Notices::with_window(Duration::from_millis(10));
+        let services = LspRuntime::with_notices(Arc::clone(&hub));
+        let (root, _file) = project("lsp-notice-exited");
+        let (hands, peer) = Peer::pair();
+        let service = attach(&services, &root, &config(), hands);
+        assert_eq!(service.status(SERVER), WorkspaceStatus::Running);
+        // A peer that goes away without a word is the crash a caller has to hear
+        // about: the session ends and the link is told.
+        drop(peer);
+        let started = Instant::now();
+        while service.status(SERVER) != WorkspaceStatus::Degraded {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "a closed peer ends the session"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        let ready = hub.ready(Instant::now());
+        assert_eq!(ready.len(), 1, "{ready:?}");
+        assert_eq!(ready[0].kind, sigil_protocol::NOTIFY_LSP_EXITED);
+        assert_eq!(ready[0].data["workspace"], "proj");
+        assert_eq!(ready[0].data["server"], SERVER);
+        assert_eq!(ready[0].data["reason"], "exited");
+        drop(services);
     }
 
     #[tokio::test]

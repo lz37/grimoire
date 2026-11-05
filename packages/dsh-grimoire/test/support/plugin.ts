@@ -30,6 +30,8 @@ interface Layer {
 export interface FakeAgentOptions {
   /** Preset name the session header reports, the table's preferred lookup key. */
   readonly agentPreset?: string
+  /** Id of the live Agent whose scoped context created this one, when any. */
+  readonly owner?: string
 }
 
 /** One live fake agent: identity plus the scoped registry face. */
@@ -189,6 +191,8 @@ export interface PluginHostOptions {
   readonly search?: Partial<Config['search']>
   /** Optional language-server overrides, e.g. `{ formatOnWrite: true }`. */
   readonly lsp?: Partial<Config['lsp']>
+  /** Optional liveness budget; omitted keeps the protocol defaults. */
+  readonly heartbeat?: Config['heartbeat']
   /**
    * Optional services this deployment mounts, exposed to the plugin through
    * `ctx.get(name)`. `attachments` and `llm` are the two optional services the
@@ -251,6 +255,8 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
     }
   }
   for (const id of options.agents ?? []) agents.set(id, agentFor(id))
+  /** Runtime ownership: child id → the Agent whose scope created it. */
+  const owners = new Map<string, string>()
 
   /** Dispatch one event through the real event bus, listeners included. */
   const dispatch = (event: string, payload: unknown): void => {
@@ -279,7 +285,15 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
       (events.waterfall as (...all: unknown[]) => unknown)(event, ...args),
     tools: registry.face,
     get: (name: string) => options.services?.[name],
-    agents: { list: () => [...agents.values()] },
+    agents: {
+      list: () => [...agents.values()],
+      get: (id: string) => agents.get(id),
+      // Runtime ownership, exactly the relation the plugin asks about: a child
+      // is owned by the Agent whose scope created it, not by durable lineage.
+      isOwnedBy: (id: string, owner: { readonly id: string }) =>
+        owners.get(String(id)) === String(owner.id),
+      roots: () => [...agents.values()].filter((agent) => !owners.has(agent.id)),
+    },
     webServer: {
       registerUpgrade: (route: WebUpgradeRoute) => {
         routes.push(route)
@@ -298,6 +312,7 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
     ctx,
     Config({
       trusted: options.trusted,
+      heartbeat: options.heartbeat,
       search: options.search,
       lsp: { configHints: false, ...options.lsp },
     }),
@@ -321,10 +336,12 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
     createAgent(id, agentOptions) {
       const agent = agentFor(id, agentOptions)
       agents.set(id, agent)
+      if (agentOptions?.owner !== undefined) owners.set(id, agentOptions.owner)
       try {
         dispatch('agent/created', { agent })
       } catch (error) {
         agents.delete(id)
+        owners.delete(id)
         throw error
       }
       return agent
@@ -335,6 +352,9 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
       dispatch('agent/disposed', { agent })
       agent.disposeEvents()
       agents.delete(id)
+      // Runtime ownership is a live-entry fact: a reused id is a new Agent
+      // whose creator is whatever created it this time.
+      owners.delete(id)
     },
     async close() {
       for (const dispose of disposers.splice(0)) await dispose()

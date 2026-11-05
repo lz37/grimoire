@@ -20,12 +20,23 @@ export type { CallContext, Runtime, ToolContext, ToolSpec } from '#arcanist/tool
 export type { ContentPart, ToolOutcome } from '#arcanist/tools/outcome'
 export type { JsonSchema, JsonSchemaObject } from '#arcanist/tools/schema'
 export { textOf, textOutcome } from '#arcanist/render/text'
+export { fsSource } from '#arcanist/sources/fs'
+export { globalSource } from '#arcanist/sources/global'
+export { jobSource } from '#arcanist/sources/job'
+export { lspSource } from '#arcanist/sources/lsp'
+export { mcpSource } from '#arcanist/sources/mcp'
+export { nodeSource } from '#arcanist/sources/node'
+export { resultSource } from '#arcanist/sources/result'
+export { shellSource } from '#arcanist/sources/shell'
+export { workspaceSource } from '#arcanist/sources/workspace'
 export type {
   BindingPort,
   Clock,
   GlobalEntry,
   GlobalStorePort,
   Metrics,
+  NodeInfo,
+  NodeRegistryPort,
   ResultStorePort,
   ResultSummary,
   RpcPort,
