@@ -6,9 +6,9 @@ export function textOutcome(value: Json, text: string): ToolOutcome {
   return { value, content: [{ type: 'text', text }] }
 }
 
-/** Join content parts into the model-visible text block. */
+/** Join content parts into one text block, naming any attachment it meets. */
 export function textOf(content: readonly ContentPart[]): string {
   return content
-    .map((part) => (part.type === 'text' ? part.text : `[attachment ${part.mediaType}]`))
+    .map((part) => (part.type === 'text' ? part.text : `[attachment ${part.attachment.mediaType}]`))
     .join('\n')
 }

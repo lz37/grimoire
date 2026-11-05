@@ -1,4 +1,5 @@
-import type { Bindings, NodeName } from '#arcanist/domain/scope'
+import type { ImageAttachment } from '#arcanist/domain/image'
+import type { Bindings, NodeName, Scope } from '#arcanist/domain/scope'
 
 /** One RPC call; sources never know how the link is implemented. */
 export interface RpcPort {
@@ -11,6 +12,34 @@ export interface RpcPort {
       readonly deadlineMs?: number
     },
   ): Promise<T>
+}
+
+/** One image read: the node-resolved path and the store's reference to it. */
+export interface StoredImage {
+  /** The path the node resolved, rendered as the model-facing subject. */
+  readonly path: string
+  /** What the deployment's store saved, with no bytes attached. */
+  readonly image: ImageAttachment
+}
+
+/** What one image read may carry beyond its scope and path. */
+export interface ImageReadOptions {
+  /** Caller cancellation; a host that owns the call binds its own signal. */
+  readonly signal?: AbortSignal
+}
+
+/**
+ * Image bytes from one node, saved into the deployment's attachment store.
+ *
+ * A source asks for an image the same way it asks for a text window — one scope,
+ * one path — and the host decides the rest: it streams the bytes from the node,
+ * validates the stream against the wire contract, and saves them where the
+ * model can refer to them without carrying a base64 payload. A deployment with
+ * no store cannot complete an image read at all, so it refuses rather than
+ * returning bytes to be printed.
+ */
+export interface ImagePort {
+  read(scope: Scope, path: string, options?: ImageReadOptions): Promise<StoredImage>
 }
 
 /** Workspace alias operations on top of pure resolution. */

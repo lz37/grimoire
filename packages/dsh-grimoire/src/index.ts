@@ -67,7 +67,6 @@ import {
   SIGIL_WS_PATH,
   NodeRegistry,
 } from 'sigil'
-import type { SearchFanoutConfig } from '#src/tools/search/fanout'
 import { ensureStorageDomains, type OpenedStorageDomains } from '#src/storage/global'
 import { SigilToolErrorBoundary } from '#src/tools/harness'
 import { RemoteToolInstaller, type AgentToolTarget } from '#src/tools/install'
@@ -129,8 +128,6 @@ export interface Config {
   readonly trusted: TrustedEntry[]
   /** Liveness budget advertised to every node and enforced by every link. */
   readonly heartbeat: HeartbeatConfig
-  /** Cross-node search fan-out and result budgets. */
-  readonly search: SearchFanoutConfig
   /** Language-server behavior applied to `write` and `edit`. */
   readonly lsp: LspConfig
   /** Per-Agent result snapshot limits. */
@@ -164,29 +161,6 @@ export const Config: z<any, Config> = z.object({
       // example is what keeps that from looking like a broken tool.
       configHints: z.boolean().default(true),
     })
-    .default({}),
-  search: z
-    .transform(
-      z.object({
-        maxMachines: z.natural().min(1).default(8),
-        // Schemastery defaults replace both null and undefined. Apply this default
-        // after object validation so the documented null escape hatch survives.
-        fraction: z.union([z.percent(), z.const(null)]),
-        maxRootsPerMachine: z.natural().min(1).default(4),
-        concurrency: z.natural().min(1).default(4),
-        deadlineMs: z.natural().min(1).default(30_000),
-        maxResultsPerRoot: z.natural().min(1).max(1000).default(50),
-      }),
-      (search): SearchFanoutConfig => {
-        // The inner schema has already populated every numeric default. Its patch
-        // input type still marks those fields optional, so name the validated output.
-        const resolved = search as SearchFanoutConfig
-        return {
-          ...resolved,
-          fraction: search.fraction === undefined ? 0.5 : search.fraction,
-        }
-      },
-    )
     .default({}),
   // Result snapshots are an Agent-local safety valve, not durable storage. The
   // defaults are the contract: one hour sliding TTL and 64 MiB per Agent.

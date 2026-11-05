@@ -1,16 +1,18 @@
 import type { Json } from '#arcanist/domain/errors'
+import type { ImageAttachment } from '#arcanist/domain/image'
 
-/** One model-facing content part. Attachments carry no bytes. */
+/**
+ * One model-facing content part. An attachment names stored bytes; it never
+ * carries them.
+ *
+ * The reference is kept whole rather than flattened into the part so a host can
+ * hand it to its own content block unchanged: the store's reference is the
+ * store's contract, and a projection that rebuilt it field by field would be a
+ * second, silently narrower definition of it.
+ */
 export type ContentPart =
   | { readonly type: 'text'; readonly text: string }
-  | {
-      readonly type: 'attachment'
-      readonly attachmentId: string
-      readonly mediaType: string
-      readonly bytes: number
-      readonly width?: number
-      readonly height?: number
-    }
+  | { readonly type: 'attachment'; readonly attachment: ImageAttachment }
 
 /** What a tool returns: a system value plus its model-visible projection. */
 export interface ToolOutcome {

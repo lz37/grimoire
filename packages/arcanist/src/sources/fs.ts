@@ -1,7 +1,8 @@
 import { CoreError, type Json } from '#arcanist/domain/errors'
 import type { Scope } from '#arcanist/domain/scope'
 import type { Window } from '#arcanist/domain/window'
-import type { RpcPort } from '#arcanist/ports/types'
+import type { ImagePort, RpcPort } from '#arcanist/ports/types'
+import { imageOutcome } from '#arcanist/render/image'
 import { textOutcome } from '#arcanist/render/text'
 import type { EditOp, FsSource, GrepOpts } from '#arcanist/sources/types'
 import type { ToolOutcome } from '#arcanist/tools/outcome'
@@ -66,12 +67,29 @@ function renderEntries(result: ListResult): string {
     .join('\n')
 }
 
-/** Files on a node, over the field-based RPC. */
-export function fsSource(rpc: RpcPort): FsSource {
+/**
+ * Files on a node, over the field-based RPC.
+ *
+ * `mode: "img"` is the one read that is not a text window: it goes to the
+ * deployment's image port, which streams the bytes from the node and saves them,
+ * and comes back as an attachment the model can look at. A host that composed no
+ * image port cannot complete it, and says so instead of printing base64 into a
+ * text window.
+ *
+ * @param rpc - the node request face.
+ * @param image - the image port, when this deployment can store images.
+ */
+export function fsSource(rpc: RpcPort, image?: ImagePort): FsSource {
   return {
     async read(scope, path, window: Window): Promise<ToolOutcome> {
       if (window.mode === 'img') {
-        throw new CoreError('upstream_error', 'image reads require the streaming image port')
+        if (image === undefined) {
+          throw new CoreError(
+            'upstream_error',
+            'this deployment cannot read images: no image port is mounted',
+          )
+        }
+        return imageOutcome(await image.read(scope, path))
       }
 
       const stat = await rpc.request<StatResult>(scope.node, 'fs.stat', scopeParams(scope, path))

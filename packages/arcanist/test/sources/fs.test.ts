@@ -85,3 +85,77 @@ describe('fs source', () => {
     )
   })
 })
+
+describe('fs image reads', () => {
+  it('reads an image through the image port instead of a text window', async () => {
+    const { port, request } = makeRpc(() => ({}))
+    const read = vi.fn(async () => ({
+      path: '/roots/dev/proj/pic.png',
+      image: {
+        attachmentId: 'att_1',
+        mediaType: 'image/png',
+        bytes: 68,
+        width: 4,
+        height: 3,
+      },
+    }))
+    const source = fsSource(port, { read })
+
+    const outcome = await source.read(scope, 'pic.png', { offset: 1, limit: 200, mode: 'img' })
+
+    expect(read).toHaveBeenCalledWith(scope, 'pic.png')
+    expect(request).not.toHaveBeenCalled()
+    expect(outcome.content).toEqual([
+      {
+        type: 'text',
+        text: '<path>/roots/dev/proj/pic.png</path>\n<type>image</type>\n<content>\nimage/png image, 4x3 px, 68 bytes\n</content>',
+      },
+      {
+        type: 'attachment',
+        attachment: {
+          attachmentId: 'att_1',
+          mediaType: 'image/png',
+          bytes: 68,
+          width: 4,
+          height: 3,
+        },
+      },
+    ])
+    expect(outcome.value).toEqual({
+      path: '/roots/dev/proj/pic.png',
+      image: { attachmentId: 'att_1', mediaType: 'image/png', bytes: 68, width: 4, height: 3 },
+    })
+  })
+
+  it('names the downscale factor when the store normalized the image', async () => {
+    const { port } = makeRpc(() => ({}))
+    const source = fsSource(port, {
+      read: async () => ({
+        path: '/roots/dev/proj/big.png',
+        image: {
+          attachmentId: 'att_2',
+          mediaType: 'image/png',
+          bytes: 900,
+          width: 500,
+          height: 250,
+          originalDimensions: { width: 2000, height: 1000 },
+        },
+      }),
+    })
+
+    const outcome = await source.read(scope, 'big.png', { offset: 1, limit: 200, mode: 'img' })
+
+    expect(outcome.content[0]).toEqual({
+      type: 'text',
+      text: expect.stringContaining('multiply coordinates by 4.00'),
+    })
+  })
+
+  it('keeps image mode a hard failure when the deployment has no image port', async () => {
+    const source = fsSource({ request: vi.fn() })
+
+    await expect(
+      source.read(scope, 'pic.png', { offset: 1, limit: 200, mode: 'img' }),
+    ).rejects.toMatchObject({ code: 'upstream_error' })
+  })
+})

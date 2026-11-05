@@ -27,7 +27,7 @@
  * from the workspace root: the walk root itself is entered even when it is
  * hidden, while its children only need to be visible.
  */
-import type { RemoteLink } from '#src/tools/remote'
+import type { RemoteLink } from '#src/tools/link'
 import {
   describeError,
   isSigilError,

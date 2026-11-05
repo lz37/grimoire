@@ -11,11 +11,11 @@ interface ReadArgs {
   readonly mode?: 'text' | 'img'
 }
 
-/** `read` reads one file window or lists one directory. */
+/** `read` reads one file window, lists one directory, or reads one image. */
 export const readTool: ToolSpec<ReadArgs> = {
   name: 'read',
   description:
-    'Read a file or list a directory on a node. node/workspace may be omitted when anchor is set.',
+    'Read a file or list a directory on a node. Set mode to "img" to read a PNG/JPEG/WebP/GIF file as an image. node/workspace may be omitted when anchor is set.',
   parameters: {
     type: 'object',
     properties: {
@@ -27,7 +27,12 @@ export const readTool: ToolSpec<ReadArgs> = {
       },
       offset: { type: 'integer', minimum: 1 },
       limit: { type: 'integer', minimum: 1, maximum: 2000 },
-      mode: { type: 'string', enum: ['text', 'img'] },
+      mode: {
+        type: 'string',
+        enum: ['text', 'img'],
+        description:
+          'text reads a line window; img reads a PNG/JPEG/WebP/GIF file as an image attachment',
+      },
     },
     required: ['path'],
   },

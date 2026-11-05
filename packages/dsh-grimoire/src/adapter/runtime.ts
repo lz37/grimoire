@@ -75,6 +75,7 @@ import {
   type SigilLink,
   type WorkspaceInfo,
 } from 'sigil'
+import { imagePort } from '#src/adapter/image'
 import { ANONYMOUS_AGENT_ID, type RuntimeFor } from '#src/adapter/tool'
 import type { WorkspaceCatalog } from '#src/resources/workspace-catalog'
 import type { PushDelivery } from '#src/push/context-push'
@@ -539,6 +540,11 @@ const METRICS: Metrics = {
 /**
  * The filesystem source plus the mutation facts a successful write or edit owes.
  *
+ * The image branch is wired here, not in the core: `mode: "img"` leaves the RPC
+ * port behind and goes through the port that streams bytes from a node and saves
+ * them into this deployment's attachment store, so the core still owns only the
+ * outcome shape and this module owns everything that needs a link or a store.
+ *
  * The language-server hints learn about a mutation the same way they always did:
  * `write`/`edit` report one fact after the node confirms it, and the listener
  * decides whether a configuration hint is worth appending. Nothing here waits
@@ -547,7 +553,7 @@ const METRICS: Metrics = {
  * successful mutation into a failed one.
  */
 function fsPort(deps: RuntimeDeps, rpc: RpcPort, call: CallContext): FsSource {
-  const inner = fsSource(rpc)
+  const inner = fsSource(rpc, imagePort(deps, call))
   const hooks = deps.hooks
   if (hooks === undefined) return inner
   const report = (node: NodeName, workspace: string | undefined, value: Json): void => {

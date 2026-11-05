@@ -9,6 +9,7 @@
  * fourth connects a fake node over the real transport.
  */
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
+import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import { createTools } from 'arcanist'
 import { afterEach, describe, expect, it } from 'vitest'
 import { toDshParameters } from '#src/adapter/schema'
@@ -313,5 +314,147 @@ describe('cross-deployment discovery', () => {
         execFor(agent),
       ),
     ).rejects.toMatchObject({ code: 'target_required' })
+  })
+})
+
+describe('one image read over a real link', () => {
+  /** One 2x2 PNG: real bytes for a real store contract, cheap enough to inline. */
+  const PNG = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVR42mP4z8DwHwyBNBAw/AcAR8oI+FuapL4AAAAASUVORK5CYII=',
+    'base64',
+  )
+
+  /** The image policy and save record one deployment store owes. */
+  function imageStore() {
+    const saved: Array<{ data: Uint8Array; mediaType: string; name?: string }> = []
+    return {
+      saved,
+      store: {
+        imageLimits: {
+          maxImageBytes: 8 * 1024 * 1024,
+          maxMessageImageBytes: 8 * 1024 * 1024,
+          maxImageDimension: 8192,
+          maxImagePixels: 16_777_216,
+          mediaTypes: ['image/png', 'image/jpeg', 'image/webp', 'image/gif'],
+        },
+        async saveImage(input: { data: Uint8Array; mediaType: string; name?: string }) {
+          saved.push(input)
+          return {
+            attachmentId: 'att-9',
+            mediaType: input.mediaType,
+            bytes: input.data.length,
+            width: 2,
+            height: 2,
+          }
+        },
+      },
+    }
+  }
+
+  /** Start a plugin that mounts an attachment store, plus one Agent. */
+  async function serveWithStore(): Promise<{
+    host: PluginHost
+    agent: FakeAgent
+    saved: Array<{ data: Uint8Array; mediaType: string; name?: string }>
+  }> {
+    const { store, saved } = imageStore()
+    const host = await startPlugin({
+      trusted: [{ name: 'alpha', key: keys.publicKey }],
+      services: { attachments: store },
+    })
+    hosts.push(host)
+    return { host, agent: host.createAgent('agent-1'), saved }
+  }
+
+  /** A node that streams one image, then answers with its metadata. */
+  function serveImageNode(host: PluginHost, data: Uint8Array): FakeNode {
+    const node = connectFakeNode({
+      url: host.url,
+      keys,
+      answer: (request) => {
+        if (request.method !== 'fs.image') return
+        node.send({
+          type: 'event',
+          id: request.id,
+          stream: 'image',
+          seq: 0,
+          data: Buffer.from(data).toString('base64'),
+        })
+        node.send(
+          ok(request, {
+            path: '/home/zero/pic.png',
+            media_type: 'image/png',
+            bytes: data.length,
+            chunks: 1,
+            version: 'v1',
+          }),
+        )
+      },
+    })
+    nodes.push(node)
+    return node
+  }
+
+  it('returns a text envelope and a real image block for bytes the store saved', async () => {
+    const { host, agent, saved } = await serveWithStore()
+    serveImageNode(host, PNG)
+    await waitFor(() => host.logs.some((line) => line.message.includes('is online')))
+    await tool(host, agent, 'anchor').execute({ node: 'alpha', workspace: 'proj' }, execFor(agent))
+
+    const read = await call<{ path: string; image: Record<string, unknown> }>(
+      tool(host, agent, 'read'),
+      { path: 'pic.png', mode: 'img' },
+      execFor(agent),
+    )
+
+    expect(read.value).toEqual({
+      path: '/home/zero/pic.png',
+      image: {
+        attachmentId: 'att-9',
+        mediaType: 'image/png',
+        bytes: PNG.length,
+        width: 2,
+        height: 2,
+      },
+    })
+    expect(saved).toHaveLength(1)
+    expect(saved[0]?.mediaType).toBe('image/png')
+    expect(saved[0]?.name).toBe('pic.png')
+    expect(Buffer.from(saved[0]?.data ?? []).equals(PNG)).toBe(true)
+
+    // The projection is what the model reads: an envelope plus an image block,
+    // never a text placeholder standing in for the picture.
+    const blocks = tool(host, agent, 'read').output?.render(
+      { path: 'pic.png', mode: 'img' },
+      read as unknown as JsonValue,
+    )
+    expect(blocks).toEqual([
+      { type: 'text', text: expect.stringContaining('<path>/home/zero/pic.png</path>') },
+      {
+        type: 'image',
+        attachment: {
+          attachmentId: 'att-9',
+          mediaType: 'image/png',
+          bytes: PNG.length,
+          width: 2,
+          height: 2,
+        },
+      },
+    ])
+  })
+
+  it('refuses locally when no attachment service is mounted, without asking the node', async () => {
+    const { host, agent } = await serve()
+    const node = serveImageNode(host, PNG)
+    await waitFor(() => host.logs.some((line) => line.message.includes('is online')))
+    await tool(host, agent, 'anchor').execute({ node: 'alpha', workspace: 'proj' }, execFor(agent))
+
+    await expect(
+      tool(host, agent, 'read').execute({ path: 'pic.png', mode: 'img' }, execFor(agent)),
+    ).rejects.toMatchObject({
+      code: 'path_invalid',
+      data: { reason: 'attachments_unavailable' },
+    })
+    expect(node.requests.map((request) => request.method)).toEqual([])
   })
 })

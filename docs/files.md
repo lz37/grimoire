@@ -164,9 +164,10 @@ The guard is checked on disk immediately before the rename, so a change that lan
 `mode: "img"` selects an image read of one file. A path without it is always text, even when the extension or the bytes look like an image; a path with it never falls back to a text window on its own.
 
 - Served types are PNG, JPEG, WebP, and GIF. When the file has an extension it decides; a file with no extension is identified by its magic bytes. An extension and content that disagree are refused.
-- The file is capped at 8 MiB. A larger file is refused from its size before the bytes are read.
-- The result is an attachment, never base64 in the text: it carries `mediaType`, `bytes`, `width?`, and `height?`, with the data held by the attachment store.
-- A refused image keeps `path_invalid` with `data.reason: "illegal_on_target"`; `data.detail` is one of `empty`, `unsupported_image_type`, `not_an_image`, `image_type_mismatch`, `image_too_large`, or `not_a_regular_file`.
+- The file is capped at 8 MiB, and the deployment may cap it lower: the tighter of its per-image and per-message limits decides. A larger file is refused before the bytes reach the attachment store.
+- The result is an attachment, never base64 in the text: it carries `mediaType`, `bytes`, `width?`, and `height?`, with the data held by the attachment store. The text beside it names the path, the media type, and the dimensions; when the store downscaled the image, it also names the original dimensions and the factor that maps coordinates measured on the attachment back onto the file.
+- A deployment with no attachment store refuses before the node is asked, as `path_invalid` with `data.reason: "attachments_unavailable"`; one whose image policy rejects the media type refuses the same way with `"image_type_not_accepted"`. Neither sends the file anywhere.
+- A refused image keeps `path_invalid` with `data.reason: "illegal_on_target"`; `data.detail` is one of `empty`, `unsupported_image_type`, `not_an_image`, `image_type_mismatch`, `image_too_large`, or `not_a_regular_file`. A file above the deployment's own limit reuses `illegal_on_target` with `image_too_large`, whether the node or the deployment decided it.
 - `mode: "img"` on a directory is refused for the same reason: the mode is only meaningful for a file.
 
 ## Formatting and language servers

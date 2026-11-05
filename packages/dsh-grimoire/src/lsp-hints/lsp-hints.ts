@@ -47,7 +47,7 @@
  * deliver, mark, or erase a newer claim.
  */
 import type { Logger } from '@deepseek-ai/cordis'
-import type { RemoteLink } from '#src/tools/remote'
+import type { RemoteLink } from '#src/tools/link'
 import {
   exampleGroups,
   exampleText,

@@ -9,7 +9,17 @@ export interface CanonicalOutcome {
   readonly isError: boolean
 }
 
-/** Wrap a core outcome; dsh validates this object against `{type:"json"}`. */
+/** One image content block, as dsh's content vocabulary declares it. */
+type ImageBlock = Extract<ContentBlock, { type: 'image' }>
+
+/**
+ * Wrap a core outcome; dsh validates this object against `{type:"json"}`.
+ *
+ * The content parts travel whole, attachment reference included: the reference is
+ * the attachment store's own identity for bytes it already holds, and dropping
+ * its fields here would make the rendered image block name something the store
+ * cannot resolve.
+ */
 export function toCanonical(outcome: ToolOutcome): CanonicalOutcome {
   return {
     value: outcome.value,
@@ -18,11 +28,23 @@ export function toCanonical(outcome: ToolOutcome): CanonicalOutcome {
   }
 }
 
-/** Model-visible content for a canonical outcome. */
+/**
+ * Model-visible content for a canonical outcome.
+ *
+ * A text part is its own text. An attachment part is the image block the model
+ * receives: the bytes were saved once by the deployment's store, so the block
+ * carries only that reference. The cast is the one place the two vocabularies
+ * meet — the core names the store's reference structurally, and dsh's block
+ * wants its own branded type for the same value — and no field is added,
+ * dropped, or reordered here.
+ *
+ * @param value - the canonical outcome a tool returned.
+ * @returns the blocks dsh materializes for the model.
+ */
 export function renderOutcome(value: CanonicalOutcome): ContentBlock[] {
   return value.content.map((part) =>
     part.type === 'text'
-      ? { type: 'text', text: part.text }
-      : { type: 'text', text: `[attachment ${part.mediaType}, ${part.bytes} bytes]` },
+      ? { type: 'text' as const, text: part.text }
+      : ({ type: 'image', attachment: part.attachment } as unknown as ImageBlock),
   )
 }

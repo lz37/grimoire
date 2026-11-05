@@ -154,7 +154,7 @@ async function listWorkspaces(
 }
 
 describe('plugin configuration', () => {
-  it('fills the protocol heartbeat and aggregate-search defaults', () => {
+  it('fills the protocol heartbeat defaults', () => {
     // The host validates raw patch data with this schema; `as Config` stands in
     // for the untyped row the loader hands over.
     expect(Config({})).toEqual({
@@ -162,14 +162,6 @@ describe('plugin configuration', () => {
       heartbeat: {
         pingIntervalMs: HEARTBEAT_PING_INTERVAL_MS,
         pongTimeoutMs: HEARTBEAT_PONG_TIMEOUT_MS,
-      },
-      search: {
-        maxMachines: 8,
-        fraction: 0.5,
-        maxRootsPerMachine: 4,
-        concurrency: 4,
-        deadlineMs: 30_000,
-        maxResultsPerRoot: 50,
       },
       // Format-on-write is a deployment choice and starts off; Arcanist's
       // configuration hints start on, because a workspace with no servers is
@@ -202,12 +194,6 @@ describe('plugin configuration', () => {
     })
     expect(resolved.heartbeat).toEqual({ pingIntervalMs: 5, pongTimeoutMs: 25 })
     expect(() => Config({ heartbeat: { pingIntervalMs: 0 } })).toThrow()
-  })
-
-  it('preserves fraction null as the opt-out instead of replacing it with the default', () => {
-    const resolved = Config({ search: { fraction: null } })
-    expect(resolved.search.fraction).toBeNull()
-    expect(Config({ search: { maxMachines: 3 } }).search.fraction).toBe(0.5)
   })
 
   it('requires an alias on every trusted row', () => {

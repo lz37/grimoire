@@ -187,8 +187,6 @@ export interface PluginHostOptions {
   readonly agents?: readonly string[]
   /** Global tools composed before the plugin loads, e.g. a local `read`. */
   readonly tools?: readonly ToolDefinition[]
-  /** Optional aggregate-search overrides; Schemastery fills the other defaults. */
-  readonly search?: Partial<Config['search']>
   /** Optional language-server overrides, e.g. `{ formatOnWrite: true }`. */
   readonly lsp?: Partial<Config['lsp']>
   /** Optional liveness budget; omitted keeps the protocol defaults. */
@@ -313,7 +311,6 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
     Config({
       trusted: options.trusted,
       heartbeat: options.heartbeat,
-      search: options.search,
       lsp: { configHints: false, ...options.lsp },
     }),
   )

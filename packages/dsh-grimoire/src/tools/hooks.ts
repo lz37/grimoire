@@ -19,7 +19,7 @@
  * no workspace the node associated with the path — and reports the rest together
  * with the result path the node produced.
  */
-import type { RemoteLink } from '#src/tools/remote'
+import type { RemoteLink } from '#src/tools/link'
 
 /** One workspace the node registered, as `workspace open` answered. */
 export interface WorkspaceOpenedEvent {

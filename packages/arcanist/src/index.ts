@@ -15,10 +15,12 @@ export type { AnchorStore } from '#arcanist/domain/anchor'
 export { assertPathShape, isAbsolutePath } from '#arcanist/domain/path'
 export { defaultWindow } from '#arcanist/domain/window'
 export type { Window } from '#arcanist/domain/window'
+export type { ImageAttachment } from '#arcanist/domain/image'
 export { createTools } from '#arcanist/tools/index'
 export type { CallContext, Runtime, ToolContext, ToolSpec } from '#arcanist/tools/spec'
 export type { ContentPart, ToolOutcome } from '#arcanist/tools/outcome'
 export type { JsonSchema, JsonSchemaObject } from '#arcanist/tools/schema'
+export { imageOutcome, imageText, imageValue } from '#arcanist/render/image'
 export { textOf, textOutcome } from '#arcanist/render/text'
 export { fsSource } from '#arcanist/sources/fs'
 export { globalSource } from '#arcanist/sources/global'
@@ -34,12 +36,15 @@ export type {
   Clock,
   GlobalEntry,
   GlobalStorePort,
+  ImagePort,
+  ImageReadOptions,
   Metrics,
   NodeInfo,
   NodeRegistryPort,
   ResultStorePort,
   ResultSummary,
   RpcPort,
+  StoredImage,
   WorkspaceSummary,
 } from '#arcanist/ports/types'
 export type {

@@ -48,7 +48,7 @@ explicit node/workspace  >  anchor.node/anchor.workspace  >  error
 | `node`          | `name?`                                                                                          | List nodes; with `name`, describe one.                |
 | `workspace`     | `action?`, `node?`, `name?`, `path?`                                                             | List, open, close, reload, or show status.            |
 | `anchor`        | `node?`, `workspace?`, `agent?`                                                                  | Replace the default node/workspace.                   |
-| `read`          | `node?`, `workspace?`, `path`, `offset?`, `limit?`, `mode?`                                      | File window, or directory entries.                    |
+| `read`          | `node?`, `workspace?`, `path`, `offset?`, `limit?`, `mode?`                                      | File window, directory entries, or an image           |
 | `write`         | `node?`, `workspace?`, `path`, `content`                                                         | Create or replace one file.                           |
 | `edit`          | `node?`, `workspace?`, `path`, `old_string`, `new_string`, `replace_all?`                        | Literal replacement in one file.                      |
 | `delete`        | `node?`, `workspace?`, `path`, `recursive?`                                                      | Remove one entry or a tree.                           |
