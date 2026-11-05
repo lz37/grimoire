@@ -1170,7 +1170,7 @@ v0 的安全边界只做“机器身份”，不做人类在场验证。
 - **写入**：`write`/`edit`/`delete` 接受 `res://global/...`；global 目标始终是保护面请求（`reason`、当前值→新值预览、版本），批准后由 `Apply.domain` 落盘，版本冲突返回 `precondition_failed` + `stale_version` 并需重新申请；一次一个文件；删除整个技能一次审批（≤32 个 key，部分失败逐条报告）。node/ws 技能仍走节点 fs 的既有保护面。
 - **`res open` 推送**：node 规则、ws 规则与嵌套路径（只列路径）、ws/node 两处技能索引、global 技能索引；宽到窄，正文 8 KiB 截断，每根 ≤32 条，描述 ≤200 字符，来源包装；按 agent × node identity × workspace × 渲染内容 hash 去重，首次 open、内容变化、该 agent `compaction/end` 后各一次；任何来源失败只写 `[push notes]`，`open` 仍成功；整次推送 10s 上限，全部请求携带 open 的 grant roots。
 - **真实 E2E（dsh `0.2.1-rc.2` headless + 真实 weaved + 回环 provider + answerer）**：7 组通过——推送内容与不重复、改规则后一次新推送、global 技能正文、global 写入四态（缺 reason/拒绝/批准/版本冲突后重试）、整技能删除、无 `agents_root` 时跳过 node 层、失败变 notes。E2E 发现并修复三个真实缺陷：域名的点号不合法（改为 `grimoire_files`/`grimoire_audit`）、存储服务异步提供（改用 `ctx.inject`）、`per-record` 布局不接受含 `/` 的 key（改为 `single`）。
-- **未实现/不主张**：bundle 发布与持久路径授权、`search.glob` 无法发现的隐藏/忽略目录下的嵌套规则、无文件系统平台上的 node 层；宿主项目链由部署方用 `samples/dsh/remote-profile.patch.yml` 关闭（用户全局链保留）。
+- **未实现/不主张**：bundle 发布与持久路径授权、`search.glob` 无法发现的隐藏/忽略目录下的嵌套规则、无文件系统平台上的 node 层；宿主项目链由插件的 bundle patch 默认关闭（用户全局链保留）；要恢复它，部署方用 `samples/dsh/host-project-rules.patch.yml` 显式覆盖 `agent-instructions` 行。
 - 门禁：Rust 715 项（protocol 110 + weaved 605）、Node 796 项（SDK 140 + 插件 656）；`cargo fmt`、严格 clippy、`pnpm check` 全部通过。
 
 ### 当前实现：判定收口、存储拆分与 MCP 回收（2026-11-05）

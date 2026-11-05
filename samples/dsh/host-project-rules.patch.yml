@@ -1,0 +1,14 @@
+# Restore dsh's host project instruction chain.
+#
+# Grimoire's bundle patch disables it by default: a remote-execution session
+# works on nodes, so the host checkout's `AGENTS.md`/`CLAUDE.md` would be rules
+# for a repository the agent never touches. Apply this overlay when a profile
+# also works on the host and wants that chain back.
+#
+# The patch replaces the whole `config` of the `agent-instructions` row, so
+# `maxBytes` is restated with the base value.
+- id: agent-instructions
+  config:
+    maxBytes: 65536
+    instructionFileCandidates: ['AGENTS.md', 'CLAUDE.md']
+    localInstructionFileCandidates: ['AGENTS.local.md', 'CLAUDE.local.md']

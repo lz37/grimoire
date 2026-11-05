@@ -103,7 +103,16 @@ The workspace's protected files — `.weaved.toml`, `.lsp.json`, `.mcp.json`, `A
 
 The result repeats the descriptor plus a `start_hint` reminding you of exactly that. The transport deadline is 60 seconds normally, or the requested direnv budget plus 5 seconds when `timeout_ms` is larger; `open` canonicalizes the root on the node.
 
-### Context push
+### Host project instructions
+
+A Grimoire session works on nodes, so the host checkout is not this session's
+project. The plugin's bundle patch disables dsh's host project instruction chain
+(`AGENTS.md`/`CLAUDE.md` from the process working directory up to its `.git` root)
+and keeps the user-global chain (`$DSH_HOME/AGENTS.md` and the shared agents
+home), which is the deployment's baseline. A profile that also works on the host
+can restore the project chain with `samples/dsh/host-project-rules.patch.yml`.
+
+## Context push
 
 A successful `open` may also carry one `context_push` block: the rules and skill index that apply to the workspace, read at open time. The block is prose rendered after the JSON envelope, and it is part of the result rather than a message sent beside it. It is present only when this agent has not already been told exactly this content; see delivery below.
 

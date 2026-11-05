@@ -1,3 +1,15 @@
+# A Grimoire session works on remote nodes, so the host checkout is not this
+# session's project. Keep dsh's user-global instruction chain (`$DSH_HOME/AGENTS.md`
+# and the shared agents home, which is the deployment's baseline) and stop the
+# loader from injecting the host checkout's `AGENTS.md`/`CLAUDE.md` into every
+# session. A deployment that also works on the host can override this row in its
+# profile patch; `samples/dsh/host-project-rules.patch.yml` is that override.
+- id: agent-instructions
+  config:
+    maxBytes: 65536
+    instructionFileCandidates: []
+    localInstructionFileCandidates: []
+
 - insert:
     - id: dsh-grimoire
       name: dsh-grimoire
