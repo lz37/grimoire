@@ -314,14 +314,28 @@ export function apply(ctx: Context, config?: Config): void {
   const log = ctx.logger(name)
   const now = (): Date => new Date()
 
-  // Open the global layer's domains once. Tool paths resolve them structurally
-  // (`ctx.get('storageDomain')`), so a missing facility simply means
-  // `res://global` answers `storage_unavailable`; an open failure is logged and
-  // leaves the same behaviour rather than failing the plugin.
-  ctx.effect(() => {
+  // Open the global layer's domains once the storage facility is live. Tool
+  // paths resolve them structurally (`ctx.get('storageDomain')`), so a missing
+  // facility simply means `res://global` answers `storage_unavailable`; an open
+  // failure is logged and leaves the same behaviour rather than failing the
+  // plugin.
+  //
+  // The wait is the point. A composition loads its rows in declaration order but
+  // provides services asynchronously, so a plugin that runs after the storage
+  // row can still `apply` before `storageDomain` exists. A one-shot lookup there
+  // answers "this deployment has none", which is indistinguishable from
+  // "not yet" and would disable the whole global layer for the life of the
+  // process — exactly what happened in a base + grimoire profile. Declaring the
+  // dependency lets the fiber start when the facility appears and stop, closing
+  // what it opened, when it goes away.
+  ctx.inject(['storageDomain'], (scope) => {
     let opened: OpenedStorageDomains | undefined
     let disposed = false
-    void ensureStorageDomains(ctx)
+    scope.effect(() => () => {
+      disposed = true
+      void opened?.close()
+    })
+    void ensureStorageDomains(scope)
       .then((domains) => {
         if (domains === undefined) return
         if (disposed) {
@@ -333,10 +347,6 @@ export function apply(ctx: Context, config?: Config): void {
       .catch((error: unknown) => {
         log.warn(`sigil: global storage is unavailable: ${describeError(error)}`)
       })
-    return () => {
-      disposed = true
-      void opened?.close()
-    }
   })
 
   /**

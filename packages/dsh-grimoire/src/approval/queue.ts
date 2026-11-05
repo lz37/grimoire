@@ -102,7 +102,7 @@ export interface NodeFsApply {
 export interface DomainApply {
   /** Discriminator: the change is a domain record write, not a node call. */
   readonly kind: 'domain'
-  /** Storage domain the records live in; `grimoire.files` today. */
+  /** Storage domain the records live in; `grimoire_files` today. */
   readonly domain: string
   /** What the apply does to {@link keys}. */
   readonly op: 'write' | 'remove'

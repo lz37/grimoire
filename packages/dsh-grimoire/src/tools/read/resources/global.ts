@@ -5,7 +5,7 @@
  * `res://global` is the index — what this deployment actually stores — and the
  * files themselves are `res://global/AGENTS.md` and
  * `res://global/skills/<name>/SKILL.md`. Nothing here reads a process file: the
- * bytes come from the `grimoire.files` storage domain through the structural
+ * bytes come from the `grimoire_files` storage domain through the structural
  * seam in {@link storageGlobalStore}, so a deployment without that domain fails
  * closed instead of answering from the host.
  *

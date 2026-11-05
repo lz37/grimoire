@@ -296,6 +296,14 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
     effect: (callback: () => () => unknown) => {
       disposers.push(callback())
     },
+    // Cordis' `ctx.inject(deps, cb)` starts `cb` in a child fiber once every named
+    // service is active, and leaves it pending while one is missing. The double
+    // keeps the observable half: the callback runs now when the deployment
+    // provides those services, and not at all when it does not.
+    inject: (deps: readonly string[], callback: (scope: Context) => unknown) => {
+      if (deps.every((name) => options.services?.[name] !== undefined)) callback(ctx)
+      return undefined
+    },
     on: (event: string, handler: (...args: unknown[]) => unknown) =>
       events.on(event as never, handler as never) as unknown as () => void,
     emit: (event: string, ...args: unknown[]) => {

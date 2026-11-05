@@ -90,6 +90,9 @@ async function servePlugin(config: Config): Promise<PluginHost> {
     // so the global surface here is the `res` tool alone.
     agents: { list: () => [] },
     on: () => () => {},
+    // No storage facility is mounted here, so a fiber waiting for one stays
+    // pending and its callback — the global-layer open — never runs.
+    inject: () => undefined,
   } as unknown as Context
 
   apply(ctx, config)
@@ -163,6 +166,9 @@ function stubContext(): {
     },
     agents: { list: () => [] },
     on: () => () => {},
+    // No storage facility is mounted here, so a fiber waiting for one stays
+    // pending and its callback — the global-layer open — never runs.
+    inject: () => undefined,
   } as unknown as Context
   return { ctx, routes, tools }
 }

@@ -1,6 +1,6 @@
 /**
  * The global store: the path whitelist, both implementations, the domain opener,
- * and the structural seam that finds an open `grimoire.files` domain.
+ * and the structural seam that finds an open `grimoire_files` domain.
  *
  * The seam is the part worth pinning down: this package resolves dsh's
  * storage-domain facility through `ctx.get` and never imports it, so the tests
@@ -327,9 +327,12 @@ describe('ensureStorageDomains', () => {
     const ctx = { get: () => facility }
 
     const handles = await ensureStorageDomains(ctx)
+    // The layout is load-bearing: a medium's `per-record` layout refuses a key
+    // that is not a bare path segment, and every key of this domain is a relative
+    // path (`AGENTS.md`, `skills/<name>/SKILL.md`). `single` keeps the key opaque.
     expect(opened).toEqual([
-      { name: GLOBAL_FILES_DOMAIN, layout: 'per-record', tables: [GLOBAL_FILES_TABLE] },
-      { name: GLOBAL_AUDIT_DOMAIN, layout: 'per-record', tables: [GLOBAL_AUDIT_TABLE] },
+      { name: GLOBAL_FILES_DOMAIN, layout: 'single', tables: [GLOBAL_FILES_TABLE] },
+      { name: GLOBAL_AUDIT_DOMAIN, layout: 'single', tables: [GLOBAL_AUDIT_TABLE] },
     ])
     expect(handles?.files).toBe(tables[GLOBAL_FILES_TABLE])
     expect(handles?.audit).toBe(tables[GLOBAL_AUDIT_TABLE])

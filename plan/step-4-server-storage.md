@@ -48,11 +48,11 @@
 
 | 域               | 版本 | key                                             | value                                    | 约束                                    |
 | ---------------- | ---- | ----------------------------------------------- | ---------------------------------------- | --------------------------------------- |
-| `grimoire.files` | 1    | 相对路径：`AGENTS.md`、`skills/<name>/SKILL.md` | `{ body, updatedAt }`                    | body ≤ 64 KiB；不做内容检索；不存密钥   |
-| `grimoire.audit` | 1    | `<time>-<requestId>`                            | `{ kind, tool?, pathHash, outcome, at }` | append-only；不存文件内容、不存人类文本 |
+| `grimoire_files` | 1    | 相对路径：`AGENTS.md`、`skills/<name>/SKILL.md` | `{ body, updatedAt }`                    | body ≤ 64 KiB；不做内容检索；不存密钥   |
+| `grimoire_audit` | 1    | `<time>-<requestId>`                            | `{ kind, tool?, pathHash, outcome, at }` | append-only；不存文件内容、不存人类文本 |
 
 - **域名、key 与版本是契约**。改名或改形状必须升版本并给迁移；不兼容的版本拒绝打开，不降级读取。
-- `grimoire.files` 是 `res://global/` 的扁平映射：key 就是相对路径，`read`/`write`/`edit`/`delete` 按路径语义工作；只有 `AGENTS.md` 与 `skills/<name>/SKILL.md` 两类被白名单接受。
+- `grimoire_files` 是 `res://global/` 的扁平映射：key 就是相对路径，`read`/`write`/`edit`/`delete` 按路径语义工作；只有 `AGENTS.md` 与 `skills/<name>/SKILL.md` 两类被白名单接受。
 - 写入使用版本的乐观并发（读到的版本不匹配即失败），不依赖“先读后写不会撞”。
 - **不放进域**：result 快照、待批的审批请求（v1 内存）、credentials、trust/grants、节点身份。
 - 域里不得出现秘密；审计只记录 id、工具、路径 hash 与结论。
@@ -92,8 +92,8 @@
 
 | 数据                   | 默认                         | 由谁执行                   |
 | ---------------------- | ---------------------------- | -------------------------- |
-| `grimoire.skills`      | 无自动清理；人工/运维删除    | 运维                       |
-| `grimoire.audit`       | 90 天 / 64 MiB，超出裁剪最旧 | 插件在追加时裁剪           |
+| `grimoire_files`       | 无自动清理；人工/运维删除    | 运维                       |
+| `grimoire_audit`       | 90 天 / 64 MiB，超出裁剪最旧 | 插件在追加时裁剪           |
 | session 与 attachments | 无内置保留策略（dsh 现状）   | 部署外置清理；本契约不实现 |
 | 缓存                   | 可随时删除                   | 部署                       |
 

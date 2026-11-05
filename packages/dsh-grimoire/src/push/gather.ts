@@ -4,7 +4,7 @@
  * Everything here is read from the authority that owns it: the node tier and the
  * workspace tier are files on that node (`fs.read` for a body, `search.glob` for
  * the entries under a directory), and the global tier is the dsh-side
- * `grimoire.files` store. Nothing is guessed from this machine, and nothing is
+ * `grimoire_files` store. Nothing is guessed from this machine, and nothing is
  * cached: an `open` reports the tree the node has now.
  *
  * Two properties shape every read below.

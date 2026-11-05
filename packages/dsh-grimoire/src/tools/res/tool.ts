@@ -162,7 +162,7 @@ export interface ResToolDeps {
    * The plugin context.
    *
    * `open` reads the dsh-side global layer from it (`res://global`, backed by the
-   * `grimoire.files` domain) so the pushed skill index covers all three tiers.
+   * `grimoire_files` domain) so the pushed skill index covers all three tiers.
    * A deployment without that domain simply has no global tier; it is never
    * replaced by a local directory.
    */

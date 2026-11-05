@@ -1,5 +1,5 @@
 /**
- * The dsh-side global layer: `res://global` over the `grimoire.files` domain.
+ * The dsh-side global layer: `res://global` over the `grimoire_files` domain.
  *
  * The global layer is a flat virtual directory, not a filesystem. Its keys are
  * relative paths (`AGENTS.md`, `skills/<name>/SKILL.md`), its values are
@@ -22,8 +22,8 @@
  * `path_invalid` + `data.reason: storage_unavailable` rather than inventing an
  * empty directory or quietly reading a local file.
  *
- * {@link ensureStorageDomains} is the owner side: it opens `grimoire.files` and
- * `grimoire.audit` from the specs declared here — a plain `DomainSpec` carrying
+ * {@link ensureStorageDomains} is the owner side: it opens `grimoire_files` and
+ * `grimoire_audit` from the specs declared here — a plain `DomainSpec` carrying
  * the zod record schemas, which is exactly what `defineDomain` validates and
  * `domainTable` wraps — and returns the handles plus a closer for the domains it
  * opened. Opening is idempotent: a domain someone else already opened is reused
@@ -50,8 +50,34 @@ export const GLOBAL_ROOT = 'res://global'
 /** Prefix every address under the root carries. */
 export const GLOBAL_PREFIX = `${GLOBAL_ROOT}/`
 
+/**
+ * The unit-name rule every storage medium enforces.
+ *
+ * A domain name is a medium unit name: `dsh-storage` validates it in
+ * `defineDomain`, and a backend validates it again when the unit opens. A
+ * dotted name passes here only because the specs below are plain literals, and
+ * then fails at open time with `malformed-medium` — after the plugin has already
+ * reported itself healthy. Repeating the rule turns that into an import-time
+ * failure instead of a layer that answers `storage_unavailable` forever.
+ */
+const DOMAIN_NAME = /^[a-z][a-z0-9_]*$/u
+
+/**
+ * Name one storage domain, refusing a name no medium could open.
+ * @param name - the candidate domain name.
+ * @returns the same name.
+ */
+function domainName(name: string): string {
+  if (!DOMAIN_NAME.test(name)) {
+    throw new Error(
+      `storage domain name ${JSON.stringify(name)} must match ${String(DOMAIN_NAME)}: a medium refuses any other name when it opens the unit`,
+    )
+  }
+  return name
+}
+
 /** Domain the global layer is stored in. */
-export const GLOBAL_FILES_DOMAIN = 'grimoire.files'
+export const GLOBAL_FILES_DOMAIN = domainName('grimoire_files')
 
 /** The one table the domain declares, keyed by relative path. */
 export const GLOBAL_FILES_TABLE = 'files'
@@ -65,7 +91,7 @@ export const GLOBAL_SKILLS_PREFIX = 'skills/'
 /** File name one skill directory must carry. */
 export const GLOBAL_SKILL_FILE = 'SKILL.md'
 
-/** `data.reason` for a deployment whose `grimoire.files` domain is not open. */
+/** `data.reason` for a deployment whose `grimoire_files` domain is not open. */
 export const GLOBAL_REASON_STORAGE_UNAVAILABLE = 'storage_unavailable'
 
 /** Longest body one global file may carry, as the contract states it. */
@@ -78,7 +104,7 @@ export const GLOBAL_REASON_BODY_TOO_LARGE = 'body_too_large'
 export const GLOBAL_REMOVE_MAX_KEYS = 32
 
 /** Domain the append-only audit trail is stored in. */
-export const GLOBAL_AUDIT_DOMAIN = 'grimoire.audit'
+export const GLOBAL_AUDIT_DOMAIN = domainName('grimoire_audit')
 
 /** The one table the audit domain declares, keyed by `<time>-<requestId>`. */
 export const GLOBAL_AUDIT_TABLE = 'audit'
@@ -333,7 +359,7 @@ function callMethod(receiver: unknown, key: string, argument: string): unknown {
 }
 
 /**
- * The open `grimoire.files` table, when this deployment has one.
+ * The open `grimoire_files` table, when this deployment has one.
  *
  * Resolution is the same structural chain the approval seam uses: `ctx.get` for
  * the facility (never an import), the facility for an already-open domain, the
@@ -354,7 +380,7 @@ function globalFilesTable(ctx: unknown): GlobalTableLike | undefined {
  * The domain-backed store for one plugin context.
  *
  * @param ctx - the plugin context.
- * @returns the store, or undefined when `grimoire.files` is not open here.
+ * @returns the store, or undefined when `grimoire_files` is not open here.
  */
 export function storageGlobalStore(ctx: unknown): GlobalStore | undefined {
   const table = globalFilesTable(ctx)
@@ -481,7 +507,7 @@ function fileUnder(path: string, raw: unknown): GlobalFile | undefined {
   return { body: record.body, version: String(record.updatedAt) }
 }
 
-/** The global layer over an already-open `grimoire.files` table. */
+/** The global layer over an already-open `grimoire_files` table. */
 export class DomainGlobalStore implements GlobalStore {
   readonly #table: GlobalTableLike
   /** Tail of the read-check-write chain; a KV handle has no compare-and-set. */
@@ -649,24 +675,32 @@ const GlobalAuditSchema = z.object({
 })
 
 /**
- * The `grimoire.files` declaration.
+ * The `grimoire_files` declaration.
  *
  * `defineDomain` only checks identity and `domainTable(schema)` is
- * `{ valueSchema: schema }`, so this literal object is the whole spec: one
- * `per-record` table keyed by the relative global path.
+ * `{ valueSchema: schema }`, so this literal object is the whole spec: one table
+ * keyed by the relative global path, in the `single` layout.
+ *
+ * The layout is not a preference. A medium's `per-record` layout turns every key
+ * into a path segment and refuses anything outside `[a-zA-Z0-9_-]`, so the
+ * contract's own keys — `AGENTS.md`, `skills/<name>/SKILL.md` — can never be
+ * written there: the write fails with a backend error instead of storing the
+ * file. The `single` layout keeps the key an opaque map key, which is what a
+ * path-keyed domain needs; the unit is one document, and its size is bounded by
+ * the 64 KiB body cap and the skill count rather than by the number of keys.
  */
 export const GLOBAL_FILES_SPEC: DomainSpecLike = {
   name: GLOBAL_FILES_DOMAIN,
   version: 1,
-  layout: 'per-record',
+  layout: 'single',
   tables: { [GLOBAL_FILES_TABLE]: { valueSchema: GlobalRecordSchema } },
 }
 
-/** The `grimoire.audit` declaration: one append-only `per-record` table. */
+/** The `grimoire_audit` declaration: one append-only table, same reason. */
 export const GLOBAL_AUDIT_SPEC: DomainSpecLike = {
   name: GLOBAL_AUDIT_DOMAIN,
   version: 1,
-  layout: 'per-record',
+  layout: 'single',
   tables: { [GLOBAL_AUDIT_TABLE]: { valueSchema: GlobalAuditSchema } },
 }
 
@@ -740,9 +774,9 @@ function declaredTable(domain: DomainLike, table: string): unknown {
 
 /** Everything `ensureStorageDomains` hands the plugin owner. */
 export interface OpenedStorageDomains {
-  /** The `grimoire.files` table, open for read and write. */
+  /** The `grimoire_files` table, open for read and write. */
   readonly files: GlobalTableLike
-  /** The `grimoire.audit` table, open for append. */
+  /** The `grimoire_audit` table, open for append. */
   readonly audit: AuditTableLike
   /**
    * Close the domains this call opened; a domain that was already open is left
@@ -831,7 +865,7 @@ export interface GlobalAuditEntry {
 }
 
 /**
- * The open `grimoire.audit` table, when this deployment has one.
+ * The open `grimoire_audit` table, when this deployment has one.
  * @param ctx - the plugin context.
  * @returns the table handle, or undefined when the audit domain is not open.
  */

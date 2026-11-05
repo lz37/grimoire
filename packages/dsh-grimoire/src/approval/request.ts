@@ -19,7 +19,7 @@
  *
  * Two landing actions exist, and the record names which one it authorizes. A
  * node target is re-issued on the wire with the stored grants. A `res://global`
- * target is not a node at all: it is one record in dsh's `grimoire.files`
+ * target is not a node at all: it is one record in dsh's `grimoire_files`
  * storage domain, so its apply is a version-checked domain write followed by one
  * audit record. The decision path is otherwise identical — the same reason, the
  * same preview, the same human, the same `allowed-once`.

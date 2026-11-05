@@ -64,7 +64,7 @@ interface FakeStorage {
  * The domains are opened by {@link ensureStorageDomains}, not by the fake, so a
  * test that reaches a tool proves the opener and the tool agree on the seam.
  *
- * @param seed - initial `grimoire.files` records.
+ * @param seed - initial `grimoire_files` records.
  * @returns the two record maps and the facility to mount.
  */
 async function openedStorage(seed: Iterable<[string, unknown]> = []): Promise<FakeStorage> {

@@ -48,7 +48,7 @@ const NO_STORE = {
   exec: { signal: new AbortController().signal },
 } as unknown as ReadContext
 
-/** A context whose `storageDomain` facility holds one open `grimoire.files`. */
+/** A context whose `storageDomain` facility holds one open `grimoire_files`. */
 function contextWith(records: Record<string, unknown>): ReadContext {
   const table = {
     get: (key: string) => records[key],
