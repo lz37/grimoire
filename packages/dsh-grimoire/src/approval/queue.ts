@@ -4,16 +4,16 @@
  * A subagent cannot ask the human itself — dsh's approval seam belongs to the
  * root agent's conversation — so a protected mutation it attempts is parked
  * here instead of being retried in a loop. The record is the whole request: the
- * exact wire method and parameters, the grant roots it was authorized against,
- * the target's display address, a preview of what would change, the model's
- * reason, and who asked. Nothing here is durable, and nothing is content: a
- * preview is a description, never a copy of the file, and the reason is one
- * model-authored sentence that the seam (not this store) decides what to do
- * with.
+ * landing action it authorizes (a replayed node call, or a write to the dsh-side
+ * storage domain), the target's display address, a preview of what would change,
+ * the model's reason, and who asked. Nothing here is durable, and nothing is
+ * content: a preview is a description, never a copy of the file, and the reason
+ * is one model-authored sentence that the seam (not this store) decides what to
+ * do with.
  *
  * Two properties make the queue safe to leave running:
  *
- * - idempotency: the same call — same tool, node, target, parameters and
+ * - idempotency: the same call — same tool, target, landing action and
  *   requester — hashes to the same key, so repeating it returns the id that is
  *   already pending instead of parking a second copy and injecting a second
  *   notification;
@@ -50,21 +50,11 @@ export interface ApprovalRequestRecord {
   readonly key: string
   /** The tool that was refused. */
   readonly tool: ApprovalToolName
-  /** Registry alias of the node the change targets. */
-  readonly node: string
-  /** Stable node identity, used to find the live link when the request is applied. */
-  readonly nodeId?: string
-  /** Wire method the parked request will re-issue, e.g. `fs.write`. */
-  readonly method: string
-  /** Exact wire parameters, without an `approval` field. */
-  readonly params: unknown
-  /** Grant roots the original call was authorized against. */
-  readonly grantRoots: readonly string[]
-  /** Process capabilities that travelled with the original call. */
-  readonly grantCapabilities: readonly ProcessCapability[]
-  /** The `res://fs` address the model wrote. */
+  /** The landing action an approval authorizes, and the only thing it authorizes. */
+  readonly apply: Apply
+  /** The `res://fs` or `res://global` address the model wrote. */
   readonly displayPath: string
-  /** Canonical target-native path the node named, or {@link displayPath}. */
+  /** Canonical target the node or the global layer named, or {@link displayPath}. */
   readonly canonicalPath: string
   /** What the change would do, in the refused tool's own vocabulary. */
   readonly preview: unknown
@@ -80,15 +70,57 @@ export interface ApprovalRequestRecord {
   readonly createdAt: number
 }
 
+/**
+ * The two landing actions one approval can authorize.
+ *
+ * There is no third: host files are not writable through this plugin, and a
+ * global-layer file *is* a domain record. Keeping the action in the record is
+ * what makes `forward` replay exactly what the human saw, with no second
+ * interpretation of the original call.
+ */
+export type Apply = NodeFsApply | DomainApply
+
+/** A change replayed on the node that refused it. */
+export interface NodeFsApply {
+  /** Discriminator: the change is a call on a node's own filesystem. */
+  readonly kind: 'node-fs'
+  /** Registry alias of the node the change targets. */
+  readonly node: string
+  /** Stable node identity, used to find the live link when the request is applied. */
+  readonly nodeId?: string
+  /** Wire method the parked request will re-issue, e.g. `fs.write`. */
+  readonly method: string
+  /** Exact wire parameters, without an `approval` field. */
+  readonly params: unknown
+  /** Grant roots the original call was authorized against. */
+  readonly grantRoots: readonly string[]
+  /** Process capabilities that travelled with the original call. */
+  readonly grantCapabilities: readonly ProcessCapability[]
+}
+
+/** A write or removal on the dsh-side global layer's storage domain. */
+export interface DomainApply {
+  /** Discriminator: the change is a domain record write, not a node call. */
+  readonly kind: 'domain'
+  /** Storage domain the records live in; `grimoire.files` today. */
+  readonly domain: string
+  /** What the apply does to {@link keys}. */
+  readonly op: 'write' | 'remove'
+  /** The keys this apply touches: exactly one for a write, the bounded list for a removal. */
+  readonly keys: readonly string[]
+  /** Complete new body for `op: 'write'`; absent for a removal. */
+  readonly value?: string
+  /**
+   * Version the write is held to: `undefined` is unconditional, `null` requires
+   * the key to be absent, and a string requires exactly that current version.
+   */
+  readonly ifVersion?: string | null
+}
+
 /** Everything one park operation needs. */
 export interface ApprovalRequestInput {
   readonly tool: ApprovalToolName
-  readonly node: string
-  readonly nodeId?: string
-  readonly method: string
-  readonly params: unknown
-  readonly grantRoots: readonly string[]
-  readonly grantCapabilities: readonly ProcessCapability[]
+  readonly apply: Apply
   readonly displayPath: string
   readonly canonicalPath: string
   readonly preview: unknown
@@ -147,6 +179,11 @@ function paramsKey(params: unknown): string {
  * requests: one may be approved while the other is not, and each belongs to its
  * own conversation.
  *
+ * The node identity is deliberately *not* in the key: a node that reconnects with
+ * a new `nodeId` is the same target, and the pending request must still be the
+ * one the model is told about. The same call hashes the same way before and
+ * after that reconnect.
+ *
  * @param input - the request being parked.
  * @returns hex SHA-256 of the canonical tuple.
  */
@@ -155,18 +192,43 @@ export function requestKey(input: ApprovalRequestInput): string {
     .update(
       JSON.stringify([
         input.tool,
-        input.node,
         input.displayPath,
-        paramsKey(input.params),
+        applyKey(input.apply),
         input.requesterAgentId,
       ]),
     )
     .digest('hex')
 }
 
+/** The landing action, as the part of a request that decides what would happen. */
+function applyKey(apply: Apply): string {
+  return apply.kind === 'node-fs'
+    ? JSON.stringify([apply.kind, apply.node, paramsKey(apply.params)])
+    : JSON.stringify([
+        apply.kind,
+        apply.domain,
+        apply.op,
+        apply.keys,
+        apply.value ?? null,
+        apply.ifVersion ?? null,
+      ])
+}
+
+/** A copy of the landing action, so the record owns its own lists. */
+function snapshotApply(apply: Apply): Apply {
+  return apply.kind === 'node-fs'
+    ? {
+        ...apply,
+        grantRoots: [...apply.grantRoots],
+        grantCapabilities: [...apply.grantCapabilities],
+      }
+    : { ...apply, keys: [...apply.keys] }
+}
+
 /** A request's workspace, when it was addressed through one. */
 function workspaceOf(record: ApprovalRequestRecord): string | undefined {
-  const params = record.params
+  if (record.apply.kind !== 'node-fs') return undefined
+  const params = record.apply.params
   if (!isRecordObject(params)) return undefined
   const workspace = params.workspace
   return typeof workspace === 'string' ? workspace : undefined
@@ -214,12 +276,7 @@ export class ApprovalQueue {
       id,
       key,
       tool: input.tool,
-      node: input.node,
-      ...(input.nodeId === undefined ? {} : { nodeId: input.nodeId }),
-      method: input.method,
-      params: input.params,
-      grantRoots: [...input.grantRoots],
-      grantCapabilities: [...input.grantCapabilities],
+      apply: snapshotApply(input.apply),
       displayPath: input.displayPath,
       canonicalPath: input.canonicalPath,
       preview: input.preview,
@@ -324,7 +381,9 @@ export class ApprovalQueue {
   discard(node: string, workspace?: string): readonly ApprovalRequestRecord[] {
     const dropped: ApprovalRequestRecord[] = []
     for (const record of this.#records.values()) {
-      if (record.node !== node) continue
+      // A domain record belongs to the dsh-side global layer, not to any node, so
+      // closing a node's workspace cannot invalidate it.
+      if (record.apply.kind !== 'node-fs' || record.apply.node !== node) continue
       if (workspace !== undefined && workspaceOf(record) !== workspace) continue
       dropped.push(record)
     }

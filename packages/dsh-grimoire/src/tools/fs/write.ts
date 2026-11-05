@@ -39,19 +39,37 @@
  * it.
  */
 import { FsVersion, type FsWriteIntent } from '@deepseek-ai/dsh-fs'
-import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
+import { defineTool, type ToolDefinition, type ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import {
+  applyDomainRecord,
+  globalWritePreview,
   isProtectedRefusal,
   requestProtectedChange,
+  requestProtectedGlobalChange,
   writePreview,
   type ApprovalDeps,
+  type DomainApplyOutcome,
 } from '#src/approval/request'
+import type { DomainApply } from '#src/approval/queue'
 import { authorizeCall } from '#src/authorize'
 import { fail } from '#src/errors'
 import { isSigilError, METHOD_FS_WRITE, type FsWriteParams, type Precondition } from 'sigil'
 import { writeFailure } from '#src/tools/fs/errors'
 import { parseFsPath } from '#src/tools/fs/path'
+import {
+  GLOBAL_AGENTS_PATH,
+  GLOBAL_FILES_DOMAIN,
+  GLOBAL_ROOT,
+  GLOBAL_SKILLS_PREFIX,
+  GLOBAL_SKILL_FILE,
+  assertGlobalBody,
+  globalAddressPath,
+  globalFilePath,
+  globalStorageUnavailable,
+  isGlobalAddress,
+  storageGlobalStore,
+} from '#src/storage/global'
 import {
   computeHunkDiffs,
   diffsFromMeta,
@@ -188,6 +206,68 @@ function writeResult(raw: unknown, node: string): WireWriteOutcome {
 }
 
 /**
+ * Write one file of the dsh-side global layer.
+ *
+ * The global layer is not a node: there is no path to parse, no intent
+ * watermark, no wire call and no LSP receipt. What there is, is a protected
+ * record, so the write takes exactly the approval path every other protected
+ * change takes — a required reason, a preview of the whole body, one human
+ * answer, and then one version-checked domain write.
+ *
+ * @param deps - approval surface and event owner.
+ * @param exec - the running call.
+ * @param uri - the address the model wrote.
+ * @param path - that address relative to `res://global`.
+ * @param args - the validated call.
+ * @returns the native write value, with the global address as its path.
+ */
+async function writeGlobal(
+  deps: RemoteMutationDeps & ApprovalDeps,
+  exec: ToolRunContext,
+  uri: string,
+  path: string,
+  args: WriteArguments,
+): Promise<WriteValue> {
+  const key = globalFilePath(path)
+  if (key === undefined) {
+    fail(
+      'path_invalid',
+      `write cannot address ${uri}: the global layer holds only ${GLOBAL_ROOT}/${GLOBAL_AGENTS_PATH} and ${GLOBAL_ROOT}/${GLOBAL_SKILLS_PREFIX}<name>/${GLOBAL_SKILL_FILE}`,
+    )
+  }
+  assertGlobalBody(key, args.content)
+  const store = storageGlobalStore(deps.ctx)
+  if (store === undefined) throw globalStorageUnavailable(uri)
+  const current = await store.read(key)
+  const ifVersion = current === undefined ? null : current.version
+  const apply: DomainApply = {
+    kind: 'domain',
+    domain: GLOBAL_FILES_DOMAIN,
+    op: 'write',
+    keys: [key],
+    value: args.content,
+    ifVersion,
+  }
+  const outcome = await requestProtectedGlobalChange<DomainApplyOutcome>({
+    tool: 'write',
+    approval: deps.approval,
+    exec,
+    displayPath: uri,
+    apply,
+    preview: globalWritePreview(uri, current?.body ?? null, args.content, ifVersion),
+    reason: args.reason,
+    retry: (requestId) =>
+      applyDomainRecord(deps.ctx, apply, { requestId, tool: 'write', target: uri }),
+  })
+  return {
+    path: uri,
+    operation: current === undefined ? 'create' : 'update',
+    before: current?.body ?? null,
+    after: outcome.file?.body ?? args.content,
+  }
+}
+
+/**
  * Build the `write` tool definition.
  * @param deps - registry, live links, and the event owner for `fs/observed`.
  */
@@ -195,23 +275,23 @@ export function createWriteTool(deps: RemoteMutationDeps & ApprovalDeps): ToolDe
   return defineTool({
     name: WRITE_TOOL_NAME,
     description:
-      'Create or fully replace a UTF-8 text file on a remote node. file_path must be res://fs/<node>/abs/<absolute-path> or res://fs/<node>/ws/<workspace>/<relative-path>, where <node> is a registered grimoire node and <workspace> is one reported by res://ws/<node>; content is written byte-for-byte with no line-ending conversion. Provide file_path before content. When a policy is active, reading an existing file first is required before overwriting it. Nothing is written to the local machine.',
+      'Create or fully replace a UTF-8 text file on a remote node, or one file of the dsh-side global layer. file_path is res://fs/<node>/abs/<absolute-path>, res://fs/<node>/ws/<workspace>/<relative-path> for a workspace reported by res://ws/<node>, res://global/AGENTS.md, or res://global/skills/<name>/SKILL.md. content is written byte-for-byte with no line-ending conversion. Provide file_path before content. When a policy is active, reading an existing file first is required before overwriting it. A global file needs a reason and a human approval, and is never written before that answer. Nothing is written to the local machine.',
     parameters: {
       file_path: {
         type: 'string',
         required: true,
         description:
-          'res://fs/<node>/abs/<absolute-path> for an absolute path, or res://fs/<node>/ws/<workspace>/<relative-path> inside a workspace. On Windows an absolute path keeps its drive letter (abs/C:/work/x); a UNC path starts with abs//server/share.',
+          'res://fs/<node>/abs/<absolute-path> for an absolute path, res://fs/<node>/ws/<workspace>/<relative-path> inside a workspace, res://global/AGENTS.md for the global rules file, or res://global/skills/<name>/SKILL.md for one global skill. On Windows an absolute path keeps its drive letter (abs/C:/work/x); a UNC path starts with abs//server/share.',
       },
       content: {
         type: 'string',
         required: true,
-        description: 'Full UTF-8 text content to write.',
+        description: 'Full UTF-8 text content to write. A global file is at most 64 KiB.',
       },
       reason: {
         type: 'string',
         description:
-          'Why this change is needed. Required when the node refuses the target as protected configuration; ignored otherwise and never written to disk.',
+          'Why this change is needed. Required for a protected node target and for every global-layer target; ignored for an ordinary node path and never written to disk.',
       },
     },
     output: {
@@ -278,6 +358,18 @@ export function createWriteTool(deps: RemoteMutationDeps & ApprovalDeps): ToolDe
     async execute(args: WriteArguments, exec): Promise<WriteValue> {
       if (args.file_path.trim().length === 0) {
         fail('path_invalid', 'file_path must be a non-empty string')
+      }
+      // The global layer lives in dsh's storage domain, not on a node, so it never
+      // reaches the path parser, the intent waterfall or a link.
+      if (isGlobalAddress(args.file_path)) {
+        const path = globalAddressPath(args.file_path)
+        if (path === undefined) {
+          fail(
+            'path_invalid',
+            `write cannot address ${args.file_path}: name ${GLOBAL_ROOT}/${GLOBAL_AGENTS_PATH} or ${GLOBAL_ROOT}/${GLOBAL_SKILLS_PREFIX}<name>/${GLOBAL_SKILL_FILE}`,
+          )
+        }
+        return writeGlobal(deps, exec, args.file_path, path, args)
       }
       const parsed = parseFsPath(args.file_path)
       if (!parsed.ok) fail('path_invalid', `write ${parsed.detail}`)

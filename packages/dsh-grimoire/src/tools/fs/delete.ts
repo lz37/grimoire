@@ -19,17 +19,37 @@
  * observation, because a deleted path has nothing left to compare against.
  */
 import { FsError } from '@deepseek-ai/dsh-fs'
-import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
+import { defineTool, type ToolDefinition, type ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import {
+  applyDomainRecord,
   deletePreview,
+  globalRemovePreview,
   isProtectedRefusal,
   requestProtectedChange,
+  requestProtectedGlobalChange,
   type ApprovalDeps,
+  type DomainApplyOutcome,
 } from '#src/approval/request'
+import type { DomainApply } from '#src/approval/queue'
 import { authorizeCall } from '#src/authorize'
 import { fail } from '#src/errors'
 import { isSigilError, METHOD_FS_DELETE, type FsDeleteParams } from 'sigil'
+import {
+  GLOBAL_AGENTS_PATH,
+  GLOBAL_FILES_DOMAIN,
+  GLOBAL_REMOVE_MAX_KEYS,
+  GLOBAL_ROOT,
+  GLOBAL_SKILL_FILE,
+  GLOBAL_SKILLS_PREFIX,
+  globalAddressPath,
+  globalRemovalTarget,
+  globalStorageUnavailable,
+  isGlobalAddress,
+  storageGlobalStore,
+  type GlobalRemovalTarget,
+  type GlobalStore,
+} from '#src/storage/global'
 import { wireReason } from '#src/tools/fs/errors'
 import { parseFsPath } from '#src/tools/fs/path'
 import { remoteTarget } from '#src/tools/remote'
@@ -192,6 +212,133 @@ export function deleteFailure(error: unknown, displayPath: string): unknown {
   })
 }
 
+/** One `res://global` removal: the address and the unit it names. */
+interface GlobalRemoval {
+  /** The address the model wrote. */
+  readonly uri: string
+  /** One key, or a whole skill directory. */
+  readonly target: GlobalRemovalTarget
+}
+
+/**
+ * Resolve one global address as a removal target.
+ *
+ * @param value - the path the model wrote.
+ * @returns the target, or undefined when the address is not global at all.
+ * @throws SigilError `path_invalid` when it names the global layer but no
+ *   removable unit in it.
+ */
+function globalRemoval(value: string): GlobalRemoval | undefined {
+  if (!isGlobalAddress(value)) return undefined
+  const path = globalAddressPath(value)
+  const target = path === undefined ? undefined : globalRemovalTarget(path)
+  if (target === undefined) {
+    fail(
+      'path_invalid',
+      `delete cannot address ${value}: the global layer removes ${GLOBAL_ROOT}/${GLOBAL_AGENTS_PATH} or a whole skill at ${GLOBAL_ROOT}/${GLOBAL_SKILLS_PREFIX}<name>, never a single file inside a skill`,
+    )
+  }
+  return { uri: value, target }
+}
+
+/**
+ * The exact keys one global removal covers, read before anyone is asked.
+ *
+ * The list is what the human approves and what the apply removes: a skill is a
+ * unit, so the approval covers its whole bounded content rather than a directory
+ * name whose meaning could change while the question is open.
+ *
+ * @param store - the open global layer.
+ * @param removal - the address and its unit.
+ * @returns the stored keys that would disappear.
+ * @throws FsError `FS_NOT_FOUND` when there is nothing there.
+ */
+async function globalRemovalKeys(
+  store: GlobalStore,
+  removal: GlobalRemoval,
+): Promise<readonly string[]> {
+  const target = removal.target
+  if (target.kind === 'file') {
+    const file = await store.read(target.key)
+    if (file === undefined) {
+      throw new FsError(`${removal.uri} does not exist in the global layer`, 'FS_NOT_FOUND')
+    }
+    return [target.key]
+  }
+  const entries = await store.list(target.prefix)
+  if (entries.length === 0) {
+    // The index skips a record it cannot read, so asking for the one key a skill
+    // must carry turns that corruption into the same upstream failure a read
+    // reports instead of claiming the skill never existed.
+    await store.read(`${target.prefix}${GLOBAL_SKILL_FILE}`)
+    throw new FsError(`${removal.uri} does not exist in the global layer`, 'FS_NOT_FOUND')
+  }
+  if (entries.length > GLOBAL_REMOVE_MAX_KEYS) {
+    fail(
+      'path_invalid',
+      `${removal.uri} names ${entries.length} global records; one approved removal covers at most ${GLOBAL_REMOVE_MAX_KEYS}`,
+    )
+  }
+  return entries.map((entry) => entry.path)
+}
+
+/**
+ * Remove one global unit through the approval path.
+ *
+ * There is no node and no wire call: the approval authorizes a `domain` apply,
+ * and this function performs it only after the human answered — never before,
+ * even for the root agent asking directly.
+ *
+ * @param deps - approval surface and event owner.
+ * @param exec - the running call.
+ * @param removal - the address and the unit it names.
+ * @param reason - the model's justification.
+ * @returns the entries that are gone and the ones that stayed.
+ */
+async function deleteGlobal(
+  deps: RemoteMutationDeps & ApprovalDeps,
+  exec: ToolRunContext,
+  removal: GlobalRemoval,
+  reason: string | undefined,
+): Promise<DeleteValue> {
+  const store = storageGlobalStore(deps.ctx)
+  if (store === undefined) throw globalStorageUnavailable(removal.uri)
+  const keys = await globalRemovalKeys(store, removal)
+  const apply: DomainApply = {
+    kind: 'domain',
+    domain: GLOBAL_FILES_DOMAIN,
+    op: 'remove',
+    keys,
+  }
+  const outcome = await requestProtectedGlobalChange<DomainApplyOutcome>({
+    tool: 'delete',
+    approval: deps.approval,
+    exec,
+    displayPath: removal.uri,
+    apply,
+    preview: globalRemovePreview(removal.uri, keys),
+    reason,
+    retry: (requestId) =>
+      applyDomainRecord(deps.ctx, apply, {
+        requestId,
+        tool: 'delete',
+        target: removal.uri,
+      }),
+  })
+  return {
+    path: removal.uri,
+    count: outcome.removed.length,
+    deleted: outcome.removed.map((key) => ({
+      path: `${GLOBAL_ROOT}/${key}`,
+      kind: 'file' as const,
+    })),
+    failed: outcome.failed.map((failure) => ({
+      path: `${GLOBAL_ROOT}/${failure.key}`,
+      reason: failure.reason,
+    })),
+  }
+}
+
 /**
  * Format one removal as the confirmation the model reads.
  * @param value - the narrowed outcome.
@@ -223,23 +370,23 @@ export function createDeleteTool(deps: RemoteMutationDeps & ApprovalDeps): ToolD
   return defineTool({
     name: DELETE_TOOL_NAME,
     description:
-      'Remove one entry, or one directory tree, on a remote node. file_path must be res://fs/<node>/abs/<absolute-path> or res://fs/<node>/ws/<workspace>/<relative-path> for a node reported by res://ws/<node>. A directory with entries is refused unless recursive is true, and recursive removes everything below it. A symlink is removed as the link itself, never followed. Configuration that grants or approves execution is protected and refused. A tree larger than the node allows, a protected entry, or a missing path removes nothing at all; a failure part-way through a tree is reported per entry. Nothing is deleted on the local machine.',
+      'Remove one entry, or one directory tree, on a remote node — or one unit of the dsh-side global layer. file_path is res://fs/<node>/abs/<absolute-path>, res://fs/<node>/ws/<workspace>/<relative-path> for a node reported by res://ws/<node>, res://global/AGENTS.md, or res://global/skills/<name> to remove a whole skill. On a node a directory with entries is refused unless recursive is true, and recursive removes everything below it; a symlink is removed as the link itself, never followed. Configuration that grants or approves execution is protected and refused. A tree larger than the node allows, a protected entry, or a missing path removes nothing at all; a failure part-way through a tree is reported per entry. Every global removal needs a reason and a human approval, and is never applied before that answer. Nothing is deleted on the local machine.',
     parameters: {
       file_path: {
         type: 'string',
         required: true,
         description:
-          'res://fs/<node>/abs/<absolute-path> for an absolute path, or res://fs/<node>/ws/<workspace>/<relative-path> inside a workspace. On Windows an absolute path keeps its drive letter (abs/C:/work/x); a UNC path starts with abs//server/share.',
+          'res://fs/<node>/abs/<absolute-path> for an absolute path, res://fs/<node>/ws/<workspace>/<relative-path> inside a workspace, res://global/AGENTS.md for the global rules file, or res://global/skills/<name> for one global skill. On Windows an absolute path keeps its drive letter (abs/C:/work/x); a UNC path starts with abs//server/share.',
       },
       recursive: {
         type: 'boolean',
         description:
-          'Remove a directory and everything below it. Absent or false means one entry, so a directory must already be empty.',
+          'Remove a directory and everything below it. Absent or false means one entry, so a directory must already be empty. Ignored for a global skill, whose whole directory is the unit being removed.',
       },
       reason: {
         type: 'string',
         description:
-          'Why this removal is needed. Required when the node refuses the target as protected configuration, where a human decides; ignored otherwise.',
+          'Why this removal is needed. Required for a protected node target and for every global-layer target, where a human decides; ignored for an ordinary node path.',
       },
     },
     output: {
@@ -317,6 +464,10 @@ export function createDeleteTool(deps: RemoteMutationDeps & ApprovalDeps): ToolD
       if (args.file_path.trim().length === 0) {
         fail('path_invalid', 'file_path must be a non-empty string')
       }
+      // The global layer is not a node: its removal is one approved domain write,
+      // so it never reaches the path parser or a link.
+      const global = globalRemoval(args.file_path)
+      if (global !== undefined) return deleteGlobal(deps, exec, global, args.reason)
       const parsed = parseFsPath(args.file_path)
       if (!parsed.ok) fail('path_invalid', `delete ${parsed.detail}`)
       // Authorization precedes the frame: an ungranted Agent is refused here,

@@ -27,6 +27,7 @@ import {
   editResult,
   execFor,
   mutationDeps,
+  nodeApplyOf,
   nodeLink,
   protectedRefusal,
   requestIdOf,
@@ -103,12 +104,12 @@ describe('protected write routing', () => {
     expect(record?.reason).toBe('rotate the service token')
     // The parked call is the exact wire call, without an approval id, plus the
     // version the approval will be held to.
-    expect(record?.params).toEqual({
+    expect(nodeApplyOf(record).params).toEqual({
       path: TARGET,
       content: 'next\n',
       precondition: { kind: 'version', version: 'v1' },
     })
-    expect(record?.grantRoots).toEqual(['/'])
+    expect(nodeApplyOf(record).grantRoots).toEqual(['/'])
     expect(record?.preview).toEqual({
       target: DISPLAY,
       bytes: 5,
@@ -143,8 +144,8 @@ describe('protected write routing', () => {
 
     const [record] = approval.queue.all()
     expect(record?.tool).toBe('edit')
-    expect(record?.method).toBe('fs.edit')
-    expect(record?.params).toMatchObject({
+    expect(nodeApplyOf(record).method).toBe('fs.edit')
+    expect(nodeApplyOf(record).params).toMatchObject({
       precondition: { kind: 'version', version: 'v1' },
       old_string: 'alpha',
       new_string: 'beta',
@@ -175,7 +176,7 @@ describe('protected write routing', () => {
       sha256: 'abc',
     })
     // The approved removal is bound to exactly that plan.
-    expect(withPreview.queue.all()[0]?.params).toEqual({
+    expect(nodeApplyOf(withPreview.queue.all()[0]).params).toEqual({
       path: TARGET,
       recursive: true,
       expected: 'abc',
@@ -190,7 +191,7 @@ describe('protected write routing', () => {
       .catch(() => undefined)
     expect(withoutPreview.queue.all()[0]?.preview).toEqual({ target: DISPLAY, recursive: false })
     // Nothing to bind: the refusal carried no plan, so no digest is invented.
-    expect(withoutPreview.queue.all()[0]?.params).toEqual({ path: TARGET })
+    expect(nodeApplyOf(withoutPreview.queue.all()[0]).params).toEqual({ path: TARGET })
   })
 
   it('caps a 200k-character reason before it is stored and notified', async () => {

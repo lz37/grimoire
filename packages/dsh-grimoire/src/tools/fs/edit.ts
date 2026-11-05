@@ -32,20 +32,38 @@
  * same agent as a later message. Neither channel delays, changes, or fails this
  * result.
  */
-import { FsVersion } from '@deepseek-ai/dsh-fs'
-import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
+import { FsError, FsVersion } from '@deepseek-ai/dsh-fs'
+import { defineTool, type ToolDefinition, type ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import {
+  applyDomainRecord,
   editPreview,
+  globalWritePreview,
   isProtectedRefusal,
   requestProtectedChange,
+  requestProtectedGlobalChange,
   type ApprovalDeps,
+  type DomainApplyOutcome,
 } from '#src/approval/request'
+import type { DomainApply } from '#src/approval/queue'
 import { authorizeCall } from '#src/authorize'
 import { fail } from '#src/errors'
 import { isSigilError, METHOD_FS_EDIT, type FsEditParams } from 'sigil'
 import { editFailure } from '#src/tools/fs/errors'
 import { parseFsPath } from '#src/tools/fs/path'
+import {
+  GLOBAL_AGENTS_PATH,
+  GLOBAL_FILES_DOMAIN,
+  GLOBAL_ROOT,
+  GLOBAL_SKILLS_PREFIX,
+  GLOBAL_SKILL_FILE,
+  assertGlobalBody,
+  globalAddressPath,
+  globalFilePath,
+  globalStorageUnavailable,
+  isGlobalAddress,
+  storageGlobalStore,
+} from '#src/storage/global'
 import {
   computeHunkDiffs,
   diffsFromMeta,
@@ -161,6 +179,114 @@ function editResult(raw: unknown, node: string): WireEditOutcome {
 }
 
 /**
+ * Replace one literal string in a body, with the rules the remote edit enforces.
+ *
+ * Matching is literal and byte-exact, like `fs.edit`: the same pair of codes is
+ * raised for no match and for an ambiguous one, so a model that learned the
+ * remote taxonomy does not need a second one for the global layer.
+ *
+ * @param uri - the address, for the failure message.
+ * @param body - the stored body.
+ * @param oldString - the literal text being replaced; never empty.
+ * @param newString - the literal replacement.
+ * @param replaceAll - whether every match is replaced.
+ * @returns the new complete body.
+ * @throws FsError `FS_EDIT_NOT_FOUND` or `FS_AMBIGUOUS_EDIT`.
+ */
+function replaceLiteral(
+  uri: string,
+  body: string,
+  oldString: string,
+  newString: string,
+  replaceAll: boolean,
+): string {
+  let matches = 0
+  for (
+    let at = body.indexOf(oldString);
+    at >= 0;
+    at = body.indexOf(oldString, at + oldString.length)
+  ) {
+    matches += 1
+  }
+  if (matches === 0) {
+    throw new FsError(`${uri} does not contain old_string`, 'FS_EDIT_NOT_FOUND')
+  }
+  if (matches > 1 && !replaceAll) {
+    throw new FsError(
+      `${uri} contains ${matches} matches for old_string; pass replace_all or a longer, unique string`,
+      'FS_AMBIGUOUS_EDIT',
+    )
+  }
+  if (replaceAll) return body.split(oldString).join(newString)
+  const at = body.indexOf(oldString)
+  return `${body.slice(0, at)}${newString}${body.slice(at + oldString.length)}`
+}
+
+/**
+ * Edit one file of the dsh-side global layer.
+ *
+ * The stored body is read first so the human sees the exact before and after,
+ * and the version read is the commitment: the approval covers that state, and a
+ * later change makes the apply fail as stale instead of overwriting it.
+ *
+ * @param deps - approval surface and event owner.
+ * @param exec - the running call.
+ * @param uri - the address the model wrote.
+ * @param path - that address relative to `res://global`.
+ * @param args - the validated call.
+ * @returns the native edit value, with the global address as its path.
+ */
+async function editGlobal(
+  deps: RemoteMutationDeps & ApprovalDeps,
+  exec: ToolRunContext,
+  uri: string,
+  path: string,
+  args: EditArguments,
+): Promise<EditValue> {
+  const key = globalFilePath(path)
+  if (key === undefined) {
+    fail(
+      'path_invalid',
+      `edit cannot address ${uri}: the global layer holds only ${GLOBAL_ROOT}/${GLOBAL_AGENTS_PATH} and ${GLOBAL_ROOT}/${GLOBAL_SKILLS_PREFIX}<name>/${GLOBAL_SKILL_FILE}`,
+    )
+  }
+  const store = storageGlobalStore(deps.ctx)
+  if (store === undefined) throw globalStorageUnavailable(uri)
+  const current = await store.read(key)
+  if (current === undefined) {
+    throw new FsError(`${uri} does not exist in the global layer`, 'FS_NOT_FOUND')
+  }
+  const after = replaceLiteral(
+    uri,
+    current.body,
+    args.old_string,
+    args.new_string,
+    args.replace_all ?? false,
+  )
+  assertGlobalBody(key, after)
+  const apply: DomainApply = {
+    kind: 'domain',
+    domain: GLOBAL_FILES_DOMAIN,
+    op: 'write',
+    keys: [key],
+    value: after,
+    ifVersion: current.version,
+  }
+  const outcome = await requestProtectedGlobalChange<DomainApplyOutcome>({
+    tool: 'edit',
+    approval: deps.approval,
+    exec,
+    displayPath: uri,
+    apply,
+    preview: globalWritePreview(uri, current.body, after, current.version),
+    reason: args.reason,
+    retry: (requestId) =>
+      applyDomainRecord(deps.ctx, apply, { requestId, tool: 'edit', target: uri }),
+  })
+  return { path: uri, before: current.body, after: outcome.file?.body ?? after }
+}
+
+/**
  * Build the `edit` tool definition.
  * @param deps - registry, live links, and the event owner for `fs/observed`.
  */
@@ -168,13 +294,13 @@ export function createEditTool(deps: RemoteMutationDeps & ApprovalDeps): ToolDef
   return defineTool({
     name: EDIT_TOOL_NAME,
     description:
-      'Edit an existing UTF-8 text file on a remote node by replacing literal text. file_path must be res://fs/<node>/abs/<absolute-path> or res://fs/<node>/ws/<workspace>/<relative-path>, where <node> is a registered grimoire node and <workspace> is one reported by res://ws/<node>. old_string must appear exactly once unless replace_all is true, and matching is byte-exact with no line-ending conversion. Reading the file first is required when a policy is active. Nothing is edited on the local machine.',
+      'Edit an existing UTF-8 text file on a remote node, or one file of the dsh-side global layer, by replacing literal text. file_path is res://fs/<node>/abs/<absolute-path>, res://fs/<node>/ws/<workspace>/<relative-path> for a workspace reported by res://ws/<node>, res://global/AGENTS.md, or res://global/skills/<name>/SKILL.md. old_string must appear exactly once unless replace_all is true, and matching is byte-exact with no line-ending conversion. Reading the file first is required when a policy is active. A global file needs a reason and a human approval, and is never edited before that answer. Nothing is edited on the local machine.',
     parameters: {
       file_path: {
         type: 'string',
         required: true,
         description:
-          'res://fs/<node>/abs/<absolute-path> for an absolute path, or res://fs/<node>/ws/<workspace>/<relative-path> inside a workspace. Provide file_path before old_string and new_string.',
+          'res://fs/<node>/abs/<absolute-path> for an absolute path, res://fs/<node>/ws/<workspace>/<relative-path> inside a workspace, res://global/AGENTS.md for the global rules file, or res://global/skills/<name>/SKILL.md for one global skill. Provide file_path before old_string and new_string.',
       },
       old_string: {
         type: 'string',
@@ -194,7 +320,7 @@ export function createEditTool(deps: RemoteMutationDeps & ApprovalDeps): ToolDef
       reason: {
         type: 'string',
         description:
-          'Why this change is needed. Required when the node refuses the target as protected configuration; ignored otherwise and never written to disk.',
+          'Why this change is needed. Required for a protected node target and for every global-layer target; ignored for an ordinary node path and never written to disk.',
       },
     },
     output: {
@@ -257,6 +383,18 @@ export function createEditTool(deps: RemoteMutationDeps & ApprovalDeps): ToolDef
         fail('bad_frame', 'old_string and new_string must differ')
       }
       const replaceAll = args.replace_all ?? false
+      // The global layer lives in dsh's storage domain, not on a node, so it never
+      // reaches the path parser, the guard waterfall or a link.
+      if (isGlobalAddress(args.file_path)) {
+        const path = globalAddressPath(args.file_path)
+        if (path === undefined) {
+          fail(
+            'path_invalid',
+            `edit cannot address ${args.file_path}: name ${GLOBAL_ROOT}/${GLOBAL_AGENTS_PATH} or ${GLOBAL_ROOT}/${GLOBAL_SKILLS_PREFIX}<name>/${GLOBAL_SKILL_FILE}`,
+          )
+        }
+        return editGlobal(deps, exec, args.file_path, path, args)
+      }
       const parsed = parseFsPath(args.file_path)
       if (!parsed.ok) fail('path_invalid', `edit ${parsed.detail}`)
       // Authorization precedes the intent waterfall: an ungranted Agent gets no

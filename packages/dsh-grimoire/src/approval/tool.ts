@@ -31,6 +31,7 @@ import { isSubagent, type GrantSubject } from '#src/grant'
 import { SigilError } from 'sigil'
 import type { ApprovalRequestRecord, ApprovalToolName } from '#src/approval/queue'
 import {
+  applyDomainRecord,
   askApproval,
   capModelText,
   previewDigest,
@@ -149,30 +150,41 @@ function announce(surface: ApprovalSurface, record: ApprovalRequestRecord, messa
 }
 
 /**
- * Re-issue the stored call with its approval id.
+ * Apply one stored request through the landing action it carries.
  *
- * The record was already taken from the queue, so an approval is spent exactly
- * once: a failed re-issue is reported as failed, never re-queued for a second
- * human answer that would replay a change the node may already have applied.
+ * A domain record is written here, on the dsh side, and audited; a node call is
+ * re-issued on the node with its approval id. The record was already taken from
+ * the queue, so an approval is spent exactly once: a failed apply is reported as
+ * failed, never re-queued for a second human answer that would replay a change
+ * the node may already have applied.
  *
  * @param deps - live links.
+ * @param surface - the queue's owner, for the context the domains resolve from.
  * @param record - the request being applied.
  * @param exec - the running call, for its cancellation.
  * @throws HarnessError `node_offline` when the node is no longer reachable.
+ * @throws SigilError `precondition_failed` when a global write lost its version.
  */
 async function applyStored(
   deps: ApprovalsDeps,
+  surface: ApprovalSurface,
   record: ApprovalRequestRecord,
   exec: { readonly signal?: AbortSignal },
 ): Promise<void> {
-  const link = record.nodeId === undefined ? undefined : deps.linkFor(record.nodeId)
-  if (link === undefined) {
-    fail(
-      'node_offline',
-      `node ${record.node} is offline, so request ${record.id} cannot be applied`,
-    )
+  const apply = record.apply
+  if (apply.kind === 'domain') {
+    await applyDomainRecord(surface.ctx, apply, {
+      requestId: record.id,
+      tool: record.tool,
+      target: record.canonicalPath,
+    })
+    return
   }
-  const params: Record<string, unknown> = isRecordObject(record.params) ? { ...record.params } : {}
+  const link = apply.nodeId === undefined ? undefined : deps.linkFor(apply.nodeId)
+  if (link === undefined) {
+    fail('node_offline', `node ${apply.node} is offline, so request ${record.id} cannot be applied`)
+  }
+  const params: Record<string, unknown> = isRecordObject(apply.params) ? { ...apply.params } : {}
   // A removal is applied only to the scope the human saw: the node rebuilds the
   // plan and refuses a digest that no longer matches, so an approval cannot
   // cover a tree that grew or shrank while the question was open.
@@ -181,13 +193,13 @@ async function applyStored(
     params.expected = expected
   }
   await link.request(
-    record.method,
+    apply.method,
     { ...params, approval: record.id },
     {
       deadlineMs: APPROVAL_APPLY_DEADLINE_MS,
       ...(exec.signal === undefined ? {} : { signal: exec.signal }),
-      grantRoots: record.grantRoots,
-      grantCapabilities: record.grantCapabilities,
+      grantRoots: apply.grantRoots,
+      grantCapabilities: apply.grantCapabilities,
       agent: record.requesterAgentId,
     },
   )
@@ -335,7 +347,12 @@ export function createApprovalsTool(deps: ApprovalsDeps): ToolDefinition {
         record.tool,
         record.canonicalPath,
         record.reason,
-        renderPreview(record.tool, record.canonicalPath, record.preview, record.params),
+        renderPreview(
+          record.tool,
+          record.canonicalPath,
+          record.preview,
+          record.apply.kind === 'node-fs' ? record.apply.params : undefined,
+        ),
       )
       const outcome = await askApproval(surface, agent, question)
       if (outcome === 'expired') {
@@ -373,7 +390,7 @@ export function createApprovalsTool(deps: ApprovalsDeps): ToolDefinition {
         fail('path_invalid', `protected change request ${id} is no longer pending`)
       }
       try {
-        await applyStored(deps, record, exec)
+        await applyStored(deps, surface, record, exec)
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error)
         announce(

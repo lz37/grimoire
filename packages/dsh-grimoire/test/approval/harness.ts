@@ -11,7 +11,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { NodeRegistry, SigilError, type LinkRequestOptions } from 'sigil'
-import { ApprovalQueue } from '#src/approval/queue'
+import { ApprovalQueue, type ApprovalRequestRecord, type NodeFsApply } from '#src/approval/queue'
 import type {
   ApprovalSeamRequest,
   ApprovalServiceLike,
@@ -129,9 +129,10 @@ export function nodeRegistry(): NodeRegistry {
 }
 
 /** The narrow event plane a tool needs: no listeners, one fallback. */
-export function contextWith(service?: ApprovalServiceLike): Context {
+export function contextWith(service?: ApprovalServiceLike, storage?: unknown): Context {
   return {
-    get: (name: string) => (name === 'approval' ? service : undefined),
+    get: (name: string) =>
+      name === 'approval' ? service : name === 'storageDomain' ? storage : undefined,
     emit: () => undefined,
     waterfall: (_event: string, ...rest: readonly unknown[]) => {
       const fallback = rest.at(-1)
@@ -170,11 +171,11 @@ export class TestApproval {
   readonly injected: Injected[] = []
   readonly surface: ApprovalSurface
 
-  constructor(service?: ApprovalServiceLike, promptMs = 10_000) {
+  constructor(service?: ApprovalServiceLike, promptMs = 10_000, storage?: unknown) {
     this.surface = {
       queue: this.queue,
       promptMs,
-      ctx: contextWith(service),
+      ctx: contextWith(service, storage),
       inject: (agentId, text) => {
         this.injected.push({ agentId, text })
         return true
@@ -257,6 +258,22 @@ export function requestIdOf(error: unknown): string {
   const value = Reflect.get(data, 'requestId')
   if (typeof value !== 'string') throw new Error('the failure names no request id')
   return value
+}
+
+/**
+ * The node call one parked request would replay.
+ *
+ * A record carries one of two landing actions; a test asserting the wire call
+ * has to say which one it expects, and a test that gets the other kind is testing
+ * the wrong path.
+ *
+ * @param record - the parked request, when one was parked.
+ * @returns its node call.
+ */
+export function nodeApplyOf(record: ApprovalRequestRecord | undefined): NodeFsApply {
+  if (record === undefined) throw new Error('expected a pending request')
+  if (record.apply.kind !== 'node-fs') throw new Error('expected a node-fs request')
+  return record.apply
 }
 
 /** One successful `fs.write` answer. */

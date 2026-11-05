@@ -7,18 +7,32 @@
  * forever, and a disposed agent or a closed workspace takes its requests with it.
  */
 import { describe, expect, it } from 'vitest'
-import { ApprovalQueue, type ApprovalRequestInput, requestKey } from '#src/approval/queue'
+import {
+  ApprovalQueue,
+  type ApprovalRequestInput,
+  type NodeFsApply,
+  requestKey,
+} from '#src/approval/queue'
 
-/** One request, with the fields a test rarely changes kept fixed. */
-function request(overrides: Partial<ApprovalRequestInput> = {}): ApprovalRequestInput {
+/** One node call, with the fields a test rarely changes kept fixed. */
+function nodeApply(overrides: Partial<NodeFsApply> = {}): NodeFsApply {
   return {
-    tool: 'write',
+    kind: 'node-fs',
     node: 'alpha',
     nodeId: 'node-1',
     method: 'fs.write',
     params: { path: '/srv/app/config.json', content: 'next\n' },
     grantRoots: ['/srv'],
     grantCapabilities: [],
+    ...overrides,
+  }
+}
+
+/** One request, with the fields a test rarely changes kept fixed. */
+function request(overrides: Partial<ApprovalRequestInput> = {}): ApprovalRequestInput {
+  return {
+    tool: 'write',
+    apply: nodeApply(),
     displayPath: 'res://fs/alpha/abs/srv/app/config.json',
     canonicalPath: '/srv/app/config.json',
     preview: { target: 'res://fs/alpha/abs/srv/app/config.json', bytes: 5 },
@@ -46,7 +60,11 @@ describe('approval queue', () => {
     const queue = new ApprovalQueue()
     queue.enqueue(request())
     queue.enqueue(request({ requesterAgentId: 'sub-2' }))
-    queue.enqueue(request({ params: { path: '/srv/app/config.json', content: 'other\n' } }))
+    queue.enqueue(
+      request({
+        apply: nodeApply({ params: { path: '/srv/app/config.json', content: 'other\n' } }),
+      }),
+    )
     expect(queue.size).toBe(3)
     // The first and third requests name the same requester, so it owns two.
     expect(queue.pendingCount('sub-1')).toBe(2)
@@ -54,9 +72,11 @@ describe('approval queue', () => {
 
   it('evicts the oldest pending request past the per-requester bound', () => {
     const queue = new ApprovalQueue({ maxPerAgent: 2 })
-    const first = queue.enqueue(request({ params: { path: '/a', content: '1' } }))
-    queue.enqueue(request({ params: { path: '/b', content: '2' } }))
-    queue.enqueue(request({ params: { path: '/c', content: '3' } }))
+    const first = queue.enqueue(
+      request({ apply: nodeApply({ params: { path: '/a', content: '1' } }) }),
+    )
+    queue.enqueue(request({ apply: nodeApply({ params: { path: '/b', content: '2' } }) }))
+    queue.enqueue(request({ apply: nodeApply({ params: { path: '/c', content: '3' } }) }))
 
     expect(queue.pendingCount('sub-1')).toBe(2)
     expect(queue.get(first.record.id)).toBeUndefined()
@@ -78,7 +98,10 @@ describe('approval queue', () => {
     const byRequester = queue.enqueue(request({ requesterAgentId: 'sub-9', mainAgentId: 'main-2' }))
     const byMain = queue.enqueue(request({ requesterAgentId: 'sub-1', mainAgentId: 'main-9' }))
     const kept = queue.enqueue(
-      request({ params: { path: '/srv/app/kept.json', content: 'kept\n' }, mainAgentId: 'main-1' }),
+      request({
+        apply: nodeApply({ params: { path: '/srv/app/kept.json', content: 'kept\n' } }),
+        mainAgentId: 'main-1',
+      }),
     )
 
     expect(queue.discardAgent('sub-9').map((record) => record.id)).toEqual([byRequester.record.id])
@@ -91,12 +114,14 @@ describe('approval queue', () => {
     const queue = new ApprovalQueue()
     const workspace = queue.enqueue(
       request({
-        params: { path: 'config.json', workspace: 'demo' },
+        apply: nodeApply({ params: { path: 'config.json', workspace: 'demo' } }),
         displayPath: 'res://fs/alpha/ws/demo/config.json',
       }),
     )
     const absolute = queue.enqueue(request())
-    const otherNode = queue.enqueue(request({ node: 'beta', nodeId: 'node-2' }))
+    const otherNode = queue.enqueue(
+      request({ apply: nodeApply({ node: 'beta', nodeId: 'node-2' }) }),
+    )
 
     expect(queue.discard('alpha', 'demo').map((record) => record.id)).toEqual([workspace.record.id])
     expect(queue.size).toBe(2)

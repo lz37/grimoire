@@ -80,6 +80,7 @@ import { createReadTool } from '#src/tools/read/tool'
 import { createGlobTool, createGrepTool } from '#src/tools/search/tool'
 import type { SearchFanoutConfig } from '#src/tools/search/fanout'
 import { createShellTool } from '#src/tools/shell/tool'
+import { ensureStorageDomains, type OpenedStorageDomains } from '#src/storage/global'
 import { createResTool } from '#src/tools/res/tool'
 import { SigilToolErrorBoundary } from '#src/tools/harness'
 import { RemoteToolInstaller, type AgentToolTarget } from '#src/tools/install'
@@ -312,6 +313,31 @@ export function apply(ctx: Context, config?: Config): void {
   const accepted = new Set<SigilLink>()
   const log = ctx.logger(name)
   const now = (): Date => new Date()
+
+  // Open the global layer's domains once. Tool paths resolve them structurally
+  // (`ctx.get('storageDomain')`), so a missing facility simply means
+  // `res://global` answers `storage_unavailable`; an open failure is logged and
+  // leaves the same behaviour rather than failing the plugin.
+  ctx.effect(() => {
+    let opened: OpenedStorageDomains | undefined
+    let disposed = false
+    void ensureStorageDomains(ctx)
+      .then((domains) => {
+        if (domains === undefined) return
+        if (disposed) {
+          void domains.close()
+          return
+        }
+        opened = domains
+      })
+      .catch((error: unknown) => {
+        log.warn(`sigil: global storage is unavailable: ${describeError(error)}`)
+      })
+    return () => {
+      disposed = true
+      void opened?.close()
+    }
+  })
 
   /**
    * Pending protected changes, one store for the plugin process.

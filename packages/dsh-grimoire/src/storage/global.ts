@@ -22,16 +22,27 @@
  * `path_invalid` + `data.reason: storage_unavailable` rather than inventing an
  * empty directory or quietly reading a local file.
  *
- * Opening `grimoire.files` (its spec, version and zod schemas) belongs to the
- * owner of the domain, not to a reader; this module only ever looks up a domain
- * that is already open.
+ * {@link ensureStorageDomains} is the owner side: it opens `grimoire.files` and
+ * `grimoire.audit` from the specs declared here — a plain `DomainSpec` carrying
+ * the zod record schemas, which is exactly what `defineDomain` validates and
+ * `domainTable` wraps — and returns the handles plus a closer for the domains it
+ * opened. Opening is idempotent: a domain someone else already opened is reused
+ * and never closed by this call. A deployment without the facility is not an
+ * error here (the caller decides), but a backend failure while opening is.
+ *
+ * Writes are optimistic: a caller passes the version it showed a human, and a
+ * mismatch is `precondition_failed` + `data.reason: stale_version` instead of a
+ * silent overwrite. The check and the `put` run on one promise chain, because a
+ * KV handle offers no compare-and-set of its own.
  *
  * Reads are synchronous in the domain layer (authoritative in-memory state over
  * the medium); the {@link GlobalStore} interface stays asynchronous so a store
  * that must await a backend remains implementable without changing callers.
  */
+import { createHash } from 'node:crypto'
+import { z, type ZodType } from 'zod'
 import { fail } from '#src/errors'
-import { SigilError } from 'sigil'
+import { REASON_STALE_VERSION, SigilError } from 'sigil'
 
 /** Root of the global layer. */
 export const GLOBAL_ROOT = 'res://global'
@@ -56,6 +67,30 @@ export const GLOBAL_SKILL_FILE = 'SKILL.md'
 
 /** `data.reason` for a deployment whose `grimoire.files` domain is not open. */
 export const GLOBAL_REASON_STORAGE_UNAVAILABLE = 'storage_unavailable'
+
+/** Longest body one global file may carry, as the contract states it. */
+export const GLOBAL_BODY_MAX_BYTES = 64 * 1024
+
+/** `data.reason` of a refusal whose body exceeds {@link GLOBAL_BODY_MAX_BYTES}. */
+export const GLOBAL_REASON_BODY_TOO_LARGE = 'body_too_large'
+
+/** How many keys one approved skill removal may cover. */
+export const GLOBAL_REMOVE_MAX_KEYS = 32
+
+/** Domain the append-only audit trail is stored in. */
+export const GLOBAL_AUDIT_DOMAIN = 'grimoire.audit'
+
+/** The one table the audit domain declares, keyed by `<time>-<requestId>`. */
+export const GLOBAL_AUDIT_TABLE = 'audit'
+
+/** `kind` of every audit record this layer appends: the domain it describes. */
+export const GLOBAL_AUDIT_KIND = GLOBAL_FILES_DOMAIN
+
+/** How one approved global apply ended; never why, and never with content. */
+export type GlobalAuditOutcome = 'applied' | 'failed'
+
+/** The tool whose approved change an audit record names. */
+export type GlobalAuditTool = 'write' | 'edit' | 'delete'
 
 /** Cordis service name the domain facility is mounted as. */
 const STORAGE_DOMAIN_SERVICE = 'storageDomain'
@@ -97,6 +132,55 @@ export function globalFilePath(path: string): string | undefined {
   return isGlobalSkillName(name) ? path : undefined
 }
 
+/**
+ * Whether one model-written address belongs to the global layer.
+ *
+ * Addresses are matched on the root and its separator only: this answers "the
+ * caller asked for the global layer", not "the path is legal". Legality is
+ * {@link globalFilePath}'s and {@link globalRemovalTarget}'s decision.
+ *
+ * @param uri - the address as the model wrote it.
+ * @returns whether it names `res://global` or something below it.
+ */
+export function isGlobalAddress(uri: string): boolean {
+  return uri === GLOBAL_ROOT || uri.startsWith(GLOBAL_PREFIX)
+}
+
+/**
+ * The relative path one global address names.
+ *
+ * @param uri - an address below `res://global`.
+ * @returns the path without the root or its separator, or undefined when the
+ *   value is the root itself or not a global address at all.
+ */
+export function globalAddressPath(uri: string): string | undefined {
+  if (!uri.startsWith(GLOBAL_PREFIX)) return undefined
+  return uri.slice(GLOBAL_PREFIX.length)
+}
+
+/** What one removal address names: exactly one key, or a whole skill. */
+export type GlobalRemovalTarget =
+  | { readonly kind: 'file'; readonly key: string }
+  | { readonly kind: 'skill'; readonly name: string; readonly prefix: string }
+
+/**
+ * What one removal of a global address covers.
+ *
+ * `delete` names a unit, not a file: the rules file is one key, and a skill is
+ * its whole directory — the unit a human approved. A `SKILL.md` address is not a
+ * removal target because the skill, not its manifest, is what disappears.
+ *
+ * @param path - a path relative to `res://global`.
+ * @returns the target, or undefined when the path is not removable.
+ */
+export function globalRemovalTarget(path: string): GlobalRemovalTarget | undefined {
+  if (path === GLOBAL_AGENTS_PATH) return { kind: 'file', key: path }
+  if (!path.startsWith(GLOBAL_SKILLS_PREFIX)) return undefined
+  const name = path.slice(GLOBAL_SKILLS_PREFIX.length)
+  if (!isGlobalSkillName(name)) return undefined
+  return { kind: 'skill', name, prefix: `${GLOBAL_SKILLS_PREFIX}${name}/` }
+}
+
 /** One entry of the flat global directory. */
 export interface GlobalEntry {
   /** Path relative to `res://global`, e.g. `skills/report/SKILL.md`. */
@@ -115,7 +199,7 @@ export interface GlobalFile {
   readonly version: string
 }
 
-/** The read face of the global layer. */
+/** The read and write face of the global layer. */
 export interface GlobalStore {
   /**
    * Every stored entry whose path starts with `prefix`, sorted by path.
@@ -129,22 +213,85 @@ export interface GlobalStore {
    * @returns the file, or undefined when nothing is stored under that path.
    */
   read(path: string): Promise<GlobalFile | undefined>
+  /**
+   * Store one complete body under a whitelisted path.
+   * @param path - path relative to `res://global`; must pass the whitelist.
+   * @param body - the file's complete new text.
+   * @param ifVersion - the version the caller showed a human: `undefined`
+   *   writes unconditionally, `null` requires the key to be absent, and a string
+   *   requires exactly that current version.
+   * @returns the stored file, with the version this write produced.
+   */
+  write(path: string, body: string, ifVersion?: string | null): Promise<GlobalFile>
+  /**
+   * Remove one stored key.
+   * @param path - path relative to `res://global`; must pass the whitelist.
+   * @returns whether the key existed.
+   */
+  remove(path: string): Promise<boolean>
 }
 
 /** The record shape the domain stores: the body and its write stamp. */
-interface GlobalRecord {
+export interface GlobalRecord {
   /** The file's complete text. */
   readonly body: string
   /** Epoch milliseconds of the last write; the record's only version carrier. */
   readonly updatedAt: number
 }
 
-/** One KV table as the domain layer exposes it: synchronous reads from memory. */
+/** One KV table as the domain layer exposes it. */
 export interface GlobalTableLike {
   /** One record, by key. */
   get(key: string): unknown
   /** Snapshot iterator over `[key, record]` pairs. */
   entries(): IterableIterator<[string, unknown]>
+  /** Insert or overwrite one record durably. */
+  put(key: string, value: GlobalRecord): Promise<void>
+  /** Delete one record durably; false when it was already absent. */
+  delete(key: string): Promise<boolean>
+}
+
+/** One audit record: an append-only statement, never a payload. */
+export interface GlobalAuditRecord {
+  /** Record category; always {@link GLOBAL_AUDIT_KIND} today. */
+  readonly kind: string
+  /** Tool whose approved change was applied. */
+  readonly tool: GlobalAuditTool
+  /** SHA-256 of the key the change touched; never the body or a person. */
+  readonly pathHash: string
+  /** Whether the approved change landed. */
+  readonly outcome: GlobalAuditOutcome
+  /** When the apply was attempted, in epoch milliseconds. */
+  readonly at: number
+}
+
+/** The append-only audit table as the domain layer exposes it. */
+export interface AuditTableLike {
+  /** One record, by key. */
+  get(key: string): unknown
+  /** Snapshot iterator over `[key, record]` pairs. */
+  entries(): IterableIterator<[string, unknown]>
+  /** Append one record durably. */
+  put(key: string, value: GlobalAuditRecord): Promise<void>
+}
+
+/** One domain spec, as `defineDomain` validates and `descriptorOf` projects it. */
+export interface DomainSpecLike {
+  /** Domain name; doubles as the backend unit name. */
+  readonly name: string
+  /** Current domain format version. */
+  readonly version: number
+  /** Medium layout: one document per record. */
+  readonly layout?: 'single' | 'per-record'
+  /** Table declarations: a name and the zod schema of its records. */
+  readonly tables: Record<string, { readonly valueSchema: ZodType }>
+}
+
+/** One open domain, as much of it as this module uses. */
+interface DomainLike {
+  readonly name: string
+  table(name: string): unknown
+  close?(): Promise<void>
 }
 
 /** Whether a value is a non-null, non-array object. */
@@ -221,6 +368,8 @@ export function storageGlobalStore(ctx: unknown): GlobalStore | undefined {
  * store, so this is not "not found" and must never be reported as an empty
  * directory. `path_invalid` is the frozen code for every locally refused
  * address, and `data.reason` is the machine-readable half a host may branch on.
+ * The same failure answers a read and a write: nothing in the global layer is
+ * available without the domain, so there is no partial surface to describe.
  *
  * @param uri - the address that could not be served.
  * @returns the failure to throw.
@@ -228,7 +377,7 @@ export function storageGlobalStore(ctx: unknown): GlobalStore | undefined {
 export function globalStorageUnavailable(uri: string): SigilError {
   return new SigilError(
     'path_invalid',
-    `${uri} is not readable: this deployment has no open ${GLOBAL_FILES_DOMAIN} storage domain (reason: ${GLOBAL_REASON_STORAGE_UNAVAILABLE}); there is no local or in-memory fallback`,
+    `${uri} is unavailable: this deployment has no open ${GLOBAL_FILES_DOMAIN} storage domain (reason: ${GLOBAL_REASON_STORAGE_UNAVAILABLE}); there is no local or in-memory fallback`,
     { data: { reason: GLOBAL_REASON_STORAGE_UNAVAILABLE } },
   )
 }
@@ -242,6 +391,49 @@ function globalRecord(value: unknown): GlobalRecord | undefined {
     return undefined
   }
   return { body, updatedAt }
+}
+
+/**
+ * The failure a write reports when the version it was held to no longer holds.
+ *
+ * The code and reason are the frozen wire vocabulary for exactly this case, so a
+ * caller branches on them the same way it does for a node's guarded write. The
+ * remedy is not "force": the human approved one state, and the change has to be
+ * applied again against the state that exists now.
+ *
+ * @param path - the global path that changed.
+ * @param wanted - the version the approval was bound to.
+ * @param found - the version stored now, or undefined when the key is absent.
+ * @returns the failure to throw.
+ */
+function staleVersion(path: string, wanted: string | null, found: string | undefined): SigilError {
+  const held = wanted === null ? 'absent' : `version ${wanted}`
+  const now = found === undefined ? 'absent' : `version ${found}`
+  return new SigilError(
+    'precondition_failed',
+    `${GLOBAL_ROOT}/${path} is no longer ${held} (it is ${now}); the approval covered the state the human was shown, so request the change again instead of forcing it`,
+    { data: { reason: REASON_STALE_VERSION, path: `${GLOBAL_ROOT}/${path}` } },
+  )
+}
+
+/**
+ * Refuse a body the domain would not store.
+ *
+ * The cap is a write-side constraint: a reader never refuses state that is
+ * already stored, because a deployment that once stored more must still be
+ * readable.
+ *
+ * @param path - the global path being written, for the message.
+ * @param body - the exact text a write would send.
+ */
+export function assertGlobalBody(path: string, body: string): void {
+  const bytes = Buffer.byteLength(body, 'utf8')
+  if (bytes <= GLOBAL_BODY_MAX_BYTES) return
+  throw new SigilError(
+    'path_invalid',
+    `${GLOBAL_ROOT}/${path} would hold ${bytes} bytes; a global file is at most ${GLOBAL_BODY_MAX_BYTES} bytes`,
+    { data: { reason: GLOBAL_REASON_BODY_TOO_LARGE, path: `${GLOBAL_ROOT}/${path}`, bytes } },
+  )
 }
 
 /**
@@ -292,6 +484,8 @@ function fileUnder(path: string, raw: unknown): GlobalFile | undefined {
 /** The global layer over an already-open `grimoire.files` table. */
 export class DomainGlobalStore implements GlobalStore {
   readonly #table: GlobalTableLike
+  /** Tail of the read-check-write chain; a KV handle has no compare-and-set. */
+  #chain: Promise<unknown> = Promise.resolve()
 
   /**
    * @param table - the domain's `files` table handle.
@@ -308,6 +502,52 @@ export class DomainGlobalStore implements GlobalStore {
     const key = globalFilePath(path)
     if (key === undefined) return undefined
     return fileUnder(key, this.#table.get(key))
+  }
+
+  async write(path: string, body: string, ifVersion?: string | null): Promise<GlobalFile> {
+    const key = globalFilePath(path)
+    if (key === undefined) {
+      fail('path_invalid', `${JSON.stringify(path)} is not a writable path in ${GLOBAL_ROOT}`)
+    }
+    assertGlobalBody(key, body)
+    return this.#serialized(async () => {
+      const current = this.#table.get(key)
+      const record = current === undefined ? undefined : globalRecord(current)
+      if (current !== undefined && record === undefined) {
+        fail(
+          'upstream_error',
+          `the stored record for ${GLOBAL_ROOT}/${path} is not a { body, updatedAt } value; refusing to overwrite ${GLOBAL_FILES_DOMAIN} state this layer cannot read`,
+        )
+      }
+      const version = record === undefined ? null : String(record.updatedAt)
+      if (ifVersion !== undefined && ifVersion !== version) {
+        throw staleVersion(key, ifVersion, version ?? undefined)
+      }
+      // The stamp is the version: it must move even inside one millisecond, or
+      // two writes in the same tick would share a version and defeat the guard.
+      const updatedAt = Math.max(Date.now(), (record?.updatedAt ?? 0) + 1)
+      await this.#table.put(key, { body, updatedAt })
+      return { body, version: String(updatedAt) }
+    })
+  }
+
+  async remove(path: string): Promise<boolean> {
+    const key = globalFilePath(path)
+    if (key === undefined) {
+      fail('path_invalid', `${JSON.stringify(path)} is not a path in ${GLOBAL_ROOT}`)
+    }
+    return this.#serialized(() => this.#table.delete(key))
+  }
+
+  /** Run one read-check-write on the store's single chain. */
+  #serialized<Result>(work: () => Promise<Result>): Promise<Result> {
+    const next = this.#chain.then(work, work)
+    // The chain must never stay rejected: the next writer has to run.
+    this.#chain = next.then(
+      () => undefined,
+      () => undefined,
+    )
+    return next
   }
 }
 
@@ -362,4 +602,273 @@ export class MemoryGlobalStore implements GlobalStore {
     if (key === undefined) return undefined
     return fileUnder(key, this.#files.get(key))
   }
+
+  async write(path: string, body: string, ifVersion?: string | null): Promise<GlobalFile> {
+    const key = globalFilePath(path)
+    if (key === undefined) {
+      fail('path_invalid', `${JSON.stringify(path)} is not a writable path in ${GLOBAL_ROOT}`)
+    }
+    assertGlobalBody(key, body)
+    const current = this.#files.get(key)
+    const version = current === undefined ? null : String(current.updatedAt)
+    if (ifVersion !== undefined && ifVersion !== version) {
+      throw staleVersion(key, ifVersion, version ?? undefined)
+    }
+    const updatedAt = Math.max(Date.now(), (current?.updatedAt ?? 0) + 1)
+    this.#files.set(key, { body, updatedAt })
+    return { body, version: String(updatedAt) }
+  }
+
+  async remove(path: string): Promise<boolean> {
+    const key = globalFilePath(path)
+    if (key === undefined) {
+      fail('path_invalid', `${JSON.stringify(path)} is not a path in ${GLOBAL_ROOT}`)
+    }
+    return this.#files.delete(key)
+  }
+}
+
+/**
+ * The record schema of one stored global file.
+ *
+ * Deliberately silent about the body cap: the cap is a write-side rule, and a
+ * deployment that already stores a larger body must still open and read it.
+ */
+const GlobalRecordSchema = z.object({
+  body: z.string(),
+  updatedAt: z.int().nonnegative(),
+})
+
+/** The record schema of one audit entry: identifiers and a verdict, no content. */
+const GlobalAuditSchema = z.object({
+  kind: z.string().min(1),
+  tool: z.enum(['write', 'edit', 'delete']),
+  pathHash: z.string().min(1),
+  outcome: z.enum(['applied', 'failed']),
+  at: z.int().nonnegative(),
+})
+
+/**
+ * The `grimoire.files` declaration.
+ *
+ * `defineDomain` only checks identity and `domainTable(schema)` is
+ * `{ valueSchema: schema }`, so this literal object is the whole spec: one
+ * `per-record` table keyed by the relative global path.
+ */
+export const GLOBAL_FILES_SPEC: DomainSpecLike = {
+  name: GLOBAL_FILES_DOMAIN,
+  version: 1,
+  layout: 'per-record',
+  tables: { [GLOBAL_FILES_TABLE]: { valueSchema: GlobalRecordSchema } },
+}
+
+/** The `grimoire.audit` declaration: one append-only `per-record` table. */
+export const GLOBAL_AUDIT_SPEC: DomainSpecLike = {
+  name: GLOBAL_AUDIT_DOMAIN,
+  version: 1,
+  layout: 'per-record',
+  tables: { [GLOBAL_AUDIT_TABLE]: { valueSchema: GlobalAuditSchema } },
+}
+
+/** Whether a value is an open domain handle this module can use. */
+function isDomainLike(value: unknown): value is DomainLike {
+  return isRecordObject(value) && typeof value['table'] === 'function'
+}
+
+/** Whether a value is an audit table handle. */
+function isAuditTable(value: unknown): value is AuditTableLike {
+  return (
+    isRecordObject(value) &&
+    typeof value['get'] === 'function' &&
+    typeof value['entries'] === 'function' &&
+    typeof value['put'] === 'function'
+  )
+}
+
+/** Whether `facility.open` refused because that domain name is already open. */
+function isAlreadyOpen(error: unknown): boolean {
+  return isRecordObject(error) && error['code'] === 'already-open'
+}
+
+/**
+ * Open one declared domain, or reuse the one already open under that name.
+ *
+ * Opening is idempotent across calls: a domain another owner opened is returned
+ * as-is and never becomes this call's to close. A concurrent open that wins the
+ * race is the same outcome, which is why `already-open` is a lookup and not a
+ * failure.
+ *
+ * @param facility - the mounted storage-domain facility.
+ * @param spec - the declaration to open.
+ * @param owned - collects the handles this call opened, in order.
+ * @returns the open domain handle.
+ */
+async function openDomain(
+  facility: Record<string, unknown>,
+  spec: DomainSpecLike,
+  owned: DomainLike[],
+): Promise<DomainLike> {
+  const existing = callMethod(facility, 'get', spec.name)
+  if (isDomainLike(existing)) return existing
+  const open = Reflect.get(facility, 'open')
+  if (typeof open !== 'function') {
+    fail('upstream_error', `the mounted storage-domain facility cannot open ${spec.name}`)
+  }
+  try {
+    const opened: unknown = await Reflect.apply(open, facility, [spec])
+    if (!isDomainLike(opened)) {
+      fail('upstream_error', `opening ${spec.name} answered no open domain handle`)
+    }
+    owned.push(opened)
+    return opened
+  } catch (error) {
+    if (!isAlreadyOpen(error)) throw error
+    const raced = callMethod(facility, 'get', spec.name)
+    if (isDomainLike(raced)) return raced
+    throw error
+  }
+}
+
+/** One declared table of an open domain, validated as the handle this module uses. */
+function declaredTable(domain: DomainLike, table: string): unknown {
+  const handle = callMethod(domain, 'table', table)
+  if (handle === undefined) {
+    fail('upstream_error', `the open ${domain.name} domain declares no ${table} table`)
+  }
+  return handle
+}
+
+/** Everything `ensureStorageDomains` hands the plugin owner. */
+export interface OpenedStorageDomains {
+  /** The `grimoire.files` table, open for read and write. */
+  readonly files: GlobalTableLike
+  /** The `grimoire.audit` table, open for append. */
+  readonly audit: AuditTableLike
+  /**
+   * Close the domains this call opened; a domain that was already open is left
+   * to its owner. Idempotent.
+   * @returns resolution once every owned domain is released.
+   */
+  close(): Promise<void>
+}
+
+/**
+ * Open the two Grimoire domains, or reuse the ones already open.
+ *
+ * This is the owner side of the seam: `index.ts` calls it once at plugin start
+ * and passes {@link OpenedStorageDomains.close} to its own disposal. Everything
+ * else in this package keeps resolving the domains structurally, so a call site
+ * added later needs no handle threaded through it.
+ *
+ * @param ctx - the plugin context, of unknown shape by design.
+ * @returns the handles and their closer, or undefined when the deployment mounts
+ *   no `storageDomain` facility (the read path then fails as
+ *   `storage_unavailable`).
+ * @throws HarnessError `upstream_error` when a domain cannot be opened or does
+ *   not declare the table this package uses.
+ */
+export async function ensureStorageDomains(
+  ctx: unknown,
+): Promise<OpenedStorageDomains | undefined> {
+  const facility = callMethod(ctx, 'get', STORAGE_DOMAIN_SERVICE)
+  if (!isRecordObject(facility)) return undefined
+  const owned: DomainLike[] = []
+  let closed = false
+  try {
+    const files = await openDomain(facility, GLOBAL_FILES_SPEC, owned)
+    const audit = await openDomain(facility, GLOBAL_AUDIT_SPEC, owned)
+    const filesTable = declaredTable(files, GLOBAL_FILES_TABLE)
+    if (!isGlobalTable(filesTable)) {
+      fail('upstream_error', `${GLOBAL_FILES_DOMAIN}.${GLOBAL_FILES_TABLE} is not a KV table`)
+    }
+    const auditHandle = declaredTable(audit, GLOBAL_AUDIT_TABLE)
+    if (!isAuditTable(auditHandle)) {
+      fail(
+        'upstream_error',
+        `${GLOBAL_AUDIT_DOMAIN}.${GLOBAL_AUDIT_TABLE} is not an appendable table`,
+      )
+    }
+    return {
+      files: filesTable,
+      audit: auditHandle,
+      close: async () => {
+        if (closed) return
+        closed = true
+        await Promise.allSettled(
+          owned.splice(0).map(async (domain) => {
+            await domain.close?.()
+          }),
+        )
+      },
+    }
+  } catch (error) {
+    await Promise.allSettled(
+      owned.splice(0).map(async (domain) => {
+        await domain.close?.()
+      }),
+    )
+    throw error
+  }
+}
+
+/** SHA-256 of one address: what an audit record may say about a target. */
+export function globalPathHash(target: string): string {
+  return createHash('sha256').update(target, 'utf8').digest('hex')
+}
+
+/** One audit append, as a caller states it. */
+export interface GlobalAuditEntry {
+  /** The approved request whose apply this record describes. */
+  readonly requestId: string
+  /** Tool that performed the apply. */
+  readonly tool: GlobalAuditTool
+  /** The `res://global` address the human approved; hashed, never stored. */
+  readonly target: string
+  /** Whether the approved change landed. */
+  readonly outcome: GlobalAuditOutcome
+  /** Attempt time in epoch milliseconds; defaults to now. */
+  readonly at?: number
+}
+
+/**
+ * The open `grimoire.audit` table, when this deployment has one.
+ * @param ctx - the plugin context.
+ * @returns the table handle, or undefined when the audit domain is not open.
+ */
+function auditTable(ctx: unknown): AuditTableLike | undefined {
+  const facility = callMethod(ctx, 'get', STORAGE_DOMAIN_SERVICE)
+  const domain = callMethod(facility, 'get', GLOBAL_AUDIT_DOMAIN)
+  const table = callMethod(domain, 'table', GLOBAL_AUDIT_TABLE)
+  return isAuditTable(table) ? table : undefined
+}
+
+/**
+ * Append one record for an approved global apply.
+ *
+ * The key is the contract's `<time>-<requestId>`, so one request has one record
+ * even if the append is repeated. What it says is only identifiers and the
+ * verdict: `kind` names the domain the change landed in, the address is reduced
+ * to a hash of its key, and neither the body nor anything a human wrote is
+ * stored.
+ *
+ * An audit append never decides the apply: a deployment without the audit domain
+ * returns false, and a failed append leaves the landed change landed. Callers
+ * therefore must not turn a `false` into a reported failure.
+ *
+ * @param ctx - the plugin context.
+ * @param entry - what to record.
+ * @returns whether a record was written.
+ */
+export async function appendGlobalAudit(ctx: unknown, entry: GlobalAuditEntry): Promise<boolean> {
+  const table = auditTable(ctx)
+  if (table === undefined) return false
+  const at = entry.at ?? Date.now()
+  await table.put(`${at}-${entry.requestId}`, {
+    kind: GLOBAL_AUDIT_KIND,
+    tool: entry.tool,
+    pathHash: globalPathHash(globalAddressPath(entry.target) ?? entry.target),
+    outcome: entry.outcome,
+    at,
+  })
+  return true
 }

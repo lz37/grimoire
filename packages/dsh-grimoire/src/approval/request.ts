@@ -14,8 +14,15 @@
  *   parked in the plugin's {@link ApprovalQueue}, one labelled user-source
  *   message reaches the main agent, and the subagent is told
  *   `approval_pending`. The main agent may only list, reject or forward it; on
- *   `allowed-once` the queue re-issues the stored call with the stored grants,
- *   and the requester never replays anything itself.
+ *   `allowed-once` the queue applies the stored landing action, and the
+ *   requester never replays anything itself.
+ *
+ * Two landing actions exist, and the record names which one it authorizes. A
+ * node target is re-issued on the wire with the stored grants. A `res://global`
+ * target is not a node at all: it is one record in dsh's `grimoire.files`
+ * storage domain, so its apply is a version-checked domain write followed by one
+ * audit record. The decision path is otherwise identical — the same reason, the
+ * same preview, the same human, the same `allowed-once`.
  *
  * The seam call is deliberately narrow: its `reason` is a system sentence naming
  * the action and the target (`protected write: /srv/app/config.json`), while
@@ -24,9 +31,10 @@
  * the node resolved, so an audit names the entry that was actually refused.
  *
  * Nothing is asked and nothing is parked before the approval is bound to the
- * state the human will be shown: a `write`/`edit` captures the target's version,
- * a removal carries the digest of the plan the node reported. A change whose
- * commitment cannot be observed fails instead of becoming an approval that
+ * state the human will be shown: a node `write`/`edit` captures the target's
+ * version, a node removal carries the digest of the plan the node reported, and
+ * a global write carries the version of the record the preview showed. A change
+ * whose commitment cannot be observed fails instead of becoming an approval that
  * applies to whatever the file looks like when the human says yes.
  *
  * The human's answer is never consent in itself — it is a message, labelled with
@@ -50,7 +58,21 @@ import {
 import { isSubagent, parentSubject, type GrantSubject } from '#src/grant'
 import type { RemoteNode } from '#src/tools/remote'
 import type { ApprovalQueue } from '#src/approval/queue'
-import { type ApprovalRequestRecord, type ApprovalToolName } from '#src/approval/queue'
+import {
+  type ApprovalRequestRecord,
+  type ApprovalToolName,
+  type Apply,
+  type DomainApply,
+  type NodeFsApply,
+} from '#src/approval/queue'
+import {
+  appendGlobalAudit,
+  globalStorageUnavailable,
+  storageGlobalStore,
+  type GlobalAuditOutcome,
+  type GlobalFile,
+  type GlobalStore,
+} from '#src/storage/global'
 
 /** Default wait for one human answer, matching the frozen prompt budget. */
 export const APPROVAL_PROMPT_MS = 120_000
@@ -411,6 +433,105 @@ export function canonicalTarget(displayPath: string, refusal: unknown): string {
   return textField(refusal, 'path') ?? displayPath
 }
 
+/** The preview of a `res://global` write: the whole change and its version. */
+export interface DomainWritePreview {
+  /** Discriminator the renderer and tests read. */
+  readonly kind: 'domain'
+  /** The operation the approval authorizes. */
+  readonly op: 'write'
+  /** The address the model wrote. */
+  readonly target: string
+  /** Complete body now; `null` when the key does not exist yet. */
+  readonly before: string | null
+  /** Complete body the write would store. */
+  readonly after: string
+  /** Version the write is held to; `null` means the key must be absent. */
+  readonly ifVersion: string | null
+}
+
+/** The preview of a `res://global` removal: every key that would disappear. */
+export interface DomainRemovePreview {
+  /** Discriminator the renderer and tests read. */
+  readonly kind: 'domain'
+  /** The operation the approval authorizes. */
+  readonly op: 'remove'
+  /** The address the model wrote. */
+  readonly target: string
+  /** The exact keys the approval covers, as stored paths. */
+  readonly keys: readonly string[]
+}
+
+/** The preview one global change shows the human. */
+export type DomainPreview = DomainWritePreview | DomainRemovePreview
+
+/**
+ * Build the preview of a global write.
+ *
+ * A global file is short (64 KiB at most) and there is no diff to fold, so the
+ * preview carries both complete bodies; the renderer bounds them. The version is
+ * the commitment: the approval covers the state the human just read.
+ *
+ * @param target - the `res://global` address the model wrote.
+ * @param before - the body now, or null when the key is absent.
+ * @param after - the body the write would store.
+ * @param ifVersion - the version captured for the commitment.
+ * @returns the preview.
+ */
+export function globalWritePreview(
+  target: string,
+  before: string | null,
+  after: string,
+  ifVersion: string | null,
+): DomainWritePreview {
+  return { kind: 'domain', op: 'write', target, before, after, ifVersion }
+}
+
+/**
+ * Build the preview of a global removal.
+ *
+ * The key list is the scope: a skill is deleted as a unit, so the human sees
+ * every record the approval covers rather than a directory name that could mean
+ * anything later.
+ *
+ * @param target - the `res://global` address the model wrote.
+ * @param keys - the exact stored keys the removal covers.
+ * @returns the preview.
+ */
+export function globalRemovePreview(target: string, keys: readonly string[]): DomainRemovePreview {
+  return { kind: 'domain', op: 'remove', target, keys: [...keys] }
+}
+
+/** Whether a stored preview describes a global change. */
+function isDomainPreview(preview: unknown): preview is DomainPreview {
+  return isRecordObject(preview) && preview['kind'] === 'domain'
+}
+
+/** One global write or removal, as the human deciding about it reads it. */
+function renderDomainPreview(preview: DomainPreview): string[] {
+  if (preview.op === 'remove') {
+    const members = preview.keys.slice(0, PREVIEW_MEMBER_MAX).map((key) => `res://global/${key}`)
+    const more = preview.keys.length - members.length
+    return [
+      `Target: ${preview.target}`,
+      `Removes ${preview.keys.length} ${preview.keys.length === 1 ? 'entry' : 'entries'} from the global layer.`,
+      ...members,
+      ...(more > 0 ? [`+${more} more`] : []),
+    ]
+  }
+  const version =
+    preview.ifVersion === null
+      ? 'Creates the file (it does not exist now).'
+      : `Replaces version ${preview.ifVersion}; a change to that version invalidates this approval.`
+  return [
+    `Target: ${preview.target}`,
+    version,
+    'Current body:',
+    preview.before === null ? '(absent)' : bounded(preview.before, PREVIEW_SNIPPET_MAX),
+    'New body:',
+    bounded(preview.after, PREVIEW_SNIPPET_MAX),
+  ]
+}
+
 /** The `write` half of a preview: target, size, digest and the content itself. */
 function renderWritePreview(target: string, preview: unknown, params: unknown): string[] {
   const bytes = countField(preview, 'bytes') ?? countField(params, 'bytes')
@@ -485,6 +606,9 @@ export function renderPreview(
   preview: unknown,
   params: unknown,
 ): string {
+  if (isDomainPreview(preview)) {
+    return bounded(renderDomainPreview(preview).join('\n'), PREVIEW_TEXT_MAX)
+  }
   const lines =
     tool === 'write'
       ? renderWritePreview(target, preview, params)
@@ -548,15 +672,15 @@ export function protectedDenial(
   standing: ExpiryStanding,
 ): SigilError {
   const expired = [
-    `${tool} on ${displayPath} targets protected configuration and the approval prompt expired`,
+    `${tool} on ${displayPath} needs approval and the approval prompt expired`,
     standing === 'still-pending'
       ? 'the request is still pending'
       : 'nothing was applied and no request is queued, so ask again when a human is available',
   ].join('; ')
   const messages: Record<ProtectedDenialReason, string> = {
-    approval_rejected: `${tool} on ${displayPath} targets protected configuration and the human rejected the change`,
-    approval_cancelled: `${tool} on ${displayPath} targets protected configuration and the approval prompt was cancelled`,
-    approval_unavailable: `${tool} on ${displayPath} targets protected configuration and no approval service is available`,
+    approval_rejected: `${tool} on ${displayPath} needs approval and the human rejected the change`,
+    approval_cancelled: `${tool} on ${displayPath} needs approval and the approval prompt was cancelled`,
+    approval_unavailable: `${tool} on ${displayPath} needs approval and no approval service is available`,
     approval_expired: expired,
   }
   return new SigilError('path_denied', messages[reason], {
@@ -666,7 +790,7 @@ export async function askApproval(
 /** One injected request notification, labelled and self-contained. */
 function requestMessage(record: ApprovalRequestRecord): string {
   return [
-    `${PROTECTED_REQUEST_LABEL} request ${record.id}: ${record.tool} on ${record.canonicalPath} targets protected configuration and is waiting for a decision.`,
+    `${PROTECTED_REQUEST_LABEL} request ${record.id}: ${record.tool} on ${record.canonicalPath} needs approval and is waiting for a decision.`,
     `Reason: ${record.reason}`,
     'Use the approvals tool with action "forward" to ask the human, or "reject" to refuse it.',
   ].join(' ')
@@ -782,8 +906,100 @@ async function bindCommitment(input: ProtectedChangeInput, target: string): Prom
   return { ...params, precondition: await statCommitment(input, target) }
 }
 
+/** One fresh request id: 96 random bits, base64url, never parsed. */
+function freshRequestId(): string {
+  return randomBytes(12).toString('base64url')
+}
+
+/** The approval surface, or the frozen refusal for a deployment without one. */
+function requireSurface(
+  surface: ApprovalSurface | undefined,
+  tool: ApprovalToolName,
+  target: string,
+  requestId: string,
+): ApprovalSurface {
+  if (surface !== undefined) return surface
+  throw protectedDenial('approval_unavailable', target, requestId, tool, 'nothing-queued')
+}
+
+/** Everything one routed request needs, whichever landing action it authorizes. */
+interface RouteProtectedInput<Result> {
+  readonly tool: ApprovalToolName
+  readonly surface: ApprovalSurface
+  readonly requestId: string
+  readonly exec: { readonly agent?: GrantSubject }
+  readonly displayPath: string
+  readonly canonicalPath: string
+  readonly preview: unknown
+  /** Already trimmed, non-empty and capped. */
+  readonly reason: string
+  /** The only action an approval of this request authorizes. */
+  readonly apply: Apply
+  /**
+   * Apply the change. Called exactly once, and only after `allowed-once`.
+   * @param requestId - the id the approval carries into the apply.
+   */
+  readonly retry: (requestId: string) => Promise<Result>
+}
+
 /**
- * Route one protected refusal.
+ * Ask one human, or park one request for the agent who can.
+ *
+ * This is the one decision path: a subagent's call is queued with its exact
+ * landing action and the requester is told `approval_pending`; a root agent asks
+ * the seam directly and a single `allowed-once` re-issues the change. Nothing is
+ * applied before that answer, and an outcome that is not an answer parks nothing
+ * extra and applies nothing.
+ *
+ * @param input - the routed request.
+ * @returns whatever the approved apply produced.
+ * @throws SigilError `approval_pending` or `path_denied` with the frozen
+ *   `data.reason` for every closed outcome.
+ */
+async function routeProtected<Result>(input: RouteProtectedInput<Result>): Promise<Result> {
+  const { tool, surface, requestId, canonicalPath } = input
+  const agent = input.exec.agent
+  if (agent !== undefined && isSubagent(agent)) {
+    const mainAgentId = rootAgentId(agent)
+    const { record, created } = surface.queue.enqueue({
+      tool,
+      apply: input.apply,
+      displayPath: input.displayPath,
+      canonicalPath,
+      preview: input.preview,
+      reason: input.reason,
+      requesterAgentId: agent.id,
+      ...(mainAgentId === undefined ? {} : { mainAgentId }),
+    })
+    // One notification per parked request: an identical retry gets the same id
+    // and must not repeat the message the main agent already has.
+    if (created && record.mainAgentId !== undefined) {
+      surface.inject(record.mainAgentId, requestMessage(record))
+    }
+    throw localFailure(
+      APPROVAL_PENDING,
+      `${tool} on ${canonicalPath} needs approval; request ${record.id} is waiting for the main agent to forward or reject it`,
+      { reason: 'approval_pending', requestId: record.id, target: canonicalPath, tool },
+    )
+  }
+  const preview = renderPreview(
+    tool,
+    canonicalPath,
+    input.preview,
+    input.apply.kind === 'node-fs' ? input.apply.params : undefined,
+  )
+  const outcome = await askApproval(
+    surface,
+    agent,
+    seamQuestion(tool, canonicalPath, input.reason, preview),
+  )
+  if (outcome === 'allowed-once') return input.retry(requestId)
+  // The root path parks nothing, so an expiry leaves no request to forward.
+  throw protectedDenial(DENIAL_REASON[outcome], canonicalPath, requestId, tool, 'nothing-queued')
+}
+
+/**
+ * Route one protected refusal on a node.
  *
  * @param input - the refused call and how to re-issue it.
  * @returns the node's answer for an approved change.
@@ -804,47 +1020,215 @@ export async function requestProtectedChange(input: ProtectedChangeInput): Promi
   // listing and the human's question all read.
   const reason = capModelText(written)
   const target = canonicalTarget(displayPath, input.refusal)
-  const surface = deps.approval
-  const requestId = randomBytes(12).toString('base64url')
-  if (surface === undefined) {
-    throw protectedDenial('approval_unavailable', target, requestId, tool, 'nothing-queued')
-  }
+  const requestId = freshRequestId()
+  const surface = requireSurface(deps.approval, tool, target, requestId)
   // The commitment binds what the human decides to what the call may do; it is
   // observed before anything is parked or asked, so an unobservable target is a
   // failure rather than an approval the node would apply to the wrong state.
   const params = await bindCommitment(input, target)
-  const agent = exec.agent
-  if (agent !== undefined && isSubagent(agent)) {
-    const mainAgentId = rootAgentId(agent)
-    const { record, created } = surface.queue.enqueue({
-      tool,
-      node: deps.node.name,
-      nodeId: deps.node.nodeId,
-      method: deps.method,
-      params,
-      grantRoots: deps.grantRoots,
-      grantCapabilities: deps.grantCapabilities,
-      displayPath,
-      canonicalPath: target,
-      preview: input.preview,
-      reason,
-      requesterAgentId: agent.id,
-      ...(mainAgentId === undefined ? {} : { mainAgentId }),
-    })
-    // One notification per parked request: an identical retry gets the same id
-    // and must not repeat the message the main agent already has.
-    if (created && record.mainAgentId !== undefined) {
-      surface.inject(record.mainAgentId, requestMessage(record))
-    }
+  const apply: NodeFsApply = {
+    kind: 'node-fs',
+    node: deps.node.name,
+    nodeId: deps.node.nodeId,
+    method: deps.method,
+    params,
+    grantRoots: deps.grantRoots,
+    grantCapabilities: deps.grantCapabilities,
+  }
+  return routeProtected({
+    tool,
+    surface,
+    requestId,
+    exec,
+    displayPath,
+    canonicalPath: target,
+    preview: input.preview,
+    reason,
+    apply,
+    retry: (id) => input.retry(id, params),
+  })
+}
+
+/** One protected change on the dsh-side global layer, ready to be routed. */
+export interface ProtectedGlobalChangeInput<Result> {
+  /** The tool that was refused. */
+  readonly tool: ApprovalToolName
+  /** The shared approval surface, when this deployment has one. */
+  readonly approval?: ApprovalSurface
+  /** The running call: its agent and, when known, its cancellation. */
+  readonly exec: { readonly agent?: GrantSubject }
+  /** The `res://global` address the model wrote. */
+  readonly displayPath: string
+  /** The exact record write or removal the approval authorizes. */
+  readonly apply: DomainApply
+  /** What the change would do, built by the tool-specific preview helper. */
+  readonly preview: unknown
+  /** The model's justification; blank or absent is refused. */
+  readonly reason: string | undefined
+  /**
+   * Apply the stored change. Called once, and only after `allowed-once`.
+   * @param requestId - the id the approval carries into the audit record.
+   */
+  readonly retry: (requestId: string) => Promise<Result>
+}
+
+/**
+ * Route one protected change on the global layer.
+ *
+ * The global layer is not a node: there is nothing to `fs.stat` and no wire call
+ * to replay. The commitment is the version read when the preview was built, and
+ * the apply is the domain record write the queue stores — one file, one request,
+ * one human answer.
+ *
+ * @param input - the change and how to apply it.
+ * @returns whatever the approved apply produced.
+ * @throws SigilError `reason_required`, `approval_pending`, or `path_denied`
+ *   with the frozen `data.reason` for every closed outcome.
+ */
+export async function requestProtectedGlobalChange<Result>(
+  input: ProtectedGlobalChangeInput<Result>,
+): Promise<Result> {
+  const { tool, displayPath } = input
+  const written = typeof input.reason === 'string' ? input.reason.trim() : ''
+  if (written.length === 0) {
     throw localFailure(
-      APPROVAL_PENDING,
-      `${tool} on ${target} targets protected configuration; request ${record.id} is waiting for the main agent to forward or reject it`,
-      { reason: 'approval_pending', requestId: record.id, target, tool },
+      REASON_REQUIRED,
+      `${tool} on ${displayPath} changes the global layer; provide a reason describing why this change is needed`,
+      { reason: 'reason_required', protected: displayPath, tool },
     )
   }
-  const preview = renderPreview(tool, target, input.preview, params)
-  const outcome = await askApproval(surface, agent, seamQuestion(tool, target, reason, preview))
-  if (outcome === 'allowed-once') return input.retry(requestId, params)
-  // The root path parks nothing, so an expiry leaves no request to forward.
-  throw protectedDenial(DENIAL_REASON[outcome], target, requestId, tool, 'nothing-queued')
+  const reason = capModelText(written)
+  const requestId = freshRequestId()
+  const surface = requireSurface(input.approval, tool, displayPath, requestId)
+  return routeProtected({
+    tool,
+    surface,
+    requestId,
+    exec: input.exec,
+    displayPath,
+    canonicalPath: displayPath,
+    preview: input.preview,
+    reason,
+    apply: input.apply,
+    retry: input.retry,
+  })
+}
+
+/** What one approved global apply did, in the vocabulary the tools report. */
+export interface DomainApplyOutcome {
+  /** The stored file, for a write. */
+  readonly file?: GlobalFile
+  /** Keys that were removed, for a removal. */
+  readonly removed: readonly string[]
+  /** Keys that stayed, with the reason each one stayed. */
+  readonly failed: readonly { readonly key: string; readonly reason: string }[]
+}
+
+/** The request an apply belongs to, for the audit record it produces. */
+export interface DomainApplyContext {
+  /** The approved request id. */
+  readonly requestId: string
+  /** Tool that performed the apply. */
+  readonly tool: ApprovalToolName
+  /** The `res://global` address the human approved. */
+  readonly target: string
+}
+
+/** One write, through the store that owns the optimistic check. */
+async function applyDomainWrite(
+  store: Pick<GlobalStore, 'write'>,
+  apply: DomainApply,
+  target: string,
+): Promise<DomainApplyOutcome> {
+  const key = apply.keys[0]
+  if (key === undefined || apply.keys.length !== 1) {
+    throw localFailure('bad_frame', `${target} names no single key to write`, {
+      reason: 'bad_frame',
+      target,
+    })
+  }
+  if (apply.value === undefined) {
+    throw localFailure('bad_frame', `${target} carries no body to write`, {
+      reason: 'bad_frame',
+      target,
+    })
+  }
+  const file = await store.write(key, apply.value, apply.ifVersion)
+  return { file, removed: [], failed: [] }
+}
+
+/** One removal, per key, so a later key still runs after an earlier one failed. */
+async function applyDomainRemove(
+  store: Pick<GlobalStore, 'remove'>,
+  apply: DomainApply,
+): Promise<DomainApplyOutcome> {
+  const removed: string[] = []
+  const failed: { key: string; reason: string }[] = []
+  for (const key of apply.keys) {
+    try {
+      if (await store.remove(key)) removed.push(key)
+    } catch (error) {
+      failed.push({ key, reason: error instanceof Error ? error.message : String(error) })
+    }
+  }
+  return { removed, failed }
+}
+
+/**
+ * Append the one audit record an approved global apply produces.
+ *
+ * Best-effort on purpose: the apply has already been decided and may already
+ * have landed, so a deployment without the audit domain — or a failing append —
+ * must not turn a landed change into a reported failure.
+ */
+async function auditGlobalApply(
+  ctx: unknown,
+  context: DomainApplyContext,
+  outcome: GlobalAuditOutcome,
+): Promise<void> {
+  try {
+    await appendGlobalAudit(ctx, {
+      requestId: context.requestId,
+      tool: context.tool,
+      target: context.target,
+      outcome,
+    })
+  } catch {
+    // The record is a trail, not the change; losing it never un-applies anything.
+  }
+}
+
+/**
+ * Apply one approved global change, and audit it.
+ *
+ * A removal reports per key and keeps going: the approval covered the whole
+ * bounded list, and a key that fails says so instead of hiding the keys that
+ * went. A write that lost its version is `precondition_failed` +
+ * `data.reason: stale_version`, which is the re-request signal — never a force.
+ *
+ * @param ctx - the plugin context the domains are resolved from.
+ * @param apply - the landing action the human approved.
+ * @param context - the request this apply belongs to.
+ * @returns what the apply did.
+ * @throws SigilError when the store is unavailable or the write was refused.
+ */
+export async function applyDomainRecord(
+  ctx: unknown,
+  apply: DomainApply,
+  context: DomainApplyContext,
+): Promise<DomainApplyOutcome> {
+  const store = storageGlobalStore(ctx)
+  if (store === undefined) throw globalStorageUnavailable(context.target)
+  let outcome: DomainApplyOutcome
+  try {
+    outcome =
+      apply.op === 'write'
+        ? await applyDomainWrite(store, apply, context.target)
+        : await applyDomainRemove(store, apply)
+  } catch (error) {
+    await auditGlobalApply(ctx, context, 'failed')
+    throw error
+  }
+  await auditGlobalApply(ctx, context, outcome.failed.length === 0 ? 'applied' : 'failed')
+  return outcome
 }
