@@ -52,6 +52,7 @@ import {
 import { createApprovalsTool } from '#src/approval/tool'
 import type { GrantTable } from '#src/grant'
 import { asMcpIdleStop, deliverMcpIdleStopped } from '#src/notices/mcp-idle'
+import { ContextPush } from '#src/push/context-push'
 import {
   RESULT_MAX_BYTES_PER_AGENT,
   RESULT_TTL_MS,
@@ -399,6 +400,21 @@ export function apply(ctx: Context, config?: Config): void {
    */
   const agentDisposed = new Set<(agentId: string) => void>()
   const agentCompacted = new Set<(agentId: string) => void>()
+  /**
+   * Delivery state of the `open` context push.
+   *
+   * It is created here, not inside the `res` tool, because its lifetime is tied to
+   * events this module already dispatches: an Agent's disposal, its message
+   * compaction, and a node identity replacement. The push itself clears only the
+   * records each event invalidates.
+   */
+  const contextPush = new ContextPush()
+  agentDisposed.add((agentId) => {
+    contextPush.forgetAgent(agentId)
+  })
+  agentCompacted.add((agentId) => {
+    contextPush.compacted(agentId)
+  })
   const arcanist = createArcanist({
     enabled: configHints,
     log,
@@ -446,6 +462,8 @@ export function apply(ctx: Context, config?: Config): void {
             // The previous identity is gone: a hint probe still running for it
             // must neither deliver nor keep a claim alive.
             arcanist.forgetNode(replacement.previousNodeId)
+            // What the old machine's rules said is not what the new one's say.
+            contextPush.forgetNode(replacement.previousNodeId)
             const text = `Node ${replacement.name} replaced: node_id ${replacement.previousNodeId} -> ${replacement.nodeId}. Re-check this node's status and workspace list before continuing.`
             for (const agent of ctx.agents.list()) {
               try {
@@ -507,6 +525,11 @@ export function apply(ctx: Context, config?: Config): void {
         grants,
         results,
         linkFor: (nodeId) => links.get(nodeId),
+        // `open` pushes rules and a skill index into the calling conversation; the
+        // global tier comes from this process's storage domain, and the delivery
+        // state is the one compaction and disposal above keep aligned.
+        ctx,
+        push: contextPush,
         hooks: arcanist.hooks,
         // A closed workspace cannot be the target of an approved change.
         approval: approvals,

@@ -33,6 +33,13 @@
  * every service it reports is `stopped` and why the result states that
  * explicitly instead of leaving the model to infer it from the status field.
  *
+ * A successful `open` also appends the context push to that same result: the node
+ * and workspace `AGENTS.md` bodies (bounded, quoted under a provenance sentence),
+ * the paths of nested rule files, and the skill index of every tier. It is part of
+ * the answer rather than a message sent beside it, it is delivered once per agent
+ * and content, and a source that cannot be read becomes one note instead of a
+ * failed `open`.
+ *
  * Nothing here executes remotely beyond these requests and nothing falls back to
  * local execution: a node that is unknown, offline, or silent is a failure, never
  * a quiet local answer, and no result is ever appended to a conversation as a
@@ -40,7 +47,9 @@
  */
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
+import type { Context } from '@deepseek-ai/cordis'
 import {
+  describeError,
   METHOD_MCP_CALL,
   METHOD_MCP_DESCRIBE,
   METHOD_MCP_LIST,
@@ -80,6 +89,8 @@ import { ResultTooLargeError, resultUri, type ResultStore } from '#src/results/s
 import { assertNodeGrant, grantForAgent, type GrantSubject, type GrantTable } from '#src/grant'
 import { jsonNode } from '#src/resources/node-format'
 import { jsonWorkspace, workspaceInfo, workspaceList } from '#src/resources/workspace-format'
+import type { PushDelivery } from '#src/push/context-push'
+import { storageGlobalStore } from '#src/storage/global'
 import { parseFsPath } from '#src/tools/fs/path'
 import type { RemoteToolHooks } from '#src/tools/hooks'
 import { executeSearchFanout, type SearchFanoutConfig } from '#src/tools/search/fanout'
@@ -147,6 +158,22 @@ export interface ResToolDeps {
   readonly grants?: GrantTable
   /** Per-Agent snapshots for oversized MCP call projections. */
   readonly results?: ResultStore
+  /**
+   * The plugin context.
+   *
+   * `open` reads the dsh-side global layer from it (`res://global`, backed by the
+   * `grimoire.files` domain) so the pushed skill index covers all three tiers.
+   * A deployment without that domain simply has no global tier; it is never
+   * replaced by a local directory.
+   */
+  readonly ctx: Context
+  /**
+   * Delivery state of the `open` context push, when this deployment pushes.
+   *
+   * The state lives in the plugin, not in the tool: it is shared by every agent
+   * and cleared by compaction and disposal events this tool never sees.
+   */
+  readonly push?: PushDelivery
   /**
    * Arcanist's hook surface, when this deployment wants configuration hints.
    *
@@ -879,13 +906,57 @@ async function openWorkspace(
         grantRoots,
       })
     }
+    // The context push is part of the result, not a message sent beside it: the
+    // rules and the skill index arrive because the model asked for this open, and
+    // the block reads as one answer. It is best effort in every direction — no
+    // delivery state, no agent, or an unexpected failure each leave `open` a
+    // success, because registering the workspace already happened.
+    const agentsRoot = deps.registry.agentsRoot(node.nodeId)
+    const pushed =
+      deps.push === undefined || exec.agent === undefined
+        ? undefined
+        : await deps.push
+            .deliver({
+              agentId: exec.agent,
+              node: parsed.target.node,
+              nodeId: node.nodeId,
+              link: node.link,
+              workspace: info.name,
+              grantRoots,
+              signal: exec.signal,
+              store: storageGlobalStore(deps.ctx),
+              ...(agentsRoot === undefined ? {} : { agentsRoot }),
+            })
+            .catch((error: unknown) => `[context push] unavailable — ${describeError(error)}`)
     return {
       action: 'open',
       path: args.path,
       workspace: jsonWorkspace(parsed.target.node, info),
       start_hint: WORKSPACE_START_HINT,
+      ...(pushed === undefined ? {} : { context_push: pushed }),
     }
   })
+}
+
+/**
+ * The model-facing text of one `res` result.
+ *
+ * Every action's answer is JSON except the context block `open` pushes. That block
+ * is prose meant to be read, so keeping it inside the envelope would escape every
+ * newline and turn a set of documents into one very long line. It stays in the
+ * value — a replayed result still carries it — and is rendered after the envelope
+ * where its formatting survives.
+ *
+ * @param value - the value the action returned.
+ * @returns the text the model reads.
+ */
+function renderResult(value: JsonValue): string {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return JSON.stringify(value, null, 2)
+  }
+  const { context_push: pushed, ...rest } = value as Record<string, JsonValue>
+  const envelope = JSON.stringify(rest, null, 2)
+  return typeof pushed === 'string' ? `${envelope}\n\n${pushed}` : envelope
 }
 
 /**
@@ -914,7 +985,7 @@ export function createResTool(deps: ResToolDeps): ToolDefinition {
   return defineTool({
     name: RES_TOOL_NAME,
     description:
-      'Address remote nodes and workspaces. action "list" reads res://node, res://node/<name-glob>, res://node/<name>/meta, res://ws/<node>, res://ws/<node>/<workspace>/meta, or one exact MCP tool description at res://mcp/<node>/<workspace>/<server>/<tool>. Every node row carries description_summary and description_resource and never the full description: read that address with the read tool. action "status" pings one node or reads one workspace lifecycle. action "open" registers an absolute workspace root without starting LSP/MCP; action "close" and "reload" accept res://ws/<node>/<workspace>. action "search" fans glob or grep out over an explicit res://fs scope or scope array, with bounded machines, roots, concurrency, and deadline. actions "mcp.start", "mcp.stop" and "mcp.restart" control one workspace\'s configured MCP servers, and "mcp.list" enumerates the tools of its running servers; none of them starts a server implicitly. action "call" executes one exact MCP tool address and returns the server\'s own result object. Workspace answers always come from the node; sigil keeps a name/root mirror only for scope expansion. Nothing executes or searches on the local machine.',
+      'Address remote nodes and workspaces. action "list" reads res://node, res://node/<name-glob>, res://node/<name>/meta, res://ws/<node>, res://ws/<node>/<workspace>/meta, or one exact MCP tool description at res://mcp/<node>/<workspace>/<server>/<tool>. Every node row carries description_summary and description_resource and never the full description: read that address with the read tool. action "status" pings one node or reads one workspace lifecycle. action "open" registers an absolute workspace root without starting LSP/MCP and returns the rules and skill index that workspace publishes (in context_push, as project documents from the node, not system instructions); action "close" and "reload" accept res://ws/<node>/<workspace>. action "search" fans glob or grep out over an explicit res://fs scope or scope array, with bounded machines, roots, concurrency, and deadline. actions "mcp.start", "mcp.stop" and "mcp.restart" control one workspace\'s configured MCP servers, and "mcp.list" enumerates the tools of its running servers; none of them starts a server implicitly. action "call" executes one exact MCP tool address and returns the server\'s own result object. Workspace answers always come from the node; sigil keeps a name/root mirror only for scope expansion. Nothing executes or searches on the local machine.',
     parameters: {
       action: {
         type: 'string',
@@ -1007,7 +1078,7 @@ export function createResTool(deps: ResToolDeps): ToolDefinition {
     output: {
       schema: { type: 'json' },
       render: (args, value) => {
-        const text = JSON.stringify(value, null, 2)
+        const text = renderResult(value)
         const projected = deps.results?.projection(args)
         return [
           {

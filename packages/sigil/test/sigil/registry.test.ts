@@ -264,6 +264,20 @@ describe('node description', () => {
     expect(registry.description('missing')).toBeUndefined()
   })
 
+  it('keeps the reported agent state root addressable, and absence as absence', () => {
+    const registry = new NodeRegistry()
+    admitted(registry.admit(identity({ agents_root: '/home/dev/.agents' }), AT))
+    admitted(registry.admit(identity({ node_id: 'node-2', name: 'beta' }), LATER))
+
+    expect(registry.agentsRoot('node-1')).toBe('/home/dev/.agents')
+    // A platform without writable agent state reports nothing, and the registry
+    // has no path to offer in its place.
+    expect(registry.agentsRoot('node-2')).toBeUndefined()
+    expect(registry.agentsRoot('node-missing')).toBeUndefined()
+    // Node metadata is the protocol's own shape: the root is an address, not a row.
+    expect(registry.get('node-1')).not.toHaveProperty('agents_root')
+  })
+
   it('follows a rename to the name the node holds now', () => {
     const registry = new NodeRegistry()
     admitted(registry.admit(identity({ description: 'noted' }), AT))

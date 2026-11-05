@@ -80,6 +80,21 @@ function missing(request: Request): WeavedToSigil {
   }
 }
 
+/**
+ * Whether one request is the `res open` context push reading its own sources.
+ *
+ * The push asks for an `AGENTS.md` body and globs for nested rules and for the
+ * skills directory; a hint probe never does any of those.
+ */
+function isContextPush(request: Request): boolean {
+  if (request.method === 'fs.read') return pathOf(request).endsWith('AGENTS.md')
+  if (request.method !== 'search.glob') return false
+  const params = request.params
+  if (typeof params !== 'object' || params === null) return false
+  if (!('pattern' in params)) return false
+  return params.pattern === '**/AGENTS.md' || params.pattern === '*/SKILL.md'
+}
+
 /** The `path` parameter of one request the fake node answers by path. */
 function pathOf(request: Request): string {
   const params = request.params
@@ -130,6 +145,14 @@ function serveNode(
     url: host.url,
     keys,
     answer: (request) => {
+      // `res open` pushes the workspace context before it answers, whatever
+      // `lsp.configHints` says. Those reads are not hint probes — a probe always
+      // starts with `workspace.status` — so they are answered as absent here and
+      // never reach a test's own reply.
+      if (isContextPush(request)) {
+        holder.node?.send(missing(request))
+        return
+      }
       const frame = reply(request)
       if (frame !== undefined) holder.node?.send(frame)
     },
@@ -678,7 +701,10 @@ describe('LSP configuration hints', () => {
 
     await res.execute(openArgs(), execFor(agent))
     await sleep(150)
-    expect(node.requests.map((request) => request.method)).toEqual(['workspace.open'])
+    // `open` always pushes the workspace context, so its own reads are expected;
+    // what must not appear is a hint probe, which always starts with a status read.
+    expect(node.requests.map((request) => request.method)).not.toContain('workspace.status')
+    expect(node.requests.map((request) => request.method)).not.toContain('fs.stat')
     expect(agent.injected).toHaveLength(0)
   })
 })

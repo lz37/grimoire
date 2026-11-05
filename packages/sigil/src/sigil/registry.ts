@@ -27,10 +27,19 @@ import { MAX_DESCRIPTION_SUMMARY_BYTES } from '#sigil/protocol.gen'
 import type { Hello, NodeMeta } from '#sigil/protocol.gen'
 import { formatNodeDescriptionPath, nodeNameMatcher } from '#sigil/resources/res-path'
 
-/** The subset of a `hello` frame that becomes registry metadata. */
+/**
+ * The subset of a `hello` frame that becomes registry metadata.
+ *
+ * `agents_root` rides along because it is the only fact that addresses the
+ * node's own agent tier — `res://fs/<node>/abs/<agents_root>/...`. It is
+ * optional on the wire: a platform without a writable agent state simply has no
+ * node tier, and the registry must be able to say so rather than invent a path.
+ * It is deliberately not part of {@link snapshot}: node metadata is the frozen
+ * protocol shape, and a node's state root is an address, not a listing field.
+ */
 export type NodeIdentity = Pick<
   Hello,
-  'node_id' | 'name' | 'os' | 'arch' | 'capabilities' | 'shells' | 'description'
+  'node_id' | 'name' | 'os' | 'arch' | 'capabilities' | 'shells' | 'description' | 'agents_root'
 >
 
 /**
@@ -260,6 +269,22 @@ export class NodeRegistry {
    */
   description(name: string): string | undefined {
     return this.#byName.get(name)?.identity.description
+  }
+
+  /**
+   * The absolute agent-state root one node reported, if it reported one.
+   *
+   * This is the only thing that addresses the node tier
+   * (`res://fs/<node>/abs/<agents_root>/AGENTS.md` and its `skills/` index), so
+   * an absent value means that tier does not exist on that platform — not that
+   * the root is somewhere this side could guess. It is read from the admitted
+   * identity, so an offline record still answers with what it last published.
+   *
+   * @param nodeId - node identity the fact belongs to.
+   * @returns the target-native absolute path, or undefined when the node has none.
+   */
+  agentsRoot(nodeId: string): string | undefined {
+    return this.#byId.get(nodeId)?.identity.agents_root
   }
 
   /**

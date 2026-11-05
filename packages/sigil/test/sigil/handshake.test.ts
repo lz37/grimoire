@@ -84,6 +84,23 @@ describe('handshake evaluation', () => {
     expect(verdict.identity.description).toBe(text)
   })
 
+  it('carries the reported agent state root, and leaves it absent when there is none', () => {
+    const raw = keypair()
+    const trusted = parseTrustedKeys([{ name: 'workstation', key: formatPublicKey(raw) }])
+    const withRoot = evaluateHello(
+      hello({ pubkey: formatPublicKey(raw), agents_root: '/home/dev/.agents' }),
+      trusted,
+    )
+    if (!withRoot.ok) throw new Error(withRoot.detail)
+    expect(withRoot.identity.agents_root).toBe('/home/dev/.agents')
+
+    // Absence is a fact, not an empty string: the node tier does not exist here,
+    // and the identity must not pretend it does.
+    const without = evaluateHello(hello({ pubkey: formatPublicKey(raw) }), trusted)
+    if (!without.ok) throw new Error(without.detail)
+    expect('agents_root' in without.identity).toBe(false)
+  })
+
   it('a peer cannot take over another alias by self-reporting it', () => {
     const owner = keypair()
     const other = keypair()
