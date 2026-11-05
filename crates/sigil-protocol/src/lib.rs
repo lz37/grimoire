@@ -39,7 +39,10 @@ pub mod rpc;
 pub mod version;
 
 pub use auth::{auth_payload, auth_payload_current};
-pub use error::{ErrorCode, ProtocolError, REASON_ALREADY_EXISTS, REASON_STALE_VERSION};
+pub use error::{
+    ErrorCode, ProtocolError, REASON_ALREADY_EXISTS, REASON_NOT_OBSERVED, REASON_STALE_VERSION,
+    REASON_WATCH_EXPIRED,
+};
 pub use export::{DEFAULT_EXPORT_PATH, protocol_ts};
 pub use frame::{
     Auth, Cancel, Challenge, Event, FRAME_TYPE_AUTH, FRAME_TYPE_CANCEL, FRAME_TYPE_CHALLENGE,

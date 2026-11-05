@@ -564,6 +564,10 @@ export function apply(ctx: Context, config?: Config): void {
     return async () => {
       await installer.dispose()
       results.dispose()
+      // The version map describes reads made by this plugin instance; a reload
+      // starts with nothing observed, so a stale version can never authorize a
+      // write the new instance did not see.
+      runtime.observations.clear()
     }
   })
 }

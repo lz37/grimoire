@@ -1,7 +1,13 @@
 import { CoreError, type Json } from '#arcanist/domain/errors'
 import type { Scope } from '#arcanist/domain/scope'
 import type { Window } from '#arcanist/domain/window'
-import type { ImagePort, RpcPort } from '#arcanist/ports/types'
+import {
+  MemoryObservationStore,
+  type ImagePort,
+  type ObservationStore,
+  type Precondition,
+  type RpcPort,
+} from '#arcanist/ports/types'
 import { imageOutcome } from '#arcanist/render/image'
 import { textOutcome } from '#arcanist/render/text'
 import type { EditOp, FsSource, GrepOpts } from '#arcanist/sources/types'
@@ -68,6 +74,20 @@ function renderEntries(result: ListResult): string {
 }
 
 /**
+ * The guard one mutation sends: the version this process last read, or `observed`.
+ *
+ * The plugin never stats a target and never decides whether a read is still
+ * valid; the node owns read-before-write, including its own window. So an
+ * unknown target is not a refusal here — it is `observed`, which tells the node
+ * to apply that rule itself and to answer `precondition_failed` (or its own
+ * `fs_*` code) when it does not hold.
+ */
+function preconditionFor(observations: ObservationStore, scope: Scope, path: string): Precondition {
+  const version = observations.get(scope, path)
+  return version === undefined ? { kind: 'observed' } : { kind: 'version', version }
+}
+
+/**
  * Files on a node, over the field-based RPC.
  *
  * `mode: "img"` is the one read that is not a text window: it goes to the
@@ -78,8 +98,14 @@ function renderEntries(result: ListResult): string {
  *
  * @param rpc - the node request face.
  * @param image - the image port, when this deployment can store images.
+ * @param observations - the versions this process has read; a mutation names one,
+ *   or sends `observed` when it has none, and the node decides.
  */
-export function fsSource(rpc: RpcPort, image?: ImagePort): FsSource {
+export function fsSource(
+  rpc: RpcPort,
+  image?: ImagePort,
+  observations: ObservationStore = new MemoryObservationStore(),
+): FsSource {
   return {
     async read(scope, path, window: Window): Promise<ToolOutcome> {
       if (window.mode === 'img') {
@@ -89,7 +115,11 @@ export function fsSource(rpc: RpcPort, image?: ImagePort): FsSource {
             'this deployment cannot read images: no image port is mounted',
           )
         }
-        return imageOutcome(await image.read(scope, path))
+        const stored = await image.read(scope, path)
+        if (stored.version !== undefined) {
+          observations.record(scope, path, stored.version)
+        }
+        return imageOutcome(stored)
       }
 
       const stat = await rpc.request<StatResult>(scope.node, 'fs.stat', scopeParams(scope, path))
@@ -103,6 +133,7 @@ export function fsSource(rpc: RpcPort, image?: ImagePort): FsSource {
         offset: window.offset,
         limit: window.limit,
       })
+      observations.record(scope, path, result.version)
       return textOutcome(result as unknown as Json, renderLines(result))
     },
 
@@ -110,7 +141,11 @@ export function fsSource(rpc: RpcPort, image?: ImagePort): FsSource {
       const result = await rpc.request<WriteResult>(scope.node, 'fs.write', {
         ...scopeParams(scope, path),
         content,
+        precondition: preconditionFor(observations, scope, path),
       })
+      // The answer's version is what the next mutation must name, so the map
+      // follows every successful write without a second read.
+      observations.record(scope, path, result.version)
       return textOutcome(result as unknown as Json, `wrote ${result.path}`)
     },
 
@@ -123,8 +158,10 @@ export function fsSource(rpc: RpcPort, image?: ImagePort): FsSource {
           old_string: op.oldString,
           new_string: op.newString,
           replace_all: op.replaceAll,
+          precondition: preconditionFor(observations, scope, path),
         },
       )
+      observations.record(scope, path, result.version)
       return textOutcome(
         result as unknown as Json,
         `edited ${result.path} (${result.replacements} replacements)`,

@@ -846,6 +846,7 @@ async fn answer(task: StreamTask, registry: &Registry, services: &LspRuntime) ->
         request,
         out: _out,
         stop,
+        ..
     } = task;
     let params: LspDiagnosticsParams = match decode(&request) {
         Ok(params) => params,
@@ -950,6 +951,7 @@ async fn navigation(
         request,
         out: _out,
         stop,
+        ..
     } = task;
     let params: LspPositionParams = match decode(&request) {
         Ok(params) => params,
@@ -2425,6 +2427,7 @@ mod tests {
             },
             out,
             stop,
+            watch: crate::observe::Watch::new(),
         }
     }
 
@@ -2478,6 +2481,7 @@ mod tests {
             },
             out,
             stop: crate::exec::StopSignal::new(),
+            watch: crate::observe::Watch::new(),
         }
     }
 

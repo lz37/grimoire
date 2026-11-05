@@ -20,6 +20,8 @@ export interface StoredImage {
   readonly path: string
   /** What the deployment's store saved, with no bytes attached. */
   readonly image: ImageAttachment
+  /** The node's observation token, when the stream carried one. */
+  readonly version?: string
 }
 
 /** What one image read may carry beyond its scope and path. */
@@ -113,4 +115,55 @@ export interface Clock {
 /** Tool timing. */
 export interface Metrics {
   observe(tool: string, milliseconds: number, agentId: string): void
+}
+
+/**
+ * The write/edit guard sent to the node.
+ *
+ * `version` names the exact revision the caller read. `observed` says "this
+ * caller has no version to name" and asks the node to apply its own
+ * read-before-write rule — the node owns whether, and for how long, a read
+ * authorizes a write. `absent` names a target that must not exist yet.
+ */
+export type Precondition =
+  | { readonly kind: 'version'; readonly version: string }
+  | { readonly kind: 'absent' }
+  | { readonly kind: 'observed' }
+
+/**
+ * Read-before-write state: the version each target was last read at.
+ *
+ * There is no clock and no window here. The node decides whether a remembered
+ * version still authorizes a mutation, so the plugin's only job is to remember
+ * what it saw and to hand it back unchanged; a target this process never read
+ * has no entry, and the caller then sends `{kind: 'observed'}` instead.
+ */
+export interface ObservationStore {
+  /** The version this scope last read at `path`, or undefined when it never did. */
+  get(scope: Scope, path: string): string | undefined
+  /** Remember the version one read produced. */
+  record(scope: Scope, path: string, version: string): void
+  /** Forget everything; the adapter calls this on plugin unload. */
+  clear(): void
+}
+
+function observationKey(scope: Scope, path: string): string {
+  return `${scope.node}\0${scope.workspace ?? ''}\0${path}`
+}
+
+/** In-memory versions, keyed by node, workspace, and path. */
+export class MemoryObservationStore implements ObservationStore {
+  readonly #versions = new Map<string, string>()
+
+  get(scope: Scope, path: string): string | undefined {
+    return this.#versions.get(observationKey(scope, path))
+  }
+
+  record(scope: Scope, path: string, version: string): void {
+    this.#versions.set(observationKey(scope, path), version)
+  }
+
+  clear(): void {
+    this.#versions.clear()
+  }
 }

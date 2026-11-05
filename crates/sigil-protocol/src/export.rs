@@ -13,7 +13,10 @@
 
 use ts_rs::{Config, TS};
 
-use crate::error::{ErrorCode, ProtocolError, REASON_ALREADY_EXISTS, REASON_STALE_VERSION};
+use crate::error::{
+    ErrorCode, ProtocolError, REASON_ALREADY_EXISTS, REASON_NOT_OBSERVED, REASON_STALE_VERSION,
+    REASON_WATCH_EXPIRED,
+};
 use crate::frame::{
     Auth, Cancel, Challenge, Event, FRAME_TYPE_AUTH, FRAME_TYPE_CANCEL, FRAME_TYPE_CHALLENGE,
     FRAME_TYPE_EVENT, FRAME_TYPE_HELLO, FRAME_TYPE_NOTIFY, FRAME_TYPE_REQUEST, FRAME_TYPE_RESPONSE,
@@ -212,6 +215,8 @@ const CONSTANTS: &[Constant] = &[
     text("REASON_METHOD_UNKNOWN", REASON_METHOD_UNKNOWN),
     text("REASON_ALREADY_EXISTS", REASON_ALREADY_EXISTS),
     text("REASON_STALE_VERSION", REASON_STALE_VERSION),
+    text("REASON_NOT_OBSERVED", REASON_NOT_OBSERVED),
+    text("REASON_WATCH_EXPIRED", REASON_WATCH_EXPIRED),
     text("DETAIL_NOT_A_REGULAR_FILE", DETAIL_NOT_A_REGULAR_FILE),
     text("DETAIL_EMPTY", DETAIL_EMPTY),
     text(
@@ -451,12 +456,18 @@ fn tagged_variants<T: TS>(cfg: &Config, prefix: &str, tag: &str) -> Vec<TaggedVa
 }
 
 /// Variant docs `ts-rs` does not surface. `ts-rs` keeps only container and field
-/// docs, so these two lines (the doc comments on `rpc::Precondition`'s variants)
-/// live here, like the constant docs; the bodies beside them are derived.
+/// docs, so these lines (the doc comments on `rpc::Precondition`'s variants) live
+/// here, like the constant docs; the bodies beside them are derived. The `observed`
+/// line is the short form: the field-level contract is in the Rust doc, and the
+/// union's own comment below carries the rest.
 fn precondition_variant_doc(discriminator: &str) -> Option<&'static str> {
     match discriminator {
         "absent" => Some("The path must not exist yet."),
         "version" => Some("The path must still be at exactly this version."),
+        "observed" => Some(
+            "The path must still be at the version this connection last read it at; a path that \
+             does not exist yet is created.",
+        ),
         _ => None,
     }
 }
@@ -1621,6 +1632,7 @@ mod tests {
         "ImageMediaType",
         "PreconditionAbsent",
         "PreconditionVersion",
+        "PreconditionObserved",
         "Precondition",
         "Response",
         "SigilToWeaved",
@@ -2092,6 +2104,11 @@ mod tests {
                 vec!["kind"],
             ),
             (
+                "PreconditionObserved",
+                to_json(Precondition::Observed),
+                vec!["kind"],
+            ),
+            (
                 "PreconditionVersion",
                 to_json(Precondition::Version {
                     version: "v1".to_string(),
@@ -2133,7 +2150,7 @@ mod tests {
         }
         assert_eq!(
             declaration(&module, "Precondition"),
-            "type Precondition = PreconditionAbsent | PreconditionVersion"
+            "type Precondition = PreconditionAbsent | PreconditionVersion | PreconditionObserved"
         );
         // The declared shapes are what serde accepts, tag included.
         for value in [

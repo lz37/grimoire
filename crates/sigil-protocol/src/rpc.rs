@@ -515,6 +515,18 @@ pub enum Precondition {
     Absent,
     /// The path must still be at exactly this version.
     Version { version: String },
+    /// The path must still be at the version this connection last read it at.
+    ///
+    /// The node keeps what each `fs.read` and `fs.image` returned for a bounded
+    /// window (ten minutes), keyed by canonical path and scoped to the connection.
+    /// `Observed` says "compare against that": the read is the caller's own, so a
+    /// write cannot be authorised by a version the caller obtained elsewhere. A
+    /// connection that never read an **existing** file answers
+    /// `precondition_failed` with `data.reason: "not_observed"`, and one whose last
+    /// read is older than the window answers `"watch_expired"`; both mean "read it
+    /// again". A path that does not exist yet needs no observation: `Observed` then
+    /// creates the file, and fails as `already_exists` if something appears first.
+    Observed,
 }
 
 /// `fs.write` parameters. The whole file is replaced.

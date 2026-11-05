@@ -21,6 +21,11 @@
 //!
 //! A target whose bytes are not UTF-8 text has no representable `before`, so
 //! overwriting it blindly is refused instead of reporting a lossy diff.
+//!
+//! A precondition is not only the caller's claim about the file: `Observed` means
+//! "compare against what this connection read", and an explicit `Version` is also
+//! required to be one this connection read inside the node's window. See
+//! [`crate::observe`] for why that state lives on the connection and not in the file.
 
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{ErrorKind, Write as _};
@@ -32,6 +37,8 @@ use sigil_protocol::{
     ErrorCode, FsEditParams, FsEditResult, FsWriteParams, FsWriteResult, Precondition,
     ProtocolError, REASON_ALREADY_EXISTS, REASON_STALE_VERSION, WriteOperation,
 };
+
+use crate::observe::{Observation, Watch, not_observed, watch_expired};
 
 use super::path;
 use super::{invalid_param, not_a_file, not_utf8};
@@ -68,20 +75,23 @@ pub(crate) fn exclusive() -> Exclusive {
 /// `fs.write` with the slot taken here, for a caller with no second effect to
 /// order against it.
 #[cfg(test)]
-pub fn write(params: &FsWriteParams) -> Result<FsWriteResult, ProtocolError> {
+pub fn write(params: &FsWriteParams, watch: &Watch) -> Result<FsWriteResult, ProtocolError> {
     let ordered = exclusive();
-    write_ordered(params, &ordered)
+    write_ordered(params, watch, &ordered)
 }
 
 /// `fs.write` for a caller that already holds the mutation slot.
 pub(crate) fn write_ordered(
     params: &FsWriteParams,
+    watch: &Watch,
     _ordered: &Exclusive,
 ) -> Result<FsWriteResult, ProtocolError> {
     let requested = path::validate(&params.path)?;
-    let guard = Guard::of(params.precondition.as_ref());
     let target = resolve(&requested, MAX_SYMLINK_DEPTH)?;
+    let bound = binding(params.precondition.as_ref(), watch, &target, true)?;
+    let guard = Guard::of(bound.precondition.as_ref());
     guard.observe(&target)?;
+    bound.confirm(watch, &target.path)?;
     let display = path::display(&target.path);
 
     let before = match &target.existing {
@@ -96,6 +106,10 @@ pub(crate) fn write_ordered(
 
     let after = params.content.clone();
     let version = replace(&target, after.as_bytes(), &guard)?;
+    // What this write produced is now what this connection knows about the file, so
+    // a following write needs no re-read: the entry names bytes this connection put
+    // there itself.
+    watch.record(&target.path, &version);
     Ok(FsWriteResult {
         path: display,
         operation,
@@ -113,14 +127,15 @@ pub(crate) fn write_ordered(
 /// `fs.edit` with the slot taken here, for a caller with no second effect to order
 /// against it.
 #[cfg(test)]
-pub fn edit(params: &FsEditParams) -> Result<FsEditResult, ProtocolError> {
+pub fn edit(params: &FsEditParams, watch: &Watch) -> Result<FsEditResult, ProtocolError> {
     let ordered = exclusive();
-    edit_ordered(params, &ordered)
+    edit_ordered(params, watch, &ordered)
 }
 
 /// `fs.edit` for a caller that already holds the mutation slot.
 pub(crate) fn edit_ordered(
     params: &FsEditParams,
+    watch: &Watch,
     _ordered: &Exclusive,
 ) -> Result<FsEditResult, ProtocolError> {
     // Request defects, never filesystem outcomes, and all of them are checked
@@ -137,9 +152,11 @@ pub(crate) fn edit_ordered(
     }
 
     let requested = path::validate(&params.path)?;
-    let guard = Guard::of(params.precondition.as_ref());
     let target = resolve(&requested, MAX_SYMLINK_DEPTH)?;
+    let bound = binding(params.precondition.as_ref(), watch, &target, false)?;
+    let guard = Guard::of(bound.precondition.as_ref());
     guard.observe(&target)?;
+    bound.confirm(watch, &target.path)?;
     let display = path::display(&target.path);
 
     if target.existing.is_none() {
@@ -170,6 +187,7 @@ pub(crate) fn edit_ordered(
     };
 
     let version = replace(&target, after.as_bytes(), &guard)?;
+    watch.record(&target.path, &version);
     Ok(FsEditResult {
         path: display,
         version,
@@ -182,6 +200,79 @@ pub(crate) fn edit_ordered(
         lsp: Vec::new(),
         format: None,
     })
+}
+
+/// The precondition one mutation runs under, after this connection's readings are
+/// taken into account.
+///
+/// `Observed` becomes the version this connection read, so the write is compared
+/// against the bytes the caller actually saw. An explicit `Version` keeps its value
+/// and additionally has to be a version this connection observed inside the window
+/// — see [`Bound::confirm`]. `Absent` and "no precondition" are unchanged.
+///
+/// `Observed` on a path this connection never read is a *create* when the target
+/// does not exist yet: there is nothing to have observed, and the write runs under
+/// [`Precondition::Absent`] so a file that appears meanwhile still fails the guard.
+/// When the target does exist, that case is `not_observed` — the caller is about to
+/// replace bytes it never read. An expired reading is `watch_expired` either way.
+fn binding(
+    declared: Option<&Precondition>,
+    watch: &Watch,
+    target: &Target,
+    creating: bool,
+) -> Result<Bound, ProtocolError> {
+    let Some(declared) = declared else {
+        return Ok(Bound {
+            precondition: None,
+            confirm: None,
+        });
+    };
+    match declared {
+        Precondition::Absent => Ok(Bound {
+            precondition: Some(Precondition::Absent),
+            confirm: None,
+        }),
+        Precondition::Observed => match watch.probe(&target.path) {
+            Observation::Version(version) => Ok(Bound {
+                precondition: Some(Precondition::Version { version }),
+                // The version came from the watch, so it is already the observation.
+                confirm: None,
+            }),
+            Observation::Expired => Err(watch_expired(&target.path)),
+            Observation::Never if creating && target.existing.is_none() => Ok(Bound {
+                precondition: Some(Precondition::Absent),
+                confirm: None,
+            }),
+            Observation::Never => Err(not_observed(&target.path)),
+        },
+        Precondition::Version { version } => Ok(Bound {
+            precondition: Some(Precondition::Version {
+                version: version.clone(),
+            }),
+            confirm: Some(version.clone()),
+        }),
+    }
+}
+
+/// One mutation's resolved precondition and the version this connection still has
+/// to prove it read.
+struct Bound {
+    precondition: Option<Precondition>,
+    confirm: Option<String>,
+}
+
+impl Bound {
+    /// Require the connection to have read `path` at the declared version.
+    ///
+    /// Runs after the version guard, so a target that moved on disk answers
+    /// `stale_version` — the file's own fact — before this asks whether the caller
+    /// had read it.
+    fn confirm(&self, watch: &Watch, path: &Path) -> Result<(), ProtocolError> {
+        match &self.confirm {
+            Some(version) => watch.confirm(path, version),
+            None => Ok(()),
+        }
+    }
 }
 
 /// The one mutation lock, recovered if a panicking test or bug poisoned it.
@@ -324,6 +415,16 @@ impl Guard {
             None => Self::None,
             Some(Precondition::Absent) => Self::Absent,
             Some(Precondition::Version { version }) => Self::Version(version.clone()),
+            // `Observed` is resolved into a version (or a create) by [`binding`]
+            // before a guard exists; reaching this arm would silently drop the
+            // caller's precondition, so it is a programming error, not a case.
+            Some(Precondition::Observed) => {
+                debug_assert!(
+                    false,
+                    "Observed must be resolved by binding() before Guard::of"
+                );
+                Self::None
+            }
         }
     }
 
@@ -643,7 +744,11 @@ mod tests {
         let dir = temp_dir("write-create");
         let path = dir.join("a.ts");
 
-        let result = write(&write_params(&path, "hi\r\nthere")).expect("create");
+        let result = write(
+            &write_params(&path, "hi\r\nthere"),
+            &crate::observe::Watch::default(),
+        )
+        .expect("create");
 
         assert_eq!(result.operation, WriteOperation::Created);
         assert_eq!(result.before, None);
@@ -664,7 +769,11 @@ mod tests {
         let (_dir, path) = file("write-update", b"old\n");
         let before_version = version_of(&path);
 
-        let result = write(&write_params(&path, "new\n")).expect("update");
+        let result = write(
+            &write_params(&path, "new\n"),
+            &crate::observe::Watch::default(),
+        )
+        .expect("update");
 
         assert_eq!(result.operation, WriteOperation::Updated);
         assert_eq!(result.before.as_deref(), Some("old\n"));
@@ -682,7 +791,8 @@ mod tests {
         let dir = temp_dir("write-empty");
         let path = dir.join("empty.ts");
 
-        let result = write(&write_params(&path, "")).expect("create");
+        let result =
+            write(&write_params(&path, ""), &crate::observe::Watch::default()).expect("create");
 
         assert_eq!(result.operation, WriteOperation::Created);
         assert_eq!(result.before, None);
@@ -695,7 +805,11 @@ mod tests {
         let (_dir, path) = file("write-utf8", b"old\n");
         let content = "第一行\r\n第二行 without newline";
 
-        write(&write_params(&path, content)).expect("update");
+        write(
+            &write_params(&path, content),
+            &crate::observe::Watch::default(),
+        )
+        .expect("update");
 
         assert_eq!(bytes(&path), content.as_bytes().to_vec());
     }
@@ -706,7 +820,10 @@ mod tests {
         let mut params = write_params(&path, "clobber\n");
         params.precondition = Some(Precondition::Absent);
 
-        let error = failure(write(&params), "precondition_failed");
+        let error = failure(
+            write(&params, &crate::observe::Watch::default()),
+            "precondition_failed",
+        );
 
         assert_eq!(error.reason(), Some(REASON_ALREADY_EXISTS));
         assert_eq!(data(&error)["path"], canonical(&path).as_str());
@@ -721,10 +838,19 @@ mod tests {
         let mut params = write_params(&path, "new\n");
         params.precondition = Some(Precondition::Absent);
 
-        let result = write(&params).expect("create");
+        let result = write(&params, &crate::observe::Watch::default()).expect("create");
 
         assert_eq!(result.operation, WriteOperation::Created);
         assert_eq!(std::fs::read_to_string(&path).expect("read"), "new\n");
+    }
+
+    /// A connection watch primed with the file's current version, so a `Version`
+    /// precondition is one this connection observed.
+    fn watching(path: &Path) -> crate::observe::Watch {
+        let canonical = std::fs::canonicalize(path).expect("canonical target");
+        let watch = crate::observe::Watch::default();
+        watch.record(&canonical, &version_of(path));
+        watch
     }
 
     #[test]
@@ -735,7 +861,7 @@ mod tests {
             version: version_of(&path),
         });
 
-        let result = write(&params).expect("guard matches");
+        let result = write(&params, &watching(&path)).expect("guard matches");
 
         assert_eq!(result.operation, WriteOperation::Updated);
         assert_eq!(result.before.as_deref(), Some("old\n"));
@@ -747,12 +873,19 @@ mod tests {
         let (dir, path) = file("write-version-stale", b"old\n");
         let stale = version_of(&path);
         std::fs::write(&path, "intruder\n").expect("external write");
+        let watch = crate::observe::Watch::default();
+        let canonical = std::fs::canonicalize(&path).expect("canonical target");
+        watch.record(&canonical, &stale);
         let mut params = write_params(&path, "new\n");
         params.precondition = Some(Precondition::Version { version: stale });
 
-        let error = failure(write(&params), "precondition_failed");
+        let error = failure(write(&params, &watch), "precondition_failed");
 
-        assert_eq!(error.reason(), Some(REASON_STALE_VERSION));
+        assert_eq!(
+            error.reason(),
+            Some(REASON_STALE_VERSION),
+            "the file's own fact outranks the watch"
+        );
         assert!(data(&error)["observed_version"].is_string());
         assert_eq!(bytes(&path), b"intruder\n".to_vec());
         assert_eq!(entries(&dir), vec!["a.ts"]);
@@ -767,11 +900,116 @@ mod tests {
             version: "v1-0-0-0-0".to_string(),
         });
 
-        let error = failure(write(&params), "precondition_failed");
+        let error = failure(
+            write(&params, &crate::observe::Watch::default()),
+            "precondition_failed",
+        );
 
         assert_eq!(error.reason(), Some(REASON_STALE_VERSION));
         assert!(!path.exists(), "a failed guard must not create the file");
         assert!(entries(&dir).is_empty());
+    }
+
+    #[test]
+    fn an_observed_write_compares_against_the_read_and_records_what_it_produced() {
+        let (_dir, path) = file("write-observed", b"old\n");
+        let watch = watching(&path);
+        let mut params = write_params(&path, "new\n");
+        params.precondition = Some(Precondition::Observed);
+        let result = write(&params, &watch).expect("the read authorises the write");
+        assert_eq!(result.before.as_deref(), Some("old\n"));
+        assert_eq!(bytes(&path), b"new\n".to_vec());
+
+        // The write recorded what it produced, so the next observed write needs no
+        // re-read: the entry names bytes this connection just put there.
+        let mut again = write_params(&path, "newer\n");
+        again.precondition = Some(Precondition::Observed);
+        write(&again, &watch).expect("a successful write is an observation");
+        assert_eq!(bytes(&path), b"newer\n".to_vec());
+    }
+
+    #[test]
+    fn an_observed_write_without_a_read_is_refused() {
+        let (_dir, path) = file("write-observed-missing", b"old\n");
+        let mut params = write_params(&path, "new\n");
+        params.precondition = Some(Precondition::Observed);
+        let error = failure(
+            write(&params, &crate::observe::Watch::default()),
+            "precondition_failed",
+        );
+        assert_eq!(error.reason(), Some("not_observed"));
+        assert_eq!(bytes(&path), b"old\n".to_vec());
+    }
+
+    #[test]
+    fn an_observed_write_may_create_a_file_it_has_nothing_to_have_read() {
+        let dir = temp_dir("write-observed-create");
+        let path = dir.join("a.ts");
+        let mut params = write_params(&path, "new\n");
+        params.precondition = Some(Precondition::Observed);
+        let result =
+            write(&params, &crate::observe::Watch::default()).expect("a create needs no read");
+        assert_eq!(result.operation, WriteOperation::Created);
+        assert_eq!(bytes(&path), b"new\n".to_vec());
+    }
+
+    #[test]
+    fn an_expired_reading_is_refused_even_when_the_target_is_gone() {
+        let dir = temp_dir("write-observed-expired");
+        let path = dir.join("a.ts");
+        let key = std::fs::canonicalize(&dir)
+            .expect("canonical parent")
+            .join("a.ts");
+        let watch = crate::observe::Watch::default();
+        let old = std::time::Instant::now()
+            .checked_sub(crate::observe::WATCH_TTL + std::time::Duration::from_secs(1))
+            .expect("an instant in the past");
+        watch.record_at(&key, "v1-0-0-0-0", old);
+        let mut params = write_params(&path, "new\n");
+        params.precondition = Some(Precondition::Observed);
+        let error = failure(write(&params, &watch), "precondition_failed");
+        assert_eq!(error.reason(), Some("watch_expired"));
+        assert!(!path.exists(), "an expired reading creates nothing");
+    }
+
+    #[test]
+    fn an_observed_edit_has_no_create_case() {
+        let dir = temp_dir("edit-observed-missing");
+        let path = dir.join("a.ts");
+        let mut params = edit_params(&path, "x", "y", false);
+        params.precondition = Some(Precondition::Observed);
+        let error = failure(
+            edit(&params, &crate::observe::Watch::default()),
+            "precondition_failed",
+        );
+        assert_eq!(error.reason(), Some("not_observed"));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn an_observed_edit_applies_the_read_version() {
+        let (_dir, path) = file("edit-observed", b"one two\n");
+        let watch = watching(&path);
+        let mut params = edit_params(&path, "two", "three", false);
+        params.precondition = Some(Precondition::Observed);
+        let result = edit(&params, &watch).expect("the read authorises the edit");
+        assert_eq!(result.replacements, 1);
+        assert_eq!(bytes(&path), b"one three\n".to_vec());
+    }
+
+    #[test]
+    fn a_declared_version_this_connection_did_not_read_is_not_observed() {
+        let (_dir, path) = file("write-version-unwatched", b"old\n");
+        let mut params = write_params(&path, "new\n");
+        params.precondition = Some(Precondition::Version {
+            version: version_of(&path),
+        });
+        let error = failure(
+            write(&params, &crate::observe::Watch::default()),
+            "precondition_failed",
+        );
+        assert_eq!(error.reason(), Some("not_observed"));
+        assert_eq!(bytes(&path), b"old\n".to_vec());
     }
 
     #[cfg(unix)]
@@ -782,7 +1020,11 @@ mod tests {
         let (_dir, path) = file("write-mode", b"old\n");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).expect("chmod");
 
-        write(&write_params(&path, "new\n")).expect("update");
+        write(
+            &write_params(&path, "new\n"),
+            &crate::observe::Watch::default(),
+        )
+        .expect("update");
 
         let mode = std::fs::metadata(&path).expect("stat").permissions().mode() & 0o777;
         assert_eq!(mode, 0o640, "the replacement must keep the original mode");
@@ -797,7 +1039,11 @@ mod tests {
         let link = dir.join("link.ts");
         std::os::unix::fs::symlink(&real, &link).expect("symlink");
 
-        let result = write(&write_params(&link, "new\n")).expect("write");
+        let result = write(
+            &write_params(&link, "new\n"),
+            &crate::observe::Watch::default(),
+        )
+        .expect("write");
 
         assert_eq!(result.path, canonical(&real));
         assert_eq!(bytes(&real), b"new\n".to_vec());
@@ -818,7 +1064,11 @@ mod tests {
         let link = dir.join("link.ts");
         std::os::unix::fs::symlink(&real, &link).expect("symlink");
 
-        let result = write(&write_params(&link, "new\n")).expect("create");
+        let result = write(
+            &write_params(&link, "new\n"),
+            &crate::observe::Watch::default(),
+        )
+        .expect("create");
 
         assert_eq!(result.operation, WriteOperation::Created);
         assert_eq!(result.path, canonical(&real));
@@ -841,7 +1091,11 @@ mod tests {
         std::os::unix::fs::symlink(&second, &first).expect("symlink");
         std::os::unix::fs::symlink(&real, &second).expect("symlink");
 
-        let result = write(&write_params(&first, "new\n")).expect("create");
+        let result = write(
+            &write_params(&first, "new\n"),
+            &crate::observe::Watch::default(),
+        )
+        .expect("create");
 
         assert_eq!(result.operation, WriteOperation::Created);
         assert_eq!(result.path, canonical(&real));
@@ -869,7 +1123,10 @@ mod tests {
         }
 
         let error = failure(
-            write(&write_params(&dir.join("l0.ts"), "x\n")),
+            write(
+                &write_params(&dir.join("l0.ts"), "x\n"),
+                &crate::observe::Watch::default(),
+            ),
             "path_invalid",
         );
 
@@ -886,7 +1143,13 @@ mod tests {
         let dir = temp_dir("write-missing-parent");
         let path = dir.join("nope").join("a.ts");
 
-        let error = failure(write(&write_params(&path, "x\n")), "path_invalid");
+        let error = failure(
+            write(
+                &write_params(&path, "x\n"),
+                &crate::observe::Watch::default(),
+            ),
+            "path_invalid",
+        );
 
         assert_eq!(error.reason(), Some(path::REASON_NOT_FOUND));
         assert!(!path.exists());
@@ -896,7 +1159,13 @@ mod tests {
     fn a_directory_target_is_refused() {
         let dir = temp_dir("write-directory");
 
-        let error = failure(write(&write_params(&dir, "x\n")), "path_invalid");
+        let error = failure(
+            write(
+                &write_params(&dir, "x\n"),
+                &crate::observe::Watch::default(),
+            ),
+            "path_invalid",
+        );
 
         assert_eq!(data(&error)["detail"], "not_a_regular_file");
     }
@@ -905,7 +1174,13 @@ mod tests {
     fn a_binary_target_is_refused_rather_than_misreported() {
         let (dir, path) = file("write-binary", &[0xff, 0xfe, b'a']);
 
-        let error = failure(write(&write_params(&path, "x\n")), "path_invalid");
+        let error = failure(
+            write(
+                &write_params(&path, "x\n"),
+                &crate::observe::Watch::default(),
+            ),
+            "path_invalid",
+        );
 
         assert_eq!(data(&error)["detail"], "not_utf8");
         assert_eq!(bytes(&path), vec![0xff, 0xfe, b'a']);
@@ -971,10 +1246,12 @@ mod tests {
             version: version_of(&path),
         });
 
+        let watch = watching(&path);
         let (first, second) = std::thread::scope(|scope| {
             let other = params.clone();
-            let handle = scope.spawn(move || write(&other));
-            let mine = write(&params);
+            let shared = &watch;
+            let handle = scope.spawn(move || write(&other, shared));
+            let mine = write(&params, shared);
             (mine, handle.join().expect("thread"))
         });
 
@@ -989,7 +1266,17 @@ mod tests {
                 Err(error) => {
                     losses += 1;
                     assert_eq!(error.code.as_str(), "precondition_failed");
-                    assert_eq!(error.reason(), Some(REASON_STALE_VERSION));
+                    // Which guard notices depends on where the loser was when the
+                    // winner landed: the version recheck says `stale_version`, and a
+                    // loser that got past it finds the watch already at the winner's
+                    // version (`not_observed`). Both are the same refusal.
+                    assert!(
+                        matches!(
+                            error.reason(),
+                            Some(REASON_STALE_VERSION) | Some("not_observed")
+                        ),
+                        "{error:?}"
+                    );
                 }
             }
         }
@@ -1001,15 +1288,22 @@ mod tests {
     fn a_read_sees_the_written_bytes_and_the_new_version() {
         let dir = temp_dir("write-read-back");
         let path = dir.join("a.ts");
-        let written = write(&write_params(&path, "one\ntwo\n")).expect("write");
+        let written = write(
+            &write_params(&path, "one\ntwo\n"),
+            &crate::observe::Watch::default(),
+        )
+        .expect("write");
 
-        let read = crate::fs::read(&FsReadParams {
-            path: text(&path),
-            selector_fallback: None,
-            offset: 1,
-            limit: 10,
-            workspace: None,
-        })
+        let read = crate::fs::read(
+            &FsReadParams {
+                path: text(&path),
+                selector_fallback: None,
+                offset: 1,
+                limit: 10,
+                workspace: None,
+            },
+            &crate::observe::Watch::default(),
+        )
         .expect("read back");
 
         assert_eq!(read.total_lines, 2);
@@ -1023,7 +1317,11 @@ mod tests {
     fn an_edit_replaces_one_occurrence_and_reports_whole_files() {
         let (_dir, path) = file("edit-unique", b"alpha\nbeta\ngamma\n");
 
-        let result = edit(&edit_params(&path, "beta", "BETA", false)).expect("edit");
+        let result = edit(
+            &edit_params(&path, "beta", "BETA", false),
+            &crate::observe::Watch::default(),
+        )
+        .expect("edit");
 
         assert_eq!(result.replacements, 1);
         assert_eq!(result.before, "alpha\nbeta\ngamma\n");
@@ -1038,7 +1336,11 @@ mod tests {
     fn replace_all_rewrites_every_occurrence() {
         let (_dir, path) = file("edit-all", b"x x x\n");
 
-        let result = edit(&edit_params(&path, "x", "y", true)).expect("edit");
+        let result = edit(
+            &edit_params(&path, "x", "y", true),
+            &crate::observe::Watch::default(),
+        )
+        .expect("edit");
 
         assert_eq!(result.replacements, 3);
         assert_eq!(result.before, "x x x\n");
@@ -1050,7 +1352,13 @@ mod tests {
     fn an_ambiguous_match_without_replace_all_is_refused() {
         let (dir, path) = file("edit-ambiguous", b"x x\n");
 
-        let error = failure(edit(&edit_params(&path, "x", "y", false)), "edit_ambiguous");
+        let error = failure(
+            edit(
+                &edit_params(&path, "x", "y", false),
+                &crate::observe::Watch::default(),
+            ),
+            "edit_ambiguous",
+        );
 
         assert_eq!(data(&error)["matches"], 2);
         assert_eq!(bytes(&path), b"x x\n".to_vec());
@@ -1062,7 +1370,10 @@ mod tests {
         let (dir, path) = file("edit-no-match", b"alpha\n");
 
         let error = failure(
-            edit(&edit_params(&path, "omega", "y", true)),
+            edit(
+                &edit_params(&path, "omega", "y", true),
+                &crate::observe::Watch::default(),
+            ),
             "edit_no_match",
         );
 
@@ -1075,12 +1386,21 @@ mod tests {
     fn an_empty_or_identical_edit_is_a_bad_frame() {
         let (dir, path) = file("edit-bad", b"alpha\n");
 
-        let empty = failure(edit(&edit_params(&path, "", "y", false)), "bad_frame");
+        let empty = failure(
+            edit(
+                &edit_params(&path, "", "y", false),
+                &crate::observe::Watch::default(),
+            ),
+            "bad_frame",
+        );
         assert_eq!(empty.reason(), Some("invalid_params"));
         assert_eq!(data(&empty)["field"], "old_string");
 
         let identical = failure(
-            edit(&edit_params(&path, "alpha", "alpha", true)),
+            edit(
+                &edit_params(&path, "alpha", "alpha", true),
+                &crate::observe::Watch::default(),
+            ),
             "bad_frame",
         );
         assert_eq!(identical.reason(), Some("invalid_params"));
@@ -1094,7 +1414,11 @@ mod tests {
     fn an_edit_keeps_crlf_and_multibyte_bytes_verbatim() {
         let (_dir, path) = file("edit-crlf", "第一行\r\nsecond\r\n".as_bytes());
 
-        let result = edit(&edit_params(&path, "second", "第三", false)).expect("edit");
+        let result = edit(
+            &edit_params(&path, "second", "第三", false),
+            &crate::observe::Watch::default(),
+        )
+        .expect("edit");
 
         assert_eq!(result.before, "第一行\r\nsecond\r\n");
         assert_eq!(result.after, "第一行\r\n第三\r\n");
@@ -1106,7 +1430,13 @@ mod tests {
         let dir = temp_dir("edit-missing");
         let path = dir.join("a.ts");
 
-        let error = failure(edit(&edit_params(&path, "a", "b", false)), "path_invalid");
+        let error = failure(
+            edit(
+                &edit_params(&path, "a", "b", false),
+                &crate::observe::Watch::default(),
+            ),
+            "path_invalid",
+        );
 
         assert_eq!(error.reason(), Some(path::REASON_NOT_FOUND));
         assert!(!path.exists());
@@ -1121,7 +1451,10 @@ mod tests {
         let mut params = edit_params(&path, "alpha", "beta", false);
         params.precondition = Some(Precondition::Version { version: stale });
 
-        let error = failure(edit(&params), "precondition_failed");
+        let error = failure(
+            edit(&params, &crate::observe::Watch::default()),
+            "precondition_failed",
+        );
 
         assert_eq!(error.reason(), Some(REASON_STALE_VERSION));
         assert_eq!(bytes(&path), b"changed\n".to_vec());
@@ -1137,7 +1470,10 @@ mod tests {
             version: "v1-0-0-0-0".to_string(),
         });
 
-        let error = failure(edit(&params), "precondition_failed");
+        let error = failure(
+            edit(&params, &crate::observe::Watch::default()),
+            "precondition_failed",
+        );
 
         assert_eq!(error.reason(), Some(REASON_STALE_VERSION));
         assert!(entries(&dir).is_empty());
@@ -1147,7 +1483,13 @@ mod tests {
     fn an_edit_of_a_binary_file_is_refused() {
         let (dir, path) = file("edit-binary", &[0x00, 0xff, b'a']);
 
-        let error = failure(edit(&edit_params(&path, "a", "b", true)), "path_invalid");
+        let error = failure(
+            edit(
+                &edit_params(&path, "a", "b", true),
+                &crate::observe::Watch::default(),
+            ),
+            "path_invalid",
+        );
 
         assert_eq!(data(&error)["detail"], "not_utf8");
         assert_eq!(bytes(&path), vec![0x00, 0xff, b'a']);
@@ -1163,7 +1505,11 @@ mod tests {
         let link = dir.join("link.ts");
         std::os::unix::fs::symlink(&real, &link).expect("symlink");
 
-        let result = edit(&edit_params(&link, "old", "new", false)).expect("edit");
+        let result = edit(
+            &edit_params(&link, "old", "new", false),
+            &crate::observe::Watch::default(),
+        )
+        .expect("edit");
 
         assert_eq!(result.path, canonical(&real));
         assert_eq!(bytes(&real), b"new\n".to_vec());
@@ -1183,13 +1529,16 @@ mod tests {
         let path = format!("{}/nope/..", text(&dir));
 
         let error = failure(
-            write(&FsWriteParams {
-                path,
-                content: "x".to_string(),
-                precondition: None,
-                workspace: None,
-                format: None,
-            }),
+            write(
+                &FsWriteParams {
+                    path,
+                    content: "x".to_string(),
+                    precondition: None,
+                    workspace: None,
+                    format: None,
+                },
+                &crate::observe::Watch::default(),
+            ),
             "path_invalid",
         );
 

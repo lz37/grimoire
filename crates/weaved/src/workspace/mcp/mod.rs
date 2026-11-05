@@ -308,6 +308,7 @@ where
         request,
         out: _out,
         stop,
+        ..
     } = task;
     let params: P = match decode(&request) {
         Ok(params) => params,
@@ -424,6 +425,7 @@ mod tests {
                 request,
                 out,
                 stop: stop.clone(),
+                watch: crate::observe::Watch::new(),
             },
             stop,
         )

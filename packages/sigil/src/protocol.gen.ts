@@ -142,6 +142,10 @@ export const REASON_ALREADY_EXISTS = "already_exists" as const;
 
 export const REASON_STALE_VERSION = "stale_version" as const;
 
+export const REASON_NOT_OBSERVED = "not_observed" as const;
+
+export const REASON_WATCH_EXPIRED = "watch_expired" as const;
+
 export const DETAIL_NOT_A_REGULAR_FILE = "not_a_regular_file" as const;
 
 export const DETAIL_EMPTY = "empty" as const;
@@ -1434,10 +1438,13 @@ export type PreconditionAbsent = { "kind": "absent" };
 /** The path must still be at exactly this version. */
 export type PreconditionVersion = { "kind": "version", version: string, };
 
+/** The path must still be at the version this connection last read it at; a path that does not exist yet is created. */
+export type PreconditionObserved = { "kind": "observed" };
+
 /**
  * A condition a write or edit must satisfy before it is applied.
  */
-export type Precondition = PreconditionAbsent | PreconditionVersion;
+export type Precondition = PreconditionAbsent | PreconditionVersion | PreconditionObserved;
 
 /**
  * Terminal answer to exactly one request: success carries `result`, failure carries `error`.

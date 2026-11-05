@@ -66,6 +66,15 @@ pub const REASON_ALREADY_EXISTS: &str = "already_exists";
 /// the target changed or because it disappeared.
 pub const REASON_STALE_VERSION: &str = "stale_version";
 
+/// `precondition_failed` `data.reason`: a write asked to be compared against what
+/// this connection read, and this connection never read that path (or never read
+/// that version). The caller reads again.
+pub const REASON_NOT_OBSERVED: &str = "not_observed";
+
+/// `precondition_failed` `data.reason`: the connection's last read of the path is
+/// older than the node's window. The caller reads again.
+pub const REASON_WATCH_EXPIRED: &str = "watch_expired";
+
 impl ErrorCode {
     /// Every code, in wire-registry order.
     pub const ALL: [ErrorCode; 33] = [

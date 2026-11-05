@@ -74,6 +74,7 @@ pub fn glob(task: StreamTask, workspaces: Arc<Registry>) -> BoxFuture<'static, T
             request,
             out: _out,
             stop,
+            ..
         } = task;
         let params = match decode::<SearchGlobParams>(&request) {
             Ok(params) => params,
@@ -101,6 +102,7 @@ pub fn grep(task: StreamTask, workspaces: Arc<Registry>) -> BoxFuture<'static, T
             request,
             out: _out,
             stop,
+            ..
         } = task;
         let params = match decode::<SearchGrepParams>(&request) {
             Ok(params) => params,
@@ -997,6 +999,7 @@ mod tests {
             },
             out,
             stop,
+            watch: crate::observe::Watch::new(),
         };
         (task, rx)
     }

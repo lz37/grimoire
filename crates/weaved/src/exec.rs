@@ -48,6 +48,7 @@ use crate::config::EnvironmentConfig;
 use crate::fs;
 use crate::job::{self, JobManager};
 use crate::notices::{Notices, Ready};
+use crate::observe::Watch;
 use crate::search;
 use crate::session::Surface;
 use crate::shell::{self, Shells};
@@ -89,7 +90,9 @@ pub enum Terminal {
 /// What can answer a request. Blocking by design: the dispatcher runs it on the
 /// blocking pool, so an implementation may do real filesystem work.
 pub trait Backend: Send + Sync {
-    fn execute(&self, request: &Request) -> Terminal;
+    /// Answer one request inline. `watch` is this connection's record of what it
+    /// has read, which is what an `Observed` precondition is compared against.
+    fn execute(&self, request: &Request, watch: &Watch) -> Terminal;
 
     /// Long-running methods that stream `event` frames and control their own
     /// cleanup. `None` means [`Backend::execute`] owns the request.
@@ -135,6 +138,9 @@ pub struct StreamTask {
     pub out: mpsc::Sender<WeavedToSigil>,
     /// Set when the loop cancelled the request or the link is gone.
     pub stop: StopSignal,
+    /// What this connection has read, so a read that streams also feeds the
+    /// predicates a later write relies on.
+    pub watch: Arc<Watch>,
 }
 
 /// One request's stop signal.
@@ -334,7 +340,6 @@ impl NodeBackend {
     /// that fails for a filesystem reason is treated the same way — the mutation
     /// already happened, and rewriting the file again is a second operation whose
     /// failure is not the first one's.
-    ///
     #[allow(clippy::too_many_arguments)]
     fn settle(
         &self,
@@ -344,6 +349,7 @@ impl NodeBackend {
         wants_format: bool,
         allow_lsp: bool,
         budget: Duration,
+        watch: &Watch,
         ordered: &fs::mutate::Exclusive,
     ) -> Settled {
         let mut settled = Settled {
@@ -392,7 +398,7 @@ impl NodeBackend {
             workspace: None,
             format: None,
         };
-        match fs::mutate::write_ordered(&params, ordered) {
+        match fs::mutate::write_ordered(&params, watch, ordered) {
             Ok(rewritten) => {
                 // The formatter's result is the document's final revision, so the
                 // receipts are re-queued against it rather than carried over from the
@@ -447,7 +453,7 @@ impl NodeBackend {
 }
 
 impl Backend for NodeBackend {
-    fn execute(&self, request: &Request) -> Terminal {
+    fn execute(&self, request: &Request, watch: &Watch) -> Terminal {
         // The only dispatch decision left: this build answers the method at all.
         if authorize::policy_for(&request.method).is_none() {
             return Terminal::Err(authorize::unknown_method(&request.method));
@@ -483,7 +489,7 @@ impl Backend for NodeBackend {
             METHOD_FS_READ => encode(decode::<FsReadParams>(request).and_then(|mut params| {
                 let explicit = params.workspace.clone();
                 params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
-                let mut result = fs::read(&params)?;
+                let mut result = fs::read(&params, watch)?;
                 result.workspace = associated(explicit, &self.workspaces, &result.path);
                 Ok(result)
             })),
@@ -498,7 +504,7 @@ impl Backend for NodeBackend {
                 let wants_format = params.format == Some(true);
                 let budget = Duration::from_millis(request.deadline_ms);
                 let ordered = fs::mutate::exclusive();
-                let mut result = fs::mutate::write_ordered(&params, &ordered)?;
+                let mut result = fs::mutate::write_ordered(&params, watch, &ordered)?;
                 result.workspace = associated(explicit, &self.workspaces, &result.path);
                 let settled = self.settle(
                     result.workspace.as_deref(),
@@ -507,6 +513,7 @@ impl Backend for NodeBackend {
                     wants_format,
                     true,
                     budget,
+                    watch,
                     &ordered,
                 );
                 if let Some(version) = settled.version {
@@ -523,7 +530,7 @@ impl Backend for NodeBackend {
                 let wants_format = params.format == Some(true);
                 let budget = Duration::from_millis(request.deadline_ms);
                 let ordered = fs::mutate::exclusive();
-                let mut result = fs::mutate::edit_ordered(&params, &ordered)?;
+                let mut result = fs::mutate::edit_ordered(&params, watch, &ordered)?;
                 result.workspace = associated(explicit, &self.workspaces, &result.path);
                 let settled = self.settle(
                     result.workspace.as_deref(),
@@ -532,6 +539,7 @@ impl Backend for NodeBackend {
                     wants_format,
                     true,
                     budget,
+                    watch,
                     &ordered,
                 );
                 if let Some(version) = settled.version {
@@ -832,15 +840,23 @@ pub struct Dispatcher {
     backend: Arc<dyn Backend>,
     slots: Arc<Slots>,
     tasks: JoinSet<()>,
+    /// What this link has read. One dispatcher is one connection, so this is
+    /// dropped when the link is, and a reconnect starts with nothing observed.
+    watch: Arc<Watch>,
 }
 
 impl Dispatcher {
-    pub fn new(out: mpsc::Sender<WeavedToSigil>, backend: Arc<dyn Backend>) -> Self {
+    pub fn new(
+        out: mpsc::Sender<WeavedToSigil>,
+        backend: Arc<dyn Backend>,
+        watch: Arc<Watch>,
+    ) -> Self {
         Self {
             out,
             backend,
             slots: Arc::new(Mutex::new(HashMap::new())),
             tasks: JoinSet::new(),
+            watch,
         }
     }
 
@@ -851,8 +867,9 @@ impl Dispatcher {
         let backend = Arc::clone(&self.backend);
         let out = self.out.clone();
         let slots = Arc::clone(&self.slots);
+        let watch = Arc::clone(&self.watch);
         self.tasks
-            .spawn(async move { run(request, backend, out, slots, stop).await });
+            .spawn(async move { run(request, backend, out, slots, stop, watch).await });
     }
 
     /// Take a live request's slot. `Some` means this cancel is the one that
@@ -892,6 +909,7 @@ async fn run(
     out: mpsc::Sender<WeavedToSigil>,
     slots: Arc<Slots>,
     stop: StopSignal,
+    watch: Arc<Watch>,
 ) {
     let id = request.id.clone();
     let deadline = Duration::from_millis(request.deadline_ms);
@@ -900,12 +918,13 @@ async fn run(
         request: request.clone(),
         out: out.clone(),
         stop: stop.clone(),
+        watch: Arc::clone(&watch),
     }) {
         // A streaming backend owns its events, its deadline and its cleanup: the
         // dispatcher only asks whether this task still owns the slot.
         Some(streaming) => streaming.await,
         None => {
-            let work = tokio::task::spawn_blocking(move || backend.execute(&request));
+            let work = tokio::task::spawn_blocking(move || backend.execute(&request, &watch));
             tokio::select! {
                 biased;
                 // The loop already answered `cancelled`; this task only stops.
@@ -991,7 +1010,7 @@ mod tests {
     }
 
     impl Backend for Slow {
-        fn execute(&self, _request: &Request) -> Terminal {
+        fn execute(&self, _request: &Request, _watch: &Watch) -> Terminal {
             if !self.delay.is_zero() {
                 std::thread::sleep(self.delay);
             }
@@ -1003,21 +1022,17 @@ mod tests {
     async fn ping_succeeds_and_unknown_methods_are_upstream_errors() {
         let backend = NodeBackend::new(Arc::new(Shells::detect()));
         assert!(matches!(
-            backend.execute(&request(
-                "1",
-                METHOD_NODE_PING,
-                serde_json::json!({}),
-                5_000
-            )),
+            backend.execute(
+                &request("1", METHOD_NODE_PING, serde_json::json!({}), 5_000),
+                &crate::observe::Watch::default()
+            ),
             Terminal::Ok(_)
         ));
 
-        let Terminal::Err(error) = backend.execute(&request(
-            "2",
-            "lsp.definition",
-            serde_json::json!({}),
-            5_000,
-        )) else {
+        let Terminal::Err(error) = backend.execute(
+            &request("2", "lsp.definition", serde_json::json!({}), 5_000),
+            &crate::observe::Watch::default(),
+        ) else {
             panic!("unimplemented methods must fail");
         };
         assert_eq!(error.code.as_str(), "upstream_error");
@@ -1030,6 +1045,7 @@ mod tests {
                 request: request("3", "lsp.rename", serde_json::json!({}), 5_000),
                 out: mpsc::channel(4).0,
                 stop: StopSignal::new(),
+                watch: crate::observe::Watch::new(),
             })
             .expect("an unknown method is answered, not owned by execute");
         let Terminal::Err(error) = streamed.await else {
@@ -1044,29 +1060,35 @@ mod tests {
         let path = sample_file();
         let backend = NodeBackend::new(Arc::new(Shells::detect()));
 
-        let Terminal::Ok(value) = backend.execute(&request(
-            "1",
-            METHOD_FS_STAT,
-            serde_json::json!({ "path": path.to_string_lossy() }),
-            5_000,
-        )) else {
+        let Terminal::Ok(value) = backend.execute(
+            &request(
+                "1",
+                METHOD_FS_STAT,
+                serde_json::json!({ "path": path.to_string_lossy() }),
+                5_000,
+            ),
+            &crate::observe::Watch::default(),
+        ) else {
             panic!("stat must succeed");
         };
         let stat: sigil_protocol::FsStatResult =
             serde_json::from_value(value).expect("stat result shape");
         assert_eq!(stat.kind, sigil_protocol::EntryKind::File);
 
-        let Terminal::Ok(value) = backend.execute(&request(
-            "2",
-            METHOD_FS_READ,
-            serde_json::json!({
-                "path": path.to_string_lossy(),
-                "selectorFallback": ":2-3",
-                "offset": 1,
-                "limit": 2000,
-            }),
-            5_000,
-        )) else {
+        let Terminal::Ok(value) = backend.execute(
+            &request(
+                "2",
+                METHOD_FS_READ,
+                serde_json::json!({
+                    "path": path.to_string_lossy(),
+                    "selectorFallback": ":2-3",
+                    "offset": 1,
+                    "limit": 2000,
+                }),
+                5_000,
+            ),
+            &crate::observe::Watch::default(),
+        ) else {
             panic!("read must succeed");
         };
         let read: FsReadResult = serde_json::from_value(value).expect("read result shape");
@@ -1077,12 +1099,15 @@ mod tests {
     #[test]
     fn malformed_params_fail_without_touching_the_filesystem() {
         let backend = NodeBackend::new(Arc::new(Shells::detect()));
-        let Terminal::Err(error) = backend.execute(&request(
-            "1",
-            METHOD_FS_READ,
-            serde_json::json!({ "offset": 1, "limit": 10 }),
-            5_000,
-        )) else {
+        let Terminal::Err(error) = backend.execute(
+            &request(
+                "1",
+                METHOD_FS_READ,
+                serde_json::json!({ "offset": 1, "limit": 10 }),
+                5_000,
+            ),
+            &crate::observe::Watch::default(),
+        ) else {
             panic!("missing path must fail");
         };
         assert_eq!(error.code.as_str(), "bad_frame");
@@ -1099,12 +1124,15 @@ mod tests {
             false,
         );
 
-        let Terminal::Ok(value) = backend.execute(&request(
-            "d1",
-            METHOD_NODE_DESCRIBE,
-            serde_json::json!({ "name": "dev" }),
-            5_000,
-        )) else {
+        let Terminal::Ok(value) = backend.execute(
+            &request(
+                "d1",
+                METHOD_NODE_DESCRIBE,
+                serde_json::json!({ "name": "dev" }),
+                5_000,
+            ),
+            &crate::observe::Watch::default(),
+        ) else {
             panic!("the node answers for its own name");
         };
         let described: NodeDescribeResult = serde_json::from_value(value).expect("describe shape");
@@ -1116,12 +1144,15 @@ mod tests {
 
         // The answer is the node's own truth even when the caller's alias names
         // something else: the caller sees the difference in `name`.
-        let Terminal::Ok(value) = backend.execute(&request(
-            "d2",
-            METHOD_NODE_DESCRIBE,
-            serde_json::json!({ "name": "other" }),
-            5_000,
-        )) else {
+        let Terminal::Ok(value) = backend.execute(
+            &request(
+                "d2",
+                METHOD_NODE_DESCRIBE,
+                serde_json::json!({ "name": "other" }),
+                5_000,
+            ),
+            &crate::observe::Watch::default(),
+        ) else {
             panic!("a describe is answered by the node it reached");
         };
         let described: NodeDescribeResult = serde_json::from_value(value).expect("describe shape");
@@ -1135,12 +1166,10 @@ mod tests {
         );
 
         // A request without the field is a broken frame, not an empty answer.
-        let Terminal::Err(error) = backend.execute(&request(
-            "d3",
-            METHOD_NODE_DESCRIBE,
-            serde_json::json!({}),
-            5_000,
-        )) else {
+        let Terminal::Err(error) = backend.execute(
+            &request("d3", METHOD_NODE_DESCRIBE, serde_json::json!({}), 5_000),
+            &crate::observe::Watch::default(),
+        ) else {
             panic!("a describe without a name must be refused");
         };
         assert_eq!(error.code, ErrorCode::BadFrame);
@@ -1156,12 +1185,15 @@ mod tests {
         let info = opened(&backend, &dir);
 
         // Workspace-relative: the same rules `fs.stat` applies.
-        let Terminal::Ok(value) = backend.execute(&request(
-            "l1",
-            METHOD_FS_LIST,
-            serde_json::json!({ "path": "src", "workspace": info.name }),
-            5_000,
-        )) else {
+        let Terminal::Ok(value) = backend.execute(
+            &request(
+                "l1",
+                METHOD_FS_LIST,
+                serde_json::json!({ "path": "src", "workspace": info.name }),
+                5_000,
+            ),
+            &crate::observe::Watch::default(),
+        ) else {
             panic!("a workspace-relative list must succeed");
         };
         let listed: FsListResult = serde_json::from_value(value).expect("list shape");
@@ -1179,24 +1211,30 @@ mod tests {
         assert_eq!(listed.path, crate::fs::path::display(&root.join("src")));
 
         // Absolute, and the same answer.
-        let Terminal::Ok(value) = backend.execute(&request(
-            "l2",
-            METHOD_FS_LIST,
-            serde_json::json!({ "path": crate::fs::path::display(&root.join("src")) }),
-            5_000,
-        )) else {
+        let Terminal::Ok(value) = backend.execute(
+            &request(
+                "l2",
+                METHOD_FS_LIST,
+                serde_json::json!({ "path": crate::fs::path::display(&root.join("src")) }),
+                5_000,
+            ),
+            &crate::observe::Watch::default(),
+        ) else {
             panic!("an absolute list must succeed");
         };
         let absolute: FsListResult = serde_json::from_value(value).expect("list shape");
         assert_eq!(absolute, listed);
 
         // A workspace-relative spelling may not climb out of its root.
-        let Terminal::Err(error) = backend.execute(&request(
-            "l3",
-            METHOD_FS_LIST,
-            serde_json::json!({ "path": "../..", "workspace": info.name }),
-            5_000,
-        )) else {
+        let Terminal::Err(error) = backend.execute(
+            &request(
+                "l3",
+                METHOD_FS_LIST,
+                serde_json::json!({ "path": "../..", "workspace": info.name }),
+                5_000,
+            ),
+            &crate::observe::Watch::default(),
+        ) else {
             panic!("a climbing path must be refused");
         };
         assert_eq!(error.reason(), Some("escapes_workspace"));
@@ -1214,6 +1252,7 @@ mod tests {
                     request,
                     out: mpsc::channel(4).0,
                     stop: StopSignal::new(),
+                    watch: crate::observe::Watch::new(),
                 })
                 .is_some();
             assert_eq!(streaming, policy.streaming, "{method} streams");
@@ -1227,7 +1266,7 @@ mod tests {
             delay: Duration::ZERO,
             terminal: Terminal::Ok(serde_json::json!({ "ok": true })),
         });
-        let mut dispatcher = Dispatcher::new(out, backend);
+        let mut dispatcher = Dispatcher::new(out, backend, crate::observe::Watch::new());
         dispatcher.spawn(request("a", METHOD_NODE_PING, serde_json::json!({}), 5_000));
 
         let frame = timeout(Duration::from_secs(5), answers.recv())
@@ -1251,7 +1290,7 @@ mod tests {
             delay: Duration::from_millis(100),
             terminal: Terminal::Ok(serde_json::json!({})),
         });
-        let mut dispatcher = Dispatcher::new(out, backend);
+        let mut dispatcher = Dispatcher::new(out, backend, crate::observe::Watch::new());
         dispatcher.spawn(request("a", METHOD_NODE_PING, serde_json::json!({}), 5_000));
 
         let stop = dispatcher.cancel("a").expect("a live request");
@@ -1276,7 +1315,7 @@ mod tests {
             delay: Duration::ZERO,
             terminal: Terminal::Ok(serde_json::json!({})),
         });
-        let mut dispatcher = Dispatcher::new(out, backend);
+        let mut dispatcher = Dispatcher::new(out, backend, crate::observe::Watch::new());
         dispatcher.spawn(request("a", METHOD_NODE_PING, serde_json::json!({}), 5_000));
 
         // No yield: the cancel wins the race and the task must stay silent.
@@ -1297,7 +1336,7 @@ mod tests {
             delay: Duration::from_millis(200),
             terminal: Terminal::Ok(serde_json::json!({})),
         });
-        let mut dispatcher = Dispatcher::new(out, backend);
+        let mut dispatcher = Dispatcher::new(out, backend, crate::observe::Watch::new());
         dispatcher.spawn(request("a", METHOD_NODE_PING, serde_json::json!({}), 20));
 
         let frame = timeout(Duration::from_secs(5), answers.recv())
@@ -1322,13 +1361,141 @@ mod tests {
     /// A write and an edit through the real dispatcher: both are handed to the
     /// blocking pool, answer once, and the second one presents the version the
     /// first one returned.
+    /// Answer one request through a dispatcher and hand back the single frame it
+    /// wrote, so a test drives the real per-connection path.
+    async fn dispatched(
+        dispatcher: &mut Dispatcher,
+        answers: &mut mpsc::Receiver<WeavedToSigil>,
+        request: Request,
+    ) -> Response {
+        dispatcher.spawn(request);
+        let frame = timeout(Duration::from_secs(5), answers.recv())
+            .await
+            .expect("an answer")
+            .expect("a frame");
+        response(frame)
+    }
+
+    /// The dispatcher a test drives by hand: one connection, one watch.
+    fn linked(backend: Arc<dyn Backend>) -> (Dispatcher, mpsc::Receiver<WeavedToSigil>) {
+        let (out, answers) = mpsc::channel(8);
+        (
+            Dispatcher::new(out, backend, crate::observe::Watch::new()),
+            answers,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_read_on_this_link_authorises_an_observed_write() {
+        let dir = temp_dir("exec-observed");
+        let path = dir.join("a.ts");
+        std::fs::write(&path, "one\n").expect("write");
+        let served = path.to_string_lossy().into_owned();
+        let (mut dispatcher, mut answers) =
+            linked(Arc::new(NodeBackend::new(Arc::new(Shells::detect()))));
+
+        let Response::Ok { id, result } = dispatched(
+            &mut dispatcher,
+            &mut answers,
+            request(
+                "r",
+                METHOD_FS_READ,
+                serde_json::json!({ "path": served, "offset": 1, "limit": 10 }),
+                10_000,
+            ),
+        )
+        .await
+        else {
+            panic!("the read must succeed");
+        };
+        assert_eq!(id, "r");
+        let read: FsReadResult = serde_json::from_value(result).expect("read shape");
+        assert_eq!(read.lines[0].text, "one");
+
+        let Response::Ok { id, .. } = dispatched(
+            &mut dispatcher,
+            &mut answers,
+            request(
+                "w",
+                METHOD_FS_WRITE,
+                serde_json::json!({
+                    "path": served,
+                    "content": "two\n",
+                    "precondition": { "kind": "observed" },
+                }),
+                10_000,
+            ),
+        )
+        .await
+        else {
+            panic!("the read on this link authorises the write");
+        };
+        assert_eq!(id, "w");
+        assert_eq!(std::fs::read_to_string(&path).expect("read file"), "two\n");
+    }
+
+    #[tokio::test]
+    async fn an_observation_does_not_survive_a_reconnect() {
+        let dir = temp_dir("exec-observed-reconnect");
+        let path = dir.join("a.ts");
+        std::fs::write(&path, "one\n").expect("write");
+        let served = path.to_string_lossy().into_owned();
+        let backend: Arc<dyn Backend> = Arc::new(NodeBackend::new(Arc::new(Shells::detect())));
+
+        // The first link reads the file.
+        let (mut first, mut first_answers) = linked(Arc::clone(&backend));
+        let Response::Ok { .. } = dispatched(
+            &mut first,
+            &mut first_answers,
+            request(
+                "r",
+                METHOD_FS_READ,
+                serde_json::json!({ "path": served, "offset": 1, "limit": 10 }),
+                10_000,
+            ),
+        )
+        .await
+        else {
+            panic!("the read must succeed");
+        };
+        drop(first);
+
+        // A reconnected link starts with nothing observed: what the previous
+        // connection read is not an observation this one may write on.
+        let (mut second, mut second_answers) = linked(backend);
+        let Response::Err { id, error } = dispatched(
+            &mut second,
+            &mut second_answers,
+            request(
+                "w",
+                METHOD_FS_WRITE,
+                serde_json::json!({
+                    "path": served,
+                    "content": "two\n",
+                    "precondition": { "kind": "observed" },
+                }),
+                10_000,
+            ),
+        )
+        .await
+        else {
+            panic!("a reconnected link has observed nothing");
+        };
+        assert_eq!(id, "w");
+        assert_eq!(error.reason(), Some("not_observed"));
+        assert_eq!(std::fs::read_to_string(&path).expect("read file"), "one\n");
+    }
+
     #[tokio::test]
     async fn a_write_and_an_edit_are_answered_once_each() {
         let path = temp_dir("exec-write").join("a.ts");
         let served = path.to_string_lossy().into_owned();
         let (out, mut answers) = mpsc::channel(8);
-        let mut dispatcher =
-            Dispatcher::new(out, Arc::new(NodeBackend::new(Arc::new(Shells::detect()))));
+        let mut dispatcher = Dispatcher::new(
+            out,
+            Arc::new(NodeBackend::new(Arc::new(Shells::detect()))),
+            crate::observe::Watch::new(),
+        );
 
         dispatcher.spawn(request(
             "w",
@@ -1391,9 +1558,10 @@ mod tests {
         }
 
         impl Backend for Delayed {
-            fn execute(&self, request: &Request) -> Terminal {
+            fn execute(&self, request: &Request, _watch: &Watch) -> Terminal {
                 std::thread::sleep(self.delay);
-                self.inner.execute(request)
+                self.inner
+                    .execute(request, &crate::observe::Watch::default())
             }
         }
 
@@ -1404,7 +1572,7 @@ mod tests {
             inner: NodeBackend::new(Arc::new(Shells::detect())),
             delay: Duration::from_millis(100),
         });
-        let mut dispatcher = Dispatcher::new(out, backend);
+        let mut dispatcher = Dispatcher::new(out, backend, crate::observe::Watch::new());
         dispatcher.spawn(request(
             "w",
             METHOD_FS_WRITE,
@@ -1426,8 +1594,11 @@ mod tests {
     #[tokio::test]
     async fn file_work_does_not_serialize_other_requests() {
         let (out, mut answers) = mpsc::channel(8);
-        let mut dispatcher =
-            Dispatcher::new(out, Arc::new(NodeBackend::new(Arc::new(Shells::detect()))));
+        let mut dispatcher = Dispatcher::new(
+            out,
+            Arc::new(NodeBackend::new(Arc::new(Shells::detect()))),
+            crate::observe::Watch::new(),
+        );
 
         // A scan of a large file and a ping: the ping must not wait for it.
         let content = "0123456789\n".repeat(1_000_000);
@@ -1480,7 +1651,7 @@ mod tests {
             delay: Duration::from_millis(100),
             terminal: Terminal::Ok(serde_json::json!({})),
         });
-        let mut dispatcher = Dispatcher::new(out, backend);
+        let mut dispatcher = Dispatcher::new(out, backend, crate::observe::Watch::new());
         dispatcher.spawn(request("a", METHOD_NODE_PING, serde_json::json!({}), 5_000));
         dispatcher.abort_all();
         assert!(dispatcher.cancel("a").is_none());
@@ -1501,7 +1672,7 @@ mod tests {
         }
 
         impl Backend for Capture {
-            fn execute(&self, _request: &Request) -> Terminal {
+            fn execute(&self, _request: &Request, _watch: &Watch) -> Terminal {
                 Terminal::Ok(serde_json::json!({}))
             }
 
@@ -1526,6 +1697,7 @@ mod tests {
             Arc::new(Capture {
                 seen: Arc::clone(&seen),
             }),
+            crate::observe::Watch::new(),
         );
         dispatcher.spawn(request(
             "s",
@@ -1566,36 +1738,35 @@ mod tests {
         let canonical = std::fs::canonicalize(&dir).expect("canonical temp dir");
         let backend = NodeBackend::new(Arc::new(Shells::detect()));
 
-        let opened = backend.execute(&request(
-            "o1",
-            METHOD_WORKSPACE_OPEN,
-            serde_json::json!({ "path": dir.to_string_lossy() }),
-            5_000,
-        ));
+        let opened = backend.execute(
+            &request(
+                "o1",
+                METHOD_WORKSPACE_OPEN,
+                serde_json::json!({ "path": dir.to_string_lossy() }),
+                5_000,
+            ),
+            &crate::observe::Watch::default(),
+        );
         let Terminal::Ok(result) = opened else {
             panic!("opening the temp directory must succeed: {opened:?}");
         };
         let info: WorkspaceInfo = serde_json::from_value(result).expect("workspace shape");
         assert_eq!(info.path, canonical.to_string_lossy().into_owned());
 
-        let Terminal::Ok(result) = backend.execute(&request(
-            "l1",
-            METHOD_WORKSPACE_LIST,
-            serde_json::json!({}),
-            5_000,
-        )) else {
+        let Terminal::Ok(result) = backend.execute(
+            &request("l1", METHOD_WORKSPACE_LIST, serde_json::json!({}), 5_000),
+            &crate::observe::Watch::default(),
+        ) else {
             panic!("list must succeed");
         };
         let listed: WorkspaceListResult = serde_json::from_value(result).expect("list shape");
         assert_eq!(listed.workspaces, vec![info]);
 
         let rebuilt = NodeBackend::new(Arc::new(Shells::detect()));
-        let Terminal::Ok(result) = rebuilt.execute(&request(
-            "l2",
-            METHOD_WORKSPACE_LIST,
-            serde_json::json!({}),
-            5_000,
-        )) else {
+        let Terminal::Ok(result) = rebuilt.execute(
+            &request("l2", METHOD_WORKSPACE_LIST, serde_json::json!({}), 5_000),
+            &crate::observe::Watch::default(),
+        ) else {
             panic!("list must succeed");
         };
         let listed: WorkspaceListResult = serde_json::from_value(result).expect("list shape");
@@ -1621,12 +1792,15 @@ mod tests {
     }
 
     fn opened(backend: &NodeBackend, dir: &Path) -> WorkspaceInfo {
-        let Terminal::Ok(result) = backend.execute(&request(
-            "o",
-            METHOD_WORKSPACE_OPEN,
-            serde_json::json!({ "path": dir.to_string_lossy() }),
-            5_000,
-        )) else {
+        let Terminal::Ok(result) = backend.execute(
+            &request(
+                "o",
+                METHOD_WORKSPACE_OPEN,
+                serde_json::json!({ "path": dir.to_string_lossy() }),
+                5_000,
+            ),
+            &crate::observe::Watch::default(),
+        ) else {
             panic!("open must succeed");
         };
         serde_json::from_value(result).expect("workspace shape")
@@ -1641,6 +1815,7 @@ mod tests {
                 request,
                 out,
                 stop: StopSignal::new(),
+                watch: crate::observe::Watch::new(),
             })
             .expect("a streaming method")
             .await
@@ -1700,7 +1875,10 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    backend.execute(&request(id, method, params, 5_000)),
+                    backend.execute(
+                        &request(id, method, params, 5_000),
+                        &crate::observe::Watch::default()
+                    ),
                     Terminal::Ok(_) | Terminal::Err(_)
                 ),
                 "{method} answers"
@@ -1720,6 +1898,7 @@ mod tests {
                     }),
                     10_000,
                 ),
+                watch: crate::observe::Watch::new(),
                 out: mpsc::channel(8).0,
                 stop: StopSignal::new(),
             })
@@ -1750,16 +1929,19 @@ mod tests {
 
         let mut versions = Vec::new();
         for id in ["w1", "w2"] {
-            let Terminal::Ok(result) = backend.execute(&request(
-                id,
-                METHOD_FS_WRITE,
-                serde_json::json!({
-                    "path": "src/a.rs",
-                    "content": "fn main() {}\n",
-                    "workspace": info.name,
-                }),
-                5_000,
-            )) else {
+            let Terminal::Ok(result) = backend.execute(
+                &request(
+                    id,
+                    METHOD_FS_WRITE,
+                    serde_json::json!({
+                        "path": "src/a.rs",
+                        "content": "fn main() {}\n",
+                        "workspace": info.name,
+                    }),
+                    5_000,
+                ),
+                &crate::observe::Watch::default(),
+            ) else {
                 panic!("a write inside a workspace must succeed");
             };
             let written: sigil_protocol::FsWriteResult =
@@ -1772,16 +1954,19 @@ mod tests {
         assert_eq!(versions, vec![1, 2], "versions are monotonic per document");
 
         // A file no configured server handles is written and not queued.
-        let Terminal::Ok(result) = backend.execute(&request(
-            "w3",
-            METHOD_FS_WRITE,
-            serde_json::json!({
-                "path": "notes.txt",
-                "content": "text\n",
-                "workspace": info.name,
-            }),
-            5_000,
-        )) else {
+        let Terminal::Ok(result) = backend.execute(
+            &request(
+                "w3",
+                METHOD_FS_WRITE,
+                serde_json::json!({
+                    "path": "notes.txt",
+                    "content": "text\n",
+                    "workspace": info.name,
+                }),
+                5_000,
+            ),
+            &crate::observe::Watch::default(),
+        ) else {
             panic!("the write must succeed");
         };
         let written: sigil_protocol::FsWriteResult =
@@ -1790,12 +1975,15 @@ mod tests {
 
         // An absolute path outside every workspace is written and not queued.
         let outside = temp_dir("exec-lsp-outside").join("a.rs");
-        let Terminal::Ok(result) = backend.execute(&request(
-            "w4",
-            METHOD_FS_WRITE,
-            serde_json::json!({ "path": outside.to_string_lossy(), "content": "fn x() {}\n" }),
-            5_000,
-        )) else {
+        let Terminal::Ok(result) = backend.execute(
+            &request(
+                "w4",
+                METHOD_FS_WRITE,
+                serde_json::json!({ "path": outside.to_string_lossy(), "content": "fn x() {}\n" }),
+                5_000,
+            ),
+            &crate::observe::Watch::default(),
+        ) else {
             panic!("the write must succeed");
         };
         let written: sigil_protocol::FsWriteResult =
@@ -1804,12 +1992,15 @@ mod tests {
         assert!(written.lsp.is_empty(), "no workspace, no queue");
 
         // The status is the live one: one server, shared by both writes.
-        let Terminal::Ok(result) = backend.execute(&request(
-            "s1",
-            METHOD_WORKSPACE_STATUS,
-            serde_json::json!({ "name": info.name }),
-            5_000,
-        )) else {
+        let Terminal::Ok(result) = backend.execute(
+            &request(
+                "s1",
+                METHOD_WORKSPACE_STATUS,
+                serde_json::json!({ "name": info.name }),
+                5_000,
+            ),
+            &crate::observe::Watch::default(),
+        ) else {
             panic!("status must answer");
         };
         let status: WorkspaceInfo = serde_json::from_value(result).expect("workspace shape");
@@ -1877,7 +2068,10 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    backend.execute(&request(id, method, params, 5_000)),
+                    backend.execute(
+                        &request(id, method, params, 5_000),
+                        &crate::observe::Watch::default()
+                    ),
                     Terminal::Err(_)
                 ),
                 "{method} must fail"
@@ -1911,16 +2105,19 @@ mod tests {
         let backend = NodeBackend::new(Arc::new(Shells::detect()));
         let info = opened(&backend, &dir);
 
-        let Terminal::Ok(result) = backend.execute(&request(
-            "w1",
-            METHOD_FS_WRITE,
-            serde_json::json!({
-                "path": "src/a.rs",
-                "content": "fn main() {}\n",
-                "workspace": info.name,
-            }),
-            5_000,
-        )) else {
+        let Terminal::Ok(result) = backend.execute(
+            &request(
+                "w1",
+                METHOD_FS_WRITE,
+                serde_json::json!({
+                    "path": "src/a.rs",
+                    "content": "fn main() {}\n",
+                    "workspace": info.name,
+                }),
+                5_000,
+            ),
+            &crate::observe::Watch::default(),
+        ) else {
             panic!("the bytes are on disk whether or not a server can run");
         };
         let written: sigil_protocol::FsWriteResult =
@@ -1934,12 +2131,15 @@ mod tests {
             "fn main() {}\n"
         );
 
-        let Terminal::Ok(result) = backend.execute(&request(
-            "s1",
-            METHOD_WORKSPACE_STATUS,
-            serde_json::json!({ "name": info.name }),
-            5_000,
-        )) else {
+        let Terminal::Ok(result) = backend.execute(
+            &request(
+                "s1",
+                METHOD_WORKSPACE_STATUS,
+                serde_json::json!({ "name": info.name }),
+                5_000,
+            ),
+            &crate::observe::Watch::default(),
+        ) else {
             panic!("status must answer");
         };
         let status: WorkspaceInfo = serde_json::from_value(result).expect("workspace shape");
@@ -1988,16 +2188,19 @@ mod tests {
         let backend = NodeBackend::new(Arc::new(Shells::detect()));
         let info = opened(&backend, &dir);
         let write = |id: &str| {
-            backend.execute(&request(
-                id,
-                METHOD_FS_WRITE,
-                serde_json::json!({
-                    "path": "src/a.rs",
-                    "content": "fn main() {}\n",
-                    "workspace": info.name,
-                }),
-                5_000,
-            ))
+            backend.execute(
+                &request(
+                    id,
+                    METHOD_FS_WRITE,
+                    serde_json::json!({
+                        "path": "src/a.rs",
+                        "content": "fn main() {}\n",
+                        "workspace": info.name,
+                    }),
+                    5_000,
+                ),
+                &crate::observe::Watch::default(),
+            )
         };
         assert!(matches!(write("w1"), Terminal::Ok(_)));
         assert_eq!(
@@ -2006,12 +2209,15 @@ mod tests {
         );
 
         // A reload that takes effect stops the old process; the answer says so.
-        let Terminal::Ok(result) = backend.execute(&request(
-            "g1",
-            METHOD_WORKSPACE_RELOAD,
-            serde_json::json!({ "name": info.name }),
-            10_000,
-        )) else {
+        let Terminal::Ok(result) = backend.execute(
+            &request(
+                "g1",
+                METHOD_WORKSPACE_RELOAD,
+                serde_json::json!({ "name": info.name }),
+                10_000,
+            ),
+            &crate::observe::Watch::default(),
+        ) else {
             panic!("reload must succeed");
         };
         let reloaded: WorkspaceInfo = serde_json::from_value(result).expect("workspace shape");
@@ -2029,12 +2235,15 @@ mod tests {
         );
 
         // A close stops it too, and the name is gone.
-        let Terminal::Ok(_) = backend.execute(&request(
-            "c1",
-            METHOD_WORKSPACE_CLOSE,
-            serde_json::json!({ "name": info.name }),
-            10_000,
-        )) else {
+        let Terminal::Ok(_) = backend.execute(
+            &request(
+                "c1",
+                METHOD_WORKSPACE_CLOSE,
+                serde_json::json!({ "name": info.name }),
+                10_000,
+            ),
+            &crate::observe::Watch::default(),
+        ) else {
             panic!("close must succeed");
         };
         assert_eq!(
@@ -2078,16 +2287,19 @@ mod tests {
         let info = opened(&backend, &dir);
 
         // Any enabled entry whose file types match starts: it is not a built-in table.
-        let Terminal::Ok(result) = backend.execute(&request(
-            "w1",
-            METHOD_FS_WRITE,
-            serde_json::json!({
-                "path": "src/a.ts",
-                "content": "export const a = 1\n",
-                "workspace": info.name,
-            }),
-            5_000,
-        )) else {
+        let Terminal::Ok(result) = backend.execute(
+            &request(
+                "w1",
+                METHOD_FS_WRITE,
+                serde_json::json!({
+                    "path": "src/a.ts",
+                    "content": "export const a = 1\n",
+                    "workspace": info.name,
+                }),
+                5_000,
+            ),
+            &crate::observe::Watch::default(),
+        ) else {
             panic!("the write must succeed");
         };
         let written: sigil_protocol::FsWriteResult =
@@ -2174,7 +2386,7 @@ mod tests {
         let backend = NodeBackend::new(Arc::new(Shells::detect()));
         let info = opened(&backend, &dir);
         let (out, mut answers) = mpsc::channel(8);
-        let mut dispatcher = Dispatcher::new(out, Arc::new(backend));
+        let mut dispatcher = Dispatcher::new(out, Arc::new(backend), crate::observe::Watch::new());
         dispatcher.spawn(request(
             "d1",
             METHOD_LSP_DIAGNOSTICS,
@@ -2301,12 +2513,15 @@ mod tests {
         // Closing the workspace forgets the name; the registry has no live state
         // left to describe.
         assert!(matches!(
-            backend.execute(&request(
-                "w1",
-                METHOD_WORKSPACE_CLOSE,
-                serde_json::json!({ "name": info.name }),
-                5_000,
-            )),
+            backend.execute(
+                &request(
+                    "w1",
+                    METHOD_WORKSPACE_CLOSE,
+                    serde_json::json!({ "name": info.name }),
+                    5_000,
+                ),
+                &crate::observe::Watch::default()
+            ),
             Terminal::Ok(_)
         ));
         assert!(backend.workspaces.identity(&info.name).is_none());
@@ -2358,12 +2573,15 @@ mod tests {
             Some("mcp_start_failed")
         );
 
-        let Terminal::Ok(value) = backend.execute(&request(
-            "w1",
-            METHOD_WORKSPACE_STATUS,
-            serde_json::json!({ "name": info.name }),
-            5_000,
-        )) else {
+        let Terminal::Ok(value) = backend.execute(
+            &request(
+                "w1",
+                METHOD_WORKSPACE_STATUS,
+                serde_json::json!({ "name": info.name }),
+                5_000,
+            ),
+            &crate::observe::Watch::default(),
+        ) else {
             panic!("status must succeed");
         };
         let status: WorkspaceInfo = serde_json::from_value(value).expect("workspace shape");

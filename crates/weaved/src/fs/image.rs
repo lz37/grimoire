@@ -46,6 +46,7 @@ use crate::exec::{
     StreamTask, Terminal, associated, cancelled, deadline_error, decode, encode, routed_path,
 };
 use crate::fs::path;
+use crate::observe::Watch;
 use crate::workspace::Registry;
 
 /// `event.stream` value for the image byte stream.
@@ -74,7 +75,7 @@ impl Image {
 
 /// `fs.image` read and validated: the bytes, the media type they really are, and
 /// the observation token they were read under.
-pub fn read(params: &FsImageParams) -> Result<Image, ProtocolError> {
+pub fn read(params: &FsImageParams, watch: &Watch) -> Result<Image, ProtocolError> {
     path::validate(&params.path)?;
     let canonical = std::fs::canonicalize(&params.path)
         .map_err(|error| path::from_io(&params.path, "resolve", &error))?;
@@ -150,6 +151,9 @@ pub fn read(params: &FsImageParams) -> Result<Image, ProtocolError> {
     let after =
         std::fs::metadata(&canonical).map_err(|error| path::from_io(&display, "stat", &error))?;
     let version = verify_unchanged(&display, &before, &after, data.len() as u64)?;
+    // An image read is an observation like any other read: what it returns is what
+    // a later write is compared against.
+    watch.record(&canonical, &version);
 
     Ok(Image {
         path: display,
@@ -222,7 +226,12 @@ pub fn image(task: StreamTask, workspaces: Arc<Registry>) -> BoxFuture<'static, 
 }
 
 async fn run(task: StreamTask, workspaces: Arc<Registry>) -> Terminal {
-    let StreamTask { request, out, stop } = task;
+    let StreamTask {
+        request,
+        out,
+        stop,
+        watch,
+    } = task;
     let params: FsImageParams = match decode(&request) {
         Ok(params) => params,
         Err(error) => return Terminal::Err(error),
@@ -248,7 +257,7 @@ async fn run(task: StreamTask, workspaces: Arc<Registry>) -> Terminal {
         () = stop.stopped() => return Terminal::Err(cancelled("cancelled")),
         result = tokio::time::timeout(
             budget,
-            tokio::task::spawn_blocking(move || read(&owned)),
+            tokio::task::spawn_blocking(move || read(&owned, &watch)),
         ) => result,
     };
     let image = match loaded {
@@ -452,7 +461,7 @@ mod tests {
     }
 
     fn refused(path: &str) -> ProtocolError {
-        read(&params(path)).expect_err("must be refused")
+        read(&params(path), &crate::observe::Watch::default()).expect_err("must be refused")
     }
 
     #[test]
@@ -522,7 +531,8 @@ mod tests {
         // No extension: the magic number decides, and the metadata describes the
         // bytes that were actually streamed.
         let bare = write_sample(&dir, "logo", &png(vec![0; 8]));
-        let image = read(&params(&bare)).expect("a bare png passes");
+        let image =
+            read(&params(&bare), &crate::observe::Watch::default()).expect("a bare png passes");
         assert_eq!(image.media_type, ImageMediaType::Png);
         assert_eq!(image.bytes, 16);
         assert_eq!(chunk_count(image.bytes), 1);
@@ -653,7 +663,11 @@ mod tests {
         exact.set_len(MAX_IMAGE_BYTES).expect("sparse to the limit");
         drop(exact);
 
-        let image = read(&params(&path.to_string_lossy())).expect("a file at the limit is served");
+        let image = read(
+            &params(&path.to_string_lossy()),
+            &crate::observe::Watch::default(),
+        )
+        .expect("a file at the limit is served");
         assert_eq!(image.bytes, MAX_IMAGE_BYTES);
         assert_eq!(image.data.len() as u64, MAX_IMAGE_BYTES);
         assert_eq!(image.media_type, ImageMediaType::Png);
@@ -664,7 +678,7 @@ mod tests {
         let dir = temp_dir("image-chunks");
         let body = vec![0xABu8; (IMAGE_CHUNK_BYTES as usize) * 2 + 1000];
         let path = write_sample(&dir, "big.png", &png(body));
-        let image = read(&params(&path)).expect("reads");
+        let image = read(&params(&path), &crate::observe::Watch::default()).expect("reads");
         assert_eq!(image.bytes, image.data.len() as u64);
         assert_eq!(chunk_count(image.bytes), 3);
         let lengths: Vec<usize> = image.slices().map(|slice| slice.len()).collect();
@@ -684,20 +698,38 @@ mod tests {
     }
 
     #[test]
+    fn an_image_read_records_the_version_it_returned() {
+        let dir = temp_dir("image-watch");
+        let sample = write_sample(&dir, "a.png", &png(vec![0; 4]));
+        let watch = crate::observe::Watch::default();
+        let image = read(&params(&sample), &watch).expect("read the image");
+        let canonical = std::fs::canonicalize(&sample).expect("canonical");
+        assert_eq!(
+            watch
+                .fresh(&canonical)
+                .expect("the image read is an observation"),
+            image.version
+        );
+    }
+
+    #[test]
     fn image_paths_follow_the_same_rules_as_the_rest_of_fs() {
         let dir = temp_dir("image-policy");
         write_sample(&dir, "a.png", &png(vec![0; 4]));
 
         assert_eq!(
-            read(&params("relative/a.png"))
+            read(&params("relative/a.png"), &crate::observe::Watch::default())
                 .expect_err("relative")
                 .reason(),
             Some(path::REASON_ILLEGAL_ON_TARGET)
         );
         assert_eq!(
-            read(&params(&dir.join("absent.png").to_string_lossy()))
-                .expect_err("missing")
-                .reason(),
+            read(
+                &params(&dir.join("absent.png").to_string_lossy()),
+                &crate::observe::Watch::default()
+            )
+            .expect_err("missing")
+            .reason(),
             Some(path::REASON_NOT_FOUND)
         );
     }

@@ -35,6 +35,7 @@ use tokio_tungstenite::{WebSocketStream, connect_async};
 use crate::config::Config;
 use crate::exec::{Backend, Dispatcher, NodeBackend, cancelled};
 use crate::identity::NodeIdentity;
+use crate::observe::Watch;
 use crate::reconnect::{
     LinkEnd, Reconnector, Retry, is_permanent_connect_error, is_terminal_close,
 };
@@ -144,7 +145,9 @@ async fn attempt(
     // queues its notices there instead of writing the socket itself: a notice can
     // never overtake an answer, and it stops as soon as the link does.
     let notices = out.clone();
-    let mut dispatcher = Dispatcher::new(out, Arc::clone(&backend));
+    // One watch per link: a reconnect is a new `attempt`, so nothing observed on the
+    // previous connection survives it.
+    let mut dispatcher = Dispatcher::new(out, Arc::clone(&backend), Watch::new());
 
     if let Some(end) = deliver(send_frame(&mut socket, session.start()).await, false)? {
         return Ok(end);
@@ -745,11 +748,12 @@ mod tests {
     }
 
     impl Backend for SlowReads {
-        fn execute(&self, request: &Request) -> Terminal {
+        fn execute(&self, request: &Request, _watch: &Watch) -> Terminal {
             if request.method == METHOD_FS_READ {
                 std::thread::sleep(self.delay);
             }
-            self.inner.execute(request)
+            self.inner
+                .execute(request, &crate::observe::Watch::default())
         }
 
         fn stream(
@@ -785,7 +789,7 @@ mod tests {
     }
 
     impl Backend for Reclaims {
-        fn execute(&self, request: &Request) -> Terminal {
+        fn execute(&self, request: &Request, _watch: &Watch) -> Terminal {
             assert_eq!(request.method, METHOD_NODE_PING, "only pings are sent");
             Terminal::Ok(serde_json::json!({}))
         }
@@ -828,7 +832,7 @@ mod tests {
     }
 
     impl Backend for ReadyNotices {
-        fn execute(&self, request: &Request) -> Terminal {
+        fn execute(&self, request: &Request, _watch: &Watch) -> Terminal {
             assert_eq!(request.method, METHOD_NODE_PING, "only pings are sent");
             Terminal::Ok(serde_json::json!({}))
         }

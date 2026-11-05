@@ -31,6 +31,7 @@ export { nodeSource } from '#arcanist/sources/node'
 export { resultSource } from '#arcanist/sources/result'
 export { shellSource } from '#arcanist/sources/shell'
 export { workspaceSource } from '#arcanist/sources/workspace'
+export { MemoryObservationStore } from '#arcanist/ports/types'
 export type {
   BindingPort,
   Clock,
@@ -41,6 +42,8 @@ export type {
   Metrics,
   NodeInfo,
   NodeRegistryPort,
+  ObservationStore,
+  Precondition,
   ResultStorePort,
   ResultSummary,
   RpcPort,

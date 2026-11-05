@@ -221,6 +221,7 @@ async fn background(
         request,
         out: _,
         stop,
+        ..
     } = task;
     let params: ShellStartParams = match decode(&request) {
         Ok(params) => params,
@@ -534,7 +535,9 @@ async fn start(
     workspaces: &Registry,
     global_shell: bool,
 ) -> Terminal {
-    let StreamTask { request, out, stop } = task;
+    let StreamTask {
+        request, out, stop, ..
+    } = task;
     let params: ShellRunParams = match decode(&request) {
         Ok(params) => params,
         Err(error) => return Terminal::Err(error),
@@ -1494,6 +1497,7 @@ mod tests {
             },
             out,
             stop,
+            watch: crate::observe::Watch::new(),
         };
         (task, rx)
     }
@@ -1532,6 +1536,7 @@ mod tests {
             },
             out,
             stop: StopSignal::new(),
+            watch: crate::observe::Watch::new(),
         };
         (task, rx)
     }

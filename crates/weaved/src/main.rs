@@ -24,6 +24,7 @@ mod identity;
 mod init;
 mod job;
 mod notices;
+mod observe;
 mod paths;
 mod reconnect;
 mod run;

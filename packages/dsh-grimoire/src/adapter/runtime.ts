@@ -45,6 +45,7 @@ import type {
   NodeInfo,
   NodeName,
   NodeRegistryPort,
+  ObservationStore,
   ResultStorePort,
   Runtime,
   RpcPort,
@@ -55,6 +56,7 @@ import type {
 import {
   CoreError,
   MemoryAnchorStore,
+  MemoryObservationStore,
   fsSource,
   globalSource,
   jobSource,
@@ -169,6 +171,14 @@ export interface RuntimeDeps {
    * across the tool-surface change.
    */
   readonly hooks?: RemoteToolHooks
+  /**
+   * The read-version memory, when a caller wants to own it.
+   *
+   * One map serves the whole plugin — a read through `read` must authorize a
+   * `write` made in the same conversation — and it holds no clock at all: the
+   * node decides whether a version is still current.
+   */
+  readonly observations?: ObservationStore
   /** Adapter log door for failures the core never sees. */
   readonly log: (message: string) => void
 }
@@ -191,6 +201,14 @@ function linkOf(deps: RuntimeDeps, node: NodeName): Routed | undefined {
 export interface ArcanistRuntime {
   /** The one anchor table; the plugin owns Agent inheritance and lifetime. */
   readonly anchors: AnchorStore
+  /**
+   * The versions this process has read, one map for the whole plugin.
+   *
+   * The node owns whether a version still authorizes a mutation; this only has
+   * to be shared (so a read through one tool authorizes a write through another)
+   * and dropped when the plugin unloads.
+   */
+  readonly observations: ObservationStore
   /** Build one call's complete tool context. */
   readonly runtimeFor: RuntimeFor
 }
@@ -552,8 +570,13 @@ const METRICS: Metrics = {
  * a call with no workspace, no agent, or no reader, so a hint can never turn a
  * successful mutation into a failed one.
  */
-function fsPort(deps: RuntimeDeps, rpc: RpcPort, call: CallContext): FsSource {
-  const inner = fsSource(rpc, imagePort(deps, call))
+function fsPort(
+  deps: RuntimeDeps,
+  rpc: RpcPort,
+  call: CallContext,
+  observations: ObservationStore,
+): FsSource {
+  const inner = fsSource(rpc, imagePort(deps, call), observations)
   const hooks = deps.hooks
   if (hooks === undefined) return inner
   const report = (node: NodeName, workspace: string | undefined, value: Json): void => {
@@ -893,6 +916,7 @@ export function createArcanistRuntime(deps: RuntimeDeps): ArcanistRuntime {
   const nodes = nodePort(deps)
   const globals = globalPort(deps)
   const results = resultPort(deps)
+  const observations = deps.observations ?? new MemoryObservationStore()
 
   const runtimeFor: RuntimeFor = (_exec, call) => {
     const rpc = new CallRpc(deps, call)
@@ -902,7 +926,7 @@ export function createArcanistRuntime(deps: RuntimeDeps): ArcanistRuntime {
       bindings,
       node: nodeSource(nodes),
       workspace: workspacePort(deps, rpc, bindings, call),
-      fs: fsPort(deps, rpc, call),
+      fs: fsPort(deps, rpc, call, observations),
       mcp: mcpPort(rpc, bindings),
       lsp: lspPort(rpc, bindings),
       global: globalSource(globals),
@@ -915,5 +939,5 @@ export function createArcanistRuntime(deps: RuntimeDeps): ArcanistRuntime {
     return ctx
   }
 
-  return { anchors, runtimeFor }
+  return { anchors, observations, runtimeFor }
 }
