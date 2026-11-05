@@ -20,11 +20,11 @@
 
 ## 0. 本文件与第一步的关系
 
-| 类别     | 处理方式                                                                                                                                                                                                             |
-| -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 被取代   | 第一步 §1.2 的“不做审批 UI / 人类 presence”、§4 工具表的 `bash`/`pwsh`/`skill` 三行、§14.1 中与之相关的行、§14.2 的 `.agents` 结构与 `skill` 解锁两条                                                                |
-| 被补充   | 第一步 §3.1（node 字段）、§3.2（grant 与 workspace 的关系）、§3.4（`res://skill` 的三层地址、`res://cmd` 不再声明）、§3.5（提示的去重寿命）、§8.5（请求载荷）、§10（错误码）、§11（全局技能的存储）、§12（安全叙事） |
-| 保持不变 | 反向连接与认证、八种帧与关闭码、`res://` 语法与 `abs/` 三形态、固定工具面原则、`res://docs`、weaved 作为节点 owner、全内存状态边界                                                                                   |
+| 类别     | 处理方式                                                                                                                                                                                                                                  |
+| -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 被取代   | 第一步 §1.2 的“不做审批 UI / 人类 presence”、§4 工具表的 `bash`/`pwsh`/`skill` 三行、§14.1 中与之相关的行、§14.2 的 `.agents` 结构与 `skill` 解锁两条                                                                                     |
+| 被补充   | 第一步 §3.1（node 字段）、§3.2（grant 与 workspace 的关系）、§3.4（`res://global` 白名单、技能与规则作为普通文件、`res://cmd` 不再声明）、§3.5（提示的去重寿命）、§8.5（请求载荷）、§10（错误码）、§11（全局技能的存储）、§12（安全叙事） |
+| 保持不变 | 反向连接与认证、八种帧与关闭码、`res://` 语法与 `abs/` 三形态、固定工具面原则、`res://docs`、weaved 作为节点 owner、全内存状态边界                                                                                                        |
 
 本文不重述第一步已经冻结的内容。任何与第一步重复的表述都是为了说明差异，不是第二套规则。
 
@@ -336,6 +336,13 @@ Request { method, params, grant_roots, grant_capabilities }
 
 **顺序不可合并**：解析目标 → 由节点判定属于保护面（并给出预览所需的枚举与版本） → 生成预览与承诺 → **不写盘** → 等人 → 只有 `allowed-once` 才落盘。先写再问等于事后审查：文件已经变了，watcher 已经读到，下一次 `res open` 可能已经把它当作配置读进去。
 
+**落盘动作只有两种**（`Apply` 判别联合），批准之后按类型执行：
+
+- `node-fs`：节点上的文件操作。记录里保存 wire 方法、参数与 grant roots；批准后由队列重发一次并带 `approval: <id>`，节点再复核 grant、`deny_roots` 与保护面。
+- `domain`：dsh 侧 `ctx.storageDomain` 的键值写入（global 层的 `AGENTS.md` 与 `skills/<name>/SKILL.md`）。记录里保存域、key、值与 `ifVersion`；批准后由插件写入，版本冲突即失败并重新申请。
+
+不引入第三种：宿主文件不直接可写，global 层的文件就是域记录。
+
 - **子 Agent**：节点判定为保护目标之后，这次调用返回 `approval_pending` 与一个**幂等请求 id**；同一个 id 重复投递只应用一次。批准后由**队列**执行这次操作，**不是申请方重放**——申请方只按 id 取结果；
 - **主 Agent**：自己的保护写直连人；对子 Agent 的申请只能 `list` / `reject` / `forward`，**没有 `approve`**。主 Agent 不是答题器，不能替人放行；
 - **说明不进入判定**：审批缝只回四种封闭结果，不携带自由文本；唯一存在的说明是主 Agent 在 `approvals reject` 里给出的 `note`，它以带标签的消息注入申请方，显式标注对应的请求 id；它是说明，**不构成许可**，不被当作同意，也不改变任何判定；
@@ -408,40 +415,27 @@ Request { method, params, grant_roots, grant_capabilities }
 - 来源跟着 workspace 走，**不跟 dsh 进程走**。一个 Agent 同时操作多个项目时，规则必须按地址解析，不能共享一套。
 - 与第一步 §4.1 已有的“不通过 `agent.inject()` 把同一调用结果再发一遍”是同一条精神：不重复注入，不建立影子缓存。
 
-### 5.3 skills 三级
+### 5.3 skills 三级：同一套布局，三种位置
 
-三层技能、三个位置、一套地址语法。第二段永远是 **tier**：
+技能不是一种新的地址类型，就是普通文件；三层只是位置不同。**没有 `res://skill` 根**，也没有 tier 地址语法。
 
-```text
-res://skill                                    该 Agent grant 内的技能索引入口（只列三层，不递归）
-res://skill/global                             全局索引
-res://skill/global/<name>                      全局技能
-res://skill/node/<node>                        该节点的索引
-res://skill/node/<node>/<name>                 节点级技能
-res://skill/ws/<node>/<workspace>              该 workspace 的索引
-res://skill/ws/<node>/<workspace>/<name>       workspace 级技能
-```
-
-| 级     | 位置                                   | 集合地址                            | 项目地址                                   | 性质                                                       |
-| ------ | -------------------------------------- | ----------------------------------- | ------------------------------------------ | ---------------------------------------------------------- |
-| 全局   | dsh 侧（storage domain，后期为数据库） | `res://skill/global`                | `res://skill/global/<name>`                | 与机器无关的通用流程；零节点依赖，像 `res://docs` 一样可读 |
-| 节点级 | 该节点的 `~/.agents/skills`            | `res://skill/node/<node>`           | `res://skill/node/<node>/<name>`           | 这台机器的工具链相关                                       |
-| ws 级  | `<workspace>/.agents/skills`           | `res://skill/ws/<node>/<workspace>` | `res://skill/ws/<node>/<workspace>/<name>` | 这个项目的规矩                                             |
+| 级                               | 规则文件                                      | 技能                                                       |
+| -------------------------------- | --------------------------------------------- | ---------------------------------------------------------- |
+| global（dsh 侧，storage domain） | `res://global/AGENTS.md`                      | `res://global/skills/<name>/SKILL.md`                      |
+| node（节点的 agent 状态根）      | `res://fs/<node>/abs/<agents_root>/AGENTS.md` | `res://fs/<node>/abs/<agents_root>/skills/<name>/SKILL.md` |
+| ws（workspace）                  | `res://fs/<node>/ws/<ws>/AGENTS.md`           | `res://fs/<node>/ws/<ws>/.agents/skills/<name>/SKILL.md`   |
 
 规则：
 
-- **tier 段是保留字**（`global` / `node` / `ws`）。节点别名不得取这三个值，冲突在配置校验时拒绝，不做重命名。
-- **每层基数固定**：kind 之后 `global` 为 2 段、`node` 为 3 段、`ws` 为 4 段，因此 `read` 不需要按段数猜意图。把 tier 放在 `<node>` 之前就是为了这一点——沿用 `<node>/<workspace>/<name>` 的形状时，节点级与 ws 级只能靠段数区分，`skill/dev/proj` 会同时读得通两种含义。
-- **集合地址 = 项目地址去掉 `<name>`**：对集合的 `list` 返回索引条目，对项目的 `read` 返回正文（该技能的 `SKILL.md`）。与 `res://node` / `res://ws/<node>` 的集合语义一致。
-- `<name>` 与其他资源名同字符集 `[a-z0-9._-]`。
-- **解析在 weaved**：节点级 = `<home>/.agents/skills/<name>/SKILL.md`，ws 级 = `<workspace 根>/.agents/skills/<name>/SKILL.md`。home 由节点自己解析，地址里不出现 `~`；`abs/` 的三种形态（posix / 盘符 / UNC）保持不变，**不新增 `~` 形态**。
-- **全局正文由 dsh 侧提供**（storage domain）：`read res://skill/global/<name>` 不需要任何节点在线，与 `res://docs` 同一类。
-- **写删都是请求，不会直接生效**：三层都属于指令面，`write` / `edit` / `delete` 命中时由插件生成预览并等人批（§4.3、§4.4），`reason` 必填；未获 `allowed-once` 之前不落盘，申请方也不重放操作。
-- **删除整个技能**：`path` 使用上表对应的技能项目地址；global 由 dsh 删除 storage domain 中该技能的完整记录/bundle，零节点在线也可执行，node/ws 由 weaved 按 §3.4、§3.5 校验 canonical containment 与符号链接后删除对应 `.agents/skills/<name>/` 整个目录（`recursive` 必填，命中保护面必须人批），只删 `SKILL.md` 不算成功。成功后从对应索引移除并使该资源的去重/hash 记录失效；后续 `open` 不再推送，`read` 返回 `path_invalid` + `data.reason: not_found`。已经进入会话历史或摘要的正文不回溯删除。
-- **同名不合并、不静默覆盖**：索引里三条都列出并带 `tier`，由模型自己选。与第一步 §3.3“撞名不静默 `_2`”是同一条原则。
-- **索引条目**：`{ name, description, tier, address }`。每个索引块另带一次该层的正文目录（`res://fs/<node>/ws/<ws>/.agents/skills` 之类）供 `grep` / `glob` 使用，不逐条重复。
-- `res://skill` 只列三层入口，**不递归 fan-out**；真正给模型看的索引由 `res open` 推送（§5.4）。
-- 全局技能存放在 dsh 的 storage domain（第一步 §11 已预留“以后确实需要持久化再用 dsh storage domain”）。**信任数组仍留在配置文件**，不进数据库。
+- **`agents_root` 是节点上报的绝对路径**，由平台定义：Unix `~/.agents`、Android 应用数据目录、iOS container、Windows `%USERPROFILE%\.agents`。地址里不出现 `~`；该字段缺席表示这个平台没有可写文件系统，**node 层不存在**（不推送、不报错，fail soft）。
+- `<name>` 与其它资源名同字符集 `[a-z0-9._-]`。一个技能是 `<name>/` 目录，v1 只要求其中的 `SKILL.md`。
+- **技能没有专用动词**：`read` / `write` / `edit` / `delete` 就是普通文件动词；列目录用 `search.glob`（`*/SKILL.md`），描述从 frontmatter 里读，读取有界。
+- **全局正文由 dsh 侧提供**（storage domain）：零节点在线可读，与 `res://docs` 同一类。
+- **写删都是保护面请求**：node/ws 由节点拒绝触发（`AGENTS.md` 与 `.agents` 已在保护清单；`agents_root` 前缀本身也必须加入节点的保护清单），global 由插件判定并走 `Apply.domain`。三层都要求 `reason`、人批、**一次一个文件**；不做 bundle 发布，也不做持久路径授权。
+- **删除整个技能**：node/ws 用 `delete` 的 `recursive`（保护面预览会列出全部成员）；global 删除域记录。
+- **同名不合并、不静默覆盖**：索引里三层都列出，由模型按完整地址自己选，与第一步 §3.3 同一条原则。
+- **索引条目**：`{ name, description, tier, address }`；`address` 就是上表中的完整文件地址，不另造别名。
+- 全局技能存放在 dsh 的 storage domain（第一步 §11 预留）。**信任数组仍留在配置文件**，不进数据库。
 
 ### 5.4 在 `res open` 时推送
 
@@ -449,8 +443,8 @@ res://skill/ws/<node>/<workspace>/<name>       workspace 级技能
 
 `res open` 成功后，sigil 在结果里附带：
 
-1. **`AGENTS.md` 正文**（带来源包装，见 §5.6），以及嵌套规则文件的路径列表（只列路径，不展开内容）；
-2. **技能索引**：每条 `name`、`description`、`tier`、正文路径。
+1. **规则正文**：node 层与 ws 层的 `AGENTS.md`（带来源包装，见 §5.6），以及 ws 嵌套规则文件的路径列表（只列路径，不展开内容）；
+2. **技能索引**：每条 `name`、`description`、`tier`、完整文件地址。
 
 形状示例：
 
@@ -466,19 +460,23 @@ res open → res://ws/win-box/proj
   Nested rules (read on demand):
   res://fs/win-box/ws/proj/web/AGENTS.md
 
-[skills] read a body on demand; this workspace's skill directory:
-res://fs/win-box/ws/proj/.agents/skills
-  release   desc: cut a tag and generate a changelog   tier: ws      res://skill/ws/win-box/proj/release
-  fmt       desc: format to this repo's style          tier: node    res://skill/node/win-box/fmt
-  report    desc: produce a weekly report              tier: global  res://skill/global/report
+[skills] read a body on demand:
+  release   desc: cut a tag and generate a changelog   tier: ws
+            res://fs/win-box/ws/proj/.agents/skills/release/SKILL.md
+  fmt       desc: format to this repo's style          tier: node
+            res://fs/win-box/abs/<agents_root>/skills/fmt/SKILL.md
+  report    desc: produce a weekly report              tier: global
+            res://global/skills/report/SKILL.md
 ```
 
 规则：
 
-- **规则推正文，技能推描述**。`AGENTS.md` 是环境指令，模型不会主动去查；技能是“要用时才用”，只给索引。
-- **上限**：`AGENTS.md` 正文按 8 KiB 截断，超出的给路径；嵌套规则只列路径；技能条数与描述长度受既有预算约束（第一步 §4.6）。
-- **全局技能**不依赖节点，可以在会话开始时推一次索引；node/ws 级只在 `open` 时推。
-- 嵌套 `AGENTS.md` 的适用规则复用第一步 §3.2 的“最深匹配”算法：从 workspace 根到目标目录，取最近的规则文件。**不自动拼接多份注入**，只列路径。
+- **规则推正文，技能推描述**。`AGENTS.md` 是环境指令，模型不会主动去查；技能是“要用时才用”，只给索引与地址。
+- **顺序**：global 规则由 dsh 自身在首请求前注入（§5.11），node → ws 由本推送追加；宽到窄。内容相同的条目只渲染一次。
+- **上限**：每条规则按 8 KiB 截断，超出给路径；嵌套规则只列路径；每个技能根最多列 32 条索引，描述 ≤ 200 字符，正文按需读。超出部分只给目录地址。
+- **`agents_root` 缺席**（平台没有可写文件系统）：跳过 node 层，不报错。
+- **推送失败不影响 `open`**：节点离线、规则读取失败、索引过大都只在结果里说明原因，`open` 仍成功。
+- **去重**：按内容 hash；首次 open、内容变化、`compaction/end` 后各一次，复用 LSP 示例的窄门（§7），不新增第二套记账。
 - 推送不改变 `res open` 的原有语义：注册 workspace、确定服务上下文。它不启动任何进程。
 
 ### 5.5 只放一份
@@ -524,25 +522,27 @@ res://fs/win-box/ws/proj/.agents/skills
 
 解锁条件改为：**原生 `skill` 工具支持 node/workspace 级 grant**。在那之前，即使人侧 `/skill` 被使用，模型侧的技能仍然只走数据面。
 
-### 5.11 宿主侧的上下文注入是另一条通道
+### 5.11 宿主侧注入：global 层保留，项目链关闭
 
-dsh 会在会话组装时自动加载**宿主仓库**的 `AGENTS.md` 一类上下文文件。在远程执行下，模型可能完全不碰宿主仓库，却背着一份与任何 workspace 都无关的项目规则。
+`dsh-agent-instructions` 在会话首请求前加载两段：
 
-第一步 §4.0 的策略只管 dsh 内置工具，**管不到这条注入通道**。这与“第三方插件注册的工具不受策略管理”是同一类缺口。
+| 链         | 内容                                                                    | 处理                                                                                                                                |
+| ---------- | ----------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| 用户全局   | `$DSH_HOME/AGENTS.md`、`<agentsHome>/AGENTS.md`                         | **保留**：这就是云端 dsh 的“心智宪法”，所有会话的基线；由 `res://global/` 管理（§5.3），写入走 §4 的申请                            |
+| 宿主项目链 | 进程 cwd 的 `.git` 根到 cwd 的 `AGENTS.md`/`CLAUDE.md` 及 `.local` 变体 | **关闭**：项目在节点上，宿主 cwd 的仓库与本次会话无关。用 `projectRootMarkers` 指向不存在的标记（或空列表，若加载器支持）让该链为空 |
 
-**本文不解决它**，但要求文档明确承认：宿主项目上下文只对宿主仓库有效，不投射到任何 node；远程 profile 下它的存在属于待办项（见 §8 待定）。
+这样上下文层次是 **global（dsh 注入）→ node（推送）→ ws（推送）→ 技能索引（推送）**，宽到窄、各自带来源。
 
----
+这条通道不改变“工具策略只管工具”的边界：它是指令注入，不是工具执行；也正因如此，写它必须走 §4 的申请，不能把它变成第二个可写入口。
 
 ### 5.12 目标实现（2026-11-05）
 
-- **两个 RPC**：`skill.list`（按 tier 返回索引条目）与 `skill.read`（返回正文）。node tier 由 weaved 解析 `<home>/.agents/skills/<name>/SKILL.md`，ws tier 解析 `<workspace 根>/.agents/skills/<name>/SKILL.md`；两级都在 weaved 完成名字校验与 canonical containment。global tier 由 dsh 侧 `ctx.storageDomain` 提供（第四步 §3），不经过节点。
-- **方法策略**：两个方法登记进 `authorize` 策略表——`paths` 为空（目标由节点解析），ws tier 标记 `workspace`；未登记不可分派。
-- **只读**：v1 三层都只读。模型没有写技能的入口；对 `.agents/**` 的 `write`/`edit`/`delete` 仍是保护面请求，人批后由索引下一次现查反映。
-- **索引形状**：`{ name, description, tier, address }`；集合地址返回索引，项目地址返回正文（§5.3）。不递归 fan-out。
-- **推送**：`res open` 成功时附带 `AGENTS.md` 正文（带 §5.6 来源包装）、嵌套规则路径与技能索引；正文按 8 KiB 截断，索引条数受 §4.6 预算约束。推送失败**不影响** `open` 成功，只在结果中说明原因。
-- **去重与重推**：按内容 hash；首次 open、内容变化、`compaction/end` 后各一次。复用 LSP 示例的窄门（只清该 Agent 的 delivered）与 pending/delivered 语义，不新增第二套记账。
-- **不可用**：global tier 没有 storage domain 时按第四步 §4 报 `storage_unavailable`；node/ws tier 在节点离线时按既有 `node_offline` 处理，不回退本机。
+- **没有技能资源根**：三层都是文件地址（见 §5.3）；`read` / `write` / `edit` / `delete` 直接作用于它们，`search.glob` 用于列目录。不存在 `skill.list` / `skill.read` 这类 RPC，也不存在 skill 适配器。
+- **`agents_root` 随 hello 上报**：绝对路径、平台定义、可选；缺席即 node 层不存在。`agents_root` 前缀加入节点的保护清单，与配置目录、state dir 同级。
+- **写入是保护面请求**：node/ws 由节点拒绝触发，global 由插件判定（`Apply.domain`）。一次一个文件，`reason` 必填，人批后由系统落盘；申请方不重放。
+- **global 的存储**：`grimoire.skills` 域，key 为 `skills/<name>/SKILL.md`（第四步 §3）。没有 storage domain 时 `read` 报 `storage_unavailable`，写入 fail closed。
+- **推送**：node/ws 用 `search.glob` + 有界 `read`，global 用域列表；预算、顺序、去重、失败不改判 `open` 的规则见 §5.4。
+- **不可用**：global 无 domain → `storage_unavailable`；节点离线 → `node_offline`；`agents_root` 缺席 → 跳过 node 层。都不回退本机。
 
 ## 6. 工具面：shell 收敛
 
@@ -672,7 +672,7 @@ Windows 节点的 POSIX 环境由**运维配置**决定，可能是 Git Bash、M
 | §1.2       | 删除“不做审批 UI / 人类 presence”，改为指向本文 §4                                                                                                                                                                                                             |
 | §3.1       | node 增加 `machine`、`isolation`、`sandbox` 三个字段与说明                                                                                                                                                                                                     |
 | §3.2       | 增加“grant 不是 current”一段，并补“同一份文件不双挂”                                                                                                                                                                                                           |
-| §3.4       | `res://skill` 改为三层 tier 语法；`res://cmd` 不再声明                                                                                                                                                                                                         |
+| §3.4       | 新增 `res://global` 白名单根；技能与规则作为 `fs`/`global` 下的普通文件；`res://cmd` 不再声明                                                                                                                                                                  |
 | §3.5       | 配置示例提示的去重寿命改写为“压缩后重新生效”                                                                                                                                                                                                                   |
 | §4 表      | `bash` / `pwsh` 改为 `excluded`；新增 `shell` 说明；`skill` 解锁条件改写                                                                                                                                                                                       |
 | §4.5 / §6  | 提示的生命周期补一句，指向本文 §7                                                                                                                                                                                                                              |

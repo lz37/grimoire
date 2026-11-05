@@ -239,18 +239,18 @@ res://fs/<node>/abs//<unc-server>/<share>/<path>
 res://mcp/<node>/<workspace>/<server>
 res://mcp/<node>/<workspace>/<server>/<tool>
 res://lsp/<node>/<workspace>/<server>
-res://skill/global/<name>
-res://skill/node/<node>/<name>
-res://skill/ws/<node>/<workspace>/<name>
+
+res://global/AGENTS.md
+res://global/skills/<name>/SKILL.md
 
 res://docs/...
 ```
 
 规则：
 
-- 资源名（node / workspace / server / skill）限制 `[a-z0-9._-]`；node 段必须等于 §3.1 的配置别名 `trusted[].name`，其余资源的展示信息放 meta。workspace 名还不得是 `.` 或 `..`，避免与路径段混淆。
+- 资源名（node / workspace / server / 技能名）限制 `[a-z0-9._-]`；node 段必须等于 §3.1 的配置别名 `trusted[].name`，其余资源的展示信息放 meta。workspace 名还不得是 `.` 或 `..`，避免与路径段混淆。
 - MCP 地址的最后一段是工具名，单独做百分号解码；任何非空且不含 NUL 的名字都可逆寻址，包括 `.` 与 `..`。这里的点号只是工具名，不参与文件系统 traversal；node/workspace/server 段仍按普通资源名与路径段规则校验。
-- `skill` 的第二段是 **tier**（`global | node | ws`），保留字；节点别名不得取这三个值，冲突在配置校验时拒绝。三层基数固定（kind 之后 2 / 3 / 4 段），`read` 不按段数猜意图；集合地址是项目地址去掉 `<name>`。详见第二步 §5.3。
+- `global` 是 dsh 侧的 agent 状态层：只映射白名单文件（`AGENTS.md` 与 `skills/<name>/SKILL.md`），由插件判定，不经过节点；未知地址 `path_invalid`。node 层与 ws 层的规则与技能就是 `res://fs` 下的普通文件（第二步 §5.3），没有独立的 skill 根。
 - `res://cmd/...` 不再声明：commands 是人的入口，不向模型暴露，v0 也不实现远程形态（第二步 §5.9）。
 - `fs` 下只有两个 form：`ws/` 和 `abs/`。form 之后是**不透明尾段**，解析器不再拆分，也**不做百分号编码**：中文、空格、`[`、`]`、`#`、`?`、`%` 一律原样。`[ ]` 在 Next.js 路由目录里是常态，绝不能编码。
 - `abs/` 之后整体是绝对路径，POSIX 开头的 `/` 省略（`abs/home/zero/x`）；Windows 盘符保留 `C:`、分隔符统一 `/`（`abs/C:/work/proj`）；UNC 用 `abs//nas/share/x`（`abs/` 后紧跟 `//`）。`\\?\` 长路径前缀不支持，报 `path_invalid`。
@@ -396,9 +396,9 @@ Grimoire 只管理 **dsh 内置工具**，逐项维护 `inherit | replace | disa
 - **成功修改才触发服务动作**：`write`/`edit` 成功且目标关联到已 open 的 workspace 时，按 §5/§6 走原有 fileTypes 匹配、LSP 懒启动、didChange/didSave 与诊断；失败的修改不触发。LSP 不可用或诊断等待失败不撤销已成功的写入。
 - **新文件的关联**：用 canonical 父目录加目标文件名判断归属；父目录不存在仍返回既有文件错误，不隐式 mkdir、不隐式 `open`。没有匹配 workspace 时正常读写，只是不获得项目服务。
 - **docs 分支**：`res://docs/...` 由插件直接返回构建期内嵌的英文 Markdown，不解析 node、不建立连接、不调用 `fs.read`，所以零在线节点也可读，也不产生 `fs/observed`。文件系统特有的 `version` / `resolved_as` 不适用于 docs，不能伪造文件版本去复用 observation。用法：先 `read { "file_path": "res://docs" }` 读索引，再读如 `res://docs/files` 的具体页面（§9.4）。
-- `write`/`edit` 只接受 `res://fs/...`。把 docs 路径当文件目标，或读取不存在的内置文档，都由插件返回 `path_invalid` 并说明属于哪一种，绝不转而探测节点或宿主磁盘。
+- `write`/`edit` 接受 `res://fs/...` 与 `res://global/...`（后者的白名单文件由插件落盘并走 `Apply.domain`）。把 docs 路径当文件目标，或读取不存在的内置文档，都由插件返回 `path_invalid` 并说明属于哪一种，绝不转而探测节点或宿主磁盘。
 - **`delete` 是 Grimoire 自有工具**，与 `shell` 同一类：不是 dsh 内置，所以不进 §4 的 `inherit | replace | disabled | excluded` 策略表，也不参与宿主屏蔽。参数是 `{ file_path, recursive? }`：
-  - `file_path` 只接受 `res://fs/...`；`res://docs/...`、`res://result/...`、`res://skill/...` 等非文件地址由插件返回 `path_invalid`；
+  - `file_path` 接受 `res://fs/...` 与 `res://global/...`；`res://docs/...`、`res://result/...` 等非文件地址由插件返回 `path_invalid`；
   - **符号链接删除链接本身，绝不跟随**（与 `read`/`write` 的跟随语义相反，写在参数说明与 docs 里）；
   - 非空目录必须显式 `recursive: true`，否则 `path_invalid` + `data.reason: not_empty`；
   - **先枚举后变更**：递归成员数受上限约束，超限返回 `path_invalid` + `data.reason: too_many_entries`，不边删边发现；
@@ -684,7 +684,7 @@ res stop <ws>
 sequenceDiagram
   participant W as weaved
   participant S as sigil
-  W->>S: hello{protocol_version,node_id,name,pubkey,os,arch,shells,capabilities}
+  W->>S: hello{protocol_version,node_id,name,pubkey,os,arch,shells,capabilities,agents_root}
   alt 公钥不在 trusted
     S-->>W: close 4001（日志打完整指纹）
   else 可信
@@ -694,6 +694,7 @@ sequenceDiagram
   end
 ```
 
+- `hello.agents_root` 是节点上 agent 状态根的**绝对路径**，由平台定义（Unix `~/.agents`、Android 应用数据目录、iOS container、Windows `%USERPROFILE%\.agents`）；可选字段，缺席表示该平台没有可写文件系统，node 层规则与技能不存在。它不参与认证与路由，只用于寻址与保护面（`agents_root` 前缀加入节点的保护清单）。
 - 私钥与 `node_id` 由 `weaved init` 生成，config 0600；重装 = 新密钥 = 新节点。
 - 公钥不在数组 → 直接关闭；日志打出完整指纹，用户复制进配置即可（新增机器唯一的人工步骤）。
 - 挑战签名只为证明持有私钥，成本一次往返。
@@ -762,7 +763,7 @@ lsp.start  lsp.stop  lsp.request
 - 用 `workspace.*` 而不是 `ws.*`，避免与 WebSocket 混读；URI 里仍是 `ws`。
 - v0 实现 fs / shell / workspace / MCP；`lsp.*` 与 `device.*` 按里程碑推进。`fs.image`、`shell.start`、`job.*` 属于本轮目标契约，载荷见 §8.9。
 - `job.*` 与 `fs.image` 是节点侧能力，也是模型侧 `replace` 工具的实现后端（§4.7、§4.8）；节点 RPC 存在仍不代表任意旧模型工具可用。
-- 技能切片新增 `skill.list` / `skill.read`（第二步 §5.12）：node/ws tier 由节点解析，global tier 由插件走 storage domain、不产生 RPC。
+- 技能与规则没有专用方法：node/ws 两层就是 `fs.*` 与 `search.*`；global 层由插件走 storage domain，不产生 RPC（第二步 §5.12）。
 
 ### 8.5 M1 RPC 形状（契约已冻结，M1c 已实现）
 
@@ -1130,7 +1131,7 @@ res://docs/search
 - 插件补充的 `data.reason`（不新增错误码）：`path_invalid` 带 `not_your_request`（`approvals` 处理不属于自己的请求）；`path_denied` 带 `approval_rejected` / `approval_cancelled` / `approval_unavailable` / `approval_expired` / `subagent_cannot_approve`；`upstream_error` 带 `commitment_unbound`（申请前无法绑定版本或规划摘要）。
 - `error.data` 只放结构化补充（可用 shell、limit、尝试过的路径等）。程序仍按 code 路由，不解析 message；dsh 适配层同时把 data 以额外 text block 投影给模型，默认 JSON 缩进编码，超过 16 KiB 显式截断，无法编码时保留原错误内容而不制造新失败。
 - `fs.image` 的分片序列、base64、字节数或 `lost` 校验失败是 `bad_frame`；response 元数据不合约是 `upstream_error`。类型/大小失败不新增错误码：复用 `path_invalid` + `data.reason: illegal_on_target`，`data.detail` ∈ `empty | unsupported_image_type | not_an_image | image_type_mismatch | image_too_large | not_a_regular_file`。
-- 分工：`node_*` 与 `grant_denied` 由 sigil 在路由前判；`ws_*` / `path_*` / 能力类由 weaved 判，sigil 不重复校验。`reason_required` 与 `approval_pending` 由 dsh 插件产生，但保护面的**判定**来自节点：插件不保留清单副本，先看节点返回的 `path_denied` + `data.reason: "protected_config"`，再决定报 `reason_required`（缺 `reason`）还是进审批队列（`approval_pending`）；两侧同形、不复用第二个 code。本地资源有两类例外：`res://docs/...` 的内置文档不存在、或把 docs 当作 `write`/`edit`/`delete`/`read ...:img` 目标，由 sigil 在本地判 `path_invalid`，`message` 说明属于哪一种，不复用 weaved 的 `data.reason` 取值；`res://skill/global/<name>` 不存在时由 dsh 插件判 `path_invalid` + `data.reason: not_found`，不需要任何节点在线。远程文件的存在性始终由 weaved 判，sigil 不探测节点也不探测宿主磁盘。
+- 分工：`node_*` 与 `grant_denied` 由 sigil 在路由前判；`ws_*` / `path_*` / 能力类由 weaved 判，sigil 不重复校验。`reason_required` 与 `approval_pending` 由 dsh 插件产生，但保护面的**判定**来自节点：插件不保留清单副本，先看节点返回的 `path_denied` + `data.reason: "protected_config"`，再决定报 `reason_required`（缺 `reason`）还是进审批队列（`approval_pending`）；两侧同形、不复用第二个 code。本地资源有两类例外：`res://docs/...` 的内置文档不存在、或把 docs 当作 `write`/`edit`/`delete`/`read ...:img` 目标，由 sigil 在本地判 `path_invalid`，`message` 说明属于哪一种，不复用 weaved 的 `data.reason` 取值；`res://global/...` 的目标不存在时由 dsh 插件判 `path_invalid` + `data.reason: not_found`，不需要任何节点在线。远程文件的存在性始终由 weaved 判，sigil 不探测节点也不探测宿主磁盘。
 
 ## 11. 状态与持久化
 

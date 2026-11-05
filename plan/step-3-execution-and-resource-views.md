@@ -55,7 +55,7 @@
 | 统一 `:selector`                             | 已实现 `read` 的 fs/docs/node description/node meta/ws meta/result；含 `:raw`、单行、区间、`:A+count`、开区间、tail、逗号多区间与 `:img`；`skill`、MCP descriptor 未接 |
 | `read ...:img`                               | 已实现；`read_image` 宿主内置转 `excluded`，图片只经显式后缀读取、无嗅探                                                                                               |
 | `:conflicts`、SQLite/DB、PDF、archive、video | 明确不在 read view 范围内；不实现，也不预埋分支                                                                                                                        |
-| `res://skill`                                | 未实现                                                                                                                                                                 |
+| `res://global` 与三层的规则/技能             | 未实现：global 走 storage domain，node/ws 为普通文件（第二步 §5.3）                                                                                                    |
 | `res://result/<id>`                          | 已实现；per-Agent、TTL 1h 滑动、64 MiB LRU、Agent dispose/插件卸载清理；shell 与 `mcp.call` 超限产出                                                                   |
 | devcontainer provisioning                    | 无；只支持手工安装 weaved                                                                                                                                              |
 
@@ -253,7 +253,7 @@ res://docs/...
 res://node/...
 res://node/<name>/description
 res://ws/...
-res://skill/...
+res://global/...
 res://mcp/...
 res://result/<id>
 ```
@@ -322,7 +322,7 @@ fs 继续返回 `version`、`workspace`、`resolved_as`；其它资源不伪造�
 
 ### 3.5 静态资源
 
-- node description、node/ws list/meta、skill、MCP descriptor、docs：可重读。
+- node description、node/ws list/meta、`res://global` 白名单文件、MCP descriptor、docs：可重读。技能与规则是普通文件，不是静态资源。
 - list 只返回摘要与资源地址；完整内容按需 `read`。
 - 不因为输出大就自动创建 result；静态资源直接读原地址。
 
@@ -512,7 +512,8 @@ Read more: res://node:301-600
 
 ### 9.5 统一 read view
 
-- `read` 支持 fs/docs/node/ws/skill/mcp/result；selector 统一，含 `:raw`、单行、区间、`:A+count`、开区间、tail、逗号多区间与 `:img`。
+- `read` 支持 fs/global/docs/node/ws/mcp/result；selector 统一，含 `:raw`、单行、区间、`:A+count`、开区间、tail、逗号多区间与 `:img`。
+- 三层的规则与技能都是普通文件（`res://fs/...` 或 `res://global/...`），没有独立的 skill 资源根；`write`/`edit`/`delete` 对它们与普通文件同一语义，保护面按目标判定。
 - fs literal-first 保留；非 fs 直接应用；逗号多区间合并重叠/相邻区间并按文件顺序返回。
 - 图片只经显式 `read ...:img` 读取；`read_image` 转 `excluded` 且不注册；路径不带 `:img` 时不做扩展名或内容嗅探。
 - `:conflicts`、SQLite/DB、PDF、archive、video 不在 read view 内，不实现也不预埋。
