@@ -123,6 +123,19 @@ export interface DocsReadPlan extends ReadPlanBase {
   readonly kind: 'docs'
 }
 
+/** The flat global directory: what the deployment stores under `res://global`. */
+export interface GlobalIndexReadPlan extends ReadPlanBase {
+  readonly kind: 'global-index'
+}
+
+/** One whitelisted file in the global layer, addressed by its stored key. */
+export interface GlobalFileReadPlan extends ReadPlanBase {
+  readonly kind: 'global-file'
+  readonly path: string
+}
+
+export type GlobalResourcePlan = GlobalIndexReadPlan | GlobalFileReadPlan
+
 /** One node's description, served from the registry. */
 export interface NodeDescriptionReadPlan extends ReadPlanBase {
   readonly kind: 'node-description'
@@ -167,6 +180,7 @@ export type ReadPlan =
   | FsReadPlan
   | FsImageReadPlan
   | DocsReadPlan
+  | GlobalResourcePlan
   | NodeReadPlan
   | WorkspaceReadPlan
   | ResultReadPlan
@@ -206,6 +220,7 @@ export interface ReadResource<Plan extends ReadPlan = ReadPlan> {
 export type ReadResourceMap = {
   fs: ReadResource<FsResourcePlan>
   docs: ReadResource<DocsReadPlan>
+  global: ReadResource<GlobalResourcePlan>
   node: ReadResource<NodeReadPlan>
   workspace: ReadResource<WorkspaceReadPlan>
   result: ReadResource<ResultReadPlan>

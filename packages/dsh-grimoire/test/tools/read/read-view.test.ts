@@ -143,4 +143,22 @@ describe('read view integration', () => {
     })
     expect(node.requests).toEqual([])
   })
+
+  it('routes res://global and fails closed without a storage domain', async () => {
+    const { tool, node } = await serve()
+
+    const refused = [
+      'res://global',
+      'res://global/AGENTS.md',
+      'res://global/skills/report/SKILL.md',
+    ].map(async (filePath) => {
+      await expect(tool.execute({ file_path: filePath }, EXEC)).rejects.toMatchObject({
+        code: 'path_invalid',
+        data: { reason: 'storage_unavailable' },
+      })
+    })
+    await Promise.all(refused)
+    // A refused global read is local: the node is never asked for anything.
+    expect(node.requests).toEqual([])
+  })
 })

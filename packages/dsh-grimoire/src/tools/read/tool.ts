@@ -17,6 +17,7 @@ import { fail } from '#src/errors'
 import { parsePathSelector } from 'sigil'
 import { docsReadResource } from '#src/tools/read/resources/docs'
 import { fsReadResource } from '#src/tools/read/resources/fs'
+import { globalReadResource } from '#src/tools/read/resources/global'
 import { nodeReadResource } from '#src/tools/read/resources/node'
 import { resultReadResource } from '#src/tools/read/resources/result'
 import { workspaceReadResource } from '#src/tools/read/resources/workspace'
@@ -156,6 +157,7 @@ interface ResolvedRead {
 const RESOURCES: ReadResourceMap = {
   fs: fsReadResource,
   docs: docsReadResource,
+  global: globalReadResource,
   node: nodeReadResource,
   workspace: workspaceReadResource,
   result: resultReadResource,
@@ -236,13 +238,13 @@ export function createReadTool(deps: RemoteFsDeps, results?: ResultStore): ToolD
   return defineTool({
     name: READ_TOOL_NAME,
     description:
-      'Read a UTF-8 text resource and return line-numbered content, or read an image with an explicit :img selector. Readable addresses are res://fs/<node>/..., res://docs/..., res://node/..., res://ws/..., and res://result/... . Use res list to discover resources; use read res://docs for the built-in guide. Line selectors (:120-180, :50+150, :50, :50-, :-60, :raw, and comma-separated ranges like :5-16,960-973) apply directly to text resources; a filesystem selector is only a fallback when no file has that literal name. Append :img to a res://fs image path to read it as an attachment. Offset and limit page through long text. Remote reads never fall back to the local machine.',
+      'Read a UTF-8 text resource and return line-numbered content, or read an image with an explicit :img selector. Readable addresses are res://fs/<node>/..., res://docs/..., res://global/..., res://node/..., res://ws/..., and res://result/... . Use res list to discover resources; use read res://docs for the built-in guide. Line selectors (:120-180, :50+150, :50, :50-, :-60, :raw, and comma-separated ranges like :5-16,960-973) apply directly to text resources; a filesystem selector is only a fallback when no file has that literal name. Append :img to a res://fs image path to read it as an attachment. Offset and limit page through long text. Remote reads never fall back to the local machine.',
     parameters: {
       file_path: {
         type: 'string',
         required: true,
         description:
-          'A readable res:// address: res://fs/<node>/abs/<path> or res://fs/<node>/ws/<workspace>/<path>, res://docs/<document>, res://node/<name>/description, res://node/<name>/meta, res://ws/<node>/<workspace>/meta, or a result snapshot address. Append :img to a res://fs image path to read the image instead of text.',
+          'A readable res:// address: res://fs/<node>/abs/<path> or res://fs/<node>/ws/<workspace>/<path>, res://docs/<document>, res://global (the global index), res://global/AGENTS.md, res://global/skills/<name>/SKILL.md, res://node/<name>/description, res://node/<name>/meta, res://ws/<node>/<workspace>/meta, or a result snapshot address. Append :img to a res://fs image path to read the image instead of text.',
       },
       offset: {
         type: 'number',
