@@ -1,0 +1,18 @@
+# SAMPLE dsh profile overlay for a Grimoire-backed profile.
+#
+# Add this entry to the profile's `cordis.patch.yml`, or pass this file as a
+# `--patch` overlay. It replaces the whole `config` of the `agent-instructions`
+# row, which is why `maxBytes` is restated.
+#
+# The two empty candidate lists switch off the host's *project* instruction
+# chain. That chain climbs from the process cwd's `.git` root to cwd and would
+# inject this machine's repository into every session — but the projects this
+# profile works on live on remote nodes, so the agent never touches that
+# repository. The fixed user-global chain (`$DSH_HOME/AGENTS.md` and
+# `<agentsHome>/AGENTS.md`) does not use these lists and stays the session
+# baseline; node and workspace rules arrive from `res open` instead.
+- id: agent-instructions
+  config:
+    maxBytes: 65536
+    instructionFileCandidates: []
+    localInstructionFileCandidates: []

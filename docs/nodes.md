@@ -108,6 +108,7 @@ The registry is also a readable resource, so `read` can return the same records 
 - `meta` and `status` differ: `meta` is a snapshot, `status` is a round trip.
 - `shells` reports the shell families the node serves, each with an `available` flag and, when configured, the executable it would run. `os` decides which family `shell` uses when you omit its `shell` argument: `windows` → `pwsh`, every other OS → `bash`. Naming a family that is not available fails with `shell_unavailable`, which lists what the node does serve.
 - `capabilities` tells you which method families the node serves. Treat a missing capability as "do not call it". `job` gates `shell.start` and `job_*`; `image` gates `read ...:img` / `fs.image`; a node without them still serves text `fs` and foreground shell calls.
+- `agents_root` is not in a row: the node reports it in the handshake as the platform-defined absolute directory of its agent state (`~/.agents` on Unix, `%USERPROFILE%\.agents` on Windows). Its `AGENTS.md` and `skills/` are the node tier of the instruction plane. An absent field means the platform has no writable agent state, so that tier does not exist and `res open` skips it rather than reading an empty directory.
 - `description_summary` is the node's own note about what the machine is for. It guides your choice between nodes and never grants anything; read the full text when the summary is not enough.
 
 ## Config and identity

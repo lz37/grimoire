@@ -1,6 +1,6 @@
 # Grimoire resources
 
-Everything you address lives in the `res://` namespace. Remote execution never falls back to the local machine: filesystem, image, and shell calls travel to the node named by their address, while registry reads use dsh's current records and `job_list` asks every online node. `res://docs` pages, `res://node` metadata, and a node's `res://node/<name>/description` are served locally from embedded content or the registry; they work without filesystem access and without the node being online. `res://ws` metadata asks the node.
+Everything you address lives in the `res://` namespace. Remote execution never falls back to the local machine: filesystem, image, and shell calls travel to the node named by their address, while registry reads use dsh's current records and `job_list` asks every online node. `res://docs` pages, `res://node` metadata, a node's `res://node/<name>/description`, and the `res://global` layer are served locally from embedded content, the registry, or dsh's storage domain; they work without filesystem access and without the node being online. `res://ws` metadata asks the node.
 
 ## Pages
 
@@ -23,6 +23,23 @@ Read a page with the `read` tool:
 ```
 
 These pages are built into the plugin. They are available even when no node is online.
+
+## Readable roots
+
+`read` accepts these roots; any other `res://` root is `path_invalid`:
+
+| Root                  | Serves                                                                        | Answered by        |
+| --------------------- | ----------------------------------------------------------------------------- | ------------------ |
+| `res://fs/<node>/...` | remote files; images with an explicit `:img`                                  | the node           |
+| `res://docs`          | these built-in pages                                                          | the plugin         |
+| `res://global`        | global rules and the global skill index                                       | dsh storage domain |
+| `res://node`          | node rows (`res://node`, `res://node/<name>/meta`) and one node's description | dsh registry       |
+| `res://ws/<node>...`  | the live workspace registry and one workspace's metadata                      | the node           |
+| `res://result/<id>`   | result snapshots, private to the Agent that produced them                     | the plugin         |
+
+`res://global` is a flat directory in dsh's `grimoire_files` storage domain: `res://global/AGENTS.md`, `res://global/skills/<name>/SKILL.md`, and `res://global` as their index. Nothing else is stored there. Writes to it are protected requests rather than direct writes (`res://docs/files`). When the deployment has no open `grimoire_files` domain, every global address fails closed with `path_invalid` and `data.reason: storage_unavailable`; nothing falls back to this machine or to an in-memory copy.
+
+The instruction plane adds a node tier on top of these roots. A node reports `agents_root`, the platform-defined absolute directory of its agent state (`~/.agents` on Unix, `%USERPROFILE%\.agents` on Windows). That tier's `AGENTS.md` and `skills/<name>/SKILL.md` are ordinary files under `res://fs/<node>/abs/<agents_root>/...`; the workspace tier is `AGENTS.md` and `.agents/skills/<name>/SKILL.md` under `res://fs/<node>/ws/<ws>/...`. `agents_root` is optional: when a platform has no writable agent state it is absent, the node tier does not exist, and `res open` skips it instead of reading an empty directory. There is no separate skill resource root, and the host `skill` built-in stays masked; skills are read as ordinary files.
 
 ## Recommended reading order
 

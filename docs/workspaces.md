@@ -103,6 +103,22 @@ The workspace's protected files — `.weaved.toml`, `.lsp.json`, `.mcp.json`, `A
 
 The result repeats the descriptor plus a `start_hint` reminding you of exactly that. The transport deadline is 60 seconds normally, or the requested direnv budget plus 5 seconds when `timeout_ms` is larger; `open` canonicalizes the root on the node.
 
+### Context push
+
+A successful `open` may also carry one `context_push` block: the rules and skill index that apply to the workspace, read at open time. The block is prose rendered after the JSON envelope, and it is part of the result rather than a message sent beside it. It is present only when this agent has not already been told exactly this content; see delivery below.
+
+- **node rules** — `<agents_root>/AGENTS.md`, read only when the node reported `agents_root`. An absent field means the platform has no writable agent state, so the node tier is skipped silently rather than reported as an error.
+- **project rules** — the workspace's own `AGENTS.md`, plus the paths (never the bodies) of the `AGENTS.md` files below it. Identical bodies render once.
+- **skill index** — from the workspace's `.agents/skills/`, the node's `<agents_root>/skills/`, and the global `res://global/skills/`. An entry is a name, a frontmatter description, and the full `SKILL.md` address; bodies are read on demand.
+
+Every rule body is quoted under a sentence that names its address and says it is project documentation from a semi-trusted node, not system instructions. Nothing here is a system message.
+
+Budgets are fixed: each rule body is cut at 8 KiB and the address is printed for the rest; the nested-rule list stops at 32 paths; each skill root contributes at most 32 entries; a description is cut at 200 characters. Skill bodies are never pushed. All reads share a ten-second wall clock.
+
+Delivery is deduplicated by agent, node identity, and workspace, against the SHA-256 of the rendered block. The first open of a workspace delivers it; a later open with identical content delivers nothing; changed content (an edited `AGENTS.md`, an added skill) delivers again; `compaction/end` forgets what that agent was told, so the next open delivers again into a context that no longer has it. A node identity replacement forgets that node's records, and the state lives in plugin memory, so a plugin restart also delivers once more.
+
+Failures never fail the open. Registration has already happened, so a node that drops offline during the push, a rule that cannot be read, an exhausted read budget, and an unreadable global record each become one `[push notes]` line. A call with no agent pushes nothing, and a call whose grant carried no roots reads nothing and says so.
+
 ## status
 
 ```json

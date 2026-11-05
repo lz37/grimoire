@@ -1,6 +1,6 @@
 # Files
 
-Four tools: `read`, `write`, `edit`, and `delete`. Remote filesystem calls take a full `res://fs` address and run on the node, never here. `read` also accepts an embedded `res://docs` page and a node's `res://node/<name>/description`; both are answered locally from the plugin and the registry, so neither needs an online node. `write`, `edit`, and `delete` accept neither form. An image is read through `read` with an explicit `:img` suffix on a `res://fs` path; there is no separate image tool.
+Four tools: `read`, `write`, `edit`, and `delete`. Remote filesystem calls take a full `res://fs` address and run on the node, never here. `read` also accepts an embedded `res://docs` page, a node's `res://node/<name>/description`, and the dsh-side `res://global` layer; the first two are answered locally from the plugin and the registry, and the global layer from dsh's storage domain, so none of them needs an online node. `write`, `edit`, and `delete` accept `res://fs` and `res://global`, and neither `res://docs` nor a node description. An image is read through `read` with an explicit `:img` suffix on a `res://fs` path; there is no separate image tool.
 
 ## Path forms
 
@@ -20,6 +20,28 @@ res://fs/<node>/ws/<workspace>               the workspace root itself
 
 `ws` tails are checked before they leave: `..`, a leading `/` or `\`, a drive letter, and NUL are `path_invalid`. A NUL or a `\\?\` long-path prefix is refused in the `abs` form too.
 
+## The global layer (`res://global`)
+
+`res://global` is a flat directory backed by dsh's `grimoire_files` storage domain, not a node. Exactly three address shapes exist:
+
+| Address                               | What it is                                                   |
+| ------------------------------------- | ------------------------------------------------------------ |
+| `res://global`                        | the index: one address per stored file, with its byte length |
+| `res://global/AGENTS.md`              | the global rules file                                        |
+| `res://global/skills/<name>/SKILL.md` | one global skill's manifest                                  |
+
+`<name>` uses the shared resource alphabet (`a-z`, `0-9`, `.`, `_`, `-`). Nothing else is addressable: an unknown file, a deeper path, or a name outside that alphabet is `path_invalid`. The index lists at most 64 files and says how many it omitted; reading a whitelisted address that is not stored is also `path_invalid`, naming the index. The shared line selectors and `offset`/`limit` apply exactly as they do to a document. Reading is text only, so `:img` on a global address is `path_invalid`. A result carries `path` (the address), `offset`, `lines`, `totalLines`, and no filesystem `version`.
+
+Writes are **protected requests**, never direct writes. `write`, `edit`, and `delete` accept the global addresses above and require a non-empty `reason`. Before anything lands, the human sees a preview: for `write` and `edit`, the previous and next body plus the version the request is held to; for `delete`, the stored keys the removal covers. A root Agent's call blocks on dsh's approval prompt; a subagent's call returns `approval_pending` for the main Agent to relay with `approvals`. On approval the approval queue performs the domain write; the requester never replays.
+
+One request changes one file, and a skill deletion is one unit: there is no bundle publish and no multi-file global write. `delete` accepts `res://global/AGENTS.md` or `res://global/skills/<name>` — the whole skill, at most 32 stored keys — and refuses a `SKILL.md` address, because the skill, not its manifest, is what disappears.
+
+The approval is bound to the state it showed. A write or edit whose record changed while the question was open fails with `precondition_failed` and `data.reason: stale_version`, and nothing is overwritten. A new body over 64 KiB is refused before the question with `path_invalid` and `data.reason: body_too_large`; a body already stored above that cap is still readable. An applied change appends one audit record holding the tool, its `kind` (the files domain, `grimoire_files`), a hash of the target, and the outcome — never the body.
+
+When the deployment has no open `grimoire_files` domain, every global address fails closed with `path_invalid` and `data.reason: storage_unavailable`; there is no local or in-memory fallback.
+
+The node and workspace tiers are not another resource kind: they are ordinary files. The workspace tier is `res://fs/<node>/ws/<ws>/AGENTS.md` and `res://fs/<node>/ws/<ws>/.agents/skills/<name>/SKILL.md`; the node tier is `res://fs/<node>/abs/<agents_root>/AGENTS.md` and `res://fs/<node>/abs/<agents_root>/skills/<name>/SKILL.md`, and exists only when the node reported `agents_root`. Their writes take the protected-file route described below, one file at a time.
+
 ## read
 
 ```json
@@ -32,7 +54,7 @@ res://fs/<node>/ws/<workspace>               the workspace root itself
 
 Line-numbered text. `offset` is 1-based and defaults to 1; `limit` defaults to 2000, which is also the maximum. Without `:img`, reading is UTF-8 text only and never starts a language server; images require the explicit `:img` selector described below.
 
-Filesystem result fields: `path` (the node's canonical absolute path), `offset`, `lines` (`[{number, text}]`), `totalLines`, `version`, `resolved_as`, and `workspace` when the node tied the path to one. After reading, call `edit` normally: the host observation policy carries `version` automatically; you do not pass it as an argument. Embedded document and node-description results carry the window fields and no filesystem `version`.
+Filesystem result fields: `path` (the node's canonical absolute path), `offset`, `lines` (`[{number, text}]`), `totalLines`, `version`, `resolved_as`, and `workspace` when the node tied the path to one. After reading, call `edit` normally: the host observation policy carries `version` automatically; you do not pass it as an argument. Embedded document, node-description, and `res://global` results carry the window fields and no filesystem `version`.
 
 ### Line selectors
 
@@ -62,7 +84,7 @@ A selector applies only when no file has that whole literal name, so a real `not
 
 Creates or fully replaces the file, byte for byte, with no line-ending conversion and no trailing-newline guessing. Prefer writing complete files; use `edit` for a targeted change.
 
-Result: `path`, `operation` (`create` or `update`), `before` (previous content, or `null` when created), `after`. The `before` copy is what lets you undo deliberately. When the deployment enables format-on-write, `after` is the formatter's final content and the result also carries a `Formatting:` line saying what that pass did; see `res://docs/lsp`.
+Result: `path`, `operation` (`create` or `update`), `before` (previous content, or `null` when created), `after`. The `before` copy is what lets you undo deliberately. A global write returns the same fields with `path` set to the address. For a node path, when the deployment enables format-on-write, `after` is the formatter's final content and the result also carries a `Formatting:` line saying what that pass did; see `res://docs/lsp`.
 
 ## edit
 
@@ -85,7 +107,7 @@ Result: `path`, `operation` (`create` or `update`), `before` (previous content, 
 
 `old_string` must match exactly once unless `replace_all` is true. Matching is byte-exact, so line endings and indentation must match what you read. `new_string` may be empty to delete the match.
 
-Result: `path`, `before`, `after` (whole file each time). With format-on-write enabled, `after` is the formatted final content and a `Formatting:` line reports the pass.
+Result: `path`, `before`, `after` (whole file each time). A global edit returns the same fields with `path` set to the address. For a node path, with format-on-write enabled, `after` is the formatted final content and a `Formatting:` line reports the pass.
 
 Successful writes and edits in an open workspace can queue diagnostics from every matching language server. Findings that arrive within 500 ms are included in the file result; slower findings are appended to the modifying Agent later. See `res://docs/lsp`.
 
@@ -99,13 +121,13 @@ Successful writes and edits in an open workspace can queue diagnostics from ever
 { "file_path": "res://fs/alpha/ws/web/dist", "recursive": true }
 ```
 
-Removes one entry, or a directory tree when `recursive` is true. It accepts only a `res://fs` address, in the same `abs` and `ws` forms as `read`; `res://docs`, `res://node/...`, `res://ws/...`, and any other kind are `path_invalid`. There is no selector: `:` is an ordinary path character here, never a line window or `:img`.
+Removes one entry, or a directory tree when `recursive` is true. It accepts a `res://fs` address, in the same `abs` and `ws` forms as `read`, or one global unit: `res://global/AGENTS.md`, or `res://global/skills/<name>` for a whole skill. `res://docs`, `res://node/...`, `res://ws/...`, `res://result/...`, and any other kind are `path_invalid`. There is no selector: `:` is an ordinary path character here, never a line window or `:img`.
 
 A symlink is removed as the link itself and never followed. Without `recursive`, a non-empty directory is refused with `path_invalid` and `data.reason: not_empty`; an empty directory is removed. With `recursive`, the node plans the whole tree before removing anything, so the whole call is refused — and nothing is removed — when the tree holds more than 10 000 entries (`path_invalid` with `data.reason: too_many_entries`). A protected entry anywhere in the tree refuses the whole call as well, so the entire tree counts as a protected change (`Protected configuration` below).
 
 There is no `version` argument and no precondition: a removal is not guarded by an observation, because the target has nothing left to compare against. A path that does not exist is `FS_NOT_FOUND`.
 
-Result: `path` (the node's canonical absolute path), `count`, `deleted`, and `failed`. `deleted` lists every entry that is gone, deepest first, each as `{ path, kind, bytes? }` where `kind` is `file`, `dir`, or `link` and `bytes` is present only for a file. `failed` lists the entries that stayed as `{ path, reason }` with the node's own reason: a removal that fails part-way through a tree reports the survivors instead of aborting, and `count` always equals `deleted.length`.
+Result: `path` (the node's canonical absolute path, or the global address), `count`, `deleted`, and `failed`. `deleted` lists every entry that is gone, deepest first, each as `{ path, kind, bytes? }` where `kind` is `file`, `dir`, or `link` and `bytes` is present only for a file. `failed` lists the entries that stayed as `{ path, reason }` with the node's own reason: a removal that fails part-way through a tree reports the survivors instead of aborting, and `count` always equals `deleted.length`.
 
 ## Protected configuration
 
@@ -160,23 +182,24 @@ An unsupported extension is refused by the plugin before any RPC with `path_inva
 
 ## Guarded operations
 
-When the host policy is active, `write` and `edit` require that you read the existing file first. The plugin supplies the observed version automatically. An unread existing file fails with `FS_NOT_OBSERVED`; a file that changed after the read fails with `FS_STALE_VERSION`. Re-read, then retry.
+When the host policy is active, `write` and `edit` require that you read the existing node file first. The plugin supplies the observed version automatically. An unread existing file fails with `FS_NOT_OBSERVED`; a file that changed after the read fails with `FS_STALE_VERSION`. Re-read, then retry. The global layer is not guarded that way: the tool reads the stored record itself and binds the approval to its version instead.
 
 ## Common errors
 
-| Code                                        | Meaning                                                                                                  |
-| ------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| `path_invalid`                              | bad URI shape, `..` or absolute head in a `ws` tail, NUL, `\\?\`, or a path the node says does not exist |
-| `path_denied`                               | the node's filesystem or policy refuses that path, or an approval request ended without one              |
-| `FS_NOT_FOUND`                              | the path does not exist on the node                                                                      |
-| `reason_required`                           | a protected `write`, `edit`, or `delete` came without a non-empty `reason`                               |
-| `approval_pending`                          | a subagent's protected change waits for the main Agent to relay it with `approvals`                      |
-| `FS_NOT_OBSERVED`                           | the existing file has not been read under the active host policy                                         |
-| `FS_STALE_VERSION`                          | the file changed after it was read; re-read before retrying                                              |
-| `FS_EDIT_NOT_FOUND`                         | `old_string` is not in the file                                                                          |
-| `FS_AMBIGUOUS_EDIT`                         | `old_string` appears more than once; add context or `replace_all`                                        |
-| `upstream_error`                            | node-side failure; for `read ...:img`, `file_changed` means the file changed during the read             |
-| `node_unknown` / `node_offline` / `timeout` | see `res://docs/nodes`                                                                                   |
+| Code                                        | Meaning                                                                                                                                                                |
+| ------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `path_invalid`                              | bad URI shape, `..` or absolute head in a `ws` tail, NUL, `\\?\`, a path the node says does not exist, or a `res://global` address outside its whitelist or not stored |
+| `path_denied`                               | the node's filesystem or policy refuses that path, or an approval request ended without one                                                                            |
+| `FS_NOT_FOUND`                              | the path or global record does not exist                                                                                                                               |
+| `reason_required`                           | a protected node target, or any global target, came without a non-empty `reason`                                                                                       |
+| `approval_pending`                          | a subagent's protected change waits for the main Agent to relay it with `approvals`                                                                                    |
+| `precondition_failed`                       | a global write or edit was bound to a version that changed before approval (`data.reason: stale_version`); read it again and ask again                                 |
+| `FS_NOT_OBSERVED`                           | the existing file has not been read under the active host policy                                                                                                       |
+| `FS_STALE_VERSION`                          | the file changed after it was read; re-read before retrying                                                                                                            |
+| `FS_EDIT_NOT_FOUND`                         | `old_string` is not in the file                                                                                                                                        |
+| `FS_AMBIGUOUS_EDIT`                         | `old_string` appears more than once; add context or `replace_all`                                                                                                      |
+| `upstream_error`                            | node-side failure; for `read ...:img`, `file_changed` means the file changed during the read                                                                           |
+| `node_unknown` / `node_offline` / `timeout` | see `res://docs/nodes`                                                                                                                                                 |
 
 ## Limits
 
