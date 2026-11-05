@@ -1,0 +1,34 @@
+{
+  "name": "arcanist",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Grimoire core: field-based scopes, sources, tool specs, and render projections (no dsh dependency)",
+  "files": [
+    "lib"
+  ],
+  "type": "module",
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "imports": {
+    "#arcanist/*": {
+      "types": "./src/*.ts",
+      "default": "./lib/*.js"
+    }
+  },
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "pnpm build && tsc -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "7.0.2",
+    "vitest": "5.0.5"
+  }
+}

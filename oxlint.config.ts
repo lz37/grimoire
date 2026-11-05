@@ -20,6 +20,31 @@ export default defineConfig({
   },
   overrides: [
     {
+      files: ['packages/arcanist/src/**/*.ts'],
+      rules: {
+        'no-restricted-imports': [
+          'error',
+          {
+            patterns: [
+              {
+                regex: '^@deepseek-ai/',
+                message: 'arcanist must stay independent of dsh; put the adapter in dsh-grimoire.',
+              },
+              {
+                regex: '^dsh-',
+                message: 'arcanist must stay independent of dsh; put the adapter in dsh-grimoire.',
+              },
+              {
+                regex: '^cordis$',
+                message:
+                  'arcanist must stay independent of cordis; put the adapter in dsh-grimoire.',
+              },
+            ],
+          },
+        ],
+      },
+    },
+    {
       files: ['packages/dsh-grimoire/src/**/*.ts'],
       rules: {
         'no-restricted-imports': [

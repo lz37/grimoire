@@ -1,0 +1,51 @@
+/** Arcanist core: field-based scopes, sources, tool specs, and projections. */
+export { CoreError } from '#arcanist/domain/errors'
+export type { CoreErrorCode, Json } from '#arcanist/domain/errors'
+export { resolveScope } from '#arcanist/domain/scope'
+export type {
+  Anchor,
+  Bindings,
+  NodeName,
+  Scope,
+  ScopeInput,
+  WorkspaceName,
+} from '#arcanist/domain/scope'
+export { MemoryAnchorStore } from '#arcanist/domain/anchor'
+export type { AnchorStore } from '#arcanist/domain/anchor'
+export { assertPathShape, isAbsolutePath } from '#arcanist/domain/path'
+export { defaultWindow } from '#arcanist/domain/window'
+export type { Window } from '#arcanist/domain/window'
+export { createTools } from '#arcanist/tools/index'
+export type { CallContext, Runtime, ToolContext, ToolSpec } from '#arcanist/tools/spec'
+export type { ContentPart, ToolOutcome } from '#arcanist/tools/outcome'
+export type { JsonSchema, JsonSchemaObject } from '#arcanist/tools/schema'
+export { textOf, textOutcome } from '#arcanist/render/text'
+export type {
+  BindingPort,
+  Clock,
+  GlobalEntry,
+  GlobalStorePort,
+  Metrics,
+  ResultStorePort,
+  ResultSummary,
+  RpcPort,
+  WorkspaceSummary,
+} from '#arcanist/ports/types'
+export type {
+  EditOp,
+  FsSource,
+  GlobalSource,
+  GrepOpts,
+  JobKillInput,
+  JobOutputInput,
+  JobSource,
+  LspInput,
+  LspOp,
+  LspSource,
+  McpSource,
+  NodeSource,
+  ResultSource,
+  ShellInput,
+  ShellSource,
+  WorkspaceSource,
+} from '#arcanist/sources/types'

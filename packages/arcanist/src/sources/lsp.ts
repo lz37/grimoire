@@ -1,0 +1,129 @@
+import { CoreError, type Json } from '#arcanist/domain/errors'
+import type { Scope } from '#arcanist/domain/scope'
+import type { RpcPort } from '#arcanist/ports/types'
+import { textOutcome } from '#arcanist/render/text'
+import type { LspInput, LspOp, LspSource } from '#arcanist/sources/types'
+import type { ToolOutcome } from '#arcanist/tools/outcome'
+
+interface LspServices {
+  readonly lsp?: readonly { readonly name: string; readonly status?: string }[]
+}
+
+function recordOf(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined
+}
+
+function arrayOf(value: unknown): readonly unknown[] {
+  return Array.isArray(value) ? value : []
+}
+
+function textOf(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined
+}
+
+function countOf(value: unknown): number | undefined {
+  return typeof value === 'number' ? value : undefined
+}
+
+function renderDiagnostics(result: unknown): string {
+  const servers = arrayOf(recordOf(result)?.servers)
+  return (
+    servers
+      .map((server) => {
+        const row = recordOf(server)
+        const name = textOf(row?.server) ?? '?'
+        const items = arrayOf(row?.diagnostics)
+        const lines = items.map((item) => {
+          const diagnostic = recordOf(item)
+          const message = textOf(diagnostic?.message) ?? ''
+          const range = recordOf(diagnostic?.range)
+          const start = recordOf(range?.start)
+          const line = countOf(start?.line)
+          return `${line === undefined ? '' : `${line + 1}: `}${message}`
+        })
+        return `${name}: ${lines.join('; ') || 'ok'}`
+      })
+      .join('\n') || '(no diagnostics)'
+  )
+}
+
+function renderLocations(result: unknown): string {
+  const servers = arrayOf(recordOf(result)?.servers)
+  return (
+    servers
+      .map((server) => {
+        const row = recordOf(server)
+        const name = textOf(row?.server) ?? '?'
+        const error = recordOf(row?.error)
+        if (error !== undefined) return `${name}: ${textOf(error.message) ?? 'error'}`
+        const locations = arrayOf(row?.locations).map((location) => {
+          const item = recordOf(location)
+          return `${textOf(item?.path) ?? '?'}:${countOf(item?.line) ?? '?'}:${countOf(item?.column) ?? '?'}`
+        })
+        return `${name}: ${locations.join(', ') || '(none)'}`
+      })
+      .join('\n') || '(no locations)'
+  )
+}
+
+/** Language servers for one workspace. */
+export function lspSource(rpc: RpcPort): LspSource {
+  return {
+    async list(scope: Scope | undefined): Promise<ToolOutcome> {
+      if (scope?.workspace === undefined) {
+        throw new CoreError(
+          'target_required',
+          'LSP needs a workspace; pass node/workspace or set anchor',
+        )
+      }
+      const status = await rpc.request<LspServices>(scope.node, 'workspace.status', {
+        name: scope.workspace,
+      })
+      const rows = status.lsp ?? []
+      return textOutcome(
+        {
+          servers: rows.map((row) => ({
+            server: row.name,
+            ...(row.status === undefined ? {} : { status: row.status }),
+          })),
+        },
+        rows.map((row) => `${row.name} (${row.status ?? 'unknown'})`).join('\n') ||
+          '(no language servers)',
+      )
+    },
+
+    async query(scope, op: LspOp, input: LspInput): Promise<ToolOutcome> {
+      if (scope.workspace === undefined) {
+        throw new CoreError('target_required', 'LSP needs a workspace')
+      }
+      const method =
+        op === 'diagnostics'
+          ? 'lsp.diagnostics'
+          : op === 'definition'
+            ? 'lsp.definition'
+            : op === 'references'
+              ? 'lsp.references'
+              : 'lsp.hover'
+      const params = {
+        workspace: scope.workspace,
+        path: input.path,
+        ...(input.server === undefined ? {} : { server: input.server }),
+        ...(op === 'diagnostics'
+          ? {}
+          : { line: (input.line ?? 1) - 1, column: (input.column ?? 1) - 1 }),
+        ...(op === 'references' ? { include_declaration: input.includeDeclaration ?? true } : {}),
+      }
+      const result = await rpc.request<unknown>(scope.node, method, params)
+      return textOutcome(
+        result as Json,
+        op === 'diagnostics'
+          ? renderDiagnostics(result)
+          : op === 'hover'
+            ? JSON.stringify(result, null, 2)
+            : renderLocations(result),
+      )
+    },
+  }
+}

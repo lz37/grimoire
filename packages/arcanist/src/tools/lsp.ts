@@ -1,0 +1,57 @@
+import { CoreError } from '#arcanist/domain/errors'
+import { optionalScope, requiredScope } from '#arcanist/tools/scope'
+import type { ToolSpec } from '#arcanist/tools/spec'
+
+interface LspArgs {
+  readonly action?: 'list' | 'diagnostics' | 'definition' | 'references' | 'hover'
+  readonly node?: string
+  readonly workspace?: string
+  readonly server?: string
+  readonly path?: string
+  readonly line?: number
+  readonly column?: number
+  readonly include_declaration?: boolean
+}
+
+/** `lsp` lists servers, runs diagnostics, or navigates. */
+export const lspTool: ToolSpec<LspArgs> = {
+  name: 'lsp',
+  description: 'List language servers, run diagnostics, or navigate. Navigation needs line/column.',
+  parameters: {
+    type: 'object',
+    properties: {
+      action: {
+        type: 'string',
+        enum: ['list', 'diagnostics', 'definition', 'references', 'hover'],
+        description: 'Defaults to list',
+      },
+      node: { type: 'string' },
+      workspace: { type: 'string' },
+      server: { type: 'string' },
+      path: { type: 'string' },
+      line: { type: 'integer', minimum: 1 },
+      column: { type: 'integer', minimum: 1 },
+      include_declaration: { type: 'boolean' },
+    },
+  },
+  async execute(args, ctx) {
+    const action = args.action ?? 'list'
+    if (action === 'list') return ctx.lsp.list(optionalScope(args, ctx))
+
+    const scope = requiredScope(args, ctx)
+    if (args.path === undefined) {
+      throw new CoreError('path_invalid', `${action} needs a path`)
+    }
+    if (action !== 'diagnostics' && (args.line === undefined || args.column === undefined)) {
+      throw new CoreError('path_invalid', `${action} needs line and column`)
+    }
+
+    return ctx.lsp.query(scope, action, {
+      server: args.server,
+      path: args.path,
+      line: args.line,
+      column: args.column,
+      includeDeclaration: args.include_declaration,
+    })
+  },
+}

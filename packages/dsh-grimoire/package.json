@@ -29,6 +29,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "arcanist": "workspace:*",
     "diff": "^9.0.0",
     "sigil": "workspace:*",
     "ws": "^8.22.0",
