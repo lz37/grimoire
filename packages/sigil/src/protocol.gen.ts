@@ -214,7 +214,18 @@ export type Hello = { "type": "hello", protocol_version: string, node_id: string
  * Operator-written prose about this machine. Empty when the config has
  * none; `default` keeps a node built before the field existed readable.
  */
-description: string, pubkey: PublicKey, os: string, arch: string, shells: { [key in string]: ShellInfo }, capabilities: Array<string>, };
+description: string,
+/**
+ * Absolute path of this platform's agent state root: the directory whose
+ * `AGENTS.md` and `skills/` are the node tier of the instruction plane.
+ *
+ * The platform defines it — `$HOME/.agents` on Unix,
+ * `%USERPROFILE%\.agents` on Windows — and it is always absolute, so a
+ * consumer can address files below it without knowing the node's account.
+ * Absent means the platform has no writable agent state, and then the node
+ * tier does not exist at all rather than being empty.
+ */
+agents_root?: string, pubkey: PublicKey, os: string, arch: string, shells: { [key in string]: ShellInfo }, capabilities: Array<string>, };
 
 /**
  * Fresh nonce sigil asks the node to sign.

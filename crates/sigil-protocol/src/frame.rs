@@ -69,6 +69,17 @@ pub struct Hello {
     /// none; `default` keeps a node built before the field existed readable.
     #[serde(default)]
     pub description: String,
+    /// Absolute path of this platform's agent state root: the directory whose
+    /// `AGENTS.md` and `skills/` are the node tier of the instruction plane.
+    ///
+    /// The platform defines it — `$HOME/.agents` on Unix,
+    /// `%USERPROFILE%\.agents` on Windows — and it is always absolute, so a
+    /// consumer can address files below it without knowing the node's account.
+    /// Absent means the platform has no writable agent state, and then the node
+    /// tier does not exist at all rather than being empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub agents_root: Option<String>,
     pub pubkey: PublicKey,
     pub os: String,
     pub arch: String,
@@ -388,6 +399,7 @@ mod tests {
             node_id: "8f14e45f-6a1b-4d3c-9e2f-0a1b2c3d4e5f".to_string(),
             name: "win-box".to_string(),
             description: "Windows build box".to_string(),
+            agents_root: Some("C:\\Users\\dev\\.agents".to_string()),
             pubkey: public_key(),
             os: "windows".to_string(),
             arch: "x86_64".to_string(),
@@ -401,6 +413,7 @@ mod tests {
         let hello = serde_json::to_value(WeavedToSigil::Hello(hello())).expect("serialises");
         assert_eq!(hello["type"], FRAME_TYPE_HELLO);
         assert_eq!(hello["protocol_version"], PROTOCOL_VERSION);
+        assert_eq!(hello["agents_root"], "C:\\Users\\dev\\.agents");
         assert_eq!(hello["shells"]["bash"]["available"], true);
         assert!(hello["shells"]["bash"].get("path").is_none());
 
@@ -433,6 +446,22 @@ mod tests {
         .expect("serialises");
         assert_eq!(challenge["type"], FRAME_TYPE_CHALLENGE);
         assert_eq!(challenge["nonce"].as_str().map(str::len), Some(44));
+    }
+
+    #[test]
+    fn a_node_without_an_agent_state_root_omits_the_field() {
+        let mut sample = hello();
+        sample.agents_root = None;
+        let frame = serde_json::to_value(WeavedToSigil::Hello(sample.clone())).expect("serialises");
+        // Absence is an omission, never `null`: a consumer that sees no field
+        // knows the platform has no node tier at all.
+        assert!(
+            frame.get("agents_root").is_none(),
+            "an absent root must not be serialised"
+        );
+        let parsed: WeavedToSigil =
+            serde_json::from_value(frame).expect("a frame without the field parses");
+        assert_eq!(parsed, WeavedToSigil::Hello(sample));
     }
 
     #[test]

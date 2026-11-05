@@ -63,6 +63,11 @@ pub struct Session {
 impl Session {
     /// `description` is the operator's prose from the config, advertised
     /// verbatim so sigil can answer `res://node/<name>/description` offline.
+    ///
+    /// `agents_root` is not an operator choice: it comes from
+    /// [`crate::paths::agents_root`], the platform's own answer, and stays absent
+    /// on a platform without writable agent state so no consumer invents a node
+    /// tier that does not exist.
     pub fn new(
         identity: Identity,
         node_id: String,
@@ -75,6 +80,7 @@ impl Session {
             node_id,
             name,
             description,
+            agents_root: crate::paths::agents_root().map(|root| crate::fs::path::display(&root)),
             pubkey: identity.public_key(),
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
@@ -253,6 +259,12 @@ mod tests {
         assert_eq!(hello.name, "win-box");
         assert_eq!(hello.os, std::env::consts::OS);
         assert_eq!(hello.arch, std::env::consts::ARCH);
+        // The root is the platform's answer, not anything the caller passed in:
+        // absent on a platform without writable agent state, absolute otherwise.
+        assert_eq!(
+            hello.agents_root,
+            crate::paths::agents_root().map(|root| crate::fs::path::display(&root))
+        );
         assert!(
             hello.shells.is_empty(),
             "an empty surface advertises nothing"

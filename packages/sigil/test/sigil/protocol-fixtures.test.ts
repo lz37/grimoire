@@ -131,6 +131,7 @@ const NODE_CASES: readonly NodeCase[] = [
         // The shared fixture predates the field, so the gate's default is what
         // an older node's frame yields; the Rust decoder agrees via `serde`.
         description: '',
+        agents_root: 'C:\\Users\\dev\\.agents',
         shells: {
           pwsh: { available: true, path: 'C:\\Program Files\\PowerShell\\7\\pwsh.exe' },
           bash: { available: false },

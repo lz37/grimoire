@@ -41,6 +41,7 @@ function isIdentifier(value: unknown): value is string {
 
 function decodeHello(record: Record<string, unknown>): FrameDecode {
   const { protocol_version, node_id, name, pubkey, os, arch, shells, capabilities } = record
+  const agentsRoot = record.agents_root
   // An older node's frame has no description at all; that is the documented
   // backward-compatible default, not a malformed frame. Anything else must be
   // text: `null` is not "no description".
@@ -72,6 +73,15 @@ function decodeHello(record: Record<string, unknown>): FrameDecode {
   if (description.includes('\0')) {
     return bad('hello.description may not contain a NUL byte')
   }
+  // An older node omits the field; a node with a writable agent state reports
+  // an absolute path. Absence and "no node tier" are the same fact, so an
+  // explicit null is not accepted as a third state.
+  if (
+    agentsRoot !== undefined &&
+    (typeof agentsRoot !== 'string' || agentsRoot.length === 0 || agentsRoot.includes('\0'))
+  ) {
+    return bad('hello.agents_root must be a non-empty string without a NUL byte when present')
+  }
   if (Buffer.byteLength(description, 'utf8') > MAX_DESCRIPTION_BYTES) {
     return bad(`hello.description must be at most ${MAX_DESCRIPTION_BYTES} bytes of UTF-8`)
   }
@@ -90,6 +100,7 @@ function decodeHello(record: Record<string, unknown>): FrameDecode {
       shells: shells as Hello['shells'],
       capabilities: capabilities,
       description,
+      ...(agentsRoot === undefined ? {} : { agents_root: agentsRoot }),
     },
   }
 }

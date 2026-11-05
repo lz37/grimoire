@@ -23,7 +23,7 @@
 //! that named it. Names follow the platform's own case rule — ASCII
 //! case-insensitive on Windows and macOS, exact on the other Unix filesystems.
 //!
-//! Two of the protected entries are not fixed, and both are recorded once at
+//! Three of the protected entries are not fixed, and all are recorded once at
 //! startup because a request must never be able to move them:
 //!
 //! * `--config` and `WEAVED_CONFIG` decide which file this process reads, and that
@@ -31,6 +31,10 @@
 //! * `--state-dir` and `WEAVED_STATE_DIR` decide where the private key lives. A
 //!   writable key is a replaceable identity, so [`set_state_dir`] records the
 //!   state directory too.
+//! * The platform's agent state root holds the node tier of the instruction
+//!   plane, and the platform decides its name. [`set_agents_root`] records the
+//!   one the handshake advertises, so a root that is not literally `.agents` is
+//!   still protected.
 //!
 //! One thing is settable, and only from node config: `[protect] enforce = false`
 //! turns the whole list off for the process. [`set_enforcement`] records that,
@@ -81,6 +85,14 @@ static CONFIG_PATH: OnceLock<PathBuf> = OnceLock::new();
 /// It holds the node identity: `identity.toml` with the private key and the
 /// `node_id`. An Agent that could write there could replace the node.
 static STATE_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// The agent state root this process advertises, recorded once at startup.
+///
+/// It holds the node tier of the instruction plane — `AGENTS.md` and
+/// `skills/**` — which later sessions read as their rules. The name is the
+/// platform's choice, so the list cannot recognise it by shape, and the recorded
+/// prefix is what protects a root that is not literally `.agents`.
+static AGENTS_ROOT: OnceLock<PathBuf> = OnceLock::new();
 
 /// Whether this node applies the list at all, recorded once at startup.
 ///
@@ -140,20 +152,43 @@ fn recorded_state() -> Option<&'static Path> {
     STATE_DIR.get().map(PathBuf::as_path)
 }
 
+/// Record the agent state root this process advertises.
+///
+/// Same contract as [`set_state_dir`]: called once before the first request, the
+/// first call wins, and a process that never calls it — `init`, every unit test
+/// that does not care — falls back to the platform default. The root is stored
+/// absolute because the handshake advertises it absolute and every comparison in
+/// this module is against absolute paths.
+pub fn set_agents_root(path: &Path) {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let _ = AGENTS_ROOT.set(absolute);
+}
+
+/// The recorded agent state root, or the platform default when none was set.
+fn recorded_agents() -> Option<&'static Path> {
+    AGENTS_ROOT.get().map(PathBuf::as_path)
+}
+
 /// Whether `path` may not be written by an Agent.
 ///
 /// This is the list's answer, not the node's: it stays `true` on a node that set
 /// `[protect] enforce = false`. [`enforced`] is what decides whether the answer
 /// is acted on, and [`ensure_mutable`] is where the two meet.
 pub fn is_protected(path: &Path) -> bool {
-    is_protected_at(path, recorded_config(), recorded_state())
+    is_protected_at(path, recorded_config(), recorded_state(), recorded_agents())
 }
 
-/// [`is_protected`] against a given configuration path and state directory, so
-/// the rule can be tested without mutating the process-wide records.
-fn is_protected_at(path: &Path, config: Option<&Path>, state: Option<&Path>) -> bool {
+/// [`is_protected`] against a given configuration path, state directory and
+/// agent state root, so the rule can be tested without mutating the
+/// process-wide records.
+fn is_protected_at(
+    path: &Path,
+    config: Option<&Path>,
+    state: Option<&Path>,
+    agents: Option<&Path>,
+) -> bool {
     has_protected_name(path)
-        || protected_paths_at(config, state)
+        || protected_paths_at(config, state, agents)
             .iter()
             .any(|candidate| crate::sandbox::contains(candidate, path))
 }
@@ -231,12 +266,17 @@ fn refuse(path: &Path, protected: bool, enforce: bool) -> Result<(), ProtocolErr
 /// compared in: canonical where the directory already exists, so a request that
 /// resolved through a symlinked home still matches.
 pub fn protected_paths() -> Vec<PathBuf> {
-    protected_paths_at(recorded_config(), recorded_state())
+    protected_paths_at(recorded_config(), recorded_state(), recorded_agents())
 }
 
-/// [`protected_paths`] against a given configuration path and state directory,
-/// for tests and for a caller that knows which of both it loaded.
-fn protected_paths_at(config: Option<&Path>, state: Option<&Path>) -> Vec<PathBuf> {
+/// [`protected_paths`] against a given configuration path, state directory and
+/// agent state root, for tests and for a caller that knows which of each it
+/// loaded.
+fn protected_paths_at(
+    config: Option<&Path>,
+    state: Option<&Path>,
+    agents: Option<&Path>,
+) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Some(home) = std::env::var_os("HOME") {
         let home = PathBuf::from(home);
@@ -251,6 +291,7 @@ fn protected_paths_at(config: Option<&Path>, state: Option<&Path>) -> Vec<PathBu
     }
     out.extend(node_config_dirs(config));
     out.extend(state_dirs(state));
+    out.extend(agents_dirs(agents));
     dedup(out)
         .into_iter()
         .map(|path| {
@@ -333,6 +374,20 @@ fn state_dirs(state: Option<&Path>) -> Vec<PathBuf> {
 
 fn state_default(default: Result<PathBuf, crate::paths::StateDirError>) -> Vec<PathBuf> {
     default.map(|dir| vec![dir]).unwrap_or_default()
+}
+
+/// The node tier of the instruction plane: the root whose `AGENTS.md` and
+/// `skills/**` later sessions read as their own rules.
+///
+/// A recorded root replaces the platform default for the same reason the state
+/// directory does — the platform decides where it is, and the handshake
+/// advertises the one this process actually serves. A platform without one
+/// contributes nothing: the tier does not exist rather than being empty.
+fn agents_dirs(agents: Option<&Path>) -> Vec<PathBuf> {
+    match agents {
+        Some(agents) => vec![agents.to_path_buf()],
+        None => crate::paths::agents_root().into_iter().collect(),
+    }
 }
 
 /// The directory a configuration file lives in.
@@ -447,16 +502,20 @@ mod tests {
     fn the_protected_directories_and_everything_below_them_are_refused() {
         // Explicitly `None`: the platform default is the answer while no config
         // path was recorded, and the recorded one has its own test below.
-        let paths = protected_paths_at(None, None);
+        let paths = protected_paths_at(None, None, None);
         assert!(
             !paths.is_empty(),
             "HOME or the platform config dir must resolve"
         );
         for path in &paths {
-            assert!(is_protected_at(path, None, None), "{}", path::display(path));
+            assert!(
+                is_protected_at(path, None, None, None),
+                "{}",
+                path::display(path)
+            );
             let below = path.join("allow/07497677abcdef");
             assert!(
-                is_protected_at(&below, None, None),
+                is_protected_at(&below, None, None, None),
                 "{} must be protected",
                 path::display(&below)
             );
@@ -471,7 +530,7 @@ mod tests {
         let Some(dir) = config.parent().map(Path::to_path_buf) else {
             return;
         };
-        let paths = protected_paths_at(None, None);
+        let paths = protected_paths_at(None, None, None);
         assert!(
             paths.contains(&dir),
             "{} is not among {:?}",
@@ -482,7 +541,7 @@ mod tests {
         // name rule alone must not answer this.
         let file = dir.join(crate::paths::CONFIG_FILE_NAME);
         assert!(!has_protected_name(&file));
-        assert!(is_protected_at(&file, None, None));
+        assert!(is_protected_at(&file, None, None, None));
     }
 
     #[test]
@@ -495,7 +554,7 @@ mod tests {
 
         // `--config`/`WEAVED_CONFIG` moved the file: its own directory replaces
         // the platform default, and everything in it is refused.
-        let paths = protected_paths_at(Some(&config), None);
+        let paths = protected_paths_at(Some(&config), None, None);
         assert!(
             paths
                 .iter()
@@ -504,16 +563,17 @@ mod tests {
             paths,
             path::display(&node_dir)
         );
-        assert!(is_protected_at(&config, Some(&config), None));
-        assert!(is_protected_at(&node_dir, Some(&config), None));
+        assert!(is_protected_at(&config, Some(&config), None, None));
+        assert!(is_protected_at(&node_dir, Some(&config), None, None));
         assert!(is_protected_at(
             &node_dir.join("other.toml"),
             Some(&config),
+            None,
             None
         ));
         // Without the record this directory is ordinary: the protection follows
         // the file the process loaded, and nothing else.
-        assert!(!is_protected_at(&config, None, None));
+        assert!(!is_protected_at(&config, None, None, None));
     }
 
     #[test]
@@ -550,23 +610,24 @@ mod tests {
         // The directory a node actually resolved replaces the platform default
         // for the same reason the config file does: the identity is only there.
         assert!(
-            protected_paths_at(None, Some(&state))
+            protected_paths_at(None, Some(&state), None)
                 .iter()
                 .any(|candidate| crate::sandbox::contains(candidate, &identity)),
             "{:?} does not cover {}",
-            protected_paths_at(None, Some(&state)),
+            protected_paths_at(None, Some(&state), None),
             path::display(&identity)
         );
-        assert!(is_protected_at(&identity, None, Some(&state)));
-        assert!(is_protected_at(&state, None, Some(&state)));
+        assert!(is_protected_at(&identity, None, Some(&state), None));
+        assert!(is_protected_at(&state, None, Some(&state), None));
         assert!(is_protected_at(
             &state.join("runtime/jobs.db"),
             None,
-            Some(&state)
+            Some(&state),
+            None
         ));
         // The name alone does not protect it: protection follows the record.
         assert!(!has_protected_name(&identity));
-        assert!(!is_protected_at(&identity, None, None));
+        assert!(!is_protected_at(&identity, None, None, None));
     }
 
     #[test]
@@ -588,6 +649,66 @@ mod tests {
     }
 
     #[test]
+    fn a_recorded_agents_root_is_refused_without_the_dot_agents_name() {
+        // The platform chooses the root's name, so a directory that is not
+        // literally `.agents` is protected by its recorded prefix, not by shape.
+        let dir = workspace("protect-agents-root");
+        let agents = dir.join("agent-state");
+        let skill = agents.join("skills/review/SKILL.md");
+        std::fs::create_dir_all(skill.parent().expect("skill parent")).expect("skill dir");
+        std::fs::write(&skill, b"---\nname: review\n---\n").expect("seed");
+
+        assert!(
+            !has_protected_name(&skill),
+            "no component here is named `.agents`"
+        );
+        assert!(
+            !is_protected_at(&skill, None, None, None),
+            "without the record the root is an ordinary directory"
+        );
+        assert!(is_protected_at(&skill, None, None, Some(&agents)));
+        assert!(is_protected_at(
+            &agents.join("AGENTS.md"),
+            None,
+            None,
+            Some(&agents)
+        ));
+
+        let protected = is_protected_at(&skill, None, None, Some(&agents));
+        assert_eq!(
+            refuse(&skill, protected, true).unwrap_err().reason(),
+            Some("protected_config")
+        );
+        refuse(&skill, protected, false).expect("off covers the agent state root too");
+        // A sibling outside the root stays ordinary.
+        ensure_mutable(&dir.join("src/main.rs")).expect("a workspace file is mutable");
+    }
+
+    #[test]
+    fn recording_the_agents_root_moves_it_into_the_protected_list() {
+        let dir = workspace("protect-agents-recorded");
+        let agents = dir.join("agent-state");
+        let skill = agents.join("skills/fmt/SKILL.md");
+        std::fs::create_dir_all(skill.parent().expect("skill parent")).expect("skill dir");
+        std::fs::write(&skill, b"---\nname: fmt\n---\n").expect("seed");
+
+        set_agents_root(&agents);
+
+        // What every request consults: the list now covers the root the
+        // handshake advertises, which the shape rule cannot recognise.
+        assert!(
+            protected_paths()
+                .iter()
+                .any(|candidate| crate::sandbox::contains(candidate, &skill)),
+            "{:?} does not cover {}",
+            protected_paths(),
+            path::display(&skill)
+        );
+        assert!(is_protected(&skill));
+        assert_eq!(refusal(&skill).reason(), Some("protected_config"));
+    }
+
+    #[test]
     fn the_state_directory_is_protected_even_when_the_config_is_elsewhere() {
         let config_dir = workspace("protect-state-and-config");
         let config = config_dir.join(crate::paths::CONFIG_FILE_NAME);
@@ -595,11 +716,12 @@ mod tests {
         let state = workspace("protect-state-other");
         std::fs::write(state.join(crate::paths::IDENTITY_FILE_NAME), b"key\n").expect("seed");
 
-        assert!(is_protected_at(&config, Some(&config), Some(&state)));
+        assert!(is_protected_at(&config, Some(&config), Some(&state), None));
         assert!(is_protected_at(
             &state.join(crate::paths::IDENTITY_FILE_NAME),
             Some(&config),
-            Some(&state)
+            Some(&state),
+            None
         ));
         // Neither record covers the other's directory by accident.
         let other = workspace("protect-state-ordinary");
@@ -607,7 +729,8 @@ mod tests {
         assert!(!is_protected_at(
             &other.join("notes.md"),
             Some(&config),
-            Some(&state)
+            Some(&state),
+            None
         ));
     }
 
@@ -747,10 +870,10 @@ mod tests {
         let dir = workspace("protect-switch-list");
         let target = dir.join(".lsp.json");
         assert!(has_protected_name(&target));
-        assert!(is_protected_at(&target, None, None));
+        assert!(is_protected_at(&target, None, None, None));
         refuse(&target, is_protected(&target), false).expect("off means writable");
         assert!(has_protected_name(&target), "the list itself is unchanged");
-        assert!(!is_protected_at(&dir.join("src/main.rs"), None, None));
+        assert!(!is_protected_at(&dir.join("src/main.rs"), None, None, None));
     }
 
     #[test]
@@ -758,7 +881,7 @@ mod tests {
         let state = workspace("protect-switch-state");
         let identity = state.join(crate::paths::IDENTITY_FILE_NAME);
         std::fs::write(&identity, b"private key\n").expect("seed");
-        let protected = is_protected_at(&identity, None, Some(&state));
+        let protected = is_protected_at(&identity, None, Some(&state), None);
         assert!(protected, "the state directory is on the list");
 
         assert_eq!(
@@ -769,8 +892,12 @@ mod tests {
         // The neighbour rule proves the switch is not simply "everything is
         // mutable": the same call still refuses while enforcement is on.
         let ordinary = state.join("runtime/jobs.db");
-        assert!(!is_protected_at(&ordinary, None, None));
-        refuse(&ordinary, is_protected_at(&ordinary, None, None), true)
-            .expect("an ordinary path never needed the switch");
+        assert!(!is_protected_at(&ordinary, None, None, None));
+        refuse(
+            &ordinary,
+            is_protected_at(&ordinary, None, None, None),
+            true,
+        )
+        .expect("an ordinary path never needed the switch");
     }
 }

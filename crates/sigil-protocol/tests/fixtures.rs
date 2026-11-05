@@ -74,6 +74,9 @@ fn hello_fixture_matches_the_handshake_contract() {
     // This shared fixture deliberately predates descriptions: a node built
     // before the field existed must still hand shake, with no prose.
     assert_eq!(hello.description, "");
+    // The agent state root is absolute and platform-defined, so a consumer can
+    // address the node tier without knowing the node's account.
+    assert_eq!(hello.agents_root.as_deref(), Some(r"C:\Users\dev\.agents"));
     assert!(hello.capabilities.is_empty());
     assert_eq!(hello.shells.len(), 2);
     assert!(hello.shells["pwsh"].available);

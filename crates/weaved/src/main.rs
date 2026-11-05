@@ -149,12 +149,16 @@ fn run_command(options: &cli::RunOptions) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // Before the first request can be served, and before either is read: the
-    // configuration and the identity are the two things an Agent must not
-    // rewrite. Both follow their own flag/env override instead of the platform
-    // defaults the process may not be using at all.
+    // Before the first request can be served, and before any of them is read:
+    // the configuration, the identity and the instruction plane are the three
+    // things an Agent must not rewrite. The first two follow their own flag or
+    // environment override instead of the platform defaults the process may not
+    // be using at all; the agent state root is the platform's own answer.
     protect::set_config_path(&path);
     protect::set_state_dir(&state);
+    if let Some(agents) = paths::agents_root() {
+        protect::set_agents_root(&agents);
+    }
     let config = match config::Config::load(&path) {
         Ok(config) => config,
         Err(error) => {

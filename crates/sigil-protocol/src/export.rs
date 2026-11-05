@@ -676,6 +676,7 @@ mod tests {
             node_id: NODE_ID.to_string(),
             name: "win-box".to_string(),
             description: "Windows build box for the dsh link".to_string(),
+            agents_root: Some("C:\\Users\\dev\\.agents".to_string()),
             pubkey: public_key(),
             os: "windows".to_string(),
             arch: "x86_64".to_string(),

@@ -6,6 +6,10 @@
 //! declaration the operator writes; the state directory holds the node identity
 //! and the runtime state weaved writes itself, so it has to be writable even when
 //! the config is mounted read-only.
+//!
+//! [`agents_root`] is the third root, and it follows no flag: the platform alone
+//! decides where the node tier of the instruction plane lives, and the handshake
+//! advertises it as an absolute path.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -20,6 +24,8 @@ pub const WEAVED_DIR: &str = "weaved";
 pub const CONFIG_FILE_NAME: &str = "config.toml";
 /// Identity file name inside the state directory.
 pub const IDENTITY_FILE_NAME: &str = "identity.toml";
+/// Directory name of the agent state root under the platform home directory.
+pub const AGENTS_DIR: &str = ".agents";
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ConfigPathError {
@@ -131,6 +137,41 @@ pub fn platform_state_default() -> Result<PathBuf, StateDirError> {
 #[cfg(not(any(unix, windows)))]
 pub fn platform_state_default() -> Result<PathBuf, StateDirError> {
     Err(StateDirError::NoDefault)
+}
+
+/// The platform's agent state root: where the node tier of the instruction
+/// plane lives (`AGENTS.md`, `skills/`, `commands/`).
+///
+/// There is no flag or environment override, unlike the two roots above: this
+/// is not an operator choice but the platform's answer, and the handshake
+/// advertises it as such. `None` means the platform has no writable agent state,
+/// so the node tier does not exist at all.
+#[cfg(unix)]
+pub fn agents_root() -> Option<PathBuf> {
+    agents_root_in(std::env::var_os("HOME").as_deref())
+}
+
+#[cfg(windows)]
+pub fn agents_root() -> Option<PathBuf> {
+    agents_root_in(std::env::var_os("USERPROFILE").as_deref())
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn agents_root() -> Option<PathBuf> {
+    None
+}
+
+/// `<home>/.agents`, made absolute.
+///
+/// The handshake advertises this as an absolute path and every protected-path
+/// comparison is against absolute paths, so a relative or empty `HOME` must not
+/// leak through as a relative root. Nothing is resolved through a symlink here;
+/// the protection list canonicalizes where it compares.
+#[cfg(any(unix, windows, test))]
+pub fn agents_root_in(home: Option<&OsStr>) -> Option<PathBuf> {
+    let home = home.filter(|home| !home.is_empty())?;
+    let path = PathBuf::from(home).join(AGENTS_DIR);
+    Some(std::path::absolute(&path).unwrap_or(path))
 }
 
 /// root uses the system path, everyone else the per-user XDG path.
@@ -341,6 +382,37 @@ mod tests {
         assert_eq!(
             unix_state_default(None, None),
             Err(StateDirError::NoDefault)
+        );
+    }
+
+    #[test]
+    fn the_agent_state_root_is_the_platform_home_dot_agents() {
+        // The handshake advertises this without a `~`, so it is made absolute.
+        let home = Path::new("/home/u");
+        let expected = std::path::absolute(home.join(AGENTS_DIR)).expect("absolute");
+        let root = agents_root_in(Some(home.as_os_str())).expect("home resolves");
+        assert_eq!(root, expected);
+        assert!(root.ends_with(AGENTS_DIR));
+
+        // An empty or missing home means the platform has no agent state at
+        // all, which is what a hello without the field says.
+        assert_eq!(agents_root_in(Some(OsStr::new(""))), None);
+        assert_eq!(agents_root_in(None), None);
+
+        // A relative home still yields an absolute root.
+        let relative = agents_root_in(Some(OsStr::new("u"))).expect("a relative home resolves");
+        assert!(relative.is_absolute());
+        assert!(relative.ends_with(AGENTS_DIR));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_unix_agent_state_root_follows_home() {
+        let home = std::env::var_os("HOME").expect("a test process has HOME");
+        let root = agents_root().expect("HOME gives an agent state root");
+        assert_eq!(
+            root,
+            std::path::absolute(PathBuf::from(home).join(AGENTS_DIR)).expect("absolute")
         );
     }
 
