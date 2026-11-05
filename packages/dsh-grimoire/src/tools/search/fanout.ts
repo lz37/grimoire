@@ -8,9 +8,7 @@ import {
   METHOD_SEARCH_GREP,
   type NodeRegistry,
 } from 'sigil'
-import { authorizeCall } from '#src/authorize'
 import type { RemoteLink } from '#src/tools/remote'
-import type { GrantSubject, GrantTable } from '#src/grant'
 import {
   planSearchScopes,
   type PlannedSearchRoot,
@@ -45,8 +43,6 @@ export interface SearchFanoutDeps {
   readonly registry: NodeRegistry
   readonly catalog: WorkspaceCatalog
   readonly linkFor: (nodeId: string) => RemoteLink | undefined
-  /** Deployment grant table; every root is checked against the caller's grant. */
-  readonly grants?: GrantTable
 }
 
 /** Caller identity and cancellation from the tool runtime. */
@@ -54,8 +50,6 @@ export interface SearchFanoutExec {
   readonly signal: AbortSignal
   /** Audit label carried on every frame. */
   readonly agent?: string
-  /** The calling Agent itself, which is what grant resolution reads. */
-  readonly subject?: GrantSubject
 }
 
 interface AggregateMatch {
@@ -194,16 +188,8 @@ export async function executeSearchFanout(
         continue
       }
       try {
-        // Local authorization is per root: an Agent that was never granted this node
-        // is reported as a skipped root, exactly like a root this node cannot serve,
-        // and no frame is sent for it. The roots themselves travel with the request
-        // because only the node can decide what a path means after canonicalization.
-        // The plan already pinned this root's node identity by `node_id`, so the
-        // decision here is the grant verdict alone: `link: false` leaves resolution
-        // to the checks below instead of re-resolving the name to a different node.
-        const { grantRoots } = authorizeCall(deps, { agent: exec.subject }, root.node, {
-          link: false,
-        })
+        // The plan already pinned this root's node identity by `node_id`; the
+        // checks below are the whole routing decision for this root.
         const meta = deps.registry.get(root.nodeId)
         if (meta === undefined || meta.name !== root.node || meta.status !== 'online') {
           throw new SigilError('node_offline', `node ${root.node} is offline or was replaced`)
@@ -231,7 +217,6 @@ export async function executeSearchFanout(
         const raw = await link.request(method, params, {
           deadlineMs: remaining,
           signal: exec.signal,
-          grantRoots,
           ...(exec.agent === undefined ? {} : { agent: exec.agent }),
         })
         if (kind === 'glob') {

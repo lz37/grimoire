@@ -17,7 +17,6 @@ const AUTH: &str = include_str!("../fixtures/valid/auth.json");
 const WELCOME: &str = include_str!("../fixtures/valid/welcome.json");
 const REQUEST: &str = include_str!("../fixtures/valid/request.json");
 const REQUEST_MINIMAL: &str = include_str!("../fixtures/valid/request_minimal.json");
-const REQUEST_GRANT_ROOTS: &str = include_str!("../fixtures/valid/request_grant_roots.json");
 const RESPONSE_OK: &str = include_str!("../fixtures/valid/response_ok.json");
 const RESPONSE_ERR: &str = include_str!("../fixtures/valid/response_err.json");
 const EVENT: &str = include_str!("../fixtures/valid/event.json");
@@ -150,18 +149,6 @@ fn request_fixtures_cover_optional_audit_labels() {
     assert_eq!(request.agent, None);
     assert_eq!(request.session, None);
     assert_eq!(request.deadline_ms, 5_000);
-    assert_eq!(request.grant_roots, None);
-
-    let frame: SigilToWeaved = serde_json::from_str(REQUEST_GRANT_ROOTS).expect("request parses");
-    let SigilToWeaved::Request(request) = frame else {
-        panic!("expected a request frame");
-    };
-    assert_eq!(request.agent.as_deref(), Some("agent-7f3"));
-    assert_eq!(request.method, "fs.read");
-    assert_eq!(
-        request.grant_roots,
-        Some(vec!["/srv/work".to_string(), "/srv/lib".to_string()])
-    );
 }
 
 #[test]
@@ -404,11 +391,6 @@ const SHARED_FIXTURES: &[Fixture] = &[
     },
     Fixture {
         path: "valid/request_minimal.json",
-        direction: Direction::SigilToWeaved,
-        accepts: true,
-    },
-    Fixture {
-        path: "valid/request_grant_roots.json",
         direction: Direction::SigilToWeaved,
         accepts: true,
     },

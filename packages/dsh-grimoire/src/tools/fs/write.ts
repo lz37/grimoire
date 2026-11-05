@@ -39,27 +39,14 @@
  * it.
  */
 import { FsVersion, type FsWriteIntent } from '@deepseek-ai/dsh-fs'
-import { defineTool, type ToolDefinition, type ToolRunContext } from '@deepseek-ai/dsh-tools'
+import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
-import {
-  applyDomainRecord,
-  globalWritePreview,
-  isProtectedRefusal,
-  requestProtectedChange,
-  requestProtectedGlobalChange,
-  writePreview,
-  type ApprovalDeps,
-  type DomainApplyOutcome,
-} from '#src/approval/request'
-import type { DomainApply } from '#src/approval/queue'
-import { authorizeCall } from '#src/authorize'
 import { fail } from '#src/errors'
 import { isSigilError, METHOD_FS_WRITE, type FsWriteParams, type Precondition } from 'sigil'
 import { writeFailure } from '#src/tools/fs/errors'
 import { parseFsPath } from '#src/tools/fs/path'
 import {
   GLOBAL_AGENTS_PATH,
-  GLOBAL_FILES_DOMAIN,
   GLOBAL_ROOT,
   GLOBAL_SKILLS_PREFIX,
   GLOBAL_SKILL_FILE,
@@ -78,7 +65,7 @@ import {
   withDiagnostics,
   withFormatting,
 } from '#src/tools/fs/present'
-import { remoteTarget } from '#src/tools/remote'
+import { remoteTarget, resolveRemoteNode } from '#src/tools/remote'
 import { mutationDiagnostics, type RemoteMutationDeps } from '#src/tools/lsp/scheduler'
 import {
   formattingNotice,
@@ -105,14 +92,6 @@ export const WRITE_DEADLINE_MS = 30_000
 interface WriteArguments {
   readonly file_path: string
   readonly content: string
-  /**
-   * Why this change is needed.
-   *
-   * Only read when the node refuses the target as protected configuration, where
-   * a human needs the model's justification before deciding. It is never written
-   * to the file and never part of the wire request.
-   */
-  readonly reason?: string
 }
 
 /** The outcome one call reports in the wire's own spelling, before renaming. */
@@ -209,21 +188,17 @@ function writeResult(raw: unknown, node: string): WireWriteOutcome {
  * Write one file of the dsh-side global layer.
  *
  * The global layer is not a node: there is no path to parse, no intent
- * watermark, no wire call and no LSP receipt. What there is, is a protected
- * record, so the write takes exactly the approval path every other protected
- * change takes — a required reason, a preview of the whole body, one human
- * answer, and then one version-checked domain write.
+ * watermark, no wire call and no LSP receipt. The write is one domain record
+ * put through the store that owns the layer.
  *
- * @param deps - approval surface and event owner.
- * @param exec - the running call.
+ * @param deps - the plugin context the store resolves from.
  * @param uri - the address the model wrote.
  * @param path - that address relative to `res://global`.
  * @param args - the validated call.
  * @returns the native write value, with the global address as its path.
  */
 async function writeGlobal(
-  deps: RemoteMutationDeps & ApprovalDeps,
-  exec: ToolRunContext,
+  deps: RemoteMutationDeps,
   uri: string,
   path: string,
   args: WriteArguments,
@@ -239,31 +214,12 @@ async function writeGlobal(
   const store = storageGlobalStore(deps.ctx)
   if (store === undefined) throw globalStorageUnavailable(uri)
   const current = await store.read(key)
-  const ifVersion = current === undefined ? null : current.version
-  const apply: DomainApply = {
-    kind: 'domain',
-    domain: GLOBAL_FILES_DOMAIN,
-    op: 'write',
-    keys: [key],
-    value: args.content,
-    ifVersion,
-  }
-  const outcome = await requestProtectedGlobalChange<DomainApplyOutcome>({
-    tool: 'write',
-    approval: deps.approval,
-    exec,
-    displayPath: uri,
-    apply,
-    preview: globalWritePreview(uri, current?.body ?? null, args.content, ifVersion),
-    reason: args.reason,
-    retry: (requestId) =>
-      applyDomainRecord(deps.ctx, apply, { requestId, tool: 'write', target: uri }),
-  })
+  const file = await store.write(key, args.content)
   return {
     path: uri,
     operation: current === undefined ? 'create' : 'update',
     before: current?.body ?? null,
-    after: outcome.file?.body ?? args.content,
+    after: file.body,
   }
 }
 
@@ -271,11 +227,11 @@ async function writeGlobal(
  * Build the `write` tool definition.
  * @param deps - registry, live links, and the event owner for `fs/observed`.
  */
-export function createWriteTool(deps: RemoteMutationDeps & ApprovalDeps): ToolDefinition {
+export function createWriteTool(deps: RemoteMutationDeps): ToolDefinition {
   return defineTool({
     name: WRITE_TOOL_NAME,
     description:
-      'Create or fully replace a UTF-8 text file on a remote node, or one file of the dsh-side global layer. file_path is res://fs/<node>/abs/<absolute-path>, res://fs/<node>/ws/<workspace>/<relative-path> for a workspace reported by res://ws/<node>, res://global/AGENTS.md, or res://global/skills/<name>/SKILL.md. content is written byte-for-byte with no line-ending conversion. Provide file_path before content. When a policy is active, reading an existing file first is required before overwriting it. A global file needs a reason and a human approval, and is never written before that answer. Nothing is written to the local machine.',
+      'Create or fully replace a UTF-8 text file on a remote node, or one file of the dsh-side global layer. file_path is res://fs/<node>/abs/<absolute-path>, res://fs/<node>/ws/<workspace>/<relative-path> for a workspace reported by res://ws/<node>, res://global/AGENTS.md, or res://global/skills/<name>/SKILL.md. content is written byte-for-byte with no line-ending conversion. Provide file_path before content. When a policy is active, reading an existing file first is required before overwriting it. Nothing is written to the local machine.',
     parameters: {
       file_path: {
         type: 'string',
@@ -287,11 +243,6 @@ export function createWriteTool(deps: RemoteMutationDeps & ApprovalDeps): ToolDe
         type: 'string',
         required: true,
         description: 'Full UTF-8 text content to write. A global file is at most 64 KiB.',
-      },
-      reason: {
-        type: 'string',
-        description:
-          'Why this change is needed. Required for a protected node target and for every global-layer target; ignored for an ordinary node path and never written to disk.',
       },
     },
     output: {
@@ -369,13 +320,11 @@ export function createWriteTool(deps: RemoteMutationDeps & ApprovalDeps): ToolDe
             `write cannot address ${args.file_path}: name ${GLOBAL_ROOT}/${GLOBAL_AGENTS_PATH} or ${GLOBAL_ROOT}/${GLOBAL_SKILLS_PREFIX}<name>/${GLOBAL_SKILL_FILE}`,
           )
         }
-        return writeGlobal(deps, exec, args.file_path, path, args)
+        return writeGlobal(deps, args.file_path, path, args)
       }
       const parsed = parseFsPath(args.file_path)
       if (!parsed.ok) fail('path_invalid', `write ${parsed.detail}`)
-      // Authorization precedes the intent waterfall and the frame: an ungranted
-      // Agent is refused here, with its structured `data` intact.
-      const { node, grantRoots, grantCapabilities } = authorizeCall(deps, exec, parsed.target.node)
+      const node = resolveRemoteNode(deps, parsed.target.node)
       const target = remoteTarget(node, parsed.target)
       const intent = await deps.ctx.waterfall('fs/write-intent', target, exec, () => undefined)
       const params: FsWriteParams = {
@@ -387,50 +336,16 @@ export function createWriteTool(deps: RemoteMutationDeps & ApprovalDeps): ToolDe
         // wire's own "never format", which is what an older config keeps.
         ...(deps.formatOnWrite === true ? { format: true } : {}),
       }
-      const send = async (approval: string | undefined, wire: unknown): Promise<unknown> => {
-        const payload = wire as FsWriteParams
-        try {
-          return await node.link.request(
-            METHOD_FS_WRITE,
-            approval === undefined ? payload : { ...payload, approval },
-            {
-              deadlineMs: WRITE_DEADLINE_MS,
-              signal: exec.signal,
-              grantRoots,
-              grantCapabilities,
-              ...(exec.agent === undefined ? {} : { agent: String(exec.agent.id) }),
-            },
-          )
-        } catch (error) {
-          if (isSigilError(error)) throw writeFailure(error, target.displayPath)
-          throw error
-        }
-      }
       let answer: unknown
       try {
-        answer = await send(undefined, params)
-      } catch (error) {
-        // A protected target is a change request, not a failure the model can
-        // retry: the same call is routed through the approval path, which either
-        // re-issues it with an approval id or explains why it cannot.
-        if (!isProtectedRefusal(error)) throw error
-        answer = await requestProtectedChange({
-          tool: 'write',
-          deps: {
-            approval: deps.approval,
-            node,
-            method: METHOD_FS_WRITE,
-            grantRoots,
-            grantCapabilities,
-          },
-          exec,
-          params,
-          displayPath: target.displayPath,
-          preview: writePreview(target.displayPath, args.content),
-          refusal: error.data,
-          reason: args.reason,
-          retry: (approvalId, wire) => send(approvalId, wire),
+        answer = await node.link.request(METHOD_FS_WRITE, params, {
+          deadlineMs: WRITE_DEADLINE_MS,
+          signal: exec.signal,
+          ...(exec.agent === undefined ? {} : { agent: String(exec.agent.id) }),
         })
+      } catch (error) {
+        if (isSigilError(error)) throw writeFailure(error, target.displayPath)
+        throw error
       }
       const outcome = writeResult(answer, node.name)
       // The version is the authoritative observation a later guarded write
@@ -453,9 +368,6 @@ export function createWriteTool(deps: RemoteMutationDeps & ApprovalDeps): ToolDe
         link: node.link,
         workspace: parsed.target.workspace ?? outcome.workspace,
         resultPath: outcome.path,
-        // The mutation was authorized against exactly these roots; a hint probe
-        // reuses them instead of resolving the agent's grant a second time.
-        grantRoots,
       })
       // A receipt means the node already handed this exact version to a server,
       // so the diagnostics for what was just written can be fetched without
@@ -467,8 +379,6 @@ export function createWriteTool(deps: RemoteMutationDeps & ApprovalDeps): ToolDe
         node: node.name,
         filePath: target.displayPath,
         ...(parsed.target.workspace === undefined ? {} : { workspace: parsed.target.workspace }),
-        grantRoots,
-        grantCapabilities,
         requestPath: parsed.target.path,
         resultPath: outcome.path,
         ...(outcome.workspace === undefined ? {} : { associated: outcome.workspace }),

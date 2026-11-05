@@ -3,15 +3,13 @@
  * sends when it reclaims an MCP server nobody used.
  *
  * The unit cases pin the two halves separately — reading the payload, and
- * choosing the audience — so a malformed payload never becomes a sentence and a
- * grant never becomes a guess. The plugin case runs the real `apply` over a real
+ * choosing the audience — so a malformed payload never becomes a sentence. The plugin case runs the real `apply` over a real
  * socket: a fake node sends the notice, and the assertions are what the agents
  * actually received.
  */
 import { afterEach, describe, expect, it } from 'vitest'
 import { connectFakeNode, keypair, type FakeNode, waitFor } from 'sigil/testing'
 import { NOTIFY_MCP_IDLE_STOPPED, type NodeNotice } from 'sigil'
-import type { GrantTable } from '#src/grant'
 import {
   MCP_IDLE_STOPPED_LABEL,
   type McpIdleStop,
@@ -83,16 +81,10 @@ describe('reading an idle-stop payload', () => {
 })
 
 describe('choosing the audience', () => {
-  const grants: GrantTable = {
-    'agent-1': { nodes: [{ name: 'alpha', roots: [] }] },
-    'agent-2': { nodes: [{ name: 'beta', roots: [] }] },
-  }
-
-  it('delivers once, and only to agents whose grant covers the node', () => {
+  it('delivers once to every live agent', () => {
     const received: Array<{ id: string; text: string }> = []
     const delivered = deliverMcpIdleStopped({
       agents: [{ id: 'agent-1' }, { id: 'agent-2' }, { id: 'agent-3' }],
-      grants,
       node: 'alpha',
       stop: RECLAIM,
       inject: (agentId, text) => {
@@ -100,15 +92,14 @@ describe('choosing the audience', () => {
         return true
       },
     })
-    expect(delivered).toEqual(['agent-1'])
-    expect(received).toHaveLength(1)
+    expect(delivered).toEqual(['agent-1', 'agent-2', 'agent-3'])
+    expect(received).toHaveLength(3)
     expect(received[0]?.text).toBe(mcpIdleStoppedText('alpha', RECLAIM))
   })
 
   it('reports nobody when the agent is already gone', () => {
     const delivered = deliverMcpIdleStopped({
       agents: [{ id: 'agent-1' }],
-      grants,
       node: 'alpha',
       stop: RECLAIM,
       inject: () => false,
@@ -118,14 +109,10 @@ describe('choosing the audience', () => {
 })
 
 describe('a notice over a live link', () => {
-  it('injects one labelled message into every covered agent, once per reclaim', async () => {
+  it('injects one labelled message into every live agent, once per reclaim', async () => {
     const keys = keypair()
     const host = await startPlugin({
       trusted: [{ name: 'alpha', key: keys.publicKey }],
-      grants: {
-        'agent-1': { nodes: [{ name: 'alpha', roots: [] }] },
-        'agent-2': { nodes: [{ name: 'beta', roots: [] }] },
-      },
     })
     hosts.push(host)
     const covered = host.createAgent('agent-1')
@@ -146,7 +133,10 @@ describe('a notice over a live link', () => {
     expect(covered.injected[0]?.content).toEqual([
       { type: 'text', text: mcpIdleStoppedText('alpha', RECLAIM) },
     ])
-    expect(other.injected, 'a grant that does not name the node is not told').toHaveLength(0)
+    expect(other.injected).toHaveLength(1)
+    expect(other.injected[0]?.content).toEqual([
+      { type: 'text', text: mcpIdleStoppedText('alpha', RECLAIM) },
+    ])
 
     // A second reclaimed server is a second notice: the frame is the once-only
     // mark, so nothing here is deduplicated by content.
@@ -164,7 +154,7 @@ describe('a notice over a live link', () => {
         }),
       },
     ])
-    expect(other.injected).toHaveLength(0)
+    expect(other.injected).toHaveLength(2)
   })
 
   it('ignores a notice whose payload this build cannot read', async () => {

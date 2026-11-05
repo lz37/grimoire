@@ -20,14 +20,13 @@
  *
  * `node_id` rather than the registry name is what makes the key stable: a
  * rename produces a new name for the same identity, and a reinstall produces a
- * new identity, so a stale observation can never authorize a write to a
+ * new identity, so a stale observation can never admit a write to a
  * different node's file. The display path is the `res://fs` address the model
  * itself writes, so policy diagnostics name something the model can re-read.
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { FsTargetKey, type FsTarget } from '@deepseek-ai/dsh-fs'
 import { fail } from '#src/errors'
-import type { GrantTable } from '#src/grant'
 import { formatFsPath } from '#src/tools/fs/path'
 import type { LinkRequestOptions, NodeRegistry } from 'sigil'
 
@@ -64,14 +63,6 @@ export interface RemoteNodeDeps {
   readonly registry: NodeRegistry
   /** Live link for a node id, when one is attached. */
   readonly linkFor: (nodeId: string) => RemoteLink | undefined
-  /**
-   * Deployment grants, by Agent preset or id, plus the `default` entry.
-   *
-   * A tool that addresses a node hands this record to `authorizeCall` and
-   * refuses locally when the node is not granted. An absent table means no
-   * Agent has a grant, so every node-addressed call is denied.
-   */
-  readonly grants?: GrantTable
 }
 
 /** Everything a remote filesystem tool reads from its owner. */
@@ -125,7 +116,7 @@ export function resolveRemoteNode(deps: RemoteNodeDeps, name: string): RemoteNod
  * A workspace-relative call keys on the form as well: `["ws", workspace, path]`
  * rather than a bare path. Two different workspaces can each hold `doc.md`, and
  * a workspace's `doc.md` is not the same file as `/home/me/doc.md`, so sharing
- * one key across forms would let a read of one authorize a write to another.
+ * one key across forms would let a read of one admit a write to another.
  * The relative path is used exactly as requested — `doc.md` and `./doc.md` stay
  * two observations, because this side never canonicalizes a path it has not
  * resolved. That is the conservative direction: an unseen alias reaches the

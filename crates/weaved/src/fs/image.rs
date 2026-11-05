@@ -9,7 +9,8 @@
 //!   guess at. Only an extension-less file is identified by its magic number, and
 //!   bytes that match no image are `not_an_image`.
 //! * **Policy before I/O.** The path is syntax-checked, canonicalized and checked
-//!   against `deny_roots` before anything is opened, exactly like the rest of `fs`.
+//!   validated and canonicalized before anything is opened, exactly like the rest
+//!   of `fs`.
 //! * **Bounded.** A file larger than [`MAX_IMAGE_BYTES`] is refused from its
 //!   stat, and the read itself stops after `MAX_IMAGE_BYTES + 1` bytes, so a file
 //!   that grows between the stat and the read can never make the node buffer more
@@ -44,7 +45,7 @@ use sigil_protocol::{
 use crate::exec::{
     StreamTask, Terminal, associated, cancelled, deadline_error, decode, encode, routed_path,
 };
-use crate::fs::{self, DenyRoots, path};
+use crate::fs::path;
 use crate::workspace::Registry;
 
 /// `event.stream` value for the image byte stream.
@@ -73,11 +74,10 @@ impl Image {
 
 /// `fs.image` read and validated: the bytes, the media type they really are, and
 /// the observation token they were read under.
-pub fn read(params: &FsImageParams, deny: &DenyRoots) -> Result<Image, ProtocolError> {
+pub fn read(params: &FsImageParams) -> Result<Image, ProtocolError> {
     path::validate(&params.path)?;
     let canonical = std::fs::canonicalize(&params.path)
         .map_err(|error| path::from_io(&params.path, "resolve", &error))?;
-    fs::ensure_allowed(&canonical, deny)?;
     let display = path::display(&canonical);
 
     let before =
@@ -217,15 +217,11 @@ fn reserve_capped(data: &mut Vec<u8>, additional: usize) {
 }
 
 /// `fs.image` as the dispatcher's streaming half.
-pub fn image(
-    task: StreamTask,
-    deny: Arc<DenyRoots>,
-    workspaces: Arc<Registry>,
-) -> BoxFuture<'static, Terminal> {
-    Box::pin(async move { run(task, deny, workspaces).await })
+pub fn image(task: StreamTask, workspaces: Arc<Registry>) -> BoxFuture<'static, Terminal> {
+    Box::pin(async move { run(task, workspaces).await })
 }
 
-async fn run(task: StreamTask, deny: Arc<DenyRoots>, workspaces: Arc<Registry>) -> Terminal {
+async fn run(task: StreamTask, workspaces: Arc<Registry>) -> Terminal {
     let StreamTask { request, out, stop } = task;
     let params: FsImageParams = match decode(&request) {
         Ok(params) => params,
@@ -241,7 +237,6 @@ async fn run(task: StreamTask, deny: Arc<DenyRoots>, workspaces: Arc<Registry>) 
         workspace: None,
     };
     let budget = Duration::from_millis(request.deadline_ms.max(1));
-    let read_deny = Arc::clone(&deny);
     let deadline = Instant::now() + budget;
     // A request cancelled before its read starts must not touch the filesystem.
     if stop.is_stopped() {
@@ -253,7 +248,7 @@ async fn run(task: StreamTask, deny: Arc<DenyRoots>, workspaces: Arc<Registry>) 
         () = stop.stopped() => return Terminal::Err(cancelled("cancelled")),
         result = tokio::time::timeout(
             budget,
-            tokio::task::spawn_blocking(move || read(&owned, &read_deny)),
+            tokio::task::spawn_blocking(move || read(&owned)),
         ) => result,
     };
     let image = match loaded {
@@ -457,7 +452,7 @@ mod tests {
     }
 
     fn refused(path: &str) -> ProtocolError {
-        read(&params(path), &DenyRoots::default()).expect_err("must be refused")
+        read(&params(path)).expect_err("must be refused")
     }
 
     #[test]
@@ -527,7 +522,7 @@ mod tests {
         // No extension: the magic number decides, and the metadata describes the
         // bytes that were actually streamed.
         let bare = write_sample(&dir, "logo", &png(vec![0; 8]));
-        let image = read(&params(&bare), &DenyRoots::default()).expect("a bare png passes");
+        let image = read(&params(&bare)).expect("a bare png passes");
         assert_eq!(image.media_type, ImageMediaType::Png);
         assert_eq!(image.bytes, 16);
         assert_eq!(chunk_count(image.bytes), 1);
@@ -658,8 +653,7 @@ mod tests {
         exact.set_len(MAX_IMAGE_BYTES).expect("sparse to the limit");
         drop(exact);
 
-        let image = read(&params(&path.to_string_lossy()), &DenyRoots::default())
-            .expect("a file at the limit is served");
+        let image = read(&params(&path.to_string_lossy())).expect("a file at the limit is served");
         assert_eq!(image.bytes, MAX_IMAGE_BYTES);
         assert_eq!(image.data.len() as u64, MAX_IMAGE_BYTES);
         assert_eq!(image.media_type, ImageMediaType::Png);
@@ -670,7 +664,7 @@ mod tests {
         let dir = temp_dir("image-chunks");
         let body = vec![0xABu8; (IMAGE_CHUNK_BYTES as usize) * 2 + 1000];
         let path = write_sample(&dir, "big.png", &png(body));
-        let image = read(&params(&path), &DenyRoots::default()).expect("reads");
+        let image = read(&params(&path)).expect("reads");
         assert_eq!(image.bytes, image.data.len() as u64);
         assert_eq!(chunk_count(image.bytes), 3);
         let lengths: Vec<usize> = image.slices().map(|slice| slice.len()).collect();
@@ -690,48 +684,22 @@ mod tests {
     }
 
     #[test]
-    fn image_paths_follow_the_same_policy_as_the_rest_of_fs() {
+    fn image_paths_follow_the_same_rules_as_the_rest_of_fs() {
         let dir = temp_dir("image-policy");
-        let sample = write_sample(&dir, "a.png", &png(vec![0; 4]));
+        write_sample(&dir, "a.png", &png(vec![0; 4]));
 
-        let deny = DenyRoots::new(vec![dir.to_string_lossy().into_owned()]);
         assert_eq!(
-            read(&params(&sample), &deny)
-                .expect_err("denied")
-                .code
-                .as_str(),
-            "path_denied"
-        );
-        assert_eq!(
-            read(&params("relative/a.png"), &DenyRoots::default())
+            read(&params("relative/a.png"))
                 .expect_err("relative")
                 .reason(),
             Some(path::REASON_ILLEGAL_ON_TARGET)
         );
         assert_eq!(
-            read(
-                &params(&dir.join("absent.png").to_string_lossy()),
-                &DenyRoots::default()
-            )
-            .expect_err("missing")
-            .reason(),
+            read(&params(&dir.join("absent.png").to_string_lossy()))
+                .expect_err("missing")
+                .reason(),
             Some(path::REASON_NOT_FOUND)
         );
-
-        // A request's grant roots narrow the very same check: a sample outside
-        // the one granted tree is refused with its own code, one inside is served.
-        let granted = dir.join("granted");
-        std::fs::create_dir_all(&granted).expect("mkdir");
-        let inside = write_sample(&granted, "inside.png", &png(vec![0; 4]));
-        let policy = DenyRoots::default().scoped([granted.to_string_lossy().into_owned()]);
-        assert_eq!(
-            read(&params(&sample), &policy)
-                .expect_err("outside the grant root")
-                .code
-                .as_str(),
-            "grant_denied"
-        );
-        read(&params(&inside), &policy).expect("inside the grant root");
     }
 
     #[test]

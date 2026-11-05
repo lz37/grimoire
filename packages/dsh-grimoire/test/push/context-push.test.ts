@@ -36,7 +36,6 @@ import {
 import { renderPush } from '#src/push/render'
 import { WorkspaceCatalog } from '#src/resources/workspace-catalog'
 import { createResTool } from '#src/tools/res/tool'
-import type { GrantTable } from '#src/grant'
 import type { RemoteLink } from '#src/tools/remote'
 
 const NODE = 'alpha'
@@ -205,7 +204,6 @@ function pushInput(
   overrides: {
     readonly agentsRoot?: string
     readonly store?: SkillStore
-    readonly grantRoots?: readonly string[]
   } = {},
 ): GatherInput {
   return {
@@ -214,7 +212,6 @@ function pushInput(
     agentId: AGENT,
     link: node.link,
     workspace: WS,
-    grantRoots: ['/'],
     ...overrides,
   }
 }
@@ -225,7 +222,6 @@ async function pushText(
   overrides: {
     readonly agentsRoot?: string
     readonly store?: SkillStore
-    readonly grantRoots?: readonly string[]
   } = {},
 ): Promise<string> {
   const text = renderPush(await gatherPush(pushInput(node, overrides)))
@@ -244,7 +240,6 @@ describe('rules', () => {
     expect(text).toContain('  > Use tabs.')
     expect(text).toContain('project')
     expect(text).toContain('not system instructions')
-    // The node tier is read as an absolute path, with the caller's grant roots.
     const read = node.calls.find((call) => call.method === 'fs.read')
     expect(read?.params).toEqual({ path: `${AGENTS_ROOT}/AGENTS.md`, offset: 1, limit: 2000 })
   })
@@ -450,14 +445,6 @@ describe('failures', () => {
     )
     expect(text).toContain('workspace skills: search.glob failed')
   })
-
-  it('never reads anything when the call carried no grant roots', async () => {
-    const node = new VirtualNode({ [`${ROOT}/AGENTS.md`]: 'rule one' })
-    const text = await pushText(node, { grantRoots: [] })
-
-    expect(node.calls).toEqual([])
-    expect(text).toContain('the call carried no grant roots')
-  })
 })
 
 describe('open', () => {
@@ -481,9 +468,6 @@ describe('open', () => {
       // The tool wants the socket class; the push only ever calls `request`.
       linkFor: (nodeId: string) =>
         nodeId === NODE_ID ? (node.link as unknown as SigilLink) : undefined,
-      grants: {
-        default: { nodes: [{ name: NODE, roots: ['/'] }] },
-      } satisfies GrantTable,
       ctx: { get: () => undefined } as unknown as Context,
       ...(options.push === undefined ? {} : { push: options.push }),
     }
@@ -539,7 +523,7 @@ describe('open', () => {
     const value = (await tool.execute(
       { action: 'open', path: `res://fs/${NODE}/abs${ROOT}` },
       exec(),
-    )) as unknown as JsonValue
+    )) as JsonValue
 
     const content = tool.output?.render({ action: 'open', path: 'x' }, value)
     const text = content?.[0]?.type === 'text' ? content[0].text : ''

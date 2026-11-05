@@ -275,22 +275,6 @@ const SIGIL_CASES: readonly SigilCase[] = [
     },
   },
   {
-    file: 'request_grant_roots.json',
-    direction: 'sigil_to_weaved',
-    type: 'request',
-    verify: (value) => {
-      expect(value).toEqual({
-        type: 'request',
-        id: REQUEST_ID,
-        method: 'fs.read',
-        params: {},
-        agent: 'agent-7f3',
-        grant_roots: ['/srv/work', '/srv/lib'],
-        deadline_ms: 5000,
-      })
-    },
-  },
-  {
     file: 'cancel.json',
     direction: 'sigil_to_weaved',
     type: 'cancel',

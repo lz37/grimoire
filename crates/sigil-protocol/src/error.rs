@@ -38,11 +38,6 @@ pub enum ErrorCode {
     Overloaded,
     WsNotStarted,
     PathInvalid,
-    PathDenied,
-    /// A target resolved outside every grant root the request declared. Grants
-    /// are checked before deny roots, so a path that is also under a deny root
-    /// still reports this code.
-    GrantDenied,
     ShellUnavailable,
     LspUnavailable,
     McpUnavailable,
@@ -70,7 +65,7 @@ pub const REASON_STALE_VERSION: &str = "stale_version";
 
 impl ErrorCode {
     /// Every code, in wire-registry order.
-    pub const ALL: [ErrorCode; 34] = [
+    pub const ALL: [ErrorCode; 32] = [
         ErrorCode::NodeUnknown,
         ErrorCode::NodeOffline,
         ErrorCode::NodeDegraded,
@@ -95,8 +90,6 @@ impl ErrorCode {
         ErrorCode::Overloaded,
         ErrorCode::WsNotStarted,
         ErrorCode::PathInvalid,
-        ErrorCode::PathDenied,
-        ErrorCode::GrantDenied,
         ErrorCode::ShellUnavailable,
         ErrorCode::LspUnavailable,
         ErrorCode::McpUnavailable,
@@ -134,8 +127,6 @@ impl ErrorCode {
             ErrorCode::Overloaded => "overloaded",
             ErrorCode::WsNotStarted => "ws_not_started",
             ErrorCode::PathInvalid => "path_invalid",
-            ErrorCode::PathDenied => "path_denied",
-            ErrorCode::GrantDenied => "grant_denied",
             ErrorCode::ShellUnavailable => "shell_unavailable",
             ErrorCode::LspUnavailable => "lsp_unavailable",
             ErrorCode::McpUnavailable => "mcp_unavailable",
@@ -214,21 +205,7 @@ mod tests {
         spellings.sort_unstable();
         spellings.dedup();
         assert_eq!(spellings.len(), ErrorCode::ALL.len());
-        assert_eq!(spellings.len(), 34);
-    }
-
-    #[test]
-    fn grant_denied_is_its_own_wire_code() {
-        let code = ErrorCode::GrantDenied;
-        assert_eq!(code.as_str(), "grant_denied");
-        let value = serde_json::to_value(code).expect("serialises");
-        assert_eq!(value.as_str(), Some("grant_denied"));
-        let parsed: ErrorCode = serde_json::from_value(value).expect("round trips");
-        assert_eq!(parsed, code);
-        assert!(ErrorCode::ALL.contains(&code));
-        assert_ne!(code, ErrorCode::PathDenied);
-        assert_ne!(code, ErrorCode::PathInvalid);
-        assert_ne!(code, ErrorCode::UpstreamError);
+        assert_eq!(spellings.len(), 32);
     }
 
     #[test]
@@ -274,7 +251,6 @@ mod tests {
             assert_eq!(matches, 1, "{spelling} appears {matches} times");
             assert_ne!(spelling, ErrorCode::UpstreamError.as_str());
             assert_ne!(spelling, ErrorCode::PathInvalid.as_str());
-            assert_ne!(spelling, ErrorCode::PathDenied.as_str());
         }
     }
 

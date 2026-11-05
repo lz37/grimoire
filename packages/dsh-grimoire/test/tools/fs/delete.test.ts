@@ -20,7 +20,7 @@ import { HarnessError } from '@deepseek-ai/dsh-llm'
 import { FsError, type FsObservation, type FsTarget } from '@deepseek-ai/dsh-fs'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
-import { SigilError, type ErrorCode, type Request, type WeavedToSigil } from 'sigil'
+import { type ErrorCode, type Request, type WeavedToSigil } from 'sigil'
 import { connectFakeNode, keypair, waitFor, type FakeNode } from 'sigil/testing'
 import { startPlugin, type PluginHost } from '../../support/plugin.js'
 
@@ -305,46 +305,6 @@ describe('remote delete failures', () => {
       code: 'path_invalid',
       data: { reason: 'too_many_entries' },
     })
-  })
-
-  it('turns a protected refusal into a change request, never a plain denial', async () => {
-    const { host, tool, seen } = await serve()
-    const node = serveNode(host, (request) =>
-      err(request, 'path_denied', 'configuration that grants or approves execution is protected', {
-        reason: 'protected_config',
-        path: '/home/zero/proj/.weaved.toml',
-        hint: 'ask the human to approve or edit this configuration',
-      }),
-    )
-    await node.welcome
-
-    const displayPath = 'res://fs/alpha/abs/home/zero/proj/.weaved.toml'
-    // A protected target is a change request: the model must say why it is needed.
-    const missing = await tool
-      .execute({ file_path: displayPath }, EXEC)
-      .catch((error: unknown) => error)
-    expect(missing).toBeInstanceOf(HarnessError)
-    expect(missing).toMatchObject({
-      code: 'reason_required',
-      data: { reason: 'reason_required', protected: displayPath, tool: 'delete' },
-    })
-
-    // With a reason and no approval service, the change is refused closed — the
-    // node's raw protected refusal never reaches the model as a bare denial.
-    const failure = await tool
-      .execute({ file_path: displayPath, reason: 'remove the stale project config' }, EXEC)
-      .catch((error: unknown) => error)
-    expect(failure).toBeInstanceOf(HarnessError)
-    expect(failure).not.toBeInstanceOf(SigilError)
-    expect(failure).toMatchObject({
-      name: 'SigilError',
-      code: 'path_denied',
-      // The node named the canonical path it resolved, so that is the target
-      // the refusal and the audit trail carry.
-      data: { reason: 'approval_unavailable', target: '/home/zero/proj/.weaved.toml' },
-    })
-    expect((failure as { cause?: unknown }).cause).toBeInstanceOf(SigilError)
-    expect(seen).toEqual([])
   })
 
   it('refuses a local path before any node hears about it', async () => {

@@ -123,34 +123,6 @@ describe('workspace actions over the wire', () => {
     expect(node.requests.map((request) => request.deadline_ms)).toEqual([
       60_000, 10_000, 10_000, 10_000, 10_000,
     ])
-    // `open` and `reload` walk a filesystem path, so they carry the caller's
-    // grant; the three name-addressed actions do not, because the node
-    // authorizes those itself.
-    expect(node.requests.map((request) => request.grant_roots)).toEqual([
-      ['/'],
-      undefined,
-      undefined,
-      ['/'],
-      undefined,
-    ])
-  })
-
-  it('refuses an ungranted open before the node registers anything', async () => {
-    const host = await startPlugin({ trusted: TRUSTED, grants: {} })
-    hosts.push(host)
-    const agent = host.createAgent('agent-1')
-    const tool = host.tool(agent.id, 'res')
-    if (tool === undefined) throw new Error('the agent scope has no res tool')
-    const node = serveNode(host, (request) => ok(request, workspace('proj')))
-    await node.welcome
-
-    await expect(
-      tool.execute({ action: 'open', path: 'res://fs/alpha/abs/home/zero/proj' }, EXEC),
-    ).rejects.toMatchObject({
-      code: 'grant_denied',
-      data: { node: 'alpha', reason: 'no_grant' },
-    })
-    expect(node.requests).toEqual([])
   })
 
   it('reports what open registered, with a copyable address and an explicit start hint', async () => {

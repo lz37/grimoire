@@ -36,9 +36,7 @@
  */
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
-import { authorizeCall } from '#src/authorize'
 import { fail } from '#src/errors'
-import { grantForAgent } from '#src/grant'
 import {
   isSigilError,
   JOB_OUTPUT_MAX_WAIT_MS,
@@ -51,7 +49,7 @@ import {
   type ShellKind,
 } from 'sigil'
 import { externalJobId, parseJobAddress } from '#src/tools/jobs/id'
-import type { RemoteNodeDeps } from '#src/tools/remote'
+import { resolveRemoteNode, type RemoteNodeDeps } from '#src/tools/remote'
 
 /** Wait applied when `job_output` asks to wait without naming a budget. */
 export const JOB_WAIT_DEFAULT_MS = 30_000
@@ -478,7 +476,7 @@ export function createJobTools(deps: JobToolDeps): ToolDefinition[] {
   const jobOutput = defineTool({
     name: 'job_output',
     description:
-      "Read a background job started on a remote node with `run_in_background`. Returns the output since this agent's previous read of that job and the job's current status. Set wait to true only when genuinely blocked: it waits until the job reaches a terminal state or the timeout expires, and a timed-out wait leaves the job running. Job ids belong to the node process that issued them; an agent may only read jobs on nodes in its grant.",
+      "Read a background job started on a remote node with `run_in_background`. Returns the output since this agent's previous read of that job and the job's current status. Set wait to true only when genuinely blocked: it waits until the job reaches a terminal state or the timeout expires, and a timed-out wait leaves the job running. Job ids belong to the node process that issued them, so an id from another node is an unknown address.",
     parameters: {
       job_id: {
         type: 'string',
@@ -520,7 +518,7 @@ export function createJobTools(deps: JobToolDeps): ToolDefinition[] {
     },
     async execute(args, exec): Promise<JobOutputValue> {
       const address = parseJobAddress(args.job_id)
-      const node = authorizeCall(deps, exec, address.node, { paths: false }).node
+      const node = resolveRemoteNode(deps, address.node)
       const agent = agentLabel(exec)
       const cursor = deps.cursors.cursorFor(agent ?? '', args.job_id)
       const waitMs = waitBudget(args.wait, args.timeout_ms)
@@ -620,14 +618,8 @@ export function createJobTools(deps: JobToolDeps): ToolDefinition[] {
     async execute(_args, exec): Promise<PublicJob[]> {
       // Offline nodes are skipped: they hold no reachable jobs. An online node that
       // fails is a failure, not a silently shorter list — an omitted job would look
-      // like a job that never ran. Nodes outside the Agent's grant are not this
-      // Agent's to enumerate at all.
-      const granted = new Set(
-        grantForAgent(exec.agent, deps.grants)?.nodes.map((node) => node.name) ?? [],
-      )
-      const online = deps.registry
-        .list()
-        .filter((meta) => meta.status === 'online' && granted.has(meta.name))
+      // like a job that never ran.
+      const online = deps.registry.list().filter((meta) => meta.status === 'online')
       const agent = agentLabel(exec)
       const perNode = await Promise.all(
         online.map(async (meta) => {
@@ -719,7 +711,7 @@ export function createJobTools(deps: JobToolDeps): ToolDefinition[] {
     },
     async execute(args, exec): Promise<JobKillValue> {
       const address = parseJobAddress(args.job_id)
-      const node = authorizeCall(deps, exec, address.node, { paths: false }).node
+      const node = resolveRemoteNode(deps, address.node)
       const agent = agentLabel(exec)
       let answer: unknown
       try {

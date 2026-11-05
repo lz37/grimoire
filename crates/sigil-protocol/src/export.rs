@@ -18,8 +18,8 @@ use crate::frame::{
     Auth, Cancel, Challenge, Event, FRAME_TYPE_AUTH, FRAME_TYPE_CANCEL, FRAME_TYPE_CHALLENGE,
     FRAME_TYPE_EVENT, FRAME_TYPE_HELLO, FRAME_TYPE_NOTIFY, FRAME_TYPE_REQUEST, FRAME_TYPE_RESPONSE,
     FRAME_TYPE_WELCOME, Heartbeat, Hello, MAX_DESCRIPTION_BYTES, NOTIFY_MCP_IDLE_STOPPED, Notify,
-    ProcessCapability, REASON_METHOD_UNKNOWN, Request, Response, ResponseErrRef, ResponseOkRef,
-    ShellInfo, SigilToWeaved, WeavedToSigil, Welcome,
+    REASON_METHOD_UNKNOWN, Request, Response, ResponseErrRef, ResponseOkRef, ShellInfo,
+    SigilToWeaved, WeavedToSigil, Welcome,
 };
 use crate::keys::{ED25519_PREFIX, PrivateKey, PublicKey};
 use crate::node::{MAX_DESCRIPTION_SUMMARY_BYTES, NODE_NAME_REGEX, NodeMeta, NodeStatus};
@@ -550,7 +550,6 @@ fn push_declarations(out: &mut String, cfg: &Config) {
     push_type::<DeletedKind>(out, cfg);
     push_type::<FormatStatus>(out, cfg);
     push_type::<ShellKind>(out, cfg);
-    push_type::<ProcessCapability>(out, cfg);
     push_type::<EnvironmentStatus>(out, cfg);
     push_type::<WorkspaceStatus>(out, cfg);
     push_type::<JobStatus>(out, cfg);
@@ -613,8 +612,8 @@ mod tests {
     use super::*;
     use crate::error::{ErrorCode, ProtocolError};
     use crate::frame::{
-        Auth, Cancel, Challenge, Event, Heartbeat, Hello, Notify, ProcessCapability, Request,
-        Response, ShellInfo, SigilToWeaved, WeavedToSigil, Welcome,
+        Auth, Cancel, Challenge, Event, Heartbeat, Hello, Notify, Request, Response, ShellInfo,
+        SigilToWeaved, WeavedToSigil, Welcome,
     };
     use crate::keys::{ED25519_KEY_BYTES, PublicKey};
     use crate::node::{NodeMeta, NodeStatus};
@@ -741,8 +740,6 @@ mod tests {
             params: serde_json::json!({}),
             agent: None,
             session: None,
-            grant_roots: None,
-            grant_capabilities: None,
             deadline_ms: 5_000,
         };
         let heartbeat = Heartbeat {
@@ -909,7 +906,6 @@ mod tests {
                     }),
                     workspace: None,
                     format: Some(true),
-                    approval: Some("req-9".to_string()),
                 },
             ),
             sample(
@@ -945,7 +941,6 @@ mod tests {
                         status: FormatStatus::Formatted,
                         error: None,
                     }),
-                    approved_by: None,
                 },
             ),
             sample(
@@ -958,7 +953,6 @@ mod tests {
                     precondition: None,
                     workspace: None,
                     format: Some(true),
-                    approval: None,
                 },
             ),
             sample(
@@ -979,7 +973,6 @@ mod tests {
                             "formatter exited",
                         )),
                     }),
-                    approved_by: None,
                 },
             ),
             sample(
@@ -988,11 +981,6 @@ mod tests {
                     path: "tmp".to_string(),
                     recursive: Some(true),
                     workspace: Some("proj".to_string()),
-                    approval: Some("req-9".to_string()),
-                    expected: Some(
-                        "4046d72f6c0882b7447283aad1072976544236bf7e8fa7ef6ceac30868ecf257"
-                            .to_string(),
-                    ),
                 },
             ),
             sample(
@@ -1029,7 +1017,6 @@ mod tests {
                     count: 2,
                     failed: Vec::new(),
                     workspace: Some("proj".to_string()),
-                    approved_by: None,
                 },
             ),
             sample(
@@ -1373,7 +1360,6 @@ mod tests {
         "DeletedKind",
         "FormatStatus",
         "ShellKind",
-        "ProcessCapability",
         "EnvironmentStatus",
         "WorkspaceStatus",
         "JobStatus",
@@ -1684,8 +1670,6 @@ mod tests {
                     params: serde_json::json!({}),
                     agent: None,
                     session: None,
-                    grant_roots: None,
-                    grant_capabilities: None,
                     deadline_ms: 5_000,
                 })),
                 FRAME_TYPE_REQUEST,
@@ -1827,8 +1811,6 @@ mod tests {
         literals("FormatStatus", decl, &FormatStatus::ALL);
         let decl = declaration(&module, "ShellKind");
         literals("ShellKind", decl, &ShellKind::ALL);
-        let decl = declaration(&module, "ProcessCapability");
-        literals("ProcessCapability", decl, &ProcessCapability::ALL);
         let decl = declaration(&module, "EnvironmentStatus");
         literals("EnvironmentStatus", decl, &EnvironmentStatus::ALL);
         let decl = declaration(&module, "WorkspaceStatus");
@@ -1965,7 +1947,6 @@ mod tests {
             workspace: None,
             lsp: Vec::new(),
             format: None,
-            approved_by: None,
         });
         assert_eq!(before["before"], Value::Null);
         let signal = to_json(ShellRunResult {

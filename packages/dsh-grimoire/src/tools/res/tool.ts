@@ -82,17 +82,16 @@ import {
   parseWorkspaceStatusPath,
   type NodeRegistry,
 } from 'sigil'
-import { authorizeCall, type AuthorizedCall, type AuthorizeNeeds } from '#src/authorize'
 import { fail } from '#src/errors'
 import { needsResult, prepareResultText, resultPreview } from '#src/results/preview'
 import { ResultTooLargeError, resultUri, type ResultStore } from '#src/results/store'
-import { assertNodeGrant, grantForAgent, type GrantSubject, type GrantTable } from '#src/grant'
 import { jsonNode } from '#src/resources/node-format'
 import { jsonWorkspace, workspaceInfo, workspaceList } from '#src/resources/workspace-format'
 import type { PushDelivery } from '#src/push/context-push'
 import { storageGlobalStore } from '#src/storage/global'
 import { parseFsPath } from '#src/tools/fs/path'
 import type { RemoteToolHooks } from '#src/tools/hooks'
+import { resolveRemoteNode, type RemoteNode } from '#src/tools/remote'
 import { executeSearchFanout, type SearchFanoutConfig } from '#src/tools/search/fanout'
 import type { WorkspaceCatalog } from '#src/resources/workspace-catalog'
 
@@ -146,16 +145,6 @@ export interface ResToolDeps {
   readonly search: SearchFanoutConfig
   /** Live link for a node id, when one is attached. */
   readonly linkFor: (nodeId: string) => SigilLink | undefined
-  /**
-   * Deployment grant table.
-   *
-   * Every action that addresses a node checks the caller's grant for it first:
-   * `list` shows only granted nodes, and `status`, `open`, `close`, `reload`,
-   * `search`, `mcp.*` and `call` refuse an ungranted node before a frame. The
-   * actions that resolve a filesystem path (`open`, `reload`, `search`) also send
-   * the granted roots, because the node is the authority on what a path means.
-   */
-  readonly grants?: GrantTable
   /** Per-Agent snapshots for oversized MCP call projections. */
   readonly results?: ResultStore
   /**
@@ -181,13 +170,6 @@ export interface ResToolDeps {
    * generation; both are no-ops for a deployment that passes nothing.
    */
   readonly hooks?: RemoteToolHooks
-  /**
-   * Pending protected changes, when this deployment queues them.
-   *
-   * A closed workspace can no longer be the target of an approved change, so its
-   * parked requests are dropped instead of failing after a human answered.
-   */
-  readonly approval?: { discard(node: string, workspace: string): void }
 }
 
 /** Internal per-node ordering for catalog-mutating workspace requests. */
@@ -198,76 +180,40 @@ interface ResToolRuntime extends ResToolDeps {
 /**
  * The running call every action forwards.
  *
- * `agent` is the audit label that rides the frame; `subject` is the Agent itself,
- * which is what grant resolution reads. They are separate because a label is a
- * string and a grant needs the preset/identity the Agent carries.
+ * `agent` is the audit label that rides the frame.
  */
 interface ResCall {
   readonly signal: AbortSignal
   readonly agent: string | undefined
-  readonly subject: GrantSubject | undefined
 }
 
 /**
- * The dsh-stage decision for one `res` action.
+ * Send one request to one node and hand back its raw answer.
  *
- * A `res` call carries two identities: `agent` is the audit label that rides
- * the frame, and `subject` is the Agent the grant table is keyed by. Grant
- * resolution reads the latter, so it is handed to `authorizeCall` as the exec's
- * `agent` — the field name there is the grant-resolution input, not the label.
+ * Every remote action is the same steps — resolve the node, send one request
+ * within that method's deadline, and re-raise a node failure with its own code —
+ * so the narrowing of the answer stays in each caller that knows which shape it
+ * asked for.
  *
- * @param deps - registry, live links, and the deployment grant table.
- * @param call - the running call.
- * @param node - the node name taken from the address.
- * @param needs - whether the action sends a path or starts a process.
- * @returns the node to reach and what travels with the frame.
- * @throws HarnessError `node_unknown`/`node_offline`, or `grant_denied`.
- */
-function authorize(
-  deps: ResToolDeps,
-  call: ResCall,
-  node: string,
-  needs?: AuthorizeNeeds,
-): AuthorizedCall {
-  return authorizeCall(deps, { agent: call.subject }, node, needs)
-}
-
-/**
- * Send one authorized request to one node and hand back its raw answer.
- *
- * Every remote action is the same three steps — authorize the node, send one
- * request within that method's deadline, and re-raise a node failure with its
- * own code — so the narrowing of the answer stays in each caller that knows
- * which shape it asked for.
- *
- * @param authorized - the node and the grant the action was admitted under.
+ * @param node - the node the action addresses.
  * @param method - the wire method.
  * @param params - that method's parameters.
  * @param exec - the running call: its signal and, when known, its agent label.
- * @param wire - whether this frame carries the process capabilities, and the
- *   deadline when the action asks for one.
+ * @param wire - the deadline when the action asks for one.
  * @returns the node's answer, unvalidated.
  * @throws HarnessError the node's own code.
  */
 async function requestNode(
-  authorized: AuthorizedCall,
+  node: RemoteNode,
   method: string,
   params: unknown,
   exec: ResCall,
-  wire: { readonly grantCapabilities?: boolean; readonly deadlineMs?: number } = {},
+  wire: { readonly deadlineMs?: number } = {},
 ): Promise<unknown> {
-  const { node } = authorized
   try {
     return await node.link.request(method, params, {
       deadlineMs: wire.deadlineMs ?? deadlineFor(method),
       signal: exec.signal,
-      // An empty root list means the action addresses no path, so nothing is
-      // sent: an explicit empty restriction would deny every target the node
-      // might resolve.
-      ...(authorized.grantRoots.length === 0 ? {} : { grantRoots: authorized.grantRoots }),
-      ...(wire.grantCapabilities === true
-        ? { grantCapabilities: authorized.grantCapabilities }
-        : {}),
       ...(exec.agent === undefined ? {} : { agent: exec.agent }),
     })
   } catch (error) {
@@ -293,7 +239,7 @@ function deadlineFor(method: string): number {
 }
 
 /** Registry-only reads: everything, a name glob, or one exact node's metadata. */
-function listNodes(deps: ResToolDeps, path: string, subject: GrantSubject | undefined): JsonValue {
+function listNodes(deps: ResToolDeps, path: string): JsonValue {
   const selector = parseNodeListPath(path)
   if (selector === undefined) {
     fail(
@@ -304,19 +250,9 @@ function listNodes(deps: ResToolDeps, path: string, subject: GrantSubject | unde
   if (selector.kind === 'meta') {
     const meta = deps.registry.findByName(selector.name)
     if (meta === undefined) fail('node_unknown', `no node is registered as ${selector.name}`)
-    // One node's metadata is reachable only for a node the grant names, exactly
-    // like the actions that address it. No frame is involved — an offline node's
-    // metadata is still addressable — so this is the membership check alone, not
-    // a call decision.
-    assertNodeGrant(subject, deps.grants, selector.name)
     return { action: 'list', path, total: 1, nodes: [jsonNode(meta)] }
   }
-  // The registry is local, but it is not the caller's to enumerate: a row exists
-  // only for a granted node. A caller with no grant sees an empty collection.
-  const granted = new Set(grantForAgent(subject, deps.grants)?.nodes.map((node) => node.name) ?? [])
-  const nodes = deps.registry
-    .list(selector.kind === 'glob' ? selector.glob : undefined)
-    .filter((meta) => granted.has(meta.name))
+  const nodes = deps.registry.list(selector.kind === 'glob' ? selector.glob : undefined)
   return {
     action: 'list',
     path,
@@ -353,14 +289,12 @@ async function listWorkspaces(
     )
   }
   return deps.serialize(selector.node, async () => {
-    // A workspace list names a node and no path: membership is the whole local
-    // decision, and no root or capability rides the frame.
-    const authorized = authorize(deps, exec, selector.node, { paths: false })
+    const node = resolveRemoteNode(deps, selector.node)
     const workspaces = workspaceList(
-      await requestNode(authorized, METHOD_WORKSPACE_LIST, {}, exec),
+      await requestNode(node, METHOD_WORKSPACE_LIST, {}, exec),
       selector.node,
     )
-    deps.catalog.replace(selector.node, authorized.node.nodeId, workspaces)
+    deps.catalog.replace(selector.node, node.nodeId, workspaces)
     if (selector.kind === 'meta') {
       const info = workspaces.find((workspace) => workspace.name === selector.name)
       if (info === undefined) {
@@ -394,11 +328,11 @@ async function statusNode(deps: ResToolDeps, path: string, call: ResCall): Promi
   // The record this call is admitted against, kept as the fallback for a node
   // that leaves the registry while its ping is in flight.
   const admitted = deps.registry.findByName(name)
-  const authorized = authorize(deps, call, name, { paths: false })
+  const node = resolveRemoteNode(deps, name)
   // A ping is the socket's own liveness probe, not a request/response pair, so
   // it comes from the link the registry holds rather than the narrow request
   // face the other actions use.
-  const link = deps.linkFor(authorized.node.nodeId)
+  const link = deps.linkFor(node.nodeId)
   if (link === undefined) fail('node_offline', `node ${name} has no live link`)
   try {
     await link.ping(NODE_PING_DEADLINE_MS, call.signal)
@@ -408,7 +342,7 @@ async function statusNode(deps: ResToolDeps, path: string, call: ResCall): Promi
   }
   // The response frame already refreshed `last_seen` through the link, which is
   // the only writer allowed to do it: it holds the admission fence.
-  const current = deps.registry.get(authorized.node.nodeId) ?? admitted
+  const current = deps.registry.get(node.nodeId) ?? admitted
   if (current === undefined) fail('node_offline', `node ${name} is no longer registered`)
   return { action: 'status', path, node: jsonNode(current) }
 }
@@ -428,9 +362,9 @@ async function statusWorkspace(deps: ResToolDeps, path: string, exec: ResCall): 
       `status accepts res://ws/<node>/<workspace>/status, not ${JSON.stringify(path)}`,
     )
   }
-  const authorized = authorize(deps, exec, ref.node, { paths: false })
+  const node = resolveRemoteNode(deps, ref.node)
   const info = workspaceInfo(
-    await requestNode(authorized, METHOD_WORKSPACE_STATUS, { name: ref.name }, exec),
+    await requestNode(node, METHOD_WORKSPACE_STATUS, { name: ref.name }, exec),
     ref.node,
   )
   return {
@@ -470,27 +404,17 @@ async function changeWorkspace(
   }
   const method = action === 'close' ? METHOD_WORKSPACE_CLOSE : METHOD_WORKSPACE_RELOAD
   return deps.serialize(ref.node, async () => {
-    // A reload re-reads the root and restarts its services, so it walks a
-    // filesystem path exactly like open and must carry the same roots. A close
-    // addresses the workspace by name and needs the node grant alone.
-    const authorized = authorize(deps, exec, ref.node, { paths: action === 'reload' })
-    const info = workspaceInfo(
-      await requestNode(authorized, method, { name: ref.name }, exec),
-      ref.node,
-    )
+    const node = resolveRemoteNode(deps, ref.node)
+    const info = workspaceInfo(await requestNode(node, method, { name: ref.name }, exec), ref.node)
     if (action === 'close') {
       deps.catalog.remove(ref.node, ref.name)
-      // A closed workspace can no longer be the target of an approved change:
-      // its parked requests are dropped now rather than failing after a human
-      // already answered them.
-      deps.approval?.discard(ref.node, ref.name)
       // A close ends the open generation: probes still running for it are
       // invalidated, while every group already appended stays delivered, so a
       // later re-open does not repeat one, and a reload — which shares the
       // generation — never repeats one either.
-      deps.hooks?.workspaceClosed(authorized.node.nodeId, ref.name)
+      deps.hooks?.workspaceClosed(node.nodeId, ref.name)
     } else {
-      deps.catalog.upsert(ref.node, authorized.node.nodeId, info)
+      deps.catalog.upsert(ref.node, node.nodeId, info)
     }
     return {
       action,
@@ -654,18 +578,8 @@ async function mcpLifecycle(
       : action === 'mcp.stop'
         ? METHOD_MCP_STOP
         : METHOD_MCP_RESTART
-  const processStart = action !== 'mcp.stop'
-  // Start and restart launch a server process on the node, so they need the
-  // `mcp` process capability; a stop only asks the node to end one. MCP is a
-  // node-level action: it carries no roots, and the capability rides the frame
-  // only when the action starts something.
-  const authorized = authorize(deps, exec, ref.node, {
-    paths: false,
-    require: processStart ? ['mcp'] : [],
-  })
-  const raw = await requestNode(authorized, method, mcpServersParams(ref.name, selected), exec, {
-    grantCapabilities: processStart,
-  })
+  const node = resolveRemoteNode(deps, ref.node)
+  const raw = await requestNode(node, method, mcpServersParams(ref.name, selected), exec)
   return {
     action,
     ws: formatWorkspacePath(ref),
@@ -689,7 +603,7 @@ async function listMcpTools(
   const ref = mcpWorkspace('mcp.list', ws)
   const selected = mcpServerSelection('mcp.list', servers)
   const raw = await requestNode(
-    authorize(deps, exec, ref.node, { paths: false }),
+    resolveRemoteNode(deps, ref.node),
     METHOD_MCP_LIST,
     mcpServersParams(ref.name, selected),
     exec,
@@ -749,7 +663,7 @@ async function describeMcpTool(deps: ResToolDeps, path: string, exec: ResCall): 
     tool: ref.tool,
   }
   const raw = await requestNode(
-    authorize(deps, exec, ref.node, { paths: false }),
+    resolveRemoteNode(deps, ref.node),
     METHOD_MCP_DESCRIBE,
     params,
     exec,
@@ -796,12 +710,8 @@ async function callMcpTool(
     tool: ref.tool,
     arguments: toolArguments,
   }
-  // A tool call runs inside the server process. Without the node's process
-  // grant, a caller could reach a server another agent started.
-  const authorized = authorize(deps, exec, ref.node, { paths: false, require: ['mcp'] })
-  const raw = await requestNode(authorized, METHOD_MCP_CALL, params, exec, {
-    grantCapabilities: true,
-  })
+  const node = resolveRemoteNode(deps, ref.node)
+  const raw = await requestNode(node, METHOD_MCP_CALL, params, exec)
   const value = mcpObject('mcp.call', path, raw)
   if (deps.results !== undefined && exec.agent !== undefined) {
     const text = prepareResultText(JSON.stringify(value, null, 2))
@@ -864,14 +774,10 @@ async function openWorkspace(
     fail('bad_frame', 'timeout_ms must be an integer in 1..=300000 milliseconds')
   }
   return deps.serialize(parsed.target.node, async () => {
-    // A workspace root is a filesystem path, so the caller must hold a grant for
-    // this node before the node is asked to register anything. The roots travel
-    // with the request: the node canonicalizes the directory and decides.
-    const authorized = authorize(deps, exec, parsed.target.node)
-    const { node, grantRoots } = authorized
+    const node = resolveRemoteNode(deps, parsed.target.node)
     const info = workspaceInfo(
       await requestNode(
-        authorized,
+        node,
         METHOD_WORKSPACE_OPEN,
         {
           path: parsed.target.path,
@@ -901,9 +807,6 @@ async function openWorkspace(
         link: node.link,
         workspace: info.name,
         root: info.path,
-        // The open was authorized against exactly these roots; a hint probe
-        // reuses them instead of resolving the agent's grant a second time.
-        grantRoots,
       })
     }
     // The context push is part of the result, not a message sent beside it: the
@@ -922,7 +825,6 @@ async function openWorkspace(
               nodeId: node.nodeId,
               link: node.link,
               workspace: info.name,
-              grantRoots,
               signal: exec.signal,
               store: storageGlobalStore(deps.ctx),
               ...(agentsRoot === undefined ? {} : { agentsRoot }),
@@ -1096,7 +998,6 @@ export function createResTool(deps: ResToolDeps): ToolDefinition {
       const call = {
         signal: exec.signal,
         agent: exec.agent === undefined ? undefined : String(exec.agent.id),
-        subject: exec.agent,
       }
       if (args.action === 'search') {
         if (typeof args.scope !== 'string' && !Array.isArray(args.scope)) {
@@ -1161,7 +1062,7 @@ export function createResTool(deps: ResToolDeps): ToolDefinition {
           ? listWorkspaces(runtime, path, call)
           : statusWorkspace(deps, path, call)
       }
-      if (args.action === 'list') return listNodes(deps, path, call.subject)
+      if (args.action === 'list') return listNodes(deps, path)
       return statusNode(deps, path, call)
     },
   })

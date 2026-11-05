@@ -20,12 +20,10 @@ async function serveOne(
   keys: KeyMaterial,
   reply: (request: Request) => WeavedToSigil | undefined,
   search?: PluginHostOptions['search'],
-  grants?: PluginHostOptions['grants'],
 ): Promise<{ tool: ToolDefinition; node: FakeNode }> {
   const host = await startPlugin({
     trusted: [{ name: 'alpha', key: keys.publicKey }],
     search,
-    grants,
   })
   hosts.push(host)
   const agent = host.createAgent('agent-1')
@@ -98,33 +96,6 @@ describe('res search', () => {
         max_results: 50,
       },
     })
-    // Fan-out walks roots on the node's authority: every root carries the
-    // caller's grant so the node can refuse a target outside it.
-    expect(node.requests.at(-1)?.grant_roots).toEqual(['/'])
-  })
-
-  it('reports an ungranted root as skipped, without a frame', async () => {
-    const { tool, node } = await serveOne(
-      keypair(),
-      (request) => ok(request, { path: '/home/zero/src', matches: [], truncated: false }),
-      undefined,
-      {},
-    )
-
-    const value = (await tool.execute(
-      { action: 'search', scope: 'res://fs/alpha/abs/home/zero/src', pattern: '*' },
-      EXEC,
-    )) as {
-      skipped: Array<{ node: string; code: string }>
-      coverage: { skipped: number }
-    }
-
-    expect(value.skipped).toEqual([
-      expect.objectContaining({ node: 'alpha', code: 'grant_denied' }),
-    ])
-    expect(value.coverage.skipped).toBe(1)
-    // Local authorization per root: the node is never asked.
-    expect(node.requests).toEqual([])
   })
 
   it('returns glob count mode without expanding match payloads', async () => {

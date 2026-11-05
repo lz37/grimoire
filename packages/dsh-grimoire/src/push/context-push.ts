@@ -52,7 +52,7 @@ interface Delivered {
 export interface PushDelivery {
   /**
    * Gather, render, and decide whether this agent needs to be told.
-   * @param input - the node, workspace, grant and store the push reads from.
+   * @param input - the node, workspace and store the push reads from.
    * @returns the block to append, or undefined when nothing changed.
    */
   deliver(input: GatherInput): Promise<string | undefined>

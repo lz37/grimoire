@@ -43,10 +43,9 @@ use sigil_protocol::{
 };
 
 use crate::exec::{StreamTask, Terminal, cancelled, deadline_error, decode, encode};
-use crate::fs::ensure_allowed;
 use crate::fs::mutate::Exclusive;
-use crate::fs::path::{self, DenyRoots};
-use crate::sandbox::WorkspaceAccess;
+use crate::fs::path;
+use crate::workspace::Environment;
 use crate::workspace::Registry;
 
 use super::config::LspServer;
@@ -144,7 +143,7 @@ impl LspRuntime {
         workspace: &str,
         root: &Path,
         servers: &[LspServer],
-        access: &WorkspaceAccess,
+        access: &Environment,
         path: &Path,
         text: &str,
         _ordered: &Exclusive,
@@ -205,7 +204,7 @@ impl LspRuntime {
         workspace: &str,
         root: &Path,
         servers: &[LspServer],
-        access: &WorkspaceAccess,
+        access: &Environment,
         source: FormatSource<'_>,
         budget: Duration,
         _ordered: &Exclusive,
@@ -325,7 +324,7 @@ impl LspRuntime {
         workspace: &str,
         root: &Path,
         servers: &[LspServer],
-        access: &WorkspaceAccess,
+        access: &Environment,
         path: &Path,
         version: Option<u64>,
         wait: Duration,
@@ -383,7 +382,7 @@ impl LspRuntime {
         })
     }
 
-    fn workspace(&self, name: &str, root: &Path, access: &WorkspaceAccess) -> Arc<WorkspaceLsp> {
+    fn workspace(&self, name: &str, root: &Path, access: &Environment) -> Arc<WorkspaceLsp> {
         let mut services = self.lock();
         Arc::clone(
             services
@@ -416,7 +415,7 @@ impl Drop for LspRuntime {
 struct WorkspaceLsp {
     name: String,
     root: PathBuf,
-    access: WorkspaceAccess,
+    environment: Environment,
     docs: Arc<Docs>,
     servers: Mutex<BTreeMap<String, Slot>>,
 }
@@ -444,11 +443,11 @@ struct Prepared {
 }
 
 impl WorkspaceLsp {
-    fn new(name: &str, root: &Path, access: WorkspaceAccess) -> Self {
+    fn new(name: &str, root: &Path, environment: Environment) -> Self {
         Self {
             name: name.to_string(),
             root: root.to_path_buf(),
-            access,
+            environment,
             docs: Arc::new(Docs::new()),
             servers: Mutex::new(BTreeMap::new()),
         }
@@ -490,7 +489,7 @@ impl WorkspaceLsp {
             &self.root,
             config,
             Arc::clone(&self.docs),
-            &self.access,
+            &self.environment,
         ) {
             Ok(server) => {
                 slot.failure = None;
@@ -705,17 +704,11 @@ pub fn diagnostics(
     task: StreamTask,
     registry: Arc<Registry>,
     services: Arc<LspRuntime>,
-    deny: Arc<DenyRoots>,
 ) -> futures_util::future::BoxFuture<'static, Terminal> {
-    Box::pin(async move { answer(task, &registry, &services, &deny).await })
+    Box::pin(async move { answer(task, &registry, &services).await })
 }
 
-async fn answer(
-    task: StreamTask,
-    registry: &Registry,
-    services: &LspRuntime,
-    deny: &DenyRoots,
-) -> Terminal {
+async fn answer(task: StreamTask, registry: &Registry, services: &LspRuntime) -> Terminal {
     let StreamTask {
         request,
         out: _out,
@@ -739,7 +732,7 @@ async fn answer(
         // The answer is decided at the deadline: the waits that were still pending
         // are dropped with the future, so no receiver outlives this call.
         () = tokio::time::sleep(deadline) => Terminal::Err(deadline_error(deadline)),
-        outcome = query(&params, registry, services, deny) => match outcome {
+        outcome = query(&params, registry, services) => match outcome {
             Ok(result) => encode(Ok::<_, ProtocolError>(result)),
             Err(error) => Terminal::Err(error),
         },
@@ -750,19 +743,18 @@ async fn query(
     params: &LspDiagnosticsParams,
     registry: &Registry,
     services: &LspRuntime,
-    deny: &DenyRoots,
 ) -> Result<LspDiagnosticsResult, ProtocolError> {
     let wait = Duration::from_millis(params.wait_ms.unwrap_or(DEFAULT_WAIT_MS).min(MAX_WAIT_MS));
-    let (workspace, path) = target(params, registry, deny)?;
+    let (workspace, path) = target(params, registry)?;
     let root = registry.root(&workspace)?;
     let servers = configured(registry, &workspace, &path, params.server.as_deref())?;
-    let access = registry.access(&workspace)?;
+    let environment = registry.environment(&workspace)?;
     let answer = services
         .diagnostics(
             &workspace,
             &root,
             &servers,
-            &access,
+            &environment,
             &path,
             params.version,
             wait,
@@ -788,11 +780,10 @@ async fn query(
 ///
 /// A named workspace makes `path` relative to its root; a bare path must be absolute
 /// and is associated with the deepest open root that contains it. Either way the file
-/// must exist and be inside the roots this node may serve.
+/// must exist.
 fn target(
     params: &LspDiagnosticsParams,
     registry: &Registry,
-    deny: &DenyRoots,
 ) -> Result<(String, PathBuf), ProtocolError> {
     let joined = match &params.workspace {
         Some(name) => registry.resolve(name, &params.path)?,
@@ -803,7 +794,6 @@ fn target(
     };
     let canonical = std::fs::canonicalize(&joined)
         .map_err(|error| path::from_io(&params.path, "resolve", &error))?;
-    ensure_allowed(&canonical, deny)?;
     let workspace = match &params.workspace {
         Some(name) => name.clone(),
         None => registry
@@ -945,8 +935,8 @@ mod tests {
     const SERVER: &str = "rust-analyzer";
     const OTHER: &str = "eslint";
 
-    fn access() -> WorkspaceAccess {
-        WorkspaceAccess::unrestricted()
+    fn environment() -> Environment {
+        Environment::skipped()
     }
 
     /// One configured entry. Attached peers never run this program; the restart test
@@ -994,7 +984,7 @@ mod tests {
         config: &LspServer,
         hands: Hands,
     ) -> Arc<WorkspaceLsp> {
-        let service = services.workspace("proj", root, &access());
+        let service = services.workspace("proj", root, &environment());
         service
             .attach(config, hands.reader, hands.writer)
             .expect("attach the peer");
@@ -1007,7 +997,7 @@ mod tests {
             "proj",
             root,
             &[config()],
-            &access(),
+            &environment(),
             file,
             "fn main() {}\n",
             &crate::fs::mutate::exclusive(),
@@ -1081,7 +1071,7 @@ mod tests {
                 "proj",
                 &root,
                 &[config()],
-                &access(),
+                &environment(),
                 &file,
                 None,
                 Duration::from_millis(5_000),
@@ -1126,7 +1116,7 @@ mod tests {
                 "proj",
                 &root,
                 &[config()],
-                &access(),
+                &environment(),
                 &file,
                 Some(1),
                 Duration::from_millis(5_000),
@@ -1204,7 +1194,7 @@ mod tests {
             "proj",
             &root,
             &[config()],
-            &access(),
+            &environment(),
             &file,
             "fn main(){}\n",
             &ordered,
@@ -1214,7 +1204,7 @@ mod tests {
             "proj",
             &root,
             &[config()],
-            &access(),
+            &environment(),
             FormatSource {
                 path: &file,
                 text: "fn main(){}\n",
@@ -1257,7 +1247,7 @@ mod tests {
             "proj",
             &root,
             &[config()],
-            &access(),
+            &environment(),
             &file,
             "fn main(){}\n",
             &ordered,
@@ -1266,7 +1256,7 @@ mod tests {
             "proj",
             &root,
             &[config()],
-            &access(),
+            &environment(),
             FormatSource {
                 path: &file,
                 text: "fn main(){}\n",
@@ -1309,7 +1299,7 @@ mod tests {
             "proj",
             &root,
             &[config()],
-            &access(),
+            &environment(),
             &file,
             "fn main(){}\n",
             &ordered,
@@ -1318,7 +1308,7 @@ mod tests {
             "proj",
             &root,
             &[config()],
-            &access(),
+            &environment(),
             FormatSource {
                 path: &file,
                 text: "fn main(){}\n",
@@ -1362,7 +1352,7 @@ mod tests {
             "proj",
             &root,
             &[config()],
-            &access(),
+            &environment(),
             &file,
             "fn main(){}\n",
             &ordered,
@@ -1371,7 +1361,7 @@ mod tests {
             "proj",
             &root,
             &[config()],
-            &access(),
+            &environment(),
             FormatSource {
                 path: &file,
                 text: "fn main(){}\n",
@@ -1430,7 +1420,7 @@ mod tests {
             "proj",
             &root,
             &servers,
-            &access(),
+            &environment(),
             &file,
             "fn main(){}\n",
             &ordered,
@@ -1439,7 +1429,7 @@ mod tests {
             "proj",
             &root,
             &servers,
-            &access(),
+            &environment(),
             FormatSource {
                 path: &file,
                 text: "fn main(){}\n",
@@ -1481,7 +1471,7 @@ mod tests {
                 "proj",
                 &root,
                 &[config()],
-                &access(),
+                &environment(),
                 &file,
                 Some(9),
                 Duration::from_millis(50),
@@ -1517,7 +1507,7 @@ mod tests {
                 "proj",
                 &root,
                 &[config()],
-                &access(),
+                &environment(),
                 &file,
                 Some(receipt.version),
                 Duration::from_millis(5_000),
@@ -1658,7 +1648,7 @@ mod tests {
                         "proj",
                         &root,
                         &[config()],
-                        &access(),
+                        &environment(),
                         &file,
                         Some(2),
                         Duration::from_secs(10),
@@ -1730,7 +1720,7 @@ mod tests {
                 "proj",
                 &root,
                 &[config()],
-                &access(),
+                &environment(),
                 &file,
                 None,
                 Duration::from_millis(50),
@@ -1760,7 +1750,7 @@ mod tests {
                     "proj",
                     &root,
                     &[other.clone()],
-                    &access(),
+                    &environment(),
                     &file,
                     "fn main() {}\n",
                     &crate::fs::mutate::exclusive(),
@@ -1777,7 +1767,7 @@ mod tests {
                 "proj",
                 &root,
                 &[other],
-                &access(),
+                &environment(),
                 &file,
                 None,
                 Duration::from_millis(50),
@@ -1791,7 +1781,7 @@ mod tests {
     fn one_workspace_keeps_one_service_and_versions_only_grow() {
         let (root, file) = project("lsp-version-order");
         let services = LspRuntime::new();
-        let service = services.workspace("proj", &root, &access());
+        let service = services.workspace("proj", &root, &environment());
         let uri = file_uri(&file).expect("uri");
         let display = path::display(&file);
         let mut last = 0;
@@ -1802,7 +1792,7 @@ mod tests {
         }
         assert!(Arc::ptr_eq(
             &service,
-            &services.workspace("proj", &root, &access())
+            &services.workspace("proj", &root, &environment())
         ));
         assert_eq!(service.status(SERVER), WorkspaceStatus::Stopped);
     }
@@ -1819,7 +1809,7 @@ mod tests {
                     "proj",
                     &root,
                     &[config()],
-                    &access(),
+                    &environment(),
                     &notes,
                     "text\n",
                     &crate::fs::mutate::exclusive(),
@@ -1886,7 +1876,7 @@ mod tests {
                             "proj",
                             &root,
                             &[config()],
-                            &access(),
+                            &environment(),
                             &file,
                             &on_disk,
                             &ordered,
@@ -1935,7 +1925,7 @@ mod tests {
         let (hands, publishing) = Peer::pair();
         let (other_hands, silent) = Peer::pair();
         let services = LspRuntime::new();
-        let service = services.workspace("proj", &root, &access());
+        let service = services.workspace("proj", &root, &environment());
         service
             .attach(&typescript, hands.reader, hands.writer)
             .expect("attach typescript");
@@ -1947,7 +1937,7 @@ mod tests {
             "proj",
             &root,
             &[typescript.clone(), eslint.clone()],
-            &access(),
+            &environment(),
             &file,
             "fn main() {}\n",
             &crate::fs::mutate::exclusive(),
@@ -1994,7 +1984,7 @@ mod tests {
                 "proj",
                 &root,
                 &[typescript.clone(), eslint.clone()],
-                &access(),
+                &environment(),
                 &file,
                 Some(version),
                 Duration::from_millis(200),
@@ -2036,8 +2026,6 @@ mod tests {
                 params,
                 agent: None,
                 session: None,
-                grant_roots: Some(vec![std::env::temp_dir().to_string_lossy().into_owned()]),
-                grant_capabilities: Some(sigil_protocol::ProcessCapability::ALL.to_vec()),
                 deadline_ms,
             },
             out,
@@ -2060,20 +2048,17 @@ mod tests {
         .expect("write the workspace configuration");
         let registry = Registry::new();
         registry
-            .open(
-                &sigil_protocol::WorkspaceOpenParams {
-                    path: path::display(&root),
-                    name: Some("proj".to_string()),
-                    direnv: None,
-                    timeout_ms: None,
-                },
-                &DenyRoots::default(),
-            )
+            .open(&sigil_protocol::WorkspaceOpenParams {
+                path: path::display(&root),
+                name: Some("proj".to_string()),
+                direnv: None,
+                timeout_ms: None,
+            })
             .expect("open the workspace");
         let services = Arc::new(LspRuntime::new());
         let (hands, peer) = Peer::pair();
         services
-            .workspace("proj", &root, &access())
+            .workspace("proj", &root, &environment())
             .attach(&config(), hands.reader, hands.writer)
             .expect("attach the peer");
         (root, services, Arc::new(registry), peer)
@@ -2103,12 +2088,7 @@ mod tests {
         );
         let terminal = tokio::time::timeout(
             Duration::from_secs(5),
-            super::diagnostics(
-                task,
-                Arc::clone(&registry),
-                Arc::clone(&services),
-                Arc::new(DenyRoots::default()),
-            ),
+            super::diagnostics(task, Arc::clone(&registry), Arc::clone(&services)),
         )
         .await
         .expect("the call answers");
@@ -2139,12 +2119,7 @@ mod tests {
         let started = Instant::now();
         let terminal = tokio::time::timeout(
             Duration::from_secs(2),
-            super::diagnostics(
-                task,
-                Arc::clone(&registry),
-                Arc::clone(&services),
-                Arc::new(DenyRoots::default()),
-            ),
+            super::diagnostics(task, Arc::clone(&registry), Arc::clone(&services)),
         )
         .await
         .expect("the request deadline is what bounds the call");
@@ -2176,7 +2151,6 @@ mod tests {
             task,
             Arc::clone(&registry),
             Arc::clone(&services),
-            Arc::new(DenyRoots::default()),
         ));
         // Let the call reach its wait, then withdraw it the way the loop does.
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2208,20 +2182,14 @@ mod tests {
             5_000,
             stop,
         );
-        let terminal = super::diagnostics(
-            task,
-            Arc::clone(&registry),
-            Arc::clone(&services),
-            Arc::new(DenyRoots::default()),
-        )
-        .await;
+        let terminal = super::diagnostics(task, Arc::clone(&registry), Arc::clone(&services)).await;
         let Terminal::Err(error) = terminal else {
             panic!("a withdrawn request answers nothing");
         };
         assert_eq!(error.code, ErrorCode::Cancelled);
         // Nothing was read or queued for a request that never had a caller: no
         // document version, and so no waiter that could outlive it.
-        let service = services.workspace("proj", &root, &access());
+        let service = services.workspace("proj", &root, &environment());
         assert!(
             service.docs.current(&uri).is_none(),
             "a withdrawn request queues no document version"

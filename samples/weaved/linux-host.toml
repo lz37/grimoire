@@ -16,60 +16,16 @@ name = "{{ node_name }}"
 sigil = "{{ sigil_url }}"
 
 # Model-visible node notes. Keep under 4 KiB; never put secrets here.
-# Example: Linux host; bwrap; Nix/Rust/Java; no host-wide network by default.
+# Example: Linux host; Nix/Rust/Java; a system toolchain on PATH.
 description = """
 {{ description }}
 """
 
 machine = "{{ machine }}"
-isolation = "none"
-deny_roots = []
 
-# The built-in protection list (configuration that grants or approves
-# execution) is enforced by default. This is the dangerous switch that turns it
-# off for the whole node: protected writes then become ordinary writes, and a
-# sandboxed child sees its read and write roots exactly as declared.
-# [protect]
-# enforce = false
-
-[sandbox]
-backend = "bwrap"
-network = false
+# Whether `shell.*` may run with a workdir outside every open workspace.
+# `false` keeps execution inside a registered workspace.
 global_shell = false
-
-read = [
-  "/usr",
-  "/etc",
-  "/nix/store",
-  "/run/current-system/sw",
-  "{{ home }}/.rustup",
-  "{{ home }}/.cargo",
-  "{{ home }}/.m2",
-  # "/srv/proj",                 # example: add a project root after init
-]
-write = [
-  "/tmp",
-  "{{ home }}/.cargo/registry",
-  "{{ home }}/.m2/repository",
-  # "/srv/proj",                 # example: add a project root after init
-]
-
-# Optional per-workspace ceiling. init does not emit this block; add it after
-# the workspace exists and the operator has decided to widen this node.
-# [sandbox.workspaces."/srv/proj"]
-# read = [
-#   "/srv/proj",
-#   "/usr",
-#   "/nix/store",
-#   "{{ home }}/.rustup",
-#   "{{ home }}/.cargo",
-# ]
-# write = [
-#   "/srv/proj/target",
-#   "{{ home }}/.cargo/registry",
-# ]
-# network = false
-# shell = ["bash"]
 
 [shells]
 bash = "{{ shell_bash }}"

@@ -166,7 +166,6 @@ describe('remote shell routing', () => {
       timeout_ms: 120_000,
     })
     expect(request.params).not.toHaveProperty('shell')
-    expect(request.grant_roots).toEqual(['/'])
     // The transport budget is the command's budget plus the cleanup grace, so a
     // node enforcing its own timeout can still answer first.
     expect(request.deadline_ms).toBe(125_000)
@@ -357,45 +356,6 @@ describe('remote shell failures', () => {
     await expect(shell.execute({ ...BUILD, workdir: '   ' }, EXEC)).rejects.toMatchObject({
       code: 'target_required',
     })
-    expect(node.requests).toHaveLength(0)
-  })
-
-  it('refuses a path-only grant the shell process capability', async () => {
-    const host = await startPlugin({
-      trusted: TRUSTED,
-      grants: { default: { nodes: [{ name: 'alpha', roots: ['/'] }] } },
-    })
-    hosts.push(host)
-    const agent = host.createAgent('agent-1')
-    const shell = host.tool(agent.id, 'shell')
-    if (shell === undefined) throw new Error('the agent scope has no shell tool')
-    const node = serveNode(host, (request) => ok(request, run()))
-    await node.welcome
-
-    await expect(
-      shell.execute({ ...BUILD, workdir: 'res://fs/alpha/abs/home/dev/proj' }, EXEC),
-    ).rejects.toMatchObject({
-      code: 'grant_denied',
-      data: { reason: 'process_not_granted', capability: 'shell' },
-    })
-    expect(node.requests).toHaveLength(0)
-  })
-
-  it('refuses a node outside the agent grant before any request', async () => {
-    const host = await startPlugin({
-      trusted: TRUSTED,
-      grants: { default: { nodes: [] } },
-    })
-    hosts.push(host)
-    const agent = host.createAgent('agent-1')
-    const shell = host.tool(agent.id, 'shell')
-    if (shell === undefined) throw new Error('the agent scope has no shell tool')
-    const node = serveNode(host, (request) => ok(request, run()))
-    await node.welcome
-
-    await expect(
-      shell.execute({ ...BUILD, workdir: 'res://fs/alpha/abs/home/dev/proj' }, EXEC),
-    ).rejects.toMatchObject({ code: 'grant_denied' })
     expect(node.requests).toHaveLength(0)
   })
 

@@ -199,7 +199,7 @@ enum Pipes {
         command: String,
         args: Vec<String>,
         root: PathBuf,
-        sandbox: crate::sandbox::Sandbox,
+        environment: crate::workspace::Environment,
     },
     /// Two ends a test already holds.
     #[cfg(test)]
@@ -224,9 +224,10 @@ impl Pipes {
                 command,
                 args,
                 root,
-                sandbox,
+                environment,
             } => {
-                let (process, writer, reader) = process::start(&command, &args, &root, &sandbox)?;
+                let (process, writer, reader) =
+                    process::start(&command, &args, &root, &environment.env)?;
                 Ok((Some(Arc::new(process)), reader, writer))
             }
             #[cfg(test)]
@@ -252,7 +253,7 @@ impl Server {
         root: &Path,
         config: &LspServer,
         docs: Arc<Docs>,
-        access: &crate::sandbox::WorkspaceAccess,
+        access: &crate::workspace::Environment,
     ) -> io::Result<Arc<Self>> {
         Self::build(
             name,
@@ -263,7 +264,7 @@ impl Server {
                 command: config.program().to_string(),
                 args: config.args.clone(),
                 root: root.to_path_buf(),
-                sandbox: access.sandbox(),
+                environment: access.clone(),
             },
         )
     }
@@ -1093,7 +1094,7 @@ mod tests {
 
     use std::time::Instant;
 
-    use crate::workspace::WorkspaceAccess;
+    use crate::workspace::Environment;
     use crate::workspace::lsp::docs::Wait;
     use crate::workspace::lsp::test_server::{Hands, Peer};
 
@@ -1189,7 +1190,7 @@ done
             &root,
             &config,
             docs,
-            &WorkspaceAccess::unrestricted(),
+            &Environment::skipped(),
         )
         .expect("spawn helper");
         let initialized = (0..200).any(|_| {

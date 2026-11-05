@@ -19,6 +19,7 @@
 //! from any thread without a runtime ([`Process::kill`]), so a dropped handle can
 //! always end the tree even while the session's own thread is blocked on the wire.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -106,16 +107,9 @@ pub(crate) fn start(
     command: &str,
     args: &[String],
     root: &Path,
-    sandbox: &crate::sandbox::Sandbox,
+    environment: &BTreeMap<String, String>,
 ) -> io::Result<ProcessPipes> {
-    let configured = program(command, root);
-    let env = sandbox.env.clone();
-    let (program, args) = sandbox
-        .command_with_env(&configured, args, root, &env)
-        .map_err(|error| {
-            io::Error::other(format!("cannot confine the server: {}", error.message))
-        })?;
-    let process_env = !sandbox.is_bwrap();
+    let program = program(command, root);
     let mut wrap = CommandWrap::with_new(&program, |spawned| {
         spawned
             .args(args)
@@ -123,10 +117,8 @@ pub(crate) fn start(
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        if process_env {
-            for (key, value) in &env {
-                spawned.env(key, value);
-            }
+        for (key, value) in environment {
+            spawned.env(key, value);
         }
     });
     configure_tree(&mut wrap);
@@ -208,13 +200,8 @@ mod tests {
             .build()
             .expect("a runtime to start and reap the child in");
         runtime.block_on(async {
-            let (process, _stdin, _stdout) = start(
-                "sleep",
-                &["30".to_string()],
-                &dir,
-                &crate::sandbox::Sandbox::none(),
-            )
-            .expect("start sleep");
+            let (process, _stdin, _stdout) =
+                start("sleep", &["30".to_string()], &dir, &BTreeMap::new()).expect("start sleep");
             process.kill();
             let mut child = process.take().expect("the child is still owned here");
             // A group that already died reports an error from `start_kill`; asking

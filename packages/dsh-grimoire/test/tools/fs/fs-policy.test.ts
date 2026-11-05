@@ -21,10 +21,9 @@
 import { describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { apply as applyObservationPolicy } from '@deepseek-ai/dsh-fs-observation-policy'
-import type { FsObservation, FsTarget, FsWriteIntent } from '@deepseek-ai/dsh-fs'
+import type { FsObservation, FsTarget } from '@deepseek-ai/dsh-fs'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
-import { SigilError, NodeRegistry, type LinkRequestOptions } from 'sigil'
-import type { GrantTable } from '#src/grant'
+import { SigilError, NodeRegistry } from 'sigil'
 import { createEditTool } from '#src/tools/fs/edit'
 import type { RemoteLink } from '#src/tools/remote'
 import { createReadTool } from '#src/tools/read/tool'
@@ -34,12 +33,7 @@ import { createWriteTool } from '#src/tools/fs/write'
 interface Call {
   readonly method: string
   readonly params: Record<string, unknown>
-  /** Roots the caller's grant resolved to on this node. */
-  readonly grantRoots?: readonly string[]
 }
-
-/** The broad grant these tests run under: the one node they connect, rooted at `/`. */
-const GRANT: GrantTable = { default: { nodes: [{ name: 'alpha', roots: ['/'] }] } }
 
 /** The plane one test runs against: a real event bus, a registry, one stub node. */
 interface Plane {
@@ -61,7 +55,7 @@ interface Plane {
  */
 function plane(
   answer: (method: string, params: Record<string, unknown>) => unknown,
-  options: { readonly policy?: boolean; readonly grants?: GrantTable } = {},
+  options: { readonly policy?: boolean } = {},
 ): Plane {
   const ctx = new Context()
   if (options.policy ?? true) applyObservationPolicy(ctx)
@@ -80,21 +74,16 @@ function plane(
   )
   const calls: Call[] = []
   const link: RemoteLink = {
-    async request<Result>(
-      method: string,
-      params: unknown,
-      requestOptions: LinkRequestOptions,
-    ): Promise<Result> {
+    async request<Result>(method: string, params: unknown): Promise<Result> {
       const record =
         typeof params === 'object' && params !== null ? (params as Record<string, unknown>) : {}
-      calls.push({ method, params: record, grantRoots: requestOptions.grantRoots })
+      calls.push({ method, params: record })
       return answer(method, record) as Result
     },
   }
   const deps = {
     registry,
     linkFor: (nodeId: string) => (nodeId === 'node-1' ? link : undefined),
-    grants: options.grants ?? GRANT,
     ctx,
   }
   return {
@@ -238,10 +227,10 @@ describe('remote write inside the observation policy', () => {
 
     const denied = plane((method) => {
       if (method !== 'fs.read') return writeResult('v1')
-      throw new SigilError('path_denied', 'path_denied: /home is outside deny_roots')
+      throw new SigilError('path_invalid', 'path_invalid: /home is outside deny_roots')
     })
     await expect(denied.read.execute(READ_ARGS, exec)).rejects.toMatchObject({
-      code: 'path_denied',
+      code: 'path_invalid',
     })
     await denied.write.execute(WRITE_ARGS, exec)
     expect(preconditionOf(denied)).toEqual({ kind: 'absent' })
@@ -480,55 +469,5 @@ describe('workspace observations inside the policy plane', () => {
       ),
     ).rejects.toMatchObject({ code: 'FS_NOT_OBSERVED' })
     expect(bus.calls.filter((call) => call.method === 'fs.edit')).toHaveLength(0)
-  })
-})
-
-describe('remote filesystem grants', () => {
-  it('sends the granted roots on read, write and edit', async () => {
-    const bus = plane((method) =>
-      method === 'fs.read'
-        ? readResult('v1')
-        : method === 'fs.write'
-          ? writeResult('v2')
-          : {
-              path: '/home/zero/doc.md',
-              version: 'v3',
-              replacements: 1,
-              before: 'alpha\n',
-              after: 'alpha',
-            },
-    )
-    const exec = execFor({})
-
-    await bus.read.execute(READ_ARGS, exec)
-    await bus.write.execute(WRITE_ARGS, exec)
-    await bus.edit.execute(EDIT_ARGS, exec)
-    // A workspace-relative path cannot be checked lexically here, so every call
-    // states the roots and lets the node canonicalize the target.
-    expect(bus.calls.map((call) => call.grantRoots)).toEqual([['/'], ['/'], ['/']])
-  })
-
-  it('refuses an ungranted Agent before the intent waterfall or the wire', async () => {
-    const bus = plane(() => writeResult('v1'), { policy: false, grants: {} })
-    let asked = 0
-    bus.ctx.on(
-      'fs/write-intent',
-      (
-        _target: FsTarget,
-        _actor: object | undefined,
-        next: () => Promise<FsWriteIntent | undefined>,
-      ) => {
-        asked += 1
-        return next()
-      },
-    )
-
-    await expect(bus.write.execute(WRITE_ARGS, execFor({}))).rejects.toMatchObject({
-      code: 'grant_denied',
-      data: { node: 'alpha', reason: 'no_grant' },
-    })
-    // The policy plane is never consulted and the node never hears about it.
-    expect(asked).toBe(0)
-    expect(bus.calls).toEqual([])
   })
 })

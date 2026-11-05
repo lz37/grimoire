@@ -44,9 +44,7 @@
 import { HarnessError } from '@deepseek-ai/dsh-llm'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
-import { authorizeCall } from '#src/authorize'
 import { fail } from '#src/errors'
-import type { GrantTable } from '#src/grant'
 import { needsResult, prepareResultText, resultPreview } from '#src/results/preview'
 import { ResultTooLargeError, resultUri, type ResultStore } from '#src/results/store'
 import {
@@ -64,6 +62,7 @@ import {
 } from 'sigil'
 import { parseFsWorkdirPath } from '#src/tools/fs/path'
 import { externalJobId } from '#src/tools/jobs/id'
+import { resolveRemoteNode } from '#src/tools/remote'
 import { ShellStreamTails, type ShellOutput } from '#src/tools/shell/stream'
 
 /** Budget a command gets when the model names none, in milliseconds. */
@@ -123,8 +122,6 @@ export interface ShellToolDeps {
   readonly registry: NodeRegistry
   /** Live link for a node id, when one is attached. */
   readonly linkFor: (nodeId: string) => SigilLink | undefined
-  /** Per-Agent node grants; a shell may only run on a granted node. */
-  readonly grants?: GrantTable
   /** Per-Agent snapshots for oversized foreground output. */
   readonly results?: ResultStore
 }
@@ -157,28 +154,8 @@ export interface ShellBackground {
   readonly resolved_as: ShellKind
 }
 
-/**
- * The protected surfaces a failed command's output pointed at.
- *
- * This is evidence, not a decision: the run already failed, and the hint only
- * names what its output mentioned so the model does not try the same write with
- * another shell, another spelling, or a retry.
- */
-export interface ShellProtectedWriteHint {
-  /**
-   * Protected names the output named, de-duplicated and in the protection
-   * rule's order. Empty when only a read-only filesystem refused the command.
-   */
-  readonly paths: string[]
-}
-
-/**
- * What a foreground run returns: the node's frozen result, plus the hint when
- * the failure earned one. The result's own fields are never rewritten.
- */
-export type ShellRunValue = ShellRunResult & {
-  readonly protected_write_hint?: ShellProtectedWriteHint
-}
+/** What a foreground run returns: the node's frozen result, unchanged. */
+export type ShellRunValue = ShellRunResult
 
 /** What one shell call returns: a foreground run, or a background handle. */
 export type ShellToolValue = ShellRunValue | ShellBackground
@@ -472,126 +449,6 @@ function endingMarker(run: ShellRunResult): string | undefined {
   return undefined
 }
 
-/**
- * The protected basenames one hint may report, in the order it reports them.
- *
- * The list restates the frozen protection rule's basenames — the files that
- * declare node lifecycle (`.mcp.json`, `.lsp.json`, `.weaved.toml`) and the
- * instruction plane (`AGENTS.md`, `.agents`) — because those are the names a
- * failing command's output carries when it tried to change one of them. A match
- * here never decides whether a path is protected; the fs tools do that, and the
- * hint changes no result.
- */
-const PROTECTED_WRITE_NAMES = [
-  '.mcp.json',
-  '.lsp.json',
-  '.weaved.toml',
-  'AGENTS.md',
-  '.agents',
-] as const
-
-/** The kernel's own message when a write lands on a read-only mount. */
-const READ_ONLY_MOUNT = 'Read-only file system'
-
-/**
- * The one model-facing sentence a hinted failure appends.
- *
- * It states the rule rather than the failure: the command's own message already
- * said what happened, and this says what to do instead — ask a human to approve
- * the change.
- */
-const PROTECTED_WRITE_LINE =
-  'Protected configuration and rules cannot be changed from a shell; they change only through a human-approved write/edit/delete request.'
-
-/** Most names one hint reports. */
-const PROTECTED_WRITE_LIMIT = 8
-
-/**
- * The pattern one protected name is recognised with.
- *
- * A name counts only as a whole path component: neither neighbour may continue
- * the filename, so `foo.mcp.json` is a different basename and is not a match,
- * while `'AGENTS.md'`, `.agents/skills`, and `/proj/AGENTS.md` are. A trailing
- * period that ends a sentence is allowed, a trailing `.bak` is not. Windows
- * compares filenames without case, so the match follows the family that ran
- * there — the protection rule's own ASCII-insensitive compare.
- *
- * @param name - one protected basename.
- * @param ignoreCase - whether the command ran under `pwsh`.
- * @returns the pattern, anchored by lookarounds rather than by the text's ends.
- */
-function protectedNamePattern(name: string, ignoreCase: boolean): RegExp {
-  const escaped = name.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
-  const pattern = `(?<![A-Za-z0-9_.-])${escaped}(?![A-Za-z0-9_-]|\\.[A-Za-z0-9_.-])`
-  return new RegExp(pattern, ignoreCase ? 'iu' : 'u')
-}
-
-/**
- * The hint a failed foreground run earned, when it earned one.
- *
- * Only a failure is examined: a command that ended cleanly changed nothing
- * protected, and an unrelated failure is left exactly as it was. Both streams
- * are searched, because either one may carry the refusal. A protected name
- * earns a hint naming it; the read-only mount message earns a hint on its own
- * with no names, since it is the filesystem reporting the refused write without
- * saying which path caused it.
- *
- * @param run - the validated result the node answered with.
- * @returns the hint, or undefined when the run needs no correction.
- */
-function protectedWriteHint(run: ShellRunResult): ShellProtectedWriteHint | undefined {
-  if (endingMarker(run) === undefined) return undefined
-  const text =
-    run.stdout.length === 0
-      ? run.stderr
-      : run.stderr.length === 0
-        ? run.stdout
-        : `${run.stdout}\n${run.stderr}`
-  const ignoreCase = run.resolved_as === 'pwsh'
-  const paths = PROTECTED_WRITE_NAMES.filter((name) =>
-    protectedNamePattern(name, ignoreCase).test(text),
-  ).slice(0, PROTECTED_WRITE_LIMIT)
-  if (paths.length > 0) return { paths }
-  return text.includes(READ_ONLY_MOUNT) ? { paths: [] } : undefined
-}
-
-/**
- * The hint one value carries, after checking the declared shape.
- *
- * A replayed log is not this process's own write, so the field is narrowed like
- * any other: it must be an object whose `paths` is an array of strings. The
- * field's presence is what makes the line appear, so a read-only-filesystem
- * hint reports no names and still corrects the model.
- *
- * @param value - a canonical value or a hand-written log entry.
- * @returns the hint, or undefined when the value carries none.
- */
-function protectedHint(value: unknown): ShellProtectedWriteHint | undefined {
-  const hint = asRecord(asRecord(value)?.protected_write_hint)
-  if (hint === undefined) return undefined
-  const { paths } = hint
-  if (!Array.isArray(paths)) return undefined
-  const names = paths.filter((item): item is string => typeof item === 'string')
-  return { paths: names.slice(0, PROTECTED_WRITE_LIMIT) }
-}
-
-/**
- * One foreground run's model-facing text.
- *
- * The hint goes after everything this tool already renders — the streams, the
- * loss notices, the ending marker, and the shell marker — so a command's output
- * and its exit status read exactly as they did before, and the sentence is the
- * last line the model meets.
- *
- * @param run - the frozen result, unchanged.
- * @param hint - the hint the value carries, when it carries one.
- * @returns terminal text, then the hint line.
- */
-function runText(run: ShellRunResult, hint: ShellProtectedWriteHint | undefined): string {
-  const text = withResolvedShell(terminalText(outputOf(run), endingMarker(run)), run.resolved_as)
-  return hint === undefined ? text : `${text}\n${PROTECTED_WRITE_LINE}`
-}
-
 /** The structured `error.data` a node attached to a wire failure, when it is one. */
 function wireData(error: SigilError): Record<string, unknown> | undefined {
   const cause = asRecord(error.cause)
@@ -780,21 +637,6 @@ export function createShellTool(deps: ShellToolDeps): ToolDefinition {
                 required: true,
                 description: 'Whether the node dropped buffered stderr.',
               },
-              protected_write_hint: {
-                type: 'object',
-                additionalProperties: false,
-                description:
-                  "Present exactly when a failed command's output named protected configuration, rules, or a read-only filesystem. It changes nothing about the run: exit_code, signal, stdout, and stderr are exactly what the node reported.",
-                properties: {
-                  paths: {
-                    type: 'array',
-                    required: true,
-                    items: { type: 'string' },
-                    description:
-                      'Protected names the output named, de-duplicated, in protection order; empty when only a read-only filesystem refused the command.',
-                  },
-                },
-              },
             },
           },
           {
@@ -847,7 +689,11 @@ export function createShellTool(deps: ShellToolDeps): ToolDefinition {
         // A value that is not a run result can only come from a hand-written
         // log; show it as data rather than inventing an exit status.
         if (!checked.ok) return [{ type: 'text', text: JSON.stringify(value, null, 2) }]
-        const full = runText(checked.value, protectedHint(value))
+        const run = checked.value
+        const full = withResolvedShell(
+          terminalText(outputOf(run), endingMarker(run)),
+          run.resolved_as,
+        )
         const projected = deps.results?.projection(args)
         return [
           {
@@ -877,12 +723,7 @@ export function createShellTool(deps: ShellToolDeps): ToolDefinition {
     isConcurrencySafe: () => true,
     async execute(args: ShellArguments, exec): Promise<ShellToolValue> {
       const plan = planShell(args)
-      // Authorization precedes the frame: a shell starts a process, so the node
-      // grant and the `shell` capability are asked for together, and the roots
-      // travel with the request for the node to canonicalize the workdir.
-      const { node, grantRoots, grantCapabilities } = authorizeCall(deps, exec, plan.node, {
-        require: ['shell'],
-      })
+      const node = resolveRemoteNode(deps, plan.node)
       const link = node.link
       // An omitted family stays omitted: the node resolves it from its own OS, and
       // the answer's resolved_as records what it chose.
@@ -902,8 +743,6 @@ export function createShellTool(deps: ShellToolDeps): ToolDefinition {
           started = await link.request(METHOD_SHELL_START, start, {
             deadlineMs: SHELL_START_DEADLINE_MS,
             signal: exec.signal,
-            grantRoots,
-            grantCapabilities,
             ...(exec.agent === undefined ? {} : { agent: String(exec.agent.id) }),
           })
         } catch (error) {
@@ -958,8 +797,6 @@ export function createShellTool(deps: ShellToolDeps): ToolDefinition {
         answer = await link.request(METHOD_SHELL_RUN, params, {
           deadlineMs: plan.timeoutMs + SHELL_CLEANUP_GRACE_MS,
           signal: exec.signal,
-          grantRoots,
-          grantCapabilities,
           onEvent: (event) => tails.accept(event),
           ...(exec.agent === undefined ? {} : { agent: String(exec.agent.id) }),
         })
@@ -968,14 +805,10 @@ export function createShellTool(deps: ShellToolDeps): ToolDefinition {
         throw error
       }
       const value = shellResult(answer, plan.node)
-      // The hint is derived once, here, and then carried by the value itself:
-      // the projection of an oversized result and the renderer both read the
-      // same field, so the model sees one sentence on exactly one path.
-      const hint = protectedWriteHint(value)
-      const run: ShellRunValue =
-        hint === undefined ? value : { ...value, protected_write_hint: hint }
       if (deps.results !== undefined && exec.agent !== undefined) {
-        const text = prepareResultText(runText(run, hint))
+        const text = prepareResultText(
+          withResolvedShell(terminalText(outputOf(value), endingMarker(value)), value.resolved_as),
+        )
         if (needsResult(text)) {
           try {
             const stored = deps.results.save(String(exec.agent.id), text)
@@ -986,7 +819,7 @@ export function createShellTool(deps: ShellToolDeps): ToolDefinition {
           }
         }
       }
-      return run
+      return value
     },
     presentCall(args) {
       // Native keeps a background start on the generic card: there is no

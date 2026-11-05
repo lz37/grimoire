@@ -162,8 +162,6 @@ export interface GatherInput {
   readonly workspace: string
   /** The node's agent state root, when it published one. */
   readonly agentsRoot?: string
-  /** Roots the authorized `open` was confined to; the push never widens them. */
-  readonly grantRoots: readonly string[]
   /** Caller cancellation, so a cancelled `open` does not keep reading. */
   readonly signal?: AbortSignal
   /** The dsh-side global layer, when this deployment has one open. */
@@ -223,7 +221,6 @@ class Budget {
 interface LinkContext {
   readonly link: RemoteLink
   readonly agentId: string
-  readonly grantRoots: readonly string[]
   readonly budget: Budget
   readonly signal?: AbortSignal
 }
@@ -244,7 +241,6 @@ async function call<Result>(
   if (deadlineMs <= 0) throw new BudgetExhausted()
   return context.link.request<Result>(method, params, {
     deadlineMs,
-    grantRoots: context.grantRoots,
     agent: context.agentId,
     ...(context.signal === undefined ? {} : { signal: context.signal }),
   })
@@ -667,23 +663,15 @@ function nestedRules(
  * in, so a spent budget drops the narrow sources last. Every failure becomes a
  * note; this function never throws for a node or store failure.
  *
- * @param input - the node, workspace, grant and store the push reads from.
+ * @param input - the node, workspace and store the push reads from.
  * @returns the entries to render and the notes about what could not be read.
  */
 export async function gatherPush(input: GatherInput): Promise<Gathered> {
   const notes: string[] = []
 
-  if (input.grantRoots.length === 0) {
-    notes.push(
-      'context push: nothing was read — the call carried no grant roots, and a request sent without them would be unrestricted on the node',
-    )
-    return { node: input.node, workspace: input.workspace, nested: [], skills: [], notes }
-  }
-
   const context: LinkContext = {
     link: input.link,
     agentId: input.agentId,
-    grantRoots: input.grantRoots,
     budget: new Budget(input.budgetMs ?? PUSH_BUDGET_MS),
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   }

@@ -25,9 +25,8 @@
 //!
 //! `workdir` is a target-native path unless the request names a `workspace`, in
 //! which case it is relative to that registered root. Either way it is resolved
-//! and checked against `deny_roots` before the process starts, and the result
-//! carries no workspace field: the shell result describes the process, not the
-//! association.
+//! before the process starts, and the result carries no workspace field: the
+//! shell result describes the process, not the association.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -53,10 +52,9 @@ use tokio::task::JoinHandle;
 
 use crate::config::ShellConfig;
 use crate::exec::{StopSignal, StreamTask, Terminal, cancelled, deadline_error, decode};
-use crate::fs::{self, DenyRoots};
+use crate::fs;
 use crate::job::{Job, JobManager};
-use crate::sandbox::{NodePolicy, WorkspaceAccess};
-use crate::workspace::Registry;
+use crate::workspace::{Environment, Registry};
 
 /// Bytes of each stream kept for the `shell.run` result.
 pub const MAX_TAIL_BYTES: usize = 1024 * 1024;
@@ -190,11 +188,10 @@ pub const fn platform_default() -> ShellKind {
 pub fn run(
     task: StreamTask,
     shells: Arc<Shells>,
-    deny: Arc<DenyRoots>,
     workspaces: Arc<Registry>,
-    policy: Arc<NodePolicy>,
+    global_shell: bool,
 ) -> BoxFuture<'static, Terminal> {
-    Box::pin(async move { start(task, &shells, &deny, &workspaces, &policy).await })
+    Box::pin(async move { start(task, &shells, &workspaces, global_shell).await })
 }
 
 /// `shell.start` as the dispatcher's streaming half: spawn, register, answer.
@@ -206,21 +203,19 @@ pub fn run(
 pub(crate) fn start_job(
     task: StreamTask,
     shells: Arc<Shells>,
-    deny: Arc<DenyRoots>,
     workspaces: Arc<Registry>,
     jobs: Arc<JobManager>,
-    policy: Arc<NodePolicy>,
+    global_shell: bool,
 ) -> BoxFuture<'static, Terminal> {
-    Box::pin(async move { background(task, &shells, &deny, &workspaces, &jobs, &policy).await })
+    Box::pin(async move { background(task, &shells, &workspaces, &jobs, global_shell).await })
 }
 
 async fn background(
     task: StreamTask,
     shells: &Shells,
-    deny: &DenyRoots,
     workspaces: &Registry,
     jobs: &JobManager,
-    node_policy: &NodePolicy,
+    global_shell: bool,
 ) -> Terminal {
     let StreamTask {
         request,
@@ -231,32 +226,25 @@ async fn background(
         Ok(params) => params,
         Err(error) => return Terminal::Err(error),
     };
-    // The process gate is decided once, at the dispatch entry: a call that was
-    // not granted `shell` never reaches this function.
     let deadline = Duration::from_millis(request.deadline_ms.max(1));
     let started = Instant::now();
-    let workdir = match resolve_workdir(
-        &params.workdir,
-        params.workspace.as_deref(),
-        workspaces,
-        deny,
-    ) {
+    let workdir = match resolve_workdir(&params.workdir, params.workspace.as_deref(), workspaces) {
         Ok(workdir) => workdir,
         Err(error) => return Terminal::Err(error),
     };
-    let access = match shell_access(
+    let environment = match shell_environment(
         &workdir,
         params.workspace.as_deref(),
         workspaces,
-        node_policy,
+        global_shell,
     ) {
-        Ok(access) => access,
+        Ok(environment) => environment,
         Err(error) => return Terminal::Err(error),
     };
     // The node, not the caller, decides an omitted shell: resolve it before the
     // availability check, the reservation and the spawn, so every later answer
     // (error, job kind, result) names the family that actually ran.
-    let shell = match select_shell(params.shell, &access, shells) {
+    let shell = match select_shell(params.shell, shells) {
         Ok(shell) => shell,
         Err(error) => return Terminal::Err(error),
     };
@@ -269,10 +257,7 @@ async fn background(
         return Terminal::Err(cancelled("cancelled"));
     }
 
-    let mut command = match command_for(program, shell, &params.command, &workdir, &access) {
-        Ok(command) => command,
-        Err(error) => return Terminal::Err(error),
-    };
+    let mut command = command_for(program, shell, &params.command, &workdir, &environment.env);
     // Capacity is decided before anything is started: a start this node is going
     // to refuse must be refused while it still has no side effect, so the answer
     // `overloaded` can never leave a process, a pump or an orphaned group behind.
@@ -340,14 +325,10 @@ fn command_for(
     shell: ShellKind,
     command: &str,
     workdir: &Path,
-    access: &WorkspaceAccess,
-) -> Result<CommandWrap, ProtocolError> {
+    environment: &std::collections::BTreeMap<String, String>,
+) -> CommandWrap {
     let args = vec![shell_flag(shell).to_string(), command.to_string()];
-    let sandbox = access.sandbox();
-    let env = sandbox.env.clone();
-    let (program, args) = sandbox.command_with_env(program, &args, workdir, &env)?;
-    let process_env = !sandbox.is_bwrap();
-    let mut wrapped = CommandWrap::with_new(&program, |process| {
+    let mut wrapped = CommandWrap::with_new(program, |process| {
         process
             .args(&args)
             .current_dir(workdir)
@@ -358,87 +339,44 @@ fn command_for(
         for (key, value) in base_env() {
             process.env(key, value);
         }
-        if process_env {
-            for (key, value) in &env {
-                process.env(key, value);
-            }
+        for (key, value) in environment {
+            process.env(key, value);
         }
     });
     configure_tree(&mut wrapped);
-    Ok(wrapped)
+    wrapped
 }
 
-/// Pick the family a request runs, inside the effective workspace policy.
-fn select_shell(
-    requested: Option<ShellKind>,
-    access: &WorkspaceAccess,
-    shells: &Shells,
-) -> Result<ShellKind, ProtocolError> {
+/// Pick the family a request runs: the one it named, or the node's own default.
+fn select_shell(requested: Option<ShellKind>, shells: &Shells) -> Result<ShellKind, ProtocolError> {
     let shell = requested.unwrap_or_else(platform_default);
-    if access.shells.is_empty() {
-        return Err(ProtocolError::new(
-            ErrorCode::ShellUnavailable,
-            "shell execution is not enabled for this workspace",
-        )
-        .with_data(json!({
-            "reason": "workspace_shell_disabled",
-            "shell": shell.as_str(),
-            "hint": "declare [sandbox].shell in .weaved.toml",
-        })));
-    }
-    if !access.allows_shell(shell) {
-        return Err(ProtocolError::new(
-            ErrorCode::ShellUnavailable,
-            format!("{} is not allowed by this workspace", shell.as_str()),
-        )
-        .with_data(json!({
-            "reason": "workspace_shell_denied",
-            "shell": shell.as_str(),
-            "allowed": access.shells.iter().map(|shell| shell.as_str()).collect::<Vec<_>>(),
-            "available": shells.available(),
-        })));
+    if shells.path(shell).is_none() {
+        return Err(unavailable(shell, shells));
     }
     Ok(shell)
 }
 
-/// The policy a shell request runs under: its workspace's effective policy, or
-/// the node policy when the workdir is outside every registered workspace.
-fn shell_access(
+/// The environment a shell runs under: the environment of the workspace the
+/// workdir belongs to, when there is one.
+///
+/// A named workspace is the workspace the caller meant even when the workdir is
+/// outside its root. Without one, the deepest open workspace containing the
+/// workdir is used, so a shell in a project directory inherits that project's
+/// environment. Outside every workspace the node's `global_shell` decides whether
+/// the call is allowed at all, and the environment is the bare [`BASE_ENV`].
+fn shell_environment(
     workdir: &Path,
     requested: Option<&str>,
     workspaces: &Registry,
-    node: &NodePolicy,
-) -> Result<WorkspaceAccess, ProtocolError> {
+    global_shell: bool,
+) -> Result<Environment, ProtocolError> {
     if let Some(name) = requested {
-        let access = workspaces.access(name)?;
-        if !access.unrestricted && !access.allows_read(workdir) {
-            return Err(ProtocolError::new(
-                ErrorCode::ShellUnavailable,
-                "the shell workdir is outside this workspace's read policy",
-            )
-            .with_data(json!({
-                "reason": "workspace_path_denied",
-                "workspace": name,
-                "path": fs::path::display(workdir),
-            })));
-        }
-        return Ok(access);
+        return workspaces.environment(name);
     }
-    if let Some((name, access)) = workspaces.access_for_path(workdir) {
-        if !access.unrestricted && !access.allows_read(workdir) {
-            return Err(ProtocolError::new(
-                ErrorCode::ShellUnavailable,
-                "the shell workdir is outside this workspace's read policy",
-            )
-            .with_data(json!({
-                "reason": "workspace_path_denied",
-                "workspace": name,
-                "path": fs::path::display(workdir),
-            })));
-        }
-        return Ok(access);
+    if let Some((_, environment)) = workspaces.environment_for_path(workdir) {
+        return Ok(environment);
     }
-    if !node.sandbox.global_shell {
+    if !global_shell {
         return Err(ProtocolError::new(
             ErrorCode::ShellUnavailable,
             "shell execution outside a workspace is disabled on this node",
@@ -448,18 +386,7 @@ fn shell_access(
             "path": fs::path::display(workdir),
         })));
     }
-    let sandbox = node.node_sandbox();
-    Ok(WorkspaceAccess {
-        backend: sandbox.backend,
-        read: sandbox.read,
-        write: sandbox.write,
-        network: sandbox.network,
-        shells: node.available_shells.iter().copied().collect(),
-        env: std::collections::BTreeMap::new(),
-        direnv: false,
-        environment: sigil_protocol::EnvironmentStatus::Skipped,
-        unrestricted: node.unrestricted,
-    })
+    Ok(Environment::skipped())
 }
 
 /// A named workspace makes `workdir` relative to its registered root; the joined
@@ -468,13 +395,12 @@ fn resolve_workdir(
     raw: &str,
     workspace: Option<&str>,
     workspaces: &Registry,
-    deny: &DenyRoots,
 ) -> Result<PathBuf, ProtocolError> {
     let workdir = match workspace {
         Some(name) => fs::path::display(&workspaces.resolve(name, raw)?),
         None => raw.to_string(),
     };
-    directory(&workdir, deny)
+    directory(&workdir)
 }
 
 /// Own a spawned tree until its leader's outcome is known.
@@ -605,38 +531,30 @@ where
 async fn start(
     task: StreamTask,
     shells: &Shells,
-    deny: &DenyRoots,
     workspaces: &Registry,
-    node_policy: &NodePolicy,
+    global_shell: bool,
 ) -> Terminal {
     let StreamTask { request, out, stop } = task;
     let params: ShellRunParams = match decode(&request) {
         Ok(params) => params,
         Err(error) => return Terminal::Err(error),
     };
-    // The process gate is decided once, at the dispatch entry: a call that was
-    // not granted `shell` never reaches this function.
-    let workdir = match resolve_workdir(
-        &params.workdir,
-        params.workspace.as_deref(),
-        workspaces,
-        deny,
-    ) {
+    let workdir = match resolve_workdir(&params.workdir, params.workspace.as_deref(), workspaces) {
         Ok(workdir) => workdir,
         Err(error) => return Terminal::Err(error),
     };
-    let access = match shell_access(
+    let environment = match shell_environment(
         &workdir,
         params.workspace.as_deref(),
         workspaces,
-        node_policy,
+        global_shell,
     ) {
-        Ok(access) => access,
+        Ok(environment) => environment,
         Err(error) => return Terminal::Err(error),
     };
     // Same rule as `shell.start`: the node's OS answers an omitted shell, and
     // the answer names it, before anything is checked, spawned or reported.
-    let shell = match select_shell(params.shell, &access, shells) {
+    let shell = match select_shell(params.shell, shells) {
         Ok(shell) => shell,
         Err(error) => return Terminal::Err(error),
     };
@@ -644,10 +562,7 @@ async fn start(
         return Terminal::Err(unavailable(shell, shells));
     };
 
-    let mut command = match command_for(program, shell, &params.command, &workdir, &access) {
-        Ok(command) => command,
-        Err(error) => return Terminal::Err(error),
-    };
+    let mut command = command_for(program, shell, &params.command, &workdir, &environment.env);
 
     let child = match command.spawn() {
         Ok(child) => child,
@@ -1145,13 +1060,11 @@ fn fallback_path() -> &'static str {
     "/usr/local/bin:/usr/bin:/bin"
 }
 
-/// Canonical absolute working directory, checked against the deny roots before
-/// anything is started in it.
-fn directory(raw: &str, deny: &DenyRoots) -> Result<PathBuf, ProtocolError> {
+/// Canonical absolute working directory.
+fn directory(raw: &str) -> Result<PathBuf, ProtocolError> {
     fs::path::validate(raw)?;
     let canonical =
         std::fs::canonicalize(raw).map_err(|error| fs::path::from_io(raw, "resolve", &error))?;
-    fs::ensure_allowed(&canonical, deny)?;
     if !canonical.is_dir() {
         return Err(fs::path::invalid(
             format!("not a directory on this node: {raw}"),
@@ -1501,42 +1414,30 @@ mod tests {
         let dir = temp_dir("shell-directory");
         let file = dir.join("a.txt");
         std::fs::write(&file, "x\n").expect("write");
-        let deny = DenyRoots::default();
 
         assert!(
-            directory(&file.to_string_lossy(), &deny).is_err(),
+            directory(&file.to_string_lossy()).is_err(),
             "a file is not a directory"
         );
         assert_eq!(
-            directory(&file.to_string_lossy(), &deny)
+            directory(&file.to_string_lossy())
                 .expect_err("a file is not a directory")
                 .reason(),
             Some(fs::path::REASON_NOT_A_DIRECTORY)
         );
         assert_eq!(
-            directory(&dir.join("absent").to_string_lossy(), &deny)
+            directory(&dir.join("absent").to_string_lossy())
                 .expect_err("missing")
                 .reason(),
             Some(fs::path::REASON_NOT_FOUND)
         );
         assert_eq!(
-            directory("relative/dir", &deny)
-                .expect_err("relative")
-                .reason(),
+            directory("relative/dir").expect_err("relative").reason(),
             Some(fs::path::REASON_ILLEGAL_ON_TARGET)
         );
         assert_eq!(
-            directory(&dir.to_string_lossy(), &deny).expect("the directory resolves"),
+            directory(&dir.to_string_lossy()).expect("the directory resolves"),
             std::fs::canonicalize(&dir).expect("canonical")
-        );
-
-        let denied = DenyRoots::new(vec![dir.to_string_lossy().into_owned()]);
-        assert_eq!(
-            directory(&dir.to_string_lossy(), &denied)
-                .expect_err("a denied root")
-                .code
-                .as_str(),
-            "path_denied"
         );
     }
 
@@ -1589,8 +1490,6 @@ mod tests {
                 params,
                 agent: None,
                 session: None,
-                grant_roots: Some(vec![std::env::temp_dir().to_string_lossy().into_owned()]),
-                grant_capabilities: Some(sigil_protocol::ProcessCapability::ALL.to_vec()),
                 deadline_ms: 5_000,
             },
             out,
@@ -1629,8 +1528,6 @@ mod tests {
                 params,
                 agent: None,
                 session: None,
-                grant_roots: Some(vec![std::env::temp_dir().to_string_lossy().into_owned()]),
-                grant_capabilities: Some(sigil_protocol::ProcessCapability::ALL.to_vec()),
                 deadline_ms: 15_000,
             },
             out,
@@ -1639,85 +1536,12 @@ mod tests {
         (task, rx)
     }
 
-    /// A workspace without a shell declaration is refused before any process is
-    /// started, even when the node has a usable shell.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_workspace_without_shell_is_refused_before_spawn() {
-        let dir = temp_dir("shell-workspace-closed");
-        std::fs::write(
-            dir.join(".weaved.toml"),
-            "version = 1\n[sandbox]\nread = [\".\"]\n",
-        )
-        .expect("policy");
-        let root = std::fs::canonicalize(&dir).expect("canonical");
-        let node = NodePolicy::new(
-            crate::sandbox::SandboxConfig {
-                backend: crate::sandbox::SandboxBackend::None,
-                network: true,
-                global_shell: false,
-                read: vec![root.to_string_lossy().into_owned()],
-                write: vec![root.to_string_lossy().into_owned()],
-                workspaces: Default::default(),
-            },
-            [ShellKind::Bash],
-            ShellKind::Bash,
-        );
-        let registry = Registry::with_policy(node.clone());
-        let info = registry
-            .open(
-                &sigil_protocol::WorkspaceOpenParams {
-                    path: root.to_string_lossy().into_owned(),
-                    name: None,
-                    direnv: None,
-                    timeout_ms: None,
-                },
-                &DenyRoots::default(),
-            )
-            .expect("open");
-        let (mut task, _rx) = run_task(Some("bash"), "true", &dir);
-        task.request.params["workspace"] = json!(info.name);
-        task.request.params["workdir"] = json!(".");
-        let terminal = start(
-            task,
-            &Shells::detect(),
-            &DenyRoots::default(),
-            &registry,
-            &node,
-        )
-        .await;
-        let Terminal::Err(error) = terminal else {
-            panic!("a closed workspace must not run a shell");
-        };
-        assert_eq!(error.code, ErrorCode::ShellUnavailable);
-        assert_eq!(error.reason(), Some("workspace_shell_disabled"));
-    }
-
     #[cfg(unix)]
     #[tokio::test]
     async fn a_shell_outside_every_workspace_needs_global_shell() {
         let dir = temp_dir("shell-global-closed");
-        let node = NodePolicy::new(
-            crate::sandbox::SandboxConfig {
-                backend: crate::sandbox::SandboxBackend::None,
-                network: true,
-                global_shell: false,
-                read: vec![dir.to_string_lossy().into_owned()],
-                write: vec![dir.to_string_lossy().into_owned()],
-                workspaces: Default::default(),
-            },
-            [ShellKind::Bash],
-            ShellKind::Bash,
-        );
         let (task, _rx) = run_task(Some("bash"), "true", &dir);
-        let terminal = start(
-            task,
-            &Shells::detect(),
-            &DenyRoots::default(),
-            &Registry::with_policy(node.clone()),
-            &node,
-        )
-        .await;
+        let terminal = start(task, &Shells::detect(), &Registry::new(), false).await;
         let Terminal::Err(error) = terminal else {
             panic!("global shell is closed");
         };
@@ -1739,52 +1563,24 @@ mod tests {
         )
         .expect("direnv script");
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        std::fs::write(
-            dir.join(".weaved.toml"),
-            "version = 1\n[sandbox]\nread = [\".\"]\nwrite = [\".\"]\nshell = \"bash\"\n",
-        )
-        .expect("policy");
         let root = std::fs::canonicalize(&dir).expect("canonical");
-        let node = NodePolicy::new(
-            crate::sandbox::SandboxConfig {
-                backend: crate::sandbox::SandboxBackend::None,
-                network: true,
-                global_shell: false,
-                read: vec![root.to_string_lossy().into_owned()],
-                write: vec![root.to_string_lossy().into_owned()],
-                workspaces: Default::default(),
-            },
-            [ShellKind::Bash],
-            ShellKind::Bash,
-        )
-        .with_environment(crate::sandbox::EnvironmentConfig {
+        let registry = Registry::with_environment(crate::config::EnvironmentConfig {
             direnv: true,
             direnv_bin: Some(script.to_string_lossy().into_owned()),
             direnv_timeout_ms: 1_000,
         });
-        let registry = Registry::with_policy(node.clone());
         let info = registry
-            .open(
-                &sigil_protocol::WorkspaceOpenParams {
-                    path: root.to_string_lossy().into_owned(),
-                    name: None,
-                    direnv: None,
-                    timeout_ms: None,
-                },
-                &DenyRoots::default(),
-            )
+            .open(&sigil_protocol::WorkspaceOpenParams {
+                path: root.to_string_lossy().into_owned(),
+                name: None,
+                direnv: None,
+                timeout_ms: None,
+            })
             .expect("open");
         let (mut task, _rx) = run_task(Some("bash"), "printf '%s' \"$GRIMOIRE_CHILD_ENV\"", &dir);
         task.request.params["workspace"] = json!(info.name);
         task.request.params["workdir"] = json!(".");
-        let terminal = start(
-            task,
-            &Shells::detect(),
-            &DenyRoots::default(),
-            &registry,
-            &node,
-        )
-        .await;
+        let terminal = start(task, &Shells::detect(), &registry, false).await;
         let Terminal::Ok(value) = terminal else {
             panic!("the shell must run: {terminal:?}");
         };
@@ -1802,15 +1598,7 @@ mod tests {
         workdir: &Path,
     ) -> Terminal {
         let (task, _rx) = start_task_with(shell, command, workdir, StopSignal::new());
-        background(
-            task,
-            shells,
-            &DenyRoots::default(),
-            &Registry::new(),
-            jobs,
-            &NodePolicy::default(),
-        )
-        .await
+        background(task, shells, &Registry::new(), jobs, true).await
     }
 
     /// One `shell.run` against the given shells set.
@@ -1821,14 +1609,7 @@ mod tests {
         workdir: &Path,
     ) -> Terminal {
         let (task, _rx) = run_task(shell, command, workdir);
-        start(
-            task,
-            shells,
-            &DenyRoots::default(),
-            &Registry::new(),
-            &NodePolicy::default(),
-        )
-        .await
+        start(task, shells, &Registry::new(), true).await
     }
 
     /// A `pwsh` stand-in that runs its `-Command` argument through `/bin/sh`, so
@@ -1925,15 +1706,7 @@ mod tests {
     /// One `shell.start` against a fresh node, answered as the dispatcher sees it.
     async fn start_in(jobs: &JobManager, command: &str, workdir: &Path) -> Terminal {
         let (task, _rx) = start_task(command, workdir, StopSignal::new());
-        background(
-            task,
-            &Shells::detect(),
-            &DenyRoots::default(),
-            &Registry::new(),
-            jobs,
-            &NodePolicy::default(),
-        )
-        .await
+        background(task, &Shells::detect(), &Registry::new(), jobs, true).await
     }
 
     /// Whether a pid of this user's still exists. Signal 0 checks without touching
@@ -2014,9 +1787,8 @@ mod tests {
             ShellKind::Bash,
             &command,
             &dir,
-            &WorkspaceAccess::unrestricted(),
-        )
-        .expect("a command");
+            &std::collections::BTreeMap::new(),
+        );
         let mut child = line.spawn().expect("the command starts");
         let tree = Tree::new(&*child);
 

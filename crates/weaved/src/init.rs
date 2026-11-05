@@ -72,16 +72,13 @@ pub fn init(options: &InitOptions) -> Result<InitReport, InitError> {
         name,
         description: String::new(),
         machine: String::new(),
-        isolation: crate::sandbox::Isolation::None,
-        sandbox: crate::sandbox::SandboxConfig::default(),
-        environment: crate::sandbox::EnvironmentConfig::default(),
+        global_shell: false,
+        environment: crate::config::EnvironmentConfig::default(),
         sigil: options.sigil.clone(),
         public_key: None,
         private_key: None,
-        deny_roots: Vec::new(),
         shells: crate::config::ShellConfig::default(),
         mcp: crate::config::McpConfig::default(),
-        protect: crate::config::ProtectConfig::default(),
     };
     let skeleton = skeleton(&config, &state_dir)?;
 

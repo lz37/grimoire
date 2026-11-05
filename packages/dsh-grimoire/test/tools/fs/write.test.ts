@@ -304,7 +304,7 @@ describe('remote write failures', () => {
   it('keeps a wire failure that has no native counterpart unchanged', async () => {
     const { host, tool, seen } = await serve()
     const node = serveNode(host, (request) =>
-      err(request, 'path_denied', '/srv is outside deny_roots', { reason: 'deny_root' }),
+      err(request, 'path_invalid', '/srv is outside deny_roots', { reason: 'deny_root' }),
     )
     await node.welcome
 
@@ -317,12 +317,12 @@ describe('remote write failures', () => {
     expect(failure).not.toBeInstanceOf(SigilError)
     expect(failure).toMatchObject({
       name: 'SigilError',
-      code: 'path_denied',
+      code: 'path_invalid',
       data: { reason: 'deny_root' },
     })
-    expect((failure as HarnessError).message).toBe('path_denied: /srv is outside deny_roots')
+    expect((failure as HarnessError).message).toBe('path_invalid: /srv is outside deny_roots')
     expect((failure as { cause?: unknown }).cause).toBeInstanceOf(SigilError)
-    // A policy denial says nothing about presence, so nothing is observed.
+    // A path refusal says nothing about presence, so nothing is observed.
     expect(seen).toEqual([])
   })
 

@@ -36,10 +36,9 @@ interface HeldGlob {
   readonly resolve: (value: unknown) => void
 }
 
-/** One request the scripted link saw, with the roots it was confined to. */
+/** One request the scripted link saw. */
 interface ScriptedCall {
   readonly method: string
-  readonly grantRoots: readonly string[] | undefined
 }
 
 /** A link that holds every marker glob and rejects every stat as a missing path. */
@@ -50,9 +49,9 @@ class ScriptedLink implements RemoteLink {
   request<Result = unknown>(
     method: string,
     _params: unknown,
-    options: LinkRequestOptions,
+    _options: LinkRequestOptions,
   ): Promise<Result> {
-    this.calls.push({ method, grantRoots: options.grantRoots })
+    this.calls.push({ method })
     if (method === METHOD_SEARCH_GLOB) {
       const held = Promise.withResolvers<unknown>()
       this.globs.push({ resolve: held.resolve })
@@ -109,7 +108,6 @@ function openedEvent(
     readonly nodeId?: string
     readonly workspace?: string
     readonly root?: string
-    readonly grantRoots?: readonly string[]
   } = {},
 ): WorkspaceOpenedEvent {
   return {
@@ -119,7 +117,6 @@ function openedEvent(
     link,
     workspace: options.workspace ?? 'proj',
     root: options.root ?? ROOT,
-    grantRoots: options.grantRoots ?? [ROOT],
   }
 }
 
@@ -128,7 +125,6 @@ function mutationEvent(
   agentId: string,
   fileName: string,
   workspace = 'proj',
-  grantRoots: readonly string[] = [ROOT],
 ): MutationSucceededEvent {
   // Only the last segment of the node's result path picks the file type, so the
   // helper names the file directly and gives the path that segment came from.
@@ -139,7 +135,6 @@ function mutationEvent(
     link,
     workspace,
     resultPath: `${ROOT}/${fileName}`,
-    grantRoots,
   }
 }
 
@@ -472,38 +467,5 @@ describe('LSP hint delivery', () => {
     link.globs[2]?.resolve(glob(['Cargo.toml']))
     await flush()
     expect(appended).toHaveLength(2)
-  })
-
-  it('confines every path probe to the roots the trigger proved', async () => {
-    const link = new ScriptedLink()
-    const { hints } = notifier()
-    const roots = ['/home/zero/proj']
-    // A mutation has no root on the event, so the probe asks `workspace.status`
-    // first; that lookup is name-addressed and the rest are path-targeted.
-    hints.mutationSucceeded(mutationEvent(link, 'agent-1', 'main.rs', 'proj', roots))
-    await flush()
-    link.globs[0]?.resolve(glob(['Cargo.toml']))
-    await flush()
-
-    expect(link.calls.some((call) => call.method === METHOD_WORKSPACE_STATUS)).toBe(true)
-    const pathCalls = link.calls.filter((call) => call.method !== METHOD_WORKSPACE_STATUS)
-    expect(pathCalls.length).toBeGreaterThan(0)
-    for (const call of pathCalls) expect(call.grantRoots).toEqual(roots)
-    // The lookup is addressed by node, workspace and name, never by path.
-    const statusCalls = link.calls.filter((call) => call.method === METHOD_WORKSPACE_STATUS)
-    for (const call of statusCalls) expect(call.grantRoots).toBeUndefined()
-  })
-
-  it('abandons a trigger that carries no roots snapshot', async () => {
-    const link = new ScriptedLink()
-    const { hints, appended } = notifier()
-    hints.workspaceOpened(openedEvent(link, 'agent-1', { grantRoots: [] }))
-    hints.mutationSucceeded(mutationEvent(link, 'agent-1', 'main.rs', 'proj', []))
-    await flush()
-
-    // No probe, no append, and above all no request the node would read as
-    // unrestricted.
-    expect(link.calls).toHaveLength(0)
-    expect(appended).toHaveLength(0)
   })
 })

@@ -25,13 +25,12 @@
 //!   a symlinked path and its target are the same workspace, and deepest-root
 //!   association compares components of already-resolved paths.
 //! * **A name is not a boundary.** A workspace-relative path is joined to the
-//!   root and then resolved by the same `fs` code as an absolute one; symlinks
-//!   keep the semantics they already had, and `deny_roots` still applies.
+//!   root and then resolved by the same `fs` code as an absolute one, with the
+//!   semantics symlinks already had.
 
 pub mod environment;
 pub mod lsp;
 pub mod mcp;
-pub mod policy;
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -45,10 +44,10 @@ use sigil_protocol::{
     validate_node_name,
 };
 
-use crate::fs::ensure_allowed;
-use crate::fs::path::{self, DenyRoots};
-use crate::sandbox::{NodePolicy, WorkspaceAccess};
+use crate::config::EnvironmentConfig;
+use crate::fs::path;
 
+pub use self::environment::Environment;
 pub use self::lsp::{LspRuntime, LspServer};
 pub use self::mcp::{IdleStop, McpRuntime, McpServer, McpWorkspace};
 
@@ -82,7 +81,7 @@ pub struct Registration {
 pub struct Registry {
     workspaces: RwLock<BTreeMap<String, Workspace>>,
     next_registration: AtomicU64,
-    policy: std::sync::Arc<NodePolicy>,
+    environment: std::sync::Arc<EnvironmentConfig>,
 }
 
 /// One registered workspace. `path` is the canonical root used for uniqueness
@@ -97,8 +96,8 @@ struct Workspace {
     /// runs. Their wire status is `stopped` here: this registry starts nothing.
     lsp: Vec<LspServer>,
     mcp: Vec<McpServer>,
-    /// Effective policy after `.weaved.toml` narrowed the node ceiling.
-    access: WorkspaceAccess,
+    /// Environment every child started here inherits.
+    environment: Environment,
 }
 
 impl Workspace {
@@ -114,27 +113,26 @@ impl Workspace {
             lsp: self.lsp.iter().map(LspServer::service).collect(),
             mcp: self.mcp.iter().map(McpServer::service).collect(),
             environment: Some(sigil_protocol::WorkspaceEnvironment {
-                direnv: self.access.direnv,
-                status: self.access.environment,
+                direnv: self.environment.direnv,
+                status: self.environment.status,
             }),
         }
     }
 }
 
 impl Registry {
-    /// An empty registry with the permissive in-process policy. Real nodes use
-    /// [`Registry::with_policy`].
+    /// An empty registry whose opens resolve no direnv.
     #[cfg(test)]
     pub fn new() -> Self {
-        Self::default()
+        Self::with_environment(EnvironmentConfig::default())
     }
 
-    /// An empty registry whose opens are checked against `policy`.
-    pub fn with_policy(policy: NodePolicy) -> Self {
+    /// An empty registry whose opens resolve direnv with `environment`.
+    pub fn with_environment(environment: EnvironmentConfig) -> Self {
         Self {
             workspaces: RwLock::new(BTreeMap::new()),
             next_registration: AtomicU64::new(0),
-            policy: std::sync::Arc::new(policy),
+            environment: std::sync::Arc::new(environment),
         }
     }
 
@@ -146,12 +144,8 @@ impl Registry {
     /// replaced: a silent re-point would make every other agent's cached name
     /// describe a different directory.
     #[cfg(test)]
-    pub fn open(
-        &self,
-        params: &WorkspaceOpenParams,
-        deny: &DenyRoots,
-    ) -> Result<WorkspaceInfo, ProtocolError> {
-        self.open_with_deadline(params, deny, None)
+    pub fn open(&self, params: &WorkspaceOpenParams) -> Result<WorkspaceInfo, ProtocolError> {
+        self.open_with_deadline(params, None)
     }
 
     /// Register with an optional caller deadline. The direnv budget is clamped
@@ -160,10 +154,9 @@ impl Registry {
     pub fn open_with_deadline(
         &self,
         params: &WorkspaceOpenParams,
-        deny: &DenyRoots,
         request_deadline: Option<std::time::Duration>,
     ) -> Result<WorkspaceInfo, ProtocolError> {
-        let canonical = canonical_root(&params.path, deny)?;
+        let canonical = canonical_root(&params.path)?;
         let display = path::display(&canonical);
         let explicit = params.name.is_some();
         let name = match &params.name {
@@ -177,11 +170,10 @@ impl Registry {
         // a duplicate directory is not the interesting failure.
         conflict(&self.read(), &name, &canonical)?;
 
-        let services = Services::discover(&canonical, deny)?;
-        let access = policy::load(
+        let services = Services::discover(&canonical)?;
+        let environment = Environment::activate(
             &canonical,
-            deny,
-            &self.policy,
+            &self.environment,
             params.direnv,
             params.timeout_ms,
             request_deadline,
@@ -195,7 +187,7 @@ impl Registry {
             registration: self.next_registration.fetch_add(1, Ordering::Relaxed),
             lsp: services.lsp,
             mcp: services.mcp,
-            access,
+            environment,
         };
         let info = workspace.info(&name);
         guard.insert(name, workspace);
@@ -225,12 +217,8 @@ impl Registry {
     /// changes no identity. A reload that takes effect is a new registration: the
     /// processes started from the configuration it replaced are not this one's.
     #[cfg(test)]
-    pub fn reload(
-        &self,
-        params: &WorkspaceNameParams,
-        deny: &DenyRoots,
-    ) -> Result<Registration, ProtocolError> {
-        self.reload_with_deadline(params, deny, None)
+    pub fn reload(&self, params: &WorkspaceNameParams) -> Result<Registration, ProtocolError> {
+        self.reload_with_deadline(params, None)
     }
 
     /// Re-read a workspace with an optional caller deadline, used by requests
@@ -238,7 +226,6 @@ impl Registry {
     pub fn reload_with_deadline(
         &self,
         params: &WorkspaceNameParams,
-        deny: &DenyRoots,
         request_deadline: Option<std::time::Duration>,
     ) -> Result<Registration, ProtocolError> {
         let (root, registration) = {
@@ -249,9 +236,9 @@ impl Registry {
             (workspace.path.clone(), workspace.registration)
         };
 
-        ensure_allowed(&root, deny)?;
-        let services = Services::discover(&root, deny)?;
-        let access = policy::load(&root, deny, &self.policy, None, None, request_deadline)?;
+        let services = Services::discover(&root)?;
+        let environment =
+            Environment::activate(&root, &self.environment, None, None, request_deadline)?;
 
         let mut guard = self.write();
         let Some(workspace) = guard.get_mut(&params.name) else {
@@ -265,7 +252,7 @@ impl Registry {
         }
         workspace.lsp = services.lsp;
         workspace.mcp = services.mcp;
-        workspace.access = access;
+        workspace.environment = environment;
         // A reload is a new generation: the processes started from the previous
         // configuration belong to an identity that no longer describes the
         // workspace, so a later stop of the old one cannot end the new one's.
@@ -326,25 +313,26 @@ impl Registry {
             registration: workspace.registration,
             root: workspace.path.clone(),
             servers: workspace.mcp.clone(),
-            access: workspace.access.clone(),
+            environment: workspace.environment.clone(),
         })
     }
 
-    /// The effective policy of one workspace.
-    pub fn access(&self, name: &str) -> Result<WorkspaceAccess, ProtocolError> {
+    /// The environment of one workspace.
+    pub fn environment(&self, name: &str) -> Result<Environment, ProtocolError> {
         let guard = self.read();
         let workspace = guard.get(name).ok_or_else(|| unknown(name, &guard))?;
-        Ok(workspace.access.clone())
+        Ok(workspace.environment.clone())
     }
 
-    /// The deepest registered workspace containing `candidate`, with its policy.
-    pub fn access_for_path(&self, candidate: &Path) -> Option<(String, WorkspaceAccess)> {
+    /// The deepest registered workspace containing `candidate`, with its
+    /// environment.
+    pub fn environment_for_path(&self, candidate: &Path) -> Option<(String, Environment)> {
         let guard = self.read();
         guard
             .iter()
             .filter(|(_, workspace)| path::contains(Path::new(&workspace.display), candidate))
             .max_by_key(|(_, workspace)| workspace.path.components().count())
-            .map(|(name, workspace)| (name.clone(), workspace.access.clone()))
+            .map(|(name, workspace)| (name.clone(), workspace.environment.clone()))
     }
 
     /// The identity of one workspace's current registration.
@@ -398,11 +386,10 @@ impl Registry {
 }
 
 /// The canonical root a workspace is registered under.
-fn canonical_root(raw: &str, deny: &DenyRoots) -> Result<PathBuf, ProtocolError> {
+fn canonical_root(raw: &str) -> Result<PathBuf, ProtocolError> {
     path::validate(raw)?;
     let canonical =
         std::fs::canonicalize(raw).map_err(|error| path::from_io(raw, "resolve", &error))?;
-    ensure_allowed(&canonical, deny)?;
     if !canonical.is_dir() {
         return Err(path::invalid(
             format!("not a directory on this node: {raw}"),
@@ -648,10 +635,10 @@ impl Services {
     /// executed, so an unusable configuration is a report, not a side effect.
     /// The pair is returned only when both files are usable: an error reaches
     /// open or reload before either touches the registry.
-    fn discover(root: &Path, deny: &DenyRoots) -> Result<Self, ProtocolError> {
+    fn discover(root: &Path) -> Result<Self, ProtocolError> {
         Ok(Self {
-            lsp: lsp::discover(root, deny)?,
-            mcp: mcp::discover(root, deny)?,
+            lsp: lsp::discover(root)?,
+            mcp: mcp::discover(root)?,
         })
     }
 }
@@ -669,18 +656,13 @@ impl ConfigFile {
     /// One name is the whole rule: a workspace has exactly one LSP file and one
     /// MCP file, and nothing else in the directory is consulted, so a file this
     /// node does not read cannot change what a workspace lists.
-    ///
-    /// `deny_roots` is applied to the resolved path before it is read, so a
-    /// configuration file that points into a denied root is refused rather than
-    /// silently ignored.
-    fn read(root: &Path, name: &str, deny: &DenyRoots) -> Result<Option<Self>, ProtocolError> {
+    fn read(root: &Path, name: &str) -> Result<Option<Self>, ProtocolError> {
         let candidate = root.join(name);
         let canonical = match std::fs::canonicalize(&candidate) {
             Ok(canonical) => canonical,
             Err(error) if path::is_missing(&error) => return Ok(None),
             Err(error) => return Err(unreadable(&candidate, &error)),
         };
-        ensure_allowed(&canonical, deny)?;
         let bytes = std::fs::read(&canonical).map_err(|error| unreadable(&canonical, &error))?;
         let value = serde_json::from_slice(&bytes)
             .map_err(|error| invalid(&canonical, format!("not valid JSON: {error}")))?;
@@ -783,113 +765,6 @@ mod tests {
         infos.iter().map(|info| info.name.as_str()).collect()
     }
 
-    fn policy(
-        read: Vec<String>,
-        write: Vec<String>,
-        workspaces: BTreeMap<String, crate::sandbox::WorkspaceCeiling>,
-        shells: &[sigil_protocol::ShellKind],
-    ) -> NodePolicy {
-        NodePolicy::new(
-            crate::sandbox::SandboxConfig {
-                backend: crate::sandbox::SandboxBackend::None,
-                network: true,
-                global_shell: false,
-                read,
-                write,
-                workspaces,
-            },
-            shells.iter().copied(),
-            sigil_protocol::ShellKind::Bash,
-        )
-    }
-
-    #[test]
-    fn a_workspace_policy_outside_the_node_ceiling_is_refused_atomically() {
-        let dir = project("ws-policy-denied", None, None);
-        std::fs::write(
-            dir.join(".weaved.toml"),
-            "version = 1\n[sandbox]\nread = [\"/\"]\n",
-        )
-        .expect("write policy");
-        let root = path::display(&std::fs::canonicalize(&dir).expect("canonical"));
-        let registry = Registry::with_policy(policy(
-            vec![root.clone()],
-            vec![root],
-            BTreeMap::new(),
-            &[sigil_protocol::ShellKind::Bash],
-        ));
-        let error = registry
-            .open(&open(&dir), &DenyRoots::default())
-            .expect_err("outside the ceiling");
-        assert_eq!(error.code, ErrorCode::WsConfigDenied);
-        assert!(registry.list().workspaces.is_empty());
-    }
-
-    #[test]
-    fn an_absent_workspace_policy_inherits_paths_but_not_a_shell() {
-        let dir = project("ws-policy-inherit", None, None);
-        let root = std::fs::canonicalize(&dir).expect("canonical");
-        let registry = Registry::with_policy(policy(
-            vec![path::display(&root)],
-            vec![path::display(&root)],
-            BTreeMap::new(),
-            &[sigil_protocol::ShellKind::Bash],
-        ));
-        let info = registry
-            .open(&open(&dir), &DenyRoots::default())
-            .expect("open");
-        let access = registry.access(&info.name).expect("access");
-        assert_eq!(access.read, vec![root]);
-        assert!(access.shells.is_empty());
-    }
-
-    #[test]
-    fn a_static_workspace_ceiling_replaces_the_top_level_for_that_root() {
-        let dir = project("ws-policy-static", None, None);
-        let root = std::fs::canonicalize(&dir).expect("canonical");
-        let display = path::display(&root);
-        let ceiling = crate::sandbox::WorkspaceCeiling {
-            read: Some(vec![display.clone()]),
-            write: Some(vec![display.clone()]),
-            network: None,
-            shell: None,
-        };
-        let registry = Registry::with_policy(policy(
-            Vec::new(),
-            Vec::new(),
-            BTreeMap::from([(display, ceiling)]),
-            &[sigil_protocol::ShellKind::Bash],
-        ));
-        let info = registry
-            .open(&open(&dir), &DenyRoots::default())
-            .expect("open");
-        let access = registry.access(&info.name).expect("access");
-        assert_eq!(access.read, vec![root.clone()]);
-        assert_eq!(access.write, vec![root]);
-    }
-
-    #[test]
-    fn a_workspace_shell_must_be_available_on_the_node() {
-        let dir = project("ws-policy-shell", None, None);
-        std::fs::write(
-            dir.join(".weaved.toml"),
-            "version = 1\n[sandbox]\nshell = \"pwsh\"\n",
-        )
-        .expect("write policy");
-        let root = path::display(&std::fs::canonicalize(&dir).expect("canonical"));
-        let registry = Registry::with_policy(policy(
-            vec![root.clone()],
-            vec![root],
-            BTreeMap::new(),
-            &[sigil_protocol::ShellKind::Bash],
-        ));
-        let error = registry
-            .open(&open(&dir), &DenyRoots::default())
-            .expect_err("unavailable shell");
-        assert_eq!(error.code, ErrorCode::ShellUnavailable);
-        assert!(registry.list().workspaces.is_empty());
-    }
-
     #[test]
     fn a_failed_service_makes_a_running_workspace_degraded() {
         let service = |server: &str, status| WorkspaceService {
@@ -917,9 +792,7 @@ mod tests {
             Some(r#"{"mcpServers":{"filesystem":{"command":"fake"}}}"#),
         );
         let registry = Registry::new();
-        let info = registry
-            .open(&open(&dir), &DenyRoots::default())
-            .expect("open");
+        let info = registry.open(&open(&dir)).expect("open");
 
         assert_eq!(info.name, dir.file_name().unwrap().to_string_lossy());
         assert_eq!(
@@ -944,9 +817,7 @@ mod tests {
     #[test]
     fn a_missing_configuration_lists_no_servers() {
         let dir = project("ws-noconfig", None, None);
-        let info = Registry::new()
-            .open(&open(&dir), &DenyRoots::default())
-            .expect("open");
+        let info = Registry::new().open(&open(&dir)).expect("open");
         assert!(info.lsp.is_empty());
         assert!(info.mcp.is_empty());
     }
@@ -968,9 +839,7 @@ mod tests {
         )
         .expect("write visible mcp config");
 
-        let info = Registry::new()
-            .open(&open(&dir), &DenyRoots::default())
-            .expect("open");
+        let info = Registry::new().open(&open(&dir)).expect("open");
         assert!(info.lsp.is_empty());
         assert!(info.mcp.is_empty());
 
@@ -978,7 +847,7 @@ mod tests {
         std::fs::write(broken.join("lsp.json"), "{not json").expect("write visible lsp config");
         std::fs::write(broken.join("mcp.json"), "[1]").expect("write visible mcp config");
         let info = Registry::new()
-            .open(&open(&broken), &DenyRoots::default())
+            .open(&open(&broken))
             .expect("an unread file cannot be invalid");
         assert!(info.lsp.is_empty());
         assert!(info.mcp.is_empty());
@@ -1000,9 +869,7 @@ mod tests {
         )
         .expect("write");
 
-        let info = Registry::new()
-            .open(&open(&dir), &DenyRoots::default())
-            .expect("open");
+        let info = Registry::new().open(&open(&dir)).expect("open");
         assert_eq!(info.lsp[0].server, "hidden");
         assert_eq!(info.mcp[0].server, "hidden");
     }
@@ -1011,9 +878,7 @@ mod tests {
     fn an_unusable_configuration_is_reported_and_registers_nothing() {
         let dir = project("ws-invalid", Some("{not json"), None);
         let registry = Registry::new();
-        let error = registry
-            .open(&open(&dir), &DenyRoots::default())
-            .expect_err("invalid config");
+        let error = registry.open(&open(&dir)).expect_err("invalid config");
 
         assert_eq!(error.code.as_str(), "upstream_error");
         assert_eq!(error.reason(), Some(REASON_CONFIG_INVALID));
@@ -1034,16 +899,12 @@ mod tests {
             ),
         ] {
             let dir = project(label, Some(content), None);
-            let error = Registry::new()
-                .open(&open(&dir), &DenyRoots::default())
-                .expect_err(label);
+            let error = Registry::new().open(&open(&dir)).expect_err(label);
             assert_eq!(error.reason(), Some(REASON_CONFIG_INVALID), "{label}");
         }
 
         let dir = project("ws-mcp-shape", None, Some(r#"{"mcpServers":[1]}"#));
-        let error = Registry::new()
-            .open(&open(&dir), &DenyRoots::default())
-            .expect_err("mcp shape");
+        let error = Registry::new().open(&open(&dir)).expect_err("mcp shape");
         assert_eq!(error.reason(), Some(REASON_CONFIG_INVALID));
     }
 
@@ -1056,7 +917,7 @@ mod tests {
         );
         let registry = Registry::new();
         let error = registry
-            .open(&open(&dir), &DenyRoots::default())
+            .open(&open(&dir))
             .expect_err("an entry with no command");
         assert_eq!(error.code.as_str(), "upstream_error");
         assert_eq!(error.reason(), Some(REASON_CONFIG_INVALID));
@@ -1079,9 +940,7 @@ mod tests {
             ),
         );
         let registry = Registry::new();
-        let opened = registry
-            .open(&open(&dir), &DenyRoots::default())
-            .expect("open");
+        let opened = registry.open(&open(&dir)).expect("open");
 
         let selection = registry.mcp(&opened.name).expect("mcp selection");
         assert_eq!(
@@ -1127,12 +986,8 @@ mod tests {
         std::fs::write(dir.join(".lsp.json"), config).expect("write");
 
         let registry = Registry::new();
-        let opened = registry
-            .open(&open(&dir), &DenyRoots::default())
-            .expect("open");
-        registry
-            .reload(&named(&opened.name), &DenyRoots::default())
-            .expect("reload");
+        let opened = registry.open(&open(&dir)).expect("open");
+        registry.reload(&named(&opened.name)).expect("reload");
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert!(
             !marker.exists(),
@@ -1149,12 +1004,10 @@ mod tests {
         std::fs::create_dir_all(&second).expect("create");
 
         let registry = Registry::new();
-        registry
-            .open(&open_as(&first, "proj"), &DenyRoots::default())
-            .expect("first");
+        registry.open(&open_as(&first, "proj")).expect("first");
 
         let error = registry
-            .open(&open_as(&second, "proj"), &DenyRoots::default())
+            .open(&open_as(&second, "proj"))
             .expect_err("duplicate name");
         assert_eq!(error.code.as_str(), "ws_name_taken");
         let data = error.data.expect("structured data");
@@ -1191,16 +1044,14 @@ mod tests {
     fn the_same_canonical_root_is_refused_even_under_a_second_name() {
         let dir = project("ws-path-taken", None, None);
         let registry = Registry::new();
-        let info = registry
-            .open(&open(&dir), &DenyRoots::default())
-            .expect("open");
+        let info = registry.open(&open(&dir)).expect("open");
         assert_eq!(
             info.path,
             path::display(&std::fs::canonicalize(&dir).expect("canonical root"))
         );
 
         let error = registry
-            .open(&open_as(&dir, "another"), &DenyRoots::default())
+            .open(&open_as(&dir, "another"))
             .expect_err("same root");
         assert_eq!(error.code.as_str(), "ws_path_taken");
         let data = error.data.expect("structured data");
@@ -1212,7 +1063,7 @@ mod tests {
         // answering it with the existing record would hide a caller that thinks
         // it created something.
         let again = registry
-            .open(&open(&dir), &DenyRoots::default())
+            .open(&open(&dir))
             .expect_err("reopening the same root");
         assert_eq!(again.code.as_str(), "ws_path_taken");
     }
@@ -1228,9 +1079,7 @@ mod tests {
             // first, only one registration may survive.
             let params = open_as(&dir, if index % 2 == 0 { "proj" } else { "other" });
             handles.push(std::thread::spawn(move || {
-                registry
-                    .open(&params, &DenyRoots::default())
-                    .map(|info| info.name)
+                registry.open(&params).map(|info| info.name)
             }));
         }
 
@@ -1267,11 +1116,9 @@ mod tests {
         std::os::unix::fs::symlink(&dir, &link).expect("symlink");
 
         let registry = Registry::new();
-        registry
-            .open(&open(&dir), &DenyRoots::default())
-            .expect("open");
+        registry.open(&open(&dir)).expect("open");
         let error = registry
-            .open(&open(&link), &DenyRoots::default())
+            .open(&open(&link))
             .expect_err("same root through a link");
         assert_eq!(error.code.as_str(), "ws_path_taken");
         assert_eq!(
@@ -1285,9 +1132,7 @@ mod tests {
         let dir = project("ws-bad-name", None, None);
         let registry = Registry::new();
         for name in ["Proj", "pro ject", "pro/ject", "", ".", ".."] {
-            let error = registry
-                .open(&open_as(&dir, name), &DenyRoots::default())
-                .expect_err(name);
+            let error = registry.open(&open_as(&dir, name)).expect_err(name);
             assert_eq!(error.code.as_str(), "bad_frame", "{name}");
             let data = error.data.expect("structured data");
             assert_eq!(data["field"], "name");
@@ -1300,9 +1145,7 @@ mod tests {
     fn a_basename_that_is_not_a_registry_name_is_refused_with_a_hint() {
         let dir = temp_dir("ws-derived-name").join("Proj Dir");
         std::fs::create_dir_all(&dir).expect("create");
-        let error = Registry::new()
-            .open(&open(&dir), &DenyRoots::default())
-            .expect_err("derived name");
+        let error = Registry::new().open(&open(&dir)).expect_err("derived name");
         assert_eq!(error.code.as_str(), "bad_frame");
         let data = error.data.expect("structured data");
         assert_eq!(data["derived"], true);
@@ -1318,47 +1161,32 @@ mod tests {
 
         let registry = Registry::new();
         let error = registry
-            .open(&open(&file), &DenyRoots::default())
+            .open(&open(&file))
             .expect_err("a file is not a root");
         assert_eq!(error.code.as_str(), "path_invalid");
         assert_eq!(error.reason(), Some(path::REASON_NOT_A_DIRECTORY));
 
         let error = registry
-            .open(&open(&dir.join("missing")), &DenyRoots::default())
+            .open(&open(&dir.join("missing")))
             .expect_err("missing");
         assert_eq!(error.reason(), Some(path::REASON_NOT_FOUND));
 
         let error = registry
-            .open(
-                &WorkspaceOpenParams {
-                    path: "relative/proj".to_string(),
-                    name: None,
-                    direnv: None,
-                    timeout_ms: None,
-                },
-                &DenyRoots::default(),
-            )
+            .open(&WorkspaceOpenParams {
+                path: "relative/proj".to_string(),
+                name: None,
+                direnv: None,
+                timeout_ms: None,
+            })
             .expect_err("relative");
         assert_eq!(error.reason(), Some(path::REASON_ILLEGAL_ON_TARGET));
-    }
-
-    #[test]
-    fn a_denied_root_is_refused_before_its_configuration_is_read() {
-        let dir = project("ws-denied", Some(r#"{"servers":{"tsgo":{}}}"#), None);
-        let deny = DenyRoots::new([dir.to_string_lossy().into_owned()]);
-        let error = Registry::new()
-            .open(&open(&dir), &deny)
-            .expect_err("denied");
-        assert_eq!(error.code.as_str(), "path_denied");
     }
 
     #[test]
     fn reload_replaces_the_service_list_and_keeps_the_root() {
         let dir = project("ws-reload", Some(r#"{"servers":{"one":{}}}"#), None);
         let registry = Registry::new();
-        let opened = registry
-            .open(&open(&dir), &DenyRoots::default())
-            .expect("open");
+        let opened = registry.open(&open(&dir)).expect("open");
         let before = registry.identity(&opened.name).expect("registered");
 
         std::fs::write(
@@ -1372,9 +1200,7 @@ mod tests {
         )
         .expect("write");
 
-        let reloaded = registry
-            .reload(&named(&opened.name), &DenyRoots::default())
-            .expect("reload");
+        let reloaded = registry.reload(&named(&opened.name)).expect("reload");
         assert_eq!(
             reloaded
                 .info
@@ -1402,35 +1228,14 @@ mod tests {
     }
 
     #[test]
-    fn a_reload_outside_the_grant_is_refused_before_discovery() {
-        let dir = project("ws-reload-grant", Some(r#"{"servers":{"one":{}}}"#), None);
-        let registry = Registry::new();
-        let opened = registry
-            .open(&open(&dir), &DenyRoots::default())
-            .expect("open");
-        let before = registry.identity(&opened.name).expect("registered");
-        let other = dir.join("other");
-        std::fs::create_dir_all(&other).expect("mkdir");
-        let deny = DenyRoots::default().scoped(vec![other.to_string_lossy().into_owned()]);
-
-        let error = registry
-            .reload(&named(&opened.name), &deny)
-            .expect_err("reload outside the grant");
-        assert_eq!(error.code.as_str(), "grant_denied");
-        assert_eq!(registry.identity(&opened.name), Some(before));
-    }
-
-    #[test]
     fn a_failed_reload_leaves_the_previous_configuration_in_place() {
         let dir = project("ws-reload-atomic", Some(r#"{"servers":{"one":{}}}"#), None);
         let registry = Registry::new();
-        let opened = registry
-            .open(&open(&dir), &DenyRoots::default())
-            .expect("open");
+        let opened = registry.open(&open(&dir)).expect("open");
 
         std::fs::write(dir.join(".lsp.json"), "{ not json").expect("write");
         let error = registry
-            .reload(&named(&opened.name), &DenyRoots::default())
+            .reload(&named(&opened.name))
             .expect_err("broken config");
         assert_eq!(error.reason(), Some(REASON_CONFIG_INVALID));
         assert_eq!(
@@ -1441,9 +1246,7 @@ mod tests {
 
         // A configuration that disappears reloads to an empty list, not an error.
         std::fs::remove_file(dir.join(".lsp.json")).expect("remove");
-        let reloaded = registry
-            .reload(&named(&opened.name), &DenyRoots::default())
-            .expect("reload");
+        let reloaded = registry.reload(&named(&opened.name)).expect("reload");
         assert!(reloaded.info.lsp.is_empty());
     }
 
@@ -1456,9 +1259,7 @@ mod tests {
             None,
         );
         let registry = std::sync::Arc::new(Registry::new());
-        registry
-            .open(&open_as(&dir, "proj"), &DenyRoots::default())
-            .expect("open");
+        registry.open(&open_as(&dir, "proj")).expect("open");
 
         // A FIFO holds the old reload inside its configuration read. Opening the
         // writer proves the reader is blocked before close/reopen begins.
@@ -1471,7 +1272,7 @@ mod tests {
         assert!(status.success());
         let worker = {
             let registry = registry.clone();
-            std::thread::spawn(move || registry.reload(&named("proj"), &DenyRoots::default()))
+            std::thread::spawn(move || registry.reload(&named("proj")))
         };
         let mut writer = std::fs::OpenOptions::new()
             .write(true)
@@ -1484,7 +1285,7 @@ mod tests {
         std::fs::remove_file(&config).expect("unlink FIFO");
         std::fs::write(&config, r#"{"servers":{"new":{}}}"#).expect("write new config");
         registry
-            .open(&open_as(&dir, "proj"), &DenyRoots::default())
+            .open(&open_as(&dir, "proj"))
             .expect("reopen same root");
 
         std::io::Write::write_all(&mut writer, br#"{"servers":{"old":{}}}"#)
@@ -1503,9 +1304,7 @@ mod tests {
     fn close_forgets_the_name_and_every_later_call_names_it_unknown() {
         let dir = project("ws-close", None, None);
         let registry = Registry::new();
-        let opened = registry
-            .open(&open(&dir), &DenyRoots::default())
-            .expect("open");
+        let opened = registry.open(&open(&dir)).expect("open");
 
         let registered = registry.identity(&opened.name).expect("registered");
         let closed = registry.close(&named(&opened.name)).expect("close");
@@ -1524,9 +1323,7 @@ mod tests {
 
         let error = registry.close(&named(&opened.name)).expect_err("closed");
         assert_eq!(error.code.as_str(), "ws_unknown");
-        let error = registry
-            .reload(&named(&opened.name), &DenyRoots::default())
-            .expect_err("closed");
+        let error = registry.reload(&named(&opened.name)).expect_err("closed");
         assert_eq!(error.code.as_str(), "ws_unknown");
         assert!(registry.resolve(&opened.name, "a.ts").is_err());
     }
@@ -1543,9 +1340,7 @@ mod tests {
 
         let registry = Registry::new();
         for (name, dir) in created.iter().rev() {
-            registry
-                .open(&open_as(dir, name), &DenyRoots::default())
-                .expect("open");
+            registry.open(&open_as(dir, name)).expect("open");
         }
         assert_eq!(names(&registry.list().workspaces), ["alpha", "mid", "zeta"]);
     }
@@ -1556,9 +1351,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("src")).expect("create");
         let root = std::fs::canonicalize(&dir).expect("canonical root");
         let registry = Registry::new();
-        let opened = registry
-            .open(&open(&dir), &DenyRoots::default())
-            .expect("open");
+        let opened = registry.open(&open(&dir)).expect("open");
 
         assert_eq!(
             registry.resolve(&opened.name, "src/a.ts").expect("resolve"),
@@ -1582,9 +1375,7 @@ mod tests {
     fn absolute_nul_and_parent_segments_are_refused_in_a_workspace_path() {
         let dir = project("ws-refuse", None, None);
         let registry = Registry::new();
-        let opened = registry
-            .open(&open(&dir), &DenyRoots::default())
-            .expect("open");
+        let opened = registry.open(&open(&dir)).expect("open");
 
         for raw in ["/etc/passwd", "src/../../etc/passwd", "..", "src/.."] {
             let error = registry
@@ -1628,12 +1419,8 @@ mod tests {
         std::fs::create_dir_all(&sibling).expect("create");
 
         let registry = Registry::new();
-        registry
-            .open(&open_as(&outer, "outer"), &DenyRoots::default())
-            .expect("outer");
-        registry
-            .open(&open_as(&inner, "inner"), &DenyRoots::default())
-            .expect("inner");
+        registry.open(&open_as(&outer, "outer")).expect("outer");
+        registry.open(&open_as(&inner, "inner")).expect("inner");
 
         let outer = std::fs::canonicalize(&outer).expect("canonical outer");
         let inner = std::fs::canonicalize(&inner).expect("canonical inner");

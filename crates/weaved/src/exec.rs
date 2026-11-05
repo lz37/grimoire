@@ -34,16 +34,16 @@ use sigil_protocol::{
     METHOD_MCP_CALL, METHOD_MCP_DESCRIBE, METHOD_MCP_LIST, METHOD_MCP_RESTART, METHOD_MCP_START,
     METHOD_MCP_STOP, METHOD_NODE_PING, METHOD_SEARCH_GLOB, METHOD_SEARCH_GREP, METHOD_SHELL_RUN,
     METHOD_SHELL_START, METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN,
-    METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS, ProcessCapability, ProtocolError, Request,
-    Response, ShellKind, WeavedToSigil, WorkspaceInfo, WorkspaceNameParams, WorkspaceOpenParams,
+    METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS, ProtocolError, Request, Response,
+    WeavedToSigil, WorkspaceInfo, WorkspaceNameParams, WorkspaceOpenParams,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
 use crate::authorize;
-use crate::fs::{self, DenyRoots};
+use crate::config::EnvironmentConfig;
+use crate::fs;
 use crate::job::{self, JobManager};
-use crate::sandbox::NodePolicy;
 use crate::search;
 use crate::session::Surface;
 use crate::shell::{self, Shells};
@@ -180,7 +180,6 @@ impl Default for StopSignal {
 /// `shell.start`, `job.*`, `workspace.*`, `lsp.diagnostics` and the `mcp.*` family.
 #[derive(Debug)]
 pub struct NodeBackend {
-    deny: Arc<DenyRoots>,
     shells: Arc<Shells>,
     /// One job table for the whole process. A new link reuses it, so a job started
     /// before a reconnect is still listed, readable and killable afterwards.
@@ -195,8 +194,8 @@ pub struct NodeBackend {
     /// The MCP servers those workspaces have started, shared the same way and
     /// ending with the process.
     mcp: Arc<McpRuntime>,
-    /// The node ceiling child processes run under.
-    policy: Arc<NodePolicy>,
+    /// Whether `shell.*` may run outside every open workspace.
+    global_shell: bool,
 }
 
 /// What one landed mutation settles to, once its bytes and its servers agree.
@@ -213,41 +212,30 @@ struct Settled {
 
 impl NodeBackend {
     #[cfg(test)]
-    pub fn new(deny: DenyRoots, shells: Arc<Shells>) -> Self {
-        Self::with_policy(deny, shells, NodePolicy::default())
+    pub fn new(shells: Arc<Shells>) -> Self {
+        Self::with_config(shells, EnvironmentConfig::default(), false)
     }
 
-    pub fn with_policy(deny: DenyRoots, shells: Arc<Shells>, policy: NodePolicy) -> Self {
+    fn with_config(
+        shells: Arc<Shells>,
+        environment: EnvironmentConfig,
+        global_shell: bool,
+    ) -> Self {
         Self {
-            deny: Arc::new(deny),
             shells,
             jobs: Arc::new(JobManager::new()),
-            workspaces: Arc::new(Registry::with_policy(policy.clone())),
+            workspaces: Arc::new(Registry::with_environment(environment)),
             lsp: Arc::new(LspRuntime::new()),
             mcp: Arc::new(McpRuntime::new()),
-            policy: Arc::new(policy),
+            global_shell,
         }
     }
 
-    /// The backend a config resolves to: its deny roots, its shells and its
-    /// execution policy.
+    /// The backend a config resolves to: its shells, its environment and its
+    /// shell scope.
     pub fn from_config(config: &crate::config::Config) -> Self {
         let shells = Arc::new(Shells::resolve(&config.shells));
-        let available: Vec<_> = ShellKind::ALL
-            .into_iter()
-            .filter(|shell| shells.path(*shell).is_some())
-            .collect();
-        let policy = NodePolicy::new(
-            config.sandbox.clone(),
-            available,
-            crate::shell::platform_default(),
-        )
-        .with_environment(config.environment.clone());
-        Self::with_policy(
-            DenyRoots::new(config.deny_roots.clone()),
-            Arc::clone(&shells),
-            policy,
-        )
+        Self::with_config(shells, config.environment.clone(), config.global_shell)
     }
 
     /// Queue one written document for every language server that handles it.
@@ -276,14 +264,14 @@ impl NodeBackend {
         let Ok(servers) = self.workspaces.lsp_servers(workspace) else {
             return Vec::new();
         };
-        let Ok(access) = self.workspaces.access(workspace) else {
+        let Ok(environment) = self.workspaces.environment(workspace) else {
             return Vec::new();
         };
         self.lsp.synced(
             workspace,
             &root,
             &servers,
-            &access,
+            &environment,
             std::path::Path::new(path),
             text,
             ordered,
@@ -306,9 +294,6 @@ impl NodeBackend {
     /// already happened, and rewriting the file again is a second operation whose
     /// failure is not the first one's.
     ///
-    /// The final write carries the caller's `approval` unchanged: the pass rewrites
-    /// the same path the caller just mutated, so a target that was protected and
-    /// approved once must not be refused the second time.
     #[allow(clippy::too_many_arguments)]
     fn settle(
         &self,
@@ -318,7 +303,6 @@ impl NodeBackend {
         wants_format: bool,
         allow_lsp: bool,
         budget: Duration,
-        approval: Option<&str>,
         ordered: &fs::mutate::Exclusive,
     ) -> Settled {
         let mut settled = Settled {
@@ -343,7 +327,7 @@ impl NodeBackend {
         let Ok(servers) = self.workspaces.lsp_servers(workspace) else {
             return settled;
         };
-        let Ok(access) = self.workspaces.access(workspace) else {
+        let Ok(environment) = self.workspaces.environment(workspace) else {
             return settled;
         };
         let path = std::path::Path::new(display);
@@ -351,7 +335,7 @@ impl NodeBackend {
             workspace,
             &root,
             &servers,
-            &access,
+            &environment,
             lsp::FormatSource { path, text },
             budget,
             ordered,
@@ -366,9 +350,8 @@ impl NodeBackend {
             precondition: None,
             workspace: None,
             format: None,
-            approval: approval.map(str::to_string),
         };
-        match fs::mutate::write_ordered(&params, &self.deny, ordered) {
+        match fs::mutate::write_ordered(&params, ordered) {
             Ok(rewritten) => {
                 // The formatter's result is the document's final revision, so the
                 // receipts are re-queued against it rather than carried over from the
@@ -424,28 +407,23 @@ impl NodeBackend {
 
 impl Backend for NodeBackend {
     fn execute(&self, request: &Request) -> Terminal {
-        // One decision, before any handler: the method must be registered, the
-        // process capability must be granted, and every path it spells must lie
-        // under a root this call declared. The handlers then run under exactly
-        // that policy instead of recomputing it.
-        let authorized = match authorize::authorize(request, &self.deny) {
-            Ok(authorized) => authorized,
-            Err(error) => return Terminal::Err(error),
-        };
-        let policy = &authorized.policy;
+        // The only dispatch decision left: this build answers the method at all.
+        if authorize::policy_for(&request.method).is_none() {
+            return Terminal::Err(authorize::unknown_method(&request.method));
+        }
         match request.method.as_str() {
             METHOD_NODE_PING => Terminal::Ok(serde_json::json!({})),
             METHOD_FS_STAT => encode(decode::<FsStatParams>(request).and_then(|mut params| {
                 let explicit = params.workspace.clone();
                 params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
-                let mut result = fs::stat(&params, policy)?;
+                let mut result = fs::stat(&params)?;
                 result.workspace = associated(explicit, &self.workspaces, &result.path);
                 Ok(result)
             })),
             METHOD_FS_READ => encode(decode::<FsReadParams>(request).and_then(|mut params| {
                 let explicit = params.workspace.clone();
                 params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
-                let mut result = fs::read(&params, policy)?;
+                let mut result = fs::read(&params)?;
                 result.workspace = associated(explicit, &self.workspaces, &result.path);
                 Ok(result)
             })),
@@ -458,20 +436,17 @@ impl Backend for NodeBackend {
                 let explicit = params.workspace.clone();
                 params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
                 let wants_format = params.format == Some(true);
-                let allow_lsp =
-                    authorize::require_capability(request, ProcessCapability::Lsp).is_ok();
                 let budget = Duration::from_millis(request.deadline_ms);
                 let ordered = fs::mutate::exclusive();
-                let mut result = fs::mutate::write_ordered(&params, policy, &ordered)?;
+                let mut result = fs::mutate::write_ordered(&params, &ordered)?;
                 result.workspace = associated(explicit, &self.workspaces, &result.path);
                 let settled = self.settle(
                     result.workspace.as_deref(),
                     &result.path,
                     &result.after,
                     wants_format,
-                    allow_lsp,
+                    true,
                     budget,
-                    params.approval.as_deref(),
                     &ordered,
                 );
                 if let Some(version) = settled.version {
@@ -486,20 +461,17 @@ impl Backend for NodeBackend {
                 let explicit = params.workspace.clone();
                 params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
                 let wants_format = params.format == Some(true);
-                let allow_lsp =
-                    authorize::require_capability(request, ProcessCapability::Lsp).is_ok();
                 let budget = Duration::from_millis(request.deadline_ms);
                 let ordered = fs::mutate::exclusive();
-                let mut result = fs::mutate::edit_ordered(&params, policy, &ordered)?;
+                let mut result = fs::mutate::edit_ordered(&params, &ordered)?;
                 result.workspace = associated(explicit, &self.workspaces, &result.path);
                 let settled = self.settle(
                     result.workspace.as_deref(),
                     &result.path,
                     &result.after,
                     wants_format,
-                    allow_lsp,
+                    true,
                     budget,
-                    params.approval.as_deref(),
                     &ordered,
                 );
                 if let Some(version) = settled.version {
@@ -518,7 +490,7 @@ impl Backend for NodeBackend {
                     // slot a write holds: no mutation of this process can see it
                     // half gone, and none can recreate an entry mid-walk.
                     let ordered = fs::mutate::exclusive();
-                    let mut result = fs::delete::delete_ordered(&params, policy, &ordered)?;
+                    let mut result = fs::delete::delete_ordered(&params, &ordered)?;
                     result.workspace = associated(explicit, &self.workspaces, &result.path);
                     Ok(result)
                 }))
@@ -528,7 +500,6 @@ impl Backend for NodeBackend {
                     .and_then(|params| {
                         self.workspaces.open_with_deadline(
                             &params,
-                            policy,
                             Some(Duration::from_millis(request.deadline_ms)),
                         )
                     })
@@ -551,7 +522,6 @@ impl Backend for NodeBackend {
                 encode(decode::<WorkspaceNameParams>(request).and_then(|params| {
                     let reloaded = self.workspaces.reload_with_deadline(
                         &params,
-                        policy,
                         Some(Duration::from_millis(request.deadline_ms)),
                     )?;
                     self.lsp.stop_workspace(&params.name);
@@ -592,23 +562,18 @@ impl Backend for NodeBackend {
         if !method.streaming {
             return None;
         }
-        let policy = match authorize::authorize(&task.request, &self.deny) {
-            Ok(authorized) => Arc::new(authorized.policy),
-            Err(error) => return Some(Box::pin(async move { Terminal::Err(error) })),
-        };
         match task.request.method.as_str() {
             METHOD_SHELL_RUN => Some(shell::run(
                 task,
                 Arc::clone(&self.shells),
-                policy,
                 Arc::clone(&self.workspaces),
-                Arc::clone(&self.policy),
+                self.global_shell,
             )),
             // A search streams no events but needs the stop latch and the relative
             // deadline: a tree walk cannot be interrupted from `execute`, which has
             // no way to ask whether the request still matters.
-            METHOD_SEARCH_GLOB => Some(search::glob(task, policy, Arc::clone(&self.workspaces))),
-            METHOD_SEARCH_GREP => Some(search::grep(task, policy, Arc::clone(&self.workspaces))),
+            METHOD_SEARCH_GLOB => Some(search::glob(task, Arc::clone(&self.workspaces))),
+            METHOD_SEARCH_GREP => Some(search::grep(task, Arc::clone(&self.workspaces))),
             // Diagnostics stream no events but need the stop latch and the relative
             // deadline: `wait_ms` bounds one server's wait inside a call whose
             // overall budget and cancellation are the request's own.
@@ -616,17 +581,15 @@ impl Backend for NodeBackend {
                 task,
                 Arc::clone(&self.workspaces),
                 Arc::clone(&self.lsp),
-                policy,
             )),
             // A background job is spawned and registered inside this short future;
             // its output is not part of this request, so no events are sent.
             METHOD_SHELL_START => Some(shell::start_job(
                 task,
                 Arc::clone(&self.shells),
-                policy,
                 Arc::clone(&self.workspaces),
                 Arc::clone(&self.jobs),
-                Arc::clone(&self.policy),
+                self.global_shell,
             )),
             // Output is a read with an optional wait: no events, but the stop latch
             // and the relative deadline both apply.
@@ -667,7 +630,7 @@ impl Backend for NodeBackend {
             )),
             // The image bytes are the events, so this request owns its stream, its
             // stop latch and its deadline.
-            METHOD_FS_IMAGE => Some(fs::image::image(task, policy, Arc::clone(&self.workspaces))),
+            METHOD_FS_IMAGE => Some(fs::image::image(task, Arc::clone(&self.workspaces))),
             _ => None,
         }
     }
@@ -897,7 +860,6 @@ mod tests {
     use sigil_protocol::{FsReadResult, REASON_METHOD_UNKNOWN, WorkspaceInfo, WorkspaceListResult};
     use tokio::time::timeout;
 
-    use crate::fs::DenyRoots;
     use crate::test_support::temp_dir;
 
     fn request(id: &str, method: &str, params: Value, deadline_ms: u64) -> Request {
@@ -907,8 +869,6 @@ mod tests {
             params,
             agent: None,
             session: None,
-            grant_roots: Some(vec![std::env::temp_dir().to_string_lossy().into_owned()]),
-            grant_capabilities: Some(sigil_protocol::ProcessCapability::ALL.to_vec()),
             deadline_ms,
         }
     }
@@ -945,7 +905,7 @@ mod tests {
 
     #[tokio::test]
     async fn ping_succeeds_and_unknown_methods_are_upstream_errors() {
-        let backend = NodeBackend::new(DenyRoots::default(), Arc::new(Shells::detect()));
+        let backend = NodeBackend::new(Arc::new(Shells::detect()));
         assert!(matches!(
             backend.execute(&request(
                 "1",
@@ -983,7 +943,7 @@ mod tests {
     #[test]
     fn fs_stat_and_fs_read_decode_the_frozen_params() {
         let path = sample_file();
-        let backend = NodeBackend::new(DenyRoots::default(), Arc::new(Shells::detect()));
+        let backend = NodeBackend::new(Arc::new(Shells::detect()));
 
         let Terminal::Ok(value) = backend.execute(&request(
             "1",
@@ -1016,99 +976,8 @@ mod tests {
     }
 
     #[test]
-    fn a_request_scopes_fs_to_its_grant_roots() {
-        let dir = temp_dir("exec-grant");
-        let allowed = dir.join("allowed");
-        std::fs::create_dir_all(&allowed).expect("mkdir");
-        let inside = allowed.join("a.ts");
-        std::fs::write(&inside, "one\n").expect("write");
-        let outside = dir.join("b.ts");
-        std::fs::write(&outside, "two\n").expect("write");
-        let backend = NodeBackend::new(DenyRoots::default(), Arc::new(Shells::detect()));
-
-        let mut scoped = request(
-            "1",
-            METHOD_FS_STAT,
-            serde_json::json!({ "path": inside.to_string_lossy() }),
-            5_000,
-        );
-        scoped.grant_roots = Some(vec![allowed.to_string_lossy().into_owned()]);
-        assert!(matches!(backend.execute(&scoped), Terminal::Ok(_)));
-
-        scoped.id = "2".to_string();
-        scoped.params = serde_json::json!({ "path": outside.to_string_lossy() });
-        let Terminal::Err(error) = backend.execute(&scoped) else {
-            panic!("a path outside every grant root must fail");
-        };
-        assert_eq!(error.code.as_str(), "grant_denied");
-        assert_eq!(error.reason(), Some("grant_root"));
-
-        // A path-bearing request that forgets its grants is confined to nothing;
-        // it must not fall back to the node's configured policy.
-        let mut missing = request(
-            "3",
-            METHOD_FS_STAT,
-            serde_json::json!({ "path": outside.to_string_lossy() }),
-            5_000,
-        );
-        missing.grant_roots = None;
-        let Terminal::Err(error) = backend.execute(&missing) else {
-            panic!("an omitted grant list must deny every target");
-        };
-        assert_eq!(error.code.as_str(), "grant_denied");
-
-        // An explicitly empty list grants nothing, even for a path the previous
-        // request was allowed to see.
-        let mut empty = request(
-            "4",
-            METHOD_FS_STAT,
-            serde_json::json!({ "path": inside.to_string_lossy() }),
-            5_000,
-        );
-        empty.grant_roots = Some(Vec::new());
-        let Terminal::Err(error) = backend.execute(&empty) else {
-            panic!("an empty grant list must deny every target");
-        };
-        assert_eq!(error.code.as_str(), "grant_denied");
-    }
-
-    #[test]
-    fn a_request_scopes_workspace_registration_to_its_grant_roots() {
-        let dir = temp_dir("exec-grant-workspace");
-        let allowed = dir.join("allowed");
-        std::fs::create_dir_all(&allowed).expect("mkdir allowed");
-        let outside = dir.join("outside");
-        std::fs::create_dir_all(&outside).expect("mkdir outside");
-        let backend = NodeBackend::new(DenyRoots::default(), Arc::new(Shells::detect()));
-
-        let mut open = request(
-            "1",
-            METHOD_WORKSPACE_OPEN,
-            serde_json::json!({ "name": "proj", "path": outside.to_string_lossy() }),
-            5_000,
-        );
-        open.grant_roots = Some(vec![allowed.to_string_lossy().into_owned()]);
-        let Terminal::Err(error) = backend.execute(&open) else {
-            panic!("a root outside every grant must not open");
-        };
-        assert_eq!(error.code.as_str(), "grant_denied");
-        assert!(
-            backend.workspaces.list().workspaces.is_empty(),
-            "a refused open must not register the workspace"
-        );
-
-        open.params = serde_json::json!({ "name": "proj", "path": allowed.to_string_lossy() });
-        let Terminal::Ok(value) = backend.execute(&open) else {
-            panic!("a granted root must open");
-        };
-        let info: WorkspaceInfo = serde_json::from_value(value).expect("workspace shape");
-        assert_eq!(info.name, "proj");
-        assert_eq!(backend.workspaces.list().workspaces.len(), 1);
-    }
-
-    #[test]
     fn malformed_params_fail_without_touching_the_filesystem() {
-        let backend = NodeBackend::new(DenyRoots::default(), Arc::new(Shells::detect()));
+        let backend = NodeBackend::new(Arc::new(Shells::detect()));
         let Terminal::Err(error) = backend.execute(&request(
             "1",
             METHOD_FS_READ,
@@ -1121,73 +990,13 @@ mod tests {
         assert_eq!(error.reason(), Some("invalid_params"));
     }
 
-    /// Every process-start method is refused before its work starts when the call
-    /// did not carry the capability — and nothing it would have run has run.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn process_starts_require_their_process_capabilities() {
-        let dir = temp_dir("exec-capability");
-        let marker = dir.join("started");
-        let touch = format!("touch {}", marker.display());
-        let backend = NodeBackend::new(DenyRoots::default(), Arc::new(Shells::detect()));
-        for (method, params) in [
-            (
-                METHOD_SHELL_RUN,
-                serde_json::json!({
-                    "shell": "bash",
-                    "command": touch,
-                    "workdir": dir.to_string_lossy(),
-                    "timeout_ms": 5_000,
-                }),
-            ),
-            (
-                METHOD_SHELL_START,
-                serde_json::json!({
-                    "shell": "bash",
-                    "command": touch,
-                    "workdir": dir.to_string_lossy(),
-                }),
-            ),
-            (
-                METHOD_LSP_DIAGNOSTICS,
-                serde_json::json!({ "path": "/tmp/does-not-matter.rs" }),
-            ),
-            (METHOD_MCP_START, serde_json::json!({ "workspace": "proj" })),
-            (
-                METHOD_MCP_CALL,
-                serde_json::json!({ "workspace": "proj", "server": "srv", "tool": "t" }),
-            ),
-        ] {
-            let mut request = request(method, method, params, 5_000);
-            request.grant_capabilities = None;
-            let terminal = backend
-                .stream(StreamTask {
-                    request,
-                    out: mpsc::channel(4).0,
-                    stop: StopSignal::new(),
-                })
-                .expect("streams")
-                .await;
-            let Terminal::Err(error) = terminal else {
-                panic!("{method} without its capability must be refused");
-            };
-            assert_eq!(error.code, ErrorCode::GrantDenied, "{method}");
-            assert_eq!(error.reason(), Some("process_not_granted"), "{method}");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-        assert!(!marker.exists(), "a refused call must start nothing");
-    }
-
     /// The table's `streaming` flag is the dispatch contract: exactly those
-    /// methods are answered by the stream entry, and each of them is authorized
-    /// there before its handler runs.
+    /// methods are answered by the stream entry.
     #[tokio::test]
     async fn the_streaming_flag_matches_the_stream_entry() {
-        let backend = NodeBackend::new(DenyRoots::default(), Arc::new(Shells::detect()));
+        let backend = NodeBackend::new(Arc::new(Shells::detect()));
         for (method, policy) in authorize::POLICIES {
-            let request = authorize::representative(method);
-            authorize::authorize(&request, &backend.deny)
-                .unwrap_or_else(|error| panic!("{method} must be admitted: {error:?}"));
+            let request = request(method, method, serde_json::json!({}), 5_000);
             let streaming = backend
                 .stream(StreamTask {
                     request,
@@ -1306,13 +1115,8 @@ mod tests {
         let path = temp_dir("exec-write").join("a.ts");
         let served = path.to_string_lossy().into_owned();
         let (out, mut answers) = mpsc::channel(8);
-        let mut dispatcher = Dispatcher::new(
-            out,
-            Arc::new(NodeBackend::new(
-                DenyRoots::default(),
-                Arc::new(Shells::detect()),
-            )),
-        );
+        let mut dispatcher =
+            Dispatcher::new(out, Arc::new(NodeBackend::new(Arc::new(Shells::detect()))));
 
         dispatcher.spawn(request(
             "w",
@@ -1367,77 +1171,6 @@ mod tests {
         assert!(dispatcher.cancel("e").is_none(), "both slots are settled");
     }
 
-    /// The approval travels through the real dispatcher: a protected write is
-    /// refused without it, lands with it, and the result echoes it under the
-    /// field name `fs.delete` already uses.
-    #[tokio::test]
-    async fn a_protected_write_needs_the_approval_the_result_echoes() {
-        let dir = temp_dir("exec-approval");
-        let path = dir.join("AGENTS.md");
-        std::fs::write(&path, "rules\n").expect("seed");
-        let served = path.to_string_lossy().into_owned();
-        let (out, mut answers) = mpsc::channel(8);
-        let mut dispatcher = Dispatcher::new(
-            out,
-            Arc::new(NodeBackend::new(
-                DenyRoots::default(),
-                Arc::new(Shells::detect()),
-            )),
-        );
-
-        dispatcher.spawn(request(
-            "denied",
-            METHOD_FS_WRITE,
-            serde_json::json!({ "path": served, "content": "hijacked\n" }),
-            10_000,
-        ));
-        let frame = timeout(Duration::from_secs(5), answers.recv())
-            .await
-            .expect("refusal answer")
-            .expect("frame");
-        let Response::Err { id, error } = response(frame) else {
-            panic!("an unapproved protected write must be refused");
-        };
-        assert_eq!(id, "denied");
-        assert_eq!(error.code.as_str(), "path_denied");
-        assert_eq!(
-            std::fs::read_to_string(&path).expect("read file"),
-            "rules\n"
-        );
-
-        dispatcher.spawn(request(
-            "approved",
-            METHOD_FS_WRITE,
-            serde_json::json!({
-                "path": served,
-                "content": "approved rules\n",
-                "approval": "req-9",
-            }),
-            10_000,
-        ));
-        let frame = timeout(Duration::from_secs(5), answers.recv())
-            .await
-            .expect("approved answer")
-            .expect("frame");
-        let Response::Ok { id, result } = response(frame) else {
-            panic!("an approved protected write must land");
-        };
-        assert_eq!(id, "approved");
-        let written: sigil_protocol::FsWriteResult =
-            serde_json::from_value(result).expect("write result shape");
-        assert_eq!(written.approved_by.as_deref(), Some("req-9"));
-        assert_eq!(
-            std::fs::read_to_string(&path).expect("read file"),
-            "approved rules\n"
-        );
-        assert!(
-            dispatcher.cancel("approved").is_none(),
-            "the slot is settled"
-        );
-    }
-
-    /// Cancelling a real write settles it with the cancel only: the blocking
-    /// work may still finish, but it must not answer as well.
     #[tokio::test]
     async fn a_cancelled_write_is_answered_by_the_cancel_only() {
         struct Delayed {
@@ -1456,7 +1189,7 @@ mod tests {
         let served = path.to_string_lossy().into_owned();
         let (out, mut answers) = mpsc::channel(8);
         let backend: Arc<dyn Backend> = Arc::new(Delayed {
-            inner: NodeBackend::new(DenyRoots::default(), Arc::new(Shells::detect())),
+            inner: NodeBackend::new(Arc::new(Shells::detect())),
             delay: Duration::from_millis(100),
         });
         let mut dispatcher = Dispatcher::new(out, backend);
@@ -1481,13 +1214,8 @@ mod tests {
     #[tokio::test]
     async fn file_work_does_not_serialize_other_requests() {
         let (out, mut answers) = mpsc::channel(8);
-        let mut dispatcher = Dispatcher::new(
-            out,
-            Arc::new(NodeBackend::new(
-                DenyRoots::default(),
-                Arc::new(Shells::detect()),
-            )),
-        );
+        let mut dispatcher =
+            Dispatcher::new(out, Arc::new(NodeBackend::new(Arc::new(Shells::detect()))));
 
         // A scan of a large file and a ping: the ping must not wait for it.
         let content = "0123456789\n".repeat(1_000_000);
@@ -1624,7 +1352,7 @@ mod tests {
     fn a_workspace_outlives_the_link_but_not_the_backend() {
         let dir = temp_dir("exec-workspaces");
         let canonical = std::fs::canonicalize(&dir).expect("canonical temp dir");
-        let backend = NodeBackend::new(DenyRoots::default(), Arc::new(Shells::detect()));
+        let backend = NodeBackend::new(Arc::new(Shells::detect()));
 
         let opened = backend.execute(&request(
             "o1",
@@ -1649,7 +1377,7 @@ mod tests {
         let listed: WorkspaceListResult = serde_json::from_value(result).expect("list shape");
         assert_eq!(listed.workspaces, vec![info]);
 
-        let rebuilt = NodeBackend::new(DenyRoots::default(), Arc::new(Shells::detect()));
+        let rebuilt = NodeBackend::new(Arc::new(Shells::detect()));
         let Terminal::Ok(result) = rebuilt.execute(&request(
             "l2",
             METHOD_WORKSPACE_LIST,
@@ -1724,13 +1452,8 @@ mod tests {
             serde_json::json!({ "servers": config }).to_string(),
         )
         .expect("write lsp config");
-        std::fs::write(
-            dir.join(".weaved.toml"),
-            "version = 1\n[sandbox]\nread = [\".\"]\nwrite = [\".\"]\nshell = \"bash\"\n",
-        )
-        .expect("write workspace policy");
 
-        let backend = NodeBackend::new(DenyRoots::default(), Arc::new(Shells::detect()));
+        let backend = NodeBackend::new(Arc::new(Shells::detect()));
         let info = opened(&backend, &dir);
         assert_eq!(info.lsp[0].server, "rust-analyzer");
         assert_eq!(
@@ -1810,7 +1533,7 @@ mod tests {
                 "fileTypes": [".rs"],
             } }),
         );
-        let backend = NodeBackend::new(DenyRoots::default(), Arc::new(Shells::detect()));
+        let backend = NodeBackend::new(Arc::new(Shells::detect()));
         let info = opened(&backend, &dir);
 
         let mut versions = Vec::new();
@@ -1835,41 +1558,6 @@ mod tests {
             versions.push(receipt.version);
         }
         assert_eq!(versions, vec![1, 2], "versions are monotonic per document");
-
-        // A write call without the LSP capability still lands but starts no
-        // language server: the process gate is not implied by a path grant.
-        let marker = dir.join("lsp-started");
-        let no_lsp = lsp_project(
-            "exec-lsp-no-capability",
-            serde_json::json!({ "rust-analyzer": {
-                "command": "sh",
-                "args": ["-c", format!("touch {}", marker.display())],
-                "fileTypes": [".rs"],
-            } }),
-        );
-        let no_lsp = opened(&backend, &no_lsp);
-        let mut write = request(
-            "w-nocap",
-            METHOD_FS_WRITE,
-            serde_json::json!({
-                "path": "src/a.rs",
-                "content": "fn main() {}\n",
-                "workspace": no_lsp.name,
-            }),
-            5_000,
-        );
-        write.grant_capabilities = None;
-        let Terminal::Ok(result) = backend.execute(&write) else {
-            panic!("the write itself must still succeed");
-        };
-        let written: sigil_protocol::FsWriteResult =
-            serde_json::from_value(result).expect("write shape");
-        assert!(written.lsp.is_empty());
-        std::thread::sleep(Duration::from_millis(150));
-        assert!(
-            !marker.exists(),
-            "a path grant cannot start a language server"
-        );
 
         // A file no configured server handles is written and not queued.
         let Terminal::Ok(result) = backend.execute(&request(
@@ -1947,7 +1635,7 @@ mod tests {
         let file = dir.join("src").join("a.rs");
         std::fs::write(&file, "one\n").expect("write");
 
-        let backend = NodeBackend::new(DenyRoots::default(), Arc::new(Shells::detect()));
+        let backend = NodeBackend::new(Arc::new(Shells::detect()));
         let info = opened(&backend, &dir);
 
         // A precondition that cannot hold, and an edit that matches nothing, are
@@ -2008,7 +1696,7 @@ mod tests {
             .to_string(),
         )
         .expect("write lsp config");
-        let backend = NodeBackend::new(DenyRoots::default(), Arc::new(Shells::detect()));
+        let backend = NodeBackend::new(Arc::new(Shells::detect()));
         let info = opened(&backend, &dir);
 
         let Terminal::Ok(result) = backend.execute(&request(
@@ -2085,7 +1773,7 @@ mod tests {
                 "fileTypes": [".rs"],
             } }),
         );
-        let backend = NodeBackend::new(DenyRoots::default(), Arc::new(Shells::detect()));
+        let backend = NodeBackend::new(Arc::new(Shells::detect()));
         let info = opened(&backend, &dir);
         let write = |id: &str| {
             backend.execute(&request(
@@ -2174,7 +1862,7 @@ mod tests {
             .to_string(),
         )
         .expect("write lsp config");
-        let backend = NodeBackend::new(DenyRoots::default(), Arc::new(Shells::detect()));
+        let backend = NodeBackend::new(Arc::new(Shells::detect()));
         let info = opened(&backend, &dir);
 
         // Any enabled entry whose file types match starts: it is not a built-in table.
@@ -2236,7 +1924,7 @@ mod tests {
     #[tokio::test]
     async fn a_diagnostics_wait_is_bounded_by_the_request_deadline() {
         let dir = silent_lsp_project("exec-lsp-deadline");
-        let backend = NodeBackend::new(DenyRoots::default(), Arc::new(Shells::detect()));
+        let backend = NodeBackend::new(Arc::new(Shells::detect()));
         let info = opened(&backend, &dir);
         let began = std::time::Instant::now();
         let terminal = streamed(
@@ -2271,7 +1959,7 @@ mod tests {
     #[tokio::test]
     async fn a_cancelled_diagnostics_request_is_answered_by_the_cancel_only() {
         let dir = silent_lsp_project("exec-lsp-cancel");
-        let backend = NodeBackend::new(DenyRoots::default(), Arc::new(Shells::detect()));
+        let backend = NodeBackend::new(Arc::new(Shells::detect()));
         let info = opened(&backend, &dir);
         let (out, mut answers) = mpsc::channel(8);
         let mut dispatcher = Dispatcher::new(out, Arc::new(backend));
@@ -2325,7 +2013,7 @@ mod tests {
         )
         .expect("write mcp config");
 
-        let backend = NodeBackend::new(DenyRoots::default(), Arc::new(Shells::detect()));
+        let backend = NodeBackend::new(Arc::new(Shells::detect()));
         let info = opened(&backend, &dir);
         assert_eq!(info.mcp[0].server, "filesystem");
         assert_eq!(
@@ -2429,7 +2117,7 @@ mod tests {
         )
         .expect("write mcp config");
 
-        let backend = NodeBackend::new(DenyRoots::default(), Arc::new(Shells::detect()));
+        let backend = NodeBackend::new(Arc::new(Shells::detect()));
         let info = opened(&backend, &dir);
         let Terminal::Ok(value) = streamed(
             &backend,

@@ -12,12 +12,12 @@
  * one taxonomy whichever world the file lives in.
  *
  * Only the codes with an unambiguous native counterpart are retagged. Everything
- * else (`path_denied`, `timeout`, `node_offline`, `bad_frame`, `upstream_error`,
- * …) stays the wire code it is: those are conditions the native provider has no
- * equivalent for, and inventing one would hide what actually happened. The
- * mapped errors keep the node's own text as `cause`, and the two guarded
- * failures carry the same remedy sentence the native `write`/`edit` tools append
- * — the model sees the same instruction whether the file was local or remote.
+ * else (`timeout`, `node_offline`, `bad_frame`, `upstream_error`, …) stays the
+ * wire code it is: those are conditions the native provider has no equivalent
+ * for, and inventing one would hide what actually happened. The mapped errors
+ * keep the node's own text as `cause`, and the two guarded failures carry the
+ * same remedy sentence the native `write`/`edit` tools append — the model sees
+ * the same instruction whether the file was local or remote.
  *
  * The two precondition reasons are the generated protocol's own constants. The
  * third, `not_found`, is weaved's path-level reason rather than a protocol

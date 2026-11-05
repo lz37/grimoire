@@ -4,8 +4,7 @@
  * Reclamation is the node's own decision — `[mcp] idle_ms` — so nothing here asks
  * for it, retries it, or starts the server again. What this module owns is the
  * other half of the contract: turning one notice into one clearly labelled
- * user-source message, and delivering it to exactly the agents that could have
- * used that server, which are the ones whose grant covers the node.
+ * user-source message, and delivering it to the live agents.
  *
  * Two rules shape the delivery:
  *
@@ -14,15 +13,14 @@
  *   this plugin inventing work;
  * - **one reclaim is one message.** The node emits one notice per reclaimed
  *   server, so the frame itself is the once-only mark: a notice that names a kind
- *   this build does not know reaches nobody, and a known one reaches each covered
- *   agent exactly once.
+ *   this build does not know reaches nobody, and a known one reaches every agent
+ *   exactly once.
  *
  * The payload is `unknown` on the wire because a notice's shape belongs to its
  * kind, so the fields are read here, one by one, and a malformed payload is
  * dropped rather than rendered into a sentence that would misdescribe it.
  */
 import { NOTIFY_MCP_IDLE_STOPPED, type NodeNotice } from 'sigil'
-import { type GrantSubject, grantForAgent, type GrantTable } from '#src/grant'
 
 /** Label every injected idle-stop notice starts with. */
 export const MCP_IDLE_STOPPED_LABEL = '[mcp idle stopped]'
@@ -81,8 +79,8 @@ export function mcpIdleStoppedText(node: string, stop: McpIdleStop): string {
 }
 
 /** The narrow Agent face a notice is delivered through. */
-export interface NoticeAgent extends GrantSubject {
-  /** The Agent's own id, as grants and the installer key it. */
+export interface NoticeAgent {
+  /** The Agent's own id, as the installer keys it. */
   readonly id: string
 }
 
@@ -90,8 +88,6 @@ export interface NoticeAgent extends GrantSubject {
 export interface McpIdleDelivery {
   /** Every live Agent, as the plugin sees them right now. */
   readonly agents: readonly NoticeAgent[]
-  /** Deployment grant table. */
-  readonly grants: GrantTable | undefined
   /** Registry name of the node that sent the notice. */
   readonly node: string
   /** The reclaim the notice described. */
@@ -99,19 +95,15 @@ export interface McpIdleDelivery {
   /**
    * Deliver one labelled user-source message to one agent.
    *
-   * This is the same injector the approval surface uses: the caller owns message
-   * construction and the "agent already gone" case, and answers whether it
-   * reached anybody.
+   * The caller owns message construction and the "agent already gone" case, and
+   * answers whether it reached anybody.
    */
   readonly inject: (agentId: string, text: string) => boolean
 }
 
 /**
- * Deliver one idle-stop to every agent whose grant covers the node.
+ * Deliver one idle-stop to every live agent.
  *
- * The grant is resolved per agent, so a subagent inherits its parent's node only
- * when that is what the table says; an agent with no grant, or one that does not
- * name this node, is not told about a server it could not have used anyway.
  * @param delivery - the audience, the notice, and the injector.
  * @returns the ids of the agents the message reached.
  */
@@ -119,12 +111,6 @@ export function deliverMcpIdleStopped(delivery: McpIdleDelivery): string[] {
   const text = mcpIdleStoppedText(delivery.node, delivery.stop)
   const delivered: string[] = []
   for (const agent of delivery.agents) {
-    // `grantForAgent` is the non-throwing read: an agent with no grant, or one
-    // that does not name this node, is not told about a server it could not use.
-    const covered =
-      grantForAgent(agent, delivery.grants)?.nodes.some((entry) => entry.name === delivery.node) ??
-      false
-    if (!covered) continue
     if (!delivery.inject(agent.id, text)) continue
     delivered.push(agent.id)
   }

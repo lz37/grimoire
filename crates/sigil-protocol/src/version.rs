@@ -2,10 +2,8 @@
 
 /// Wire protocol version carried by `hello`/`welcome` and signed during auth.
 ///
-/// Version `1` adds `request.grant_roots` confinement. Path-bearing methods
-/// treat an omitted list as an empty grant, so no request can fall back to the
-/// node's broader policy. A node that still speaks `0` is refused at the
-/// handshake rather than allowed to ignore a grant the caller declared.
+/// Version `1` is the current contract. A node that speaks any other version is
+/// refused at the handshake rather than served a frame shape it cannot honour.
 pub const PROTOCOL_VERSION: &str = "1";
 
 /// Exact WebSocket path served by the dsh plugin.

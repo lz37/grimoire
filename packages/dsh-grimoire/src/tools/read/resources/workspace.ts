@@ -21,10 +21,9 @@ import {
   parseWorkspaceListPath,
   type WorkspaceInfo,
 } from 'sigil'
-import { authorizeCall } from '#src/authorize'
 import { fail } from '#src/errors'
 import { jsonWorkspace, workspaceList } from '#src/resources/workspace-format'
-import type { RemoteNode } from '#src/tools/remote'
+import { resolveRemoteNode, type RemoteNode } from '#src/tools/remote'
 import { canonicalJsonText, narrowText, windowText } from '#src/tools/read/window'
 import type {
   ReadContext,
@@ -108,9 +107,9 @@ async function readWorkspaceList(
   node: string,
   context: ReadContext,
 ): Promise<readonly WorkspaceInfo[]> {
-  // A workspace list names a node and no path, so membership is the whole local
-  // decision: nothing travels with the frame except the agent label.
-  const remote = authorizeCall(context.deps, context.exec, node, { paths: false }).node
+  // A workspace list names a node and no path: nothing travels with the frame
+  // except the agent label.
+  const remote = resolveRemoteNode(context.deps, node)
   return workspaceList(await requestWorkspaceList(remote, context), node)
 }
 

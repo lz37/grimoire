@@ -1,24 +1,29 @@
 //! On-disk config: the operator's declaration of one node — its name, plugin
-//! URL, and the optional policy the node applies to itself.
+//! URL, and the shells and environment it can offer.
 //!
 //! ```toml
 //! name = "win-box"
 //! sigil = "wss://dsh.example.com/sigil"
 //!
 //! description = "Windows build box"              # optional, at most 4096 bytes
-//! deny_roots = ["/srv/private"]                  # optional, refused as an entry point
+//! global_shell = true                            # shell outside a workspace
 //!
-//! [protect]                                      # optional; enforcement is on
-//! enforce = false                                # the dangerous switch
+//! [environment]                                  # optional; direnv is off by default
+//! direnv = true
 //!
 //! [shells]                                       # optional, platform defaults
 //! bash = "/bin/bash"
 //! pwsh = "/opt/microsoft/powershell/7/pwsh"
+//!
+//! [mcp]                                          # optional; idle reclamation off
+//! idle_ms = 900000
 //! ```
 //!
 //! No section is required: a config written before they existed loads with no
 //! description and the platform defaults (`/bin/bash` on Unix, `pwsh.exe` on
-//! Windows).
+//! Windows). The node wraps no child process and refuses no ordinary write, so
+//! a config that still asks for either is a parse error rather than a silently
+//! ignored declaration.
 //!
 //! Nothing here is written by weaved. The node's identity — `node_id` and the
 //! key pair — lives in `<state-dir>/identity.toml` (0600) instead, so this file
@@ -34,9 +39,8 @@ use sigil_protocol::{
     MAX_DESCRIPTION_BYTES, NodeNameError, PrivateKey, PublicKey, ShellKind, validate_node_name,
 };
 
-use crate::sandbox::{EnvironmentConfig, Isolation, SandboxConfig};
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     /// Identity fields: read as a compatibility input and never required.
     ///
@@ -57,11 +61,12 @@ pub struct Config {
     /// argument and never participates in routing or authorization.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub machine: String,
-    /// Where this node already runs. This is a report, not a permission check.
-    #[serde(default)]
-    pub isolation: Isolation,
-    #[serde(default)]
-    pub sandbox: SandboxConfig,
+    /// Whether `shell.*` may run with a workdir outside every open workspace.
+    /// `false` refuses such a call with `shell_unavailable`; the node default is
+    /// off, so a config written before the field existed keeps the strict rule.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub global_shell: bool,
+    /// `[environment]`: whether this node may run direnv for a workspace.
     #[serde(default)]
     pub environment: EnvironmentConfig,
     pub sigil: String,
@@ -71,10 +76,6 @@ pub struct Config {
     /// The legacy half of the key pair; see [`Config::legacy_identity`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub private_key: Option<PrivateKey>,
-    /// Absolute target paths `fs.stat`/`fs.read` must refuse. Empty by default;
-    /// matched against the canonical path, so a symlink cannot slip past.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub deny_roots: Vec<String>,
     /// Explicit shell binaries. Omitted entirely means the platform defaults
     /// (`/bin/bash` on Unix, `pwsh.exe` on Windows), which is why a config
     /// written before shells existed keeps working unchanged.
@@ -84,12 +85,50 @@ pub struct Config {
     /// it. Omitted means `idle_ms = 0`, which never reclaims anything.
     #[serde(default, skip_serializing_if = "McpConfig::is_empty")]
     pub mcp: McpConfig,
-    /// `[protect]`: whether this node enforces the built-in protection list.
-    /// Omitted means it does. Only this file can say otherwise; a workspace
-    /// carries no such switch.
-    #[serde(default, skip_serializing_if = "ProtectConfig::is_empty")]
-    pub protect: ProtectConfig,
 }
+
+/// Node-level environment activation.
+///
+/// ```toml
+/// [environment]
+/// direnv = true
+/// direnv_bin = "/usr/bin/direnv"    # optional; PATH is searched otherwise
+/// direnv_timeout_ms = 30000
+/// ```
+///
+/// direnv is the only project-environment mechanism the node offers: it runs
+/// once per workspace open (or reload) and its export is the environment every
+/// child of that workspace starts with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnvironmentConfig {
+    /// Whether this node may run direnv for workspaces. Default false.
+    #[serde(default)]
+    pub direnv: bool,
+    /// Explicit direnv executable; absent searches `PATH`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direnv_bin: Option<String>,
+    /// Upper bound for one `direnv export json`, in milliseconds.
+    #[serde(default = "default_environment_timeout")]
+    pub direnv_timeout_ms: u64,
+}
+
+impl Default for EnvironmentConfig {
+    fn default() -> Self {
+        Self {
+            direnv: false,
+            direnv_bin: None,
+            direnv_timeout_ms: default_environment_timeout(),
+        }
+    }
+}
+
+fn default_environment_timeout() -> u64 {
+    30_000
+}
+
+/// The longest direnv budget a node may declare or an open may request.
+pub const MAX_ENVIRONMENT_TIMEOUT_MS: u64 = 300_000;
 
 /// Lifecycle policy for the MCP servers workspaces start.
 ///
@@ -122,53 +161,6 @@ impl McpConfig {
 
 fn is_disabled(idle_ms: &u64) -> bool {
     *idle_ms == 0
-}
-
-/// Whether this node enforces the built-in protection list.
-///
-/// ```toml
-/// [protect]
-/// enforce = false    # the dangerous switch; omitting the table enforces
-/// ```
-///
-/// The list itself is compiled in and cannot be extended or trimmed from a
-/// workspace: `.weaved.toml` has no such table, so a workspace file can never
-/// reach this switch. Turning enforcement off is a node-level decision that
-/// covers every place the list is applied — the `fs.*` refusal, the read-only
-/// overlay and empty mounts a sandboxed child sees, and the state-directory
-/// protection — because half an enforcement is not a policy anyone can reason
-/// about. With the switch off a protected write is an ordinary write: no
-/// refusal, hence no request and no `reason`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProtectConfig {
-    /// `true` (the default) refuses protected writes; `false` is the switch that
-    /// turns the whole list off for this node.
-    #[serde(default = "enforced_by_default", skip_serializing_if = "is_enforced")]
-    pub enforce: bool,
-}
-
-impl Default for ProtectConfig {
-    fn default() -> Self {
-        Self { enforce: true }
-    }
-}
-
-impl ProtectConfig {
-    /// True when nothing is configured, so the table can be left out of the file.
-    pub fn is_empty(&self) -> bool {
-        self.enforce
-    }
-}
-
-/// An absent `enforce` means the list is on: a file that never heard of this
-/// switch must not read as "protection disabled".
-const fn enforced_by_default() -> bool {
-    true
-}
-
-fn is_enforced(value: &bool) -> bool {
-    *value
 }
 
 /// The identity fields a config may still carry from before the state-directory
@@ -245,20 +237,12 @@ pub enum ConfigError {
     Encode(#[from] toml::ser::Error),
     #[error("node_id {0:?} is not a UUID")]
     BadNodeId(String),
-    #[error("invalid deny root {0:?}: expected an absolute target path")]
-    BadDenyRoot(String),
     #[error("invalid {shell} shell path {path:?}: expected an absolute path")]
     BadShell { shell: String, path: String },
     #[error("invalid description: {0}")]
     BadDescription(String),
     #[error("invalid machine name: {0}")]
     BadMachine(String),
-    #[error("invalid sandbox path for {field}: {path:?}")]
-    BadSandboxPath { field: String, path: String },
-    #[error("invalid sandbox workspace root {0:?}: expected an absolute target path")]
-    BadWorkspaceRoot(String),
-    #[error("invalid sandbox shell policy: {0}")]
-    BadSandboxShell(String),
     #[error("invalid direnv executable {0:?}: expected an absolute path")]
     BadDirenvBin(String),
     #[error("invalid direnv timeout {0}: expected 1..=300000 milliseconds")]
@@ -299,16 +283,8 @@ impl Config {
                 "must not contain a NUL byte".to_string(),
             ));
         }
-        validate_sandbox(&self.sandbox)?;
         validate_environment(&self.environment)?;
         validate_mcp(&self.mcp)?;
-        // A relative deny root would be resolved against the process working
-        // directory and silently protect nothing, so it is a config error.
-        for root in &self.deny_roots {
-            if root.is_empty() || !Path::new(root).is_absolute() {
-                return Err(ConfigError::BadDenyRoot(root.clone()));
-            }
-        }
         // A relative shell path would be resolved against the daemon's working
         // directory, which is not something the operator can reason about.
         for (shell, path) in self.shells.paths() {
@@ -361,46 +337,9 @@ fn validate_environment(environment: &EnvironmentConfig) -> Result<(), ConfigErr
         return Err(ConfigError::BadDirenvBin(bin.clone()));
     }
     if environment.direnv_timeout_ms == 0
-        || environment.direnv_timeout_ms > crate::sandbox::MAX_ENVIRONMENT_TIMEOUT_MS
+        || environment.direnv_timeout_ms > MAX_ENVIRONMENT_TIMEOUT_MS
     {
         return Err(ConfigError::BadDirenvTimeout(environment.direnv_timeout_ms));
-    }
-    Ok(())
-}
-
-/// Sandbox paths are absolute target paths. They are not expanded here: node
-/// config is written by the operator for this machine, while workspace files
-/// may use `$HOME` and are expanded at open time.
-fn validate_sandbox(sandbox: &SandboxConfig) -> Result<(), ConfigError> {
-    let check = |field: &str, raw: &str| -> Result<(), ConfigError> {
-        if raw.is_empty() || raw.contains('\0') || !Path::new(raw).is_absolute() {
-            return Err(ConfigError::BadSandboxPath {
-                field: field.to_string(),
-                path: raw.to_string(),
-            });
-        }
-        Ok(())
-    };
-    for path in &sandbox.read {
-        check("sandbox.read", path)?;
-    }
-    for path in &sandbox.write {
-        check("sandbox.write", path)?;
-    }
-    for (root, ceiling) in &sandbox.workspaces {
-        if root.is_empty() || root.contains('\0') || !Path::new(root).is_absolute() {
-            return Err(ConfigError::BadWorkspaceRoot(root.clone()));
-        }
-        for path in ceiling.read.iter().flatten() {
-            check("sandbox.workspaces.read", path)?;
-        }
-        for path in ceiling.write.iter().flatten() {
-            check("sandbox.workspaces.write", path)?;
-        }
-        if let Some(spec) = &ceiling.shell {
-            spec.families(ShellKind::Bash, None)
-                .map_err(ConfigError::BadSandboxShell)?;
-        }
     }
     Ok(())
 }
@@ -420,6 +359,11 @@ fn validate_description(description: &str) -> Result<(), ConfigError> {
         )));
     }
     Ok(())
+}
+
+/// Whether a boolean is its default, so the field can be left out of the file.
+const fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn display(path: &Path) -> String {
@@ -445,8 +389,7 @@ mod tests {
             name: "win-box".to_string(),
             description: "Windows build box".to_string(),
             machine: "desk-1".to_string(),
-            isolation: Isolation::None,
-            sandbox: SandboxConfig::default(),
+            global_shell: false,
             environment: EnvironmentConfig::default(),
             sigil: "wss://dsh.example.com/sigil".to_string(),
             public_key: Some(
@@ -461,10 +404,8 @@ mod tests {
                 )
                 .expect("valid private key"),
             ),
-            deny_roots: Vec::new(),
             shells: ShellConfig::default(),
             mcp: McpConfig::default(),
-            protect: ProtectConfig::default(),
         }
     }
 
@@ -528,18 +469,45 @@ mod tests {
         );
     }
 
+    /// `global_shell` is a plain node default: absent means "workspaces only",
+    /// and a config that spells it out round-trips.
     #[test]
-    fn deny_roots_round_trip_and_are_omitted_when_empty() {
+    fn global_shell_defaults_to_off_and_round_trips_when_set() {
         let mut config = sample();
         assert!(
-            !config.to_toml().expect("encodes").contains("deny_roots"),
-            "an empty deny list must not appear in the file"
+            !config.global_shell,
+            "a shell outside every workspace is off unless the operator asks"
         );
+        assert!(
+            !config.to_toml().expect("encodes").contains("global_shell"),
+            "the default must not appear in the file"
+        );
+        let loaded: Config = toml::from_str("name = \"win-box\"\nsigil = \"wss://x/sigil\"\n")
+            .expect("an older config loads");
+        assert!(!loaded.global_shell);
 
-        config.deny_roots = vec!["/srv/private".to_string()];
+        config.global_shell = true;
         let text = config.to_toml().expect("encodes");
-        assert!(text.contains("deny_roots"));
+        assert!(text.contains("global_shell = true"), "{text}");
         assert_eq!(toml::from_str::<Config>(&text).expect("decodes"), config);
+    }
+
+    /// The parser refuses anything this build does not declare, in either shape a
+    /// declaration can take: a scalar key and a table. That is what makes a
+    /// contract the node no longer honours an error the operator sees, instead of
+    /// a silently ignored line.
+    #[test]
+    fn undeclared_keys_and_tables_are_refused() {
+        let header = "name = \"win-box\"\nsigil = \"wss://dsh.example.com/sigil\"\n";
+        for section in ["undeclared = true\n", "[undeclared]\nvalue = 1\n"] {
+            let path = write_sample(&format!("{header}{section}"));
+            let error = Config::load(&path).expect_err("must not load");
+            assert!(
+                matches!(error, ConfigError::Parse { .. }),
+                "{section}: {error}"
+            );
+        }
+        Config::load(&write_sample(header)).expect("the declared shape still loads");
     }
 
     #[test]
@@ -558,6 +526,30 @@ mod tests {
         let text = config.to_toml().expect("encodes");
         assert!(text.contains("[shells]"));
         assert_eq!(toml::from_str::<Config>(&text).expect("decodes"), config);
+    }
+
+    /// Every shipped node sample must load with this build's schema. The
+    /// placeholders keep them out of `validate` (a name of `{{ node_name }}` is
+    /// not a legal node name), so this checks exactly what an operator hits when
+    /// they save a sample unchanged: the file is TOML this config understands.
+    #[test]
+    fn every_node_sample_parses_with_this_schema() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/weaved");
+        let mut checked = 0;
+        for entry in std::fs::read_dir(&dir).expect("samples directory") {
+            let path = entry.expect("entry").path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("toml") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("read sample");
+            toml::from_str::<Config>(&text)
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            checked += 1;
+        }
+        assert!(
+            checked >= 6,
+            "the samples directory must be covered: {checked}"
+        );
     }
 
     #[test]
@@ -616,62 +608,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_protection_switch_defaults_on_and_is_omitted_when_on() {
-        let mut config = sample();
-        assert!(
-            config.protect.enforce,
-            "protection is on unless a node says otherwise"
-        );
-        assert!(
-            !config.to_toml().expect("encodes").contains("[protect]"),
-            "the default must not appear in the file"
-        );
-
-        // A config written before the switch existed, and one that spells the
-        // default out, both keep the list on.
-        for text in [
-            "name = \"win-box\"\nsigil = \"wss://dsh.example.com/sigil\"\n",
-            "name = \"win-box\"\nsigil = \"wss://dsh.example.com/sigil\"\n[protect]\nenforce = true\n",
-        ] {
-            let loaded = toml::from_str::<Config>(text).expect("decodes");
-            assert!(loaded.protect.enforce);
-            assert_eq!(loaded.protect, ProtectConfig::default());
-            assert!(loaded.protect.is_empty());
-        }
-
-        config.protect = ProtectConfig { enforce: false };
-        assert!(!config.protect.is_empty());
-        let text = config.to_toml().expect("encodes");
-        assert!(text.contains("[protect]"), "{text}");
-        assert!(text.contains("enforce = false"), "{text}");
-        assert_eq!(toml::from_str::<Config>(&text).expect("decodes"), config);
-    }
-
-    #[test]
-    fn a_malformed_protection_switch_is_a_config_error() {
-        let header = "name = \"win-box\"\nsigil = \"wss://dsh.example.com/sigil\"\n";
-        for section in [
-            "[protect]\nenforce = \"no\"\n",
-            "[protect]\nenforce = 1\n",
-            // The switch is a boolean, never a list of extra protected paths.
-            "[protect]\nadd = [\"/srv\"]\n",
-        ] {
-            let path = write_sample(&format!("{header}{section}"));
-            let error = Config::load(&path).expect_err("must not load");
-            assert!(matches!(error, ConfigError::Parse { .. }), "{error}");
-        }
-
-        // The failure has to describe the value, not just "invalid config": the
-        // switch is a boolean and the message says so.
-        let path = write_sample(&format!("{header}[protect]\nenforce = \"no\"\n"));
-        let ConfigError::Parse { reason, .. } = Config::load(&path).expect_err("must not load")
-        else {
-            panic!("a malformed value is a parse error");
-        };
-        assert!(reason.contains("expected a boolean"), "{reason}");
-    }
-
     /// The shape a config written before shells existed has: no table at all.
     #[test]
     fn a_config_without_a_shell_table_loads_with_the_platform_defaults() {
@@ -687,27 +623,10 @@ mod tests {
         std::fs::write(&path, text).expect("writes");
         let config = Config::load(&path).expect("an older config still loads");
         assert!(config.shells.is_empty());
-        assert!(config.deny_roots.is_empty());
         assert!(
             config.description.is_empty(),
             "a config without a description loads with none"
         );
-    }
-
-    #[test]
-    fn a_relative_deny_root_is_a_config_error() {
-        let mut config = sample();
-        config.deny_roots = vec!["private".to_string()];
-        assert!(matches!(
-            config.validate(),
-            Err(ConfigError::BadDenyRoot(root)) if root == "private"
-        ));
-
-        config.deny_roots = vec![String::new()];
-        assert!(matches!(
-            config.validate(),
-            Err(ConfigError::BadDenyRoot(_))
-        ));
     }
 
     /// The current shape: the operator's declaration alone. The node's identity

@@ -4,14 +4,13 @@
 //!
 //! * **One root, resolved first.** `path` names the root the walk starts at. A
 //!   `workspace` makes it relative to that registered root; either way it is
-//!   syntax-checked, canonicalized and checked against `deny_roots` before
-//!   anything is opened, exactly like `fs.*`. `glob` needs a directory, `grep`
-//!   accepts one file or one directory.
+//!   syntax-checked and canonicalized before anything is opened, exactly like
+//!   `fs.*`. `glob` needs a directory, `grep` accepts one file or one directory.
 //! * **Nothing outside the tree.** The glob is matched against the root-relative
 //!   path, never against the absolute one: a pattern that is absolute, carries a
-//!   NUL byte or any `..` segment is a broken request, symlinks are never
-//!   followed, and every subtree under a deny root is pruned. A match therefore
-//!   cannot name something a `fs.read` of the same root would refuse.
+//!   NUL byte or any `..` segment is a broken request, and symlinks are never
+//!   followed, so a match cannot name something a `fs.read` of the same root
+//!   would not reach either.
 //! * **The tree decides what exists.** Hidden entries and entries an ignore file
 //!   excludes are skipped by default, and a file whose bytes are not UTF-8 text or
 //!   that carries a NUL byte is skipped as binary rather than reported line by
@@ -52,7 +51,6 @@ use crate::exec::{
     routed_path,
 };
 use crate::fs::path;
-use crate::fs::{self, DenyRoots};
 use crate::workspace::Registry;
 
 /// Longest single line `search.grep` keeps in memory.
@@ -70,11 +68,7 @@ const READ_CHUNK: usize = 64 * 1024;
 /// The request streams nothing: a search answers in one terminal frame, but it
 /// lives on the streaming side because it needs the stop latch and the relative
 /// deadline, and a tree walk cannot be interrupted from the outside otherwise.
-pub fn glob(
-    task: StreamTask,
-    deny: Arc<DenyRoots>,
-    workspaces: Arc<Registry>,
-) -> BoxFuture<'static, Terminal> {
+pub fn glob(task: StreamTask, workspaces: Arc<Registry>) -> BoxFuture<'static, Terminal> {
     Box::pin(async move {
         let StreamTask {
             request,
@@ -92,7 +86,7 @@ pub fn glob(
                 let explicit = params.workspace.clone();
                 let mut params = params;
                 params.path = routed_path(&workspaces, &explicit, &params.path)?;
-                let plan = plan_glob(&params, &explicit, &workspaces, &deny)?;
+                let plan = plan_glob(&params, &explicit, &workspaces)?;
                 walk_glob(&plan, &stop)
             },
         )
@@ -101,11 +95,7 @@ pub fn glob(
 }
 
 /// `search.grep` as the dispatcher's streaming half.
-pub fn grep(
-    task: StreamTask,
-    deny: Arc<DenyRoots>,
-    workspaces: Arc<Registry>,
-) -> BoxFuture<'static, Terminal> {
+pub fn grep(task: StreamTask, workspaces: Arc<Registry>) -> BoxFuture<'static, Terminal> {
     Box::pin(async move {
         let StreamTask {
             request,
@@ -123,7 +113,7 @@ pub fn grep(
                 let explicit = params.workspace.clone();
                 let mut params = params;
                 params.path = routed_path(&workspaces, &explicit, &params.path)?;
-                let plan = plan_grep(&params, &explicit, &workspaces, &deny)?;
+                let plan = plan_grep(&params, &explicit, &workspaces)?;
                 walk_grep(&plan, &stop)
             },
         )
@@ -182,8 +172,6 @@ struct GlobPlan {
     root: PathBuf,
     pattern: Pattern,
     limit: usize,
-    /// Resolved deny roots, so every entry is compared without canonicalizing.
-    denied: Vec<PathBuf>,
     /// Workspace the node associated with `root`, when any.
     workspace: Option<String>,
 }
@@ -197,7 +185,6 @@ struct GrepPlan {
     regex: Regex,
     include: Option<Pattern>,
     limit: usize,
-    denied: Vec<PathBuf>,
     workspace: Option<String>,
 }
 
@@ -205,12 +192,11 @@ fn plan_glob(
     params: &SearchGlobParams,
     explicit: &Option<String>,
     workspaces: &Registry,
-    deny: &DenyRoots,
 ) -> Result<GlobPlan, ProtocolError> {
     let method = "search.glob";
     let limit = limit_of(params.max_results, method)?;
     let pattern = Pattern::compile(&params.pattern, method, "pattern", false)?;
-    let root = resolve_root(&params.path, deny)?;
+    let root = resolve_root(&params.path)?;
     if !root.is_dir() {
         return Err(path::invalid(
             format!("not a directory on this node: {}", params.path),
@@ -225,7 +211,6 @@ fn plan_glob(
     Ok(GlobPlan {
         pattern,
         limit,
-        denied: deny.resolved(),
         workspace: associated(explicit.clone(), workspaces, &display),
         root,
     })
@@ -235,7 +220,6 @@ fn plan_grep(
     params: &SearchGrepParams,
     explicit: &Option<String>,
     workspaces: &Registry,
-    deny: &DenyRoots,
 ) -> Result<GrepPlan, ProtocolError> {
     let method = "search.grep";
     let limit = limit_of(params.max_results, method)?;
@@ -245,7 +229,7 @@ fn plan_grep(
         .as_deref()
         .map(|raw| Pattern::compile(raw, method, "include", true))
         .transpose()?;
-    let root = resolve_root(&params.path, deny)?;
+    let root = resolve_root(&params.path)?;
     let metadata =
         std::fs::metadata(&root).map_err(|error| path::from_io(&params.path, "stat", &error))?;
     let single = if metadata.is_dir() {
@@ -269,7 +253,6 @@ fn plan_grep(
         regex,
         include,
         limit,
-        denied: deny.resolved(),
         workspace: associated(explicit.clone(), workspaces, &display),
         root,
     })
@@ -287,13 +270,10 @@ fn limit_of(max_results: u64, method: &str) -> Result<usize, ProtocolError> {
     Ok(max_results as usize)
 }
 
-/// The canonical directory or file `raw` names, after policy.
-fn resolve_root(raw: &str, deny: &DenyRoots) -> Result<PathBuf, ProtocolError> {
+/// The canonical directory or file `raw` names.
+fn resolve_root(raw: &str) -> Result<PathBuf, ProtocolError> {
     path::validate(raw)?;
-    let canonical =
-        std::fs::canonicalize(raw).map_err(|error| path::from_io(raw, "resolve", &error))?;
-    fs::ensure_allowed(&canonical, deny)?;
-    Ok(canonical)
+    std::fs::canonicalize(raw).map_err(|error| path::from_io(raw, "resolve", &error))
 }
 
 /// One validated root-relative glob.
@@ -405,7 +385,7 @@ fn compile_regex(raw: &str, ignore_case: bool, method: &str) -> Result<Regex, Pr
 fn walk_glob(plan: &GlobPlan, stop: &StopSignal) -> Result<SearchGlobResult, ProtocolError> {
     let mut matches: Vec<SearchPathMatch> = Vec::new();
     let mut truncated = false;
-    for entry in walker(&plan.root, &plan.denied).build() {
+    for entry in walker(&plan.root).build() {
         if stop.is_stopped() {
             break;
         }
@@ -458,7 +438,7 @@ fn walk_grep(plan: &GrepPlan, stop: &StopSignal) -> Result<SearchGrepResult, Pro
             truncated = capped;
         }
     } else {
-        for entry in walker(&plan.root, &plan.denied).build() {
+        for entry in walker(&plan.root).build() {
             if stop.is_stopped() {
                 break;
             }
@@ -503,8 +483,8 @@ fn include_allows(plan: &GrepPlan, relative: &str, basename: &str) -> bool {
 }
 
 /// The walk every search shares: hidden and ignored entries skipped, symlinks not
-/// followed, deny roots pruned, directory entries visited in path order.
-fn walker(root: &Path, denied: &[PathBuf]) -> WalkBuilder {
+/// followed, directory entries visited in path order.
+fn walker(root: &Path) -> WalkBuilder {
     let mut builder = WalkBuilder::new(root);
     builder
         .standard_filters(true)
@@ -519,10 +499,6 @@ fn walker(root: &Path, denied: &[PathBuf]) -> WalkBuilder {
         .require_git(false)
         .follow_links(false)
         .sort_by_file_path(|left, right| left.cmp(right));
-    let denied = denied.to_vec();
-    builder.filter_entry(move |entry: &DirEntry| {
-        !denied.iter().any(|root| path::contains(root, entry.path()))
-    });
     builder
 }
 
@@ -671,8 +647,8 @@ mod tests {
     }
 
     /// One tree that carries every case a search has to tell apart: two depths of
-    /// the same extension, a hidden directory, an ignore-file exclusion, a deny
-    /// root, a binary file, a CRLF file and a non-Rust file.
+    /// the same extension, a hidden directory, an ignore-file exclusion, a binary
+    /// file, a CRLF file and a non-Rust file.
     fn tree(label: &str) -> PathBuf {
         let root = std::fs::canonicalize(temp_dir(label)).expect("canonical root");
         write(root.join("a.rs"), "fn a() {}\n");
@@ -685,12 +661,7 @@ mod tests {
         write(root.join("binary.dat"), b"\x00\x00fn b\n");
         write(root.join("latin1.dat"), b"fn \xff\n");
         write(root.join("crlf.txt"), "one\r\ntwo\r\n");
-        write(root.join("secret/x.rs"), "fn x() {}\n");
         root
-    }
-
-    fn deny(root: &Path, relative: &str) -> DenyRoots {
-        DenyRoots::new([path::display(&root.join(relative))])
     }
 
     fn glob_params(root: &Path, pattern: &str, limit: u64) -> SearchGlobParams {
@@ -713,21 +684,15 @@ mod tests {
         }
     }
 
-    fn run_glob(
-        params: &SearchGlobParams,
-        deny: &DenyRoots,
-    ) -> Result<SearchGlobResult, ProtocolError> {
+    fn run_glob(params: &SearchGlobParams) -> Result<SearchGlobResult, ProtocolError> {
         let registry = Registry::new();
-        let plan = plan_glob(params, &None, &registry, deny)?;
+        let plan = plan_glob(params, &None, &registry)?;
         walk_glob(&plan, &StopSignal::new())
     }
 
-    fn run_grep(
-        params: &SearchGrepParams,
-        deny: &DenyRoots,
-    ) -> Result<SearchGrepResult, ProtocolError> {
+    fn run_grep(params: &SearchGrepParams) -> Result<SearchGrepResult, ProtocolError> {
         let registry = Registry::new();
-        let plan = plan_grep(params, &None, &registry, deny)?;
+        let plan = plan_grep(params, &None, &registry)?;
         walk_grep(&plan, &StopSignal::new())
     }
 
@@ -775,8 +740,7 @@ mod tests {
     #[test]
     fn a_pattern_without_a_slash_matches_the_basename_at_any_depth() {
         let root = tree("search-glob-basename");
-        let denied = deny(&root, "secret");
-        let result = run_glob(&glob_params(&root, "*.rs", 100), &denied).expect("a walk");
+        let result = run_glob(&glob_params(&root, "*.rs", 100)).expect("a walk");
         assert_eq!(
             glob_paths(&root, &result),
             vec!["a.rs", "src/c.rs", "src/deep/d.rs"],
@@ -793,14 +757,13 @@ mod tests {
     #[test]
     fn a_pattern_with_a_slash_matches_the_root_relative_path() {
         let root = tree("search-glob-relative");
-        let denied = deny(&root, "secret");
-        let one_level = run_glob(&glob_params(&root, "src/*.rs", 100), &denied).expect("a walk");
+        let one_level = run_glob(&glob_params(&root, "src/*.rs", 100)).expect("a walk");
         assert_eq!(glob_paths(&root, &one_level), vec!["src/c.rs"]);
-        let deep = run_glob(&glob_params(&root, "src/**/*.rs", 100), &denied).expect("a walk");
+        let deep = run_glob(&glob_params(&root, "src/**/*.rs", 100)).expect("a walk");
         assert_eq!(glob_paths(&root, &deep), vec!["src/c.rs", "src/deep/d.rs"]);
         // A basename pattern is never applied to the absolute path, so it cannot
         // accidentally match a directory prefix.
-        let directory = run_glob(&glob_params(&root, "src", 100), &denied).expect("a walk");
+        let directory = run_glob(&glob_params(&root, "src", 100)).expect("a walk");
         assert_eq!(glob_paths(&root, &directory), vec!["src"]);
         assert_eq!(
             directory.matches.first().map(|entry| entry.kind),
@@ -809,18 +772,11 @@ mod tests {
     }
 
     #[test]
-    fn hidden_ignored_and_denied_entries_are_skipped() {
+    fn hidden_and_ignored_entries_are_skipped() {
         let root = tree("search-glob-filters");
-        let denied = deny(&root, "secret");
-        let result = run_glob(&glob_params(&root, "*.rs", 100), &denied).expect("a walk");
+        let result = run_glob(&glob_params(&root, "*.rs", 100)).expect("a walk");
         let found = glob_paths(&root, &result);
-        for skipped in [
-            ".hidden/h.rs",
-            "ignored/i.rs",
-            "secret/x.rs",
-            "binary.dat",
-            "crlf.txt",
-        ] {
+        for skipped in [".hidden/h.rs", "ignored/i.rs", "binary.dat", "crlf.txt"] {
             assert!(
                 !found.iter().any(|entry| entry == skipped),
                 "{skipped} must not be visited: {found:?}"
@@ -831,25 +787,24 @@ mod tests {
     #[test]
     fn a_broken_pattern_or_budget_is_a_bad_frame() {
         let root = tree("search-glob-invalid");
-        let denied = DenyRoots::default();
         for pattern in ["", "/etc/*", "../x", "src/../x", "a\0b", "C:/x"] {
-            let error = run_glob(&glob_params(&root, pattern, 10), &denied)
+            let error = run_glob(&glob_params(&root, pattern, 10))
                 .expect_err("a broken pattern must be refused");
             assert_bad_frame(&error, "pattern");
         }
         // A leading `!` names a file, so a glob keeps it; only `include` reads it
         // as a negation it must refuse.
-        let literal = run_glob(&glob_params(&root, "!*.rs", 10), &denied)
+        let literal = run_glob(&glob_params(&root, "!*.rs", 10))
             .expect("`!` is an ordinary character in a glob");
         assert!(literal.matches.is_empty());
         for limit in [0, MAX_SEARCH_RESULTS + 1] {
-            let error = run_glob(&glob_params(&root, "*.rs", limit), &denied)
+            let error = run_glob(&glob_params(&root, "*.rs", limit))
                 .expect_err("a budget outside the protocol range must be refused");
             assert_bad_frame(&error, "max_results");
         }
         // The extremes of the allowed range are accepted.
         for limit in [1, MAX_SEARCH_RESULTS] {
-            let result = run_glob(&glob_params(&root, "*.rs", limit), &denied).expect("a walk");
+            let result = run_glob(&glob_params(&root, "*.rs", limit)).expect("a walk");
             assert!(result.matches.len() <= limit as usize);
         }
     }
@@ -857,12 +812,11 @@ mod tests {
     #[test]
     fn glob_stops_at_the_limit_and_says_so() {
         let root = tree("search-glob-limit");
-        let denied = deny(&root, "secret");
-        let limited = run_glob(&glob_params(&root, "*.rs", 2), &denied).expect("a walk");
+        let limited = run_glob(&glob_params(&root, "*.rs", 2)).expect("a walk");
         assert_eq!(glob_paths(&root, &limited), vec!["a.rs", "src/c.rs"]);
         assert!(limited.truncated, "reaching the budget must be reported");
 
-        let ample = run_glob(&glob_params(&root, "*.rs", 50), &denied).expect("a walk");
+        let ample = run_glob(&glob_params(&root, "*.rs", 50)).expect("a walk");
         assert!(!ample.truncated);
     }
 
@@ -870,47 +824,15 @@ mod tests {
     fn glob_needs_a_directory_root() {
         let root = tree("search-glob-file-root");
         let params = glob_params(&root.join("a.rs"), "*.rs", 10);
-        let error = run_glob(&params, &DenyRoots::default()).expect_err("a file is not a root");
+        let error = run_glob(&params).expect_err("a file is not a root");
         assert_eq!(error.code.as_str(), "path_invalid");
         assert_eq!(error.reason(), Some(path::REASON_NOT_A_DIRECTORY));
     }
 
     #[test]
-    fn a_root_under_a_deny_root_is_refused() {
-        let root = tree("search-denied-root");
-        let denied = deny(&root, "secret");
-        let params = glob_params(&root.join("secret"), "*.rs", 10);
-        let error = run_glob(&params, &denied).expect_err("a denied root is not searched");
-        assert_eq!(error.code.as_str(), "path_denied");
-        assert_eq!(error.reason(), Some("deny_root"));
-    }
-
-    #[test]
-    fn a_root_outside_every_grant_root_is_refused() {
-        let root = tree("search-granted-root");
-        let src = root.join("src");
-        let granted = DenyRoots::default().scoped([path::display(&src)]);
-
-        // A granted root is searched, and every match is below it: a walk can
-        // never name something the same policy would refuse.
-        let result = run_glob(&glob_params(&src, "*.rs", 10), &granted).expect("a granted walk");
-        assert_eq!(glob_paths(&src, &result), vec!["c.rs", "deep/d.rs"]);
-
-        let error = run_glob(&glob_params(&root, "*.rs", 10), &granted)
-            .expect_err("a root outside the grant is not searched");
-        assert_eq!(error.code.as_str(), "grant_denied");
-        assert_eq!(error.reason(), Some("grant_root"));
-
-        let error = run_grep(&grep_params(&root, "fn a", 10), &granted)
-            .expect_err("grep resolves the same root");
-        assert_eq!(error.code.as_str(), "grant_denied");
-    }
-
-    #[test]
     fn grep_reports_stable_ordered_lines_without_terminators() {
         let root = tree("search-grep-order");
-        let denied = deny(&root, "secret");
-        let result = run_grep(&grep_params(&root, "two|fn a", 100), &denied).expect("a walk");
+        let result = run_grep(&grep_params(&root, "two|fn a", 100)).expect("a walk");
         assert_eq!(
             grep_paths(&root, &result),
             vec![
@@ -926,8 +848,7 @@ mod tests {
     #[test]
     fn grep_skips_binary_and_non_utf8_files() {
         let root = tree("search-grep-binary");
-        let denied = deny(&root, "secret");
-        let result = run_grep(&grep_params(&root, "fn", 100), &denied).expect("a walk");
+        let result = run_grep(&grep_params(&root, "fn", 100)).expect("a walk");
         let found: Vec<String> = grep_paths(&root, &result)
             .into_iter()
             .map(|(path, _, _)| path)
@@ -940,10 +861,9 @@ mod tests {
     #[test]
     fn grep_include_narrows_the_files_it_reads() {
         let root = tree("search-grep-include");
-        let denied = deny(&root, "secret");
         let mut params = grep_params(&root, "fn", 100);
         params.include = Some("*.rs".to_string());
-        let basename = run_grep(&params, &denied).expect("a walk");
+        let basename = run_grep(&params).expect("a walk");
         assert_eq!(
             grep_paths(&root, &basename)
                 .into_iter()
@@ -953,7 +873,7 @@ mod tests {
         );
 
         params.include = Some("src/*.rs".to_string());
-        let scoped = run_grep(&params, &denied).expect("a walk");
+        let scoped = run_grep(&params).expect("a walk");
         assert_eq!(
             grep_paths(&root, &scoped)
                 .into_iter()
@@ -968,7 +888,7 @@ mod tests {
         let root = tree("search-grep-single");
         let file = root.join(".hidden/h.rs");
         let params = grep_params(&file, "fn h", 10);
-        let result = run_grep(&params, &DenyRoots::default()).expect("a walk");
+        let result = run_grep(&params).expect("a walk");
         assert_eq!(result.path, path::display(&file));
         assert_eq!(
             grep_paths(&file, &result),
@@ -977,12 +897,12 @@ mod tests {
         // A rooted glob sees the explicitly named file by its own basename.
         let mut included = grep_params(&file, "fn h", 10);
         included.include = Some("**/*.rs".to_string());
-        let included = run_grep(&included, &DenyRoots::default()).expect("a walk");
+        let included = run_grep(&included).expect("a walk");
         assert_eq!(included.matches.len(), 1);
         // An `include` that cannot match the file's own name filters it out.
         let mut filtered = grep_params(&file, "fn h", 10);
         filtered.include = Some("*.txt".to_string());
-        let empty = run_grep(&filtered, &DenyRoots::default()).expect("a walk");
+        let empty = run_grep(&filtered).expect("a walk");
         assert!(empty.matches.is_empty());
         assert!(!empty.truncated);
     }
@@ -990,32 +910,30 @@ mod tests {
     #[test]
     fn grep_refuses_a_broken_regex_or_include() {
         let root = tree("search-grep-invalid");
-        let denied = DenyRoots::default();
         for pattern in ["", "(", "a{2,1}"] {
-            let error = run_grep(&grep_params(&root, pattern, 10), &denied)
+            let error = run_grep(&grep_params(&root, pattern, 10))
                 .expect_err("a broken regex must be refused");
             assert_bad_frame(&error, "pattern");
         }
         for include in ["", "!*.rs", "../*.rs", "src/[", "C:/x"] {
             let mut params = grep_params(&root, "fn", 10);
             params.include = Some(include.to_string());
-            let error = run_grep(&params, &denied).expect_err("a broken include must be refused");
+            let error = run_grep(&params).expect_err("a broken include must be refused");
             assert_bad_frame(&error, "include");
         }
-        let error = run_grep(&grep_params(&root, "fn", 0), &denied)
-            .expect_err("a zero budget must be refused");
+        let error =
+            run_grep(&grep_params(&root, "fn", 0)).expect_err("a zero budget must be refused");
         assert_bad_frame(&error, "max_results");
     }
 
     #[test]
     fn grep_ignores_case_only_when_asked() {
         let root = tree("search-grep-case");
-        let denied = DenyRoots::default();
-        let sensitive = run_grep(&grep_params(&root, "TWO", 10), &denied).expect("a walk");
+        let sensitive = run_grep(&grep_params(&root, "TWO", 10)).expect("a walk");
         assert!(sensitive.matches.is_empty());
         let mut params = grep_params(&root, "TWO", 10);
         params.ignore_case = Some(true);
-        let insensitive = run_grep(&params, &denied).expect("a walk");
+        let insensitive = run_grep(&params).expect("a walk");
         assert_eq!(
             grep_paths(&root, &insensitive),
             vec![("crlf.txt".to_string(), 2, "two".to_string())]
@@ -1023,20 +941,19 @@ mod tests {
 
         let unicode = root.join("unicode.txt");
         std::fs::write(&unicode, "ſ\n").expect("write Unicode case sample");
-        let sensitive = run_grep(&grep_params(&unicode, "s", 10), &denied)
-            .expect("case-sensitive Unicode control");
+        let sensitive =
+            run_grep(&grep_params(&unicode, "s", 10)).expect("case-sensitive Unicode control");
         assert!(sensitive.matches.is_empty());
         let mut params = grep_params(&unicode, "s", 10);
         params.ignore_case = Some(true);
-        let folded = run_grep(&params, &denied).expect("Unicode simple case folding");
+        let folded = run_grep(&params).expect("Unicode simple case folding");
         assert_eq!(folded.matches.len(), 1);
     }
 
     #[test]
     fn grep_stops_at_the_limit_and_says_so() {
         let root = tree("search-grep-limit");
-        let denied = deny(&root, "secret");
-        let limited = run_grep(&grep_params(&root, "fn", 2), &denied).expect("a walk");
+        let limited = run_grep(&grep_params(&root, "fn", 2)).expect("a walk");
         assert_eq!(limited.matches.len(), 2);
         assert!(limited.truncated);
         // Still ordered by path even though the walk stopped early.
@@ -1053,11 +970,11 @@ mod tests {
     fn a_missing_root_is_path_invalid() {
         let root = tree("search-missing");
         let missing = root.join("nope");
-        let error = run_grep(&grep_params(&missing, "fn", 10), &DenyRoots::default())
+        let error = run_grep(&grep_params(&missing, "fn", 10))
             .expect_err("a missing root cannot be searched");
         assert_eq!(error.code.as_str(), "path_invalid");
         assert_eq!(error.reason(), Some(path::REASON_NOT_FOUND));
-        let error = run_glob(&glob_params(&missing, "*.rs", 10), &DenyRoots::default())
+        let error = run_glob(&glob_params(&missing, "*.rs", 10))
             .expect_err("a missing root cannot be walked");
         assert_eq!(error.code.as_str(), "path_invalid");
     }
@@ -1076,8 +993,6 @@ mod tests {
                 params,
                 agent: None,
                 session: None,
-                grant_roots: Some(vec![std::env::temp_dir().to_string_lossy().into_owned()]),
-                grant_capabilities: Some(sigil_protocol::ProcessCapability::ALL.to_vec()),
                 deadline_ms: 5_000,
             },
             out,
@@ -1093,12 +1008,7 @@ mod tests {
         let stop = StopSignal::new();
         stop.stop();
         let (task, _rx) = stream_task("g1", METHOD_SEARCH_GLOB, params, stop);
-        let terminal = glob(
-            task,
-            Arc::new(DenyRoots::default()),
-            Arc::new(Registry::new()),
-        )
-        .await;
+        let terminal = glob(task, Arc::new(Registry::new())).await;
         match terminal {
             Terminal::Err(error) => {
                 assert_eq!(error.code.as_str(), "cancelled");
@@ -1115,12 +1025,7 @@ mod tests {
         let stop = StopSignal::new();
         stop.stop();
         let (task, _rx) = stream_task("g2", METHOD_SEARCH_GREP, params, stop);
-        let terminal = grep(
-            task,
-            Arc::new(DenyRoots::default()),
-            Arc::new(Registry::new()),
-        )
-        .await;
+        let terminal = grep(task, Arc::new(Registry::new())).await;
         match terminal {
             Terminal::Err(error) => assert_eq!(error.code.as_str(), "cancelled"),
             Terminal::Ok(result) => panic!("a cancelled search must not answer results: {result}"),

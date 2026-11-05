@@ -28,7 +28,6 @@ use std::path::{Component, Path};
 use serde_json::{Map, Value};
 use sigil_protocol::{ProtocolError, WorkspaceService, WorkspaceStatus};
 
-use crate::fs::path::DenyRoots;
 use crate::workspace::{ConfigFile, invalid, servers};
 
 /// The one file a workspace's LSP configuration lives in.
@@ -207,9 +206,9 @@ impl LspServer {
 /// built-in servers to add. A file that cannot be read or does not have the shape
 /// below is a report, because an unusable configuration must never look like a
 /// workspace with no servers.
-pub(crate) fn discover(root: &Path, deny: &DenyRoots) -> Result<Vec<LspServer>, ProtocolError> {
+pub(crate) fn discover(root: &Path) -> Result<Vec<LspServer>, ProtocolError> {
     let mut entries: Entries = BTreeMap::new();
-    if let Some(config) = ConfigFile::read(root, LSP_CONFIG_FILE, deny)?
+    if let Some(config) = ConfigFile::read(root, LSP_CONFIG_FILE)?
         && let Some(configured) = servers(&config, "servers")?
     {
         for (name, entry) in configured {
@@ -484,7 +483,7 @@ mod tests {
     }
 
     fn servers_of(label: &str, config: &str, markers: &[&str]) -> Vec<LspServer> {
-        discover(&project(label, config, markers), &DenyRoots::default()).expect("discovery")
+        discover(&project(label, config, markers)).expect("discovery")
     }
 
     fn names(found: &[LspServer]) -> Vec<&str> {
@@ -506,11 +505,7 @@ mod tests {
         for marker in ["Cargo.toml", "package.json", "eslint.config.js"] {
             std::fs::write(root.join(marker), "").expect("write marker");
         }
-        assert!(
-            discover(&root, &DenyRoots::default())
-                .expect("discovery")
-                .is_empty()
-        );
+        assert!(discover(&root).expect("discovery").is_empty());
     }
 
     #[test]
@@ -583,16 +578,11 @@ mod tests {
         // The marker is above the opened root: it must not make the entry apply.
         std::fs::write(parent.join("Cargo.toml"), "").expect("write marker");
         assert!(
-            discover(&inner, &DenyRoots::default())
-                .expect("discovery")
-                .is_empty(),
+            discover(&inner).expect("discovery").is_empty(),
             "markers are looked for in the root itself"
         );
         std::fs::write(inner.join("Cargo.toml"), "").expect("write marker");
-        assert_eq!(
-            names(&discover(&inner, &DenyRoots::default()).expect("discovery")),
-            ["custom"]
-        );
+        assert_eq!(names(&discover(&inner).expect("discovery")), ["custom"]);
     }
 
     #[test]
@@ -609,15 +599,13 @@ mod tests {
         // against the root's own entry names, never descended into.
         write_file(&root, "nested/other.cabal", "");
         assert!(
-            discover(&root, &DenyRoots::default())
-                .expect("discovery")
-                .is_empty(),
+            discover(&root).expect("discovery").is_empty(),
             "a marker below the opened root does not apply"
         );
 
         write_file(&root, "my.cabal", "");
         assert_eq!(
-            names(&discover(&root, &DenyRoots::default()).expect("discovery")),
+            names(&discover(&root).expect("discovery")),
             ["haskell"],
             "`*.cabal` matches one level of the root"
         );
@@ -632,10 +620,7 @@ mod tests {
             r#"{"servers":{"swift":{"command":"sourcekit-lsp","fileTypes":[".swift"],"rootMarkers":["*.xcodeproj"]}}}"#,
         );
         std::fs::create_dir_all(root.join("App.xcodeproj")).expect("create bundle");
-        assert_eq!(
-            names(&discover(&root, &DenyRoots::default()).expect("discovery")),
-            ["swift"]
-        );
+        assert_eq!(names(&discover(&root).expect("discovery")), ["swift"]);
     }
 
     #[test]
@@ -782,11 +767,8 @@ mod tests {
             (r#"{"initOptions":"x"}"#, "a non-object initOptions"),
         ] {
             let body = format!(r#"{{"servers":{{"typescript":{}}}}}"#, config);
-            let error = discover(
-                &project("lsp-invalid-field", &body, &["package.json"]),
-                &DenyRoots::default(),
-            )
-            .expect_err(label);
+            let error =
+                discover(&project("lsp-invalid-field", &body, &["package.json"])).expect_err(label);
             assert_eq!(
                 error.reason(),
                 Some(REASON_CONFIG_INVALID),
@@ -819,11 +801,7 @@ mod tests {
         )
         .expect("write visible config");
 
-        assert!(
-            discover(&dir, &DenyRoots::default())
-                .expect("discovery")
-                .is_empty()
-        );
+        assert!(discover(&dir).expect("discovery").is_empty());
     }
 
     #[test]
@@ -839,7 +817,7 @@ mod tests {
         )
         .expect("write visible config");
 
-        let found = discover(&dir, &DenyRoots::default()).expect("discovery");
+        let found = discover(&dir).expect("discovery");
         assert_eq!(names(&found), ["from-hidden"]);
     }
 }

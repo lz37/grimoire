@@ -15,7 +15,6 @@ import { Context } from '@deepseek-ai/cordis'
 import type { WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
-import type { GrantTable } from '#src/grant'
 import { Config, apply } from '#src/index'
 import type { AgentToolScope } from '#src/tools/install'
 import { SIGIL_WS_PATH } from 'sigil'
@@ -36,7 +35,7 @@ export interface FakeAgentOptions {
 /** One live fake agent: identity plus the scoped registry face. */
 export interface FakeAgent {
   readonly id: string
-  /** The session face grant resolution reads: only the preset header matters here. */
+  /** The session face the preset table reads: only the preset header matters here. */
   readonly session: {
     readonly header: {
       readonly agentPreset?: string
@@ -162,11 +161,6 @@ export interface PluginHost {
   readonly url: string
   readonly logs: LogLine[]
   /**
-   * The grant table this deployment was started with, so a test can resolve an
-   * Agent's grant through the same data the tools read.
-   */
-  readonly grants: GrantTable
-  /**
    * The real cordis event plane the plugin dispatches on. A test registers
    * `fs/observed` or `fs/write-intent` listeners here exactly as a host plugin
    * would, and they resolve with the framework's own ordering.
@@ -196,13 +190,6 @@ export interface PluginHostOptions {
   /** Optional language-server overrides, e.g. `{ formatOnWrite: true }`. */
   readonly lsp?: Partial<Config['lsp']>
   /**
-   * Deployment grants. Absent means the broad test default: every trusted node
-   * rooted at `/`, under the table's `default` key, so a legacy test that calls a
-   * tool without a live Agent keeps reaching the node it connected. Pass `{}` to
-   * start a deployment where no Agent has any grant.
-   */
-  readonly grants?: GrantTable
-  /**
    * Optional services this deployment mounts, exposed to the plugin through
    * `ctx.get(name)`. `attachments` and `llm` are the two optional services the
    * remote surface reads; a host that omits them must reach the plugin's own
@@ -211,30 +198,9 @@ export interface PluginHostOptions {
   readonly services?: Readonly<Record<string, unknown>>
 }
 
-/**
- * The widest grant a test deployment needs: every trusted node, rooted at `/`.
- *
- * Legacy tool tests call a remote tool without a live Agent, so their calls
- * resolve the table's `default` entry. That entry may only name nodes the test
- * actually connected, which is why it is built from the trust list rather than
- * invented.
- */
-function broadTestGrant(trusted: Config['trusted']): GrantTable {
-  return {
-    default: {
-      nodes: trusted.map((entry) => ({
-        name: entry.name,
-        roots: ['/'],
-        capabilities: ['shell', 'lsp', 'mcp'] as const,
-      })),
-    },
-  }
-}
-
 /** Start the plugin against the stand-in registry and a real HTTP server. */
 export async function startPlugin(options: PluginHostOptions): Promise<PluginHost> {
   const logs: LogLine[] = []
-  const grants = options.grants ?? broadTestGrant(options.trusted)
   const registry = new FakeToolRegistry()
   for (const definition of options.tools ?? []) registry.global.set(definition.name, definition)
   const routes: WebUpgradeRoute[] = []
@@ -334,7 +300,6 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
       trusted: options.trusted,
       search: options.search,
       lsp: { configHints: false, ...options.lsp },
-      grants,
     }),
   )
 
@@ -350,7 +315,6 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
     registry,
     url: `ws://127.0.0.1:${address.port}${SIGIL_WS_PATH}`,
     logs,
-    grants,
     events,
     tool: (agent, name) => registry.visible(agent).get(name),
     agent: (id) => agents.get(id),

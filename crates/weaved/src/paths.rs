@@ -163,10 +163,9 @@ pub fn agents_root() -> Option<PathBuf> {
 
 /// `<home>/.agents`, made absolute.
 ///
-/// The handshake advertises this as an absolute path and every protected-path
-/// comparison is against absolute paths, so a relative or empty `HOME` must not
-/// leak through as a relative root. Nothing is resolved through a symlink here;
-/// the protection list canonicalizes where it compares.
+/// The handshake advertises this as an absolute path, so a relative or empty
+/// `HOME` must not leak through as a relative root. Nothing is resolved through
+/// a symlink here: the root is the spelling the platform gave.
 #[cfg(any(unix, windows, test))]
 pub fn agents_root_in(home: Option<&OsStr>) -> Option<PathBuf> {
     let home = home.filter(|home| !home.is_empty())?;
@@ -418,7 +417,7 @@ mod tests {
 
     #[test]
     fn the_state_directory_is_not_the_config_directory() {
-        // Two roots, two defaults: protecting one must not be mistaken for the other.
+        // Two roots, two defaults: neither may be mistaken for the other.
         let config = unix_default(
             Some(OsStr::new("/home/u/.config")),
             Some(OsStr::new("/home/u")),

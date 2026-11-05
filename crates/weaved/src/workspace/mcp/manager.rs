@@ -75,7 +75,7 @@ pub(crate) type Connect = Arc<
             PathBuf,
             Arc<Catalog>,
             Arc<Tap>,
-            crate::sandbox::Sandbox,
+            BTreeMap<String, String>,
         ) -> BoxFuture<'static, Result<Started, ProtocolError>>
         + Send
         + Sync,
@@ -142,10 +142,8 @@ impl McpRuntime {
              root: PathBuf,
              catalog: Arc<Catalog>,
              tap: Arc<Tap>,
-             sandbox: crate::sandbox::Sandbox| {
-                Box::pin(
-                    async move { client::connect(&server, &root, catalog, tap, &sandbox).await },
-                )
+             env: BTreeMap<String, String>| {
+                Box::pin(async move { client::connect(&server, &root, catalog, tap, &env).await })
             },
         )
     }
@@ -575,7 +573,7 @@ struct WorkspaceMcp {
     name: String,
     root: PathBuf,
     registration: u64,
-    access: crate::sandbox::WorkspaceAccess,
+    environment: crate::workspace::Environment,
     state: Mutex<WorkspaceState>,
     /// Latched when the generation ends, so a handshake still in flight is
     /// abandoned instead of installed.
@@ -594,7 +592,7 @@ impl WorkspaceMcp {
             name: workspace.name.clone(),
             root: workspace.root.clone(),
             registration: workspace.registration,
-            access: workspace.access.clone(),
+            environment: workspace.environment.clone(),
             state: Mutex::new(WorkspaceState {
                 live: true,
                 slots: BTreeMap::new(),
@@ -750,7 +748,7 @@ impl WorkspaceMcp {
                 self.root.clone(),
                 Arc::clone(&catalog),
                 Arc::clone(&tap),
-                self.access.sandbox(),
+                self.environment.env.clone(),
             ) => Some(started),
         };
         let Some(started) = started else {
@@ -1465,7 +1463,6 @@ mod tests {
 
     use sigil_protocol::{WorkspaceNameParams, WorkspaceOpenParams};
 
-    use crate::fs::DenyRoots;
     use crate::workspace::mcp::config::REASON_MCP_ENV_MISSING;
     use crate::workspace::mcp::test_server::{
         Fixture, Fixtures, Harness, eventually, project, project_with,
@@ -2379,15 +2376,12 @@ mod tests {
             .expect("close");
 
         let reopened = registry
-            .open(
-                &WorkspaceOpenParams {
-                    path: workspace.root.to_string_lossy().into_owned(),
-                    name: Some(workspace.name.clone()),
-                    direnv: None,
-                    timeout_ms: None,
-                },
-                &DenyRoots::default(),
-            )
+            .open(&WorkspaceOpenParams {
+                path: workspace.root.to_string_lossy().into_owned(),
+                name: Some(workspace.name.clone()),
+                direnv: None,
+                timeout_ms: None,
+            })
             .expect("reopen the same root under the same name");
         let current = registry.mcp(&reopened.name).expect("mcp selection");
         assert_ne!(current.registration, workspace.registration);
@@ -2425,12 +2419,9 @@ mod tests {
         assert_eq!(handle.open(), 1);
 
         let reloaded = registry
-            .reload(
-                &WorkspaceNameParams {
-                    name: workspace.name.clone(),
-                },
-                &DenyRoots::default(),
-            )
+            .reload(&WorkspaceNameParams {
+                name: workspace.name.clone(),
+            })
             .expect("reload");
         assert_ne!(reloaded.id, workspace.registration);
 

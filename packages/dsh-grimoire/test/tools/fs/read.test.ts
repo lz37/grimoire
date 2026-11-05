@@ -130,7 +130,6 @@ describe('remote read routing', () => {
     )
     // The registration is scoped to this agent, not global.
     expect(host.registry.own(agent)).toEqual([
-      'approvals',
       'delete',
       'edit',
       'glob',
@@ -370,14 +369,14 @@ describe('remote read failures', () => {
   it('passes a node error code and message through unchanged', async () => {
     const { host, tool } = await serve()
     const node = serveNode(host, (request) =>
-      err(request, 'path_denied', '/etc is outside deny_roots'),
+      err(request, 'path_invalid', '/etc is outside deny_roots'),
     )
     await node.welcome
 
     await expect(
       tool.execute({ file_path: 'res://fs/alpha/abs/etc/passwd' }, EXEC),
     ).rejects.toMatchObject({
-      code: 'path_denied',
+      code: 'path_invalid',
       message: expect.stringContaining('/etc is outside deny_roots'),
     })
   })

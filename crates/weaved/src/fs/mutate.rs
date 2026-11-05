@@ -6,10 +6,9 @@
 //!   write, recheck, rename" is a single critical section. Two callers holding
 //!   the same version would otherwise both pass the guard and the later rename
 //!   would silently discard the earlier result.
-//! * **Policy before I/O.** The path is syntax-checked, canonicalized (which
-//!   follows symlinks) and checked against `deny_roots` before a temp file
-//!   exists. A path that does not exist yet is resolved through its canonical
-//!   parent, which is what the policy check applies to.
+//! * **Resolve before I/O.** The path is syntax-checked and canonicalized (which
+//!   follows symlinks) before a temp file exists. A path that does not exist yet
+//!   is resolved through its canonical parent.
 //! * **Atomic.** The new bytes go to a `create_new` temp file in the target's
 //!   own directory, are written, given the mode of the file they replace, and
 //!   synced; only then is the precondition checked once more and the temp file
@@ -22,11 +21,6 @@
 //!
 //! A target whose bytes are not UTF-8 text has no representable `before`, so
 //! overwriting it blindly is refused instead of reporting a lossy diff.
-//!
-//! `approval` is the one exception to the protected-surface rule: when the caller
-//! supplies the request id of an approval the plugin already obtained, the
-//! protection refusal is skipped — grant roots and deny roots are not. The node
-//! cannot verify that decision; see [`FsWriteParams::approval`].
 
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{ErrorKind, Write as _};
@@ -39,10 +33,8 @@ use sigil_protocol::{
     ProtocolError, REASON_ALREADY_EXISTS, REASON_STALE_VERSION, WriteOperation,
 };
 
-use super::delete::MAX_APPROVAL_CHARS;
-use super::path::{self, DenyRoots};
-use super::{ensure_allowed, invalid_param, not_a_file, not_utf8};
-use crate::protect::ensure_mutable;
+use super::path;
+use super::{invalid_param, not_a_file, not_utf8};
 
 /// How far a chain of dangling symlinks is followed before it is called a loop.
 const MAX_SYMLINK_DEPTH: u32 = 32;
@@ -76,23 +68,19 @@ pub(crate) fn exclusive() -> Exclusive {
 /// `fs.write` with the slot taken here, for a caller with no second effect to
 /// order against it.
 #[cfg(test)]
-pub fn write(params: &FsWriteParams, deny: &DenyRoots) -> Result<FsWriteResult, ProtocolError> {
+pub fn write(params: &FsWriteParams) -> Result<FsWriteResult, ProtocolError> {
     let ordered = exclusive();
-    write_ordered(params, deny, &ordered)
+    write_ordered(params, &ordered)
 }
 
 /// `fs.write` for a caller that already holds the mutation slot.
 pub(crate) fn write_ordered(
     params: &FsWriteParams,
-    deny: &DenyRoots,
     _ordered: &Exclusive,
 ) -> Result<FsWriteResult, ProtocolError> {
-    let approval = checked_approval(&params.path, params.approval.as_deref())?;
-    let check_protection = approval.is_none();
-
     let requested = path::validate(&params.path)?;
     let guard = Guard::of(params.precondition.as_ref());
-    let target = resolve(&requested, deny, MAX_SYMLINK_DEPTH, check_protection)?;
+    let target = resolve(&requested, MAX_SYMLINK_DEPTH)?;
     guard.observe(&target)?;
     let display = path::display(&target.path);
 
@@ -119,28 +107,24 @@ pub(crate) fn write_ordered(
         workspace: None,
         lsp: Vec::new(),
         format: None,
-        approved_by: approval.map(str::to_string),
     })
 }
 
 /// `fs.edit` with the slot taken here, for a caller with no second effect to order
 /// against it.
 #[cfg(test)]
-pub fn edit(params: &FsEditParams, deny: &DenyRoots) -> Result<FsEditResult, ProtocolError> {
+pub fn edit(params: &FsEditParams) -> Result<FsEditResult, ProtocolError> {
     let ordered = exclusive();
-    edit_ordered(params, deny, &ordered)
+    edit_ordered(params, &ordered)
 }
 
 /// `fs.edit` for a caller that already holds the mutation slot.
 pub(crate) fn edit_ordered(
     params: &FsEditParams,
-    deny: &DenyRoots,
     _ordered: &Exclusive,
 ) -> Result<FsEditResult, ProtocolError> {
     // Request defects, never filesystem outcomes, and all of them are checked
     // before the path is even looked at.
-    let approval = checked_approval(&params.path, params.approval.as_deref())?;
-    let check_protection = approval.is_none();
     if params.old_string.is_empty() {
         return Err(invalid_param("fs.edit", "old_string", "must not be empty"));
     }
@@ -154,7 +138,7 @@ pub(crate) fn edit_ordered(
 
     let requested = path::validate(&params.path)?;
     let guard = Guard::of(params.precondition.as_ref());
-    let target = resolve(&requested, deny, MAX_SYMLINK_DEPTH, check_protection)?;
+    let target = resolve(&requested, MAX_SYMLINK_DEPTH)?;
     guard.observe(&target)?;
     let display = path::display(&target.path);
 
@@ -197,36 +181,7 @@ pub(crate) fn edit_ordered(
         workspace: None,
         lsp: Vec::new(),
         format: None,
-        approved_by: approval.map(str::to_string),
     })
-}
-
-/// The request id this call carried, after checking it is a plausible one.
-///
-/// An approval is opaque to the node, so only its transport-level shape is
-/// checked: it is a non-empty string of at most [`MAX_APPROVAL_CHARS`] characters
-/// with no NUL. Anything else is a broken request (`path_invalid` with
-/// `illegal_on_target`), not a filesystem outcome. `fs.delete` applies the same
-/// rule to the same field.
-fn checked_approval<'a>(
-    raw: &str,
-    approval: Option<&'a str>,
-) -> Result<Option<&'a str>, ProtocolError> {
-    let Some(value) = approval else {
-        return Ok(None);
-    };
-    if !value.is_empty() && !value.contains('\0') && value.chars().count() <= MAX_APPROVAL_CHARS {
-        return Ok(Some(value));
-    }
-    let display = path::display(Path::new(raw));
-    Err(path::invalid(
-        format!("{display}: approval must be 1 to {MAX_APPROVAL_CHARS} characters with no NUL"),
-        json!({
-            "reason": path::REASON_ILLEGAL_ON_TARGET,
-            "detail": "approval",
-            "path": display,
-        }),
-    ))
 }
 
 /// The one mutation lock, recovered if a panicking test or bug poisoned it.
@@ -247,31 +202,14 @@ struct Target {
 
 /// Resolve what a mutation would touch, without touching it.
 ///
-/// An existing path is canonicalized, which follows symlinks, so the policy
-/// check and the rename both apply to the file the caller meant. A path that
-/// does not exist is resolved through its canonical parent, and only then is
-/// the file name appended.
-///
-/// `check_protection` is what a valid `approval` turns off: the protected
-/// surface is skipped, while the request's grant roots and the configured deny
-/// roots are applied either way.
-fn resolve(
-    raw: &Path,
-    deny: &DenyRoots,
-    depth: u32,
-    check_protection: bool,
-) -> Result<Target, ProtocolError> {
+/// An existing path is canonicalized, which follows symlinks, so the rename
+/// applies to the file the caller meant. A path that does not exist is resolved
+/// through its canonical parent, and only then is the file name appended.
+fn resolve(raw: &Path, depth: u32) -> Result<Target, ProtocolError> {
     let display = path::display(raw);
-    if check_protection {
-        ensure_mutable(raw)?;
-    }
     match std::fs::canonicalize(raw) {
         Ok(canonical) => {
             let display = path::display(&canonical);
-            ensure_allowed(&canonical, deny)?;
-            if check_protection {
-                ensure_mutable(&canonical)?;
-            }
             let metadata = std::fs::metadata(&canonical)
                 .map_err(|error| path::from_io(&display, "stat", &error))?;
             if metadata.is_dir() {
@@ -285,21 +223,13 @@ fn resolve(
                 existing: Some(metadata),
             })
         }
-        Err(error) if path::is_missing(&error) => {
-            absent(raw, &display, deny, depth, check_protection)
-        }
+        Err(error) if path::is_missing(&error) => absent(raw, &display, depth),
         Err(error) => Err(path::from_io(&display, "resolve", &error)),
     }
 }
 
 /// Resolve a path that does not exist yet.
-fn absent(
-    raw: &Path,
-    display: &str,
-    deny: &DenyRoots,
-    depth: u32,
-    check_protection: bool,
-) -> Result<Target, ProtocolError> {
+fn absent(raw: &Path, display: &str, depth: u32) -> Result<Target, ProtocolError> {
     // A dangling symlink is not an absent path: the entry exists, and a rename
     // would replace the link instead of creating the file it names. Opening the
     // path would create the link's target, so follow the link (bounded).
@@ -321,7 +251,7 @@ fn absent(
                 Some(parent) if !link.is_absolute() => parent.join(link),
                 _ => link,
             };
-            return resolve(&resolved, deny, depth - 1, check_protection);
+            return resolve(&resolved, depth - 1);
         }
         // An entry that exists yet does not canonicalize is a vanishing path,
         // not a place to create: renaming on top of it would destroy an
@@ -341,11 +271,7 @@ fn absent(
     let canonical_parent = std::fs::canonicalize(parent)
         .map_err(|error| path::from_io(&parent_display, "resolve", &error))?;
     let parent_display = path::display(&canonical_parent);
-    ensure_allowed(&canonical_parent, deny)?;
     let target = canonical_parent.join(name);
-    if check_protection {
-        ensure_mutable(&target)?;
-    }
     let metadata = std::fs::metadata(&canonical_parent)
         .map_err(|error| path::from_io(&parent_display, "stat", &error))?;
     if !metadata.is_dir() {
@@ -667,13 +593,10 @@ mod tests {
     }
 
     fn version_of(path: &Path) -> String {
-        crate::fs::stat(
-            &sigil_protocol::FsStatParams {
-                path: text(path),
-                workspace: None,
-            },
-            &DenyRoots::default(),
-        )
+        crate::fs::stat(&sigil_protocol::FsStatParams {
+            path: text(path),
+            workspace: None,
+        })
         .expect("stat")
         .version
     }
@@ -685,7 +608,6 @@ mod tests {
             precondition: None,
             workspace: None,
             format: None,
-            approval: None,
         }
     }
 
@@ -698,7 +620,6 @@ mod tests {
             precondition: None,
             workspace: None,
             format: None,
-            approval: None,
         }
     }
 
@@ -717,85 +638,12 @@ mod tests {
 
     // ---- fs.write -------------------------------------------------------
 
-    /// A protected target is refused through the real mutation path, before
-    /// anything is opened, with the frozen refusal shape rather than a
-    /// filesystem error.
-    fn refusal<T>(result: Result<T, ProtocolError>, path: &Path) {
-        let error = failure(result, "path_denied");
-        assert_eq!(data(&error)["reason"], "protected_config", "{error:?}");
-        assert_eq!(error.data.as_ref().unwrap()["path"], path::display(path));
-    }
-
-    fn refused_write(path: &Path) -> Result<FsWriteResult, ProtocolError> {
-        write(&write_params(path, "hijacked"), &DenyRoots::default())
-    }
-
-    fn refused_edit(path: &Path) -> Result<FsEditResult, ProtocolError> {
-        edit(
-            &edit_params(path, "original", "hijacked", false),
-            &DenyRoots::default(),
-        )
-    }
-
-    #[test]
-    fn every_protected_name_is_refused_through_fs_write_and_fs_edit() {
-        let dir = temp_dir("mutate-protected-names");
-        let skill = dir.join(".agents/skills/review/SKILL.md");
-        std::fs::create_dir_all(skill.parent().unwrap()).expect("skills dir");
-        for path in [".weaved.toml", ".mcp.json", ".lsp.json", "AGENTS.md"]
-            .map(|name| dir.join(name))
-            .into_iter()
-            .chain([skill.clone()])
-        {
-            std::fs::write(&path, "original\n").expect("seed");
-            refusal(refused_write(&path), &path);
-            refusal(refused_edit(&path), &path);
-            assert_eq!(bytes(&path), b"original\n".to_vec(), "{path:?} unchanged");
-        }
-        assert_eq!(
-            entries(&dir),
-            vec![
-                ".agents",
-                ".lsp.json",
-                ".mcp.json",
-                ".weaved.toml",
-                "AGENTS.md"
-            ],
-            "a refused mutation must leave no temp file"
-        );
-    }
-
-    #[test]
-    fn an_absent_protected_name_cannot_be_created_by_fs_write() {
-        let dir = temp_dir("mutate-protected-absent");
-        for name in [".mcp.json", ".lsp.json", "AGENTS.md"] {
-            let path = dir.join(name);
-            refusal(refused_write(&path), &path);
-            assert!(!path.exists(), "{name} must not come into existence");
-        }
-        assert!(entries(&dir).is_empty(), "{:?}", entries(&dir));
-    }
-
-    #[test]
-    fn an_ordinary_path_through_the_same_path_is_mutable() {
-        let dir = temp_dir("mutate-ordinary");
-        let path = dir.join("a.txt");
-        write(&write_params(&path, "original"), &DenyRoots::default()).expect("create");
-        edit(
-            &edit_params(&path, "original", "changed", false),
-            &DenyRoots::default(),
-        )
-        .expect("edit an ordinary file");
-        assert_eq!(bytes(&path), b"changed".to_vec());
-    }
-
     #[test]
     fn write_creates_a_file_with_exact_bytes() {
         let dir = temp_dir("write-create");
         let path = dir.join("a.ts");
 
-        let result =
-            write(&write_params(&path, "hi\r\nthere"), &DenyRoots::default()).expect("create");
+        let result = write(&write_params(&path, "hi\r\nthere")).expect("create");
 
         assert_eq!(result.operation, WriteOperation::Created);
         assert_eq!(result.before, None);
@@ -816,7 +664,7 @@ mod tests {
         let (_dir, path) = file("write-update", b"old\n");
         let before_version = version_of(&path);
 
-        let result = write(&write_params(&path, "new\n"), &DenyRoots::default()).expect("update");
+        let result = write(&write_params(&path, "new\n")).expect("update");
 
         assert_eq!(result.operation, WriteOperation::Updated);
         assert_eq!(result.before.as_deref(), Some("old\n"));
@@ -834,7 +682,7 @@ mod tests {
         let dir = temp_dir("write-empty");
         let path = dir.join("empty.ts");
 
-        let result = write(&write_params(&path, ""), &DenyRoots::default()).expect("create");
+        let result = write(&write_params(&path, "")).expect("create");
 
         assert_eq!(result.operation, WriteOperation::Created);
         assert_eq!(result.before, None);
@@ -847,7 +695,7 @@ mod tests {
         let (_dir, path) = file("write-utf8", b"old\n");
         let content = "第一行\r\n第二行 without newline";
 
-        write(&write_params(&path, content), &DenyRoots::default()).expect("update");
+        write(&write_params(&path, content)).expect("update");
 
         assert_eq!(bytes(&path), content.as_bytes().to_vec());
     }
@@ -858,7 +706,7 @@ mod tests {
         let mut params = write_params(&path, "clobber\n");
         params.precondition = Some(Precondition::Absent);
 
-        let error = failure(write(&params, &DenyRoots::default()), "precondition_failed");
+        let error = failure(write(&params), "precondition_failed");
 
         assert_eq!(error.reason(), Some(REASON_ALREADY_EXISTS));
         assert_eq!(data(&error)["path"], canonical(&path).as_str());
@@ -873,7 +721,7 @@ mod tests {
         let mut params = write_params(&path, "new\n");
         params.precondition = Some(Precondition::Absent);
 
-        let result = write(&params, &DenyRoots::default()).expect("create");
+        let result = write(&params).expect("create");
 
         assert_eq!(result.operation, WriteOperation::Created);
         assert_eq!(std::fs::read_to_string(&path).expect("read"), "new\n");
@@ -887,7 +735,7 @@ mod tests {
             version: version_of(&path),
         });
 
-        let result = write(&params, &DenyRoots::default()).expect("guard matches");
+        let result = write(&params).expect("guard matches");
 
         assert_eq!(result.operation, WriteOperation::Updated);
         assert_eq!(result.before.as_deref(), Some("old\n"));
@@ -902,7 +750,7 @@ mod tests {
         let mut params = write_params(&path, "new\n");
         params.precondition = Some(Precondition::Version { version: stale });
 
-        let error = failure(write(&params, &DenyRoots::default()), "precondition_failed");
+        let error = failure(write(&params), "precondition_failed");
 
         assert_eq!(error.reason(), Some(REASON_STALE_VERSION));
         assert!(data(&error)["observed_version"].is_string());
@@ -919,7 +767,7 @@ mod tests {
             version: "v1-0-0-0-0".to_string(),
         });
 
-        let error = failure(write(&params, &DenyRoots::default()), "precondition_failed");
+        let error = failure(write(&params), "precondition_failed");
 
         assert_eq!(error.reason(), Some(REASON_STALE_VERSION));
         assert!(!path.exists(), "a failed guard must not create the file");
@@ -934,7 +782,7 @@ mod tests {
         let (_dir, path) = file("write-mode", b"old\n");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).expect("chmod");
 
-        write(&write_params(&path, "new\n"), &DenyRoots::default()).expect("update");
+        write(&write_params(&path, "new\n")).expect("update");
 
         let mode = std::fs::metadata(&path).expect("stat").permissions().mode() & 0o777;
         assert_eq!(mode, 0o640, "the replacement must keep the original mode");
@@ -949,7 +797,7 @@ mod tests {
         let link = dir.join("link.ts");
         std::os::unix::fs::symlink(&real, &link).expect("symlink");
 
-        let result = write(&write_params(&link, "new\n"), &DenyRoots::default()).expect("write");
+        let result = write(&write_params(&link, "new\n")).expect("write");
 
         assert_eq!(result.path, canonical(&real));
         assert_eq!(bytes(&real), b"new\n".to_vec());
@@ -970,7 +818,7 @@ mod tests {
         let link = dir.join("link.ts");
         std::os::unix::fs::symlink(&real, &link).expect("symlink");
 
-        let result = write(&write_params(&link, "new\n"), &DenyRoots::default()).expect("create");
+        let result = write(&write_params(&link, "new\n")).expect("create");
 
         assert_eq!(result.operation, WriteOperation::Created);
         assert_eq!(result.path, canonical(&real));
@@ -993,7 +841,7 @@ mod tests {
         std::os::unix::fs::symlink(&second, &first).expect("symlink");
         std::os::unix::fs::symlink(&real, &second).expect("symlink");
 
-        let result = write(&write_params(&first, "new\n"), &DenyRoots::default()).expect("create");
+        let result = write(&write_params(&first, "new\n")).expect("create");
 
         assert_eq!(result.operation, WriteOperation::Created);
         assert_eq!(result.path, canonical(&real));
@@ -1021,10 +869,7 @@ mod tests {
         }
 
         let error = failure(
-            write(
-                &write_params(&dir.join("l0.ts"), "x\n"),
-                &DenyRoots::default(),
-            ),
+            write(&write_params(&dir.join("l0.ts"), "x\n")),
             "path_invalid",
         );
 
@@ -1037,30 +882,11 @@ mod tests {
     }
 
     #[test]
-    fn a_denied_root_refuses_a_write_before_anything_is_created() {
-        let dir = temp_dir("write-denied");
-        let deny = DenyRoots::new([text(&dir)]);
-        let path = dir.join("new.ts");
-
-        let error = failure(write(&write_params(&path, "x\n"), &deny), "path_denied");
-        assert_eq!(error.reason(), Some("deny_root"));
-        assert!(entries(&dir).is_empty(), "a denied write creates nothing");
-
-        std::fs::write(&path, "keep\n").expect("existing file");
-        let error = failure(write(&write_params(&path, "x\n"), &deny), "path_denied");
-        assert_eq!(error.reason(), Some("deny_root"));
-        assert_eq!(bytes(&path), b"keep\n".to_vec());
-    }
-
-    #[test]
     fn a_missing_parent_directory_is_not_found() {
         let dir = temp_dir("write-missing-parent");
         let path = dir.join("nope").join("a.ts");
 
-        let error = failure(
-            write(&write_params(&path, "x\n"), &DenyRoots::default()),
-            "path_invalid",
-        );
+        let error = failure(write(&write_params(&path, "x\n")), "path_invalid");
 
         assert_eq!(error.reason(), Some(path::REASON_NOT_FOUND));
         assert!(!path.exists());
@@ -1070,10 +896,7 @@ mod tests {
     fn a_directory_target_is_refused() {
         let dir = temp_dir("write-directory");
 
-        let error = failure(
-            write(&write_params(&dir, "x\n"), &DenyRoots::default()),
-            "path_invalid",
-        );
+        let error = failure(write(&write_params(&dir, "x\n")), "path_invalid");
 
         assert_eq!(data(&error)["detail"], "not_a_regular_file");
     }
@@ -1082,10 +905,7 @@ mod tests {
     fn a_binary_target_is_refused_rather_than_misreported() {
         let (dir, path) = file("write-binary", &[0xff, 0xfe, b'a']);
 
-        let error = failure(
-            write(&write_params(&path, "x\n"), &DenyRoots::default()),
-            "path_invalid",
-        );
+        let error = failure(write(&write_params(&path, "x\n")), "path_invalid");
 
         assert_eq!(data(&error)["detail"], "not_utf8");
         assert_eq!(bytes(&path), vec![0xff, 0xfe, b'a']);
@@ -1153,8 +973,8 @@ mod tests {
 
         let (first, second) = std::thread::scope(|scope| {
             let other = params.clone();
-            let handle = scope.spawn(move || write(&other, &DenyRoots::default()));
-            let mine = write(&params, &DenyRoots::default());
+            let handle = scope.spawn(move || write(&other));
+            let mine = write(&params);
             (mine, handle.join().expect("thread"))
         });
 
@@ -1181,19 +1001,15 @@ mod tests {
     fn a_read_sees_the_written_bytes_and_the_new_version() {
         let dir = temp_dir("write-read-back");
         let path = dir.join("a.ts");
-        let written =
-            write(&write_params(&path, "one\ntwo\n"), &DenyRoots::default()).expect("write");
+        let written = write(&write_params(&path, "one\ntwo\n")).expect("write");
 
-        let read = crate::fs::read(
-            &FsReadParams {
-                path: text(&path),
-                selector_fallback: None,
-                offset: 1,
-                limit: 10,
-                workspace: None,
-            },
-            &DenyRoots::default(),
-        )
+        let read = crate::fs::read(&FsReadParams {
+            path: text(&path),
+            selector_fallback: None,
+            offset: 1,
+            limit: 10,
+            workspace: None,
+        })
         .expect("read back");
 
         assert_eq!(read.total_lines, 2);
@@ -1207,11 +1023,7 @@ mod tests {
     fn an_edit_replaces_one_occurrence_and_reports_whole_files() {
         let (_dir, path) = file("edit-unique", b"alpha\nbeta\ngamma\n");
 
-        let result = edit(
-            &edit_params(&path, "beta", "BETA", false),
-            &DenyRoots::default(),
-        )
-        .expect("edit");
+        let result = edit(&edit_params(&path, "beta", "BETA", false)).expect("edit");
 
         assert_eq!(result.replacements, 1);
         assert_eq!(result.before, "alpha\nbeta\ngamma\n");
@@ -1226,8 +1038,7 @@ mod tests {
     fn replace_all_rewrites_every_occurrence() {
         let (_dir, path) = file("edit-all", b"x x x\n");
 
-        let result =
-            edit(&edit_params(&path, "x", "y", true), &DenyRoots::default()).expect("edit");
+        let result = edit(&edit_params(&path, "x", "y", true)).expect("edit");
 
         assert_eq!(result.replacements, 3);
         assert_eq!(result.before, "x x x\n");
@@ -1239,10 +1050,7 @@ mod tests {
     fn an_ambiguous_match_without_replace_all_is_refused() {
         let (dir, path) = file("edit-ambiguous", b"x x\n");
 
-        let error = failure(
-            edit(&edit_params(&path, "x", "y", false), &DenyRoots::default()),
-            "edit_ambiguous",
-        );
+        let error = failure(edit(&edit_params(&path, "x", "y", false)), "edit_ambiguous");
 
         assert_eq!(data(&error)["matches"], 2);
         assert_eq!(bytes(&path), b"x x\n".to_vec());
@@ -1254,10 +1062,7 @@ mod tests {
         let (dir, path) = file("edit-no-match", b"alpha\n");
 
         let error = failure(
-            edit(
-                &edit_params(&path, "omega", "y", true),
-                &DenyRoots::default(),
-            ),
+            edit(&edit_params(&path, "omega", "y", true)),
             "edit_no_match",
         );
 
@@ -1270,18 +1075,12 @@ mod tests {
     fn an_empty_or_identical_edit_is_a_bad_frame() {
         let (dir, path) = file("edit-bad", b"alpha\n");
 
-        let empty = failure(
-            edit(&edit_params(&path, "", "y", false), &DenyRoots::default()),
-            "bad_frame",
-        );
+        let empty = failure(edit(&edit_params(&path, "", "y", false)), "bad_frame");
         assert_eq!(empty.reason(), Some("invalid_params"));
         assert_eq!(data(&empty)["field"], "old_string");
 
         let identical = failure(
-            edit(
-                &edit_params(&path, "alpha", "alpha", true),
-                &DenyRoots::default(),
-            ),
+            edit(&edit_params(&path, "alpha", "alpha", true)),
             "bad_frame",
         );
         assert_eq!(identical.reason(), Some("invalid_params"));
@@ -1295,11 +1094,7 @@ mod tests {
     fn an_edit_keeps_crlf_and_multibyte_bytes_verbatim() {
         let (_dir, path) = file("edit-crlf", "第一行\r\nsecond\r\n".as_bytes());
 
-        let result = edit(
-            &edit_params(&path, "second", "第三", false),
-            &DenyRoots::default(),
-        )
-        .expect("edit");
+        let result = edit(&edit_params(&path, "second", "第三", false)).expect("edit");
 
         assert_eq!(result.before, "第一行\r\nsecond\r\n");
         assert_eq!(result.after, "第一行\r\n第三\r\n");
@@ -1311,10 +1106,7 @@ mod tests {
         let dir = temp_dir("edit-missing");
         let path = dir.join("a.ts");
 
-        let error = failure(
-            edit(&edit_params(&path, "a", "b", false), &DenyRoots::default()),
-            "path_invalid",
-        );
+        let error = failure(edit(&edit_params(&path, "a", "b", false)), "path_invalid");
 
         assert_eq!(error.reason(), Some(path::REASON_NOT_FOUND));
         assert!(!path.exists());
@@ -1329,7 +1121,7 @@ mod tests {
         let mut params = edit_params(&path, "alpha", "beta", false);
         params.precondition = Some(Precondition::Version { version: stale });
 
-        let error = failure(edit(&params, &DenyRoots::default()), "precondition_failed");
+        let error = failure(edit(&params), "precondition_failed");
 
         assert_eq!(error.reason(), Some(REASON_STALE_VERSION));
         assert_eq!(bytes(&path), b"changed\n".to_vec());
@@ -1345,7 +1137,7 @@ mod tests {
             version: "v1-0-0-0-0".to_string(),
         });
 
-        let error = failure(edit(&params, &DenyRoots::default()), "precondition_failed");
+        let error = failure(edit(&params), "precondition_failed");
 
         assert_eq!(error.reason(), Some(REASON_STALE_VERSION));
         assert!(entries(&dir).is_empty());
@@ -1355,10 +1147,7 @@ mod tests {
     fn an_edit_of_a_binary_file_is_refused() {
         let (dir, path) = file("edit-binary", &[0x00, 0xff, b'a']);
 
-        let error = failure(
-            edit(&edit_params(&path, "a", "b", true), &DenyRoots::default()),
-            "path_invalid",
-        );
+        let error = failure(edit(&edit_params(&path, "a", "b", true)), "path_invalid");
 
         assert_eq!(data(&error)["detail"], "not_utf8");
         assert_eq!(bytes(&path), vec![0x00, 0xff, b'a']);
@@ -1374,11 +1163,7 @@ mod tests {
         let link = dir.join("link.ts");
         std::os::unix::fs::symlink(&real, &link).expect("symlink");
 
-        let result = edit(
-            &edit_params(&link, "old", "new", false),
-            &DenyRoots::default(),
-        )
-        .expect("edit");
+        let result = edit(&edit_params(&link, "old", "new", false)).expect("edit");
 
         assert_eq!(result.path, canonical(&real));
         assert_eq!(bytes(&real), b"new\n".to_vec());
@@ -1391,22 +1176,6 @@ mod tests {
     }
 
     #[test]
-    fn a_denied_root_refuses_an_edit() {
-        let dir = temp_dir("edit-denied");
-        let path = dir.join("secret.ts");
-        std::fs::write(&path, "secret\n").expect("write");
-        let deny = DenyRoots::new([text(&dir)]);
-
-        let error = failure(
-            edit(&edit_params(&path, "secret", "leaked", true), &deny),
-            "path_denied",
-        );
-
-        assert_eq!(error.reason(), Some("deny_root"));
-        assert_eq!(bytes(&path), b"secret\n".to_vec());
-    }
-
-    #[test]
     fn a_path_that_names_no_file_is_refused() {
         let dir = temp_dir("edit-no-name");
         // `..` is not a file name, and the missing component keeps the path from
@@ -1414,203 +1183,17 @@ mod tests {
         let path = format!("{}/nope/..", text(&dir));
 
         let error = failure(
-            write(
-                &FsWriteParams {
-                    path,
-                    content: "x".to_string(),
-                    precondition: None,
-                    workspace: None,
-                    format: None,
-                    approval: None,
-                },
-                &DenyRoots::default(),
-            ),
+            write(&FsWriteParams {
+                path,
+                content: "x".to_string(),
+                precondition: None,
+                workspace: None,
+                format: None,
+            }),
             "path_invalid",
         );
 
         assert_eq!(data(&error)["detail"], "no_file_name");
         assert!(entries(&dir).is_empty());
-    }
-
-    // ---- approval -------------------------------------------------------
-
-    /// Write params carrying one approval request id.
-    fn approving_write(path: &Path, content: &str, approval: Option<&str>) -> FsWriteParams {
-        FsWriteParams {
-            approval: approval.map(str::to_string),
-            ..write_params(path, content)
-        }
-    }
-
-    /// Edit params carrying one approval request id.
-    fn approving_edit(path: &Path, old: &str, new: &str, approval: Option<&str>) -> FsEditParams {
-        FsEditParams {
-            approval: approval.map(str::to_string),
-            ..edit_params(path, old, new, false)
-        }
-    }
-
-    #[test]
-    fn an_approved_write_and_edit_reach_the_protected_surface() {
-        let dir = temp_dir("approval-protected");
-        let config = dir.join(".weaved.toml");
-        std::fs::write(&config, "grants = []\n").expect("seed");
-        let rules = dir.join("AGENTS.md");
-        std::fs::write(&rules, "be careful\n").expect("seed");
-
-        let written = write(
-            &approving_write(&config, "grants = [\"/tmp\"]\n", Some("req-9")),
-            &DenyRoots::default(),
-        )
-        .expect("approved write");
-        assert_eq!(written.approved_by.as_deref(), Some("req-9"));
-        assert_eq!(bytes(&config), b"grants = [\"/tmp\"]\n".to_vec());
-
-        let edited = edit(
-            &approving_edit(&rules, "be careful", "be precise", Some("req-10")),
-            &DenyRoots::default(),
-        )
-        .expect("approved edit");
-        assert_eq!(edited.approved_by.as_deref(), Some("req-10"));
-        assert_eq!(bytes(&rules), b"be precise\n".to_vec());
-    }
-
-    #[test]
-    fn an_approval_never_bypasses_the_grant_roots() {
-        let dir = temp_dir("approval-grant");
-        let allowed = dir.join("allowed");
-        std::fs::create_dir_all(&allowed).expect("mkdir");
-        let inside = allowed.join(".lsp.json");
-        std::fs::write(&inside, "{}\n").expect("seed");
-        let outside = dir.join("AGENTS.md");
-        std::fs::write(&outside, "rules\n").expect("seed");
-        let policy = DenyRoots::default().scoped([text(&allowed)]);
-
-        // The grant is satisfied, so the protected surface is the only refusal
-        // left — and the approval lifts exactly that one.
-        let written = write(&approving_write(&inside, "{}\n\n", Some("req-9")), &policy)
-            .expect("approved write inside the grant");
-        assert_eq!(written.approved_by.as_deref(), Some("req-9"));
-
-        let error = failure(
-            write(
-                &approving_write(&outside, "rewritten\n", Some("req-9")),
-                &policy,
-            ),
-            "grant_denied",
-        );
-        assert_eq!(error.reason(), Some("grant_root"));
-        assert_eq!(bytes(&outside), b"rules\n".to_vec());
-
-        let error = failure(
-            edit(
-                &approving_edit(&outside, "rules", "rewritten", Some("req-9")),
-                &policy,
-            ),
-            "grant_denied",
-        );
-        assert_eq!(error.reason(), Some("grant_root"));
-        assert_eq!(bytes(&outside), b"rules\n".to_vec());
-    }
-
-    #[test]
-    fn an_approval_never_bypasses_the_deny_roots() {
-        let dir = temp_dir("approval-deny");
-        let config = dir.join(".mcp.json");
-        std::fs::write(&config, "{}\n").expect("seed");
-        let deny = DenyRoots::new([text(&dir)]);
-
-        let error = failure(
-            write(&approving_write(&config, "{}\n\n", Some("req-9")), &deny),
-            "path_denied",
-        );
-        assert_eq!(error.reason(), Some("deny_root"));
-
-        let error = failure(
-            edit(&approving_edit(&config, "{}", "{ }", Some("req-9")), &deny),
-            "path_denied",
-        );
-        assert_eq!(error.reason(), Some("deny_root"));
-        assert_eq!(bytes(&config), b"{}\n".to_vec());
-    }
-
-    #[test]
-    fn an_approval_must_be_a_plausible_request_id() {
-        let dir = temp_dir("approval-shape");
-        let config = dir.join(".weaved.toml");
-        std::fs::write(&config, "original\n").expect("seed");
-        let too_long = "x".repeat(MAX_APPROVAL_CHARS + 1);
-        let nul = "req\0-9";
-
-        for approval in ["", too_long.as_str(), nul] {
-            let error = failure(
-                write(
-                    &approving_write(&config, "hijacked\n", Some(approval)),
-                    &DenyRoots::default(),
-                ),
-                "path_invalid",
-            );
-            assert_eq!(
-                error.reason(),
-                Some(path::REASON_ILLEGAL_ON_TARGET),
-                "{approval:?}"
-            );
-            assert_eq!(data(&error)["detail"], "approval");
-            assert_eq!(data(&error)["path"], path::display(&config));
-
-            let error = failure(
-                edit(
-                    &approving_edit(&config, "original", "hijacked", Some(approval)),
-                    &DenyRoots::default(),
-                ),
-                "path_invalid",
-            );
-            assert_eq!(
-                error.reason(),
-                Some(path::REASON_ILLEGAL_ON_TARGET),
-                "{approval:?}"
-            );
-            assert_eq!(data(&error)["detail"], "approval");
-        }
-        assert_eq!(bytes(&config), b"original\n".to_vec());
-
-        // The bound is inclusive: a full-length id is still a plausible one.
-        let longest = "x".repeat(MAX_APPROVAL_CHARS);
-        let written = write(
-            &approving_write(&config, "long\n", Some(&longest)),
-            &DenyRoots::default(),
-        )
-        .expect("full-length approval");
-        assert_eq!(written.approved_by.as_deref(), Some(longest.as_str()));
-    }
-
-    #[test]
-    fn an_ordinary_write_and_edit_never_echo_an_approval() {
-        let (dir, path) = file("approval-ordinary", b"one\n");
-
-        let written = write(&write_params(&path, "two\n"), &DenyRoots::default()).expect("write");
-        assert_eq!(written.operation, WriteOperation::Updated);
-        assert_eq!(written.approved_by, None);
-        assert_eq!(bytes(&path), b"two\n".to_vec());
-
-        let edited = edit(
-            &edit_params(&path, "two", "three", false),
-            &DenyRoots::default(),
-        )
-        .expect("edit");
-        assert_eq!(edited.replacements, 1);
-        assert_eq!(edited.approved_by, None);
-        assert_eq!(bytes(&path), b"three\n".to_vec());
-
-        // An ordinary file needs no approval, and one that is present changes
-        // nothing beyond the echo.
-        let written = write(
-            &approving_write(&path, "four\n", Some("req-11")),
-            &DenyRoots::default(),
-        )
-        .expect("ordinary write with an approval");
-        assert_eq!(written.approved_by.as_deref(), Some("req-11"));
-        assert_eq!(bytes(&path), b"four\n".to_vec());
-        assert_eq!(entries(&dir), vec!["a.ts"]);
     }
 }

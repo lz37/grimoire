@@ -11,23 +11,18 @@
  * file or an in-memory shadow.
  */
 import { describe, expect, it } from 'vitest'
-import { SigilError } from 'sigil'
+import type { SigilError } from 'sigil'
 import {
   DomainGlobalStore,
   GLOBAL_AGENTS_PATH,
-  GLOBAL_AUDIT_DOMAIN,
-  GLOBAL_AUDIT_KIND,
-  GLOBAL_AUDIT_TABLE,
   GLOBAL_BODY_MAX_BYTES,
   GLOBAL_FILES_DOMAIN,
   GLOBAL_FILES_TABLE,
   GLOBAL_ROOT,
   MemoryGlobalStore,
-  appendGlobalAudit,
   ensureStorageDomains,
   globalAddressPath,
   globalFilePath,
-  globalPathHash,
   globalRemovalTarget,
   isGlobalAddress,
   isGlobalSkillName,
@@ -133,15 +128,11 @@ describe('memory global store', () => {
     })
   })
 
-  it('writes and removes with the same version contract as the domain', async () => {
+  it('writes and removes', async () => {
     const store = new MemoryGlobalStore([{ path: GLOBAL_AGENTS_PATH, body: 'old\n', updatedAt: 5 }])
-    const written = await store.write(GLOBAL_AGENTS_PATH, 'new\n', '5')
+    const written = await store.write(GLOBAL_AGENTS_PATH, 'new\n')
     expect(written.body).toBe('new\n')
     expect(Number(written.version)).toBeGreaterThan(5)
-    const stale = await store
-      .write(GLOBAL_AGENTS_PATH, 'other\n', '5')
-      .catch((error: unknown) => error)
-    expect(stale).toMatchObject({ code: 'precondition_failed' })
     expect(await store.remove(GLOBAL_AGENTS_PATH)).toBe(true)
     expect(await store.remove(GLOBAL_AGENTS_PATH)).toBe(false)
   })
@@ -238,7 +229,7 @@ describe('global writes', () => {
 
   it('writes, reports the produced version, and removes', async () => {
     const store = new DomainGlobalStore(tableOf(records))
-    const written = await store.write(GLOBAL_AGENTS_PATH, 'new\n', '5')
+    const written = await store.write(GLOBAL_AGENTS_PATH, 'new\n')
     expect(written.body).toBe('new\n')
     // The stamp is the version, and it must move even within one millisecond.
     expect(Number(written.version)).toBeGreaterThan(5)
@@ -249,25 +240,9 @@ describe('global writes', () => {
     expect(await store.read(GLOBAL_AGENTS_PATH)).toBeUndefined()
   })
 
-  it('holds a write to the version it was given', async () => {
-    const store = new DomainGlobalStore(
-      tableOf(new Map([[GLOBAL_AGENTS_PATH, { body: 'old\n', updatedAt: 5 }]])),
-    )
-    const stale = await store
-      .write(GLOBAL_AGENTS_PATH, 'new\n', '4')
-      .catch((error: unknown) => error)
-    expect(stale).toMatchObject({ code: 'precondition_failed' })
-    expect((stale as SigilError).data).toMatchObject({ reason: 'stale_version' })
-
-    const notAbsent = await store
-      .write(GLOBAL_AGENTS_PATH, 'new\n', null)
-      .catch((error: unknown) => error)
-    expect(notAbsent).toMatchObject({ code: 'precondition_failed' })
-  })
-
-  it('creates only when the key is absent', async () => {
+  it('writes a new key unconditionally', async () => {
     const store = new DomainGlobalStore(tableOf(new Map()))
-    const created = await store.write('skills/report/SKILL.md', 'body\n', null)
+    const created = await store.write('skills/report/SKILL.md', 'body\n')
     expect(created.body).toBe('body\n')
     expect(await store.read('skills/report/SKILL.md')).toEqual(created)
   })
@@ -275,38 +250,35 @@ describe('global writes', () => {
   it('refuses a body past the cap and a path outside the whitelist', async () => {
     const store = new DomainGlobalStore(tableOf(new Map()))
     const tooLarge = await store
-      .write(GLOBAL_AGENTS_PATH, 'x'.repeat(GLOBAL_BODY_MAX_BYTES + 1), null)
+      .write(GLOBAL_AGENTS_PATH, 'x'.repeat(GLOBAL_BODY_MAX_BYTES + 1))
       .catch((error: unknown) => error)
     expect(tooLarge).toMatchObject({ code: 'path_invalid' })
     expect((tooLarge as SigilError).data).toMatchObject({ reason: 'body_too_large' })
 
-    const outside = await store.write('notes.md', 'body', null).catch((error: unknown) => error)
+    const outside = await store.write('notes.md', 'body').catch((error: unknown) => error)
     expect(outside).toMatchObject({ code: 'path_invalid' })
     expect(records.has('notes.md')).toBe(false)
   })
 
-  it('serializes concurrent writes so one of them loses the version', async () => {
+  it('serializes concurrent writes in call order', async () => {
     const store = new DomainGlobalStore(
       tableOf(new Map([[GLOBAL_AGENTS_PATH, { body: 'old\n', updatedAt: 5 }]])),
     )
     const results = await Promise.allSettled([
-      store.write(GLOBAL_AGENTS_PATH, 'a\n', '5'),
-      store.write(GLOBAL_AGENTS_PATH, 'b\n', '5'),
+      store.write(GLOBAL_AGENTS_PATH, 'a\n'),
+      store.write(GLOBAL_AGENTS_PATH, 'b\n'),
     ])
-    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1)
-    expect(results.filter((result) => result.status === 'rejected')).toHaveLength(1)
-    const stored = await store.read(GLOBAL_AGENTS_PATH)
-    expect(['a\n', 'b\n']).toContain(stored?.body)
+    expect(results.every((result) => result.status === 'fulfilled')).toBe(true)
+    expect(await store.read(GLOBAL_AGENTS_PATH)).toMatchObject({ body: 'b\n' })
   })
 })
 
 describe('ensureStorageDomains', () => {
-  it('opens both domains with the contracted specs and closes only what it opened', async () => {
+  it('opens the domain with the contracted spec and closes only what it opened', async () => {
     const opened: { name: string; layout?: string; tables: string[] }[] = []
     const closed: string[] = []
     const tables: Record<string, unknown> = {
       [GLOBAL_FILES_TABLE]: tableOf(new Map()),
-      [GLOBAL_AUDIT_TABLE]: tableOf(new Map()),
     }
     const domain = (name: string) => ({
       name,
@@ -332,21 +304,18 @@ describe('ensureStorageDomains', () => {
     // path (`AGENTS.md`, `skills/<name>/SKILL.md`). `single` keeps the key opaque.
     expect(opened).toEqual([
       { name: GLOBAL_FILES_DOMAIN, layout: 'single', tables: [GLOBAL_FILES_TABLE] },
-      { name: GLOBAL_AUDIT_DOMAIN, layout: 'single', tables: [GLOBAL_AUDIT_TABLE] },
     ])
     expect(handles?.files).toBe(tables[GLOBAL_FILES_TABLE])
-    expect(handles?.audit).toBe(tables[GLOBAL_AUDIT_TABLE])
 
     await handles?.close()
     await handles?.close()
-    expect(closed).toEqual([GLOBAL_FILES_DOMAIN, GLOBAL_AUDIT_DOMAIN])
+    expect(closed).toEqual([GLOBAL_FILES_DOMAIN])
   })
 
   it('reuses an already open domain and never closes it', async () => {
     const closed: string[] = []
     const tables: Record<string, unknown> = {
       [GLOBAL_FILES_TABLE]: tableOf(new Map()),
-      [GLOBAL_AUDIT_TABLE]: tableOf(new Map()),
     }
     const domain = (name: string) => ({
       name,
@@ -364,15 +333,14 @@ describe('ensureStorageDomains', () => {
       get: (name: string) => (name === GLOBAL_FILES_DOMAIN ? domain(name) : undefined),
     }
     const handles = await ensureStorageDomains({ get: () => facility })
-    expect(openCalls).toEqual([GLOBAL_AUDIT_DOMAIN])
+    expect(openCalls).toEqual([])
     await handles?.close()
-    expect(closed).toEqual([GLOBAL_AUDIT_DOMAIN])
+    expect(closed).toEqual([])
   })
 
   it('is idempotent across calls that race on the same open', async () => {
     const tables: Record<string, unknown> = {
       [GLOBAL_FILES_TABLE]: tableOf(new Map()),
-      [GLOBAL_AUDIT_TABLE]: tableOf(new Map()),
     }
     const open: string[] = []
     const domain = (name: string) => ({ name, table: (table: string) => tables[table] })
@@ -385,7 +353,6 @@ describe('ensureStorageDomains', () => {
     }
     const handles = await ensureStorageDomains({ get: () => facility })
     expect(handles?.files).toBe(tables[GLOBAL_FILES_TABLE])
-    expect(handles?.audit).toBe(tables[GLOBAL_AUDIT_TABLE])
   })
 
   it('reports no handles when the deployment mounts no facility', async () => {
@@ -397,54 +364,6 @@ describe('ensureStorageDomains', () => {
   it('fails loud when the facility cannot open the domain', async () => {
     const failure = await ensureStorageDomains({ get: () => ({}) }).catch((error: unknown) => error)
     expect(failure).toMatchObject({ code: 'upstream_error' })
-  })
-})
-
-describe('global audit', () => {
-  it('appends one keyed record with a hash, never the body', async () => {
-    const audit = new Map<string, unknown>()
-    const ctx = {
-      get: () => ({
-        get: (domain: string) =>
-          domain === GLOBAL_AUDIT_DOMAIN
-            ? {
-                table: (table: string) =>
-                  table === GLOBAL_AUDIT_TABLE ? tableOf(audit) : undefined,
-              }
-            : undefined,
-      }),
-    }
-    const wrote = await appendGlobalAudit(ctx, {
-      requestId: 'req-1',
-      tool: 'write',
-      target: 'res://global/AGENTS.md',
-      outcome: 'applied',
-      at: 1_700_000_000_000,
-    })
-    expect(wrote).toBe(true)
-    expect([...audit.entries()]).toEqual([
-      [
-        '1700000000000-req-1',
-        {
-          kind: GLOBAL_AUDIT_KIND,
-          tool: 'write',
-          pathHash: globalPathHash('AGENTS.md'),
-          outcome: 'applied',
-          at: 1_700_000_000_000,
-        },
-      ],
-    ])
-    const [record] = audit.values()
-    expect(JSON.stringify(record)).not.toContain('AGENTS')
-  })
-
-  it('reports no append when the audit domain is not open', async () => {
-    expect(
-      await appendGlobalAudit(
-        { get: () => undefined },
-        { requestId: 'r', tool: 'delete', target: 'res://global/skills/x', outcome: 'failed' },
-      ),
-    ).toBe(false)
   })
 })
 

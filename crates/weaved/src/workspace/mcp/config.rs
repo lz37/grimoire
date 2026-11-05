@@ -24,8 +24,6 @@ use sigil_protocol::{
 
 use crate::workspace::{ConfigFile, invalid, servers};
 
-use crate::fs::path::DenyRoots;
-
 /// The one file a workspace's MCP configuration lives in.
 const MCP_CONFIG_FILE: &str = ".mcp.json";
 
@@ -86,8 +84,8 @@ impl McpServer {
 /// cannot be read, or an entry that cannot be a stdio server, is a report,
 /// because an unusable configuration must never look like a workspace with no
 /// servers.
-pub(crate) fn discover(root: &Path, deny: &DenyRoots) -> Result<Vec<McpServer>, ProtocolError> {
-    let Some(config) = ConfigFile::read(root, MCP_CONFIG_FILE, deny)? else {
+pub(crate) fn discover(root: &Path) -> Result<Vec<McpServer>, ProtocolError> {
+    let Some(config) = ConfigFile::read(root, MCP_CONFIG_FILE)? else {
         return Ok(Vec::new());
     };
     let Some(entries) = servers(&config, "mcpServers")? else {
@@ -269,7 +267,7 @@ mod tests {
     }
 
     fn discovered(body: &str) -> Result<Vec<McpServer>, ProtocolError> {
-        discover(&project("mcp-config", body), &DenyRoots::default())
+        discover(&project("mcp-config", body))
     }
 
     fn lookup(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
@@ -317,11 +315,7 @@ mod tests {
     fn a_configuration_without_servers_names_none() {
         assert!(discovered(r#"{}"#).expect("empty document").is_empty());
         let dir = temp_dir("mcp-config-absent");
-        assert!(
-            discover(&dir, &DenyRoots::default())
-                .expect("no configuration file")
-                .is_empty()
-        );
+        assert!(discover(&dir).expect("no configuration file").is_empty());
     }
 
     #[test]
@@ -334,11 +328,7 @@ mod tests {
             r#"{"mcpServers":{"filesystem":{"command":"fake"}}}"#,
         )
         .expect("write visible config");
-        assert!(
-            discover(&dir, &DenyRoots::default())
-                .expect("visible file is not read")
-                .is_empty()
-        );
+        assert!(discover(&dir).expect("visible file is not read").is_empty());
     }
 
     #[test]
@@ -355,7 +345,7 @@ mod tests {
         )
         .expect("write visible config");
 
-        let found = discover(&dir, &DenyRoots::default()).expect("discovery");
+        let found = discover(&dir).expect("discovery");
         assert_eq!(
             found
                 .iter()

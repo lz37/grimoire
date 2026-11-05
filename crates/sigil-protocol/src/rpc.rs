@@ -68,14 +68,10 @@
 //!
 //! The deletion slice adds `fs.delete`: one entry, or one whole directory tree
 //! when `recursive` is set. The node enumerates the tree before removing
-//! anything, refuses a protected target or descendant as a whole, bounds the walk
-//! at [`MAX_DELETE_ENTRIES`], and reports per-entry failures next to the entries
-//! that are gone instead of aborting halfway through. `approval` carries the
-//! request id of an approval the plugin already obtained; the node cannot verify
-//! that decision, so the field is an audit echo and never an authorization token.
-//! `fs.write` and `fs.edit` carry the same `approval` with the same meaning and
-//! echo it as `approved_by`, so a protected target can be mutated only with an
-//! approval the plugin chose to obtain.
+//! anything, bounds the walk at [`MAX_DELETE_ENTRIES`], and reports per-entry
+//! failures next to the entries that are gone instead of aborting halfway
+//! through. A mutation carries no consent field: every write is an ordinary
+//! write, and the only guard is the caller's own precondition.
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -398,27 +394,15 @@ pub struct FsWriteParams {
     pub workspace: Option<String>,
     /// Ask the workspace's language servers to format the new bytes.
     ///
-    /// Absent, `null` and `false` all mean the write lands exactly as sent, so an
-    /// older caller's request keeps its old behaviour byte for byte. `true` adds one
-    /// `textDocument/formatting` round trip inside the same mutation: the node writes
-    /// the given bytes, syncs them, formats them, writes the formatter's result and
-    /// syncs that. A formatter that is unsupported, slow or broken never fails the
-    /// write and never loses it — the given bytes stay on disk.
+    /// Absent, `null` and `false` all mean the write lands exactly as sent. `true`
+    /// adds one `textDocument/formatting` round trip inside the same mutation: the
+    /// node writes the given bytes, syncs them, formats them, writes the
+    /// formatter's result and syncs that. A formatter that is unsupported, slow or
+    /// broken never fails the write and never loses it — the given bytes stay on
+    /// disk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub format: Option<bool>,
-    /// Opaque request id of an approval the plugin already obtained, echoed back on
-    /// the result.
-    ///
-    /// The same contract as [`FsDeleteParams::approval`]: a string on the wire proves
-    /// nothing, and the node cannot verify that a human decided anything. The plugin
-    /// is the authority boundary; this field only carries the request id so the audit
-    /// trail survives on the caller side. When it is absent, a protected target is
-    /// refused exactly as before; when it is present, the protected-surface refusal
-    /// is skipped while the grant roots and deny roots still apply.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub approval: Option<String>,
 }
 
 /// What a write did to the path.
@@ -525,10 +509,6 @@ pub struct FsWriteResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub format: Option<LspFormat>,
-    /// The request id this call carried in `approval`, echoed for audit.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub approved_by: Option<String>,
 }
 
 /// `fs.edit` parameters. The whole file is read, edited and written back.
@@ -553,15 +533,6 @@ pub struct FsEditParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub format: Option<bool>,
-    /// Opaque request id of an approval the plugin already obtained, echoed back on
-    /// the result.
-    ///
-    /// The same contract as [`FsWriteParams::approval`]: absent keeps the previous
-    /// behaviour and a protected target is refused, present skips the
-    /// protected-surface refusal while the grant roots and deny roots still apply.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub approval: Option<String>,
 }
 
 /// `fs.edit` result. `before` and `after` are the whole file, not the delta.
@@ -586,10 +557,6 @@ pub struct FsEditResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub format: Option<LspFormat>,
-    /// The request id this call carried in `approval`, echoed for audit.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub approved_by: Option<String>,
 }
 
 /// What one removed entry was.
@@ -637,30 +604,6 @@ pub struct FsDeleteParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub workspace: Option<String>,
-    /// Opaque request id of an approval the plugin already obtained, echoed back on
-    /// the result.
-    ///
-    /// The node cannot verify that a human decided anything: a string on the wire
-    /// proves nothing, and there is deliberately no signature or token scheme here.
-    /// The plugin is the authority boundary — it decides when to ask — and this
-    /// field only carries the request id so the audit trail survives on the caller
-    /// side. When it is absent, a protected target is refused exactly as before;
-    /// when it is present, the protected-surface refusal is skipped while the
-    /// grant roots and deny roots still apply.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub approval: Option<String>,
-    /// `data.preview.sha256` of the removal scope this call was approved for.
-    ///
-    /// A protected refusal reports the plan the call would have carried out, and
-    /// that digest identifies the scope. When the caller sends it back, the node
-    /// rebuilds the plan and refuses with `precondition_failed` and
-    /// `data.reason: "stale_preview"` — removing nothing — unless the digest
-    /// still matches, so an approval cannot be carried out against a tree that
-    /// grew or shrank after the human saw it. Absent is the unguarded call.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub expected: Option<String>,
 }
 
 /// One entry the node removed, as it saw it before removal.
@@ -693,10 +636,10 @@ pub struct DeleteFailure {
 ///
 /// `deleted` lists every entry that is gone, deepest first, and `count` is its
 /// length: a directory appears once it is empty, after the entries that were
-/// inside it. `failed` lists what was left behind. A refused call — a protected
-/// target or descendant, a missing path, a non-empty directory without
-/// `recursive`, or a tree over [`MAX_DELETE_ENTRIES`] — removes nothing and fails
-/// as a whole instead of answering here.
+/// inside it. `failed` lists what was left behind. A refused call — a missing
+/// path, a non-empty directory without `recursive`, or a tree over
+/// [`MAX_DELETE_ENTRIES`] — removes nothing and fails as a whole instead of
+/// answering here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct FsDeleteResult {
     /// Canonical target-native absolute path of the requested entry.
@@ -709,10 +652,6 @@ pub struct FsDeleteResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub workspace: Option<String>,
-    /// The request id this call carried in `approval`, echoed for audit.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub approved_by: Option<String>,
 }
 
 /// Which shell runs a command. The node must advertise it in `hello.shells`.
@@ -1601,7 +1540,6 @@ mod tests {
                 precondition: None,
                 workspace: None,
                 format: None,
-                approval: None,
             }),
             json!({ "path": "/tmp/new.txt", "content": "hello\n" })
         );
@@ -1619,7 +1557,6 @@ mod tests {
                 workspace: None,
                 lsp: Vec::new(),
                 format: None,
-                approved_by: None,
             }),
             json!({
                 "path": "/tmp/new.txt",
@@ -1639,7 +1576,6 @@ mod tests {
                 workspace: None,
                 lsp: Vec::new(),
                 format: None,
-                approved_by: None,
             })["before"],
             json!("hi\n")
         );
@@ -1658,7 +1594,6 @@ mod tests {
                 }),
                 workspace: None,
                 format: None,
-                approval: None,
             }),
             json!({
                 "path": "/home/dev/proj/src/a.ts",
@@ -1678,7 +1613,6 @@ mod tests {
                 workspace: None,
                 lsp: Vec::new(),
                 format: None,
-                approved_by: None,
             }),
             json!({
                 "path": "/home/dev/proj/src/a.ts",
@@ -1698,8 +1632,6 @@ mod tests {
                 path: "/home/dev/proj/tmp".to_string(),
                 recursive: None,
                 workspace: None,
-                approval: None,
-                expected: None,
             }),
             json!({ "path": "/home/dev/proj/tmp" })
         );
@@ -1708,15 +1640,11 @@ mod tests {
                 path: "tmp".to_string(),
                 recursive: Some(true),
                 workspace: Some("proj".to_string()),
-                approval: Some("req-9".to_string()),
-                expected: Some("00ff".to_string()),
             }),
             json!({
                 "path": "tmp",
                 "recursive": true,
                 "workspace": "proj",
-                "approval": "req-9",
-                "expected": "00ff",
             })
         );
         assert_eq!(
@@ -1745,7 +1673,6 @@ mod tests {
                     reason: "permission denied".to_string(),
                 }],
                 workspace: None,
-                approved_by: None,
             }),
             json!({
                 "path": "/home/dev/proj/tmp",
@@ -1771,24 +1698,19 @@ mod tests {
             path: "tmp".to_string(),
             recursive: Some(false),
             workspace: Some("proj".to_string()),
-            approval: Some("req-9".to_string()),
-            expected: Some("ab".repeat(32)),
         };
         let text = serde_json::to_string(&params).expect("serialises");
         assert_eq!(
             serde_json::from_str::<FsDeleteParams>(&text).expect("parses"),
             params
         );
-        // An older caller's request has no `approval` or `expected` and still
-        // parses.
+        // A bare request parses with every optional field absent.
         assert_eq!(
             serde_json::from_str::<FsDeleteParams>(r#"{"path":"/tmp/x"}"#).expect("parses"),
             FsDeleteParams {
                 path: "/tmp/x".to_string(),
                 recursive: None,
                 workspace: None,
-                approval: None,
-                expected: None,
             }
         );
 
@@ -1802,7 +1724,6 @@ mod tests {
             count: 1,
             failed: Vec::new(),
             workspace: Some("proj".to_string()),
-            approved_by: Some("req-9".to_string()),
         };
         let text = serde_json::to_string(&result).expect("serialises");
         assert_eq!(
@@ -1812,8 +1733,9 @@ mod tests {
     }
 
     #[test]
-    fn write_and_edit_carry_the_same_approval_as_delete() {
-        // Absent: exactly the body an older caller sends.
+    fn write_and_edit_carry_no_consent_field() {
+        // A mutation is an ordinary write: nothing but the bytes and an optional
+        // precondition travels, so an older caller's body is still exactly this.
         assert_eq!(
             to_json(FsWriteParams {
                 path: "a.ts".to_string(),
@@ -1821,7 +1743,6 @@ mod tests {
                 precondition: None,
                 workspace: None,
                 format: None,
-                approval: None,
             }),
             json!({ "path": "a.ts", "content": "x\n" })
         );
@@ -1834,7 +1755,6 @@ mod tests {
                 precondition: None,
                 workspace: None,
                 format: None,
-                approval: None,
             }),
             json!({
                 "path": "a.ts",
@@ -1844,62 +1764,33 @@ mod tests {
             })
         );
 
-        // Present: one key, spelled the way `fs.delete` spells it.
+        // The exact key set, so a re-introduced consent field fails here.
+        let written = to_json(FsWriteParams {
+            path: "a.ts".to_string(),
+            content: "x\n".to_string(),
+            precondition: None,
+            workspace: None,
+            format: None,
+        });
         assert_eq!(
-            to_json(FsWriteParams {
-                path: "a.ts".to_string(),
-                content: "x\n".to_string(),
-                precondition: None,
-                workspace: None,
-                format: None,
-                approval: Some("req-9".to_string()),
-            })["approval"],
-            json!("req-9")
+            written.as_object().map(|map| map.len()),
+            Some(2),
+            "a write carries a path and its bytes only: {written}"
         );
+        let result = to_json(FsWriteResult {
+            path: "a.ts".to_string(),
+            operation: WriteOperation::Created,
+            version: "v1".to_string(),
+            before: None,
+            after: "x\n".to_string(),
+            workspace: None,
+            lsp: Vec::new(),
+            format: None,
+        });
         assert_eq!(
-            to_json(FsEditParams {
-                path: "a.ts".to_string(),
-                old_string: "x".to_string(),
-                new_string: "y".to_string(),
-                replace_all: false,
-                precondition: None,
-                workspace: None,
-                format: None,
-                approval: Some("req-9".to_string()),
-            })["approval"],
-            json!("req-9")
-        );
-
-        // The echo uses the delete field name and is omitted when the request
-        // carried no approval.
-        assert_eq!(
-            to_json(FsWriteResult {
-                path: "a.ts".to_string(),
-                operation: WriteOperation::Created,
-                version: "v1".to_string(),
-                before: None,
-                after: "x\n".to_string(),
-                workspace: None,
-                lsp: Vec::new(),
-                format: None,
-                approved_by: Some("req-9".to_string()),
-            })["approved_by"],
-            json!("req-9")
-        );
-        assert_eq!(
-            to_json(FsEditResult {
-                path: "a.ts".to_string(),
-                version: "v2".to_string(),
-                replacements: 1,
-                before: "x\n".to_string(),
-                after: "y\n".to_string(),
-                workspace: None,
-                lsp: Vec::new(),
-                format: None,
-                approved_by: None,
-            })
-            .get("approved_by"),
-            None
+            result.as_object().map(|map| map.len()),
+            Some(5),
+            "a write result reports the path, the operation, both byte strings and the version"
         );
     }
 
@@ -2164,7 +2055,6 @@ mod tests {
                 precondition: None,
                 workspace: None,
                 format: None,
-                approval: None,
             })
             .expect("serialises"),
             r#"{"path":"a.ts","old_string":"42","new_string":"43","replace_all":false}"#
@@ -2196,7 +2086,6 @@ mod tests {
                 precondition: None,
                 workspace: Some("proj".to_string()),
                 format: None,
-                approval: None,
             }),
             json!({
                 "path": "src/a.ts",
@@ -2255,7 +2144,6 @@ mod tests {
                 workspace: Some("proj".to_string()),
                 lsp: Vec::new(),
                 format: None,
-                approved_by: None,
             }),
             json!({
                 "path": "src/a.ts",
@@ -2277,7 +2165,6 @@ mod tests {
                 workspace: None,
                 lsp: Vec::new(),
                 format: None,
-                approved_by: None,
             })
             .get("workspace")
             .is_none()
@@ -2425,7 +2312,6 @@ mod tests {
                 workspace: Some("proj".to_string()),
                 lsp: Vec::new(),
                 format: None,
-                approved_by: None,
             }),
             json!({
                 "path": "src/a.ts",
@@ -2457,7 +2343,6 @@ mod tests {
                     },
                 ],
                 format: None,
-                approved_by: None,
             }),
             json!({
                 "path": "src/a.ts",
@@ -2519,7 +2404,6 @@ mod tests {
                 precondition: None,
                 workspace: None,
                 format: Some(true),
-                approval: None,
             }),
             json!({ "path": "a.ts", "content": "let x=1\n", "format": true })
         );
@@ -2532,7 +2416,6 @@ mod tests {
                 precondition: None,
                 workspace: None,
                 format: None,
-                approval: None,
             }),
             json!({
                 "path": "a.ts",
@@ -2557,7 +2440,6 @@ mod tests {
                     status: FormatStatus::Formatted,
                     error: None,
                 }),
-                approved_by: None,
             })["format"],
             json!({ "server": "typescript-language-server", "status": "formatted" })
         );
@@ -2582,7 +2464,6 @@ mod tests {
                     "the formatter answered an error",
                 )),
             }),
-            approved_by: None,
         });
         assert_eq!(failed["format"]["status"], json!("failed"));
         assert_eq!(failed["format"]["server"], json!("rust-analyzer"));

@@ -25,7 +25,6 @@ use sigil_protocol::{ErrorCode, ProtocolError, WorkspaceOpenParams};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, WriteHalf};
 use tokio::sync::Notify;
 
-use crate::fs::DenyRoots;
 use crate::test_support::temp_dir;
 use crate::workspace::Registry;
 
@@ -249,7 +248,7 @@ impl Fixtures {
                   _root: PathBuf,
                   catalog: Arc<Catalog>,
                   tap: Arc<Tap>,
-                  _sandbox: crate::sandbox::Sandbox| {
+                  _env: std::collections::BTreeMap<String, String>| {
                 let fixtures = Arc::clone(&fixtures);
                 Box::pin(async move { fixtures.start(&server.command, catalog, tap).await })
             },
@@ -358,15 +357,12 @@ pub(crate) fn project_with(label: &str, entries: Value) -> (Arc<Registry>, McpWo
     .expect("write mcp config");
     let registry = Arc::new(Registry::new());
     let info = registry
-        .open(
-            &WorkspaceOpenParams {
-                path: dir.to_string_lossy().into_owned(),
-                name: Some("proj".to_string()),
-                direnv: None,
-                timeout_ms: None,
-            },
-            &DenyRoots::default(),
-        )
+        .open(&WorkspaceOpenParams {
+            path: dir.to_string_lossy().into_owned(),
+            name: Some("proj".to_string()),
+            direnv: None,
+            timeout_ms: None,
+        })
         .expect("open the project");
     let workspace = registry.mcp(&info.name).expect("mcp workspace");
     (registry, workspace)

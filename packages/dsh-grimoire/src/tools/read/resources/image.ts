@@ -37,7 +37,7 @@
  * Capability refusals happen before the RPC whenever this side can decide them:
  * no mounted attachment store, a deployment whose image policy rejects the
  * media type, or a model route that does not declare image input. Each is a
- * `path_denied` carrying a stable `data.reason` (`attachments_unavailable`,
+ * `path_invalid` carrying a stable `data.reason` (`attachments_unavailable`,
  * `image_type_not_accepted`, `image_input_unsupported`) and a message naming the
  * repair: this deployment will not read that path as an image, so the node is
  * not asked for bytes. A path with an unsupported extension, or an image above
@@ -51,7 +51,6 @@ import type { Context } from '@deepseek-ai/cordis'
 import { FsVersion } from '@deepseek-ai/dsh-fs'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
-import { authorizeCall } from '#src/authorize'
 import { fail } from '#src/errors'
 import {
   SigilError,
@@ -64,7 +63,7 @@ import {
   type FsImageParams,
   type ImageMediaType,
 } from 'sigil'
-import { remoteTarget } from '#src/tools/remote'
+import { remoteTarget, resolveRemoteNode } from '#src/tools/remote'
 import type { FsImageReadPlan, ImageReadValue, ReadContext } from '#src/tools/read/types'
 
 /** Relative deadline for one `fs.image`, matching the documented image budget. */
@@ -84,16 +83,16 @@ export const IMAGE_REASON_INPUT_UNSUPPORTED = 'image_input_unsupported'
  *
  * The file may be perfectly valid and present; what is missing is a mounted
  * store, a policy that accepts the media type, or a route that can inspect
- * images. Either way this deployment will not read that path as an image, which
- * is a denial rather than an upstream fault, so it is `path_denied` with a
- * stable `data.reason` the host can branch on without parsing prose.
+ * images. Either way this deployment will not read that path as an image, so it
+ * is a locally refused address: `path_invalid` with a stable `data.reason` the
+ * host can branch on without parsing prose.
  *
  * @param reason - stable `data.reason` discriminator.
  * @param message - model-facing detail naming the repair.
- * @throws SigilError coded `path_denied` with the reason attached.
+ * @throws SigilError coded `path_invalid` with the reason attached.
  */
 function refuseCapability(reason: string, message: string): never {
-  throw new SigilError('path_denied', message, { data: { reason } })
+  throw new SigilError('path_invalid', message, { data: { reason } })
 }
 
 /**
@@ -205,7 +204,7 @@ function declaredMediaType(filePath: string): ImageMediaType | undefined {
  * @param ctx - context used to resolve the optional `llm` service.
  * @param exec - the calling execution, which names the route.
  * @param requestedPath - the raw path rendered in refusal messages.
- * @throws HarnessError `path_denied` with `data.reason` `image_input_unsupported`.
+ * @throws HarnessError `path_invalid` with `data.reason` `image_input_unsupported`.
  */
 async function assertImageCapableRoute(
   ctx: Context,
@@ -694,7 +693,7 @@ export async function readFsImage(
       `cannot read "${requestedPath}": the ${extension} extension does not declare a supported image format; read :img accepts PNG/JPEG/WebP/GIF files, including extension-less files in those formats`,
     )
   }
-  const { node, grantRoots } = authorizeCall(deps, exec, plan.node)
+  const node = resolveRemoteNode(deps, plan.node)
   const store = serviceOf<ImageAttachmentStore>(deps.ctx, 'attachments')
   if (store === undefined) {
     refuseCapability(
@@ -719,7 +718,6 @@ export async function readFsImage(
     answer = await node.link.request(METHOD_FS_IMAGE, params, {
       deadlineMs: IMAGE_DEADLINE_MS,
       signal: exec.signal,
-      grantRoots,
       onEvent: (event) => {
         stream.accept(event)
       },

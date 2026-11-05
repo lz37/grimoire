@@ -120,8 +120,6 @@ describe('remote glob', () => {
       max_results: 50,
     })
     expect(request.deadline_ms).toBe(30_000)
-    // The node canonicalizes the walked root; the frame states the Agent's roots.
-    expect(request.grant_roots).toEqual(['/'])
     expect(value).toEqual({
       root: '/home/zero/repo/src',
       paths: ['/home/zero/repo/src/a.ts', '/home/zero/repo/src/b.ts'],
@@ -132,27 +130,6 @@ describe('remote glob', () => {
       ['/home/zero/repo/src/a.ts', '/home/zero/repo/src/b.ts'].join('\n'),
     )
     expect(host.registry.own(agent)).toContain('glob')
-  })
-
-  it('refuses an ungranted Agent before any search frame', async () => {
-    const host = await startPlugin({ trusted: TRUSTED, grants: {} })
-    hosts.push(host)
-    const agent = host.createAgent('agent-1')
-    const glob = host.tool(agent.id, 'glob')
-    if (glob === undefined) throw new Error('the agent scope has no remote glob')
-    const node = serveNode(host, (request) =>
-      ok(request, { path: '/home/zero/repo', matches: [], truncated: false }),
-    )
-    await node.welcome
-
-    await expect(
-      glob.execute({ path: 'res://fs/alpha/abs/home/zero/repo', pattern: '*' }, EXEC),
-    ).rejects.toMatchObject({
-      code: 'grant_denied',
-      data: { node: 'alpha', reason: 'no_grant' },
-    })
-    // Local authorization, so the node never sees the call.
-    expect(node.requests).toEqual([])
   })
 
   it('roots a workspace search at its relative root and names the association', async () => {
@@ -395,7 +372,6 @@ describe('remote grep', () => {
       ignore_case: true,
     })
     expect(node.requests[0]?.deadline_ms).toBe(30_000)
-    expect(node.requests[0]?.grant_roots).toEqual(['/'])
     expect(value.matches).toEqual([
       { path: '/home/zero/proj/src/a.ts', lineNumber: 8, line: '// TODO: tighten this' },
       { path: '/home/zero/proj/src/b.ts', lineNumber: 2, line: '// TODO: and this' },

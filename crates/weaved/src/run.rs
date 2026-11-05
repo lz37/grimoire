@@ -507,7 +507,6 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::exec::{StreamTask, Terminal};
-    use crate::fs::DenyRoots;
     use crate::identity::Identity;
     use crate::shell::Shells;
     use crate::test_support::temp_dir;
@@ -520,31 +519,18 @@ mod tests {
         )
         .expect("valid private key");
         let public_key = Identity::from_private_key(&private_key).public_key();
-        let mut sandbox = crate::sandbox::SandboxConfig {
-            global_shell: true,
-            network: true,
-            ..crate::sandbox::SandboxConfig::default()
-        };
-        #[cfg(unix)]
-        {
-            sandbox.read = vec!["/tmp".to_string()];
-            sandbox.write = vec!["/tmp".to_string()];
-        }
         Config {
             node_id: Some("8f14e45f-6a1b-4d3c-9e2f-0a1b2c3d4e5f".to_string()),
             name: "win-box".to_string(),
             description: "Windows build box".to_string(),
             machine: String::new(),
-            isolation: crate::sandbox::Isolation::None,
-            sandbox,
-            environment: crate::sandbox::EnvironmentConfig::default(),
+            global_shell: true,
+            environment: crate::config::EnvironmentConfig::default(),
             sigil: "ws://127.0.0.1:9/sigil".to_string(),
             public_key: Some(public_key),
             private_key: Some(private_key),
-            deny_roots: Vec::new(),
             shells: crate::config::ShellConfig::default(),
             mcp: crate::config::McpConfig::default(),
-            protect: crate::config::ProtectConfig::default(),
         }
     }
 
@@ -568,12 +554,6 @@ mod tests {
     fn config_for(address: std::net::SocketAddr) -> Config {
         let mut config = matching_config();
         config.sigil = format!("ws://{address}/sigil");
-        config
-    }
-
-    fn config_with_deny(address: std::net::SocketAddr, root: String) -> Config {
-        let mut config = config_for(address);
-        config.deny_roots = vec![root];
         config
     }
 
@@ -668,8 +648,6 @@ mod tests {
             params,
             agent: Some("agent-7f3".to_string()),
             session: Some("sess-2a1".to_string()),
-            grant_roots: Some(vec![std::env::temp_dir().to_string_lossy().into_owned()]),
-            grant_capabilities: Some(sigil_protocol::ProcessCapability::ALL.to_vec()),
             deadline_ms,
         }
     }
@@ -725,7 +703,7 @@ mod tests {
 
     fn slow_backend(delay_ms: u64) -> Arc<dyn Backend> {
         Arc::new(SlowReads {
-            inner: NodeBackend::new(DenyRoots::default(), Arc::new(Shells::detect())),
+            inner: NodeBackend::new(Arc::new(Shells::detect())),
             delay: Duration::from_millis(delay_ms),
         })
     }
@@ -1352,48 +1330,6 @@ mod tests {
         });
 
         let end = drive_with(&config_for(address), slow_backend(300)).await;
-        assert!(!end.reconnects());
-        server.await.expect("server task");
-    }
-
-    /// A denied root is refused before the file is opened, and the refusal names
-    /// the root that matched.
-    #[tokio::test]
-    async fn a_denied_root_is_refused_over_the_wire() {
-        let (listener, address) = bind().await;
-        let node_id = node_id();
-        let dir = temp_dir("wire-denied");
-        let path = dir.join("secret.ts");
-        std::fs::write(&path, "secret\n").expect("write");
-        let served = path.to_string_lossy().into_owned();
-        let root = dir.to_string_lossy().into_owned();
-        let expected_root = root.clone();
-
-        let server = tokio::spawn(async move {
-            let mut socket = handshake(&listener, &node_id).await;
-            send(
-                &mut socket,
-                SigilToWeaved::Request(request(
-                    "read",
-                    METHOD_FS_READ,
-                    serde_json::json!({ "path": served, "offset": 1, "limit": 10 }),
-                    5_000,
-                )),
-            )
-            .await;
-            let Response::Err { id, error } = response(next_frame(&mut socket).await) else {
-                panic!("a denied path must fail");
-            };
-            assert_eq!(id, "read");
-            assert_eq!(error.code.as_str(), "path_denied");
-            assert_eq!(error.reason(), Some("deny_root"));
-            let data = error.data.expect("structured data");
-            assert_eq!(data["path"], served.as_str());
-            assert_eq!(data["root"], expected_root.as_str());
-            close(&mut socket).await;
-        });
-
-        let end = drive(&config_with_deny(address, root.clone())).await;
         assert!(!end.reconnects());
         server.await.expect("server task");
     }
@@ -2612,14 +2548,6 @@ mod tests {
         std::fs::create_dir_all(&sibling).expect("create");
         std::fs::write(inner.join("deep.ts"), "deep\n").expect("write");
         std::fs::write(sibling.join("a.ts"), "sibling\n").expect("write");
-        for root in [&outer, &inner] {
-            std::fs::write(
-                root.join(".weaved.toml"),
-                "version = 1\n[sandbox]\nread = [\".\"]\nwrite = [\".\"]\nshell = \"bash\"\n",
-            )
-            .expect("write workspace policy");
-        }
-
         let outer_path = std::fs::canonicalize(&outer)
             .expect("canonical outer")
             .to_string_lossy()
@@ -2803,21 +2731,20 @@ mod tests {
     }
 
     /// The `search.*` pair over a real socket: an absolute root and a
-    /// workspace-relative one, the same filters `fs.*` applies, a deny root pruned
-    /// mid-tree, the basename rule, truncation, and a closed workspace.
+    /// workspace-relative one, the same filters `fs.*` applies, the basename rule,
+    /// truncation, and a closed workspace.
     #[tokio::test]
     async fn searches_walk_a_real_tree_for_both_roots_and_budgets() {
         let (listener, address) = bind().await;
         let node_id = node_id();
         let parent = temp_dir("wire-search");
         let root = parent.join("proj");
-        let fixtures: [(&str, &[u8]); 8] = [
+        let fixtures: [(&str, &[u8]); 7] = [
             ("a.rs", b"fn a() {}\n"),
             ("src/c.rs", b"fn c() {}\n"),
             ("src/deep/d.rs", b"fn d() {}\n"),
             (".hidden/h.rs", b"fn h() {}\n"),
             ("ignored/i.rs", b"fn i() {}\n"),
-            ("secret/x.rs", b"fn secret() {}\n"),
             ("crlf.txt", b"one\r\nfn two\r\n"),
             ("binary.dat", b"\x00\x00fn bin\n"),
         ];
@@ -2835,10 +2762,9 @@ mod tests {
             .expect("basename")
             .to_string_lossy()
             .into_owned();
-        let denied = canonical.join("secret").to_string_lossy().into_owned();
         let crlf = canonical.join("crlf.txt").to_string_lossy().into_owned();
         let src_root = canonical.join("src").to_string_lossy().into_owned();
-        let config = config_with_deny(address, denied);
+        let config = config_for(address);
 
         let server = tokio::spawn(async move {
             let mut socket = handshake(&listener, &node_id).await;
@@ -2859,7 +2785,7 @@ mod tests {
             .expect("opening the tree must succeed");
             assert_eq!(opened.name, name);
 
-            // An absolute root: hidden, ignored and denied entries are pruned, and
+            // An absolute root: hidden and ignored entries are pruned, and
             // `*.rs` reaches every depth because it names no directory.
             let glob: SearchGlobResult = decoded_call(
                 &mut socket,
@@ -2877,7 +2803,7 @@ mod tests {
                     .map(|entry| relative(&entry.path))
                     .collect::<Vec<_>>(),
                 ["a.rs", "src/c.rs", "src/deep/d.rs"],
-                "hidden, ignored and denied entries must not be visited"
+                "hidden and ignored entries must not be visited"
             );
             assert_eq!(
                 glob.workspace.as_deref(),

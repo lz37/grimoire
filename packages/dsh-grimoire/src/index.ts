@@ -42,15 +42,6 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import z from '@deepseek-ai/schemastery'
 import { WebSocketServer } from 'ws'
 import { createArcanist } from '#src/arcanist/runtime'
-import { ApprovalQueue } from '#src/approval/queue'
-import {
-  APPROVAL_PROMPT_MAX_MS,
-  APPROVAL_PROMPT_MIN_MS,
-  APPROVAL_PROMPT_MS,
-  type ApprovalSurface,
-} from '#src/approval/request'
-import { createApprovalsTool } from '#src/approval/tool'
-import type { GrantTable } from '#src/grant'
 import { asMcpIdleStop, deliverMcpIdleStopped } from '#src/notices/mcp-idle'
 import { ContextPush } from '#src/push/context-push'
 import {
@@ -147,38 +138,8 @@ export interface Config {
   readonly search: SearchFanoutConfig
   /** Language-server behavior applied to `write` and `edit`. */
   readonly lsp: LspConfig
-  /**
-   * Protected-change requests.
-   *
-   * A protected write, edit or delete is a change request: a subagent's is
-   * queued for its main agent, and a main agent's asks the human through dsh's
-   * approval seam. This section owns only how long that question waits.
-   */
-  readonly approval: ApprovalConfig
-  /**
-   * Node grants by Agent preset or id, plus the `default` entry.
-   *
-   * Every filesystem, search, and resource call resolves the calling Agent's
-   * roots from this table; an Agent with no entry (and no application-attached
-   * grant) is refused before its request reaches a node. Kept as validated data
-   * rather than a schema of node names, because node names are deployment
-   * aliases and roots are node-native paths.
-   */
-  readonly grants: GrantTable
   /** Per-Agent result snapshot limits. */
   readonly results: ResultConfig
-}
-
-/** How long one approval prompt waits for the human. */
-export interface ApprovalConfig {
-  /**
-   * Milliseconds before a prompt expires and the change is refused as
-   * `approval_expired`.
-   *
-   * Expiry is not an answer: a queued request stays pending, and the human may
-   * still forward it later.
-   */
-  readonly promptMs: number
 }
 
 /** Runtime configuration schema for the sigil plugin. */
@@ -232,22 +193,6 @@ export const Config: z<any, Config> = z.object({
       },
     )
     .default({}),
-  // Protected changes are a decision, not an operation: the defaults are the
-  // frozen prompt budget. A deployment can shorten the wait, never remove it.
-  approval: z
-    .object({
-      promptMs: z
-        .natural()
-        .min(APPROVAL_PROMPT_MIN_MS)
-        .max(APPROVAL_PROMPT_MAX_MS)
-        .default(APPROVAL_PROMPT_MS),
-    })
-    .default({}),
-  // Grants are deployment data keyed by Agent preset or id, not a fixed schema:
-  // node names are aliases and roots are target-native paths. `#src/grant`
-  // validates every entry before it authorizes anything, so an arbitrary value
-  // here can never widen access.
-  grants: z.any().default({}),
   // Result snapshots are an Agent-local safety valve, not durable storage. The
   // defaults are the contract: one hour sliding TTL and 64 MiB per Agent.
   results: z
@@ -283,9 +228,6 @@ export function apply(ctx: Context, config?: Config): void {
   }
   const formatOnWrite = config?.lsp.formatOnWrite ?? false
   const configHints = config?.lsp.configHints ?? true
-  // Validated when a call resolves, not here: a malformed entry fails that call
-  // closed instead of preventing the plugin from serving the rest.
-  const grants: GrantTable = config?.grants ?? {}
   /** Per-Agent result snapshots: in memory, never durable, never logged. */
   const results = new ResultStore(config?.results ?? {})
   const search: SearchFanoutConfig = {
@@ -350,20 +292,11 @@ export function apply(ctx: Context, config?: Config): void {
   })
 
   /**
-   * Pending protected changes, one store for the plugin process.
-   *
-   * It lives exactly as long as the plugin: a request parked by a subagent is
-   * answerable only while this conversation exists, and unloading the plugin
-   * drops every one rather than letting a reload inherit a decision nobody made.
-   */
-  const approvals = new ApprovalQueue()
-  /**
    * The one way a plugin-originated message reaches an agent's conversation.
    *
-   * Everything that talks to an agent on its own — an approval decision, a node
-   * identity replacement, an MCP server the node reclaimed — uses this door, so a
-   * later change to how messages are labelled or delivered happens once.
-   * Delivery is best-effort: an agent that has gone away must not turn an
+   * Node identity replacement and an MCP server the node reclaimed use this
+   * door, so a later change to how messages are labelled or delivered happens
+   * once. Delivery is best-effort: an agent that has gone away must not turn an
    * undeliverable notice into a second failure.
    */
   const injectAgentMessage = (agentId: string, text: string): boolean => {
@@ -379,28 +312,13 @@ export function apply(ctx: Context, config?: Config): void {
       return false
     }
   }
-  /**
-   * What every approval path shares: the queue, the prompt budget, the context
-   * the seam is resolved from, and the one way a notice reaches an agent.
-   *
-   * Injection uses the same door the node-identity notice already uses, and is
-   * best-effort: an agent that has gone away must not turn a delivered decision
-   * into a second failure.
-   */
-  const approvalSurface: ApprovalSurface = {
-    queue: approvals,
-    promptMs: config?.approval.promptMs ?? APPROVAL_PROMPT_MS,
-    ctx,
-    inject: injectAgentMessage,
-  }
 
   /**
-   * Deliver one unsolicited node notice to the agents it concerns.
+   * Deliver one unsolicited node notice to the live agents.
    *
-   * A notice names its node by id while a grant names it by registry name, so the
-   * notice is resolved through the registry first. Reclamation is the node's own
-   * decision: this side only tells the agents that could have used the server, and
-   * never starts it again itself.
+   * A notice names its node by id, so it is resolved through the registry
+   * first. Reclamation is the node's own decision: this side only tells the
+   * agents, and never starts the server again itself.
    */
   const deliverNotice = (link: SigilLink, notice: NodeNotice): void => {
     const idle = asMcpIdleStop(notice)
@@ -413,7 +331,6 @@ export function apply(ctx: Context, config?: Config): void {
     }
     deliverMcpIdleStopped({
       agents: ctx.agents.list(),
-      grants,
       node,
       stop: idle,
       inject: injectAgentMessage,
@@ -558,7 +475,6 @@ export function apply(ctx: Context, config?: Config): void {
         registry,
         catalog,
         search,
-        grants,
         results,
         linkFor: (nodeId) => links.get(nodeId),
         // `open` pushes rules and a skill index into the calling conversation; the
@@ -567,8 +483,6 @@ export function apply(ctx: Context, config?: Config): void {
         ctx,
         push: contextPush,
         hooks: arcanist.hooks,
-        // A closed workspace cannot be the target of an approved change.
-        approval: approvals,
       }),
     ),
   )
@@ -586,16 +500,12 @@ export function apply(ctx: Context, config?: Config): void {
   const mutationDeps = {
     registry,
     linkFor,
-    grants,
     ctx,
     // The deployment decides whether mutations ask for formatting; the model never
     // does, so its tool arguments carry no such switch.
     formatOnWrite,
     hooks: arcanist.hooks,
     lspSchedulerFor: lspSchedulers.for.bind(lspSchedulers),
-    // A protected mutation is a change request: the three fs tools route the
-    // refusal through this surface instead of retrying it themselves.
-    approval: approvalSurface,
   }
 
   const installer = new RemoteToolInstaller({
@@ -603,16 +513,15 @@ export function apply(ctx: Context, config?: Config): void {
     errorBoundary: toolErrors,
     maskedNames: MASKED_TOOL_NAMES,
     definitions: [
-      createReadTool({ registry, linkFor, ctx, grants }, results),
+      createReadTool({ registry, linkFor, ctx }, results),
       createWriteTool(mutationDeps),
       createEditTool(mutationDeps),
       createDeleteTool(mutationDeps),
-      createApprovalsTool({ linkFor, approval: approvalSurface }),
-      createLspTool({ registry, linkFor, grants }),
-      createShellTool({ registry, linkFor, grants, results }),
-      createGlobTool({ registry, linkFor, ctx, grants }),
-      createGrepTool({ registry, linkFor, ctx, grants }),
-      ...createJobTools({ registry, linkFor, cursors: jobCursors, grants }),
+      createLspTool({ registry, linkFor }),
+      createShellTool({ registry, linkFor, results }),
+      createGlobTool({ registry, linkFor, ctx }),
+      createGrepTool({ registry, linkFor, ctx }),
+      ...createJobTools({ registry, linkFor, cursors: jobCursors }),
     ],
     createBackground: (agent) => {
       const inject = agent.inject
@@ -688,9 +597,6 @@ export function apply(ctx: Context, config?: Config): void {
     // Snapshots belong to the Agent, not to the node or the conversation that
     // produced them; a later Agent reusing an id starts with no old results.
     results.disposeAgent(String(agent.id))
-    // A parked protected change belongs to the two agents that can act on it;
-    // a later agent reusing either id must not inherit a decision it never made.
-    approvals.discardAgent(String(agent.id))
     // A probe that outlived the agent must not deliver into a later agent that
     // reuses the same id.
     for (const listener of agentDisposed) listener(String(agent.id))
@@ -711,9 +617,6 @@ export function apply(ctx: Context, config?: Config): void {
     return async () => {
       await installer.dispose()
       results.dispose()
-      // Pending protected changes are decisions this conversation never made;
-      // unloading the plugin must not leave one answerable by a later reload.
-      approvals.dispose()
     }
   })
 }

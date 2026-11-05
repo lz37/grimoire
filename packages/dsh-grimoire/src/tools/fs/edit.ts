@@ -33,27 +33,14 @@
  * result.
  */
 import { FsError, FsVersion } from '@deepseek-ai/dsh-fs'
-import { defineTool, type ToolDefinition, type ToolRunContext } from '@deepseek-ai/dsh-tools'
+import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
-import {
-  applyDomainRecord,
-  editPreview,
-  globalWritePreview,
-  isProtectedRefusal,
-  requestProtectedChange,
-  requestProtectedGlobalChange,
-  type ApprovalDeps,
-  type DomainApplyOutcome,
-} from '#src/approval/request'
-import type { DomainApply } from '#src/approval/queue'
-import { authorizeCall } from '#src/authorize'
 import { fail } from '#src/errors'
 import { isSigilError, METHOD_FS_EDIT, type FsEditParams } from 'sigil'
 import { editFailure } from '#src/tools/fs/errors'
 import { parseFsPath } from '#src/tools/fs/path'
 import {
   GLOBAL_AGENTS_PATH,
-  GLOBAL_FILES_DOMAIN,
   GLOBAL_ROOT,
   GLOBAL_SKILLS_PREFIX,
   GLOBAL_SKILL_FILE,
@@ -71,7 +58,7 @@ import {
   withDiagnostics,
   withFormatting,
 } from '#src/tools/fs/present'
-import { remoteTarget } from '#src/tools/remote'
+import { remoteTarget, resolveRemoteNode } from '#src/tools/remote'
 import { mutationDiagnostics, type RemoteMutationDeps } from '#src/tools/lsp/scheduler'
 import {
   formattingNotice,
@@ -94,14 +81,6 @@ interface EditArguments {
   readonly old_string: string
   readonly new_string: string
   readonly replace_all?: boolean
-  /**
-   * Why this change is needed.
-   *
-   * Only read when the node refuses the target as protected configuration, where
-   * a human needs the model's justification before deciding. It is never part of
-   * the replacement and never part of the wire request.
-   */
-  readonly reason?: string
 }
 
 /** The outcome one call reports in the wire's own spelling, before narrowing. */
@@ -225,20 +204,18 @@ function replaceLiteral(
 /**
  * Edit one file of the dsh-side global layer.
  *
- * The stored body is read first so the human sees the exact before and after,
- * and the version read is the commitment: the approval covers that state, and a
- * later change makes the apply fail as stale instead of overwriting it.
+ * The stored body is read first so the result reports the exact before and
+ * after; the replacement follows the same literal rules as the remote edit, and
+ * the new body is one domain record put through the store.
  *
- * @param deps - approval surface and event owner.
- * @param exec - the running call.
+ * @param deps - the plugin context the store resolves from.
  * @param uri - the address the model wrote.
  * @param path - that address relative to `res://global`.
  * @param args - the validated call.
  * @returns the native edit value, with the global address as its path.
  */
 async function editGlobal(
-  deps: RemoteMutationDeps & ApprovalDeps,
-  exec: ToolRunContext,
+  deps: RemoteMutationDeps,
   uri: string,
   path: string,
   args: EditArguments,
@@ -264,37 +241,19 @@ async function editGlobal(
     args.replace_all ?? false,
   )
   assertGlobalBody(key, after)
-  const apply: DomainApply = {
-    kind: 'domain',
-    domain: GLOBAL_FILES_DOMAIN,
-    op: 'write',
-    keys: [key],
-    value: after,
-    ifVersion: current.version,
-  }
-  const outcome = await requestProtectedGlobalChange<DomainApplyOutcome>({
-    tool: 'edit',
-    approval: deps.approval,
-    exec,
-    displayPath: uri,
-    apply,
-    preview: globalWritePreview(uri, current.body, after, current.version),
-    reason: args.reason,
-    retry: (requestId) =>
-      applyDomainRecord(deps.ctx, apply, { requestId, tool: 'edit', target: uri }),
-  })
-  return { path: uri, before: current.body, after: outcome.file?.body ?? after }
+  const file = await store.write(key, after)
+  return { path: uri, before: current.body, after: file.body }
 }
 
 /**
  * Build the `edit` tool definition.
  * @param deps - registry, live links, and the event owner for `fs/observed`.
  */
-export function createEditTool(deps: RemoteMutationDeps & ApprovalDeps): ToolDefinition {
+export function createEditTool(deps: RemoteMutationDeps): ToolDefinition {
   return defineTool({
     name: EDIT_TOOL_NAME,
     description:
-      'Edit an existing UTF-8 text file on a remote node, or one file of the dsh-side global layer, by replacing literal text. file_path is res://fs/<node>/abs/<absolute-path>, res://fs/<node>/ws/<workspace>/<relative-path> for a workspace reported by res://ws/<node>, res://global/AGENTS.md, or res://global/skills/<name>/SKILL.md. old_string must appear exactly once unless replace_all is true, and matching is byte-exact with no line-ending conversion. Reading the file first is required when a policy is active. A global file needs a reason and a human approval, and is never edited before that answer. Nothing is edited on the local machine.',
+      'Edit an existing UTF-8 text file on a remote node, or one file of the dsh-side global layer, by replacing literal text. file_path is res://fs/<node>/abs/<absolute-path>, res://fs/<node>/ws/<workspace>/<relative-path> for a workspace reported by res://ws/<node>, res://global/AGENTS.md, or res://global/skills/<name>/SKILL.md. old_string must appear exactly once unless replace_all is true, and matching is byte-exact with no line-ending conversion. Reading the file first is required when a policy is active. Nothing is edited on the local machine.',
     parameters: {
       file_path: {
         type: 'string',
@@ -316,11 +275,6 @@ export function createEditTool(deps: RemoteMutationDeps & ApprovalDeps): ToolDef
         type: 'boolean',
         description:
           'Replace all matches. Defaults to false; when false, old_string must appear exactly once.',
-      },
-      reason: {
-        type: 'string',
-        description:
-          'Why this change is needed. Required for a protected node target and for every global-layer target; ignored for an ordinary node path and never written to disk.',
       },
     },
     output: {
@@ -393,13 +347,11 @@ export function createEditTool(deps: RemoteMutationDeps & ApprovalDeps): ToolDef
             `edit cannot address ${args.file_path}: name ${GLOBAL_ROOT}/${GLOBAL_AGENTS_PATH} or ${GLOBAL_ROOT}/${GLOBAL_SKILLS_PREFIX}<name>/${GLOBAL_SKILL_FILE}`,
           )
         }
-        return editGlobal(deps, exec, args.file_path, path, args)
+        return editGlobal(deps, args.file_path, path, args)
       }
       const parsed = parseFsPath(args.file_path)
       if (!parsed.ok) fail('path_invalid', `edit ${parsed.detail}`)
-      // Authorization precedes the intent waterfall: an ungranted Agent gets no
-      // policy answer and no frame, and the denial keeps its structured `data`.
-      const { node, grantRoots, grantCapabilities } = authorizeCall(deps, exec, parsed.target.node)
+      const node = resolveRemoteNode(deps, parsed.target.node)
       const target = remoteTarget(node, parsed.target)
       const guard = await deps.ctx.waterfall('fs/edit-intent', target, exec, () => undefined)
       const params: FsEditParams = {
@@ -413,50 +365,16 @@ export function createEditTool(deps: RemoteMutationDeps & ApprovalDeps): ToolDef
         ...(parsed.target.workspace === undefined ? {} : { workspace: parsed.target.workspace }),
         ...(deps.formatOnWrite === true ? { format: true } : {}),
       }
-      const send = async (approval: string | undefined, wire: unknown): Promise<unknown> => {
-        const payload = wire as FsEditParams
-        try {
-          return await node.link.request(
-            METHOD_FS_EDIT,
-            approval === undefined ? payload : { ...payload, approval },
-            {
-              deadlineMs: EDIT_DEADLINE_MS,
-              signal: exec.signal,
-              grantRoots,
-              grantCapabilities,
-              ...(exec.agent === undefined ? {} : { agent: String(exec.agent.id) }),
-            },
-          )
-        } catch (error) {
-          if (isSigilError(error)) throw editFailure(error, guard !== undefined)
-          throw error
-        }
-      }
       let answer: unknown
       try {
-        answer = await send(undefined, params)
-      } catch (error) {
-        // A protected target is a change request, not a failure the model can
-        // retry: the same call is routed through the approval path, which either
-        // re-issues it with an approval id or explains why it cannot.
-        if (!isProtectedRefusal(error)) throw error
-        answer = await requestProtectedChange({
-          tool: 'edit',
-          deps: {
-            approval: deps.approval,
-            node,
-            method: METHOD_FS_EDIT,
-            grantRoots,
-            grantCapabilities,
-          },
-          exec,
-          params,
-          displayPath: target.displayPath,
-          preview: editPreview(target.displayPath, args.old_string, args.new_string, replaceAll),
-          refusal: error.data,
-          reason: args.reason,
-          retry: (approvalId, wire) => send(approvalId, wire),
+        answer = await node.link.request(METHOD_FS_EDIT, params, {
+          deadlineMs: EDIT_DEADLINE_MS,
+          signal: exec.signal,
+          ...(exec.agent === undefined ? {} : { agent: String(exec.agent.id) }),
         })
+      } catch (error) {
+        if (isSigilError(error)) throw editFailure(error, guard !== undefined)
+        throw error
       }
       const outcome = editResult(answer, node.name)
       // The edit changed the file, so its new version is the authoritative
@@ -477,9 +395,6 @@ export function createEditTool(deps: RemoteMutationDeps & ApprovalDeps): ToolDef
         link: node.link,
         workspace: parsed.target.workspace ?? outcome.workspace,
         resultPath: outcome.path,
-        // The mutation was authorized against exactly these roots; a hint probe
-        // reuses them instead of resolving the agent's grant a second time.
-        grantRoots,
       })
       // Same receipt contract as `write`: when the node queued this exact
       // document version for a server and named the workspace, ask that server
@@ -490,8 +405,6 @@ export function createEditTool(deps: RemoteMutationDeps & ApprovalDeps): ToolDef
         node: node.name,
         filePath: target.displayPath,
         ...(parsed.target.workspace === undefined ? {} : { workspace: parsed.target.workspace }),
-        grantRoots,
-        grantCapabilities,
         requestPath: parsed.target.path,
         resultPath: outcome.path,
         ...(outcome.workspace === undefined ? {} : { associated: outcome.workspace }),

@@ -8,8 +8,8 @@
 # first start. Keep that directory on persistent storage: a new identity is a new
 # node the sigil has to trust again.
 #
-# Linux container (Docker/Podman/Kubernetes). The container is already the
-# isolation boundary, so `isolation = "container"`.
+# Linux container (Docker/Podman/Kubernetes). The container is the boundary the
+# operator chose; weaved adds no second one.
 #
 # Give the container an explicit state directory on a persistent volume:
 #   weaved --config /etc/weaved/weaved.toml --state-dir /var/lib/weaved
@@ -17,8 +17,6 @@
 # container) also recreates the identity: the sigil then sees a different node.
 # See `samples/weaved/kubernetes-configmap.toml`.
 #
-# `backend = "none"` means read/write below are policy intent, not kernel
-# enforcement. If `weaved init` proves bwrap works, switch to `bwrap`.
 # Do not treat "we are in a container" as proof of safety: the container may be
 # privileged, share host namespaces, or mount the host root.
 
@@ -26,57 +24,16 @@ name = "{{ node_name }}"
 sigil = "{{ sigil_url }}"
 
 # Model-visible node notes. Keep under 4 KiB; never put secrets here.
-# Example: Linux container; container boundary; bwrap may be unavailable.
+# Example: Linux container; container boundary; Nix/Rust toolchains mounted.
 description = """
 {{ description }}
 """
 
 machine = "{{ machine }}"
-isolation = "container"
-deny_roots = []
 
-# The built-in protection list (configuration that grants or approves
-# execution) is enforced by default. This is the dangerous switch that turns it
-# off for the whole node: protected writes then become ordinary writes, and a
-# sandboxed child sees its read and write roots exactly as declared.
-# [protect]
-# enforce = false
-
-[sandbox]
-backend = "none"
-# backend = "bwrap"   # only when `weaved init` verifies user namespaces
-network = false
+# Whether `shell.*` may run with a workdir outside every open workspace.
+# `false` keeps execution inside a registered workspace.
 global_shell = false
-
-read = [
-  "/usr",
-  "/etc",
-  "/nix/store",
-  "{{ home }}/.cargo",
-  "{{ home }}/.rustup",
-  # "/srv/proj",                 # example: add a project root after init
-]
-write = [
-  "/tmp",
-  "{{ home }}/.cargo/registry",
-  # "/srv/proj",                 # example: add a project root after init
-]
-
-# Optional per-workspace ceiling. init does not emit this block.
-# [sandbox.workspaces."/srv/proj"]
-# read = [
-#   "/srv/proj",
-#   "/usr",
-#   "/nix/store",
-#   "{{ home }}/.cargo",
-#   "{{ home }}/.rustup",
-# ]
-# write = [
-#   "/srv/proj/target",
-#   "{{ home }}/.cargo/registry",
-# ]
-# network = false
-# shell = ["bash"]
 
 # Optional MCP lifecycle: end a server after this long unused. Omitted means 0,
 # which never reclaims; the operator opts in.

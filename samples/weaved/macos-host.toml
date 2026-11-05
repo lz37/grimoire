@@ -8,67 +8,22 @@
 # first start. Keep that directory on persistent storage: a new identity is a new
 # node the sigil has to trust again.
 #
-# macOS uses Seatbelt (`sandbox-exec`) as the sandbox backend.
 # `weaved init` does not know any workspace root; add project roots explicitly.
 
 name = "{{ node_name }}"
 sigil = "{{ sigil_url }}"
 
 # Model-visible node notes. Keep under 4 KiB; never put secrets here.
-# Example: macOS host; Seatbelt; Homebrew; zsh/default shell.
+# Example: macOS host; Homebrew; zsh/default shell.
 description = """
 {{ description }}
 """
 
 machine = "{{ machine }}"
-isolation = "none"
-deny_roots = []
 
-# The built-in protection list (configuration that grants or approves
-# execution) is enforced by default. This is the dangerous switch that turns it
-# off for the whole node: protected writes then become ordinary writes, and a
-# sandboxed child sees its read and write roots exactly as declared.
-# [protect]
-# enforce = false
-
-[sandbox]
-backend = "seatbelt"
-network = false
+# Whether `shell.*` may run with a workdir outside every open workspace.
+# `false` keeps execution inside a registered workspace.
 global_shell = false
-
-read = [
-  "/usr",
-  "/System",
-  "/Library",
-  "/opt/homebrew",
-  "{{ home }}/.rustup",
-  "{{ home }}/.cargo",
-  "{{ home }}/.m2",
-  # "{{ home }}/code/proj",      # example: add a project root after init
-]
-write = [
-  "{{ tmp }}",
-  "{{ home }}/.cargo/registry",
-  "{{ home }}/.m2/repository",
-  # "{{ home }}/code/proj",      # example: add a project root after init
-]
-
-# Optional per-workspace ceiling. init does not emit this block.
-# [sandbox.workspaces."{{ home }}/code/proj"]
-# read = [
-#   "{{ home }}/code/proj",
-#   "/usr",
-#   "/System",
-#   "/opt/homebrew",
-#   "{{ home }}/.rustup",
-#   "{{ home }}/.cargo",
-# ]
-# write = [
-#   "{{ home }}/code/proj/target",
-#   "{{ home }}/.cargo/registry",
-# ]
-# network = false
-# shell = ["zsh"]
 
 [shells]
 bash = "{{ shell_bash }}"

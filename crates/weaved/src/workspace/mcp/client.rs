@@ -23,6 +23,7 @@
 //! the upstream says its tool list changed, the catalog this connection published
 //! stops being current.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::pin::Pin;
 use std::process::Stdio;
@@ -110,13 +111,10 @@ pub(crate) async fn connect(
     root: &Path,
     catalog: Arc<Catalog>,
     tap: Arc<Tap>,
-    sandbox: &crate::sandbox::Sandbox,
+    base_env: &BTreeMap<String, String>,
 ) -> Result<Started, ProtocolError> {
-    let mut env = sandbox.env.clone();
-    env.extend(server.env.clone());
-    let (program, args) =
-        sandbox.command_with_env(Path::new(&server.command), &server.args, root, &env)?;
-    let process_env = !sandbox.is_bwrap();
+    let program = Path::new(&server.command).to_path_buf();
+    let args = server.args.clone();
     let mut command = CommandWrap::with_new(&program, |process| {
         process
             .args(&args)
@@ -125,13 +123,13 @@ pub(crate) async fn connect(
             .stdout(Stdio::piped())
             // A server that logs generously must not fill a pipe nobody drains.
             .stderr(Stdio::null());
-        if process_env {
-            for (key, value) in &sandbox.env {
-                process.env(key.as_str(), value.as_str());
-            }
-            for (key, value) in &server.env {
-                process.env(key.as_str(), value.as_str());
-            }
+        // The workspace environment first, then the server's own declarations:
+        // a server's explicit `env` is the more specific statement.
+        for (key, value) in base_env {
+            process.env(key.as_str(), value.as_str());
+        }
+        for (key, value) in &server.env {
+            process.env(key.as_str(), value.as_str());
         }
     });
     command.wrap(KillOnDrop);

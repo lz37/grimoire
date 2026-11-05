@@ -9,7 +9,7 @@
 # node the sigil has to trust again.
 #
 # WSL2 is its own execution environment: Linux paths, Linux toolchain, its own
-# process namespace. WSL1 cannot create the user namespaces bwrap needs.
+# process namespace. Register it as a separate node from the Windows host.
 # `weaved init` does not know any workspace root; add project roots explicitly.
 
 name = "{{ node_name }}"
@@ -22,52 +22,10 @@ description = """
 """
 
 machine = "{{ machine }}"
-isolation = "vm"
-deny_roots = []
 
-# The built-in protection list (configuration that grants or approves
-# execution) is enforced by default. This is the dangerous switch that turns it
-# off for the whole node: protected writes then become ordinary writes, and a
-# sandboxed child sees its read and write roots exactly as declared.
-# [protect]
-# enforce = false
-
-[sandbox]
-backend = "bwrap"
-network = false
+# Whether `shell.*` may run with a workdir outside every open workspace.
+# `false` keeps execution inside a registered workspace.
 global_shell = false
-
-read = [
-  "/usr",
-  "/etc",
-  "/nix/store",
-  "{{ home }}/.rustup",
-  "{{ home }}/.cargo",
-  "{{ home }}/.m2",
-  # "/srv/proj",                 # example: add a project root after init
-]
-write = [
-  "/tmp",
-  "{{ home }}/.cargo/registry",
-  "{{ home }}/.m2/repository",
-  # "/srv/proj",                 # example: add a project root after init
-]
-
-# Optional per-workspace ceiling. init does not emit this block.
-# [sandbox.workspaces."/srv/proj"]
-# read = [
-#   "/srv/proj",
-#   "/usr",
-#   "/nix/store",
-#   "{{ home }}/.rustup",
-#   "{{ home }}/.cargo",
-# ]
-# write = [
-#   "/srv/proj/target",
-#   "{{ home }}/.cargo/registry",
-# ]
-# network = false
-# shell = ["bash"]
 
 [shells]
 bash = "{{ shell_bash }}"

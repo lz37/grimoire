@@ -24,7 +24,7 @@
  * A result is narrowed field by field; anything else is `upstream_error` with
  * `data.reason: invalid_result`, never a partial answer and never a local
  * search. A node failure is re-raised with the node's own code, and with its
- * `data` and `cause` intact, so `ws_unknown`, `path_denied`, or `timeout` reach
+ * `data` and `cause` intact, so `ws_unknown`, `scope_invalid`, or `timeout` reach
  * the model as the repair it names.
  *
  * Paths stay the node's native absolute paths: they are what `read` and
@@ -45,9 +45,8 @@ import {
   formatWorkspacePath,
   isWorkspaceName,
 } from 'sigil'
-import { authorizeCall } from '#src/authorize'
 import { parseFsSearchPath } from '#src/tools/fs/path'
-import type { RemoteFsDeps } from '#src/tools/remote'
+import { resolveRemoteNode, type RemoteFsDeps } from '#src/tools/remote'
 import { validateGlobResult, validateGrepResult } from '#src/tools/search/wire'
 export { REASON_INVALID_RESULT } from '#src/tools/search/wire'
 
@@ -70,7 +69,7 @@ export const SEARCH_DEADLINE_MS = 30_000
  * Everything the search tools read from their owner.
  *
  * It is the filesystem surface's own dependency record because routing an
- * address to a node is exactly `authorizeCall`, and a second resolution path
+ * address to a node is exactly `resolveRemoteNode`, and a second resolution path
  * would let the two disagree about which failures a missing node reports.
  */
 export type SearchToolDeps = RemoteFsDeps
@@ -521,7 +520,7 @@ export function createGlobTool(deps: SearchToolDeps): ToolDefinition {
     isConcurrencySafe: () => true,
     async execute(args: GlobArguments, exec): Promise<GlobValue> {
       const plan = planSearch('glob', args)
-      const { node, grantRoots } = authorizeCall(deps, exec, plan.node)
+      const node = resolveRemoteNode(deps, plan.node)
       const params: SearchGlobParams = {
         path: plan.path,
         pattern: args.pattern,
@@ -533,7 +532,6 @@ export function createGlobTool(deps: SearchToolDeps): ToolDefinition {
         answer = await node.link.request(METHOD_SEARCH_GLOB, params, {
           deadlineMs: SEARCH_DEADLINE_MS,
           signal: exec.signal,
-          grantRoots,
           ...(exec.agent === undefined ? {} : { agent: String(exec.agent.id) }),
         })
       } catch (error) {
@@ -683,7 +681,7 @@ export function createGrepTool(deps: SearchToolDeps): ToolDefinition {
       if (args.include !== undefined && args.include.trim().length === 0) {
         failSearch('bad_frame', 'include must be a non-empty glob when given')
       }
-      const { node, grantRoots } = authorizeCall(deps, exec, plan.node)
+      const node = resolveRemoteNode(deps, plan.node)
       const params: SearchGrepParams = {
         path: plan.path,
         pattern: args.pattern,
@@ -697,7 +695,6 @@ export function createGrepTool(deps: SearchToolDeps): ToolDefinition {
         answer = await node.link.request(METHOD_SEARCH_GREP, params, {
           deadlineMs: SEARCH_DEADLINE_MS,
           signal: exec.signal,
-          grantRoots,
           ...(exec.agent === undefined ? {} : { agent: String(exec.agent.id) }),
         })
       } catch (error) {

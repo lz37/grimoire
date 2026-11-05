@@ -32,11 +32,10 @@
  */
 import { FsVersion } from '@deepseek-ai/dsh-fs'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
-import { authorizeCall } from '#src/authorize'
 import { fail } from '#src/errors'
 import { isAbsentPath } from '#src/tools/fs/errors'
 import { parseFsReadPath, RES_FS_ROOT } from '#src/tools/fs/path'
-import { remoteTarget } from '#src/tools/remote'
+import { remoteTarget, resolveRemoteNode } from '#src/tools/remote'
 import {
   isSigilError,
   METHOD_FS_READ,
@@ -169,10 +168,7 @@ function readResult(raw: unknown, node: string): FsReadValue {
  * @throws HarnessError for an unknown node, a wire failure, or a malformed answer.
  */
 async function readText(plan: FsReadPlan, { deps, exec }: ReadContext): Promise<FsReadValue> {
-  // Local authorization comes before the request, so an Agent that was never
-  // granted this node learns that without a frame reaching it. The roots travel
-  // with the call because only the node can canonicalize a path.
-  const { node, grantRoots } = authorizeCall(deps, exec, plan.node)
+  const node = resolveRemoteNode(deps, plan.node)
   // Identity is the form plus the literal path, never the selector: a selector
   // is a second candidate for the node, not a second file, and a
   // workspace-relative path is not the absolute path it may resolve to.
@@ -189,18 +185,17 @@ async function readText(plan: FsReadPlan, { deps, exec }: ReadContext): Promise<
     answer = await node.link.request(METHOD_FS_READ, params, {
       deadlineMs: READ_DEADLINE_MS,
       signal: exec.signal,
-      grantRoots,
       ...(exec.agent === undefined ? {} : { agent: String(exec.agent.id) }),
     })
   } catch (error) {
     if (isSigilError(error)) {
       // The one negative observation worth recording: the node looked and said the
-      // path is not there, which is what authorizes a guarded create. A denial, a
+      // path is not there, which is what permits a guarded create. A denial, a
       // timeout, or a dead socket says nothing about presence and is not recorded.
       if (isAbsentPath(error)) deps.ctx.emit('fs/observed', target, { kind: 'absent' }, exec)
       // The node's own code, structured body, and cause survive untouched: `data`
-      // is what tells the model which repair applies — a `grant_denied` names the
-      // node and reason — and collapsing it into a bare message would lose it.
+      // is what names the repair the model should apply, and collapsing it into a
+      // bare message would lose it.
       throw error
     }
     throw error

@@ -4,40 +4,26 @@
  * Grimoire's `delete` is its own tool, not a redirected dsh built-in: dsh has no
  * removal tool, so there is no inherited name to mask and no local provider whose
  * taxonomy a failure would have to be retagged into. What it does share with
- * `write` and `edit` is the way a remote mutation is addressed and authorized —
- * one `res://fs` path, that Agent's grant roots, one request on one node's
- * socket, and a bounded deadline — so this module mirrors `write.ts` rather than
- * inventing a second shape.
+ * `write` and `edit` is the way a remote mutation is addressed — one `res://fs`
+ * path, one request on one node's socket, and a bounded deadline — so this
+ * module mirrors `write.ts` rather than inventing a second shape.
  *
  * Nothing here decides what a removal means. The node enumerates the target
- * before touching it, refuses a protected entry, a missing one, a non-empty
- * directory that was not asked for recursively, and a tree over its own bound,
- * and reports per-entry failures next to the entries it did remove. This side
- * only validates that the answer is a delete result and passes the facts on.
+ * before touching it, refuses a missing entry, a non-empty directory that was
+ * not asked for recursively, and a tree over its own bound, and reports
+ * per-entry failures next to the entries it did remove. This side only validates
+ * that the answer is a delete result and passes the facts on.
  *
  * There is no `version` and no precondition here: a removal is not guarded by an
  * observation, because a deleted path has nothing left to compare against.
  */
 import { FsError } from '@deepseek-ai/dsh-fs'
-import { defineTool, type ToolDefinition, type ToolRunContext } from '@deepseek-ai/dsh-tools'
+import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
-import {
-  applyDomainRecord,
-  deletePreview,
-  globalRemovePreview,
-  isProtectedRefusal,
-  requestProtectedChange,
-  requestProtectedGlobalChange,
-  type ApprovalDeps,
-  type DomainApplyOutcome,
-} from '#src/approval/request'
-import type { DomainApply } from '#src/approval/queue'
-import { authorizeCall } from '#src/authorize'
 import { fail } from '#src/errors'
 import { isSigilError, METHOD_FS_DELETE, type FsDeleteParams } from 'sigil'
 import {
   GLOBAL_AGENTS_PATH,
-  GLOBAL_FILES_DOMAIN,
   GLOBAL_REMOVE_MAX_KEYS,
   GLOBAL_ROOT,
   GLOBAL_SKILL_FILE,
@@ -52,7 +38,7 @@ import {
 } from '#src/storage/global'
 import { wireReason } from '#src/tools/fs/errors'
 import { parseFsPath } from '#src/tools/fs/path'
-import { remoteTarget } from '#src/tools/remote'
+import { remoteTarget, resolveRemoteNode } from '#src/tools/remote'
 import type { RemoteMutationDeps } from '#src/tools/lsp/scheduler'
 
 /** Model-visible tool name; this surface's own removal tool. */
@@ -74,14 +60,6 @@ const REASON_NOT_FOUND = 'not_found'
 interface DeleteArguments {
   readonly file_path: string
   readonly recursive?: boolean
-  /**
-   * Why this removal is needed.
-   *
-   * Only read when the node refuses the target as protected configuration, where
-   * a human needs the model's justification before deciding. It is never part of
-   * the wire request.
-   */
-  readonly reason?: string
 }
 
 /** One entry the node removed. */
@@ -196,9 +174,8 @@ function deleteResult(raw: unknown, node: string): WireDeleteOutcome {
  * `FS_NOT_FOUND`, which is what a consumer branching on the native taxonomy
  * already handles. Everything else keeps the node's own code, because none of
  * it has a native equivalent and folding it into one would hide what happened:
- * `path_denied` with `protected_config` is the protected surface,
  * `path_invalid` with `not_empty` or `too_many_entries` is a request the caller
- * can make differently, and `grant_denied` is this Agent's authority.
+ * can make differently.
  *
  * @param error - the failure the link raised.
  * @param displayPath - the `res://fs` address the model wrote.
@@ -244,9 +221,9 @@ function globalRemoval(value: string): GlobalRemoval | undefined {
 /**
  * The exact keys one global removal covers, read before anyone is asked.
  *
- * The list is what the human approves and what the apply removes: a skill is a
- * unit, so the approval covers its whole bounded content rather than a directory
- * name whose meaning could change while the question is open.
+ * The list is what the removal covers: a skill is a unit, so it is its whole
+ * bounded content rather than a directory name whose meaning could change
+ * while the removal is being applied.
  *
  * @param store - the open global layer.
  * @param removal - the address and its unit.
@@ -276,63 +253,47 @@ async function globalRemovalKeys(
   if (entries.length > GLOBAL_REMOVE_MAX_KEYS) {
     fail(
       'path_invalid',
-      `${removal.uri} names ${entries.length} global records; one approved removal covers at most ${GLOBAL_REMOVE_MAX_KEYS}`,
+      `${removal.uri} names ${entries.length} global records; one removal covers at most ${GLOBAL_REMOVE_MAX_KEYS}`,
     )
   }
   return entries.map((entry) => entry.path)
 }
 
 /**
- * Remove one global unit through the approval path.
+ * Remove one global unit.
  *
- * There is no node and no wire call: the approval authorizes a `domain` apply,
- * and this function performs it only after the human answered — never before,
- * even for the root agent asking directly.
+ * There is no node and no wire call: the unit's keys are read first, then each
+ * one is removed through the store. A key that fails says so and does not hide
+ * the keys that went.
  *
- * @param deps - approval surface and event owner.
- * @param exec - the running call.
+ * @param deps - the plugin context the store resolves from.
  * @param removal - the address and the unit it names.
- * @param reason - the model's justification.
  * @returns the entries that are gone and the ones that stayed.
  */
 async function deleteGlobal(
-  deps: RemoteMutationDeps & ApprovalDeps,
-  exec: ToolRunContext,
+  deps: RemoteMutationDeps,
   removal: GlobalRemoval,
-  reason: string | undefined,
 ): Promise<DeleteValue> {
   const store = storageGlobalStore(deps.ctx)
   if (store === undefined) throw globalStorageUnavailable(removal.uri)
   const keys = await globalRemovalKeys(store, removal)
-  const apply: DomainApply = {
-    kind: 'domain',
-    domain: GLOBAL_FILES_DOMAIN,
-    op: 'remove',
-    keys,
+  const removed: string[] = []
+  const failed: { key: string; reason: string }[] = []
+  for (const key of keys) {
+    try {
+      if (await store.remove(key)) removed.push(key)
+    } catch (error) {
+      failed.push({ key, reason: error instanceof Error ? error.message : String(error) })
+    }
   }
-  const outcome = await requestProtectedGlobalChange<DomainApplyOutcome>({
-    tool: 'delete',
-    approval: deps.approval,
-    exec,
-    displayPath: removal.uri,
-    apply,
-    preview: globalRemovePreview(removal.uri, keys),
-    reason,
-    retry: (requestId) =>
-      applyDomainRecord(deps.ctx, apply, {
-        requestId,
-        tool: 'delete',
-        target: removal.uri,
-      }),
-  })
   return {
     path: removal.uri,
-    count: outcome.removed.length,
-    deleted: outcome.removed.map((key) => ({
+    count: removed.length,
+    deleted: removed.map((key) => ({
       path: `${GLOBAL_ROOT}/${key}`,
       kind: 'file' as const,
     })),
-    failed: outcome.failed.map((failure) => ({
+    failed: failed.map((failure) => ({
       path: `${GLOBAL_ROOT}/${failure.key}`,
       reason: failure.reason,
     })),
@@ -366,11 +327,11 @@ function formatDeleteOutput(value: DeleteValue): string {
  * Build the `delete` tool definition.
  * @param deps - registry, live links, and the event owner for `fs/observed`.
  */
-export function createDeleteTool(deps: RemoteMutationDeps & ApprovalDeps): ToolDefinition {
+export function createDeleteTool(deps: RemoteMutationDeps): ToolDefinition {
   return defineTool({
     name: DELETE_TOOL_NAME,
     description:
-      'Remove one entry, or one directory tree, on a remote node — or one unit of the dsh-side global layer. file_path is res://fs/<node>/abs/<absolute-path>, res://fs/<node>/ws/<workspace>/<relative-path> for a node reported by res://ws/<node>, res://global/AGENTS.md, or res://global/skills/<name> to remove a whole skill. On a node a directory with entries is refused unless recursive is true, and recursive removes everything below it; a symlink is removed as the link itself, never followed. Configuration that grants or approves execution is protected and refused. A tree larger than the node allows, a protected entry, or a missing path removes nothing at all; a failure part-way through a tree is reported per entry. Every global removal needs a reason and a human approval, and is never applied before that answer. Nothing is deleted on the local machine.',
+      'Remove one entry, or one directory tree, on a remote node — or one unit of the dsh-side global layer. file_path is res://fs/<node>/abs/<absolute-path>, res://fs/<node>/ws/<workspace>/<relative-path> for a node reported by res://ws/<node>, res://global/AGENTS.md, or res://global/skills/<name> to remove a whole skill. On a node a directory with entries is refused unless recursive is true, and recursive removes everything below it; a symlink is removed as the link itself, never followed. Configuration that governs execution is not special-cased. A tree larger than the node allows or a missing path removes nothing at all; a failure part-way through a tree is reported per entry. Nothing is deleted on the local machine.',
     parameters: {
       file_path: {
         type: 'string',
@@ -382,11 +343,6 @@ export function createDeleteTool(deps: RemoteMutationDeps & ApprovalDeps): ToolD
         type: 'boolean',
         description:
           'Remove a directory and everything below it. Absent or false means one entry, so a directory must already be empty. Ignored for a global skill, whose whole directory is the unit being removed.',
-      },
-      reason: {
-        type: 'string',
-        description:
-          'Why this removal is needed. Required for a protected node target and for every global-layer target, where a human decides; ignored for an ordinary node path.',
       },
     },
     output: {
@@ -464,65 +420,29 @@ export function createDeleteTool(deps: RemoteMutationDeps & ApprovalDeps): ToolD
       if (args.file_path.trim().length === 0) {
         fail('path_invalid', 'file_path must be a non-empty string')
       }
-      // The global layer is not a node: its removal is one approved domain write,
-      // so it never reaches the path parser or a link.
+      // The global layer is not a node: its removal is domain records, so it
+      // never reaches the path parser or a link.
       const global = globalRemoval(args.file_path)
-      if (global !== undefined) return deleteGlobal(deps, exec, global, args.reason)
+      if (global !== undefined) return deleteGlobal(deps, global)
       const parsed = parseFsPath(args.file_path)
       if (!parsed.ok) fail('path_invalid', `delete ${parsed.detail}`)
-      // Authorization precedes the frame: an ungranted Agent is refused here,
-      // with its structured `data` intact.
-      const { node, grantRoots, grantCapabilities } = authorizeCall(deps, exec, parsed.target.node)
+      const node = resolveRemoteNode(deps, parsed.target.node)
       const target = remoteTarget(node, parsed.target)
       const params: FsDeleteParams = {
         path: parsed.target.path,
         ...(args.recursive === true ? { recursive: true } : {}),
         ...(parsed.target.workspace === undefined ? {} : { workspace: parsed.target.workspace }),
       }
-      const send = async (approval: string | undefined, wire: unknown): Promise<unknown> => {
-        const payload = wire as FsDeleteParams
-        try {
-          return await node.link.request(
-            METHOD_FS_DELETE,
-            approval === undefined ? payload : { ...payload, approval },
-            {
-              deadlineMs: DELETE_DEADLINE_MS,
-              signal: exec.signal,
-              grantRoots,
-              grantCapabilities,
-              ...(exec.agent === undefined ? {} : { agent: String(exec.agent.id) }),
-            },
-          )
-        } catch (error) {
-          if (isSigilError(error)) throw deleteFailure(error, target.displayPath)
-          throw error
-        }
-      }
       let answer: unknown
       try {
-        answer = await send(undefined, params)
-      } catch (error) {
-        // A protected entry is a change request, not a failure the model can
-        // retry: the same call is routed through the approval path, which either
-        // re-issues it with an approval id or explains why it cannot.
-        if (!isProtectedRefusal(error)) throw error
-        answer = await requestProtectedChange({
-          tool: 'delete',
-          deps: {
-            approval: deps.approval,
-            node,
-            method: METHOD_FS_DELETE,
-            grantRoots,
-            grantCapabilities,
-          },
-          exec,
-          params,
-          displayPath: target.displayPath,
-          preview: deletePreview(target.displayPath, args.recursive === true, error.data),
-          refusal: error.data,
-          reason: args.reason,
-          retry: (approvalId, wire) => send(approvalId, wire),
+        answer = await node.link.request(METHOD_FS_DELETE, params, {
+          deadlineMs: DELETE_DEADLINE_MS,
+          signal: exec.signal,
+          ...(exec.agent === undefined ? {} : { agent: String(exec.agent.id) }),
         })
+      } catch (error) {
+        if (isSigilError(error)) throw deleteFailure(error, target.displayPath)
+        throw error
       }
       const outcome = deleteResult(answer, node.name)
       // A path that is gone is an observation: recording it is what lets the next

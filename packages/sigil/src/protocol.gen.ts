@@ -249,22 +249,7 @@ export type Request = { "type": "request", id: string, method: string,
 /**
  * Method parameters; the method's payload type says what they are.
  */
-params: unknown, agent?: string, session?: string,
-/**
- * Grant roots this call is confined to, as the caller declared them. The
- * node resolves them and refuses a target that lies outside every one. On a
- * path-bearing method (`fs.*`, `search.*`, `workspace.open`,
- * `workspace.reload`, `shell.*`, `lsp.diagnostics`) an omitted list is
- * treated as an empty grant: no path is allowed. Name-addressed methods may
- * omit it because they carry no path.
- */
-grant_roots?: Array<string>,
-/**
- * Process-start capabilities granted for this call. Omitted means none:
- * a name-addressed call cannot start a shell, language server, or MCP
- * server by implication from its path roots.
- */
-grant_capabilities?: Array<ProcessCapability>, deadline_ms: number, };
+params: unknown, agent?: string, session?: string, deadline_ms: number, };
 
 /**
  * One streaming fragment of the request `id`. `seq` is monotonically
@@ -431,26 +416,14 @@ workspace?: string,
 /**
  * Ask the workspace's language servers to format the new bytes.
  *
- * Absent, `null` and `false` all mean the write lands exactly as sent, so an
- * older caller's request keeps its old behaviour byte for byte. `true` adds one
- * `textDocument/formatting` round trip inside the same mutation: the node writes
- * the given bytes, syncs them, formats them, writes the formatter's result and
- * syncs that. A formatter that is unsupported, slow or broken never fails the
- * write and never loses it — the given bytes stay on disk.
+ * Absent, `null` and `false` all mean the write lands exactly as sent. `true`
+ * adds one `textDocument/formatting` round trip inside the same mutation: the
+ * node writes the given bytes, syncs them, formats them, writes the
+ * formatter's result and syncs that. A formatter that is unsupported, slow or
+ * broken never fails the write and never loses it — the given bytes stay on
+ * disk.
  */
-format?: boolean,
-/**
- * Opaque request id of an approval the plugin already obtained, echoed back on
- * the result.
- *
- * The same contract as [`FsDeleteParams::approval`]: a string on the wire proves
- * nothing, and the node cannot verify that a human decided anything. The plugin
- * is the authority boundary; this field only carries the request id so the audit
- * trail survives on the caller side. When it is absent, a protected target is
- * refused exactly as before; when it is present, the protected-surface refusal
- * is skipped while the grant roots and deny roots still apply.
- */
-approval?: string, };
+format?: boolean, };
 
 /**
  * One language server a written or edited document version was queued for.
@@ -519,11 +492,7 @@ lsp?: Array<LspSync>,
 /**
  * The formatting pass this write asked for, when a server could perform one.
  */
-format?: LspFormat,
-/**
- * The request id this call carried in `approval`, echoed for audit.
- */
-approved_by?: string, };
+format?: LspFormat, };
 
 /**
  * `fs.edit` parameters. The whole file is read, edited and written back.
@@ -540,16 +509,7 @@ workspace?: string,
  * formatter's result is written afterwards when it differs, and no formatting
  * outcome can turn a successful edit into a failed one.
  */
-format?: boolean,
-/**
- * Opaque request id of an approval the plugin already obtained, echoed back on
- * the result.
- *
- * The same contract as [`FsWriteParams::approval`]: absent keeps the previous
- * behaviour and a protected target is refused, present skips the
- * protected-surface refusal while the grant roots and deny roots still apply.
- */
-approval?: string, };
+format?: boolean, };
 
 /**
  * `fs.edit` result. `before` and `after` are the whole file, not the delta.
@@ -578,11 +538,7 @@ lsp?: Array<LspSync>,
 /**
  * The formatting pass this edit asked for, when a server could perform one.
  */
-format?: LspFormat,
-/**
- * The request id this call carried in `approval`, echoed for audit.
- */
-approved_by?: string, };
+format?: LspFormat, };
 
 /**
  * `fs.delete` parameters. The path names one entry; `recursive` widens it to the
@@ -601,31 +557,7 @@ recursive?: boolean,
 /**
  * Workspace `path` is relative to; absent keeps `path` absolute.
  */
-workspace?: string,
-/**
- * Opaque request id of an approval the plugin already obtained, echoed back on
- * the result.
- *
- * The node cannot verify that a human decided anything: a string on the wire
- * proves nothing, and there is deliberately no signature or token scheme here.
- * The plugin is the authority boundary — it decides when to ask — and this
- * field only carries the request id so the audit trail survives on the caller
- * side. When it is absent, a protected target is refused exactly as before;
- * when it is present, the protected-surface refusal is skipped while the
- * grant roots and deny roots still apply.
- */
-approval?: string,
-/**
- * `data.preview.sha256` of the removal scope this call was approved for.
- *
- * A protected refusal reports the plan the call would have carried out, and
- * that digest identifies the scope. When the caller sends it back, the node
- * rebuilds the plan and refuses with `precondition_failed` and
- * `data.reason: "stale_preview"` — removing nothing — unless the digest
- * still matches, so an approval cannot be carried out against a tree that
- * grew or shrank after the human saw it. Absent is the unguarded call.
- */
-expected?: string, };
+workspace?: string, };
 
 /**
  * One entry the node removed, as it saw it before removal.
@@ -663,10 +595,10 @@ reason: string, };
  *
  * `deleted` lists every entry that is gone, deepest first, and `count` is its
  * length: a directory appears once it is empty, after the entries that were
- * inside it. `failed` lists what was left behind. A refused call — a protected
- * target or descendant, a missing path, a non-empty directory without
- * `recursive`, or a tree over [`MAX_DELETE_ENTRIES`] — removes nothing and fails
- * as a whole instead of answering here.
+ * inside it. `failed` lists what was left behind. A refused call — a missing
+ * path, a non-empty directory without `recursive`, or a tree over
+ * [`MAX_DELETE_ENTRIES`] — removes nothing and fails as a whole instead of
+ * answering here.
  */
 export type FsDeleteResult = {
 /**
@@ -680,11 +612,7 @@ count: number, failed: Array<DeleteFailure>,
 /**
  * Workspace the node associated with this path, when any.
  */
-workspace?: string,
-/**
- * The request id this call carried in `approval`, echoed for audit.
- */
-approved_by?: string, };
+workspace?: string, };
 
 /**
  * `shell.run` parameters. `workdir` is required and is a target-native path
@@ -1140,7 +1068,7 @@ arguments?: Record<string, unknown>, };
  * Stable error identifier. Codes are never reused; `message` is free-form and
  * must not be parsed.
  */
-export type ErrorCode = "node_unknown" | "node_offline" | "node_degraded" | "unauthorized" | "name_conflict" | "ws_unknown" | "ws_name_taken" | "ws_path_taken" | "ws_config_denied" | "environment_unsupported" | "environment_timeout" | "environment_untrusted" | "environment_invalid" | "target_required" | "scope_invalid" | "scope_too_broad" | "scope_empty" | "timeout" | "cancelled" | "version_mismatch" | "bad_frame" | "overloaded" | "ws_not_started" | "path_invalid" | "path_denied" | "grant_denied" | "shell_unavailable" | "lsp_unavailable" | "mcp_unavailable" | "gone" | "upstream_error" | "precondition_failed" | "edit_no_match" | "edit_ambiguous";
+export type ErrorCode = "node_unknown" | "node_offline" | "node_degraded" | "unauthorized" | "name_conflict" | "ws_unknown" | "ws_name_taken" | "ws_path_taken" | "ws_config_denied" | "environment_unsupported" | "environment_timeout" | "environment_untrusted" | "environment_invalid" | "target_required" | "scope_invalid" | "scope_too_broad" | "scope_empty" | "timeout" | "cancelled" | "version_mismatch" | "bad_frame" | "overloaded" | "ws_not_started" | "path_invalid" | "shell_unavailable" | "lsp_unavailable" | "mcp_unavailable" | "gone" | "upstream_error" | "precondition_failed" | "edit_no_match" | "edit_ambiguous";
 
 /**
  * Connection state of a registered node.
@@ -1180,15 +1108,6 @@ export type FormatStatus = "formatted" | "unchanged" | "failed";
  * Which shell runs a command. The node must advertise it in `hello.shells`.
  */
 export type ShellKind = "bash" | "sh" | "zsh" | "fish" | "pwsh" | "cmd";
-
-/**
- * A capability that starts a process, separate from path grants.
- *
- * A grant that only names roots may read and write files, but starting a shell,
- * a language server, or an MCP server is a different permission: each of those
- * can perform work the path grant does not describe.
- */
-export type ProcessCapability = "shell" | "lsp" | "mcp";
 
 /**
  * Whether a workspace's execution environment was resolved or deliberately

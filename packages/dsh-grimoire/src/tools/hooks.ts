@@ -35,13 +35,6 @@ export interface WorkspaceOpenedEvent {
   readonly workspace: string
   /** Canonical root the node reported. */
   readonly root: string
-  /**
-   * Grant roots the authorized open was confined to.
-   *
-   * Carried rather than re-resolved from `agentId` later: the open itself proved
-   * this scope, so it is the one a follow-up probe uses. Never empty.
-   */
-  readonly grantRoots: readonly string[]
 }
 
 /** One `write`/`edit` the node associated with a workspace. */
@@ -53,13 +46,6 @@ export interface MutationSucceededEvent {
   readonly workspace: string
   /** Path the node reported for the file it changed. */
   readonly resultPath: string
-  /**
-   * Grant roots the authorized mutation was confined to.
-   *
-   * Same reason as {@link WorkspaceOpenedEvent.grantRoots}: the call that
-   * succeeded is the authority on which roots may be probed afterwards.
-   */
-  readonly grantRoots: readonly string[]
 }
 
 /**
@@ -95,7 +81,6 @@ export function reportMutation(options: {
   readonly link: RemoteLink
   readonly workspace: string | undefined
   readonly resultPath: string
-  readonly grantRoots: readonly string[]
 }): void {
   if (options.hooks === undefined || options.agentId === undefined) return
   if (options.workspace === undefined) return
@@ -106,6 +91,5 @@ export function reportMutation(options: {
     link: options.link,
     workspace: options.workspace,
     resultPath: options.resultPath,
-    grantRoots: options.grantRoots,
   })
 }

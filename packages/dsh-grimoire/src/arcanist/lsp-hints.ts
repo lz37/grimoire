@@ -11,11 +11,10 @@
  * bundled example presets match the root and which the workspace already declares,
  * and appends one short message naming what could be added.
  *
- * Every path it reads is read inside the scope of the call that triggered it: the
- * `res open` or `write`/`edit` already resolved the agent's grant roots, and those
- * roots travel on the hook event to each `search.glob`, `fs.stat` and `fs.read`.
- * `workspace.status` is addressed by name and needs none. A trigger without a
- * roots snapshot is abandoned, because an unrestricted probe is never a hint.
+ * Every path it reads is read through the node that triggered it: the
+ * `res open` or `write`/`edit` already resolved the node and workspace, and the
+ * hook event names both. `workspace.status` is addressed by name and needs only
+ * the node.
  *
  * Selection is driven by exactly two facts: the declarations in the workspace's
  * current configuration file, and the markers/file name observed for this hint.
@@ -157,14 +156,6 @@ interface DeliverInput {
   readonly agentToken: symbol
   /** Known for `open`; a mutation asks `workspace.status` for it. */
   readonly root?: string
-  /**
-   * Grant roots the triggering call was authorized against.
-   *
-   * Every path-targeted detection request carries them, so the node confines the
-   * probe to the same scope as the call that caused it. An empty snapshot is not
-   * a snapshot: the probe is abandoned rather than sent unrestricted.
-   */
-  readonly grantRoots: readonly string[]
   readonly fileName?: string
   readonly mode: HintTrigger
 }
@@ -225,7 +216,6 @@ export class LspConfigHints implements RemoteToolHooks {
       scope,
       agentToken: this.#agentToken(event.agentId),
       mode: 'open',
-      grantRoots: event.grantRoots,
     })
   }
 
@@ -250,7 +240,6 @@ export class LspConfigHints implements RemoteToolHooks {
       scope,
       agentToken: this.#agentToken(event.agentId),
       mode: 'mutation',
-      grantRoots: event.grantRoots,
     })
   }
 
@@ -380,14 +369,11 @@ export class LspConfigHints implements RemoteToolHooks {
   async #deliver(input: DeliverInput): Promise<void> {
     let record: PendingRecord | undefined
     try {
-      // Without a roots snapshot the trigger did not prove a scope, and a request
-      // sent without grant roots is unrestricted on the node: abandon instead.
-      if (input.grantRoots.length === 0) return
       const root = input.root ?? (await workspaceRoot(input.link, input.agentId, input.workspace))
       if (root === undefined) return
       const [present, probe] = await Promise.all([
-        presentEntries(input.link, input.agentId, root, input.grantRoots),
-        readConfig(input.link, input.agentId, root, input.grantRoots),
+        presentEntries(input.link, input.agentId, root),
+        readConfig(input.link, input.agentId, root),
       ])
       if (present === undefined || probe.kind === 'abandoned') return
       if (!this.#current(input)) return
@@ -514,11 +500,10 @@ async function presentEntries(
   link: RemoteLink,
   agentId: string,
   root: string,
-  grantRoots: readonly string[],
 ): Promise<PresentEntries | undefined> {
   const [visible, hidden] = await Promise.all([
-    visibleEntries(link, agentId, root, grantRoots),
-    hiddenEntries(link, agentId, root, grantRoots),
+    visibleEntries(link, agentId, root),
+    hiddenEntries(link, agentId, root),
   ])
   if (visible === undefined) return undefined
   return { root: visible.root, entries: new Set([...visible.entries, ...hidden]) }
@@ -529,12 +514,11 @@ async function visibleEntries(
   link: RemoteLink,
   agentId: string,
   root: string,
-  grantRoots: readonly string[],
 ): Promise<PresentEntries | undefined> {
   const raw = await link.request(
     METHOD_SEARCH_GLOB,
     { path: root, pattern: MARKERS.pattern, max_results: LSP_HINT_MAX_MATCHES },
-    { deadlineMs: LSP_HINT_DEADLINE_MS, agent: agentId, grantRoots },
+    { deadlineMs: LSP_HINT_DEADLINE_MS, agent: agentId },
   )
   const result = narrowGlob(raw)
   if (result === undefined) return undefined
@@ -551,7 +535,6 @@ async function hiddenEntries(
   link: RemoteLink,
   agentId: string,
   root: string,
-  grantRoots: readonly string[],
 ): Promise<readonly string[]> {
   const found: string[] = []
   for (let at = 0; at < MARKERS.hidden.length; at += STAT_CONCURRENCY) {
@@ -562,7 +545,7 @@ async function hiddenEntries(
           await link.request(
             METHOD_FS_STAT,
             { path: joinRoot(root, name) },
-            { deadlineMs: LSP_HINT_DEADLINE_MS, agent: agentId, grantRoots },
+            { deadlineMs: LSP_HINT_DEADLINE_MS, agent: agentId },
           )
           return name
         } catch {
@@ -598,17 +581,12 @@ function isMissingPath(error: unknown): boolean {
 }
 
 /** Stat the workspace configuration path. */
-async function statConfig(
-  link: RemoteLink,
-  agentId: string,
-  path: string,
-  grantRoots: readonly string[],
-): Promise<ConfigStat> {
+async function statConfig(link: RemoteLink, agentId: string, path: string): Promise<ConfigStat> {
   try {
     const raw = await link.request(
       METHOD_FS_STAT,
       { path },
-      { deadlineMs: LSP_HINT_DEADLINE_MS, agent: agentId, grantRoots },
+      { deadlineMs: LSP_HINT_DEADLINE_MS, agent: agentId },
     )
     if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return 'abandoned'
     if (!('size' in raw)) return 'abandoned'
@@ -629,21 +607,19 @@ async function statConfig(
  * @param link - the node link.
  * @param agentId - audit label.
  * @param path - node-native configuration path.
- * @param grantRoots - the roots the triggering call was confined to.
  * @returns the file text, or `undefined` when it cannot be read whole.
  */
 async function readWholeConfig(
   link: RemoteLink,
   agentId: string,
   path: string,
-  grantRoots: readonly string[],
 ): Promise<string | undefined> {
   let raw: unknown
   try {
     raw = await link.request(
       METHOD_FS_READ,
       { path, offset: 1, limit: CONFIG_MAX_LINES },
-      { deadlineMs: LSP_HINT_DEADLINE_MS, agent: agentId, grantRoots },
+      { deadlineMs: LSP_HINT_DEADLINE_MS, agent: agentId },
     )
   } catch {
     return undefined
@@ -764,14 +740,9 @@ export function parseWorkspaceConfig(text: string): ParsedConfig | undefined {
  * workspace whose only configuration is that file is indistinguishable from one
  * with no configuration at all.
  */
-async function readConfig(
-  link: RemoteLink,
-  agentId: string,
-  root: string,
-  grantRoots: readonly string[],
-): Promise<ConfigProbe> {
+async function readConfig(link: RemoteLink, agentId: string, root: string): Promise<ConfigProbe> {
   const path = joinRoot(root, CONFIG_FILE)
-  const stat = await statConfig(link, agentId, path, grantRoots)
+  const stat = await statConfig(link, agentId, path)
   if (stat === 'abandoned') return { kind: 'abandoned' }
   if (stat === 'absent') {
     return {
@@ -780,7 +751,7 @@ async function readConfig(
     }
   }
   if (stat.size > CONFIG_MAX_BYTES) return { kind: 'abandoned' }
-  const text = await readWholeConfig(link, agentId, path, grantRoots)
+  const text = await readWholeConfig(link, agentId, path)
   if (text === undefined) return { kind: 'abandoned' }
   const parsed = parseWorkspaceConfig(text)
   if (parsed === undefined) return { kind: 'abandoned' }
@@ -805,8 +776,8 @@ function narrowGlob(
 /**
  * One workspace's canonical root, as the node reports it.
  *
- * Addressed by node, workspace and name, so it carries no grant roots: the node
- * authorizes the lookup itself, exactly as it does for `res status`.
+ * Addressed by node, workspace and name, so it needs only the node, exactly as
+ * `res status` does.
  */
 async function workspaceRoot(
   link: RemoteLink,

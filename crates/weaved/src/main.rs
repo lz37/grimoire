@@ -24,10 +24,8 @@ mod identity;
 mod init;
 mod job;
 mod paths;
-mod protect;
 mod reconnect;
 mod run;
-mod sandbox;
 mod search;
 mod session;
 mod shell;
@@ -149,16 +147,6 @@ fn run_command(options: &cli::RunOptions) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // Before the first request can be served, and before any of them is read:
-    // the configuration, the identity and the instruction plane are the three
-    // things an Agent must not rewrite. The first two follow their own flag or
-    // environment override instead of the platform defaults the process may not
-    // be using at all; the agent state root is the platform's own answer.
-    protect::set_config_path(&path);
-    protect::set_state_dir(&state);
-    if let Some(agents) = paths::agents_root() {
-        protect::set_agents_root(&agents);
-    }
     let config = match config::Config::load(&path) {
         Ok(config) => config,
         Err(error) => {
@@ -166,11 +154,6 @@ fn run_command(options: &cli::RunOptions) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // The protection list is on unless this node's own config turned it off, and
-    // the switch has to be recorded before the first request can consult it. A
-    // workspace file cannot reach it: `.weaved.toml` has no such table, so only
-    // the file this process loaded decides.
-    protect::set_enforcement(config.protect.enforce);
     // The identity is loaded before the backend is built: a node that cannot
     // sign has nothing to advertise, and a legacy key pair is moved into the
     // state directory before the first connection.
@@ -243,16 +226,13 @@ mod tests {
             name: "win-box".to_string(),
             description: String::new(),
             machine: String::new(),
-            isolation: crate::sandbox::Isolation::None,
-            sandbox: crate::sandbox::SandboxConfig::default(),
-            environment: crate::sandbox::EnvironmentConfig::default(),
+            global_shell: false,
+            environment: crate::config::EnvironmentConfig::default(),
             sigil: "wss://dsh.example.com/sigil".to_string(),
             public_key: None,
             private_key: None,
-            deny_roots: Vec::new(),
             shells: crate::config::ShellConfig::default(),
             mcp: crate::config::McpConfig::default(),
-            protect: crate::config::ProtectConfig::default(),
         }
     }
 

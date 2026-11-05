@@ -11,8 +11,7 @@
 # `weaved init` initializes a node, not a workspace. It does not know any
 # project root. Add project roots below explicitly after init.
 #
-# Windows host. `mxc` is the intended sandbox backend; current weaved has no
-# Windows sandbox implementation yet.
+# Windows host: pwsh/cmd, NTFS paths, no WSL interop.
 
 name = "{{ node_name }}"
 sigil = "{{ sigil_url }}"
@@ -24,53 +23,10 @@ description = """
 """
 
 machine = "{{ machine }}"
-isolation = "none"
-deny_roots = []
 
-# The built-in protection list (configuration that grants or approves
-# execution) is enforced by default. This is the dangerous switch that turns it
-# off for the whole node: protected writes then become ordinary writes, and a
-# sandboxed child sees its read and write roots exactly as declared.
-# [protect]
-# enforce = false
-
-[sandbox]
-backend = "mxc"
-network = false
+# Whether `shell.*` may run with a workdir outside every open workspace.
+# `false` keeps execution inside a registered workspace.
 global_shell = false
-
-read = [
-  'C:\Windows',
-  'C:\Program Files',
-  'C:\Program Files (x86)',
-  '{{ home }}\.rustup',
-  '{{ home }}\.cargo',
-  '{{ home }}\.m2',
-  # 'C:\work\proj',              # example: add a project root after init
-]
-write = [
-  '{{ tmp }}',
-  '{{ home }}\.cargo\registry',
-  '{{ home }}\.m2\repository',
-  # 'C:\work\proj',              # example: add a project root after init
-]
-
-# Optional per-workspace ceiling. init does not emit this block.
-# The key is a literal TOML key, so Windows backslashes stay literal.
-# [sandbox.workspaces.'C:\work\proj']
-# read = [
-#   'C:\work\proj',
-#   'C:\Windows',
-#   'C:\Program Files',
-#   '{{ home }}\.rustup',
-#   '{{ home }}\.cargo',
-# ]
-# write = [
-#   'C:\work\proj\target',
-#   '{{ home }}\.cargo\registry',
-# ]
-# network = false
-# shell = ["pwsh"]
 
 [shells]
 pwsh = '{{ shell_pwsh }}'

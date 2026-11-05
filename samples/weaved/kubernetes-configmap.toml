@@ -32,35 +32,10 @@ description = """
 """
 
 machine = "{{ machine }}"
-isolation = "container"
-deny_roots = []
 
-# The built-in protection list (configuration that grants or approves
-# execution) is enforced by default. This is the dangerous switch that turns it
-# off for the whole node: protected writes then become ordinary writes, and a
-# sandboxed child sees its read and write roots exactly as declared.
-# [protect]
-# enforce = false
-
-[sandbox]
-# The pod is the isolation boundary. `bwrap` is usually unavailable in a
-# container without extra privileges; keep `none` unless it is proven here.
-backend = "none"
-# Pods share a network namespace, so this is intent, not a kernel restriction.
-network = false
-# `shell` outside a workspace stays closed: grant one workspace at a time.
+# Whether `shell.*` may run with a workdir outside every open workspace.
+# `false` keeps execution inside a registered workspace.
 global_shell = false
-
-read = [
-  "/usr",
-  "/etc",
-  "/nix/store",
-  # "/workspace",                # example: the mounted project root
-]
-write = [
-  "/tmp",
-  # "/workspace/target",         # example: a build directory in the mounted volume
-]
 
 # Optional MCP lifecycle: end a server after this long unused. Omitted means 0,
 # which never reclaims; the operator opts in.

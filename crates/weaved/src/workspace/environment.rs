@@ -1,10 +1,14 @@
 //! Resolve a workspace's environment with `direnv export json`.
 //!
-//! direnv runs in the host/trusted environment, not inside the child sandbox:
-//! it is the mechanism that produces the environment, and a second sandbox
-//! around it would only make toolchain activation lie. The export is parsed as
-//! a string map and injected into subsequent shell/LSP/MCP children; explicit
-//! tool environment still wins.
+//! direnv runs in the node's own environment: it is the mechanism that produces
+//! the workspace environment, so wrapping it would only make toolchain
+//! activation lie. The export is parsed as a string map and injected into
+//! subsequent shell/LSP/MCP children; explicit tool environment still wins.
+//!
+//! [`Environment`] is what a workspace keeps after `workspace.open` and
+//! `workspace.reload`: the variables, whether direnv produced them, and the
+//! status the wire reports. Nothing else about a workspace is a policy; the
+//! only remaining node-level rule is `global_shell`.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -16,9 +20,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use sigil_protocol::{ErrorCode, ProtocolError};
+use sigil_protocol::{EnvironmentStatus, ErrorCode, ProtocolError};
 
-use crate::sandbox::{EnvironmentConfig, MAX_ENVIRONMENT_TIMEOUT_MS};
+use crate::config::{EnvironmentConfig, MAX_ENVIRONMENT_TIMEOUT_MS};
 
 const MAX_EXPORT_BYTES: usize = 4 * 1024 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -28,6 +32,66 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 pub struct Resolved {
     pub env: BTreeMap<String, String>,
     pub timeout_ms: u64,
+}
+
+/// The environment one workspace runs its children with.
+///
+/// This is the whole of a workspace's remaining runtime policy: variables for
+/// every child started in it, and what the wire reports about how they were
+/// produced. A workspace without direnv keeps an empty map, which is not the
+/// same thing as a failed resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Environment {
+    /// Variables `direnv export json` produced, already validated.
+    pub env: BTreeMap<String, String>,
+    /// Whether direnv produced this environment.
+    pub direnv: bool,
+    /// Whether direnv ran, and why it did not when it did not.
+    pub status: EnvironmentStatus,
+}
+
+impl Default for Environment {
+    fn default() -> Self {
+        Self {
+            env: BTreeMap::new(),
+            direnv: false,
+            status: EnvironmentStatus::Skipped,
+        }
+    }
+}
+
+impl Environment {
+    /// The environment of a workspace whose activation was skipped.
+    pub fn skipped() -> Self {
+        Self::default()
+    }
+
+    /// Resolve the environment of the workspace rooted at `root`.
+    ///
+    /// direnv runs only when the node enables it and the open did not opt out.
+    /// A node whose `[environment]` disables direnv registers the workspace with
+    /// the base environment and reports `skipped`: the open asked for an
+    /// environment, not for a promise that the node has one.
+    pub fn activate(
+        root: &Path,
+        config: &EnvironmentConfig,
+        open_direnv: Option<bool>,
+        requested_timeout: Option<u64>,
+        request_deadline: Option<Duration>,
+    ) -> Result<Self, ProtocolError> {
+        if open_direnv == Some(false) {
+            return Ok(Self::skipped());
+        }
+        if !config.direnv {
+            return Ok(Self::skipped());
+        }
+        let resolved = resolve(root, config, requested_timeout, request_deadline)?;
+        Ok(Self {
+            env: resolved.env,
+            direnv: true,
+            status: EnvironmentStatus::Resolved,
+        })
+    }
 }
 
 /// Run `direnv export json` in `root`.
@@ -104,7 +168,7 @@ pub fn resolve(
                     "reason": "environment_timeout",
                     "timeout_ms": timeout_ms,
                     "root": crate::fs::path::display(root),
-                    "hint": "raise .weaved.toml or open.timeout_ms only up to the node limit",
+                    "hint": "raise open.timeout_ms only up to the node limit",
                 })));
             }
             Ok(None) => thread::sleep(POLL_INTERVAL),

@@ -136,8 +136,8 @@ pub struct McpWorkspace {
     pub root: PathBuf,
     /// Configured servers, in configuration order.
     pub servers: Vec<McpServer>,
-    /// Effective policy every child of this generation runs under.
-    pub access: crate::sandbox::WorkspaceAccess,
+    /// Environment every child of this generation is started with.
+    pub environment: crate::workspace::Environment,
 }
 
 /// One server the idle ticker ended.
@@ -368,8 +368,6 @@ mod tests {
             params,
             agent: None,
             session: None,
-            grant_roots: None,
-            grant_capabilities: Some(sigil_protocol::ProcessCapability::ALL.to_vec()),
             deadline_ms,
         }
     }
