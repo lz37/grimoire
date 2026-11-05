@@ -583,31 +583,357 @@ packages/arcanist/src/
 - **domain**：纯函数。`resolveScope`、anchor 整组替换、相对/绝对路径规则、错误类型。
 - **ports**：能力接口。`RpcPort`、`BindingPort`、`GlobalStorePort`、`ResultStorePort`、`Clock`。
 - **sources**：端口实现，只依赖 ports；不依赖 dsh。
-- **tools**：中立的 `ToolSpec`：
+- **tools**：中立的 `ToolSpec`；类型与签名见 §16.2.1。
+- **render**：`value → content` 的纯投影；可单测。
+
+### 16.2.1 规范伪代码
+
+下面的签名是规范；实现必须同形。任何偏离先改本节。
+
+#### 类型
 
 ```ts
-interface ToolSpec<A = unknown> {
-  name: string
-  description: string
-  parameters: JsonSchemaObject // 中立 JSON Schema 子集
-  execute(args: A, ctx: CallContext): Promise<ToolOutcome>
+type NodeName = string
+type WorkspaceName = string
+type Json = JsonValue
+
+interface Anchor {
+  readonly node?: NodeName
+  readonly workspace?: WorkspaceName
+}
+
+interface Scope {
+  readonly node: NodeName
+  readonly workspace?: WorkspaceName
+  readonly root?: string // workspace 绑定的真实根
+}
+
+interface Window {
+  readonly offset: number
+  readonly limit: number
+  readonly mode: 'text' | 'img'
 }
 
 interface CallContext {
-  agentId: string
-  signal: AbortSignal
-  deadlineMs?: number
-  log: Logger
+  readonly agentId: string
+  readonly signal: AbortSignal
+  readonly deadlineMs?: number
+  readonly log: Logger
 }
 
 interface ToolOutcome {
-  value: JsonValue // system value
-  content: ContentPart[] // 模型可见文本/附件
-  isError?: boolean
+  readonly value: Json
+  readonly content: ContentPart[]
+  readonly isError?: boolean
+}
+
+interface ToolSpec<A extends Record<string, unknown> = Record<string, unknown>> {
+  readonly name: string
+  readonly description: string
+  readonly parameters: JsonSchemaObject
+  execute(args: A, ctx: ToolContext): Promise<ToolOutcome>
+}
+
+interface ToolContext extends CallContext {
+  readonly anchor: Anchor
+  readonly bindings: BindingPort
+  readonly anchors: AnchorStore
+  readonly fs: FsSource
+  readonly mcp: McpSource
+  readonly lsp: LspSource
+  readonly global: GlobalSource
+  readonly results: ResultSource
+  readonly node: NodeSource
+  readonly workspace: WorkspaceSource
+  readonly shell: ShellSource
+  readonly job: JobSource
+  readonly metrics: Metrics
 }
 ```
 
-- **render**：`value → content` 的纯投影；可单测。
+#### ports
+
+```ts
+interface BindingPort {
+  nodesFor(workspace: WorkspaceName): NodeName[]
+  root(node: NodeName, workspace: WorkspaceName): string
+  list(node?: NodeName): Promise<WorkspaceSummary[]>
+  bind(node: NodeName, path: string, name?: WorkspaceName): Promise<WorkspaceSummary>
+  unbind(node: NodeName, name: WorkspaceName): Promise<void>
+}
+
+interface AnchorStore {
+  get(agentId: string): Anchor
+  replace(agentId: string, anchor: Anchor): Anchor
+}
+
+interface Metrics {
+  observe(tool: string, milliseconds: number, agentId: string): void
+}
+
+interface ShellSource {
+  run(scope: Scope, input: ShellInput): Promise<ToolOutcome>
+}
+
+interface JobSource {
+  output(input: JobOutputInput): Promise<ToolOutcome>
+  list(scope: Scope): Promise<ToolOutcome>
+  kill(input: JobKillInput): Promise<ToolOutcome>
+}
+```
+
+#### resolveScope
+
+```ts
+function resolveScope(
+  input: { node?: NodeName; workspace?: WorkspaceName },
+  anchor: Anchor,
+  bindings: BindingPort,
+): Scope {
+  const node = input.node ?? anchor.node
+  const workspace = input.workspace ?? anchor.workspace
+
+  if (!node && !workspace) {
+    throw new CoreError('node_required', 'pass node or set anchor')
+  }
+
+  if (!node) {
+    const candidates = bindings.nodesFor(workspace!)
+    if (candidates.length === 0) throw new CoreError('ws_unknown', workspace!)
+    if (candidates.length > 1) {
+      throw new CoreError('ws_ambiguous', workspace!, { candidates })
+    }
+    return {
+      node: candidates[0],
+      workspace,
+      root: bindings.root(candidates[0], workspace!),
+    }
+  }
+
+  return {
+    node,
+    workspace,
+    root: workspace ? bindings.root(node, workspace) : undefined,
+  }
+}
+```
+
+#### sources
+
+```ts
+interface FsSource {
+  read(scope: Scope, path: string, win: Window): Promise<ToolOutcome>
+  write(scope: Scope, path: string, content: string): Promise<ToolOutcome>
+  edit(scope: Scope, path: string, op: EditOp): Promise<ToolOutcome>
+  delete(scope: Scope, path: string, recursive: boolean): Promise<ToolOutcome>
+  glob(scope: Scope, path: string, pattern: string): Promise<ToolOutcome>
+  grep(scope: Scope, path: string, pattern: string, opt: GrepOpts): Promise<ToolOutcome>
+}
+
+interface McpSource {
+  list(scope: Scope, server?: string): Promise<ToolOutcome>
+  call(scope: Scope, server: string, tool: string, args: Json): Promise<ToolOutcome>
+  resource(scope: Scope, server: string, uri: string): Promise<ToolOutcome>
+  control(scope: Scope, op: 'start' | 'stop' | 'restart', server?: string): Promise<ToolOutcome>
+}
+
+interface LspSource {
+  list(scope: Scope): Promise<ToolOutcome>
+  query(scope: Scope, op: LspOp, input: LspInput): Promise<ToolOutcome>
+}
+
+interface GlobalSource {
+  list(): Promise<ToolOutcome>
+  read(file: string): Promise<ToolOutcome>
+  write(file: string, body: string): Promise<ToolOutcome>
+  edit(file: string, op: EditOp): Promise<ToolOutcome>
+  delete(file: string): Promise<ToolOutcome>
+}
+
+interface ResultSource {
+  list(agentId: string): Promise<ToolOutcome>
+  read(agentId: string, id: string, win: Window): Promise<ToolOutcome>
+}
+
+interface NodeSource {
+  list(): Promise<ToolOutcome>
+  info(node: NodeName): Promise<ToolOutcome>
+}
+
+interface WorkspaceSource {
+  list(node?: NodeName): Promise<ToolOutcome>
+  open(node: NodeName, path: string, name?: WorkspaceName): Promise<ToolOutcome>
+  close(node: NodeName, name: WorkspaceName): Promise<ToolOutcome>
+  reload(node: NodeName, name: WorkspaceName): Promise<ToolOutcome>
+  status(node: NodeName, name: WorkspaceName): Promise<ToolOutcome>
+}
+```
+
+#### 工具 spec
+
+```ts
+const read: ToolSpec = {
+  name: 'read',
+  description:
+    'Read a file or list a directory on a node. node/workspace may be omitted when anchor is set.',
+  parameters: {
+    type: 'object',
+    properties: {
+      node: { type: 'string' },
+      workspace: { type: 'string' },
+      path: { type: 'string' },
+      offset: { type: 'integer', minimum: 1 },
+      limit: { type: 'integer', minimum: 1, maximum: 2000 },
+      mode: { type: 'string', enum: ['text', 'img'] },
+    },
+    required: ['path'],
+  },
+  async execute(args, ctx) {
+    const scope = resolveScope(args, ctx.anchor, ctx.bindings)
+    return ctx.fs.read(scope, args.path, {
+      offset: args.offset ?? 1,
+      limit: args.limit ?? 200,
+      mode: args.mode ?? 'text',
+    })
+  },
+}
+
+const anchorTool: ToolSpec = {
+  name: 'anchor',
+  description:
+    'Replace the default node/workspace for this agent. Omitted fields become undefined; explicit call fields always win.',
+  parameters: {
+    type: 'object',
+    properties: {
+      node: { type: 'string' },
+      workspace: { type: 'string' },
+      agent: { type: 'string' },
+    },
+  },
+  async execute(args, ctx) {
+    return ctx.anchors.replace(args.agent ?? ctx.agentId, {
+      node: args.node,
+      workspace: args.workspace,
+    })
+  },
+}
+
+const mcp: ToolSpec = {
+  name: 'mcp',
+  description:
+    'List MCP servers/tools or call one tool. List first, then copy node/workspace/server/tool fields.',
+  parameters: {
+    type: 'object',
+    properties: {
+      action: { type: 'string', enum: ['list', 'call', 'resource', 'start', 'stop', 'restart'] },
+      node: { type: 'string' },
+      workspace: { type: 'string' },
+      server: { type: 'string' },
+      tool: { type: 'string' },
+      arguments: { type: 'object' },
+      uri: { type: 'string' },
+    },
+  },
+  async execute(args, ctx) {
+    const scope = resolveScope(args, ctx.anchor, ctx.bindings)
+    switch (args.action ?? 'list') {
+      case 'list':
+        return ctx.mcp.list(scope, args.server)
+      case 'call':
+        return ctx.mcp.call(scope, args.server!, args.tool!, args.arguments ?? {})
+      case 'resource':
+        return ctx.mcp.resource(scope, args.server!, args.uri!)
+      default:
+        return ctx.mcp.control(scope, args.action, args.server)
+    }
+  },
+}
+
+const lsp: ToolSpec = {
+  name: 'lsp',
+  description: 'List language servers or run diagnostics/navigation. Navigation needs line/column.',
+  parameters: {
+    type: 'object',
+    properties: {
+      action: {
+        type: 'string',
+        enum: ['list', 'diagnostics', 'definition', 'references', 'hover'],
+      },
+      node: { type: 'string' },
+      workspace: { type: 'string' },
+      server: { type: 'string' },
+      path: { type: 'string' },
+      line: { type: 'integer', minimum: 1 },
+      column: { type: 'integer', minimum: 1 },
+      include_declaration: { type: 'boolean' },
+    },
+  },
+  async execute(args, ctx) {
+    const scope = resolveScope(args, ctx.anchor, ctx.bindings)
+    if ((args.action ?? 'list') === 'list') return ctx.lsp.list(scope)
+    return ctx.lsp.query(scope, args.action!, args)
+  },
+}
+```
+
+其余工具同形：`node`、`workspace`、`write`、`edit`、`delete`、`global`、`global_write`、`global_edit`、`global_delete`、`result`、`shell`、`glob`、`grep`、`job_*`。
+
+#### 组合根
+
+```ts
+function createTools(rt: Runtime) {
+  return [
+    nodeTool(rt.node),
+    workspaceTool(rt.workspace),
+    anchorTool(rt.anchors),
+    readTool(rt.fs),
+    writeTool(rt.fs),
+    editTool(rt.fs),
+    deleteTool(rt.fs),
+    globalTool(rt.global),
+    globalWriteTool(rt.global),
+    globalEditTool(rt.global),
+    globalDeleteTool(rt.global),
+    resultTool(rt.results),
+    mcpTool(rt.mcp),
+    lspTool(rt.lsp),
+    shellTool(rt.shell),
+    globTool(rt.fs),
+    grepTool(rt.fs),
+    jobOutputTool(rt.job),
+    jobListTool(rt.job),
+    jobKillTool(rt.job),
+  ]
+}
+```
+
+#### 中间件
+
+```ts
+function withTool(spec: ToolSpec): ToolSpec {
+  return {
+    ...spec,
+    async execute(raw, ctx) {
+      const args = validate(spec.parameters, raw) // 同一份 JSON Schema
+      const started = performance.now()
+      try {
+        return await spec.execute(args, ctx)
+      } catch (e) {
+        throw toCoreError(spec.name, e)
+      } finally {
+        ctx.metrics.observe(spec.name, performance.now() - started, ctx.agentId)
+      }
+    },
+  }
+}
+```
+
+### 16.2.2 防偏移
+
+- 本节代码是**规范**；实现签名、字段名、错误码必须一致。
+- 每个代码块对应一组测试：`resolveScope` 表驱动、source 请求形状、tool 参数/错误、adapter 转换。
+- 改签名或字段先改本节与测试，再改实现；review 以本节为对照。
+- `arcanist` 的 `index.ts` 只导出本节列出的类型与工厂，不导出内部实现细节。
 
 ### 16.3 dsh adapter
 
