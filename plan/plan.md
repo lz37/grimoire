@@ -37,7 +37,9 @@
 
 ```text
 dsh 进程
-  └─ dsh-grimoire 插件
+  ├─ arcanist（core，不依赖 dsh）
+  │    └─ domain / ports / sources / tools / render
+  └─ dsh-grimoire 插件（adapter）
        ├─ 工具适配：node/workspace/read/write/edit/delete/shell/
        │            global/result/mcp/lsp/anchor/glob/grep/job_*
        ├─ 上下文：workspace open 推送、技能索引、去重
@@ -541,7 +543,161 @@ result → { snapshots[] } | 文本窗口
 
 ---
 
-## 16. 术语
+## 16. TypeScript 结构：arcanist + adapter
+
+目标：**领域逻辑放一个不依赖 dsh 的 `arcanist` 包；dsh 侧只做接入与转换。**
+
+### 16.1 包边界
+
+```text
+packages/sigil          协议 SDK：帧、认证、注册表、RPC 类型（已不依赖 dsh）
+packages/arcanist       领域核心：scope/anchor/path/sources/tools/render（不依赖 dsh）
+packages/dsh-grimoire   dsh 适配：注册工具、系统提示、事件、存储域、运行时端口
+```
+
+依赖方向：
+
+```text
+dsh-grimoire ──▶ arcanist ──▶ sigil
+      └──────────────▶ sigil
+```
+
+- `arcanist` 的 `package.json` **不得**出现 `@deepseek-ai/*` 或 `dsh-*`。
+- `arcanist` 不 import `cordis`、`@deepseek-ai/dsh-*`、dsh 的 `defineTool`、`Context`、`HarnessError`。
+- 用 oxlint `no-restricted-imports` 在 `arcanist` 里禁止 `@deepseek-ai/*`；CI 单独构建 `arcanist` 验证无 dsh 依赖。
+
+旧的 `packages/dsh-grimoire/src/arcanist/`（LSP 预设/hints/runtime）**语义作废**，不迁移、不沿用其目录或名字。新 `arcanist` 是 core 包；LSP 相关能力由 core 的 `sources/lsp.ts` 重新实现，预设数据若仍需要，作为 core 的数据重新引入，而不是把旧模块搬进新包。
+
+### 16.2 core 内部
+
+```text
+packages/arcanist/src/
+  domain/     scope.ts anchor.ts path.ts errors.ts
+  ports/      rpc.ts bindings.ts storage.ts results.ts clock.ts
+  sources/    node.ts workspace.ts fs.ts mcp.ts lsp.ts global.ts result.ts job.ts shell.ts
+  tools/      spec.ts node.ts workspace.ts read.ts write.ts ... （每工具一个 spec）
+  render/     read.ts write.ts mcp.ts lsp.ts （model 文本投影）
+  index.ts
+```
+
+- **domain**：纯函数。`resolveScope`、anchor 整组替换、相对/绝对路径规则、错误类型。
+- **ports**：能力接口。`RpcPort`、`BindingPort`、`GlobalStorePort`、`ResultStorePort`、`Clock`。
+- **sources**：端口实现，只依赖 ports；不依赖 dsh。
+- **tools**：中立的 `ToolSpec`：
+
+```ts
+interface ToolSpec<A = unknown> {
+  name: string
+  description: string
+  parameters: JsonSchemaObject // 中立 JSON Schema 子集
+  execute(args: A, ctx: CallContext): Promise<ToolOutcome>
+}
+
+interface CallContext {
+  agentId: string
+  signal: AbortSignal
+  deadlineMs?: number
+  log: Logger
+}
+
+interface ToolOutcome {
+  value: JsonValue // system value
+  content: ContentPart[] // 模型可见文本/附件
+  isError?: boolean
+}
+```
+
+- **render**：`value → content` 的纯投影；可单测。
+
+### 16.3 dsh adapter
+
+```text
+packages/dsh-grimoire/src/adapter/
+  tool.ts      toDshTool(spec): ToolDefinition
+  schema.ts    toDshParameters(jsonSchema): ParameterSchemaSpec
+  context.ts   toCallContext(exec): CallContext
+  errors.ts    toDshError(CoreError): HarnessError/SigilError
+  result.ts    toToolResult(outcome): ToolResult
+  runtime.ts   buildRuntime(ctx): Runtime（links、registry、storage、results）
+```
+
+转换函数：
+
+```ts
+export function toDshTool(spec: ToolSpec): ToolDefinition {
+  return defineTool({
+    name: spec.name,
+    description: spec.description,
+    parameters: toDshParameters(spec.parameters),
+    async execute(args, exec) {
+      const outcome = await spec.execute(args, toCallContext(exec))
+      return toToolResult(outcome)
+    },
+  })
+}
+
+export function toCallContext(exec: ToolRunContext): CallContext {
+  return {
+    agentId: exec.agent.id,
+    signal: exec.signal,
+    deadlineMs: exec.deadlineMs,
+    log: exec.log,
+  }
+}
+```
+
+- `toDshParameters` 只接受 core 支持的 JSON Schema 子集（type/object/properties/required/enum/description/items）；不支持的 keyword 在注册时直接失败，不静默降级。
+- core 自己用一个同子集的校验器做参数校验；dsh 侧再校验一次；两边用同一份 JSON Schema，避免漂移。
+- `toDshError` 只映射 `CoreError { code, message, data }`；arcanist 不感知 `HarnessError` / `SigilError`。
+- 图片：core 返回 attachment 描述（`mediaType`、`bytes`、宽高、数据句柄）；adapter 负责落到 dsh attachment store。
+
+### 16.4 运行时端口
+
+```ts
+interface Runtime {
+  rpc: RpcPort // 按 node 发 request；由 sigil link 实现
+  bindings: BindingPort // workspace 别名 → (node, path)
+  anchors: AnchorStore // per-agent；子 Agent 创建时复制
+  global: GlobalStorePort // storageDomain
+  results: ResultStorePort // in-memory snapshots
+  clock: Clock
+}
+```
+
+- adapter 在 `apply` 时构建 Runtime；
+- core 的所有 source 只拿 Runtime，不拿 dsh `Context`；
+- 事件（`tools/change`、compaction、dispose）留在 adapter，通过 core 的 store 方法驱动。
+
+### 16.5 测试
+
+| 层      | 方式                                                           |
+| ------- | -------------------------------------------------------------- |
+| domain  | 表驱动纯函数测试；无 I/O                                       |
+| sources | fake ports；断言请求形状与错误映射                             |
+| tools   | fake sources；断言参数、anchor、错误码、投影                   |
+| adapter | dsh 测试支持 + fake link；断言 schema 转换、错误映射、结果形状 |
+| E2E     | 真实 dsh + weaved；列表字段 → 调用字段的复制路径               |
+
+- `pnpm --filter arcanist test` 不加载任何 dsh 包；
+- 契约测试：每个 `ToolSpec` 都有 adapter 注册；schema 往返一致。
+
+### 16.6 迁移
+
+1. 把 `resolveScope` / anchor / path / errors / 结果投影从 `dsh-grimoire` 抽到 arcanist；纯移动，行为不变。
+2. 逐族抽 `ToolSpec`（fs → node/workspace → global → result → mcp → lsp → shell/job），adapter 包装，保持旧工具直到对等。
+3. 把 sources 的 RPC 调用移到 arcanist，adapter 只提供 `RpcPort`。
+4. 删除重复实现；`dsh-grimoire` 只剩注册、系统提示、事件、存储域、Runtime 构建。
+5. 旧 `src/arcanist` 模块整体作废：不迁移、不保留旧语义；需要的 LSP 行为在 core 的 `sources/lsp.ts` 里重写，旧目录在迁移完成后删除。
+6. 每步跑双门禁：`arcanist` 无 dsh 依赖；dsh 侧行为不变。
+
+### 16.7 不做什么
+
+- 不把 dsh 的 `defineTool`/`Context`/`HarnessError` 带进 arcanist；
+- 不在 arcanist 里读环境变量、开文件、连数据库；
+- 不做“万能 ResObject”或继承树；
+- 不做隐式装饰器/代理式 AOP；中间件只放在 adapter 的显式包装里。
+
+## 17. 术语
 
 | 术语      | 含义                                         |
 | --------- | -------------------------------------------- |
