@@ -762,6 +762,7 @@ lsp.start  lsp.stop  lsp.request
 - 用 `workspace.*` 而不是 `ws.*`，避免与 WebSocket 混读；URI 里仍是 `ws`。
 - v0 实现 fs / shell / workspace / MCP；`lsp.*` 与 `device.*` 按里程碑推进。`fs.image`、`shell.start`、`job.*` 属于本轮目标契约，载荷见 §8.9。
 - `job.*` 与 `fs.image` 是节点侧能力，也是模型侧 `replace` 工具的实现后端（§4.7、§4.8）；节点 RPC 存在仍不代表任意旧模型工具可用。
+- 技能切片新增 `skill.list` / `skill.read`（第二步 §5.12）：node/ws tier 由节点解析，global tier 由插件走 storage domain、不产生 RPC。
 
 ### 8.5 M1 RPC 形状（契约已冻结，M1c 已实现）
 

@@ -534,6 +534,16 @@ dsh 会在会话组装时自动加载**宿主仓库**的 `AGENTS.md` 一类上�
 
 ---
 
+### 5.12 目标实现（2026-11-05）
+
+- **两个 RPC**：`skill.list`（按 tier 返回索引条目）与 `skill.read`（返回正文）。node tier 由 weaved 解析 `<home>/.agents/skills/<name>/SKILL.md`，ws tier 解析 `<workspace 根>/.agents/skills/<name>/SKILL.md`；两级都在 weaved 完成名字校验与 canonical containment。global tier 由 dsh 侧 `ctx.storageDomain` 提供（第四步 §3），不经过节点。
+- **方法策略**：两个方法登记进 `authorize` 策略表——`paths` 为空（目标由节点解析），ws tier 标记 `workspace`；未登记不可分派。
+- **只读**：v1 三层都只读。模型没有写技能的入口；对 `.agents/**` 的 `write`/`edit`/`delete` 仍是保护面请求，人批后由索引下一次现查反映。
+- **索引形状**：`{ name, description, tier, address }`；集合地址返回索引，项目地址返回正文（§5.3）。不递归 fan-out。
+- **推送**：`res open` 成功时附带 `AGENTS.md` 正文（带 §5.6 来源包装）、嵌套规则路径与技能索引；正文按 8 KiB 截断，索引条数受 §4.6 预算约束。推送失败**不影响** `open` 成功，只在结果中说明原因。
+- **去重与重推**：按内容 hash；首次 open、内容变化、`compaction/end` 后各一次。复用 LSP 示例的窄门（只清该 Agent 的 delivered）与 pending/delivered 语义，不新增第二套记账。
+- **不可用**：global tier 没有 storage domain 时按第四步 §4 报 `storage_unavailable`；node/ws tier 在节点离线时按既有 `node_offline` 处理，不回退本机。
+
 ## 6. 工具面：shell 收敛
 
 ### 6.1 现状与问题
