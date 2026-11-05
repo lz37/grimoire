@@ -39,7 +39,7 @@
 dsh 进程
   └─ dsh-grimoire 插件
        ├─ 工具适配：node/workspace/read/write/edit/delete/shell/
-       │            docs/global/result/mcp/lsp/anchor/glob/grep/job_*
+       │            global/result/mcp/lsp/anchor/glob/grep/job_*
        ├─ 上下文：workspace open 推送、技能索引、去重
        └─ 存储：ctx.storageDomain（global 层）
             │  WebSocket /sigil（sigil SDK）
@@ -365,7 +365,6 @@ anchor { "node": "dev", "workspace": "proj" }
 | `write`                                | `node?`, `workspace?`, `path`, `content`                                                         | fs                                                 |
 | `edit`                                 | `node?`, `workspace?`, `path`, `old_string`, `new_string`, `replace_all?`                        | fs                                                 |
 | `delete`                               | `node?`, `workspace?`, `path`, `recursive?`                                                      | fs                                                 |
-| `docs`                                 | `file?`                                                                                          | 空参列文档页；给 `file` 读内容                     |
 | `global`                               | `file?`                                                                                          | 空参列条目；给 `file` 读内容                       |
 | `global_write`                         | `file`, `content`                                                                                | 写 global                                          |
 | `global_edit`                          | `file`, `old_string`, `new_string`, `replace_all?`                                               | 改 global                                          |
@@ -376,6 +375,32 @@ anchor { "node": "dev", "workspace": "proj" }
 | `shell`                                | `node?`, `workspace?`, `workdir`, `command`, `shell?`, `run_in_background?`, `timeout?`          | 执行                                               |
 | `glob` / `grep`                        | `node?`, `workspace?`, `path`, `pattern`                                                         | 搜索                                               |
 | `job_output` / `job_list` / `job_kill` | 现状                                                                                             | 后台任务                                           |
+
+### 10.0 系统提示：跨工具流程
+
+跨工具、无法从单个 schema 推出的规则放在一个 system section（`ctx.systemPrompt.section({ name: 'grimoire-workflow', order: 100, text })`），约 1–2 KB：
+
+```text
+1. workspace open {node, path} 返回 name；之后所有工具的 workspace 用这个 name。
+2. anchor {node?, workspace?} 整组替换默认值；显式参数永远覆盖。
+3. 有 workspace 时 path 相对；没有时 path 必须绝对。
+4. 先 list 再调用：
+   mcp 空参列 server，给 server 展开 tools，再 mcp action=call。
+   lsp 空参列 server，再 action=diagnostics|definition|references|hover。
+5. 列表返回字段；把字段原样传给下一个工具，不要拼字符串。
+6. 常见错误：node_required → 设 anchor 或传 node；ws_ambiguous → 同时传 node；ws_unknown → workspace open 或 list。
+```
+
+工具 description 只写局部事实与联动：
+
+- `anchor`：整组替换，不是合并；影响所有 `node?` / `workspace?` 字段。
+- `workspace`：`open` 返回的 `name` 就是其他工具的 workspace 值；`path` 是真实路径。
+- `read`：有 workspace 时 `path` 相对，否则绝对；`mode: "img"` 只对文件。
+- `mcp`：空参列 server；`server` 展开 tools；`action: "call"` 需要 `tool` + `arguments`。
+- `lsp`：空参列 server；导航需要 `line` / `column`。
+- `global*`：不需要 node/workspace，dsh 本地存储。
+
+不再注册 `docs` 工具；错误 message 直接给出下一步。
 
 ### 10.1 发现与调用
 
@@ -395,7 +420,6 @@ write  → { path, version, ... }
 delete → { path, deleted[], count, failed[] }
 mcp    → { servers[] } | { tools[], resources[] } | server 结果
 lsp    → { servers[] } | { diagnostics[] } | { locations[] } | hover
-docs   → { files[] } | 文本窗口
 global → { files[] } | 文本窗口
 result → { snapshots[] } | 文本窗口
 ```
@@ -480,7 +504,8 @@ result → { snapshots[] } | 文本窗口
 - Node：sigil 140 项 + 插件 656 项，`pnpm check`、`pnpm test` 通过。
 - 当前实现仍是旧的 `res://` 地址模型；本文件是新目标契约，迁移未开始。
 - 已实现：sigil SDK、连接/认证、fs 读写编辑删除、shell/job、workspace、LSP diagnostics/format-on-write、MCP 生命周期与 tools、全局层、`workspace open` 推送、`agents_root`。
-- 待实现：字段化工具面、`anchor`、`docs`/`global*`/`result`/`mcp`/`lsp` 工具拆分、列表字段化、错误码调整；以及 MCP resources、LSP navigation、资源变更通知、Windows Job Object、PTC。
+- 待实现：字段化工具面、`anchor`、`global*`/`result`/`mcp`/`lsp` 工具拆分、列表字段化、错误码调整、`grimoire-workflow` system section；以及 MCP resources、LSP navigation、资源变更通知、Windows Job Object、PTC。
+- 移除：`docs` 工具（`docs/` 目录保留给人，不进入模型工具面）。
 - 代码中的沙盒/审批/授权仍存在，按 `plan/security-deferred.md` 的“基础功能完成前不做”处理；删除另行执行。
 
 ---
