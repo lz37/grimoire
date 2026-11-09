@@ -41,6 +41,13 @@ The harness creates a fresh `DSH_HOME`, node state, and profile under
 `/tmp/grimoire-mode-e2e-*`. It writes logs and `summary.json` under
 `e2e/mode/artifacts/<run-id>/`; that directory is gitignored.
 
+The field scenarios use a dedicated single-mode headless profile
+(`presets.yml` mounts `dsh-grimoire/mode` with `preset: "*"`), because dsh
+headless creates Agents without a session preset header. The real Web preset
+composition is `preset-grimoire.yml` (default `standard`, grimoire selectable);
+its isolation is exercised by the M6 real-model experiment, not by this headless
+harness.
+
 ## Baseline
 
 M0 baseline commit `aa5394d`, dsh `0.2.1-rc.2`, weaved `0.0.0`:
@@ -62,6 +69,6 @@ PASS s10-image (4 checks)
 `s0-standard` boots a no-plugin `standard` profile and proves the native local
 `read` surface, the absence of `node`/`workspace`/`anchor`, and the absence of
 the `grimoire-workflow` prompt section. The remaining scenarios prove the
-pre-migration field-tool path. The preset isolation checks are `s-mode-1`..
-`s-mode-10` in `plan/mode.md` and are added by the M4 slice; M0 does not claim
-them.
+pre-migration field-tool path. The headless harness does not run the Web preset
+isolation matrix (`s-mode-*`); that requires a Web profile and is exercised by
+the M6 real-model experiment. This harness does not claim those checks.

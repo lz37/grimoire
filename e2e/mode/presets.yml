@@ -1,0 +1,11 @@
+# Single-mode headless composition used by the field E2E.
+#
+# dsh-headless creates Agents without a session preset header, so the static
+# field harness mounts the mode plugin directly with `preset: "*"`. This is the
+# dedicated single-mode deployment the plan permits; the real Web preset
+# isolation is exercised by the M6 real-model experiment.
+- insert:
+    - id: grimoire-mode
+      name: 'dsh-grimoire/mode'
+      config:
+        preset: '*'

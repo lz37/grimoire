@@ -20,6 +20,10 @@
     ".": {
       "types": "./lib/index.d.ts",
       "default": "./lib/index.js"
+    },
+    "./mode": {
+      "types": "./lib/mode.d.ts",
+      "default": "./lib/mode.js"
     }
   },
   "scripts": {
