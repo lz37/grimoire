@@ -5,11 +5,59 @@
  * The mode plugin owns only what a grimoire-preset Agent may call, so it asks
  * the host for one call's context and the process-wide failure boundary.
  */
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { CallContext, ToolContext } from 'arcanist'
 import type { SigilToolErrorBoundary } from '#src/tools/harness'
 
 /** Cordis service name; unique in one dsh process. */
 export const GRIMOIRE_HOST = 'grimoireHost' as const
+
+/**
+ * Process-local host surface.
+ *
+ * A preset child is mounted in its own Cordis realm, so a root service is not
+ * guaranteed to be visible there. The host owns exactly one instance per dsh
+ * process, and this shared slot is how the preset-scoped mode reaches it.
+ */
+const HOST_SLOT = Symbol.for('dsh-grimoire.host')
+const READY_SLOT = Symbol.for('dsh-grimoire.host-ready')
+
+interface HostGlobal {
+  [HOST_SLOT]?: GrimoireHost
+  [READY_SLOT]?: Set<(host: GrimoireHost) => void>
+}
+
+/** Publish the host surface for every copy of the preset-scoped module. */
+export function setGrimoireHost(host: GrimoireHost): void {
+  const global = globalThis as HostGlobal
+  global[HOST_SLOT] = host
+  const ready = global[READY_SLOT]
+  if (ready === undefined) return
+  for (const listener of ready) listener(host)
+  ready.clear()
+}
+
+/** The host surface, when the host row has already applied. */
+export function getGrimoireHost(): GrimoireHost | undefined {
+  return (globalThis as HostGlobal)[HOST_SLOT]
+}
+
+/** Run once the host surface exists; runs immediately when it already does. */
+export function onGrimoireHost(listener: (host: GrimoireHost) => void): () => void {
+  const current = getGrimoireHost()
+  if (current !== undefined) {
+    listener(current)
+    return () => {}
+  }
+  const global = globalThis as HostGlobal
+  let ready = global[READY_SLOT]
+  if (ready === undefined) {
+    ready = new Set()
+    global[READY_SLOT] = ready
+  }
+  ready.add(listener)
+  return () => ready.delete(listener)
+}
 
 /** The host plane surface a preset-scoped mode plugin consumes. */
 export interface GrimoireHost {
@@ -23,6 +71,12 @@ export interface GrimoireHost {
   releaseModeAgent(agentId: string): void
   /** Whether one Agent belongs to the mode plane and may receive its notices. */
   isModeAgent(agentId: string): boolean
+  /** Live Agents on the host carrier, for preset-scoped backfill. */
+  listAgents(): readonly Agent[]
+  /** Observe Agent creation on the carrier context the mode plane cannot. */
+  onAgentCreated(listener: (agent: Agent) => void): () => void
+  /** Observe Agent disposal on the carrier context the mode plane cannot. */
+  onAgentDisposed(listener: (agent: Agent) => void): () => void
 }
 
 declare module '@deepseek-ai/cordis' {

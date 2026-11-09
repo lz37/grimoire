@@ -11,11 +11,11 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createTools } from 'arcanist'
 import { toDshTool } from '#src/adapter/tool'
 import { RemoteToolInstaller, type AgentToolTarget } from '#src/tools/install'
+import { getGrimoireHost, onGrimoireHost, type GrimoireHost } from '#src/contract'
 import { MASKED_TOOL_NAMES } from '#src/mode/policy'
 import { registerWorkflowSection } from '#src/mode/prompt'
 
 export const name = 'dsh-grimoire-mode'
-export const inject = ['grimoireHost', 'agents', 'tools']
 
 export interface ModeConfig {
   /**
@@ -26,7 +26,24 @@ export interface ModeConfig {
 }
 
 export function apply(ctx: Context, config: ModeConfig = {}): void {
-  const host = ctx.grimoireHost
+  const current = getGrimoireHost()
+  if (current !== undefined) {
+    applyWithHost(ctx, config, current)
+    return
+  }
+  let disposed = false
+  let off = (): void => {}
+  off = onGrimoireHost((ready) => {
+    off()
+    if (!disposed) applyWithHost(ctx, config, ready)
+  })
+  ctx.effect(() => () => {
+    disposed = true
+    off()
+  })
+}
+
+function applyWithHost(ctx: Context, config: ModeConfig, host: GrimoireHost): void {
   const log = ctx.logger(name)
 
   const definitions = createTools().map((spec) =>
@@ -62,7 +79,7 @@ export function apply(ctx: Context, config: ModeConfig = {}): void {
   const target = (agent: Agent): AgentToolTarget => ({
     id: String(agent.id),
     tools: {
-      get: (toolName) => ctx.tools.get(toolName, agent),
+      get: (toolName) => agent.ctx.tools.get(toolName),
       register: (definition) => agent.ctx.tools.register(definition),
       restrict: (filter) => agent.ctx.tools.restrict(filter),
       presentAs: (mode) => agent.ctx.tools.presentAs?.(mode),
@@ -77,19 +94,22 @@ export function apply(ctx: Context, config: ModeConfig = {}): void {
     claim(agent)
   }
 
-  ctx.on('agent/created', ({ agent }) => {
-    // Creation fails with this preset: an Agent that belongs to grimoire must
-    // not run with the local read/shell instead of the remote surface.
-    install(agent)
+  const offCreated = host.onAgentCreated((agent) => {
+    try {
+      install(agent)
+    } catch (error) {
+      // A live Agent cannot fail closed by aborting creation; the installer's
+      // deny state is the closed surface.
+      log.error(`mode: cannot install agent ${String(agent.id)}: ${String(error)}`)
+    }
   })
-
-  ctx.on('agent/disposed', ({ agent }) => {
+  const offDisposed = host.onAgentDisposed((agent) => {
     installer.remove(String(agent.id))
     release(agent)
   })
 
-  ctx.effect(() => {
-    for (const agent of ctx.agents.list()) {
+  const scan = (): void => {
+    for (const agent of host.listAgents()) {
       if (!belongs(agent)) continue
       try {
         // An older retained preset generation already installed this Agent's
@@ -105,7 +125,25 @@ export function apply(ctx: Context, config: ModeConfig = {}): void {
         log.error(`mode: cannot backfill agent ${String(agent.id)}: ${String(error)}`)
       }
     }
+  }
+
+  ctx.effect(() => {
+    scan()
+    // A preset child can be mounted during Agent creation, before the durable
+    // session header is observable. A short bounded rescan covers that window.
+    const timers = [0, 50, 250, 1000].map((delay) =>
+      setTimeout(() => {
+        try {
+          scan()
+        } catch (error) {
+          log.error(`mode: rescan failed: ${String(error)}`)
+        }
+      }, delay),
+    )
     return () => {
+      for (const timer of timers) clearTimeout(timer)
+      offCreated()
+      offDisposed()
       void installer.dispose()
       for (const agentId of claimed) host.releaseModeAgent(agentId)
       claimed.clear()

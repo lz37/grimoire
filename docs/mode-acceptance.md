@@ -39,3 +39,14 @@ dsh-headless creates Agents without a session preset header.
 Raw evidence stays under the isolated root: `logs/` (dsh JSON, stderr, node
 logs), `artifacts/e4-e5-config.txt`, `artifacts/e4-e5-evidence.txt`,
 `artifacts/e8-cleanup.txt`, and the dsh session logs under `dsh-home/sessions/`.
+
+## Open Web preset gap
+
+A later Web smoke selected the `Grimoire` preset in a real session: the session
+header rendered `Grimoire`, but the model's tool list still lacked `node`,
+`workspace`, and the rest of the remote surface. The mode row had already
+started (host/mode lifecycle bridge), so the remaining problem is the preset
+child's Agent-scope installation timing or visibility, not the hub or arcanist.
+E4/E5 above therefore remain configuration/process evidence; they are not a
+passing Web per-session preset matrix. The dedicated headless real-model runs
+(E1/E2/E6/E7) are unaffected and passed.

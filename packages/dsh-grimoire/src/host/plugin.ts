@@ -67,7 +67,7 @@ import {
   type OpenedStorageDomains,
 } from '#src/storage/global'
 import { SigilToolErrorBoundary } from '#src/tools/harness'
-import { GRIMOIRE_HOST, type GrimoireHost } from '#src/contract'
+import { GRIMOIRE_HOST, setGrimoireHost, type GrimoireHost } from '#src/contract'
 import { buildPorts } from '#src/host/ports'
 
 /** Plugin name registered with the Loader. */
@@ -209,6 +209,8 @@ export function apply(ctx: Context, config?: Config): void {
   const log = ctx.logger(name)
   /** Agents whose mode plane installed the remote surface; notices stay here. */
   const modeAgents = new Set<string>()
+  const agentCreatedListeners = new Set<(agent: Agent) => void>()
+  const agentDisposedListeners = new Set<(agent: Agent) => void>()
   /**
    * The process-wide node endpoint.
    *
@@ -400,7 +402,17 @@ export function apply(ctx: Context, config?: Config): void {
     claimModeAgent: (agentId) => modeAgents.add(agentId),
     releaseModeAgent: (agentId) => modeAgents.delete(agentId),
     isModeAgent: (agentId) => modeAgents.has(agentId),
+    listAgents: () => ctx.agents.list(),
+    onAgentCreated: (listener) => {
+      agentCreatedListeners.add(listener)
+      return () => agentCreatedListeners.delete(listener)
+    },
+    onAgentDisposed: (listener) => {
+      agentDisposedListeners.add(listener)
+      return () => agentDisposedListeners.delete(listener)
+    },
   }
+  setGrimoireHost(hostSurface)
   ctx.provide(GRIMOIRE_HOST, hostSurface)
 
   hub.onIdentityReplaced((replacement) => {
@@ -479,9 +491,11 @@ export function apply(ctx: Context, config?: Config): void {
 
   ctx.on('agent/created', ({ agent }) => {
     attachAgent(agent)
+    for (const listener of agentCreatedListeners) listener(agent)
   })
 
   ctx.on('agent/disposed', ({ agent }) => {
+    for (const listener of agentDisposedListeners) listener(agent)
     // The anchor belongs to the Agent: a later Agent created under the same id
     // must not inherit a node and workspace it never chose.
     arcanist.anchors.delete(String(agent.id))
