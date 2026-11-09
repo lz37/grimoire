@@ -1101,6 +1101,11 @@ docs(mode): record the real-model acceptance run
 
 ## 10. 静态 E2E 场景
 
+> 2026-11-09: 受版本控制的 headless harness 实际运行 `s0-standard` + `s1`～`s10`。
+> 下面的 `s-mode-*` 是 Web preset 矩阵的目标定义，未在 headless harness 中实现；
+> M6 已用真实 Web session 验证 standard/grimoire 隔离与默认 preset。里程碑里对
+> `s-mode-*` 的引用按此口径视为历史目标，不冒充已运行的静态场景。
+
 新增 `e2e/mode/`（受版本控制），不要依赖 `.dsh-dev`。
 
 ```text
@@ -1371,7 +1376,7 @@ dsh --profile web --patch "$ROOT/profile/cordis.patch.yml" \
 - [ ] `index.ts` 只做 host 适配；`mode.ts` 只做 agent 适配。
 - [ ] `res://` 资源语法和 selector 残留清理完成。
 - [ ] `pnpm check`、`pnpm test`、`cargo fmt/clippy/test` 全绿。
-- [ ] 静态 E2E `s-mode-1`～`s-mode-10` 全绿。
+- [x] 现有全量静态 E2E（`s0-standard` + `s1`～`s10`）全绿；Web preset 隔离由 M6 E3/E4/E5 的真实 session 覆盖。
 - [ ] §11 真实模型实验 E1～E8 全绿。
 - [ ] `plan/plan.md` 与 `docs/` 已回写，`plan/pending.md` 已处理。
 - [ ] 每个里程碑的 reviewer 结论和静态 E2E 证据都在 commit body 或 artifacts 中可追溯。
