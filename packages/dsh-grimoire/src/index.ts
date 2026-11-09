@@ -38,19 +38,21 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import z from '@deepseek-ai/schemastery'
-import { createTools } from 'arcanist'
-import { createArcanistRuntime } from '#src/adapter/runtime'
+import {
+  createArcanist,
+  createTools,
+  RESULT_MAX_BYTES_PER_AGENT,
+  RESULT_TTL_MS,
+  ResultStore,
+  type OperationObserver,
+  type PushPort,
+  type ResultConfig,
+} from 'arcanist'
 import { toDshTool } from '#src/adapter/tool'
 import { createLspHints } from '#src/lsp-hints/runtime'
 import { asMcpIdleStop, deliverMcpIdleStopped } from '#src/notices/mcp-idle'
 import { registerWorkflowSection } from '#src/prompt/workflow'
 import { ContextPush } from '#src/push/context-push'
-import {
-  RESULT_MAX_BYTES_PER_AGENT,
-  RESULT_TTL_MS,
-  ResultStore,
-  type ResultConfig,
-} from '#src/results/store'
 import {
   describeError,
   parseTrustedKeys,
@@ -62,11 +64,15 @@ import {
   SIGIL_WS_PATH,
   SigilHub,
 } from 'sigil'
-import { ensureStorageDomains, type OpenedStorageDomains } from '#src/storage/global'
+import {
+  ensureStorageDomains,
+  storageGlobalStore,
+  type OpenedStorageDomains,
+} from '#src/storage/global'
 import { SigilToolErrorBoundary } from '#src/tools/harness'
 import { RemoteToolInstaller, type AgentToolTarget } from '#src/tools/install'
 import { MASKED_TOOL_NAMES } from '#src/tools/policy'
-import { WorkspaceCatalog } from '#src/resources/workspace-catalog'
+import { buildPorts } from '#src/host/ports'
 
 /** Plugin name registered with the Loader. */
 export const name = 'dsh-grimoire'
@@ -197,7 +203,6 @@ export function apply(ctx: Context, config?: Config): void {
   const configHints = config?.lsp.configHints ?? true
   /** Per-Agent result snapshots: in memory, never durable, never logged. */
   const results = new ResultStore(config?.results ?? {})
-  const catalog = new WorkspaceCatalog()
   const toolErrors = new SigilToolErrorBoundary()
   ctx.on('tools/result', (exec) => {
     toolErrors.clear(exec.token)
@@ -339,8 +344,61 @@ export function apply(ctx: Context, config?: Config): void {
     },
   })
 
+  const observer: OperationObserver = {
+    workspaceOpened(event) {
+      const meta = hub.registry.findByName(event.node)
+      const link = meta === undefined ? undefined : hub.linkFor(meta.node_id)
+      if (meta === undefined || link === undefined) return
+      lspHints.hooks.workspaceOpened({ ...event, nodeId: meta.node_id, link })
+    },
+    workspaceClosed(node, workspace) {
+      const meta = hub.registry.findByName(node)
+      if (meta !== undefined) lspHints.hooks.workspaceClosed(meta.node_id, workspace)
+    },
+    mutationSucceeded(event) {
+      const meta = hub.registry.findByName(event.node)
+      const link = meta === undefined ? undefined : hub.linkFor(meta.node_id)
+      if (meta === undefined || link === undefined) return
+      lspHints.hooks.mutationSucceeded({ ...event, nodeId: meta.node_id, link })
+    },
+  }
+
+  const push: PushPort = {
+    async deliver({ agentId, node, workspace, signal }) {
+      const meta = hub.registry.findByName(node)
+      const link = meta === undefined ? undefined : hub.linkFor(meta.node_id)
+      if (meta === undefined || link === undefined) return undefined
+      const agentsRoot = hub.registry.agentsRoot(meta.node_id)
+      try {
+        return await contextPush.deliver({
+          agentId,
+          node,
+          nodeId: meta.node_id,
+          rpc: {
+            request: (target, method, params, requestOptions) =>
+              hub.request(target, method, params, {
+                ...(requestOptions?.deadlineMs === undefined
+                  ? {}
+                  : { deadlineMs: requestOptions.deadlineMs }),
+                ...(requestOptions?.signal === undefined ? {} : { signal: requestOptions.signal }),
+                ...(requestOptions?.agent === undefined ? {} : { agent: requestOptions.agent }),
+              }),
+          },
+          workspace,
+          ...(signal === undefined ? {} : { signal }),
+          store: storageGlobalStore(ctx),
+          ...(agentsRoot === undefined ? {} : { agentsRoot }),
+        })
+      } catch (error) {
+        return `[context push] unavailable — ${describeError(error)}`
+      }
+    },
+  }
+
+  const arcanist = createArcanist(buildPorts(ctx, hub, results, { formatOnWrite, observer, push }))
+
   hub.onIdentityReplaced((replacement) => {
-    catalog.clearNodeId(replacement.previousNodeId)
+    arcanist.forgetNodeId(replacement.previousNodeId)
     // The previous identity is gone: a hint probe still running for it must
     // neither deliver nor keep a claim alive.
     lspHints.forgetNode(replacement.previousNodeId)
@@ -369,27 +427,6 @@ export function apply(ctx: Context, config?: Config): void {
     deliverNotice(link, notice)
   })
 
-  /**
-   * The one runtime every tool runs on.
-   *
-   * Its inputs are the state this module already owns — the registry and the
-   * live links it fills, the workspace mirror identity replacement clears, the
-   * snapshot store disposal empties, the storage context and the two projections
-   * the old tools reported through. The adapter does the mapping; nothing here
-   * knows a wire method name.
-   */
-  const runtime = createArcanistRuntime({
-    registry: hub.registry,
-    linkFor: (nodeId) => hub.linkFor(nodeId),
-    catalog,
-    results,
-    ctx,
-    push: contextPush,
-    formatOnWrite,
-    hooks: lspHints.hooks,
-    log: (message) => log.debug(message),
-  })
-
   registerWorkflowSection(ctx, (message) => log.warn(message))
 
   /**
@@ -400,7 +437,7 @@ export function apply(ctx: Context, config?: Config): void {
    * from the Agent's anchor, so every scope can share the same definitions.
    */
   const definitions = createTools().map((spec) =>
-    toDshTool(spec, runtime.runtimeFor, (message) => log.debug(message)),
+    toDshTool(spec, arcanist.contextFor, (message) => log.debug(message)),
   )
 
   ctx.effect(() => {
@@ -462,7 +499,7 @@ export function apply(ctx: Context, config?: Config): void {
       .list()
       .find((candidate) => candidate.id !== agent.id && ctx.agents.isOwnedBy(agent.id, candidate))
     if (parent !== undefined) {
-      runtime.anchors.replace(String(agent.id), runtime.anchors.get(String(parent.id)))
+      arcanist.anchors.replace(String(agent.id), arcanist.anchors.get(String(parent.id)))
     }
     agent.ctx.on('session/event', (_session, event) => {
       // SessionEventMap is merge-extensible: observing compaction does not make
@@ -491,7 +528,7 @@ export function apply(ctx: Context, config?: Config): void {
     installer.remove(String(agent.id))
     // The anchor belongs to the Agent: a later Agent created under the same id
     // must not inherit a node and workspace it never chose.
-    runtime.anchors.delete(String(agent.id))
+    arcanist.anchors.delete(String(agent.id))
     // Snapshots belong to the Agent, not to the node or the conversation that
     // produced them; a later Agent reusing an id starts with no old results.
     results.disposeAgent(String(agent.id))
@@ -518,7 +555,7 @@ export function apply(ctx: Context, config?: Config): void {
       // The version map describes reads made by this plugin instance; a reload
       // starts with nothing observed, so a stale version can never authorize a
       // write the new instance did not see.
-      runtime.observations.clear()
+      arcanist.observations.clear()
     }
   })
 }

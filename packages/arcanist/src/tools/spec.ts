@@ -16,6 +16,9 @@ import type { JsonSchemaObject } from '#arcanist/tools/schema'
 import type { ToolOutcome } from '#arcanist/tools/outcome'
 
 /** Everything one call can read besides its own arguments. */
+/** The id a call from outside any Agent is filed under. */
+export const ANONYMOUS_AGENT_ID = 'unknown'
+
 export interface CallContext {
   readonly agentId: string
   readonly signal: AbortSignal

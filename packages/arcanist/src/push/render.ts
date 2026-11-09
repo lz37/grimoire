@@ -23,7 +23,7 @@
  * else: whatever a line shows can be copied into the next `read` call, and no
  * line is an address the model would have to take apart first.
  */
-import type { Gathered, NestedPush, PushSource, RulePush, SkillPush } from '#src/push/gather'
+import type { Gathered, NestedPush, PushSource, RulePush, SkillPush } from '#arcanist/push/gather'
 
 /** What a rule body is called in the sentence above it. */
 const RULE_LABELS = {

@@ -17,6 +17,7 @@ describe('node source', () => {
     const registry: NodeRegistryPort = {
       list: async () => [{ name: 'dev', online: true, machine: 'desk' }],
       info: async (name) => (name === 'dev' ? { name, online: true, machine: 'desk' } : undefined),
+      nodeId: (name) => (name === 'dev' ? 'node-dev' : undefined),
     }
     const source = nodeSource(registry)
 

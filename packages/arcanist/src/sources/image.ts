@@ -46,7 +46,9 @@
  * machine's disk.
  */
 import { basename, extname } from 'node:path'
-import type { CallContext, ImageAttachment, ImagePort, Scope, StoredImage } from 'arcanist'
+import type { ImageAttachment } from '#arcanist/domain/image'
+import type { ImagePort, ImageReadOptions, RpcPort, StoredImage } from '#arcanist/ports/types'
+import type { Scope } from '#arcanist/domain/scope'
 import {
   DETAIL_IMAGE_TOO_LARGE,
   IMAGE_CHUNK_BYTES,
@@ -56,11 +58,8 @@ import {
   isSigilError,
   type FsImageParams,
   type ImageMediaType,
-  type LinkRequestOptions,
-  type NodeRegistry,
   type RequestEvent,
 } from 'sigil'
-import { fail } from '#src/errors'
 
 /** Relative deadline for one `fs.image`, matching the documented image budget. */
 export const IMAGE_DEADLINE_MS = 60_000
@@ -123,71 +122,12 @@ export interface ImageAttachmentStore {
   }>
 }
 
-/**
- * The link face one streaming image request needs: one request, whose answer is
- * accompanied by `event` frames on the same id.
- *
- * A real `SigilLink` satisfies this structurally, and naming the narrow face
- * keeps this module independent of the socket's lifecycle: an image read needs
- * routing, a deadline, and an event sink, and nothing else the link owns.
- */
-export interface ImageLink {
-  request<Result = unknown>(
-    method: string,
-    params: unknown,
-    options: LinkRequestOptions,
-  ): Promise<Result>
-}
-
-/** What building the image port needs: routing, the live links, and the context. */
+/** What building the image port needs: the routed request face and the store. */
 export interface ImagePortDeps {
-  /** Registry of admitted nodes, by name. */
-  readonly registry: NodeRegistry
-  /** The live link for one admitted identity, when one is attached. */
-  readonly linkFor: (nodeId: string) => ImageLink | undefined
-  /** The plugin context, read structurally for the optional attachment service. */
-  readonly ctx: unknown
-}
-
-/**
- * Route one registry name to the link an image request goes to.
- *
- * The order is the one the model can act on: unknown name, then offline, then a
- * registry entry that outlived its socket. None of the three falls back to this
- * machine — a quiet local answer is the bug a remote tool must not have.
- *
- * @param deps - registry and live links.
- * @param node - the node alias the call resolved to.
- * @returns the name to label failures with and the link to send on.
- * @throws HarnessError `node_unknown` or `node_offline`.
- */
-function route(deps: ImagePortDeps, node: string): { name: string; link: ImageLink } {
-  const meta = deps.registry.findByName(node)
-  if (meta === undefined) fail('node_unknown', `no node is registered as ${node}`)
-  if (meta.status !== 'online') fail('node_offline', `node ${node} is offline`)
-  const link = deps.linkFor(meta.node_id)
-  if (link === undefined) fail('node_offline', `node ${node} has no live link`)
-  return { name: node, link }
-}
-
-/**
- * Read one optional service from the host registry.
- *
- * The lookup is deliberately untyped at the registry edge and narrowed by the
- * interface above: `attachments` is a deployment service, not a dependency of
- * this package, and a composition without it must reach the refusal below
- * rather than fail to load.
- *
- * @param ctx - the plugin context that owns the registry.
- * @returns the service, or undefined when this deployment does not mount it.
- */
-function attachmentStore(ctx: unknown): ImageAttachmentStore | undefined {
-  if (typeof ctx !== 'object' || ctx === null) return undefined
-  if (!('get' in ctx)) return undefined
-  const { get } = ctx
-  if (typeof get !== 'function') return undefined
-  const lookup = get as (name: string) => unknown
-  return lookup.call(ctx, 'attachments') as ImageAttachmentStore | undefined
+  /** Per-call request face; routing stays in the RPC port. */
+  readonly rpc: RpcPort
+  /** The deployment's attachment store, when one is mounted. */
+  readonly store?: ImageAttachmentStore
 }
 
 /**
@@ -606,9 +546,9 @@ function saveFailure(
  * @param call - the running call, whose signal and Agent label the request carries.
  * @returns the port the filesystem source calls for `mode: "img"`.
  */
-export function imagePort(deps: ImagePortDeps, call: CallContext): ImagePort {
+export function imagePort(deps: ImagePortDeps): ImagePort {
   return {
-    async read(scope: Scope, path: string, options): Promise<StoredImage> {
+    async read(scope: Scope, path: string, options: ImageReadOptions = {}): Promise<StoredImage> {
       const extension = extname(path).toLowerCase()
       const declared = IMAGE_EXTENSIONS[extension]
       if (declared === undefined && extension !== '') {
@@ -617,7 +557,7 @@ export function imagePort(deps: ImagePortDeps, call: CallContext): ImagePort {
           `cannot read "${path}": the ${extension} extension does not declare a supported image format; image reads accept PNG/JPEG/WebP/GIF files, including extension-less files in those formats`,
         )
       }
-      const store = attachmentStore(deps.ctx)
+      const store = deps.store
       if (store === undefined) {
         refuseCapability(
           IMAGE_REASON_ATTACHMENTS_UNAVAILABLE,
@@ -630,7 +570,6 @@ export function imagePort(deps: ImagePortDeps, call: CallContext): ImagePort {
       // the deployment's own policy. The message limit decides whether the stored
       // attachment can travel, so a file above it is refused while it streams.
       const limit = effectiveImageLimit(store)
-      const node = route(deps, scope.node)
       const params: FsImageParams = {
         path,
         ...(scope.workspace === undefined ? {} : { workspace: scope.workspace }),
@@ -638,27 +577,22 @@ export function imagePort(deps: ImagePortDeps, call: CallContext): ImagePort {
       const stream = new ImageStream(limit)
       let answer: unknown
       try {
-        answer = await node.link.request(METHOD_FS_IMAGE, params, {
+        answer = await deps.rpc.request(scope.node, METHOD_FS_IMAGE, params, {
           deadlineMs: IMAGE_DEADLINE_MS,
-          signal: options?.signal ?? call.signal,
+          ...(options.signal === undefined ? {} : { signal: options.signal }),
+          ...(options.agent === undefined ? {} : { agent: options.agent }),
           onEvent: (event) => {
-            stream.accept(event)
+            stream.accept(event as RequestEvent)
           },
-          agent: call.agentId,
         })
       } catch (error) {
-        // The node's own code, structured body, and cause survive the re-raise: the
-        // discriminator in `data.reason`/`data.detail` is what tells the model which
-        // repair applies, and collapsing it into a bare message would lose it.
-        if (isSigilError(error)) {
-          throw new SigilError(error.code, `${node.name}: ${error.message}`, {
-            cause: error,
-            data: error.data,
-          })
-        }
-        throw error
+        if (!isSigilError(error)) throw error
+        throw new SigilError(error.code, `${scope.node}: ${error.message}`, {
+          cause: error,
+          data: error.data,
+        })
       }
-      const read = imageResult(answer, stream, declared, node.name, limit)
+      const read = imageResult(answer, stream, declared, scope.node, limit)
       if (declared === undefined) assertDeploymentAccepts(store, read.mediaType, read.path)
 
       const saved = await store

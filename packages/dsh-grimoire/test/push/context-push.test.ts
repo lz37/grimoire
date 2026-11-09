@@ -21,24 +21,27 @@ import {
   SigilError,
   type LinkRequestOptions,
   type NodeIdentity,
-  type SigilLink,
+  type NodeMeta,
 } from 'sigil'
-import { createTools } from 'arcanist'
-import { createArcanistRuntime } from '#src/adapter/runtime'
-import { toDshTool } from '#src/adapter/tool'
-import { ContextPush, type PushDelivery } from '#src/push/context-push'
 import {
+  createArcanist,
+  createTools,
   gatherPush,
+  renderPush,
   skillDescription,
   SKILL_DESCRIPTION_MAX_CHARS,
   SKILLS_PER_ROOT,
   type GatherInput,
+  type ImagePort,
+  type NodeInfo,
+  type NodeRegistryPort,
+  type PushPort,
+  type RpcPort,
   type SkillStore,
-} from '#src/push/gather'
-import { renderPush } from '#src/push/render'
-import { WorkspaceCatalog } from '#src/resources/workspace-catalog'
-import { ResultStore } from '#src/results/store'
-import type { RemoteLink } from '#src/tools/remote'
+} from 'arcanist'
+import { toDshTool } from '#src/adapter/tool'
+import { ContextPush, type PushDelivery } from '#src/push/context-push'
+import type { RemoteLink } from '#src/tools/link'
 
 const NODE = 'alpha'
 const NODE_ID = 'node-1'
@@ -209,11 +212,19 @@ function pushInput(
     readonly store?: SkillStore
   } = {},
 ): GatherInput {
+  const rpc: RpcPort = {
+    request: (target, method, params, options) =>
+      node.link.request(method, params, {
+        deadlineMs: options?.deadlineMs ?? 10_000,
+        ...(options?.signal === undefined ? {} : { signal: options.signal }),
+        ...(options?.agent === undefined ? {} : { agent: options.agent }),
+      }),
+  }
   return {
     node: NODE,
     nodeId: NODE_ID,
     agentId: AGENT,
-    link: node.link,
+    rpc,
     workspace: WS,
     ...overrides,
   }
@@ -469,20 +480,81 @@ describe('open', () => {
     node: VirtualNode,
     options: { readonly push?: PushDelivery; readonly agentsRoot?: string } = {},
   ): ToolDefinition {
-    const runtime = createArcanistRuntime({
-      registry: registryWith(options.agentsRoot),
-      // The runtime wants the socket class; the push only ever calls `request`.
-      linkFor: (nodeId: string) =>
-        nodeId === NODE_ID ? (node.link as unknown as SigilLink) : undefined,
-      catalog: new WorkspaceCatalog(),
-      results: new ResultStore(),
-      ctx: { get: () => undefined },
-      log: () => {},
-      ...(options.push === undefined ? {} : { push: options.push }),
+    const base = registryWith(options.agentsRoot)
+    const project = (meta: NodeMeta): NodeInfo => ({
+      name: meta.name,
+      online: meta.status === 'online',
+      ...(meta.machine === '' ? {} : { machine: meta.machine }),
+      nodeId: meta.node_id,
+      description: base.description(meta.name),
+      ...(base.agentsRoot(meta.node_id) === undefined
+        ? {}
+        : { agentsRoot: base.agentsRoot(meta.node_id) }),
+      capabilities: [...meta.capabilities],
+    })
+    const registry: NodeRegistryPort = {
+      async list() {
+        return base.list().map((meta) => project(meta))
+      },
+      async info(name) {
+        const meta = base.findByName(name)
+        return meta === undefined ? undefined : project(meta)
+      },
+      nodeId(name) {
+        return base.findByName(name)?.node_id
+      },
+    }
+    const push: PushPort | undefined =
+      options.push === undefined
+        ? undefined
+        : {
+            async deliver(input) {
+              return options.push!.deliver({
+                ...pushInput(node),
+                ...(options.agentsRoot === undefined ? {} : { agentsRoot: options.agentsRoot }),
+                agentId: input.agentId,
+                node: input.node,
+                workspace: input.workspace,
+                ...(input.signal === undefined ? {} : { signal: input.signal }),
+              })
+            },
+          }
+    const arcanist = createArcanist({
+      rpc: {
+        request: (nodeName, method, params, requestOptions) =>
+          node.link.request(method, params, {
+            deadlineMs: requestOptions?.deadlineMs ?? 10_000,
+            ...(requestOptions?.signal === undefined ? {} : { signal: requestOptions.signal }),
+            ...(requestOptions?.agent === undefined ? {} : { agent: requestOptions.agent }),
+          }),
+      },
+      registry,
+      global: {
+        list: async () => [],
+        read: async () => {
+          throw new SigilError('path_invalid', 'unused in this test')
+        },
+        write: async () => ({ updatedAt: 0 }),
+        delete: async () => {},
+      },
+      results: {
+        list: async () => [],
+        read: async () => {
+          throw new SigilError('path_invalid', 'unused in this test')
+        },
+      },
+      image: {
+        read: async () => {
+          throw new SigilError('path_invalid', 'unused in this test')
+        },
+      } satisfies ImagePort,
+      clock: { now: Date.now },
+      metrics: { observe: () => {} },
+      ...(push === undefined ? {} : { push }),
     })
     const spec = createTools().find((candidate) => candidate.name === 'workspace')
     if (spec === undefined) throw new Error('the core declared no workspace tool')
-    return toDshTool(spec, runtime.runtimeFor, () => {})
+    return toDshTool(spec, arcanist.contextFor, () => {})
   }
 
   /** One execution that carries an agent, which is what the push keys on. */

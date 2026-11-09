@@ -12,6 +12,7 @@ import { imageOutcome } from '#arcanist/render/image'
 import { textOutcome } from '#arcanist/render/text'
 import type { EditOp, FsSource, GrepOpts } from '#arcanist/sources/types'
 import type { ToolOutcome } from '#arcanist/tools/outcome'
+import type { CallContext } from '#arcanist/tools/spec'
 
 /**
  * `fs.stat`'s kind, which is the node's `EntryKind`.
@@ -105,6 +106,7 @@ export function fsSource(
   rpc: RpcPort,
   image?: ImagePort,
   observations: ObservationStore = new MemoryObservationStore(),
+  call?: CallContext,
 ): FsSource {
   return {
     async read(scope, path, window: Window): Promise<ToolOutcome> {
@@ -115,7 +117,13 @@ export function fsSource(
             'this deployment cannot read images: no image port is mounted',
           )
         }
-        const stored = await image.read(scope, path)
+        const stored =
+          call === undefined
+            ? await image.read(scope, path)
+            : await image.read(scope, path, {
+                signal: call.signal,
+                agent: call.agentId,
+              })
         if (stored.version !== undefined) {
           observations.record(scope, path, stored.version)
         }

@@ -27,7 +27,7 @@
  * from the workspace root: the walk root itself is entered even when it is
  * hidden, while its children only need to be visible.
  */
-import type { RemoteLink } from '#src/tools/link'
+import type { RpcPort } from '#arcanist/ports/types'
 import {
   describeError,
   isSigilError,
@@ -189,8 +189,8 @@ export interface GatherInput {
   readonly nodeId: string
   /** Audit label that rides every request. */
   readonly agentId: string
-  /** The connection the `open` used. */
-  readonly link: RemoteLink
+  /** The per-call request face; routing stays in the RPC port. */
+  readonly rpc: RpcPort
   /** Workspace name the node answered with. */
   readonly workspace: string
   /** The node's agent state root, when it published one. */
@@ -251,8 +251,9 @@ class Budget {
 }
 
 /** What every request of one gather needs. */
-interface LinkContext {
-  readonly link: RemoteLink
+interface PushContext {
+  readonly rpc: RpcPort
+  readonly node: string
   readonly agentId: string
   readonly budget: Budget
   readonly signal?: AbortSignal
@@ -266,13 +267,13 @@ interface LinkContext {
  * what bounds the extra time an `open` can cost when the node is slow.
  */
 async function call<Result>(
-  context: LinkContext,
+  context: PushContext,
   method: string,
   params: unknown,
 ): Promise<Result> {
   const deadlineMs = context.budget.remaining()
   if (deadlineMs <= 0) throw new BudgetExhausted()
-  return context.link.request<Result>(method, params, {
+  return context.rpc.request<Result>(context.node, method, params, {
     deadlineMs,
     agent: context.agentId,
     ...(context.signal === undefined ? {} : { signal: context.signal }),
@@ -361,7 +362,7 @@ export function truncateBytes(text: string, max: number): { text: string; trunca
  * the model gets, and `failed` is the one case worth a note.
  */
 async function readRuleBody(
-  context: LinkContext,
+  context: PushContext,
   target: { readonly path: string; readonly workspace?: string },
 ): Promise<SourceAnswer<{ readonly body: string; readonly truncated: boolean }>> {
   let raw: unknown
@@ -389,7 +390,7 @@ async function readRuleBody(
 
 /** Read one rule and turn it into a push entry, or the note explaining why not. */
 async function readRule(
-  context: LinkContext,
+  context: PushContext,
   source: {
     readonly tier: 'node' | 'ws'
     readonly node: string
@@ -419,7 +420,7 @@ async function readRule(
 
 /** One glob over a node directory, bounded and never fatal. */
 async function glob(
-  context: LinkContext,
+  context: PushContext,
   params: {
     readonly path: string
     readonly pattern: string
@@ -495,7 +496,7 @@ export function skillDescription(text: string): string {
 
 /** One `SKILL.md` body's frontmatter description, or why it could not be read. */
 async function readSkillDescription(
-  context: LinkContext,
+  context: PushContext,
   path: string,
 ): Promise<SourceAnswer<string>> {
   let raw: unknown
@@ -513,7 +514,7 @@ async function readSkillDescription(
 
 /** Read every description with bounded concurrency, preserving input order. */
 async function readDescriptions(
-  context: LinkContext,
+  context: PushContext,
   paths: readonly string[],
 ): Promise<readonly SourceAnswer<string>[]> {
   const answers: SourceAnswer<string>[] = []
@@ -549,7 +550,7 @@ interface SkillRoot {
  * `<name>/SKILL.md` is not a skill: it is dropped rather than addressed.
  */
 async function readSkillRoot(
-  context: LinkContext,
+  context: PushContext,
   root: SkillRoot,
 ): Promise<{ readonly skills: readonly SkillPush[]; readonly notes: readonly string[] }> {
   const answer = await glob(context, {
@@ -714,8 +715,9 @@ function nestedRules(
 export async function gatherPush(input: GatherInput): Promise<Gathered> {
   const notes: string[] = []
 
-  const context: LinkContext = {
-    link: input.link,
+  const context: PushContext = {
+    rpc: input.rpc,
+    node: input.node,
     agentId: input.agentId,
     budget: new Budget(input.budgetMs ?? PUSH_BUDGET_MS),
     ...(input.signal === undefined ? {} : { signal: input.signal }),

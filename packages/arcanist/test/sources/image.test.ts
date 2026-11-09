@@ -10,20 +10,10 @@
  * bytes rather than as a plausible reference.
  */
 import { describe, expect, it } from 'vitest'
-import type { CallContext, ImagePort, Scope } from 'arcanist'
-import {
-  IMAGE_CHUNK_BYTES,
-  type ImageMediaType,
-  type LinkRequestOptions,
-  type NodeRegistry,
-  type RequestEvent,
-} from 'sigil'
-import {
-  imagePort,
-  type ImageAttachmentStore,
-  type ImageLink,
-  type ImagePortDeps,
-} from '#src/adapter/image'
+import { IMAGE_CHUNK_BYTES, type ImageMediaType, type RequestEvent } from 'sigil'
+import type { Scope } from '#arcanist/domain/scope'
+import type { ImagePort, RpcPort } from '#arcanist/ports/types'
+import { imagePort, type ImageAttachmentStore } from '#arcanist/sources/image'
 
 /** One 2x2 PNG; its bytes are irrelevant to the port, which never decodes them. */
 const PNG = Buffer.from(
@@ -32,11 +22,6 @@ const PNG = Buffer.from(
 )
 
 const scope: Scope = { node: 'alpha', workspace: 'proj' }
-const call: CallContext = {
-  agentId: 'agent-1',
-  signal: new AbortController().signal,
-  log: () => {},
-}
 
 /** One `fs.image` metadata answer for the bytes a script announced. */
 function metadata(path: string, bytes: number, chunks: number, mediaType = 'image/png') {
@@ -58,32 +43,29 @@ function fragments(id: string, data: Uint8Array): readonly RequestEvent[] {
   return events
 }
 
-/** One link that replays a fixed stream and answers with the given result. */
-function scriptedLink(
+/** One RPC face that replays a fixed stream and answers with the given result. */
+function scriptedRpc(
   stream: (id: string) => readonly RequestEvent[],
   result: unknown,
-): { link: ImageLink; calls: Array<{ method: string; params: unknown; deadlineMs: number }> } {
+): { rpc: RpcPort; calls: Array<{ method: string; params: unknown; deadlineMs: number }> } {
   const calls: Array<{ method: string; params: unknown; deadlineMs: number }> = []
-  const link: ImageLink = {
+  const rpc: RpcPort = {
     async request<Result>(
+      _node: string,
       method: string,
       params: unknown,
-      options: LinkRequestOptions,
+      options: {
+        readonly deadlineMs?: number
+        readonly onEvent?: (event: unknown) => void
+      } = {},
     ): Promise<Result> {
       const id = `req-${calls.length + 1}`
-      calls.push({ method, params, deadlineMs: options.deadlineMs })
+      calls.push({ method, params, deadlineMs: options.deadlineMs ?? 0 })
       for (const event of stream(id)) options.onEvent?.(event)
       return result as Result
     },
   }
-  return { link, calls }
-}
-
-/** A registry with one online node, which is all routing reads. */
-function registryFor(name: string): NodeRegistry {
-  const meta = { node_id: 'node-1', name, status: 'online' }
-  const registry = { findByName: (candidate: string) => (candidate === name ? meta : undefined) }
-  return registry as unknown as NodeRegistry
+  return { rpc, calls }
 }
 
 /** One deployment store that records what it was asked to save. */
@@ -124,27 +106,24 @@ function fakeStore(limits: Partial<ImageAttachmentStore['imageLimits']> = {}): {
   }
 }
 
-/** Build one port over a scripted link and an optional store. */
-function build(options: { link?: ImageLink; store?: ImageAttachmentStore | undefined }): ImagePort {
-  const deps: ImagePortDeps = {
-    registry: registryFor('alpha'),
-    linkFor: () => options.link,
-    ctx: {
-      get: (name: string) => (name === 'attachments' ? options.store : undefined),
-    },
-  }
-  return imagePort(deps, call)
+/** Build one port over a scripted RPC face and an optional store. */
+function build(options: { rpc?: RpcPort; store?: ImageAttachmentStore | undefined }): ImagePort {
+  if (options.rpc === undefined) throw new Error('the image test needs an RPC face')
+  return imagePort({
+    rpc: options.rpc,
+    ...(options.store === undefined ? {} : { store: options.store }),
+  })
 }
 
 describe('image port', () => {
   it('streams one image, saves its bytes once, and returns the store reference', async () => {
-    const { link, calls } = scriptedLink(
+    const { rpc, calls } = scriptedRpc(
       (id) => fragments(id, PNG),
       metadata('/home/zero/pic.png', PNG.length, 1),
     )
     const { store, saved } = fakeStore()
 
-    const read = await build({ link, store }).read(scope, 'pic.png')
+    const read = await build({ rpc, store }).read(scope, 'pic.png')
 
     expect(read).toEqual({
       path: '/home/zero/pic.png',
@@ -169,13 +148,13 @@ describe('image port', () => {
     const data = new Uint8Array(IMAGE_CHUNK_BYTES + 10)
     data.fill(0xab, 0, IMAGE_CHUNK_BYTES)
     data.fill(0xcd, IMAGE_CHUNK_BYTES)
-    const { link } = scriptedLink(
+    const { rpc } = scriptedRpc(
       (id) => fragments(id, data),
       metadata('/home/zero/big.png', data.length, 2),
     )
     const { store, saved } = fakeStore()
 
-    const read = await build({ link, store }).read(scope, 'big.png')
+    const read = await build({ rpc, store }).read(scope, 'big.png')
 
     expect(read.image.bytes).toBe(data.length)
     const stored = saved[0]?.data ?? new Uint8Array()
@@ -185,10 +164,10 @@ describe('image port', () => {
   })
 
   it('refuses an extension that declares no supported image format without asking the node', async () => {
-    const { link, calls } = scriptedLink(() => [], metadata('/home/zero/x.txt', 1, 1))
+    const { rpc, calls } = scriptedRpc(() => [], metadata('/home/zero/x.txt', 1, 1))
     const { store, saved } = fakeStore()
 
-    await expect(build({ link, store }).read(scope, 'notes.txt')).rejects.toMatchObject({
+    await expect(build({ rpc, store }).read(scope, 'notes.txt')).rejects.toMatchObject({
       code: 'path_invalid',
       message: expect.stringContaining('.txt'),
     })
@@ -197,12 +176,12 @@ describe('image port', () => {
   })
 
   it('refuses before the RPC when no attachment service is mounted', async () => {
-    const { link, calls } = scriptedLink(
+    const { rpc, calls } = scriptedRpc(
       (id) => fragments(id, PNG),
       metadata('/p.png', PNG.length, 1),
     )
 
-    await expect(build({ link }).read(scope, 'pic.png')).rejects.toMatchObject({
+    await expect(build({ rpc }).read(scope, 'pic.png')).rejects.toMatchObject({
       code: 'path_invalid',
       data: { reason: 'attachments_unavailable' },
     })
@@ -210,10 +189,10 @@ describe('image port', () => {
   })
 
   it('refuses a media type the deployment policy does not accept', async () => {
-    const { link, calls } = scriptedLink(() => [], metadata('/p.gif', 1, 1))
+    const { rpc, calls } = scriptedRpc(() => [], metadata('/p.gif', 1, 1))
     const { store } = fakeStore({ mediaTypes: ['image/png'] })
 
-    await expect(build({ link, store }).read(scope, 'pic.gif')).rejects.toMatchObject({
+    await expect(build({ rpc, store }).read(scope, 'pic.gif')).rejects.toMatchObject({
       code: 'path_invalid',
       data: { reason: 'image_type_not_accepted' },
     })
@@ -221,7 +200,7 @@ describe('image port', () => {
   })
 
   it('rejects a stream whose fragments are not a gap-free base64 sequence', async () => {
-    const { link } = scriptedLink(
+    const { rpc } = scriptedRpc(
       (id) => [
         { type: 'event', id, stream: 'image', seq: 0, data: PNG.toString('base64') },
         { type: 'event', id, stream: 'image', seq: 2, data: PNG.toString('base64') },
@@ -230,7 +209,7 @@ describe('image port', () => {
     )
     const { store, saved } = fakeStore()
 
-    await expect(build({ link, store }).read(scope, 'pic.png')).rejects.toMatchObject({
+    await expect(build({ rpc, store }).read(scope, 'pic.png')).rejects.toMatchObject({
       code: 'bad_frame',
       message: expect.stringContaining('where 1 was expected'),
     })
@@ -238,36 +217,36 @@ describe('image port', () => {
   })
 
   it('rejects a fragment that is not canonical padded base64', async () => {
-    const { link } = scriptedLink(
+    const { rpc } = scriptedRpc(
       (id) => [{ type: 'event', id, stream: 'image', seq: 0, data: 'abc' }],
       metadata('/p.png', 2, 1),
     )
     const { store } = fakeStore()
 
-    await expect(build({ link, store }).read(scope, 'pic.png')).rejects.toMatchObject({
+    await expect(build({ rpc, store }).read(scope, 'pic.png')).rejects.toMatchObject({
       code: 'bad_frame',
       message: expect.stringContaining('padded standard base64'),
     })
   })
 
   it('rejects an answer whose media type contradicts the extension', async () => {
-    const { link } = scriptedLink(
+    const { rpc } = scriptedRpc(
       (id) => fragments(id, PNG),
       metadata('/p.jpg', PNG.length, 1, 'image/png'),
     )
     const { store } = fakeStore()
 
-    await expect(build({ link, store }).read(scope, 'pic.jpg')).rejects.toMatchObject({
+    await expect(build({ rpc, store }).read(scope, 'pic.jpg')).rejects.toMatchObject({
       code: 'upstream_error',
       message: expect.stringContaining('image/png'),
     })
   })
 
   it('refuses an image above the deployment limit before saving it', async () => {
-    const { link } = scriptedLink((id) => fragments(id, PNG), metadata('/p.png', PNG.length, 1))
+    const { rpc } = scriptedRpc((id) => fragments(id, PNG), metadata('/p.png', PNG.length, 1))
     const { store, saved } = fakeStore({ maxMessageImageBytes: 16 })
 
-    await expect(build({ link, store }).read(scope, 'pic.png')).rejects.toMatchObject({
+    await expect(build({ rpc, store }).read(scope, 'pic.png')).rejects.toMatchObject({
       code: 'path_invalid',
       data: { reason: 'illegal_on_target', detail: 'image_too_large' },
     })
@@ -275,11 +254,11 @@ describe('image port', () => {
   })
 
   it('maps a store validation failure onto the image failure family', async () => {
-    const { link } = scriptedLink((id) => fragments(id, PNG), metadata('/p.png', PNG.length, 1))
+    const { rpc } = scriptedRpc((id) => fragments(id, PNG), metadata('/p.png', PNG.length, 1))
     const { store, fail } = fakeStore()
     fail(Object.assign(new Error('bytes are not a PNG'), { code: 'IMAGE_TYPE_MISMATCH' }))
 
-    await expect(build({ link, store }).read(scope, 'pic.png')).rejects.toMatchObject({
+    await expect(build({ rpc, store }).read(scope, 'pic.png')).rejects.toMatchObject({
       code: 'path_invalid',
       message: expect.stringContaining('different image format'),
     })

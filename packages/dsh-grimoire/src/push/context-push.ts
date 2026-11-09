@@ -30,8 +30,7 @@
  * how an identity replacement drops it.
  */
 import { createHash } from 'node:crypto'
-import { gatherPush, type GatherInput } from '#src/push/gather'
-import { renderPush } from '#src/push/render'
+import { gatherPush, renderPush, type GatherInput } from 'arcanist'
 
 /** What one agent was last told about one workspace on one node identity. */
 interface Delivered {

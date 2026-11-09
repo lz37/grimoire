@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { WorkspaceCatalog } from '#src/resources/workspace-catalog'
+import { WorkspaceCatalog } from '#arcanist/runtime/bindings'
 
 /** One workspace descriptor as a caller would pass it. */
 function ws(name: string, path = `/srv/${name}`): { name: string; path: string } {

@@ -1,23 +1,14 @@
 /** Adapt one core `ToolSpec` into a dsh tool definition. */
 import { HarnessError } from '@deepseek-ai/dsh-llm'
 import { defineTool, type ToolDefinition, type ToolRunContext } from '@deepseek-ai/dsh-tools'
-import { CoreError } from 'arcanist'
+import { ANONYMOUS_AGENT_ID, CoreError } from 'arcanist'
 import type { CallContext, ToolContext, ToolSpec } from 'arcanist'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import { renderOutcome, toCanonical, type CanonicalOutcome } from '#src/adapter/result'
 import { toDshParameters } from '#src/adapter/schema'
 
-/**
- * The id a call from outside any Agent is filed under.
- *
- * Anchors, snapshots, and audit labels are per Agent, so a call with no Agent
- * still needs one name rather than a scattered `undefined`: it reads as
- * "anonymous" here and in the one anchor row it can resolve.
- */
-export const ANONYMOUS_AGENT_ID = 'unknown'
-
 /** How the adapter builds the per-call context (anchor, bindings, sources). */
-export type RuntimeFor = (exec: ToolRunContext, call: CallContext) => ToolContext
+export type ContextFor = (call: CallContext) => ToolContext
 
 /** A logger the adapter supplies; dsh's execution context does not carry one. */
 export type AdapterLogger = (message: string) => void
@@ -58,7 +49,7 @@ function asHarnessError(error: unknown): unknown {
 /** Register one core tool as a dsh tool. */
 export function toDshTool(
   spec: ToolSpec,
-  runtimeFor: RuntimeFor,
+  contextFor: ContextFor,
   log: AdapterLogger,
 ): ToolDefinition {
   return defineTool({
@@ -71,7 +62,7 @@ export function toDshTool(
     },
     async execute(args, exec) {
       const call = toCallContext(exec, log)
-      const ctx = runtimeFor(exec, call)
+      const ctx = contextFor(call)
       try {
         const outcome = await spec.execute(args as object, ctx)
         return toCanonical(outcome) as unknown as JsonValue

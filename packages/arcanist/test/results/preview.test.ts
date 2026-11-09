@@ -3,7 +3,7 @@
  * an overlong UTF-8 line must be split without leaving half a surrogate pair.
  */
 import { describe, expect, it } from 'vitest'
-import { prepareResultText, RESULT_LINE_MAX_BYTES, resultPreview } from '#src/results/preview'
+import { prepareResultText, RESULT_LINE_MAX_BYTES, resultPreview } from '#arcanist/results/preview'
 
 describe('result preview', () => {
   it('reports the line where a byte cut actually stopped', () => {

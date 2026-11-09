@@ -15,7 +15,7 @@ import type { WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Config, apply } from '#src/index'
-import { RESULT_MAX_BYTES_PER_AGENT, RESULT_TTL_MS } from '#src/results/store'
+import { RESULT_MAX_BYTES_PER_AGENT, RESULT_TTL_MS } from 'arcanist'
 import type { NodeMeta } from 'sigil'
 import { HEARTBEAT_PING_INTERVAL_MS, HEARTBEAT_PONG_TIMEOUT_MS, SIGIL_WS_PATH } from 'sigil'
 import {

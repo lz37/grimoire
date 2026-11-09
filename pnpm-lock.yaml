@@ -192,6 +192,10 @@ importers:
         version: 7.0.2
 
   packages/arcanist:
+    dependencies:
+      sigil:
+        specifier: workspace:*
+        version: link:../sigil
     devDependencies:
       '@types/node':
         specifier: ^24.0.0

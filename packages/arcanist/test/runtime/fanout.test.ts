@@ -1,0 +1,97 @@
+import { describe, expect, it } from 'vitest'
+import type { BindingPort, RpcPort, WorkspaceSummary } from '#arcanist/ports/types'
+import { lspPort, mcpPort } from '#arcanist/runtime/fanout'
+import type { ToolOutcome } from '#arcanist/tools/outcome'
+
+const WORKSPACES: WorkspaceSummary[] = [
+  { node: 'alpha', name: 'one', path: '/one', status: 'open' },
+  { node: 'beta', name: 'two', path: '/two', status: 'open' },
+]
+
+function bindings(): BindingPort {
+  return {
+    nodesFor: () => [],
+    root: () => '',
+    list: async () => WORKSPACES,
+    bind: async () => {
+      throw new Error('unused')
+    },
+    unbind: async () => {},
+  }
+}
+
+function rpc(onCall: (node: string, method: string, params: unknown) => unknown): RpcPort {
+  return {
+    request: async (node, method, params) => onCall(node, method, params) as never,
+  }
+}
+
+describe('MCP fan-out', () => {
+  it('lists each workspace and truncates at the configured budget', async () => {
+    const calls: string[] = []
+    const source = mcpPort(
+      rpc((node, method, params) => {
+        calls.push(`${node}:${method}:${JSON.stringify(params)}`)
+        return { servers: [{ server: `s-${node}`, tools: [{ name: 'echo' }] }] }
+      }),
+      bindings(),
+      { maxWorkspaces: 1, concurrency: 1 },
+    )
+    const outcome = (await source.list(undefined))
+    expect(outcome.value).toMatchObject({
+      total: 2,
+      truncated: true,
+      workspaces: [{ node: 'alpha', workspace: 'one' }],
+      servers: [{ node: 'alpha', workspace: 'one', server: 's-alpha', tools: ['echo'] }],
+      errors: [],
+    })
+    expect(calls).toEqual(['alpha:mcp.list:{"workspace":"one"}'])
+  })
+
+  it('keeps a failed workspace as one error row', async () => {
+    const source = mcpPort(
+      rpc((node) => {
+        if (node === 'alpha') throw new Error('offline')
+        return { servers: [{ server: 's-beta', tools: [{ name: 'read' }] }] }
+      }),
+      bindings(),
+      { maxWorkspaces: 2, concurrency: 2 },
+    )
+    const outcome = (await source.list(undefined))
+    expect(outcome.value).toMatchObject({
+      total: 2,
+      truncated: false,
+      errors: [{ node: 'alpha', workspace: 'one', error: 'offline' }],
+      servers: [{ node: 'beta', workspace: 'two', server: 's-beta', tools: ['read'] }],
+    })
+  })
+})
+
+describe('LSP fan-out', () => {
+  it('reads workspace.status for each workspace and names the server', async () => {
+    const source = lspPort(
+      rpc((node, method) => {
+        expect(method).toBe('workspace.status')
+        return {
+          name: node,
+          path: `/${node}`,
+          status: 'open',
+          mcp: [],
+          lsp: [{ server: `lsp-${node}`, status: 'ready' }],
+        }
+      }),
+      bindings(),
+      { maxWorkspaces: 2, concurrency: 1 },
+    )
+    const outcome = (await source.list(undefined))
+    expect(outcome.value).toMatchObject({
+      total: 2,
+      truncated: false,
+      servers: [
+        { node: 'alpha', workspace: 'one', server: 'lsp-alpha', status: 'ready' },
+        { node: 'beta', workspace: 'two', server: 'lsp-beta', status: 'ready' },
+      ],
+      errors: [],
+    })
+  })
+})

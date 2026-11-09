@@ -10,6 +10,10 @@ export interface RpcPort {
     options?: {
       readonly signal?: AbortSignal
       readonly deadlineMs?: number
+      /** Audit label: the Agent whose call issued the request. */
+      readonly agent?: string
+      /** Streaming fragments for a request that answers with events. */
+      readonly onEvent?: (event: unknown) => void
     },
   ): Promise<T>
 }
@@ -28,6 +32,8 @@ export interface StoredImage {
 export interface ImageReadOptions {
   /** Caller cancellation; a host that owns the call binds its own signal. */
   readonly signal?: AbortSignal
+  /** Audit label: the Agent whose call issued the image read. */
+  readonly agent?: string
 }
 
 /**
@@ -77,6 +83,8 @@ export interface NodeInfo {
 export interface NodeRegistryPort {
   list(): Promise<readonly NodeInfo[]>
   info(name: string): Promise<NodeInfo | undefined>
+  /** Identity behind one name, synchronously, for the workspace mirror fence. */
+  nodeId(name: string): string | undefined
 }
 
 /** One global-layer entry. */

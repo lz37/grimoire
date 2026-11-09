@@ -26,6 +26,9 @@
     "typecheck": "pnpm build && tsc -p tsconfig.json",
     "test": "vitest run"
   },
+  "dependencies": {
+    "sigil": "workspace:*"
+  },
   "devDependencies": {
     "@types/node": "^24.0.0",
     "typescript": "7.0.2",
