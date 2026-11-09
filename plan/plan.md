@@ -1144,4 +1144,4 @@ mcp.resource            { workspace, server, uri }
 - `standard` preset 没有 mode 行，保持 dsh 默认本地工具；`grimoire` preset 的完整样例是 `e2e/mode/preset-grimoire.yml`。
 - 旧的 `adapter/runtime.ts`、dsh 侧 image/result/push 实现、`res://` path/selector 模块已删除。生成协议里可选的 `selector_fallback` 仅为旧节点兼容字段：arcanist 当前无生产/消费方，weaved 仍消费旧节点发来的拆分 selector。
 - 静态 E2E 使用 `e2e/mode/run.mjs`；headless 是单模式 profile（`preset: "*"`）。
-- 2026-11-09 M6 真实模型验收：commit `9f04cd6`，dsh `0.2.1-rc.2`，weaved `0.0.0`，Litellm `deepseek-v4.1-flash`；E1/E2/E6/E7 为真实模型，E3/E4 为 Web host 进程检查，E5 为默认 preset 配置检查，E8 清理通过。证据与范围说明见 `docs/mode-acceptance.md`。
+- 2026-11-09 M6 真实模型验收：commit `9f04cd6`，dsh `0.2.1-rc.2`，weaved `0.0.0`，Litellm `deepseek-v4.1-flash`；E1/E2/E6/E7 为 headless 真实模型，E3/E4/E5 为真实 Web 进程/session 检查，E8 清理通过。证据与范围说明见 `docs/mode-acceptance.md`。
