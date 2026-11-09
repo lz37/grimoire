@@ -2,7 +2,7 @@
   "name": "sigil",
   "version": "0.0.0",
   "private": true,
-  "description": "Node-link SDK: framing, handshake, link lifecycle, registry, res:// paths",
+  "description": "Node-link SDK: framing, handshake, link lifecycle, hub, registry, name rules",
   "files": [
     "lib"
   ],

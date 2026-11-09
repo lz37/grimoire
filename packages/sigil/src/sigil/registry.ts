@@ -25,7 +25,7 @@
  */
 import { MAX_DESCRIPTION_SUMMARY_BYTES } from '#sigil/protocol.gen'
 import type { Hello, NodeMeta } from '#sigil/protocol.gen'
-import { nodeNameMatcher } from '#sigil/resources/res-path'
+import { nodeNameMatcher } from '#sigil/names'
 
 /**
  * The subset of a `hello` frame that becomes registry metadata.

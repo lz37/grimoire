@@ -14,7 +14,7 @@
  */
 import { MAX_DESCRIPTION_BYTES } from '#sigil/protocol.gen'
 import type { Frame, Hello, ProtocolError } from '#sigil/protocol.gen'
-import { isNodeName } from '#sigil/resources/res-path'
+import { isNodeName } from '#sigil/names'
 
 /** The subset of the protocol frame union a node may send. */
 export type NodeFrame = Extract<Frame, { type: 'hello' | 'auth' | 'response' | 'event' | 'notify' }>

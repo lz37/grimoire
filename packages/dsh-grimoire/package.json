@@ -2,7 +2,7 @@
   "name": "dsh-grimoire",
   "version": "0.0.0",
   "private": true,
-  "description": "sigil: the dsh side of the grimoire node link (remote execution over res://)",
+  "description": "dsh-grimoire: the dsh host adapter for the grimoire node link",
   "files": [
     "lib",
     "cordis.patch.yml"

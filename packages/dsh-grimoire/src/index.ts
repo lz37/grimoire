@@ -1,12 +1,11 @@
 /**
- * sigil — the dsh side of the grimoire node link.
+ * dsh-grimoire — the dsh host adapter for the grimoire node link.
  *
- * The plugin owns one exact WebSocket upgrade path (`/sigil`), the handshake that
- * proves a node holds the private half of a trusted Ed25519 key, an in-memory
- * registry of the nodes that completed it, and the model-facing tools that look
- * at them. Every accepted socket belongs to the plugin's fiber: disposing the
- * plugin unregisters the route AND closes the sockets, so a reload cannot leave
- * a half-served node behind.
+ * `SigilHub` owns the exact WebSocket upgrade path (`/sigil`), the handshake
+ * that proves a node holds the private half of a trusted Ed25519 key, the
+ * in-memory registry of admitted nodes, and the accepted sockets. This plugin
+ * mounts the route on dsh's web server and closes the hub when its fiber is
+ * disposed, so a reload cannot leave a half-served node behind.
  *
  * Two live sockets for one `node_id` are never allowed: the newer authenticated
  * connection replaces the older one, which is closed 4003, and the registry's
@@ -34,15 +33,12 @@
  * addresses a node by field and the node decides what a path means, which is the
  * field-addressed contract this slice implements.
  */
-import type { IncomingMessage } from 'node:http'
-import type { Duplex } from 'node:stream'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import z from '@deepseek-ai/schemastery'
 import { createTools } from 'arcanist'
-import { WebSocketServer } from 'ws'
 import { createArcanistRuntime } from '#src/adapter/runtime'
 import { toDshTool } from '#src/adapter/tool'
 import { createLspHints } from '#src/lsp-hints/runtime'
@@ -58,14 +54,13 @@ import {
 import {
   describeError,
   parseTrustedKeys,
-  SigilLink,
+  type SigilLink,
   type HeartbeatBudget,
   HEARTBEAT_PING_INTERVAL_MS,
   HEARTBEAT_PONG_TIMEOUT_MS,
-  MAX_FRAME_BYTES,
   type NodeNotice,
   SIGIL_WS_PATH,
-  NodeRegistry,
+  SigilHub,
 } from 'sigil'
 import { ensureStorageDomains, type OpenedStorageDomains } from '#src/storage/global'
 import { SigilToolErrorBoundary } from '#src/tools/harness'
@@ -202,7 +197,6 @@ export function apply(ctx: Context, config?: Config): void {
   const configHints = config?.lsp.configHints ?? true
   /** Per-Agent result snapshots: in memory, never durable, never logged. */
   const results = new ResultStore(config?.results ?? {})
-  const registry = new NodeRegistry()
   const catalog = new WorkspaceCatalog()
   const toolErrors = new SigilToolErrorBoundary()
   ctx.on('tools/result', (exec) => {
@@ -211,12 +205,15 @@ export function apply(ctx: Context, config?: Config): void {
   ctx.effect(() => () => {
     toolErrors.clearAll()
   })
-  /** Live links, by node id, for routing a registry name to its socket. */
-  const links = new Map<string, SigilLink>()
-  /** Every accepted socket, admitted or still handshaking, for disposal. */
-  const accepted = new Set<SigilLink>()
   const log = ctx.logger(name)
-  const now = (): Date => new Date()
+  /**
+   * The process-wide node endpoint.
+   *
+   * It owns the WebSocket server, the accepted set, and the `node_id -> link`
+   * index. The host owns the route, the registry projection, and every Agent
+   * concern; the hub knows none of those.
+   */
+  const hub = new SigilHub({ trusted, heartbeat, now: () => new Date(), log })
 
   // Open the global layer's domains once the storage facility is live. Tool
   // paths resolve them structurally (`ctx.get('storageDomain')`), so a missing
@@ -286,7 +283,7 @@ export function apply(ctx: Context, config?: Config): void {
     const idle = asMcpIdleStop(notice)
     if (idle === undefined) return
     const nodeId = link.nodeId
-    const node = nodeId === undefined ? undefined : registry.get(nodeId)?.name
+    const node = nodeId === undefined ? undefined : hub.registry.get(nodeId)?.name
     if (node === undefined) {
       log.warn(`sigil: dropping ${notice.kind} notice from an unregistered node`)
       return
@@ -342,6 +339,36 @@ export function apply(ctx: Context, config?: Config): void {
     },
   })
 
+  hub.onIdentityReplaced((replacement) => {
+    catalog.clearNodeId(replacement.previousNodeId)
+    // The previous identity is gone: a hint probe still running for it must
+    // neither deliver nor keep a claim alive.
+    lspHints.forgetNode(replacement.previousNodeId)
+    // What the old machine's rules said is not what the new one's say.
+    contextPush.forgetNode(replacement.previousNodeId)
+    const text = `Node ${replacement.name} replaced: node_id ${replacement.previousNodeId} -> ${replacement.nodeId}. Re-check this node's status and workspace list before continuing.`
+    for (const agent of ctx.agents.list()) {
+      try {
+        agent.inject(
+          createUserMessage({
+            content: [{ type: 'text', text }],
+            source: { kind: 'user' },
+          }),
+        )
+      } catch (error) {
+        log.warn(
+          `sigil: cannot notify agent ${String(agent.id)} of node replacement: ${describeError(error)}`,
+        )
+      }
+    }
+  })
+
+  // A notice answers no request: it is delivered to the agents that could have
+  // used what it describes, and settles nothing.
+  hub.onNotify((link, notice) => {
+    deliverNotice(link, notice)
+  })
+
   /**
    * The one runtime every tool runs on.
    *
@@ -352,8 +379,8 @@ export function apply(ctx: Context, config?: Config): void {
    * knows a wire method name.
    */
   const runtime = createArcanistRuntime({
-    registry,
-    linkFor: (nodeId) => links.get(nodeId),
+    registry: hub.registry,
+    linkFor: (nodeId) => hub.linkFor(nodeId),
     catalog,
     results,
     ctx,
@@ -376,91 +403,15 @@ export function apply(ctx: Context, config?: Config): void {
     toDshTool(spec, runtime.runtimeFor, (message) => log.debug(message)),
   )
 
-  const server = new WebSocketServer({
-    noServer: true,
-    clientTracking: false,
-    // Bound inbound messages while leaving room for both contracted 1 MiB
-    // shell tails and their JSON response envelope. Oversized success answers
-    // are replaced by weaved with response_too_large before they reach ws.
-    maxPayload: MAX_FRAME_BYTES,
-  })
-
-  log.info(
-    `sigil: node heartbeat: ping every ${heartbeat.pingIntervalMs}ms, drop after ${heartbeat.pongTimeoutMs}ms without a pong`,
-  )
-
-  const handler = (req: IncomingMessage, socket: Duplex, head: Buffer): void => {
-    try {
-      server.handleUpgrade(req, socket, head, (websocket) => {
-        const link = new SigilLink({
-          socket: websocket,
-          trusted,
-          registry,
-          heartbeat,
-          log,
-          now,
-          // Claiming the slot is the replacement decision: whoever is published
-          // last is the live link, and the loser is told so by the newcomer.
-          onAttach: (nodeId, attached) => {
-            const previous = links.get(nodeId)
-            links.set(nodeId, attached)
-            return previous
-          },
-          onIdentityReplaced: (replacement) => {
-            catalog.clearNodeId(replacement.previousNodeId)
-            // The previous identity is gone: a hint probe still running for it
-            // must neither deliver nor keep a claim alive.
-            lspHints.forgetNode(replacement.previousNodeId)
-            // What the old machine's rules said is not what the new one's say.
-            contextPush.forgetNode(replacement.previousNodeId)
-            const text = `Node ${replacement.name} replaced: node_id ${replacement.previousNodeId} -> ${replacement.nodeId}. Re-check this node's status and workspace list before continuing.`
-            for (const agent of ctx.agents.list()) {
-              try {
-                agent.inject(
-                  createUserMessage({
-                    content: [{ type: 'text', text }],
-                    source: { kind: 'user' },
-                  }),
-                )
-              } catch (error) {
-                log.warn(
-                  `sigil: cannot notify agent ${String(agent.id)} of node replacement: ${describeError(error)}`,
-                )
-              }
-            }
-          },
-          onDetach: (nodeId, detached) => {
-            if (links.get(nodeId) === detached) links.delete(nodeId)
-          },
-          // A notice answers no request: it is delivered to the agents that could
-          // have used what it describes, and settles nothing.
-          onNotify: (notifying, notice) => {
-            try {
-              deliverNotice(notifying, notice)
-            } catch (error) {
-              log.warn(`sigil: cannot deliver ${notice.kind} notice: ${describeError(error)}`)
-            }
-          },
-          onClosed: (closed) => {
-            accepted.delete(closed)
-          },
-        })
-        accepted.add(link)
-        link.start()
-      })
-    } catch (error) {
-      log.warn(`sigil: refusing upgrade request: ${describeError(error)}`)
-      socket.destroy()
-    }
-  }
-
   ctx.effect(() => {
-    const route: WebUpgradeRoute = { path: SIGIL_WS_PATH, handler }
+    const route: WebUpgradeRoute = {
+      path: SIGIL_WS_PATH,
+      handler: (request, socket, head) => hub.handleUpgrade(request, socket, head),
+    }
     const disposeRoute = ctx.webServer.registerUpgrade(route)
     return async () => {
       disposeRoute()
-      await Promise.allSettled([...accepted].map((link) => link.shutdown()))
-      server.close()
+      await hub.close()
     }
   })
 
