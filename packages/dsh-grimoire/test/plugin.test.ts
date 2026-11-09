@@ -8,7 +8,7 @@
  * trust list that must be refused before anything is served, the heartbeat the
  * node is told about, and the routing rules — an alias from configuration, the
  * registry's offline record, and a same-id takeover — which the `node` and
- * `workspace` tools report without any `res://` address in sight.
+ * `workspace` tools report without any virtual address in sight.
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type { WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'

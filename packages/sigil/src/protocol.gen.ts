@@ -329,7 +329,7 @@ export type ProtocolError = { code: ErrorCode, message: string, data?: unknown, 
  * What the registry retains per node. `last_seen` is an ISO 8601 timestamp
  * produced by sigil.
  *
- * The record is fields only: it carries no address and no `res://` resource, so
+ * The record is fields only: it carries no virtual address resource, so
  * a consumer never has to parse one to reach the node's full description —
  * `node.describe` answers that, and `description_summary` is the only prose a
  * listing shows.

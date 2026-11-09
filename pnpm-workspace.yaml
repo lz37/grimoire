@@ -17,5 +17,3 @@ allowBuilds:
   node-pty: true
   protobufjs: true
 
-minimumReleaseAgeExclude:
-  - unplugin-macros@0.23.4

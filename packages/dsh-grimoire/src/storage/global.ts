@@ -43,17 +43,13 @@ import { fail } from '#src/errors'
 import { SigilError } from 'sigil'
 
 /**
- * Historical: the `res://` identity the retired read view gave the global layer.
+ * The human label stored error payloads use for the global layer.
  *
- * The model addresses this layer by field (`global {file}`) and never by an
- * address, so nothing model-facing may spell this value. It survives because the
- * old read view's whitelist helpers and the stored error payloads still use it
- * as a key; it is not a route.
+ * The model addresses this layer by field (`global {file}`), so this string is
+ * never parsed, routed, or shown as an address; it only names the layer in
+ * diagnostics.
  */
-export const GLOBAL_ROOT = 'res://global'
-
-/** Historical: the address prefix under {@link GLOBAL_ROOT}; see there. */
-export const GLOBAL_PREFIX = `${GLOBAL_ROOT}/`
+export const GLOBAL_ROOT = 'grimoire:global'
 
 /**
  * The unit-name rule every storage medium enforces.
@@ -146,32 +142,6 @@ export function globalFilePath(path: string): string | undefined {
   if (!rest.endsWith(`/${GLOBAL_SKILL_FILE}`)) return undefined
   const name = rest.slice(0, -(GLOBAL_SKILL_FILE.length + 1))
   return isGlobalSkillName(name) ? path : undefined
-}
-
-/**
- * Historical: whether one string is the retired `res://global` address form.
- *
- * The model addresses this layer by field now, so nothing calls this on a
- * model-written value. It stays because the old read view's whitelist tests
- * still describe the layer by address; it is not a route.
- *
- * @param uri - a candidate address.
- * @returns whether it is `res://global` or something below it.
- */
-export function isGlobalAddress(uri: string): boolean {
-  return uri === GLOBAL_ROOT || uri.startsWith(GLOBAL_PREFIX)
-}
-
-/**
- * The relative path one global address names.
- *
- * @param uri - an address below the historical root.
- * @returns the path without the root or its separator, or undefined when the
- *   value is the root itself or not a global address at all.
- */
-export function globalAddressPath(uri: string): string | undefined {
-  if (!uri.startsWith(GLOBAL_PREFIX)) return undefined
-  return uri.slice(GLOBAL_PREFIX.length)
 }
 
 /** What one removal address names: exactly one key, or a whole skill. */

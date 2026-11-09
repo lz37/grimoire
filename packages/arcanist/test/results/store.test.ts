@@ -82,8 +82,8 @@ describe('result store', () => {
   it('projects a stored value without changing the value itself', () => {
     const { result } = store()
     const value = { stdout: 'large' }
-    result.remember(value, 'res://result/id-1')
-    expect(result.projection(value)).toBe('res://result/id-1')
+    result.remember(value, 'result/id-1')
+    expect(result.projection(value)).toBe('result/id-1')
     expect(value).toEqual({ stdout: 'large' })
   })
 })

@@ -52,7 +52,7 @@ pub struct Config {
     pub node_id: Option<String>,
     pub name: String,
     /// Operator-written prose about this machine, advertised in `hello` and
-    /// readable as `res://node/<name>/description` while the node is offline.
+    /// readable through the node's description fields while it is offline.
     /// Empty means "no description", which is also the field's default, so a
     /// config written before descriptions existed keeps loading.
     #[serde(default, skip_serializing_if = "String::is_empty")]

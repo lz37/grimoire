@@ -14,7 +14,7 @@
  * restarted or re-dialled node can come back without a manual registry edit. An
  * OFFLINE record is replaced when a different node asks for its name: the dead
  * record's name claim is stale metadata, and keeping both would make
- * `res://node/<name>` ambiguous. That swap is reported as a `replacement` fact
+ * the node alias ambiguous. That swap is reported as a `replacement` fact
  * on the successful admission, because the displaced `node_id` is unrecoverable
  * once the name points at its successor.
  *
@@ -31,7 +31,8 @@ import { nodeNameMatcher } from '#sigil/names'
  * The subset of a `hello` frame that becomes registry metadata.
  *
  * `agents_root` rides along because it is the only fact that addresses the
- * node's own agent tier — `res://fs/<node>/abs/<agents_root>/...`. It is
+ * node's own agent tier — the agent-state root plus `AGENTS.md` and
+ * `skills/` — and it is
  * optional on the wire: a platform without a writable agent state simply has no
  * node tier, and the registry must be able to say so rather than invent a path.
  * It is deliberately not part of {@link snapshot}: node metadata is the frozen
@@ -266,7 +267,7 @@ export class NodeRegistry {
   /**
    * The full description text of the record holding one registry name.
    *
-   * This is the resource body behind `res://node/<name>/description`, and the
+   * This is the full description body behind the node alias, and the
    * reason the registry keeps the whole `hello` rather than only its summary:
    * the text is read from what the handshake carried, without a round trip, so
    * an offline node still answers with the notes it published when it last
@@ -283,7 +284,7 @@ export class NodeRegistry {
    * The absolute agent-state root one node reported, if it reported one.
    *
    * This is the only thing that addresses the node tier
-   * (`res://fs/<node>/abs/<agents_root>/AGENTS.md` and its `skills/` index), so
+   * (the agent-state root's `AGENTS.md` and its `skills/` index), so
    * an absent value means that tier does not exist on that platform — not that
    * the root is somewhere this side could guess. It is read from the admitted
    * identity, so an offline record still answers with what it last published.

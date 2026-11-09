@@ -2,6 +2,8 @@
 
 Grimoire moves the model's execution surface onto nodes. Files, shell, search, language servers, MCP servers, and background jobs all run on a node, never on the machine that hosts dsh. There is no local fallback: a call that names no reachable node fails instead of running here.
 
+The tool surface is installed by the `grimoire` agent preset; the `standard` preset is unchanged. See [Grimoire mode](modes.md) for the host/mode split and the profile sample.
+
 Every call addresses its target with **fields**, not with a string. Nothing is assembled, parsed, or percent-decoded on the way: the model copies values out of one result into the next call.
 
 ## Nodes, workspaces, and paths

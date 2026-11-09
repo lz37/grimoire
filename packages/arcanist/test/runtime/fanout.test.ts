@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { BindingPort, RpcPort, WorkspaceSummary } from '#arcanist/ports/types'
 import { lspPort, mcpPort } from '#arcanist/runtime/fanout'
-import type { ToolOutcome } from '#arcanist/tools/outcome'
 
 const WORKSPACES: WorkspaceSummary[] = [
   { node: 'alpha', name: 'one', path: '/one', status: 'open' },
@@ -37,7 +36,7 @@ describe('MCP fan-out', () => {
       bindings(),
       { maxWorkspaces: 1, concurrency: 1 },
     )
-    const outcome = (await source.list(undefined))
+    const outcome = await source.list(undefined)
     expect(outcome.value).toMatchObject({
       total: 2,
       truncated: true,
@@ -57,7 +56,7 @@ describe('MCP fan-out', () => {
       bindings(),
       { maxWorkspaces: 2, concurrency: 2 },
     )
-    const outcome = (await source.list(undefined))
+    const outcome = await source.list(undefined)
     expect(outcome.value).toMatchObject({
       total: 2,
       truncated: false,
@@ -83,7 +82,7 @@ describe('LSP fan-out', () => {
       bindings(),
       { maxWorkspaces: 2, concurrency: 1 },
     )
-    const outcome = (await source.list(undefined))
+    const outcome = await source.list(undefined)
     expect(outcome.value).toMatchObject({
       total: 2,
       truncated: false,

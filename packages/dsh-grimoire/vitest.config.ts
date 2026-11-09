@@ -1,5 +1,4 @@
 import { fileURLToPath } from 'node:url'
-import macros from 'unplugin-macros/vite'
 import { defineConfig } from 'vitest/config'
 
 /**
@@ -20,16 +19,11 @@ import { defineConfig } from 'vitest/config'
  * other through that private map, whose runtime target is `lib/`, so resolving
  * `sigil` to `src/index.ts` alone would still drag the build artifact in through
  * its imports.
- *
- * `macros()` is required here for the same reason: `lib/` already carries the
- * values `unplugin-macros` inlined at build time, while the sources still hold
- * the `with { type: 'macro' }` imports that must be expanded.
  */
 const sourceRoot = fileURLToPath(new URL('./src/', import.meta.url))
 const sdkRoot = fileURLToPath(new URL('../sigil/src/', import.meta.url))
 
 export default defineConfig({
-  plugins: [macros()],
   resolve: {
     alias: [
       { find: /^#src\/(.*)$/, replacement: `${sourceRoot}$1` },

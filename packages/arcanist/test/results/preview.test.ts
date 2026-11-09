@@ -8,9 +8,9 @@ import { prepareResultText, RESULT_LINE_MAX_BYTES, resultPreview } from '#arcani
 describe('result preview', () => {
   it('reports the line where a byte cut actually stopped', () => {
     const text = Array.from({ length: 301 }, () => 'x'.repeat(300)).join('\n')
-    const preview = resultPreview(text, 'res://result/id')
+    const preview = resultPreview(text, 'result/id')
     expect(preview).toMatch(/Output truncated: showing lines 1-\d+ of 301\./u)
-    const next = /Read more: res:\/\/result\/id:(\d+)-(\d+)/u.exec(preview)
+    const next = /Read more: result\/id:(\d+)-(\d+)/u.exec(preview)
     expect(next).not.toBeNull()
     const first = Number(next?.[1])
     expect(first).toBeGreaterThan(0)
@@ -22,9 +22,9 @@ describe('result preview', () => {
       'x'.repeat(65535),
       ...Array.from({ length: 300 }, (_, i) => `line ${i + 2}`),
     ].join('\n')
-    const preview = resultPreview(text, 'res://result/id')
+    const preview = resultPreview(text, 'result/id')
     expect(preview).toContain('Output truncated: showing lines 1-1 of 301.')
-    expect(preview).toContain('Read more: res://result/id:2-301')
+    expect(preview).toContain('Read more: result/id:2-301')
   })
 
   it('wraps an overlong line into readable chunks without splitting a surrogate', () => {

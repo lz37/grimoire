@@ -18,13 +18,10 @@ import {
   GLOBAL_BODY_MAX_BYTES,
   GLOBAL_FILES_DOMAIN,
   GLOBAL_FILES_TABLE,
-  GLOBAL_ROOT,
   MemoryGlobalStore,
   ensureStorageDomains,
-  globalAddressPath,
   globalFilePath,
   globalRemovalTarget,
-  isGlobalAddress,
   isGlobalSkillName,
   storageGlobalStore,
   type GlobalTableLike,
@@ -381,14 +378,5 @@ describe('global removal targets', () => {
     for (const path of ['', 'skills/report/SKILL.md', 'skills/Bad', 'notes.md', 'skills/a/b']) {
       expect(globalRemovalTarget(path)).toBeUndefined()
     }
-  })
-
-  it('resolves an address below the root and rejects the root itself', () => {
-    expect(isGlobalAddress(GLOBAL_ROOT)).toBe(true)
-    expect(isGlobalAddress(`${GLOBAL_ROOT}/AGENTS.md`)).toBe(true)
-    expect(isGlobalAddress('res://fs/alpha/abs/x')).toBe(false)
-    expect(globalAddressPath(`${GLOBAL_ROOT}/AGENTS.md`)).toBe(GLOBAL_AGENTS_PATH)
-    expect(globalAddressPath(GLOBAL_ROOT)).toBeUndefined()
-    expect(globalAddressPath('res://docs/index')).toBeUndefined()
   })
 })
