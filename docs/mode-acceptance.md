@@ -1,7 +1,7 @@
 # Grimoire mode real-model acceptance
 
 - Date: 2026-11-09
-- Commit: a0733a6
+- Commit: ec2eddb
 - dsh: 0.2.1-rc.2
 - weaved: 0.0.0
 - Provider: Litellm gateway, anthropic-messages, model deepseek-v4.1-flash, reasoningEffort max
@@ -24,13 +24,14 @@
 
 ```text
 283e8fa81c1cc000cf668d5b206900a793d9183c31ffa69ef97dae54f176ab46  node-a/root/remote.txt
+2f66f04d5fbbc63b7f2d0b161efaf11f684bd88c152847863d4d1226bafffe3a  node-a/root/remote-final.txt
 7dd5e60199dffd0a1b5e1ee500a3db39965ace85ac70b6717a0d622c9d120110  host/standard-out.txt
 ```
 
 ## Scope note
 
 E1/E2/E6/E7 are headless real-model runs. E3/E4/E5 use a real Web process and
-real sessions created through `/api/session/create`: the standard session's
+real sessions created through `/api/session/create` (standard `session-4413896f-5227-4682-9dc0-5f04d3c5bbb2`, grimoire `session-b15fcd07-5c00-4de4-83fa-234e6b8107ef`): the standard session's
 request header has local tools and no `node`/`workspace`/`anchor`; the grimoire
 session's header has `anchor` and the remote surface and its `node` tool saw
 `m6-node-a (online)`. Headless real-model runs use the dedicated single-mode
