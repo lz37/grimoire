@@ -61,5 +61,13 @@ export default defineConfig({
         ],
       },
     },
+    {
+      files: ['e2e/mode/**/*.mjs'],
+      rules: {
+        // The harness is plain Node ESM, not part of the TypeScript project.
+        'typescript/no-unsafe-assignment': 'off',
+        'typescript/no-floating-promises': 'off',
+      },
+    },
   ],
 })

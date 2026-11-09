@@ -1,0 +1,124 @@
+// Minimal language server for the field-tool E2E harness.
+//
+// Content-Length framed JSON-RPC over stdio. It answers one handshake, pushes
+// one diagnostic on every document sync, and answers `definition`,
+// `references` and `hover` with fixed results. Every received message is
+// appended to the trace file, so a scenario can prove the position weaved put on
+// the wire (the LSP wire counts UTF-16 code units, the tool surface counts
+// characters).
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+
+const trace = process.argv[2] ?? process.env.E2E_LSP_TRACE
+function record(entry) {
+  if (trace) fs.appendFileSync(trace, `${JSON.stringify(entry)}\n`)
+}
+
+function write(message) {
+  const body = JSON.stringify({ jsonrpc: '2.0', ...message })
+  process.stdout.write(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`)
+}
+
+/** The answer every navigation request gets: an offset inside a line with an emoji. */
+function targetUri(documentUri) {
+  const file = fileURLToPath(documentUri)
+  return pathToFileURL(path.join(path.dirname(file), 'lib.rs')).href
+}
+
+const RANGE = {
+  start: { line: 0, character: 5 },
+  end: { line: 0, character: 6 },
+}
+
+function handle(message) {
+  record({ direction: 'in', message })
+  const { id, method, params } = message
+  if (id === undefined) {
+    // Notifications: a document sync gets one published diagnostic back.
+    if (method === 'textDocument/didOpen' || method === 'textDocument/didChange') {
+      const uri = params?.textDocument?.uri
+      if (typeof uri === 'string') {
+        write({
+          method: 'textDocument/publishDiagnostics',
+          params: {
+            uri,
+            version: params?.textDocument?.version,
+            diagnostics: [
+              {
+                range: {
+                  start: { line: 1, character: 0 },
+                  end: { line: 1, character: 4 },
+                },
+                severity: 1,
+                source: 'e2e-lsp',
+                message: '未知标识符 café',
+              },
+            ],
+          },
+        })
+      }
+    }
+    return
+  }
+
+  switch (method) {
+    case 'initialize':
+      write({
+        id,
+        result: {
+          capabilities: {
+            textDocumentSync: 1,
+            definitionProvider: true,
+            referencesProvider: true,
+            hoverProvider: true,
+          },
+          serverInfo: { name: 'e2e-lsp', version: '1.0.0' },
+        },
+      })
+      return
+    case 'shutdown':
+      write({ id, result: null })
+      return
+    case 'textDocument/definition':
+      write({ id, result: [{ uri: targetUri(params.textDocument.uri), range: RANGE }] })
+      return
+    case 'textDocument/references':
+      write({ id, result: [{ uri: targetUri(params.textDocument.uri), range: RANGE }] })
+      return
+    case 'textDocument/hover':
+      write({
+        id,
+        result: { contents: { kind: 'markdown', value: 'hover 你好 😀' }, range: RANGE },
+      })
+      return
+    default:
+      write({ id, error: { code: -32601, message: `method not found: ${String(method)}` } })
+  }
+}
+
+let buffer = Buffer.alloc(0)
+process.stdin.on('data', (chunk) => {
+  buffer = Buffer.concat([buffer, chunk])
+  for (;;) {
+    const headerEnd = buffer.indexOf('\r\n\r\n')
+    if (headerEnd < 0) return
+    const header = buffer.subarray(0, headerEnd).toString('ascii')
+    const length = /content-length:\s*(\d+)/iu.exec(header)
+    const start = headerEnd + 4
+    if (length === null) {
+      buffer = buffer.subarray(start)
+      continue
+    }
+    const body = Number(length[1])
+    if (buffer.length < start + body) return
+    const text = buffer.subarray(start, start + body).toString('utf8')
+    buffer = buffer.subarray(start + body)
+    try {
+      handle(JSON.parse(text))
+    } catch (error) {
+      record({ direction: 'decode-error', detail: String(error) })
+    }
+  }
+})
+process.stdin.on('end', () => process.exit(0))

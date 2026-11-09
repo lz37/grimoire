@@ -8,3 +8,5 @@ packages/*/lib
 *.tsbuildinfo
 node_modules
 target.md
+/e2e/mode/artifacts
+/e2e/mode/.work
