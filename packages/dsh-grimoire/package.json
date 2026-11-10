@@ -33,6 +33,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@deepseek-ai/dsh-agent-preset-registry": "0.2.1-rc.2",
     "arcanist": "workspace:*",
     "diff": "^9.0.0",
     "sigil": "workspace:*",

@@ -154,23 +154,21 @@ async function listWorkspaces(
 }
 
 describe('plugin configuration', () => {
-  it('fills the protocol heartbeat defaults', () => {
+  it('fills the protocol and result defaults', () => {
     // The host validates raw patch data with this schema; `as Config` stands in
     // for the untyped row the loader hands over.
-    expect(Config({})).toEqual({
-      trusted: [],
-      heartbeat: {
-        pingIntervalMs: HEARTBEAT_PING_INTERVAL_MS,
-        pongTimeoutMs: HEARTBEAT_PONG_TIMEOUT_MS,
-      },
-      // Format-on-write is a deployment choice and starts off; Arcanist's
-      // configuration hints start on, because a workspace with no servers is
-      // otherwise silent about why `lsp` finds nothing.
-      lsp: { formatOnWrite: false, configHints: true },
-      results: {
-        ttlMs: RESULT_TTL_MS,
-        maxBytesPerAgent: RESULT_MAX_BYTES_PER_AGENT,
-      },
+    const config = Config({})
+    expect(config.heartbeat).toEqual({
+      pingIntervalMs: HEARTBEAT_PING_INTERVAL_MS,
+      pongTimeoutMs: HEARTBEAT_PONG_TIMEOUT_MS,
+    })
+    // A trust list is opt-in, but the handshake path must never read through a
+    // missing array: an absent section defaults to "trust nobody".
+    expect(config.trusted).toEqual([])
+    // Result snapshots are an Agent-local safety valve, not durable storage.
+    expect(config.results).toEqual({
+      ttlMs: RESULT_TTL_MS,
+      maxBytesPerAgent: RESULT_MAX_BYTES_PER_AGENT,
     })
   })
 

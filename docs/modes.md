@@ -9,10 +9,19 @@ Grimoire is a dsh **agent preset**, not a replacement for dsh's default tools.
 | `standard` | dsh defaults                 | none                                   | no                  |
 | `grimoire` | masked by the mode installer | `node`/`workspace`/`anchor`/`read`/... | yes                 |
 
-The real composition is `e2e/mode/preset-grimoire.yml`: it inserts the
-`grimoire` preset and leaves `agent-preset-registry.default` at `standard`.
-`dsh-web-app` already mounts the registry, so the sample overrides it rather
-than inserting a duplicate row.
+The declaration ships with the plugin: `dsh-grimoire` registers the `grimoire`
+preset through `agentPresets` as soon as the composition provides that service,
+so a Web profile mounts one row. `e2e/mode/preset-grimoire.yml` is the whole
+profile for that case — the host row plus `agent-preset-registry.default`, which
+the plugin cannot set for you.
+
+What the declaration replaces is a hand-copied child list. The two rows that are
+easiest to get wrong are written next to the code that depends on them: the mode
+row's `preset` is the declaration id, and `agent-instructions` clears the host
+project chain so a remote session reads the node's rules instead of the host's.
+`preset.enabled: false` retracts the declaration for a profile that writes its
+own preset row or only ever runs `standard`; a composition that already declares
+the id keeps that declaration, and the plugin only logs that it deferred.
 
 `dsh-headless` creates Agents without a session preset header. The field E2E
 therefore uses a dedicated single-mode headless profile

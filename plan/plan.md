@@ -1141,7 +1141,7 @@ mcp.resource            { workspace, server, uri }
 - `packages/sigil` 新增 `SigilHub`，独占 WebSocketServer、accepted set、`node_id -> link`、握手、路由、通知、替换和关闭；dsh 只注册 `/sigil` upgrade。
 - `packages/arcanist` 新增 `runtime/`：`createArcanist`、`Bindings`/`WorkspaceCatalog`/`NodeChains`、deadline 表、MCP/LSP fan-out、镜像 RPC、image/result/push 纯逻辑。
 - `packages/dsh-grimoire` 只保留 host/mode 适配：`host/plugin.ts` 拥有 hub、storage、结果、Agent 生命周期和 `grimoireHost`；`mode/plugin.ts` 只对 `agentPreset === grimoire` 安装远程工具、mask 和 `grimoire-workflow`。
-- `standard` preset 没有 mode 行，保持 dsh 默认本地工具；`grimoire` preset 的完整样例是 `e2e/mode/preset-grimoire.yml`。
+- `standard` preset 没有 mode 行，保持 dsh 默认本地工具；`grimoire` preset 由 host 插件通过 `agentPresets` 内置声明（`src/host/preset.ts`，`ctx.inject` 等服务出现再注册），`e2e/mode/preset-grimoire.yml` 只剩 host 行与 `default` 覆盖。
 - 旧的 `adapter/runtime.ts`、dsh 侧 image/result/push 实现、`res://` path/selector 模块已删除。生成协议里可选的 `selector_fallback` 仅为旧节点兼容字段：arcanist 当前无生产/消费方，weaved 仍消费旧节点发来的拆分 selector。
 - 静态 E2E 使用 `e2e/mode/run.mjs`；headless 是单模式 profile（`preset: "*"`）。
 - 2026-11-09 M6 真实模型验收：commit `9f04cd6`，dsh `0.2.1-rc.2`，weaved `0.0.0`，Litellm `deepseek-v4.1-flash`；E1/E2/E6/E7 为 headless 真实模型，E3/E4/E5 为真实 Web 进程/session 检查，E8 清理通过。证据与范围说明见 `docs/mode-acceptance.md`。

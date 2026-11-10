@@ -202,6 +202,8 @@ export interface PluginHostOptions {
    * refusal rather than fail to load.
    */
   readonly services?: Readonly<Record<string, unknown>>
+  /** Optional overrides for the preset declaration the plugin ships. */
+  readonly preset?: Partial<Config['preset']>
 }
 
 /** Start the plugin against the stand-in registry and a real HTTP server. */
@@ -282,9 +284,14 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
     // Cordis' `ctx.inject(deps, cb)` starts `cb` in a child fiber once every named
     // service is active, and leaves it pending while one is missing. The double
     // keeps the observable half: the callback runs now when the deployment
-    // provides those services, and not at all when it does not.
+    // provides those services, and not at all when it does not. The named
+    // services are resolved onto the scope the callback receives, so it reads
+    // them exactly as it would from a real fiber.
     inject: (deps: readonly string[], callback: (scope: Context) => unknown) => {
-      if (deps.every((name) => options.services?.[name] !== undefined)) callback(ctx)
+      if (!deps.every((name) => services.has(name))) return undefined
+      const resolved: Record<string, unknown> = {}
+      for (const name of deps) resolved[name] = services.get(name)
+      callback(Object.assign(Object.create(ctx), resolved))
       return undefined
     },
     on: (event: string, handler: (...args: unknown[]) => unknown) =>
@@ -325,6 +332,7 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
       trusted: options.trusted,
       heartbeat: options.heartbeat,
       lsp: { configHints: false, ...options.lsp },
+      ...(options.preset === undefined ? {} : { preset: options.preset }),
     }),
   )
   applyMode(ctx, { preset: options.modePreset ?? '*' })

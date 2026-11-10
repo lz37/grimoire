@@ -760,6 +760,8 @@ export class SigilHub {
 
 ### 7.8 `preset-grimoire` 配置
 
+> 2026-11-10 落地：这份声明已内置到 `packages/dsh-grimoire/src/host/preset.ts`，由 host 插件在 `agentPresets` 服务出现时注册，profile 不再手写。下面的 YAML 是代码里那份 `PresetDefinition` 的等价参考；`e2e/mode/preset-grimoire.yml` 现在只有 host 行与 `default` 覆盖。`preset.enabled: false` 关掉内置声明；composition 自己声明同一 id 时，内置注册只记一行 warn 并让位。
+
 ```yaml
 - insert:
     - id: preset-grimoire

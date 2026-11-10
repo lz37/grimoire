@@ -69,6 +69,7 @@ import {
 import { SigilToolErrorBoundary } from '#src/tools/harness'
 import { GRIMOIRE_HOST, setGrimoireHost, type GrimoireHost } from '#src/contract'
 import { buildPorts } from '#src/host/ports'
+import { DEFAULT_PRESET_CONFIG, grimoirePreset, type PresetConfig } from '#src/host/preset'
 
 /** Plugin name registered with the Loader. */
 export const name = 'dsh-grimoire'
@@ -129,6 +130,8 @@ export interface Config {
   readonly lsp: LspConfig
   /** Per-Agent result snapshot limits. */
   readonly results: ResultConfig
+  /** The grimoire preset this plugin declares to the composition. */
+  readonly preset: PresetConfig
 }
 
 /** Runtime configuration schema for the sigil plugin. */
@@ -165,6 +168,19 @@ export const Config: z<any, Config> = z.object({
     .object({
       ttlMs: z.natural().min(1).default(RESULT_TTL_MS),
       maxBytesPerAgent: z.natural().min(1).default(RESULT_MAX_BYTES_PER_AGENT),
+    })
+    .default({}),
+  // On by default: a Web composition already mounts a registry, and the preset is
+  // what makes this plugin selectable. A profile without a registry never runs the
+  // declaration at all, so a single-mode deployment needs no configuration.
+  preset: z
+    .object({
+      enabled: z.boolean().default(DEFAULT_PRESET_CONFIG.enabled),
+      id: z.string().default(DEFAULT_PRESET_CONFIG.id),
+      name: z.string().default(DEFAULT_PRESET_CONFIG.name),
+      description: z.string().default(DEFAULT_PRESET_CONFIG.description),
+      order: z.number().default(DEFAULT_PRESET_CONFIG.order),
+      groups: z.boolean().default(DEFAULT_PRESET_CONFIG.groups),
     })
     .default({}),
 })
@@ -414,6 +430,38 @@ export function apply(ctx: Context, config?: Config): void {
   }
   setGrimoireHost(hostSurface)
   ctx.provide(GRIMOIRE_HOST, hostSurface)
+
+  // The preset is a declaration, not a runtime: it is registered when this
+  // composition has a registry and retracted when that service goes away. The
+  // wait is the point. A composition without a registry — the single-mode
+  // headless profile — must load this plugin exactly as before, and a Web
+  // composition provides its registry asynchronously, so a one-shot lookup here
+  // answers "this deployment has none", which is indistinguishable from "not
+  // yet" and would leave grimoire unselectable for the life of the process.
+  // `ctx.inject` is the one mechanism that tells those apart; like the storage
+  // domains above, a service that never appears simply never starts the fiber.
+  const presetConfig = config?.preset ?? DEFAULT_PRESET_CONFIG
+  if (presetConfig.enabled) {
+    ctx.inject(['agentPresets'], (scope) => {
+      const registration = scope.agentPresets.register(grimoirePreset(presetConfig))
+      void registration.catch((error: unknown) => {
+        // A composition that declares the same preset itself is the ordinary
+        // reason this fails, and its declaration is the one that should win.
+        log.warn(
+          `sigil: the bundled ${presetConfig.id} preset was not registered: ${describeError(error)}. ` +
+            'Keep the composition declaration and set preset.enabled: false.',
+        )
+      })
+      scope.effect(() => () => {
+        // A declaration that failed to register has nothing to retract, so the
+        // rejection is answered here too rather than left as a second report.
+        void registration.then(
+          (unregister) => unregister(),
+          () => undefined,
+        )
+      })
+    })
+  }
 
   hub.onIdentityReplaced((replacement) => {
     arcanist.forgetNodeId(replacement.previousNodeId)

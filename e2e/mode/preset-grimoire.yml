@@ -1,72 +1,12 @@
-# Real dsh Web composition sample: standard stays the default and grimoire is
-# selectable per new session. Mount this alongside the host plugin. dsh-web-app
-# already mounts agent-preset-registry; this file only inserts the preset and
-# overrides the default.
+# Real dsh Web composition sample.
+#
+# The grimoire preset is declared by dsh-grimoire itself, so this profile mounts
+# the host plugin and nothing else: the declaration appears in the registry
+# roster as soon as the plugin's `agentPresets` injection is satisfied. `standard`
+# stays the default; remove that override to make grimoire the default instead.
 - insert:
-    - id: preset-grimoire
-      name: '@deepseek-ai/dsh-agent-preset'
-      config:
-        id: grimoire
-        name: Grimoire
-        description: Remote nodes through weaved
-        order: 5
-        plugins:
-          - id: persona
-            name: '@deepseek-ai/dsh-persona'
-            config:
-              prefix: You are a coding agent powered by the {{model}} model.
-
-          - id: agent-instructions
-            name: '@deepseek-ai/dsh-agent-instructions'
-            config:
-              maxBytes: 65536
-              instructionFileCandidates: []
-              localInstructionFileCandidates: []
-
-          - id: time-context
-            name: '@deepseek-ai/dsh-time-context'
-
-          - id: grimoire-mode
-            name: 'dsh-grimoire/mode'
-            config:
-              preset: grimoire
-
-          - id: tool-todo
-            name: '@deepseek-ai/dsh-tool-todo'
-            config:
-              allowParallelInProgress: true
-          - id: tool-web
-            name: '@deepseek-ai/dsh-tool-web'
-          - id: tool-ask-user
-            name: '@deepseek-ai/dsh-tool-ask-user'
-
-          - id: compaction
-            name: cordis:group
-            group: true
-            isolate:
-              compaction: true
-              toolResultPruner: true
-            config:
-              - id: compaction-basic
-                name: '@deepseek-ai/dsh-compaction-basic'
-              - id: command-compact
-                name: '@deepseek-ai/dsh-command-compact'
-              - id: tool-result-pruner
-                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
-
-          - id: delegation
-            name: cordis:group
-            group: true
-            isolate:
-              workflowEngine: true
-            config:
-              - id: tool-subagent-control
-                name: '@deepseek-ai/dsh-tool-subagent-control'
-              - id: tool-subagent
-                name: '@deepseek-ai/dsh-tool-subagent'
-                config:
-                  provider: spawn
-                  toolName: subagent
+    - id: dsh-grimoire
+      name: dsh-grimoire
 
 - id: agent-preset-registry
   config:
