@@ -1,31 +1,34 @@
 /**
- * LSP configuration hints.
+ * LSP configuration advice.
  *
  * A workspace starts with no language servers: weaved reads only the workspace's
  * own `.lsp.json`, and nothing is merged in from anywhere else. A visible
  * `lsp.json` is not read at all, so a workspace that has only one is treated
  * exactly like a workspace with no configuration file. That is correct but easy
- * to miss, so after a successful `res open` and after a
- * successful `write`/`edit` Arcanist checks — through the node's existing
+ * to miss, so the `open` of a workspace and every successful `write`/`edit` carry
+ * one `lsp-config` advisory: Arcanist checks — through the node's existing
  * `workspace.status`, `search.glob`, `fs.stat` and `fs.read` methods — which
- * bundled example presets match the root and which the workspace already declares,
- * and appends one short message naming what could be added.
+ * bundled example presets match the root and which the workspace already
+ * declares. The advisory rides beside the tool's value; nothing is appended to
+ * the conversation and nothing is written to a node.
  *
- * Every path it reads is read through the node that triggered it: the
- * `res open` or `write`/`edit` already resolved the node and workspace, and the
- * hook event names both. `workspace.status` is addressed by name and needs only
- * the node.
+ * Every path it reads is read through the node that triggered it: the `open`,
+ * `write` or `edit` already resolved the node and workspace, and the advice
+ * request names both plus the node identity they belong to. The connection is
+ * resolved from that identity, never from the alias, so a replaced node is never
+ * asked over the previous machine's socket. `workspace.status` is addressed by
+ * name and needs only the node.
  *
  * Selection is driven by exactly two facts: the declarations in the workspace's
- * current configuration file, and the markers/file name observed for this hint.
- * A declaration is user intent — `disabled` included — so a declared `my-rs` that
- * claims `.rs` means the Rust language is configured and the bundled
+ * current configuration file, and the markers/file name observed for this
+ * advisory. A declaration is user intent — `disabled` included — so a declared
+ * `my-rs` that claims `.rs` means the Rust language is configured and the bundled
  * `rust-analyzer` is not suggested. Nothing here consults running services or
  * probes a binary.
  *
  * The message is advice only. It is labelled `LSP CONFIG EXAMPLE — NOT APPLIED`,
  * it says the programs are examples that may differ per node, and nothing here
- * ever writes a file or starts a server. Hints never add a wire method.
+ * ever writes a file or starts a server. Advice never adds a wire method.
  *
  * Three shapes follow from what the workspace file says:
  *
@@ -36,17 +39,24 @@
  *
  * Delivery is per agent × node identity × workspace × group (`alternativeGroup` or
  * the server name), shared by `open` and `write`/`edit`: an unchanged
- * configuration, an unadopted example, or a `close` + re-open does not clear it.
+ * configuration, an unadopted example, or a `close` + re-open does not repeat it.
  * Forgetting the agent or node identity clears it; an agent's `compaction/end`
  * clears only that agent's delivered groups. A probe first reads the candidates,
- * then atomically claims the groups that are neither delivered nor pending; a
- * successful append marks all of them, while a failed append, an unreadable or
- * invalid configuration, and a probe
- * invalidated by close/re-open, agent disposal or a forgotten node release the
- * claim and consume nothing. Scope and agent tokens make a stale probe unable to
- * deliver, mark, or erase a newer claim.
+ * then atomically claims the groups that are neither delivered nor pending; the
+ * groups an advisory was composed from are marked only when that advisory is
+ * returned, so a failed probe, an unreadable or invalid configuration, a trigger
+ * no group matched, an agent disposed or a node identity replaced under the same
+ * alias releases the claim and consumes nothing.
  */
 import type { Logger } from '@deepseek-ai/cordis'
+import {
+  LspConfig,
+  type Advisory,
+  type AdviceInput,
+  type AdviceProvider,
+  type LspConfigBlock,
+  type LspConfigMode,
+} from 'arcanist'
 import type { RemoteLink } from '#src/tools/link'
 import {
   exampleGroups,
@@ -64,14 +74,10 @@ import {
   METHOD_FS_STAT,
   METHOD_SEARCH_GLOB,
   METHOD_WORKSPACE_STATUS,
+  type LinkRequestOptions,
 } from 'sigil'
-import type {
-  MutationSucceededEvent,
-  RemoteToolHooks,
-  WorkspaceOpenedEvent,
-} from '#src/tools/hooks'
 
-/** The label every hint starts with; the model must never mistake it for a change. */
+/** The label every advisory starts with; the model must never mistake it for a change. */
 export const LSP_HINT_LABEL = 'LSP CONFIG EXAMPLE — NOT APPLIED'
 
 /** Relative budget for each detection request. */
@@ -86,30 +92,26 @@ const STAT_CONCURRENCY = 8
 /** The only configuration file a workspace can declare language servers in. */
 const CONFIG_FILE = '.lsp.json'
 
-/** A configuration file larger than this is not read for a hint. */
+/** A configuration file larger than this is not read for an advisory. */
 const CONFIG_MAX_BYTES = 256 * 1024
 
-/** A configuration file with more lines than this is not read for a hint. */
+/** A configuration file with more lines than this is not read for an advisory. */
 const CONFIG_MAX_LINES = 256
 
-/** What a hint is triggered by; only the message wording distinguishes them. */
+/** What an advisory is triggered by; only the message wording distinguishes them. */
 type HintTrigger = 'open' | 'mutation'
 
-/** How the workspace configuration shapes the message. */
-export type ConfigMode = 'create-file' | 'add-servers' | 'append-entries'
-
-/** Append one message to one agent; `false` means it did not reach a conversation. */
-export type LspHintAppend = (agentId: string, text: string) => boolean
-
-/** One live node/workspace scope; identity comparison invalidates stale probes. */
-interface HintScope {
-  /** An explicit `res open` keeps the scope alive until `closed`. */
-  readonly open: boolean
-  /** Number of probes still using this scope, including mutation-only scopes. */
-  probes: number
+/** The facts every node request of one `collect` carries. */
+interface RequestScope {
+  /** Audit label named on every request. */
+  readonly agentId: string
+  /** Budget this collection was given: it bounds the collection and each request. */
+  readonly deadlineMs: number
+  /** The tool call's cancellation, so a cancelled call stops asking. */
+  readonly signal: AbortSignal
 }
 
-/** One group already appended to one agent; kept until the agent or node is forgotten. */
+/** One group already delivered to one agent; kept until the agent or node is forgotten. */
 interface DeliveredRecord {
   readonly agentId: string
   readonly nodeId: string
@@ -117,7 +119,20 @@ interface DeliveredRecord {
   readonly group: string
 }
 
-/** One probe's claim over the groups it is about to append; its identity is the token. */
+/**
+ * One probe's standing: the tokens its agent and node identity were pinned to.
+ *
+ * A token is replaced only by forgetting its subject, so a probe captured before
+ * one can neither deliver, mark, nor release a newer identity's claim.
+ */
+interface ProbeScope {
+  readonly agentId: string
+  readonly nodeId: string
+  readonly agentToken: symbol
+  readonly nodeToken: symbol
+}
+
+/** One probe's claim over the groups it is about to advise; its identity is the record. */
 interface PendingRecord {
   readonly agentId: string
   readonly nodeId: string
@@ -131,9 +146,9 @@ interface PresentEntries {
   readonly entries: ReadonlySet<string>
 }
 
-/** The workspace configuration as a hint sees it. */
+/** The workspace configuration as an advisory sees it. */
 interface ConfigState {
-  readonly mode: ConfigMode
+  readonly mode: LspConfigMode
   readonly declarations: ServerDeclarations
 }
 
@@ -142,125 +157,136 @@ type ConfigProbe =
   | { readonly kind: 'config'; readonly config: ConfigState }
   | { readonly kind: 'abandoned' }
 
-/** One trigger, already resolved to a node, workspace, scope and agent token. */
-interface DeliverInput {
-  readonly agentId: string
-  readonly node: string
-  readonly nodeId: string
-  readonly link: RemoteLink
-  readonly workspace: string
-  /** Live scope object: replaced by `open`, removed by `close` and `forgetNode`. */
-  readonly scope: HintScope
-  /** Agent token: removed by `forgetAgent`. */
-  readonly agentToken: symbol
-  /** Known for `open`; a mutation asks `workspace.status` for it. */
-  readonly root?: string
-  readonly fileName?: string
-  readonly mode: HintTrigger
-}
-
-/** The group key one message section is deduplicated by. */
+/** The group key one advisory section is deduplicated by. */
 function groupKey(agentId: string, nodeId: string, workspace: string, group: string): string {
   return JSON.stringify([agentId, nodeId, workspace, group])
 }
 
 /**
- * The per-process hint state: live node/workspace scopes, groups already
- * delivered, and the probes currently claiming them.
+ * The process-wide LSP advice state: groups already delivered, and the probes
+ * currently claiming them.
  *
- * Delivery is scoped to `agent × node × workspace × (alternativeGroup ??
- * serverName)`: an unchanged configuration, a later edit, a failed append
- * elsewhere, or a `close`/`re-open` does not reopen a delivered group. Forgetting
- * the agent or node identity clears that history; `compaction/end` clears only
- * the compacted agent's delivered groups so a later trigger can deliver again.
+ * Delivery is scoped to `agent × node identity × workspace × (alternativeGroup ??
+ * serverName)`: an unchanged configuration, a later edit, or a `close`/`re-open`
+ * does not reopen a delivered group. Forgetting the agent or node identity clears
+ * that history; `compaction/end` clears only the compacted agent's delivered
+ * groups so a later trigger can advise again. A probe reads the candidates before
+ * it claims anything, and marks a group only when its advisory is returned, so a
+ * trigger that finds nothing consumes nothing.
  */
-export class LspConfigHints implements RemoteToolHooks {
+export class LspConfigAdvice implements AdviceProvider {
   readonly #enabled: boolean
-  readonly #append: LspHintAppend
+  readonly #link: (nodeId: string) => RemoteLink | undefined
   readonly #log: Logger
-  /** Open scopes, plus mutation-only scopes only while their probes are alive. */
-  readonly #scopes = new Map<string, Map<string, HintScope>>()
   /** Agent token per live agent; removed by `forgetAgent`. */
   readonly #agents = new Map<string, symbol>()
-  /** Groups already appended, keyed by agent/node/workspace/group. */
+  /** Node identity token per live identity; removed by `forgetNode`. */
+  readonly #nodes = new Map<string, symbol>()
+  /** Groups already delivered, keyed by agent/node/workspace/group. */
   readonly #delivered = new Map<string, DeliveredRecord>()
-  /** Groups a probe is currently about to append, same key space. */
+  /** Groups a probe is currently about to advise, same key space. */
   readonly #pending = new Map<string, PendingRecord>()
 
   constructor(options: {
     /** `lsp.configHints`; when false, no detection request is made at all. */
     readonly enabled: boolean
-    readonly append: LspHintAppend
+    /** The connection one node identity is currently served by. */
+    readonly link: (nodeId: string) => RemoteLink | undefined
     readonly log: Logger
   }) {
     this.#enabled = options.enabled
-    this.#append = options.append
+    this.#link = options.link
     this.#log = options.log
   }
 
-  workspaceOpened(event: WorkspaceOpenedEvent): void {
-    if (!this.#enabled) return
-    const scope = this.#replaceScope(event.nodeId, event.workspace)
-    // A new open invalidates probes from the previous scope, but never the
-    // delivery history: a group already appended stays delivered.
-    this.#cancel((record) => record.nodeId === event.nodeId && record.workspace === event.workspace)
-    scope.probes += 1
-    void this.#deliver({
-      agentId: event.agentId,
-      node: event.node,
-      nodeId: event.nodeId,
-      link: event.link,
-      workspace: event.workspace,
-      root: event.root,
-      scope,
-      agentToken: this.#agentToken(event.agentId),
-      mode: 'open',
-    })
-  }
-
   /**
-   * One file mutation succeeded on a node-associated workspace.
+   * One successful `open`, `write` or `edit`, turned into advice.
    *
-   * The file is named by the last segment of the path the node reported: that is
-   * what the example table's file types are matched against, and the node's own
-   * canonical spelling is the only one worth reading.
+   * The work happens inside the call that triggered it, because the tool's result
+   * is where the advice has to be. Nothing here can fail that call: a missing
+   * connection, an unreadable root or configuration, a cancelled probe and an
+   * unexpected error all answer an empty list.
+   * @param input - the facts the successful call offered.
+   * @returns the advice for this trigger, or an empty list.
    */
-  mutationSucceeded(event: MutationSucceededEvent): void {
-    if (!this.#enabled) return
-    const scope = this.#scope(event.nodeId, event.workspace)
-    scope.probes += 1
-    void this.#deliver({
-      agentId: event.agentId,
-      node: event.node,
-      nodeId: event.nodeId,
-      link: event.link,
-      workspace: event.workspace,
-      fileName: fileNameOf(event.resultPath),
-      scope,
-      agentToken: this.#agentToken(event.agentId),
-      mode: 'mutation',
-    })
-  }
-
-  /**
-   * End one open scope.
-   *
-   * Removing the scope invalidates every probe that captured it; delivered groups
-   * are untouched, so a `close` + `re-open` never repeats an example that was
-   * already appended. Closing twice leaves the same state as never opening.
-   */
-  workspaceClosed(nodeId: string, workspace: string): void {
-    const byWorkspace = this.#scopes.get(nodeId)
-    byWorkspace?.delete(workspace)
-    if (byWorkspace?.size === 0) this.#scopes.delete(nodeId)
-    this.#cancel((record) => record.nodeId === nodeId && record.workspace === workspace)
+  async collect(input: AdviceInput): Promise<readonly Advisory[]> {
+    if (!this.#enabled) return []
+    const link = this.#link(input.nodeId)
+    if (link === undefined) return []
+    const request: RequestScope = {
+      agentId: input.agentId,
+      deadlineMs: input.deadlineMs ?? LSP_HINT_DEADLINE_MS,
+      signal: input.signal,
+    }
+    const probe: ProbeScope = {
+      agentId: input.agentId,
+      nodeId: input.nodeId,
+      agentToken: this.#agentToken(input.agentId),
+      nodeToken: this.#nodeToken(input.nodeId),
+    }
+    // The file name is what the example table's file types are matched against; an
+    // `open` names no file, so its selection is driven by the root markers alone.
+    const fileName = input.tool === 'workspace' ? undefined : fileNameOf(input.path ?? '')
+    let record: PendingRecord | undefined
+    try {
+      const root = await workspaceRoot(link, request, input.workspace)
+      if (root === undefined) return []
+      const [present, config] = await Promise.all([
+        presentEntries(link, request, root),
+        readConfig(link, request, root),
+      ])
+      if (present === undefined || config.kind === 'abandoned') return []
+      if (!this.#current(probe)) return []
+      const groups = exampleGroups({
+        table: TABLE,
+        declared: config.config.declarations,
+        present: present.entries,
+        // The render cap applies after delivered/pending groups are removed; a
+        // capped list here would leave groups beyond it permanently unreachable.
+        limit: Number.MAX_SAFE_INTEGER,
+        ...(fileName === undefined ? {} : { fileName }),
+      })
+      if (groups.length === 0) return []
+      record = this.#claim(groups, probe, input.workspace)
+      if (record === undefined) return []
+      const text = renderHint({
+        node: input.node,
+        workspace: input.workspace,
+        config: config.config,
+        groups: record.groups,
+        ...(fileName === undefined ? {} : { fileName }),
+        mode: input.trigger === 'open' ? 'open' : 'mutation',
+      })
+      if (text === undefined) return []
+      const advisory = new LspConfig({
+        text,
+        data: {
+          node: input.node,
+          workspace: input.workspace,
+          path: CONFIG_FILE,
+          mode: config.config.mode,
+          missing: record.groups.flatMap((group) => group.members.map((member) => member.name)),
+          example: offerBlocks(record.groups, config.config.mode === 'append-entries'),
+        },
+      })
+      // This advisory is about to ride the tool's result, so this trigger consumes
+      // exactly the groups it contains and no later trigger repeats them.
+      this.#commit(record)
+      record = undefined
+      return [advisory]
+    } catch (error) {
+      this.#log.warn(`arcanist: LSP configuration advice failed: ${describeError(error)}`)
+      return []
+    } finally {
+      if (record !== undefined) this.#release(record)
+    }
   }
 
   /**
    * Forget what this agent was told before compaction removed those messages.
-   * Live scopes, the agent token and pending probes stay intact; an append that
-   * lands after compaction may therefore be hinted once more, which is cheaper
-   * than losing the reminder forever.
+   * Agent and node tokens and pending probes stay intact; advice that lands after
+   * a compaction may therefore be given once more, which is cheaper than losing
+   * the reminder forever.
    */
   compacted(agentId: string): void {
     this.#forgetDelivered((record) => record.agentId === agentId)
@@ -268,8 +294,8 @@ export class LspConfigHints implements RemoteToolHooks {
 
   /**
    * Drop every delivered group and pending probe one agent owns, and remove its
-   * token so an in-flight probe for the previous agent cannot deliver into a later
-   * agent that reuses the same id.
+   * token so an in-flight probe for the previous agent cannot mark a later agent
+   * that reuses the same id.
    */
   forgetAgent(agentId: string): void {
     this.#agents.delete(agentId)
@@ -278,41 +304,15 @@ export class LspConfigHints implements RemoteToolHooks {
   }
 
   /**
-   * Drop every live scope, delivered group and pending probe one node identity
-   * owns. Called on identity replacement: the previous `node_id` no longer names
-   * the machine behind the alias, so nothing filed under it may answer again.
+   * Drop every delivered group and pending probe one node identity owns, and
+   * remove its token. Called on identity replacement: the previous `node_id` no
+   * longer names the machine behind the alias, so nothing filed under it may
+   * answer again, and the identity is re-armed for the machine that replaced it.
    */
   forgetNode(nodeId: string): void {
-    this.#scopes.delete(nodeId)
+    this.#nodes.delete(nodeId)
     this.#cancel((record) => record.nodeId === nodeId)
     this.#forgetDelivered((record) => record.nodeId === nodeId)
-  }
-
-  /** The current scope, or a mutation-only one reclaimed after its last probe. */
-  #scope(nodeId: string, workspace: string): HintScope {
-    let byWorkspace = this.#scopes.get(nodeId)
-    if (byWorkspace === undefined) {
-      byWorkspace = new Map()
-      this.#scopes.set(nodeId, byWorkspace)
-    }
-    let scope = byWorkspace.get(workspace)
-    if (scope === undefined) {
-      scope = { open: false, probes: 0 }
-      byWorkspace.set(workspace, scope)
-    }
-    return scope
-  }
-
-  /** Replace one open scope, invalidating every probe that captured the old one. */
-  #replaceScope(nodeId: string, workspace: string): HintScope {
-    let byWorkspace = this.#scopes.get(nodeId)
-    if (byWorkspace === undefined) {
-      byWorkspace = new Map()
-      this.#scopes.set(nodeId, byWorkspace)
-    }
-    const scope: HintScope = { open: true, probes: 0 }
-    byWorkspace.set(workspace, scope)
-    return scope
   }
 
   /** The agent's current token, created on first use. */
@@ -325,22 +325,22 @@ export class LspConfigHints implements RemoteToolHooks {
     return token
   }
 
-  /** Whether a trigger's scope and agent tokens are both still current. */
-  #current(input: DeliverInput): boolean {
-    return (
-      this.#scopes.get(input.nodeId)?.get(input.workspace) === input.scope &&
-      this.#agents.get(input.agentId) === input.agentToken
-    )
+  /** The node identity's current token, created on first use. */
+  #nodeToken(nodeId: string): symbol {
+    let token = this.#nodes.get(nodeId)
+    if (token === undefined) {
+      token = Symbol('node')
+      this.#nodes.set(nodeId, token)
+    }
+    return token
   }
 
-  /** Reclaim a mutation-only scope after its last probe; open scopes stay live. */
-  #finishScope(input: DeliverInput): void {
-    input.scope.probes -= 1
-    if (input.scope.open || input.scope.probes > 0) return
-    const byWorkspace = this.#scopes.get(input.nodeId)
-    if (byWorkspace?.get(input.workspace) !== input.scope) return
-    byWorkspace.delete(input.workspace)
-    if (byWorkspace.size === 0) this.#scopes.delete(input.nodeId)
+  /** Whether a probe's agent and node tokens are both still current. */
+  #current(probe: ProbeScope): boolean {
+    return (
+      this.#agents.get(probe.agentId) === probe.agentToken &&
+      this.#nodes.get(probe.nodeId) === probe.nodeToken
+    )
   }
 
   /** Drop every pending claim a predicate selects. */
@@ -357,81 +357,33 @@ export class LspConfigHints implements RemoteToolHooks {
     }
   }
 
-  /**
-   * Probe one trigger, claim the groups still free, and append once.
-   *
-   * The candidate groups come first; only then are the ones neither delivered nor
-   * already pending claimed. A stale probe (closed, re-opened or forgotten node)
-   * returns before claiming, so it can neither deliver nor mark anything. A failed
-   * or empty append releases exactly its own pending keys and consumes nothing.
-   */
-  async #deliver(input: DeliverInput): Promise<void> {
-    let record: PendingRecord | undefined
-    try {
-      const root = input.root ?? (await workspaceRoot(input.link, input.agentId, input.workspace))
-      if (root === undefined) return
-      const [present, probe] = await Promise.all([
-        presentEntries(input.link, input.agentId, root),
-        readConfig(input.link, input.agentId, root),
-      ])
-      if (present === undefined || probe.kind === 'abandoned') return
-      if (!this.#current(input)) return
-      const groups = exampleGroups({
-        table: TABLE,
-        declared: probe.config.declarations,
-        present: present.entries,
-        // The render cap applies after delivered/pending groups are removed; a
-        // capped list here would leave groups beyond it permanently unreachable.
-        limit: Number.MAX_SAFE_INTEGER,
-        ...(input.fileName === undefined ? {} : { fileName: input.fileName }),
-      })
-      if (groups.length === 0) return
-      record = this.#claim(groups, input)
-      if (record === undefined) return
-      const text = renderHint({
-        node: input.node,
-        workspace: input.workspace,
-        config: probe.config,
-        groups: record.groups,
-        ...(input.fileName === undefined ? {} : { fileName: input.fileName }),
-        mode: input.mode,
-      })
-      if (text !== undefined && this.#append(input.agentId, text)) {
-        this.#commit(record)
-        record = undefined
-        return
-      }
-    } catch (error) {
-      this.#log.warn(`arcanist: LSP configuration hint failed: ${describeError(error)}`)
-    } finally {
-      if (record !== undefined) this.#release(record)
-      this.#finishScope(input)
-    }
-  }
-
   /** Atomically claim the candidate groups that are neither delivered nor pending. */
-  #claim(groups: readonly ExampleGroup[], input: DeliverInput): PendingRecord | undefined {
-    if (!this.#current(input)) return undefined
+  #claim(
+    groups: readonly ExampleGroup[],
+    probe: ProbeScope,
+    workspace: string,
+  ): PendingRecord | undefined {
+    if (!this.#current(probe)) return undefined
     const free = groups
       .filter((group) => {
-        const key = groupKey(input.agentId, input.nodeId, input.workspace, group.key)
+        const key = groupKey(probe.agentId, probe.nodeId, workspace, group.key)
         return !this.#delivered.has(key) && !this.#pending.has(key)
       })
       .slice(0, MAX_EXAMPLE_GROUPS)
     if (free.length === 0) return undefined
     const record: PendingRecord = {
-      agentId: input.agentId,
-      nodeId: input.nodeId,
-      workspace: input.workspace,
+      agentId: probe.agentId,
+      nodeId: probe.nodeId,
+      workspace,
       groups: free,
     }
     for (const group of free) {
-      this.#pending.set(groupKey(input.agentId, input.nodeId, input.workspace, group.key), record)
+      this.#pending.set(groupKey(probe.agentId, probe.nodeId, workspace, group.key), record)
     }
     return record
   }
 
-  /** Turn a successful append into delivery history for every group it contained. */
+  /** Turn a returned advisory into delivery history for every group it contained. */
   #commit(record: PendingRecord): void {
     for (const group of record.groups) {
       const key = groupKey(record.agentId, record.nodeId, record.workspace, group.key)
@@ -446,7 +398,7 @@ export class LspConfigHints implements RemoteToolHooks {
     }
   }
 
-  /** Release a claim that did not produce a message. */
+  /** Release a claim that did not produce advice. */
   #release(record: PendingRecord): void {
     for (const group of record.groups) {
       const key = groupKey(record.agentId, record.nodeId, record.workspace, group.key)
@@ -459,6 +411,38 @@ export class LspConfigHints implements RemoteToolHooks {
 function fileNameOf(targetPath: string): string {
   const index = Math.max(targetPath.lastIndexOf('/'), targetPath.lastIndexOf('\\'))
   return index < 0 ? targetPath : targetPath.slice(index + 1)
+}
+
+/**
+ * The blocks one advisory offers, in the order `render()` prints them.
+ *
+ * Entry-only groups may share one document, because each is a different language.
+ * An alternative group is always one block per option: they are alternatives for
+ * the same language, never additions, and printing them together would tell the
+ * model to declare both.
+ */
+function offerBlocks(groups: readonly ExampleGroup[], appending: boolean): LspConfigBlock[] {
+  const blocks: LspConfigBlock[] = []
+  const together = groups.filter((group) => group.members.length === 1)
+  if (together.length > 0) {
+    const members = together.flatMap((group) => group.members)
+    blocks.push({
+      groups: together.map((group) => group.key),
+      servers: members.map((member) => member.name),
+      text: exampleText(members, appending),
+    })
+  }
+  for (const group of groups) {
+    if (group.members.length < 2) continue
+    for (const member of group.members) {
+      blocks.push({
+        groups: [group.key],
+        servers: [member.name],
+        text: exampleText([member], appending),
+      })
+    }
+  }
+  return blocks
 }
 
 /**
@@ -494,15 +478,24 @@ function markerSet(): MarkerSet {
 /** The marker plan, computed once per process. */
 const MARKERS = markerSet()
 
+/** The options every detection request carries. */
+function requestOptions(request: RequestScope): LinkRequestOptions {
+  return {
+    deadlineMs: request.deadlineMs,
+    agent: request.agentId,
+    signal: request.signal,
+  }
+}
+
 /** Ask the node which root markers exist below one root. */
 async function presentEntries(
   link: RemoteLink,
-  agentId: string,
+  request: RequestScope,
   root: string,
 ): Promise<PresentEntries | undefined> {
   const [visible, hidden] = await Promise.all([
-    visibleEntries(link, agentId, root),
-    hiddenEntries(link, agentId, root),
+    visibleEntries(link, request, root),
+    hiddenEntries(link, request, root),
   ])
   if (visible === undefined) return undefined
   return { root: visible.root, entries: new Set([...visible.entries, ...hidden]) }
@@ -511,13 +504,13 @@ async function presentEntries(
 /** One `search.glob` for every visible marker, filtered to the root locally. */
 async function visibleEntries(
   link: RemoteLink,
-  agentId: string,
+  request: RequestScope,
   root: string,
 ): Promise<PresentEntries | undefined> {
   const raw = await link.request(
     METHOD_SEARCH_GLOB,
     { path: root, pattern: MARKERS.pattern, max_results: LSP_HINT_MAX_MATCHES },
-    { deadlineMs: LSP_HINT_DEADLINE_MS, agent: agentId },
+    requestOptions(request),
   )
   const result = narrowGlob(raw)
   if (result === undefined) return undefined
@@ -532,7 +525,7 @@ async function visibleEntries(
 /** One stat per hidden marker; a missing or unreadable path is simply absent. */
 async function hiddenEntries(
   link: RemoteLink,
-  agentId: string,
+  request: RequestScope,
   root: string,
 ): Promise<readonly string[]> {
   const found: string[] = []
@@ -544,7 +537,7 @@ async function hiddenEntries(
           await link.request(
             METHOD_FS_STAT,
             { path: joinRoot(root, name) },
-            { deadlineMs: LSP_HINT_DEADLINE_MS, agent: agentId },
+            requestOptions(request),
           )
           return name
         } catch {
@@ -580,13 +573,13 @@ function isMissingPath(error: unknown): boolean {
 }
 
 /** Stat the workspace configuration path. */
-async function statConfig(link: RemoteLink, agentId: string, path: string): Promise<ConfigStat> {
+async function statConfig(
+  link: RemoteLink,
+  request: RequestScope,
+  path: string,
+): Promise<ConfigStat> {
   try {
-    const raw = await link.request(
-      METHOD_FS_STAT,
-      { path },
-      { deadlineMs: LSP_HINT_DEADLINE_MS, agent: agentId },
-    )
+    const raw = await link.request(METHOD_FS_STAT, { path }, requestOptions(request))
     if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return 'abandoned'
     if (!('size' in raw)) return 'abandoned'
     const { size } = raw
@@ -598,19 +591,19 @@ async function statConfig(link: RemoteLink, agentId: string, path: string): Prom
 }
 
 /**
- * Read one configuration whole, or abandon the hint.
+ * Read one configuration whole, or abandon the advice.
  *
  * The limits are about not building a suggestion from a file this side did not
  * actually see: a truncated read, a large file or more lines than the budget all
  * mean "not understood", never "no servers".
  * @param link - the node link.
- * @param agentId - audit label.
+ * @param request - the audit label, budget and cancellation of this collection.
  * @param path - node-native configuration path.
  * @returns the file text, or `undefined` when it cannot be read whole.
  */
 async function readWholeConfig(
   link: RemoteLink,
-  agentId: string,
+  request: RequestScope,
   path: string,
 ): Promise<string | undefined> {
   let raw: unknown
@@ -618,7 +611,7 @@ async function readWholeConfig(
     raw = await link.request(
       METHOD_FS_READ,
       { path, offset: 1, limit: CONFIG_MAX_LINES },
-      { deadlineMs: LSP_HINT_DEADLINE_MS, agent: agentId },
+      requestOptions(request),
     )
   } catch {
     return undefined
@@ -639,7 +632,7 @@ async function readWholeConfig(
 
 /** The declarations and mode one parsed configuration carries. */
 export interface ParsedConfig {
-  readonly mode: Exclude<ConfigMode, 'create-file'>
+  readonly mode: Exclude<LspConfigMode, 'create-file'>
   readonly declarations: ServerDeclarations
 }
 
@@ -739,9 +732,13 @@ export function parseWorkspaceConfig(text: string): ParsedConfig | undefined {
  * workspace whose only configuration is that file is indistinguishable from one
  * with no configuration at all.
  */
-async function readConfig(link: RemoteLink, agentId: string, root: string): Promise<ConfigProbe> {
+async function readConfig(
+  link: RemoteLink,
+  request: RequestScope,
+  root: string,
+): Promise<ConfigProbe> {
   const path = joinRoot(root, CONFIG_FILE)
-  const stat = await statConfig(link, agentId, path)
+  const stat = await statConfig(link, request, path)
   if (stat === 'abandoned') return { kind: 'abandoned' }
   if (stat === 'absent') {
     return {
@@ -750,14 +747,14 @@ async function readConfig(link: RemoteLink, agentId: string, root: string): Prom
     }
   }
   if (stat.size > CONFIG_MAX_BYTES) return { kind: 'abandoned' }
-  const text = await readWholeConfig(link, agentId, path)
+  const text = await readWholeConfig(link, request, path)
   if (text === undefined) return { kind: 'abandoned' }
   const parsed = parseWorkspaceConfig(text)
   if (parsed === undefined) return { kind: 'abandoned' }
   return { kind: 'config', config: parsed }
 }
 
-/** One `search.glob` answer, narrowed to what a hint reads. */
+/** One `search.glob` answer, narrowed to what an advisory reads. */
 function narrowGlob(
   raw: unknown,
 ): { readonly path: string; readonly matches: readonly string[] } | undefined {
@@ -775,18 +772,20 @@ function narrowGlob(
 /**
  * One workspace's canonical root, as the node reports it.
  *
- * Addressed by node, workspace and name, so it needs only the node, exactly as
- * `res status` does.
+ * Addressed by node and workspace name, so it needs only the node, exactly as
+ * `workspace status` does. An `open` does not carry the root on the advice
+ * request: one status read is the same answer for both triggers, and a node that
+ * reports no root leaves nothing to detect below.
  */
 async function workspaceRoot(
   link: RemoteLink,
-  agentId: string,
+  request: RequestScope,
   workspace: string,
 ): Promise<string | undefined> {
   const raw = await link.request(
     METHOD_WORKSPACE_STATUS,
     { name: workspace },
-    { deadlineMs: LSP_HINT_DEADLINE_MS, agent: agentId },
+    requestOptions(request),
   )
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined
   if (!('path' in raw) || typeof raw.path !== 'string' || raw.path.length === 0) return undefined

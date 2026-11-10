@@ -46,7 +46,7 @@ export const WORKFLOW_SECTION = `Grimoire tools address a node by field: a call 
 5. Results carry fields. Pass a returned name, path or id into the next call unchanged; never rebuild one by cutting or joining strings.
 6. Repairs: node_required means set anchor or pass node. ws_ambiguous means the same workspace name is open on several nodes, so pass node too. ws_unknown means run workspace {action: "list"} or open it.
 
-The global layer (global, global_write, global_edit, global_delete) is dsh-side state and takes no node or workspace. result lists this agent's own snapshots; a large tool result is addressed by the id it was given.`
+The global layer (global with action list/read/write/edit/delete) is text-only dsh-side state: rules and guidance, never executables. Executable skills live on a node. result lists this agent's own snapshots; a large tool result is addressed by the id it was given.`
 
 /** The slice of the prompt service this plugin uses. */
 interface PromptSectionService {

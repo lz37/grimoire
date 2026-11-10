@@ -1,50 +1,46 @@
 /**
- * LSP configuration hints, assembled.
+ * LSP configuration advice, assembled.
  *
- * This module is the part of the plugin that talks to Agents rather than to nodes:
- * it owns the bundled example table, the choice among those examples, the state
- * that decides whether a hint was already delivered, and the two doors that touch
- * an Agent at all — appending one user message and forgetting state when the
- * Agent goes away. The tools themselves know none of this; they report the
- * neutral facts in `tools/hooks` and this module decides what, if anything,
- * to say.
+ * This module is the part of the plugin that talks to the tool-result seam
+ * rather than to nodes: it owns the bundled example table, the choice among those
+ * examples, the state that decides whether an advisory was already given, and the
+ * three doors that touch a lifetime at all — resolving the connection one node
+ * identity is served by, and forgetting state when an Agent, its conversation, or
+ * a node identity goes away. The tools themselves know none of this; they report
+ * the neutral facts in the core's advice offers and this module decides what, if
+ * anything, to say.
  *
  * One instance serves the whole plugin process, because the facts it tracks —
  * which agent was already told which group for which node identity and
  * workspace — are process-wide, exactly like the connections they describe.
- * Appending is the same door the sigil's own notices use: one user message into
- * one Agent's conversation, never a tool-schema change and never a second
- * message channel.
  *
- * The inputs are deliberately narrow. `agents` is only "who exists right now",
- * `onAgentDisposed` is only "tell me when one stops existing", and `log` is where
- * a failed append is reported. No Context, no tool registry and no scheduler is
- * involved, so a deployment without hints costs one inert instance and no
- * request at all.
+ * The inputs are deliberately narrow: one link lookup by identity, two cleanup
+ * registrations, and the log. No Context, no Agent and no scheduler is involved,
+ * so a deployment with `lsp.configHints: false` mounts one inert provider and
+ * makes no request at all.
  */
 import type { Logger } from '@deepseek-ai/cordis'
-import type { Agent } from '@deepseek-ai/dsh-agent'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { LspConfigHints } from '#src/lsp-hints/lsp-hints'
-import { describeError } from 'sigil'
-import type { RemoteToolHooks } from '#src/tools/hooks'
+import type { AdviceProvider } from 'arcanist'
+import { LspConfigAdvice } from '#src/lsp-hints/lsp-hints'
+import type { RemoteLink } from '#src/tools/link'
 
-/** What the hints may ask about the live Agents: who exists right now. */
-export interface LspHintAgents {
-  list(): readonly Agent[]
-}
-
-/** Everything the hints read from their owner. */
-export interface LspHintOptions {
+/** Everything the advice reads from its owner. */
+export interface LspAdviceOptions {
   /** `lsp.configHints`; when false, nothing is detected and nothing is said. */
   readonly enabled: boolean
   readonly log: Logger
-  readonly agents: LspHintAgents
+  /**
+   * The connection one node identity is currently served by.
+   *
+   * Identity, not the alias: a replaced node arrives with a new `node_id`, so a
+   * probe filed under the previous one never reaches the new machine.
+   */
+  readonly link: (nodeId: string) => RemoteLink | undefined
   /**
    * Register a listener that runs when one Agent is disposed.
    *
-   * The owner keeps the disposal event; the hints only need the id, so a probe
-   * that outlived an Agent cannot deliver into a later Agent that reuses it.
+   * The owner keeps the disposal event; the advice only needs the id, so a probe
+   * that outlived an Agent cannot mark a later Agent that reuses it.
    */
   onAgentDisposed(listener: (agentId: string) => void): void
   /**
@@ -54,53 +50,34 @@ export interface LspHintOptions {
   onAgentCompacted(listener: (agentId: string) => void): void
 }
 
-/** The face the transport layer needs: the hooks to install, and one forget door. */
-export interface LspHints {
-  /** What `res`, `write` and `edit` report to. */
-  readonly hooks: RemoteToolHooks
+/** The face the host needs: the provider to mount, and one forget door. */
+export interface LspAdvice {
+  /** What the runtime port set carries, so every advised tool finds it. */
+  readonly provider: AdviceProvider
   /** A node identity was replaced: nothing filed under the old one may answer. */
   forgetNode(nodeId: string): void
 }
 
 /**
- * Build the process-wide hints.
+ * Build the process-wide advice.
  *
- * The returned hooks are safe to call for every successful call: an instance
- * built with `enabled: false` makes no request, and a failed append is reported
- * as `false` to the hint state, which then consumes nothing and can retry on a
- * later trigger.
- * @param options - the hints switch, the log, and the narrow Agent capabilities.
- * @returns the hooks to install and the node-forget door.
+ * The provider is safe to call for every successful call that offers a fact: an
+ * instance built with `enabled: false` makes no request, and a probe that fails,
+ * times out, or finds nothing answers an empty list without consuming anything it
+ * could have advised later.
+ * @param options - the switch, the log, the identity lookup, and the two cleanups.
+ * @returns the provider to mount and the node-forget door.
  */
-export function createLspHints(options: LspHintOptions): LspHints {
-  /**
-   * Append one message to one Agent; `false` means it did not reach a conversation.
-   *
-   * The Agent is looked up by id at the moment of delivery, so a message can only
-   * ever reach the Agent that made the call — never a replaced one and never the
-   * process as a whole.
-   */
-  const append = (agentId: string, text: string): boolean => {
-    const agent = options.agents.list().find((candidate) => String(candidate.id) === agentId)
-    if (agent?.inject === undefined) return false
-    try {
-      agent.inject(
-        createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }),
-      )
-      return true
-    } catch (error) {
-      options.log.warn(
-        `lsp-hints: cannot append an LSP configuration hint to agent ${agentId}: ${describeError(error)}`,
-      )
-      return false
-    }
-  }
-
-  const hints = new LspConfigHints({ enabled: options.enabled, append, log: options.log })
-  options.onAgentDisposed((agentId) => hints.forgetAgent(agentId))
-  options.onAgentCompacted((agentId) => hints.compacted(agentId))
+export function createLspAdvice(options: LspAdviceOptions): LspAdvice {
+  const advice = new LspConfigAdvice({
+    enabled: options.enabled,
+    link: options.link,
+    log: options.log,
+  })
+  options.onAgentDisposed((agentId) => advice.forgetAgent(agentId))
+  options.onAgentCompacted((agentId) => advice.compacted(agentId))
   return {
-    hooks: hints,
-    forgetNode: (nodeId) => hints.forgetNode(nodeId),
+    provider: advice,
+    forgetNode: (nodeId) => advice.forgetNode(nodeId),
   }
 }

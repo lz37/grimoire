@@ -6,6 +6,7 @@
  * adapter instead of a convention the tests happen to share.
  */
 import type * as Arcanist from 'arcanist'
+import type { Produced } from 'arcanist'
 import { vi } from 'vitest'
 
 const projectSpy = vi.hoisted(() => vi.fn())
@@ -26,7 +27,14 @@ const contextFor = (() => ({})) as unknown as ContextFor
 
 const exec = { signal: new AbortController().signal } as unknown as ToolRunContext
 
-function probe(produced: object) {
+/** The canonical value dsh receives; the adapter's documented output shape. */
+interface Canonical {
+  readonly value: unknown
+  readonly content: readonly { readonly type: string; readonly text?: string }[]
+  readonly isError: boolean
+}
+
+function probe(produced: Produced) {
   return {
     name: 'probe',
     description: 'probe',
@@ -43,11 +51,12 @@ describe('toDshTool', () => {
   it('projects each result exactly once', async () => {
     const tool = toDshTool(probe({ value: { ok: true }, text: 'body' }), contextFor, () => {})
 
-    const outcome = await tool.execute({}, exec)
+    const outcome = (await tool.execute({}, exec)) as Canonical
 
     expect(projectSpy).toHaveBeenCalledTimes(1)
-    expect(outcome).toMatchObject({ value: { ok: true }, isError: false })
-    expect(outcome?.content).toEqual([{ type: 'text', text: 'body' }])
+    expect(outcome.value).toEqual({ ok: true })
+    expect(outcome.isError).toBe(false)
+    expect(outcome.content).toEqual([{ type: 'text', text: 'body' }])
   })
 
   it('keeps an attachment part through the single projection', async () => {
@@ -58,11 +67,12 @@ describe('toDshTool', () => {
       () => {},
     )
 
-    const outcome = await tool.execute({}, exec)
+    const outcome = (await tool.execute({}, exec)) as Canonical
 
     expect(projectSpy).toHaveBeenCalledTimes(1)
-    expect(outcome?.content).toHaveLength(2)
-    const part = outcome?.content?.[1]
-    expect(part?.type === 'attachment' && part.attachment).toBe(attachment)
+    expect(outcome.content).toHaveLength(2)
+    const part = outcome.content[1] as unknown as { type: string; attachment: unknown }
+    expect(part.type).toBe('attachment')
+    expect(part.attachment).toBe(attachment)
   })
 })

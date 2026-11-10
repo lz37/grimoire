@@ -43,11 +43,10 @@ import {
   RESULT_MAX_BYTES_PER_AGENT,
   RESULT_TTL_MS,
   ResultStore,
-  type OperationObserver,
   type PushPort,
   type ResultConfig,
 } from 'arcanist'
-import { createLspHints } from '#src/lsp-hints/runtime'
+import { createLspAdvice } from '#src/lsp-hints/runtime'
 import { asMcpIdleStop, deliverMcpIdleStopped } from '#src/notices/mcp-idle'
 import { ContextPush } from '#src/push/context-push'
 import {
@@ -109,13 +108,16 @@ export interface LspConfig {
    */
   readonly formatOnWrite: boolean
   /**
-   * Append one LSP configuration example after a workspace is opened, or after a
-   * write/edit finds no configured server for that file type.
+   * Attach one LSP configuration example to the result of a workspace open, or of
+   * a write/edit that found no configured server for that file type.
    *
-   * On by default. Off means no detection request is made at all: Arcanist neither
-   * asks the node which root markers exist nor appends a message. It is independent
-   * of {@link formatOnWrite}, and weaved has no equivalent option — the hint is a
-   * dsh-side reading of the bundled example table, never a node behavior.
+   * On by default. The example is one `lsp-config` advisory beside the result the
+   * tool already returns — nothing is appended to the conversation, no value is
+   * changed, and no file is written. Off means no detection request is made at
+   * all: Arcanist neither asks the node which root markers exist nor attaches an
+   * advisory. It is independent of {@link formatOnWrite}, and weaved has no
+   * equivalent option — the advice is a dsh-side reading of the bundled example
+   * table, never a node behavior.
    */
   readonly configHints: boolean
 }
@@ -318,18 +320,19 @@ export function apply(ctx: Context, config?: Config): void {
   }
 
   /**
-   * Arcanist.
+   * Advice for what a successful call did.
    *
-   * One instance per plugin process: the open generations and the delivered
-   * claims are process-wide facts, exactly like the links they describe. It is
-   * created before the `/sigil` handler so that handler can forget a replaced
-   * node's scope without depending on declaration order.
+   * One instance per plugin process: the delivered claims are process-wide facts,
+   * exactly like the links they describe. It is created before the `/sigil`
+   * handler so that handler can forget a replaced node's claims without depending
+   * on declaration order.
    *
-   * Its Agent capabilities are the narrowest the hints need: the live list,
-   * looked up at delivery time, and notifications when an Agent is disposed or
-   * its earlier messages are compacted. Disposal is dispatched by this module's
-   * own `agent/disposed` listener, after the installer has dropped that Agent's
-   * tools, so the ordering the disposal already had is unchanged.
+   * Its inputs are the narrowest the advice needs: the connection one node
+   * identity is served by, looked up at collection time, and notifications when an
+   * Agent is disposed or its earlier messages are compacted. Disposal is
+   * dispatched by this module's own `agent/disposed` listener, after the installer
+   * has dropped that Agent's tools, so the ordering the disposal already had is
+   * unchanged.
    */
   const agentDisposed = new Set<(agentId: string) => void>()
   const agentCompacted = new Set<(agentId: string) => void>()
@@ -348,10 +351,10 @@ export function apply(ctx: Context, config?: Config): void {
   agentCompacted.add((agentId) => {
     contextPush.compacted(agentId)
   })
-  const lspHints = createLspHints({
+  const lspAdvice = createLspAdvice({
     enabled: configHints,
     log,
-    agents: { list: () => ctx.agents.list() },
+    link: (nodeId) => hub.linkFor(nodeId),
     onAgentDisposed: (listener) => {
       agentDisposed.add(listener)
     },
@@ -359,25 +362,6 @@ export function apply(ctx: Context, config?: Config): void {
       agentCompacted.add(listener)
     },
   })
-
-  const observer: OperationObserver = {
-    workspaceOpened(event) {
-      const meta = hub.registry.findByName(event.node)
-      const link = meta === undefined ? undefined : hub.linkFor(meta.node_id)
-      if (meta === undefined || link === undefined) return
-      lspHints.hooks.workspaceOpened({ ...event, nodeId: meta.node_id, link })
-    },
-    workspaceClosed(node, workspace) {
-      const meta = hub.registry.findByName(node)
-      if (meta !== undefined) lspHints.hooks.workspaceClosed(meta.node_id, workspace)
-    },
-    mutationSucceeded(event) {
-      const meta = hub.registry.findByName(event.node)
-      const link = meta === undefined ? undefined : hub.linkFor(meta.node_id)
-      if (meta === undefined || link === undefined) return
-      lspHints.hooks.mutationSucceeded({ ...event, nodeId: meta.node_id, link })
-    },
-  }
 
   const push: PushPort = {
     async deliver({ agentId, node, workspace, signal }) {
@@ -411,7 +395,13 @@ export function apply(ctx: Context, config?: Config): void {
     },
   }
 
-  const arcanist = createArcanist(buildPorts(ctx, hub, results, { formatOnWrite, observer, push }))
+  const arcanist = createArcanist(
+    buildPorts(ctx, hub, results, {
+      formatOnWrite,
+      advice: lspAdvice.provider,
+      push,
+    }),
+  )
   const hostSurface: GrimoireHost = {
     contextFor: arcanist.contextFor,
     errorBoundary: toolErrors,
@@ -487,9 +477,10 @@ export function apply(ctx: Context, config?: Config): void {
 
   hub.onIdentityReplaced((replacement) => {
     arcanist.forgetNodeId(replacement.previousNodeId)
-    // The previous identity is gone: a hint probe still running for it must
-    // neither deliver nor keep a claim alive.
-    lspHints.forgetNode(replacement.previousNodeId)
+    // The previous identity is gone: an advice probe still running for it must
+    // neither deliver nor keep a claim alive, and the new machine starts with no
+    // delivery history under that identity.
+    lspAdvice.forgetNode(replacement.previousNodeId)
     // What the old machine's rules said is not what the new one's say.
     contextPush.forgetNode(replacement.previousNodeId)
     const text = `Node ${replacement.name} replaced: node_id ${replacement.previousNodeId} -> ${replacement.nodeId}. Re-check this node's status and workspace list before continuing.`

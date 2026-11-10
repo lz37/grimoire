@@ -46,6 +46,11 @@ describe('toCanonical', () => {
       advisories: [advisory('stopped', 1), advisory('more', 0)],
     }
 
+    expect(toCanonical(withAdvice).content).toEqual([
+      { type: 'text', text: 'x' },
+      { type: 'text', text: 'more text' },
+      { type: 'text', text: 'stopped text' },
+    ])
     expect(toCanonical(withAdvice).advisories).toEqual([
       { kind: 'more', fields: { kind: 'more' } },
       { kind: 'stopped', fields: { kind: 'stopped' } },

@@ -22,12 +22,17 @@ type ImageBlock = Extract<ContentBlock, { type: 'image' }>
  * cannot resolve.
  */
 export function toCanonical(outcome: ToolOutcome): CanonicalOutcome {
+  const ordered = [...outcome.advisories].sort((left, right) => left.order - right.order)
   return {
     value: outcome.value,
-    content: [...outcome.content],
-    advisories: [...outcome.advisories]
-      .sort((left, right) => left.order - right.order)
-      .map((advisory) => ({ kind: advisory.kind, fields: advisory.fields() })),
+    // A suggestion is a sentence the model reads *and* a fact the caller can act
+    // on. The sentence joins the content beside the body; the fact travels in
+    // `advisories`. Both come from the same object, so they cannot disagree.
+    content: [
+      ...outcome.content,
+      ...ordered.map((advisory) => ({ type: 'text' as const, text: advisory.render() })),
+    ],
+    advisories: ordered.map((advisory) => ({ kind: advisory.kind, fields: advisory.fields() })),
     isError: outcome.isError ?? false,
   }
 }

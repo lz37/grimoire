@@ -1,25 +1,24 @@
 /**
- * Arcanist's LSP configuration hints over a real socket.
+ * LSP configuration advice over a real socket.
  *
- * The hint is a dsh-side behavior: after a successful `res open` and after a
- * successful `write`/`edit`, Arcanist asks the node — through `workspace.status`,
- * one `search.glob`, and the configuration's `fs.stat`/`fs.read` — which bundled
- * example presets match the root and are not declared, then appends **one**
- * labelled message to the acting agent. Delivery is deduplicated per agent, node,
- * workspace and group: an unchanged configuration, a later edit, a failed append
- * elsewhere or a `close`/`re-open` does not repeat it. An agent-scoped
- * `compaction/end` clears that agent's delivered records so a later trigger may
- * deliver the group again. A group suppressed because
- * the workspace already declares it was never delivered, so removing that
- * declaration leaves one future chance.
+ * The advice is a dsh-side behavior: the `open` of a workspace and every
+ * successful `write`/`edit` ask the node — through `workspace.status`, one
+ * `search.glob`, and the configuration's `fs.stat`/`fs.read` — which bundled
+ * example presets match the root and are not declared. What comes back rides
+ * beside the tool's value as one `lsp-config` advisory; nothing is appended to the
+ * conversation and the value is exactly what the node answered. Delivery is
+ * deduplicated per agent, node identity, workspace and group: an unchanged
+ * configuration, a later edit or a `close`/`re-open` does not repeat it. An
+ * agent-scoped `compaction/end` clears that agent's delivered records so a later
+ * trigger may advise again, and a group suppressed because the workspace already
+ * declares it was never given, so removing that declaration leaves one chance.
  */
 import { afterEach, describe, expect, it } from 'vitest'
-import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { Config } from '#src/index'
 import type { Request, WeavedToSigil } from 'sigil'
-import { LSP_HINT_LABEL, parseWorkspaceConfig } from '#src/lsp-hints/lsp-hints'
-import { connectFakeNode, keypair, sleep, waitFor, type FakeNode } from 'sigil/testing'
+import { parseWorkspaceConfig } from '#src/lsp-hints/lsp-hints'
+import { connectFakeNode, keypair, type FakeNode } from 'sigil/testing'
 import { startPlugin, type FakeAgent, type PluginHost } from '../support/plugin.js'
 
 const keys = keypair()
@@ -28,7 +27,7 @@ const nodes: FakeNode[] = []
 
 const TRUSTED = [{ name: 'alpha', key: keys.publicKey }]
 const ROOT = '/home/zero/proj'
-/** The only configuration path a hint reads, as the node spells it. */
+/** The only configuration path the advice reads, as the node spells it. */
 const CONFIG_PATH = `${ROOT}/.lsp.json`
 /** A visible configuration file the node does not read at all. */
 const VISIBLE_PATH = `${ROOT}/lsp.json`
@@ -40,16 +39,45 @@ function execFor(agent: FakeAgent): ToolRunContext {
   } as unknown as ToolRunContext
 }
 
+/** What every adapter tool returns: the canonical outcome `toCanonical` builds. */
+interface Canonical {
+  readonly value: Record<string, unknown>
+  readonly content: readonly { readonly type: string }[]
+  readonly advisories: readonly {
+    readonly kind: string
+    readonly fields: {
+      readonly node: string
+      readonly workspace: string
+      readonly path: string
+      readonly mode: string
+      readonly missing: readonly string[]
+      readonly example: readonly {
+        readonly groups: readonly string[]
+        readonly servers: readonly string[]
+        readonly text: string
+      }[]
+    }
+  }[]
+  readonly isError: boolean
+}
+
+/** One tool call, as the model's result carries it. */
+async function callResult(
+  definition: ToolDefinition,
+  args: object,
+  exec: ToolRunContext,
+): Promise<Canonical> {
+  return (await definition.execute(args, exec)) as Canonical
+}
+
 /** One workspace descriptor as the node would report it. */
-function descriptor(path = ROOT, overrides: Record<string, unknown> = {}): Record<string, unknown> {
-  const name = path.slice(path.lastIndexOf('/') + 1)
+function descriptor(path = ROOT): Record<string, unknown> {
   return {
-    name,
+    name: path.slice(path.lastIndexOf('/') + 1),
     path,
     status: 'stopped',
     lsp: [],
     mcp: [],
-    ...overrides,
   }
 }
 
@@ -59,6 +87,23 @@ function glob(entries: readonly string[], root = ROOT): Record<string, unknown> 
     path: root,
     matches: entries.map((entry) => ({ path: `${root}/${entry}`, kind: 'file' })),
     truncated: false,
+  }
+}
+
+/** One successful `fs.write`/`fs.edit` answer, as weaved reports it. */
+function wrote(
+  path: string,
+  operation: 'created' | 'updated',
+  version: string,
+  after: string,
+): Record<string, unknown> {
+  return {
+    path,
+    operation,
+    version,
+    before: operation === 'created' ? null : 'x',
+    after,
+    workspace: 'proj',
   }
 }
 
@@ -81,10 +126,10 @@ function missing(request: Request): WeavedToSigil {
 }
 
 /**
- * Whether one request is the `res open` context push reading its own sources.
+ * Whether one request is the `open` context push reading its own sources.
  *
  * The push asks for an `AGENTS.md` body and globs for nested rules and for the
- * skills directory; a hint probe never does any of those.
+ * skills directory; an advice probe never does any of those.
  */
 function isContextPush(request: Request): boolean {
   if (request.method === 'fs.read') return pathOf(request).endsWith('AGENTS.md')
@@ -101,11 +146,6 @@ function pathOf(request: Request): string {
   if (typeof params !== 'object' || params === null) return ''
   if (!('path' in params) || typeof params.path !== 'string') return ''
   return params.path
-}
-
-/** Every fenced `json` block in one hint, in order. */
-function jsonBlocks(text: string): string[] {
-  return [...text.matchAll(/```json\n([\s\S]*?)\n```/g)].map((match) => match[1] ?? '')
 }
 
 /** One configuration file's `fs.stat`/`fs.read` answer, at an exact path. */
@@ -145,10 +185,9 @@ function serveNode(
     url: host.url,
     keys,
     answer: (request) => {
-      // `res open` pushes the workspace context before it answers, whatever
-      // `lsp.configHints` says. Those reads are not hint probes — a probe always
-      // starts with `workspace.status` — so they are answered as absent here and
-      // never reach a test's own reply.
+      // The `open` context push reads its own sources before it answers. Those
+      // reads are not advice probes — a probe always starts with a status read —
+      // so they are answered as absent here and never reach a test's own reply.
       if (isContextPush(request)) {
         holder.node?.send(missing(request))
         return
@@ -162,7 +201,7 @@ function serveNode(
   return node
 }
 
-/** Serve one plugin with hints enabled and one agent holding `res` and `write`. */
+/** Serve one plugin with advice enabled and one agent holding `workspace` and `write`. */
 async function serve(options: { readonly existingAgent?: boolean } = {}): Promise<{
   host: PluginHost
   agent: FakeAgent
@@ -184,13 +223,6 @@ async function serve(options: { readonly existingAgent?: boolean } = {}): Promis
   return { host, agent, workspace, write }
 }
 
-/** The text of one injected message. */
-function textOf(message: UserMessage): string {
-  const [block] = message.content
-  if (block === undefined || block.type !== 'text') throw new Error('expected one text block')
-  return block.text
-}
-
 /** The field-based open: a node alias and the real directory on that node. */
 function openArgs(): { action: 'open'; node: string; path: string } {
   return { action: 'open', node: 'alpha', path: ROOT }
@@ -201,10 +233,45 @@ afterEach(async () => {
   for (const node of nodes.splice(0)) node.close()
 })
 
-describe('LSP configuration hints', () => {
-  it('keeps hints independent of format-on-write', () => {
+describe('LSP configuration advice', () => {
+  it('keeps advice independent of format-on-write', () => {
     expect(Config({ lsp: { formatOnWrite: true } }).lsp.configHints).toBe(true)
     expect(Config({ lsp: { configHints: false } }).lsp.formatOnWrite).toBe(false)
+  })
+
+  it('carries the advisory beside an unchanged value for a write with no server', async () => {
+    const { host, agent, write } = await serve()
+    const answer = wrote(`${ROOT}/main.rs`, 'created', 'v1', 'fn main() {}\n')
+    const node = serveNode(host, (request) => {
+      if (request.method === 'workspace.status') return ok(request, descriptor())
+      if (request.method === 'search.glob') return ok(request, glob(['Cargo.toml']))
+      if (request.method === 'fs.write') return ok(request, answer)
+      return configReply(request, undefined)
+    })
+    await node.welcome
+
+    const result = await callResult(
+      write,
+      { node: 'alpha', workspace: 'proj', path: 'main.rs', content: 'fn main() {}\n' },
+      execFor(agent),
+    )
+
+    // The node's answer is the value, byte for byte; the advice is beside it.
+    expect(result.value).toEqual(answer)
+    expect(result.isError).toBe(false)
+    expect(result.advisories).toHaveLength(1)
+    const [advisory] = result.advisories
+    expect(advisory?.kind).toBe('lsp-config')
+    expect(advisory?.fields).toMatchObject({
+      node: 'alpha',
+      workspace: 'proj',
+      path: '.lsp.json',
+      mode: 'create-file',
+      missing: ['rust-analyzer'],
+    })
+    expect(JSON.parse(advisory.fields.example[0].text)).toMatchObject({
+      servers: { 'rust-analyzer': { command: 'rust-analyzer' } },
+    })
   })
 
   it('delivers a group once, and never again without adoption', async () => {
@@ -217,35 +284,17 @@ describe('LSP configuration hints', () => {
       if (request.method === 'workspace.close') return ok(request, descriptor())
       if (request.method === 'search.glob') return ok(request, glob(['Cargo.toml']))
       if (request.method === 'fs.write') {
-        return ok(request, {
-          path,
-          operation: 'created',
-          version: 'v1',
-          before: null,
-          after: 'fn main() {}\n',
-          workspace: 'proj',
-        })
+        return ok(request, wrote(path, 'created', 'v1', 'fn main() {}\n'))
       }
       return configReply(request, undefined)
     })
     await node.welcome
 
-    await workspace.execute(openArgs(), execFor(agent))
-    await waitFor(() => agent.injected.length === 1)
-    const text = textOf(agent.injected[0])
-    expect(text.startsWith(LSP_HINT_LABEL)).toBe(true)
-    expect(text).toContain('Create `node=alpha workspace=proj path=.lsp.json`')
-    expect(text).toContain('"rust-analyzer"')
-    expect(text).toContain('examples copied from the bundled OMP preset table')
-    expect(text).toContain('never downloads or installs')
-    expect(text).not.toContain('swiftlint')
-
-    // The open hint's own block is a complete file the Agent can save.
-    const [created] = jsonBlocks(text)
-    expect(created).toBeDefined()
-    expect(JSON.parse(created)).toMatchObject({
-      servers: { 'rust-analyzer': { command: 'rust-analyzer' } },
-    })
+    const opened = await callResult(workspace, openArgs(), execFor(agent))
+    expect(opened.advisories).toHaveLength(1)
+    expect(opened.advisories[0]?.fields.mode).toBe('create-file')
+    // Nothing is injected into the conversation any more.
+    expect(agent.injected).toHaveLength(0)
 
     const writeArgs = {
       node: 'alpha',
@@ -253,142 +302,124 @@ describe('LSP configuration hints', () => {
       path: 'main.rs',
       content: 'fn main() {}\n',
     }
-    // The same group was already delivered by `open`, and the Agent never wrote a
+    // The same group was already given by `open`, and the Agent never wrote a
     // configuration: later edits stay silent.
-    await write.execute(writeArgs, execFor(agent))
-    await sleep(150)
-    expect(agent.injected).toHaveLength(1)
+    const written = await callResult(write, writeArgs, execFor(agent))
+    expect(written.advisories).toEqual([])
 
-    await workspace.execute({ action: 'reload', node: 'alpha', name: 'proj' }, execFor(agent))
-    await sleep(100)
-    expect(agent.injected).toHaveLength(1)
+    const reloaded = await callResult(
+      workspace,
+      { action: 'reload', node: 'alpha', name: 'proj' },
+      execFor(agent),
+    )
+    expect(reloaded.advisories).toEqual([])
 
     await workspace.execute({ action: 'close', node: 'alpha', name: 'proj' }, execFor(agent))
-    await workspace.execute(openArgs(), execFor(agent))
-    await sleep(150)
-    expect(agent.injected).toHaveLength(1)
+    const reopened = await callResult(workspace, openArgs(), execFor(agent))
+    expect(reopened.advisories).toEqual([])
+    expect(agent.injected).toHaveLength(0)
   })
 
   it('delivers a group again after the agent compaction ends', async () => {
     const { host, agent, workspace } = await serve({ existingAgent: true })
     const node = serveNode(host, (request) => {
       if (request.method === 'workspace.open') return ok(request, descriptor())
+      if (request.method === 'workspace.status') return ok(request, descriptor())
       if (request.method === 'search.glob') return ok(request, glob(['Cargo.toml']))
       return configReply(request, undefined)
     })
     await node.welcome
 
-    await workspace.execute(openArgs(), execFor(agent))
-    await waitFor(() => agent.injected.length === 1)
+    const first = await callResult(workspace, openArgs(), execFor(agent))
+    expect(first.advisories).toHaveLength(1)
 
     agent.emit('compaction/prune')
-    await workspace.execute(openArgs(), execFor(agent))
-    await sleep(150)
-    expect(agent.injected).toHaveLength(1)
+    const pruned = await callResult(workspace, openArgs(), execFor(agent))
+    expect(pruned.advisories).toEqual([])
 
     agent.emit('compaction/end')
-    await workspace.execute(openArgs(), execFor(agent))
-    await waitFor(() => agent.injected.length === 2)
-    expect(textOf(agent.injected[1])).toContain('"rust-analyzer"')
+    const renewed = await callResult(workspace, openArgs(), execFor(agent))
+    expect(renewed.advisories).toHaveLength(1)
+    expect(renewed.advisories[0]?.fields.missing).toEqual(['rust-analyzer'])
   })
 
   it('shares the group key when a mutation comes before open', async () => {
     const { host, agent, write, workspace } = await serve()
     const node = serveNode(host, (request) => {
+      const path = pathOf(request)
       if (request.method === 'workspace.status') return ok(request, descriptor())
       if (request.method === 'workspace.open') return ok(request, descriptor())
       if (request.method === 'search.glob') return ok(request, glob(['Cargo.toml']))
       if (request.method === 'fs.write') {
-        const path = pathOf(request)
-        return ok(request, {
-          path,
-          operation: 'updated',
-          version: 'v2',
-          before: 'x',
-          after: 'fn main() {}\n',
-          workspace: 'proj',
-        })
+        return ok(request, wrote(path, 'updated', 'v2', 'fn main() {}\n'))
       }
       return configReply(request, undefined)
     })
     await node.welcome
 
-    await write.execute(
+    const written = await callResult(
+      write,
       { node: 'alpha', workspace: 'proj', path: 'main.rs', content: 'fn main() {}\n' },
       execFor(agent),
     )
-    await waitFor(() => agent.injected.length === 1)
+    expect(written.advisories).toHaveLength(1)
 
-    await workspace.execute(openArgs(), execFor(agent))
-    await sleep(150)
-    expect(agent.injected).toHaveLength(1)
+    const opened = await callResult(workspace, openArgs(), execFor(agent))
+    expect(opened.advisories).toEqual([])
   })
 
   it('delivers an alternative group once in total', async () => {
     const { host, agent, workspace, write } = await serve()
     const node = serveNode(host, (request) => {
+      const path = pathOf(request)
       if (request.method === 'workspace.open') return ok(request, descriptor())
       if (request.method === 'workspace.status') return ok(request, descriptor())
       if (request.method === 'search.glob') return ok(request, glob(['tsconfig.json']))
       if (request.method === 'fs.write') {
-        const path = pathOf(request)
-        return ok(request, {
-          path,
-          operation: 'updated',
-          version: 'v2',
-          before: 'x',
-          after: 'export {}\n',
-          workspace: 'proj',
-        })
+        return ok(request, wrote(path, 'updated', 'v2', 'export {}\n'))
       }
       return configReply(request, undefined)
     })
     await node.welcome
 
-    await workspace.execute(openArgs(), execFor(agent))
-    await waitFor(() => agent.injected.length === 1)
-    const text = textOf(agent.injected[0])
-    expect(text).toContain('For `typescript`, choose exactly ONE')
-    expect(text).toContain('typescript-language-server')
-    expect(text).toContain('typescript-native')
+    const opened = await callResult(workspace, openArgs(), execFor(agent))
+    expect(opened.advisories).toHaveLength(1)
+    const [advisory] = opened.advisories
+    expect(advisory?.fields.example.map((block) => block.servers)).toEqual([
+      ['typescript-language-server'],
+      ['typescript-native'],
+    ])
 
-    await write.execute(
+    const written = await callResult(
+      write,
       { node: 'alpha', workspace: 'proj', path: 'main.tsx', content: 'export {}\n' },
       execFor(agent),
     )
-    await sleep(150)
-    expect(agent.injected).toHaveLength(1)
+    expect(written.advisories).toEqual([])
   })
 
-  it('suppresses a declared language, then prompts once after the declaration is gone', async () => {
+  it('suppresses a declared language, then advises once after the declaration is gone', async () => {
     const { host, agent, workspace, write } = await serve()
     let config: string | undefined =
       '{"servers":{"my-rs":{"fileTypes":[".rs"],"rootMarkers":["Cargo.toml"]}}}'
+    const markers = ['Cargo.toml']
     const node = serveNode(host, (request) => {
+      const path = pathOf(request)
       if (request.method === 'workspace.open') return ok(request, descriptor())
       if (request.method === 'workspace.status') return ok(request, descriptor())
-      if (request.method === 'search.glob') return ok(request, glob(['Cargo.toml']))
+      if (request.method === 'search.glob') return ok(request, glob(markers))
       if (request.method === 'fs.write') {
-        const path = pathOf(request)
-        return ok(request, {
-          path,
-          operation: 'updated',
-          version: 'v2',
-          before: 'x',
-          after: 'fn main() {}\n',
-          workspace: 'proj',
-        })
+        return ok(request, wrote(path, 'updated', 'v2', 'fn main() {}\n'))
       }
       return configReply(request, config)
     })
     await node.welcome
 
     // A custom `.rs` declaration counts as configured, so nothing is nagged.
-    await workspace.execute(openArgs(), execFor(agent))
-    await sleep(150)
-    expect(agent.injected).toHaveLength(0)
+    const opened = await callResult(workspace, openArgs(), execFor(agent))
+    expect(opened.advisories).toEqual([])
 
-    // Removing it leaves one future chance; the mutation delivers once.
+    // Removing it leaves one future chance; the mutation advises once.
     config = undefined
     const writeArgs = {
       node: 'alpha',
@@ -396,69 +427,55 @@ describe('LSP configuration hints', () => {
       path: 'main.rs',
       content: 'fn main() {}\n',
     }
-    await write.execute(writeArgs, execFor(agent))
-    await waitFor(() => agent.injected.length === 1)
-    expect(textOf(agent.injected[0])).toContain('"rust-analyzer"')
+    const written = await callResult(write, writeArgs, execFor(agent))
+    expect(written.advisories).toHaveLength(1)
+    expect(written.advisories[0]?.fields.missing).toEqual(['rust-analyzer'])
 
-    await write.execute(writeArgs, execFor(agent))
-    await sleep(150)
-    expect(agent.injected).toHaveLength(1)
+    const again = await callResult(write, writeArgs, execFor(agent))
+    expect(again.advisories).toEqual([])
   })
 
-  it('tells the agent to append only the missing block when a file exists', async () => {
+  it('offers only the missing block when a file already exists', async () => {
     const { host, agent, workspace } = await serve()
     const config = '{"servers":{"custom":{"command":"custom-tool","fileTypes":[".foo"]}}}'
     const node = serveNode(host, (request) => {
       if (request.method === 'workspace.open') return ok(request, descriptor())
+      if (request.method === 'workspace.status') return ok(request, descriptor())
       if (request.method === 'search.glob') {
         return ok(request, glob(['Cargo.toml', 'package.json']))
       }
-      const frame = configReply(request, config)
-      if (frame !== undefined) return frame
-      return undefined
+      return configReply(request, config)
     })
     await node.welcome
 
-    await workspace.execute(openArgs(), execFor(agent))
-    await waitFor(() => agent.injected.length === 1)
-    const text = textOf(agent.injected[0])
-    expect(text).toContain('Append only these entries inside the existing `servers` object')
-    expect(text).toContain('node=alpha workspace=proj path=.lsp.json')
-    expect(text).not.toContain('Create `node=alpha workspace=proj')
-    expect(text).toContain('"rust-analyzer"')
-    // `package.json` matches the TypeScript entries, which are one OR group.
-    expect(text).toContain('choose exactly ONE')
-    expect(text).toContain('OR')
-
+    const opened = await callResult(workspace, openArgs(), execFor(agent))
+    expect(opened.advisories).toHaveLength(1)
+    const [advisory] = opened.advisories
+    expect(advisory?.fields.mode).toBe('append-entries')
     // Appending prints only the members to add: no whole `servers` document.
-    expect(text).not.toContain('"servers": {')
-    const blocks = jsonBlocks(text)
-    expect(blocks.length).toBeGreaterThan(1)
-    for (const block of blocks) {
-      expect(block).not.toContain('"servers"')
-      expect(() => JSON.parse(`{${block}}`)).not.toThrow()
+    for (const block of advisory.fields.example) {
+      expect(block.text).not.toContain('"servers"')
+      expect(() => JSON.parse(`{${block.text}}`)).not.toThrow()
     }
-    expect(blocks[0]).toContain('"rust-analyzer": {')
+    expect(advisory?.fields.example[0]?.text).toContain('"rust-analyzer": {')
+    // The TypeScript entries are one alternative group, so each is its own block.
+    expect(advisory?.fields.example.map((block) => block.groups[0])).toContain('typescript')
   })
 
   it('offers a servers object when the configuration exists without one', async () => {
     const { host, agent, workspace } = await serve()
     const node = serveNode(host, (request) => {
       if (request.method === 'workspace.open') return ok(request, descriptor())
+      if (request.method === 'workspace.status') return ok(request, descriptor())
       if (request.method === 'search.glob') return ok(request, glob(['Cargo.toml']))
       return configReply(request, '{}')
     })
     await node.welcome
 
-    await workspace.execute(openArgs(), execFor(agent))
-    await waitFor(() => agent.injected.length === 1)
-    const text = textOf(agent.injected[0])
-    expect(text).toContain('exists but has no `servers` object')
-    expect(text).toContain('keeping every other top-level field unchanged')
-    expect(text).not.toContain('Append only these entries')
-    const [block] = jsonBlocks(text)
-    expect(block).toBeDefined()
-    expect(JSON.parse(block)).toMatchObject({
+    const opened = await callResult(workspace, openArgs(), execFor(agent))
+    const [advisory] = opened.advisories
+    expect(advisory?.fields.mode).toBe('add-servers')
+    expect(JSON.parse(advisory.fields.example[0].text)).toMatchObject({
       servers: { 'rust-analyzer': { command: 'rust-analyzer' } },
     })
   })
@@ -468,21 +485,18 @@ describe('LSP configuration hints', () => {
     const visible = '{"servers":{"rust-analyzer":{"command":"rust-analyzer"}}}'
     const node = serveNode(host, (request) => {
       if (request.method === 'workspace.open') return ok(request, descriptor())
+      if (request.method === 'workspace.status') return ok(request, descriptor())
       if (request.method === 'search.glob') return ok(request, glob(['Cargo.toml']))
       if (pathOf(request) === VISIBLE_PATH) return fileReply(request, VISIBLE_PATH, visible)
       return configReply(request, undefined)
     })
     await node.welcome
 
-    await workspace.execute(openArgs(), execFor(agent))
-    await waitFor(() => agent.injected.length === 1)
+    const opened = await callResult(workspace, openArgs(), execFor(agent))
     // The visible file declares Rust, but it is not configuration: `.lsp.json`
-    // does not exist, so the hint is the whole document to create.
-    const text = textOf(agent.injected[0])
-    expect(text).toContain('has no `.lsp.json`')
-    expect(text).toContain('Create `node=alpha workspace=proj path=.lsp.json`')
-    expect(text).toContain('"rust-analyzer"')
-    // The visible path is not even asked about.
+    // does not exist, so the advisory is the whole document to create.
+    expect(opened.advisories[0]?.fields.mode).toBe('create-file')
+    expect(opened.advisories[0]?.fields.missing).toEqual(['rust-analyzer'])
     const touched = node.requests.map(pathOf).filter((path) => path.length > 0)
     expect(touched).not.toContain(VISIBLE_PATH)
   })
@@ -491,27 +505,19 @@ describe('LSP configuration hints', () => {
     const { host, agent, workspace, write } = await serve()
     let markers: string[] = []
     const node = serveNode(host, (request) => {
+      const path = pathOf(request)
       if (request.method === 'workspace.open') return ok(request, descriptor())
       if (request.method === 'workspace.status') return ok(request, descriptor())
       if (request.method === 'search.glob') return ok(request, glob(markers))
       if (request.method === 'fs.write') {
-        const path = pathOf(request)
-        return ok(request, {
-          path,
-          operation: 'created',
-          version: 'v1',
-          before: null,
-          after: 'package main\n',
-          workspace: 'proj',
-        })
+        return ok(request, wrote(path, 'created', 'v1', 'package main\n'))
       }
       return configReply(request, undefined)
     })
     await node.welcome
 
-    await workspace.execute(openArgs(), execFor(agent))
-    await sleep(150)
-    expect(agent.injected).toHaveLength(0)
+    const opened = await callResult(workspace, openArgs(), execFor(agent))
+    expect(opened.advisories).toEqual([])
 
     markers = ['go.mod']
     const writeArgs = {
@@ -520,13 +526,12 @@ describe('LSP configuration hints', () => {
       path: 'main.go',
       content: 'package main\n',
     }
-    await write.execute(writeArgs, execFor(agent))
-    await waitFor(() => agent.injected.length === 1)
-    expect(textOf(agent.injected[0])).toContain('"gopls"')
+    const written = await callResult(write, writeArgs, execFor(agent))
+    expect(written.advisories).toHaveLength(1)
+    expect(written.advisories[0]?.fields.example[0]?.servers).toEqual(['gopls'])
 
-    await write.execute(writeArgs, execFor(agent))
-    await sleep(150)
-    expect(agent.injected).toHaveLength(1)
+    const repeated = await callResult(write, writeArgs, execFor(agent))
+    expect(repeated.advisories).toEqual([])
   })
 
   it('reflects declarations that changed after open', async () => {
@@ -534,69 +539,53 @@ describe('LSP configuration hints', () => {
     let markers = ['Cargo.toml']
     let config: string | undefined
     const node = serveNode(host, (request) => {
+      const path = pathOf(request)
       if (request.method === 'workspace.open') return ok(request, descriptor())
       if (request.method === 'workspace.status') return ok(request, descriptor())
       if (request.method === 'search.glob') return ok(request, glob(markers))
       if (request.method === 'fs.write') {
-        const path = pathOf(request)
-        return ok(request, {
-          path,
-          operation: 'updated',
-          version: 'v2',
-          before: 'x',
-          after: 'package main\n',
-          workspace: 'proj',
-        })
+        return ok(request, wrote(path, 'updated', 'v2', 'package main\n'))
       }
       return configReply(request, config)
     })
     await node.welcome
 
-    // The Rust group is delivered at open; a later declaration change is about a
-    // group that was never delivered.
-    await workspace.execute(openArgs(), execFor(agent))
-    await waitFor(() => agent.injected.length === 1)
+    // The Rust group is advised at open; a later declaration change is about a
+    // group that was never given.
+    const opened = await callResult(workspace, openArgs(), execFor(agent))
+    expect(opened.advisories).toHaveLength(1)
 
     markers = ['Cargo.toml', 'go.mod']
     config = '{"servers":{"gopls":{"command":"gopls","fileTypes":[".go"]}}}'
-    await write.execute(
+    const written = await callResult(
+      write,
       { node: 'alpha', workspace: 'proj', path: 'main.go', content: 'package main\n' },
       execFor(agent),
     )
-    await sleep(150)
-    expect(agent.injected).toHaveLength(1)
+    expect(written.advisories).toEqual([])
   })
 
-  it('ignores a .git-only root at open but hints on a matching write once', async () => {
+  it('ignores a .git-only root at open but advises on a matching write once', async () => {
     const { host, agent, workspace, write } = await serve()
     const node = serveNode(host, (request) => {
+      const path = pathOf(request)
       if (request.method === 'workspace.open') return ok(request, descriptor())
       if (request.method === 'workspace.status') return ok(request, descriptor())
       if (request.method === 'search.glob') return ok(request, glob([]))
       if (request.method === 'fs.stat') {
-        const path = pathOf(request)
         return path === `${ROOT}/.git`
           ? ok(request, { path, kind: 'directory', size: 0, version: 'v1' })
           : missing(request)
       }
       if (request.method === 'fs.write') {
-        const path = pathOf(request)
-        return ok(request, {
-          path,
-          operation: 'created',
-          version: 'v1',
-          before: null,
-          after: 'name: value\n',
-          workspace: 'proj',
-        })
+        return ok(request, wrote(path, 'created', 'v1', 'name: value\n'))
       }
       return undefined
     })
     await node.welcome
 
-    await workspace.execute(openArgs(), execFor(agent))
-    await sleep(150)
-    expect(agent.injected).toHaveLength(0)
+    const opened = await callResult(workspace, openArgs(), execFor(agent))
+    expect(opened.advisories).toEqual([])
 
     const writeArgs = {
       node: 'alpha',
@@ -604,20 +593,20 @@ describe('LSP configuration hints', () => {
       path: 'notes.yaml',
       content: 'name: value\n',
     }
-    await write.execute(writeArgs, execFor(agent))
-    await waitFor(() => agent.injected.length === 1)
-    expect(textOf(agent.injected[0])).toContain('"yamlls"')
+    const written = await callResult(write, writeArgs, execFor(agent))
+    expect(written.advisories).toHaveLength(1)
+    expect(written.advisories[0]?.fields.missing).toEqual(['yamlls'])
 
-    await write.execute(writeArgs, execFor(agent))
-    await sleep(150)
-    expect(agent.injected).toHaveLength(1)
+    const repeated = await callResult(write, writeArgs, execFor(agent))
+    expect(repeated.advisories).toEqual([])
   })
 
-  it('drops a pending hint when its agent is disposed, even if its id is reused', async () => {
+  it('drops a pending advisory when its agent is disposed, even if its id is reused', async () => {
     const { host, agent, workspace } = await serve()
     const held = Promise.withResolvers<Request>()
     const node = serveNode(host, (request) => {
       if (request.method === 'workspace.open') return ok(request, descriptor())
+      if (request.method === 'workspace.status') return ok(request, descriptor())
       if (request.method === 'search.glob') {
         held.resolve(request)
         return undefined
@@ -626,20 +615,21 @@ describe('LSP configuration hints', () => {
     })
     await node.welcome
 
-    await workspace.execute(openArgs(), execFor(agent))
+    const pending = callResult(workspace, openArgs(), execFor(agent))
     const request = await held.promise
     host.disposeAgent(agent.id)
     const renewed = host.createAgent(agent.id)
     node.send({ type: 'response', id: request.id, ok: true, result: glob(['Cargo.toml']) })
-    await sleep(150)
-    expect(agent.injected).toHaveLength(0)
-    expect(renewed.injected).toHaveLength(0)
+
+    expect((await pending).advisories).toEqual([])
+    expect(renewed.injected).toEqual([])
   })
 
   it('stays silent when the configuration does not match the node shape', async () => {
     const { host, agent, workspace } = await serve()
     const node = serveNode(host, (request) => {
       if (request.method === 'workspace.open') return ok(request, descriptor())
+      if (request.method === 'workspace.status') return ok(request, descriptor())
       if (request.method === 'search.glob') return ok(request, glob(['Cargo.toml']))
       return configReply(
         request,
@@ -648,9 +638,8 @@ describe('LSP configuration hints', () => {
     })
     await node.welcome
 
-    await workspace.execute(openArgs(), execFor(agent))
-    await sleep(150)
-    expect(agent.injected).toHaveLength(0)
+    const opened = await callResult(workspace, openArgs(), execFor(agent))
+    expect(opened.advisories).toEqual([])
   })
 
   it('makes no detection request at all when configHints is false', async () => {
@@ -658,19 +647,18 @@ describe('LSP configuration hints', () => {
     hosts.push(host)
     const agent = host.createAgent('agent-1')
     const workspace = host.tool(agent.id, 'workspace')
-    if (workspace === undefined) throw new Error('the agent scope has no res tool')
+    if (workspace === undefined) throw new Error('the agent scope has no workspace tool')
     const node = serveNode(host, (request) =>
       request.method === 'workspace.open' ? ok(request, descriptor()) : undefined,
     )
     await node.welcome
 
-    await workspace.execute(openArgs(), execFor(agent))
-    await sleep(150)
+    const opened = await callResult(workspace, openArgs(), execFor(agent))
+    expect(opened.advisories).toEqual([])
     // `open` always pushes the workspace context, so its own reads are expected;
-    // what must not appear is a hint probe, which always starts with a status read.
+    // what must not appear is an advice probe, which starts with a status read.
     expect(node.requests.map((request) => request.method)).not.toContain('workspace.status')
     expect(node.requests.map((request) => request.method)).not.toContain('fs.stat')
-    expect(agent.injected).toHaveLength(0)
   })
 })
 

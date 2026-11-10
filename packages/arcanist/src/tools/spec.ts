@@ -1,6 +1,7 @@
 import type { Anchor } from '#arcanist/domain/scope'
 import type { AnchorStore } from '#arcanist/domain/anchor'
 import type { BindingPort, Metrics } from '#arcanist/ports/types'
+import type { AdviceSeam } from '#arcanist/runtime/advice'
 import type {
   FsSource,
   GlobalSource,
@@ -42,9 +43,17 @@ export interface Runtime {
   readonly metrics: Metrics
 }
 
-/** One call's resolved anchor plus the runtime ports. */
+/**
+ * One call's resolved anchor plus the runtime ports.
+ *
+ * `advice` is the call-scoped advice seam: the sources record what succeeded
+ * there, and the adapter reads it once the tool returned. It is present only
+ * when the deployment mounted a provider, so a deployment without one runs
+ * exactly the call it ran before the seam existed.
+ */
 export interface ToolContext extends CallContext, Runtime {
   readonly anchor: Anchor
+  readonly advice?: AdviceSeam
 }
 
 /** A tool the adapter can register; no dsh types appear here. */

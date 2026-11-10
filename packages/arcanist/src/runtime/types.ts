@@ -3,11 +3,13 @@
  *
  * Everything here is independent of dsh: an RPC transport, a registry
  * projection, the global layer, result snapshots, images, a clock, metrics, and
- * two optional observation seams the host may implement. The composition turns
- * one call into a complete `ToolContext`.
+ * two optional seams the host may implement — advice for what a successful call
+ * did, and the context one workspace open pushes. The composition turns one call
+ * into a complete `ToolContext`.
  */
 import type { AnchorStore } from '#arcanist/domain/anchor'
 import type { ObservationStore } from '#arcanist/ports/types'
+import type { AdviceProvider } from '#arcanist/runtime/advice'
 import type { CallContext, ToolContext } from '#arcanist/tools/spec'
 import type {
   Clock,
@@ -19,33 +21,6 @@ import type {
   RpcPort,
 } from '#arcanist/ports/types'
 import type { FanoutOptions } from '#arcanist/runtime/fanout'
-
-/** One workspace successfully opened by this call. */
-export interface WorkspaceOpened {
-  readonly agentId: string
-  /** Registry name the call addressed. */
-  readonly node: string
-  /** Workspace name the node answered with. */
-  readonly workspace: string
-  /** Canonical root the node answered with. */
-  readonly root: string
-}
-
-/** One write or edit the node associated with a workspace. */
-export interface MutationSucceeded {
-  readonly agentId: string
-  readonly node: string
-  readonly workspace: string
-  /** Path the node reported for the file it changed. */
-  readonly resultPath: string
-}
-
-/** Optional host reactions to successful workspace and file operations. */
-export interface OperationObserver {
-  workspaceOpened(event: WorkspaceOpened): void
-  workspaceClosed(node: string, workspace: string): void
-  mutationSucceeded(event: MutationSucceeded): void
-}
 
 /** Optional context push applied to one successful workspace open. */
 export interface PushPort {
@@ -73,8 +48,8 @@ export interface RuntimePorts {
   readonly clock: Clock
   /** Tool timing. */
   readonly metrics: Metrics
-  /** Optional host reactions to successful operations. */
-  readonly observer?: OperationObserver
+  /** Optional advice for the facts a successful call offers. */
+  readonly advice?: AdviceProvider
   /** Optional `workspace open` context push. */
   readonly push?: PushPort
 }

@@ -19,6 +19,7 @@ import { workspaceSource } from '#arcanist/sources/workspace'
 import type { FsSource, WorkspaceSource } from '#arcanist/sources/types'
 import { Bindings, NodeChains, WorkspaceCatalog } from '#arcanist/runtime/bindings'
 import { DEFAULT_FANOUT, lspPort, mcpPort } from '#arcanist/runtime/fanout'
+import type { AdviceOffer } from '#arcanist/runtime/advice'
 import { MirroringRpc } from '#arcanist/runtime/rpc'
 import type { Arcanist, ArcanistOptions, ContextFor, RuntimePorts } from '#arcanist/runtime/types'
 import type { RpcPort } from '#arcanist/ports/types'
@@ -39,59 +40,91 @@ function resultPathOf(value: Json): string | undefined {
 }
 
 /**
+ * The stable identity behind one registry alias.
+ *
+ * Advice is filed under the identity, not the alias: a node that came back after
+ * a reinstall kept its name and lost everything the previous machine was told.
+ * @param ports - the ports holding the registry projection.
+ * @param node - registry alias the call addressed.
+ * @returns the identity, or the empty string when the alias is not online.
+ */
+function nodeIdentity(ports: RuntimePorts, node: string): string {
+  return ports.registry.nodeId(node) ?? ''
+}
+
+/** Where a successful call records what an advice provider may act on. */
+type AdviceRecorder = (offer: AdviceOffer) => void
+
+/**
  * The filesystem source plus the mutation fact a successful write or edit owes.
  *
- * The observer is optional and synchronous by contract: a tool never waits for
- * a listener, and a listener cannot turn a successful mutation into a failure.
+ * The provider is not consulted here: the call only records that a file changed,
+ * on which node identity and in which workspace, and the adapter collects the
+ * advice at the result exit. A recorder that is absent — no provider mounted, or
+ * a call outside any Agent — leaves the source exactly as it was.
  */
 function fsPort(
   rpc: RpcPort,
   ports: RuntimePorts,
   observations: ObservationStore,
   call: CallContext,
+  record: AdviceRecorder | undefined,
 ): FsSource {
   const inner = fsSource(rpc, ports.image, observations, call)
-  const observer = call.agentId === ANONYMOUS_AGENT_ID ? undefined : ports.observer
-  if (observer === undefined) return inner
-  const agentId = call.agentId
-  const report = (node: string, workspace: string | undefined, value: Json): void => {
-    const resultPath = resultPathOf(value)
-    if (workspace === undefined || resultPath === undefined) return
-    observer.mutationSucceeded({ agentId, node, workspace, resultPath })
+  if (record === undefined) return inner
+  const advise = record
+  /**
+   * Report one mutation the node associated with a workspace.
+   *
+   * The workspace is the node's own answer when it named one, so a write by
+   * absolute path is advice about the same workspace a workspace-bound write
+   * would be; the scope is the fallback for a node that omits the field.
+   */
+  const report = (
+    tool: 'write' | 'edit',
+    node: string,
+    scoped: string | undefined,
+    value: Json,
+  ): void => {
+    const path = resultPathOf(value)
+    const named = recordOf(value)?.['workspace']
+    const workspace = typeof named === 'string' && named.length > 0 ? named : scoped
+    if (path === undefined || workspace === undefined) return
+    advise({ tool, node, nodeId: nodeIdentity(ports, node), workspace, path, trigger: 'mutation' })
   }
   return {
     ...inner,
     async write(scope, path, content) {
       const outcome = await inner.write(scope, path, content)
-      report(scope.node, scope.workspace, outcome.value)
+      report('write', scope.node, scope.workspace, outcome.value)
       return outcome
     },
     async edit(scope, path, op) {
       const outcome = await inner.edit(scope, path, op)
-      report(scope.node, scope.workspace, outcome.value)
+      report('edit', scope.node, scope.workspace, outcome.value)
       return outcome
     },
   }
 }
 
 /**
- * The workspace source plus the two facts and one projection a lifecycle owes.
+ * The workspace source plus the fact and one projection a lifecycle owes.
  *
- * An open reports the registered workspace to the observer and appends this
- * Agent's context push, in that order, from one answer. A close ends the open
- * generation. Neither reaction can fail the call.
+ * An open records the registered workspace for the advice provider and appends
+ * this Agent's context push, in that order, from one answer. Neither reaction can
+ * fail the call, and neither sees what the other produced.
  */
 function workspacePort(
   rpc: RpcPort,
   bindings: Bindings,
   ports: RuntimePorts,
   call: CallContext,
+  record: AdviceRecorder | undefined,
 ): WorkspaceSource {
   const inner = workspaceSource(rpc, bindings)
-  const observer = ports.observer
   const agentId = call.agentId === ANONYMOUS_AGENT_ID ? undefined : call.agentId
   const push = agentId === undefined ? undefined : ports.push
-  if (observer === undefined && push === undefined) return inner
+  if (record === undefined && push === undefined) return inner
   return {
     ...inner,
     async open(node, path, name) {
@@ -99,14 +132,13 @@ function workspacePort(
       const opened = recordOf(outcome.value)
       const workspace = typeof opened?.name === 'string' ? opened.name : undefined
       if (workspace === undefined) return outcome
-      if (agentId !== undefined && observer !== undefined) {
-        observer.workspaceOpened({
-          agentId,
-          node,
-          workspace,
-          root: typeof opened?.path === 'string' ? opened.path : '',
-        })
-      }
+      record?.({
+        tool: 'workspace',
+        node,
+        nodeId: nodeIdentity(ports, node),
+        workspace,
+        trigger: 'open',
+      })
       if (agentId === undefined || push === undefined) return outcome
       let block: string | undefined
       try {
@@ -120,11 +152,6 @@ function workspacePort(
         parts: [...(outcome.parts ?? []), { type: 'text' as const, text: block }],
       }
     },
-    async close(node, name) {
-      const outcome = await inner.close(node, name)
-      observer?.workspaceClosed(node, name)
-      return outcome
-    },
   }
 }
 
@@ -135,26 +162,42 @@ export function createArcanist(ports: RuntimePorts, options: ArcanistOptions = {
   const catalog = new WorkspaceCatalog()
   const chains = new NodeChains()
   const fanout = options.fanout ?? DEFAULT_FANOUT
-  const identity = (node: string): string => ports.registry.nodeId(node) ?? ''
+  const identity = (node: string): string => nodeIdentity(ports, node)
 
   const contextFor: ContextFor = (call) => {
     const rpc = new MirroringRpc(ports.rpc, catalog, call, identity, options.deadlines)
     const bindings = new Bindings(ports.registry, catalog, rpc, chains)
+    // An anonymous call has no conversation to advise, and a deployment that
+    // mounted no provider has nothing to advise: both record nothing, so the
+    // sources keep the exact shape they had before the seam existed.
+    const provider = call.agentId === ANONYMOUS_AGENT_ID ? undefined : ports.advice
+    const offers: AdviceOffer[] = []
+    const record =
+      provider === undefined
+        ? undefined
+        : (offer: AdviceOffer): void => {
+            offers.push(offer)
+          }
     const runtime = {
       anchors,
       bindings,
       node: nodeSource(ports.registry),
-      workspace: workspacePort(rpc, bindings, ports, call),
-      fs: fsPort(rpc, ports, observations, call),
+      workspace: workspacePort(rpc, bindings, ports, call, record),
+      fs: fsPort(rpc, ports, observations, call, record),
       mcp: mcpPort(rpc, bindings, fanout),
       lsp: lspPort(rpc, bindings, fanout),
       global: globalSource(ports.global),
-      results: resultSource(ports.results),
+      results: resultSource(rpc),
       shell: shellSource(rpc),
       job: jobSource(rpc),
       metrics: ports.metrics,
     }
-    return { ...call, ...runtime, anchor: anchors.get(call.agentId) }
+    return {
+      ...call,
+      ...runtime,
+      anchor: anchors.get(call.agentId),
+      ...(provider === undefined ? {} : { advice: { provider, offers } }),
+    }
   }
 
   return {

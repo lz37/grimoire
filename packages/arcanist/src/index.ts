@@ -1,5 +1,6 @@
 /** Arcanist core: field-based scopes, sources, tool specs, and projections. */
 export { CoreError } from '#arcanist/domain/errors'
+export { OutcomeError } from '#arcanist/domain/outcome-error'
 export type { CoreErrorCode, Json } from '#arcanist/domain/errors'
 export { resolveScope } from '#arcanist/domain/scope'
 export type {
@@ -35,7 +36,22 @@ export {
   resultPreview,
 } from '#arcanist/results/preview'
 export type { ContentPart, ToolOutcome } from '#arcanist/tools/outcome'
-export type { Advisory } from '#arcanist/tools/advisory'
+export { LspConfig } from '#arcanist/tools/advisory'
+export type {
+  Advisory,
+  LspConfigBlock,
+  LspConfigData,
+  LspConfigMode,
+} from '#arcanist/tools/advisory'
+export { ADVICE_DEADLINE_MS } from '#arcanist/runtime/advice'
+export type {
+  AdviceInput,
+  AdviceOffer,
+  AdviceProvider,
+  AdviceSeam,
+  AdviceTool,
+  AdviceTrigger,
+} from '#arcanist/runtime/advice'
 export type { Continuation, Produced } from '#arcanist/tools/produced'
 export { project } from '#arcanist/tools/project'
 export type { JsonSchema, JsonSchemaObject } from '#arcanist/tools/schema'
@@ -110,11 +126,8 @@ export type {
   Arcanist,
   ArcanistOptions,
   ContextFor,
-  MutationSucceeded,
-  OperationObserver,
   PushPort,
   RuntimePorts,
-  WorkspaceOpened,
 } from '#arcanist/runtime/types'
 export type {
   EditOp,
@@ -122,13 +135,13 @@ export type {
   GlobalSource,
   GrepOpts,
   JobKillInput,
-  JobOutputInput,
   JobSource,
   LspInput,
   LspOp,
   LspSource,
   McpSource,
   NodeSource,
+  ResultReadInput,
   ResultSource,
   ShellInput,
   ShellSource,

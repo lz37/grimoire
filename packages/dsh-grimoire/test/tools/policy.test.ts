@@ -26,7 +26,11 @@ function builtin(name: string): ToolDefinition {
 }
 
 const EXCLUDED = ['working_directory', 'str_replace_editor', 'bash', 'pwsh', 'read_image'] as const
-const REPLACED = ['job_output', 'job_list', 'job_kill'] as const
+// Names the remote surface registers over an inherited dsh tool.
+const REPLACED = ['read', 'write', 'edit', 'glob', 'grep', 'lsp'] as const
+// The host job tools are masked because the node owns jobs; the remote surface
+// registers one `job` tool instead of reusing their names.
+const REPLACED_WITHOUT_REGISTRATION = ['job_output', 'job_list', 'job_kill'] as const
 const DISABLED = ['workflow', 'skill'] as const
 
 describe('built-in tool policy', () => {
@@ -96,6 +100,9 @@ describe('mask lifetime', () => {
     const agent = host.createAgent('agent-1')
     const installed = host.registry.visible(agent.id)
     for (const name of REPLACED) expect(installed.has(name)).toBe(true)
+    for (const name of REPLACED_WITHOUT_REGISTRATION) {
+      expect(installed.has(name), `${name} should stay masked`).toBe(false)
+    }
     for (const name of [...EXCLUDED, ...DISABLED]) {
       expect(installed.has(name), `${name} should be masked`).toBe(false)
     }
@@ -118,6 +125,9 @@ describe('mask lifetime', () => {
     const afterUnload = host.registry.visible(agent.id)
     expect(host.registry.own(agent.id)).toHaveLength(0)
     for (const name of REPLACED) expect(afterUnload.has(name)).toBe(true)
+    for (const name of REPLACED_WITHOUT_REGISTRATION) {
+      expect(installed.has(name), `${name} should stay masked`).toBe(false)
+    }
     for (const name of [...EXCLUDED, ...DISABLED]) {
       expect(afterUnload.has(name), `${name} should stay masked`).toBe(false)
     }

@@ -9,10 +9,10 @@
 import type { Context } from '@deepseek-ai/cordis'
 import {
   imagePort,
+  type AdviceProvider,
   type GlobalStorePort,
   type NodeInfo,
   type NodeRegistryPort,
-  type OperationObserver,
   type PushPort,
   type ResultStorePort,
   type RpcPort,
@@ -32,8 +32,8 @@ import {
 export interface HostPortOptions {
   /** Ask the node to format `write`/`edit` inside the mutation. */
   readonly formatOnWrite: boolean
-  /** Language-server hints and other mutation facts. */
-  readonly observer?: OperationObserver
+  /** Advice for the facts a successful `workspace open`, `write` or `edit` offers. */
+  readonly advice?: AdviceProvider
   /** `workspace open` context push. */
   readonly push?: PushPort
 }
@@ -208,7 +208,7 @@ export function buildPorts(
       observe: (tool, milliseconds, agentId) =>
         ctx.logger('grimoire.metrics').debug(`${tool} ${milliseconds}ms ${agentId}`),
     },
-    ...(options.observer === undefined ? {} : { observer: options.observer }),
+    ...(options.advice === undefined ? {} : { advice: options.advice }),
     ...(options.push === undefined ? {} : { push: options.push }),
   }
 }
