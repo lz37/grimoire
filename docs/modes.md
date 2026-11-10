@@ -43,6 +43,22 @@ The mode entry is mounted only by the `grimoire` preset. It filters by
 preset generation is claimed without re-registering its existing `node` tool.
 Standard Agents receive no Grimoire notices and keep their local read/shell.
 
+## Failure modes
+
+| Situation                                 | Behavior                                                                            |
+| ----------------------------------------- | ----------------------------------------------------------------------------------- |
+| host plugin not mounted, mode row mounted | the mode entry fails to load, naming the missing `grimoireHost`                     |
+| mode cannot install its tools             | Agent creation fails; no session keeps a usable local `read`/`shell` instead        |
+| backfill install fails                    | logged; that Agent stays behind the mask, other Agents are unaffected               |
+| preset missing on resume                  | dsh refuses the session and names the preset id                                     |
+| host plugin reload                        | the route is removed and every socket closed; nodes reconnect into a fresh registry |
+| mode plugin reload                        | existing Agents keep their composition; new Agents use the new plugin instance      |
+| `/sigil` already registered               | startup fails; the path is never silently moved to another port                     |
+
+The bundled preset adds one more: a composition that declares the same preset id
+keeps whichever declaration registered first, so a profile with its own preset row
+must also set `preset.enabled: false`.
+
 ## Retired surface
 
 The virtual `res://` tool surface is gone. Files are addressed by the fields

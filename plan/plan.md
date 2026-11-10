@@ -503,11 +503,11 @@ result → { snapshots[] } | 文本窗口
 ## 14. 实现状态与门禁
 
 - Rust：protocol 114 项（lib 91 + export 3 + fixtures 19 + generated 1）+ weaved 532 项；`cargo fmt`、严格 clippy、`cargo test` 通过。
-- Node：arcanist 45 项 + sigil 142 项 + 插件 168 项；`pnpm check`、`pnpm test` 通过。
+- Node：arcanist 83 项 + sigil 122 项 + 插件 148 项；`pnpm check`、`pnpm test` 通过。
 - 已实现：字段化 §10 工具面、`anchor`（整组替换/子 Agent 继承/跨 Agent 设置）、`node`/`workspace` 列表与生命周期、`read`（文件/目录/图片）、`write`/`edit`/`delete`、`global*`、`result`、`mcp`（列表/调用/资源/生命周期/跨 workspace fan-out）、`lsp`（列表/诊断/定义/引用/hover）、`shell`/`job_*`、`glob`/`grep`、`grimoire-workflow` system section。
 - 已实现（Rust §17）：`fs.list`、`node.describe`、`machine`、LSP UTF-16 navigation、MCP resources/templates、`lsp_exited`/`mcp_catalog_changed`、协议 `"2"`。
 - 已移除：沙盒、保护面、审批、grants、`res://` 工具面与旧 `docs` 工具；`docs/` 保留给人。
-- 真实 dsh + weaved E2E：10 个场景通过（文件循环、anchor、目录/窗口、global、MCP、LSP、shell/job、错误码、协议版本、图片）。
+- 真实 dsh + weaved E2E：11 个场景通过（standard 基线、文件循环、anchor、目录/窗口、global、MCP、LSP、shell/job、错误码、协议版本、图片）。
 - 未实现：Windows Job Object、PTC、macOS/Android/iOS 特定工作；macOS Seatbelt 随沙盒删除。
 - 与计划的细微差异记录在 `plan/pending.md`（未提交），供人工复核。
 
@@ -1136,12 +1136,14 @@ mcp.resource            { workspace, server, uri }
 
 ## 19. Mode 迁移落地状态（2026-11-09）
 
-`plan/mode.md` 是本次迁移的执行契约；实际落地后，主计划中的 TypeScript 结构由以下事实取代：
+本次迁移把 Grimoire 从“覆盖 dsh 默认工具面”改成 dsh 原生 agent preset。执行契约里的里程碑、样例代码和 DoD 已随实现收束到本节与 `docs/modes.md`；主计划中旧的 TypeScript 结构由以下事实取代：
 
 - `packages/sigil` 新增 `SigilHub`，独占 WebSocketServer、accepted set、`node_id -> link`、握手、路由、通知、替换和关闭；dsh 只注册 `/sigil` upgrade。
 - `packages/arcanist` 新增 `runtime/`：`createArcanist`、`Bindings`/`WorkspaceCatalog`/`NodeChains`、deadline 表、MCP/LSP fan-out、镜像 RPC、image/result/push 纯逻辑。
 - `packages/dsh-grimoire` 只保留 host/mode 适配：`host/plugin.ts` 拥有 hub、storage、结果、Agent 生命周期和 `grimoireHost`；`mode/plugin.ts` 只对 `agentPreset === grimoire` 安装远程工具、mask 和 `grimoire-workflow`。
 - `standard` preset 没有 mode 行，保持 dsh 默认本地工具；`grimoire` preset 由 host 插件通过 `agentPresets` 内置声明（`src/host/preset.ts`，`ctx.inject` 等服务出现再注册），`e2e/mode/preset-grimoire.yml` 只剩 host 行与 `default` 覆盖。
 - 旧的 `adapter/runtime.ts`、dsh 侧 image/result/push 实现、`res://` path/selector 模块已删除。生成协议里可选的 `selector_fallback` 仅为旧节点兼容字段：arcanist 当前无生产/消费方，weaved 仍消费旧节点发来的拆分 selector。
-- 静态 E2E 使用 `e2e/mode/run.mjs`；headless 是单模式 profile（`preset: "*"`）。
+- 静态 E2E 使用 `e2e/mode/run.mjs`；headless 是单模式 profile（`preset: "*"`）。它实际运行 `s0-standard` 加十个字段场景；`s-mode-*` 是 Web preset 矩阵的目标定义，不是 headless 场景，preset 隔离由真实 Web session 覆盖。
+- 每个切片的门禁顺序是：reviewer 审核 → 静态 E2E → 提交，结论写进 commit body 的 `Gate:` 行；依赖边界由 `oxlint.config.ts` 的 `no-restricted-imports` 保证，不靠 review 记忆。
+- 运行时的失败模式（host 未加载、工具安装失败、preset 缺失、插件 reload、`/sigil` 被占用）见 `docs/modes.md`。
 - 2026-11-09 M6 真实模型验收：commit `9f04cd6`，dsh `0.2.1-rc.2`，weaved `0.0.0`，Litellm `deepseek-v4.1-flash`；E1/E2/E6/E7 为 headless 真实模型，E3/E4/E5 为真实 Web 进程/session 检查，E8 清理通过。证据与范围说明见 `docs/mode-acceptance.md`。
