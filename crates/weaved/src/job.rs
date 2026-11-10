@@ -128,6 +128,9 @@ struct State {
     /// The stream reported the stop threshold, so the end reason is `ceiling` even
     /// though the process was killed.
     refused: bool,
+    /// A pipe could not be read: the result is missing output, whatever the exit
+    /// status says.
+    incomplete: bool,
     /// The process group, until it is disarmed or killed. It lives under the same
     /// lock as the status, so a kill and the attach of a group it raced cannot
     /// both miss each other.
@@ -367,6 +370,7 @@ impl Job {
                 kill_requested: false,
                 kill_reason: None,
                 refused: false,
+                incomplete: false,
                 tree: Tree::default(),
             }),
             settled: watch::channel(false).0,
@@ -408,6 +412,21 @@ impl Job {
     /// Whether the stream reported the stop threshold.
     pub(crate) fn refused(&self) -> bool {
         lock(&self.state).refused
+    }
+
+    /// Record that one of the job's pipes could not be read.
+    pub(crate) fn note_incomplete(&self) {
+        lock(&self.state).incomplete = true;
+    }
+
+    /// Whether the job's output is missing something it should have had.
+    pub(crate) fn incomplete(&self) -> bool {
+        lock(&self.state).incomplete
+    }
+
+    /// Whether the job's result is closed: its `end` record reached the file.
+    pub(crate) fn closed(&self) -> bool {
+        self.stream.closed()
     }
 
     /// Close the job's result and report what it holds.

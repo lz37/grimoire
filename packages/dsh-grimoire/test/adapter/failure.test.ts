@@ -164,7 +164,14 @@ describe('a core failure crossing into dsh', () => {
   })
 
   it('adds no read line for a failure that stored nothing', async () => {
-    for (const data of [undefined, { reason: 'spawn_failed' }, { id: '' }]) {
+    // `data` is a JSON value on the wire; the union stays explicit so the
+    // negative cases are the shapes the node actually sends.
+    const cases: Array<Record<string, string> | undefined> = [
+      undefined,
+      { reason: 'spawn_failed' },
+      { id: '' },
+    ]
+    for (const data of cases) {
       const failure = asFailure(
         await failureOf(new OutcomeError('upstream_error', 'x', data, []), { anchor: 'dev' }),
       )

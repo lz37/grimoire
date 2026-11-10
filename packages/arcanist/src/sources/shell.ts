@@ -1,4 +1,4 @@
-import { CoreError, type Json } from '#arcanist/domain/errors'
+import { CoreError } from '#arcanist/domain/errors'
 import type { RpcPort } from '#arcanist/ports/types'
 import { textProduced } from '#arcanist/render/text'
 import type { ShellInput, ShellSource } from '#arcanist/sources/types'

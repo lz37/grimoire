@@ -112,7 +112,18 @@ pub fn page(
     };
     let selector = Selector::parse(selector.iter().map(String::as_str))
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
-    let checkpoints = scan(store, path)?;
+    // A compaction can rename the file between the scan and the seek, which would
+    // make every checkpoint an offset into bytes that are no longer there. The
+    // generation is re-checked after the file is open; a mismatch rescans once.
+    let mut attempt = 0;
+    let (checkpoints, mut reader) = loop {
+        let checkpoints = scan(store, path)?;
+        let reader = open_at(path, &checkpoints, 0)?;
+        if store.generation(path) == checkpoints.generation || attempt > 0 {
+            break (checkpoints, reader);
+        }
+        attempt += 1;
+    };
     let total = checkpoints.total_lines;
     let first = checkpoints.first_line;
     let mut ranges = selector.normalize(total);
@@ -138,7 +149,8 @@ pub fn page(
         return Ok(page);
     }
 
-    let mut reader = open_at(path, &checkpoints, ranges[0].start)?;
+    // Seek to the checkpoint at or before the first requested line.
+    seek_to(&mut reader, &checkpoints, ranges[0].start)?;
     let mut view = View {
         page: &mut page,
         budget,
@@ -190,9 +202,12 @@ pub fn page(
             segments.push((f, d));
         }
     }
+    // The last group is closed here, at EOF: the loop only closes a group when the
+    // next one starts. It still has to be inside the selection, exactly like every
+    // group closed inside the loop.
     if !view.stopped
         && let (Some(previous), Some(span)) = (current, ranges.get(index))
-        && previous >= span.start
+        && span.holds(previous)
     {
         let start = span.start;
         let _ = view.group(previous, &segments, start);
@@ -202,11 +217,68 @@ pub fn page(
     drop(view);
     let truncated = page.truncated;
     page.next_selector = if truncated {
-        selector.next_selector(total, &served)
+        next_selector(&selector, total, first, &served)
     } else {
         None
     };
     Ok(page)
+}
+
+/// What to read next, with everything before the first retained line removed.
+///
+/// The selector grammar knows about the file's line count, not about a head that a
+/// compaction dropped: a token that still names lines 1..`first-1` would send the
+/// next read to lines that no longer exist.
+fn next_selector(
+    selector: &Selector,
+    total: u64,
+    first: u64,
+    served: &[Span],
+) -> Option<Vec<String>> {
+    let mut remaining: Vec<Span> = selector
+        .normalize(total)
+        .into_iter()
+        .filter_map(|span| {
+            let start = span.start.max(first);
+            (start <= span.end).then_some(Span {
+                start,
+                end: span.end,
+            })
+        })
+        .collect();
+    for served in served {
+        let mut kept = Vec::with_capacity(remaining.len());
+        for span in remaining {
+            if served.end < span.start || served.start > span.end {
+                kept.push(span);
+                continue;
+            }
+            if span.start < served.start {
+                kept.push(Span {
+                    start: span.start,
+                    end: served.start - 1,
+                });
+            }
+            if served.end < span.end {
+                kept.push(Span {
+                    start: served.end + 1,
+                    end: span.end,
+                });
+            }
+        }
+        remaining = kept;
+    }
+    if remaining.is_empty() {
+        return None;
+    }
+    let mut tokens: Vec<String> = remaining
+        .iter()
+        .map(|span| format!("{}-{}", span.start, span.end))
+        .collect();
+    if selector.raw() {
+        tokens.push("raw".to_string());
+    }
+    Some(tokens)
 }
 
 /// The rendering state of one page.
@@ -297,20 +369,33 @@ fn render(line: u64, segments: &[(bool, String)], raw: bool) -> String {
     text
 }
 
-/// Open the file at the last checkpoint at or before `line`.
+/// Open one file for reading.
 fn open_at(path: &Path, checkpoints: &Checkpoints, line: u64) -> io::Result<BufReader<File>> {
     let mut file = File::open(path)?;
-    let offset = checkpoints
+    let offset = checkpoint_offset(checkpoints, line);
+    if offset > 0 {
+        file.seek(SeekFrom::Start(offset))?;
+    }
+    Ok(BufReader::new(file))
+}
+
+/// Move an open reader to the checkpoint at or before `line`.
+fn seek_to(reader: &mut BufReader<File>, checkpoints: &Checkpoints, line: u64) -> io::Result<()> {
+    let offset = checkpoint_offset(checkpoints, line);
+    if offset > 0 {
+        reader.seek(SeekFrom::Start(offset))?;
+    }
+    Ok(())
+}
+
+fn checkpoint_offset(checkpoints: &Checkpoints, line: u64) -> u64 {
+    checkpoints
         .points
         .iter()
         .rev()
         .find(|(_, at)| *at <= line)
         .map(|(offset, _)| *offset)
-        .unwrap_or(0);
-    if offset > 0 {
-        file.seek(SeekFrom::Start(offset))?;
-    }
-    Ok(BufReader::new(file))
+        .unwrap_or(0)
 }
 
 /// Scan one file once, or reuse the checkpoints of an unchanged generation.

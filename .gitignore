@@ -10,3 +10,4 @@ node_modules
 target.md
 /e2e/mode/artifacts
 /e2e/mode/.work
+/e2e/artifacts

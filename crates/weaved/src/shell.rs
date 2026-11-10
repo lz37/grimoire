@@ -58,8 +58,34 @@ use crate::fs;
 use crate::job::{Job, JobManager};
 use crate::notices::Notices;
 use crate::stream::store::{Channel, EndReason, StreamStore};
-use crate::stream::writer::{Stream, Tail, Verdict};
+use crate::stream::writer::{Stream, Tail, Verdict, valid_budget};
 use crate::workspace::{Environment, Registry};
+
+/// The inline budget a request asked for, or the refusal it earns.
+///
+/// The node owns the retention rules, so the caller's `max_bytes` has to sit inside
+/// them: a budget the node cannot store is a broken request, not something to
+/// clamp silently.
+fn result_budget(requested: Option<u64>, streams: &StreamStore) -> Result<u64, ProtocolError> {
+    match requested {
+        None => Ok(DEFAULT_RESULT_BYTES),
+        Some(value) if valid_budget(value, streams.limits()) => Ok(value),
+        Some(value) => Err(ProtocolError::new(
+            ErrorCode::BadFrame,
+            format!(
+                "max_bytes {value} is outside the retention rules ({}..{})",
+                4 * crate::stream::fold::FOLD_WIDTH,
+                streams.limits().retain
+            ),
+        )
+        .with_data(json!({
+            "reason": "invalid_params",
+            "field": "max_bytes",
+            "max_bytes": streams.limits().retain,
+            "min_bytes": 4 * crate::stream::fold::FOLD_WIDTH,
+        }))),
+    }
+}
 
 /// Bytes requested per pipe read.
 ///
@@ -273,7 +299,10 @@ async fn background(
     // to refuse must be refused while it still has no side effect, so the answer
     // `overloaded` can never leave a process, a pump, an orphaned group or a
     // result file behind.
-    let max_bytes = params.max_bytes.unwrap_or(DEFAULT_RESULT_BYTES);
+    let max_bytes = match result_budget(params.max_bytes, streams) {
+        Ok(value) => value,
+        Err(error) => return Terminal::Err(error),
+    };
     let reservation = match jobs.reserve(
         shell,
         params.command,
@@ -515,7 +544,7 @@ async fn supervise(mut child: ChildGuard, job: Arc<Job>, mut pumps: Pumps, notic
     }
     // Every chunk must be in the record before the job is reported terminal.
     // The group is forgotten by `settle`, never here.
-    pumps.drain().await;
+    let complete = pumps.drain().await && !job.incomplete();
     let exit_code = status.as_ref().ok().and_then(|status| status.code());
     job.record_exit_code(exit_code);
     match status {
@@ -538,18 +567,25 @@ async fn supervise(mut child: ChildGuard, job: Arc<Job>, mut pumps: Pumps, notic
         // left are real, the result is not complete.
         JobStatus::Killed => EndReason::Disconnect,
         _ if job.refused() => EndReason::Ceiling,
+        // A pipe that could not be read, or that was still open when the drain gave
+        // up, is not a source that ended: the result has to say so.
+        _ if !complete => EndReason::Disconnect,
         _ => EndReason::SourceEnd,
     };
     let facts = job.close_stream(reason);
     let record = job.snapshot();
-    notices.post_job_finished(
-        job.agent_label(),
-        &record.id,
-        record.status,
-        exit_code,
-        facts.bytes_kept,
-        facts.total_lines,
-    );
+    // A result whose close failed is still open; announcing it would claim a
+    // completeness the file does not have.
+    if job.closed() {
+        notices.post_job_finished(
+            job.agent_label(),
+            &record.id,
+            record.status,
+            exit_code,
+            facts.bytes_kept,
+            facts.total_lines,
+        );
+    }
     child.finish(natural_exit, job.status() == JobStatus::Killed);
 }
 
@@ -571,7 +607,13 @@ where
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(error) => {
+                // A pipe this reader could not read is lost output, not a source
+                // that ended: the supervisor has to see it.
+                eprintln!("weaved: cannot read a job pipe: {error}");
+                job.note_incomplete();
+                break;
+            }
         }
     }
 }
@@ -623,21 +665,33 @@ async fn start(
 
     // A foreground result starts in memory: it only becomes a file if it crosses
     // its inline budget, and then it is the same file `result.read` pages.
-    let max_bytes = params.max_bytes.unwrap_or(DEFAULT_RESULT_BYTES);
+    let max_bytes = match result_budget(params.max_bytes, streams) {
+        Ok(value) => value,
+        Err(error) => return Terminal::Err(error),
+    };
     let stream = Stream::foreground(Arc::clone(streams), request.agent.clone(), max_bytes);
     let stdout = child.stdout().take().expect("stdout is piped");
     let stderr = child.stderr().take().expect("stderr is piped");
     // The ceiling is reported by the stream and acted on here: only the owner of
     // the process can end it.
     let (ceiling, mut reached) = watch::channel(false);
+    let lost_pipe = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader_flag = Arc::clone(&lost_pipe);
     let mut pumps = Pumps {
         stdout: tokio::spawn(pump(
             stdout,
             Arc::clone(&stream),
             Channel::Stdout,
             ceiling.clone(),
+            Arc::clone(&lost_pipe),
         )),
-        stderr: tokio::spawn(pump(stderr, Arc::clone(&stream), Channel::Stderr, ceiling)),
+        stderr: tokio::spawn(pump(
+            stderr,
+            Arc::clone(&stream),
+            Channel::Stderr,
+            ceiling,
+            lost_pipe,
+        )),
     };
 
     let budget = Duration::from_millis(params.timeout_ms.max(1));
@@ -660,10 +714,13 @@ async fn start(
     child.disarm();
     // Every byte must be folded before the terminal frame, so the readers are
     // drained here rather than left to race the response.
-    pumps.drain().await;
+    let drained = pumps.drain().await;
+    let clean = drained && !reader_flag.load(std::sync::atomic::Ordering::Relaxed);
 
     let reason = match &end {
-        End::Exit(Ok(_)) => EndReason::SourceEnd,
+        // A command that exited on its own still produced an incomplete result when
+        // a pipe could not be read or was still open after the drain grace.
+        End::Exit(Ok(_)) if clean => EndReason::SourceEnd,
         End::Ceiling => EndReason::Ceiling,
         _ => EndReason::Disconnect,
     };
@@ -775,7 +832,10 @@ struct Pumps {
 
 impl Pumps {
     /// Wait for both pipes to reach EOF, but never longer than [`DRAIN_GRACE`].
-    async fn drain(&mut self) {
+    ///
+    /// Answers whether the drain was complete: a pipe still open when the grace
+    /// ran out is a result with output this node never saw.
+    async fn drain(&mut self) -> bool {
         let drained = tokio::time::timeout(DRAIN_GRACE, async {
             let _ = (&mut self.stdout).await;
             let _ = (&mut self.stderr).await;
@@ -786,7 +846,9 @@ impl Pumps {
             // was already folded instead of waiting for it to close.
             self.stdout.abort();
             self.stderr.abort();
+            return false;
         }
+        true
     }
 }
 
@@ -795,8 +857,13 @@ impl Pumps {
 /// The pipe is decoded by the folder, which keeps an incomplete character at a
 /// chunk boundary and counts bytes it cannot decode: this reader never builds a
 /// text copy of its own, so a command's output costs exactly one buffer.
-async fn pump<R>(mut reader: R, stream: Arc<Stream>, channel: Channel, ceiling: watch::Sender<bool>)
-where
+async fn pump<R>(
+    mut reader: R,
+    stream: Arc<Stream>,
+    channel: Channel,
+    ceiling: watch::Sender<bool>,
+    lost_pipe: Arc<std::sync::atomic::AtomicBool>,
+) where
     R: AsyncRead + Unpin,
 {
     let mut buffer = vec![0u8; READ_CHUNK];
@@ -811,7 +878,13 @@ where
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(error) => {
+                // Output this node could not read is lost: the terminal frame has to
+                // say the result is incomplete instead of claiming a clean end.
+                eprintln!("weaved: cannot read a pipe: {error}");
+                lost_pipe.store(true, std::sync::atomic::Ordering::Relaxed);
+                break;
+            }
         }
     }
 }

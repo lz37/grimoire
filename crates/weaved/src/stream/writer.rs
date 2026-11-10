@@ -6,54 +6,51 @@
 //! the rest of the node relies on:
 //!
 //! * **Memory first.** A result whose folded output stays within its inline
-//!   budget (`X`, the caller's `max_bytes`) never touches the disk and never gets
-//!   an id: the buffer *is* the result. The first byte past `X` creates the file,
-//!   writes the buffer to it, and from then on only a tail of at most `X` stays in
-//!   memory.
+//!   budget (`X`) never touches the disk and never gets an id: the buffer *is* the
+//!   result. The first folded byte past `X` creates the file, writes the buffer to
+//!   it, and from then on only a tail of at most `X` stays in memory.
 //! * **A background job always has a file.** Its result must be readable after the
 //!   answer, so [`Stream::attach`] starts it spilled even when it prints one byte.
-//! * **One group per real line, appended under one lock.** The segments of a real
-//!   line are rendered together and written together, so no other channel's record
-//!   can land between them. The line number is handed out at that moment, from the
-//!   order the groups are appended, so `l` is monotonic and gap-free on disk and a
-//!   reader can group by it.
-//! * **Bounded by construction.** Past `X`, memory is one tail of at most `X` per
-//!   channel plus each channel's unfinished group, which is written in pieces once
-//!   it passes [`GROUP_BYTES`]. Retention (`Y`) is a property of the file, not of
-//!   memory, and the file is rewritten only when it passes `Yp = 2Y`.
+//! * **One real line is one group.** A line's segments are collected until the line
+//!   ends and are written together under one `l`, so no other channel's record can
+//!   land between them and `total_lines` counts the line once. While one channel is
+//!   inside a line, another channel's finished lines wait in a queue instead of
+//!   taking a number in between — the file stays a monotonic sequence of complete
+//!   lines.
+//! * **Bounded by construction.** Past `X`, memory is the shared tail of at most `X`
+//!   plus whatever a single still-open line holds. That is the one case the inline
+//!   budget cannot bound: a line is folded into segments only as it completes, so a
+//!   producer that never prints a newline is bounded by the stop threshold (`D`),
+//!   which cancels it.
 //!
 //! The stop threshold (`D`) is reported to the caller of [`Stream::write`]; the
 //! owner of the process cancels it. A stream never kills anything, because the
 //! process is not its to own.
 //!
-//! Compaction drops whole real lines from the head and rewrites the file through a
-//! temporary name. A single real line larger than the whole retention budget
-//! cannot be dropped that way: its tail is kept and its first segment is marked
-//! `partial`, which is the one place where the node says "the beginning of this
-//! line is gone" instead of "these lines are gone".
+//! Compaction keeps the last `Y` **folded bytes** of the file and drops whole real
+//! lines from the head; the physical size only decides *when* that rewrite happens
+//! (`Yp`). A single real line larger than the whole retention budget cannot be
+//! dropped that way: its tail is kept and its first segment is marked `partial`.
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use sigil_protocol::{Facts, IncompleteReason};
+use sigil_protocol::{DEFAULT_RESULT_BYTES, Facts, IncompleteReason};
 
 use crate::stream::fold::{CONTINUATION, FOLD_WIDTH, Folder, Segment};
 use crate::stream::read;
 use crate::stream::store::{
-    Channel, EndReason, Handle, Record, StreamStore, parse_record, render_record,
+    Channel, EndReason, Handle, Limits, Record, StreamStore, parse_record, render_record,
 };
 
-/// Cap of one channel's unfinished group.
+/// Bytes one chunk may carry, mirrored from the readers.
 ///
-/// A real line is normally written when it ends. A line that reaches this many
-/// bytes is written in pieces instead, so a command that never prints a newline
-/// cannot grow the stream's memory with its line. The one thing given up is that
-/// another channel's record may then land between two pieces of that line; a read
-/// still shows the pieces as one line, because they carry the same `l`. A line
-/// that large is already the shape the retention rules mark `partial`/`truncated`.
+/// The memory bound is stated in terms of it: a chunk of bytes can fold into more
+/// segments, but never into more than this many bytes of text.
 pub const GROUP_BYTES: usize = 8 * 1024;
 
 /// What a write decided.
@@ -63,6 +60,29 @@ pub enum Verdict {
     Continue,
     /// The result crossed the stop threshold (`D`): cancel the command.
     Ceiling,
+}
+
+/// Whether a caller-supplied inline budget is usable.
+///
+/// The node owns the retention rules, so the budget has to sit inside them: wide
+/// enough for two folded segments (a smaller budget would cut inside the first
+/// line of almost every result) and narrower than the retention budget, so a result
+/// that crossed it can still be stored whole. A caller that asks for a gigabyte is
+/// not obeyed: it would cancel nothing and store nothing.
+pub fn valid_budget(requested: u64, limits: &Limits) -> bool {
+    let floor = (4 * FOLD_WIDTH) as u64;
+    requested > floor && requested < limits.retain
+}
+
+/// The budget this stream actually enforces.
+fn budget(requested: u64, limits: &Limits) -> usize {
+    if valid_budget(requested, limits) {
+        return usize::try_from(requested).unwrap_or(usize::MAX);
+    }
+    let fallback = DEFAULT_RESULT_BYTES
+        .min(limits.retain.saturating_sub(1))
+        .max((4 * FOLD_WIDTH) as u64 + 1);
+    usize::try_from(fallback).unwrap_or(usize::MAX)
 }
 
 /// One channel's rendered tail: the suffix of that channel's part of the virtual
@@ -82,6 +102,10 @@ impl Tail {
             Channel::Body => &mut self.body,
         }
     }
+
+    fn total(&self) -> usize {
+        self.stdout.len() + self.stderr.len() + self.body.len()
+    }
 }
 
 /// One result, as its producers write it and a reader sees it.
@@ -93,20 +117,26 @@ pub struct Stream {
 }
 
 struct Inner {
-    /// One folder per channel: each source folds its own bytes, and the order the
-    /// finished groups are appended in is the merged order of the real lines.
+    /// One folder per channel: each source folds its own bytes.
     folders: [Folder; 3],
-    /// Segment text of each channel's unfinished group, with its continuation flag.
+    /// Segments of each channel's still-open real line.
     groups: [Vec<(bool, String)>; 3],
+    /// The channel whose real line is open, if one is.
+    open: Option<usize>,
+    /// Finished lines of other channels, waiting for the open line to end so they
+    /// can take the numbers that follow it.
+    queue: VecDeque<(Channel, Vec<(bool, String)>)>,
     /// Everything written before the file existed, already rendered as JSONL.
     buffered: String,
     file: Option<File>,
     handle: Option<Handle>,
     tail: Tail,
-    /// Bytes in the file: what compaction is triggered on.
+    /// Bytes in the file: what triggers a rewrite.
     written: u64,
-    /// Folded bytes seen: what the inline budget and the ceiling use.
+    /// Folded bytes the producers wrote.
     seen: u64,
+    /// Folded bytes the file still holds, which is what `Y` bounds.
+    logical: u64,
     /// The next line number to hand out.
     next_line: u64,
     /// The highest `l` written.
@@ -132,20 +162,23 @@ impl std::fmt::Debug for Stream {
             .debug_struct("Stream")
             .field("id", &inner.handle.as_ref().map(|handle| &handle.id))
             .field("seen", &inner.seen)
+            .field("logical", &inner.logical)
             .field("written", &inner.written)
             .field("lines", &inner.last_line)
+            .field("closed", &inner.end.is_some())
             .finish_non_exhaustive()
     }
 }
 
 impl Stream {
-    /// A foreground result: buffered in memory until it crosses `max_bytes`.
+    /// A foreground result: buffered in memory until it crosses the budget.
     pub fn foreground(store: Arc<StreamStore>, agent: Option<String>, max_bytes: u64) -> Arc<Self> {
+        let max_bytes = budget(max_bytes, store.limits());
         Arc::new(Self {
             inner: Mutex::new(Inner::new()),
             store,
             agent,
-            max_bytes: budget(max_bytes),
+            max_bytes,
         })
     }
 
@@ -155,6 +188,7 @@ impl Stream {
         handle: Handle,
         max_bytes: u64,
     ) -> io::Result<Arc<Self>> {
+        let max_bytes = budget(max_bytes, store.limits());
         let written = std::fs::metadata(&handle.path).map_or(0, |meta| meta.len());
         let mut inner = Inner::new();
         inner.written = written;
@@ -164,7 +198,7 @@ impl Stream {
             inner: Mutex::new(inner),
             store,
             agent: handle.agent,
-            max_bytes: budget(max_bytes),
+            max_bytes,
         }))
     }
 
@@ -197,17 +231,17 @@ impl Stream {
 
     /// Append one chunk of bytes from one channel.
     ///
-    /// The bytes are folded here, so a caller hands over exactly what it read.
-    /// A write that crosses the stop threshold answers [`Verdict::Ceiling`] once
-    /// and absorbs nothing more.
+    /// The bytes are folded here, so a caller hands over exactly what it read. A
+    /// write past the stop threshold answers [`Verdict::Ceiling`] once, and nothing
+    /// is absorbed after that: the result is already incomplete, and the owner of
+    /// the process is cancelling it.
     pub fn write(&self, channel: Channel, bytes: &[u8]) -> Verdict {
         let mut inner = lock(&self.inner);
-        if inner.end.is_some() || inner.failed {
+        if inner.end.is_some() || inner.failed || inner.refused {
             return Verdict::Continue;
         }
         inner.feed(&self.store, &self.agent, self.max_bytes, channel, bytes);
-        let ceiling = self.store.limits().discard.max(self.max_bytes as u64);
-        if inner.seen > ceiling && !inner.refused {
+        if inner.seen > self.store.limits().discard {
             inner.refused = true;
             return Verdict::Ceiling;
         }
@@ -217,7 +251,10 @@ impl Stream {
     /// Close the stream: finish every folder, write the `end` record, and report
     /// what a caller needs to describe the result.
     ///
-    /// Idempotent: a second call reports the same facts and writes nothing.
+    /// Idempotent: a second call reports the same facts and writes nothing. The
+    /// `end` record is committed only after it reached the file, so a stream whose
+    /// close failed stays open — [`Stream::closed`] then answers `false` and the
+    /// job that owns it announces nothing.
     pub fn finish(&self, reason: EndReason) -> Facts {
         let mut inner = lock(&self.inner);
         if inner.end.is_none() {
@@ -225,28 +262,36 @@ impl Stream {
                 inner.feed(&self.store, &self.agent, self.max_bytes, channel, &[]);
                 inner.finish_channel(channel, self.max_bytes, &self.store, &self.agent);
             }
+            inner.close_stream();
             let reason = if inner.lost > 0 && reason == EndReason::SourceEnd {
                 EndReason::Decode
             } else {
                 reason
             };
-            inner.end = Some(reason);
             // The last group may have pushed the file past `Yp`: a closed result is
             // still compacted, so a reader never pays for a head nobody can use.
             if let Err(error) = inner.compact(&self.store) {
                 eprintln!("weaved: stream compaction failed: {error}");
             }
-            if let Err(error) = inner.close() {
-                inner.fail(&error);
+            match inner.close(reason) {
+                Ok(()) => inner.end = Some(reason),
+                Err(error) => inner.fail(&error),
             }
         }
         let reason = inner.end.unwrap_or(reason);
         inner.facts(reason)
     }
 
+    /// Whether the result is closed: an `end` record reached the file.
+    pub fn closed(&self) -> bool {
+        lock(&self.inner).end.is_some()
+    }
+
     /// The tail of every channel: the suffix of each channel's part of the file.
     pub fn tail(&self) -> Tail {
-        lock(&self.inner).tail.clone()
+        let mut inner = lock(&self.inner);
+        inner.trim_tails(self.max_bytes);
+        inner.tail.clone()
     }
 
     /// The size of the result as a listing reports it: bytes it holds and the
@@ -261,6 +306,22 @@ impl Stream {
         (bytes, inner.last_line)
     }
 
+    /// Folded bytes this result has accepted, for a test that watches the ceiling.
+    #[cfg(test)]
+    pub fn seen(&self) -> u64 {
+        lock(&self.inner).seen
+    }
+
+    /// Make the file unwritable without removing it, so a test can watch a close
+    /// fail: the result must stay open rather than announce a completeness it does
+    /// not have.
+    #[cfg(test)]
+    pub fn poison(&self) {
+        let mut inner = lock(&self.inner);
+        inner.file = None;
+        inner.failed = true;
+    }
+
     /// Bytes this result is holding in memory, for the high-water assertion.
     #[cfg(test)]
     pub fn memory_bytes(&self) -> usize {
@@ -270,11 +331,13 @@ impl Stream {
             .iter()
             .map(|segments| segments.iter().map(|(_, text)| text.len()).sum::<usize>())
             .sum();
-        inner.buffered.len()
-            + groups
-            + inner.tail.stdout.len()
-            + inner.tail.stderr.len()
-            + inner.tail.body.len()
+        let queued: usize = inner
+            .queue
+            .iter()
+            .flat_map(|(_, segments)| segments.iter())
+            .map(|(_, text)| text.len())
+            .sum();
+        inner.buffered.len() + groups + queued + inner.tail.total()
     }
 
     /// One page of this result, addressed by the selector a file read uses.
@@ -297,12 +360,15 @@ impl Inner {
                 Folder::new(FOLD_WIDTH),
             ],
             groups: Default::default(),
+            open: None,
+            queue: VecDeque::new(),
             buffered: String::new(),
             file: None,
             handle: None,
             tail: Tail::default(),
             written: 0,
             seen: 0,
+            logical: 0,
             next_line: 1,
             last_line: 0,
             first_line: 1,
@@ -338,28 +404,19 @@ impl Inner {
             );
         });
         self.folders[channel.index()] = folder;
-        // A chunk that ends on a line break ends a real line: its group is complete
-        // and is written now, so a running job's output is readable without waiting
-        // for the command to print another line.
-        if bytes.last() == Some(&b'\n') {
-            self.flush_group(channel);
-        }
-        // A chunk that ends on a line break ends a real line: its group is complete
-        // and is written now, so a running job's output is readable without waiting
-        // for the command to print another line.
-        if bytes.last() == Some(&b'\n') {
-            self.flush_group(channel);
-        }
         self.lost = self.folders.iter().map(|folder| folder.lost_bytes()).sum();
-        // A group that reached its cap is written now; the rest of the line grows
-        // in the next group, under the same line number.
-        if self.group_bytes(channel) > GROUP_BYTES {
-            self.flush_group(channel);
+        // A chunk that ends on a line break ends a real line: its group is complete
+        // and is written now, so a running job's output is readable without waiting
+        // for the command to print another line.
+        if bytes.last() == Some(&b'\n') {
+            self.close_group(channel);
         }
         // The inline budget is measured on folded bytes: a result that crossed it
-        // has to exist as a file from here on.
+        // has to exist as a file from here on. The buffer length is checked too,
+        // because a chunk of one-byte lines renders to several times its size in
+        // records and the budget must still bound what is held.
         if self.file.is_none()
-            && self.seen > max_bytes as u64
+            && (self.seen > max_bytes as u64 || self.buffered.len() > max_bytes)
             && let Err(error) = self.spill(store, agent)
         {
             self.fail(&error);
@@ -374,9 +431,9 @@ impl Inner {
 
     /// One segment, as the folder emitted it.
     ///
-    /// The inline budget is checked here, not once per chunk: a chunk of one-byte
-    /// lines renders to many times its size in records, so waiting for the end of
-    /// the chunk would let one `write` buffer far more than the budget.
+    /// A `Start` is where the previous real line of this channel ended, so that is
+    /// where the group takes its number. Every later segment of the same line is
+    /// collected into the same group, so the line's records stay together.
     fn segment(
         &mut self,
         channel: Channel,
@@ -388,9 +445,12 @@ impl Inner {
     ) {
         let index = channel.index();
         if !continuation {
-            // A start is where the previous real line of this channel ended: its
-            // group is complete and takes its number now.
-            self.flush_group(channel);
+            self.close_group(channel);
+        }
+        // The number of a line is decided only when it is written, so an open line
+        // can simply hold the slot: another channel's finished lines wait for it.
+        if self.open.is_none() {
+            self.open = Some(index);
         }
         self.groups[index].push((continuation, text.to_string()));
         self.seen += text.len() as u64;
@@ -405,40 +465,92 @@ impl Inner {
             tail.push('\n');
         }
         tail.push_str(text);
-        trim_from_the_front(tail, max_bytes);
+        // Trimming is a memmove of up to a whole budget, so it only runs when the
+        // tails have grown past it by a slack; `tail` and `facts` trim exactly.
+        if self.tail.total() > max_bytes + GROUP_BYTES {
+            self.trim_tails(max_bytes);
+        }
         if self.file.is_none()
-            && self.buffered.len() > max_bytes
+            && (self.seen > max_bytes as u64 || self.buffered.len() > max_bytes)
             && let Err(error) = self.spill(store, agent)
         {
             self.fail(&error);
         }
     }
 
-    fn group_bytes(&self, channel: Channel) -> usize {
-        self.groups[channel.index()]
-            .iter()
-            .map(|(_, text)| text.len())
-            .sum()
+    /// Keep the tails within one shared budget.
+    ///
+    /// The budget is one number for the whole result, not one per channel: a command
+    /// that prints a full budget on both pipes has still produced one result, and
+    /// the memory it costs has to be the same as for one channel. The longest tail
+    /// gives up one line at a time until the total fits.
+    fn trim_tails(&mut self, cap: usize) {
+        for channel in Channel::ALL {
+            trim_from_the_front(self.tail.slot(channel), cap);
+        }
+        let mut total = self.tail.total();
+        while total > cap {
+            let mut longest = Channel::Stdout;
+            let mut length = 0;
+            for channel in Channel::ALL {
+                let candidate = self.tail.slot(channel).len();
+                if candidate > length {
+                    length = candidate;
+                    longest = channel;
+                }
+            }
+            if length == 0 {
+                break;
+            }
+            let cut = trim_one_line(self.tail.slot(longest));
+            if cut == 0 {
+                break;
+            }
+            total = total.saturating_sub(cut);
+        }
     }
 
-    /// Render and append one channel's finished group.
-    ///
-    /// Every segment of the group takes the same line number, handed out here: the
-    /// order groups reach the file is the order their numbers increase in, so the
-    /// file stays monotonic even when one channel was still holding an unfinished
-    /// line while another finished.
-    fn flush_group(&mut self, channel: Channel) {
+    /// Close one channel's real line: write it now, or hold it until the open line
+    /// of another channel is done.
+    fn close_group(&mut self, channel: Channel) {
         let index = channel.index();
         if self.groups[index].is_empty() {
             return;
         }
         let segments = std::mem::take(&mut self.groups[index]);
+        if self.open == Some(index) {
+            self.open = None;
+            self.write_group(channel, segments);
+            self.drain_queue();
+        } else {
+            // Another channel is inside a line: this one takes the numbers after it.
+            self.queue.push_back((channel, segments));
+        }
+    }
+
+    /// Write every line that was waiting for the open one.
+    fn drain_queue(&mut self) {
+        while let Some((channel, segments)) = self.queue.pop_front() {
+            self.write_group(channel, segments);
+        }
+    }
+
+    /// Render and append one complete real line.
+    ///
+    /// Every segment takes the same line number, handed out here: the order groups
+    /// reach the file is the order their numbers increase in, so the file is a
+    /// monotonic sequence of whole lines.
+    fn write_group(&mut self, channel: Channel, segments: Vec<(bool, String)>) {
+        if segments.is_empty() {
+            return;
+        }
         let line = self.next_line;
         self.next_line += 1;
         self.last_line = line;
         let ts = now_s();
         let mut rendered = String::new();
         for (continuation, text) in segments {
+            self.logical += text.len() as u64;
             let record = Record::R {
                 l: line,
                 f: continuation,
@@ -489,7 +601,15 @@ impl Inner {
         });
         self.folders[channel.index()] = folder;
         self.lost = self.folders.iter().map(|folder| folder.lost_bytes()).sum();
-        self.flush_group(channel);
+    }
+
+    /// Close whatever line is still open, then everything that waited behind it.
+    fn close_stream(&mut self) {
+        for channel in Channel::ALL {
+            self.close_group(channel);
+        }
+        self.open = None;
+        self.drain_queue();
     }
 
     /// Create the file and move the buffered records into it.
@@ -501,7 +621,6 @@ impl Inner {
             Some(handle) => handle,
             None => {
                 let handle = store.create(agent.as_deref())?;
-                store.bump_generation(&handle.path);
                 self.handle = Some(handle.clone());
                 handle
             }
@@ -516,17 +635,20 @@ impl Inner {
         Ok(())
     }
 
-    /// Close the file with an `end` record.
-    fn close(&mut self) -> io::Result<()> {
-        // A foreground result that never crossed its inline budget has no file:
-        // its buffer is the whole result, and there is nothing to close.
+    /// Append the `end` record.
+    ///
+    /// The caller commits the reason only when this succeeds: a result whose close
+    /// failed is open, not complete.
+    fn close(&mut self, reason: EndReason) -> io::Result<()> {
+        if self.failed {
+            return Err(io::Error::other("the result is no longer writable"));
+        }
+        // A foreground result that never crossed its inline budget has no file: its
+        // buffer is the whole result, and there is nothing to close.
         let Some(file) = self.file.as_mut() else {
             return Ok(());
         };
-        let record = Record::End {
-            t: now_s(),
-            reason: self.end.unwrap_or(EndReason::SourceEnd),
-        };
+        let record = Record::End { t: now_s(), reason };
         let text = render_record(&record)?;
         file.write_all(text.as_bytes())?;
         self.written += text.len() as u64;
@@ -575,7 +697,7 @@ impl Inner {
         }
     }
 
-    /// Rewrite the file when it outgrew `Yp`, keeping its tail within `Y`.
+    /// Rewrite the file when it outgrew `Yp`, keeping its last `Y` folded bytes.
     ///
     /// Two streaming passes: the first finds where the retained part begins, the
     /// second copies from there. Nothing larger than one line is ever held in
@@ -588,8 +710,8 @@ impl Inner {
         let Some(handle) = self.handle.clone() else {
             return Ok(());
         };
-        let threshold = self.written.saturating_sub(limits.retain);
-        let start = retained_start(&handle.path, threshold)?;
+        let drop = self.logical.saturating_sub(limits.retain);
+        let start = retained_start(&handle.path, drop)?;
         let temporary = temporary_path(&handle.path);
         let kept = {
             let source = File::open(&handle.path)?;
@@ -599,39 +721,19 @@ impl Inner {
             let mut meta = String::new();
             reader.read_line(&mut meta)?;
             writer.write_all(meta.as_bytes())?;
+            let meta_len = meta.len() as u64;
             let kept = match start {
                 Start::Group { offset, line } => {
-                    copy_from(&mut reader, &mut writer, offset, false)?;
-                    Some((line, false))
+                    let (retained, _) =
+                        copy_from(&mut reader, &mut writer, offset, meta_len, false)?;
+                    Some((line, false, retained))
                 }
-                Start::Segments { line } => {
-                    copy_from(&mut reader, &mut writer, threshold, true)?;
-                    Some((line, true))
+                Start::Segments { offset, line } => {
+                    let (retained, _) =
+                        copy_from(&mut reader, &mut writer, offset, meta_len, true)?;
+                    Some((line, true, retained))
                 }
-                // Nothing is worth keeping whole: the last segment survives as a
-                // partial line rather than an empty file.
-                Start::Nothing => match last_segment(&handle.path)? {
-                    Some(last) => {
-                        if let Some(Record::R { l, c, p, ts, d, .. }) =
-                            parse_record(last.trim_end_matches(['\n', '\r']))
-                        {
-                            let first = Record::R {
-                                l,
-                                f: false,
-                                c,
-                                p,
-                                ts,
-                                d,
-                                partial: true,
-                            };
-                            writer.write_all(render_record(&first)?.as_bytes())?;
-                            Some((l, true))
-                        } else {
-                            None
-                        }
-                    }
-                    None => None,
-                },
+                Start::Nothing => None,
             };
             if kept.is_some() && self.end.is_some() {
                 let record = Record::End {
@@ -643,14 +745,17 @@ impl Inner {
             writer.flush()?;
             kept
         };
-        let Some((line, partial)) = kept else {
+        let Some((line, partial, retained)) = kept else {
             let _ = std::fs::remove_file(&temporary);
             return Ok(());
         };
         std::fs::rename(&temporary, &handle.path)?;
         self.written = std::fs::metadata(&handle.path).map_or(0, |meta| meta.len());
-        self.head_dropped = true;
+        self.logical = retained;
         self.first_line = line;
+        // Only whole lines make a head loss: a single line that was cut is reported
+        // as `partial_first_line`, not as a dropped head.
+        self.head_dropped = line > 1;
         self.partial_first_line = partial;
         // The bytes moved, so every checkpoint of this file is stale from here on.
         store.bump_generation(&handle.path);
@@ -664,111 +769,144 @@ impl Inner {
 enum Start {
     /// A whole real line begins at `offset`.
     Group { offset: u64, line: u64 },
-    /// Only the segments of the last real line fit, so the first one kept is
-    /// marked `partial`.
-    Segments { line: u64 },
-    /// Nothing is worth keeping whole: the caller keeps the last segment instead.
+    /// Only the tail of one real line fits, so the first segment kept is marked
+    /// `partial`.
+    Segments { offset: u64, line: u64 },
+    /// The file holds no whole line at all.
     Nothing,
 }
 
-/// Find the first real-line boundary at or after `threshold`.
-fn retained_start(path: &Path, threshold: u64) -> io::Result<Start> {
+/// Find where the last `retain` folded bytes begin.
+///
+/// `drop` is how many folded bytes have to go. The walk counts whole lines first;
+/// only when one line alone holds more than `drop` does it fall back to segment
+/// offsets inside that line.
+fn retained_start(path: &Path, drop: u64) -> io::Result<Start> {
     let file = File::open(path)?;
     let mut reader = BufReader::new(file);
     let mut offset = 0u64;
     let mut line = String::new();
     let mut current: Option<u64> = None;
-    let mut last: Option<u64> = None;
+    let mut dropped = 0u64;
+    let mut last: Option<(u64, u64, u64)> = None;
     loop {
         line.clear();
         let read = reader.read_line(&mut line)?;
         if read == 0 {
             break;
         }
-        if let Some(Record::R { l, .. }) = parse_record(line.trim_end_matches(['\n', '\r']))
-            && current != Some(l)
-        {
-            if offset >= threshold {
-                return Ok(Start::Group { offset, line: l });
+        if let Some(Record::R { l, d, .. }) = parse_record(line.trim_end_matches(['\n', '\r'])) {
+            if current != Some(l) {
+                if let Some((_, _, size)) = last.take() {
+                    dropped += size;
+                    if dropped >= drop {
+                        return Ok(Start::Group { offset, line: l });
+                    }
+                }
+                last = Some((offset, l, d.len() as u64));
+                current = Some(l);
+            } else if let Some(group) = last.as_mut() {
+                group.2 += d.len() as u64;
             }
-            current = Some(l);
-            last = Some(l);
         }
         offset += read as u64;
     }
-    Ok(match last {
-        // Every boundary is before the threshold: the file is one long real line
-        // (or many tiny ones) whose tail is all that can be kept.
-        Some(line) => Start::Segments { line },
-        None => Start::Nothing,
+    let Some((start, group_line, _)) = last else {
+        return Ok(Start::Nothing);
+    };
+    // One line holds everything that is left: keep its tail, segment by segment.
+    let remaining = drop.saturating_sub(dropped);
+    Ok(Start::Segments {
+        offset: segment_at(path, start, remaining)?,
+        line: group_line,
     })
 }
 
-/// Copy one file from `offset`, rewriting the first kept segment when `partial`
-/// says the kept part starts inside a real line.
+/// The offset of the first segment in the group at `start` whose tail is within
+/// `keep` bytes.
+fn segment_at(path: &Path, start: u64, keep: u64) -> io::Result<u64> {
+    let file = File::open(path)?;
+    let mut reader = BufReader::new(file);
+    let mut offset = 0u64;
+    let mut line = String::new();
+    let mut accumulated = 0u64;
+    loop {
+        line.clear();
+        let read = reader.read_line(&mut line)?;
+        if read == 0 {
+            return Ok(start);
+        }
+        if offset < start {
+            offset += read as u64;
+            continue;
+        }
+        if let Some(Record::R { d, .. }) = parse_record(line.trim_end_matches(['\n', '\r'])) {
+            // Stop at the first segment whose suffix fits: the one before it would
+            // still hold more than the budget.
+            if accumulated >= keep {
+                return Ok(offset);
+            }
+            accumulated += d.len() as u64;
+        }
+        offset += read as u64;
+    }
+}
+
+/// Copy one file from `offset`, keeping the record that straddles it.
+///
+/// `consumed` starts after the `meta` line, because `offset` is an absolute file
+/// position: starting at zero would silently shift every comparison by the meta
+/// record's length. A record that starts before `offset` and ends after it is kept
+/// (not skipped) and rewritten as the first segment of a partial line.
 fn copy_from<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,
     offset: u64,
-    partial: bool,
-) -> io::Result<()> {
-    let mut consumed = 0u64;
+    meta_len: u64,
+    force_partial: bool,
+) -> io::Result<(u64, bool)> {
+    let mut consumed = meta_len;
+    let mut retained = 0u64;
+    let mut first = true;
     let mut line = String::new();
-    let mut marked = false;
     loop {
         line.clear();
         let read = reader.read_line(&mut line)?;
         if read == 0 {
-            return Ok(());
+            return Ok((retained, false));
         }
-        if consumed < offset {
+        if consumed + read as u64 <= offset {
             consumed += read as u64;
             continue;
         }
-        if partial && !marked {
-            marked = true;
-            if let Some(Record::R { l, c, p, ts, d, .. }) =
-                parse_record(line.trim_end_matches(['\n', '\r']))
-            {
-                // The first kept segment becomes the first segment of its line, and
-                // says so: a continuation whose beginning is gone must be marked,
-                // and the prefix is not readable by any selector this round.
-                let first = Record::R {
-                    l,
-                    f: false,
-                    c,
-                    p,
-                    ts,
-                    d,
-                    partial: true,
-                };
-                writer.write_all(render_record(&first)?.as_bytes())?;
-                consumed += read as u64;
-                continue;
+        // A group boundary keeps its first record as it is; a segment boundary means
+        // the line began before the kept part, so its first record must say so.
+        let straddles = force_partial || consumed < offset;
+        match parse_record(line.trim_end_matches(['\n', '\r'])) {
+            Some(Record::R { l, c, p, ts, d, .. }) => {
+                if first && straddles {
+                    let record = Record::R {
+                        l,
+                        f: false,
+                        c,
+                        p,
+                        ts,
+                        d: d.clone(),
+                        partial: true,
+                    };
+                    writer.write_all(render_record(&record)?.as_bytes())?;
+                    retained += d.len() as u64;
+                    first = false;
+                } else {
+                    writer.write_all(line.as_bytes())?;
+                    retained += d.len() as u64;
+                    first = false;
+                }
             }
+            _ => writer.write_all(line.as_bytes())?,
         }
-        writer.write_all(line.as_bytes())?;
         consumed += read as u64;
     }
-}
-
-/// The last `r` record of one file, exactly as it was written.
-fn last_segment(path: &Path) -> io::Result<Option<String>> {
-    let file = File::open(path)?;
-    let mut reader = BufReader::new(file);
-    let mut line = String::new();
-    let mut last: Option<String> = None;
-    loop {
-        line.clear();
-        let read = reader.read_line(&mut line)?;
-        if read == 0 {
-            break;
-        }
-        if let Some(Record::R { .. }) = parse_record(line.trim_end_matches(['\n', '\r'])) {
-            last = Some(line.clone());
-        }
-    }
-    Ok(last)
 }
 
 fn temporary_path(path: &Path) -> PathBuf {
@@ -778,10 +916,6 @@ fn temporary_path(path: &Path) -> PathBuf {
         .unwrap_or_default();
     name.push(".tmp");
     path.with_file_name(name)
-}
-
-fn budget(max_bytes: u64) -> usize {
-    usize::try_from(max_bytes).unwrap_or(usize::MAX)
 }
 
 /// Cut a rendered tail down to `cap` bytes, on a real-line boundary.
@@ -803,6 +937,24 @@ fn trim_from_the_front(text: &mut String, cap: usize) {
         // One line bigger than the whole budget: keep its tail as it is.
         None => {
             text.drain(..cut);
+        }
+    }
+}
+
+/// Drop the oldest line of one tail, and report how many bytes that freed.
+fn trim_one_line(text: &mut String) -> usize {
+    match text.find('\n') {
+        Some(index) => {
+            text.drain(..index + 1);
+            index + 1
+        }
+        None => {
+            let mut cut = text.len() / 2;
+            while cut > 0 && !text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            text.drain(..cut);
+            cut
         }
     }
 }
@@ -833,13 +985,16 @@ mod tests {
         StreamStore::open(temp_dir(label), limits).expect("open store")
     }
 
+    /// A store whose retention rules a test can actually cross: a 2 KiB budget is
+    /// legal here (it is above the fold floor and below `retain`), and 12 KiB of
+    /// output passes `compact_at`.
     fn narrow(label: &str) -> Arc<StreamStore> {
         store(
             label,
             Limits {
-                retain: 1024,
-                compact_at: 2048,
-                discard: 8192,
+                retain: 4096,
+                compact_at: 8192,
+                discard: 16384,
                 ..Limits::default()
             },
         )
@@ -881,16 +1036,19 @@ mod tests {
     #[test]
     fn crossing_the_budget_creates_one_file_and_an_id() {
         let store = store("writer-spill", Limits::default());
-        let stream = Stream::foreground(Arc::clone(&store), None, 256);
-        let line = "x".repeat(99);
-        for _ in 0..4 {
+        let budget = 1024;
+        let stream = Stream::foreground(Arc::clone(&store), None, budget);
+        // 200-byte lines: they fit one folded segment each, and the sixth crosses
+        // the budget.
+        let line = "x".repeat(200);
+        for _ in 0..8 {
             stream.write(Channel::Stdout, format!("{line}\n").as_bytes());
         }
         let id = stream.id().expect("the file exists past the budget");
         let path = stream.path().expect("path");
         assert_eq!(store.list(None).expect("list").len(), 1);
         let facts = stream.finish(EndReason::SourceEnd);
-        assert_eq!(facts.bytes_seen, 396, "the four line ends are separators");
+        assert_eq!(facts.bytes_seen, 8 * 200, "the line ends are separators");
         assert!(!facts.head_dropped);
         let file = std::fs::read_to_string(&path).expect("read");
         assert!(file.starts_with("{\"k\":\"meta\""), "{file}");
@@ -898,9 +1056,9 @@ mod tests {
             file.trim_end().ends_with("\"reason\":\"source-end\"}"),
             "{file}"
         );
-        let expected = [line.as_str(); 4].join("\n");
+        let expected = [line.as_str(); 8].join("\n");
         assert_eq!(page(&stream, &["1-10", "raw"], 0).text, expected);
-        assert_eq!(page(&stream, &["1-10"], 0).total_lines, 4);
+        assert_eq!(page(&stream, &["1-10"], 0).total_lines, 8);
         assert_eq!(store.resolve(None, &id).expect("resolves"), path);
     }
 
@@ -922,10 +1080,9 @@ mod tests {
             })
             .collect();
         assert_eq!(numbers, vec![1, 2, 3, 4], "monotonic, gap-free");
-        // A line takes its number when it is written, so the merged order is the
-        // completion order: the two stderr lines are complete at once, `a` waits for
-        // stdout's next line, and `be` closes that line last.
-        assert_eq!(page(&stream, &["1-10", "raw"], 0).text, "c\nd\na\nbe");
+        // `a` is written when stdout's next line completes it, so the two complete
+        // stderr lines wait behind it and take the numbers that follow.
+        assert_eq!(page(&stream, &["1-10", "raw"], 0).text, "a\nc\nd\nbe");
         assert_eq!(page(&stream, &["1-10"], 0).total_lines, 4);
     }
 
@@ -995,13 +1152,15 @@ mod tests {
         let inline = 8 * 1024;
         let stream = Stream::foreground(Arc::clone(&store), None, inline as u64);
         let mut high_water = 0;
-        // Four MiB of two-byte lines: the tail alone would be the whole output if it
-        // were kept, so this is the case the bound exists for.
-        for _ in 0..2048 {
+        // 64 KiB of two-byte lines, eight times the budget: the tail alone would be
+        // the whole output if it were kept, so this is the case the bound covers.
+        for _ in 0..64 {
             stream.write(Channel::Stdout, "y\n".repeat(1024).as_bytes());
             high_water = high_water.max(stream.memory_bytes());
         }
-        let bound = inline + GROUP_BYTES;
+        // The tails are trimmed by a slack, so the bound is the budget plus that one
+        // step, not the budget alone.
+        let bound = inline + 2 * GROUP_BYTES;
         assert!(
             high_water <= bound,
             "peak memory {high_water} exceeds {bound}"
@@ -1013,21 +1172,172 @@ mod tests {
             tail.stdout.len()
         );
         let facts = stream.finish(EndReason::SourceEnd);
-        assert_eq!(
-            facts.bytes_seen,
-            2 * 1024 * 1024,
-            "folded bytes, not records"
-        );
+        assert_eq!(facts.bytes_seen, 64 * 1024, "folded bytes, not records");
         assert!(facts.bytes_kept > 0);
+    }
+
+    /// A real line longer than the chunk size is still one line: its segments stay
+    /// together, one other channel cannot take a number between them, and
+    /// `total_lines` counts it once.
+    #[test]
+    fn a_long_real_line_stays_one_group_even_with_another_channel_writing() {
+        let store = store("writer-long-line", Limits::default());
+        let stream = Stream::create(Arc::clone(&store), None, 2048).expect("create");
+        for _ in 0..24 {
+            // 12 KiB, written in 512-byte pieces, so the line spans many chunks.
+            stream.write(Channel::Stdout, &vec![b'a'; 512]);
+            stream.write(Channel::Stderr, b"tick\n");
+        }
+        stream.write(Channel::Stdout, b"\n");
+        stream.finish(EndReason::SourceEnd);
+        let path = stream.path().expect("path");
+        let all = records(&path);
+        let mut runs: Vec<u64> = Vec::new();
+        let mut last: Option<u64> = None;
+        for record in &all {
+            if let Record::R { l, .. } = record
+                && last != Some(*l)
+            {
+                runs.push(*l);
+                last = Some(*l);
+            }
+        }
+        // The long line is one contiguous run under one number; each `tick` is its
+        // own line after it, in the order they were queued.
+        assert_eq!(runs.first(), Some(&1));
+        assert_eq!(runs.len(), 25, "one long line plus 24 stderr lines");
+        assert!(runs.windows(2).all(|pair| pair[1] == pair[0] + 1));
+        let long = all
+            .iter()
+            .filter(|record| matches!(record, Record::R { l: 1, .. }))
+            .count();
+        assert!(long >= 24 * 512 / FOLD_WIDTH, "one line's segments: {long}");
+        assert_eq!(
+            all.iter()
+                .filter(|record| matches!(record, Record::R { .. }))
+                .count(),
+            long + 24,
+            "nothing else was written"
+        );
+        let first = page(&stream, &["1-1"], 0);
+        assert_eq!(first.first_line, 1);
+        assert!(first.text.starts_with("1:aaa"));
+        assert_eq!(stream.size().1, 25, "the long line plus every tick");
+    }
+
+    /// A page returns only the lines its selector names, including the last one.
+    #[test]
+    fn a_page_returns_only_the_selected_line() {
+        let store = store("writer-page-range", Limits::default());
+        let stream = Stream::create(Arc::clone(&store), None, 2048).expect("create");
+        stream.write(Channel::Stdout, b"one\ntwo\n");
+        stream.finish(EndReason::SourceEnd);
+        let first = page(&stream, &["1-1"], 0);
+        assert_eq!(first.total_lines, 2);
+        assert_eq!(first.text, "1:one");
+        assert_eq!(first.last_line, 1);
+        assert!(!first.text.contains("two"), "line 2 was not selected");
+        // A page that stopped inside its first line still names the whole lines that
+        // follow it, and only those.
+        let truncated = page(&stream, &["1-2"], 1);
+        assert!(truncated.truncated);
+        assert_eq!(truncated.next_selector, Some(vec!["2-2".to_string()]));
+    }
+
+    /// A budget outside the retention rules is not obeyed, and it never raises the
+    /// stop threshold.
+    #[test]
+    fn a_budget_outside_the_rules_falls_back_to_the_node_default() {
+        let limits = Limits::default();
+        assert!(
+            !valid_budget(1 << 30, &limits),
+            "a gigabyte is not a budget"
+        );
+        assert!(!valid_budget(240, &limits), "below the fold floor");
+        assert!(!valid_budget(limits.retain, &limits), "not below retention");
+        assert!(valid_budget(2048, &limits));
+        let store = store("writer-budget", Limits::default());
+        let stream = Stream::foreground(Arc::clone(&store), None, 1 << 30);
+        assert!(
+            stream.max_bytes < limits.retain as usize,
+            "the fallback is inside the rules, got {}",
+            stream.max_bytes
+        );
+        let chunk = vec![b'x'; 512 * 1024];
+        let mut verdicts = 0;
+        for _ in 0..(limits.discard / chunk.len() as u64 + 2) {
+            if stream.write(Channel::Stdout, &chunk) == Verdict::Ceiling {
+                verdicts += 1;
+            }
+        }
+        assert_eq!(verdicts, 1, "the store's stop threshold still applies");
+    }
+
+    /// One budget for the whole result: both tails together stay inside it.
+    #[test]
+    fn both_channels_share_one_tail_budget() {
+        let store = store("writer-shared-tail", Limits::default());
+        let budget = 2048usize;
+        let stream = Stream::foreground(Arc::clone(&store), None, budget as u64);
+        for index in 0..32 {
+            stream.write(Channel::Stdout, format!("out {index:02}\n").as_bytes());
+            stream.write(Channel::Stderr, format!("err {index:02}\n").as_bytes());
+        }
+        let tail = stream.tail();
+        assert!(
+            tail.total() <= budget,
+            "stdout {} + stderr {} exceeds {budget}",
+            tail.stdout.len(),
+            tail.stderr.len()
+        );
+        assert!(
+            !tail.stdout.is_empty() && !tail.stderr.is_empty(),
+            "both kept"
+        );
+    }
+
+    /// Once the stop threshold is reported, nothing more is absorbed.
+    #[test]
+    fn a_write_after_the_ceiling_is_ignored() {
+        let store = narrow("writer-post-ceiling");
+        let stream = Stream::create(Arc::clone(&store), None, 2048).expect("create");
+        let chunk = vec![b'q'; 1024];
+        let mut reported = false;
+        for _ in 0..(store.limits().discard / chunk.len() as u64 + 2) {
+            reported |= stream.write(Channel::Stdout, &chunk) == Verdict::Ceiling;
+        }
+        assert!(reported, "the ceiling was reached");
+        let seen = stream.seen();
+        stream.write(Channel::Stdout, &chunk);
+        assert_eq!(stream.seen(), seen, "a write after the ceiling is ignored");
+    }
+
+    /// A close that cannot write its `end` record leaves the result open: nothing
+    /// may announce a completeness the file does not have.
+    #[test]
+    fn a_failed_close_leaves_the_result_open() {
+        let store = store("writer-failed-close", Limits::default());
+        let stream = Stream::create(Arc::clone(&store), None, 2048).expect("create");
+        stream.write(Channel::Stdout, b"one\n");
+        stream.poison();
+        let facts = stream.finish(EndReason::SourceEnd);
+        assert!(!stream.closed(), "the end record never reached the file");
+        assert!(!facts.source_complete);
+        assert_eq!(facts.incomplete_reason, Some(IncompleteReason::Disconnect));
+        assert_eq!(
+            store.end_reason(&stream.path().expect("path")),
+            None,
+            "the file is still open"
+        );
     }
 
     #[test]
     fn a_single_line_past_the_retention_budget_keeps_its_tail_as_partial() {
         let store = narrow("writer-partial");
-        let stream = Stream::create(Arc::clone(&store), None, 1024).expect("create");
-        // One real line, written in pieces because it never ends: 8 KiB, well past
-        // the 1 KiB retention budget.
-        for _ in 0..16 {
+        let stream = Stream::create(Arc::clone(&store), None, 2048).expect("create");
+        // One real line, written in pieces because it never ends: 12 KiB, well past
+        // the 4 KiB retention budget.
+        for _ in 0..24 {
             stream.write(Channel::Stdout, &vec![b'z'; 512]);
         }
         stream.write(Channel::Stdout, b"\n");
@@ -1054,17 +1364,18 @@ mod tests {
     #[test]
     fn a_compaction_keeps_meta_and_invalidates_the_checkpoints() {
         let store = narrow("writer-compact");
-        let stream = Stream::create(Arc::clone(&store), None, 1024).expect("create");
-        for index in 0..200 {
-            stream.write(Channel::Stdout, format!("line {index:03}\n").as_bytes());
+        let stream = Stream::create(Arc::clone(&store), None, 2048).expect("create");
+        // 1200 lines is past the 1024-line checkpoint and past `compact_at`.
+        for index in 0..1200 {
+            stream.write(Channel::Stdout, format!("line {index:04}\n").as_bytes());
         }
         let path = stream.path().expect("path");
-        let generation = store.generation(&path);
-        // A read before the compaction leaves checkpoints behind.
+        // A read leaves a checkpoint set behind, which the rewrite must invalidate.
         let _before = page(&stream, &["1-5"], 0);
+        let generation = store.generation(&path);
         stream.finish(EndReason::SourceEnd);
         assert!(
-            generation > 0 || store.generation(&path) > 0,
+            store.generation(&path) > generation,
             "the file was rewritten"
         );
         let after = page(&stream, &["1-5"], 0);
@@ -1074,10 +1385,21 @@ mod tests {
             "first_line moved to {}",
             after.first_line
         );
-        assert_eq!(after.total_lines, 200, "the numbering never resets");
-        assert!(store.checkpoints(&path, generation).is_some());
+        assert_eq!(after.total_lines, 1200, "the numbering never resets");
         let all = records(&path);
         assert_eq!(all[0].kind(), "meta", "the rewrite keeps the meta record");
         assert_eq!(all.last().map(Record::kind), Some("end"));
+        // The first kept record is the first segment of a whole line: a rewrite never
+        // leaves a continuation whose beginning is missing.
+        let first = all
+            .iter()
+            .find_map(|record| match record {
+                Record::R { f, partial, l, .. } => Some((*f, *partial, *l)),
+                _ => None,
+            })
+            .expect("one kept line");
+        assert!(!first.0, "the first kept record starts its line");
+        assert_eq!(first.2, after.first_line, "and it is `first_line`");
+        assert!(!first.1, "a whole line was kept, not a partial one");
     }
 }

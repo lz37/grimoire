@@ -1,4 +1,3 @@
-import type { Json } from '#arcanist/domain/errors'
 import type { RpcPort } from '#arcanist/ports/types'
 import { textProduced } from '#arcanist/render/text'
 import type { JobSource } from '#arcanist/sources/types'

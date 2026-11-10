@@ -363,25 +363,22 @@ anchor { "node": "dev", "workspace": "proj" }
 
 ## 10. 工具面
 
-| 工具                                   | 参数                                                                                             | 行为                                               |
-| -------------------------------------- | ------------------------------------------------------------------------------------------------ | -------------------------------------------------- |
-| `node`                                 | `name?`                                                                                          | 空参列节点；给名字看 info                          |
-| `workspace`                            | `action?`, `node?`, `name?`, `path?`                                                             | 空参列 workspace；`open`/`close`/`reload`/`status` |
-| `anchor`                               | `node?`, `workspace?`, `agent?`                                                                  | 整组替换默认锚点                                   |
-| `read`                                 | `node?`, `workspace?`, `path`, `offset?`, `limit?`, `mode?`                                      | fs 文件 / 目录                                     |
-| `write`                                | `node?`, `workspace?`, `path`, `content`                                                         | fs                                                 |
-| `edit`                                 | `node?`, `workspace?`, `path`, `old_string`, `new_string`, `replace_all?`                        | fs                                                 |
-| `delete`                               | `node?`, `workspace?`, `path`, `recursive?`                                                      | fs                                                 |
-| `global`                               | `file?`                                                                                          | 空参列条目；给 `file` 读内容                       |
-| `global_write`                         | `file`, `content`                                                                                | 写 global                                          |
-| `global_edit`                          | `file`, `old_string`, `new_string`, `replace_all?`                                               | 改 global                                          |
-| `global_delete`                        | `file`, `recursive?`                                                                             | 删 global                                          |
-| `result`                               | `id?`, `offset?`, `limit?`                                                                       | 空参列快照；给 `id` 读                             |
-| `mcp`                                  | `action?`, `node?`, `workspace?`, `server?`, `tool?`, `arguments?`, `uri?`                       | 列表 / 生命周期 / 调用 / 资源                      |
-| `lsp`                                  | `action?`, `node?`, `workspace?`, `server?`, `path?`, `line?`, `column?`, `include_declaration?` | 诊断 / 导航                                        |
-| `shell`                                | `node?`, `workspace?`, `workdir`, `command`, `shell?`, `run_in_background?`, `timeout?`          | 执行                                               |
-| `glob` / `grep`                        | `node?`, `workspace?`, `path`, `pattern`                                                         | 搜索                                               |
-| `job_output` / `job_list` / `job_kill` | 现状                                                                                             | 后台任务                                           |
+| 工具            | 参数                                                                                                  | 行为                                               |
+| --------------- | ----------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
+| `node`          | `name?`                                                                                               | 空参列节点；给名字看 info                          |
+| `workspace`     | `action?`, `node?`, `name?`, `path?`                                                                  | 空参列 workspace；`open`/`close`/`reload`/`status` |
+| `anchor`        | `node?`, `workspace?`, `agent?`                                                                       | 整组替换默认锚点                                   |
+| `read`          | `node?`, `workspace?`, `path`, `selector?`, `mode?`, `max_bytes?`                                     | fs 文件页 / 目录 / 图片                            |
+| `write`         | `node?`, `workspace?`, `path`, `content`                                                              | fs                                                 |
+| `edit`          | `node?`, `workspace?`, `path`, `old_string`, `new_string`, `replace_all?`                             | fs                                                 |
+| `delete`        | `node?`, `workspace?`, `path`, `recursive?`                                                           | fs                                                 |
+| `global`        | `action`, `file?`, `content?`, `old_string?`, `new_string?`, `replace_all?`                           | 列表 / 读 / 写 / 改 / 删（纯文本层）               |
+| `result`        | `node?`, `workspace?`, `id?`, `selector?`, `max_bytes?`                                               | 空参列结果；给 `id` 按行区间读                     |
+| `mcp`           | `action?`, `node?`, `workspace?`, `server?`, `tool?`, `arguments?`, `uri?`                            | 列表 / 生命周期 / 调用 / 资源                      |
+| `lsp`           | `action?`, `node?`, `workspace?`, `server?`, `path?`, `line?`, `column?`, `include_declaration?`      | 诊断 / 导航                                        |
+| `shell`         | `node?`, `workspace?`, `workdir`, `command`, `shell?`, `run_in_background?`, `timeout?`, `max_bytes?` | 执行；超预算落盘                                   |
+| `glob` / `grep` | `node?`, `workspace?`, `path`, `pattern`                                                              | 搜索                                               |
+| `job`           | `action`, `node?`, `workspace?`, `id?`                                                                | 列后台任务 / 终止一个                              |
 
 ### 10.0 系统提示：跨工具流程
 
@@ -426,14 +423,19 @@ anchor { "node": "dev", "workspace": "proj" }
 ### 10.2 结果形状
 
 ```json
-read   → { path, offset, lines[{number,text}], totalLines, resolved_as: "lines"|"entries" }
+read   → { text, first_line, last_line, total_lines, next_selector?, truncated, version, resolved_as }
+       | { entries[], ... } | { attachment, version }
 write  → { path, version, ... }
 delete → { path, deleted[], count, failed[] }
 mcp    → { servers[] } | { tools[], resources[] } | server 结果
 lsp    → { servers[] } | { diagnostics[] } | { locations[] } | hover
-global → { files[] } | 文本窗口
-result → { snapshots[] } | 文本窗口
+global → { files[] } | 文本页
+result → { results[] } | { text, first_line, last_line, total_lines, next_selector?, truncated, closed }
+shell  → { resolved_as, tail: { stdout, stderr }, id?, facts }
 ```
+
+`selector` 是字符串数组：`A-B`、`A-`、`-N`、`A+C`、单行、多段并集，以及 `raw`
+（抑制 `N:` 前缀，`↳` 保留）。`read` 与 `result` 共用这一套语法；行号是真实行。
 
 ### 10.3 预算
 
@@ -450,7 +452,7 @@ result → { snapshots[] } | 文本窗口
 - 域：`grimoire_files`（v1）与 `grimoire_audit`（v1）。
 - `ctx.storageDomain` 不可用：`global` 工具返回 `storage_unavailable`；写入 fail closed。
 - 后端失败不更新内存、不静默重试；版本不兼容拒绝打开；缓存损坏只影响性能。
-- 不放进域：result 快照、credentials、trust、节点身份。
+- 不放进域：result 内容（在节点 `streams` 目录）、credentials、trust、节点身份。
 
 ---
 
@@ -519,7 +521,7 @@ result → { snapshots[] } | 文本窗口
 - 已实现：字段化 §10 工具面、`anchor`（整组替换/子 Agent 继承/跨 Agent 设置）、`node`/`workspace` 列表与生命周期、`read`（文件/目录/图片）、`write`/`edit`/`delete`、`global*`、`result`、`mcp`（列表/调用/资源/生命周期/跨 workspace fan-out）、`lsp`（列表/诊断/定义/引用/hover）、`shell`/`job_*`、`glob`/`grep`、`grimoire-workflow` system section。
 - 已实现（Rust §17）：`fs.list`、`node.describe`、`machine`、LSP UTF-16 navigation、MCP resources/templates、`lsp_exited`/`mcp_catalog_changed`、协议 `"2"`。
 - 已移除：沙盒、保护面、审批、grants、`res://` 工具面与旧 `docs` 工具；`docs/` 保留给人。
-- 真实 dsh + weaved E2E：11 个场景通过（standard 基线、文件循环、anchor、目录/窗口、global、MCP、LSP、shell/job、错误码、协议版本、图片）。
+- 真实 dsh + weaved E2E：12 个场景通过（standard 基线、文件循环、anchor、文件页/目录、global、MCP、LSP、shell/job、错误码、协议版本、图片、stored result）；真实模型全量 E2E 见 §20。
 - 未实现：Windows Job Object、PTC、macOS/Android/iOS 特定工作；macOS Seatbelt 随沙盒删除。
 - 2026-11-10 归并：原 `plan/pending.md` 的实现差异已并入 §5.1 / §7.2 / §8.1 / §10.1 / §13 / §16.3 / §19，未完成项进了 §15.1；该文件随后删除。
 
@@ -1166,3 +1168,21 @@ mcp.resource            { workspace, server, uri }
 - 每个切片的门禁顺序是：reviewer 审核 → 静态 E2E → 提交，结论写进 commit body 的 `Gate:` 行；依赖边界由 `oxlint.config.ts` 的 `no-restricted-imports` 保证，不靠 review 记忆。
 - 运行时的失败模式（host 未加载、工具安装失败、preset 缺失、插件 reload、`/sigil` 被占用）见 `docs/modes.md`。
 - 2026-11-09 M6 真实模型验收：commit `9f04cd6`，dsh `0.2.1-rc.2`，weaved `0.0.0`，Litellm `deepseek-v4.1-flash`；E1/E2/E6/E7 为 headless 真实模型，E3/E4/E5 为真实 Web 进程/session 检查，E8 清理通过。证据与范围说明见 `docs/mode-acceptance.md`。
+
+---
+
+## 20. 结果通道落地状态(2026-11-10)
+
+`plan/target.md` 是这次迁移的执行契约;落地后,主计划中与“结果、折行、寻址窗口”相关的旧表述由以下事实取代:
+
+- **结果在节点**:一条结果一个 append-only JSONL(`meta`/`r`/`end`)位于节点 `<state-dir>/streams/`,文件名 `<agent32>-<epoch>-<n>`;宿主不保存字节、不建索引、不解析 selector。空闲 TTL 1h、绝对寿命 24h、配额 2GiB,janitor 只删有 `end` 的记录;启动时给遗留的 open 文件补 `end` + `node-shutdown`。
+- **内存优先**:前台结果在 `max_bytes`(默认 50 KiB)内只留在内存、不产生 id;越过后落盘并回 tail + id。后台 job 在准入时就建流,输出在命令结束前即可读。
+- **行号唯一**:`l` 是合并流(任意通道换行即切行)上的单调序号;一条真实行的折行段同号且相邻;`c` 只记来源。旧的“每通道独立编号 / 全局 seq / `job_output` 游标”作废。
+- **折行**:宽度 240 grapheme,优先在空白处断,空行保留,CRLF 去 CR,非法 UTF-8 计入 loss;续段以 `↳` 开头。
+- **selector 共用**:`read` 与 `result` 同一套 token(`A-B`、`A-`、`-N`、`A+C`、单行、多段并集、`raw`);旧的 `offset`/`limit` 窗口与 `offset_out_of_range` 作废,越过 EOF 是空页并携带 `total_lines`。截断只落在真实行边界,`next_selector` 保留 `raw` 与未访问段。
+- **压缩**:逻辑保留 `Y`(16 MiB),物理压缩在 `Yp = 2Y`,按整条真实行丢头;单行超过 `Y` 只保留尾部并标 `partial_first_line`。`D`(64 MiB)是停读阈值,只由节点配置决定,调用方的 `max_bytes` 不能抬高它。
+- **工具面**:`job { action: list | kill }` 取代 `job_output`/`job_list`/`job_kill`;`global { action: list | read | write | edit | delete }` 取代 `global_write`/`global_edit`/`global_delete`,且层内只放文本指引,可执行技能放节点。
+- **建议通道**:`ToolOutcome.advisories` 与正文同源;`CanonicalOutcome.advisories` 是排序后的 `{kind, fields}`,正文里另有同一条 `render()` 句子。`project` 是 `Produced` 到 `ToolOutcome` 的唯一入口。
+- **失败**:`OutcomeError` 保留 code/data/advisories/cause;失败建议进 `HarnessError.message`;节点已有落盘结果时附 `Partial` 的 `result` 读法。
+- **通知**:job 结束写 `end` 之后发 `job_finished`(独立成键,不合并);宿主从已认证 link 取 node,只投递给载荷里的 agent,注入但不 `followup`、不唤醒空闲 Agent。
+- **E2E**:`e2e/mode/run.mjs` 覆盖 standard 基线 + 11 个字段场景(含 stored result 的折叠读回);`e2e/full.mjs` 用真实模型(LiteLLM `deepseek-v4.1-flash`)跑同一套工具面。
