@@ -19,9 +19,11 @@ What the declaration replaces is a hand-copied child list. The two rows that are
 easiest to get wrong are written next to the code that depends on them: the mode
 row's `preset` is the declaration id, and `agent-instructions` clears the host
 project chain so a remote session reads the node's rules instead of the host's.
-`preset.enabled: false` retracts the declaration for a profile that writes its
-own preset row or only ever runs `standard`; a composition that already declares
-the id keeps that declaration, and the plugin only logs that it deferred.
+`preset.enabled: false` retracts the declaration for a profile that writes its own
+preset row or only ever runs `standard`. The registry is first-wins: the plugin
+skips its declaration when the roster already carries the id, but a composition
+row that arrives second loses, so a profile that declares its own preset must turn
+the bundled one off.
 
 `dsh-headless` creates Agents without a session preset header. The field E2E
 therefore uses a dedicated single-mode headless profile

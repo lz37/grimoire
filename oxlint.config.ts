@@ -91,6 +91,11 @@ export default defineConfig({
                 message:
                   'mode is the preset plane; reach the process-wide surface through #src/contract (grimoireHost), not host internals.',
               },
+              {
+                regex: '^ws$',
+                message:
+                  'The dsh plugin never opens a socket; SigilHub owns the one WebSocketServer. Use the hub through #src/contract.',
+              },
             ],
           },
         ],
@@ -113,6 +118,11 @@ export default defineConfig({
                 regex: '^#src/mode(?:/|$)',
                 message:
                   'host is the process plane; it must not import the preset plane. Publish through #src/contract instead.',
+              },
+              {
+                regex: '^ws$',
+                message:
+                  'The dsh plugin never opens a socket; SigilHub owns the one WebSocketServer. Use the hub through #src/contract.',
               },
             ],
           },

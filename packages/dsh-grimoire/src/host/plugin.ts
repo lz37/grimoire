@@ -443,23 +443,45 @@ export function apply(ctx: Context, config?: Config): void {
   const presetConfig = config?.preset ?? DEFAULT_PRESET_CONFIG
   if (presetConfig.enabled) {
     ctx.inject(['agentPresets'], (scope) => {
-      const registration = scope.agentPresets.register(grimoirePreset(presetConfig))
+      /** Resolves to the retraction, or to nothing when this composition declares the id. */
+      const registration = (async (): Promise<(() => Promise<void>) | undefined> => {
+        // The registry is first-wins, and the composition's own row may have
+        // landed before this fiber: a second `register` would then be the
+        // duplicate. Row order is not ours to control, so the cheap half of the
+        // race is settled by asking first; the catch below covers the other half,
+        // and a composition that declares this id must still turn the bundled
+        // declaration off, because the row that arrives second always loses.
+        const declared = await scope.agentPresets.list()
+        if (declared.some((preset) => preset.id === presetConfig.id)) {
+          log.info(
+            `sigil: this composition declares the ${presetConfig.id} preset; the bundled declaration stays off.`,
+          )
+          return undefined
+        }
+        return scope.agentPresets.register(grimoirePreset(presetConfig))
+      })()
       void registration.catch((error: unknown) => {
-        // A composition that declares the same preset itself is the ordinary
-        // reason this fails, and its declaration is the one that should win.
         log.warn(
           `sigil: the bundled ${presetConfig.id} preset was not registered: ${describeError(error)}. ` +
-            'Keep the composition declaration and set preset.enabled: false.',
+            'A composition that declares this id must also set preset.enabled: false.',
         )
       })
-      scope.effect(() => () => {
-        // A declaration that failed to register has nothing to retract, so the
-        // rejection is answered here too rather than left as a second report.
-        void registration.then(
-          (unregister) => unregister(),
-          () => undefined,
-        )
-      })
+      // The retraction is returned, so unloading waits for it: a reload must not
+      // race the next instance's registration into a duplicate, and it must not
+      // leave the roster empty when the old one retracts after the new one gave up.
+      scope.effect(
+        () => () =>
+          registration.then(
+            (unregister) =>
+              unregister?.().catch((error: unknown) => {
+                log.warn(
+                  `sigil: the bundled ${presetConfig.id} preset was not retracted: ${describeError(error)}`,
+                )
+              }),
+            // A declaration that failed to register has nothing to retract.
+            () => undefined,
+          ),
+      )
     })
   }
 

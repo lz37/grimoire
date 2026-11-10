@@ -17,6 +17,7 @@ import { startPlugin, type PluginHost } from './support/plugin.js'
 
 /** Registry double: records declarations and their retraction. */
 interface RegistryDouble {
+  list(): Promise<readonly { readonly id: string }[]>
   register(definition: PresetDefinition): Promise<() => Promise<void>>
 }
 
@@ -42,6 +43,9 @@ const recording = (): {
     registered,
     retracted,
     agentPresets: {
+      async list() {
+        return []
+      },
       async register(definition) {
         registered.push(definition)
         return async () => {
@@ -94,13 +98,14 @@ describe('the bundled declaration', () => {
 })
 
 describe('registration', () => {
-  it('registers once where a registry exists and retracts on unload', async () => {
+  it('registers once where a registry exists and retracts before unload finishes', async () => {
     const { agentPresets, registered, retracted } = recording()
     const host = await start({ trusted: [], services: { agentPresets } })
     await waitFor(() => registered.length === 1)
     expect(registered[0]?.id).toBe('grimoire')
+    // Unloading waits for the retraction: a reload must not race the next
+    // instance into a duplicate id, and must not leave the roster empty.
     await host.close()
-    await waitFor(() => retracted.length === 1)
     expect(retracted).toEqual(['grimoire'])
   })
 
@@ -109,8 +114,26 @@ describe('registration', () => {
     expect(host.logs.some((line) => line.message.includes('preset'))).toBe(false)
   })
 
-  it('leaves a composition declaration in charge of a duplicate id', async () => {
+  it('yields to a declaration this composition already made', async () => {
+    const { agentPresets, registered } = recording()
+    const declared: RegistryDouble = {
+      async list() {
+        return [{ id: 'grimoire' }]
+      },
+      register: (definition) => agentPresets.register(definition),
+    }
+    const host = await start({ trusted: [], services: { agentPresets: declared } })
+    await waitFor(() =>
+      host.logs.some((line) => line.message.includes('this composition declares')),
+    )
+    expect(registered).toHaveLength(0)
+  })
+
+  it('reports a duplicate that arrives after it, without failing the plugin', async () => {
     const agentPresets: RegistryDouble = {
+      async list() {
+        return []
+      },
       async register() {
         throw new Error('Duplicate agent preset: grimoire')
       },
@@ -120,6 +143,25 @@ describe('registration', () => {
     expect(
       host.logs.some((line) => line.message.includes('Duplicate agent preset: grimoire')),
     ).toBe(true)
+    expect(host.logs.some((line) => line.level === 'error')).toBe(false)
+  })
+
+  it('reports a retraction that fails instead of rejecting the unload', async () => {
+    const agentPresets: RegistryDouble = {
+      async list() {
+        return []
+      },
+      async register() {
+        return async () => {
+          throw new Error('registry already gone')
+        }
+      },
+    }
+    const host = await start({ trusted: [], services: { agentPresets } })
+    // The unload must settle even though the retraction rejects, and the report
+    // must name the retraction rather than fail the plugin's disposal.
+    await host.close()
+    expect(host.logs.some((line) => line.message.includes('was not retracted'))).toBe(true)
   })
 
   it('registers nothing when the declaration is turned off', async () => {
