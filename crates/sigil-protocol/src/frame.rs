@@ -371,12 +371,8 @@ pub enum SigilToWeaved {
 mod tests {
     use super::*;
     use crate::rpc::METHOD_NODE_PING;
+    use crate::test_fixtures::public_key;
     use crate::version::PROTOCOL_VERSION;
-
-    fn public_key() -> PublicKey {
-        PublicKey::parse("ed25519:d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
-            .expect("valid key")
-    }
 
     fn hello() -> Hello {
         let mut shells = BTreeMap::new();

@@ -36,7 +36,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 
 use sigil_protocol::{DEFAULT_RESULT_BYTES, Facts, IncompleteReason};
 
@@ -46,6 +46,7 @@ use crate::stream::read;
 use crate::stream::store::{
     Channel, EndReason, Handle, Limits, Record, StreamStore, parse_record, render_record,
 };
+use crate::sync::lock;
 
 /// Bytes one chunk may carry, mirrored from the readers.
 ///
@@ -958,14 +959,6 @@ fn trim_one_line(text: &mut String) -> usize {
             cut
         }
     }
-}
-
-/// A poisoned lock still holds a valid stream; recovering it is better than
-/// dropping a result because one reader panicked.
-fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
-    value
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[cfg(test)]

@@ -673,7 +673,7 @@ mod tests {
         Auth, Cancel, Challenge, Event, Heartbeat, Hello, Notify, Request, Response, ShellInfo,
         SigilToWeaved, WeavedToSigil, Welcome,
     };
-    use crate::keys::{ED25519_KEY_BYTES, PublicKey};
+    use crate::keys::ED25519_KEY_BYTES;
     use crate::node::{NodeMeta, NodeStatus};
     use crate::nonce::{AuthSignature, NONCE_BYTES, Nonce, SIGNATURE_BYTES};
     use crate::rpc::{
@@ -691,6 +691,7 @@ mod tests {
         ShellStartResult, ShellTail, WorkspaceInfo, WorkspaceListResult, WorkspaceNameParams,
         WorkspaceOpenParams, WorkspaceService, WorkspaceStatus, WriteOperation,
     };
+    use crate::test_fixtures::public_key;
     use crate::version::{
         CLOSE_BAD_FRAME, CLOSE_NAME_CONFLICT, CLOSE_OVERLOADED, CLOSE_REPLACED, CLOSE_SHUTDOWN,
         CLOSE_UNAUTHORIZED, CLOSE_VERSION_MISMATCH, HEARTBEAT_PING_INTERVAL_MS,
@@ -706,11 +707,6 @@ mod tests {
 
     fn accepts<T: DeserializeOwned>(value: &Value) -> bool {
         serde_json::from_value::<T>(value.clone()).is_ok()
-    }
-
-    fn public_key() -> PublicKey {
-        PublicKey::parse("ed25519:d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
-            .expect("valid sample key")
     }
 
     fn hello() -> Hello {

@@ -697,13 +697,7 @@ fn is_false(value: &bool) -> bool {
 mod tests {
     use super::*;
 
-    use crate::test_support::temp_dir;
-
-    fn store(label: &str) -> (Arc<StreamStore>, PathBuf) {
-        let dir = temp_dir(label);
-        let store = StreamStore::open(dir.clone(), Limits::default()).expect("open store");
-        (store, dir)
-    }
+    use crate::test_support::{store, temp_dir};
 
     #[test]
     fn base36_round_trips_and_stays_short() {

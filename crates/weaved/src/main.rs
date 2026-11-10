@@ -33,6 +33,7 @@ mod session;
 mod shell;
 #[cfg_attr(not(test), allow(dead_code))]
 mod stream;
+mod sync;
 #[cfg(test)]
 mod test_support;
 mod workspace;

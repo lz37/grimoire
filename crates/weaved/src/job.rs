@@ -34,7 +34,7 @@
 //!   file it had already created.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
@@ -48,6 +48,7 @@ use tokio::sync::watch;
 use crate::shell::Tree;
 use crate::stream::store::{Channel, EndReason, StreamStore};
 use crate::stream::writer::{Stream, Verdict};
+use crate::sync::lock;
 
 /// How long a killed job's process group has to honour SIGTERM.
 ///
@@ -611,14 +612,6 @@ impl Job {
     }
 }
 
-/// A poisoned lock still holds a valid job record; recovering it is better than
-/// losing the job because one task panicked.
-fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
-    value
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -631,7 +624,7 @@ mod tests {
     use super::*;
 
     use crate::stream::store::Limits;
-    use crate::test_support::temp_dir;
+    use crate::test_support::{page, temp_dir};
 
     fn store(label: &str) -> Arc<StreamStore> {
         StreamStore::open(temp_dir(label), Limits::default()).expect("open store")
@@ -659,13 +652,6 @@ mod tests {
     }
 
     /// One page of a job's result, as `result.read` would answer it.
-    fn page(job: &Job, selector: &[&str]) -> crate::stream::read::Page {
-        let tokens: Vec<String> = selector.iter().map(|token| token.to_string()).collect();
-        job.stream
-            .page(&tokens, 0)
-            .expect("a job that wrote has a result")
-    }
-
     #[test]
     fn a_job_id_is_the_name_of_its_result_file() {
         let streams = store("job-ids");
@@ -698,7 +684,7 @@ mod tests {
             .admit(ShellKind::Bash, "cmd".to_string(), Arc::clone(&streams))
             .expect("admitted");
         assert_eq!(job.write(Channel::Stdout, b"x\n"), Verdict::Continue);
-        let read = page(&job, &["1-10"]);
+        let read = page(&job.stream, &["1-10"]);
         assert_eq!(read.text, "1:x");
         assert_eq!(read.total_lines, 1);
         // Closing it writes the `end` record, and the file is then closed.
@@ -717,9 +703,9 @@ mod tests {
             .expect("admitted");
         job.write(Channel::Stdout, b"before\n");
         job.settle(JobStatus::Completed, None);
-        let before = page(&job, &["1-10"]).total_lines;
+        let before = page(&job.stream, &["1-10"]).total_lines;
         job.write(Channel::Stdout, b"after\n");
-        assert_eq!(page(&job, &["1-10"]).total_lines, before);
+        assert_eq!(page(&job.stream, &["1-10"]).total_lines, before);
     }
 
     #[test]
@@ -736,7 +722,7 @@ mod tests {
         assert_eq!(first.outcome, JobKillOutcome::CancellationRequested);
         job.settle(JobStatus::Killed, None);
         job.close_stream(EndReason::Disconnect);
-        let read = page(&job, &["1-10"]);
+        let read = page(&job.stream, &["1-10"]);
         assert_eq!(read.text, "1:partial");
         assert!(!read.head_dropped);
         // The record says what happened, and the file is closed but not deleted.

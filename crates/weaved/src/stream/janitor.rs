@@ -148,13 +148,7 @@ mod tests {
     use std::time::Duration;
 
     use crate::stream::store::{Channel, Limits, write_record};
-    use crate::test_support::temp_dir;
-
-    fn store(label: &str) -> (std::sync::Arc<StreamStore>, std::path::PathBuf) {
-        let dir = temp_dir(label);
-        let store = StreamStore::open(dir.clone(), Limits::default()).expect("open store");
-        (store, dir)
-    }
+    use crate::test_support::{store, temp_dir};
 
     fn record(store: &StreamStore, path: &std::path::Path, closed: bool, t: i64) {
         let mut file = store.open_append(path).expect("append");

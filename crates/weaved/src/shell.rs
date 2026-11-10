@@ -1252,7 +1252,7 @@ mod tests {
 
     use crate::job::KILL_GRACE;
     use crate::stream::store::Limits;
-    use crate::test_support::{alive, temp_dir};
+    use crate::test_support::{alive, page, temp_dir};
 
     /// A result directory of this test's own: every stream is created inside it.
     fn streams() -> Arc<StreamStore> {
@@ -1261,12 +1261,6 @@ mod tests {
 
     fn notices() -> Arc<Notices> {
         Notices::new()
-    }
-
-    /// One page of a job's result, as `result.read` would answer it.
-    fn page(job: &Job, selector: &[&str]) -> crate::stream::read::Page {
-        let tokens: Vec<String> = selector.iter().map(|token| token.to_string()).collect();
-        job.stream().page(&tokens, 0).expect("a job has a result")
     }
 
     fn with_bash(path: Option<&Path>) -> ShellConfig {
@@ -1648,7 +1642,7 @@ mod tests {
         );
         let settled = jobs.settle_wait(&started.id, Duration::from_secs(5)).await;
         assert_eq!(settled.status, JobStatus::Completed);
-        assert_eq!(page(&job, &["1-10", "raw"]).text, "background");
+        assert_eq!(page(job.stream(), &["1-10", "raw"]).text, "background");
     }
 
     /// An explicit family still wins over the platform default, and both result

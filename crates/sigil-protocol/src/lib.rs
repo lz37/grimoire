@@ -38,6 +38,9 @@ pub mod nonce;
 pub mod rpc;
 pub mod version;
 
+#[cfg(test)]
+mod test_fixtures;
+
 pub use auth::{auth_payload, auth_payload_current};
 pub use error::{
     ErrorCode, ProtocolError, REASON_ALREADY_EXISTS, REASON_NOT_OBSERVED, REASON_STALE_VERSION,
