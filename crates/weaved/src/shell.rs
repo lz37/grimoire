@@ -6,11 +6,13 @@
 //! * **No inherited environment.** The child starts with an empty environment
 //!   plus the documented basics ([`BASE_ENV`]); project activation stays the
 //!   command's job (`direnv exec`, `nix develop -c`, ...).
-//! * **Bounded memory.** A `shell.run` sends output as `event` frames while it is
-//!   produced and only the last [`MAX_TAIL_BYTES`] of each stream is kept for the
-//!   result, so a chatty command neither grows the node's memory nor the final
-//!   frame. `shell.start` keeps no tail at all: its output belongs to the job and
-//!   is bounded there ([`crate::job`]).
+//! * **The result is the node's, and memory comes first.** Output is folded as it
+//!   arrives into one [`Stream`] per command: a result that stays within its
+//!   inline budget is answered whole and never touches the disk, and one that
+//!   crosses it becomes a JSONL file under `<state-dir>/streams/` that
+//!   `result.read` pages later. `shell.start` creates that file before the first
+//!   byte, so a job is readable while it runs; `shell.run` creates it only when it
+//!   has to.
 //! * **One process tree.** Every child is spawned through `process-wrap`: the
 //!   leader of its own process group on Unix, the root of its own job object on
 //!   Windows. A stop signals the whole group (SIGTERM, then SIGKILL once the job's
@@ -32,7 +34,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
@@ -43,32 +45,29 @@ use process_wrap::tokio::ProcessGroup;
 use process_wrap::tokio::{ChildWrapper, CommandWrap};
 use serde_json::json;
 use sigil_protocol::{
-    ErrorCode, Event, JobChannel, JobKillParams, JobStatus, ProtocolError, ShellInfo, ShellKind,
-    ShellRunParams, ShellRunResult, ShellStartParams, ShellStartResult, WeavedToSigil,
+    DEFAULT_RESULT_BYTES, ErrorCode, Facts, JobKillParams, JobStatus, ProtocolError, ShellInfo,
+    ShellKind, ShellRunParams, ShellRunResult, ShellStartParams, ShellStartResult, ShellTail,
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::sync::mpsc;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::config::ShellConfig;
 use crate::exec::{StopSignal, StreamTask, Terminal, cancelled, deadline_error, decode};
 use crate::fs;
 use crate::job::{Job, JobManager};
+use crate::notices::Notices;
+use crate::stream::store::{Channel, EndReason, StreamStore};
+use crate::stream::writer::{Stream, Tail, Verdict};
 use crate::workspace::{Environment, Registry};
 
-/// Bytes of each stream kept for the `shell.run` result.
-pub const MAX_TAIL_BYTES: usize = 1024 * 1024;
 /// Bytes requested per pipe read.
-const READ_CHUNK: usize = 16 * 1024;
-/// Trimming slack, so a chatty stream is trimmed in large steps, not per read.
-const TAIL_SLACK: usize = 64 * 1024;
+///
+/// The chunk is part of the memory bound, not a preference: a larger read would
+/// let one command hold more than the fold's own state between two writes.
+const READ_CHUNK: usize = 8 * 1024;
 /// How long the readers may keep draining after the command ended or was killed.
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
-
-/// `event.stream` value for standard output.
-pub const STREAM_STDOUT: &str = "stdout";
-/// `event.stream` value for standard error.
-pub const STREAM_STDERR: &str = "stderr";
 
 /// The only environment variables a command inherits: the documented basics, and
 /// nothing else, so a secret the daemon happens to hold never reaches a command.
@@ -183,31 +182,45 @@ pub const fn platform_default() -> ShellKind {
 /// `shell.run` as the dispatcher's streaming half.
 ///
 /// Everything that can fail before the process starts is answered immediately;
-/// once it runs, the terminal frame is built from the exit status and the two
-/// tails, after every event has gone out.
+/// once it runs, the terminal frame is built from the exit status and the tail of
+/// each channel, after both pipes have been folded into the result.
 pub fn run(
     task: StreamTask,
     shells: Arc<Shells>,
     workspaces: Arc<Registry>,
+    streams: Arc<StreamStore>,
     global_shell: bool,
 ) -> BoxFuture<'static, Terminal> {
-    Box::pin(async move { start(task, &shells, &workspaces, global_shell).await })
+    Box::pin(async move { start(task, &shells, &workspaces, &streams, global_shell).await })
 }
 
 /// `shell.start` as the dispatcher's streaming half: spawn, register, answer.
 ///
-/// No event frames belong to this request — the job's output is read later through
-/// `job.output` — so the future settles as soon as the process exists and the job
-/// table knows it. Its cancellation and deadline therefore cover exactly that
-/// window; once the id is registered the job runs with no request behind it.
+/// No part of this request waits for the command: its result is the file the job
+/// writes, and this future settles as soon as the process exists and the job table
+/// knows it. Its cancellation and deadline therefore cover exactly that window;
+/// once the id is registered the job runs with no request behind it.
 pub(crate) fn start_job(
     task: StreamTask,
     shells: Arc<Shells>,
     workspaces: Arc<Registry>,
     jobs: Arc<JobManager>,
+    streams: Arc<StreamStore>,
+    notices: Arc<Notices>,
     global_shell: bool,
 ) -> BoxFuture<'static, Terminal> {
-    Box::pin(async move { background(task, &shells, &workspaces, &jobs, global_shell).await })
+    Box::pin(async move {
+        background(
+            task,
+            &shells,
+            &workspaces,
+            &jobs,
+            &streams,
+            &notices,
+            global_shell,
+        )
+        .await
+    })
 }
 
 async fn background(
@@ -215,14 +228,11 @@ async fn background(
     shells: &Shells,
     workspaces: &Registry,
     jobs: &JobManager,
+    streams: &Arc<StreamStore>,
+    notices: &Arc<Notices>,
     global_shell: bool,
 ) -> Terminal {
-    let StreamTask {
-        request,
-        out: _,
-        stop,
-        ..
-    } = task;
+    let StreamTask { request, stop, .. } = task;
     let params: ShellStartParams = match decode(&request) {
         Ok(params) => params,
         Err(error) => return Terminal::Err(error),
@@ -261,15 +271,23 @@ async fn background(
     let mut command = command_for(program, shell, &params.command, &workdir, &environment.env);
     // Capacity is decided before anything is started: a start this node is going
     // to refuse must be refused while it still has no side effect, so the answer
-    // `overloaded` can never leave a process, a pump or an orphaned group behind.
-    let reservation = match jobs.reserve(shell, params.command) {
+    // `overloaded` can never leave a process, a pump, an orphaned group or a
+    // result file behind.
+    let max_bytes = params.max_bytes.unwrap_or(DEFAULT_RESULT_BYTES);
+    let reservation = match jobs.reserve(
+        shell,
+        params.command,
+        Arc::clone(streams),
+        request.agent.clone(),
+        max_bytes,
+    ) {
         Ok(reservation) => reservation,
         Err(error) => return Terminal::Err(error),
     };
     let child = match command.spawn() {
         Ok(child) => child,
-        // Dropping the reservation returns the slot, and the record it displaced
-        // with it: a failed spawn costs the node nothing.
+        // Dropping the reservation returns the slot, the record it displaced and
+        // the result file it created: a failed spawn costs the node nothing.
         Err(error) => return Terminal::Err(spawn_error(program, &error)),
     };
     let mut child = ChildGuard::new(child);
@@ -284,15 +302,20 @@ async fn background(
     let stdout = child.stdout().take().expect("stdout is piped");
     let stderr = child.stderr().take().expect("stderr is piped");
     let pumps = Pumps {
-        stdout: tokio::spawn(pump_job(stdout, Arc::clone(&job), JobChannel::Stdout)),
-        stderr: tokio::spawn(pump_job(stderr, Arc::clone(&job), JobChannel::Stderr)),
+        stdout: tokio::spawn(pump_job(stdout, Arc::clone(&job), Channel::Stdout)),
+        stderr: tokio::spawn(pump_job(stderr, Arc::clone(&job), Channel::Stderr)),
     };
-    tokio::spawn(supervise(child, Arc::clone(&job), pumps));
+    tokio::spawn(supervise(
+        child,
+        Arc::clone(&job),
+        pumps,
+        Arc::clone(notices),
+    ));
 
     if stop.is_stopped() {
         // The id never reaches the caller, so the job must not survive the answer.
         let _ = jobs.kill(&JobKillParams {
-            job_id: job.id().to_string(),
+            id: job.id().to_string(),
             reason: Some("cancelled".to_string()),
         });
         return Terminal::Err(cancelled("cancelled"));
@@ -302,14 +325,14 @@ async fn background(
         // start that took longer than that is answered `timeout` and its job is
         // stopped, because the id never reaches anyone.
         let _ = jobs.kill(&JobKillParams {
-            job_id: job.id().to_string(),
+            id: job.id().to_string(),
             reason: Some("deadline".to_string()),
         });
         return Terminal::Err(deadline_error(deadline));
     }
     Terminal::Ok(json!(ShellStartResult {
         resolved_as: shell,
-        job_id: job.id().to_string(),
+        id: job.id().to_string(),
         workdir: fs::path::display(&workdir),
     }))
 }
@@ -475,7 +498,11 @@ async fn wait_leader(child: &mut dyn ChildWrapper) -> io::Result<ExitStatus> {
 ///
 /// A job outlives the link that started it, so this task is owned by the runtime,
 /// not by a [`crate::exec::Dispatcher`]: dropping the link must not kill it.
-async fn supervise(mut child: ChildGuard, job: Arc<Job>, mut pumps: Pumps) {
+///
+/// The order at the end is the contract: the result is closed first (its `end`
+/// record is what makes the file safe to reap), and only then does the notice go
+/// out, so a caller that reacts to `job_finished` cannot read an open file.
+async fn supervise(mut child: ChildGuard, job: Arc<Job>, mut pumps: Pumps, notices: Arc<Notices>) {
     let status = wait_leader(&mut *child).await;
     let natural_exit = status.is_ok();
     match &status {
@@ -489,6 +516,8 @@ async fn supervise(mut child: ChildGuard, job: Arc<Job>, mut pumps: Pumps) {
     // Every chunk must be in the record before the job is reported terminal.
     // The group is forgotten by `settle`, never here.
     pumps.drain().await;
+    let exit_code = status.as_ref().ok().and_then(|status| status.code());
+    job.record_exit_code(exit_code);
     match status {
         Ok(status) if status.success() => job.settle(JobStatus::Completed, None),
         Ok(status) => {
@@ -504,44 +533,62 @@ async fn supervise(mut child: ChildGuard, job: Arc<Job>, mut pumps: Pumps) {
             Some(format!("cannot wait for the command: {error}")),
         ),
     }
+    let reason = match job.status() {
+        // A command this node cancelled did not reach its own end: the bytes it
+        // left are real, the result is not complete.
+        JobStatus::Killed => EndReason::Disconnect,
+        _ if job.refused() => EndReason::Ceiling,
+        _ => EndReason::SourceEnd,
+    };
+    let facts = job.close_stream(reason);
+    let record = job.snapshot();
+    notices.post_job_finished(
+        job.agent_label(),
+        &record.id,
+        record.status,
+        exit_code,
+        facts.bytes_kept,
+        facts.total_lines,
+    );
     child.finish(natural_exit, job.status() == JobStatus::Killed);
 }
 
-/// Read one pipe of a background job to EOF, handing each decoded piece to the job.
-async fn pump_job<R>(mut reader: R, job: Arc<Job>, channel: JobChannel)
+/// Read one pipe of a background job to EOF, folding it into the job's result.
+///
+/// A job that reaches the stop threshold is killed here: the stream only reports
+/// the ceiling, and the owner of the process is the only thing that can end it.
+async fn pump_job<R>(mut reader: R, job: Arc<Job>, channel: Channel)
 where
     R: AsyncRead + Unpin,
 {
-    let mut decoder = Utf8Stream::default();
     let mut buffer = vec![0u8; READ_CHUNK];
     loop {
-        let read = match reader.read(&mut buffer).await {
+        match reader.read(&mut buffer).await {
             Ok(0) => break,
-            Ok(read) => read,
+            Ok(read) => {
+                if job.write(channel, &buffer[..read]) == Verdict::Ceiling {
+                    job.kill_group();
+                }
+            }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => break,
-        };
-        let (text, undecodable) = decoder.push(&buffer[..read]);
-        job.append(channel, &text, undecodable);
+        }
     }
-    // An incomplete sequence at EOF can never be completed; it was dropped.
-    let (text, undecodable) = decoder.finish();
-    job.append(channel, &text, undecodable);
 }
 
 async fn start(
     task: StreamTask,
     shells: &Shells,
     workspaces: &Registry,
+    streams: &Arc<StreamStore>,
     global_shell: bool,
 ) -> Terminal {
-    let StreamTask {
-        request, out, stop, ..
-    } = task;
+    let StreamTask { request, stop, .. } = task;
     let params: ShellRunParams = match decode(&request) {
         Ok(params) => params,
         Err(error) => return Terminal::Err(error),
     };
+    let started = Instant::now();
     let workdir = match resolve_workdir(&params.workdir, params.workspace.as_deref(), workspaces) {
         Ok(workdir) => workdir,
         Err(error) => return Terminal::Err(error),
@@ -574,30 +621,28 @@ async fn start(
     let mut child = ChildGuard::new(child);
     let mut tree = Tree::new(&*child);
 
+    // A foreground result starts in memory: it only becomes a file if it crosses
+    // its inline budget, and then it is the same file `result.read` pages.
+    let max_bytes = params.max_bytes.unwrap_or(DEFAULT_RESULT_BYTES);
+    let stream = Stream::foreground(Arc::clone(streams), request.agent.clone(), max_bytes);
     let stdout = child.stdout().take().expect("stdout is piped");
     let stderr = child.stderr().take().expect("stderr is piped");
-    let stdout_tail = Arc::new(Mutex::new(Tail::default()));
-    let stderr_tail = Arc::new(Mutex::new(Tail::default()));
+    // The ceiling is reported by the stream and acted on here: only the owner of
+    // the process can end it.
+    let (ceiling, mut reached) = watch::channel(false);
     let mut pumps = Pumps {
         stdout: tokio::spawn(pump(
             stdout,
-            out.clone(),
-            request.id.clone(),
-            STREAM_STDOUT,
-            Arc::clone(&stdout_tail),
+            Arc::clone(&stream),
+            Channel::Stdout,
+            ceiling.clone(),
         )),
-        stderr: tokio::spawn(pump(
-            stderr,
-            out,
-            request.id.clone(),
-            STREAM_STDERR,
-            Arc::clone(&stderr_tail),
-        )),
+        stderr: tokio::spawn(pump(stderr, Arc::clone(&stream), Channel::Stderr, ceiling)),
     };
 
     let budget = Duration::from_millis(params.timeout_ms.max(1));
     let deadline = Duration::from_millis(request.deadline_ms);
-    let end = wait_for(&mut *child, &stop, budget, deadline).await;
+    let end = wait_for(&mut *child, &stop, budget, deadline, &mut reached).await;
 
     match &end {
         // The command exited on its own. A process it started may legitimately
@@ -613,29 +658,43 @@ async fn start(
         }
     }
     child.disarm();
-    // Every event must be out before the terminal frame, so the readers are
+    // Every byte must be folded before the terminal frame, so the readers are
     // drained here rather than left to race the response.
     pumps.drain().await;
 
-    let stdout = snapshot(&stdout_tail);
-    let stderr = snapshot(&stderr_tail);
-    let output = Output { stdout, stderr };
+    let reason = match &end {
+        End::Exit(Ok(_)) => EndReason::SourceEnd,
+        End::Ceiling => EndReason::Ceiling,
+        _ => EndReason::Disconnect,
+    };
+    let mut facts = stream.finish(reason);
+    facts.duration_ms = Some(started.elapsed().as_millis() as u64);
     match end {
-        End::Exit(Ok(status)) => Terminal::Ok(json!(ShellRunResult {
-            resolved_as: shell,
-            exit_code: status.code(),
-            signal: signal_name(&status),
-            stdout: output.stdout.text,
-            stderr: output.stderr.text,
-            stdout_lost: output.stdout.lost,
-            stderr_lost: output.stderr.lost,
-        })),
+        End::Exit(Ok(status)) => {
+            facts.exit_code = status.code();
+            facts.signal = signal_name(&status);
+            let Tail {
+                stdout,
+                stderr,
+                body: _,
+            } = stream.tail();
+            Terminal::Ok(json!(ShellRunResult {
+                resolved_as: shell,
+                tail: ShellTail { stdout, stderr },
+                id: stream.id(),
+                facts,
+            }))
+        }
         End::Exit(Err(error)) => Terminal::Err(
             ProtocolError::new(
                 ErrorCode::UpstreamError,
                 format!("cannot wait for the command: {error}"),
             )
-            .with_data(with_output(json!({ "reason": "wait_failed" }), &output)),
+            .with_data(with_output(
+                json!({ "reason": "wait_failed" }),
+                &stream,
+                &facts,
+            )),
         ),
         End::CommandTimeout => Terminal::Err(
             ProtocolError::new(
@@ -647,19 +706,33 @@ async fn start(
             )
             .with_data(with_output(
                 json!({ "reason": "command_timeout", "timeout_ms": budget.as_millis() as u64 }),
-                &output,
+                &stream,
+                &facts,
             )),
         ),
         End::Deadline => {
             let mut error = deadline_error(deadline);
             error.data = Some(with_output(
                 error.data.take().unwrap_or_else(|| json!({})),
-                &output,
+                &stream,
+                &facts,
             ));
             Terminal::Err(error)
         }
         // The loop already answered `cancelled`; this value is dropped.
         End::Stopped => Terminal::Err(cancelled("cancelled")),
+        // The command was cancelled because its output crossed the stop threshold.
+        End::Ceiling => Terminal::Err(
+            ProtocolError::new(
+                ErrorCode::UpstreamError,
+                "output too large: the command was stopped".to_string(),
+            )
+            .with_data(with_output(
+                json!({ "reason": "output_too_large" }),
+                &stream,
+                &facts,
+            )),
+        ),
     }
 }
 
@@ -673,6 +746,8 @@ enum End {
     Deadline,
     /// The sigil cancelled the request.
     Stopped,
+    /// The output crossed the stop threshold, so the command was ended.
+    Ceiling,
 }
 
 async fn wait_for(
@@ -680,11 +755,13 @@ async fn wait_for(
     stop: &StopSignal,
     budget: Duration,
     deadline: Duration,
+    ceiling: &mut watch::Receiver<bool>,
 ) -> End {
     tokio::select! {
         biased;
         () = stop.stopped() => End::Stopped,
         () = tokio::time::sleep(deadline) => End::Deadline,
+        Ok(_) = ceiling.wait_for(|hit| *hit) => End::Ceiling,
         () = tokio::time::sleep(budget) => End::CommandTimeout,
         status = wait_leader(child) => End::Exit(status),
     }
@@ -706,197 +783,61 @@ impl Pumps {
         .await;
         if drained.is_err() {
             // Something outside the process group still holds a pipe. Keep what
-            // was already streamed instead of waiting for it to close.
+            // was already folded instead of waiting for it to close.
             self.stdout.abort();
             self.stderr.abort();
         }
     }
 }
 
-/// Read one pipe to EOF, streaming each chunk and keeping a bounded tail.
-async fn pump<R>(
-    mut reader: R,
-    out: mpsc::Sender<WeavedToSigil>,
-    id: String,
-    stream: &'static str,
-    tail: Arc<Mutex<Tail>>,
-) where
+/// Read one pipe to EOF, folding each chunk into the result.
+///
+/// The pipe is decoded by the folder, which keeps an incomplete character at a
+/// chunk boundary and counts bytes it cannot decode: this reader never builds a
+/// text copy of its own, so a command's output costs exactly one buffer.
+async fn pump<R>(mut reader: R, stream: Arc<Stream>, channel: Channel, ceiling: watch::Sender<bool>)
+where
     R: AsyncRead + Unpin,
 {
-    let mut decoder = Utf8Stream::default();
-    let mut seq = 0u64;
     let mut buffer = vec![0u8; READ_CHUNK];
     loop {
-        let read = match reader.read(&mut buffer).await {
+        match reader.read(&mut buffer).await {
             Ok(0) => break,
-            Ok(read) => read,
+            Ok(read) => {
+                if stream.write(channel, &buffer[..read]) == Verdict::Ceiling {
+                    // The stream only says the threshold was crossed; ending the
+                    // command is the caller's business.
+                    ceiling.send_replace(true);
+                }
+            }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => break,
-        };
-        let (text, undecodable) = decoder.push(&buffer[..read]);
-        match emit(&out, &id, stream, seq, &tail, text, undecodable).await {
-            Some(next) => seq = next,
-            None => return,
         }
     }
-    // An incomplete sequence at EOF can never be completed; it was dropped.
-    let (text, undecodable) = decoder.finish();
-    let _ = emit(&out, &id, stream, seq, &tail, text, undecodable).await;
 }
 
-/// Stream one chunk, keeping it in the tail. `None` means the link is gone.
-async fn emit(
-    out: &mpsc::Sender<WeavedToSigil>,
-    id: &str,
-    stream: &'static str,
-    seq: u64,
-    tail: &Mutex<Tail>,
-    text: String,
-    undecodable: bool,
-) -> Option<u64> {
-    if text.is_empty() {
-        return Some(seq);
-    }
-    {
-        let mut tail = lock(tail);
-        tail.push(&text);
-        if undecodable {
-            tail.lost = true;
-        }
-    }
-    let event = WeavedToSigil::Event(Event {
-        id: id.to_string(),
-        stream: stream.to_string(),
-        seq,
-        data: text,
-        lost: undecodable.then_some(true),
-    });
-    out.send(event).await.ok().map(|()| seq + 1)
-}
-
-/// The last [`MAX_TAIL_BYTES`] of one stream, and whether anything was dropped.
-#[derive(Debug, Default)]
-struct Tail {
-    text: String,
-    lost: bool,
-}
-
-impl Tail {
-    /// Append, trimming in large steps so a chatty stream costs O(n), not O(n²).
-    fn push(&mut self, chunk: &str) {
-        self.text.push_str(chunk);
-        self.trim(MAX_TAIL_BYTES + TAIL_SLACK);
-    }
-
-    /// Cut the front so at most `cap` bytes remain, on a character boundary.
-    fn trim(&mut self, cap: usize) {
-        if self.text.len() <= cap {
-            return;
-        }
-        let mut cut = self.text.len() - cap;
-        while cut < self.text.len() && !self.text.is_char_boundary(cut) {
-            cut += 1;
-        }
-        self.text.drain(..cut);
-        self.lost = true;
-    }
-}
-
-/// One stream as it reaches the wire.
-#[derive(Debug)]
-struct TailSnapshot {
-    text: String,
-    lost: bool,
-}
-
-struct Output {
-    stdout: TailSnapshot,
-    stderr: TailSnapshot,
-}
-
-/// The wire-visible tail: at most [`MAX_TAIL_BYTES`], whatever the trimming
-/// slack left behind while the command was still running.
-fn snapshot(tail: &Mutex<Tail>) -> TailSnapshot {
-    let mut tail = lock(tail);
-    tail.trim(MAX_TAIL_BYTES);
-    TailSnapshot {
-        text: tail.text.clone(),
-        lost: tail.lost,
-    }
-}
-
-/// Merge the tails into an error's `data`, so a failed command still reports
-/// what it printed.
-fn with_output(data: serde_json::Value, output: &Output) -> serde_json::Value {
+/// Merge a failed command's tails and facts into its error's `data`, so a caller
+/// that only sees the error still knows what the command printed and whether the
+/// result can be read.
+fn with_output(data: serde_json::Value, stream: &Stream, facts: &Facts) -> serde_json::Value {
     let mut data = match data {
         serde_json::Value::Object(map) => map,
         _ => serde_json::Map::new(),
     };
-    data.insert("stdout".to_string(), json!(output.stdout.text));
-    data.insert("stderr".to_string(), json!(output.stderr.text));
-    data.insert("stdout_lost".to_string(), json!(output.stdout.lost));
-    data.insert("stderr_lost".to_string(), json!(output.stderr.lost));
+    let tail = stream.tail();
+    data.insert("stdout".to_string(), json!(tail.stdout));
+    data.insert("stderr".to_string(), json!(tail.stderr));
+    data.insert(
+        "id".to_string(),
+        stream
+            .id()
+            .map_or(serde_json::Value::Null, serde_json::Value::String),
+    );
+    data.insert(
+        "facts".to_string(),
+        serde_json::to_value(facts).unwrap_or(serde_json::Value::Null),
+    );
     serde_json::Value::Object(data)
-}
-
-/// A poisoned tail lock still holds valid text; recovering it is better than
-/// losing the output because a reader task panicked.
-fn lock(tail: &Mutex<Tail>) -> MutexGuard<'_, Tail> {
-    tail.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Incremental UTF-8 decoding: a multi-byte character may be split across two
-/// pipe reads, and the split is not lost data.
-#[derive(Debug, Default)]
-struct Utf8Stream {
-    pending: Vec<u8>,
-}
-
-impl Utf8Stream {
-    /// Decode everything decodable. `true` means bytes were replaced.
-    fn push(&mut self, chunk: &[u8]) -> (String, bool) {
-        self.pending.extend_from_slice(chunk);
-        let mut text = String::new();
-        let mut lost = false;
-        loop {
-            match std::str::from_utf8(&self.pending) {
-                Ok(valid) => {
-                    text.push_str(valid);
-                    self.pending.clear();
-                    return (text, lost);
-                }
-                Err(error) => {
-                    let valid = error.valid_up_to();
-                    text.push_str(
-                        std::str::from_utf8(&self.pending[..valid])
-                            .expect("valid_up_to is a valid prefix"),
-                    );
-                    match error.error_len() {
-                        // An incomplete tail: keep it for the next chunk.
-                        None => {
-                            self.pending.drain(..valid);
-                            return (text, lost);
-                        }
-                        // Illegal bytes: replace them and carry on.
-                        Some(len) => {
-                            text.push('\u{FFFD}');
-                            lost = true;
-                            self.pending.drain(..valid + len);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// End of stream: an incomplete sequence is a replacement character.
-    fn finish(&mut self) -> (String, bool) {
-        if self.pending.is_empty() {
-            return (String::new(), false);
-        }
-        self.pending.clear();
-        ("\u{FFFD}".to_string(), true)
-    }
 }
 
 /// Owns the process group of one command, and kills it when nobody else did.
@@ -1221,10 +1162,27 @@ fn executable(path: &Path) -> bool {
 mod tests {
     use super::*;
 
-    use sigil_protocol::{JobKillOutcome, JobKillParams, JobOutputParams, Request};
+    use sigil_protocol::{JobKillOutcome, JobKillParams, Request, WeavedToSigil};
+    use tokio::sync::mpsc;
 
     use crate::job::KILL_GRACE;
+    use crate::stream::store::Limits;
     use crate::test_support::temp_dir;
+
+    /// A result directory of this test's own: every stream is created inside it.
+    fn streams() -> Arc<StreamStore> {
+        StreamStore::open(temp_dir("shell-streams"), Limits::default()).expect("open store")
+    }
+
+    fn notices() -> Arc<Notices> {
+        Notices::new()
+    }
+
+    /// One page of a job's result, as `result.read` would answer it.
+    fn page(job: &Job, selector: &[&str]) -> crate::stream::read::Page {
+        let tokens: Vec<String> = selector.iter().map(|token| token.to_string()).collect();
+        job.stream().page(&tokens, 0).expect("a job has a result")
+    }
 
     fn with_bash(path: Option<&Path>) -> ShellConfig {
         ShellConfig {
@@ -1307,94 +1265,6 @@ mod tests {
             shells.info()["bash"].path.as_deref(),
             Some(script.to_string_lossy().as_ref())
         );
-    }
-
-    #[test]
-    fn a_split_character_is_not_lost_data() {
-        let mut decoder = Utf8Stream::default();
-        let bytes = "héllo".as_bytes();
-        let (first, lost) = decoder.push(&bytes[..2]);
-        assert!(!lost);
-        assert_eq!(first, "h");
-        let (second, lost) = decoder.push(&bytes[2..]);
-        assert!(!lost);
-        assert_eq!(second, "éllo");
-        assert_eq!(decoder.finish(), (String::new(), false));
-    }
-
-    #[test]
-    fn illegal_bytes_are_replaced_and_marked_lost() {
-        let mut decoder = Utf8Stream::default();
-        let (text, lost) = decoder.push(&[b'a', 0xff, b'b']);
-        assert!(lost);
-        assert_eq!(text, "a\u{FFFD}b");
-    }
-
-    #[test]
-    fn an_incomplete_sequence_at_eof_is_replaced() {
-        let mut decoder = Utf8Stream::default();
-        let bytes = "é".as_bytes();
-        let (text, lost) = decoder.push(&bytes[..1]);
-        assert!(text.is_empty(), "an incomplete character is held back");
-        assert!(!lost);
-        assert_eq!(decoder.finish(), ("\u{FFFD}".to_string(), true));
-        assert_eq!(
-            decoder.finish(),
-            (String::new(), false),
-            "finishing twice is empty"
-        );
-    }
-
-    #[test]
-    fn the_tail_keeps_the_last_mib_and_marks_the_loss() {
-        let chunk = "x".repeat(64 * 1024);
-        let tail = Mutex::new(Tail::default());
-        for _ in 0..40 {
-            lock(&tail).push(&chunk);
-        }
-        // 2.5 MiB written; the result keeps the tail, bounded by the cap.
-        let capped = snapshot(&tail);
-        assert!(
-            capped.text.len() <= MAX_TAIL_BYTES,
-            "kept {} bytes",
-            capped.text.len()
-        );
-        assert!(capped.lost);
-        assert!(capped.text.bytes().all(|byte| byte == b'x'));
-        assert!(capped.text.ends_with("xxxxxxxx"), "the newest bytes win");
-    }
-
-    /// Trimming happens in slack-sized steps while the command runs, so a stream
-    /// that stops just past the cap must still be cut for the result.
-    #[test]
-    fn a_stream_that_stops_between_the_cap_and_the_slack_is_still_capped() {
-        let tail = Mutex::new(Tail::default());
-        lock(&tail).push(&"x".repeat(MAX_TAIL_BYTES + 14_016));
-        assert!(
-            lock(&tail).text.len() > MAX_TAIL_BYTES,
-            "slack is held back"
-        );
-        let capped = snapshot(&tail);
-        assert_eq!(capped.text.len(), MAX_TAIL_BYTES);
-        assert!(capped.lost);
-    }
-
-    #[test]
-    fn a_small_stream_is_kept_whole_and_never_marked_lost() {
-        let mut tail = Tail::default();
-        tail.push("one\n");
-        tail.push("two\n");
-        assert_eq!(tail.text, "one\ntwo\n");
-        assert!(!tail.lost);
-    }
-
-    #[test]
-    fn the_tail_cuts_on_a_character_boundary() {
-        let tail = Mutex::new(Tail::default());
-        lock(&tail).push(&"é".repeat(1024 * 1024)); // 2 MiB of two-byte characters
-        let capped = snapshot(&tail);
-        assert!(capped.text.len() <= MAX_TAIL_BYTES);
-        assert!(capped.text.chars().all(|character| character == 'é'));
     }
 
     #[test]
@@ -1546,7 +1416,8 @@ mod tests {
     async fn a_shell_outside_every_workspace_needs_global_shell() {
         let dir = temp_dir("shell-global-closed");
         let (task, _rx) = run_task(Some("bash"), "true", &dir);
-        let terminal = start(task, &Shells::detect(), &Registry::new(), false).await;
+        let streams = streams();
+        let terminal = start(task, &Shells::detect(), &Registry::new(), &streams, false).await;
         let Terminal::Err(error) = terminal else {
             panic!("global shell is closed");
         };
@@ -1585,13 +1456,14 @@ mod tests {
         let (mut task, _rx) = run_task(Some("bash"), "printf '%s' \"$GRIMOIRE_CHILD_ENV\"", &dir);
         task.request.params["workspace"] = json!(info.name);
         task.request.params["workdir"] = json!(".");
-        let terminal = start(task, &Shells::detect(), &registry, false).await;
+        let streams = streams();
+        let terminal = start(task, &Shells::detect(), &registry, &streams, false).await;
         let Terminal::Ok(value) = terminal else {
             panic!("the shell must run: {terminal:?}");
         };
         let result: sigil_protocol::ShellRunResult =
             serde_json::from_value(value).expect("shell result");
-        assert_eq!(result.stdout, "from-direnv");
+        assert_eq!(result.tail.stdout, "from-direnv");
     }
 
     /// One `shell.start` against the given shells set.
@@ -1603,7 +1475,17 @@ mod tests {
         workdir: &Path,
     ) -> Terminal {
         let (task, _rx) = start_task_with(shell, command, workdir, StopSignal::new());
-        background(task, shells, &Registry::new(), jobs, true).await
+        let streams = streams();
+        background(
+            task,
+            shells,
+            &Registry::new(),
+            jobs,
+            &streams,
+            &notices(),
+            true,
+        )
+        .await
     }
 
     /// One `shell.run` against the given shells set.
@@ -1614,7 +1496,8 @@ mod tests {
         workdir: &Path,
     ) -> Terminal {
         let (task, _rx) = run_task(shell, command, workdir);
-        start(task, shells, &Registry::new(), true).await
+        let streams = streams();
+        start(task, shells, &Registry::new(), &streams, true).await
     }
 
     /// A `pwsh` stand-in that runs its `-Command` argument through `/bin/sh`, so
@@ -1645,8 +1528,12 @@ mod tests {
         let result: ShellRunResult = serde_json::from_value(result).expect("shell result");
         assert_eq!(result.resolved_as, platform_default());
         assert_eq!(result.resolved_as, ShellKind::Bash);
-        assert_eq!(result.exit_code, Some(0));
-        assert_eq!(result.stdout, "default");
+        assert_eq!(result.facts.exit_code, Some(0));
+        assert_eq!(result.tail.stdout, "default");
+        assert!(
+            result.id.is_none(),
+            "a small foreground result carries no id"
+        );
     }
 
     /// The background handle names the same resolution, and the job it admits is
@@ -1664,19 +1551,19 @@ mod tests {
         assert_eq!(started.resolved_as, platform_default());
         assert_eq!(started.resolved_as, ShellKind::Bash);
 
-        let job = jobs.get(&started.job_id).expect("admitted");
+        let job = jobs.get(&started.id).expect("admitted");
         assert_eq!(job.snapshot().kind, ShellKind::Bash);
-        let settled = jobs
-            .output_wait(&JobOutputParams {
-                job_id: started.job_id,
-                from_seq: 0,
-                limit_bytes: None,
-                wait_ms: Some(5_000),
-            })
-            .await
-            .expect("settlement");
-        let text: String = settled.chunks.into_iter().map(|chunk| chunk.text).collect();
-        assert_eq!(text, "background");
+        // The job answered with a result that already exists: one byte of output is
+        // still a readable file, because a background job is read after the answer.
+        assert!(
+            job.stream()
+                .path()
+                .expect("a job always has a file")
+                .exists()
+        );
+        let settled = jobs.settle_wait(&started.id, Duration::from_secs(5)).await;
+        assert_eq!(settled.status, JobStatus::Completed);
+        assert_eq!(page(&job, &["1-10", "raw"]).text, "background");
     }
 
     /// An explicit family still wins over the platform default, and both result
@@ -1693,7 +1580,7 @@ mod tests {
         };
         let result: ShellRunResult = serde_json::from_value(result).expect("shell result");
         assert_eq!(result.resolved_as, ShellKind::Pwsh);
-        assert_eq!(result.stdout, "explicit");
+        assert_eq!(result.tail.stdout, "explicit");
 
         let jobs = JobManager::new();
         let terminal = start_with(&shells, &jobs, Some("pwsh"), "printf started", &dir).await;
@@ -1703,15 +1590,29 @@ mod tests {
         let started: ShellStartResult = serde_json::from_value(started).expect("start result");
         assert_eq!(started.resolved_as, ShellKind::Pwsh);
         assert_eq!(
-            jobs.get(&started.job_id).expect("admitted").snapshot().kind,
+            jobs.get(&started.id).expect("admitted").snapshot().kind,
             ShellKind::Pwsh
         );
     }
 
     /// One `shell.start` against a fresh node, answered as the dispatcher sees it.
-    async fn start_in(jobs: &JobManager, command: &str, workdir: &Path) -> Terminal {
+    async fn start_in(
+        jobs: &JobManager,
+        streams: &Arc<StreamStore>,
+        command: &str,
+        workdir: &Path,
+    ) -> Terminal {
         let (task, _rx) = start_task(command, workdir, StopSignal::new());
-        background(task, &Shells::detect(), &Registry::new(), jobs, true).await
+        background(
+            task,
+            &Shells::detect(),
+            &Registry::new(),
+            jobs,
+            streams,
+            &notices(),
+            true,
+        )
+        .await
     }
 
     /// Whether a pid of this user's still exists. Signal 0 checks without touching
@@ -1747,15 +1648,22 @@ mod tests {
         let dir = temp_dir("job-capacity");
         let marker = dir.join("spawned");
         let jobs = JobManager::new();
+        let streams = streams();
         // Every slot is live, so nothing can be evicted to make room.
         for _ in 0..sigil_protocol::MAX_RETAINED_JOBS {
-            jobs.reserve(ShellKind::Bash, "occupied".to_string())
-                .expect("a free slot")
-                .commit();
+            jobs.reserve(
+                ShellKind::Bash,
+                "occupied".to_string(),
+                Arc::clone(&streams),
+                None,
+                64 * 1024,
+            )
+            .expect("a free slot")
+            .commit();
         }
         let command = format!("printf spawned > '{}'; sleep 30", marker.display());
 
-        let terminal = start_in(&jobs, &command, &dir).await;
+        let terminal = start_in(&jobs, &streams, &command, &dir).await;
         let Terminal::Err(error) = terminal else {
             panic!("a full table must refuse the start");
         };
@@ -1783,9 +1691,16 @@ mod tests {
         let shells = Shells::detect();
         let program = shells.path(ShellKind::Bash).expect("bash on a Unix node");
         let jobs = JobManager::new();
+        let streams = streams();
 
         let reservation = jobs
-            .reserve(ShellKind::Bash, command.clone())
+            .reserve(
+                ShellKind::Bash,
+                command.clone(),
+                Arc::clone(&streams),
+                None,
+                64 * 1024,
+            )
             .expect("a free slot");
         let mut line = command_for(
             program,
@@ -1801,7 +1716,7 @@ mod tests {
         let job = reservation.commit();
         let killed = jobs
             .kill(&JobKillParams {
-                job_id: job.id().to_string(),
+                id: job.id().to_string(),
                 reason: Some("cancelled".to_string()),
             })
             .expect("kill");
@@ -1835,10 +1750,11 @@ mod tests {
             pids = pids.display()
         );
         let jobs = JobManager::new();
-        let Terminal::Ok(started) = start_in(&jobs, &command, &dir).await else {
+        let streams = streams();
+        let Terminal::Ok(started) = start_in(&jobs, &streams, &command, &dir).await else {
             panic!("the job starts");
         };
-        let job_id = started["job_id"].as_str().expect("an id").to_string();
+        let job_id = started["id"].as_str().expect("an id").to_string();
         let job = jobs.get(&job_id).expect("admitted");
 
         let (leader, child) = written_pids(&pids).await;
@@ -1861,7 +1777,7 @@ mod tests {
 
         let killed = jobs
             .kill(&JobKillParams {
-                job_id: job_id.clone(),
+                id: job_id.clone(),
                 reason: Some("drain".to_string()),
             })
             .expect("kill");
@@ -1883,17 +1799,9 @@ mod tests {
             "the first kill in the drain window must send SIGTERM"
         );
 
-        let settled = jobs
-            .output_wait(&JobOutputParams {
-                job_id,
-                from_seq: 0,
-                limit_bytes: None,
-                wait_ms: Some(5_000),
-            })
-            .await
-            .expect("settlement");
-        assert_eq!(settled.job.status, JobStatus::Killed);
-        assert_eq!(settled.job.detail.as_deref(), Some("killed: drain"));
+        let settled = jobs.settle_wait(&job_id, Duration::from_secs(5)).await;
+        assert_eq!(settled.status, JobStatus::Killed);
+        assert_eq!(settled.detail.as_deref(), Some("killed: drain"));
         // The subshell is reparented when the leader exits, so its exit is reaped
         // by init, not by this process: poll instead of assuming it is already gone.
         for _ in 0..100 {
@@ -1923,10 +1831,11 @@ mod tests {
             ready.display()
         );
         let jobs = JobManager::new();
-        let Terminal::Ok(started) = start_in(&jobs, &command, &dir).await else {
+        let streams = streams();
+        let Terminal::Ok(started) = start_in(&jobs, &streams, &command, &dir).await else {
             panic!("the job starts");
         };
-        let job_id = started["job_id"].as_str().expect("an id").to_string();
+        let job_id = started["id"].as_str().expect("an id").to_string();
         for _ in 0..150 {
             if ready.exists() {
                 break;
@@ -1938,7 +1847,7 @@ mod tests {
         let began = Instant::now();
         let killed = jobs
             .kill(&JobKillParams {
-                job_id: job_id.clone(),
+                id: job_id.clone(),
                 reason: Some("stubborn".to_string()),
             })
             .expect("kill");
@@ -1959,16 +1868,10 @@ mod tests {
         assert!(began.elapsed() < KILL_GRACE, "the grace is not over yet");
 
         let settled = jobs
-            .output_wait(&JobOutputParams {
-                job_id,
-                from_seq: 0,
-                limit_bytes: None,
-                wait_ms: Some(KILL_GRACE.as_millis() as u64 + 3_000),
-            })
-            .await
-            .expect("settlement");
-        assert_eq!(settled.job.status, JobStatus::Killed);
-        assert!(settled.job.finished_at.is_some());
+            .settle_wait(&job_id, KILL_GRACE + Duration::from_secs(3))
+            .await;
+        assert_eq!(settled.status, JobStatus::Killed);
+        assert!(settled.finished_at.is_some());
         assert!(
             began.elapsed() >= KILL_GRACE,
             "the SIGKILL waits for the grace"

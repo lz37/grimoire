@@ -122,8 +122,12 @@ pub const METHOD_SHELL_START: &str = "shell.start";
 pub const METHOD_JOB_LIST: &str = "job.list";
 /// Report one job's lifecycle state.
 pub const METHOD_JOB_GET: &str = "job.get";
-/// Read one job's retained output from a cursor.
-pub const METHOD_JOB_OUTPUT: &str = "job.output";
+/// Read a range of one stored result.
+pub const METHOD_RESULT_READ: &str = "result.read";
+/// List the results this caller still has on the node.
+pub const METHOD_RESULT_LIST: &str = "result.list";
+/// Delete one stored result.
+pub const METHOD_RESULT_RELEASE: &str = "result.release";
 /// Ask for one job to be stopped.
 pub const METHOD_JOB_KILL: &str = "job.kill";
 /// Stream one image's bytes and report its media type.
@@ -186,8 +190,10 @@ pub const METHODS: &[&str] = &[
     METHOD_SHELL_START,
     METHOD_JOB_LIST,
     METHOD_JOB_GET,
-    METHOD_JOB_OUTPUT,
     METHOD_JOB_KILL,
+    METHOD_RESULT_READ,
+    METHOD_RESULT_LIST,
+    METHOD_RESULT_RELEASE,
     METHOD_FS_IMAGE,
     METHOD_WORKSPACE_OPEN,
     METHOD_WORKSPACE_CLOSE,
@@ -224,18 +230,15 @@ pub const MAX_SEARCH_RESULTS: u64 = 1000;
 /// nothing has settled yet the node answers `overloaded` instead of growing.
 pub const MAX_RETAINED_JOBS: u64 = 64;
 
-/// Bytes of output one job retains across both pipes before the oldest chunks
-/// are dropped and `lossy` is set.
-pub const JOB_OUTPUT_CACHE_BYTES: u64 = 1024 * 1024;
+/// Inline budget of one result (`X`) when the caller omits `max_bytes`.
+///
+/// It is one budget for the whole result, not one per channel: a command that
+/// prints 30 KiB on each pipe has crossed it. A result within it is answered
+/// inline and never gets an id.
+pub const DEFAULT_RESULT_BYTES: u64 = 50 * 1024;
 
-/// Smallest `limit_bytes` one `job.output` call may ask for.
-pub const JOB_OUTPUT_MIN_BYTES: u64 = 16 * 1024;
-/// `limit_bytes` one `job.output` call gets when it asks for none.
-pub const JOB_OUTPUT_DEFAULT_BYTES: u64 = 64 * 1024;
-/// Largest `limit_bytes` one `job.output` call may ask for.
-pub const JOB_OUTPUT_MAX_BYTES: u64 = 256 * 1024;
-/// Longest `wait_ms` one `job.output` call may ask for.
-pub const JOB_OUTPUT_MAX_WAIT_MS: u64 = 600_000;
+/// Bytes one page of a stored result returns when the caller names no budget.
+pub const RESULT_PAGE_BYTES: u64 = 256 * 1024;
 
 /// Largest image `fs.image` will read, in bytes.
 pub const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
@@ -844,6 +847,139 @@ impl ShellKind {
     }
 }
 
+/// Why a result is not the whole of what its producer wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+pub enum IncompleteReason {
+    /// The output crossed the node's stop threshold and the command was cancelled.
+    Ceiling,
+    /// The link or the node lost the command.
+    Disconnect,
+    /// Bytes were not decodable as UTF-8, so the text is not a faithful copy.
+    Decode,
+    /// The node stopped while the result was still open.
+    NodeShutdown,
+}
+
+impl IncompleteReason {
+    /// Every reason, in emitted order.
+    pub const ALL: [Self; 4] = [
+        Self::Ceiling,
+        Self::Disconnect,
+        Self::Decode,
+        Self::NodeShutdown,
+    ];
+
+    /// The wire spelling, which is also the generated TypeScript literal.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ceiling => "ceiling",
+            Self::Disconnect => "disconnect",
+            Self::Decode => "decode",
+            Self::NodeShutdown => "node-shutdown",
+        }
+    }
+}
+
+/// What one part of a result was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum FactPartKind {
+    Text,
+    Structured,
+    Image,
+    Audio,
+    Resource,
+}
+
+impl FactPartKind {
+    /// Every kind, in emitted order.
+    pub const ALL: [Self; 5] = [
+        Self::Text,
+        Self::Structured,
+        Self::Image,
+        Self::Audio,
+        Self::Resource,
+    ];
+
+    /// The wire spelling, which is also the generated TypeScript literal.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Structured => "structured",
+            Self::Image => "image",
+            Self::Audio => "audio",
+            Self::Resource => "resource",
+        }
+    }
+}
+
+/// One part of a result that was not plain text.
+///
+/// `stored` says whether the part's bytes are in the result file. A binary part is
+/// never stored there: it is named here and travels as an attachment, so a reader
+/// knows it existed and how big it was.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct FactPart {
+    /// Position in the response, from 0.
+    pub index: u64,
+    pub kind: FactPartKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub mime: Option<String>,
+    pub bytes: u64,
+    pub stored: bool,
+}
+
+/// What actually happened to one result.
+///
+/// The facts are the honest half of an answer: the tail is only the suffix the node
+/// could afford to hand over, and these numbers say how much it is not showing.
+/// They appear identically in the value and in the text a caller renders, so a
+/// model reading either one knows whether it saw everything.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct Facts {
+    /// Folded bytes the producer wrote, whether or not they are still stored.
+    ///
+    /// A page read from storage reports what the file holds here, because the
+    /// number of bytes a compaction dropped is not a fact the file kept;
+    /// `head_dropped` and `partial_first_line` are what say the text is not the
+    /// whole of it.
+    pub bytes_seen: u64,
+    /// Bytes the result still holds.
+    pub bytes_kept: u64,
+    /// Highest line number the result holds, dropped lines included.
+    pub total_lines: u64,
+    /// Whole lines were dropped from the head to stay within the retention budget.
+    pub head_dropped: bool,
+    /// The first line the result holds is only the tail of a larger line.
+    pub partial_first_line: bool,
+    /// The producer reached its own end.
+    ///
+    /// `head_dropped` and `partial_first_line` say whether lines were given up to
+    /// stay within the retention budget: a result can be complete as a *producer*
+    /// and still be missing its first line.
+    pub source_complete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub incomplete_reason: Option<IncompleteReason>,
+    /// The process exit code, when it ended with one and a caller asked for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub exit_code: Option<i32>,
+    /// The signal that ended the process, when one did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub signal: Option<String>,
+    /// Wall-clock milliseconds the command ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub duration_ms: Option<u64>,
+    /// Every non-text part of the result, in response order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<FactPart>,
+}
+
 /// `shell.run` parameters. `workdir` is required and is a target-native path
 /// unless `workspace` names a workspace, in which case it is relative to it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -862,23 +998,38 @@ pub struct ShellRunParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub workspace: Option<String>,
+    /// Inline budget of the whole result (`X`). Absent means
+    /// [`DEFAULT_RESULT_BYTES`]. A result that crosses it is also stored, under
+    /// the `id` the answer carries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub max_bytes: Option<u64>,
 }
 
-/// `shell.run` result. `exit_code` is `null` when a signal ended the process,
-/// and `signal` then names it.
+/// `shell.run` result.
+///
+/// The two channels come back as the tail of each one — the suffix of what the
+/// node kept, folded the way a read shows it — plus the facts a caller needs to
+/// describe the result honestly. `id` is present only when the result crossed its
+/// inline budget: a small result is answered whole and has nothing to read later.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ShellRunResult {
     /// The shell family that actually ran the command.
     pub resolved_as: ShellKind,
-    pub exit_code: Option<i32>,
+    /// The suffix of each channel, folded and terminated by a newline per line.
+    pub tail: ShellTail,
+    /// The stored result, present only when the output crossed `max_bytes`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub signal: Option<String>,
+    pub id: Option<String>,
+    pub facts: Facts,
+}
+
+/// The tail of one shell result: one folded suffix per channel.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ShellTail {
     pub stdout: String,
     pub stderr: String,
-    /// Set when stream output beyond the node's buffer was dropped.
-    pub stdout_lost: bool,
-    pub stderr_lost: bool,
 }
 
 /// `shell.start` parameters.
@@ -900,14 +1051,24 @@ pub struct ShellStartParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub workspace: Option<String>,
+    /// Inline budget of the whole result (`X`). A background result always has a
+    /// file, so this only bounds the part a reader is handed inline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub max_bytes: Option<u64>,
 }
 
 /// `shell.start` result: the job that now owns the command, and where it runs.
+///
+/// `id` is the result the job writes — the same name `result.read` and
+/// `job_finished` use. It exists before the first byte does, so a job can be read
+/// while it runs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ShellStartResult {
     /// The shell family the job actually runs.
     pub resolved_as: ShellKind,
-    pub job_id: String,
+    /// The stored result the job appends to.
+    pub id: String,
     /// Canonical target-native absolute working directory of the job.
     pub workdir: String,
 }
@@ -955,33 +1116,16 @@ impl JobStatus {
     }
 }
 
-/// Which pipe one output chunk came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "snake_case")]
-pub enum JobChannel {
-    Stdout,
-    Stderr,
-}
-
-impl JobChannel {
-    /// Every channel, in emitted order.
-    pub const ALL: [Self; 2] = [Self::Stdout, Self::Stderr];
-
-    /// The wire spelling, which is also the generated TypeScript literal.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Stdout => "stdout",
-            Self::Stderr => "stderr",
-        }
-    }
-}
-
 /// One job as the node reports it.
 ///
-/// `kind` is the shell that runs the command and `label` is the command text, as
-/// the caller gave it: the node does not rewrite either. `started_at` and
-/// `finished_at` are Unix epoch milliseconds. `detail` is human-readable text that
-/// describes how a failed or killed job ended, and is never machine-parsed.
+/// `id` is the job's result: the same name `shell.start` answered with, the same
+/// name `result.read` pages, and the same name `job_finished` carries. `kind` is
+/// the shell that runs the command and `label` is the command text as the caller
+/// gave it: the node does not rewrite either. `started_at` and `finished_at` are
+/// Unix epoch milliseconds. `detail` is human-readable text that describes how a
+/// failed or killed job ended, and is never machine-parsed. `bytes` and `lines`
+/// are the stored result's size and last line number, so a caller can decide to
+/// read without a second call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct JobInfo {
     pub id: String,
@@ -995,6 +1139,14 @@ pub struct JobInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub finished_at: Option<i64>,
+    /// Bytes the stored result holds.
+    pub bytes: u64,
+    /// Highest line number the stored result holds.
+    pub lines: u64,
+    /// The exit code, once the command ended with one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub exit_code: Option<i32>,
 }
 
 /// `job.list` result, oldest admission first.
@@ -1003,16 +1155,16 @@ pub struct JobListResult {
     pub jobs: Vec<JobInfo>,
 }
 
-/// Parameters of `job.get`: the job id alone.
+/// Parameters of `job.get`: the job's result id alone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct JobGetParams {
-    pub job_id: String,
+    pub id: String,
 }
 
 /// `job.kill` parameters. `reason` is audit text; the node stops the group either way.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct JobKillParams {
-    pub job_id: String,
+    pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub reason: Option<String>,
@@ -1048,51 +1200,78 @@ pub struct JobKillResult {
     pub job: JobInfo,
 }
 
-/// `job.output` parameters.
+/// `result.read` parameters.
 ///
-/// `from_seq` is the cursor the previous answer returned as `next_seq`; absent
-/// means `0`. `limit_bytes` bounds the text this call returns and must lie in
-/// [`JOB_OUTPUT_MIN_BYTES`]..=[`JOB_OUTPUT_MAX_BYTES`]; absent means
-/// [`JOB_OUTPUT_DEFAULT_BYTES`]. `wait_ms` waits for the job's terminal state and
-/// never kills it; absent means "answer with what is retained now".
+/// `id` is the name `shell` or `shell.start` answered with. `selector` is the same
+/// token list a file read takes; absent means `["1-300"]`. `max_bytes` bounds this
+/// page, and a page never cuts inside a real line unless the line alone is larger
+/// than the whole budget.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-pub struct JobOutputParams {
-    pub job_id: String,
-    // Serde reads an absent cursor as `0`; the answer always carries one.
-    #[serde(default)]
-    #[ts(optional = nullable)]
-    pub from_seq: u64,
+pub struct ResultReadParams {
+    pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub limit_bytes: Option<u64>,
+    pub selector: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub wait_ms: Option<u64>,
+    pub max_bytes: Option<u64>,
 }
 
-/// One retained chunk of a job's output.
+/// `result.read` result: one page of a stored result.
 ///
-/// `seq` is one sequence over both pipes: it increases by one per chunk in the
-/// order the node read them, so `stdout` and `stderr` interleave as they happened.
+/// `next_selector` is the selector for what this page did not return; it is absent
+/// when everything selected was returned. `truncated` says the page stopped at
+/// `max_bytes`, and a page that stopped inside its very first line has no selector
+/// for the rest of that line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-pub struct JobChunk {
-    pub seq: u64,
-    pub channel: JobChannel,
+pub struct ResultReadResult {
     pub text: String,
+    /// `l` of the first line the result still holds.
+    pub first_line: u64,
+    /// `l` of the last line this page returned, or 0 when it returned none.
+    pub last_line: u64,
+    /// Highest `l` the result ever held, dropped lines included.
+    pub total_lines: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub next_selector: Option<Vec<String>>,
+    pub truncated: bool,
+    /// The result has an `end` record: no producer can append to it any more.
+    pub closed: bool,
+    pub facts: Facts,
 }
 
-/// `job.output` result.
-///
-/// `next_seq` is the cursor to pass as `from_seq` next time, and `lossy` says this
-/// answer is missing something: the job dropped older chunks to stay bounded, the
-/// caller's cursor was behind what is still retained, or bytes were not decodable
-/// as UTF-8. `job` is the lifecycle state the chunks were read under.
+/// One stored result, as a listing reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-pub struct JobOutputResult {
-    pub job: JobInfo,
-    pub chunks: Vec<JobChunk>,
-    pub next_seq: u64,
-    pub lossy: bool,
+pub struct ResultInfo {
+    pub id: String,
+    pub bytes: u64,
+    pub lines: u64,
+    /// Unix epoch seconds, from the result's `meta` record.
+    pub created_s: i64,
+    /// Unix epoch seconds of the last read, from the file's mtime.
+    pub last_read_s: i64,
+    /// The result is closed: no producer can append to it any more.
+    pub closed: bool,
+}
+
+/// `result.list` result, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ResultListResult {
+    pub results: Vec<ResultInfo>,
+}
+
+/// `result.release` parameters: the result to delete.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ResultReleaseParams {
+    pub id: String,
+}
+
+/// `result.release` result. Releasing an already released result is not an error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ResultReleaseResult {
+    /// Whether this call removed the file.
+    pub released: bool,
 }
 
 /// `fs.image` parameters. `path` follows the `fs.*` rule: a target-native absolute
@@ -2390,7 +2569,7 @@ mod tests {
     }
 
     #[test]
-    fn shell_shapes_report_exit_code_or_signal() {
+    fn shell_shapes_carry_a_tail_facts_and_an_optional_id() {
         assert_eq!(
             to_json(ShellRunParams {
                 shell: Some(ShellKind::Bash),
@@ -2398,6 +2577,7 @@ mod tests {
                 workdir: "/home/dev/proj".to_string(),
                 timeout_ms: 120_000,
                 workspace: None,
+                max_bytes: None,
             }),
             json!({
                 "shell": "bash",
@@ -2407,45 +2587,63 @@ mod tests {
             })
         );
         assert_eq!(to_json(ShellKind::Pwsh), json!("pwsh"));
-        assert_eq!(
-            to_json(ShellRunResult {
-                resolved_as: ShellKind::Bash,
-                exit_code: Some(0),
-                signal: None,
+        // A small result: two tails, the facts, and no id — there is nothing left
+        // to read, so no name is handed out.
+        let small = to_json(ShellRunResult {
+            resolved_as: ShellKind::Bash,
+            tail: ShellTail {
                 stdout: "done\n".to_string(),
                 stderr: String::new(),
-                stdout_lost: false,
-                stderr_lost: false,
-            }),
-            json!({
-                "resolved_as": "bash",
-                "exit_code": 0,
-                "stdout": "done\n",
-                "stderr": "",
-                "stdout_lost": false,
-                "stderr_lost": false,
-            })
+            },
+            id: None,
+            facts: Facts {
+                bytes_seen: 5,
+                bytes_kept: 5,
+                total_lines: 1,
+                source_complete: true,
+                exit_code: Some(0),
+                ..Facts::default()
+            },
+        });
+        assert_eq!(small["resolved_as"], json!("bash"));
+        assert_eq!(small["tail"], json!({ "stdout": "done\n", "stderr": "" }));
+        assert_eq!(small["facts"]["exit_code"], json!(0));
+        assert_eq!(small["facts"]["source_complete"], json!(true));
+        assert!(
+            small.get("id").is_none(),
+            "a small result carries no id: {small}"
         );
-        assert_eq!(
-            to_json(ShellRunResult {
-                resolved_as: ShellKind::Pwsh,
-                exit_code: None,
-                signal: Some("SIGTERM".to_string()),
+        assert!(
+            small.get("stdout").is_none(),
+            "the tails live under `tail`, not beside it"
+        );
+
+        // A large result: the id names the file, and the facts say what was given
+        // up. `exit_code` stays absent for a signal.
+        let large = to_json(ShellRunResult {
+            resolved_as: ShellKind::Pwsh,
+            tail: ShellTail {
                 stdout: String::new(),
                 stderr: String::new(),
-                stdout_lost: true,
-                stderr_lost: false,
-            }),
-            json!({
-                "resolved_as": "pwsh",
-                "exit_code": null,
-                "signal": "SIGTERM",
-                "stdout": "",
-                "stderr": "",
-                "stdout_lost": true,
-                "stderr_lost": false,
-            })
-        );
+            },
+            id: Some("3-1k".to_string()),
+            facts: Facts {
+                bytes_seen: 70_000_000,
+                bytes_kept: 16_777_216,
+                total_lines: 24_188,
+                head_dropped: true,
+                source_complete: false,
+                incomplete_reason: Some(IncompleteReason::Ceiling),
+                signal: Some("SIGTERM".to_string()),
+                duration_ms: Some(900),
+                ..Facts::default()
+            },
+        });
+        assert_eq!(large["id"], json!("3-1k"));
+        assert_eq!(large["facts"]["incomplete_reason"], json!("ceiling"));
+        assert_eq!(large["facts"]["head_dropped"], json!(true));
+        assert_eq!(large["facts"]["signal"], json!("SIGTERM"));
+        assert!(large["facts"].get("exit_code").is_none());
     }
 
     #[test]
@@ -2456,6 +2654,7 @@ mod tests {
             workdir: "/home/dev/proj".to_string(),
             timeout_ms: 120_000,
             workspace: None,
+            max_bytes: None,
         };
         assert_eq!(
             to_json(omitted.clone()),
@@ -2479,6 +2678,7 @@ mod tests {
             command: "pnpm dev".to_string(),
             workdir: "/home/dev/proj".to_string(),
             workspace: None,
+            max_bytes: None,
         };
         assert_eq!(
             to_json(omitted.clone()),
@@ -2637,6 +2837,7 @@ mod tests {
                 workdir: "/w".to_string(),
                 timeout_ms: 1,
                 workspace: None,
+                max_bytes: None,
             })
             .expect("serialises"),
             r#"{"shell":"bash","command":"ls","workdir":"/w","timeout_ms":1}"#
@@ -2665,6 +2866,7 @@ mod tests {
                 workdir: "src".to_string(),
                 timeout_ms: 120_000,
                 workspace: Some("proj".to_string()),
+                max_bytes: Some(65_536),
             }),
             json!({
                 "shell": "bash",
@@ -2672,6 +2874,7 @@ mod tests {
                 "workdir": "src",
                 "timeout_ms": 120_000,
                 "workspace": "proj",
+                "max_bytes": 65_536,
             })
         );
         assert_eq!(
@@ -3234,24 +3437,23 @@ mod tests {
     }
 
     #[test]
-    fn job_and_image_methods_and_limits_are_frozen() {
+    fn job_result_and_image_methods_and_limits_are_frozen() {
         assert_eq!(METHOD_SHELL_START, "shell.start");
         assert_eq!(METHOD_JOB_LIST, "job.list");
         assert_eq!(METHOD_JOB_GET, "job.get");
-        assert_eq!(METHOD_JOB_OUTPUT, "job.output");
         assert_eq!(METHOD_JOB_KILL, "job.kill");
+        assert_eq!(METHOD_RESULT_READ, "result.read");
+        assert_eq!(METHOD_RESULT_LIST, "result.list");
+        assert_eq!(METHOD_RESULT_RELEASE, "result.release");
         assert_eq!(METHOD_FS_IMAGE, "fs.image");
         assert_eq!(MAX_RETAINED_JOBS, 64);
-        assert_eq!(JOB_OUTPUT_CACHE_BYTES, 1_048_576);
-        assert_eq!(JOB_OUTPUT_MIN_BYTES, 16_384);
-        assert_eq!(JOB_OUTPUT_DEFAULT_BYTES, 65_536);
-        assert_eq!(JOB_OUTPUT_MAX_BYTES, 262_144);
-        assert_eq!(JOB_OUTPUT_MAX_WAIT_MS, 600_000);
         assert_eq!(MAX_IMAGE_BYTES, 8_388_608);
         assert_eq!(IMAGE_CHUNK_BYTES, 262_144);
-        // The cache holds at least a whole answer's worth of chunks, and the default
-        // budget sits between the two bounds.
-        assert_eq!(JOB_OUTPUT_CACHE_BYTES, 16 * JOB_OUTPUT_DEFAULT_BYTES);
+        // One result's inline budget and one page's budget are separate numbers:
+        // the first decides whether a result is stored at all, the second how much
+        // of a stored result one read shows.
+        assert_eq!(DEFAULT_RESULT_BYTES, 50 * 1024);
+        assert_eq!(RESULT_PAGE_BYTES, 256 * 1024);
     }
 
     #[test]
@@ -3262,6 +3464,7 @@ mod tests {
                 command: "pnpm dev".to_string(),
                 workdir: "/home/dev/proj".to_string(),
                 workspace: None,
+                max_bytes: None,
             }),
             json!({
                 "shell": "bash",
@@ -3275,6 +3478,7 @@ mod tests {
                 command: "Get-ChildItem".to_string(),
                 workdir: "src".to_string(),
                 workspace: Some("proj".to_string()),
+                max_bytes: None,
             }),
             json!({
                 "shell": "pwsh",
@@ -3286,19 +3490,19 @@ mod tests {
         assert_eq!(
             to_json(ShellStartResult {
                 resolved_as: ShellKind::Bash,
-                job_id: "bash-0123456789abcdef".to_string(),
+                id: "3-1k".to_string(),
                 workdir: "/home/dev/proj".to_string(),
             }),
             json!({
                 "resolved_as": "bash",
-                "job_id": "bash-0123456789abcdef",
+                "id": "3-1k",
                 "workdir": "/home/dev/proj",
             })
         );
     }
 
     #[test]
-    fn job_statuses_channels_and_outcomes_use_the_frozen_spellings() {
+    fn job_statuses_and_outcomes_use_the_frozen_spellings() {
         assert_eq!(
             JobStatus::ALL
                 .iter()
@@ -3315,14 +3519,6 @@ mod tests {
         for status in [JobStatus::Completed, JobStatus::Killed, JobStatus::Failed] {
             assert!(status.is_terminal(), "{status:?} holds no live process");
         }
-        assert_eq!(
-            JobChannel::ALL
-                .iter()
-                .map(|channel| channel.as_str())
-                .collect::<Vec<_>>(),
-            ["stdout", "stderr"]
-        );
-        assert_eq!(to_json(JobChannel::Stderr), json!("stderr"));
         assert_eq!(
             JobKillOutcome::ALL
                 .iter()
@@ -3343,40 +3539,51 @@ mod tests {
     #[test]
     fn job_info_omits_what_a_live_job_does_not_have() {
         let live = JobInfo {
-            id: "bash-0123456789abcdef".to_string(),
+            id: "3-1k".to_string(),
             kind: ShellKind::Bash,
             label: "pnpm dev".to_string(),
             status: JobStatus::Running,
             detail: None,
             started_at: 1_761_800_000_000,
             finished_at: None,
+            bytes: 0,
+            lines: 0,
+            exit_code: None,
         };
         assert_eq!(
             to_json(live.clone()),
             json!({
-                "id": "bash-0123456789abcdef",
+                "id": "3-1k",
                 "kind": "bash",
                 "label": "pnpm dev",
                 "status": "running",
                 "started_at": 1_761_800_000_000i64,
+                "bytes": 0,
+                "lines": 0,
             })
         );
         let settled = JobInfo {
             status: JobStatus::Failed,
             detail: Some("exit code 1".to_string()),
             finished_at: Some(1_761_800_012_345),
+            bytes: 4096,
+            lines: 42,
+            exit_code: Some(1),
             ..live
         };
         assert_eq!(
             to_json(settled.clone()),
             json!({
-                "id": "bash-0123456789abcdef",
+                "id": "3-1k",
                 "kind": "bash",
                 "label": "pnpm dev",
                 "status": "failed",
                 "detail": "exit code 1",
                 "started_at": 1_761_800_000_000i64,
                 "finished_at": 1_761_800_012_345i64,
+                "bytes": 4096,
+                "lines": 42,
+                "exit_code": 1,
             })
         );
         assert_eq!(
@@ -3385,109 +3592,164 @@ mod tests {
             }),
             json!({
                 "jobs": [{
-                    "id": "bash-0123456789abcdef",
+                    "id": "3-1k",
                     "kind": "bash",
                     "label": "pnpm dev",
                     "status": "failed",
                     "detail": "exit code 1",
                     "started_at": 1_761_800_000_000i64,
                     "finished_at": 1_761_800_012_345i64,
+                    "bytes": 4096,
+                    "lines": 42,
+                    "exit_code": 1,
                 }],
             })
         );
         assert_eq!(
             to_json(JobGetParams {
-                job_id: "bash-0123456789abcdef".to_string(),
+                id: "3-1k".to_string()
             }),
-            json!({ "job_id": "bash-0123456789abcdef" })
+            json!({ "id": "3-1k" })
         );
     }
 
     #[test]
-    fn job_output_carries_one_ordered_sequence_over_both_pipes() {
-        // Defaults: a cursor at zero, no budget and no wait.
-        let defaults: JobOutputParams =
-            serde_json::from_str(r#"{"job_id":"bash-0123456789abcdef"}"#).expect("parses");
-        assert_eq!(defaults.from_seq, 0);
-        assert_eq!(defaults.limit_bytes, None);
-        assert_eq!(defaults.wait_ms, None);
+    fn result_shapes_carry_a_page_its_facts_and_a_continuation() {
+        // A page with no selector and no budget: both are the node's defaults.
         assert_eq!(
-            to_json(defaults),
-            json!({ "job_id": "bash-0123456789abcdef", "from_seq": 0 })
+            serde_json::from_str::<ResultReadParams>(r#"{"id":"3-1k"}"#).expect("parses"),
+            ResultReadParams {
+                id: "3-1k".to_string(),
+                selector: None,
+                max_bytes: None,
+            }
         );
-
-        let full = JobOutputParams {
-            job_id: "bash-0123456789abcdef".to_string(),
-            from_seq: 12,
-            limit_bytes: Some(65_536),
-            wait_ms: Some(600_000),
+        let full = ResultReadParams {
+            id: "3-1k".to_string(),
+            selector: Some(vec!["100-200".to_string(), "raw".to_string()]),
+            max_bytes: Some(65_536),
         };
         let text = serde_json::to_string(&full).expect("serialises");
         assert_eq!(
-            serde_json::from_str::<JobOutputParams>(&text).expect("parses"),
+            serde_json::from_str::<ResultReadParams>(&text).expect("parses"),
             full
         );
 
-        let result = JobOutputResult {
-            job: JobInfo {
-                id: "bash-0123456789abcdef".to_string(),
-                kind: ShellKind::Bash,
-                label: "pnpm dev".to_string(),
-                status: JobStatus::Killed,
-                detail: Some("killed by request".to_string()),
-                started_at: 1_761_800_000_000,
-                finished_at: Some(1_761_800_000_500),
+        let page = to_json(ResultReadResult {
+            text: "12:ready".to_string(),
+            first_line: 1,
+            last_line: 12,
+            total_lines: 24_188,
+            next_selector: Some(vec!["13-300".to_string()]),
+            truncated: true,
+            closed: true,
+            facts: Facts {
+                bytes_seen: 70_000_000,
+                bytes_kept: 16_777_216,
+                total_lines: 24_188,
+                head_dropped: true,
+                source_complete: true,
+                ..Facts::default()
             },
-            chunks: vec![
-                JobChunk {
-                    seq: 12,
-                    channel: JobChannel::Stdout,
-                    text: "ready\n".to_string(),
-                },
-                JobChunk {
-                    seq: 13,
-                    channel: JobChannel::Stderr,
-                    text: "bad\n".to_string(),
-                },
-            ],
-            next_seq: 14,
-            lossy: true,
-        };
+        });
+        assert_eq!(page["text"], json!("12:ready"));
+        assert_eq!(page["first_line"], json!(1));
+        assert_eq!(page["last_line"], json!(12));
+        assert_eq!(page["next_selector"], json!(["13-300"]));
+        assert_eq!(page["truncated"], json!(true));
+        assert_eq!(page["facts"]["head_dropped"], json!(true));
+
+        // The listing names what can be read without reading the file.
+        let listing = to_json(ResultListResult {
+            results: vec![ResultInfo {
+                id: "3-1k".to_string(),
+                bytes: 4096,
+                lines: 42,
+                created_s: 1_762_761_600,
+                last_read_s: 1_762_761_660,
+                closed: true,
+            }],
+        });
         assert_eq!(
-            to_json(result.clone()),
+            listing,
             json!({
-                "job": {
-                    "id": "bash-0123456789abcdef",
-                    "kind": "bash",
-                    "label": "pnpm dev",
-                    "status": "killed",
-                    "detail": "killed by request",
-                    "started_at": 1_761_800_000_000i64,
-                    "finished_at": 1_761_800_000_500i64,
-                },
-                "chunks": [
-                    { "seq": 12, "channel": "stdout", "text": "ready\n" },
-                    { "seq": 13, "channel": "stderr", "text": "bad\n" },
-                ],
-                "next_seq": 14,
-                "lossy": true,
+                "results": [{
+                    "id": "3-1k",
+                    "bytes": 4096,
+                    "lines": 42,
+                    "created_s": 1_762_761_600i64,
+                    "last_read_s": 1_762_761_660i64,
+                    "closed": true,
+                }],
             })
         );
-        // The sequence is one over both pipes: consecutive chunks differ by one even
-        // when the channel changes.
-        assert_eq!(result.chunks[1].seq, result.chunks[0].seq + 1);
-        assert_eq!(result.next_seq, result.chunks[1].seq + 1);
+        assert_eq!(
+            to_json(ResultReleaseParams {
+                id: "3-1k".to_string(),
+            }),
+            json!({ "id": "3-1k" })
+        );
+        assert_eq!(
+            to_json(ResultReleaseResult { released: false }),
+            json!({ "released": false })
+        );
 
         assert_eq!(
             to_json(JobKillParams {
-                job_id: "bash-0123456789abcdef".to_string(),
+                id: "3-1k".to_string(),
                 reason: Some("user asked".to_string()),
             }),
-            json!({ "job_id": "bash-0123456789abcdef", "reason": "user asked" })
+            json!({ "id": "3-1k", "reason": "user asked" })
         );
-        let kill: JobKillParams =
-            serde_json::from_str(r#"{"job_id":"bash-0123456789abcdef"}"#).expect("parses");
+        let kill: JobKillParams = serde_json::from_str(r#"{"id":"3-1k"}"#).expect("parses");
         assert_eq!(kill.reason, None);
+    }
+
+    #[test]
+    fn facts_name_every_reason_a_result_can_be_incomplete() {
+        assert_eq!(
+            IncompleteReason::ALL
+                .iter()
+                .map(|reason| reason.as_str())
+                .collect::<Vec<_>>(),
+            ["ceiling", "disconnect", "decode", "node-shutdown"]
+        );
+        for reason in IncompleteReason::ALL {
+            assert_eq!(to_json(reason), json!(reason.as_str()));
+        }
+        assert_eq!(
+            FactPartKind::ALL
+                .iter()
+                .map(|kind| kind.as_str())
+                .collect::<Vec<_>>(),
+            ["text", "structured", "image", "audio", "resource"]
+        );
+        // Absent parts and an absent reason stay off the wire, so a plain small
+        // result is a few small numbers rather than a wall of nulls.
+        let plain = to_json(Facts::default());
+        assert_eq!(plain["bytes_seen"], json!(0));
+        assert!(plain.get("parts").is_none(), "{plain}");
+        assert!(plain.get("incomplete_reason").is_none(), "{plain}");
+        let with_parts = to_json(Facts {
+            parts: vec![FactPart {
+                index: 0,
+                kind: FactPartKind::Image,
+                mime: Some("image/png".to_string()),
+                bytes: 4096,
+                stored: false,
+            }],
+            ..Facts::default()
+        });
+        assert_eq!(
+            with_parts["parts"],
+            json!([{
+                "index": 0,
+                "kind": "image",
+                "mime": "image/png",
+                "bytes": 4096,
+                "stored": false,
+            }])
+        );
     }
 
     #[test]

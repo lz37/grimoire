@@ -101,8 +101,17 @@ function textChunks(model, text) {
   ]
 }
 
-/** The most recent background job id the conversation has seen. */
+/** The most recent result id the conversation has seen. */
 function lastJobId(serialized) {
+  // A background start says `started <id>`; a foreground result that crossed the
+  // inline budget carries a read hint. The hint may arrive JSON-escaped, so the
+  // quotes around the id are optional in the pattern.
+  const hintAt = serialized.lastIndexOf('read with result')
+  if (hintAt >= 0) {
+    const tail = serialized.slice(hintAt, hintAt + 240)
+    const match = /id: \\?"([A-Za-z0-9._:-]+)/u.exec(tail)
+    if (match !== null) return match[1]
+  }
   const matches = [...serialized.matchAll(/started ([A-Za-z0-9._:-]+)/gu)]
   return matches.length === 0 ? undefined : matches[matches.length - 1][1]
 }

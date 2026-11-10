@@ -104,9 +104,21 @@ describe('shell source', () => {
   it('runs and starts jobs', async () => {
     const { port, request } = makeRpc((_node, method) => {
       if (method === 'shell.start') {
-        return { resolved_as: 'bash', job_id: 'job1', workdir: '/roots/dev/proj/src' }
+        return { resolved_as: 'bash', id: '3-1k', workdir: '/roots/dev/proj/src' }
       }
-      return { resolved_as: 'bash', exit_code: 0, stdout: 'ok', stderr: '' }
+      return {
+        resolved_as: 'bash',
+        tail: { stdout: 'ok', stderr: '' },
+        facts: {
+          bytes_seen: 2,
+          bytes_kept: 2,
+          total_lines: 1,
+          head_dropped: false,
+          partial_first_line: false,
+          source_complete: true,
+          exit_code: 0,
+        },
+      }
     })
     const source = shellSource(port)
 
@@ -118,10 +130,10 @@ describe('shell source', () => {
       command: 'sleep 1',
       runInBackground: true,
     })
-    expect(bg.text).toBe('started dev:job1')
-    // `docs/jobs.md`: the public id is `<node>:<job>`, and it is the field the
-    // node's own id arrived in.
-    expect(bg.value).toMatchObject({ job_id: 'dev:job1', resolved_as: 'bash' })
+    expect(bg.text).toContain('started 3-1k')
+    // The id is the job's stored result: one name for `job`, `result` and the
+    // `job_finished` notice.
+    expect(bg.value).toMatchObject({ id: '3-1k', resolved_as: 'bash' })
 
     // `shell.run` has no "no budget" state on the wire: the node kills the
     // command at its own timeout, so an omitted tool budget still crosses as one.
@@ -129,45 +141,53 @@ describe('shell source', () => {
       command: 'true',
       workdir: 'src',
       timeout_ms: DEFAULT_SHELL_TIMEOUT_MS,
+      max_bytes: 50 * 1024,
       workspace: 'proj',
     })
   })
 })
 
 describe('job source', () => {
-  it('reads output and kills a job', async () => {
+  it('lists and kills a job, leaving its output to result', async () => {
     const { port, request } = makeRpc((_node, method) => {
-      if (method === 'job.output') {
-        return {
-          job: { id: 'job1', kind: 'bash', label: 'x', status: 'running', started_at: 1 },
-          chunks: [
-            { seq: 0, channel: 'stdout', text: 'hello' },
-            { seq: 1, channel: 'stderr', text: ' world' },
-          ],
-          next_seq: 2,
-          lossy: false,
-        }
-      }
       if (method === 'job.list') {
         return {
-          jobs: [{ id: 'job1', kind: 'bash', label: 'x', status: 'running', started_at: 1 }],
+          jobs: [
+            {
+              id: '3-1k',
+              kind: 'bash',
+              label: 'x',
+              status: 'running',
+              started_at: 1,
+              bytes: 64,
+              lines: 2,
+            },
+          ],
         }
       }
-      return { outcome: 'cancellation-requested' }
+      return {
+        outcome: 'cancellation-requested',
+        job: {
+          id: '3-1k',
+          kind: 'bash',
+          label: 'x',
+          status: 'stopping',
+          started_at: 1,
+          bytes: 64,
+          lines: 2,
+        },
+      }
     })
     const source = jobSource(port)
 
-    const output = await source.output({ jobId: 'dev:job1' })
-    expect(output.text).toBe('hello world')
-
-    // The handle carries its node, so the request is routed without a node field.
-    expect(request).toHaveBeenCalledWith('dev', 'job.output', { job_id: 'job1' })
-
     const list = await source.list(scope)
-    expect(list.text).toBe('dev:job1 (running) bash: x')
+    expect(list.text).toBe('3-1k (running) bash: x — 64 B, 2 lines')
+    expect(request).toHaveBeenCalledWith('dev', 'job.list', {})
 
-    const killed = await source.kill({ jobId: 'dev:job1' })
-    expect(killed.text).toBe('killed dev:job1 (cancellation-requested)')
-    expect(request).toHaveBeenLastCalledWith('dev', 'job.kill', { job_id: 'job1' })
+    // The id is the job's result, so killing is addressed by it and the node
+    // travels in the scope rather than inside the id.
+    const killed = await source.kill({ node: 'dev', id: '3-1k' })
+    expect(killed.text).toBe('killed 3-1k (cancellation-requested)')
+    expect(request).toHaveBeenLastCalledWith('dev', 'job.kill', { id: '3-1k' })
   })
 })

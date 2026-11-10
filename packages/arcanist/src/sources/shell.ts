@@ -1,9 +1,10 @@
 import { CoreError, type Json } from '#arcanist/domain/errors'
 import type { RpcPort } from '#arcanist/ports/types'
 import { textProduced } from '#arcanist/render/text'
-import { jobHandle } from '#arcanist/sources/job'
 import type { ShellInput, ShellSource } from '#arcanist/sources/types'
 import type { Produced } from '#arcanist/tools/produced'
+import { DEFAULT_RESULT_BYTES } from 'sigil'
+import type { Facts, ShellRunResult, ShellStartResult } from 'sigil'
 
 /**
  * Budget a foreground command gets when the caller names none (`docs/shell.md`).
@@ -14,42 +15,57 @@ import type { Produced } from '#arcanist/tools/produced'
  */
 export const DEFAULT_SHELL_TIMEOUT_MS = 120_000
 
-interface ShellRunResult {
-  readonly resolved_as?: string
-  readonly exit_code?: number | null
-  readonly signal?: string | null
-  readonly stdout: string
-  readonly stderr: string
+/** The node's own word for what happened, without inventing a status. */
+function renderStatus(facts: Facts): string {
+  return facts.signal ?? `exit ${facts.exit_code ?? '?'}`
 }
 
-interface ShellStartResult {
-  readonly resolved_as: string
-  readonly job_id: string
-  readonly workdir: string
+/** The honest half of an answer: what the tail is not showing. */
+function renderFacts(facts: Facts, id: string | undefined, node: string): string {
+  const notes: string[] = []
+  if (facts.head_dropped) {
+    notes.push('the head was dropped to stay within the retention budget')
+  }
+  if (facts.partial_first_line) {
+    notes.push('the first line is only its tail')
+  }
+  if (facts.incomplete_reason !== undefined) {
+    notes.push(`incomplete (${facts.incomplete_reason})`)
+  }
+  if (id !== undefined) {
+    const selector = facts.total_lines > 200 ? '-200' : `1-${Math.max(facts.total_lines, 1)}`
+    notes.push(
+      `${facts.total_lines} lines stored; read with result { node: "${node}", id: "${id}", selector: ["${selector}"] }`,
+    )
+  }
+  return notes.length === 0 ? '' : `\n${notes.join('\n')}`
 }
 
-function render(result: ShellRunResult): string {
-  const status = result.signal ?? `exit ${result.exit_code ?? '?'}`
-  const body = [result.stdout, result.stderr].filter((part) => part.length > 0).join('\n')
-  return `[${status}]${body.length > 0 ? `\n${body}` : ''}`
+function render(result: ShellRunResult, node: string): string {
+  const body = [result.tail.stdout, result.tail.stderr].filter((part) => part.length > 0).join('\n')
+  const head = `[${renderStatus(result.facts)}]`
+  return `${head}${body.length > 0 ? `\n${body}` : ''}${renderFacts(result.facts, result.id, node)}`
 }
 
 /** Remote shell over `shell.run` / `shell.start`. */
 export function shellSource(rpc: RpcPort): ShellSource {
   return {
     async run(scope, input: ShellInput): Promise<Produced> {
+      const maxBytes = input.maxBytes ?? DEFAULT_RESULT_BYTES
       if (input.runInBackground === true) {
         const started = await rpc.request<ShellStartResult>(scope.node, 'shell.start', {
           command: input.command,
           workdir: input.workdir,
+          max_bytes: maxBytes,
           ...(scope.workspace === undefined ? {} : { workspace: scope.workspace }),
           ...(input.shell === undefined ? {} : { shell: input.shell }),
         })
-        // The public id is the handle: `job_output` and `job_kill` are addressed
-        // by it alone, so the node that owns the job travels in the same field
-        // the node's own id occupied.
-        const jobId = jobHandle(scope.node, started.job_id)
-        return textProduced({ ...started, job_id: jobId }, `started ${jobId}`)
+        // The id is the job's result: `job` lists it, `result` pages it, and
+        // `job_finished` announces it. There is nothing else to copy.
+        return textProduced(
+          started,
+          `started ${started.id} (${started.resolved_as})\nread with result { node: "${scope.node}", id: "${started.id}", selector: ["-200"] }`,
+        )
       }
 
       if (input.command.trim().length === 0) {
@@ -60,10 +76,11 @@ export function shellSource(rpc: RpcPort): ShellSource {
         command: input.command,
         workdir: input.workdir,
         timeout_ms: input.timeoutMs ?? DEFAULT_SHELL_TIMEOUT_MS,
+        max_bytes: maxBytes,
         ...(scope.workspace === undefined ? {} : { workspace: scope.workspace }),
         ...(input.shell === undefined ? {} : { shell: input.shell }),
       })
-      return textProduced(result as unknown as Json, render(result))
+      return textProduced(result, render(result, scope.node))
     },
   }
 }

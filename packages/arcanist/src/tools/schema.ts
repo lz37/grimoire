@@ -7,13 +7,13 @@ export type JsonSchema =
       readonly maximum?: number
       readonly description?: string
     }
-  | { readonly type: 'boolean' }
+  | { readonly type: 'boolean'; readonly description?: string }
   | {
       readonly type: 'object'
       readonly additionalProperties?: boolean
       readonly description?: string
     }
-  | { readonly type: 'array'; readonly items?: JsonSchema }
+  | { readonly type: 'array'; readonly items?: JsonSchema; readonly description?: string }
 
 /** One tool's object schema. */
 export interface JsonSchemaObject {

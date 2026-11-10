@@ -179,7 +179,7 @@ fn run_command(options: &cli::RunOptions) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(run::run(&config, &node.node)) {
+    match runtime.block_on(run::run(&config, &node.node, &state)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("weaved: {error}");
@@ -237,6 +237,7 @@ mod tests {
             private_key: None,
             shells: crate::config::ShellConfig::default(),
             mcp: crate::config::McpConfig::default(),
+            streams: crate::config::StreamsConfig::default(),
         }
     }
 

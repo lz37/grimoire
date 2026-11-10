@@ -53,7 +53,7 @@ export function makeContext(overrides: Partial<ToolContext> = {}): ToolContext {
     },
     results: { list: unused, read: unused },
     shell: { run: unused },
-    job: { output: unused, list: unused, kill: unused },
+    job: { list: unused, kill: unused },
     metrics: { observe: () => {} },
     ...overrides,
   }

@@ -85,6 +85,98 @@ pub struct Config {
     /// it. Omitted means `idle_ms = 0`, which never reclaims anything.
     #[serde(default, skip_serializing_if = "McpConfig::is_empty")]
     pub mcp: McpConfig,
+    /// `[streams]`: where results are stored, how much of one is kept, and when
+    /// they are reclaimed. Omitted entirely means every default below, which is
+    /// what makes a config written before results existed keep working.
+    #[serde(default, skip_serializing_if = "StreamsConfig::is_empty")]
+    pub streams: StreamsConfig,
+}
+
+/// How long a stored result lives and how big it may get.
+///
+/// ```toml
+/// [streams]
+/// dir = "/var/lib/weaved/streams"   # optional; `<state-dir>/streams` otherwise
+/// max_bytes = 16777216              # Y: what one result logically retains
+/// compact_at = 33554432             # Yp: the size that triggers one rewrite
+/// discard_bytes = 67108864          # D: the size that cancels the command
+/// idle_ttl_ms = 3600000             # sliding, from the last read
+/// max_lifetime_ms = 86400000        # absolute, from the meta record
+/// quota_bytes = 2147483648          # the directory's disk ceiling
+/// sweep_interval_ms = 60000          # how often the janitor sweeps
+/// ```
+///
+/// Every field is optional and absent means the documented default, so a
+/// `[streams]` table that names one number does not silently reset the rest. The
+/// four size thresholds are checked against each other at startup, and a config
+/// that could cancel a command it can still store is refused rather than obeyed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StreamsConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discard_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_ttl_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_lifetime_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sweep_interval_ms: Option<u64>,
+}
+
+impl StreamsConfig {
+    /// Whether this table changes anything; when it does not, it is not written.
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// The limits the store enforces, with every default filled in.
+    ///
+    /// `compact_at` defaults to twice the retention budget rather than to a fixed
+    /// number, so narrowing `max_bytes` narrows the rewrite threshold with it.
+    pub fn limits(&self) -> crate::stream::store::Limits {
+        use crate::stream::store::{
+            DEFAULT_COMPACT_BYTES, DEFAULT_DISCARD_BYTES, DEFAULT_IDLE_TTL, DEFAULT_MAX_LIFETIME,
+            DEFAULT_QUOTA_BYTES, DEFAULT_RETAIN_BYTES, DEFAULT_SWEEP_INTERVAL,
+        };
+        let retain = self.max_bytes.unwrap_or(DEFAULT_RETAIN_BYTES);
+        crate::stream::store::Limits {
+            retain,
+            compact_at: self.compact_at.unwrap_or_else(|| {
+                if self.max_bytes.is_some() {
+                    retain.saturating_mul(2)
+                } else {
+                    DEFAULT_COMPACT_BYTES
+                }
+            }),
+            discard: self.discard_bytes.unwrap_or(DEFAULT_DISCARD_BYTES),
+            idle_ttl: self
+                .idle_ttl_ms
+                .map_or(DEFAULT_IDLE_TTL, std::time::Duration::from_millis),
+            max_lifetime: self
+                .max_lifetime_ms
+                .map_or(DEFAULT_MAX_LIFETIME, std::time::Duration::from_millis),
+            quota: self.quota_bytes.unwrap_or(DEFAULT_QUOTA_BYTES),
+            sweep_interval: self
+                .sweep_interval_ms
+                .map_or(DEFAULT_SWEEP_INTERVAL, std::time::Duration::from_millis),
+        }
+    }
+
+    /// The directory results live in: the configured one, or `<state-dir>/streams`.
+    pub fn dir(&self, state_dir: &std::path::Path) -> std::path::PathBuf {
+        match self.dir.as_deref() {
+            Some(dir) => std::path::PathBuf::from(dir),
+            None => state_dir.join("streams"),
+        }
+    }
 }
 
 /// Node-level environment activation.
@@ -406,6 +498,7 @@ mod tests {
             ),
             shells: ShellConfig::default(),
             mcp: McpConfig::default(),
+            streams: StreamsConfig::default(),
         }
     }
 

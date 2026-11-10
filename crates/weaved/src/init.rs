@@ -79,6 +79,7 @@ pub fn init(options: &InitOptions) -> Result<InitReport, InitError> {
         private_key: None,
         shells: crate::config::ShellConfig::default(),
         mcp: crate::config::McpConfig::default(),
+        streams: crate::config::StreamsConfig::default(),
     };
     let skeleton = skeleton(&config, &state_dir)?;
 

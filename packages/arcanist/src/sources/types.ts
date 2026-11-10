@@ -26,24 +26,33 @@ export interface LspInput {
   readonly includeDeclaration?: boolean
 }
 
-/** One shell run. */
+/**
+ * One shell run.
+ *
+ * `maxBytes` is the inline budget of the *whole* result: the node folds both pipes
+ * into one stream, answers inside that budget without storing anything, and past
+ * it hands back an `id` that `result` pages. It is the caller's policy, not the
+ * node's, which is why it travels with the call.
+ */
 export interface ShellInput {
   readonly workdir: string
   readonly command: string
   readonly shell?: string
   readonly runInBackground?: boolean
   readonly timeoutMs?: number
+  readonly maxBytes?: number
 }
 
-/** Job cursors. */
-export interface JobOutputInput {
-  readonly jobId: string
-  readonly fromSeq?: number
-  readonly limitBytes?: number
-}
-
+/** One job kill: the node that owns it and the id `shell` answered with. */
 export interface JobKillInput {
-  readonly jobId: string
+  readonly node: string
+  readonly id: string
+}
+
+/** What one stored-result read may carry beyond its scope and id. */
+export interface ResultReadInput {
+  readonly selector?: readonly string[]
+  readonly maxBytes?: number
 }
 
 /** Node registry. */
@@ -94,10 +103,10 @@ export interface GlobalSource {
   delete(file: string): Promise<Produced>
 }
 
-/** Per-agent result snapshots. */
+/** Stored results on a node: the ones `shell` and `job` produced. */
 export interface ResultSource {
-  list(agentId: string): Promise<Produced>
-  read(agentId: string, id: string, window: Window): Promise<Produced>
+  list(scope: Scope): Promise<Produced>
+  read(scope: Scope, id: string, input: ResultReadInput): Promise<Produced>
 }
 
 /** Remote shell. */
@@ -105,9 +114,8 @@ export interface ShellSource {
   run(scope: Scope, input: ShellInput): Promise<Produced>
 }
 
-/** Background jobs. */
+/** Background jobs. Their output is a stored result, read through `result`. */
 export interface JobSource {
-  output(input: JobOutputInput): Promise<Produced>
   list(scope: Scope): Promise<Produced>
   kill(input: JobKillInput): Promise<Produced>
 }

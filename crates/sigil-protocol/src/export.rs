@@ -20,43 +20,44 @@ use crate::error::{
 use crate::frame::{
     Auth, Cancel, Challenge, Event, FRAME_TYPE_AUTH, FRAME_TYPE_CANCEL, FRAME_TYPE_CHALLENGE,
     FRAME_TYPE_EVENT, FRAME_TYPE_HELLO, FRAME_TYPE_NOTIFY, FRAME_TYPE_REQUEST, FRAME_TYPE_RESPONSE,
-    FRAME_TYPE_WELCOME, Heartbeat, Hello, MAX_DESCRIPTION_BYTES, NOTIFY_LSP_EXITED,
-    NOTIFY_MCP_CATALOG_CHANGED, NOTIFY_MCP_IDLE_STOPPED, Notify, REASON_METHOD_UNKNOWN, Request,
-    Response, ResponseErrRef, ResponseOkRef, ShellInfo, SigilToWeaved, WeavedToSigil, Welcome,
+    FRAME_TYPE_WELCOME, Heartbeat, Hello, MAX_DESCRIPTION_BYTES, NOTIFY_JOB_FINISHED,
+    NOTIFY_LSP_EXITED, NOTIFY_MCP_CATALOG_CHANGED, NOTIFY_MCP_IDLE_STOPPED, Notify,
+    REASON_METHOD_UNKNOWN, Request, Response, ResponseErrRef, ResponseOkRef, ShellInfo,
+    SigilToWeaved, WeavedToSigil, Welcome,
 };
 use crate::keys::{ED25519_PREFIX, PrivateKey, PublicKey};
 use crate::node::{MAX_DESCRIPTION_SUMMARY_BYTES, NODE_NAME_REGEX, NodeMeta, NodeStatus};
 use crate::nonce::{AuthSignature, Nonce};
 use crate::rpc::{
-    DETAIL_EMPTY, DETAIL_IMAGE_TOO_LARGE, DETAIL_IMAGE_TYPE_MISMATCH, DETAIL_NOT_A_REGULAR_FILE,
-    DETAIL_NOT_AN_IMAGE, DETAIL_UNSUPPORTED_IMAGE_TYPE, DeleteFailure, DeletedEntry, DeletedKind,
-    EntryKind, EnvironmentStatus, FormatStatus, FsDeleteParams, FsDeleteResult, FsEditParams,
-    FsEditResult, FsImageParams, FsImageResult, FsListEntry, FsListParams, FsListResult,
-    FsReadLine, FsReadParams, FsReadResult, FsStatParams, FsStatResult, FsWriteParams,
-    FsWriteResult, IMAGE_CHUNK_BYTES, ImageMediaType, JOB_OUTPUT_CACHE_BYTES,
-    JOB_OUTPUT_DEFAULT_BYTES, JOB_OUTPUT_MAX_BYTES, JOB_OUTPUT_MAX_WAIT_MS, JOB_OUTPUT_MIN_BYTES,
-    JobChannel, JobChunk, JobGetParams, JobInfo, JobKillOutcome, JobKillParams, JobKillResult,
-    JobListResult, JobOutputParams, JobOutputResult, JobStatus, ListEntryKind,
-    LspDiagnosticsParams, LspDiagnosticsResult, LspFormat, LspHoverResult, LspHoverServer,
-    LspLocation, LspLocationsResult, LspLocationsServer, LspPoint, LspPositionParams, LspRange,
-    LspServerDiagnostics, LspSync, MAX_DELETE_ENTRIES, MAX_IMAGE_BYTES, MAX_LIST_ENTRIES,
-    MAX_RETAINED_JOBS, MAX_SEARCH_RESULTS, METHOD_FS_DELETE, METHOD_FS_EDIT, METHOD_FS_IMAGE,
-    METHOD_FS_LIST, METHOD_FS_READ, METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_JOB_GET,
-    METHOD_JOB_KILL, METHOD_JOB_LIST, METHOD_JOB_OUTPUT, METHOD_LSP_DEFINITION,
+    DEFAULT_RESULT_BYTES, DETAIL_EMPTY, DETAIL_IMAGE_TOO_LARGE, DETAIL_IMAGE_TYPE_MISMATCH,
+    DETAIL_NOT_A_REGULAR_FILE, DETAIL_NOT_AN_IMAGE, DETAIL_UNSUPPORTED_IMAGE_TYPE, DeleteFailure,
+    DeletedEntry, DeletedKind, EntryKind, EnvironmentStatus, FactPart, FactPartKind, Facts,
+    FormatStatus, FsDeleteParams, FsDeleteResult, FsEditParams, FsEditResult, FsImageParams,
+    FsImageResult, FsListEntry, FsListParams, FsListResult, FsReadLine, FsReadParams, FsReadResult,
+    FsStatParams, FsStatResult, FsWriteParams, FsWriteResult, IMAGE_CHUNK_BYTES, ImageMediaType,
+    IncompleteReason, JobGetParams, JobInfo, JobKillOutcome, JobKillParams, JobKillResult,
+    JobListResult, JobStatus, ListEntryKind, LspDiagnosticsParams, LspDiagnosticsResult, LspFormat,
+    LspHoverResult, LspHoverServer, LspLocation, LspLocationsResult, LspLocationsServer, LspPoint,
+    LspPositionParams, LspRange, LspServerDiagnostics, LspSync, MAX_DELETE_ENTRIES,
+    MAX_IMAGE_BYTES, MAX_LIST_ENTRIES, MAX_RETAINED_JOBS, MAX_SEARCH_RESULTS, METHOD_FS_DELETE,
+    METHOD_FS_EDIT, METHOD_FS_IMAGE, METHOD_FS_LIST, METHOD_FS_READ, METHOD_FS_STAT,
+    METHOD_FS_WRITE, METHOD_JOB_GET, METHOD_JOB_KILL, METHOD_JOB_LIST, METHOD_LSP_DEFINITION,
     METHOD_LSP_DIAGNOSTICS, METHOD_LSP_HOVER, METHOD_LSP_REFERENCES, METHOD_MCP_CALL,
     METHOD_MCP_DESCRIBE, METHOD_MCP_LIST, METHOD_MCP_RESOURCE, METHOD_MCP_RESOURCES,
     METHOD_MCP_RESTART, METHOD_MCP_START, METHOD_MCP_STOP, METHOD_NODE_DESCRIBE, METHOD_NODE_PING,
-    METHOD_SEARCH_GLOB, METHOD_SEARCH_GREP, METHOD_SHELL_RUN, METHOD_SHELL_START,
-    METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, METHOD_WORKSPACE_RELOAD,
-    METHOD_WORKSPACE_STATUS, McpCallParams, McpLifecycleResult, McpListResult, McpResourceContents,
-    McpResourceParams, McpResourceResult, McpResourcesParams, McpResourcesResult,
-    McpServerResources, McpServerState, McpServerTools, McpServersParams, McpToolParams,
-    NodeDescribeParams, NodeDescribeResult, Precondition, REASON_CURSOR_AHEAD, REASON_FILE_CHANGED,
-    REASON_JOB_CAPACITY, REASON_JOB_UNKNOWN, ReadResolution, SearchGlobParams, SearchGlobResult,
-    SearchGrepParams, SearchGrepResult, SearchLineMatch, SearchPathMatch, ShellKind,
-    ShellRunParams, ShellRunResult, ShellStartParams, ShellStartResult, WorkspaceEnvironment,
-    WorkspaceInfo, WorkspaceListResult, WorkspaceNameParams, WorkspaceOpenParams, WorkspaceService,
-    WorkspaceStatus, WriteOperation,
+    METHOD_RESULT_LIST, METHOD_RESULT_READ, METHOD_RESULT_RELEASE, METHOD_SEARCH_GLOB,
+    METHOD_SEARCH_GREP, METHOD_SHELL_RUN, METHOD_SHELL_START, METHOD_WORKSPACE_CLOSE,
+    METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS,
+    McpCallParams, McpLifecycleResult, McpListResult, McpResourceContents, McpResourceParams,
+    McpResourceResult, McpResourcesParams, McpResourcesResult, McpServerResources, McpServerState,
+    McpServerTools, McpServersParams, McpToolParams, NodeDescribeParams, NodeDescribeResult,
+    Precondition, REASON_CURSOR_AHEAD, REASON_FILE_CHANGED, REASON_JOB_CAPACITY,
+    REASON_JOB_UNKNOWN, RESULT_PAGE_BYTES, ReadResolution, ResultInfo, ResultListResult,
+    ResultReadParams, ResultReadResult, ResultReleaseParams, ResultReleaseResult, SearchGlobParams,
+    SearchGlobResult, SearchGrepParams, SearchGrepResult, SearchLineMatch, SearchPathMatch,
+    ShellKind, ShellRunParams, ShellRunResult, ShellStartParams, ShellStartResult, ShellTail,
+    WorkspaceEnvironment, WorkspaceInfo, WorkspaceListResult, WorkspaceNameParams,
+    WorkspaceOpenParams, WorkspaceService, WorkspaceStatus, WriteOperation,
 };
 use crate::version::{
     CLOSE_BAD_FRAME, CLOSE_NAME_CONFLICT, CLOSE_OVERLOADED, CLOSE_REPLACED, CLOSE_SHUTDOWN,
@@ -143,8 +144,10 @@ const CONSTANTS: &[Constant] = &[
     text("METHOD_SHELL_START", METHOD_SHELL_START),
     text("METHOD_JOB_LIST", METHOD_JOB_LIST),
     text("METHOD_JOB_GET", METHOD_JOB_GET),
-    text("METHOD_JOB_OUTPUT", METHOD_JOB_OUTPUT),
     text("METHOD_JOB_KILL", METHOD_JOB_KILL),
+    text("METHOD_RESULT_READ", METHOD_RESULT_READ),
+    text("METHOD_RESULT_LIST", METHOD_RESULT_LIST),
+    text("METHOD_RESULT_RELEASE", METHOD_RESULT_RELEASE),
     text("METHOD_FS_IMAGE", METHOD_FS_IMAGE),
     text("METHOD_WORKSPACE_OPEN", METHOD_WORKSPACE_OPEN),
     text("METHOD_WORKSPACE_CLOSE", METHOD_WORKSPACE_CLOSE),
@@ -168,6 +171,7 @@ const CONSTANTS: &[Constant] = &[
     text("NOTIFY_MCP_IDLE_STOPPED", NOTIFY_MCP_IDLE_STOPPED),
     text("NOTIFY_LSP_EXITED", NOTIFY_LSP_EXITED),
     text("NOTIFY_MCP_CATALOG_CHANGED", NOTIFY_MCP_CATALOG_CHANGED),
+    text("NOTIFY_JOB_FINISHED", NOTIFY_JOB_FINISHED),
     documented(
         number("MAX_SEARCH_RESULTS", MAX_SEARCH_RESULTS),
         "Most results one `search.*` call may return.",
@@ -177,24 +181,12 @@ const CONSTANTS: &[Constant] = &[
         "Most jobs one node retains; the oldest settled one is evicted.",
     ),
     documented(
-        number("JOB_OUTPUT_CACHE_BYTES", JOB_OUTPUT_CACHE_BYTES),
-        "Bytes of both pipes one job retains before dropping the oldest.",
+        number("DEFAULT_RESULT_BYTES", DEFAULT_RESULT_BYTES),
+        "Inline budget of one result; a result within it gets no id.",
     ),
     documented(
-        number("JOB_OUTPUT_MIN_BYTES", JOB_OUTPUT_MIN_BYTES),
-        "Smallest `limit_bytes` a `job.output` call may ask for.",
-    ),
-    documented(
-        number("JOB_OUTPUT_DEFAULT_BYTES", JOB_OUTPUT_DEFAULT_BYTES),
-        "`limit_bytes` a `job.output` call gets when it asks for none.",
-    ),
-    documented(
-        number("JOB_OUTPUT_MAX_BYTES", JOB_OUTPUT_MAX_BYTES),
-        "Largest `limit_bytes` a `job.output` call may ask for.",
-    ),
-    documented(
-        number("JOB_OUTPUT_MAX_WAIT_MS", JOB_OUTPUT_MAX_WAIT_MS),
-        "Longest `wait_ms` a `job.output` call may ask for.",
+        number("RESULT_PAGE_BYTES", RESULT_PAGE_BYTES),
+        "Bytes one `result.read` page returns when it names no budget.",
     ),
     documented(
         number("MAX_IMAGE_BYTES", MAX_IMAGE_BYTES),
@@ -541,6 +533,9 @@ fn push_declarations(out: &mut String, cfg: &Config) {
     push_type::<DeletedEntry>(out, cfg);
     push_type::<DeleteFailure>(out, cfg);
     push_type::<FsDeleteResult>(out, cfg);
+    push_type::<Facts>(out, cfg);
+    push_type::<FactPart>(out, cfg);
+    push_type::<ShellTail>(out, cfg);
     push_type::<ShellRunParams>(out, cfg);
     push_type::<ShellRunResult>(out, cfg);
     push_type::<ShellStartParams>(out, cfg);
@@ -548,11 +543,14 @@ fn push_declarations(out: &mut String, cfg: &Config) {
     push_type::<JobInfo>(out, cfg);
     push_type::<JobListResult>(out, cfg);
     push_type::<JobGetParams>(out, cfg);
-    push_type::<JobOutputParams>(out, cfg);
-    push_type::<JobChunk>(out, cfg);
-    push_type::<JobOutputResult>(out, cfg);
     push_type::<JobKillParams>(out, cfg);
     push_type::<JobKillResult>(out, cfg);
+    push_type::<ResultReadParams>(out, cfg);
+    push_type::<ResultReadResult>(out, cfg);
+    push_type::<ResultInfo>(out, cfg);
+    push_type::<ResultListResult>(out, cfg);
+    push_type::<ResultReleaseParams>(out, cfg);
+    push_type::<ResultReleaseResult>(out, cfg);
     push_type::<FsImageParams>(out, cfg);
     push_type::<FsImageResult>(out, cfg);
     push_type::<WorkspaceService>(out, cfg);
@@ -604,8 +602,9 @@ fn push_declarations(out: &mut String, cfg: &Config) {
     push_type::<EnvironmentStatus>(out, cfg);
     push_type::<WorkspaceStatus>(out, cfg);
     push_type::<JobStatus>(out, cfg);
-    push_type::<JobChannel>(out, cfg);
     push_type::<JobKillOutcome>(out, cfg);
+    push_type::<IncompleteReason>(out, cfg);
+    push_type::<FactPartKind>(out, cfg);
     push_type::<ImageMediaType>(out, cfg);
 
     // Unions of the payloads above.
@@ -670,18 +669,20 @@ mod tests {
     use crate::node::{NodeMeta, NodeStatus};
     use crate::nonce::{AuthSignature, NONCE_BYTES, Nonce, SIGNATURE_BYTES};
     use crate::rpc::{
-        DeleteFailure, DeletedEntry, DeletedKind, EntryKind, FormatStatus, FsDeleteParams,
-        FsDeleteResult, FsEditParams, FsEditResult, FsImageParams, FsImageResult, FsReadLine,
-        FsReadParams, FsReadResult, FsStatParams, FsStatResult, FsWriteParams, FsWriteResult,
-        ImageMediaType, JobChannel, JobChunk, JobGetParams, JobInfo, JobKillOutcome, JobKillParams,
-        JobKillResult, JobListResult, JobOutputParams, JobOutputResult, JobStatus,
+        DeleteFailure, DeletedEntry, DeletedKind, EntryKind, FactPart, FactPartKind, Facts,
+        FormatStatus, FsDeleteParams, FsDeleteResult, FsEditParams, FsEditResult, FsImageParams,
+        FsImageResult, FsReadLine, FsReadParams, FsReadResult, FsStatParams, FsStatResult,
+        FsWriteParams, FsWriteResult, ImageMediaType, IncompleteReason, JobGetParams, JobInfo,
+        JobKillOutcome, JobKillParams, JobKillResult, JobListResult, JobStatus,
         LspDiagnosticsParams, LspDiagnosticsResult, LspFormat, LspServerDiagnostics, LspSync,
         McpCallParams, McpLifecycleResult, McpListResult, McpServerState, McpServerTools,
-        McpServersParams, McpToolParams, Precondition, ReadResolution, SearchGlobParams,
-        SearchGlobResult, SearchGrepParams, SearchGrepResult, SearchLineMatch, SearchPathMatch,
-        ShellKind, ShellRunParams, ShellRunResult, ShellStartParams, ShellStartResult,
-        WorkspaceInfo, WorkspaceListResult, WorkspaceNameParams, WorkspaceOpenParams,
-        WorkspaceService, WorkspaceStatus, WriteOperation,
+        McpServersParams, McpToolParams, Precondition, ReadResolution, ResultInfo,
+        ResultListResult, ResultReadParams, ResultReadResult, ResultReleaseParams,
+        ResultReleaseResult, SearchGlobParams, SearchGlobResult, SearchGrepParams,
+        SearchGrepResult, SearchLineMatch, SearchPathMatch, ShellKind, ShellRunParams,
+        ShellRunResult, ShellStartParams, ShellStartResult, ShellTail, WorkspaceInfo,
+        WorkspaceListResult, WorkspaceNameParams, WorkspaceOpenParams, WorkspaceService,
+        WorkspaceStatus, WriteOperation,
     };
     use crate::version::{
         CLOSE_BAD_FRAME, CLOSE_NAME_CONFLICT, CLOSE_OVERLOADED, CLOSE_REPLACED, CLOSE_SHUTDOWN,
@@ -758,13 +759,16 @@ mod tests {
 
     fn job(status: JobStatus) -> JobInfo {
         JobInfo {
-            id: "bash-0123456789abcdef".to_string(),
+            id: "3-1k".to_string(),
             kind: ShellKind::Bash,
             label: "pnpm dev".to_string(),
             status,
             detail: None,
             started_at: 1_761_800_000_000,
             finished_at: None,
+            bytes: 4096,
+            lines: 42,
+            exit_code: Some(0),
         }
     }
 
@@ -1133,18 +1137,59 @@ mod tests {
                     workdir: "/home/dev/proj".to_string(),
                     timeout_ms: 120_000,
                     workspace: None,
+                    max_bytes: Some(DEFAULT_RESULT_BYTES),
+                },
+            ),
+            sample(
+                "Facts",
+                Facts {
+                    bytes_seen: 70_000_000,
+                    bytes_kept: 16_777_216,
+                    total_lines: 24_188,
+                    head_dropped: true,
+                    partial_first_line: false,
+                    source_complete: false,
+                    incomplete_reason: Some(IncompleteReason::Ceiling),
+                    exit_code: None,
+                    signal: Some("SIGTERM".to_string()),
+                    duration_ms: Some(900),
+                    parts: Vec::new(),
+                },
+            ),
+            sample(
+                "FactPart",
+                FactPart {
+                    index: 0,
+                    kind: FactPartKind::Image,
+                    mime: Some("image/png".to_string()),
+                    bytes: 4096,
+                    stored: false,
+                },
+            ),
+            sample(
+                "ShellTail",
+                ShellTail {
+                    stdout: "done\n".to_string(),
+                    stderr: "warn: deprecated flag\n".to_string(),
                 },
             ),
             sample(
                 "ShellRunResult",
                 ShellRunResult {
                     resolved_as: ShellKind::Bash,
-                    exit_code: Some(0),
-                    signal: None,
-                    stdout: "done\n".to_string(),
-                    stderr: String::new(),
-                    stdout_lost: false,
-                    stderr_lost: false,
+                    tail: ShellTail {
+                        stdout: "done\n".to_string(),
+                        stderr: String::new(),
+                    },
+                    id: None,
+                    facts: Facts {
+                        bytes_seen: 5,
+                        bytes_kept: 5,
+                        total_lines: 1,
+                        source_complete: true,
+                        exit_code: Some(0),
+                        ..Facts::default()
+                    },
                 },
             ),
             sample(
@@ -1154,13 +1199,14 @@ mod tests {
                     command: "pnpm dev".to_string(),
                     workdir: "/home/dev/proj".to_string(),
                     workspace: Some("proj".to_string()),
+                    max_bytes: None,
                 },
             ),
             sample(
                 "ShellStartResult",
                 ShellStartResult {
                     resolved_as: ShellKind::Bash,
-                    job_id: "bash-0123456789abcdef".to_string(),
+                    id: "3-1k".to_string(),
                     workdir: "/home/dev/proj".to_string(),
                 },
             ),
@@ -1174,45 +1220,70 @@ mod tests {
             sample(
                 "JobGetParams",
                 JobGetParams {
-                    job_id: "bash-0123456789abcdef".to_string(),
-                },
-            ),
-            sample(
-                "JobOutputParams",
-                JobOutputParams {
-                    job_id: "bash-0123456789abcdef".to_string(),
-                    from_seq: 12,
-                    limit_bytes: Some(65_536),
-                    wait_ms: Some(1_000),
-                },
-            ),
-            sample(
-                "JobChunk",
-                JobChunk {
-                    seq: 12,
-                    channel: JobChannel::Stderr,
-                    text: "bad\n".to_string(),
-                },
-            ),
-            sample(
-                "JobOutputResult",
-                JobOutputResult {
-                    job: job(JobStatus::Completed),
-                    chunks: vec![JobChunk {
-                        seq: 12,
-                        channel: JobChannel::Stdout,
-                        text: "ready\n".to_string(),
-                    }],
-                    next_seq: 13,
-                    lossy: false,
+                    id: "3-1k".to_string(),
                 },
             ),
             sample(
                 "JobKillParams",
                 JobKillParams {
-                    job_id: "bash-0123456789abcdef".to_string(),
+                    id: "3-1k".to_string(),
                     reason: Some("user asked".to_string()),
                 },
+            ),
+            sample(
+                "ResultReadParams",
+                ResultReadParams {
+                    id: "3-1k".to_string(),
+                    selector: Some(vec!["100-200".to_string(), "raw".to_string()]),
+                    max_bytes: Some(65_536),
+                },
+            ),
+            sample(
+                "ResultReadResult",
+                ResultReadResult {
+                    text: "12:ready\n".to_string(),
+                    first_line: 1,
+                    last_line: 12,
+                    total_lines: 24_188,
+                    next_selector: Some(vec!["13-300".to_string()]),
+                    truncated: true,
+                    closed: true,
+                    facts: Facts::default(),
+                },
+            ),
+            sample(
+                "ResultInfo",
+                ResultInfo {
+                    id: "3-1k".to_string(),
+                    bytes: 4096,
+                    lines: 42,
+                    created_s: 1_762_761_600,
+                    last_read_s: 1_762_761_660,
+                    closed: true,
+                },
+            ),
+            sample(
+                "ResultListResult",
+                ResultListResult {
+                    results: vec![ResultInfo {
+                        id: "3-1k".to_string(),
+                        bytes: 4096,
+                        lines: 42,
+                        created_s: 1_762_761_600,
+                        last_read_s: 1_762_761_660,
+                        closed: true,
+                    }],
+                },
+            ),
+            sample(
+                "ResultReleaseParams",
+                ResultReleaseParams {
+                    id: "3-1k".to_string(),
+                },
+            ),
+            sample(
+                "ResultReleaseResult",
+                ResultReleaseResult { released: true },
             ),
             sample(
                 "JobKillResult",
@@ -1627,8 +1698,9 @@ mod tests {
         "EnvironmentStatus",
         "WorkspaceStatus",
         "JobStatus",
-        "JobChannel",
         "JobKillOutcome",
+        "IncompleteReason",
+        "FactPartKind",
         "ImageMediaType",
         "PreconditionAbsent",
         "PreconditionVersion",
@@ -2084,10 +2156,12 @@ mod tests {
         literals("WorkspaceStatus", decl, &WorkspaceStatus::ALL);
         let decl = declaration(&module, "JobStatus");
         literals("JobStatus", decl, &JobStatus::ALL);
-        let decl = declaration(&module, "JobChannel");
-        literals("JobChannel", decl, &JobChannel::ALL);
         let decl = declaration(&module, "JobKillOutcome");
         literals("JobKillOutcome", decl, &JobKillOutcome::ALL);
+        let decl = declaration(&module, "IncompleteReason");
+        literals("IncompleteReason", decl, &IncompleteReason::ALL);
+        let decl = declaration(&module, "FactPartKind");
+        literals("FactPartKind", decl, &FactPartKind::ALL);
         let decl = declaration(&module, "ImageMediaType");
         literals("ImageMediaType", decl, &ImageMediaType::ALL);
     }
@@ -2193,23 +2267,20 @@ mod tests {
     #[test]
     fn nullable_fields_are_not_optional() {
         let module = protocol_ts();
-        let cases = [
-            ("FsWriteResult", "before", "string | null"),
-            ("ShellRunResult", "exit_code", "number | null"),
-        ];
-        for (object, field, expected) in cases {
-            let decl = declaration(&module, object);
-            let declared = declared_fields(decl)
-                .into_iter()
-                .find(|(name, _)| name == field)
-                .unwrap_or_else(|| panic!("{object} has no field {field}"));
-            assert!(!declared.1, "{object}.{field} is sent as null, not omitted");
-            assert_eq!(
-                field_type(decl, field),
-                expected,
-                "{object}.{field} must carry JSON null"
-            );
-        }
+        let decl = declaration(&module, "FsWriteResult");
+        let declared = declared_fields(decl)
+            .into_iter()
+            .find(|(name, _)| name == "before")
+            .unwrap_or_else(|| panic!("FsWriteResult has no field before"));
+        assert!(
+            !declared.1,
+            "FsWriteResult.before is sent as null, not omitted"
+        );
+        assert_eq!(
+            field_type(decl, "before"),
+            "string | null",
+            "FsWriteResult.before must carry JSON null"
+        );
         let before = to_json(FsWriteResult {
             path: "/home/dev/proj/src/a.ts".to_string(),
             operation: WriteOperation::Created,
@@ -2221,16 +2292,23 @@ mod tests {
             format: None,
         });
         assert_eq!(before["before"], Value::Null);
-        let signal = to_json(ShellRunResult {
-            resolved_as: ShellKind::Bash,
-            exit_code: None,
-            signal: Some("SIGTERM".to_string()),
-            stdout: String::new(),
-            stderr: String::new(),
-            stdout_lost: false,
-            stderr_lost: false,
+
+        // An exit code is not nullable: a process that ended on a signal has no
+        // code at all, so the field is absent rather than `null`.
+        let exited = to_json(Facts {
+            exit_code: Some(0),
+            ..Facts::default()
         });
-        assert_eq!(signal["exit_code"], Value::Null);
+        assert_eq!(exited["exit_code"], Value::from(0));
+        let signalled = to_json(Facts {
+            signal: Some("SIGTERM".to_string()),
+            ..Facts::default()
+        });
+        assert!(
+            signalled.get("exit_code").is_none(),
+            "a signal-ended command omits the code: {signalled}"
+        );
+        assert_eq!(signalled["signal"], "SIGTERM");
     }
 
     #[test]

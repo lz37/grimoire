@@ -53,9 +53,13 @@ export const METHOD_JOB_LIST = "job.list" as const;
 
 export const METHOD_JOB_GET = "job.get" as const;
 
-export const METHOD_JOB_OUTPUT = "job.output" as const;
-
 export const METHOD_JOB_KILL = "job.kill" as const;
+
+export const METHOD_RESULT_READ = "result.read" as const;
+
+export const METHOD_RESULT_LIST = "result.list" as const;
+
+export const METHOD_RESULT_RELEASE = "result.release" as const;
 
 export const METHOD_FS_IMAGE = "fs.image" as const;
 
@@ -103,26 +107,19 @@ export const NOTIFY_LSP_EXITED = "lsp_exited" as const;
 
 export const NOTIFY_MCP_CATALOG_CHANGED = "mcp_catalog_changed" as const;
 
+export const NOTIFY_JOB_FINISHED = "job_finished" as const;
+
 /** Most results one `search.*` call may return. */
 export const MAX_SEARCH_RESULTS = 1000;
 
 /** Most jobs one node retains; the oldest settled one is evicted. */
 export const MAX_RETAINED_JOBS = 64;
 
-/** Bytes of both pipes one job retains before dropping the oldest. */
-export const JOB_OUTPUT_CACHE_BYTES = 1048576;
+/** Inline budget of one result; a result within it gets no id. */
+export const DEFAULT_RESULT_BYTES = 51200;
 
-/** Smallest `limit_bytes` a `job.output` call may ask for. */
-export const JOB_OUTPUT_MIN_BYTES = 16384;
-
-/** `limit_bytes` a `job.output` call gets when it asks for none. */
-export const JOB_OUTPUT_DEFAULT_BYTES = 65536;
-
-/** Largest `limit_bytes` a `job.output` call may ask for. */
-export const JOB_OUTPUT_MAX_BYTES = 262144;
-
-/** Longest `wait_ms` a `job.output` call may ask for. */
-export const JOB_OUTPUT_MAX_WAIT_MS = 600000;
+/** Bytes one `result.read` page returns when it names no budget. */
+export const RESULT_PAGE_BYTES = 262144;
 
 /** Largest image `fs.image` will read. */
 export const MAX_IMAGE_BYTES = 8388608;
@@ -720,6 +717,83 @@ count: number, failed: Array<DeleteFailure>,
 workspace?: string, };
 
 /**
+ * What actually happened to one result.
+ *
+ * The facts are the honest half of an answer: the tail is only the suffix the node
+ * could afford to hand over, and these numbers say how much it is not showing.
+ * They appear identically in the value and in the text a caller renders, so a
+ * model reading either one knows whether it saw everything.
+ */
+export type Facts = {
+/**
+ * Folded bytes the producer wrote, whether or not they are still stored.
+ *
+ * A page read from storage reports what the file holds here, because the
+ * number of bytes a compaction dropped is not a fact the file kept;
+ * `head_dropped` and `partial_first_line` are what say the text is not the
+ * whole of it.
+ */
+bytes_seen: number,
+/**
+ * Bytes the result still holds.
+ */
+bytes_kept: number,
+/**
+ * Highest line number the result holds, dropped lines included.
+ */
+total_lines: number,
+/**
+ * Whole lines were dropped from the head to stay within the retention budget.
+ */
+head_dropped: boolean,
+/**
+ * The first line the result holds is only the tail of a larger line.
+ */
+partial_first_line: boolean,
+/**
+ * The producer reached its own end.
+ *
+ * `head_dropped` and `partial_first_line` say whether lines were given up to
+ * stay within the retention budget: a result can be complete as a *producer*
+ * and still be missing its first line.
+ */
+source_complete: boolean, incomplete_reason?: IncompleteReason,
+/**
+ * The process exit code, when it ended with one and a caller asked for it.
+ */
+exit_code?: number,
+/**
+ * The signal that ended the process, when one did.
+ */
+signal?: string,
+/**
+ * Wall-clock milliseconds the command ran.
+ */
+duration_ms?: number,
+/**
+ * Every non-text part of the result, in response order.
+ */
+parts?: Array<FactPart>, };
+
+/**
+ * One part of a result that was not plain text.
+ *
+ * `stored` says whether the part's bytes are in the result file. A binary part is
+ * never stored there: it is named here and travels as an attachment, so a reader
+ * knows it existed and how big it was.
+ */
+export type FactPart = {
+/**
+ * Position in the response, from 0.
+ */
+index: number, kind: FactPartKind, mime?: string, bytes: number, stored: boolean, };
+
+/**
+ * The tail of one shell result: one folded suffix per channel.
+ */
+export type ShellTail = { stdout: string, stderr: string, };
+
+/**
  * `shell.run` parameters. `workdir` is required and is a target-native path
  * unless `workspace` names a workspace, in which case it is relative to it.
  */
@@ -737,21 +811,35 @@ timeout_ms: number,
 /**
  * Workspace `workdir` is relative to; absent keeps `workdir` absolute.
  */
-workspace?: string, };
+workspace?: string,
+/**
+ * Inline budget of the whole result (`X`). Absent means
+ * [`DEFAULT_RESULT_BYTES`]. A result that crosses it is also stored, under
+ * the `id` the answer carries.
+ */
+max_bytes?: number, };
 
 /**
- * `shell.run` result. `exit_code` is `null` when a signal ended the process,
- * and `signal` then names it.
+ * `shell.run` result.
+ *
+ * The two channels come back as the tail of each one — the suffix of what the
+ * node kept, folded the way a read shows it — plus the facts a caller needs to
+ * describe the result honestly. `id` is present only when the result crossed its
+ * inline budget: a small result is answered whole and has nothing to read later.
  */
 export type ShellRunResult = {
 /**
  * The shell family that actually ran the command.
  */
-resolved_as: ShellKind, exit_code: number | null, signal?: string, stdout: string, stderr: string,
+resolved_as: ShellKind,
 /**
- * Set when stream output beyond the node's buffer was dropped.
+ * The suffix of each channel, folded and terminated by a newline per line.
  */
-stdout_lost: boolean, stderr_lost: boolean, };
+tail: ShellTail,
+/**
+ * The stored result, present only when the output crossed `max_bytes`.
+ */
+id?: string, facts: Facts, };
 
 /**
  * `shell.start` parameters.
@@ -767,16 +855,29 @@ export type ShellStartParams = {
  * (`pwsh` on Windows, `bash` everywhere else), and the result names the
  * family it actually used in `resolved_as`.
  */
-shell?: ShellKind, command: string, workdir: string, workspace?: string, };
+shell?: ShellKind, command: string, workdir: string, workspace?: string,
+/**
+ * Inline budget of the whole result (`X`). A background result always has a
+ * file, so this only bounds the part a reader is handed inline.
+ */
+max_bytes?: number, };
 
 /**
  * `shell.start` result: the job that now owns the command, and where it runs.
+ *
+ * `id` is the result the job writes — the same name `result.read` and
+ * `job_finished` use. It exists before the first byte does, so a job can be read
+ * while it runs.
  */
 export type ShellStartResult = {
 /**
  * The shell family the job actually runs.
  */
-resolved_as: ShellKind, job_id: string,
+resolved_as: ShellKind,
+/**
+ * The stored result the job appends to.
+ */
+id: string,
 /**
  * Canonical target-native absolute working directory of the job.
  */
@@ -785,12 +886,28 @@ workdir: string, };
 /**
  * One job as the node reports it.
  *
- * `kind` is the shell that runs the command and `label` is the command text, as
- * the caller gave it: the node does not rewrite either. `started_at` and
- * `finished_at` are Unix epoch milliseconds. `detail` is human-readable text that
- * describes how a failed or killed job ended, and is never machine-parsed.
+ * `id` is the job's result: the same name `shell.start` answered with, the same
+ * name `result.read` pages, and the same name `job_finished` carries. `kind` is
+ * the shell that runs the command and `label` is the command text as the caller
+ * gave it: the node does not rewrite either. `started_at` and `finished_at` are
+ * Unix epoch milliseconds. `detail` is human-readable text that describes how a
+ * failed or killed job ended, and is never machine-parsed. `bytes` and `lines`
+ * are the stored result's size and last line number, so a caller can decide to
+ * read without a second call.
  */
-export type JobInfo = { id: string, kind: ShellKind, label: string, status: JobStatus, detail?: string, started_at: number, finished_at?: number, };
+export type JobInfo = { id: string, kind: ShellKind, label: string, status: JobStatus, detail?: string, started_at: number, finished_at?: number,
+/**
+ * Bytes the stored result holds.
+ */
+bytes: number,
+/**
+ * Highest line number the stored result holds.
+ */
+lines: number,
+/**
+ * The exit code, once the command ended with one.
+ */
+exit_code?: number, };
 
 /**
  * `job.list` result, oldest admission first.
@@ -798,48 +915,91 @@ export type JobInfo = { id: string, kind: ShellKind, label: string, status: JobS
 export type JobListResult = { jobs: Array<JobInfo>, };
 
 /**
- * Parameters of `job.get`: the job id alone.
+ * Parameters of `job.get`: the job's result id alone.
  */
-export type JobGetParams = { job_id: string, };
-
-/**
- * `job.output` parameters.
- *
- * `from_seq` is the cursor the previous answer returned as `next_seq`; absent
- * means `0`. `limit_bytes` bounds the text this call returns and must lie in
- * [`JOB_OUTPUT_MIN_BYTES`]..=[`JOB_OUTPUT_MAX_BYTES`]; absent means
- * [`JOB_OUTPUT_DEFAULT_BYTES`]. `wait_ms` waits for the job's terminal state and
- * never kills it; absent means "answer with what is retained now".
- */
-export type JobOutputParams = { job_id: string, from_seq?: number, limit_bytes?: number, wait_ms?: number, };
-
-/**
- * One retained chunk of a job's output.
- *
- * `seq` is one sequence over both pipes: it increases by one per chunk in the
- * order the node read them, so `stdout` and `stderr` interleave as they happened.
- */
-export type JobChunk = { seq: number, channel: JobChannel, text: string, };
-
-/**
- * `job.output` result.
- *
- * `next_seq` is the cursor to pass as `from_seq` next time, and `lossy` says this
- * answer is missing something: the job dropped older chunks to stay bounded, the
- * caller's cursor was behind what is still retained, or bytes were not decodable
- * as UTF-8. `job` is the lifecycle state the chunks were read under.
- */
-export type JobOutputResult = { job: JobInfo, chunks: Array<JobChunk>, next_seq: number, lossy: boolean, };
+export type JobGetParams = { id: string, };
 
 /**
  * `job.kill` parameters. `reason` is audit text; the node stops the group either way.
  */
-export type JobKillParams = { job_id: string, reason?: string, };
+export type JobKillParams = { id: string, reason?: string, };
 
 /**
  * `job.kill` result: what this call did, and the job's state afterwards.
  */
 export type JobKillResult = { outcome: JobKillOutcome, job: JobInfo, };
+
+/**
+ * `result.read` parameters.
+ *
+ * `id` is the name `shell` or `shell.start` answered with. `selector` is the same
+ * token list a file read takes; absent means `["1-300"]`. `max_bytes` bounds this
+ * page, and a page never cuts inside a real line unless the line alone is larger
+ * than the whole budget.
+ */
+export type ResultReadParams = { id: string, selector?: Array<string>, max_bytes?: number, };
+
+/**
+ * `result.read` result: one page of a stored result.
+ *
+ * `next_selector` is the selector for what this page did not return; it is absent
+ * when everything selected was returned. `truncated` says the page stopped at
+ * `max_bytes`, and a page that stopped inside its very first line has no selector
+ * for the rest of that line.
+ */
+export type ResultReadResult = { text: string,
+/**
+ * `l` of the first line the result still holds.
+ */
+first_line: number,
+/**
+ * `l` of the last line this page returned, or 0 when it returned none.
+ */
+last_line: number,
+/**
+ * Highest `l` the result ever held, dropped lines included.
+ */
+total_lines: number, next_selector?: Array<string>, truncated: boolean,
+/**
+ * The result has an `end` record: no producer can append to it any more.
+ */
+closed: boolean, facts: Facts, };
+
+/**
+ * One stored result, as a listing reports it.
+ */
+export type ResultInfo = { id: string, bytes: number, lines: number,
+/**
+ * Unix epoch seconds, from the result's `meta` record.
+ */
+created_s: number,
+/**
+ * Unix epoch seconds of the last read, from the file's mtime.
+ */
+last_read_s: number,
+/**
+ * The result is closed: no producer can append to it any more.
+ */
+closed: boolean, };
+
+/**
+ * `result.list` result, oldest first.
+ */
+export type ResultListResult = { results: Array<ResultInfo>, };
+
+/**
+ * `result.release` parameters: the result to delete.
+ */
+export type ResultReleaseParams = { id: string, };
+
+/**
+ * `result.release` result. Releasing an already released result is not an error.
+ */
+export type ResultReleaseResult = {
+/**
+ * Whether this call removed the file.
+ */
+released: boolean, };
 
 /**
  * `fs.image` parameters. `path` follows the `fs.*` rule: a target-native absolute
@@ -1409,14 +1569,19 @@ export type WorkspaceStatus = "stopped" | "running" | "degraded";
 export type JobStatus = "running" | "stopping" | "completed" | "killed" | "failed";
 
 /**
- * Which pipe one output chunk came from.
- */
-export type JobChannel = "stdout" | "stderr";
-
-/**
  * What a kill request did to one job.
  */
 export type JobKillOutcome = "cancellation-requested" | "already-finished";
+
+/**
+ * Why a result is not the whole of what its producer wrote.
+ */
+export type IncompleteReason = "ceiling" | "disconnect" | "decode" | "node-shutdown";
+
+/**
+ * What one part of a result was.
+ */
+export type FactPartKind = "text" | "structured" | "image" | "audio" | "resource";
 
 /**
  * The four image types `fs.image` serves, as media-type strings.

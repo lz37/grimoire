@@ -3,7 +3,6 @@ import type {
   BindingPort,
   GlobalStorePort,
   NodeRegistryPort,
-  ResultStorePort,
   RpcPort,
   WorkspaceSummary,
 } from '#arcanist/ports/types'
@@ -112,20 +111,56 @@ describe('global source', () => {
 })
 
 describe('result source', () => {
-  it('lists and reads snapshots', async () => {
-    const store: ResultStorePort = {
-      list: async () => [{ id: 'r1', kind: 'shell', bytes: 10 }],
-      read: async () => ({ lines: ['ok'] }),
+  it('lists and reads stored results through the node', async () => {
+    const requests: { node: string; method: string; params: unknown }[] = []
+    const rpc: RpcPort = {
+      async request<T>(node: string, method: string, params: unknown): Promise<T> {
+        requests.push({ node, method, params })
+        if (method === 'result.list') {
+          return {
+            results: [
+              {
+                id: '3-1k',
+                bytes: 10,
+                lines: 2,
+                created_s: 1,
+                last_read_s: 2,
+                closed: true,
+              },
+            ],
+          } as T
+        }
+        return {
+          text: '1:ok',
+          first_line: 1,
+          last_line: 1,
+          total_lines: 2,
+          truncated: false,
+          next_selector: ['2-2'],
+          facts: {
+            bytes_seen: 10,
+            bytes_kept: 10,
+            total_lines: 2,
+            head_dropped: false,
+            partial_first_line: false,
+            source_complete: true,
+          },
+        } as T
+      },
     }
-    const source = resultSource(store)
+    const source = resultSource(rpc)
 
-    await expect(source.list('agent')).resolves.toMatchObject({
-      value: { snapshots: [{ id: 'r1' }] },
+    await expect(source.list({ node: 'dev' })).resolves.toMatchObject({
+      value: { results: [{ id: '3-1k' }] },
     })
-    await expect(
-      source.read('agent', 'r1', { offset: 1, limit: 10, mode: 'text' }),
-    ).resolves.toMatchObject({
-      value: { lines: ['ok'] },
+
+    const page = await source.read({ node: 'dev' }, '3-1k', { selector: ['1-1'] })
+    expect(page.text).toContain('1:ok')
+    expect(page.text).toContain('next: result { node: "dev", id: "3-1k", selector: ["2-2"] }')
+    expect(requests[1]).toEqual({
+      node: 'dev',
+      method: 'result.read',
+      params: { id: '3-1k', selector: ['1-1'] },
     })
   })
 })

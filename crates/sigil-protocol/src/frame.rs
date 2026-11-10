@@ -59,6 +59,15 @@ pub const NOTIFY_LSP_EXITED: &str = "lsp_exited";
 /// noticing a change in any case.
 pub const NOTIFY_MCP_CATALOG_CHANGED: &str = "mcp_catalog_changed";
 
+/// `kind` of the notice a node sends when one background job's result is closed.
+///
+/// `data` carries `agent`, `id` (the job's result), `status`, `exit_code` when the
+/// command ended with one, `bytes` and `lines`. It is sent after the result's
+/// `end` record, so a caller that reacts to it can read a closed file. It is keyed
+/// per job and never merged with another notice: two jobs finishing inside one
+/// coalescing window are two events, and one must not hide the other.
+pub const NOTIFY_JOB_FINISHED: &str = "job_finished";
+
 /// `error.data.reason` returned for an unsupported method.
 pub const REASON_METHOD_UNKNOWN: &str = "method_unknown";
 
@@ -486,10 +495,16 @@ mod tests {
             NOTIFY_MCP_IDLE_STOPPED,
             NOTIFY_LSP_EXITED,
             NOTIFY_MCP_CATALOG_CHANGED,
+            NOTIFY_JOB_FINISHED,
         ];
         assert_eq!(
             kinds,
-            ["mcp_idle_stopped", "lsp_exited", "mcp_catalog_changed"]
+            [
+                "mcp_idle_stopped",
+                "lsp_exited",
+                "mcp_catalog_changed",
+                "job_finished"
+            ]
         );
         let mut sorted = kinds.to_vec();
         sorted.sort_unstable();

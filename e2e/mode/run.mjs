@@ -637,25 +637,30 @@ const SCENARIOS = [
     task: 'global layer',
     nodes: ['a'],
     steps: [
-      { tool: 'global', args: {} },
+      { tool: 'global', args: { action: 'list' } },
       {
-        tool: 'global_write',
-        args: { file: 'skills/e2e-field/SKILL.md', content: '# e2e skill\n\nbody-one\n' },
-      },
-      { tool: 'global', args: { file: 'skills/e2e-field/SKILL.md' } },
-      {
-        tool: 'global_edit',
+        tool: 'global',
         args: {
+          action: 'write',
+          file: 'skills/e2e-field/SKILL.md',
+          content: '# e2e skill\n\nbody-one\n',
+        },
+      },
+      { tool: 'global', args: { action: 'read', file: 'skills/e2e-field/SKILL.md' } },
+      {
+        tool: 'global',
+        args: {
+          action: 'edit',
           file: 'skills/e2e-field/SKILL.md',
           old_string: 'body-one',
           new_string: 'body-two',
         },
       },
-      { tool: 'global', args: { file: 'skills/e2e-field/SKILL.md' } },
-      { tool: 'global', args: {} },
-      { tool: 'global_delete', args: { file: 'skills/e2e-field' } },
-      { tool: 'global', args: { file: 'skills/e2e-field/SKILL.md' } },
-      { tool: 'global', args: {} },
+      { tool: 'global', args: { action: 'read', file: 'skills/e2e-field/SKILL.md' } },
+      { tool: 'global', args: { action: 'list' } },
+      { tool: 'global', args: { action: 'delete', file: 'skills/e2e-field' } },
+      { tool: 'global', args: { action: 'read', file: 'skills/e2e-field/SKILL.md' } },
+      { tool: 'global', args: { action: 'list' } },
       { text: 'global complete' },
     ],
     check({ rows }) {
@@ -665,12 +670,12 @@ const SCENARIOS = [
         list1.tool === 'global' && list1.status === 'completed',
         `global list: ${list1.result.slice(0, 200)}`,
       ])
-      checks.push([write.status === 'completed', `global_write: ${write.result.slice(0, 200)}`])
+      checks.push([write.status === 'completed', `global write: ${write.result.slice(0, 200)}`])
       checks.push([
         read1.result.includes('body-one'),
         `global read after write: ${read1.result.slice(0, 300)}`,
       ])
-      checks.push([edit.status === 'completed', `global_edit: ${edit.result.slice(0, 200)}`])
+      checks.push([edit.status === 'completed', `global edit: ${edit.result.slice(0, 200)}`])
       checks.push([
         read2.result.includes('body-two'),
         `global read after edit: ${read2.result.slice(0, 300)}`,
@@ -681,7 +686,7 @@ const SCENARIOS = [
       ])
       checks.push([
         del.status === 'completed',
-        `global_delete whole skill: ${del.result.slice(0, 200)}`,
+        `global delete whole skill: ${del.result.slice(0, 200)}`,
       ])
       checks.push([
         read3.status !== 'completed',
@@ -824,10 +829,10 @@ const SCENARIOS = [
           run_in_background: true,
         },
       },
-      { delay_ms: 1200, tool: 'job_output', args: { job_id: '$JOB_ID', from_seq: 0 } },
-      { tool: 'job_list', args: {} },
-      { tool: 'job_kill', args: { job_id: '$JOB_ID' } },
-      { delay_ms: 300, tool: 'job_list', args: {} },
+      { delay_ms: 1200, tool: 'result', args: { id: '$JOB_ID', selector: ['-200'] } },
+      { tool: 'job', args: { action: 'list' } },
+      { tool: 'job', args: { action: 'kill', id: '$JOB_ID' } },
+      { delay_ms: 300, tool: 'job', args: { action: 'list' } },
       { text: 'shell complete' },
     ],
     check({ rows }) {
@@ -837,14 +842,14 @@ const SCENARIOS = [
         foreground.result.includes('[exit 0]') && foreground.result.includes('fg-ok'),
         `foreground shell: ${foreground.result}`,
       ])
-      const jobId = /^started (\S+)$/u.exec(background.result)?.[1]
+      const jobId = /started (\S+)/u.exec(background.result)?.[1]
       checks.push([
-        jobId !== undefined && jobId.startsWith(`${NODES.a.alias}:`),
-        `background start returns a node-qualified handle: ${background.result}`,
+        jobId !== undefined && !jobId.includes(':') && background.result.includes('result { node:'),
+        `background start returns a bare result id plus how to read it: ${background.result}`,
       ])
       checks.push([
         output.result.includes('bg-1') && output.result.includes('bg-2'),
-        `job output streams the background writes: ${output.result.slice(0, 300)}`,
+        `a job's output is a stored result: ${output.result.slice(0, 300)}`,
       ])
       checks.push([
         jobId !== undefined && list.result.includes(`${jobId} (running)`),
@@ -858,6 +863,48 @@ const SCENARIOS = [
       checks.push([
         !after.includes('(running)'),
         `job no longer running after kill: ${after.slice(0, 400)}`,
+      ])
+      return checks
+    },
+  },
+  {
+    id: 's11-stream',
+    task: 'stored stream result',
+    nodes: ['a'],
+    steps: [
+      { tool: 'anchor', args: { node: NODES.a.alias } },
+      {
+        tool: 'shell',
+        args: {
+          workdir: ROOT_A,
+          command: "seq 1 20000; head -c 600 /dev/zero | tr '\\0' x; printf '\\n'",
+          shell: 'bash',
+        },
+      },
+      { tool: 'result', args: { id: '$JOB_ID', selector: ['-4'] } },
+      { tool: 'result', args: { id: '$JOB_ID', selector: ['1-3'] } },
+      { text: 'stream complete' },
+    ],
+    check({ rows }) {
+      const [, shell, tailPage, headPage] = rows
+      const checks = []
+      // The harness log truncates a long tool result, so the assertions read the
+      // stored page: the shell answer itself only proves the run completed.
+      checks.push([
+        shell.status === 'completed' && shell.result.startsWith('[exit 0]'),
+        `the foreground run completed: ${shell.result.slice(0, 120)}`,
+      ])
+      checks.push([
+        tailPage.status === 'completed' && tailPage.result.includes('20000:'),
+        `the last lines are readable from the stored result: ${tailPage.result.slice(0, 200)}`,
+      ])
+      checks.push([
+        tailPage.result.includes('↳'),
+        `the folded long line reads back with a continuation marker: ${tailPage.result.slice(-400)}`,
+      ])
+      checks.push([
+        headPage.result.includes('1:') && headPage.result.includes('2:'),
+        `a head page is numbered independently of the tail: ${headPage.result.slice(0, 200)}`,
       ])
       return checks
     },

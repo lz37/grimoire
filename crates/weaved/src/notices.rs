@@ -16,6 +16,13 @@
 //!   a boolean which was true in the window stays true: a catalog invalidation that
 //!   named `tools` and a later one that named `resources` inside one window is
 //!   reported as both, which is what a caller re-fetching afterwards needs to know.
+//! * **One notice that must not be merged.** A job finishing is an event about one
+//!   result, not a fact about one server: two jobs inside one window are two
+//!   notices, and merging them would tell a caller that one of its jobs vanished.
+//!   [`Notices::post_job_finished`] therefore queues its notice with no window and
+//!   no key, and [`Notices::ready`] hands queued notices out first. It is posted
+//!   after the result's `end` record, so a caller that reacts to it reads a closed
+//!   file.
 //! * **Pull, not push.** Nothing here knows about sockets. A link asks for what is
 //!   due and sends it; a notice that matures while no link exists is simply still
 //!   there when one arrives, and one that ages out because the node keeps failing is
@@ -25,11 +32,12 @@
 //! exceed that evicts the entry closest to being due, because the oldest fact is the
 //! one a caller has least use for.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
+use sigil_protocol::{JobStatus, NOTIFY_JOB_FINISHED};
 
 /// Longest a notice waits after the last event that named it.
 pub const COALESCE: Duration = Duration::from_secs(1);
@@ -56,6 +64,9 @@ struct Pending {
 pub struct Notices {
     window: Duration,
     state: Mutex<BTreeMap<(String, String, &'static str), Pending>>,
+    /// Notices that are never merged: one entry per event, in the order they
+    /// happened.
+    queued: Mutex<VecDeque<Ready>>,
 }
 
 impl Default for Notices {
@@ -63,6 +74,7 @@ impl Default for Notices {
         Self {
             window: COALESCE,
             state: Mutex::new(BTreeMap::new()),
+            queued: Mutex::new(VecDeque::new()),
         }
     }
 }
@@ -79,6 +91,7 @@ impl Notices {
         Arc::new(Self {
             window,
             state: Mutex::new(BTreeMap::new()),
+            queued: Mutex::new(VecDeque::new()),
         })
     }
 
@@ -142,24 +155,71 @@ impl Notices {
         );
     }
 
+    /// Queue the one notice a finished job produces.
+    ///
+    /// `agent` is the label the start named, `id` is the job's result, and the
+    /// numbers are what the closed file holds. Nothing is merged: two jobs that
+    /// finish together produce two notices.
+    pub fn post_job_finished(
+        &self,
+        agent: Option<&str>,
+        id: &str,
+        status: JobStatus,
+        exit_code: Option<i32>,
+        bytes: u64,
+        lines: u64,
+    ) {
+        let mut data = Map::new();
+        if let Some(agent) = agent {
+            data.insert("agent".to_string(), Value::String(agent.to_string()));
+        }
+        data.insert("id".to_string(), Value::String(id.to_string()));
+        data.insert(
+            "status".to_string(),
+            Value::String(status.as_str().to_string()),
+        );
+        if let Some(exit_code) = exit_code {
+            data.insert("exit_code".to_string(), Value::from(exit_code));
+        }
+        data.insert("bytes".to_string(), Value::from(bytes));
+        data.insert("lines".to_string(), Value::from(lines));
+        let mut queued = self
+            .queued
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        queued.push_back(Ready {
+            kind: NOTIFY_JOB_FINISHED,
+            data: Value::Object(data),
+        });
+    }
+
     /// Take every notice whose window has elapsed, in key order.
     pub fn ready(&self, now: Instant) -> Vec<Ready> {
+        // Queued events go first: they carry no window, so they are due the moment
+        // they are posted, and their order is the order things happened in.
+        let mut immediate: Vec<Ready> = {
+            let mut queued = self
+                .queued
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            queued.drain(..).collect()
+        };
         let mut state = self.lock();
         let due: Vec<(String, String, &'static str)> = state
             .iter()
             .filter(|(_, pending)| pending.due <= now)
             .map(|(key, _)| key.clone())
             .collect();
-        let mut out = Vec::with_capacity(due.len());
+        immediate.reserve(due.len());
         for key in due {
             if let Some(pending) = state.remove(&key) {
-                out.push(Ready {
+                immediate.push(Ready {
                     kind: key.2,
                     data: pending.data,
                 });
             }
         }
-        out
+        immediate
     }
 
     /// How many entries are held, for a test that watches the bound.

@@ -30,15 +30,16 @@ use sigil_protocol::{
     ErrorCode, FormatStatus, FsDeleteParams, FsEditParams, FsListParams, FsReadParams,
     FsStatParams, FsWriteParams, JobGetParams, JobKillParams, LspFormat, LspSync, METHOD_FS_DELETE,
     METHOD_FS_EDIT, METHOD_FS_IMAGE, METHOD_FS_LIST, METHOD_FS_READ, METHOD_FS_STAT,
-    METHOD_FS_WRITE, METHOD_JOB_GET, METHOD_JOB_KILL, METHOD_JOB_LIST, METHOD_JOB_OUTPUT,
-    METHOD_LSP_DEFINITION, METHOD_LSP_DIAGNOSTICS, METHOD_LSP_HOVER, METHOD_LSP_REFERENCES,
-    METHOD_MCP_CALL, METHOD_MCP_DESCRIBE, METHOD_MCP_LIST, METHOD_MCP_RESOURCE,
-    METHOD_MCP_RESOURCES, METHOD_MCP_RESTART, METHOD_MCP_START, METHOD_MCP_STOP,
-    METHOD_NODE_DESCRIBE, METHOD_NODE_PING, METHOD_SEARCH_GLOB, METHOD_SEARCH_GREP,
-    METHOD_SHELL_RUN, METHOD_SHELL_START, METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST,
-    METHOD_WORKSPACE_OPEN, METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS, NodeDescribeParams,
-    NodeDescribeResult, ProtocolError, Request, Response, WeavedToSigil, WorkspaceInfo,
-    WorkspaceNameParams, WorkspaceOpenParams,
+    METHOD_FS_WRITE, METHOD_JOB_GET, METHOD_JOB_KILL, METHOD_JOB_LIST, METHOD_LSP_DEFINITION,
+    METHOD_LSP_DIAGNOSTICS, METHOD_LSP_HOVER, METHOD_LSP_REFERENCES, METHOD_MCP_CALL,
+    METHOD_MCP_DESCRIBE, METHOD_MCP_LIST, METHOD_MCP_RESOURCE, METHOD_MCP_RESOURCES,
+    METHOD_MCP_RESTART, METHOD_MCP_START, METHOD_MCP_STOP, METHOD_NODE_DESCRIBE, METHOD_NODE_PING,
+    METHOD_RESULT_LIST, METHOD_RESULT_READ, METHOD_RESULT_RELEASE, METHOD_SEARCH_GLOB,
+    METHOD_SEARCH_GREP, METHOD_SHELL_RUN, METHOD_SHELL_START, METHOD_WORKSPACE_CLOSE,
+    METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS,
+    NodeDescribeParams, NodeDescribeResult, ProtocolError, RESULT_PAGE_BYTES, Request, Response,
+    ResultInfo, ResultListResult, ResultReadParams, ResultReadResult, ResultReleaseParams,
+    ResultReleaseResult, WeavedToSigil, WorkspaceInfo, WorkspaceNameParams, WorkspaceOpenParams,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
@@ -46,12 +47,14 @@ use tokio::task::JoinSet;
 use crate::authorize;
 use crate::config::EnvironmentConfig;
 use crate::fs;
-use crate::job::{self, JobManager};
+use crate::job::JobManager;
 use crate::notices::{Notices, Ready};
 use crate::observe::Watch;
 use crate::search;
 use crate::session::Surface;
 use crate::shell::{self, Shells};
+use crate::stream::read;
+use crate::stream::store::StreamStore;
 use crate::workspace::{self, IdleStop, LspRuntime, McpRuntime, Registry, lsp, mcp};
 
 /// High-level capabilities this build answers, as `hello.capabilities` advertises them.
@@ -201,6 +204,8 @@ impl Default for StopSignal {
 /// `shell.start`, `job.*`, `workspace.*`, `lsp.diagnostics` and the `mcp.*` family.
 #[derive(Debug)]
 pub struct NodeBackend {
+    /// Every result this process wrote, one JSONL file each.
+    streams: Arc<StreamStore>,
     shells: Arc<Shells>,
     /// One job table for the whole process. A new link reuses it, so a job started
     /// before a reconnect is still listed, readable and killable afterwards.
@@ -239,15 +244,21 @@ struct Settled {
 
 impl NodeBackend {
     /// A backend for tests: no name, no description, no direnv, no shell outside
-    /// a workspace.
+    /// a workspace, and a result directory of its own.
     #[cfg(test)]
     pub fn new(shells: Arc<Shells>) -> Self {
+        let streams = StreamStore::open(
+            crate::test_support::temp_dir("backend-streams"),
+            crate::stream::store::Limits::default(),
+        )
+        .expect("a result directory");
         Self::with_config(
             String::new(),
             String::new(),
             shells,
             EnvironmentConfig::default(),
             false,
+            streams,
         )
     }
 
@@ -257,9 +268,11 @@ impl NodeBackend {
         shells: Arc<Shells>,
         environment: EnvironmentConfig,
         global_shell: bool,
+        streams: Arc<StreamStore>,
     ) -> Self {
         let notices = Notices::new();
         Self {
+            streams,
             shells,
             jobs: Arc::new(JobManager::new()),
             workspaces: Arc::new(Registry::with_environment(environment)),
@@ -273,8 +286,8 @@ impl NodeBackend {
     }
 
     /// The backend a config resolves to: its identity prose, its shells, its
-    /// environment and its shell scope.
-    pub fn from_config(config: &crate::config::Config) -> Self {
+    /// environment, its shell scope, and the result store the serving path opened.
+    pub fn from_config(config: &crate::config::Config, streams: Arc<StreamStore>) -> Self {
         let shells = Arc::new(Shells::resolve(&config.shells));
         Self::with_config(
             config.name.clone(),
@@ -282,6 +295,7 @@ impl NodeBackend {
             shells,
             config.environment.clone(),
             config.global_shell,
+            streams,
         )
     }
 
@@ -608,12 +622,15 @@ impl Backend for NodeBackend {
             METHOD_JOB_LIST => encode(Ok(self.jobs.list())),
             METHOD_JOB_GET => encode(
                 decode::<JobGetParams>(request)
-                    .and_then(|params| self.jobs.get(&params.job_id))
+                    .and_then(|params| self.jobs.get(&params.id))
                     .map(|job| job.snapshot()),
             ),
             METHOD_JOB_KILL => {
                 encode(decode::<JobKillParams>(request).and_then(|params| self.jobs.kill(&params)))
             }
+            METHOD_RESULT_READ => self.result_read(request),
+            METHOD_RESULT_LIST => encode(Ok(self.result_list(request))),
+            METHOD_RESULT_RELEASE => self.result_release(request),
             other => Terminal::Err(authorize::unknown_method(other)),
         }
     }
@@ -635,6 +652,7 @@ impl Backend for NodeBackend {
                 task,
                 Arc::clone(&self.shells),
                 Arc::clone(&self.workspaces),
+                Arc::clone(&self.streams),
                 self.global_shell,
             )),
             // A search streams no events but needs the stop latch and the relative
@@ -674,11 +692,10 @@ impl Backend for NodeBackend {
                 Arc::clone(&self.shells),
                 Arc::clone(&self.workspaces),
                 Arc::clone(&self.jobs),
+                Arc::clone(&self.streams),
+                Arc::clone(&self.notices),
                 self.global_shell,
             )),
-            // Output is a read with an optional wait: no events, but the stop latch
-            // and the relative deadline both apply.
-            METHOD_JOB_OUTPUT => Some(job::output(task, Arc::clone(&self.jobs))),
             // The `mcp.*` family talks to a child process and can wait for a
             // handshake, a pagination walk or a tool: every one of them needs the
             // stop latch and the relative deadline, and a dropped call is what makes
@@ -750,6 +767,104 @@ impl Backend for NodeBackend {
     fn drain_notices(&self) -> Vec<Ready> {
         self.notices.ready(std::time::Instant::now())
     }
+}
+
+impl NodeBackend {
+    /// `result.read`: one page of one stored result.
+    ///
+    /// The page is rendered by the node ([`crate::stream::read`]), so the caller
+    /// never parses a selector, never slices bytes and never learns where the file
+    /// is. A read also slides the result's idle clock: the results someone keeps
+    /// reading are the ones that survive the janitor.
+    fn result_read(&self, request: &Request) -> Terminal {
+        let params: ResultReadParams = match decode(request) {
+            Ok(params) => params,
+            Err(error) => return Terminal::Err(error),
+        };
+        let agent = request.agent.as_deref();
+        let path = match self.streams.resolve(agent, &params.id) {
+            Ok(path) => path,
+            Err(_) => return Terminal::Err(result_unavailable(&params.id)),
+        };
+        let selector = params.selector.unwrap_or_default();
+        let max_bytes =
+            usize::try_from(params.max_bytes.unwrap_or(RESULT_PAGE_BYTES)).unwrap_or(usize::MAX);
+        match read::page(&self.streams, &path, &selector, max_bytes) {
+            Ok(page) => {
+                self.streams.touch(&path);
+                Terminal::Ok(serde_json::json!(ResultReadResult {
+                    facts: page.facts(),
+                    text: page.text,
+                    first_line: page.first_line,
+                    last_line: page.last_line,
+                    total_lines: page.total_lines,
+                    next_selector: page.next_selector,
+                    truncated: page.truncated,
+                    closed: page.closed,
+                }))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => Terminal::Err(
+                ProtocolError::new(ErrorCode::BadFrame, error.to_string()).with_data(
+                    serde_json::json!({ "reason": "invalid_params", "field": "selector" }),
+                ),
+            ),
+            Err(_) => Terminal::Err(result_unavailable(&params.id)),
+        }
+    }
+
+    /// `result.list`: the results this caller still has on this node.
+    fn result_list(&self, request: &Request) -> ResultListResult {
+        let agent = request.agent.as_deref();
+        let results = self.streams.list(agent).unwrap_or_default();
+        ResultListResult {
+            results: results
+                .into_iter()
+                .map(|file| ResultInfo {
+                    id: file.id,
+                    bytes: file.bytes,
+                    lines: file.lines,
+                    created_s: file.created_s,
+                    last_read_s: file
+                        .modified
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|elapsed| elapsed.as_secs() as i64)
+                        .unwrap_or(0),
+                    closed: file.closed,
+                })
+                .collect(),
+        }
+    }
+
+    /// `result.release`: delete one result. Releasing twice is not an error.
+    fn result_release(&self, request: &Request) -> Terminal {
+        let params: ResultReleaseParams = match decode(request) {
+            Ok(params) => params,
+            Err(error) => return Terminal::Err(error),
+        };
+        let agent = request.agent.as_deref();
+        let Ok(path) = self.streams.resolve(agent, &params.id) else {
+            return Terminal::Ok(serde_json::json!(ResultReleaseResult { released: false }));
+        };
+        match self.streams.remove(&path) {
+            Ok(_) => encode(Ok(ResultReleaseResult { released: true })),
+            Err(error) => Terminal::Err(
+                ProtocolError::new(
+                    ErrorCode::UpstreamError,
+                    format!("cannot release result {}: {error}", params.id),
+                )
+                .with_data(serde_json::json!({ "reason": "result_unavailable", "id": params.id })),
+            ),
+        }
+    }
+}
+
+/// `result_unavailable`: the id does not name a result this caller holds.
+///
+/// It names neither the node nor the agent: an id is only unique inside one agent's
+/// results, so "wrong agent" and "expired" must look the same from outside.
+pub(crate) fn result_unavailable(id: &str) -> ProtocolError {
+    ProtocolError::new(ErrorCode::Gone, format!("no result {id} on this node"))
+        .with_data(serde_json::json!({ "reason": "result_unavailable", "id": id }))
 }
 
 /// The target-native path a `fs.*` request names.
@@ -1122,6 +1237,11 @@ mod tests {
             Arc::new(Shells::detect()),
             EnvironmentConfig::default(),
             false,
+            crate::stream::store::StreamStore::open(
+                crate::test_support::temp_dir("exec-streams"),
+                crate::stream::store::Limits::default(),
+            )
+            .expect("store"),
         );
 
         let Terminal::Ok(value) = backend.execute(

@@ -23,7 +23,9 @@ export const DEADLINE_BY_METHOD: Readonly<Record<string, number>> = {
   // produced; this only bounds an answer that never arrives.
   'shell.run': 605_000,
   'shell.start': 30_000,
-  'job.output': 15_000,
+  'result.read': 15_000,
+  'result.list': 10_000,
+  'result.release': 15_000,
   'job.list': 10_000,
   'job.kill': 15_000,
   'workspace.list': 10_000,

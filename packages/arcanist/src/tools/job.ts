@@ -1,72 +1,43 @@
+import { CoreError } from '#arcanist/domain/errors'
 import { requiredScope } from '#arcanist/tools/scope'
 import type { ToolSpec } from '#arcanist/tools/spec'
 
-interface JobOutputArgs {
-  readonly job_id: string
-  readonly from_seq?: number
-  readonly limit_bytes?: number
-}
-
-interface JobListArgs {
+interface JobArgs {
   readonly node?: string
   readonly workspace?: string
+  readonly action: 'list' | 'kill'
+  readonly id?: string
 }
 
-interface JobKillArgs {
-  readonly job_id: string
-}
-
-/** `job_output` continues a background job from a cursor. */
-export const jobOutputTool: ToolSpec<JobOutputArgs> = {
-  name: 'job_output',
+/**
+ * `job` is the whole job surface: list what runs, or stop one.
+ *
+ * Output is not a job question any more. A background job's result is a stored
+ * file with an id, so it is read with `result { node, id, selector }` — the same
+ * call a foreground result past its budget uses.
+ */
+export const jobTool: ToolSpec<JobArgs> = {
+  name: 'job',
   description:
-    'Read a background job from a sequence cursor. job_id is the handle shell returned, <node>:<job>.',
+    'List background jobs on a node, or kill one by the id shell returned. Read a job output with result { node, id, selector }.',
   parameters: {
     type: 'object',
     properties: {
-      job_id: { type: 'string', description: 'Handle from shell or job_list: <node>:<job>' },
-      from_seq: { type: 'integer', minimum: 0 },
-      limit_bytes: { type: 'integer', minimum: 1 },
-    },
-    required: ['job_id'],
-  },
-  async execute(args, ctx) {
-    return ctx.job.output({
-      jobId: args.job_id,
-      fromSeq: args.from_seq,
-      limitBytes: args.limit_bytes,
-    })
-  },
-}
-
-/** `job_list` lists jobs on one node. */
-export const jobListTool: ToolSpec<JobListArgs> = {
-  name: 'job_list',
-  description: 'List background jobs on a node.',
-  parameters: {
-    type: 'object',
-    properties: {
-      node: { type: 'string' },
+      node: { type: 'string', description: 'Node alias; falls back to anchor' },
       workspace: { type: 'string' },
+      action: { type: 'string', enum: ['list', 'kill'] },
+      id: { type: 'string', description: 'Job id from shell or job list' },
     },
+    required: ['action'],
   },
   async execute(args, ctx) {
-    return ctx.job.list(requiredScope(args, ctx))
-  },
-}
-
-/** `job_kill` cancels one job. */
-export const jobKillTool: ToolSpec<JobKillArgs> = {
-  name: 'job_kill',
-  description: 'Cancel one background job by the handle shell returned or job_list showed.',
-  parameters: {
-    type: 'object',
-    properties: {
-      job_id: { type: 'string' },
-    },
-    required: ['job_id'],
-  },
-  async execute(args, ctx) {
-    return ctx.job.kill({ jobId: args.job_id })
+    const scope = requiredScope(args, ctx)
+    if (args.action === 'list') {
+      return ctx.job.list(scope)
+    }
+    if (args.id === undefined) {
+      throw new CoreError('target_required', 'job { action: "kill" } needs an id')
+    }
+    return ctx.job.kill({ node: scope.node, id: args.id })
   },
 }

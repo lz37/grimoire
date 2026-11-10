@@ -40,6 +40,7 @@ use crate::reconnect::{
     LinkEnd, Reconnector, Retry, is_permanent_connect_error, is_terminal_close,
 };
 use crate::session::{Action, Phase, Session};
+use crate::stream::store::StreamStore;
 use crate::workspace::IdleStop;
 
 /// Terminal frames buffered between request tasks and the socket.
@@ -62,16 +63,31 @@ pub enum RunError {
     },
     #[error("cannot encode frame: {0}")]
     Encode(#[from] serde_json::Error),
+    /// The result directory could not be prepared, so nothing could be run.
+    #[error("cannot prepare the result directory: {0}")]
+    Streams(std::io::Error),
 }
 
 /// Connect until the sigil says not to, or the config can never work.
 ///
 /// The identity is loaded before this is called: it lives in the state directory,
 /// not in the config, so nothing here can derive or repair one.
-pub async fn run(config: &Config, node: &NodeIdentity) -> Result<(), RunError> {
+pub async fn run(
+    config: &Config,
+    node: &NodeIdentity,
+    state_dir: &std::path::Path,
+) -> Result<(), RunError> {
     install_crypto_provider();
 
-    let backend: Arc<dyn Backend> = Arc::new(NodeBackend::from_config(config));
+    // The result store belongs to the process, not to a link: a job keeps writing
+    // while no sigil is connected, and the janitor keeps sweeping.
+    let streams = match StreamStore::open(config.streams.dir(state_dir), config.streams.limits()) {
+        Ok(streams) => streams,
+        Err(error) => return Err(RunError::Streams(error)),
+    };
+    let backend: Arc<dyn Backend> =
+        Arc::new(NodeBackend::from_config(config, Arc::clone(&streams)));
+    let _janitor = crate::stream::janitor::arm(Arc::clone(&streams));
     let surface = backend.surface();
     eprintln!(
         "weaved: connecting to {} as node {} ({}), public key {}",
@@ -555,14 +571,15 @@ mod tests {
     use sigil_protocol::{
         CLOSE_REPLACED, Cancel, Challenge, EntryKind, Event, FsEditResult, FsImageResult,
         FsReadResult, FsStatResult, FsWriteResult, HEARTBEAT_PING_INTERVAL_MS,
-        HEARTBEAT_PONG_TIMEOUT_MS, Heartbeat, ImageMediaType, JobChannel, JobInfo, JobKillOutcome,
-        JobKillResult, JobListResult, JobOutputResult, JobStatus, METHOD_FS_EDIT, METHOD_FS_IMAGE,
+        HEARTBEAT_PONG_TIMEOUT_MS, Heartbeat, ImageMediaType, IncompleteReason, JobInfo,
+        JobKillOutcome, JobKillResult, JobListResult, JobStatus, METHOD_FS_EDIT, METHOD_FS_IMAGE,
         METHOD_FS_READ, METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_JOB_GET, METHOD_JOB_KILL,
-        METHOD_JOB_LIST, METHOD_JOB_OUTPUT, METHOD_NODE_PING, METHOD_SEARCH_GLOB,
-        METHOD_SEARCH_GREP, METHOD_SHELL_RUN, METHOD_SHELL_START, METHOD_WORKSPACE_CLOSE,
-        METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, METHOD_WORKSPACE_RELOAD,
-        METHOD_WORKSPACE_STATUS, NONCE_BYTES, Nonce, PrivateKey, REASON_ALREADY_EXISTS,
-        REASON_JOB_UNKNOWN, REASON_STALE_VERSION, ReadResolution, Request, SearchGlobResult,
+        METHOD_JOB_LIST, METHOD_NODE_PING, METHOD_RESULT_LIST, METHOD_RESULT_READ,
+        METHOD_RESULT_RELEASE, METHOD_SEARCH_GLOB, METHOD_SEARCH_GREP, METHOD_SHELL_RUN,
+        METHOD_SHELL_START, METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN,
+        METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS, NONCE_BYTES, Nonce, PrivateKey,
+        REASON_ALREADY_EXISTS, REASON_JOB_UNKNOWN, REASON_STALE_VERSION, ReadResolution, Request,
+        ResultListResult, ResultReadResult, ResultReleaseResult, SearchGlobResult,
         SearchGrepResult, ShellKind, ShellRunResult, ShellStartResult, SigilToWeaved, Welcome,
         WorkspaceInfo, WorkspaceListResult, WorkspaceService, WorkspaceStatus, WriteOperation,
     };
@@ -597,6 +614,7 @@ mod tests {
             private_key: Some(private_key),
             shells: crate::config::ShellConfig::default(),
             mcp: crate::config::McpConfig::default(),
+            streams: crate::config::StreamsConfig::default(),
         }
     }
 
@@ -718,10 +736,22 @@ mod tests {
         }
     }
 
+    /// The backend the real `run` would build from this config, with a result
+    /// directory of its own.
+    fn backend_for(config: &Config) -> NodeBackend {
+        let state = crate::test_support::temp_dir("run-state");
+        let streams = crate::stream::store::StreamStore::open(
+            config.streams.dir(&state),
+            config.streams.limits(),
+        )
+        .expect("a result directory");
+        NodeBackend::from_config(config, streams)
+    }
+
     /// Drive one link against the loopback sigil in the current task, with the
     /// backend the real `run` would build from this config.
     async fn drive(config: &Config) -> LinkEnd {
-        let backend: Arc<dyn Backend> = Arc::new(NodeBackend::from_config(config));
+        let backend: Arc<dyn Backend> = Arc::new(backend_for(config));
         drive_with(config, backend).await
     }
 
@@ -1095,7 +1125,21 @@ mod tests {
             SigilToWeaved::Request(request(id, method, params, 5_000)),
         )
         .await;
-        response(next_frame(socket).await)
+        next_response(socket).await
+    }
+
+    /// The next answer, skipping the notices a finished job pushes.
+    ///
+    /// A notice is not an answer and can land between any two frames, so a call
+    /// that only wants its response cannot treat one as unexpected.
+    async fn next_response(socket: &mut Server) -> Response {
+        loop {
+            match next_frame(socket).await {
+                WeavedToSigil::Notify(_) => continue,
+                WeavedToSigil::Response(response) => return response,
+                other => panic!("unexpected frame before the answer: {other:?}"),
+            }
+        }
     }
 
     /// One `workspace.*` call, decoded into the workspace shape on success.
@@ -1169,7 +1213,8 @@ mod tests {
         // Generous bound: the point is that the loop returns, not how fast.
         let config = config_for(address);
         let node = node_for(&config);
-        tokio::time::timeout(Duration::from_secs(30), run(&config, &node))
+        let state = crate::test_support::temp_dir("run-direct");
+        tokio::time::timeout(Duration::from_secs(30), run(&config, &node, &state))
             .await
             .expect("a transient loss must reconnect, not hang")
             .expect("a replaced link is a clean stop");
@@ -1654,8 +1699,29 @@ mod tests {
         .await;
     }
 
-    /// Read frames until the terminal response for `id`; every event must name
-    /// that request, which is what makes the order an assertion.
+    /// One `result.read` call: the page, or the failure the node answered with.
+    async fn read_result(
+        socket: &mut Server,
+        request_id: &str,
+        id: &str,
+        selector: serde_json::Value,
+        max_bytes: u64,
+    ) -> ResultReadResult {
+        decoded_call(
+            socket,
+            request_id,
+            METHOD_RESULT_READ,
+            serde_json::json!({ "id": id, "selector": selector, "max_bytes": max_bytes }),
+        )
+        .await
+        .expect("result.read")
+    }
+
+    /// Read frames until the terminal response for `id`.
+    ///
+    /// A foreground result is one frame, so the event list a streaming method would
+    /// fill is empty here; the helper still asserts that every frame before the
+    /// answer names the request it belongs to.
     async fn settle(socket: &mut Server, id: &str) -> (Vec<Event>, Response) {
         let mut events = Vec::new();
         loop {
@@ -1673,15 +1739,6 @@ mod tests {
         }
     }
 
-    /// The data of one stream, concatenated in arrival order.
-    fn streamed(events: &[Event], name: &str) -> String {
-        events
-            .iter()
-            .filter(|event| event.stream == name)
-            .map(|event| event.data.as_str())
-            .collect()
-    }
-
     /// Assert nothing else arrives within the quiet window.
     async fn quiet(socket: &mut Server, window_ms: u64) {
         assert!(
@@ -1692,22 +1749,8 @@ mod tests {
         );
     }
 
-    /// Every `seq` starts at 0 and increases by one within its stream.
-    fn assert_sequence(events: &[Event]) {
-        for name in [crate::shell::STREAM_STDOUT, crate::shell::STREAM_STDERR] {
-            let seqs: Vec<u64> = events
-                .iter()
-                .filter(|event| event.stream == name)
-                .map(|event| event.seq)
-                .collect();
-            for (index, seq) in seqs.iter().enumerate() {
-                assert_eq!(*seq, index as u64, "{name} seq drifted: {seqs:?}");
-            }
-        }
-    }
-
-    /// A command that prints on both pipes: events first, then exactly one
-    /// terminal frame, and nothing after it.
+    /// A command that prints on both pipes: one terminal frame carrying both tails
+    /// and the facts, and nothing after it.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_command_streams_both_pipes_then_settles_once() {
@@ -1729,25 +1772,26 @@ mod tests {
             .await;
 
             let (events, response) = settle(&mut socket, "sh1").await;
-            assert!(!events.is_empty(), "a printing command must stream");
-            assert_sequence(&events);
-            assert_eq!(streamed(&events, "stdout"), "one\ntwo\n");
-            assert_eq!(streamed(&events, "stderr"), "bad\n");
             assert!(
-                events.iter().all(|event| event.lost.is_none()),
-                "valid UTF-8 is not lost output"
+                events.is_empty(),
+                "a foreground result is one frame: its output is the tail"
             );
-
             let Response::Ok { result, .. } = response else {
                 panic!("a finished command is a successful response");
             };
             let shell: ShellRunResult = serde_json::from_value(result).expect("shell result shape");
-            assert_eq!(shell.exit_code, Some(0));
-            assert_eq!(shell.signal, None);
-            assert_eq!(shell.stdout, "one\ntwo\n");
-            assert_eq!(shell.stderr, "bad\n");
-            assert!(!shell.stdout_lost);
-            assert!(!shell.stderr_lost);
+            assert_eq!(shell.facts.exit_code, Some(0));
+            assert_eq!(shell.facts.signal, None);
+            assert!(shell.facts.source_complete);
+            // The tail is the rendered suffix: lines joined by a newline, no
+            // terminator after the last one.
+            assert_eq!(shell.tail.stdout, "one\ntwo");
+            assert_eq!(shell.tail.stderr, "bad");
+            assert_eq!(shell.facts.total_lines, 3, "two stdout and one stderr line");
+            assert!(
+                shell.id.is_none(),
+                "a result inside its inline budget carries no id"
+            );
 
             // The terminal frame is the last thing this request produces.
             quiet(&mut socket, 200).await;
@@ -1780,19 +1824,20 @@ mod tests {
                 35_000,
             )
             .await;
-            let (events, response) = settle(&mut socket, "sh10").await;
-            assert_eq!(streamed(&events, "stdout"), "ok\u{FFFD}\u{FFFD}");
-            assert!(
-                events.iter().any(|event| event.lost == Some(true)),
-                "the mangled chunk must be flagged: {events:?}"
-            );
+            let (_, response) = settle(&mut socket, "sh10").await;
             let Response::Ok { result, .. } = response else {
                 panic!("invalid bytes are not a protocol failure");
             };
             let shell: ShellRunResult = serde_json::from_value(result).expect("shell result");
-            assert_eq!(shell.exit_code, Some(0));
-            assert_eq!(shell.stdout, "ok\u{FFFD}\u{FFFD}");
-            assert!(shell.stdout_lost, "the result must report the lost bytes");
+            // Undecodable bytes are dropped and counted, never turned into text the
+            // command did not print, and the result says it is not a faithful copy.
+            assert_eq!(shell.tail.stdout, "ok");
+            assert_eq!(shell.facts.exit_code, Some(0));
+            assert!(!shell.facts.source_complete);
+            assert_eq!(
+                shell.facts.incomplete_reason,
+                Some(IncompleteReason::Decode)
+            );
             close(&mut socket).await;
         });
 
@@ -1826,8 +1871,9 @@ mod tests {
                 panic!("exit 7 is not a protocol failure");
             };
             let shell: ShellRunResult = serde_json::from_value(result).expect("shell result");
-            assert_eq!(shell.exit_code, Some(7));
-            assert_eq!(shell.signal, None);
+            assert_eq!(shell.facts.exit_code, Some(7));
+            assert_eq!(shell.facts.signal, None);
+            assert!(shell.facts.source_complete, "exit 7 is a complete result");
             close(&mut socket).await;
         });
 
@@ -1861,8 +1907,8 @@ mod tests {
                 panic!("a signal is not a protocol failure");
             };
             let shell: ShellRunResult = serde_json::from_value(result).expect("shell result");
-            assert_eq!(shell.exit_code, None);
-            assert_eq!(shell.signal.as_deref(), Some("SIGTERM"));
+            assert_eq!(shell.facts.exit_code, None);
+            assert_eq!(shell.facts.signal.as_deref(), Some("SIGTERM"));
             close(&mut socket).await;
         });
 
@@ -1936,9 +1982,9 @@ mod tests {
                 panic!("pwd and env must succeed");
             };
             let shell: ShellRunResult = serde_json::from_value(result).expect("shell result");
-            assert_eq!(shell.exit_code, Some(0));
+            assert_eq!(shell.facts.exit_code, Some(0));
 
-            let mut lines = shell.stdout.lines();
+            let mut lines = shell.tail.stdout.lines();
             assert_eq!(
                 lines.next(),
                 Some(canonical.as_str()),
@@ -1963,7 +2009,11 @@ mod tests {
                     let found = inherited.iter().any(|line| line == key);
                     assert!(found, "{key} must be injected");
                     assert!(
-                        shell.stdout.contains(&format!("{key}={expected}\n")),
+                        shell
+                            .tail
+                            .stdout
+                            .replace("\n↳", "")
+                            .contains(&format!("{key}={expected}")),
                         "{key} must carry the daemon's value"
                     );
                 }
@@ -2093,8 +2143,7 @@ mod tests {
             )
             .await;
 
-            let (events, response) = settle(&mut socket, "sh6").await;
-            assert_eq!(streamed(&events, "stdout"), "early");
+            let (_, response) = settle(&mut socket, "sh6").await;
             let Response::Err { error, .. } = response else {
                 panic!("a timed-out command must fail");
             };
@@ -2103,7 +2152,7 @@ mod tests {
             assert_eq!(data["reason"], "command_timeout");
             assert_eq!(data["timeout_ms"], 300);
             assert_eq!(data["stdout"], "early");
-            assert_eq!(data["stdout_lost"], false);
+            assert_eq!(data["facts"]["incomplete_reason"], "disconnect");
 
             // The background child was in the same process group: if the tree was
             // not killed it writes the marker once its sleep is over.
@@ -2129,6 +2178,7 @@ mod tests {
         let dir = temp_dir("shell-cancel");
         let workdir = dir.to_string_lossy().into_owned();
         let marker = dir.join("late.txt");
+        let ready = dir.join("ready");
 
         let server = tokio::spawn(async move {
             let mut socket = handshake(&listener, &node_id).await;
@@ -2136,25 +2186,23 @@ mod tests {
                 &mut socket,
                 "sh7",
                 "bash",
-                "printf started; sh -c 'sleep 0.7; echo late > late.txt' & sleep 30",
+                "printf started; touch ready; sh -c 'sleep 0.7; echo late > late.txt' & sleep 30",
                 &workdir,
                 60_000,
                 65_000,
             )
             .await;
 
-            // Cancel only once the command is demonstrably running.
-            loop {
-                match next_frame(&mut socket).await {
-                    WeavedToSigil::Event(event) => {
-                        assert_eq!(event.id, "sh7");
-                        if event.stream == "stdout" && event.data.contains("started") {
-                            break;
-                        }
-                    }
-                    other => panic!("expected output first, got {other:?}"),
+            // Cancel only once the command is demonstrably running. The result has
+            // no id while it runs, so the marker is how a caller that is not the
+            // node can tell.
+            for _ in 0..250 {
+                if ready.exists() {
+                    break;
                 }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
+            assert!(ready.exists(), "the command started before the cancel");
             for _ in 0..2 {
                 send(
                     &mut socket,
@@ -2184,15 +2232,11 @@ mod tests {
                 )),
             )
             .await;
-            loop {
-                match next_frame(&mut socket).await {
-                    WeavedToSigil::Event(event) => assert_eq!(event.id, "sh7"),
-                    WeavedToSigil::Response(response) => {
-                        assert_eq!(response.id(), "ping", "the command must not answer twice");
-                        break;
-                    }
-                    other => panic!("unexpected frame {other:?}"),
+            match next_frame(&mut socket).await {
+                WeavedToSigil::Response(response) => {
+                    assert_eq!(response.id(), "ping", "the command must not answer twice");
                 }
+                other => panic!("unexpected frame {other:?}"),
             }
             quiet(&mut socket, 300).await;
 
@@ -2227,8 +2271,7 @@ mod tests {
                 400,
             )
             .await;
-            let (events, response) = settle(&mut socket, "sh8").await;
-            assert_eq!(streamed(&events, "stdout"), "early");
+            let (_, response) = settle(&mut socket, "sh8").await;
             let Response::Err { error, .. } = response else {
                 panic!("a missed deadline must fail");
             };
@@ -2245,11 +2288,12 @@ mod tests {
         server.await.expect("server task");
     }
 
-    /// Output is streamed, not buffered: every byte arrives as an event while the
-    /// result keeps only the bounded tail.
+    /// A result past the inline budget is stored in full: the answer carries an id
+    /// and a bounded tail, and `result.read` hands back every byte the command
+    /// printed.
     #[cfg(unix)]
     #[tokio::test]
-    async fn large_output_streams_in_full_and_keeps_a_bounded_tail() {
+    async fn large_output_is_stored_in_full_and_paged_back() {
         let (listener, address) = bind().await;
         let node_id = node_id();
         let workdir = temp_dir("shell-large").to_string_lossy().into_owned();
@@ -2266,25 +2310,100 @@ mod tests {
                 65_000,
             )
             .await;
-            let (events, response) = settle(&mut socket, "sh9").await;
-            assert_sequence(&events);
-            assert_eq!(
-                streamed(&events, "stdout").len(),
-                3_000_000,
-                "every byte must reach the caller as an event"
-            );
+            let (_, response) = settle(&mut socket, "sh9").await;
             let Response::Ok { result, .. } = response else {
                 panic!("the pipeline must succeed");
             };
             let shell: ShellRunResult = serde_json::from_value(result).expect("shell result");
-            assert_eq!(shell.exit_code, Some(0));
-            assert!(shell.stdout_lost, "a 3 MB tail is truncated");
+            assert_eq!(shell.facts.exit_code, Some(0));
+            assert_eq!(shell.facts.bytes_seen, 3_000_000);
+            assert!(shell.facts.source_complete);
+            assert!(!shell.facts.head_dropped);
+            let id = shell
+                .id
+                .clone()
+                .expect("a result past its budget has an id");
             assert!(
-                shell.stdout.len() <= crate::shell::MAX_TAIL_BYTES,
-                "the result must keep a bounded tail, got {}",
-                shell.stdout.len()
+                shell.tail.stdout.len() <= sigil_protocol::DEFAULT_RESULT_BYTES as usize,
+                "the tail is bounded by the inline budget, got {}",
+                shell.tail.stdout.len()
             );
-            assert!(shell.stdout.bytes().all(|byte| byte == b'x'));
+
+            // The output has no newline, so it reaches the file in pieces of at most
+            // `GROUP_BYTES`, each its own numbered group. Joining them back gives
+            // every byte the command printed, which is what proves the file kept all
+            // of it.
+            let mut selector = serde_json::json!(["1-", "raw"]);
+            let mut joined = String::new();
+            for attempt in 0..8 {
+                let page = read_result(
+                    &mut socket,
+                    &format!("rr1-{attempt}"),
+                    &id,
+                    selector.clone(),
+                    1_000_000,
+                )
+                .await;
+                assert!(!page.facts.head_dropped);
+                // The output has no newlines of its own, so every line break in the
+                // page is a group boundary: removing breaks and markers reassembles
+                // exactly what the command printed.
+                joined.push_str(&page.text.replace(['\n', '↳'], ""));
+                match page.next_selector {
+                    Some(next) => selector = serde_json::json!(next),
+                    None => break,
+                }
+            }
+            assert_eq!(joined.len(), 3_000_000);
+            assert!(joined.bytes().all(|byte| byte == b'x'));
+
+            // A page smaller than the line returns its prefix and offers no selector
+            // for the rest of it: a cut never lands inside a line and then pretends
+            // the remainder is addressable.
+            let prefix =
+                read_result(&mut socket, "rr2", &id, serde_json::json!(["1-1"]), 1024).await;
+            assert!(prefix.truncated);
+            assert_eq!(prefix.text.len(), 1024);
+            assert_eq!(
+                prefix.next_selector, None,
+                "a cut inside a line offers no selector for the rest of it"
+            );
+
+            let listed: ResultListResult = decoded_call(
+                &mut socket,
+                "rl1",
+                METHOD_RESULT_LIST,
+                serde_json::json!({}),
+            )
+            .await
+            .expect("result.list");
+            let listed = listed
+                .results
+                .iter()
+                .find(|result| result.id == id)
+                .unwrap_or_else(|| panic!("{id} must be listed: {listed:?}"));
+            assert!(listed.lines >= 1);
+            assert!(listed.bytes > 3_000_000);
+
+            let released: ResultReleaseResult = decoded_call(
+                &mut socket,
+                "rd1",
+                METHOD_RESULT_RELEASE,
+                serde_json::json!({ "id": id }),
+            )
+            .await
+            .expect("result.release");
+            assert!(released.released);
+            let gone: ResultReleaseResult = decoded_call(
+                &mut socket,
+                "rd2",
+                METHOD_RESULT_RELEASE,
+                serde_json::json!({ "id": id }),
+            )
+            .await
+            .expect("releasing twice is not an error");
+            assert!(!gone.released);
+
             close(&mut socket).await;
         });
 
@@ -2302,6 +2421,7 @@ mod tests {
         let dir = temp_dir("shell-abandoned");
         let workdir = dir.to_string_lossy().into_owned();
         let marker = dir.join("late.txt");
+        let ready = dir.join("ready");
 
         let server = tokio::spawn(async move {
             let mut socket = handshake(&listener, &node_id).await;
@@ -2309,23 +2429,21 @@ mod tests {
                 &mut socket,
                 "sh9",
                 "bash",
-                "printf started; sh -c 'sleep 0.7; echo late > late.txt' & sleep 30",
+                "printf started; touch ready; sh -c 'sleep 0.7; echo late > late.txt' & sleep 30",
                 &workdir,
                 60_000,
                 65_000,
             )
             .await;
-            loop {
-                match next_frame(&mut socket).await {
-                    WeavedToSigil::Event(event) => {
-                        if event.stream == "stdout" && event.data.contains("started") {
-                            break;
-                        }
-                    }
-                    other => panic!("expected output first, got {other:?}"),
+            // Wait for the command to be demonstrably running, then vanish without a
+            // close frame: the link is simply gone.
+            for _ in 0..250 {
+                if ready.exists() {
+                    break;
                 }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            // Vanish without a close frame: the link is simply gone.
+            assert!(ready.exists(), "the command started before the link died");
         });
 
         let end = drive(&config_for(address)).await;
@@ -2839,8 +2957,8 @@ mod tests {
                     panic!("{workspace}: pwd must succeed");
                 };
                 let shell: ShellRunResult = serde_json::from_value(result).expect("shell shape");
-                assert_eq!(shell.exit_code, Some(0));
-                assert_eq!(shell.stdout.trim_end(), expected, "{workspace}");
+                assert_eq!(shell.facts.exit_code, Some(0));
+                assert_eq!(shell.tail.stdout.trim_end(), expected, "{workspace}");
             }
 
             // An unknown name is refused, for a file and for a command's workdir.
@@ -3154,16 +3272,7 @@ mod tests {
 
     // ---- shell.start, job.* and fs.image --------------------------------
 
-    /// The text one channel contributed to an answer, in chunk order.
-    fn channel_text(chunks: &[sigil_protocol::JobChunk], channel: JobChannel) -> String {
-        chunks
-            .iter()
-            .filter(|chunk| chunk.channel == channel)
-            .map(|chunk| chunk.text.as_str())
-            .collect()
-    }
-
-    /// One background command, from `shell.start` through `job.output` and
+    /// One background command, from `shell.start` through `result.read` and
     /// `job.kill`, over a real socket.
     #[cfg(unix)]
     #[tokio::test]
@@ -3194,62 +3303,46 @@ mod tests {
                 )),
             )
             .await;
-            let started: ShellStartResult = match response(next_frame(&mut socket).await) {
+            let started: ShellStartResult = match next_response(&mut socket).await {
                 Response::Ok { result, .. } => serde_json::from_value(result).expect("shape"),
                 Response::Err { error, .. } => panic!("shell.start failed: {error:?}"),
             };
+            // The id is the result: two base-36 numbers, short enough to copy.
             assert!(
-                started.job_id.starts_with("bash-"),
-                "the id names the shell: {}",
-                started.job_id
+                started.id.contains('-') && started.id.len() <= 8,
+                "the id names the result, got {}",
+                started.id
             );
-            assert_eq!(started.job_id.len(), "bash-".len() + 16);
             assert_eq!(started.workdir, canonical);
 
-            // Read until both lines have arrived; each call resumes from the cursor
-            // the previous one returned, so a chunk is never read twice or skipped.
-            let mut stdout = String::new();
-            let mut stderr = String::new();
-            let mut cursor = 0u64;
+            // The job's output is a stored result, so it is readable while the
+            // command still runs: both lines arrive without waiting for the job.
+            let mut text = String::new();
             for attempt in 0..100 {
-                let output: JobOutputResult = decoded_call(
+                let page = read_result(
                     &mut socket,
-                    &format!("jo{attempt}"),
-                    METHOD_JOB_OUTPUT,
-                    serde_json::json!({ "job_id": started.job_id, "from_seq": cursor }),
+                    &format!("rr{attempt}"),
+                    &started.id,
+                    serde_json::json!(["1-10", "raw"]),
+                    65_536,
                 )
-                .await
-                .expect("job.output");
-                assert_eq!(output.job.id, started.job_id);
-                assert!(
-                    output
-                        .chunks
-                        .windows(2)
-                        .all(|pair| pair[1].seq == pair[0].seq + 1),
-                    "one sequence over both pipes: {:?}",
-                    output
-                        .chunks
-                        .iter()
-                        .map(|chunk| chunk.seq)
-                        .collect::<Vec<_>>()
-                );
-                stdout.push_str(&channel_text(&output.chunks, JobChannel::Stdout));
-                stderr.push_str(&channel_text(&output.chunks, JobChannel::Stderr));
-                cursor = output.next_seq;
-                if stdout == "one\n" && stderr == "bad\n" {
+                .await;
+                let closed = page.closed;
+                text = page.text;
+                if text.contains("one") && text.contains("bad") {
+                    assert!(!closed, "the job is still running: {text}");
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            assert_eq!(stdout, "one\n", "stdout is streamed as text");
-            assert_eq!(stderr, "bad\n", "stderr is streamed as text");
+            assert_eq!(text, "one\nbad", "both pipes, numbered by arrival");
 
             let listed: JobListResult =
                 decoded_call(&mut socket, "jl1", METHOD_JOB_LIST, serde_json::json!({}))
                     .await
                     .expect("job.list");
             assert_eq!(listed.jobs.len(), 1);
-            assert_eq!(listed.jobs[0].id, started.job_id);
+            assert_eq!(listed.jobs[0].id, started.id);
             assert_eq!(listed.jobs[0].kind, ShellKind::Bash);
             assert_eq!(
                 listed.jobs[0].label, command,
@@ -3257,12 +3350,14 @@ mod tests {
             );
             assert_eq!(listed.jobs[0].status, JobStatus::Running);
             assert!(listed.jobs[0].finished_at.is_none());
+            assert_eq!(listed.jobs[0].lines, 2, "the listing counts the lines");
+            assert!(listed.jobs[0].bytes > 0);
 
             let one: JobInfo = decoded_call(
                 &mut socket,
                 "jg1",
                 METHOD_JOB_GET,
-                serde_json::json!({ "job_id": started.job_id }),
+                serde_json::json!({ "id": started.id }),
             )
             .await
             .expect("job.get");
@@ -3272,43 +3367,59 @@ mod tests {
                 &mut socket,
                 "jk1",
                 METHOD_JOB_KILL,
-                serde_json::json!({ "job_id": started.job_id, "reason": "test done" }),
+                serde_json::json!({ "id": started.id, "reason": "test done" }),
             )
             .await
             .expect("job.kill");
             assert_eq!(killed.outcome, JobKillOutcome::CancellationRequested);
             assert_eq!(killed.job.status, JobStatus::Stopping);
 
-            // `wait_ms` waits for the terminal state, so this answer carries the
-            // killed record and the cursor sees no new bytes.
-            let settled: JobOutputResult = decoded_call(
-                &mut socket,
-                "jo-settle",
-                METHOD_JOB_OUTPUT,
-                serde_json::json!({
-                    "job_id": started.job_id,
-                    "from_seq": cursor,
-                    "wait_ms": 10_000,
-                }),
-            )
-            .await
-            .expect("job.output waits for settlement");
-            assert_eq!(settled.job.status, JobStatus::Killed);
+            // Wait for the supervisor to settle the record, then read the closed
+            // result: killing a job never takes its bytes away.
+            let mut settled = killed.job;
+            for attempt in 0..200 {
+                let record: JobInfo = decoded_call(
+                    &mut socket,
+                    &format!("jg{}", attempt + 2),
+                    METHOD_JOB_GET,
+                    serde_json::json!({ "id": started.id }),
+                )
+                .await
+                .expect("job.get");
+                settled = record;
+                if settled.status.is_terminal() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(settled.status, JobStatus::Killed);
             assert_eq!(
-                settled.job.detail.as_deref(),
+                settled.detail.as_deref(),
                 Some("killed: test done"),
                 "the kill's reason is what the detail reports"
             );
-            assert!(settled.job.finished_at.is_some());
-            assert!(settled.chunks.is_empty());
-            assert_eq!(settled.next_seq, cursor);
-            assert!(!settled.lossy);
+            assert!(settled.finished_at.is_some());
+
+            let page = read_result(
+                &mut socket,
+                "rr-final",
+                &started.id,
+                serde_json::json!(["1-10"]),
+                65_536,
+            )
+            .await;
+            assert!(page.closed, "the supervisor closed the result");
+            assert_eq!(page.text, "1:one\n2:bad");
+            assert_eq!(
+                page.facts.incomplete_reason,
+                Some(IncompleteReason::Disconnect)
+            );
 
             let again: JobKillResult = decoded_call(
                 &mut socket,
                 "jk2",
                 METHOD_JOB_KILL,
-                serde_json::json!({ "job_id": started.job_id }),
+                serde_json::json!({ "id": started.id }),
             )
             .await
             .expect("job.kill after settlement");
@@ -3321,7 +3432,7 @@ mod tests {
                 SigilToWeaved::Request(request(
                     "jg-absent",
                     METHOD_JOB_GET,
-                    serde_json::json!({ "job_id": "bash-ffffffffffffffff" }),
+                    serde_json::json!({ "id": "1-ffff" }),
                     5_000,
                 )),
             )
@@ -3366,7 +3477,7 @@ mod tests {
                 )),
             )
             .await;
-            let started: ShellStartResult = match response(next_frame(&mut first).await) {
+            let started: ShellStartResult = match next_response(&mut first).await {
                 Response::Ok { result, .. } => serde_json::from_value(result).expect("shape"),
                 Response::Err { error, .. } => panic!("shell.start failed: {error:?}"),
             };
@@ -3382,57 +3493,67 @@ mod tests {
             let job = listed
                 .jobs
                 .iter()
-                .find(|job| job.id == started.job_id)
+                .find(|job| job.id == started.id)
                 .unwrap_or_else(|| {
-                    panic!("{} must still be listed: {:?}", started.job_id, listed.jobs)
+                    panic!("{} must still be listed: {:?}", started.id, listed.jobs)
                 });
             assert_eq!(job.status, JobStatus::Running);
 
-            // Output produced before the drop is still retained.
-            let mut stdout = String::new();
+            // Output produced before the drop is still stored: the result is a file,
+            // not a buffer owned by the link that started the job.
+            let mut text = String::new();
             for attempt in 0..50 {
-                let output: JobOutputResult = decoded_call(
+                let page = read_result(
                     &mut second,
-                    &format!("jo{attempt}"),
-                    METHOD_JOB_OUTPUT,
-                    serde_json::json!({ "job_id": started.job_id }),
+                    &format!("rr{attempt}"),
+                    &started.id,
+                    serde_json::json!(["1-10", "raw"]),
+                    65_536,
                 )
-                .await
-                .expect("job.output");
-                stdout = channel_text(&output.chunks, JobChannel::Stdout);
-                if stdout == "before drop\n" {
+                .await;
+                text = page.text;
+                if text.contains("before drop") {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            assert_eq!(stdout, "before drop\n");
+            assert_eq!(text.replace("\n↳", "").trim_end(), "before drop");
 
             let killed: JobKillResult = decoded_call(
                 &mut second,
                 "jk1",
                 METHOD_JOB_KILL,
-                serde_json::json!({ "job_id": started.job_id }),
+                serde_json::json!({ "id": started.id }),
             )
             .await
             .expect("a job from the previous link is still killable");
             assert_eq!(killed.outcome, JobKillOutcome::CancellationRequested);
 
-            let settled: JobOutputResult = decoded_call(
-                &mut second,
-                "jo-settle",
-                METHOD_JOB_OUTPUT,
-                serde_json::json!({ "job_id": started.job_id, "wait_ms": 10_000 }),
-            )
-            .await
-            .expect("settlement");
-            assert_eq!(settled.job.status, JobStatus::Killed);
+            let mut status = JobStatus::Stopping;
+            for attempt in 0..200 {
+                let record: JobInfo = decoded_call(
+                    &mut second,
+                    &format!("jg{attempt}"),
+                    METHOD_JOB_GET,
+                    serde_json::json!({ "id": started.id }),
+                )
+                .await
+                .expect("job.get");
+                status = record.status;
+                if status.is_terminal() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(status, JobStatus::Killed);
 
             close(&mut second).await;
         });
 
         let config = config_for(address);
         let node = node_for(&config);
-        tokio::time::timeout(Duration::from_secs(30), run(&config, &node))
+        let state = crate::test_support::temp_dir("run-direct");
+        tokio::time::timeout(Duration::from_secs(30), run(&config, &node, &state))
             .await
             .expect("the reconnect must happen, not hang")
             .expect("the link ends cleanly");
@@ -3440,9 +3561,9 @@ mod tests {
     }
 
     /// Every success answer leaves through one encoder, so a single record past
-    /// the frame limit is refused exactly like an aggregated one. `job.get`,
-    /// `job.output` and `job.kill` all answer with a `JobInfo`, which is where a
-    /// command's whole text comes back to the caller.
+    /// the frame limit is refused exactly like an aggregated one. `job.get` and
+    /// `job.kill` answer with a `JobInfo`, whose label is the raw command: a label
+    /// long enough to pass the frame limit must be refused, not sent truncated.
     #[test]
     fn a_single_answer_past_the_frame_limit_is_refused_not_sent() {
         let refused = frame_text(WeavedToSigil::Response(Response::ok(
@@ -3514,11 +3635,11 @@ mod tests {
                     )),
                 )
                 .await;
-                let started: ShellStartResult = match response(next_frame(&mut socket).await) {
+                let started: ShellStartResult = match next_response(&mut socket).await {
                     Response::Ok { result, .. } => serde_json::from_value(result).expect("shape"),
                     Response::Err { error, .. } => panic!("shell.start failed: {error:?}"),
                 };
-                ids.push(started.job_id);
+                ids.push(started.id);
             }
 
             send(
@@ -3559,7 +3680,7 @@ mod tests {
                 &mut socket,
                 "jg",
                 METHOD_JOB_GET,
-                serde_json::json!({ "job_id": &ids[0] }),
+                serde_json::json!({ "id": &ids[0] }),
             )
             .await
             .expect("job.get still answers on the same link");
@@ -3570,7 +3691,7 @@ mod tests {
                 &mut socket,
                 "jk",
                 METHOD_JOB_KILL,
-                serde_json::json!({ "job_id": &ids[0] }),
+                serde_json::json!({ "id": &ids[0] }),
             )
             .await
             .expect("job.kill still answers on the same link");
@@ -3584,17 +3705,22 @@ mod tests {
         server.await.expect("server task");
     }
 
-    /// A job that ends by itself settles with its real exit status, and settlement is
-    /// never pushed: the node only answers when it is asked.
+    /// A job that ends by itself settles with its real exit status, closes its
+    /// result, and pushes exactly one notice of its own.
+    ///
+    /// Two jobs settle inside one coalescing window on purpose: the notices are
+    /// keyed per job, so neither may hide the other, and both arrive after their
+    /// result's `end` record.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_finished_job_settles_with_its_exit_and_sends_no_push() {
+    async fn a_finished_job_settles_with_its_exit_and_pushes_one_notice() {
         let (listener, address) = bind().await;
         let node_id = node_id();
         let workdir = temp_dir("job-settle").to_string_lossy().into_owned();
 
         let server = tokio::spawn(async move {
             let mut socket = handshake(&listener, &node_id).await;
+            let mut started_ids: Vec<String> = Vec::new();
 
             for (id, command, expected) in [
                 ("ok", "printf 'done\\n'", JobStatus::Completed),
@@ -3614,36 +3740,98 @@ mod tests {
                     )),
                 )
                 .await;
-                let started: ShellStartResult = match response(next_frame(&mut socket).await) {
+                let started: ShellStartResult = match next_response(&mut socket).await {
                     Response::Ok { result, .. } => serde_json::from_value(result).expect("shape"),
                     Response::Err { error, .. } => panic!("shell.start failed: {error:?}"),
                 };
-                let settled: JobOutputResult = decoded_call(
-                    &mut socket,
-                    &format!("wait-{id}"),
-                    METHOD_JOB_OUTPUT,
-                    serde_json::json!({ "job_id": started.job_id, "wait_ms": 10_000 }),
-                )
-                .await
-                .expect("job.output waits for the exit");
-                assert_eq!(settled.job.status, expected, "command `{command}`");
-                assert!(settled.job.finished_at.is_some());
+                started_ids.push(started.id.clone());
+
+                let mut record: Option<JobInfo> = None;
+                for attempt in 0..200 {
+                    let candidate: JobInfo = decoded_call(
+                        &mut socket,
+                        &format!("get-{id}-{attempt}"),
+                        METHOD_JOB_GET,
+                        serde_json::json!({ "id": started.id }),
+                    )
+                    .await
+                    .expect("job.get");
+                    record = Some(candidate);
+                    if record.as_ref().is_some_and(|row| row.status.is_terminal()) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let record = record.expect("the job answered");
+                assert_eq!(record.status, expected, "command `{command}`");
+                assert!(record.finished_at.is_some());
                 match expected {
                     JobStatus::Completed => {
-                        assert!(settled.job.detail.is_none());
-                        assert_eq!(channel_text(&settled.chunks, JobChannel::Stdout), "done\n");
-                        assert!(!settled.lossy);
+                        assert!(record.detail.is_none());
+                        assert_eq!(record.exit_code, Some(0));
+                        let page = read_result(
+                            &mut socket,
+                            &format!("rr-{id}"),
+                            &started.id,
+                            serde_json::json!(["1-10", "raw"]),
+                            65_536,
+                        )
+                        .await;
+                        assert_eq!(page.text, "done");
+                        assert!(page.closed, "the supervisor closed the result");
+                        assert!(page.facts.source_complete);
                     }
-                    _ => assert_eq!(
-                        settled.job.detail.as_deref(),
-                        Some("exit code 3"),
-                        "the failed detail names the exit code"
-                    ),
+                    _ => {
+                        assert_eq!(
+                            record.detail.as_deref(),
+                            Some("exit code 3"),
+                            "the failed detail names the exit code"
+                        );
+                        assert_eq!(record.exit_code, Some(3));
+                    }
                 }
             }
 
-            // Settlement produced no frame of its own: the next read is silence.
-            quiet(&mut socket, 100).await;
+            // One notice per finished job, after the `end` record, in settle order.
+            let mut notified: Vec<(String, String, Option<i64>)> = Vec::new();
+            for _ in 0..200 {
+                if notified.len() == started_ids.len() {
+                    break;
+                }
+                let frame =
+                    tokio::time::timeout(Duration::from_millis(500), next_frame(&mut socket))
+                        .await
+                        .expect("a finished job must be announced");
+                let WeavedToSigil::Notify(notify) = frame else {
+                    panic!("only notices are due now, got {frame:?}");
+                };
+                assert_eq!(notify.kind, sigil_protocol::NOTIFY_JOB_FINISHED);
+                let id = notify.data["id"].as_str().expect("id").to_string();
+                let status = notify.data["status"].as_str().expect("status").to_string();
+                assert!(notify.data["bytes"].as_u64().expect("bytes") > 0);
+                let lines = notify.data["lines"].as_u64().expect("lines");
+                assert_eq!(
+                    lines,
+                    if status == "completed" { 1 } else { 0 },
+                    "the notice counts the lines the result holds"
+                );
+                notified.push((id, status, notify.data["exit_code"].as_i64()));
+            }
+            assert_eq!(
+                notified
+                    .iter()
+                    .map(|(id, _, _)| id.clone())
+                    .collect::<Vec<_>>(),
+                started_ids,
+                "each job is announced under its own id, in settle order"
+            );
+            assert_eq!(notified[0].1, "completed");
+            assert_eq!(notified[0].2, Some(0));
+            assert_eq!(notified[1].1, "failed");
+            assert_eq!(notified[1].2, Some(3));
+
+            // Nothing else is pushed: the notices were the last frames.
+            quiet(&mut socket, 200).await;
 
             let listed: JobListResult =
                 decoded_call(&mut socket, "jl1", METHOD_JOB_LIST, serde_json::json!({}))
