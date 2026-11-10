@@ -516,8 +516,8 @@ shell  → { resolved_as, tail: { stdout, stderr }, id?, facts }
 
 ## 14. 实现状态与门禁
 
-- Rust：protocol 114 项（lib 91 + export 3 + fixtures 19 + generated 1）+ weaved 532 项；`cargo fmt`、严格 clippy、`cargo test` 通过。
-- Node：arcanist 83 项 + sigil 122 项 + 插件 148 项；`pnpm check`、`pnpm test` 通过。
+- Rust：protocol 115 项（lib 92 + export 3 + fixtures 19 + generated 1）+ weaved 604 项；`cargo fmt`、严格 clippy、`cargo test` 通过。
+- Node：arcanist 99 项 + sigil 122 项 + 插件 181 项；`pnpm check`、`pnpm test` 通过。
 - 已实现：字段化 §10 工具面、`anchor`（整组替换/子 Agent 继承/跨 Agent 设置）、`node`/`workspace` 列表与生命周期、`read`（文件/目录/图片）、`write`/`edit`/`delete`、`global*`、`result`、`mcp`（列表/调用/资源/生命周期/跨 workspace fan-out）、`lsp`（列表/诊断/定义/引用/hover）、`shell`/`job_*`、`glob`/`grep`、`grimoire-workflow` system section。
 - 已实现（Rust §17）：`fs.list`、`node.describe`、`machine`、LSP UTF-16 navigation、MCP resources/templates、`lsp_exited`/`mcp_catalog_changed`、协议 `"2"`。
 - 已移除：沙盒、保护面、审批、grants、`res://` 工具面与旧 `docs` 工具；`docs/` 保留给人。
@@ -544,7 +544,7 @@ shell  → { resolved_as, tail: { stdout, stderr }, id?, facts }
 | `WsConfigDenied` 无产生方     | 安全面移除后的死条目：删除或复用，未定                                           |
 | observe TTL 是常量            | `WATCH_TTL = 10 min`，未做成节点配置                                             |
 | MCP 资源游标未暴露            | 节点支持 `cursor`/`next_cursor`，工具层缺参数，模型读不到第二页                  |
-| 大结果/建议通道               | 需求已定，实施计划见 `plan/target.md`；落地后并入本文件与 `docs/`                |
+| 大结果/建议通道               | 已落地（2026-11-10，见 §20）；`plan/target.md` 已删除                           |
 
 ### 15.2 已否决
 
