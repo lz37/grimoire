@@ -1,10 +1,8 @@
 /** Adapt one core `ToolSpec` into a dsh tool definition. */
-import { HarnessError } from '@deepseek-ai/dsh-llm'
 import { defineTool, type ToolDefinition, type ToolRunContext } from '@deepseek-ai/dsh-tools'
 import {
   ADVICE_DEADLINE_MS,
   ANONYMOUS_AGENT_ID,
-  CoreError,
   project,
   type AdviceInput,
   type Advisory,
@@ -14,6 +12,7 @@ import {
 } from 'arcanist'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import { describeError } from 'sigil'
+import { asHarnessError, callNode } from '#src/adapter/failure'
 import { renderOutcome, toCanonical, type CanonicalOutcome } from '#src/adapter/result'
 import { toDshParameters } from '#src/adapter/schema'
 
@@ -33,30 +32,8 @@ export function toCallContext(exec: ToolRunContext, log: AdapterLogger): CallCon
 }
 
 /**
- * Retag one core failure as the dsh failure the registry routes on.
- *
- * A `CoreError` is an ordinary `Error` with a wire-stable `code` and structured
- * `data`, because the core must run without dsh. dsh reports a failure's code
- * only for a `HarnessError`, so this is the crossing: the code survives verbatim
- * and the structured half lands in the model-visible message, which is where a
- * repair hint like the candidate nodes of `ws_ambiguous` has to be. Every other
- * thrown value passes through untouched — the ports already raise
- * `HarnessError` or `SigilError` for what they decide, and the registration
- * boundary retags the latter.
+ * The tools whose results may carry advice.
  */
-function asHarnessError(error: unknown): unknown {
-  if (!(error instanceof CoreError)) return error
-  const detail = error.data === undefined ? '' : ` (${JSON.stringify(error.data)})`
-  // The code is part of the model-facing text, not only of the error object: the
-  // workflow section tells the model how to repair `node_required`,
-  // `ws_ambiguous` and `ws_unknown`, and a result that spelled none of them would
-  // make that guidance unusable. Node-reported failures already read this way.
-  return new HarnessError(`${error.code}: ${error.message}${detail}`, error.code, {
-    cause: error,
-  })
-}
-
-/** The tools whose results may carry advice. */
 const ADVISED_TOOLS: Readonly<Record<string, boolean>> = {
   workspace: true,
   write: true,
@@ -156,7 +133,10 @@ export function toDshTool(
             : { ...outcome, advisories: [...outcome.advisories, ...advisories] },
         ) as unknown as JsonValue
       } catch (error) {
-        throw asHarnessError(error)
+        // A partial result can only be addressed by node, and the failing call
+        // named one before it threw; the crossing reads it off the same fields
+        // the core resolved the scope from.
+        throw asHarnessError(error, callNode(args, ctx))
       }
     },
   })

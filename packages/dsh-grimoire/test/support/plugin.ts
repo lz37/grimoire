@@ -38,6 +38,8 @@ export interface FakeAgentOptions {
 /** One live fake agent: identity plus the scoped registry face. */
 export interface FakeAgent {
   readonly id: string
+  /** The lifecycle state the host would report; a notice must not change it. */
+  readonly status: 'idle' | 'running'
   /** The session face the preset table reads: only the preset header matters here. */
   readonly session: {
     readonly header: {
@@ -53,7 +55,16 @@ export interface FakeAgent {
     inject(dependencies: readonly string[], callback: (scope: unknown) => unknown): void
   }
   readonly injected: readonly UserMessage[]
+  /**
+   * Everything that could open or steer a turn: `followup`, `steer`, and a
+   * waking `send`. A notice that stays out of this list is one that lets an idle
+   * Agent stay idle.
+   */
+  readonly wakes: readonly UserMessage[]
   inject(message: UserMessage): void
+  followup(message: UserMessage): void
+  steer(message: UserMessage): void
+  send(message: UserMessage, target: unknown, wakeup: boolean): void
   emit(event: string): void
   disposeEvents(): void
 }
@@ -224,12 +235,14 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
 
   const agentFor = (id: string, agentOptions: FakeAgentOptions = {}): FakeAgent => {
     const injected: UserMessage[] = []
+    const wakes: UserMessage[] = []
     const listeners = new Map<
       string,
       Set<(session: unknown, event: { readonly type: string }) => void>
     >()
     return {
       id,
+      status: 'idle',
       session: {
         header:
           agentOptions.agentPreset === undefined ? {} : { agentPreset: agentOptions.agentPreset },
@@ -248,8 +261,18 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
         },
       },
       injected,
+      wakes,
       inject: (message) => {
         injected.push(message)
+      },
+      followup: (message) => {
+        wakes.push(message)
+      },
+      steer: (message) => {
+        wakes.push(message)
+      },
+      send: (message) => {
+        wakes.push(message)
       },
       emit: (event) => {
         for (const listener of listeners.get('session/event') ?? []) {

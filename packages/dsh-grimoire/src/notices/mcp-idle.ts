@@ -21,6 +21,7 @@
  * dropped rather than rendered into a sentence that would misdescribe it.
  */
 import { NOTIFY_MCP_IDLE_STOPPED, type NodeNotice } from 'sigil'
+import type { NoticeAgent } from '#src/notices/agent'
 
 /** Label every injected idle-stop notice starts with. */
 export const MCP_IDLE_STOPPED_LABEL = '[mcp idle stopped]'
@@ -80,12 +81,6 @@ export function mcpIdleStoppedText(node: string, stop: McpIdleStop): string {
     `\`workspace\` tool using \`{node: "${node}", name: "${stop.workspace}"}\` and reopen it ` +
     `by its path.`
   )
-}
-
-/** The narrow Agent face a notice is delivered through. */
-export interface NoticeAgent {
-  /** The Agent's own id, as the installer keys it. */
-  readonly id: string
 }
 
 /** Everything one delivery needs. */

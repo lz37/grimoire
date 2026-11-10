@@ -47,6 +47,62 @@ export interface LspConfigData {
   readonly example: readonly LspConfigBlock[]
 }
 
+/** The page a partial result is read from: its head, not the tail already seen. */
+export const PARTIAL_SELECTOR: readonly string[] = Object.freeze(['1-200'])
+
+/** One `result` call, spelled the way every model-facing surface spells it. */
+function resultAddress(node: string, id: string, selector: readonly string[]): string {
+  return (
+    `{ node: ${JSON.stringify(node)}, id: ${JSON.stringify(id)}, ` +
+    `selector: ${JSON.stringify(selector)} }`
+  )
+}
+
+/**
+ * Output that was stored but stopped short of its source's end.
+ *
+ * The bytes are real and already on the node; what is missing is the rest of
+ * them. So the sentence carries exactly one thing the caller can act on — the
+ * address that begins where its own view ended — and never the reason, which
+ * belongs to the message of the failure or the facts of the result that carries
+ * this advisory. `fields()` is the same address as data, so nothing parses prose.
+ */
+export class Partial implements Advisory {
+  readonly kind = 'partial'
+  readonly order = 1
+  readonly #node: string
+  readonly #id: string
+  readonly #selector: readonly string[]
+
+  /**
+   * @param input.node - registry name of the node holding the result.
+   * @param input.id - the virtual file name the node gave the result.
+   * @param input.selector - the page to read; defaults to the first one.
+   */
+  constructor(input: {
+    readonly node: string
+    readonly id: string
+    readonly selector?: readonly string[]
+  }) {
+    this.#node = input.node
+    this.#id = input.id
+    this.#selector = input.selector ?? PARTIAL_SELECTOR
+  }
+
+  render(): string {
+    return `Output incomplete; read result ${resultAddress(this.#node, this.#id, this.#selector)}.`
+  }
+
+  fields(): Json {
+    return {
+      next: {
+        tool: 'result',
+        args: { node: this.#node, id: this.#id, selector: [...this.#selector] },
+      },
+    }
+  }
+}
+
 /**
  * A language server the workspace could configure but does not.
  *

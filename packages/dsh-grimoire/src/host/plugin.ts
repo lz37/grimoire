@@ -47,10 +47,13 @@ import {
   type ResultConfig,
 } from 'arcanist'
 import { createLspAdvice } from '#src/lsp-hints/runtime'
+import { asJobFinished, deliverJobFinished } from '#src/notices/job-finished'
 import { asMcpIdleStop, deliverMcpIdleStopped } from '#src/notices/mcp-idle'
 import { ContextPush } from '#src/push/context-push'
 import {
   describeError,
+  NOTIFY_JOB_FINISHED,
+  NOTIFY_MCP_IDLE_STOPPED,
   parseTrustedKeys,
   type SigilLink,
   type HeartbeatBudget,
@@ -296,27 +299,91 @@ export function apply(ctx: Context, config?: Config): void {
   }
 
   /**
-   * Deliver one unsolicited node notice to the live agents.
+   * The registry name of the node behind one accepted link.
    *
-   * A notice names its node by id, so it is resolved through the registry
-   * first. Reclamation is the node's own decision: this side only tells the
-   * agents, and never starts the server again itself.
+   * A notice names its node nowhere it can be trusted: the link is the
+   * authenticated identity of the machine that sent the frame, so the payload is
+   * never consulted for it.
+   * @param link - the connection the frame arrived on.
+   * @param kind - the notice kind, for the log line a drop produces.
+   * @returns the alias, or `undefined` when the link is not registered.
    */
-  const deliverNotice = (link: SigilLink, notice: NodeNotice): void => {
-    const idle = asMcpIdleStop(notice)
-    if (idle === undefined) return
+  const noticeNode = (link: SigilLink, kind: string): string | undefined => {
     const nodeId = link.nodeId
     const node = nodeId === undefined ? undefined : hub.registry.get(nodeId)?.name
-    if (node === undefined) {
-      log.warn(`sigil: dropping ${notice.kind} notice from an unregistered node`)
-      return
-    }
+    if (node === undefined) log.warn(`sigil: dropping ${kind} notice from an unregistered node`)
+    return node
+  }
+
+  /**
+   * Deliver one reclaim to the live agents.
+   *
+   * Reclamation is the node's own decision: this side only tells the agents, and
+   * never starts the server again itself.
+   */
+  const deliverIdleStop = (link: SigilLink, notice: NodeNotice): void => {
+    const idle = asMcpIdleStop(notice)
+    if (idle === undefined) return
+    const node = noticeNode(link, notice.kind)
+    if (node === undefined) return
     deliverMcpIdleStopped({
       agents: ctx.agents.list().filter((agent) => modeAgents.has(String(agent.id))),
       node,
       stop: idle,
       inject: injectAgentMessage,
     })
+  }
+
+  /**
+   * Deliver one finished background job to the Agent that started it.
+   *
+   * One notice is one job, so nothing here can merge or replay it: the frame is
+   * the once-only mark, and its payload names the single Agent the job's result
+   * belongs to. The message is injected rather than followed up, so an idle Agent
+   * stays idle and reads it at its next step. A drop is logged with its reason:
+   * losing the notice costs the Agent nothing — `job { action: "list" }` still
+   * reports the job and its id — but losing it silently would hide a link between
+   * the two halves that is no longer working.
+   */
+  const deliverFinishedJob = (link: SigilLink, notice: NodeNotice): void => {
+    const finished = asJobFinished(notice)
+    if (finished === undefined) {
+      log.warn('sigil: dropping a job_finished notice whose payload cannot be read')
+      return
+    }
+    const node = noticeNode(link, notice.kind)
+    if (node === undefined) return
+    const outcome = deliverJobFinished({
+      agents: ctx.agents.list().filter((agent) => modeAgents.has(String(agent.id))),
+      agent: finished.agent,
+      node,
+      job: finished.job,
+      inject: injectAgentMessage,
+    })
+    if (!outcome.delivered) {
+      log.warn(`sigil: dropping job_finished for job ${finished.job.id}: ${outcome.reason}`)
+    }
+  }
+
+  /**
+   * Route one unsolicited node notice to the handler for its kind.
+   *
+   * The dispatch is by kind, not by payload contents, and each kind keeps its own
+   * identity: a notice is one event about one thing, so nothing here coalesces
+   * two of them into a later one. A kind this build does not render reaches
+   * nobody.
+   */
+  const deliverNotice = (link: SigilLink, notice: NodeNotice): void => {
+    switch (notice.kind) {
+      case NOTIFY_MCP_IDLE_STOPPED:
+        deliverIdleStop(link, notice)
+        return
+      case NOTIFY_JOB_FINISHED:
+        deliverFinishedJob(link, notice)
+        return
+      default:
+        return
+    }
   }
 
   /**
