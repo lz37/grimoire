@@ -12,7 +12,7 @@ import {
 } from 'arcanist'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import { describeError } from 'sigil'
-import { asHarnessError, callNode } from '#dsh-grimoire/adapter/failure'
+import { asHarnessError } from '#dsh-grimoire/adapter/failure'
 import { renderOutcome, toCanonical, type CanonicalOutcome } from '#dsh-grimoire/adapter/result'
 import { toDshParameters } from '#dsh-grimoire/adapter/schema'
 
@@ -133,10 +133,7 @@ export function toDshTool(
             : { ...outcome, advisories: [...outcome.advisories, ...advisories] },
         ) as unknown as JsonValue
       } catch (error) {
-        // A partial result can only be addressed by node, and the failing call
-        // named one before it threw; the crossing reads it off the same fields
-        // the core resolved the scope from.
-        throw asHarnessError(error, callNode(args, ctx))
+        throw asHarnessError(error)
       }
     },
   })

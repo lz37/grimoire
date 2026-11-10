@@ -21,12 +21,31 @@
  * deployment's prompt is what the agent is for.
  */
 import type { Context } from '@deepseek-ai/cordis'
+import type { FailureCode } from 'arcanist'
 
 /** Section name, unique within one prompt assembly. */
 export const WORKFLOW_SECTION_NAME = 'grimoire-workflow'
 
 /** Position after a deployment's own sections. */
 export const WORKFLOW_SECTION_ORDER = 100
+
+/**
+ * The exact repair for each routing failure, registered by code.
+ *
+ * The prose and the vocabulary are one thing: a code that gains a repair gets a
+ * row here, and the sentence below is built from the rows, so a renamed or
+ * removed code cannot leave the prompt teaching a name nothing raises.
+ */
+const REPAIRS = {
+  node_required: 'set anchor or pass node',
+  ws_ambiguous: 'the same workspace name is open on several nodes, so pass node too',
+  ws_unknown: 'run workspace {action: "list"} or open it',
+} as const satisfies { readonly [K in FailureCode]?: string }
+
+/** Every registered repair, in registration order. */
+const REPAIR_LINE = Object.entries(REPAIRS)
+  .map(([code, fix]) => `${code} means ${fix}.`)
+  .join(' ')
 
 /**
  * The cross-tool workflow, in the order the model meets it.
@@ -44,7 +63,7 @@ export const WORKFLOW_SECTION = `Grimoire tools address a node by field: a call 
 3. With a workspace, path is relative to its root. Without one, path must be absolute.
 4. Discover before calling. mcp with no arguments lists servers; add server to expand its tools; then action: "call" with tool and arguments. lsp with no arguments lists servers; then action: "diagnostics" with path, or definition/references/hover with path, line and column.
 5. Results carry fields. Pass a returned name, path or id into the next call unchanged; never rebuild one by cutting or joining strings.
-6. Repairs: node_required means set anchor or pass node. ws_ambiguous means the same workspace name is open on several nodes, so pass node too. ws_unknown means run workspace {action: "list"} or open it.
+6. Repairs: ${REPAIR_LINE}
 
 The global layer (global with action list/read/write/edit/delete) is text-only dsh-side state: rules and guidance, never executables. Executable skills live on a node. result lists this agent's own snapshots; a large tool result is addressed by the id it was given.`
 

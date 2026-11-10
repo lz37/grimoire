@@ -1,7 +1,6 @@
 /** Arcanist core: field-based scopes, sources, tool specs, and projections. */
-export { CoreError } from '#arcanist/domain/errors'
-export { OutcomeError } from '#arcanist/domain/outcome-error'
-export type { CoreErrorCode, Json } from '#arcanist/domain/errors'
+export { CoreError, LOCAL_CODES } from '#arcanist/domain/errors'
+export type { FailureCode, Json, LocalCode } from '#arcanist/domain/errors'
 export { resolveScope } from '#arcanist/domain/scope'
 export type {
   Anchor,
@@ -36,9 +35,10 @@ export {
   resultPreview,
 } from '#arcanist/results/preview'
 export type { ContentPart, ToolOutcome } from '#arcanist/tools/outcome'
-export { LspConfig, Partial, Retry } from '#arcanist/tools/advisory'
+export { adviceFor, LspConfig, Partial, Retry } from '#arcanist/tools/advisory'
 export type {
   Advisory,
+  FailureFacts,
   LspConfigBlock,
   LspConfigData,
   LspConfigMode,

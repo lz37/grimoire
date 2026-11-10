@@ -9,10 +9,7 @@
  * the registration boundary retags it (see `#dsh-grimoire/tools/harness`).
  */
 import { HarnessError } from '@deepseek-ai/dsh-llm'
-import type { SigilFailureCode } from 'sigil'
-
-/** A tool failure code: wire codes plus local resource-store failures. */
-export type ToolFailureCode = SigilFailureCode | 'result_too_large'
+import type { FailureCode } from 'arcanist'
 
 /**
  * Raise one tool failure coded with the wire identifier for that condition.
@@ -23,11 +20,14 @@ export type ToolFailureCode = SigilFailureCode | 'result_too_large'
  * one. A filesystem failure that has a native `FsError` code is raised as an
  * `FsError` instead, which is also a `HarnessError`.
  *
- * @param code - stable wire failure identifier.
+ * The code comes from the core's one vocabulary (`FailureCode`), so a name this
+ * surface cannot raise is a type error here rather than a string that reaches a
+ * model.
+ * @param code - stable failure identifier.
  * @param message - model-facing detail; free-form and never parsed.
  * @returns never; the failure is thrown.
  */
-export function fail(code: ToolFailureCode, message: string): never {
+export function fail(code: FailureCode, message: string): never {
   // The code is written into the text because that is the only half of a
   // `HarnessError` dsh renders: routing sees `code`, the model sees the message.
   throw new HarnessError(`${code}: ${message}`, code)

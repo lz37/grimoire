@@ -1,4 +1,4 @@
-import type { Json } from '#arcanist/domain/errors'
+import type { FailureCode, Json } from '#arcanist/domain/errors'
 
 /**
  * One model-facing suggestion that rides beside an outcome's value.
@@ -185,4 +185,41 @@ export class Retry implements Advisory {
       tool: 'edit',
     }
   }
+}
+
+/** One failure, as the advice table reads it. */
+export interface FailureFacts {
+  readonly code: FailureCode
+  readonly data?: Json
+}
+
+/** One code's advice factory. */
+type AdviceRow = (failure: FailureFacts) => Advisory | undefined
+
+/**
+ * The repair advice one failure earns, registered by code.
+ *
+ * A failure family owns its own sentence, so this is a table rather than a
+ * dispatcher: adding a family is one row, and the code that crosses failures
+ * never learns the names it carries. A code with no row has no advice, which is
+ * the ordinary case. The row type is written as a mapped type because `Partial`
+ * is this module's own advisory class.
+ */
+const ADVICE: { readonly [K in FailureCode]?: AdviceRow } = {
+  edit_ambiguous: ({ data }) => {
+    if (typeof data !== 'object' || data === null || !('matches' in data)) return undefined
+    const matches = data.matches
+    if (typeof matches !== 'number' || !Number.isSafeInteger(matches) || matches < 2)
+      return undefined
+    return new Retry('edit_ambiguous', matches)
+  },
+}
+
+/**
+ * The advice registered for one failure's code.
+ * @param failure - the code and the structured body the core raised.
+ * @returns the advice, or `undefined` when the code has none.
+ */
+export function adviceFor(failure: FailureFacts): Advisory | undefined {
+  return ADVICE[failure.code]?.(failure)
 }
