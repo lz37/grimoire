@@ -544,7 +544,7 @@ shell  → { resolved_as, tail: { stdout, stderr }, id?, facts }
 | `WsConfigDenied` 无产生方     | 安全面移除后的死条目：删除或复用，未定                                           |
 | observe TTL 是常量            | `WATCH_TTL = 10 min`，未做成节点配置                                             |
 | MCP 资源游标未暴露            | 节点支持 `cursor`/`next_cursor`，工具层缺参数，模型读不到第二页                  |
-| 大结果/建议通道               | 已落地（2026-11-10，见 §20）；`plan/target.md` 已删除                           |
+| 大结果/建议通道               | 已落地（2026-11-10，见 §20）；`plan/target.md` 已删除                            |
 
 ### 15.2 已否决
 
