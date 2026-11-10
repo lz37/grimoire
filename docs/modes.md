@@ -33,10 +33,10 @@ covers the Web composition.
 
 ## Entries
 
-| entry               | plane  | owns                                                                                           |
-| ------------------- | ------ | ---------------------------------------------------------------------------------------------- |
-| `dsh-grimoire`      | host   | `/sigil`, `SigilHub`, one `arcanist` runtime, storage, results, Agent lifetime, `grimoireHost` |
-| `dsh-grimoire/mode` | preset | remote tool registration, local-tool mask, per-Agent `grimoire-workflow`                       |
+| entry               | plane  | owns                                                                                                    |
+| ------------------- | ------ | ------------------------------------------------------------------------------------------------------- |
+| `dsh-grimoire`      | host   | `/sigil`, `SigilHub`, one `arcanist` runtime, the global storage domain, Agent lifetime, `grimoireHost` |
+| `dsh-grimoire/mode` | preset | remote tool registration, local-tool mask, per-Agent `grimoire-workflow`                                |
 
 The mode entry is mounted only by the `grimoire` preset. It filters by
 `agent.session.header.agentPreset` on creation and backfill. A retained older
@@ -58,6 +58,17 @@ Standard Agents receive no Grimoire notices and keep their local read/shell.
 The bundled preset adds one more: a composition that declares the same preset id
 keeps whichever declaration registered first, so a profile with its own preset row
 must also set `preset.enabled: false`.
+
+## Where results live
+
+A tool result that is too large to inline is **not** kept by the host. The node
+writes it to its own `streams` directory (one append-only JSONL per result) and
+answers with an id; `result { node, id, selector }` pages it. The host keeps no
+bytes, no index, and no cursor — the preset plane only forwards the call and, when
+the output is cut, renders the `Next:` line the node computed.
+
+That split is why a result survives a host restart but not a node restart, and why
+the janitor (idle TTL, absolute lifetime, quota) runs on the node.
 
 ## Retired surface
 

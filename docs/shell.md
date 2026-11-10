@@ -13,6 +13,7 @@ One tool: `shell`. Every call runs on the node the call resolves, in a fresh she
 | `shell`             | `bash`, `sh`, `zsh`, `fish`, `pwsh`, or `cmd`. Omitted, the node resolves it from its OS. |
 | `run_in_background` | `true` starts a job and returns immediately (`docs/jobs.md`).                             |
 | `timeout`           | Foreground command budget in milliseconds. Default 120000.                                |
+| `max_bytes`         | Inline budget. Past it the output becomes a stored result with an id. Default 51200.      |
 
 `workdir` follows the same two path forms as files:
 
@@ -54,34 +55,46 @@ On a Windows node, `bash` means whatever POSIX environment the operator configur
 ```json
 {
   "resolved_as": "bash",
-  "exit_code": 1,
-  "signal": null,
-  "stdout": "…",
-  "stderr": "…",
-  "stdout_lost": false,
-  "stderr_lost": false
+  "tail": { "stdout": "PASS src/a.test.ts\n", "stderr": "" },
+  "facts": {
+    "bytes_seen": 21,
+    "bytes_kept": 21,
+    "total_lines": 1,
+    "head_dropped": false,
+    "partial_first_line": false,
+    "source_complete": true,
+    "exit_code": 1,
+    "duration_ms": 1204
+  }
 }
 ```
 
 ### Foreground result
 
-| Field                         | Meaning                                                                                               |
-| ----------------------------- | ----------------------------------------------------------------------------------------------------- |
-| `resolved_as`                 | The family that actually interpreted the command.                                                     |
-| `exit_code`                   | The exit code, or `null` when a signal ended the process.                                             |
-| `signal`                      | The signal name, present exactly when `exit_code` is `null`.                                          |
-| `stdout` / `stderr`           | The tails of both streams, already reduced by the node.                                               |
-| `stdout_lost` / `stderr_lost` | Whether either stream dropped bytes. A failure plus `true` means the reason may sit above the window. |
+| Field                         | Meaning                                                                                       |
+| ----------------------------- | --------------------------------------------------------------------------------------------- |
+| `resolved_as`                 | The family that actually interpreted the command.                                             |
+| `tail.stdout` / `tail.stderr` | The folded suffix of each channel, one real line per line, `↳` marking a folded continuation. |
+| `id`                          | Present only when the output crossed `max_bytes`; the stored result to read with `result`.    |
+| `facts`                       | The honest half: what the tail is not showing, plus exit status and duration.                 |
 
-`resolved_as` also appears on a background acknowledgement, and the job's `kind` carries the same value from then on, so a job started without `shell` still says whether `bash` or `pwsh` interpreted it.
+`facts` carries `bytes_seen`, `bytes_kept`, `total_lines`, `head_dropped`, `partial_first_line`, `source_complete`, `incomplete_reason` (`ceiling`, `disconnect`, `decode`, `node-shutdown`), `exit_code`, `signal`, `duration_ms`.
+
+A result past `max_bytes` is read with the same selector a file read takes:
+
+```json
+{ "node": "dev", "id": "7-1", "selector": ["-200"] }
+```
+
+`resolved_as` also appears on a background acknowledgement.
 
 ### Background result
 
 ```json
-{ "resolved_as": "bash", "job_id": "dev:bash-3f9a1c4e7b2d8056", "workdir": "/home/dev/proj/src" }
+{ "resolved_as": "bash", "id": "7-1", "workdir": "/home/dev/proj/src" }
 ```
 
-A background call returns an id and no output. `job_output` reads it, `job_list` rediscovers it, and `job_kill` stops it. `timeout` belongs to foreground calls only: it is not sent with a background job and has no effect there.
+A background call returns an id and no output. `result` reads it, `job { action: "list" }` rediscovers it, and `job { action: "kill" }` stops it (`docs/jobs.md`). `timeout` belongs to foreground calls only.
 
 ## Deadlines
 
@@ -101,9 +114,9 @@ A command inherits the documented basics and nothing else, so a secret the node 
 ## Rules that bite
 
 - **Fresh shell per call.** No `cd` and no exported variable survives between calls. Encode state in the command or on disk.
-- **No session.** A background job is a job, not a resumable shell; it is addressed by `job_id`.
+- **No session.** A background job is a job, not a resumable shell; it is addressed by its result id.
 - **No wrapper.** The node runs the command directly; no confinement layer sits between the shell and the machine. The node's `global_shell` policy decides whether a workdir outside every workspace is allowed at all.
-- **Output is a tail.** Long output is reduced at the node before it is returned; `stdout_lost` and `stderr_lost` say whether anything was dropped. Use a background job for a long build or a server.
+- **Output is a tail plus a result.** Up to `max_bytes` stays inline; past it the node stores the whole run and returns an id with the tail. `facts` says whether lines were dropped.
 
 ## Common errors
 
@@ -121,4 +134,4 @@ A command inherits the documented basics and nothing else, so a secret the node 
 - One command per call.
 - `timeout` applies to foreground calls only.
 - A background job returns an id, not a session.
-- No shell family is passed to `job_output` or `job_kill`: the family is fixed on the job when it starts.
+- No shell family is passed to `job` or `result`: the family is fixed on the job when it starts.

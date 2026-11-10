@@ -23,31 +23,54 @@ The core checks the shape only. The node canonicalizes the path and decides the 
 ## read
 
 ```json
-{ "node": "dev", "workspace": "proj", "path": "src/a.ts", "offset": 1, "limit": 200 }
+{ "node": "dev", "workspace": "proj", "path": "src/a.ts", "selector": ["1-200"] }
 ```
 
-| Field    | Notes                                                      |
-| -------- | ---------------------------------------------------------- |
-| `offset` | 1-based first line. Defaults to 1.                         |
-| `limit`  | Maximum lines. Defaults to 200, at most 2000.              |
-| `mode`   | `text` (default) or `img`. `img` is valid only for a file. |
+| Field       | Notes                                                                                             |
+| ----------- | ------------------------------------------------------------------------------------------------- |
+| `selector`  | Line ranges plus optional `raw`. Omitted means `["1-300"]`. Same grammar as `result` (see below). |
+| `mode`      | `text` (default) or `img`. `img` is valid only for a file.                                        |
+| `max_bytes` | Page budget. Default 256 KiB; a page never cuts inside a real line.                               |
+
+The selector is a list of tokens:
+
+| Token | Meaning                             |
+| ----- | ----------------------------------- |
+| `A-B` | lines A through B, inclusive        |
+| `A-`  | line A to the end of the file       |
+| `-N`  | the last N lines                    |
+| `A+C` | C lines starting at A               |
+| `A`   | exactly line A                      |
+| `raw` | suppress the `N:` prefix; `↳` stays |
+
+Several tokens form the union, sorted and merged: `["1-20", "100-120"]`. A long
+line is folded at 240 graphemes; its continuation lines start with `↳` and share
+the first line's number.
 
 The node stats the path once before reading and once after:
 
-- **A file** answers a line window:
+- **A file** answers one page:
 
   ```json
   {
-    "path": "/home/dev/proj/src/a.ts",
-    "offset": 1,
-    "lines": [{ "number": 1, "text": "export const a = 1" }],
-    "totalLines": 412,
+    "text": "1:export const a = 1\n2:…",
+    "first_line": 1,
+    "last_line": 200,
+    "total_lines": 412,
+    "next_selector": ["201-412"],
+    "truncated": false,
     "version": "…",
-    "resolved_as": "lines"
+    "resolved_as": "text"
   }
   ```
 
-  `lines[].number` is the file's own line number. `totalLines` is the whole file, not the window. A window stops at 2000 lines or 256 KiB of selected text, whichever comes first; continue with `offset` set past the last returned line.
+  `text` is the page as the model reads it: `N:` prefixes unless the selector had
+  `raw`, and `↳` on continuations. `first_line`, `last_line`, and `total_lines`
+  are real lines, not segments. A page that hits `max_bytes` sets `truncated` and
+  returns `next_selector` for the ranges it did not serve; a page whose first line
+  alone exceeds the budget returns that line's prefix with `truncated: true` and
+  no in-line continuation. Reading no more than a few hundred lines keeps a page
+  comfortably inside the budget.
 
 - **A directory** answers entries:
 

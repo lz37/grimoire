@@ -45,28 +45,23 @@ explicit node/workspace  >  anchor.node/anchor.workspace  >  error
 
 ## Tool surface
 
-| Tool            | Parameters                                                                                       | Does                                                  |
-| --------------- | ------------------------------------------------------------------------------------------------ | ----------------------------------------------------- |
-| `node`          | `name?`                                                                                          | List nodes; with `name`, describe one.                |
-| `workspace`     | `action?`, `node?`, `name?`, `path?`                                                             | List, open, close, reload, or show status.            |
-| `anchor`        | `node?`, `workspace?`, `agent?`                                                                  | Replace the default node/workspace.                   |
-| `read`          | `node?`, `workspace?`, `path`, `offset?`, `limit?`, `mode?`                                      | File window, directory entries, or an image           |
-| `write`         | `node?`, `workspace?`, `path`, `content`                                                         | Create or replace one file.                           |
-| `edit`          | `node?`, `workspace?`, `path`, `old_string`, `new_string`, `replace_all?`                        | Literal replacement in one file.                      |
-| `delete`        | `node?`, `workspace?`, `path`, `recursive?`                                                      | Remove one entry or a tree.                           |
-| `global`        | `file?`                                                                                          | List global files, or read one.                       |
-| `global_write`  | `file`, `content`                                                                                | Write one global file.                                |
-| `global_edit`   | `file`, `old_string`, `new_string`, `replace_all?`                                               | Edit one global file.                                 |
-| `global_delete` | `file`                                                                                           | Delete one global file or one whole skill.            |
-| `result`        | `id?`, `offset?`, `limit?`                                                                       | List snapshots, or read one.                          |
-| `mcp`           | `action?`, `node?`, `workspace?`, `server?`, `tool?`, `arguments?`, `uri?`                       | List servers/tools, call, read a resource, lifecycle. |
-| `lsp`           | `action?`, `node?`, `workspace?`, `server?`, `path?`, `line?`, `column?`, `include_declaration?` | List servers, diagnostics, navigation.                |
-| `shell`         | `node?`, `workspace?`, `workdir`, `command`, `shell?`, `run_in_background?`, `timeout?`          | Run one command in a fresh shell.                     |
-| `glob`          | `node?`, `workspace?`, `path`, `pattern`                                                         | List matching paths under one directory.              |
-| `grep`          | `node?`, `workspace?`, `path`, `pattern`, `mode?`                                                | Search file contents under one directory.             |
-| `job_output`    | `job_id`, `from_seq?`, `limit_bytes?`                                                            | Read a background job's output.                       |
-| `job_list`      | `node?`, `workspace?`                                                                            | List a node's background jobs.                        |
-| `job_kill`      | `job_id`                                                                                         | Cancel one background job.                            |
+| Tool        | Parameters                                                                                            | Does                                                  |
+| ----------- | ----------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| `node`      | `name?`                                                                                               | List nodes; with `name`, describe one.                |
+| `workspace` | `action?`, `node?`, `name?`, `path?`                                                                  | List, open, close, reload, or show status.            |
+| `anchor`    | `node?`, `workspace?`, `agent?`                                                                       | Replace the default node/workspace.                   |
+| `read`      | `node?`, `workspace?`, `path`, `selector?`, `mode?`, `max_bytes?`                                     | File page, directory entries, or an image             |
+| `write`     | `node?`, `workspace?`, `path`, `content`                                                              | Create or replace one file.                           |
+| `edit`      | `node?`, `workspace?`, `path`, `old_string`, `new_string`, `replace_all?`                             | Literal replacement in one file.                      |
+| `delete`    | `node?`, `workspace?`, `path`, `recursive?`                                                           | Remove one entry or a tree.                           |
+| `global`    | `action`, `file?`, `content?`, `old_string?`, `new_string?`, `replace_all?`                           | List/read/write/edit/delete one global file.          |
+| `result`    | `node?`, `workspace?`, `id?`, `selector?`, `max_bytes?`                                               | List stored results, or read one by line range.       |
+| `mcp`       | `action?`, `node?`, `workspace?`, `server?`, `tool?`, `arguments?`, `uri?`                            | List servers/tools, call, read a resource, lifecycle. |
+| `lsp`       | `action?`, `node?`, `workspace?`, `server?`, `path?`, `line?`, `column?`, `include_declaration?`      | List servers, diagnostics, navigation.                |
+| `shell`     | `node?`, `workspace?`, `workdir`, `command`, `shell?`, `run_in_background?`, `timeout?`, `max_bytes?` | Run one command in a fresh shell.                     |
+| `glob`      | `node?`, `workspace?`, `path`, `pattern`                                                              | List matching paths under one directory.              |
+| `grep`      | `node?`, `workspace?`, `path`, `pattern`, `mode?`                                                     | Search file contents under one directory.             |
+| `job`       | `action`, `node?`, `workspace?`, `id?`                                                                | List a node's jobs, or kill one.                      |
 
 The surface does not grow with the number of nodes, workspaces, servers, or jobs: those are values inside results, and the listing tools report them. `node` and `workspace` are how the model discovers names; both accept an optional filter, and the fields a row returns are the fields the next call takes.
 
@@ -90,25 +85,29 @@ The cross-tool rules live in one system section rather than in twenty descriptio
 | `AGENTS.md`              | The global rules file.       |
 | `skills/<name>/SKILL.md` | One global skill's manifest. |
 
-- `global` with no arguments lists `{ files: [{ file, bytes, updatedAt }] }`.
-- `global { "file": "AGENTS.md" }` returns the stored text, with `file` and `updatedAt` alongside it.
-- `global_write`, `global_edit`, and `global_delete` change one entry each. The write is the write: no preview and no second step.
-- `global_edit` follows the same literal rule as `edit`: zero matches is `edit_no_match`, several without `replace_all` is `edit_ambiguous`.
-- `global_delete` names one unit. `AGENTS.md` is one key; `skills/<name>` removes the whole skill (at most 32 stored keys) and is the only way to remove a skill — deleting `skills/<name>/SKILL.md` is not a removal target.
+- `global { "action": "list" }` lists `{ files: [{ file, bytes, updatedAt }] }`.
+- `global { "action": "read", "file": "AGENTS.md" }` returns the stored text, with `file` and `updatedAt` alongside it.
+- `global { "action": "write" | "edit" | "delete" }` changes one entry each. The write is the write: no preview and no second step.
+- `global` with `action: "edit"` follows the same literal rule as `edit`: zero matches is `edit_no_match`, several without `replace_all` is `edit_ambiguous`.
+- `action: "delete"` names one unit. `AGENTS.md` is one key; `skills/<name>` removes the whole skill (at most 32 stored keys) and is the only way to remove a skill — deleting `skills/<name>/SKILL.md` is not a removal target.
+- **The layer is text.** It holds rules and guidance; it does not hold executables. A skill that needs a script keeps it where the script can run: on a node, under `.agents/skills`, the agents root, or the workspace, maintained with `read`/`write`/`edit` and run with `shell`.
 - A body over 64 KiB is refused with `path_invalid` and `data.reason: "body_too_large"`. A stored body above that cap stays readable.
 - Skill names use lowercase letters, digits, `.`, `_`, and `-`, excluding `.` and `..`.
 - When the deployment has no open `grimoire_files` domain, every `global` call answers `storage_unavailable` and writes fail closed. There is no in-memory or local fallback.
 - The domain is append-audited: each change records the domain, the operation, a hash of the key, and the outcome — never the body. Secrets do not belong in this layer.
 - Rules and skills are ordinary files in all three tiers (global, node, workspace). `read`, `write`, `edit`, and `delete` are the verbs; there is no skill-specific tool.
 
-## Result snapshots
+## Results
 
-A foreground `shell` result or an MCP `action: "call"` result larger than the inline preview (300 lines or 64 KiB) is stored as an immutable, Agent-scoped snapshot. The model sees a bounded preview plus an id.
+A foreground `shell` past its inline budget, or a background job, is a **stored result**: one append-only file on the node, addressed by an id.
 
-- `result` with no arguments lists `{ snapshots: [{ id, kind, bytes }] }`.
-- `result { "id": "<id>", "offset": 1, "limit": 200 }` reads a window of that snapshot with the same `offset`/`limit` rules as `read`.
-- Snapshots are private to the Agent that produced them: another Agent's id, a missing id, and an expired id are all refused.
-- They live in plugin memory, expire after one hour without a read, are evicted least-recently-used once an Agent exceeds 64 MiB, and are removed when the Agent is disposed or the plugin unloads. They do not survive a restart and are never written to logs.
+- `shell` answers `{ tail, id?, facts }`. The id appears only when the output crossed `max_bytes` (default 50 KiB); a background job always has one.
+- `result { "node": "dev", "id": "7-1", "selector": ["-200"] }` reads a page. The selector is the same grammar a file read takes: `"100-200"`, `"100-"`, `"-100"`, `"100+20"`, several ranges at once, and `"raw"` to suppress `N:` numbering.
+- `result { "node": "dev" }` lists `{ results: [{ id, bytes, lines, created_s, last_read_s }] }`.
+- Line numbers are one monotonic sequence over the merged stream: any channel's newline ends a real line, and `↳` marks the continuation of a folded long line. There is no channel parameter and no cursor.
+- `facts` reports `total_lines`, `head_dropped`, `partial_first_line`, `source_complete`, `incomplete_reason`, and, for a command, `exit_code`, `signal`, `duration_ms`.
+- A page that hits the byte budget cuts on a real-line boundary and returns `next_selector`; a page whose first line is larger than the budget returns its prefix with `truncated: true` and no continuation for that line.
+- Results are private to the Agent that produced them: another Agent's id, a missing id, and an expired id are all `result_unavailable` (`data.reason`). The host keeps no bytes and no index; the node is the only holder.
 
 ## Errors
 
@@ -134,7 +133,7 @@ Field-validation failures are schema errors raised before the call, not `path_in
 - `docs/workspaces.md` — workspace aliases, lifecycle, services, the `open` context push, MCP.
 - `docs/files.md` — `read`, `write`, `edit`, `delete`, images, path shapes.
 - `docs/shell.md` — the single `shell` tool, families, workdirs, environment, results.
-- `docs/jobs.md` — background jobs: ids, cursors, statuses, lifetime and limits.
+- `docs/jobs.md` — background jobs: ids, stored output, statuses, lifetime and limits.
 - `docs/search.md` — `glob` and `grep`.
 - `docs/lsp.md` — language servers, `.lsp.json`, diagnostics, navigation, format-on-write.
 
