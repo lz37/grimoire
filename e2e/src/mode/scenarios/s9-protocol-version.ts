@@ -18,7 +18,7 @@ interface ProbeOutcome {
 const PROBE = path.join(PACKAGE_ROOT, 'src', 'servers', 'probe-version.ts')
 
 const outcomeOf = (value: unknown): ProbeOutcome =>
-  typeof value === 'object' && value !== null ? (value) : { outcome: 'missing' }
+  typeof value === 'object' && value !== null ? value : { outcome: 'missing' }
 
 export const s9ProtocolVersion: Scenario = {
   id: 's9-protocol-version',

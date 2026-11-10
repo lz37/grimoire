@@ -39,10 +39,7 @@ socket.addEventListener('message', (event) => {
   let frame: { readonly type?: unknown }
   try {
     const parsed: unknown = JSON.parse(String(event.data))
-    frame =
-      typeof parsed === 'object' && parsed !== null
-        ? (parsed)
-        : { type: 'unparseable' }
+    frame = typeof parsed === 'object' && parsed !== null ? parsed : { type: 'unparseable' }
   } catch {
     frame = { type: 'unparseable' }
   }
