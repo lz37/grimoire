@@ -537,11 +537,14 @@ mod tests {
         stream.finish(EndReason::SourceEnd);
         let numbered = read(&store, &stream, &["1-1"], 0);
         assert!(numbered.text.starts_with("1:yyy"));
-        assert!(numbered.text.contains("\n↳"));
+        assert!(numbered.text.contains(&format!("\n{CONTINUATION}")));
         let raw = read(&store, &stream, &["1-1", "raw"], 0);
         assert!(!raw.text.starts_with("1:"), "raw suppresses the number");
         assert!(raw.text.starts_with("yyy"));
-        assert!(raw.text.contains("\n↳"), "the marker stays under raw");
+        assert!(
+            raw.text.contains(&format!("\n{CONTINUATION}")),
+            "the marker stays under raw"
+        );
     }
 
     #[test]

@@ -37,9 +37,10 @@ use sigil_protocol::{
     METHOD_RESULT_LIST, METHOD_RESULT_READ, METHOD_RESULT_RELEASE, METHOD_SEARCH_GLOB,
     METHOD_SEARCH_GREP, METHOD_SHELL_RUN, METHOD_SHELL_START, METHOD_WORKSPACE_CLOSE,
     METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS,
-    NodeDescribeParams, NodeDescribeResult, ProtocolError, RESULT_PAGE_BYTES, Request, Response,
-    ResultInfo, ResultListResult, ResultReadParams, ResultReadResult, ResultReleaseParams,
-    ResultReleaseResult, WeavedToSigil, WorkspaceInfo, WorkspaceNameParams, WorkspaceOpenParams,
+    NodeDescribeParams, NodeDescribeResult, ProtocolError, REASON_INVALID_PARAMS,
+    REASON_TASK_FAILED, RESULT_PAGE_BYTES, Request, Response, ResultInfo, ResultListResult,
+    ResultReadParams, ResultReadResult, ResultReleaseParams, ResultReleaseResult, WeavedToSigil,
+    WorkspaceInfo, WorkspaceNameParams, WorkspaceOpenParams,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
@@ -82,6 +83,13 @@ pub const CAPABILITIES: [&str; 8] = [
     "shell",
     "workspace",
 ];
+
+/// `data.reason` for an id that names no result this caller holds.
+pub const REASON_RESULT_UNAVAILABLE: &str = "result_unavailable";
+/// `data.reason` for a result shape this node cannot encode for the wire.
+pub const REASON_ENCODE_FAILED: &str = "encode_failed";
+/// `data.reason` for a request whose relative deadline elapsed.
+pub const REASON_DEADLINE: &str = "deadline";
 
 /// The single terminal outcome of one request.
 #[derive(Debug, Clone)]
@@ -807,7 +815,7 @@ impl NodeBackend {
             }
             Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => Terminal::Err(
                 ProtocolError::new(ErrorCode::BadFrame, error.to_string()).with_data(
-                    serde_json::json!({ "reason": "invalid_params", "field": "selector" }),
+                    serde_json::json!({ "reason": REASON_INVALID_PARAMS, "field": "selector" }),
                 ),
             ),
             Err(_) => Terminal::Err(result_unavailable(&params.id)),
@@ -854,7 +862,9 @@ impl NodeBackend {
                     ErrorCode::UpstreamError,
                     format!("cannot release result {}: {error}", params.id),
                 )
-                .with_data(serde_json::json!({ "reason": "result_unavailable", "id": params.id })),
+                .with_data(
+                    serde_json::json!({ "reason": REASON_RESULT_UNAVAILABLE, "id": params.id }),
+                ),
             ),
         }
     }
@@ -866,7 +876,7 @@ impl NodeBackend {
 /// results, so "wrong agent" and "expired" must look the same from outside.
 pub(crate) fn result_unavailable(id: &str) -> ProtocolError {
     ProtocolError::new(ErrorCode::Gone, format!("no result {id} on this node"))
-        .with_data(serde_json::json!({ "reason": "result_unavailable", "id": id }))
+        .with_data(serde_json::json!({ "reason": REASON_RESULT_UNAVAILABLE, "id": id }))
 }
 
 /// The target-native path a `fs.*` request names.
@@ -912,7 +922,7 @@ pub(crate) fn encode<T: serde::Serialize>(result: Result<T, ProtocolError>) -> T
                     ErrorCode::UpstreamError,
                     format!("cannot encode result: {error}"),
                 )
-                .with_data(serde_json::json!({ "reason": "encode_failed" })),
+                .with_data(serde_json::json!({ "reason": REASON_ENCODE_FAILED })),
             ),
         },
         Err(error) => Terminal::Err(error),
@@ -927,7 +937,7 @@ pub(crate) fn decode<T: DeserializeOwned>(request: &Request) -> Result<T, Protoc
             ErrorCode::BadFrame,
             format!("invalid params for {}: {error}", request.method),
         )
-        .with_data(serde_json::json!({ "reason": "invalid_params", "field": "params" }))
+        .with_data(serde_json::json!({ "reason": REASON_INVALID_PARAMS, "field": "params" }))
     })
 }
 
@@ -938,7 +948,7 @@ pub fn deadline_error(deadline: Duration) -> ProtocolError {
         format!("deadline of {} ms exceeded", deadline.as_millis()),
     )
     .with_data(serde_json::json!({
-        "reason": "deadline",
+        "reason": REASON_DEADLINE,
         "deadline_ms": deadline.as_millis() as u64,
     }))
 }
@@ -1054,7 +1064,7 @@ async fn run(
                             ErrorCode::UpstreamError,
                             format!("request task failed: {error}"),
                         )
-                        .with_data(serde_json::json!({ "reason": "task_failed" })),
+                        .with_data(serde_json::json!({ "reason": REASON_TASK_FAILED })),
                     ),
                 },
             }

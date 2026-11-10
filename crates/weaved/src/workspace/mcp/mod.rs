@@ -74,7 +74,7 @@ use serde_json::json;
 use sigil_protocol::{
     DEFAULT_RESULT_BYTES, ErrorCode, FactPart, FactPartKind, McpCallParams, McpLifecycleResult,
     McpListResult, McpResourceParams, McpResourceResult, McpResourcesParams, McpResourcesResult,
-    McpResult, McpServersParams, McpSummary, McpToolParams, ProtocolError,
+    McpResult, McpServersParams, McpSummary, McpToolParams, ProtocolError, REASON_INVALID_PARAMS,
 };
 
 use crate::exec::{StreamTask, Terminal, cancelled, deadline_error, decode, encode};
@@ -86,10 +86,6 @@ pub use self::config::McpServer;
 pub use self::manager::McpRuntime;
 
 pub(crate) use self::config::discover;
-
-/// `data.reason` for a request whose `servers` or `server` names something the
-/// workspace does not configure.
-pub const REASON_INVALID_PARAMS: &str = "invalid_params";
 
 /// `data.reason` for an operation that needs a running server and has none.
 pub const REASON_MCP_STOPPED: &str = "mcp_stopped";
@@ -393,7 +389,7 @@ fn bounded(
                 ),
             )
             .with_data(serde_json::json!({
-                "reason": "invalid_params",
+                "reason": REASON_INVALID_PARAMS,
                 "field": "max_bytes",
                 "max_bytes": streams.limits().retain,
                 "min_bytes": 4 * crate::stream::fold::FOLD_WIDTH,

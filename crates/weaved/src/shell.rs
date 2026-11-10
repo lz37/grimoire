@@ -45,8 +45,9 @@ use process_wrap::tokio::ProcessGroup;
 use process_wrap::tokio::{ChildWrapper, CommandWrap};
 use serde_json::json;
 use sigil_protocol::{
-    DEFAULT_RESULT_BYTES, ErrorCode, Facts, JobKillParams, JobStatus, ProtocolError, ShellInfo,
-    ShellKind, ShellRunParams, ShellRunResult, ShellStartParams, ShellStartResult, ShellTail,
+    DEFAULT_RESULT_BYTES, ErrorCode, Facts, JobKillParams, JobStatus, ProtocolError,
+    REASON_INVALID_PARAMS, ShellInfo, ShellKind, ShellRunParams, ShellRunResult, ShellStartParams,
+    ShellStartResult, ShellTail,
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::watch;
@@ -79,7 +80,7 @@ fn result_budget(requested: Option<u64>, streams: &StreamStore) -> Result<u64, P
             ),
         )
         .with_data(json!({
-            "reason": "invalid_params",
+            "reason": REASON_INVALID_PARAMS,
             "field": "max_bytes",
             "max_bytes": streams.limits().retain,
             "min_bytes": 4 * crate::stream::fold::FOLD_WIDTH,
@@ -115,6 +116,17 @@ pub const BASE_ENV: [&str; 7] = [
 
 #[cfg(not(any(unix, windows)))]
 pub const BASE_ENV: [&str; 2] = ["HOME", "PATH"];
+
+/// `data.reason` for shell execution outside a workspace on a node that forbids it.
+pub const REASON_GLOBAL_SHELL_DISABLED: &str = "global_shell_disabled";
+/// `data.reason` for a command this node could not reap.
+pub const REASON_WAIT_FAILED: &str = "wait_failed";
+/// `data.reason` for a command that outlived its own `timeout_ms`.
+pub const REASON_COMMAND_TIMEOUT: &str = "command_timeout";
+/// `data.reason` for a command stopped at the output ceiling.
+pub const REASON_OUTPUT_TOO_LARGE: &str = "output_too_large";
+/// `data.reason` for a shell program this node could not start.
+pub const REASON_SPAWN_FAILED: &str = "spawn_failed";
 
 /// The shells this node can actually run, resolved once at startup.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -435,7 +447,7 @@ fn shell_environment(
             "shell execution outside a workspace is disabled on this node",
         )
         .with_data(json!({
-            "reason": "global_shell_disabled",
+            "reason": REASON_GLOBAL_SHELL_DISABLED,
             "path": fs::path::display(workdir),
         })));
     }
@@ -748,7 +760,7 @@ async fn start(
                 format!("cannot wait for the command: {error}"),
             )
             .with_data(with_output(
-                json!({ "reason": "wait_failed" }),
+                json!({ "reason": REASON_WAIT_FAILED }),
                 &stream,
                 &facts,
             )),
@@ -762,7 +774,7 @@ async fn start(
                 ),
             )
             .with_data(with_output(
-                json!({ "reason": "command_timeout", "timeout_ms": budget.as_millis() as u64 }),
+                json!({ "reason": REASON_COMMAND_TIMEOUT, "timeout_ms": budget.as_millis() as u64 }),
                 &stream,
                 &facts,
             )),
@@ -785,7 +797,7 @@ async fn start(
                 "output too large: the command was stopped".to_string(),
             )
             .with_data(with_output(
-                json!({ "reason": "output_too_large" }),
+                json!({ "reason": REASON_OUTPUT_TOO_LARGE }),
                 &stream,
                 &facts,
             )),
@@ -1108,7 +1120,7 @@ fn spawn_error(program: &Path, error: &io::Error) -> ProtocolError {
         format!("cannot start {}: {error}", program.display()),
     )
     .with_data(json!({
-        "reason": "spawn_failed",
+        "reason": REASON_SPAWN_FAILED,
         "shell": program.display().to_string(),
         "os_error": error.raw_os_error(),
     }))

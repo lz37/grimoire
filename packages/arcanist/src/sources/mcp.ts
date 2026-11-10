@@ -4,7 +4,16 @@ import type { RpcPort } from '#arcanist/ports/types'
 import { textProduced } from '#arcanist/render/text'
 import type { McpSource } from '#arcanist/sources/types'
 import type { Produced } from '#arcanist/tools/produced'
-import { DEFAULT_RESULT_BYTES } from 'sigil'
+import {
+  DEFAULT_RESULT_BYTES,
+  METHOD_MCP_CALL,
+  METHOD_MCP_LIST,
+  METHOD_MCP_RESOURCE,
+  METHOD_MCP_RESOURCES,
+  METHOD_MCP_RESTART,
+  METHOD_MCP_START,
+  METHOD_MCP_STOP,
+} from 'sigil'
 import type { Facts, McpResult, McpSummary } from 'sigil'
 
 interface McpServerRow {
@@ -137,7 +146,7 @@ export function mcpSource(rpc: RpcPort): McpSource {
           'MCP needs a workspace; pass node/workspace or set anchor',
         )
       }
-      const catalog = await rpc.request<McpCatalog>(scope.node, 'mcp.list', {
+      const catalog = await rpc.request<McpCatalog>(scope.node, METHOD_MCP_LIST, {
         workspace: scope.workspace,
         ...(server === undefined ? {} : { servers: [server] }),
       })
@@ -149,7 +158,7 @@ export function mcpSource(rpc: RpcPort): McpSource {
       let resources: McpResources | undefined
       let resourcesError: string | undefined
       try {
-        resources = await rpc.request<McpResources>(scope.node, 'mcp.resources', {
+        resources = await rpc.request<McpResources>(scope.node, METHOD_MCP_RESOURCES, {
           workspace: scope.workspace,
           servers: [server],
         })
@@ -178,7 +187,7 @@ export function mcpSource(rpc: RpcPort): McpSource {
       if (scope.workspace === undefined) {
         throw new CoreError('target_required', 'MCP needs a workspace')
       }
-      const result = await rpc.request<McpResult>(scope.node, 'mcp.call', {
+      const result = await rpc.request<McpResult>(scope.node, METHOD_MCP_CALL, {
         workspace: scope.workspace,
         server,
         tool,
@@ -192,7 +201,7 @@ export function mcpSource(rpc: RpcPort): McpSource {
       if (scope.workspace === undefined) {
         throw new CoreError('target_required', 'MCP needs a workspace')
       }
-      const result = await rpc.request<McpResult>(scope.node, 'mcp.resource', {
+      const result = await rpc.request<McpResult>(scope.node, METHOD_MCP_RESOURCE, {
         workspace: scope.workspace,
         server,
         uri,
@@ -205,7 +214,8 @@ export function mcpSource(rpc: RpcPort): McpSource {
       if (scope.workspace === undefined) {
         throw new CoreError('target_required', 'MCP needs a workspace')
       }
-      const method = op === 'start' ? 'mcp.start' : op === 'stop' ? 'mcp.stop' : 'mcp.restart'
+      const method =
+        op === 'start' ? METHOD_MCP_START : op === 'stop' ? METHOD_MCP_STOP : METHOD_MCP_RESTART
       const result = await rpc.request<unknown>(scope.node, method, {
         workspace: scope.workspace,
         ...(server === undefined ? {} : { servers: [server] }),

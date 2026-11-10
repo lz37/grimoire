@@ -3,7 +3,7 @@ import type { RpcPort } from '#arcanist/ports/types'
 import { textProduced } from '#arcanist/render/text'
 import type { ShellInput, ShellSource } from '#arcanist/sources/types'
 import type { Produced } from '#arcanist/tools/produced'
-import { DEFAULT_RESULT_BYTES } from 'sigil'
+import { DEFAULT_RESULT_BYTES, METHOD_SHELL_RUN, METHOD_SHELL_START } from 'sigil'
 import type { Facts, ShellRunResult, ShellStartResult } from 'sigil'
 
 /**
@@ -53,7 +53,7 @@ export function shellSource(rpc: RpcPort): ShellSource {
     async run(scope, input: ShellInput): Promise<Produced> {
       const maxBytes = input.maxBytes ?? DEFAULT_RESULT_BYTES
       if (input.runInBackground === true) {
-        const started = await rpc.request<ShellStartResult>(scope.node, 'shell.start', {
+        const started = await rpc.request<ShellStartResult>(scope.node, METHOD_SHELL_START, {
           command: input.command,
           workdir: input.workdir,
           max_bytes: maxBytes,
@@ -72,7 +72,7 @@ export function shellSource(rpc: RpcPort): ShellSource {
         throw new CoreError('path_invalid', 'command is empty')
       }
 
-      const result = await rpc.request<ShellRunResult>(scope.node, 'shell.run', {
+      const result = await rpc.request<ShellRunResult>(scope.node, METHOD_SHELL_RUN, {
         command: input.command,
         workdir: input.workdir,
         timeout_ms: input.timeoutMs ?? DEFAULT_SHELL_TIMEOUT_MS,

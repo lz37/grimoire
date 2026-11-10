@@ -10,7 +10,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::json;
-use sigil_protocol::{ErrorCode, ProtocolError};
+use sigil_protocol::{ErrorCode, ProtocolError, REASON_IO_ERROR};
 
 /// `data.reason` for a path that does not exist on the target.
 pub const REASON_NOT_FOUND: &str = "not_found";
@@ -91,7 +91,7 @@ pub fn from_io(raw: &str, action: &str, error: &std::io::Error) -> ProtocolError
                 format!("cannot {action} {raw}: {error}"),
             )
             .with_data(json!({
-                "reason": "io_error",
+                "reason": REASON_IO_ERROR,
                 "path": raw,
                 "kind": kind_name(error.kind()),
                 "os_error": error.raw_os_error(),

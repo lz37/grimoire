@@ -1115,7 +1115,7 @@ mod tests {
         );
         assert!(rendered.starts_with("1:yyy"));
         assert!(
-            rendered.lines().all(|line| line.starts_with("↳")
+            rendered.lines().all(|line| line.starts_with(CONTINUATION)
                 || line
                     .chars()
                     .next()

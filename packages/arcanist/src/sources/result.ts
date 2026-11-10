@@ -2,6 +2,7 @@ import type { RpcPort } from '#arcanist/ports/types'
 import { textProduced } from '#arcanist/render/text'
 import type { ResultSource } from '#arcanist/sources/types'
 import type { Produced } from '#arcanist/tools/produced'
+import { METHOD_RESULT_LIST, METHOD_RESULT_READ } from 'sigil'
 import type { ResultListResult, ResultReadResult } from 'sigil'
 
 /** One stored result as one line: what it costs to read is the line count. */
@@ -44,12 +45,12 @@ function renderPage(page: ResultReadResult, node: string, id: string): string {
 export function resultSource(rpc: RpcPort): ResultSource {
   return {
     async list(scope) {
-      const result = await rpc.request<ResultListResult>(scope.node, 'result.list', {})
+      const result = await rpc.request<ResultListResult>(scope.node, METHOD_RESULT_LIST, {})
       return textProduced(result, result.results.map(renderResult).join('\n') || '(no results)')
     },
 
     async read(scope, id, input): Promise<Produced> {
-      const page = await rpc.request<ResultReadResult>(scope.node, 'result.read', {
+      const page = await rpc.request<ResultReadResult>(scope.node, METHOD_RESULT_READ, {
         id,
         ...(input.selector === undefined ? {} : { selector: input.selector }),
         ...(input.maxBytes === undefined ? {} : { max_bytes: input.maxBytes }),

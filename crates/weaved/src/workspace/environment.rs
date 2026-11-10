@@ -27,6 +27,15 @@ use crate::config::{EnvironmentConfig, MAX_ENVIRONMENT_TIMEOUT_MS};
 const MAX_EXPORT_BYTES: usize = 4 * 1024 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
+/// `data.reason` for a node that cannot run direnv at all.
+pub const REASON_ENVIRONMENT_UNSUPPORTED: &str = "environment_unsupported";
+/// `data.reason` for a direnv run that outlived the request's budget.
+pub const REASON_ENVIRONMENT_TIMEOUT: &str = "environment_timeout";
+/// `data.reason` for a `.envrc` a human has not approved.
+pub const REASON_ENVIRONMENT_UNTRUSTED: &str = "environment_untrusted";
+/// `data.reason` for a direnv run that failed or exported unusable values.
+pub const REASON_ENVIRONMENT_INVALID: &str = "environment_invalid";
+
 /// What one successful resolution produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resolved {
@@ -141,7 +150,7 @@ pub fn resolve(
     command.process_group(0);
     let mut child = command.spawn().map_err(|error| {
         unsupported(format!("cannot start direnv at {bin}: {error}")).with_data(serde_json::json!({
-            "reason": "environment_unsupported",
+            "reason": REASON_ENVIRONMENT_UNSUPPORTED,
             "bin": bin,
             "os_error": error.raw_os_error(),
         }))
@@ -165,7 +174,7 @@ pub fn resolve(
                     format!("direnv did not finish within {timeout_ms} ms"),
                 )
                 .with_data(serde_json::json!({
-                    "reason": "environment_timeout",
+                    "reason": REASON_ENVIRONMENT_TIMEOUT,
                     "timeout_ms": timeout_ms,
                     "root": crate::fs::path::display(root),
                     "hint": "raise open.timeout_ms only up to the node limit",
@@ -206,7 +215,7 @@ pub fn resolve(
                 "the workspace .envrc has not been approved by a human",
             )
             .with_data(serde_json::json!({
-                "reason": "environment_untrusted",
+                "reason": REASON_ENVIRONMENT_UNTRUSTED,
                 "root": crate::fs::path::display(root),
                 "prompt": "Read .envrc, explain its commands, network and credential effects to the human, and ask them to approve it. Do not run `direnv allow` yourself.",
                 "stderr": stderr.trim(),
@@ -215,7 +224,7 @@ pub fn resolve(
         return Err(
             invalid(format!("direnv failed with {}: {}", status, stderr.trim())).with_data(
                 serde_json::json!({
-                    "reason": "environment_invalid",
+                    "reason": REASON_ENVIRONMENT_INVALID,
                     "root": crate::fs::path::display(root),
                     "exit": status.code(),
                     "stderr": stderr.trim(),
@@ -317,10 +326,10 @@ fn find_program(name: &str) -> Option<std::path::PathBuf> {
 
 fn unsupported(message: impl Into<String>) -> ProtocolError {
     ProtocolError::new(ErrorCode::EnvironmentUnsupported, message)
-        .with_data(serde_json::json!({ "reason": "environment_unsupported" }))
+        .with_data(serde_json::json!({ "reason": REASON_ENVIRONMENT_UNSUPPORTED }))
 }
 
 fn invalid(message: impl Into<String>) -> ProtocolError {
     ProtocolError::new(ErrorCode::EnvironmentInvalid, message)
-        .with_data(serde_json::json!({ "reason": "environment_invalid" }))
+        .with_data(serde_json::json!({ "reason": REASON_ENVIRONMENT_INVALID }))
 }

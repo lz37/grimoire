@@ -68,6 +68,7 @@ import {
   type ServerDeclarations,
 } from '#dsh-grimoire/lsp-hints/presets'
 import {
+  CONTINUATION_MARK as CONTINUATION,
   describeError,
   isSigilError,
   METHOD_FS_READ,
@@ -589,9 +590,6 @@ async function statConfig(
     return isMissingPath(error) ? 'absent' : 'abandoned'
   }
 }
-
-/** The marker the node puts in front of every folded continuation. */
-const CONTINUATION = '↳'
 
 /**
  * Undo the display fold of one file read.

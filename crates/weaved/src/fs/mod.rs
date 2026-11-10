@@ -52,7 +52,8 @@ use crate::observe::Watch;
 
 use serde_json::json;
 use sigil_protocol::{
-    EntryKind, ErrorCode, FsReadParams, FsReadResult, FsStatParams, FsStatResult, ProtocolError,
+    DETAIL_NOT_A_REGULAR_FILE, DETAIL_NOT_UTF8, EntryKind, ErrorCode, FsReadParams, FsReadResult,
+    FsStatParams, FsStatResult, ProtocolError, REASON_INVALID_PARAMS, REASON_INVALID_SELECTOR,
     ReadResolution,
 };
 
@@ -204,7 +205,7 @@ fn invalid_param(method: &str, field: &str, detail: &str) -> ProtocolError {
         ErrorCode::BadFrame,
         format!("invalid {method} parameter `{field}`: {detail}"),
     )
-    .with_data(json!({ "reason": "invalid_params", "field": field }))
+    .with_data(json!({ "reason": REASON_INVALID_PARAMS, "field": field }))
 }
 
 /// `path_invalid` for a target that exists but is not a regular file.
@@ -213,7 +214,7 @@ fn not_a_file(display: &str, kind: &str) -> ProtocolError {
         format!("{display} is not a regular file"),
         json!({
             "reason": path::REASON_ILLEGAL_ON_TARGET,
-            "detail": "not_a_regular_file",
+            "detail": DETAIL_NOT_A_REGULAR_FILE,
             "kind": kind,
             "path": display,
         }),
@@ -226,7 +227,7 @@ fn not_utf8(display: &str, byte_offset: u64, line_number: u64) -> ProtocolError 
         format!("{display} is not UTF-8 text"),
         json!({
             "reason": path::REASON_ILLEGAL_ON_TARGET,
-            "detail": "not_utf8",
+            "detail": DETAIL_NOT_UTF8,
             "path": display,
             "byte_offset": byte_offset,
             "line": line_number,
@@ -239,7 +240,7 @@ fn invalid_selector(suffix: &str) -> ProtocolError {
         ErrorCode::BadFrame,
         format!("invalid line selector `{suffix}`"),
     )
-    .with_data(json!({ "reason": "invalid_selector", "selector": suffix }))
+    .with_data(json!({ "reason": REASON_INVALID_SELECTOR, "selector": suffix }))
 }
 
 #[cfg(test)]

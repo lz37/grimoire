@@ -31,7 +31,10 @@ use unicode_segmentation::UnicodeSegmentation;
 pub const FOLD_WIDTH: usize = 240;
 
 /// The marker that starts every continuation line of a folded result.
-pub const CONTINUATION: &str = "↳";
+///
+/// It is defined by the wire crate because the host unfolds with it too; this
+/// alias is the name the stream code reads.
+pub use sigil_protocol::CONTINUATION_MARK as CONTINUATION;
 
 /// What one emitted segment means.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

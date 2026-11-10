@@ -377,7 +377,10 @@ async function readRuleBody(
   }
   const page = readPage(raw)
   if (page === undefined) {
-    return { kind: 'failed', detail: 'fs.read answered with a value that is not a read page' }
+    return {
+      kind: 'failed',
+      detail: `${METHOD_FS_READ} answered with a value that is not a read page`,
+    }
   }
   const cut = truncateBytes(page.text, RULE_MAX_BYTES)
   return {
@@ -443,7 +446,10 @@ async function glob(
   }
   const matches = globMatches(raw)
   if (matches === undefined) {
-    return { kind: 'failed', detail: 'search.glob answered with a value that is not a match list' }
+    return {
+      kind: 'failed',
+      detail: `${METHOD_SEARCH_GLOB} answered with a value that is not a match list`,
+    }
   }
   return { kind: 'value', value: matches }
 }
@@ -511,7 +517,10 @@ async function readSkillDescription(
   }
   const page = readPage(raw)
   if (page === undefined) {
-    return { kind: 'failed', detail: 'fs.read answered with a value that is not a read page' }
+    return {
+      kind: 'failed',
+      detail: `${METHOD_FS_READ} answered with a value that is not a read page`,
+    }
   }
   return { kind: 'value', value: skillDescription(page.text) }
 }

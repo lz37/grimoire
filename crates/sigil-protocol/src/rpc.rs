@@ -245,6 +245,13 @@ pub const DEFAULT_RESULT_BYTES: u64 = 50 * 1024;
 /// Bytes one page of a stored result returns when the caller names no budget.
 pub const RESULT_PAGE_BYTES: u64 = 256 * 1024;
 
+/// The marker that starts every continuation line of a folded result.
+///
+/// The node folds a rendered line at its grapheme budget and prefixes each
+/// continuation with this marker; the host renders and unfolds with it too, so
+/// the marker is part of the result contract rather than a node-local choice.
+pub const CONTINUATION_MARK: &str = "↳";
+
 /// Largest image `fs.image` will read, in bytes.
 pub const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
 /// Raw bytes per `fs.image` event; each frame carries this many bytes' worth of
@@ -274,6 +281,14 @@ pub const MAX_LIST_ENTRIES: u32 = 2000;
 
 /// `data.detail` for a path that exists but is not a regular file.
 pub const DETAIL_NOT_A_REGULAR_FILE: &str = "not_a_regular_file";
+/// `data.detail` for bytes that are not UTF-8 text.
+pub const DETAIL_NOT_UTF8: &str = "not_utf8";
+/// `data.detail` for a line longer than a node will buffer or count.
+pub const DETAIL_LINE_TOO_LONG: &str = "line_too_long";
+/// `data.detail` for a name containing a NUL byte.
+pub const DETAIL_NUL: &str = "nul";
+/// `data.detail` for a path that is not absolute.
+pub const DETAIL_NOT_ABSOLUTE: &str = "not_absolute";
 /// `data.detail` for an existing file with no bytes.
 pub const DETAIL_EMPTY: &str = "empty";
 /// `data.detail` for a path whose extension is not an image extension.
@@ -293,6 +308,14 @@ pub const REASON_JOB_UNKNOWN: &str = "job_unknown";
 pub const REASON_JOB_CAPACITY: &str = "job_capacity";
 /// `data.reason` for a `job.output` cursor past everything the job produced.
 pub const REASON_CURSOR_AHEAD: &str = "cursor_ahead";
+/// `data.reason` for a request whose parameters do not fit the method.
+pub const REASON_INVALID_PARAMS: &str = "invalid_params";
+/// `data.reason` for a line or range selector outside the shared grammar.
+pub const REASON_INVALID_SELECTOR: &str = "invalid_selector";
+/// `data.reason` for a background task that ended without an answer.
+pub const REASON_TASK_FAILED: &str = "task_failed";
+/// `data.reason` for a path the OS refused to use for another reason.
+pub const REASON_IO_ERROR: &str = "io_error";
 
 /// What kind of entry a path names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]

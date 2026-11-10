@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { CONTINUATION_MARK } from 'sigil'
 import { fsSource } from '#arcanist/sources/fs'
 import type { RpcPort } from '#arcanist/ports/types'
 
@@ -92,12 +93,16 @@ describe('fs source', () => {
     const { port } = makeRpc((_node, method) =>
       method === 'fs.stat'
         ? { kind: 'file' }
-        : page({ text: 'first\n↳continued\nsecond', last_line: 2, total_lines: 2 }),
+        : page({
+            text: `first\n${CONTINUATION_MARK}continued\nsecond`,
+            last_line: 2,
+            total_lines: 2,
+          }),
     )
     const source = fsSource(port)
     const outcome = await source.read(scope, 'src/a.ts', { selector: ['1-2', 'raw'], mode: 'text' })
 
-    expect(outcome.text).toBe('first\n↳continued\nsecond')
+    expect(outcome.text).toBe(`first\n${CONTINUATION_MARK}continued\nsecond`)
   })
 
   it('names the continuation when the page stopped at a line boundary', async () => {

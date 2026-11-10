@@ -29,7 +29,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use sigil_protocol::{ErrorCode, LspPoint, ProtocolError};
+use sigil_protocol::{
+    DETAIL_LINE_TOO_LONG, DETAIL_NOT_UTF8, ErrorCode, LspPoint, ProtocolError,
+    REASON_INVALID_PARAMS,
+};
 
 use crate::fs::path;
 
@@ -100,7 +103,7 @@ fn read_line(path: &Path, line: u32) -> Result<String, ProtocolError> {
                 format!("line {line} is past the end of {display}"),
             )
             .with_data(json!({
-                "reason": "invalid_params",
+                "reason": REASON_INVALID_PARAMS,
                 "field": "line",
                 "path": display,
                 "lines": current - 1,
@@ -181,7 +184,7 @@ fn line_too_long(display: &str, line: u32) -> ProtocolError {
         format!("{display} line {line} is longer than this node will count"),
         json!({
             "reason": path::REASON_ILLEGAL_ON_TARGET,
-            "detail": "line_too_long",
+            "detail": DETAIL_LINE_TOO_LONG,
             "path": display,
             "line": line,
             "limit": MAX_LINE_BYTES,
@@ -194,7 +197,7 @@ fn not_utf8(display: &str, bytes: usize) -> ProtocolError {
         format!("{display} is not UTF-8 text"),
         json!({
             "reason": path::REASON_ILLEGAL_ON_TARGET,
-            "detail": "not_utf8",
+            "detail": DETAIL_NOT_UTF8,
             "path": display,
             "bytes": bytes,
         }),
@@ -207,7 +210,7 @@ fn invalid_field(path: &Path, field: &str, detail: &str) -> ProtocolError {
         format!("invalid lsp position parameter `{field}`: {detail}"),
     )
     .with_data(json!({
-        "reason": "invalid_params",
+        "reason": REASON_INVALID_PARAMS,
         "field": field,
         "path": path::display(path),
     }))

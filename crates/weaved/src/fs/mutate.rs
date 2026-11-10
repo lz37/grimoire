@@ -49,6 +49,15 @@ const MAX_SYMLINK_DEPTH: u32 = 32;
 /// Attempts to name an unused temp file beside the target.
 const TEMP_ATTEMPTS: usize = 8;
 
+/// `data.detail` for a dangling symlink chain longer than [`MAX_SYMLINK_DEPTH`].
+pub const DETAIL_SYMLINK_LOOP: &str = "symlink_loop";
+/// `data.detail` for a path whose last component is not a usable file name.
+pub const DETAIL_NO_FILE_NAME: &str = "no_file_name";
+/// `data.reason` for an `fs.edit` whose `old_string` does not occur.
+pub const REASON_EDIT_NO_MATCH: &str = "edit_no_match";
+/// `data.reason` for an `fs.edit` whose `old_string` occurs more than once.
+pub const REASON_EDIT_AMBIGUOUS: &str = "edit_ambiguous";
+
 /// The one lock every mutation holds. Mutations are rare, blocking, and already
 /// run on the blocking pool, so a plain mutex is the whole coordination story.
 static MUTATIONS: Mutex<()> = Mutex::new(());
@@ -331,7 +340,7 @@ fn absent(raw: &Path, display: &str, depth: u32) -> Result<Target, ProtocolError
                     format!("{display} nests too many symlinks"),
                     json!({
                         "reason": path::REASON_ILLEGAL_ON_TARGET,
-                        "detail": "symlink_loop",
+                        "detail": DETAIL_SYMLINK_LOOP,
                         "path": display,
                     }),
                 ));
@@ -370,7 +379,7 @@ fn absent(raw: &Path, display: &str, depth: u32) -> Result<Target, ProtocolError
             format!("{parent_display} is not a directory"),
             json!({
                 "reason": path::REASON_NOT_A_DIRECTORY,
-                "detail": "not_a_directory",
+                "detail": path::REASON_NOT_A_DIRECTORY,
                 "path": parent_display,
             }),
         ));
@@ -390,7 +399,7 @@ fn file_name<'a>(raw: &'a Path, display: &str) -> Result<&'a std::ffi::OsStr, Pr
             format!("{display} does not name a file"),
             json!({
                 "reason": path::REASON_ILLEGAL_ON_TARGET,
-                "detail": "no_file_name",
+                "detail": DETAIL_NO_FILE_NAME,
                 "path": display,
             }),
         )
@@ -629,7 +638,7 @@ fn no_match(display: &str, old_string: &str) -> ProtocolError {
         format!("{display} does not contain the text to replace"),
     )
     .with_data(json!({
-        "reason": "edit_no_match",
+        "reason": REASON_EDIT_NO_MATCH,
         "path": display,
         "old_string_bytes": old_string.len(),
     }))
@@ -641,7 +650,7 @@ fn ambiguous(display: &str, old_string: &str, occurrences: usize) -> ProtocolErr
         format!("{display} contains {occurrences} occurrences of the text to replace"),
     )
     .with_data(json!({
-        "reason": "edit_ambiguous",
+        "reason": REASON_EDIT_AMBIGUOUS,
         "path": display,
         "matches": occurrences,
         "old_string_bytes": old_string.len(),

@@ -2,6 +2,7 @@ import type { Json } from '#arcanist/domain/errors'
 import type { BindingPort, RpcPort, WorkspaceSummary } from '#arcanist/ports/types'
 import { textProduced } from '#arcanist/render/text'
 import type { WorkspaceSource } from '#arcanist/sources/types'
+import { METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS } from 'sigil'
 
 function summaryValue(workspace: WorkspaceSummary): Json {
   return {
@@ -54,11 +55,11 @@ export function workspaceSource(rpc: RpcPort, bindings: BindingPort): WorkspaceS
       return textProduced({ node, name, closed: true }, `closed ${node}/${name}`)
     },
     async reload(node, name) {
-      const raw = await rpc.request<WorkspaceSummary>(node, 'workspace.reload', { name })
+      const raw = await rpc.request<WorkspaceSummary>(node, METHOD_WORKSPACE_RELOAD, { name })
       return textProduced(summaryValue(raw), render(raw))
     },
     async status(node, name) {
-      const raw = await rpc.request<WorkspaceSummary>(node, 'workspace.status', { name })
+      const raw = await rpc.request<WorkspaceSummary>(node, METHOD_WORKSPACE_STATUS, { name })
       return textProduced(summaryValue(raw), render(raw))
     },
   }

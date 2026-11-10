@@ -11,7 +11,15 @@ import type { RpcPort } from '#arcanist/ports/types'
 import type { WorkspaceCatalog } from '#arcanist/runtime/bindings'
 import { deadlineFor } from '#arcanist/runtime/deadlines'
 import type { CallContext } from '#arcanist/tools/spec'
-import { SigilError, isSigilError } from 'sigil'
+import {
+  SigilError,
+  isSigilError,
+  METHOD_WORKSPACE_CLOSE,
+  METHOD_WORKSPACE_LIST,
+  METHOD_WORKSPACE_OPEN,
+  METHOD_WORKSPACE_RELOAD,
+  METHOD_WORKSPACE_STATUS,
+} from 'sigil'
 import type { WorkspaceInfo } from 'sigil'
 
 /** A record view of a JSON value, for the fields a projection reads. */
@@ -86,20 +94,20 @@ export class MirroringRpc implements RpcPort {
   #mirror(node: string, method: string, params: unknown, result: unknown): void {
     const nodeId = this.#identity(node)
     if (nodeId === '') return
-    if (method === 'workspace.list') {
+    if (method === METHOD_WORKSPACE_LIST) {
       const rows = recordOf(result)?.workspaces
       this.#catalog.replace(node, nodeId, Array.isArray(rows) ? rows.filter(isWorkspaceInfo) : [])
       return
     }
-    if (method === 'workspace.close') {
+    if (method === METHOD_WORKSPACE_CLOSE) {
       const name = recordOf(params)?.name
       if (typeof name === 'string') this.#catalog.remove(node, name)
       return
     }
     if (
-      method === 'workspace.open' ||
-      method === 'workspace.reload' ||
-      method === 'workspace.status'
+      method === METHOD_WORKSPACE_OPEN ||
+      method === METHOD_WORKSPACE_RELOAD ||
+      method === METHOD_WORKSPACE_STATUS
     ) {
       if (isWorkspaceInfo(result)) this.#catalog.upsert(node, nodeId, result)
     }

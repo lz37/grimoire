@@ -4,6 +4,13 @@ import type { RpcPort } from '#arcanist/ports/types'
 import { textProduced } from '#arcanist/render/text'
 import type { LspInput, LspOp, LspSource } from '#arcanist/sources/types'
 import type { Produced } from '#arcanist/tools/produced'
+import {
+  METHOD_LSP_DEFINITION,
+  METHOD_LSP_DIAGNOSTICS,
+  METHOD_LSP_HOVER,
+  METHOD_LSP_REFERENCES,
+  METHOD_WORKSPACE_STATUS,
+} from 'sigil'
 
 /**
  * The `lsp` half of a `workspace.status` answer.
@@ -85,7 +92,7 @@ export function lspSource(rpc: RpcPort): LspSource {
           'LSP needs a workspace; pass node/workspace or set anchor',
         )
       }
-      const status = await rpc.request<LspServices>(scope.node, 'workspace.status', {
+      const status = await rpc.request<LspServices>(scope.node, METHOD_WORKSPACE_STATUS, {
         name: scope.workspace,
       })
       const rows = status.lsp ?? []
@@ -107,12 +114,12 @@ export function lspSource(rpc: RpcPort): LspSource {
       }
       const method =
         op === 'diagnostics'
-          ? 'lsp.diagnostics'
+          ? METHOD_LSP_DIAGNOSTICS
           : op === 'definition'
-            ? 'lsp.definition'
+            ? METHOD_LSP_DEFINITION
             : op === 'references'
-              ? 'lsp.references'
-              : 'lsp.hover'
+              ? METHOD_LSP_REFERENCES
+              : METHOD_LSP_HOVER
       // The wire takes the same 1-based character position this tool's schema
       // documents: the node is what converts it to the LSP's 0-based UTF-16
       // coordinates, and it needs to read the document to do that. Decrementing

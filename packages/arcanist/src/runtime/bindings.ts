@@ -11,6 +11,7 @@
  * Liveness is deliberately absent — an offline node keeps its last listing,
  * because a fan-out should report it as skipped rather than pretend it vanished.
  */
+import { METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN } from 'sigil'
 import type { WorkspaceInfo } from 'sigil'
 import type { NodeRegistryPort, RpcPort, WorkspaceSummary } from '#arcanist/ports/types'
 
@@ -182,7 +183,7 @@ export class Bindings {
     for (const name of names) {
       const answer = await this.#rpc.request<{ readonly workspaces?: readonly WorkspaceInfo[] }>(
         name,
-        'workspace.list',
+        METHOD_WORKSPACE_LIST,
         {},
       )
       const workspaces = Array.isArray(answer?.workspaces) ? answer.workspaces : []
@@ -193,7 +194,7 @@ export class Bindings {
 
   bind(node: string, path: string, name?: string): Promise<WorkspaceSummary> {
     return this.#chains.serialize(node, async () => {
-      const info = await this.#rpc.request<WorkspaceInfo>(node, 'workspace.open', {
+      const info = await this.#rpc.request<WorkspaceInfo>(node, METHOD_WORKSPACE_OPEN, {
         path,
         ...(name === undefined ? {} : { name }),
       })
@@ -203,7 +204,7 @@ export class Bindings {
 
   async unbind(node: string, name: string): Promise<void> {
     await this.#chains.serialize(node, () =>
-      this.#rpc.request<unknown>(node, 'workspace.close', { name }),
+      this.#rpc.request<unknown>(node, METHOD_WORKSPACE_CLOSE, { name }),
     )
   }
 }

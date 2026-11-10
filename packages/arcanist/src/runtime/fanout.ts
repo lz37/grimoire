@@ -11,7 +11,7 @@ import type { Json } from '#arcanist/domain/errors'
 import type { BindingPort, RpcPort } from '#arcanist/ports/types'
 import { textProduced } from '#arcanist/render/text'
 import type { LspSource, McpSource } from '#arcanist/sources/types'
-import { describeError } from 'sigil'
+import { describeError, METHOD_WORKSPACE_STATUS } from 'sigil'
 import type { WorkspaceInfo } from 'sigil'
 import { lspSource } from '#arcanist/sources/lsp'
 import { mcpSource } from '#arcanist/sources/mcp'
@@ -169,7 +169,7 @@ export function lspPort(
         FanoutAnswer<{ server: string; status?: string }>
       >(targets, options, async (target) => {
         try {
-          const info = await rpc.request<WorkspaceInfo>(target.node, 'workspace.status', {
+          const info = await rpc.request<WorkspaceInfo>(target.node, METHOD_WORKSPACE_STATUS, {
             name: target.workspace,
           })
           return {

@@ -39,7 +39,7 @@ use sigil_protocol::{
     DETAIL_EMPTY, DETAIL_IMAGE_TOO_LARGE, DETAIL_IMAGE_TYPE_MISMATCH, DETAIL_NOT_A_REGULAR_FILE,
     DETAIL_NOT_AN_IMAGE, DETAIL_UNSUPPORTED_IMAGE_TYPE, ErrorCode, Event, FsImageParams,
     FsImageResult, IMAGE_CHUNK_BYTES, ImageMediaType, MAX_IMAGE_BYTES, ProtocolError,
-    REASON_FILE_CHANGED, WeavedToSigil,
+    REASON_FILE_CHANGED, REASON_TASK_FAILED, WeavedToSigil,
 };
 
 use crate::exec::{
@@ -269,7 +269,7 @@ async fn run(task: StreamTask, workspaces: Arc<Registry>) -> Terminal {
                     ErrorCode::UpstreamError,
                     format!("image read failed: {error}"),
                 )
-                .with_data(json!({ "reason": "task_failed" })),
+                .with_data(json!({ "reason": REASON_TASK_FAILED })),
             );
         }
         // The read itself is inside the request's budget: an unreadable filesystem

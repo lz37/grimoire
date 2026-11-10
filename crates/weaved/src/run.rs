@@ -569,8 +569,8 @@ mod tests {
     use base64::engine::general_purpose::STANDARD;
     use futures_util::{SinkExt, StreamExt};
     use sigil_protocol::{
-        CLOSE_REPLACED, Cancel, Challenge, EntryKind, Event, FsEditResult, FsImageResult,
-        FsReadResult, FsStatResult, FsWriteResult, HEARTBEAT_PING_INTERVAL_MS,
+        CLOSE_REPLACED, CONTINUATION_MARK, Cancel, Challenge, EntryKind, Event, FsEditResult,
+        FsImageResult, FsReadResult, FsStatResult, FsWriteResult, HEARTBEAT_PING_INTERVAL_MS,
         HEARTBEAT_PONG_TIMEOUT_MS, Heartbeat, ImageMediaType, IncompleteReason, JobInfo,
         JobKillOutcome, JobKillResult, JobListResult, JobStatus, METHOD_FS_EDIT, METHOD_FS_IMAGE,
         METHOD_FS_READ, METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_JOB_GET, METHOD_JOB_KILL,
@@ -2007,7 +2007,7 @@ mod tests {
                         shell
                             .tail
                             .stdout
-                            .replace("\n↳", "")
+                            .replace(&format!("\n{CONTINUATION_MARK}")[..], "")
                             .contains(&format!("{key}={expected}")),
                         "{key} must carry the daemon's value"
                     );
@@ -2343,7 +2343,8 @@ mod tests {
             assert!(
                 prefix
                     .text
-                    .replace(['\n', '↳'], "")
+                    .replace('\n', "")
+                    .replace(CONTINUATION_MARK, "")
                     .bytes()
                     .all(|byte| byte == b'x'),
                 "the prefix is the command's own bytes"
@@ -3510,7 +3511,11 @@ mod tests {
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            assert_eq!(text.replace("\n↳", "").trim_end(), "before drop");
+            assert_eq!(
+                text.replace(&format!("\n{CONTINUATION_MARK}")[..], "")
+                    .trim_end(),
+                "before drop"
+            );
 
             let killed: JobKillResult = decoded_call(
                 &mut second,

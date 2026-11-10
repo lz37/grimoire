@@ -18,7 +18,7 @@ import {
   type RpcPort,
   type RuntimePorts,
 } from 'arcanist'
-import { SigilError, type NodeMeta, type SigilHub } from 'sigil'
+import { METHOD_FS_EDIT, METHOD_FS_WRITE, SigilError, type NodeMeta, type SigilHub } from 'sigil'
 import { dshImageStore } from '#dsh-grimoire/host/attachments'
 import type { ResultStore } from 'arcanist'
 import {
@@ -48,7 +48,7 @@ function recordOf(value: unknown): Record<string, unknown> | undefined {
 /** The params as the wire should carry them, adding format-on-write only. */
 function wireParams(method: string, params: unknown, formatOnWrite: boolean): unknown {
   if (!formatOnWrite) return params
-  if (method !== 'fs.write' && method !== 'fs.edit') return params
+  if (method !== METHOD_FS_WRITE && method !== METHOD_FS_EDIT) return params
   const body = recordOf(params)
   return body === undefined ? params : { ...body, format: true }
 }

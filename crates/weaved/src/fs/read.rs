@@ -23,7 +23,7 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use serde_json::json;
-use sigil_protocol::{ErrorCode, ProtocolError};
+use sigil_protocol::{ErrorCode, ProtocolError, REASON_FILE_CHANGED, REASON_INVALID_SELECTOR};
 
 use super::path;
 use super::{not_a_file, not_utf8};
@@ -100,7 +100,7 @@ pub fn read_file(
             ErrorCode::UpstreamError,
             format!("{display} changed while it was being read"),
         )
-        .with_data(json!({ "reason": "file_changed", "path": display })));
+        .with_data(json!({ "reason": REASON_FILE_CHANGED, "path": display })));
     }
 
     Ok(Outcome {
@@ -426,7 +426,7 @@ fn invalid_selector(tokens: &[String], error: &SelectorError) -> ProtocolError {
         ErrorCode::BadFrame,
         format!("invalid fs.read selector: {error}"),
     )
-    .with_data(json!({ "reason": "invalid_selector", "selector": tokens }))
+    .with_data(json!({ "reason": REASON_INVALID_SELECTOR, "selector": tokens }))
 }
 
 #[cfg(test)]

@@ -39,9 +39,9 @@ use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use serde_json::{Value, json};
 use sigil_protocol::{
-    ErrorCode, NODE_NAME_REGEX, ProtocolError, WorkspaceInfo, WorkspaceListResult,
-    WorkspaceNameParams, WorkspaceOpenParams, WorkspaceService, WorkspaceStatus,
-    validate_node_name,
+    DETAIL_NUL, ErrorCode, NODE_NAME_REGEX, ProtocolError, REASON_INVALID_PARAMS, WorkspaceInfo,
+    WorkspaceListResult, WorkspaceNameParams, WorkspaceOpenParams, WorkspaceService,
+    WorkspaceStatus, validate_node_name,
 };
 
 use crate::config::EnvironmentConfig;
@@ -59,6 +59,18 @@ pub const REASON_CONFIG_UNREADABLE: &str = "config_unreadable";
 
 /// `data.reason` for a workspace-relative path that climbs out with `..`.
 pub const REASON_ESCAPES_WORKSPACE: &str = "escapes_workspace";
+
+/// `data.reason` for a root another registration already holds.
+pub const REASON_PATH_TAKEN: &str = "path_taken";
+
+/// `data.reason` for a name another registration already holds.
+pub const REASON_NAME_TAKEN: &str = "name_taken";
+
+/// `data.reason` for a name no registration on this node holds.
+pub const REASON_UNKNOWN_WORKSPACE: &str = "unknown_workspace";
+
+/// `data.detail` for a workspace-relative path that is absolute instead.
+pub const DETAIL_ABSOLUTE: &str = "absolute";
 
 /// One workspace record and the identity of the registration it describes.
 ///
@@ -428,7 +440,7 @@ fn validate_name(name: &str, explicit: bool, display: &str) -> Result<(), Protoc
             format!("workspace name {name:?} is not usable on this node: {error}"),
         )
         .with_data(json!({
-            "reason": "invalid_params",
+            "reason": REASON_INVALID_PARAMS,
             "field": "name",
             "name": name,
             "rule": NODE_NAME_REGEX,
@@ -459,7 +471,7 @@ fn conflict(
             format!("{display} is already open as workspace {holder:?}"),
         )
         .with_data(json!({
-            "reason": "path_taken",
+            "reason": REASON_PATH_TAKEN,
             "path": display,
             "name": name,
             "existing": { "name": holder, "path": workspace.display },
@@ -472,7 +484,7 @@ fn conflict(
             format!("workspace {name:?} already names {}", workspace.display),
         )
         .with_data(json!({
-            "reason": "name_taken",
+            "reason": REASON_NAME_TAKEN,
             "name": name,
             "path": display,
             "existing": { "name": name, "path": workspace.display },
@@ -549,7 +561,7 @@ fn relative(name: &str, root: &str, raw: &str) -> Result<PathBuf, ProtocolError>
             "workspace path contains a NUL byte".to_string(),
             json!({
                 "reason": path::REASON_ILLEGAL_ON_TARGET,
-                "detail": "nul",
+                "detail": DETAIL_NUL,
                 "path": raw,
                 "workspace": name,
             }),
@@ -574,7 +586,7 @@ fn relative(name: &str, root: &str, raw: &str) -> Result<PathBuf, ProtocolError>
                     format!("{raw} is absolute; a workspace path must be relative"),
                     json!({
                         "reason": path::REASON_ILLEGAL_ON_TARGET,
-                        "detail": "absolute",
+                        "detail": DETAIL_ABSOLUTE,
                         "path": raw,
                         "workspace": name,
                     }),
@@ -613,7 +625,7 @@ fn unknown(name: &str, workspaces: &BTreeMap<String, Workspace>) -> ProtocolErro
         format!("no workspace named {name:?} on this node"),
     )
     .with_data(json!({
-        "reason": "unknown_workspace",
+        "reason": REASON_UNKNOWN_WORKSPACE,
         "name": name,
         "known": workspaces.keys().collect::<Vec<_>>(),
     }))

@@ -40,7 +40,7 @@ mod test_server;
 use std::path::Path;
 
 use serde_json::json;
-use sigil_protocol::{ErrorCode, ProtocolError};
+use sigil_protocol::{DETAIL_NOT_ABSOLUTE, ErrorCode, ProtocolError};
 
 use crate::fs::path;
 
@@ -74,7 +74,7 @@ pub(crate) fn file_uri(path: &Path) -> Result<String, ProtocolError> {
             )
             .with_data(json!({
                 "reason": path::REASON_ILLEGAL_ON_TARGET,
-                "detail": "not_absolute",
+                "detail": DETAIL_NOT_ABSOLUTE,
                 "path": display,
             }))
         })

@@ -40,6 +40,8 @@ pub const REASON_TOO_MANY_ENTRIES: &str = "too_many_entries";
 /// `DeleteFailure::reason` for a planned entry that is not what was planned any
 /// more: another kind, under a directory that now resolves elsewhere, or gone.
 pub const REASON_CHANGED: &str = "changed";
+/// `data.detail` for a path whose last component is not a file name (a root).
+pub const DETAIL_NOT_A_FILE_NAME: &str = "not_a_file_name";
 
 /// `fs.delete` with the slot taken here, for a caller with no second effect to
 /// order against it.
@@ -108,7 +110,7 @@ fn resolve(requested: &Path) -> Result<Planned, ProtocolError> {
             format!("{display} does not name an entry inside a directory"),
             json!({
                 "reason": path::REASON_ILLEGAL_ON_TARGET,
-                "detail": "not_a_file_name",
+                "detail": DETAIL_NOT_A_FILE_NAME,
                 "path": display,
             }),
         ));
@@ -118,7 +120,7 @@ fn resolve(requested: &Path) -> Result<Planned, ProtocolError> {
             format!("{display} does not name an entry inside a directory"),
             json!({
                 "reason": path::REASON_ILLEGAL_ON_TARGET,
-                "detail": "not_a_file_name",
+                "detail": DETAIL_NOT_A_FILE_NAME,
                 "path": display,
             }),
         ));

@@ -13,6 +13,16 @@ import { textProduced } from '#arcanist/render/text'
 import type { EditOp, FsSource, GrepOpts } from '#arcanist/sources/types'
 import type { Produced } from '#arcanist/tools/produced'
 import type { CallContext } from '#arcanist/tools/spec'
+import {
+  METHOD_FS_DELETE,
+  METHOD_FS_EDIT,
+  METHOD_FS_LIST,
+  METHOD_FS_READ,
+  METHOD_FS_STAT,
+  METHOD_FS_WRITE,
+  METHOD_SEARCH_GLOB,
+  METHOD_SEARCH_GREP,
+} from 'sigil'
 
 /**
  * `fs.stat`'s kind, which is the node's `EntryKind`.
@@ -150,13 +160,21 @@ export function fsSource(
         return imageProduced(stored)
       }
 
-      const stat = await rpc.request<StatResult>(scope.node, 'fs.stat', scopeParams(scope, path))
+      const stat = await rpc.request<StatResult>(
+        scope.node,
+        METHOD_FS_STAT,
+        scopeParams(scope, path),
+      )
       if (stat.kind === 'directory') {
-        const list = await rpc.request<ListResult>(scope.node, 'fs.list', scopeParams(scope, path))
+        const list = await rpc.request<ListResult>(
+          scope.node,
+          METHOD_FS_LIST,
+          scopeParams(scope, path),
+        )
         return textProduced(list as unknown as Json, renderEntries(list))
       }
 
-      const page = await rpc.request<ReadPage>(scope.node, 'fs.read', {
+      const page = await rpc.request<ReadPage>(scope.node, METHOD_FS_READ, {
         ...scopeParams(scope, path),
         ...(window.selector === undefined ? {} : { selector: window.selector }),
         ...(window.maxBytes === undefined ? {} : { max_bytes: window.maxBytes }),
@@ -166,7 +184,7 @@ export function fsSource(
     },
 
     async write(scope, path, content) {
-      const result = await rpc.request<WriteResult>(scope.node, 'fs.write', {
+      const result = await rpc.request<WriteResult>(scope.node, METHOD_FS_WRITE, {
         ...scopeParams(scope, path),
         content,
         precondition: preconditionFor(observations, scope, path),
@@ -180,7 +198,7 @@ export function fsSource(
     async edit(scope, path, op: EditOp) {
       const result = await rpc.request<WriteResult & { readonly replacements: number }>(
         scope.node,
-        'fs.edit',
+        METHOD_FS_EDIT,
         {
           ...scopeParams(scope, path),
           old_string: op.oldString,
@@ -197,10 +215,14 @@ export function fsSource(
     },
 
     async delete(scope, path, recursive) {
-      const result = await rpc.request<{ path: string; count: number }>(scope.node, 'fs.delete', {
-        ...scopeParams(scope, path),
-        recursive,
-      })
+      const result = await rpc.request<{ path: string; count: number }>(
+        scope.node,
+        METHOD_FS_DELETE,
+        {
+          ...scopeParams(scope, path),
+          recursive,
+        },
+      )
       return textProduced(result, `deleted ${result.count} entries under ${result.path}`)
     },
 
@@ -208,7 +230,11 @@ export function fsSource(
       const result = await rpc.request<{
         matches: readonly { path: string }[]
         truncated: boolean
-      }>(scope.node, 'search.glob', { ...scopeParams(scope, path), pattern, max_results: 2000 })
+      }>(scope.node, METHOD_SEARCH_GLOB, {
+        ...scopeParams(scope, path),
+        pattern,
+        max_results: 2000,
+      })
       return textProduced(
         result as unknown as Json,
         result.matches.map((match) => match.path).join('\n') || '(no matches)',
@@ -219,7 +245,7 @@ export function fsSource(
       const result = await rpc.request<{
         matches: readonly { path: string; line: number; text: string }[]
         truncated: boolean
-      }>(scope.node, 'search.grep', {
+      }>(scope.node, METHOD_SEARCH_GREP, {
         ...scopeParams(scope, path),
         pattern,
         max_results: 2000,

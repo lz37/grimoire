@@ -42,7 +42,8 @@ use regex::{Regex, RegexBuilder};
 use serde::Serialize;
 use serde_json::json;
 use sigil_protocol::{
-    EntryKind, ErrorCode, MAX_SEARCH_RESULTS, ProtocolError, SearchGlobParams, SearchGlobResult,
+    DETAIL_NOT_A_REGULAR_FILE, EntryKind, ErrorCode, MAX_SEARCH_RESULTS, ProtocolError,
+    REASON_INVALID_PARAMS, REASON_TASK_FAILED, SearchGlobParams, SearchGlobResult,
     SearchGrepParams, SearchGrepResult, SearchLineMatch, SearchPathMatch,
 };
 
@@ -159,7 +160,7 @@ where
                     ErrorCode::UpstreamError,
                     format!("search task failed: {error}"),
                 )
-                .with_data(json!({ "reason": "task_failed" })),
+                .with_data(json!({ "reason": REASON_TASK_FAILED })),
             ),
         },
     }
@@ -243,7 +244,7 @@ fn plan_grep(
             format!("not a regular file on this node: {}", params.path),
             json!({
                 "reason": path::REASON_ILLEGAL_ON_TARGET,
-                "detail": "not_a_regular_file",
+                "detail": DETAIL_NOT_A_REGULAR_FILE,
                 "path": params.path,
                 "method": method,
             }),
@@ -626,7 +627,7 @@ fn invalid_param(method: &str, field: &str, detail: &str) -> ProtocolError {
         ErrorCode::BadFrame,
         format!("invalid {method} parameter `{field}`: {detail}"),
     )
-    .with_data(json!({ "reason": "invalid_params", "field": field }))
+    .with_data(json!({ "reason": REASON_INVALID_PARAMS, "field": field }))
 }
 
 #[cfg(test)]

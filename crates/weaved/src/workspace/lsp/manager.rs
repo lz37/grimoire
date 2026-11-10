@@ -38,16 +38,20 @@ use std::time::{Duration, Instant};
 use futures_util::future::join_all;
 use serde_json::Value;
 use sigil_protocol::{
-    ErrorCode, FormatStatus, LspDiagnosticsParams, LspDiagnosticsResult, LspFormat, LspHoverResult,
-    LspHoverServer, LspLocation, LspLocationsResult, LspLocationsServer, LspPositionParams,
-    LspRange, LspServerDiagnostics, LspSync, ProtocolError, WorkspaceStatus,
+    DETAIL_NOT_UTF8, ErrorCode, FormatStatus, LspDiagnosticsParams, LspDiagnosticsResult,
+    LspFormat, LspHoverResult, LspHoverServer, LspLocation, LspLocationsResult, LspLocationsServer,
+    LspPositionParams, LspRange, LspServerDiagnostics, LspSync, ProtocolError, REASON_TASK_FAILED,
+    WorkspaceStatus,
 };
 
-use crate::exec::{StreamTask, Terminal, cancelled, deadline_error, decode, encode};
+use crate::exec::{
+    REASON_ENCODE_FAILED, StreamTask, Terminal, cancelled, deadline_error, decode, encode,
+};
 use crate::fs::mutate::Exclusive;
 use crate::fs::path;
 use crate::notices::{NoticeContext, Notices};
 use crate::workspace::Environment;
+use crate::workspace::REASON_UNKNOWN_WORKSPACE;
 use crate::workspace::Registry;
 
 use super::config::LspServer;
@@ -821,7 +825,7 @@ fn task_failed(error: tokio::task::JoinError) -> ProtocolError {
         ErrorCode::UpstreamError,
         format!("the language-server query task failed: {error}"),
     )
-    .with_data(serde_json::json!({ "reason": "task_failed" }))
+    .with_data(serde_json::json!({ "reason": REASON_TASK_FAILED }))
 }
 
 /// One `lsp.diagnostics` request, answered without events.
@@ -1168,7 +1172,7 @@ fn encode_navigation<T: serde::Serialize>(value: T) -> Result<serde_json::Value,
             ErrorCode::UpstreamError,
             format!("cannot encode the navigation answer: {error}"),
         )
-        .with_data(serde_json::json!({ "reason": "encode_failed" }))
+        .with_data(serde_json::json!({ "reason": REASON_ENCODE_FAILED }))
     })
 }
 
@@ -1277,7 +1281,7 @@ fn unassociated(raw: &str, registry: &Registry) -> ProtocolError {
         format!("no open workspace on this node contains {raw}"),
     )
     .with_data(serde_json::json!({
-        "reason": "unknown_workspace",
+        "reason": REASON_UNKNOWN_WORKSPACE,
         "path": raw,
         "known": known,
     }))
@@ -1291,7 +1295,7 @@ fn read_text(path: &Path, display: &str) -> Result<String, ProtocolError> {
             format!("{display} is not UTF-8 text"),
             serde_json::json!({
                 "reason": path::REASON_ILLEGAL_ON_TARGET,
-                "detail": "not_utf8",
+                "detail": DETAIL_NOT_UTF8,
                 "path": display,
                 "byte_offset": error.utf8_error().valid_up_to(),
             }),

@@ -1,6 +1,7 @@
 import type { RpcPort } from '#arcanist/ports/types'
 import { textProduced } from '#arcanist/render/text'
 import type { JobSource } from '#arcanist/sources/types'
+import { METHOD_JOB_KILL, METHOD_JOB_LIST } from 'sigil'
 import type { JobInfo, JobKillResult, JobListResult } from 'sigil'
 
 /** One job as one line: the id first, because that is what gets copied. */
@@ -21,7 +22,7 @@ function renderJob(job: JobInfo): string {
 export function jobSource(rpc: RpcPort): JobSource {
   return {
     async list(scope) {
-      const result = await rpc.request<JobListResult>(scope.node, 'job.list', {})
+      const result = await rpc.request<JobListResult>(scope.node, METHOD_JOB_LIST, {})
       return textProduced(
         { jobs: result.jobs },
         result.jobs.map(renderJob).join('\n') || '(no jobs)',
@@ -29,7 +30,7 @@ export function jobSource(rpc: RpcPort): JobSource {
     },
 
     async kill(input) {
-      const result = await rpc.request<JobKillResult>(input.node, 'job.kill', { id: input.id })
+      const result = await rpc.request<JobKillResult>(input.node, METHOD_JOB_KILL, { id: input.id })
       // The answer repeats the job it stopped, so the caller sees the state the
       // call found rather than a second guess.
       const detail = result.job.detail === undefined ? '' : ` — ${result.job.detail}`

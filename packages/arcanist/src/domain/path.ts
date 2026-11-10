@@ -7,6 +7,7 @@
  */
 import { CoreError } from '#arcanist/domain/errors'
 import type { Scope } from '#arcanist/domain/scope'
+import { DETAIL_EMPTY, DETAIL_NOT_ABSOLUTE, DETAIL_NUL } from 'sigil'
 
 /** Whether a path is absolute on a POSIX or Windows target. */
 export function isAbsolutePath(path: string): boolean {
@@ -21,16 +22,16 @@ export function isAbsolutePath(path: string): boolean {
 /** Refuse a path that does not fit the call's workspace scope. */
 export function assertPathShape(scope: Scope, path: string): void {
   if (path.length === 0) {
-    throw new CoreError('path_invalid', 'path is empty', { reason: 'empty' })
+    throw new CoreError('path_invalid', 'path is empty', { reason: DETAIL_EMPTY })
   }
   if (path.includes('\0')) {
-    throw new CoreError('path_invalid', 'path contains NUL', { reason: 'nul' })
+    throw new CoreError('path_invalid', 'path contains NUL', { reason: DETAIL_NUL })
   }
 
   if (scope.workspace === undefined) {
     if (!isAbsolutePath(path)) {
       throw new CoreError('path_invalid', 'path must be absolute when no workspace is set', {
-        reason: 'not_absolute',
+        reason: DETAIL_NOT_ABSOLUTE,
       })
     }
     return
