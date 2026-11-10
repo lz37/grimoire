@@ -187,7 +187,7 @@ workspace { "action": "open", "node": "dev", "path": "/home/dev/proj" }
     "services": { "mcp": ["files"], "lsp": ["pyright"] } }
 ```
 
-- `name` 省略时由目录 basename 推导；同节点重名加后缀（`proj-2`）。
+- `name` 省略时由目录 basename 推导；推导出的名字与该节点已有绑定冲突时**拒绝**（`ws_name_taken`，`error.data` 给候选名），不自动加后缀——显式命名是调用方的事（`docs/workspaces.md:63`，实现与文档一致）。
 - 绑定后，`workspace` 就是后续调用的句柄；真实路径只作为数据返回。
 - `workspace list {node?}` 返回 `{node, name, path, services}`。
 - `workspace status {node, name}` 返回实时状态。
@@ -262,6 +262,11 @@ anchor { "node": "dev", "workspace": "proj" }
 - `write`：创建或整文件替换，UTF-8，字节原样；同目录临时文件 + `sync_all` + atomic rename。
 - `edit`：字面替换；零命中 `edit_no_match`，多处命中未 `replace_all` 报 `edit_ambiguous`。
 - 读后写与 stale 检测保留；版本是观察值，不是模型参数。
+- 观察表在**节点**（`crates/weaved/src/observe.rs`）：每条 link 一份，`path → {version, at}`，`WATCH_TTL` 10 分钟（当前是常量，不是节点配置），上限 4096 条，过期条目按需清理；重连从空开始。
+- `fs.read`（文本与图片）记录返回的版本；`fs.write`/`fs.edit` 记录自己产出的版本。
+- 前置条件：目标不存在 → 创建；目标存在但本 link 未读过 → `not_observed`；读过但已过期 → `watch_expired`；显式给版本 → 先比版本，再要求存在同名版本的观察。
+- 观察按 **link** 共享：共用同一 link 的多个 Agent 看到彼此的读取；写入成功后刷新该条目（写链不强制重读）。
+- 不使用 `fs/observed` 事件；插件只保留 `path → version` 映射给版本命名，不再 stat 目标、不执行 TTL。
 - 没有 `reason`、预览、审批、`approval` 字段。
 
 ### 7.3 `delete`
@@ -296,7 +301,7 @@ anchor { "node": "dev", "workspace": "proj" }
 - 有 workspace：`workdir` 相对；无 workspace：绝对。
 - 单一 `shell` 工具取代 `bash` / `pwsh`；省略 `shell` 按节点 OS 解析，结果回显实际家族。
 - 每次 fresh shell；基础 env 六项；`run_in_background` 转 `shell.start`。
-- 没有沙盒、没有进程包装。
+- 没有沙盒、没有用于隔离的进程包装；`process_wrap` 只承担进程树所有权（SIGTERM→SIGKILL、drop 时清理），不是 confinement。Windows Job Object 的 ownership 修正仍未完成（§15.1）。
 
 ### 8.2 Job
 
@@ -413,6 +418,10 @@ anchor { "node": "dev", "workspace": "proj" }
 - `mcp {action: "start"|"stop"|"restart", …}` 生命周期。
 - `lsp` 空参列 server；`diagnostics` 需要 `path`；`definition`/`references`/`hover` 需要 `line`/`column`。
 - 所有结果返回字段；模型复制字段。
+- `mcp.resources` 一次一页：协议带 `cursor`、回 `next_cursor`；模板只在未给 cursor 时列出。工具层还没有 `cursor` 参数，模型的续读在 `next_cursor` 处断掉（§15.1）。
+- `lsp` 的 server 行来自 `workspace.status` 的 `{server, status}`，没有单独的 `lsp.list`；跨 workspace fan-out 在 `packages/arcanist/src/runtime/fanout.ts`，默认上限 32 个 workspace。
+- 跨部署 fan-out 只枚举镜像里的 live workspace；离线节点不贡献任何行（而不是贡献超时行）。
+- LSP 导航超时结束该 LSP 会话，与格式化失败同一规则。
 
 ### 10.2 结果形状
 
@@ -497,6 +506,9 @@ result → { snapshots[] } | 文本窗口
 - `error.data` 只放结构化补充；程序按 code 路由，不解析 message。
 - 图片失败复用 `path_invalid` + `data.reason: illegal_on_target`。
 - 分工：`node_*` / `ws_*` 由 sigil 在路由前判；`path_*` / 能力类由 weaved 判。
+- 握手只接受 `"2"`；`"1"` 在握手阶段直接被拒。
+- `WsConfigDenied` 仍在校验表里，但安全面移除后没有产生方（§15.1）。
+- `selector_fallback` 仍是生成协议里的可选字段，只为旧节点兼容：arcanist 无生产/消费方，weaved 仍消费旧对端发来的拆分 selector；它不是工具地址。
 
 ---
 
@@ -509,7 +521,7 @@ result → { snapshots[] } | 文本窗口
 - 已移除：沙盒、保护面、审批、grants、`res://` 工具面与旧 `docs` 工具；`docs/` 保留给人。
 - 真实 dsh + weaved E2E：11 个场景通过（standard 基线、文件循环、anchor、目录/窗口、global、MCP、LSP、shell/job、错误码、协议版本、图片）。
 - 未实现：Windows Job Object、PTC、macOS/Android/iOS 特定工作；macOS Seatbelt 随沙盒删除。
-- 与计划的细微差异记录在 `plan/pending.md`（未提交），供人工复核。
+- 2026-11-10 归并：原 `plan/pending.md` 的实现差异已并入 §5.1 / §7.2 / §8.1 / §10.1 / §13 / §16.3 / §19，未完成项进了 §15.1；该文件随后删除。
 
 ---
 
@@ -517,15 +529,20 @@ result → { snapshots[] } | 文本窗口
 
 ### 15.1 未决
 
-| 项                            | 状态                               |
-| ----------------------------- | ---------------------------------- |
-| MCP resources/prompts         | 工具形状已定，未实现               |
-| LSP navigation                | 契约未写；不做 rename/code actions |
-| 资源变更通知                  | kind 表未定                        |
-| PTC 路线 A/B                  | 未选                               |
-| 每 Agent 并发配额             | 未决                               |
-| Windows Job Object            | 未修正                             |
-| anchor 是否跨 compaction 保留 | 倾向保留（工具状态，不是上下文）   |
+| 项                            | 状态                                                                             |
+| ----------------------------- | -------------------------------------------------------------------------------- |
+| MCP resources/prompts         | 工具形状已定，未实现                                                             |
+| LSP navigation                | 契约未写；不做 rename/code actions                                               |
+| 资源变更通知                  | kind 表未定                                                                      |
+| PTC 路线 A/B                  | 未选                                                                             |
+| 每 Agent 并发配额             | 未决                                                                             |
+| Windows Job Object            | 未修正                                                                           |
+| anchor 是否跨 compaction 保留 | 已定：保留（工具状态，不是上下文）；`compaction/end` 只清 push 与 lsp-hints 状态 |
+| `node.describe` 未被工具调用  | 协议与 weaved 都有；`node` 仍从 registry 的 `hello.description` 回答（离线也答） |
+| `WsConfigDenied` 无产生方     | 安全面移除后的死条目：删除或复用，未定                                           |
+| observe TTL 是常量            | `WATCH_TTL = 10 min`，未做成节点配置                                             |
+| MCP 资源游标未暴露            | 节点支持 `cursor`/`next_cursor`，工具层缺参数，模型读不到第二页                  |
+| 大结果/建议通道               | 需求已定，实施计划见 `plan/target.md`；落地后并入本文件与 `docs/`                |
 
 ### 15.2 已否决
 
@@ -974,6 +991,7 @@ export function toCallContext(exec: ToolRunContext): CallContext {
 ```
 
 - `toDshParameters` 只接受 core 支持的 JSON Schema 子集（type/object/properties/required/enum/description/items）；不支持的 keyword 在注册时直接失败，不静默降级。
+- dsh 的参数 DSL 没有 `minimum`/`maximum`：arcanist 的数值边界被并进属性 `description`，否则注册时抛 `JsonSchemaError`。其余不支持的 keyword 仍按上一条失败。
 - core 自己用一个同子集的校验器做参数校验；dsh 侧再校验一次；两边用同一份 JSON Schema，避免漂移。
 - `toDshError` 只映射 `CoreError { code, message, data }`；arcanist 不感知 `HarnessError` / `SigilError`。
 - 图片：core 返回 attachment 描述（`mediaType`、`bytes`、宽高、数据句柄）；adapter 负责落到 dsh attachment store。
@@ -1142,7 +1160,8 @@ mcp.resource            { workspace, server, uri }
 - `packages/arcanist` 新增 `runtime/`：`createArcanist`、`Bindings`/`WorkspaceCatalog`/`NodeChains`、deadline 表、MCP/LSP fan-out、镜像 RPC、image/result/push 纯逻辑。
 - `packages/dsh-grimoire` 只保留 host/mode 适配：`host/plugin.ts` 拥有 hub、storage、结果、Agent 生命周期和 `grimoireHost`；`mode/plugin.ts` 只对 `agentPreset === grimoire` 安装远程工具、mask 和 `grimoire-workflow`。
 - `standard` preset 没有 mode 行，保持 dsh 默认本地工具；`grimoire` preset 由 host 插件通过 `agentPresets` 内置声明（`src/host/preset.ts`，`ctx.inject` 等服务出现再注册），`e2e/mode/preset-grimoire.yml` 只剩 host 行与 `default` 覆盖。
-- 旧的 `adapter/runtime.ts`、dsh 侧 image/result/push 实现、`res://` path/selector 模块已删除。生成协议里可选的 `selector_fallback` 仅为旧节点兼容字段：arcanist 当前无生产/消费方，weaved 仍消费旧节点发来的拆分 selector。
+- 注册是 eager 的：有 registry 的部署即使没人选 grimoire 也会多挂一份组合，`preset.enabled: false` 是退路。registry 是 first-wins，插件先问 roster 再注册，已在册就不注册；若插件先注册，则 composition 自己的行会以重复失败，所以自声明 preset 的 profile 必须关掉内置声明。卸载会返回注销链，reload 不会与下一实例抢同一 id。
+- 旧的 `adapter/runtime.ts`、dsh 侧 image/result/push 实现、`res://` path/selector 模块已删除（`selector_fallback` 的现状见 §13）。
 - 静态 E2E 使用 `e2e/mode/run.mjs`；headless 是单模式 profile（`preset: "*"`）。它实际运行 `s0-standard` 加十个字段场景；`s-mode-*` 是 Web preset 矩阵的目标定义，不是 headless 场景，preset 隔离由真实 Web session 覆盖。
 - 每个切片的门禁顺序是：reviewer 审核 → 静态 E2E → 提交，结论写进 commit body 的 `Gate:` 行；依赖边界由 `oxlint.config.ts` 的 `no-restricted-imports` 保证，不靠 review 记忆。
 - 运行时的失败模式（host 未加载、工具安装失败、preset 缺失、插件 reload、`/sigil` 被占用）见 `docs/modes.md`。
