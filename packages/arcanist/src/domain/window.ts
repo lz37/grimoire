@@ -12,8 +12,3 @@ export interface Window {
   readonly maxBytes?: number
   readonly mode: 'text' | 'img'
 }
-
-/** The default window: the node's first page, as a text read. */
-export function defaultWindow(): Window {
-  return { mode: 'text' }
-}

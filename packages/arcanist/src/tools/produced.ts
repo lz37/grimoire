@@ -2,18 +2,6 @@ import type { Json } from '#arcanist/domain/errors'
 import type { ContentPart } from '#arcanist/tools/outcome'
 
 /**
- * Where a truncated or partial body continues.
- *
- * The node computes it, because only the node knows which real lines it kept and
- * which it did not. A host renders it; it never builds one itself, which is what
- * keeps selector grammar out of every caller.
- */
-export interface Continuation {
-  readonly tool: 'read' | 'result'
-  readonly args: Readonly<Record<string, Json>>
-}
-
-/**
  * What a tool's `execute` hands back: the system value plus everything the model
  * sees around it.
  *

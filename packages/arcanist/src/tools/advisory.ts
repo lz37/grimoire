@@ -47,62 +47,6 @@ export interface LspConfigData {
   readonly example: readonly LspConfigBlock[]
 }
 
-/** The page a partial result is read from: its head, not the tail already seen. */
-export const PARTIAL_SELECTOR: readonly string[] = Object.freeze(['1-200'])
-
-/** One `result` call, spelled the way every model-facing surface spells it. */
-function resultAddress(node: string, id: string, selector: readonly string[]): string {
-  return (
-    `{ node: ${JSON.stringify(node)}, id: ${JSON.stringify(id)}, ` +
-    `selector: ${JSON.stringify(selector)} }`
-  )
-}
-
-/**
- * Output that was stored but stopped short of its source's end.
- *
- * The bytes are real and already on the node; what is missing is the rest of
- * them. So the sentence carries exactly one thing the caller can act on — the
- * address that begins where its own view ended — and never the reason, which
- * belongs to the message of the failure or the facts of the result that carries
- * this advisory. `fields()` is the same address as data, so nothing parses prose.
- */
-export class Partial implements Advisory {
-  readonly kind = 'partial'
-  readonly order = 1
-  readonly #node: string
-  readonly #id: string
-  readonly #selector: readonly string[]
-
-  /**
-   * @param input.node - registry name of the node holding the result.
-   * @param input.id - the virtual file name the node gave the result.
-   * @param input.selector - the page to read; defaults to the first one.
-   */
-  constructor(input: {
-    readonly node: string
-    readonly id: string
-    readonly selector?: readonly string[]
-  }) {
-    this.#node = input.node
-    this.#id = input.id
-    this.#selector = input.selector ?? PARTIAL_SELECTOR
-  }
-
-  render(): string {
-    return `Output incomplete; read result ${resultAddress(this.#node, this.#id, this.#selector)}.`
-  }
-
-  fields(): Json {
-    return {
-      next: {
-        tool: 'result',
-        args: { node: this.#node, id: this.#id, selector: [...this.#selector] },
-      },
-    }
-  }
-}
-
 /**
  * A language server the workspace could configure but does not.
  *
@@ -149,41 +93,31 @@ export class LspConfig implements Advisory {
 }
 
 /**
- * A failure a caller can retry once the shown detail changes.
+ * The retry an ambiguous edit earns.
  *
- * The detail is what the retry needs: for `edit_ambiguous` it is the number of
- * matches, so the sentence names the smallest change that makes the call
- * unambiguous instead of repeating the message the model already read.
+ * `edit_ambiguous` is the one family that counts its candidates, so this advice
+ * carries the count and nothing else: the sentence names the smallest change that
+ * makes the call unambiguous instead of repeating the message the model read.
  */
 export class Retry implements Advisory {
   readonly kind = 'retry'
   readonly order = 10
-  readonly #reason: string
-  readonly #matches: number | undefined
+  readonly #matches: number
 
   /**
-   * @param reason - the wire-stable code this retry belongs to.
-   * @param matches - how many candidates the failed call found, when it counted them.
+   * @param matches - how many candidates the failed call found; at least two,
+   *   which is what makes the call ambiguous.
    */
-  constructor(reason: string, matches?: number) {
-    this.#reason = reason
+  constructor(matches: number) {
     this.#matches = matches
   }
 
   render(): string {
-    if (this.#reason === 'edit_ambiguous' && this.#matches !== undefined) {
-      const plural = this.#matches === 1 ? 'match' : 'matches'
-      return `Note: ${this.#matches} ${plural}; extend old_string until it is unique, or pass replace_all.`
-    }
-    return `Note: ${this.#reason} is retryable once the input is more specific.`
+    return `Note: ${this.#matches} matches; extend old_string until it is unique, or pass replace_all.`
   }
 
   fields(): Json {
-    return {
-      reason: this.#reason,
-      ...(this.#matches === undefined ? {} : { matches: this.#matches }),
-      tool: 'edit',
-    }
+    return { reason: 'edit_ambiguous', matches: this.#matches, tool: 'edit' }
   }
 }
 
@@ -202,16 +136,15 @@ type AdviceRow = (failure: FailureFacts) => Advisory | undefined
  * A failure family owns its own sentence, so this is a table rather than a
  * dispatcher: adding a family is one row, and the code that crosses failures
  * never learns the names it carries. A code with no row has no advice, which is
- * the ordinary case. The row type is written as a mapped type because `Partial`
- * is this module's own advisory class.
+ * the ordinary case.
  */
-const ADVICE: { readonly [K in FailureCode]?: AdviceRow } = {
+const ADVICE: Partial<Record<FailureCode, AdviceRow>> = {
   edit_ambiguous: ({ data }) => {
     if (typeof data !== 'object' || data === null || !('matches' in data)) return undefined
     const matches = data.matches
     if (typeof matches !== 'number' || !Number.isSafeInteger(matches) || matches < 2)
       return undefined
-    return new Retry('edit_ambiguous', matches)
+    return new Retry(matches)
   },
 }
 
