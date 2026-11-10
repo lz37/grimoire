@@ -5,6 +5,7 @@ proxmox-jobs.sqlite3*
 private
 /target
 packages/*/lib
+packages/sigil/src/protocol.gen.ts
 *.tsbuildinfo
 node_modules
 target.md
