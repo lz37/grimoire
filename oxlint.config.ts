@@ -102,8 +102,9 @@ export default defineConfig({
       },
     },
     {
-      // Host plane: the process singleton must not depend on a preset.
-      files: ['packages/dsh-grimoire/src/host/**/*.ts'],
+      // Host plane: the process singleton and the entry that exports it must not
+      // depend on a preset.
+      files: ['packages/dsh-grimoire/src/host/**/*.ts', 'packages/dsh-grimoire/src/index.ts'],
       rules: {
         'no-restricted-imports': [
           'error',
@@ -136,6 +137,7 @@ export default defineConfig({
         'packages/dsh-grimoire/src/mode/**',
         'packages/dsh-grimoire/src/host/**',
         'packages/dsh-grimoire/src/mode.ts',
+        'packages/dsh-grimoire/src/index.ts',
       ],
       rules: {
         'no-restricted-imports': [
