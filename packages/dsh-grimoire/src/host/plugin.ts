@@ -32,13 +32,20 @@
  * The remote file tools no longer own an `FsTarget` or a policy plane: the core
  * addresses a node by field and the node decides what a path means, which is the
  * field-addressed contract this slice implements.
+ *
+ * The body of this module is one orchestrator and eight named phases. `apply`
+ * resolves the configuration, builds the one `Host` record every phase shares,
+ * and calls the phases in dependency order; each phase owns its own closures, so
+ * a reader looking for "where does a notice get delivered" lands in
+ * {@link createNotices} instead of scanning a 400-line function.
  */
-import type { Context } from '@deepseek-ai/cordis'
+import type { Context, Logger } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import z from '@deepseek-ai/schemastery'
 import {
+  type Arcanist,
   createArcanist,
   RESULT_MAX_BYTES_PER_AGENT,
   RESULT_TTL_MS,
@@ -46,7 +53,7 @@ import {
   type PushPort,
   type ResultConfig,
 } from 'arcanist'
-import { createLspAdvice } from '#dsh-grimoire/lsp-hints/runtime'
+import { createLspAdvice, type LspAdvice } from '#dsh-grimoire/lsp-hints/runtime'
 import { asJobFinished, deliverJobFinished } from '#dsh-grimoire/notices/job-finished'
 import { asMcpIdleStop, deliverMcpIdleStopped } from '#dsh-grimoire/notices/mcp-idle'
 import { ContextPush } from '#dsh-grimoire/push/context-push'
@@ -216,8 +223,6 @@ export function apply(ctx: Context, config?: Config): void {
     pingIntervalMs: config?.heartbeat.pingIntervalMs ?? HEARTBEAT_PING_INTERVAL_MS,
     pongTimeoutMs: config?.heartbeat.pongTimeoutMs ?? HEARTBEAT_PONG_TIMEOUT_MS,
   }
-  const formatOnWrite = config?.lsp.formatOnWrite ?? false
-  const configHints = config?.lsp.configHints ?? true
   /** Per-Agent result snapshots: in memory, never durable, never logged. */
   const results = new ResultStore(config?.results ?? {})
   const toolErrors = new SigilToolErrorBoundary()
@@ -228,24 +233,70 @@ export function apply(ctx: Context, config?: Config): void {
     toolErrors.clearAll()
   })
   const log = ctx.logger(name)
-  /** Agents whose mode plane installed the remote surface; notices stay here. */
-  const modeAgents = new Set<string>()
-  const agentCreatedListeners = new Set<(agent: Agent) => void>()
-  const agentDisposedListeners = new Set<(agent: Agent) => void>()
-  /**
-   * The process-wide node endpoint.
-   *
-   * It owns the WebSocket server, the accepted set, and the `node_id -> link`
-   * index. The host owns the route, the registry projection, and every Agent
-   * concern; the hub knows none of those.
-   */
-  const hub = new SigilHub({ trusted, heartbeat, now: () => new Date(), log })
 
-  // Open the global layer's domains once the storage facility is live. Tool
-  // paths resolve them structurally (`ctx.get('storageDomain')`), so a missing
-  // facility simply means the global tools answer `storage_unavailable`; an open
-  // failure is logged and leaves the same behaviour rather than failing the
-  // plugin.
+  const host: Host = {
+    ctx,
+    log,
+    /**
+     * The process-wide node endpoint.
+     *
+     * It owns the WebSocket server, the accepted set, and the `node_id -> link`
+     * index. The host owns the route, the registry projection, and every Agent
+     * concern; the hub knows none of those.
+     */
+    hub: new SigilHub({ trusted, heartbeat, now: () => new Date(), log }),
+    results,
+    toolErrors,
+    /** Agents whose mode plane installed the remote surface; notices stay here. */
+    modeAgents: new Set<string>(),
+    /** Listeners the host surface publishes to the preset-scoped mode plane. */
+    agentCreated: new Set<(agent: Agent) => void>(),
+    agentDisposed: new Set<(agent: Agent) => void>(),
+    /** Per-Agent teardown the advice seam and the context push subscribe to. */
+    disposeHooks: new Set<(agentId: string) => void>(),
+    compactHooks: new Set<(agentId: string) => void>(),
+    formatOnWrite: config?.lsp.formatOnWrite ?? false,
+    configHints: config?.lsp.configHints ?? true,
+  }
+  const presetConfig = config?.preset ?? DEFAULT_PRESET_CONFIG
+
+  openStorageDomains(host)
+  const deliverNotice = createNotices(host)
+  const { arcanist, lspAdvice, contextPush } = installArcanist(host)
+  installHostSurface(host, arcanist)
+  installPreset(host, presetConfig)
+  installNodeReplacement(host, { arcanist, lspAdvice, contextPush })
+  installSigilRoute(host)
+  // A notice answers no request: it is delivered to the agents that could have
+  // used what it describes, and settles nothing.
+  host.hub.onNotify((link, notice) => {
+    deliverNotice(link, notice)
+  })
+  installAgentPlane(host, arcanist)
+}
+
+/** Everything one plugin instance owns, named once so the phases can share it. */
+interface Host {
+  readonly ctx: Context
+  readonly log: Logger
+  readonly hub: SigilHub
+  readonly results: ResultStore
+  readonly toolErrors: SigilToolErrorBoundary
+  readonly modeAgents: Set<string>
+  readonly agentCreated: Set<(agent: Agent) => void>
+  readonly agentDisposed: Set<(agent: Agent) => void>
+  readonly disposeHooks: Set<(agentId: string) => void>
+  readonly compactHooks: Set<(agentId: string) => void>
+  readonly formatOnWrite: boolean
+  readonly configHints: boolean
+}
+
+/** Open the global layer's domains once the storage facility is live. */
+function openStorageDomains({ ctx, log }: Host): void {
+  // Tool paths resolve them structurally (`ctx.get('storageDomain')`), so a
+  // missing facility simply means the global tools answer `storage_unavailable`;
+  // an open failure is logged and leaves the same behaviour rather than failing
+  // the plugin.
   //
   // The wait is the point. A composition loads its rows in declaration order but
   // provides services asynchronously, so a plugin that runs after the storage
@@ -275,6 +326,16 @@ export function apply(ctx: Context, config?: Config): void {
         log.warn(`sigil: global storage is unavailable: ${describeError(error)}`)
       })
   })
+}
+
+/**
+ * Build the notice path: one message door, one alias lookup, and the two
+ * handlers a node can push to.
+ * @param host - the plugin's shared state.
+ * @returns the router `hub.onNotify` calls for every frame.
+ */
+function createNotices(host: Host): (link: SigilLink, notice: NodeNotice) => void {
+  const { ctx, hub, log, modeAgents } = host
 
   /**
    * The one way a plugin-originated message reaches an agent's conversation.
@@ -373,7 +434,7 @@ export function apply(ctx: Context, config?: Config): void {
    * two of them into a later one. A kind this build does not render reaches
    * nobody.
    */
-  const deliverNotice = (link: SigilLink, notice: NodeNotice): void => {
+  return (link: SigilLink, notice: NodeNotice): void => {
     switch (notice.kind) {
       case NOTIFY_MCP_IDLE_STOPPED:
         deliverIdleStop(link, notice)
@@ -385,24 +446,24 @@ export function apply(ctx: Context, config?: Config): void {
         return
     }
   }
+}
 
-  /**
-   * Advice for what a successful call did.
-   *
-   * One instance per plugin process: the delivered claims are process-wide facts,
-   * exactly like the links they describe. It is created before the `/sigil`
-   * handler so that handler can forget a replaced node's claims without depending
-   * on declaration order.
-   *
-   * Its inputs are the narrowest the advice needs: the connection one node
-   * identity is served by, looked up at collection time, and notifications when an
-   * Agent is disposed or its earlier messages are compacted. Disposal is
-   * dispatched by this module's own `agent/disposed` listener, after the installer
-   * has dropped that Agent's tools, so the ordering the disposal already had is
-   * unchanged.
-   */
-  const agentDisposed = new Set<(agentId: string) => void>()
-  const agentCompacted = new Set<(agentId: string) => void>()
+interface ArcanistParts {
+  readonly arcanist: Arcanist
+  readonly lspAdvice: LspAdvice
+  readonly contextPush: ContextPush
+}
+
+/**
+ * Build the per-call runtime plus the two process-wide facts its tools need:
+ * the advice seam and the `open` context push.
+ * @param host - the plugin's shared state.
+ * @returns the runtime and the two objects whose lifetimes its listeners own.
+ */
+function installArcanist(host: Host): ArcanistParts {
+  const { ctx, hub, log, results, disposeHooks, compactHooks } = host
+  const { formatOnWrite, configHints } = host
+
   /**
    * Delivery state of the `open` context push.
    *
@@ -412,10 +473,10 @@ export function apply(ctx: Context, config?: Config): void {
    * records each event invalidates.
    */
   const contextPush = new ContextPush()
-  agentDisposed.add((agentId) => {
+  disposeHooks.add((agentId) => {
     contextPush.forgetAgent(agentId)
   })
-  agentCompacted.add((agentId) => {
+  compactHooks.add((agentId) => {
     contextPush.compacted(agentId)
   })
   const lspAdvice = createLspAdvice({
@@ -423,10 +484,10 @@ export function apply(ctx: Context, config?: Config): void {
     log,
     link: (nodeId) => hub.linkFor(nodeId),
     onAgentDisposed: (listener) => {
-      agentDisposed.add(listener)
+      disposeHooks.add(listener)
     },
     onAgentCompacted: (listener) => {
-      agentCompacted.add(listener)
+      compactHooks.add(listener)
     },
   })
 
@@ -469,6 +530,12 @@ export function apply(ctx: Context, config?: Config): void {
       push,
     }),
   )
+  return { arcanist, lspAdvice, contextPush }
+}
+
+/** Publish the host plane's one service to the preset-scoped mode plane. */
+function installHostSurface(host: Host, arcanist: Arcanist): void {
+  const { ctx, toolErrors, modeAgents, agentCreated, agentDisposed } = host
   const hostSurface: GrimoireHost = {
     contextFor: arcanist.contextFor,
     errorBoundary: toolErrors,
@@ -477,17 +544,26 @@ export function apply(ctx: Context, config?: Config): void {
     isModeAgent: (agentId) => modeAgents.has(agentId),
     listAgents: () => ctx.agents.list(),
     onAgentCreated: (listener) => {
-      agentCreatedListeners.add(listener)
-      return () => agentCreatedListeners.delete(listener)
+      agentCreated.add(listener)
+      return () => agentCreated.delete(listener)
     },
     onAgentDisposed: (listener) => {
-      agentDisposedListeners.add(listener)
-      return () => agentDisposedListeners.delete(listener)
+      agentDisposed.add(listener)
+      return () => agentDisposed.delete(listener)
     },
   }
   setGrimoireHost(hostSurface)
   ctx.provide(GRIMOIRE_HOST, hostSurface)
+}
 
+/**
+ * Declare the grimoire preset to the composition, and retract it when the
+ * registry goes away.
+ * @param host - the plugin's shared state.
+ * @param presetConfig - the declaration this deployment asked for.
+ */
+function installPreset(host: Host, presetConfig: PresetConfig): void {
+  const { ctx, log } = host
   // The preset is a declaration, not a runtime: it is registered when this
   // composition has a registry and retracted when that service goes away. The
   // wait is the point. A composition without a registry — the single-mode
@@ -497,51 +573,58 @@ export function apply(ctx: Context, config?: Config): void {
   // yet" and would leave grimoire unselectable for the life of the process.
   // `ctx.inject` is the one mechanism that tells those apart; like the storage
   // domains above, a service that never appears simply never starts the fiber.
-  const presetConfig = config?.preset ?? DEFAULT_PRESET_CONFIG
-  if (presetConfig.enabled) {
-    ctx.inject(['agentPresets'], (scope) => {
-      /** Resolves to the retraction, or to nothing when this composition declares the id. */
-      const registration = (async (): Promise<(() => Promise<void>) | undefined> => {
-        // The registry is first-wins, and the composition's own row may have
-        // landed before this fiber: a second `register` would then be the
-        // duplicate. Row order is not ours to control, so the cheap half of the
-        // race is settled by asking first; the catch below covers the other half,
-        // and a composition that declares this id must still turn the bundled
-        // declaration off, because the row that arrives second always loses.
-        const declared = await scope.agentPresets.list()
-        if (declared.some((preset) => preset.id === presetConfig.id)) {
-          log.info(
-            `sigil: this composition declares the ${presetConfig.id} preset; the bundled declaration stays off.`,
-          )
-          return undefined
-        }
-        return scope.agentPresets.register(grimoirePreset(presetConfig))
-      })()
-      void registration.catch((error: unknown) => {
-        log.warn(
-          `sigil: the bundled ${presetConfig.id} preset was not registered: ${describeError(error)}. ` +
-            'A composition that declares this id must also set preset.enabled: false.',
+  if (!presetConfig.enabled) return
+  ctx.inject(['agentPresets'], (scope) => {
+    /** Resolves to the retraction, or to nothing when this composition declares the id. */
+    const registration = (async (): Promise<(() => Promise<void>) | undefined> => {
+      // The registry is first-wins, and the composition's own row may have
+      // landed before this fiber: a second `register` would then be the
+      // duplicate. Row order is not ours to control, so the cheap half of the
+      // race is settled by asking first; the catch below covers the other half,
+      // and a composition that declares this id must still turn the bundled
+      // declaration off, because the row that arrives second always loses.
+      const declared = await scope.agentPresets.list()
+      if (declared.some((preset) => preset.id === presetConfig.id)) {
+        log.info(
+          `sigil: this composition declares the ${presetConfig.id} preset; the bundled declaration stays off.`,
         )
-      })
-      // The retraction is returned, so unloading waits for it: a reload must not
-      // race the next instance's registration into a duplicate, and it must not
-      // leave the roster empty when the old one retracts after the new one gave up.
-      scope.effect(
-        () => () =>
-          registration.then(
-            (unregister) =>
-              unregister?.().catch((error: unknown) => {
-                log.warn(
-                  `sigil: the bundled ${presetConfig.id} preset was not retracted: ${describeError(error)}`,
-                )
-              }),
-            // A declaration that failed to register has nothing to retract.
-            () => undefined,
-          ),
+        return undefined
+      }
+      return scope.agentPresets.register(grimoirePreset(presetConfig))
+    })()
+    void registration.catch((error: unknown) => {
+      log.warn(
+        `sigil: the bundled ${presetConfig.id} preset was not registered: ${describeError(error)}. ` +
+          'A composition that declares this id must also set preset.enabled: false.',
       )
     })
-  }
+    // The retraction is returned, so unloading waits for it: a reload must not
+    // race the next instance's registration into a duplicate, and it must not
+    // leave the roster empty when the old one retracts after the new one gave up.
+    scope.effect(
+      () => () =>
+        registration.then(
+          (unregister) =>
+            unregister?.().catch((error: unknown) => {
+              log.warn(
+                `sigil: the bundled ${presetConfig.id} preset was not retracted: ${describeError(error)}`,
+              )
+            }),
+          // A declaration that failed to register has nothing to retract.
+          () => undefined,
+        ),
+    )
+  })
+}
 
+/**
+ * Forget every fact that belonged to a node identity the link replaced.
+ * @param host - the plugin's shared state.
+ * @param parts - the runtime and the two objects it created.
+ */
+function installNodeReplacement(host: Host, parts: ArcanistParts): void {
+  const { ctx, hub, log, modeAgents } = host
+  const { arcanist, lspAdvice, contextPush } = parts
   hub.onIdentityReplaced((replacement) => {
     arcanist.forgetNodeId(replacement.previousNodeId)
     // The previous identity is gone: an advice probe still running for it must
@@ -568,13 +651,10 @@ export function apply(ctx: Context, config?: Config): void {
       }
     }
   })
+}
 
-  // A notice answers no request: it is delivered to the agents that could have
-  // used what it describes, and settles nothing.
-  hub.onNotify((link, notice) => {
-    deliverNotice(link, notice)
-  })
-
+/** Serve `/sigil` on dsh's web server for the life of this fiber. */
+function installSigilRoute({ ctx, hub }: Host): void {
   ctx.effect(() => {
     const route: WebUpgradeRoute = {
       path: SIGIL_WS_PATH,
@@ -586,7 +666,11 @@ export function apply(ctx: Context, config?: Config): void {
       await hub.close()
     }
   })
+}
 
+/** Install and remove one Agent's facts as its scope comes and goes. */
+function installAgentPlane(host: Host, arcanist: Arcanist): void {
+  const { ctx, results, agentCreated, agentDisposed, disposeHooks, compactHooks } = host
   /**
    * Install one Agent, inheriting the anchor of whoever created it.
    *
@@ -613,17 +697,17 @@ export function apply(ctx: Context, config?: Config): void {
       // this plugin depend on the package that happens to implement it.
       const type: string = event.type
       if (type !== 'compaction/end') return
-      for (const listener of agentCompacted) listener(String(agent.id))
+      for (const listener of compactHooks) listener(String(agent.id))
     })
   }
 
   ctx.on('agent/created', ({ agent }) => {
     attachAgent(agent)
-    for (const listener of agentCreatedListeners) listener(agent)
+    for (const listener of agentCreated) listener(agent)
   })
 
   ctx.on('agent/disposed', ({ agent }) => {
-    for (const listener of agentDisposedListeners) listener(agent)
+    for (const listener of agentDisposed) listener(agent)
     // The anchor belongs to the Agent: a later Agent created under the same id
     // must not inherit a node and workspace it never chose.
     arcanist.anchors.delete(String(agent.id))
@@ -632,7 +716,7 @@ export function apply(ctx: Context, config?: Config): void {
     results.disposeAgent(String(agent.id))
     // A probe that outlived the agent must not deliver into a later agent that
     // reuses the same id.
-    for (const listener of agentDisposed) listener(String(agent.id))
+    for (const listener of disposeHooks) listener(String(agent.id))
   })
 
   ctx.effect(() => {
