@@ -6,7 +6,7 @@ describe('lsp tool', () => {
   it('lists without a scope', async () => {
     const list = vi.fn(async () => ({
       value: {},
-      content: [{ type: 'text' as const, text: 'ok' }],
+      text: 'ok',
     }))
     const ctx = makeContext({ lsp: { list, query: vi.fn() } })
 
@@ -25,7 +25,7 @@ describe('lsp tool', () => {
   it('passes a navigation request with fields', async () => {
     const query = vi.fn(async () => ({
       value: {},
-      content: [{ type: 'text' as const, text: 'ok' }],
+      text: 'ok',
     }))
     const ctx = makeContext({
       anchor: { node: 'dev', workspace: 'proj' },

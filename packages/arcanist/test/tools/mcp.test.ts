@@ -6,7 +6,7 @@ describe('mcp tool', () => {
   it('lists without a scope when neither side names one', async () => {
     const list = vi.fn(async () => ({
       value: {},
-      content: [{ type: 'text' as const, text: 'ok' }],
+      text: 'ok',
     }))
     const ctx = makeContext({ mcp: { list, call: vi.fn(), resource: vi.fn(), control: vi.fn() } })
 
@@ -18,7 +18,7 @@ describe('mcp tool', () => {
   it('calls with explicit fields and the resolved root', async () => {
     const call = vi.fn(async () => ({
       value: {},
-      content: [{ type: 'text' as const, text: 'ok' }],
+      text: 'ok',
     }))
     const ctx = makeContext({
       anchor: { node: 'dev', workspace: 'proj' },

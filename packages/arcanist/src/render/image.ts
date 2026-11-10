@@ -87,9 +87,9 @@ export function imageValue(stored: StoredImage): Json {
 }
 
 /**
- * One image read as a tool outcome: envelope text plus the attachment.
+ * One image read as a produced result: envelope body plus the attachment.
  * @param stored - the path and the store's reference.
- * @returns the outcome a host renders as text and an image block.
+ * @returns the result a host renders as text and an image block after projection.
  */
 export function imageProduced(stored: StoredImage): Produced {
   return {

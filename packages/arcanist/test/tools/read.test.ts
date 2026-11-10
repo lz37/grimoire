@@ -7,7 +7,7 @@ describe('read tool', () => {
   it('resolves the anchor and passes the default window', async () => {
     const read = vi.fn(async () => ({
       value: {},
-      content: [{ type: 'text' as const, text: 'ok' }],
+      text: 'ok',
     }))
     const ctx = makeContext({
       anchor: { node: 'dev', workspace: 'proj' },
@@ -33,7 +33,7 @@ describe('read tool', () => {
   it('resolves a workspace-only anchor to the unique node', async () => {
     const read = vi.fn(async () => ({
       value: {},
-      content: [{ type: 'text' as const, text: 'ok' }],
+      text: 'ok',
     }))
     const ctx = makeContext({
       anchor: { workspace: 'proj' },

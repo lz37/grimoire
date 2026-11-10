@@ -5,7 +5,7 @@ import type { Produced } from '#arcanist/tools/produced'
 /**
  * The one place a `Produced` becomes a `ToolOutcome`.
  *
- * Producers hand back a body and its non-text blocks; this function orders them
+ * Producers hand back a body and its following parts; this function orders them
  * into content, keeps the value untouched, and starts the suggestion list empty.
  * A slice that later measures, folds, or replaces the body edits this function,
  * and every tool inherits the change without being rewritten.

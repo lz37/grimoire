@@ -15,7 +15,7 @@ export type ContentPart =
   | { readonly type: 'text'; readonly text: string }
   | { readonly type: 'attachment'; readonly attachment: ImageAttachment }
 
-/** What a tool returns: a system value plus its model-visible projection. */
+/** What the projector hands to the host: a system value plus its model-visible projection. */
 export interface ToolOutcome {
   readonly value: Json
   readonly content: readonly ContentPart[]
