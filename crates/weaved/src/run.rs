@@ -592,7 +592,7 @@ mod tests {
     use crate::exec::{StreamTask, Terminal};
     use crate::identity::Identity;
     use crate::shell::Shells;
-    use crate::test_support::temp_dir;
+    use crate::test_support::{response, temp_dir};
 
     /// The public half is derived from the fixed test secret, so no test depends
     /// on a hard-coded key vector.
@@ -1102,13 +1102,6 @@ mod tests {
         for _ in 0..32 {
             let unit = random_unit();
             assert!((0.0..1.0).contains(&unit), "{unit} is not in [0, 1)");
-        }
-    }
-
-    fn response(frame: WeavedToSigil) -> Response {
-        match frame {
-            WeavedToSigil::Response(response) => response,
-            other => panic!("expected a response, got {other:?}"),
         }
     }
 

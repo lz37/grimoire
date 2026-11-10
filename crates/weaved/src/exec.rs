@@ -1102,31 +1102,13 @@ mod tests {
     };
     use tokio::time::timeout;
 
-    use crate::test_support::temp_dir;
-
-    fn request(id: &str, method: &str, params: Value, deadline_ms: u64) -> Request {
-        Request {
-            id: id.to_string(),
-            method: method.to_string(),
-            params,
-            agent: None,
-            session: None,
-            deadline_ms,
-        }
-    }
+    use crate::test_support::{request, response, temp_dir};
 
     fn sample_file() -> PathBuf {
         let dir = temp_dir("exec-read");
         let path = dir.join("a.ts");
         std::fs::write(&path, "one\ntwo\nthree\n").expect("write sample");
         path
-    }
-
-    fn response(frame: WeavedToSigil) -> Response {
-        match frame {
-            WeavedToSigil::Response(response) => response,
-            other => panic!("expected a response, got {other:?}"),
-        }
     }
 
     /// A backend that answers with a fixed outcome after a delay, so cancel and

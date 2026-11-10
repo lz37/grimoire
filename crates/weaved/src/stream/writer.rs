@@ -37,11 +37,11 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use sigil_protocol::{DEFAULT_RESULT_BYTES, Facts, IncompleteReason};
 
 use crate::stream::fold::{CONTINUATION, FOLD_WIDTH, Folder, Segment};
+use crate::stream::now_s;
 use crate::stream::read;
 use crate::stream::store::{
     Channel, EndReason, Handle, Limits, Record, StreamStore, parse_record, render_record,
@@ -966,13 +966,6 @@ fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
     value
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn now_s() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

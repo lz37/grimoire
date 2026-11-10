@@ -617,6 +617,15 @@ pub fn aggregate(lsp: &[WorkspaceService], mcp: &[WorkspaceService]) -> Workspac
     worst
 }
 
+/// The `stopped` record every configuration entry reports before anything starts
+/// it: an entry is listed as soon as it is read, never as running.
+pub(crate) fn stopped_service(name: &str) -> WorkspaceService {
+    WorkspaceService {
+        server: name.to_string(),
+        status: WorkspaceStatus::Stopped,
+    }
+}
+
 /// `ws_unknown`, naming the workspaces that do exist so a caller can recover
 /// without a second round trip.
 fn unknown(name: &str, workspaces: &BTreeMap<String, Workspace>) -> ProtocolError {

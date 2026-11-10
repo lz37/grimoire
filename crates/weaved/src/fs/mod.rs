@@ -200,7 +200,7 @@ fn result(canonical: PathBuf, outcome: read::Outcome, resolved_as: ReadResolutio
 
 /// A `bad_frame` failure for one broken parameter. The method names itself, so
 /// every operation reports a malformed request the same way.
-fn invalid_param(method: &str, field: &str, detail: &str) -> ProtocolError {
+pub(crate) fn invalid_param(method: &str, field: &str, detail: &str) -> ProtocolError {
     ProtocolError::new(
         ErrorCode::BadFrame,
         format!("invalid {method} parameter `{field}`: {detail}"),

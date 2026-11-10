@@ -43,15 +43,15 @@ use serde::Serialize;
 use serde_json::json;
 use sigil_protocol::{
     DETAIL_NOT_A_REGULAR_FILE, EntryKind, ErrorCode, MAX_SEARCH_RESULTS, ProtocolError,
-    REASON_INVALID_PARAMS, REASON_TASK_FAILED, SearchGlobParams, SearchGlobResult,
-    SearchGrepParams, SearchGrepResult, SearchLineMatch, SearchPathMatch,
+    REASON_TASK_FAILED, SearchGlobParams, SearchGlobResult, SearchGrepParams, SearchGrepResult,
+    SearchLineMatch, SearchPathMatch,
 };
 
 use crate::exec::{
     StopSignal, StreamTask, Terminal, associated, cancelled, deadline_error, decode, encode,
     routed_path,
 };
-use crate::fs::path;
+use crate::fs::{invalid_param, path};
 use crate::workspace::Registry;
 
 /// Longest single line `search.grep` keeps in memory.
@@ -620,15 +620,6 @@ fn text_of(bytes: &[u8]) -> Result<&str, ()> {
 }
 
 // ---- errors --------------------------------------------------------------
-
-/// A `bad_frame` failure for one broken parameter.
-fn invalid_param(method: &str, field: &str, detail: &str) -> ProtocolError {
-    ProtocolError::new(
-        ErrorCode::BadFrame,
-        format!("invalid {method} parameter `{field}`: {detail}"),
-    )
-    .with_data(json!({ "reason": REASON_INVALID_PARAMS, "field": field }))
-}
 
 #[cfg(test)]
 mod tests {

@@ -579,6 +579,8 @@ mod tests {
     use rmcp::model::{ErrorCode as RpcCode, ErrorData};
     use rmcp::transport::DynamicTransportError;
 
+    use crate::test_support::alive;
+
     fn unsent(detail: &'static str) -> ServiceError {
         ServiceError::TransportSend(DynamicTransportError::from_parts(
             "test-transport",
@@ -638,14 +640,6 @@ mod tests {
         let child = command.spawn().expect("start a stand-in child");
         let pid = child.id().expect("a child has a pid");
         (pid, Arc::new(std::sync::Mutex::new(Some(child))))
-    }
-
-    /// Whether a pid of this user's still exists. Signal 0 checks without touching
-    /// the process, which is the only portable question here.
-    #[cfg(unix)]
-    fn alive(pid: i32) -> bool {
-        // SAFETY: kill(2) with signal 0 delivers nothing and touches no memory.
-        unsafe { libc::kill(pid, 0) == 0 }
     }
 
     /// The pid a stand-in wrote, once the file exists.

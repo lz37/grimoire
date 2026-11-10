@@ -18,8 +18,7 @@ use std::path::Path;
 
 use serde_json::json;
 use sigil_protocol::{
-    ErrorCode, NODE_NAME_REGEX, ProtocolError, WorkspaceService, WorkspaceStatus,
-    validate_node_name,
+    ErrorCode, NODE_NAME_REGEX, ProtocolError, WorkspaceService, validate_node_name,
 };
 
 use crate::workspace::{ConfigFile, invalid, servers};
@@ -51,10 +50,7 @@ impl McpServer {
     /// The wire shape of this configured server: configured, and therefore
     /// `stopped`. A live status is layered on by whoever owns that lifecycle.
     pub fn service(&self) -> WorkspaceService {
-        WorkspaceService {
-            server: self.name.clone(),
-            status: WorkspaceStatus::Stopped,
-        }
+        crate::workspace::stopped_service(&self.name)
     }
 
     /// The same entry with every `${NAME}` in an `env` value resolved by `lookup`.
@@ -257,6 +253,8 @@ fn missing(server: &str, variable: &str) -> ProtocolError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use sigil_protocol::WorkspaceStatus;
 
     use crate::test_support::temp_dir;
 

@@ -1252,7 +1252,7 @@ mod tests {
 
     use crate::job::KILL_GRACE;
     use crate::stream::store::Limits;
-    use crate::test_support::temp_dir;
+    use crate::test_support::{alive, temp_dir};
 
     /// A result directory of this test's own: every stream is created inside it.
     fn streams() -> Arc<StreamStore> {
@@ -1698,14 +1698,6 @@ mod tests {
             true,
         )
         .await
-    }
-
-    /// Whether a pid of this user's still exists. Signal 0 checks without touching
-    /// the process, which is the only portable question here.
-    #[cfg(unix)]
-    fn alive(pid: i32) -> bool {
-        // SAFETY: kill(2) with signal 0 delivers nothing and touches no memory.
-        unsafe { libc::kill(pid, 0) == 0 }
     }
 
     /// The leader and grandchild pids a test command wrote, once the file exists.

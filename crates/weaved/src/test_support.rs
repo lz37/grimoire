@@ -3,6 +3,8 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use sigil_protocol::{Request, Response, WeavedToSigil};
+
 /// A unique, empty directory under the system temp dir. Left behind on purpose:
 /// tests run in parallel and never reuse a directory.
 pub fn temp_dir(label: &str) -> PathBuf {
@@ -15,4 +17,35 @@ pub fn temp_dir(label: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&path);
     std::fs::create_dir_all(&path).expect("create temp dir");
     path
+}
+
+/// A request as a test writes it: no agent, no session.
+///
+/// A test that needs an agent adds it to the value it built; carrying the label
+/// in the shared helper would make every other test claim one.
+pub fn request(id: &str, method: &str, params: serde_json::Value, deadline_ms: u64) -> Request {
+    Request {
+        id: id.to_string(),
+        method: method.to_string(),
+        params,
+        agent: None,
+        session: None,
+        deadline_ms,
+    }
+}
+
+/// The response one frame carries, or a panic naming the frame that arrived.
+pub fn response(frame: WeavedToSigil) -> Response {
+    match frame {
+        WeavedToSigil::Response(response) => response,
+        other => panic!("expected a response, got {other:?}"),
+    }
+}
+
+/// Whether a pid of this user's still exists. Signal 0 checks without touching
+/// the process, which is the only portable question here.
+#[cfg(unix)]
+pub fn alive(pid: i32) -> bool {
+    // SAFETY: kill(2) with signal 0 delivers nothing and touches no memory.
+    unsafe { libc::kill(pid, 0) == 0 }
 }

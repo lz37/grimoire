@@ -42,11 +42,11 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use crate::stream::janitor;
+use crate::stream::{janitor, now_s};
 
 /// The only format version this node writes.
 pub const FORMAT_VERSION: u32 = 1;
@@ -590,13 +590,6 @@ fn is_id(id: &str) -> bool {
                 .all(|byte| byte.is_ascii_digit() || byte.is_ascii_lowercase())
     };
     base36(epoch) && base36(counter)
-}
-
-fn now_s() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 /// Write one record as one line.

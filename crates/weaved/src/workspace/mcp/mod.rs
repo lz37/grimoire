@@ -590,18 +590,8 @@ mod tests {
     use tokio::sync::mpsc;
 
     use crate::exec::StopSignal;
+    use crate::test_support::request;
     use crate::workspace::mcp::test_server::{Fixture, Harness, eventually, project};
-
-    fn request(id: &str, method: &str, params: Value, deadline_ms: u64) -> Request {
-        Request {
-            id: id.to_string(),
-            method: method.to_string(),
-            params,
-            agent: None,
-            session: None,
-            deadline_ms,
-        }
-    }
 
     /// One streaming request, plus the latch that withdraws it.
     fn task(request: Request) -> (StreamTask, StopSignal) {

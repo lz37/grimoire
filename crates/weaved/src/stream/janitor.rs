@@ -21,6 +21,7 @@
 use std::io::{self, Write};
 use std::time::SystemTime;
 
+use crate::stream::now_s;
 use crate::stream::store::{EndReason, FileInfo, Record, StreamStore, render_record};
 
 /// What one sweep did.
@@ -138,13 +139,6 @@ fn age(now: SystemTime, file: &FileInfo) -> std::time::Duration {
         return now.duration_since(created).unwrap_or_default();
     }
     now.duration_since(file.modified).unwrap_or_default()
-}
-
-fn now_s() -> i64 {
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

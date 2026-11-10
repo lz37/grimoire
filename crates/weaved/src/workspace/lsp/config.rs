@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path};
 
 use serde_json::{Map, Value};
-use sigil_protocol::{ProtocolError, WorkspaceService, WorkspaceStatus};
+use sigil_protocol::{ProtocolError, WorkspaceService};
 
 use crate::workspace::{ConfigFile, invalid, servers};
 
@@ -193,10 +193,7 @@ impl LspServer {
 
     /// This server as the workspace reports it: stopped until something starts it.
     pub fn service(&self) -> WorkspaceService {
-        WorkspaceService {
-            server: self.name.clone(),
-            status: WorkspaceStatus::Stopped,
-        }
+        crate::workspace::stopped_service(&self.name)
     }
 }
 
