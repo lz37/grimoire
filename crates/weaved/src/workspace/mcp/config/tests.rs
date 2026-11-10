@@ -1,0 +1,251 @@
+use super::*;
+
+use sigil_protocol::WorkspaceStatus;
+
+use crate::test_support::temp_dir;
+
+fn project(label: &str, body: &str) -> std::path::PathBuf {
+    let dir = temp_dir(label);
+    std::fs::write(dir.join(".mcp.json"), body).expect("write mcp config");
+    dir
+}
+
+fn discovered(body: &str) -> Result<Vec<McpServer>, ProtocolError> {
+    discover(&project("mcp-config", body))
+}
+
+fn lookup(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+    move |name| {
+        pairs
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| (*value).to_string())
+    }
+}
+
+#[test]
+fn a_configuration_lists_each_server_with_its_program_arguments_and_environment() {
+    let found = discovered(
+        r#"{"mcpServers":{
+            "zeta":{"command":"zeta","args":["--one","two"],"env":{"A":"1"}},
+            "alpha":{"command":"alpha"}
+        }}"#,
+    )
+    .expect("usable configuration");
+
+    assert_eq!(
+        found
+            .iter()
+            .map(|server| server.name.as_str())
+            .collect::<Vec<_>>(),
+        ["alpha", "zeta"],
+        "the wire order is configuration order, which is name order"
+    );
+    assert_eq!(found[1].command, "zeta");
+    assert_eq!(found[1].args, ["--one", "two"]);
+    assert_eq!(found[1].env.get("A").map(String::as_str), Some("1"));
+    assert!(found[0].args.is_empty());
+    assert!(found[0].env.is_empty());
+    assert_eq!(
+        found[0].service(),
+        WorkspaceService {
+            server: "alpha".to_string(),
+            status: WorkspaceStatus::Stopped,
+        }
+    );
+}
+
+#[test]
+fn a_configuration_without_servers_names_none() {
+    assert!(discovered(r#"{}"#).expect("empty document").is_empty());
+    let dir = temp_dir("mcp-config-absent");
+    assert!(discover(&dir).expect("no configuration file").is_empty());
+}
+
+#[test]
+fn a_visible_configuration_file_names_no_servers() {
+    // `.mcp.json` is the only name read: an `mcp.json` in the same directory
+    // is not a configuration this node consults, so it declares nothing.
+    let dir = temp_dir("mcp-visible-only");
+    std::fs::write(
+        dir.join("mcp.json"),
+        r#"{"mcpServers":{"filesystem":{"command":"fake"}}}"#,
+    )
+    .expect("write visible config");
+    assert!(discover(&dir).expect("visible file is not read").is_empty());
+}
+
+#[test]
+fn the_hidden_configuration_file_is_the_only_one_read() {
+    let dir = temp_dir("mcp-dotted-wins");
+    std::fs::write(
+        dir.join(".mcp.json"),
+        r#"{"mcpServers":{"from-hidden":{"command":"hidden"}}}"#,
+    )
+    .expect("write hidden config");
+    std::fs::write(
+        dir.join("mcp.json"),
+        r#"{"mcpServers":{"from-visible":{"command":"visible"}}}"#,
+    )
+    .expect("write visible config");
+
+    let found = discover(&dir).expect("discovery");
+    assert_eq!(
+        found
+            .iter()
+            .map(|server| server.name.as_str())
+            .collect::<Vec<_>>(),
+        ["from-hidden"]
+    );
+}
+
+#[test]
+fn a_server_name_that_the_address_grammar_rejects_is_not_usable() {
+    for (label, name) in [
+        ("uppercase", "FileSystem"),
+        ("space", "file system"),
+        ("slash", "file/system"),
+        ("dot-dot", ".."),
+        ("non-ascii", "文件"),
+        ("empty", ""),
+    ] {
+        let error = discovered(&format!(
+            r#"{{"mcpServers":{{"{name}":{{"command":"x"}}}}}}"#
+        ))
+        .expect_err(label);
+        assert_eq!(
+            error.reason(),
+            Some(crate::workspace::REASON_CONFIG_INVALID),
+            "{label}"
+        );
+        assert!(
+            error.message.contains(NODE_NAME_REGEX),
+            "{label}: {} must state the grammar",
+            error.message
+        );
+    }
+}
+
+#[test]
+fn a_lowercase_name_is_addressable() {
+    let found = discovered(r#"{"mcpServers":{"codegraph-mcp.filesystem_1":{"command":"x"}}}"#)
+        .expect("a name the grammar accepts");
+    assert_eq!(found[0].name, "codegraph-mcp.filesystem_1");
+}
+
+#[test]
+fn an_entry_that_cannot_be_a_stdio_server_is_not_usable() {
+    for (label, body, expected) in [
+        ("no-command", r#"{"mcpServers":{"s":{}}}"#, "no command"),
+        (
+            "empty-command",
+            r#"{"mcpServers":{"s":{"command":"   "}}}"#,
+            "empty command",
+        ),
+        (
+            "command-type",
+            r#"{"mcpServers":{"s":{"command":5}}}"#,
+            "not a string",
+        ),
+        (
+            "entry-type",
+            r#"{"mcpServers":{"s":"command"}}"#,
+            "must be an object",
+        ),
+        (
+            "args-type",
+            r#"{"mcpServers":{"s":{"command":"s","args":"--one"}}}"#,
+            "not an array",
+        ),
+        (
+            "args-entry",
+            r#"{"mcpServers":{"s":{"command":"s","args":[1]}}}"#,
+            "non-string argument",
+        ),
+        (
+            "env-type",
+            r#"{"mcpServers":{"s":{"command":"s","env":[]}}}"#,
+            "env that is not an object",
+        ),
+        (
+            "env-value",
+            r#"{"mcpServers":{"s":{"command":"s","env":{"A":1}}}}"#,
+            "non-string env value",
+        ),
+    ] {
+        let error = discovered(body).expect_err(label);
+        assert_eq!(
+            error.reason(),
+            Some(crate::workspace::REASON_CONFIG_INVALID)
+        );
+        assert!(
+            error.message.contains(expected),
+            "{label}: {} must mention {expected:?}",
+            error.message
+        );
+    }
+}
+
+#[test]
+fn environment_placeholders_expand_from_the_node_environment() {
+    let found = discovered(
+        r#"{"mcpServers":{"s":{"command":"s","env":{
+            "PATH_LIKE":"${ROOT}/bin",
+            "LITERAL":"$ROOT",
+            "BRACES":"${}",
+            "ODD":"${1A}",
+            "UNTERMINATED":"${ROOT"
+        }}}}"#,
+    )
+    .expect("usable configuration");
+    let expanded = found[0]
+        .expanded(&lookup(&[("ROOT", "/srv")]))
+        .expect("every variable exists");
+
+    assert_eq!(expanded.env["PATH_LIKE"], "/srv/bin");
+    assert_eq!(expanded.env["LITERAL"], "$ROOT");
+    assert_eq!(
+        expanded.env["BRACES"], "${}",
+        "an empty name is not a variable"
+    );
+    assert_eq!(
+        expanded.env["ODD"], "${1A}",
+        "a name must start with a letter"
+    );
+    assert_eq!(
+        expanded.env["UNTERMINATED"], "${ROOT",
+        "an unterminated placeholder is copied as written"
+    );
+    assert_eq!(
+        found[0].env["PATH_LIKE"], "${ROOT}/bin",
+        "the configured entry keeps its placeholders"
+    );
+}
+
+#[test]
+fn command_and_arguments_are_never_expanded() {
+    let found =
+        discovered(r#"{"mcpServers":{"s":{"command":"${ROOT}/bin/s","args":["${ROOT}"]}}}"#)
+            .expect("usable configuration");
+    let expanded = found[0]
+        .expanded(&lookup(&[("ROOT", "/srv")]))
+        .expect("nothing to expand");
+
+    assert_eq!(expanded.command, "${ROOT}/bin/s");
+    assert_eq!(expanded.args, ["${ROOT}"]);
+}
+
+#[test]
+fn a_missing_variable_names_the_server_and_the_variable() {
+    let found = discovered(r#"{"mcpServers":{"s":{"command":"s","env":{"A":"${GONE}"}}}}"#)
+        .expect("usable configuration");
+    let error = found[0]
+        .expanded(&lookup(&[]))
+        .expect_err("the variable is missing");
+
+    assert_eq!(error.code.as_str(), "upstream_error");
+    assert_eq!(error.reason(), Some(REASON_MCP_ENV_MISSING));
+    let data = error.data.expect("structured data");
+    assert_eq!(data["server"], "s");
+    assert_eq!(data["variable"], "GONE");
+}
