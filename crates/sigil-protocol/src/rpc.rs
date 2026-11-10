@@ -60,6 +60,12 @@
 //! entries and call results are the upstream MCP objects as sent, not a second
 //! schema declared here.
 //!
+//! `mcp.call` and `mcp.resource` are bounded like `shell.run`: `max_bytes` is the
+//! inline budget of one answer, an answer that fits answers with the upstream
+//! object unchanged in [`McpResult::value`], and a larger one is stored on the
+//! node, with `id`, the facts and an [`McpSummary`] in place of the object. Only
+//! text blocks enter the stored body; a binary block is named in `facts.parts`.
+//!
 //! The navigation slice adds `lsp.definition`, `lsp.references` and `lsp.hover`.
 //! Every one of them asks only the language servers that already track the
 //! document — nothing is started for a query — and answers once per server, so a
@@ -1832,6 +1838,12 @@ pub struct McpCallParams {
     #[serde(default)]
     #[ts(type = "Record<string, unknown>", optional = nullable)]
     pub arguments: serde_json::Map<String, serde_json::Value>,
+    /// Inline budget of the whole answer (`X`). Absent means
+    /// [`DEFAULT_RESULT_BYTES`]. An answer that crosses it is stored on the node,
+    /// under the `id` the result carries, and `value` becomes its summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub max_bytes: Option<u64>,
 }
 
 /// Parameters of `mcp.resources`: one workspace, which of its servers, and where
@@ -1899,6 +1911,12 @@ pub struct McpResourceParams {
     pub server: String,
     /// The resource URI exactly as the server listed it, or as a template expands it.
     pub uri: String,
+    /// Inline budget of the whole answer (`X`). Absent means
+    /// [`DEFAULT_RESULT_BYTES`]. An answer that crosses it is stored on the node,
+    /// under the `id` the result carries, and `value` becomes its summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub max_bytes: Option<u64>,
 }
 
 /// One part of a resource's contents.
@@ -1922,10 +1940,51 @@ pub struct McpResourceContents {
 }
 
 /// `mcp.resource` result: one server's contents for one URI.
+///
+/// This is the `value` shape of a [`McpResult`]: the node builds it, and a fitting
+/// answer returns it unchanged.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct McpResourceResult {
     pub server: String,
     pub contents: Vec<McpResourceContents>,
+}
+
+/// What one `mcp.call` or `mcp.resource` answers.
+///
+/// `value` is the upstream's own answer, unchanged, when it fit the caller's inline
+/// budget: the recorded `CallToolResult` for a call, and a [`McpResourceResult`] for
+/// a resource. An answer that crossed that budget is stored on the node instead:
+/// `id` addresses it, `facts.parts` says which blocks it holds, and `value` becomes
+/// the [`McpSummary`] because the upstream object itself is no longer inline.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct McpResult {
+    /// The upstream's own answer, or its [`McpSummary`] once it was stored.
+    #[ts(type = "unknown")]
+    pub value: serde_json::Value,
+    /// The stored result, present only when the answer crossed `max_bytes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub id: Option<String>,
+    /// What the answer held, including one entry per content block.
+    pub facts: Facts,
+}
+
+/// What a stored MCP answer puts in `value` in place of the upstream result.
+///
+/// The upstream object is not inlined any more, so this is the honest half: the
+/// text tail the node kept, how much the upstream sent, whether the whole of it is
+/// readable through `result`, and every content block in response order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct McpSummary {
+    /// The text tail the node kept inline; the rest is readable through `result`.
+    pub result: String,
+    /// Payload bytes the upstream's answer carried, across every block. A binary
+    /// block counts its decoded bytes, not its base64 spelling.
+    pub bytes: u64,
+    /// The stored result holds every byte of text the answer carried.
+    pub complete: bool,
+    /// Every content block, in response order.
+    pub parts: Vec<FactPart>,
 }
 
 #[cfg(test)]
@@ -2220,6 +2279,7 @@ mod tests {
                 workspace: "proj".to_string(),
                 server: "docs".to_string(),
                 uri: "file:///a".to_string(),
+                max_bytes: None,
             }),
             json!({ "workspace": "proj", "server": "docs", "uri": "file:///a" })
         );
@@ -3961,6 +4021,7 @@ mod tests {
             server: "git".to_string(),
             tool: "status".to_string(),
             arguments,
+            max_bytes: Some(4096),
         };
         assert_eq!(
             to_json(supplied.clone()),
@@ -3969,6 +4030,7 @@ mod tests {
                 "server": "git",
                 "tool": "status",
                 "arguments": { "path": "src", "short": true },
+                "max_bytes": 4096,
             })
         );
         let text = serde_json::to_string(&supplied).expect("serialises");
@@ -3976,5 +4038,104 @@ mod tests {
             serde_json::from_str::<McpCallParams>(&text).expect("parses"),
             supplied
         );
+    }
+
+    #[test]
+    fn mcp_answers_keep_the_upstream_value_or_its_summary() {
+        // An answer that fit: the upstream object is the value, unchanged.
+        let fitting = McpResult {
+            value: json!({ "content": [{ "type": "text", "text": "ok" }] }),
+            id: None,
+            facts: Facts::default(),
+        };
+        assert_eq!(
+            to_json(fitting),
+            json!({
+                "value": { "content": [{ "type": "text", "text": "ok" }] },
+                "facts": Facts::default(),
+            })
+        );
+
+        // A stored answer: the id addresses it, and the value is the summary.
+        let stored = McpResult {
+            value: to_json(McpSummary {
+                result: "ok\n".to_string(),
+                bytes: 2,
+                complete: true,
+                parts: vec![FactPart {
+                    index: 0,
+                    kind: FactPartKind::Text,
+                    mime: None,
+                    bytes: 2,
+                    stored: true,
+                }],
+            }),
+            id: Some("3-1k".to_string()),
+            facts: Facts {
+                bytes_seen: 3,
+                bytes_kept: 3,
+                total_lines: 1,
+                source_complete: true,
+                ..Facts::default()
+            },
+        };
+        assert_eq!(
+            to_json(stored),
+            json!({
+                "value": {
+                    "result": "ok\n",
+                    "bytes": 2,
+                    "complete": true,
+                    "parts": [{
+                        "index": 0,
+                        "kind": "text",
+                        "bytes": 2,
+                        "stored": true,
+                    }],
+                },
+                "id": "3-1k",
+                "facts": {
+                    "bytes_seen": 3,
+                    "bytes_kept": 3,
+                    "total_lines": 1,
+                    "head_dropped": false,
+                    "partial_first_line": false,
+                    "source_complete": true,
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn mcp_budgets_default_to_absent_and_cross_as_one_number() {
+        let omitted: McpCallParams =
+            serde_json::from_str(r#"{"workspace":"proj","server":"git","tool":"status"}"#)
+                .expect("max_bytes is optional");
+        assert_eq!(omitted.max_bytes, None);
+        assert!(
+            !serde_json::to_string(&omitted)
+                .expect("serialises")
+                .contains("max_bytes")
+        );
+
+        assert_eq!(
+            to_json(McpResourceParams {
+                workspace: "proj".to_string(),
+                server: "docs".to_string(),
+                uri: "file:///srv/a.md".to_string(),
+                max_bytes: Some(1024),
+            }),
+            json!({
+                "workspace": "proj",
+                "server": "docs",
+                "uri": "file:///srv/a.md",
+                "max_bytes": 1024,
+            })
+        );
+        let omitted: McpResourceParams = serde_json::from_str(
+            r#"{"workspace":"proj","server":"docs","uri":"file:///srv/a.md"}"#,
+        )
+        .expect("max_bytes is optional");
+        assert_eq!(omitted.max_bytes, None);
     }
 }

@@ -49,14 +49,14 @@ use crate::rpc::{
     METHOD_SEARCH_GREP, METHOD_SHELL_RUN, METHOD_SHELL_START, METHOD_WORKSPACE_CLOSE,
     METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS,
     McpCallParams, McpLifecycleResult, McpListResult, McpResourceContents, McpResourceParams,
-    McpResourceResult, McpResourcesParams, McpResourcesResult, McpServerResources, McpServerState,
-    McpServerTools, McpServersParams, McpToolParams, NodeDescribeParams, NodeDescribeResult,
-    Precondition, REASON_CURSOR_AHEAD, REASON_FILE_CHANGED, REASON_JOB_CAPACITY,
-    REASON_JOB_UNKNOWN, RESULT_PAGE_BYTES, ReadResolution, ResultInfo, ResultListResult,
-    ResultReadParams, ResultReadResult, ResultReleaseParams, ResultReleaseResult, SearchGlobParams,
-    SearchGlobResult, SearchGrepParams, SearchGrepResult, SearchLineMatch, SearchPathMatch,
-    ShellKind, ShellRunParams, ShellRunResult, ShellStartParams, ShellStartResult, ShellTail,
-    WorkspaceEnvironment, WorkspaceInfo, WorkspaceListResult, WorkspaceNameParams,
+    McpResourceResult, McpResourcesParams, McpResourcesResult, McpResult, McpServerResources,
+    McpServerState, McpServerTools, McpServersParams, McpSummary, McpToolParams,
+    NodeDescribeParams, NodeDescribeResult, Precondition, REASON_CURSOR_AHEAD, REASON_FILE_CHANGED,
+    REASON_JOB_CAPACITY, REASON_JOB_UNKNOWN, RESULT_PAGE_BYTES, ReadResolution, ResultInfo,
+    ResultListResult, ResultReadParams, ResultReadResult, ResultReleaseParams, ResultReleaseResult,
+    SearchGlobParams, SearchGlobResult, SearchGrepParams, SearchGrepResult, SearchLineMatch,
+    SearchPathMatch, ShellKind, ShellRunParams, ShellRunResult, ShellStartParams, ShellStartResult,
+    ShellTail, WorkspaceEnvironment, WorkspaceInfo, WorkspaceListResult, WorkspaceNameParams,
     WorkspaceOpenParams, WorkspaceService, WorkspaceStatus, WriteOperation,
 };
 use crate::version::{
@@ -587,6 +587,8 @@ fn push_declarations(out: &mut String, cfg: &Config) {
     push_type::<McpResourceParams>(out, cfg);
     push_type::<McpResourceContents>(out, cfg);
     push_type::<McpResourceResult>(out, cfg);
+    push_type::<McpResult>(out, cfg);
+    push_type::<McpSummary>(out, cfg);
 
     // Wire enums: literal unions.
     push_type::<ErrorCode>(out, cfg);
@@ -1506,6 +1508,7 @@ mod tests {
                         "short".to_string(),
                         serde_json::json!(true),
                     )]),
+                    max_bytes: None,
                 },
             ),
             sample(
@@ -1645,6 +1648,7 @@ mod tests {
                     workspace: "proj".to_string(),
                     server: "docs".to_string(),
                     uri: "file:///srv/docs/README.md".to_string(),
+                    max_bytes: None,
                 },
             ),
             sample(
@@ -1663,6 +1667,31 @@ mod tests {
                         uri: "file:///srv/docs/README.md".to_string(),
                         mime_type: Some("text/markdown".to_string()),
                         text: Some("# Docs".to_string()),
+                    }],
+                },
+            ),
+            sample(
+                "McpResult",
+                McpResult {
+                    value: serde_json::json!({
+                        "content": [{ "type": "text", "text": "ok" }],
+                    }),
+                    id: None,
+                    facts: Facts::default(),
+                },
+            ),
+            sample(
+                "McpSummary",
+                McpSummary {
+                    result: "ok\n".to_string(),
+                    bytes: 2,
+                    complete: true,
+                    parts: vec![FactPart {
+                        index: 0,
+                        kind: FactPartKind::Text,
+                        mime: None,
+                        bytes: 2,
+                        stored: true,
                     }],
                 },
             ),
@@ -2331,6 +2360,7 @@ mod tests {
             server: "git".to_string(),
             tool: "status".to_string(),
             arguments: serde_json::Map::new(),
+            max_bytes: None,
         };
         assert_eq!(to_json(&call)["arguments"], serde_json::json!({}));
         let tools = McpServerTools {

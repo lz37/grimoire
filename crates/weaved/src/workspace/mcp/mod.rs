@@ -35,6 +35,13 @@
 //!   needs no catalog and never starts a server. A tool-level `isError` result stays
 //!   a successful call.
 //!
+//! `mcp.call` and `mcp.resource` keep one answer inside the caller's `max_bytes`
+//! (default [`DEFAULT_RESULT_BYTES`]): the text blocks are folded into one
+//! node-owned [`Stream`], an answer that fits keeps the upstream object as its
+//! value and never touches the disk, and a larger one is stored under an `id` and
+//! answered with its tail plus an [`McpSummary`]. Blocks that are not text never
+//! enter the stored body; they are named in `facts.parts`.
+//!
 //! Every one of them runs on the streaming request path, inside the caller's
 //! relative deadline and stop latch, so a handshake, a pagination walk, a describe
 //! and a call are all bounded and all cancellable.
@@ -65,11 +72,14 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use sigil_protocol::{
-    ErrorCode, McpCallParams, McpLifecycleResult, McpListResult, McpResourceParams,
-    McpResourcesParams, McpResourcesResult, McpServersParams, McpToolParams, ProtocolError,
+    DEFAULT_RESULT_BYTES, ErrorCode, FactPart, FactPartKind, McpCallParams, McpLifecycleResult,
+    McpListResult, McpResourceParams, McpResourceResult, McpResourcesParams, McpResourcesResult,
+    McpResult, McpServersParams, McpSummary, McpToolParams, ProtocolError,
 };
 
 use crate::exec::{StreamTask, Terminal, cancelled, deadline_error, decode, encode};
+use crate::stream::store::{Channel, EndReason, StreamStore};
+use crate::stream::writer::{GROUP_BYTES, Stream, Verdict};
 use crate::workspace::Registry;
 
 pub use self::config::McpServer;
@@ -158,21 +168,52 @@ pub struct IdleStop {
     pub idle_ms: u64,
 }
 
+/// One content block of an answer, as the stored body and the facts see it.
+///
+/// `bytes` is the payload the block carried: text bytes for a text block, decoded
+/// bytes for a base64 payload, and the serialized JSON for structured content. A
+/// block with no `text` never enters the body — its bytes are named in
+/// [`FactPart`] and nowhere else.
+#[derive(Debug)]
+pub struct Block {
+    pub kind: FactPartKind,
+    pub mime: Option<String>,
+    pub bytes: u64,
+    pub text: Option<String>,
+}
+
+/// One tool call's answer: the frame the caller sees, and the blocks to stream.
+#[derive(Debug)]
+pub struct CallAnswer {
+    pub result: serde_json::Value,
+    pub blocks: Vec<Block>,
+}
+
+/// One resource's answer: the typed value and the blocks to stream.
+#[derive(Debug)]
+pub struct ResourceAnswer {
+    pub result: McpResourceResult,
+    pub blocks: Vec<Block>,
+}
+
 /// Answer one `mcp.start`.
 pub fn start(
     task: StreamTask,
     registry: Arc<Registry>,
     runtime: Arc<McpRuntime>,
 ) -> BoxFuture<'static, Terminal> {
-    Box::pin(answer(task, move |params: McpServersParams| async move {
-        let workspace = registry.mcp(&params.workspace)?;
-        let selected = select(&workspace, params.servers.as_deref())?;
-        let servers = runtime.start(&workspace, &selected).await?;
-        Ok(McpLifecycleResult {
-            workspace: params.workspace,
-            servers,
-        })
-    }))
+    Box::pin(answer(
+        task,
+        move |params: McpServersParams, _agent| async move {
+            let workspace = registry.mcp(&params.workspace)?;
+            let selected = select(&workspace, params.servers.as_deref())?;
+            let servers = runtime.start(&workspace, &selected).await?;
+            Ok(McpLifecycleResult {
+                workspace: params.workspace,
+                servers,
+            })
+        },
+    ))
 }
 
 /// Answer one `mcp.stop`.
@@ -181,15 +222,18 @@ pub fn stop(
     registry: Arc<Registry>,
     runtime: Arc<McpRuntime>,
 ) -> BoxFuture<'static, Terminal> {
-    Box::pin(answer(task, move |params: McpServersParams| async move {
-        let workspace = registry.mcp(&params.workspace)?;
-        let selected = select(&workspace, params.servers.as_deref())?;
-        let servers = runtime.stop(&workspace, &selected).await?;
-        Ok(McpLifecycleResult {
-            workspace: params.workspace,
-            servers,
-        })
-    }))
+    Box::pin(answer(
+        task,
+        move |params: McpServersParams, _agent| async move {
+            let workspace = registry.mcp(&params.workspace)?;
+            let selected = select(&workspace, params.servers.as_deref())?;
+            let servers = runtime.stop(&workspace, &selected).await?;
+            Ok(McpLifecycleResult {
+                workspace: params.workspace,
+                servers,
+            })
+        },
+    ))
 }
 
 /// Answer one `mcp.restart`.
@@ -198,15 +242,18 @@ pub fn restart(
     registry: Arc<Registry>,
     runtime: Arc<McpRuntime>,
 ) -> BoxFuture<'static, Terminal> {
-    Box::pin(answer(task, move |params: McpServersParams| async move {
-        let workspace = registry.mcp(&params.workspace)?;
-        let selected = select(&workspace, params.servers.as_deref())?;
-        let servers = runtime.restart(&workspace, &selected).await?;
-        Ok(McpLifecycleResult {
-            workspace: params.workspace,
-            servers,
-        })
-    }))
+    Box::pin(answer(
+        task,
+        move |params: McpServersParams, _agent| async move {
+            let workspace = registry.mcp(&params.workspace)?;
+            let selected = select(&workspace, params.servers.as_deref())?;
+            let servers = runtime.restart(&workspace, &selected).await?;
+            Ok(McpLifecycleResult {
+                workspace: params.workspace,
+                servers,
+            })
+        },
+    ))
 }
 
 /// Answer one `mcp.list`.
@@ -215,15 +262,18 @@ pub fn list(
     registry: Arc<Registry>,
     runtime: Arc<McpRuntime>,
 ) -> BoxFuture<'static, Terminal> {
-    Box::pin(answer(task, move |params: McpServersParams| async move {
-        let workspace = registry.mcp(&params.workspace)?;
-        let selected = select(&workspace, params.servers.as_deref())?;
-        let servers = runtime.list(&workspace, &selected).await?;
-        Ok(McpListResult {
-            workspace: params.workspace,
-            servers,
-        })
-    }))
+    Box::pin(answer(
+        task,
+        move |params: McpServersParams, _agent| async move {
+            let workspace = registry.mcp(&params.workspace)?;
+            let selected = select(&workspace, params.servers.as_deref())?;
+            let servers = runtime.list(&workspace, &selected).await?;
+            Ok(McpListResult {
+                workspace: params.workspace,
+                servers,
+            })
+        },
+    ))
 }
 
 /// Answer one `mcp.describe`.
@@ -232,11 +282,14 @@ pub fn describe(
     registry: Arc<Registry>,
     runtime: Arc<McpRuntime>,
 ) -> BoxFuture<'static, Terminal> {
-    Box::pin(answer(task, move |params: McpToolParams| async move {
-        let workspace = registry.mcp(&params.workspace)?;
-        let server = select_one(&workspace, &params.server)?;
-        runtime.describe(&workspace, server, &params.tool).await
-    }))
+    Box::pin(answer(
+        task,
+        move |params: McpToolParams, _agent| async move {
+            let workspace = registry.mcp(&params.workspace)?;
+            let server = select_one(&workspace, &params.server)?;
+            runtime.describe(&workspace, server, &params.tool).await
+        },
+    ))
 }
 
 /// Answer one `mcp.resources`.
@@ -249,17 +302,20 @@ pub fn resources(
     registry: Arc<Registry>,
     runtime: Arc<McpRuntime>,
 ) -> BoxFuture<'static, Terminal> {
-    Box::pin(answer(task, move |params: McpResourcesParams| async move {
-        let workspace = registry.mcp(&params.workspace)?;
-        let selected = select(&workspace, params.servers.as_deref())?;
-        let servers = runtime
-            .resources(&workspace, &selected, params.cursor)
-            .await?;
-        Ok(McpResourcesResult {
-            workspace: params.workspace,
-            servers,
-        })
-    }))
+    Box::pin(answer(
+        task,
+        move |params: McpResourcesParams, _agent| async move {
+            let workspace = registry.mcp(&params.workspace)?;
+            let selected = select(&workspace, params.servers.as_deref())?;
+            let servers = runtime
+                .resources(&workspace, &selected, params.cursor)
+                .await?;
+            Ok(McpResourcesResult {
+                workspace: params.workspace,
+                servers,
+            })
+        },
+    ))
 }
 
 /// Answer one `mcp.resource`: one URI of one server.
@@ -267,12 +323,18 @@ pub fn resource(
     task: StreamTask,
     registry: Arc<Registry>,
     runtime: Arc<McpRuntime>,
+    streams: Arc<StreamStore>,
 ) -> BoxFuture<'static, Terminal> {
-    Box::pin(answer(task, move |params: McpResourceParams| async move {
-        let workspace = registry.mcp(&params.workspace)?;
-        let server = select_one(&workspace, &params.server)?;
-        runtime.resource(&workspace, server, &params.uri).await
-    }))
+    Box::pin(answer(
+        task,
+        move |params: McpResourceParams, agent| async move {
+            let workspace = registry.mcp(&params.workspace)?;
+            let server = select_one(&workspace, &params.server)?;
+            let answer = runtime.resource(&workspace, server, &params.uri).await?;
+            let value = encode_value(answer.result)?;
+            bounded(&streams, agent, params.max_bytes, value, &answer.blocks)
+        },
+    ))
 }
 
 /// Answer one `mcp.call`.
@@ -280,14 +342,123 @@ pub fn call(
     task: StreamTask,
     registry: Arc<Registry>,
     runtime: Arc<McpRuntime>,
+    streams: Arc<StreamStore>,
 ) -> BoxFuture<'static, Terminal> {
-    Box::pin(answer(task, move |params: McpCallParams| async move {
-        let workspace = registry.mcp(&params.workspace)?;
-        let server = select_one(&workspace, &params.server)?;
-        runtime
-            .call(&workspace, server, &params.tool, params.arguments)
-            .await
-    }))
+    Box::pin(answer(
+        task,
+        move |params: McpCallParams, agent| async move {
+            let workspace = registry.mcp(&params.workspace)?;
+            let server = select_one(&workspace, &params.server)?;
+            let answer = runtime
+                .call(&workspace, server, &params.tool, params.arguments)
+                .await?;
+            bounded(
+                &streams,
+                agent,
+                params.max_bytes,
+                answer.result,
+                &answer.blocks,
+            )
+        },
+    ))
+}
+
+/// Keep an answer inside the caller's inline budget.
+///
+/// The blocks that carry text are folded into one node-owned result, exactly like a
+/// command's output: a small answer never leaves memory, has no id, and keeps the
+/// upstream object as its value. An answer that crosses `max_bytes` is stored, and
+/// the value becomes the summary a caller can read the tail from. Blocks that are
+/// not text are never written to the body; they are named in `facts.parts`.
+fn bounded(
+    streams: &Arc<StreamStore>,
+    agent: Option<String>,
+    max_bytes: Option<u64>,
+    value: serde_json::Value,
+    blocks: &[Block],
+) -> Result<McpResult, ProtocolError> {
+    let stream = Stream::foreground(
+        Arc::clone(streams),
+        agent,
+        max_bytes.unwrap_or(DEFAULT_RESULT_BYTES),
+    );
+    let mut truncated = false;
+    'blocks: for block in blocks {
+        let Some(text) = &block.text else {
+            continue;
+        };
+        // The chunk size is the memory bound, not a preference: the folder only
+        // hands a segment over when it fills, so a whole megabyte in one write would
+        // let one still-open line grow past the stop threshold before it is checked.
+        let mut rest = text.as_bytes();
+        while !rest.is_empty() {
+            let take = rest.len().min(GROUP_BYTES);
+            if stream.write(Channel::Body, &rest[..take]) == Verdict::Ceiling {
+                // The answer already arrived in full; there is no process left to
+                // cancel, so the ceiling only marks the stored result incomplete.
+                truncated = true;
+                break 'blocks;
+            }
+            rest = &rest[take..];
+        }
+        // One block is one line (or more, when its own text has breaks): the
+        // separator only closes a line the block left open, so a trailing newline
+        // never becomes a second, empty one.
+        if !text.ends_with('\n') && stream.write(Channel::Body, b"\n") == Verdict::Ceiling {
+            truncated = true;
+            break;
+        }
+    }
+    let mut facts = stream.finish(if truncated {
+        EndReason::Ceiling
+    } else {
+        EndReason::SourceEnd
+    });
+    let id = stream.id();
+    // `stored` describes the node-owned result, so it is only true when one exists:
+    // a fitting answer carries its blocks in `value` and stores none of them.
+    facts.parts = facts_of(blocks, id.is_some());
+    let value = match &id {
+        None => value,
+        Some(_) => {
+            let summary = McpSummary {
+                result: stream.tail().body,
+                bytes: blocks.iter().map(|block| block.bytes).sum(),
+                complete: facts.incomplete_reason.is_none()
+                    && !facts.head_dropped
+                    && !facts.partial_first_line,
+                parts: facts.parts.clone(),
+            };
+            encode_value(summary)?
+        }
+    };
+    Ok(McpResult { value, id, facts })
+}
+
+/// The per-block half of the facts, in response order.
+fn facts_of(blocks: &[Block], stored: bool) -> Vec<FactPart> {
+    blocks
+        .iter()
+        .enumerate()
+        .map(|(index, block)| FactPart {
+            index: index as u64,
+            kind: block.kind,
+            mime: block.mime.clone(),
+            bytes: block.bytes,
+            stored: stored && block.text.is_some(),
+        })
+        .collect()
+}
+
+/// One value as JSON, with the family's own error when it cannot be encoded.
+fn encode_value<T: Serialize>(value: T) -> Result<serde_json::Value, ProtocolError> {
+    serde_json::to_value(value).map_err(|error| {
+        ProtocolError::new(
+            ErrorCode::UpstreamError,
+            format!("cannot encode an MCP answer: {error}"),
+        )
+        .with_data(json!({ "reason": REASON_MCP_ENCODE_FAILED }))
+    })
 }
 
 /// Decode, decide whether the request still matters, and answer inside its deadline.
@@ -301,7 +472,7 @@ async fn answer<P, T, F, Fut>(task: StreamTask, work: F) -> Terminal
 where
     P: DeserializeOwned,
     T: Serialize,
-    F: FnOnce(P) -> Fut,
+    F: FnOnce(P, Option<String>) -> Fut,
     Fut: Future<Output = Result<T, ProtocolError>>,
 {
     let StreamTask {
@@ -317,13 +488,14 @@ where
     if stop.is_stopped() {
         return Terminal::Err(cancelled("cancelled"));
     }
+    let agent = request.agent.clone();
     let deadline = Duration::from_millis(request.deadline_ms);
     tokio::select! {
         biased;
         // The loop already answered `cancelled`; this task only drops its work.
         () = stop.stopped() => Terminal::Err(cancelled("cancelled")),
         () = tokio::time::sleep(deadline) => Terminal::Err(deadline_error(deadline)),
-        outcome = work(params) => encode(outcome),
+        outcome = work(params, agent) => encode(outcome),
     }
 }
 
@@ -396,9 +568,9 @@ mod tests {
 
     use serde_json::Value;
     use sigil_protocol::{
-        METHOD_MCP_CALL, METHOD_MCP_DESCRIBE, METHOD_MCP_LIST, METHOD_MCP_RESOURCE,
+        FactPartKind, METHOD_MCP_CALL, METHOD_MCP_DESCRIBE, METHOD_MCP_LIST, METHOD_MCP_RESOURCE,
         METHOD_MCP_RESOURCES, METHOD_MCP_RESTART, METHOD_MCP_START, METHOD_MCP_STOP,
-        McpResourceResult, McpResourcesResult, Request, WorkspaceStatus,
+        McpResourceResult, McpResourcesResult, McpResult, McpSummary, Request, WorkspaceStatus,
     };
     use tokio::sync::mpsc;
 
@@ -549,12 +721,19 @@ mod tests {
             json!({ "workspace": workspace.name, "server": "alpha", "uri": TEXT }),
             5_000,
         ));
-        let Terminal::Ok(value) =
-            resource(stream, Arc::clone(&registry), Arc::clone(&runtime)).await
+        let Terminal::Ok(value) = resource(
+            stream,
+            Arc::clone(&registry),
+            Arc::clone(&runtime),
+            Arc::clone(&harness.streams),
+        )
+        .await
         else {
             panic!("a text resource must succeed");
         };
-        let read: McpResourceResult = serde_json::from_value(value).expect("resource shape");
+        let answer: McpResult = serde_json::from_value(value).expect("answer shape");
+        assert!(answer.id.is_none(), "a small resource is answered whole");
+        let read: McpResourceResult = serde_json::from_value(answer.value).expect("resource shape");
         assert_eq!(read.server, "alpha");
         assert_eq!(read.contents.len(), 1);
         assert_eq!(read.contents[0].uri, TEXT);
@@ -568,12 +747,19 @@ mod tests {
             json!({ "workspace": workspace.name, "server": "alpha", "uri": BLOB }),
             5_000,
         ));
-        let Terminal::Ok(value) =
-            resource(stream, Arc::clone(&registry), Arc::clone(&runtime)).await
+        let Terminal::Ok(value) = resource(
+            stream,
+            Arc::clone(&registry),
+            Arc::clone(&runtime),
+            Arc::clone(&harness.streams),
+        )
+        .await
         else {
             panic!("a binary resource must succeed");
         };
-        let read: McpResourceResult = serde_json::from_value(value).expect("resource shape");
+        let answer: McpResult = serde_json::from_value(value).expect("answer shape");
+        assert!(answer.id.is_none(), "a small resource is answered whole");
+        let read: McpResourceResult = serde_json::from_value(answer.value).expect("resource shape");
         assert_eq!(read.contents[0].mime_type.as_deref(), Some("image/png"));
         assert_eq!(
             read.contents[0].text.as_deref(),
@@ -614,8 +800,13 @@ mod tests {
             json!({ "workspace": workspace.name, "server": "alpha", "uri": "file:///a" }),
             5_000,
         ));
-        let Terminal::Err(error) =
-            resource(stream, Arc::clone(&registry), Arc::clone(&runtime)).await
+        let Terminal::Err(error) = resource(
+            stream,
+            Arc::clone(&registry),
+            Arc::clone(&runtime),
+            Arc::clone(&harness.streams),
+        )
+        .await
         else {
             panic!("one resource read has nowhere to report a per-server failure");
         };
@@ -704,11 +895,30 @@ mod tests {
             call_params(&workspace.name, json!({ "text": "hello" })),
             5_000,
         ));
-        let Terminal::Ok(value) = call(stream, Arc::clone(&registry), Arc::clone(&runtime)).await
+        let Terminal::Ok(value) = call(
+            stream,
+            Arc::clone(&registry),
+            Arc::clone(&runtime),
+            Arc::clone(&harness.streams),
+        )
+        .await
         else {
             panic!("call must succeed");
         };
-        assert_eq!(value["content"][0]["text"], "ok");
+        let answer: McpResult = serde_json::from_value(value).expect("answer shape");
+        assert!(answer.id.is_none(), "a small call is answered whole");
+        assert_eq!(
+            answer.value,
+            json!({ "content": [{ "type": "text", "text": "ok" }] }),
+            "a small call keeps the upstream result unchanged"
+        );
+        assert_eq!(answer.facts.parts.len(), 1);
+        assert_eq!(answer.facts.parts[0].kind, FactPartKind::Text);
+        assert_eq!(answer.facts.parts[0].bytes, 2);
+        assert!(
+            !answer.facts.parts[0].stored,
+            "a fitting answer stores nothing; its value is the whole answer"
+        );
 
         let (stream, _stop) = task(request(
             "r1",
@@ -790,7 +1000,7 @@ mod tests {
             call_params(&workspace.name, json!({ "text": "hello" })),
             100,
         ));
-        let terminal = call(stream, registry, runtime).await;
+        let terminal = call(stream, registry, runtime, Arc::clone(&harness.streams)).await;
         let Terminal::Err(error) = terminal else {
             panic!("a call that outlives the deadline must answer timeout");
         };
@@ -822,7 +1032,12 @@ mod tests {
             call_params(&workspace.name, json!({})),
             30_000,
         ));
-        let answering = tokio::spawn(call(stream, registry, runtime));
+        let answering = tokio::spawn(call(
+            stream,
+            registry,
+            runtime,
+            Arc::clone(&harness.streams),
+        ));
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(
             !answering.is_finished(),
@@ -867,6 +1082,140 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_large_call_is_stored_and_readable_through_result() {
+        const LINES: usize = 4_000;
+        let harness = Harness::new();
+        let text = format!(
+            "{}\n",
+            (0..LINES)
+                .map(|line| format!("payload line {line:04} ok"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        harness.server(
+            "alpha",
+            Fixture::default().answers(json!({
+                "content": [{ "type": "text", "text": text }],
+            })),
+        );
+        let (registry, workspace) = project("mcp-large-call", &["alpha"]);
+        let runtime = Arc::clone(&harness.runtime);
+        runtime
+            .start(&workspace, &[&workspace.servers[0]])
+            .await
+            .expect("start");
+
+        let mut params = call_params(&workspace.name, json!({}));
+        params["max_bytes"] = json!(4_096);
+        let (stream, _stop) = task(request("c1", METHOD_MCP_CALL, params, 5_000));
+        let Terminal::Ok(value) = call(
+            stream,
+            Arc::clone(&registry),
+            Arc::clone(&runtime),
+            Arc::clone(&harness.streams),
+        )
+        .await
+        else {
+            panic!("call must succeed");
+        };
+
+        let answer: McpResult = serde_json::from_value(value).expect("answer shape");
+        let id = answer
+            .id
+            .clone()
+            .expect("an answer over the budget is stored");
+        let summary: McpSummary = serde_json::from_value(answer.value).expect("summary shape");
+        assert_eq!(answer.facts.parts.len(), 1);
+        assert_eq!(summary.parts, answer.facts.parts);
+        assert_eq!(summary.parts[0].kind, FactPartKind::Text);
+        assert_eq!(summary.parts[0].bytes, text.len() as u64);
+        assert!(summary.parts[0].stored);
+        assert!(summary.complete);
+        assert_eq!(summary.bytes, text.len() as u64);
+        assert!(
+            summary.result.len() <= 4_096,
+            "the inline body is the tail, not the whole answer: {} bytes",
+            summary.result.len()
+        );
+        assert!(
+            summary.result.contains("payload line 3999 ok"),
+            "the tail ends at the newest text"
+        );
+        assert!(answer.facts.bytes_seen > 4_096);
+
+        // The id is the caller's way to the whole answer: one page of the stored
+        // result, read through the same selector a file read uses.
+        let path = harness.streams.resolve(None, &id).expect("the id resolves");
+        let page = crate::stream::read::page(&harness.streams, &path, &["-50".to_string()], 65_536)
+            .expect("the stored result pages");
+        assert!(page.closed);
+        assert_eq!(page.total_lines, LINES as u64);
+        assert!(page.text.contains("payload line 3999 ok"));
+        assert!(
+            !page.text.contains("payload line 0000 ok"),
+            "a tail page starts at the end, not the beginning"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_binary_block_is_listed_in_parts_and_never_stored() {
+        const IMAGE: &str = "iVBORw0KGgoAAAANSUhEUg==";
+        let harness = Harness::new();
+        let text = format!("{}\n", "text line\n".repeat(2_000));
+        harness.server(
+            "alpha",
+            Fixture::default().answers(json!({
+                "content": [
+                    { "type": "text", "text": text },
+                    { "type": "image", "data": IMAGE, "mimeType": "image/png" },
+                ],
+            })),
+        );
+        let (registry, workspace) = project("mcp-image-call", &["alpha"]);
+        let runtime = Arc::clone(&harness.runtime);
+        runtime
+            .start(&workspace, &[&workspace.servers[0]])
+            .await
+            .expect("start");
+
+        let mut params = call_params(&workspace.name, json!({}));
+        params["max_bytes"] = json!(4_096);
+        let (stream, _stop) = task(request("c1", METHOD_MCP_CALL, params, 5_000));
+        let Terminal::Ok(value) = call(
+            stream,
+            Arc::clone(&registry),
+            Arc::clone(&runtime),
+            Arc::clone(&harness.streams),
+        )
+        .await
+        else {
+            panic!("call must succeed");
+        };
+
+        let answer: McpResult = serde_json::from_value(value).expect("answer shape");
+        let id = answer.id.clone().expect("the text crossed the budget");
+        let summary: McpSummary = serde_json::from_value(answer.value).expect("summary shape");
+        assert_eq!(summary.parts.len(), 2);
+        assert_eq!(summary.parts[0].kind, FactPartKind::Text);
+        assert!(summary.parts[0].stored);
+        assert_eq!(summary.parts[1].index, 1);
+        assert_eq!(summary.parts[1].kind, FactPartKind::Image);
+        assert_eq!(summary.parts[1].mime.as_deref(), Some("image/png"));
+        assert_eq!(summary.parts[1].bytes, 16, "base64 counts decoded bytes");
+        assert!(!summary.parts[1].stored);
+        assert!(summary.complete, "the text half is stored in full");
+        assert_eq!(summary.bytes, text.len() as u64 + 16);
+
+        let path = harness.streams.resolve(None, &id).expect("the id resolves");
+        let stored = std::fs::read_to_string(&path).expect("the stored result");
+        assert!(stored.contains("text line"), "the text is stored");
+        assert!(
+            !stored.contains(IMAGE),
+            "a binary block never enters the result file"
+        );
+    }
+
+    #[tokio::test]
     async fn a_call_needs_no_catalog_and_never_starts_a_server() {
         let harness = Harness::new();
         let handle = harness.server("alpha", Fixture::default());
@@ -879,7 +1228,7 @@ mod tests {
             call_params(&workspace.name, json!({})),
             5_000,
         ));
-        let terminal = call(stream, registry, runtime).await;
+        let terminal = call(stream, registry, runtime, Arc::clone(&harness.streams)).await;
         let Terminal::Err(error) = terminal else {
             panic!("a call to a stopped server must fail");
         };
@@ -901,7 +1250,7 @@ mod tests {
             call_params(&workspace.name, json!([1, 2])),
             5_000,
         ));
-        let terminal = call(stream, registry, runtime).await;
+        let terminal = call(stream, registry, runtime, Arc::clone(&harness.streams)).await;
         let Terminal::Err(error) = terminal else {
             panic!("arguments must be an object");
         };

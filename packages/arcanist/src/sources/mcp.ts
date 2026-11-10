@@ -4,6 +4,8 @@ import type { RpcPort } from '#arcanist/ports/types'
 import { textProduced } from '#arcanist/render/text'
 import type { McpSource } from '#arcanist/sources/types'
 import type { Produced } from '#arcanist/tools/produced'
+import { DEFAULT_RESULT_BYTES } from 'sigil'
+import type { Facts, McpResult, McpSummary } from 'sigil'
 
 interface McpServerRow {
   readonly server: string
@@ -59,6 +61,59 @@ function recordOf(value: unknown): Record<string, unknown> | undefined {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : undefined
+}
+
+/** The read hint and the honesty notes a stored answer carries. */
+function factsNotes(facts: Facts, id: string, node: string): string[] {
+  const notes: string[] = []
+  if (facts.head_dropped) {
+    notes.push('the head was dropped to stay within the retention budget')
+  }
+  if (facts.partial_first_line) {
+    notes.push('the first line is only its tail')
+  }
+  if (facts.incomplete_reason !== undefined) {
+    notes.push(`incomplete (${facts.incomplete_reason})`)
+  }
+  const selector = facts.total_lines > 200 ? '-200' : `1-${Math.max(facts.total_lines, 1)}`
+  notes.push(
+    `${facts.total_lines} lines stored; read with result { node: "${node}", id: "${id}", selector: ["${selector}"] }`,
+  )
+  return notes
+}
+
+/**
+ * One bounded answer: the upstream value when it fit, the summary when it did not.
+ *
+ * The node owns the bytes either way. A fitting answer is handed back exactly as
+ * the server sent it, with its own renderer; a stored one is only its tail plus the
+ * facts and the `result` read that reaches the rest.
+ */
+function bounded(result: McpResult, node: string, render: (value: unknown) => string): Produced {
+  if (result.id === undefined) {
+    return textProduced(result.value as Json, render(result.value))
+  }
+  const id = result.id
+  const summary = result.value as McpSummary
+  const notes: string[] = []
+  if (!summary.complete) {
+    notes.push('the stored result does not hold the whole answer')
+  }
+  const skipped = summary.parts.filter((part) => !part.stored)
+  if (skipped.length > 0) {
+    const described = skipped
+      .map(
+        (part) => `${part.kind}${part.mime === undefined ? '' : ` ${part.mime}`} (${part.bytes} B)`,
+      )
+      .join(', ')
+    notes.push(`${skipped.length} block(s) not stored: ${described}`)
+  }
+  notes.push(...factsNotes(result.facts, id, node))
+  const tail = summary.result.endsWith('\n') ? summary.result.slice(0, -1) : summary.result
+  return textProduced(
+    summary,
+    [tail, ...notes].filter((part) => part.length > 0).join('\n'),
+  )
 }
 
 function renderContent(result: unknown): string {
@@ -122,29 +177,31 @@ export function mcpSource(rpc: RpcPort): McpSource {
       return textProduced(view as unknown as Json, renderCatalog(view))
     },
 
-    async call(scope, server, tool, args) {
+    async call(scope, server, tool, args, maxBytes) {
       if (scope.workspace === undefined) {
         throw new CoreError('target_required', 'MCP needs a workspace')
       }
-      const result = await rpc.request<unknown>(scope.node, 'mcp.call', {
+      const result = await rpc.request<McpResult>(scope.node, 'mcp.call', {
         workspace: scope.workspace,
         server,
         tool,
         arguments: args,
+        max_bytes: maxBytes ?? DEFAULT_RESULT_BYTES,
       })
-      return textProduced(result as Json, renderContent(result))
+      return bounded(result, scope.node, renderContent)
     },
 
-    async resource(scope, server, uri) {
+    async resource(scope, server, uri, maxBytes) {
       if (scope.workspace === undefined) {
         throw new CoreError('target_required', 'MCP needs a workspace')
       }
-      const result = await rpc.request<unknown>(scope.node, 'mcp.resource', {
+      const result = await rpc.request<McpResult>(scope.node, 'mcp.resource', {
         workspace: scope.workspace,
         server,
         uri,
+        max_bytes: maxBytes ?? DEFAULT_RESULT_BYTES,
       })
-      return textProduced(result as Json, JSON.stringify(result, null, 2))
+      return bounded(result, scope.node, (value) => JSON.stringify(value, null, 2))
     },
 
     async control(scope, op, server) {

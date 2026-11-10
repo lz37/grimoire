@@ -34,16 +34,17 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use process_wrap::tokio::ChildWrapper;
 use rmcp::model::{
-    CallToolRequest, CallToolRequestParams, CancelledNotificationParam, ClientRequest,
-    PaginatedRequestParams, ReadResourceRequestParams, RequestId, ResourceContents, ServerResult,
+    CallToolRequest, CallToolRequestParams, CallToolResult, CancelledNotificationParam,
+    ClientRequest, ContentBlock, PaginatedRequestParams, ReadResourceRequestParams, RequestId,
+    ResourceContents, ServerResult,
 };
 use rmcp::service::{
     Peer, PeerRequestOptions, RequestHandle, RoleClient, RunningService, ServiceError,
 };
 use serde_json::{Map, Value, json};
 use sigil_protocol::{
-    ErrorCode, McpResourceContents, McpResourceResult, McpServerResources, McpServerState,
-    McpServerTools, ProtocolError, WorkspaceStatus,
+    ErrorCode, FactPartKind, McpResourceContents, McpResourceResult, McpServerResources,
+    McpServerState, McpServerTools, ProtocolError, WorkspaceStatus,
 };
 use tokio::sync::watch;
 
@@ -54,11 +55,11 @@ use super::client::{self, Started, ToolClient};
 use super::config::McpServer;
 use super::tap::Tap;
 use super::{
-    IdleStop, McpWorkspace, REASON_MCP_CALL_FAILED, REASON_MCP_ENCODE_FAILED,
+    Block, CallAnswer, IdleStop, McpWorkspace, REASON_MCP_CALL_FAILED, REASON_MCP_ENCODE_FAILED,
     REASON_MCP_FRAME_UNAVAILABLE, REASON_MCP_IDLE_STOPPED, REASON_MCP_LIST_FAILED,
     REASON_MCP_NOT_LISTED, REASON_MCP_RESOURCE_FAILED, REASON_MCP_RESOURCES_FAILED,
     REASON_MCP_STOP_INCOMPLETE, REASON_MCP_STOPPED, REASON_MCP_UNKNOWN_TOOL,
-    REASON_MCP_UNSUPPORTED, REASON_STALE_REGISTRATION,
+    REASON_MCP_UNSUPPORTED, REASON_STALE_REGISTRATION, ResourceAnswer,
 };
 
 /// How long one stop waits for a child to end before it settles for cancellation.
@@ -318,7 +319,7 @@ impl McpRuntime {
         config: &McpServer,
         name: &str,
         arguments: Map<String, Value>,
-    ) -> Result<Value, ProtocolError> {
+    ) -> Result<CallAnswer, ProtocolError> {
         // The claim is held until the call settles, so a server with a call in
         // flight is never reclaimed and its caller always gets an answer.
         let active = self.enter(workspace, config)?;
@@ -340,7 +341,13 @@ impl McpRuntime {
             client::service_failure(REASON_MCP_CALL_FAILED, &config.name, &error)
         })?;
         match reply {
-            ServerResult::CallToolResult(_) => recorded_call(&instance.tap, &id, &config.name),
+            ServerResult::CallToolResult(result) => {
+                let result_frame = recorded_call(&instance.tap, &id, &config.name)?;
+                Ok(CallAnswer {
+                    result: result_frame,
+                    blocks: call_blocks(&result),
+                })
+            }
             ServerResult::InputRequiredResult(_) => {
                 Err(unsupported(workspace, config, name, "input_required"))
             }
@@ -1528,7 +1535,7 @@ impl McpRuntime {
         workspace: &McpWorkspace,
         config: &McpServer,
         uri: &str,
-    ) -> Result<McpResourceResult, ProtocolError> {
+    ) -> Result<ResourceAnswer, ProtocolError> {
         let active = self.enter(workspace, config)?;
         let instance = active.instance();
         if instance.resources.capability().is_none() {
@@ -1541,9 +1548,20 @@ impl McpRuntime {
             .map_err(|error| {
                 client::service_failure(REASON_MCP_RESOURCE_FAILED, &config.name, &error)
             })?;
-        Ok(McpResourceResult {
-            server: config.name.clone(),
-            contents: read.contents.into_iter().filter_map(content_of).collect(),
+        let mut contents = Vec::new();
+        let mut blocks = Vec::new();
+        for content in read.contents {
+            if let Some((projected, block)) = content_of(content) {
+                contents.push(projected);
+                blocks.push(block);
+            }
+        }
+        Ok(ResourceAnswer {
+            result: McpResourceResult {
+                server: config.name.clone(),
+                contents,
+            },
+            blocks,
         })
     }
 }
@@ -1636,24 +1654,36 @@ fn capability_unsupported(workspace: &McpWorkspace, config: &McpServer) -> Proto
     }))
 }
 
-/// One part of a `resources/read` answer, projected for this protocol.
+/// One part of a `resources/read` answer, projected for this protocol, together
+/// with the block the stored body and the facts describe.
 ///
 /// `ResourceContents` is `#[non_exhaustive]`, so a content kind this build has never
 /// heard of is possible. It is skipped rather than described: its own `uri` is not
 /// reachable through a variant this build does not know, and inventing one would be
 /// worse than saying nothing about it.
-fn content_of(content: ResourceContents) -> Option<McpResourceContents> {
+fn content_of(content: ResourceContents) -> Option<(McpResourceContents, Block)> {
     match content {
         ResourceContents::TextResourceContents {
             uri,
             mime_type,
             text,
             ..
-        } => Some(McpResourceContents {
-            uri,
-            mime_type,
-            text: Some(text),
-        }),
+        } => {
+            let block = Block {
+                kind: FactPartKind::Text,
+                mime: mime_type.clone(),
+                bytes: text.len() as u64,
+                text: Some(text.clone()),
+            };
+            Some((
+                McpResourceContents {
+                    uri,
+                    mime_type,
+                    text: Some(text),
+                },
+                block,
+            ))
+        }
         ResourceContents::BlobResourceContents {
             uri,
             mime_type,
@@ -1666,14 +1696,117 @@ fn content_of(content: ResourceContents) -> Option<McpResourceContents> {
                 .clone()
                 .unwrap_or_else(|| "application/octet-stream".to_string());
             let chars = blob.chars().count();
-            Some(McpResourceContents {
-                uri,
-                mime_type,
-                text: Some(format!("[Binary content: {mime}, {chars} base64 chars]")),
-            })
+            let block = Block {
+                kind: FactPartKind::Resource,
+                mime: mime_type.clone(),
+                bytes: base64_bytes(&blob),
+                text: None,
+            };
+            Some((
+                McpResourceContents {
+                    uri,
+                    mime_type,
+                    text: Some(format!("[Binary content: {mime}, {chars} base64 chars]")),
+                },
+                block,
+            ))
         }
         _ => None,
     }
+}
+
+/// Every block of a call's answer, in response order.
+///
+/// Only a text block contributes text to the body. An image, an audio payload and
+/// an embedded resource are named here and never written to the result, so the
+/// stored file cannot hold a payload this protocol does not carry.
+fn call_blocks(result: &CallToolResult) -> Vec<Block> {
+    let mut blocks = Vec::with_capacity(result.content.len() + 1);
+    for block in &result.content {
+        blocks.push(match block {
+            ContentBlock::Text(text) => Block {
+                kind: FactPartKind::Text,
+                mime: None,
+                bytes: text.text.len() as u64,
+                text: Some(text.text.clone()),
+            },
+            ContentBlock::Image(image) => Block {
+                kind: FactPartKind::Image,
+                mime: Some(image.mime_type.clone()),
+                bytes: base64_bytes(&image.data),
+                text: None,
+            },
+            ContentBlock::Audio(audio) => Block {
+                kind: FactPartKind::Audio,
+                mime: Some(audio.mime_type.clone()),
+                bytes: base64_bytes(&audio.data),
+                text: None,
+            },
+            ContentBlock::Resource(embedded) => match &embedded.resource {
+                ResourceContents::TextResourceContents {
+                    mime_type, text, ..
+                } => Block {
+                    kind: FactPartKind::Resource,
+                    mime: mime_type.clone(),
+                    bytes: text.len() as u64,
+                    text: None,
+                },
+                ResourceContents::BlobResourceContents {
+                    mime_type, blob, ..
+                } => Block {
+                    kind: FactPartKind::Resource,
+                    mime: mime_type.clone(),
+                    bytes: base64_bytes(blob),
+                    text: None,
+                },
+                _ => Block {
+                    kind: FactPartKind::Resource,
+                    mime: None,
+                    bytes: 0,
+                    text: None,
+                },
+            },
+            // A link names a resource; it carries no payload of its own.
+            ContentBlock::ResourceLink(resource) => Block {
+                kind: FactPartKind::Resource,
+                mime: resource.mime_type.clone(),
+                bytes: 0,
+                text: None,
+            },
+            // `ContentBlock` is `#[non_exhaustive]`, but an unknown `type` tag makes
+            // the SDK fail to decode the whole answer, so no variant reaches here
+            // that this build cannot name. It contributes no line and no part.
+            _ => continue,
+        });
+    }
+    // The structured half of a modern tool result is JSON text: it is the only
+    // non-content member that is stored, so a spilled answer does not lose it.
+    if let Some(value) = &result.structured_content
+        && let Ok(text) = serde_json::to_string(value)
+    {
+        blocks.push(Block {
+            kind: FactPartKind::Structured,
+            mime: Some("application/json".to_string()),
+            bytes: text.len() as u64,
+            text: Some(text),
+        });
+    }
+    blocks
+}
+
+/// Bytes a base64 payload decodes to, without decoding it.
+fn base64_bytes(data: &str) -> u64 {
+    let length = data
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .count() as u64;
+    let padding = data
+        .bytes()
+        .rev()
+        .take_while(|byte| *byte == b'=')
+        .count()
+        .min(2) as u64;
+    (length / 4).saturating_mul(3).saturating_sub(padding)
 }
 
 fn encode_failure(server: &str, error: &serde_json::Error) -> ProtocolError {
@@ -2029,7 +2162,7 @@ mod tests {
             )
             .await
             .expect("call");
-        assert_eq!(result["content"][0]["text"], "ok");
+        assert_eq!(result.result["content"][0]["text"], "ok");
         assert_eq!(handle.calls(), 1);
     }
 
@@ -2099,8 +2232,8 @@ mod tests {
             .call(&workspace, server, "echo", arguments(&[]))
             .await
             .expect("call");
-        assert_eq!(result["structuredContent"]["answer"], 42);
-        assert_eq!(result["content"][0]["text"], "done");
+        assert_eq!(result.result["structuredContent"]["answer"], 42);
+        assert_eq!(result.result["content"][0]["text"], "done");
     }
 
     #[tokio::test]
@@ -2124,7 +2257,7 @@ mod tests {
             .await
             .expect("call");
         assert_eq!(
-            result,
+            result.result,
             json!({ "structuredContent": { "answer": 42 } }),
             "a missing content member must stay missing, not become []"
         );
@@ -2154,7 +2287,7 @@ mod tests {
             .await
             .expect("call");
         assert_eq!(
-            result["x-native"],
+            result.result["x-native"],
             json!({ "trace": "abc" }),
             "the server's own top-level result members must reach the caller"
         );
@@ -2177,8 +2310,8 @@ mod tests {
             .call(&workspace, server, "echo", arguments(&[]))
             .await
             .expect("a tool-level error is the upstream's answer, not a transport failure");
-        assert_eq!(result["isError"], true);
-        assert_eq!(result["content"][0]["text"], "the tool refused");
+        assert_eq!(result.result["isError"], true);
+        assert_eq!(result.result["content"][0]["text"], "the tool refused");
     }
 
     #[tokio::test]
@@ -2794,19 +2927,20 @@ mod tests {
             .expect("the call task")
             .expect("the first call is answered");
 
-        assert_eq!(fast["content"][0]["text"], "ok");
-        assert_eq!(slow["content"][0]["text"], "ok");
+        assert_eq!(fast.result["content"][0]["text"], "ok");
+        assert_eq!(slow.result["content"][0]["text"], "ok");
         assert_eq!(
             handle.calls(),
             2,
             "two calls are two frames, not one shared answer"
         );
         assert!(
-            fast["echoedId"].is_number() || fast["echoedId"].is_string(),
-            "the fixture echoes each call's own request id: {fast}"
+            fast.result["echoedId"].is_number() || fast.result["echoedId"].is_string(),
+            "the fixture echoes each call's own request id: {:?}",
+            fast.result
         );
         assert_ne!(
-            fast["echoedId"], slow["echoedId"],
+            fast.result["echoedId"], slow.result["echoedId"],
             "each call is answered with the result its own request id identifies"
         );
     }

@@ -1,9 +1,10 @@
 // Minimal MCP stdio server for the field-tool E2E harness.
 //
 // Newline-delimited JSON-RPC over stdin/stdout, which is what the MCP SDK
-// client in weaved speaks. It exposes one tool (`echo`), one text resource and
-// one binary resource; every message it sees is appended to the trace file so a
-// scenario can assert what actually crossed the pipe.
+// client in weaved speaks. It exposes two tools (`echo`, and `bulk` whose answer
+// crosses the inline budget), one text resource and one binary resource; every
+// message it sees is appended to the trace file so a scenario can assert what
+// actually crossed the pipe.
 import fs from 'node:fs'
 
 const trace = process.argv[2] ?? process.env.E2E_MCP_TRACE
@@ -24,6 +25,11 @@ const TOOLS = [
       properties: { text: { type: 'string' } },
       required: ['text'],
     },
+  },
+  {
+    name: 'bulk',
+    description: 'Return more text than one inline budget holds',
+    inputSchema: { type: 'object', properties: {} },
   },
 ]
 
@@ -67,11 +73,19 @@ function handle(message) {
       return
     case 'tools/call': {
       const args = params?.arguments ?? {}
-      if (params?.name !== 'echo') {
-        fail(-32602, `unknown tool ${String(params?.name)}`)
+      if (params?.name === 'echo') {
+        reply({ content: [{ type: 'text', text: `echo: ${String(args.text ?? '')}` }] })
         return
       }
-      reply({ content: [{ type: 'text', text: `echo: ${String(args.text ?? '')}` }] })
+      if (params?.name === 'bulk') {
+        const lines = Array.from(
+          { length: 2_000 },
+          (_, index) => `bulk line ${String(index).padStart(4, '0')}`,
+        )
+        reply({ content: [{ type: 'text', text: `${lines.join('\n')}\n` }] })
+        return
+      }
+      fail(-32602, `unknown tool ${String(params?.name)}`)
       return
     }
     case 'resources/list':

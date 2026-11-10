@@ -15,6 +15,15 @@ function makeRpc(handler: (node: string, method: string, params: unknown) => unk
   return { port: { request: request as unknown as RpcPort['request'] }, request }
 }
 
+const mcpFacts = {
+  bytes_seen: 2,
+  bytes_kept: 2,
+  total_lines: 1,
+  head_dropped: false,
+  partial_first_line: false,
+  source_complete: true,
+}
+
 describe('mcp source', () => {
   it('lists and calls with a workspace', async () => {
     const { port, request } = makeRpc((_node, method) => {
@@ -32,7 +41,10 @@ describe('mcp source', () => {
           ],
         }
       }
-      return { content: [{ type: 'text', text: 'ok' }], isError: false }
+      return {
+        value: { content: [{ type: 'text', text: 'ok' }], isError: false },
+        facts: mcpFacts,
+      }
     })
     const source = mcpSource(port)
 
@@ -55,7 +67,80 @@ describe('mcp source', () => {
       server: 'files',
       tool: 'read_file',
       arguments: { path: '/tmp/a' },
+      max_bytes: 51200,
     })
+  })
+
+  it('keeps a fitting answer as the upstream value and its own body', async () => {
+    const upstream = {
+      content: [
+        { type: 'text', text: 'first' },
+        { type: 'text', text: 'second' },
+      ],
+    }
+    const { port } = makeRpc(() => ({ value: upstream, facts: mcpFacts }))
+    const source = mcpSource(port)
+
+    const call = await source.call(scope, 'files', 'read_file', {}, 4096)
+
+    expect(call.value).toBe(upstream)
+    expect(call.text).toBe('first\nsecond')
+  })
+
+  it('renders a stored answer as its tail, its skipped blocks and a result hint', async () => {
+    const summary = {
+      result: 'tail line\n',
+      bytes: 70_000,
+      complete: true,
+      parts: [
+        { index: 0, kind: 'text', bytes: 69_984, stored: true },
+        { index: 1, kind: 'image', mime: 'image/png', bytes: 16, stored: false },
+      ],
+    }
+    const facts = {
+      ...mcpFacts,
+      bytes_seen: 70_000,
+      bytes_kept: 70_000,
+      total_lines: 1_200,
+    }
+    const { port, request } = makeRpc(() => ({
+      value: summary,
+      id: '3-1k',
+      facts,
+    }))
+    const source = mcpSource(port)
+
+    const call = await source.call(scope, 'files', 'read_file', {})
+
+    expect(call.value).toBe(summary)
+    expect(call.text).toContain('tail line')
+    expect(call.text).toContain('1 block(s) not stored: image image/png (16 B)')
+    expect(call.text).toContain(
+      '1200 lines stored; read with result { node: "dev", id: "3-1k", selector: ["-200"] }',
+    )
+    expect(request).toHaveBeenCalledWith('dev', 'mcp.call', {
+      workspace: 'proj',
+      server: 'files',
+      tool: 'read_file',
+      arguments: {},
+      max_bytes: 51200,
+    })
+  })
+
+  it('bounds a resource read the same way', async () => {
+    const summary = {
+      result: 'body\n',
+      bytes: 4,
+      complete: true,
+      parts: [{ index: 0, kind: 'text', bytes: 4, stored: true }],
+    }
+    const { port } = makeRpc(() => ({ value: summary, id: '4-2k', facts: mcpFacts }))
+    const source = mcpSource(port)
+
+    const read = await source.resource(scope, 'files', 'file:///tmp/a.txt', 8192)
+
+    expect(read.value).toBe(summary)
+    expect(read.text).toContain('read with result { node: "dev", id: "4-2k"')
   })
 
   it('requires a workspace', async () => {

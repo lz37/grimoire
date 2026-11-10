@@ -1430,7 +1430,13 @@ tool: string,
 /**
  * The tool's own argument object; read as `{}` when absent.
  */
-arguments?: Record<string, unknown>, };
+arguments?: Record<string, unknown>,
+/**
+ * Inline budget of the whole answer (`X`). Absent means
+ * [`DEFAULT_RESULT_BYTES`]. An answer that crosses it is stored on the node,
+ * under the `id` the result carries, and `value` becomes its summary.
+ */
+max_bytes?: number, };
 
 /**
  * Parameters of `mcp.resources`: one workspace, which of its servers, and where
@@ -1490,7 +1496,13 @@ server: string,
 /**
  * The resource URI exactly as the server listed it, or as a template expands it.
  */
-uri: string, };
+uri: string,
+/**
+ * Inline budget of the whole answer (`X`). Absent means
+ * [`DEFAULT_RESULT_BYTES`]. An answer that crosses it is stored on the node,
+ * under the `id` the result carries, and `value` becomes its summary.
+ */
+max_bytes?: number, };
 
 /**
  * One part of a resource's contents.
@@ -1510,8 +1522,60 @@ mimeType?: string, text?: string, };
 
 /**
  * `mcp.resource` result: one server's contents for one URI.
+ *
+ * This is the `value` shape of a [`McpResult`]: the node builds it, and a fitting
+ * answer returns it unchanged.
  */
 export type McpResourceResult = { server: string, contents: Array<McpResourceContents>, };
+
+/**
+ * What one `mcp.call` or `mcp.resource` answers.
+ *
+ * `value` is the upstream's own answer, unchanged, when it fit the caller's inline
+ * budget: the recorded `CallToolResult` for a call, and a [`McpResourceResult`] for
+ * a resource. An answer that crossed that budget is stored on the node instead:
+ * `id` addresses it, `facts.parts` says which blocks it holds, and `value` becomes
+ * the [`McpSummary`] because the upstream object itself is no longer inline.
+ */
+export type McpResult = {
+/**
+ * The upstream's own answer, or its [`McpSummary`] once it was stored.
+ */
+value: unknown,
+/**
+ * The stored result, present only when the answer crossed `max_bytes`.
+ */
+id?: string,
+/**
+ * What the answer held, including one entry per content block.
+ */
+facts: Facts, };
+
+/**
+ * What a stored MCP answer puts in `value` in place of the upstream result.
+ *
+ * The upstream object is not inlined any more, so this is the honest half: the
+ * text tail the node kept, how much the upstream sent, whether the whole of it is
+ * readable through `result`, and every content block in response order.
+ */
+export type McpSummary = {
+/**
+ * The text tail the node kept inline; the rest is readable through `result`.
+ */
+result: string,
+/**
+ * Payload bytes the upstream's answer carried, across every block. A binary
+ * block counts its decoded bytes, not its base64 spelling.
+ */
+bytes: number,
+/**
+ * The stored result holds every byte of text the answer carried.
+ */
+complete: boolean,
+/**
+ * Every content block, in response order.
+ */
+parts: Array<FactPart>, };
 
 /**
  * Stable error identifier. Codes are never reused; `message` is free-form and

@@ -729,6 +729,7 @@ impl Backend for NodeBackend {
                 task,
                 Arc::clone(&self.workspaces),
                 Arc::clone(&self.mcp),
+                Arc::clone(&self.streams),
             )),
             // Resource pages and reads are upstream calls like a tool call: bounded
             // by the request's deadline, and dropped when the caller withdraws.
@@ -741,6 +742,7 @@ impl Backend for NodeBackend {
                 task,
                 Arc::clone(&self.workspaces),
                 Arc::clone(&self.mcp),
+                Arc::clone(&self.streams),
             )),
             // The image bytes are the events, so this request owns its stream, its
             // stop latch and its deadline.

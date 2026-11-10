@@ -56,7 +56,7 @@ explicit node/workspace  >  anchor.node/anchor.workspace  >  error
 | `delete`    | `node?`, `workspace?`, `path`, `recursive?`                                                           | Remove one entry or a tree.                           |
 | `global`    | `action`, `file?`, `content?`, `old_string?`, `new_string?`, `replace_all?`                           | List/read/write/edit/delete one global file.          |
 | `result`    | `node?`, `workspace?`, `id?`, `selector?`, `max_bytes?`                                               | List stored results, or read one by line range.       |
-| `mcp`       | `action?`, `node?`, `workspace?`, `server?`, `tool?`, `arguments?`, `uri?`                            | List servers/tools, call, read a resource, lifecycle. |
+| `mcp`       | `action?`, `node?`, `workspace?`, `server?`, `tool?`, `arguments?`, `uri?`, `max_bytes?`              | List servers/tools, call, read a resource, lifecycle. |
 | `lsp`       | `action?`, `node?`, `workspace?`, `server?`, `path?`, `line?`, `column?`, `include_declaration?`      | List servers, diagnostics, navigation.                |
 | `shell`     | `node?`, `workspace?`, `workdir`, `command`, `shell?`, `run_in_background?`, `timeout?`, `max_bytes?` | Run one command in a fresh shell.                     |
 | `glob`      | `node?`, `workspace?`, `path`, `pattern`                                                              | List matching paths under one directory.              |
@@ -108,6 +108,20 @@ A foreground `shell` past its inline budget, or a background job, is a **stored 
 - `facts` reports `total_lines`, `head_dropped`, `partial_first_line`, `source_complete`, `incomplete_reason`, and, for a command, `exit_code`, `signal`, `duration_ms`.
 - A page that hits the byte budget cuts on a real-line boundary and returns `next_selector`; a page whose first line is larger than the budget returns its prefix with `truncated: true` and no continuation for that line.
 - Results are private to the Agent that produced them: another Agent's id, a missing id, and an expired id are all `result_unavailable` (`data.reason`). The host keeps no bytes and no index; the node is the only holder.
+
+## Big MCP responses
+
+`mcp` with `action: "call"` or `action: "resource"` takes `max_bytes` (default
+50 KiB). A response that fits keeps the tool's own structured value untouched. A
+larger one becomes a stored result on the node, exactly like a big shell run: the
+answer carries the tail, an `id`, `facts.parts` (one entry per content block:
+index, kind, mime, bytes, stored) and a summary value
+`{ result, bytes, complete, parts }`, and the body is read with
+`result { node, id, selector }`.
+
+Blocks that are not text (image, audio, a binary resource) never enter the stored
+body; they are listed in `facts.parts` and reach the model as their own content
+blocks.
 
 ## Errors
 

@@ -25,6 +25,7 @@ use sigil_protocol::{ErrorCode, ProtocolError, WorkspaceOpenParams};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, WriteHalf};
 use tokio::sync::Notify;
 
+use crate::stream::store::{Limits, StreamStore};
 use crate::test_support::temp_dir;
 use crate::workspace::Registry;
 
@@ -378,13 +379,21 @@ impl Fixtures {
 pub(crate) struct Harness {
     pub fixtures: Arc<Fixtures>,
     pub runtime: Arc<McpRuntime>,
+    /// The result store a bounded call streams into.
+    pub streams: Arc<StreamStore>,
 }
 
 impl Harness {
     pub fn new() -> Self {
         let fixtures = Arc::new(Fixtures::new());
         let runtime = Arc::new(fixtures.runtime());
-        Self { fixtures, runtime }
+        let streams = StreamStore::open(temp_dir("mcp-harness-streams"), Limits::default())
+            .expect("a result directory");
+        Self {
+            fixtures,
+            runtime,
+            streams,
+        }
     }
 
     pub fn server(&self, key: &str, fixture: Fixture) -> Handle {

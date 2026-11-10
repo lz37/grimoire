@@ -10,6 +10,7 @@ interface McpArgs {
   readonly tool?: string
   readonly arguments?: Record<string, unknown>
   readonly uri?: string
+  readonly max_bytes?: number
 }
 
 /** `mcp` lists servers/tools, calls a tool, reads a resource, or controls a server. */
@@ -31,6 +32,11 @@ export const mcpTool: ToolSpec<McpArgs> = {
       tool: { type: 'string' },
       arguments: { type: 'object', additionalProperties: true },
       uri: { type: 'string' },
+      max_bytes: {
+        type: 'integer',
+        minimum: 1,
+        description: 'Inline budget for the answer; a larger one is stored and read with result',
+      },
     },
   },
   async execute(args, ctx) {
@@ -46,14 +52,14 @@ export const mcpTool: ToolSpec<McpArgs> = {
       if (args.server === undefined || args.tool === undefined) {
         throw new CoreError('upstream_error', 'call needs server and tool')
       }
-      return ctx.mcp.call(scope, args.server, args.tool, args.arguments ?? {})
+      return ctx.mcp.call(scope, args.server, args.tool, args.arguments ?? {}, args.max_bytes)
     }
 
     if (action === 'resource') {
       if (args.server === undefined || args.uri === undefined) {
         throw new CoreError('upstream_error', 'resource needs server and uri')
       }
-      return ctx.mcp.resource(scope, args.server, args.uri)
+      return ctx.mcp.resource(scope, args.server, args.uri, args.max_bytes)
     }
 
     return ctx.mcp.control(scope, action, args.server)
