@@ -98,12 +98,14 @@ function statOf(path: string, config: string): unknown {
 
 /** One configuration file's `fs.read` answer. */
 function readOf(path: string, config: string): unknown {
-  const lines = config.split('\n')
+  const total = config.split('\n').length
   return {
     path,
-    offset: 1,
-    lines: lines.map((text, index) => ({ number: index + 1, text })),
-    totalLines: lines.length,
+    text: config,
+    first_line: 1,
+    last_line: total,
+    total_lines: total,
+    truncated: false,
     version: 'v1',
     resolved_as: 'literal',
   }

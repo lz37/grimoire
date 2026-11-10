@@ -1298,8 +1298,8 @@ mod tests {
             &FsReadParams {
                 path: text(&path),
                 selector_fallback: None,
-                offset: 1,
-                limit: 10,
+                selector: None,
+                max_bytes: None,
                 workspace: None,
             },
             &crate::observe::Watch::default(),
@@ -1307,7 +1307,7 @@ mod tests {
         .expect("read back");
 
         assert_eq!(read.total_lines, 2);
-        assert_eq!(read.lines[1].text, "two");
+        assert_eq!(read.text, "1:one\n2:two");
         assert_eq!(read.version, written.version);
     }
 

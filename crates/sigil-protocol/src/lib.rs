@@ -65,7 +65,7 @@ pub use rpc::{
     DETAIL_NOT_A_REGULAR_FILE, DETAIL_NOT_AN_IMAGE, DETAIL_UNSUPPORTED_IMAGE_TYPE, DeleteFailure,
     DeletedEntry, DeletedKind, EntryKind, EnvironmentStatus, FactPart, FactPartKind, Facts,
     FormatStatus, FsDeleteParams, FsDeleteResult, FsEditParams, FsEditResult, FsImageParams,
-    FsImageResult, FsListEntry, FsListParams, FsListResult, FsReadLine, FsReadParams, FsReadResult,
+    FsImageResult, FsListEntry, FsListParams, FsListResult, FsReadParams, FsReadResult,
     FsStatParams, FsStatResult, FsWriteParams, FsWriteResult, IMAGE_CHUNK_BYTES, ImageMediaType,
     IncompleteReason, JobGetParams, JobInfo, JobKillOutcome, JobKillParams, JobKillResult,
     JobListResult, JobStatus, ListEntryKind, LspDiagnosticsParams, LspDiagnosticsResult, LspFormat,

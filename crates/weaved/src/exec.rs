@@ -1197,8 +1197,6 @@ mod tests {
                 serde_json::json!({
                     "path": path.to_string_lossy(),
                     "selectorFallback": ":2-3",
-                    "offset": 1,
-                    "limit": 2000,
                 }),
                 5_000,
             ),
@@ -1207,7 +1205,8 @@ mod tests {
             panic!("read must succeed");
         };
         let read: FsReadResult = serde_json::from_value(value).expect("read result shape");
-        assert_eq!(read.lines.len(), 2);
+        assert_eq!(read.text, "2:two\n3:three");
+        assert_eq!(read.last_line, 3);
         assert_eq!(read.total_lines, 3);
     }
 
@@ -1218,7 +1217,7 @@ mod tests {
             &request(
                 "1",
                 METHOD_FS_READ,
-                serde_json::json!({ "offset": 1, "limit": 10 }),
+                serde_json::json!({ "selector": ["1-10"] }),
                 5_000,
             ),
             &crate::observe::Watch::default(),
@@ -1520,7 +1519,7 @@ mod tests {
             request(
                 "r",
                 METHOD_FS_READ,
-                serde_json::json!({ "path": served, "offset": 1, "limit": 10 }),
+                serde_json::json!({ "path": served, "selector": ["1-10"] }),
                 10_000,
             ),
         )
@@ -1530,7 +1529,7 @@ mod tests {
         };
         assert_eq!(id, "r");
         let read: FsReadResult = serde_json::from_value(result).expect("read shape");
-        assert_eq!(read.lines[0].text, "one");
+        assert_eq!(read.text, "1:one");
 
         let Response::Ok { id, .. } = dispatched(
             &mut dispatcher,
@@ -1570,7 +1569,7 @@ mod tests {
             request(
                 "r",
                 METHOD_FS_READ,
-                serde_json::json!({ "path": served, "offset": 1, "limit": 10 }),
+                serde_json::json!({ "path": served, "selector": ["1-10"] }),
                 10_000,
             ),
         )
@@ -1730,8 +1729,7 @@ mod tests {
             METHOD_FS_READ,
             serde_json::json!({
                 "path": big.to_string_lossy(),
-                "offset": 1,
-                "limit": 1,
+                "selector": ["1"],
             }),
             60_000,
         ));
@@ -1980,7 +1978,7 @@ mod tests {
             (
                 "r1",
                 METHOD_FS_READ,
-                serde_json::json!({ "path": served, "offset": 1, "limit": 10 }),
+                serde_json::json!({ "path": served, "selector": ["1-10"] }),
             ),
             (
                 "g1",

@@ -522,7 +522,7 @@ const SCENARIOS = [
         `write text: ${write.result}`,
       ])
       checks.push([edit.result.includes('(1 replacements)'), `edit text: ${edit.result}`])
-      checks.push([read2.result.includes('1: beta'), `read after edit: ${read2.result}`])
+      checks.push([read2.result.includes('1:beta'), `read after edit: ${read2.result}`])
       checks.push([del.result.startsWith('deleted 1 entries'), `delete text: ${del.result}`])
       checks.push([
         read3.status !== 'completed' && read3.result.includes('not_found'),
@@ -601,12 +601,14 @@ const SCENARIOS = [
       { tool: 'anchor', args: { node: NODES.a.alias, workspace: 'root' } },
       { tool: 'read', args: { path: '.' } },
       { tool: 'read', args: { path: 'lines.txt' } },
-      { tool: 'read', args: { path: 'lines.txt', offset: 2, limit: 2 } },
+      { tool: 'read', args: { path: 'lines.txt', selector: ['2-3'] } },
+      { tool: 'read', args: { path: 'lines.txt', selector: ['5', '1-2'] } },
+      { tool: 'read', args: { path: 'lines.txt', selector: ['2-3', 'raw'] } },
       { tool: 'read', args: { path: 'src' } },
       { text: 'read shapes complete' },
     ],
     check({ rows }) {
-      const [, , dirRead, full, window, srcDir] = rows
+      const [, , dirRead, full, window, disjoint, raw, srcDir] = rows
       const checks = []
       checks.push([
         /^hello\.txt \(file, \d+ B\)$/mu.test(dirRead.result) &&
@@ -614,16 +616,28 @@ const SCENARIOS = [
         `read on a directory lists entries via fs.list: ${dirRead.result.slice(0, 300)}`,
       ])
       checks.push([
-        full.result.includes('1: line-1') && full.result.includes('5: line-5'),
-        `full read renders numbered lines: ${full.result}`,
-      ])
-      checks.push([
-        full.result === '1: line-1\n2: line-2\n3: line-3\n4: line-4\n5: line-5',
+        full.result === '1:line-1\n2:line-2\n3:line-3\n4:line-4\n5:line-5',
         `full read renders every numbered line: ${JSON.stringify(full.result)}`,
       ])
       checks.push([
-        window.result === '2: line-2\n3: line-3',
-        `offset/limit window is exactly lines 2-3: ${JSON.stringify(window.result)}`,
+        window.result === '2:line-2\n3:line-3',
+        `selector window is exactly lines 2-3: ${JSON.stringify(window.result)}`,
+      ])
+      checks.push([
+        disjoint.result === '1:line-1\n2:line-2\n5:line-5',
+        `two disjoint ranges are one ascending page: ${JSON.stringify(disjoint.result)}`,
+      ])
+      // The harness records the rendered result, not the structured value, so the
+      // field shape is asserted in the arcanist tests; here the proof is that the
+      // page is complete and carries no truncation note.
+      checks.push([
+        !disjoint.result.includes('stopped at its byte budget') &&
+          !disjoint.result.includes('next: read'),
+        `a complete page carries no continuation note: ${JSON.stringify(disjoint.result.slice(-120))}`,
+      ])
+      checks.push([
+        raw.result === 'line-2\nline-3',
+        `raw suppresses the numbers: ${JSON.stringify(raw.result)}`,
       ])
       checks.push([
         srcDir.result.includes('sample.rs') && srcDir.result.includes('lib.rs'),

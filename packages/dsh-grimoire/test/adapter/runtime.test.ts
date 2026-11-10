@@ -100,10 +100,16 @@ describe('parameter conversion', () => {
     expect(read).toBeDefined()
     const parameters = toDshParameters(read!.parameters)
     expect(parameters.path).toMatchObject({ type: 'string', required: true })
-    // dsh's value-schema DSL has no `minimum`; the range must survive as prose.
-    expect(parameters.offset).toEqual({ type: 'integer', description: 'at least 1' })
-    expect(parameters.limit).toMatchObject({ type: 'integer' })
+    expect(parameters.selector).toMatchObject({ type: 'array' })
+    // dsh's value-schema DSL has no `minimum`; the bound must survive as prose.
+    expect(parameters.max_bytes).toMatchObject({
+      type: 'integer',
+      description: expect.stringContaining('at least 1'),
+    })
     expect(JSON.stringify(parameters)).not.toContain('minimum')
+    // The window fields are gone from the model surface, not merely unused.
+    expect(parameters.offset).toBeUndefined()
+    expect(parameters.limit).toBeUndefined()
   })
 })
 
@@ -167,10 +173,13 @@ describe('one call over a real link', () => {
       if (request.method === 'fs.read') {
         return ok(request, {
           path: 'file.txt',
-          offset: 1,
-          lines: [{ number: 1, text: 'hello' }],
-          totalLines: 1,
+          text: '1:hello',
+          first_line: 1,
+          last_line: 1,
+          total_lines: 1,
+          truncated: false,
           version: 'v1',
+          resolved_as: 'literal',
         })
       }
       return undefined
@@ -195,7 +204,7 @@ describe('one call over a real link', () => {
 
     await tool(host, agent, 'anchor').execute({ node: 'alpha', workspace: 'proj' }, execFor(agent))
     const read = await call(tool(host, agent, 'read'), { path: 'file.txt' }, execFor(agent))
-    expect(read.content.map((part) => part.text).join('\n')).toBe('1: hello')
+    expect(read.content.map((part) => part.text).join('\n')).toBe('1:hello')
   })
 })
 

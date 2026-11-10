@@ -33,7 +33,13 @@ const DSH = process.env.DSH_BIN ?? 'dsh'
 const WEAVED = process.env.WEAVED_BIN ?? path.join(REPO, 'target/debug/weaved')
 const PORT = Number(process.env.GRIMOIRE_E2E_PORT ?? 43841)
 const MODEL = process.env.GRIMOIRE_E2E_MODEL ?? 'deepseek-v4.1-flash'
-const BASE_URL = process.env.LITELLM_BASE_URL
+// The pi-ai provider appends `/v1/messages`, so the profile's base URL must not
+// already end in `/v1` (a `/v1/v1/messages` request 404s).
+const BASE_URL = (() => {
+  const raw = process.env.LITELLM_BASE_URL
+  if (raw === undefined) return undefined
+  return raw.replace(/\/+$/u, '').replace(/\/v1$/u, '')
+})()
 const API_KEY = process.env.LITELLM_API_KEY
 
 if (BASE_URL === undefined || API_KEY === undefined) {
@@ -214,6 +220,12 @@ function patch(key) {
         key: "${key}"
     lsp:
       configHints: false
+
+- insert:
+    - id: grimoire-mode
+      name: 'dsh-grimoire/mode'
+      config:
+        preset: '*'
 
 - id: llm-pi-ai
   config:

@@ -33,7 +33,7 @@ use crate::rpc::{
     DETAIL_NOT_A_REGULAR_FILE, DETAIL_NOT_AN_IMAGE, DETAIL_UNSUPPORTED_IMAGE_TYPE, DeleteFailure,
     DeletedEntry, DeletedKind, EntryKind, EnvironmentStatus, FactPart, FactPartKind, Facts,
     FormatStatus, FsDeleteParams, FsDeleteResult, FsEditParams, FsEditResult, FsImageParams,
-    FsImageResult, FsListEntry, FsListParams, FsListResult, FsReadLine, FsReadParams, FsReadResult,
+    FsImageResult, FsListEntry, FsListParams, FsListResult, FsReadParams, FsReadResult,
     FsStatParams, FsStatResult, FsWriteParams, FsWriteResult, IMAGE_CHUNK_BYTES, ImageMediaType,
     IncompleteReason, JobGetParams, JobInfo, JobKillOutcome, JobKillParams, JobKillResult,
     JobListResult, JobStatus, ListEntryKind, LspDiagnosticsParams, LspDiagnosticsResult, LspFormat,
@@ -521,7 +521,6 @@ fn push_declarations(out: &mut String, cfg: &Config) {
     push_type::<FsListEntry>(out, cfg);
     push_type::<FsListResult>(out, cfg);
     push_type::<FsReadParams>(out, cfg);
-    push_type::<FsReadLine>(out, cfg);
     push_type::<FsReadResult>(out, cfg);
     push_type::<FsWriteParams>(out, cfg);
     push_type::<LspSync>(out, cfg);
@@ -671,18 +670,17 @@ mod tests {
     use crate::rpc::{
         DeleteFailure, DeletedEntry, DeletedKind, EntryKind, FactPart, FactPartKind, Facts,
         FormatStatus, FsDeleteParams, FsDeleteResult, FsEditParams, FsEditResult, FsImageParams,
-        FsImageResult, FsReadLine, FsReadParams, FsReadResult, FsStatParams, FsStatResult,
-        FsWriteParams, FsWriteResult, ImageMediaType, IncompleteReason, JobGetParams, JobInfo,
-        JobKillOutcome, JobKillParams, JobKillResult, JobListResult, JobStatus,
-        LspDiagnosticsParams, LspDiagnosticsResult, LspFormat, LspServerDiagnostics, LspSync,
-        McpCallParams, McpLifecycleResult, McpListResult, McpServerState, McpServerTools,
-        McpServersParams, McpToolParams, Precondition, ReadResolution, ResultInfo,
-        ResultListResult, ResultReadParams, ResultReadResult, ResultReleaseParams,
-        ResultReleaseResult, SearchGlobParams, SearchGlobResult, SearchGrepParams,
-        SearchGrepResult, SearchLineMatch, SearchPathMatch, ShellKind, ShellRunParams,
-        ShellRunResult, ShellStartParams, ShellStartResult, ShellTail, WorkspaceInfo,
-        WorkspaceListResult, WorkspaceNameParams, WorkspaceOpenParams, WorkspaceService,
-        WorkspaceStatus, WriteOperation,
+        FsImageResult, FsReadParams, FsReadResult, FsStatParams, FsStatResult, FsWriteParams,
+        FsWriteResult, ImageMediaType, IncompleteReason, JobGetParams, JobInfo, JobKillOutcome,
+        JobKillParams, JobKillResult, JobListResult, JobStatus, LspDiagnosticsParams,
+        LspDiagnosticsResult, LspFormat, LspServerDiagnostics, LspSync, McpCallParams,
+        McpLifecycleResult, McpListResult, McpServerState, McpServerTools, McpServersParams,
+        McpToolParams, Precondition, ReadResolution, ResultInfo, ResultListResult,
+        ResultReadParams, ResultReadResult, ResultReleaseParams, ResultReleaseResult,
+        SearchGlobParams, SearchGlobResult, SearchGrepParams, SearchGrepResult, SearchLineMatch,
+        SearchPathMatch, ShellKind, ShellRunParams, ShellRunResult, ShellStartParams,
+        ShellStartResult, ShellTail, WorkspaceInfo, WorkspaceListResult, WorkspaceNameParams,
+        WorkspaceOpenParams, WorkspaceService, WorkspaceStatus, WriteOperation,
     };
     use crate::version::{
         CLOSE_BAD_FRAME, CLOSE_NAME_CONFLICT, CLOSE_OVERLOADED, CLOSE_REPLACED, CLOSE_SHUTDOWN,
@@ -978,28 +976,21 @@ mod tests {
                 FsReadParams {
                     path: "/home/dev/proj/src/a.ts".to_string(),
                     selector_fallback: Some(":10-20".to_string()),
-                    offset: 10,
-                    limit: 11,
+                    selector: Some(vec!["10-20".to_string()]),
+                    max_bytes: Some(65_536),
                     workspace: None,
-                },
-            ),
-            sample(
-                "FsReadLine",
-                FsReadLine {
-                    number: 10,
-                    text: "const answer = 42".to_string(),
                 },
             ),
             sample(
                 "FsReadResult",
                 FsReadResult {
                     path: "/home/dev/proj/src/a.ts".to_string(),
-                    offset: 10,
-                    lines: vec![FsReadLine {
-                        number: 10,
-                        text: "const answer = 42".to_string(),
-                    }],
+                    text: "10:const answer = 42".to_string(),
+                    first_line: 1,
+                    last_line: 10,
                     total_lines: 120,
+                    next_selector: Some(vec!["11-300".to_string()]),
+                    truncated: true,
                     version: "v1".to_string(),
                     resolved_as: ReadResolution::Lines,
                     workspace: None,

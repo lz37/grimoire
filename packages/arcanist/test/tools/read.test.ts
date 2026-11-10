@@ -26,8 +26,54 @@ describe('read tool', () => {
     expect(read).toHaveBeenCalledWith(
       { node: 'dev', workspace: 'proj', root: '/roots/dev/proj' },
       'src/a.ts',
-      { offset: 1, limit: 200, mode: 'text' },
+      { mode: 'text' },
     )
+  })
+
+  it('forwards the selector, the budget and the mode', async () => {
+    const read = vi.fn(async () => ({
+      value: {},
+      text: 'ok',
+    }))
+    const ctx = makeContext({
+      anchor: { node: 'dev', workspace: 'proj' },
+      fs: {
+        read,
+        write: vi.fn(),
+        edit: vi.fn(),
+        delete: vi.fn(),
+        glob: vi.fn(),
+        grep: vi.fn(),
+      },
+    })
+
+    await readTool.execute({ path: 'src/a.ts', selector: ['100-200', 'raw'], max_bytes: 4096 }, ctx)
+    await readTool.execute({ path: 'pic.png', mode: 'img' }, ctx)
+
+    expect(read).toHaveBeenNthCalledWith(
+      1,
+      { node: 'dev', workspace: 'proj', root: '/roots/dev/proj' },
+      'src/a.ts',
+      { selector: ['100-200', 'raw'], maxBytes: 4096, mode: 'text' },
+    )
+    expect(read).toHaveBeenNthCalledWith(
+      2,
+      { node: 'dev', workspace: 'proj', root: '/roots/dev/proj' },
+      'pic.png',
+      { mode: 'img' },
+    )
+  })
+
+  it('describes the selector grammar it shares with result', () => {
+    expect(Object.keys(readTool.parameters.properties)).toEqual([
+      'node',
+      'workspace',
+      'path',
+      'selector',
+      'max_bytes',
+      'mode',
+    ])
+    expect(readTool.description).toContain('same grammar result takes')
   })
 
   it('resolves a workspace-only anchor to the unique node', async () => {

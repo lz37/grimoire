@@ -11,28 +11,125 @@ function makeRpc(handler: (node: string, method: string, params: unknown) => unk
   return { port: { request: request as unknown as RpcPort['request'] }, request }
 }
 
+/** One `fs.read` page, as the node answers it. */
+function page(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    path: '/roots/dev/proj/src/a.ts',
+    text: '1:hello',
+    first_line: 1,
+    last_line: 1,
+    total_lines: 1,
+    truncated: false,
+    version: 'v1',
+    resolved_as: 'literal',
+    ...overrides,
+  }
+}
+
 describe('fs source', () => {
-  it('reads a file window', async () => {
+  it('reads one page with the shared selector', async () => {
     const calls: unknown[] = []
     const { port } = makeRpc((_node, method, params) => {
       calls.push([method, params])
       if (method === 'fs.stat') return { kind: 'file' }
-      return {
-        path: 'src/a.ts',
-        offset: 1,
-        lines: [{ number: 1, text: 'hello' }],
-        totalLines: 1,
-        version: 'v1',
-      }
+      return page({
+        text: '2:b\n3:c\n6:f\n7:g',
+        last_line: 7,
+        total_lines: 120,
+        resolved_as: 'lines',
+      })
     })
     const source = fsSource(port)
-    const outcome = await source.read(scope, 'src/a.ts', { offset: 1, limit: 200, mode: 'text' })
+    const outcome = await source.read(scope, 'src/a.ts', {
+      selector: ['6-7', '2-3'],
+      mode: 'text',
+    })
 
-    expect(outcome.text).toBe('1: hello')
+    expect(outcome.text).toBe('2:b\n3:c\n6:f\n7:g')
     expect(calls).toEqual([
       ['fs.stat', { path: 'src/a.ts', workspace: 'proj' }],
-      ['fs.read', { path: 'src/a.ts', workspace: 'proj', offset: 1, limit: 200 }],
+      ['fs.read', { path: 'src/a.ts', workspace: 'proj', selector: ['6-7', '2-3'] }],
     ])
+    // The page is the value, so the fields a mutation needs survive the render.
+    expect(outcome.value).toMatchObject({
+      version: 'v1',
+      resolved_as: 'lines',
+      first_line: 1,
+      last_line: 7,
+      total_lines: 120,
+      truncated: false,
+    })
+  })
+
+  it('sends neither a selector nor a budget when the read names none', async () => {
+    const { port, request } = makeRpc((_node, method) =>
+      method === 'fs.stat' ? { kind: 'file' } : page(),
+    )
+    const source = fsSource(port)
+    await source.read(scope, 'src/a.ts', { mode: 'text' })
+
+    expect(request).toHaveBeenLastCalledWith('dev', 'fs.read', {
+      path: 'src/a.ts',
+      workspace: 'proj',
+    })
+  })
+
+  it('forwards a byte budget as max_bytes', async () => {
+    const { port, request } = makeRpc((_node, method) =>
+      method === 'fs.stat' ? { kind: 'file' } : page(),
+    )
+    const source = fsSource(port)
+    await source.read(scope, 'src/a.ts', { maxBytes: 4096, mode: 'text' })
+
+    expect(request).toHaveBeenLastCalledWith('dev', 'fs.read', {
+      path: 'src/a.ts',
+      workspace: 'proj',
+      max_bytes: 4096,
+    })
+  })
+
+  it('renders a raw page exactly as the node folded it', async () => {
+    const { port } = makeRpc((_node, method) =>
+      method === 'fs.stat'
+        ? { kind: 'file' }
+        : page({ text: 'first\n↳continued\nsecond', last_line: 2, total_lines: 2 }),
+    )
+    const source = fsSource(port)
+    const outcome = await source.read(scope, 'src/a.ts', { selector: ['1-2', 'raw'], mode: 'text' })
+
+    expect(outcome.text).toBe('first\n↳continued\nsecond')
+  })
+
+  it('names the continuation when the page stopped at a line boundary', async () => {
+    const { port } = makeRpc((_node, method) =>
+      method === 'fs.stat'
+        ? { kind: 'file' }
+        : page({
+            text: '1:a\n2:b',
+            last_line: 2,
+            total_lines: 40,
+            truncated: true,
+            next_selector: ['3-40'],
+          }),
+    )
+    const source = fsSource(port)
+    const outcome = await source.read(scope, 'src/a.ts', { selector: ['1-20'], mode: 'text' })
+
+    expect(outcome.text).toBe(
+      '1:a\n2:b\nthe page stopped at its byte budget\nnext: read { path: "src/a.ts", selector: ["3-40"] }',
+    )
+  })
+
+  it('says only that the page stopped when nothing of it is left to select', async () => {
+    const { port } = makeRpc((_node, method) =>
+      method === 'fs.stat'
+        ? { kind: 'file' }
+        : page({ text: '1:a very long li', last_line: 1, total_lines: 1, truncated: true }),
+    )
+    const source = fsSource(port)
+    const outcome = await source.read(scope, 'src/a.ts', { mode: 'text' })
+
+    expect(outcome.text).toBe('1:a very long li\nthe page stopped at its byte budget')
   })
 
   it('lists a directory', async () => {
@@ -49,9 +146,18 @@ describe('fs source', () => {
       }
     })
     const source = fsSource(port)
-    const outcome = await source.read(scope, '.', { offset: 1, limit: 200, mode: 'text' })
+    const outcome = await source.read(scope, '.', { mode: 'text' })
 
     expect(outcome.text).toBe('src (dir)\na.ts (file, 12 B)')
+    expect(outcome.value).toEqual({
+      path: '.',
+      entries: [
+        { name: 'src', kind: 'dir' },
+        { name: 'a.ts', kind: 'file', size: 12 },
+      ],
+      total: 2,
+      truncated: false,
+    })
   })
 
   it('writes, edits, and deletes with field params', async () => {
@@ -87,7 +193,7 @@ describe('fs source', () => {
 })
 
 describe('fs image reads', () => {
-  it('reads an image through the image port instead of a text window', async () => {
+  it('reads an image through the image port instead of a text page', async () => {
     const { port, request } = makeRpc(() => ({}))
     const read = vi.fn(async () => ({
       path: '/roots/dev/proj/pic.png',
@@ -101,7 +207,7 @@ describe('fs image reads', () => {
     }))
     const source = fsSource(port, { read })
 
-    const outcome = await source.read(scope, 'pic.png', { offset: 1, limit: 200, mode: 'img' })
+    const outcome = await source.read(scope, 'pic.png', { mode: 'img' })
 
     expect(read).toHaveBeenCalledWith(scope, 'pic.png')
     expect(request).not.toHaveBeenCalled()
@@ -142,7 +248,7 @@ describe('fs image reads', () => {
       }),
     })
 
-    const outcome = await source.read(scope, 'big.png', { offset: 1, limit: 200, mode: 'img' })
+    const outcome = await source.read(scope, 'big.png', { mode: 'img' })
 
     expect(outcome.text).toEqual(expect.stringContaining('multiply coordinates by 4.00'))
   })
@@ -150,8 +256,8 @@ describe('fs image reads', () => {
   it('keeps image mode a hard failure when the deployment has no image port', async () => {
     const source = fsSource({ request: vi.fn() })
 
-    await expect(
-      source.read(scope, 'pic.png', { offset: 1, limit: 200, mode: 'img' }),
-    ).rejects.toMatchObject({ code: 'upstream_error' })
+    await expect(source.read(scope, 'pic.png', { mode: 'img' })).rejects.toMatchObject({
+      code: 'upstream_error',
+    })
   })
 })

@@ -1,61 +1,29 @@
 //! The line-selector suffix a model may append to a path: `:120-180`,
 //! `:50+150`, `:-60`, `:raw`.
 //!
-//! weaved only ever applies a selector to the *base* path, and only after the
+//! weaved only ever applies a suffix to the *base* path, and only after the
 //! literal path (suffix included) did not exist. The forms are frozen in the
 //! tool contract, so parsing is strict: an unrecognized suffix is a malformed
 //! request, not a silent whole-file read.
 //!
-//! A bare `:50` selects line 50 alone. `:50-` runs to end of file, `:50+150`
-//! takes 150 lines from 50, `:-60` takes the last 60 lines, and `:raw` (or a
-//! bare `:`) leaves the window to the request's own `offset`/`limit`. A
-//! descending range such as `:180-120` is the same window in ascending order.
+//! The suffix is one more spelling of the selector list `read` and `result`
+//! share: it parses into one token of that grammar (`"120-180"`, `"-60"`, …) and
+//! the `raw` modifier, and the page is rendered by the one shared renderer. A
+//! bare `:50` selects line 50 alone, `:50-` runs to end of file, `:50+150` takes
+//! 150 lines from 50, `:-60` takes the last 60 lines, and `:` names no range at
+//! all. A descending range such as `:180-120` is the same range in ascending
+//! order.
 
-/// Hard cap on lines returned by one read, whatever the selector asks for.
-pub const MAX_WINDOW: u64 = 2000;
-
-/// One parsed selector.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Selector {
-    /// `:N` — line N alone.
-    Single(u64),
-    /// `:A-B` — inclusive range, normalized to `A <= B`.
-    Range(u64, u64),
-    /// `:A-` — from A to end of file.
-    Open(u64),
-    /// `:A+K` — K lines from A.
-    Count(u64, u64),
-    /// `:-K` — the last K lines.
-    Tail(u64),
-    /// `:raw` or `:` — no selector window of its own.
-    Whole,
+/// The selector one path suffix contributes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Suffix {
+    /// The one line-range token the suffix names, in the shared grammar.
+    range: Option<String>,
+    /// Whether the suffix asked for output without line numbers.
+    raw: bool,
 }
 
-/// A resolved line window: a 1-based first line and a positive line count.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Window {
-    pub offset: u64,
-    pub limit: u64,
-}
-
-impl Window {
-    pub fn new(offset: u64, limit: u64) -> Self {
-        Self {
-            offset,
-            limit: limit.clamp(1, MAX_WINDOW),
-        }
-        .with_floor()
-    }
-
-    fn with_floor(self) -> Self {
-        Self {
-            offset: self.offset.max(1),
-            limit: self.limit.max(1),
-        }
-    }
-}
-
-impl Selector {
+impl Suffix {
     /// Parse the raw suffix, which includes its leading colon.
     ///
     /// Returns `None` for anything outside the frozen grammar, including a
@@ -66,65 +34,61 @@ impl Selector {
         if body.contains(':') {
             return None;
         }
-        if body.is_empty() || body.eq_ignore_ascii_case("raw") {
-            return Some(Self::Whole);
+        if body.is_empty() {
+            return Some(Self {
+                range: None,
+                raw: false,
+            });
         }
-        if let Some(rest) = body.strip_prefix('-') {
-            return Some(Self::Tail(count(rest)?));
+        if body.eq_ignore_ascii_case("raw") {
+            return Some(Self {
+                range: None,
+                raw: true,
+            });
         }
-        match body.find(['-', '+']) {
-            None => Some(Self::Single(count(body)?)),
-            Some(split) => {
-                let (left, right) = body.split_at(split);
-                let start = count(left)?;
-                let separator = right.as_bytes()[0];
-                let rest = &right[1..];
-                match separator {
-                    b'+' => Some(Self::Count(start, count(rest)?)),
-                    _ if rest.is_empty() => Some(Self::Open(start)),
-                    _ => {
-                        let end = count(rest)?;
-                        Some(Self::Range(start.min(end), start.max(end)))
+        let range = if let Some(rest) = body.strip_prefix('-') {
+            format!("-{}", count(rest)?)
+        } else {
+            match body.find(['-', '+']) {
+                None => count(body)?.to_string(),
+                Some(split) => {
+                    let (left, right) = body.split_at(split);
+                    let start = count(left)?;
+                    let separator = right.as_bytes()[0];
+                    let rest = &right[1..];
+                    match separator {
+                        b'+' => format!("{start}+{}", count(rest)?),
+                        _ if rest.is_empty() => format!("{start}-"),
+                        _ => {
+                            let end = count(rest)?;
+                            format!("{}-{}", start.min(end), start.max(end))
+                        }
                     }
                 }
             }
-        }
+        };
+        Some(Self {
+            range: Some(range),
+            raw: false,
+        })
     }
 
-    /// The window this selector asks for. `total_lines` is only consulted by the
-    /// tail form; `default` is the request's own `offset`/`limit`, used by forms
-    /// that name no range.
-    pub fn window(self, total_lines: u64, default: Window) -> Window {
-        let window = match self {
-            Self::Single(line) => Window {
-                offset: line,
-                limit: 1,
-            },
-            Self::Range(start, end) => Window {
-                offset: start,
-                limit: end - start + 1,
-            },
-            Self::Open(start) => Window {
-                offset: start,
-                limit: MAX_WINDOW,
-            },
-            Self::Count(start, lines) => Window {
-                offset: start,
-                limit: lines,
-            },
-            Self::Tail(lines) => {
-                // A tail larger than the line cap is clamped: one read can only
-                // return `MAX_WINDOW` lines, so the last `MAX_WINDOW` are the
-                // ones a caller could actually see.
-                let lines = lines.min(MAX_WINDOW);
-                Window {
-                    offset: total_lines.saturating_sub(lines).saturating_add(1),
-                    limit: lines,
-                }
-            }
-            Self::Whole => default,
+    /// The tokens one read applies.
+    ///
+    /// A suffix that names a range is the whole selection: it replaces the
+    /// request's own selector, which is what it did to the request's window
+    /// before the shared grammar existed. A suffix that names no range is a
+    /// modifier only, so the request's selector stands and `raw` is added.
+    #[must_use]
+    pub fn apply(&self, request: &[String]) -> Vec<String> {
+        let mut tokens = match &self.range {
+            Some(range) => vec![range.clone()],
+            None => request.to_vec(),
         };
-        Window::new(window.offset, window.limit)
+        if self.raw {
+            tokens.push("raw".to_string());
+        }
+        tokens
     }
 }
 
@@ -140,141 +104,57 @@ fn count(text: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::Suffix;
 
-    fn window(selector: &str, total: u64) -> Window {
-        let parsed = Selector::parse(selector).expect("valid selector");
-        parsed.window(total, Window::new(1, MAX_WINDOW))
+    fn tokens(suffix: &str) -> Vec<String> {
+        Suffix::parse(suffix).expect("valid suffix").apply(&[])
     }
 
     #[test]
-    fn every_frozen_form_parses() {
-        assert_eq!(Selector::parse(":120-180"), Some(Selector::Range(120, 180)));
-        assert_eq!(Selector::parse(":50+150"), Some(Selector::Count(50, 150)));
-        assert_eq!(Selector::parse(":42"), Some(Selector::Single(42)));
-        assert_eq!(Selector::parse(":120-"), Some(Selector::Open(120)));
-        assert_eq!(Selector::parse(":-60"), Some(Selector::Tail(60)));
-        assert_eq!(Selector::parse(":raw"), Some(Selector::Whole));
-        assert_eq!(Selector::parse(":RAW"), Some(Selector::Whole));
-        assert_eq!(Selector::parse(":"), Some(Selector::Whole));
+    fn every_frozen_form_becomes_one_range_token() {
+        assert_eq!(tokens(":50"), vec!["50".to_string()]);
+        assert_eq!(tokens(":120-180"), vec!["120-180".to_string()]);
+        assert_eq!(tokens(":50-"), vec!["50-".to_string()]);
+        assert_eq!(tokens(":50+150"), vec!["50+150".to_string()]);
+        assert_eq!(tokens(":-60"), vec!["-60".to_string()]);
     }
 
     #[test]
-    fn descending_ranges_are_the_same_window() {
-        assert_eq!(Selector::parse(":180-120"), Some(Selector::Range(120, 180)));
-        assert_eq!(
-            window(":180-120", 500),
-            Window {
-                offset: 120,
-                limit: 61
-            }
-        );
+    fn a_descending_range_is_the_ascending_one() {
+        assert_eq!(tokens(":180-120"), vec!["120-180".to_string()]);
     }
 
     #[test]
-    fn windows_are_inclusive_and_capped() {
+    fn a_bare_colon_names_no_range_and_raw_only_adds_the_modifier() {
+        assert!(tokens(":").is_empty());
+        assert_eq!(tokens(":raw"), vec!["raw".to_string()]);
+        // Either spelling leaves the request's own selector alone.
+        let request = vec!["2-3".to_string()];
         assert_eq!(
-            window(":120-180", 500),
-            Window {
-                offset: 120,
-                limit: 61
-            }
+            Suffix::parse(":").expect("colon").apply(&request),
+            vec!["2-3".to_string()]
         );
         assert_eq!(
-            window(":50+150", 500),
-            Window {
-                offset: 50,
-                limit: 150
-            }
-        );
-        assert_eq!(
-            window(":42", 500),
-            Window {
-                offset: 42,
-                limit: 1
-            }
-        );
-        assert_eq!(
-            window(":120-", 500),
-            Window {
-                offset: 120,
-                limit: MAX_WINDOW
-            }
-        );
-        assert_eq!(
-            window(":1-100000", 200000),
-            Window {
-                offset: 1,
-                limit: MAX_WINDOW
-            }
-        );
-        assert_eq!(
-            window(":5+100000", 10),
-            Window {
-                offset: 5,
-                limit: MAX_WINDOW
-            }
-        );
-        assert_eq!(window(":raw", 500), Window::new(1, MAX_WINDOW));
-    }
-
-    #[test]
-    fn the_tail_form_counts_from_the_end() {
-        assert_eq!(
-            window(":-60", 500),
-            Window {
-                offset: 441,
-                limit: 60
-            }
-        );
-        assert_eq!(
-            window(":-60", 60),
-            Window {
-                offset: 1,
-                limit: 60
-            }
-        );
-        assert_eq!(
-            window(":-60", 10),
-            Window {
-                offset: 1,
-                limit: 60
-            }
-        );
-        assert_eq!(
-            window(":-60", 0),
-            Window {
-                offset: 1,
-                limit: 60
-            }
+            Suffix::parse(":raw").expect("raw").apply(&request),
+            vec!["2-3".to_string(), "raw".to_string()]
         );
     }
 
     #[test]
-    fn malformed_selectors_are_rejected() {
+    fn a_range_suffix_replaces_the_request_selector() {
+        let request = vec!["2-3".to_string()];
+        assert_eq!(
+            Suffix::parse(":9-10").expect("range").apply(&request),
+            vec!["9-10".to_string()]
+        );
+    }
+
+    #[test]
+    fn anything_outside_the_grammar_is_not_a_selector() {
         for suffix in [
-            "120-180", ":0", ":0-5", ":-0", ":5+0", ":abc", ":1-2:3", ":1-2-3", ":+5", ":--5",
-            ": 5", ":5 ", ":5+",
+            "", "1-2", ":0", ":1-0", ":1:2", ":a-b", ":1+0", ":-0", ": 1",
         ] {
-            assert_eq!(Selector::parse(suffix), None, "{suffix} must not parse");
+            assert!(Suffix::parse(suffix).is_none(), "{suffix} must be rejected");
         }
-    }
-
-    #[test]
-    fn a_window_never_starts_before_line_one_or_asks_for_zero_lines() {
-        assert_eq!(
-            Window::new(0, 0),
-            Window {
-                offset: 1,
-                limit: 1
-            }
-        );
-        assert_eq!(
-            Window::new(0, 9),
-            Window {
-                offset: 1,
-                limit: 9
-            }
-        );
     }
 }

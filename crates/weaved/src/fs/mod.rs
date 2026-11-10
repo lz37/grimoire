@@ -11,7 +11,8 @@
 //!   (which follows symlinks) before any file is opened, so every result and
 //!   every refusal names the path the node actually touched.
 //! * **Bounded work.** A read scans the file for its exact line count but
-//!   returns at most [`MAX_LIMIT`] lines and [`MAX_OUTPUT_BYTES`] of text.
+//!   returns one page, bounded by its byte budget and cut only at a whole real
+//!   line.
 //!
 //! Mutations add a fourth rule, which [`mutate`] owns: a `fs.write`/`fs.edit`
 //! only ever lands through an atomic rename of a fully written temp file, so a
@@ -30,8 +31,12 @@
 //! count and version describe exactly what was sent.
 //!
 //! Parameter problems use `bad_frame`: the frozen error table has no
-//! `invalid_argument`, and a malformed `offset`/`limit`/selector is a broken
-//! request rather than a filesystem outcome.
+//! `invalid_argument`, and a malformed selector is a broken request rather than a
+//! filesystem outcome.
+//!
+//! `read` renders one page through the selector grammar it shares with `result`:
+//! the request's token list, or the `:...` suffix of a path whose literal
+//! spelling did not exist.
 
 pub mod delete;
 pub mod image;
@@ -51,11 +56,7 @@ use sigil_protocol::{
     ReadResolution,
 };
 
-use self::read::WindowRequest;
-use self::selector::{Selector, Window};
-
-/// Hard cap on lines returned by one read.
-pub const MAX_LIMIT: u64 = selector::MAX_WINDOW;
+use self::selector::Suffix;
 
 /// `fs.stat`: canonical path, entry kind, size, opaque version and mtime.
 pub fn stat(params: &FsStatParams) -> Result<FsStatResult, ProtocolError> {
@@ -89,15 +90,10 @@ pub fn stat(params: &FsStatParams) -> Result<FsStatResult, ProtocolError> {
     })
 }
 
-/// `fs.read`: a literal-file read, or the selector window over its base path.
+/// `fs.read`: a literal-file read, or the selector over its base path.
 pub fn read(params: &FsReadParams, watch: &Watch) -> Result<FsReadResult, ProtocolError> {
-    if params.offset == 0 {
-        return Err(invalid_param("fs.read", "offset", "must be at least 1"));
-    }
-    if params.limit == 0 {
-        return Err(invalid_param("fs.read", "limit", "must be at least 1"));
-    }
-    let requested = Window::new(params.offset, params.limit.min(MAX_LIMIT));
+    let selector = params.selector.clone().unwrap_or_default();
+    let max_bytes = usize::try_from(params.max_bytes.unwrap_or(0)).unwrap_or(usize::MAX);
 
     path::validate(&params.path)?;
     let attempt = attempts(&params.path, params.selector_fallback.as_deref())?;
@@ -108,7 +104,9 @@ pub fn read(params: &FsReadParams, watch: &Watch) -> Result<FsReadResult, Protoc
     // file. Only `NotFound` may fall through to the selector.
     match std::fs::canonicalize(&attempt.literal) {
         Ok(canonical) => {
-            let outcome = read::read_file(&canonical, WindowRequest::Fixed(requested))?;
+            // A literal path keeps the request's selector: its own suffix-shaped
+            // tail is part of the file's name, not a selection.
+            let outcome = read::read_file(&canonical, &selector, max_bytes)?;
             // A read is the observation a later write is compared against, keyed by
             // the canonical path this node resolved rather than by its spelling.
             watch.record(&canonical, &outcome.version);
@@ -124,7 +122,8 @@ pub fn read(params: &FsReadParams, watch: &Watch) -> Result<FsReadResult, Protoc
     let Some(suffix) = attempt.fallback.as_deref() else {
         return Err(path::not_found(&attempt.tried()));
     };
-    let selector = Selector::parse(suffix).ok_or_else(|| invalid_selector(suffix))?;
+    let suffix = Suffix::parse(suffix).ok_or_else(|| invalid_selector(suffix))?;
+    let selector = suffix.apply(&selector);
     let canonical = match std::fs::canonicalize(&attempt.base) {
         Ok(canonical) => canonical,
         Err(error) if path::is_missing(&error) => {
@@ -132,13 +131,7 @@ pub fn read(params: &FsReadParams, watch: &Watch) -> Result<FsReadResult, Protoc
         }
         Err(error) => return Err(path::from_io(&attempt.base, "resolve", &error)),
     };
-    let outcome = read::read_file(
-        &canonical,
-        WindowRequest::Selected {
-            selector,
-            default: requested,
-        },
-    )?;
+    let outcome = read::read_file(&canonical, &selector, max_bytes)?;
     watch.record(&canonical, &outcome.version);
     Ok(result(canonical, outcome, ReadResolution::Lines))
 }
@@ -192,9 +185,12 @@ fn attempts(path: &str, fallback: Option<&str>) -> Result<Attempt, ProtocolError
 fn result(canonical: PathBuf, outcome: read::Outcome, resolved_as: ReadResolution) -> FsReadResult {
     FsReadResult {
         path: path::display(&canonical),
-        offset: outcome.offset,
-        lines: outcome.lines,
+        text: outcome.text,
+        first_line: outcome.first_line,
+        last_line: outcome.last_line,
         total_lines: outcome.total_lines,
+        next_selector: outcome.next_selector,
+        truncated: outcome.truncated,
         version: outcome.version,
         resolved_as,
         workspace: None,
@@ -261,24 +257,29 @@ mod tests {
         }
     }
 
-    fn read_params(path: &str, offset: u64, limit: u64) -> FsReadParams {
+    fn read_params(path: &str, selector: &[&str]) -> FsReadParams {
         FsReadParams {
             path: path.to_string(),
             selector_fallback: None,
-            offset,
-            limit,
+            selector: tokens(selector),
+            max_bytes: None,
             workspace: None,
         }
     }
 
-    fn with_selector(path: &str, suffix: &str, offset: u64, limit: u64) -> FsReadParams {
+    fn with_selector(path: &str, suffix: &str, selector: &[&str]) -> FsReadParams {
         FsReadParams {
             path: path.to_string(),
             selector_fallback: Some(suffix.to_string()),
-            offset,
-            limit,
+            selector: tokens(selector),
+            max_bytes: None,
             workspace: None,
         }
+    }
+
+    /// `None` is the default page, which is what an absent selector means.
+    fn tokens(selector: &[&str]) -> Option<Vec<String>> {
+        (!selector.is_empty()).then(|| selector.iter().map(|token| (*token).to_string()).collect())
     }
 
     fn file(name: &str, content: &[u8]) -> PathBuf {
@@ -338,7 +339,7 @@ mod tests {
     fn a_read_records_the_version_a_later_write_is_compared_against() {
         let path = file("read-watch", b"one\ntwo\n");
         let watch = crate::observe::Watch::default();
-        let result = read(&read_params(&text(&path), 1, 10), &watch).expect("read");
+        let result = read(&read_params(&text(&path), &[]), &watch).expect("read");
         let canonical = std::fs::canonicalize(&path).expect("canonical");
         assert_eq!(
             watch.fresh(&canonical).expect("the read is an observation"),
@@ -347,18 +348,20 @@ mod tests {
     }
 
     #[test]
-    fn read_returns_the_requested_literal_window() {
+    fn read_returns_the_selected_lines_of_the_literal_path() {
         let path = file("read-literal", b"one\ntwo\nthree\n");
         let result = read(
-            &read_params(&text(&path), 2, 2),
+            &read_params(&text(&path), &["2-2"]),
             &crate::observe::Watch::default(),
         )
         .expect("read");
         assert_eq!(result.resolved_as, ReadResolution::Literal);
-        assert_eq!(result.offset, 2);
+        assert_eq!(result.text, "2:two");
+        assert_eq!(result.first_line, 1);
+        assert_eq!(result.last_line, 2);
         assert_eq!(result.total_lines, 3);
-        assert_eq!(result.lines.len(), 2);
-        assert_eq!(result.lines[0].text, "two");
+        assert!(!result.truncated);
+        assert_eq!(result.next_selector, None);
     }
 
     #[test]
@@ -371,64 +374,63 @@ mod tests {
 
         // The caller stripped the suffix, so weaved reconstructs the full name.
         let result = read(
-            &with_selector(&text(&base), ":1-1", 1, 10),
+            &with_selector(&text(&base), ":1-1", &[]),
             &crate::observe::Watch::default(),
         )
         .expect("read");
         assert_eq!(result.resolved_as, ReadResolution::Literal);
         assert_eq!(result.path, literal.to_string_lossy());
-        assert_eq!(result.lines[0].text, "literal only");
+        assert_eq!(result.text, "1:literal only\n2:second");
 
         // A caller that kept the suffix in `path` gets the same answer.
         let result = read(
-            &with_selector(&text(&literal), ":1-1", 1, 10),
+            &with_selector(&text(&literal), ":1-1", &[]),
             &crate::observe::Watch::default(),
         )
         .expect("read");
         assert_eq!(result.resolved_as, ReadResolution::Literal);
-        assert_eq!(result.lines[0].text, "literal only");
+        assert_eq!(result.text, "1:literal only\n2:second");
     }
 
     #[test]
-    fn the_selector_applies_only_after_the_literal_path_is_missing() {
+    fn the_suffix_applies_only_after_the_literal_path_is_missing() {
         let path = file("read-fallback", b"one\ntwo\nthree\nfour\n");
         let result = read(
-            &with_selector(&text(&path), ":2-3", 1, 10),
+            &with_selector(&text(&path), ":2-3", &[]),
             &crate::observe::Watch::default(),
         )
         .expect("read");
         assert_eq!(result.resolved_as, ReadResolution::Lines);
         assert_eq!(result.path, path.to_string_lossy());
-        assert_eq!(result.offset, 2);
-        assert_eq!(result.lines.len(), 2);
-        assert_eq!(result.lines[0].text, "two");
+        assert_eq!(result.text, "2:two\n3:three");
+        assert_eq!(result.last_line, 3);
         assert_eq!(result.total_lines, 4);
     }
 
     #[test]
-    fn a_selector_window_wins_over_the_request_window() {
+    fn a_suffix_range_replaces_the_request_selector() {
         let path = file("read-selector-wins", b"1\n2\n3\n4\n5\n");
         let result = read(
-            &with_selector(&text(&path), ":4-5", 1, 1),
+            &with_selector(&text(&path), ":4-5", &["1"]),
             &crate::observe::Watch::default(),
         )
         .expect("read");
         assert_eq!(result.resolved_as, ReadResolution::Lines);
-        assert_eq!(result.offset, 4);
-        assert_eq!(result.lines.len(), 2);
+        assert_eq!(result.text, "4:4\n5:5");
+        assert_eq!(result.last_line, 5);
     }
 
     #[test]
-    fn a_range_less_selector_uses_the_request_window() {
+    fn a_range_less_suffix_only_adds_raw() {
         let path = file("read-raw", b"1\n2\n3\n4\n5\n");
         let result = read(
-            &with_selector(&text(&path), ":raw", 2, 2),
+            &with_selector(&text(&path), ":raw", &["2-3"]),
             &crate::observe::Watch::default(),
         )
         .expect("read");
         assert_eq!(result.resolved_as, ReadResolution::Lines);
-        assert_eq!(result.offset, 2);
-        assert_eq!(result.lines.len(), 2);
+        assert_eq!(result.text, "2\n3");
+        assert_eq!(result.last_line, 3);
     }
 
     #[test]
@@ -436,7 +438,7 @@ mod tests {
         let dir = temp_dir("read-both-missing");
         let base = dir.join("nope.ts");
         let error = read(
-            &with_selector(&text(&base), ":1-2", 1, 10),
+            &with_selector(&text(&base), ":1-2", &[]),
             &crate::observe::Watch::default(),
         )
         .expect_err("missing");
@@ -455,7 +457,7 @@ mod tests {
     fn a_missing_path_without_a_selector_is_just_missing() {
         let dir = temp_dir("read-missing");
         let error = read(
-            &read_params(&text(dir.join("nope")), 1, 10),
+            &read_params(&text(dir.join("nope")), &[]),
             &crate::observe::Watch::default(),
         )
         .expect_err("missing");
@@ -473,7 +475,7 @@ mod tests {
         let target = dir.join("sub");
         std::fs::create_dir_all(&target).expect("mkdir");
         let error = read(
-            &read_params(&text(&target), 1, 10),
+            &read_params(&text(&target), &[]),
             &crate::observe::Watch::default(),
         )
         .expect_err("directory");
@@ -487,7 +489,7 @@ mod tests {
     #[test]
     fn illegal_paths_never_reach_the_filesystem() {
         for raw in ["", "relative/a.ts", "/tmp/a\0b", r"\\?\C:\a.ts"] {
-            let error = read(&read_params(raw, 1, 10), &crate::observe::Watch::default())
+            let error = read(&read_params(raw, &[]), &crate::observe::Watch::default())
                 .expect_err("illegal path");
             assert_eq!(error.code.as_str(), "path_invalid", "{raw}");
             assert_eq!(
@@ -504,11 +506,11 @@ mod tests {
         let path = dir.join("a%20b.ts");
         std::fs::write(&path, "percent\n").expect("write");
         let result = read(
-            &read_params(&text(&path), 1, 10),
+            &read_params(&text(&path), &[]),
             &crate::observe::Watch::default(),
         )
         .expect("read");
-        assert_eq!(result.lines[0].text, "percent");
+        assert_eq!(result.text, "1:percent");
     }
 
     #[test]
@@ -517,45 +519,46 @@ mod tests {
         let path = dir.join("说明 文件.ts");
         std::fs::write(&path, "unicode\n").expect("write");
         let result = read(
-            &read_params(&text(&path), 1, 10),
+            &read_params(&text(&path), &[]),
             &crate::observe::Watch::default(),
         )
         .expect("read");
         assert_eq!(result.path, path.to_string_lossy());
-        assert_eq!(result.lines[0].text, "unicode");
+        assert_eq!(result.text, "1:unicode");
     }
 
     #[test]
-    fn zero_offset_or_limit_is_a_malformed_request() {
+    fn an_unusable_selector_is_a_malformed_request() {
         let path = file("read-bad-params", b"a\n");
-        for params in [
-            read_params(&text(&path), 0, 1),
-            read_params(&text(&path), 1, 0),
-        ] {
-            let error = read(&params, &crate::observe::Watch::default()).expect_err("bad params");
-            assert_eq!(error.code.as_str(), "bad_frame");
-            assert_eq!(error.reason(), Some("invalid_params"));
+        for selector in [&["0"][..], &["3-1"][..], &["1+"][..]] {
+            let error = read(
+                &read_params(&text(&path), selector),
+                &crate::observe::Watch::default(),
+            )
+            .expect_err("bad selector");
+            assert_eq!(error.code.as_str(), "bad_frame", "{selector:?}");
+            assert_eq!(error.reason(), Some("invalid_selector"), "{selector:?}");
         }
     }
 
     #[test]
-    fn an_invalid_selector_is_only_an_error_when_it_is_needed() {
+    fn an_invalid_suffix_is_only_an_error_when_it_is_needed() {
         let dir = temp_dir("read-bad-selector");
         let base = dir.join("a.ts");
         std::fs::write(&base, "one\n").expect("write");
         let error = read(
-            &with_selector(&text(&base), ":nope", 1, 10),
+            &with_selector(&text(&base), ":nope", &[]),
             &crate::observe::Watch::default(),
         )
         .expect_err("needed and malformed");
         assert_eq!(error.code.as_str(), "bad_frame");
         assert_eq!(error.reason(), Some("invalid_selector"));
 
-        // A literal file that already exists never consults the selector.
+        // A literal file that already exists never consults the suffix.
         let literal = dir.join("a.ts:nope");
         std::fs::write(&literal, "literal\n").expect("write");
         let result = read(
-            &with_selector(&text(&literal), ":nope", 1, 10),
+            &with_selector(&text(&literal), ":nope", &[]),
             &crate::observe::Watch::default(),
         )
         .expect("literal wins");
@@ -563,7 +566,7 @@ mod tests {
 
         // A suffix without its colon is never a selector.
         let error = read(
-            &with_selector(&text(&base), "1-2", 1, 10),
+            &with_selector(&text(&base), "1-2", &[]),
             &crate::observe::Watch::default(),
         )
         .expect_err("malformed suffix");
@@ -571,18 +574,42 @@ mod tests {
     }
 
     #[test]
-    fn a_limit_above_the_cap_is_clamped() {
+    fn the_default_page_is_the_first_three_hundred_lines() {
         let mut content = String::new();
         for index in 0..3000 {
             content.push_str(&format!("{index}\n"));
         }
-        let path = file("read-limit-cap", content.as_bytes());
+        let path = file("read-default-page", content.as_bytes());
         let result = read(
-            &read_params(&text(&path), 1, 10_000),
+            &read_params(&text(&path), &[]),
             &crate::observe::Watch::default(),
         )
         .expect("read");
-        assert_eq!(result.lines.len() as u64, MAX_LIMIT);
         assert_eq!(result.total_lines, 3000);
+        assert_eq!(result.last_line, 300);
+        assert_eq!(result.text.lines().count(), 300);
+        assert!(!result.truncated);
+    }
+
+    #[test]
+    fn a_page_that_stops_at_its_budget_offers_the_rest() {
+        let mut content = String::new();
+        for index in 0..3000 {
+            content.push_str(&format!("{index}\n"));
+        }
+        let path = file("read-page-budget", content.as_bytes());
+        let params = FsReadParams {
+            max_bytes: Some(64),
+            ..read_params(&text(&path), &["1-20"])
+        };
+        let result = read(&params, &crate::observe::Watch::default()).expect("read");
+        assert!(result.truncated);
+        assert!(result.text.len() <= 64);
+        assert!(result.last_line < 20);
+        assert_eq!(
+            result.next_selector,
+            Some(vec![format!("{}-20", result.last_line + 1)])
+        );
+        assert!(result.text.starts_with("1:0\n2:1\n"));
     }
 }

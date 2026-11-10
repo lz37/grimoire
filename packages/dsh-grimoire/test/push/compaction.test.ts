@@ -44,9 +44,11 @@ const reply = (request: Request): WeavedToSigil => {
   if (request.method === 'fs.read') {
     return ok(request, {
       path: `${ROOT}/${readPath}`,
-      offset: 1,
-      lines: [{ number: 1, text: RULE }],
-      totalLines: 1,
+      text: RULE,
+      first_line: 1,
+      last_line: 1,
+      total_lines: 1,
+      truncated: false,
       version: 'v1',
       resolved_as: 'literal',
     })

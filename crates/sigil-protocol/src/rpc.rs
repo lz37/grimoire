@@ -6,10 +6,9 @@
 //! here can only reach the plugin by being regenerated there.
 //!
 //! Field spelling is deliberately mixed: the wire keeps snake_case for
-//! everything this protocol names, and the two native-read-compatible fields
-//! (`selectorFallback`, `totalLines`) keep the camelCase that the dsh `read`
-//! tool already uses. Renames are declared next to the field they apply to so
-//! the exception is visible where it is read.
+//! everything this protocol names, and `selectorFallback` keeps the camelCase
+//! that the dsh `read` tool already uses. Renames are declared next to the field
+//! they apply to so the exception is visible where it is read.
 //!
 //! M1 covers the per-call surface (`fs.*`, `shell.run`). M2a adds the
 //! `workspace.*` family plus the optional `workspace` argument that binds one
@@ -433,7 +432,12 @@ pub struct FsListResult {
     pub truncated: bool,
 }
 
-/// `fs.read` parameters. `offset` is 1-based and `limit` is a positive count.
+/// `fs.read` parameters.
+///
+/// `selector` is the shared line-selector token list — `"100-200"`, `"100-"`,
+/// `"-100"`, `"100+20"` and the `"raw"` modifier — and an absent or empty list is
+/// the default page. `max_bytes` is the byte budget of that page; zero and absent
+/// both mean the node's default.
 ///
 /// `selector_fallback` carries only the raw `:...` suffix of a path the model
 /// wrote; weaved tries the literal path first and falls back to the suffix only
@@ -449,23 +453,18 @@ pub struct FsReadParams {
     )]
     #[ts(optional)]
     pub selector_fallback: Option<String>,
-    /// 1-based first line to return.
-    pub offset: u64,
-    /// Maximum number of lines to return; must be positive.
-    pub limit: u64,
+    /// Line ranges, plus `"raw"` to suppress line numbers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub selector: Option<Vec<String>>,
+    /// Byte budget for the page; `0` and absent both mean the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub max_bytes: Option<u64>,
     /// Workspace `path` is relative to; absent keeps `path` absolute.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub workspace: Option<String>,
-}
-
-/// One numbered line of a file.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-pub struct FsReadLine {
-    /// 1-based line number in the file.
-    pub number: u64,
-    /// Line text without its terminator.
-    pub text: String,
 }
 
 /// How a read resolved the path it was given.
@@ -491,16 +490,31 @@ impl ReadResolution {
     }
 }
 
-/// `fs.read` result. `totalLines` keeps the native read field spelling.
+/// `fs.read` result: one page of a file, rendered the way a stored result is.
+///
+/// `text` is the page: `N:` before each real line unless the selector carried
+/// `raw`, every folded continuation of a line on its own line behind `↳`, and a
+/// cut only at a whole real line. `last_line` is the last line this page
+/// returned, `0` when it returned none; `first_line` is the first line the file
+/// holds, which a real file never drops. `next_selector` is present only when
+/// the page stopped at its byte budget and whole lines remain unread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct FsReadResult {
     pub path: String,
-    /// 1-based number of the first returned line.
-    pub offset: u64,
-    pub lines: Vec<FsReadLine>,
+    /// The rendered page.
+    pub text: String,
+    /// First line the file holds.
+    pub first_line: u64,
+    /// Last line this page returned, or `0` when it returned none.
+    pub last_line: u64,
     /// Number of lines in the file, not the number returned.
-    #[serde(rename = "totalLines")]
     pub total_lines: u64,
+    /// What to read next, when whole lines remain unread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub next_selector: Option<Vec<String>>,
+    /// The page stopped at its byte budget.
+    pub truncated: bool,
     /// Opaque observation token for preconditions.
     pub version: String,
     pub resolved_as: ReadResolution,
@@ -1898,7 +1912,7 @@ pub struct McpResourceParams {
 pub struct McpResourceContents {
     pub uri: String,
     /// The MCP spelling, kept in camelCase like the rest of the upstream's own
-    /// field names (`totalLines`, `selectorFallback` are the other two).
+    /// field names (`selectorFallback` is the other one).
     #[serde(rename = "mimeType", default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub mime_type: Option<String>,
@@ -2240,57 +2254,53 @@ mod tests {
     }
 
     #[test]
-    fn read_shapes_keep_the_native_selector_and_total_fields() {
+    fn read_shapes_carry_the_shared_selector_and_the_page_fields() {
         assert_eq!(
             to_json(FsReadParams {
                 path: "/home/dev/proj/src/a.ts".to_string(),
                 selector_fallback: None,
-                offset: 1,
-                limit: 20,
+                selector: None,
+                max_bytes: None,
                 workspace: None,
             }),
-            json!({ "path": "/home/dev/proj/src/a.ts", "offset": 1, "limit": 20 })
+            json!({ "path": "/home/dev/proj/src/a.ts" })
         );
         assert_eq!(
             to_json(FsReadParams {
                 path: "/home/dev/proj/src/a.ts".to_string(),
                 selector_fallback: Some(":10-20".to_string()),
-                offset: 10,
-                limit: 11,
+                selector: Some(vec!["1-5".to_string(), "raw".to_string()]),
+                max_bytes: Some(4096),
                 workspace: None,
             }),
             json!({
                 "path": "/home/dev/proj/src/a.ts",
                 "selectorFallback": ":10-20",
-                "offset": 10,
-                "limit": 11,
+                "selector": ["1-5", "raw"],
+                "max_bytes": 4096,
             })
-        );
-        assert_eq!(
-            to_json(FsReadLine {
-                number: 7,
-                text: "const answer = 42".to_string(),
-            }),
-            json!({ "number": 7, "text": "const answer = 42" })
         );
         assert_eq!(
             to_json(FsReadResult {
                 path: "/home/dev/proj/src/a.ts".to_string(),
-                offset: 7,
-                lines: vec![FsReadLine {
-                    number: 7,
-                    text: "const answer = 42".to_string(),
-                }],
+                text: "7:const answer = 42".to_string(),
+                first_line: 1,
+                last_line: 7,
                 total_lines: 120,
+                next_selector: Some(vec!["8-300".to_string()]),
+                truncated: true,
                 version: "v1".to_string(),
                 resolved_as: ReadResolution::Literal,
                 workspace: None,
             }),
             json!({
                 "path": "/home/dev/proj/src/a.ts",
-                "offset": 7,
-                "lines": [{ "number": 7, "text": "const answer = 42" }],
-                "totalLines": 120,
+                "text": "7:const answer = 42",
+                "first_line": 1,
+                "last_line": 7,
+                "total_lines": 120,
+                "next_selector": ["8-300"],
+                "truncated": true,
                 "version": "v1",
                 "resolved_as": "literal",
             })
@@ -2716,8 +2726,8 @@ mod tests {
         let params = FsReadParams {
             path: "/tmp/a.txt".to_string(),
             selector_fallback: Some(":2-3".to_string()),
-            offset: 2,
-            limit: 2,
+            selector: Some(vec!["2-3".to_string()]),
+            max_bytes: Some(1024),
             workspace: Some("proj".to_string()),
         };
         let text = serde_json::to_string(&params).expect("serialises");
@@ -2915,18 +2925,23 @@ mod tests {
         assert_eq!(
             to_json(FsReadResult {
                 path: "src/a.ts".to_string(),
-                offset: 1,
-                lines: Vec::new(),
+                text: String::new(),
+                first_line: 1,
+                last_line: 0,
                 total_lines: 0,
+                next_selector: None,
+                truncated: false,
                 version: "v1".to_string(),
                 resolved_as: ReadResolution::Literal,
                 workspace: Some("proj".to_string()),
             }),
             json!({
                 "path": "src/a.ts",
-                "offset": 1,
-                "lines": [],
-                "totalLines": 0,
+                "text": "",
+                "first_line": 1,
+                "last_line": 0,
+                "total_lines": 0,
+                "truncated": false,
                 "version": "v1",
                 "resolved_as": "literal",
                 "workspace": "proj",

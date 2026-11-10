@@ -209,12 +209,16 @@ type SourceAnswer<Value> =
   | { readonly kind: 'absent' }
   | { readonly kind: 'failed'; readonly detail: string }
 
-/** One `fs.read` window: the lines it returned and the file's line count. */
-interface ReadWindow {
-  /** Line texts, without terminators. */
-  readonly lines: readonly string[]
-  /** Number of lines the file has, not the number returned. */
+/** One `fs.read` page: the rendered text and how much of the file it covers. */
+interface ReadPage {
+  /** The page as the node rendered it, folded the way the model reads it. */
+  readonly text: string
+  /** Number of lines the file has, not the number the page returned. */
   readonly totalLines: number
+  /** The page stopped at its byte budget. */
+  readonly truncated: boolean
+  /** Last line the page returned, or 0 when it returned none. */
+  readonly lastLine: number
 }
 
 /** One `search.glob` answer: the canonical root and the paths below it. */
@@ -288,19 +292,14 @@ function describeFailure(error: unknown): string {
   return line.length <= 200 ? line : `${line.slice(0, 200)}…`
 }
 
-/** Narrow one `fs.read` answer to its line window. */
-function readWindow(raw: unknown): ReadWindow | undefined {
+/** Narrow one `fs.read` answer to its page. */
+function readPage(raw: unknown): ReadPage | undefined {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined
-  const { lines, totalLines } = raw as Partial<FsReadResult> & Record<string, unknown>
-  if (!Array.isArray(lines) || typeof totalLines !== 'number') return undefined
-  const text: string[] = []
-  for (const line of lines as readonly unknown[]) {
-    if (typeof line !== 'object' || line === null || Array.isArray(line)) return undefined
-    const value = (line as Record<string, unknown>)['text']
-    if (typeof value !== 'string') return undefined
-    text.push(value)
-  }
-  return { lines: text, totalLines }
+  const { text, total_lines, truncated, last_line } = raw as Partial<FsReadResult> &
+    Record<string, unknown>
+  if (typeof text !== 'string' || typeof total_lines !== 'number') return undefined
+  if (typeof truncated !== 'boolean' || typeof last_line !== 'number') return undefined
+  return { text, totalLines: total_lines, truncated, lastLine: last_line }
 }
 
 /** Narrow one `search.glob` answer to its root and match paths. */
@@ -369,22 +368,24 @@ async function readRuleBody(
   try {
     raw = await call<unknown>(context, METHOD_FS_READ, {
       path: target.path,
-      offset: 1,
-      limit: RULE_MAX_LINES,
+      selector: [`1-${RULE_MAX_LINES}`, 'raw'],
       ...(target.workspace === undefined ? {} : { workspace: target.workspace }),
     })
   } catch (error) {
     if (isAbsentPath(error)) return { kind: 'absent' }
     return { kind: 'failed', detail: describeFailure(error) }
   }
-  const window = readWindow(raw)
-  if (window === undefined) {
-    return { kind: 'failed', detail: 'fs.read answered with a value that is not a read window' }
+  const page = readPage(raw)
+  if (page === undefined) {
+    return { kind: 'failed', detail: 'fs.read answered with a value that is not a read page' }
   }
-  const cut = truncateBytes(window.lines.join('\n'), RULE_MAX_BYTES)
+  const cut = truncateBytes(page.text, RULE_MAX_BYTES)
   return {
     kind: 'value',
-    value: { body: cut.text, truncated: cut.truncated || window.lines.length < window.totalLines },
+    value: {
+      body: cut.text,
+      truncated: cut.truncated || page.truncated || page.lastLine < page.totalLines,
+    },
   }
 }
 
@@ -501,15 +502,18 @@ async function readSkillDescription(
 ): Promise<SourceAnswer<string>> {
   let raw: unknown
   try {
-    raw = await call<unknown>(context, METHOD_FS_READ, { path, offset: 1, limit: SKILL_HEAD_LINES })
+    raw = await call<unknown>(context, METHOD_FS_READ, {
+      path,
+      selector: [`1-${SKILL_HEAD_LINES}`, 'raw'],
+    })
   } catch (error) {
     return { kind: 'failed', detail: describeFailure(error) }
   }
-  const window = readWindow(raw)
-  if (window === undefined) {
-    return { kind: 'failed', detail: 'fs.read answered with a value that is not a read window' }
+  const page = readPage(raw)
+  if (page === undefined) {
+    return { kind: 'failed', detail: 'fs.read answered with a value that is not a read page' }
   }
-  return { kind: 'value', value: skillDescription(window.lines.join('\n')) }
+  return { kind: 'value', value: skillDescription(page.text) }
 }
 
 /** Read every description with bounded concurrency, preserving input order. */

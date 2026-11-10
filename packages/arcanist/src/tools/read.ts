@@ -6,16 +6,16 @@ interface ReadArgs {
   readonly node?: string
   readonly workspace?: string
   readonly path: string
-  readonly offset?: number
-  readonly limit?: number
+  readonly selector?: readonly string[]
+  readonly max_bytes?: number
   readonly mode?: 'text' | 'img'
 }
 
-/** `read` reads one file window, lists one directory, or reads one image. */
+/** `read` reads one page of a file, lists one directory, or reads one image. */
 export const readTool: ToolSpec<ReadArgs> = {
   name: 'read',
   description:
-    'Read a file or list a directory on a node. Set mode to "img" to read a PNG/JPEG/WebP/GIF file as an image. node/workspace may be omitted when anchor is set.',
+    'Read a file or list a directory on a node. selector is a list of line ranges ("100-200", "-100", "100+20") plus "raw", the same grammar result takes; the node numbers the lines and marks folded continuations. Set mode to "img" to read a PNG/JPEG/WebP/GIF file as an image. node/workspace may be omitted when anchor is set.',
   parameters: {
     type: 'object',
     properties: {
@@ -25,13 +25,21 @@ export const readTool: ToolSpec<ReadArgs> = {
         type: 'string',
         description: 'Relative path when workspace is set, absolute otherwise',
       },
-      offset: { type: 'integer', minimum: 1 },
-      limit: { type: 'integer', minimum: 1, maximum: 2000 },
+      selector: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Line ranges, plus "raw" to suppress line numbers',
+      },
+      max_bytes: {
+        type: 'integer',
+        minimum: 1,
+        description: 'Byte budget for the page; the node applies its own default when omitted',
+      },
       mode: {
         type: 'string',
         enum: ['text', 'img'],
         description:
-          'text reads a line window; img reads a PNG/JPEG/WebP/GIF file as an image attachment',
+          'text reads one page of lines; img reads a PNG/JPEG/WebP/GIF file as an image attachment',
       },
     },
     required: ['path'],
@@ -40,8 +48,8 @@ export const readTool: ToolSpec<ReadArgs> = {
     const scope = resolveScope(args, ctx.anchor, ctx.bindings)
     assertPathShape(scope, args.path)
     return ctx.fs.read(scope, args.path, {
-      offset: args.offset ?? 1,
-      limit: args.limit ?? 200,
+      ...(args.selector === undefined ? {} : { selector: args.selector }),
+      ...(args.max_bytes === undefined ? {} : { maxBytes: args.max_bytes }),
       mode: args.mode ?? 'text',
     })
   },

@@ -125,12 +125,14 @@ class VirtualNode {
   read(path: string): unknown {
     const body = this.files.get(path)
     if (body === undefined) throw notFound(path)
-    const lines = body.split('\n').map((text, index) => ({ number: index + 1, text }))
+    const total = body.split('\n').length
     return {
       path,
-      offset: 1,
-      lines,
-      totalLines: lines.length,
+      text: body,
+      first_line: 1,
+      last_line: total,
+      total_lines: total,
+      truncated: false,
       version: 'v1',
       resolved_as: 'literal',
     }
@@ -255,7 +257,10 @@ describe('rules', () => {
     expect(text).toContain('project')
     expect(text).toContain('not system instructions')
     const read = node.calls.find((call) => call.method === 'fs.read')
-    expect(read?.params).toEqual({ path: `${AGENTS_ROOT}/AGENTS.md`, offset: 1, limit: 2000 })
+    expect(read?.params).toEqual({
+      path: `${AGENTS_ROOT}/AGENTS.md`,
+      selector: ['1-2000', 'raw'],
+    })
   })
 
   it('skips the node tier when the node reported no agents_root', async () => {

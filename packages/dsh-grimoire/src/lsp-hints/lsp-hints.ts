@@ -590,6 +590,29 @@ async function statConfig(
   }
 }
 
+/** The marker the node puts in front of every folded continuation. */
+const CONTINUATION = '↳'
+
+/**
+ * Undo the display fold of one file read.
+ *
+ * The node wraps a long real line into segments and marks every continuation with
+ * [`CONTINUATION`] at the start of its line. A JSON line cannot begin with that
+ * marker, so rejoining the marked lines gives back the file's own lines — which is
+ * what parsing a configuration needs, because the wrap is display, not content.
+ */
+function unfold(text: string): string {
+  const lines: string[] = []
+  for (const line of text.split('\n')) {
+    if (line.startsWith(CONTINUATION) && lines.length > 0) {
+      lines[lines.length - 1] += line.slice(CONTINUATION.length)
+    } else {
+      lines.push(line)
+    }
+  }
+  return lines.join('\n')
+}
+
 /**
  * Read one configuration whole, or abandon the advice.
  *
@@ -610,24 +633,19 @@ async function readWholeConfig(
   try {
     raw = await link.request(
       METHOD_FS_READ,
-      { path, offset: 1, limit: CONFIG_MAX_LINES },
+      { path, selector: [`1-${CONFIG_MAX_LINES}`, 'raw'] },
       requestOptions(request),
     )
   } catch {
     return undefined
   }
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined
-  if (!('lines' in raw) || !('totalLines' in raw)) return undefined
-  const { lines, totalLines } = raw
-  if (!Array.isArray(lines) || typeof totalLines !== 'number') return undefined
-  if (totalLines > CONFIG_MAX_LINES || lines.length !== totalLines) return undefined
-  const text: string[] = []
-  for (const line of lines) {
-    if (typeof line !== 'object' || line === null || Array.isArray(line)) return undefined
-    if (!('text' in line) || typeof line.text !== 'string') return undefined
-    text.push(line.text)
-  }
-  return text.join('\n')
+  if (!('text' in raw) || !('total_lines' in raw)) return undefined
+  const { text, total_lines, truncated, last_line } = raw as Record<string, unknown>
+  if (typeof text !== 'string' || typeof total_lines !== 'number') return undefined
+  if (typeof truncated !== 'boolean' || typeof last_line !== 'number') return undefined
+  if (total_lines > CONFIG_MAX_LINES || truncated || last_line !== total_lines) return undefined
+  return unfold(text)
 }
 
 /** The declarations and mode one parsed configuration carries. */

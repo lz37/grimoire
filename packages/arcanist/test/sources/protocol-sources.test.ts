@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { RpcPort } from '#arcanist/ports/types'
+import { fsSource } from '#arcanist/sources/fs'
 import { jobSource } from '#arcanist/sources/job'
 import { lspSource } from '#arcanist/sources/lsp'
 import { mcpSource } from '#arcanist/sources/mcp'
@@ -189,5 +190,41 @@ describe('job source', () => {
     const killed = await source.kill({ node: 'dev', id: '3-1k' })
     expect(killed.text).toBe('killed 3-1k (cancellation-requested)')
     expect(request).toHaveBeenLastCalledWith('dev', 'job.kill', { id: '3-1k' })
+  })
+})
+
+describe('fs source wire shape', () => {
+  it('crosses the selector and the budget, never a window', async () => {
+    const { port, request } = makeRpc((_node, method) => {
+      if (method === 'fs.stat') return { kind: 'file' }
+      return {
+        path: '/roots/dev/proj/src/a.ts',
+        text: '100:a\n101:b',
+        first_line: 1,
+        last_line: 101,
+        total_lines: 120,
+        truncated: false,
+        version: 'v1',
+        resolved_as: 'literal',
+      }
+    })
+    const source = fsSource(port)
+
+    const outcome = await source.read(scope, 'src/a.ts', {
+      selector: ['100-200'],
+      maxBytes: 8192,
+      mode: 'text',
+    })
+
+    expect(outcome.text).toBe('100:a\n101:b')
+    expect(request).toHaveBeenLastCalledWith('dev', 'fs.read', {
+      path: 'src/a.ts',
+      workspace: 'proj',
+      selector: ['100-200'],
+      max_bytes: 8192,
+    })
+    // The old window fields are gone from the request, not merely unused.
+    const params = request.mock.calls.at(-1)?.[2] as Record<string, unknown>
+    expect(Object.keys(params).sort()).toEqual(['max_bytes', 'path', 'selector', 'workspace'])
   })
 })

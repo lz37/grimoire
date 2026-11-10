@@ -215,10 +215,17 @@ impl Folder {
     /// Emit one segment: prefer the last whitespace inside the width, else cut at it.
     fn emit_one(&mut self, emit: &mut impl FnMut(Segment, &str)) {
         let limit = self.width.min(self.pending.len());
-        let cut = self.pending[..limit]
-            .iter()
-            .rposition(|grapheme| grapheme.chars().all(char::is_whitespace))
-            .map_or(limit, |index| index + 1);
+        // A run that already fits is one segment: the whitespace preference only
+        // chooses where to break a run that does not fit, so a short line with a
+        // space in it never becomes two.
+        let cut = if self.pending.len() <= self.width {
+            limit
+        } else {
+            self.pending[..limit]
+                .iter()
+                .rposition(|grapheme| grapheme.chars().all(char::is_whitespace))
+                .map_or(limit, |index| index + 1)
+        };
         let text: String = self.pending.drain(..cut).collect();
         emit(
             if self.started {
@@ -399,6 +406,13 @@ mod tests {
                 text.chars().count()
             );
         }
+    }
+
+    #[test]
+    fn a_line_that_fits_is_one_segment_even_with_spaces() {
+        let segments = fold(&[b"literal only"]);
+        assert_eq!(texts(&segments), vec!["literal only"]);
+        assert_eq!(fold_line("const answer = 42"), "const answer = 42");
     }
 
     #[test]

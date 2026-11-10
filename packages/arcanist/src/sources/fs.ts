@@ -25,17 +25,22 @@ interface StatResult {
   readonly kind: 'file' | 'directory' | 'other'
 }
 
-interface ReadLine {
-  readonly number: number
-  readonly text: string
-}
-
-interface ReadResult {
+/**
+ * One page of a file, as the node rendered it.
+ *
+ * The node folded the lines, numbered them and cut the page; this side only
+ * forwards the selector and reads the facts back.
+ */
+interface ReadPage {
   readonly path: string
-  readonly offset: number
-  readonly lines: readonly ReadLine[]
-  readonly totalLines: number
+  readonly text: string
+  readonly first_line: number
+  readonly last_line: number
+  readonly total_lines: number
+  readonly next_selector?: readonly string[]
+  readonly truncated: boolean
   readonly version: string
+  readonly resolved_as: 'literal' | 'lines'
   readonly workspace?: string
 }
 
@@ -61,8 +66,23 @@ function scopeParams(scope: Scope, path: string): { workspace?: string; path: st
   return { path, ...(scope.workspace === undefined ? {} : { workspace: scope.workspace }) }
 }
 
-function renderLines(result: ReadResult): string {
-  return result.lines.map((line) => `${line.number}: ${line.text}`).join('\n')
+/**
+ * The rendered page plus what the text cannot say: whether the budget cut it and
+ * what to read next.
+ *
+ * The continuation names the path the caller used, so the hint is copy-pasteable,
+ * and the selector the node offered, so `raw` and the unread ranges survive.
+ */
+function renderPage(page: ReadPage, path: string): string {
+  const notes: string[] = []
+  if (page.truncated) {
+    notes.push('the page stopped at its byte budget')
+  }
+  if (page.next_selector !== undefined) {
+    const selector = JSON.stringify(page.next_selector)
+    notes.push(`next: read { path: ${JSON.stringify(path)}, selector: ${selector} }`)
+  }
+  return notes.length === 0 ? page.text : `${page.text}\n${notes.join('\n')}`
 }
 
 function renderEntries(result: ListResult): string {
@@ -136,13 +156,13 @@ export function fsSource(
         return textProduced(list as unknown as Json, renderEntries(list))
       }
 
-      const result = await rpc.request<ReadResult>(scope.node, 'fs.read', {
+      const page = await rpc.request<ReadPage>(scope.node, 'fs.read', {
         ...scopeParams(scope, path),
-        offset: window.offset,
-        limit: window.limit,
+        ...(window.selector === undefined ? {} : { selector: window.selector }),
+        ...(window.maxBytes === undefined ? {} : { max_bytes: window.maxBytes }),
       })
-      observations.record(scope, path, result.version)
-      return textProduced(result as unknown as Json, renderLines(result))
+      observations.record(scope, path, page.version)
+      return textProduced(page as unknown as Json, renderPage(page, path))
     },
 
     async write(scope, path, content) {

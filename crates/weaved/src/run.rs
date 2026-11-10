@@ -1238,7 +1238,7 @@ mod tests {
                 SigilToWeaved::Request(request(
                     "r1",
                     METHOD_FS_READ,
-                    serde_json::json!({ "path": served, "offset": 2, "limit": 1 }),
+                    serde_json::json!({ "path": served, "selector": ["2"] }),
                     5_000,
                 )),
             )
@@ -1249,11 +1249,12 @@ mod tests {
             assert_eq!(id, "r1");
             let read: FsReadResult = serde_json::from_value(result).expect("read result shape");
             assert_eq!(read.resolved_as, ReadResolution::Literal);
-            assert_eq!(read.offset, 2);
+            assert_eq!(read.text, "2:two");
+            assert_eq!(read.first_line, 1);
+            assert_eq!(read.last_line, 2);
             assert_eq!(read.total_lines, 3);
-            assert_eq!(read.lines.len(), 1);
-            assert_eq!(read.lines[0].number, 2);
-            assert_eq!(read.lines[0].text, "two");
+            assert!(!read.truncated);
+            assert_eq!(read.next_selector, None);
             assert!(read.version.starts_with("v1-"));
 
             send(
@@ -1261,12 +1262,7 @@ mod tests {
                 SigilToWeaved::Request(request(
                     "r2",
                     METHOD_FS_READ,
-                    serde_json::json!({
-                        "path": served,
-                        "selectorFallback": ":3-3",
-                        "offset": 1,
-                        "limit": 2000,
-                    }),
+                    serde_json::json!({ "path": served, "selectorFallback": ":3-3" }),
                     5_000,
                 )),
             )
@@ -1277,9 +1273,8 @@ mod tests {
             assert_eq!(id, "r2");
             let read: FsReadResult = serde_json::from_value(result).expect("read result shape");
             assert_eq!(read.resolved_as, ReadResolution::Lines);
-            assert_eq!(read.offset, 3);
-            assert_eq!(read.lines.len(), 1);
-            assert_eq!(read.lines[0].text, "three");
+            assert_eq!(read.text, "3:three");
+            assert_eq!(read.last_line, 3);
 
             send(
                 &mut socket,
@@ -1306,7 +1301,7 @@ mod tests {
                 SigilToWeaved::Request(request(
                     "m1",
                     METHOD_FS_READ,
-                    serde_json::json!({ "path": format!("{served}.missing"), "offset": 1, "limit": 10 }),
+                    serde_json::json!({ "path": format!("{served}.missing") }),
                     5_000,
                 )),
             )
@@ -1492,7 +1487,7 @@ mod tests {
                 SigilToWeaved::Request(request(
                     "read",
                     METHOD_FS_READ,
-                    serde_json::json!({ "path": served, "offset": 1, "limit": 1 }),
+                    serde_json::json!({ "path": served, "selector": ["1"] }),
                     20_000,
                 )),
             )
@@ -1536,7 +1531,7 @@ mod tests {
                 SigilToWeaved::Request(request(
                     "read",
                     METHOD_FS_READ,
-                    serde_json::json!({ "path": served, "offset": 1, "limit": 1 }),
+                    serde_json::json!({ "path": served, "selector": ["1"] }),
                     20_000,
                 )),
             )
@@ -1596,7 +1591,7 @@ mod tests {
                 SigilToWeaved::Request(request(
                     "read",
                     METHOD_FS_READ,
-                    serde_json::json!({ "path": served, "offset": 1, "limit": 1 }),
+                    serde_json::json!({ "path": served, "selector": ["1"] }),
                     50,
                 )),
             )
@@ -2329,33 +2324,30 @@ mod tests {
                 shell.tail.stdout.len()
             );
 
-            // The output has no newline, so it reaches the file in pieces of at most
-            // `GROUP_BYTES`, each its own numbered group. Joining them back gives
-            // every byte the command printed, which is what proves the file kept all
-            // of it.
-            let mut selector = serde_json::json!(["1-", "raw"]);
-            let mut joined = String::new();
-            for attempt in 0..8 {
-                let page = read_result(
-                    &mut socket,
-                    &format!("rr1-{attempt}"),
-                    &id,
-                    selector.clone(),
-                    1_000_000,
-                )
-                .await;
-                assert!(!page.facts.head_dropped);
-                // The output has no newlines of its own, so every line break in the
-                // page is a group boundary: removing breaks and markers reassembles
-                // exactly what the command printed.
-                joined.push_str(&page.text.replace(['\n', '↳'], ""));
-                match page.next_selector {
-                    Some(next) => selector = serde_json::json!(next),
-                    None => break,
-                }
-            }
-            assert_eq!(joined.len(), 3_000_000);
-            assert!(joined.bytes().all(|byte| byte == b'x'));
+            // The output has no newline, so it is one real line: the result holds it
+            // as one line, and a page that cannot fit a line returns its prefix
+            // without offering the rest of it. What proves the file kept every byte
+            // is the fact that nothing was dropped, not a page.
+            let prefix = read_result(
+                &mut socket,
+                "rr1",
+                &id,
+                serde_json::json!(["1-1", "raw"]),
+                1_000_000,
+            )
+            .await;
+            assert_eq!(prefix.total_lines, 1, "one real line, one number");
+            assert!(!prefix.facts.head_dropped);
+            assert!(prefix.truncated);
+            assert_eq!(prefix.text.len(), 1_000_000);
+            assert!(
+                prefix
+                    .text
+                    .replace(['\n', '↳'], "")
+                    .bytes()
+                    .all(|byte| byte == b'x'),
+                "the prefix is the command's own bytes"
+            );
 
             // A page smaller than the line returns its prefix and offers no selector
             // for the rest of it: a cut never lands inside a line and then pretends
@@ -2643,7 +2635,7 @@ mod tests {
                 &mut socket,
                 "r1",
                 METHOD_FS_READ,
-                serde_json::json!({ "path": "src/a.ts", "offset": 1, "limit": 10, "workspace": name }),
+                serde_json::json!({ "path": "src/a.ts", "selector": ["1-10"], "workspace": name }),
             )
             .await
             else {
@@ -2652,7 +2644,8 @@ mod tests {
             let read: FsReadResult = serde_json::from_value(result).expect("read shape");
             assert_eq!(read.path, file_path);
             assert_eq!(read.workspace.as_deref(), Some(name.as_str()));
-            assert_eq!(read.lines.len(), 2);
+            assert_eq!(read.text.lines().count(), 2);
+            assert_eq!(read.last_line, read.total_lines);
 
             // An absolute path and a climbing path are both refused in a ws call.
             for (id, raw, reason) in [
@@ -2746,7 +2739,7 @@ mod tests {
                 &mut socket,
                 "r4",
                 METHOD_FS_READ,
-                serde_json::json!({ "path": "src/a.ts", "offset": 1, "limit": 10, "workspace": name }),
+                serde_json::json!({ "path": "src/a.ts", "selector": ["1-10"], "workspace": name }),
             )
             .await
             else {
@@ -2758,7 +2751,7 @@ mod tests {
                 &mut socket,
                 "r5",
                 METHOD_FS_READ,
-                serde_json::json!({ "path": file_path, "offset": 1, "limit": 10 }),
+                serde_json::json!({ "path": file_path, "selector": ["1-10"] }),
             )
             .await
             else {

@@ -49,13 +49,22 @@ describe('read-before-write', () => {
     const { port, request } = makeRpc((method) => {
       if (method === 'fs.stat') return { kind: 'file' }
       if (method === 'fs.read') {
-        return { path: 'a.ts', offset: 1, lines: [], totalLines: 0, version: 'v1' }
+        return {
+          path: 'a.ts',
+          text: '',
+          first_line: 1,
+          last_line: 0,
+          total_lines: 0,
+          truncated: false,
+          version: 'v1',
+          resolved_as: 'literal',
+        }
       }
       return { path: 'a.ts', version: 'v2' }
     })
     const source = fsSource(port, undefined, new MemoryObservationStore())
 
-    await source.read(scope, 'a.ts', { offset: 1, limit: 200, mode: 'text' })
+    await source.read(scope, 'a.ts', { mode: 'text' })
     await source.write(scope, 'a.ts', 'x')
     await source.edit(scope, 'a.ts', { oldString: 'x', newString: 'y', replaceAll: false })
 
@@ -85,7 +94,7 @@ describe('read-before-write', () => {
       store,
     )
 
-    await source.read(scope, 'pic.png', { offset: 1, limit: 200, mode: 'img' })
+    await source.read(scope, 'pic.png', { mode: 'img' })
 
     expect(store.get(scope, 'pic.png')).toBe('v9')
   })

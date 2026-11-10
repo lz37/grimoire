@@ -36,7 +36,7 @@ export {
   resultPreview,
 } from '#arcanist/results/preview'
 export type { ContentPart, ToolOutcome } from '#arcanist/tools/outcome'
-export { LspConfig } from '#arcanist/tools/advisory'
+export { LspConfig, Partial } from '#arcanist/tools/advisory'
 export type {
   Advisory,
   LspConfigBlock,

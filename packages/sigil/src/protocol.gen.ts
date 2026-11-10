@@ -449,7 +449,12 @@ path: string, entries: Array<FsListEntry>,
 total: number, truncated: boolean, };
 
 /**
- * `fs.read` parameters. `offset` is 1-based and `limit` is a positive count.
+ * `fs.read` parameters.
+ *
+ * `selector` is the shared line-selector token list — `"100-200"`, `"100-"`,
+ * `"-100"`, `"100+20"` and the `"raw"` modifier — and an absent or empty list is
+ * the default page. `max_bytes` is the byte budget of that page; zero and absent
+ * both mean the node's default.
  *
  * `selector_fallback` carries only the raw `:...` suffix of a path the model
  * wrote; weaved tries the literal path first and falls back to the suffix only
@@ -461,43 +466,53 @@ export type FsReadParams = { path: string,
  */
 selectorFallback?: string,
 /**
- * 1-based first line to return.
+ * Line ranges, plus `"raw"` to suppress line numbers.
  */
-offset: number,
+selector?: Array<string>,
 /**
- * Maximum number of lines to return; must be positive.
+ * Byte budget for the page; `0` and absent both mean the default.
  */
-limit: number,
+max_bytes?: number,
 /**
  * Workspace `path` is relative to; absent keeps `path` absolute.
  */
 workspace?: string, };
 
 /**
- * One numbered line of a file.
- */
-export type FsReadLine = {
-/**
- * 1-based line number in the file.
- */
-number: number,
-/**
- * Line text without its terminator.
- */
-text: string, };
-
-/**
- * `fs.read` result. `totalLines` keeps the native read field spelling.
+ * `fs.read` result: one page of a file, rendered the way a stored result is.
+ *
+ * `text` is the page: `N:` before each real line unless the selector carried
+ * `raw`, every folded continuation of a line on its own line behind `↳`, and a
+ * cut only at a whole real line. `last_line` is the last line this page
+ * returned, `0` when it returned none; `first_line` is the first line the file
+ * holds, which a real file never drops. `next_selector` is present only when
+ * the page stopped at its byte budget and whole lines remain unread.
  */
 export type FsReadResult = { path: string,
 /**
- * 1-based number of the first returned line.
+ * The rendered page.
  */
-offset: number, lines: Array<FsReadLine>,
+text: string,
+/**
+ * First line the file holds.
+ */
+first_line: number,
+/**
+ * Last line this page returned, or `0` when it returned none.
+ */
+last_line: number,
 /**
  * Number of lines in the file, not the number returned.
  */
-totalLines: number,
+total_lines: number,
+/**
+ * What to read next, when whole lines remain unread.
+ */
+next_selector?: Array<string>,
+/**
+ * The page stopped at its byte budget.
+ */
+truncated: boolean,
 /**
  * Opaque observation token for preconditions.
  */
@@ -1489,7 +1504,7 @@ uri: string, };
 export type McpResourceContents = { uri: string,
 /**
  * The MCP spelling, kept in camelCase like the rest of the upstream's own
- * field names (`totalLines`, `selectorFallback` are the other two).
+ * field names (`selectorFallback` is the other one).
  */
 mimeType?: string, text?: string, };
 
