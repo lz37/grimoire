@@ -1,9 +1,9 @@
 import { CoreError, type Json } from '#arcanist/domain/errors'
 import type { RpcPort } from '#arcanist/ports/types'
-import { textOutcome } from '#arcanist/render/text'
+import { textProduced } from '#arcanist/render/text'
 import { jobHandle } from '#arcanist/sources/job'
 import type { ShellInput, ShellSource } from '#arcanist/sources/types'
-import type { ToolOutcome } from '#arcanist/tools/outcome'
+import type { Produced } from '#arcanist/tools/produced'
 
 /**
  * Budget a foreground command gets when the caller names none (`docs/shell.md`).
@@ -37,7 +37,7 @@ function render(result: ShellRunResult): string {
 /** Remote shell over `shell.run` / `shell.start`. */
 export function shellSource(rpc: RpcPort): ShellSource {
   return {
-    async run(scope, input: ShellInput): Promise<ToolOutcome> {
+    async run(scope, input: ShellInput): Promise<Produced> {
       if (input.runInBackground === true) {
         const started = await rpc.request<ShellStartResult>(scope.node, 'shell.start', {
           command: input.command,
@@ -49,7 +49,7 @@ export function shellSource(rpc: RpcPort): ShellSource {
         // by it alone, so the node that owns the job travels in the same field
         // the node's own id occupied.
         const jobId = jobHandle(scope.node, started.job_id)
-        return textOutcome({ ...started, job_id: jobId }, `started ${jobId}`)
+        return textProduced({ ...started, job_id: jobId }, `started ${jobId}`)
       }
 
       if (input.command.trim().length === 0) {
@@ -63,7 +63,7 @@ export function shellSource(rpc: RpcPort): ShellSource {
         ...(scope.workspace === undefined ? {} : { workspace: scope.workspace }),
         ...(input.shell === undefined ? {} : { shell: input.shell }),
       })
-      return textOutcome(result as unknown as Json, render(result))
+      return textProduced(result as unknown as Json, render(result))
     },
   }
 }

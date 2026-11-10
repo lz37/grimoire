@@ -1,5 +1,6 @@
 import type { Json } from '#arcanist/domain/errors'
 import type { ImageAttachment } from '#arcanist/domain/image'
+import type { Advisory } from '#arcanist/tools/advisory'
 
 /**
  * One model-facing content part. An attachment names stored bytes; it never
@@ -18,5 +19,6 @@ export type ContentPart =
 export interface ToolOutcome {
   readonly value: Json
   readonly content: readonly ContentPart[]
+  readonly advisories: readonly Advisory[]
   readonly isError?: boolean
 }

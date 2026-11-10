@@ -1,7 +1,7 @@
 import { CoreError } from '#arcanist/domain/errors'
 import type { NodeRegistryPort } from '#arcanist/ports/types'
 import type { NodeInfo } from '#arcanist/ports/types'
-import { textOutcome } from '#arcanist/render/text'
+import { textProduced } from '#arcanist/render/text'
 import type { NodeSource } from '#arcanist/sources/types'
 import type { Json } from '#arcanist/domain/errors'
 
@@ -28,7 +28,7 @@ export function nodeSource(registry: NodeRegistryPort): NodeSource {
   return {
     async list() {
       const nodes = await registry.list()
-      return textOutcome(
+      return textProduced(
         { nodes: nodes.map(nodeValue) },
         nodes.map(render).join('\n') || '(no nodes)',
       )
@@ -36,7 +36,7 @@ export function nodeSource(registry: NodeRegistryPort): NodeSource {
     async info(name) {
       const info = await registry.info(name)
       if (info === undefined) throw new CoreError('node_unknown', `unknown node ${name}`)
-      return textOutcome(nodeValue(info), JSON.stringify(nodeValue(info), null, 2))
+      return textProduced(nodeValue(info), JSON.stringify(nodeValue(info), null, 2))
     },
   }
 }

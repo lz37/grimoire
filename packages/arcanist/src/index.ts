@@ -35,9 +35,12 @@ export {
   resultPreview,
 } from '#arcanist/results/preview'
 export type { ContentPart, ToolOutcome } from '#arcanist/tools/outcome'
+export type { Advisory } from '#arcanist/tools/advisory'
+export type { Continuation, Produced } from '#arcanist/tools/produced'
+export { project } from '#arcanist/tools/project'
 export type { JsonSchema, JsonSchemaObject } from '#arcanist/tools/schema'
 export { IMAGE_CHUNK_BYTES } from 'sigil'
-export { imageOutcome, imageText, imageValue } from '#arcanist/render/image'
+export { imageProduced, imageText, imageValue } from '#arcanist/render/image'
 export {
   imagePort,
   IMAGE_DEADLINE_MS,
@@ -45,7 +48,7 @@ export {
   IMAGE_REASON_TYPE_NOT_ACCEPTED,
 } from '#arcanist/sources/image'
 export type { ImageAttachmentStore, ImagePortDeps } from '#arcanist/sources/image'
-export { textOf, textOutcome } from '#arcanist/render/text'
+export { textOf, textProduced } from '#arcanist/render/text'
 export {
   NESTED_RULES_MAX,
   PUSH_BUDGET_MS,

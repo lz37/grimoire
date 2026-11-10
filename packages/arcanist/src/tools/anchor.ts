@@ -1,5 +1,5 @@
 import type { ToolSpec } from '#arcanist/tools/spec'
-import { textOutcome } from '#arcanist/render/text'
+import { textProduced } from '#arcanist/render/text'
 
 interface AnchorArgs {
   readonly node?: string
@@ -25,7 +25,7 @@ export const anchorTool: ToolSpec<AnchorArgs> = {
       node: args.node,
       workspace: args.workspace,
     })
-    return textOutcome(
+    return textProduced(
       { node: next.node ?? null, workspace: next.workspace ?? null },
       JSON.stringify(next),
     )

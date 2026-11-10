@@ -9,7 +9,7 @@
  */
 import type { Json } from '#arcanist/domain/errors'
 import type { BindingPort, RpcPort } from '#arcanist/ports/types'
-import { textOutcome } from '#arcanist/render/text'
+import { textProduced } from '#arcanist/render/text'
 import type { LspSource, McpSource } from '#arcanist/sources/types'
 import { describeError } from 'sigil'
 import type { WorkspaceInfo } from 'sigil'
@@ -138,7 +138,7 @@ export function mcpPort(
       if (total > options.maxWorkspaces) {
         lines.push(`(truncated; ${options.maxWorkspaces} of ${total} workspaces listed)`)
       }
-      return textOutcome(
+      return textProduced(
         {
           total,
           truncated: total > options.maxWorkspaces,
@@ -201,7 +201,7 @@ export function lspPort(
       if (total > options.maxWorkspaces) {
         lines.push(`(truncated; ${options.maxWorkspaces} of ${total} workspaces listed)`)
       }
-      return textOutcome(
+      return textProduced(
         {
           total,
           truncated: total > options.maxWorkspaces,

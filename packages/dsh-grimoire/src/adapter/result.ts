@@ -6,6 +6,7 @@ import type { ContentPart, Json, ToolOutcome } from 'arcanist'
 export interface CanonicalOutcome {
   readonly value: Json
   readonly content: readonly ContentPart[]
+  readonly advisories: readonly { readonly kind: string; readonly fields: Json }[]
   readonly isError: boolean
 }
 
@@ -24,6 +25,9 @@ export function toCanonical(outcome: ToolOutcome): CanonicalOutcome {
   return {
     value: outcome.value,
     content: [...outcome.content],
+    advisories: [...outcome.advisories]
+      .sort((left, right) => left.order - right.order)
+      .map((advisory) => ({ kind: advisory.kind, fields: advisory.fields() })),
     isError: outcome.isError ?? false,
   }
 }

@@ -1,6 +1,6 @@
 import { CoreError } from '#arcanist/domain/errors'
 import type { GlobalStorePort } from '#arcanist/ports/types'
-import { textOutcome } from '#arcanist/render/text'
+import { textProduced } from '#arcanist/render/text'
 import type { GlobalSource } from '#arcanist/sources/types'
 
 function occurrences(haystack: string, needle: string): number {
@@ -24,18 +24,18 @@ export function globalSource(store: GlobalStorePort): GlobalSource {
         bytes: row.bytes,
         updatedAt: row.updatedAt,
       }))
-      return textOutcome(
+      return textProduced(
         { files },
         rows.map((row) => `${row.file} (${row.bytes} B)`).join('\n') || '(no global files)',
       )
     },
     async read(file) {
       const row = await store.read(file)
-      return textOutcome({ file, updatedAt: row.updatedAt }, row.body)
+      return textProduced({ file, updatedAt: row.updatedAt }, row.body)
     },
     async write(file, body) {
       const row = await store.write(file, body)
-      return textOutcome({ file, updatedAt: row.updatedAt }, `wrote ${file} (${body.length} B)`)
+      return textProduced({ file, updatedAt: row.updatedAt }, `wrote ${file} (${body.length} B)`)
     },
     async edit(file, op) {
       const row = await store.read(file)
@@ -52,14 +52,14 @@ export function globalSource(store: GlobalStorePort): GlobalSource {
         ? row.body.split(op.oldString).join(op.newString)
         : row.body.replace(op.oldString, op.newString)
       const written = await store.write(file, next)
-      return textOutcome(
+      return textProduced(
         { file, updatedAt: written.updatedAt, replacements: op.replaceAll ? count : 1 },
         `updated ${file}`,
       )
     },
     async delete(file) {
       await store.delete(file)
-      return textOutcome({ file, deleted: true }, `deleted ${file}`)
+      return textProduced({ file, deleted: true }, `deleted ${file}`)
     },
   }
 }

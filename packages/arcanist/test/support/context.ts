@@ -1,10 +1,10 @@
 import { MemoryAnchorStore } from '#arcanist/domain/anchor'
 import type { ToolContext } from '#arcanist/tools/spec'
-import type { ToolOutcome } from '#arcanist/tools/outcome'
+import type { Produced } from '#arcanist/tools/produced'
 
-const ok: ToolOutcome = { value: {}, content: [{ type: 'text', text: 'ok' }] }
+const ok: Produced = { value: {}, text: 'ok' }
 
-const unused = async (): Promise<ToolOutcome> => ok
+const unused = async (): Promise<Produced> => ok
 
 /** A complete context with inert sources; override only what a test drives. */
 export function makeContext(overrides: Partial<ToolContext> = {}): ToolContext {

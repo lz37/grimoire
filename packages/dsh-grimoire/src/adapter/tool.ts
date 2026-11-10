@@ -1,7 +1,7 @@
 /** Adapt one core `ToolSpec` into a dsh tool definition. */
 import { HarnessError } from '@deepseek-ai/dsh-llm'
 import { defineTool, type ToolDefinition, type ToolRunContext } from '@deepseek-ai/dsh-tools'
-import { ANONYMOUS_AGENT_ID, CoreError } from 'arcanist'
+import { ANONYMOUS_AGENT_ID, CoreError, project } from 'arcanist'
 import type { CallContext, ToolContext, ToolSpec } from 'arcanist'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import { renderOutcome, toCanonical, type CanonicalOutcome } from '#src/adapter/result'
@@ -64,8 +64,8 @@ export function toDshTool(
       const call = toCallContext(exec, log)
       const ctx = contextFor(call)
       try {
-        const outcome = await spec.execute(args as object, ctx)
-        return toCanonical(outcome) as unknown as JsonValue
+        const produced = await spec.execute(args as object, ctx)
+        return toCanonical(project(produced)) as unknown as JsonValue
       } catch (error) {
         throw asHarnessError(error)
       }

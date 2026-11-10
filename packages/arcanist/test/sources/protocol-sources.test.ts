@@ -36,13 +36,10 @@ describe('mcp source', () => {
     const source = mcpSource(port)
 
     const list = await source.list(scope, 'files')
-    expect(list.content[0]).toEqual({
-      type: 'text',
-      text: 'files: tools [read_file] resources [file:///tmp/a.txt]',
-    })
+    expect(list.text).toBe('files: tools [read_file] resources [file:///tmp/a.txt]')
 
     const call = await source.call(scope, 'files', 'read_file', { path: '/tmp/a' })
-    expect(call.content[0]).toEqual({ type: 'text', text: 'ok' })
+    expect(call.text).toBe('ok')
 
     expect(request).toHaveBeenNthCalledWith(1, 'dev', 'mcp.list', {
       workspace: 'proj',
@@ -84,13 +81,13 @@ describe('lsp source', () => {
     const source = lspSource(port)
 
     const list = await source.list(scope)
-    expect(list.content[0]).toEqual({ type: 'text', text: 'pyright (running)' })
+    expect(list.text).toBe('pyright (running)')
 
     const diag = await source.query(scope, 'diagnostics', { path: 'src/a.ts' })
-    expect(diag.content[0]).toEqual({ type: 'text', text: 'pyright: 3: x' })
+    expect(diag.text).toBe('pyright: 3: x')
 
     const def = await source.query(scope, 'definition', { path: 'src/a.ts', line: 4, column: 2 })
-    expect(def.content[0]).toEqual({ type: 'text', text: 'pyright: /x/a.ts:3:1' })
+    expect(def.text).toBe('pyright: /x/a.ts:3:1')
 
     // The position crosses as the 1-based character pair the schema documents;
     // the node owns the UTF-16 conversion and needs the real line to do it.
@@ -114,14 +111,14 @@ describe('shell source', () => {
     const source = shellSource(port)
 
     const run = await source.run(scope, { workdir: 'src', command: 'true' })
-    expect(run.content[0]).toEqual({ type: 'text', text: '[exit 0]\nok' })
+    expect(run.text).toBe('[exit 0]\nok')
 
     const bg = await source.run(scope, {
       workdir: 'src',
       command: 'sleep 1',
       runInBackground: true,
     })
-    expect(bg.content[0]).toEqual({ type: 'text', text: 'started dev:job1' })
+    expect(bg.text).toBe('started dev:job1')
     // `docs/jobs.md`: the public id is `<node>:<job>`, and it is the field the
     // node's own id arrived in.
     expect(bg.value).toMatchObject({ job_id: 'dev:job1', resolved_as: 'bash' })
@@ -161,19 +158,16 @@ describe('job source', () => {
     const source = jobSource(port)
 
     const output = await source.output({ jobId: 'dev:job1' })
-    expect(output.content[0]).toEqual({ type: 'text', text: 'hello world' })
+    expect(output.text).toBe('hello world')
 
     // The handle carries its node, so the request is routed without a node field.
     expect(request).toHaveBeenCalledWith('dev', 'job.output', { job_id: 'job1' })
 
     const list = await source.list(scope)
-    expect(list.content[0]).toEqual({ type: 'text', text: 'dev:job1 (running) bash: x' })
+    expect(list.text).toBe('dev:job1 (running) bash: x')
 
     const killed = await source.kill({ jobId: 'dev:job1' })
-    expect(killed.content[0]).toEqual({
-      type: 'text',
-      text: 'killed dev:job1 (cancellation-requested)',
-    })
+    expect(killed.text).toBe('killed dev:job1 (cancellation-requested)')
     expect(request).toHaveBeenLastCalledWith('dev', 'job.kill', { job_id: 'job1' })
   })
 })

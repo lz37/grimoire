@@ -1,9 +1,9 @@
 import { CoreError, type Json } from '#arcanist/domain/errors'
 import type { Scope } from '#arcanist/domain/scope'
 import type { RpcPort } from '#arcanist/ports/types'
-import { textOutcome } from '#arcanist/render/text'
+import { textProduced } from '#arcanist/render/text'
 import type { McpSource } from '#arcanist/sources/types'
-import type { ToolOutcome } from '#arcanist/tools/outcome'
+import type { Produced } from '#arcanist/tools/produced'
 
 interface McpServerRow {
   readonly server: string
@@ -78,7 +78,7 @@ function renderContent(result: unknown): string {
 /** MCP servers and tools over one workspace. */
 export function mcpSource(rpc: RpcPort): McpSource {
   return {
-    async list(scope: Scope | undefined, server?: string): Promise<ToolOutcome> {
+    async list(scope: Scope | undefined, server?: string): Promise<Produced> {
       if (scope?.workspace === undefined) {
         throw new CoreError(
           'target_required',
@@ -91,7 +91,7 @@ export function mcpSource(rpc: RpcPort): McpSource {
       })
 
       if (server === undefined) {
-        return textOutcome(catalog as unknown as Json, renderCatalog(catalog))
+        return textProduced(catalog as unknown as Json, renderCatalog(catalog))
       }
 
       let resources: McpResources | undefined
@@ -119,7 +119,7 @@ export function mcpSource(rpc: RpcPort): McpSource {
           }
         }),
       }
-      return textOutcome(view as unknown as Json, renderCatalog(view))
+      return textProduced(view as unknown as Json, renderCatalog(view))
     },
 
     async call(scope, server, tool, args) {
@@ -132,7 +132,7 @@ export function mcpSource(rpc: RpcPort): McpSource {
         tool,
         arguments: args,
       })
-      return textOutcome(result as Json, renderContent(result))
+      return textProduced(result as Json, renderContent(result))
     },
 
     async resource(scope, server, uri) {
@@ -144,7 +144,7 @@ export function mcpSource(rpc: RpcPort): McpSource {
         server,
         uri,
       })
-      return textOutcome(result as Json, JSON.stringify(result, null, 2))
+      return textProduced(result as Json, JSON.stringify(result, null, 2))
     },
 
     async control(scope, op, server) {
@@ -156,7 +156,7 @@ export function mcpSource(rpc: RpcPort): McpSource {
         workspace: scope.workspace,
         ...(server === undefined ? {} : { servers: [server] }),
       })
-      return textOutcome(result as Json, `${op} ${server ?? 'all servers'}`)
+      return textProduced(result as Json, `${op} ${server ?? 'all servers'}`)
     },
   }
 }

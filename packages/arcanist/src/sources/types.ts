@@ -1,6 +1,6 @@
 import type { Scope } from '#arcanist/domain/scope'
 import type { Window } from '#arcanist/domain/window'
-import type { ToolOutcome } from '#arcanist/tools/outcome'
+import type { Produced } from '#arcanist/tools/produced'
 
 /** One literal edit. */
 export interface EditOp {
@@ -48,66 +48,66 @@ export interface JobKillInput {
 
 /** Node registry. */
 export interface NodeSource {
-  list(): Promise<ToolOutcome>
-  info(node: string): Promise<ToolOutcome>
+  list(): Promise<Produced>
+  info(node: string): Promise<Produced>
 }
 
 /** Workspace aliases and lifecycle. */
 export interface WorkspaceSource {
-  list(node?: string): Promise<ToolOutcome>
-  open(node: string, path: string, name?: string): Promise<ToolOutcome>
-  close(node: string, name: string): Promise<ToolOutcome>
-  reload(node: string, name: string): Promise<ToolOutcome>
-  status(node: string, name: string): Promise<ToolOutcome>
+  list(node?: string): Promise<Produced>
+  open(node: string, path: string, name?: string): Promise<Produced>
+  close(node: string, name: string): Promise<Produced>
+  reload(node: string, name: string): Promise<Produced>
+  status(node: string, name: string): Promise<Produced>
 }
 
 /** Files on a node. */
 export interface FsSource {
-  read(scope: Scope, path: string, window: Window): Promise<ToolOutcome>
-  write(scope: Scope, path: string, content: string): Promise<ToolOutcome>
-  edit(scope: Scope, path: string, op: EditOp): Promise<ToolOutcome>
-  delete(scope: Scope, path: string, recursive: boolean): Promise<ToolOutcome>
-  glob(scope: Scope, path: string, pattern: string): Promise<ToolOutcome>
-  grep(scope: Scope, path: string, pattern: string, options: GrepOpts): Promise<ToolOutcome>
+  read(scope: Scope, path: string, window: Window): Promise<Produced>
+  write(scope: Scope, path: string, content: string): Promise<Produced>
+  edit(scope: Scope, path: string, op: EditOp): Promise<Produced>
+  delete(scope: Scope, path: string, recursive: boolean): Promise<Produced>
+  glob(scope: Scope, path: string, pattern: string): Promise<Produced>
+  grep(scope: Scope, path: string, pattern: string, options: GrepOpts): Promise<Produced>
 }
 
 /** MCP servers and tools. */
 export interface McpSource {
-  list(scope: Scope | undefined, server?: string): Promise<ToolOutcome>
-  call(scope: Scope, server: string, tool: string, args: unknown): Promise<ToolOutcome>
-  resource(scope: Scope, server: string, uri: string): Promise<ToolOutcome>
-  control(scope: Scope, op: 'start' | 'stop' | 'restart', server?: string): Promise<ToolOutcome>
+  list(scope: Scope | undefined, server?: string): Promise<Produced>
+  call(scope: Scope, server: string, tool: string, args: unknown): Promise<Produced>
+  resource(scope: Scope, server: string, uri: string): Promise<Produced>
+  control(scope: Scope, op: 'start' | 'stop' | 'restart', server?: string): Promise<Produced>
 }
 
 /** Language servers. */
 export interface LspSource {
-  list(scope: Scope | undefined): Promise<ToolOutcome>
-  query(scope: Scope, op: LspOp, input: LspInput): Promise<ToolOutcome>
+  list(scope: Scope | undefined): Promise<Produced>
+  query(scope: Scope, op: LspOp, input: LspInput): Promise<Produced>
 }
 
 /** The dsh-side global layer. */
 export interface GlobalSource {
-  list(): Promise<ToolOutcome>
-  read(file: string): Promise<ToolOutcome>
-  write(file: string, body: string): Promise<ToolOutcome>
-  edit(file: string, op: EditOp): Promise<ToolOutcome>
-  delete(file: string): Promise<ToolOutcome>
+  list(): Promise<Produced>
+  read(file: string): Promise<Produced>
+  write(file: string, body: string): Promise<Produced>
+  edit(file: string, op: EditOp): Promise<Produced>
+  delete(file: string): Promise<Produced>
 }
 
 /** Per-agent result snapshots. */
 export interface ResultSource {
-  list(agentId: string): Promise<ToolOutcome>
-  read(agentId: string, id: string, window: Window): Promise<ToolOutcome>
+  list(agentId: string): Promise<Produced>
+  read(agentId: string, id: string, window: Window): Promise<Produced>
 }
 
 /** Remote shell. */
 export interface ShellSource {
-  run(scope: Scope, input: ShellInput): Promise<ToolOutcome>
+  run(scope: Scope, input: ShellInput): Promise<Produced>
 }
 
 /** Background jobs. */
 export interface JobSource {
-  output(input: JobOutputInput): Promise<ToolOutcome>
-  list(scope: Scope): Promise<ToolOutcome>
-  kill(input: JobKillInput): Promise<ToolOutcome>
+  output(input: JobOutputInput): Promise<Produced>
+  list(scope: Scope): Promise<Produced>
+  kill(input: JobKillInput): Promise<Produced>
 }

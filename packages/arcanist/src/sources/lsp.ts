@@ -1,9 +1,9 @@
 import { CoreError, type Json } from '#arcanist/domain/errors'
 import type { Scope } from '#arcanist/domain/scope'
 import type { RpcPort } from '#arcanist/ports/types'
-import { textOutcome } from '#arcanist/render/text'
+import { textProduced } from '#arcanist/render/text'
 import type { LspInput, LspOp, LspSource } from '#arcanist/sources/types'
-import type { ToolOutcome } from '#arcanist/tools/outcome'
+import type { Produced } from '#arcanist/tools/produced'
 
 /**
  * The `lsp` half of a `workspace.status` answer.
@@ -78,7 +78,7 @@ function renderLocations(result: unknown): string {
 /** Language servers for one workspace. */
 export function lspSource(rpc: RpcPort): LspSource {
   return {
-    async list(scope: Scope | undefined): Promise<ToolOutcome> {
+    async list(scope: Scope | undefined): Promise<Produced> {
       if (scope?.workspace === undefined) {
         throw new CoreError(
           'target_required',
@@ -89,7 +89,7 @@ export function lspSource(rpc: RpcPort): LspSource {
         name: scope.workspace,
       })
       const rows = status.lsp ?? []
-      return textOutcome(
+      return textProduced(
         {
           servers: rows.map((row) => ({
             server: row.server,
@@ -101,7 +101,7 @@ export function lspSource(rpc: RpcPort): LspSource {
       )
     },
 
-    async query(scope, op: LspOp, input: LspInput): Promise<ToolOutcome> {
+    async query(scope, op: LspOp, input: LspInput): Promise<Produced> {
       if (scope.workspace === undefined) {
         throw new CoreError('target_required', 'LSP needs a workspace')
       }
@@ -125,7 +125,7 @@ export function lspSource(rpc: RpcPort): LspSource {
         ...(op === 'references' ? { include_declaration: input.includeDeclaration ?? true } : {}),
       }
       const result = await rpc.request<unknown>(scope.node, method, params)
-      return textOutcome(
+      return textProduced(
         result as Json,
         op === 'diagnostics'
           ? renderDiagnostics(result)

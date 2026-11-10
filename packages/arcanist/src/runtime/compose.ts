@@ -115,7 +115,10 @@ function workspacePort(
         block = `[context push] unavailable — ${describeError(error)}`
       }
       if (block === undefined) return outcome
-      return { ...outcome, content: [...outcome.content, { type: 'text', text: block }] }
+      return {
+        ...outcome,
+        parts: [...(outcome.parts ?? []), { type: 'text' as const, text: block }],
+      }
     },
     async close(node, name) {
       const outcome = await inner.close(node, name)

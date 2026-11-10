@@ -13,7 +13,7 @@ import type {
   WorkspaceSource,
 } from '#arcanist/sources/types'
 import type { JsonSchemaObject } from '#arcanist/tools/schema'
-import type { ToolOutcome } from '#arcanist/tools/outcome'
+import type { Produced } from '#arcanist/tools/produced'
 
 /** Everything one call can read besides its own arguments. */
 /** The id a call from outside any Agent is filed under. */
@@ -52,5 +52,5 @@ export interface ToolSpec<A extends object = object> {
   readonly name: string
   readonly description: string
   readonly parameters: JsonSchemaObject
-  execute(args: A, ctx: ToolContext): Promise<ToolOutcome>
+  execute(args: A, ctx: ToolContext): Promise<Produced>
 }

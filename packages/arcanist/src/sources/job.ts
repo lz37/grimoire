@@ -1,6 +1,6 @@
 import { CoreError, type Json } from '#arcanist/domain/errors'
 import type { RpcPort } from '#arcanist/ports/types'
-import { textOutcome } from '#arcanist/render/text'
+import { textProduced } from '#arcanist/render/text'
 import type { JobSource } from '#arcanist/sources/types'
 
 /**
@@ -92,13 +92,13 @@ export function jobSource(rpc: RpcPort): JobSource {
         ...(input.limitBytes === undefined ? {} : { limit_bytes: input.limitBytes }),
       })
       const view = { ...result, job: { ...result.job, id: input.jobId } }
-      return textOutcome(view as unknown as Json, renderOutput(result))
+      return textProduced(view as unknown as Json, renderOutput(result))
     },
 
     async list(scope) {
       const result = await rpc.request<JobListResult>(scope.node, 'job.list', {})
       const jobs = result.jobs.map((job) => ({ ...job, id: jobHandle(scope.node, job.id) }))
-      return textOutcome({ jobs }, jobs.map(renderJob).join('\n') || '(no jobs)')
+      return textProduced({ jobs }, jobs.map(renderJob).join('\n') || '(no jobs)')
     },
 
     async kill(input) {
@@ -109,7 +109,7 @@ export function jobSource(rpc: RpcPort): JobSource {
       // caller's handle like every other row this surface hands back.
       const view =
         result.job === undefined ? result : { ...result, job: { ...result.job, id: input.jobId } }
-      return textOutcome(view as Json, `killed ${input.jobId}${outcome}`)
+      return textProduced(view as Json, `killed ${input.jobId}${outcome}`)
     },
   }
 }

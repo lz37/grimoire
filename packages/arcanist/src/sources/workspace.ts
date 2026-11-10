@@ -1,6 +1,6 @@
 import type { Json } from '#arcanist/domain/errors'
 import type { BindingPort, RpcPort, WorkspaceSummary } from '#arcanist/ports/types'
-import { textOutcome } from '#arcanist/render/text'
+import { textProduced } from '#arcanist/render/text'
 import type { WorkspaceSource } from '#arcanist/sources/types'
 
 function summaryValue(workspace: WorkspaceSummary): Json {
@@ -40,26 +40,26 @@ export function workspaceSource(rpc: RpcPort, bindings: BindingPort): WorkspaceS
   return {
     async list(node) {
       const rows = await bindings.list(node)
-      return textOutcome(
+      return textProduced(
         { workspaces: rows.map(summaryValue) },
         rows.map(render).join('\n') || '(no workspaces)',
       )
     },
     async open(node, path, name) {
       const workspace = await bindings.bind(node, path, name)
-      return textOutcome(summaryValue(workspace), render(workspace))
+      return textProduced(summaryValue(workspace), render(workspace))
     },
     async close(node, name) {
       await bindings.unbind(node, name)
-      return textOutcome({ node, name, closed: true }, `closed ${node}/${name}`)
+      return textProduced({ node, name, closed: true }, `closed ${node}/${name}`)
     },
     async reload(node, name) {
       const raw = await rpc.request<WorkspaceSummary>(node, 'workspace.reload', { name })
-      return textOutcome(summaryValue(raw), render(raw))
+      return textProduced(summaryValue(raw), render(raw))
     },
     async status(node, name) {
       const raw = await rpc.request<WorkspaceSummary>(node, 'workspace.status', { name })
-      return textOutcome(summaryValue(raw), render(raw))
+      return textProduced(summaryValue(raw), render(raw))
     },
   }
 }

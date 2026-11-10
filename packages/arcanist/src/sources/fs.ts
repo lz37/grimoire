@@ -8,10 +8,10 @@ import {
   type Precondition,
   type RpcPort,
 } from '#arcanist/ports/types'
-import { imageOutcome } from '#arcanist/render/image'
-import { textOutcome } from '#arcanist/render/text'
+import { imageProduced } from '#arcanist/render/image'
+import { textProduced } from '#arcanist/render/text'
 import type { EditOp, FsSource, GrepOpts } from '#arcanist/sources/types'
-import type { ToolOutcome } from '#arcanist/tools/outcome'
+import type { Produced } from '#arcanist/tools/produced'
 import type { CallContext } from '#arcanist/tools/spec'
 
 /**
@@ -109,7 +109,7 @@ export function fsSource(
   call?: CallContext,
 ): FsSource {
   return {
-    async read(scope, path, window: Window): Promise<ToolOutcome> {
+    async read(scope, path, window: Window): Promise<Produced> {
       if (window.mode === 'img') {
         if (image === undefined) {
           throw new CoreError(
@@ -127,13 +127,13 @@ export function fsSource(
         if (stored.version !== undefined) {
           observations.record(scope, path, stored.version)
         }
-        return imageOutcome(stored)
+        return imageProduced(stored)
       }
 
       const stat = await rpc.request<StatResult>(scope.node, 'fs.stat', scopeParams(scope, path))
       if (stat.kind === 'directory') {
         const list = await rpc.request<ListResult>(scope.node, 'fs.list', scopeParams(scope, path))
-        return textOutcome(list as unknown as Json, renderEntries(list))
+        return textProduced(list as unknown as Json, renderEntries(list))
       }
 
       const result = await rpc.request<ReadResult>(scope.node, 'fs.read', {
@@ -142,7 +142,7 @@ export function fsSource(
         limit: window.limit,
       })
       observations.record(scope, path, result.version)
-      return textOutcome(result as unknown as Json, renderLines(result))
+      return textProduced(result as unknown as Json, renderLines(result))
     },
 
     async write(scope, path, content) {
@@ -154,7 +154,7 @@ export function fsSource(
       // The answer's version is what the next mutation must name, so the map
       // follows every successful write without a second read.
       observations.record(scope, path, result.version)
-      return textOutcome(result as unknown as Json, `wrote ${result.path}`)
+      return textProduced(result as unknown as Json, `wrote ${result.path}`)
     },
 
     async edit(scope, path, op: EditOp) {
@@ -170,7 +170,7 @@ export function fsSource(
         },
       )
       observations.record(scope, path, result.version)
-      return textOutcome(
+      return textProduced(
         result as unknown as Json,
         `edited ${result.path} (${result.replacements} replacements)`,
       )
@@ -181,7 +181,7 @@ export function fsSource(
         ...scopeParams(scope, path),
         recursive,
       })
-      return textOutcome(result, `deleted ${result.count} entries under ${result.path}`)
+      return textProduced(result, `deleted ${result.count} entries under ${result.path}`)
     },
 
     async glob(scope, path, pattern) {
@@ -189,7 +189,7 @@ export function fsSource(
         matches: readonly { path: string }[]
         truncated: boolean
       }>(scope.node, 'search.glob', { ...scopeParams(scope, path), pattern, max_results: 2000 })
-      return textOutcome(
+      return textProduced(
         result as unknown as Json,
         result.matches.map((match) => match.path).join('\n') || '(no matches)',
       )
@@ -209,7 +209,7 @@ export function fsSource(
         options.mode === 'count'
           ? `${result.matches.length} matches`
           : result.matches.map((match) => `${match.path}:${match.line}: ${match.text}`).join('\n')
-      return textOutcome(result as unknown as Json, text || '(no matches)')
+      return textProduced(result as unknown as Json, text || '(no matches)')
     },
   }
 }

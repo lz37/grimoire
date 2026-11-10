@@ -16,7 +16,7 @@
 import type { Json } from '#arcanist/domain/errors'
 import type { ImageAttachment } from '#arcanist/domain/image'
 import type { StoredImage } from '#arcanist/ports/types'
-import type { ToolOutcome } from '#arcanist/tools/outcome'
+import type { Produced } from '#arcanist/tools/produced'
 
 /**
  * The model-facing envelope of one image read.
@@ -91,12 +91,10 @@ export function imageValue(stored: StoredImage): Json {
  * @param stored - the path and the store's reference.
  * @returns the outcome a host renders as text and an image block.
  */
-export function imageOutcome(stored: StoredImage): ToolOutcome {
+export function imageProduced(stored: StoredImage): Produced {
   return {
     value: imageValue(stored),
-    content: [
-      { type: 'text', text: imageText(stored.path, stored.image) },
-      { type: 'attachment', attachment: stored.image },
-    ],
+    text: imageText(stored.path, stored.image),
+    parts: [{ type: 'attachment', attachment: stored.image }],
   }
 }

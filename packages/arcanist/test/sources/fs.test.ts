@@ -28,7 +28,7 @@ describe('fs source', () => {
     const source = fsSource(port)
     const outcome = await source.read(scope, 'src/a.ts', { offset: 1, limit: 200, mode: 'text' })
 
-    expect(outcome.content[0]).toEqual({ type: 'text', text: '1: hello' })
+    expect(outcome.text).toBe('1: hello')
     expect(calls).toEqual([
       ['fs.stat', { path: 'src/a.ts', workspace: 'proj' }],
       ['fs.read', { path: 'src/a.ts', workspace: 'proj', offset: 1, limit: 200 }],
@@ -51,7 +51,7 @@ describe('fs source', () => {
     const source = fsSource(port)
     const outcome = await source.read(scope, '.', { offset: 1, limit: 200, mode: 'text' })
 
-    expect(outcome.content[0]).toEqual({ type: 'text', text: 'src (dir)\na.ts (file, 12 B)' })
+    expect(outcome.text).toBe('src (dir)\na.ts (file, 12 B)')
   })
 
   it('writes, edits, and deletes with field params', async () => {
@@ -77,7 +77,7 @@ describe('fs source', () => {
     const source = fsSource(port)
     const outcome = await source.grep(scope, '.', 'ok', { mode: 'content' })
 
-    expect(outcome.content[0]).toEqual({ type: 'text', text: '/x/a.ts:1: ok' })
+    expect(outcome.text).toBe('/x/a.ts:1: ok')
     expect(request).toHaveBeenCalledWith(
       'dev',
       'search.grep',
@@ -105,11 +105,10 @@ describe('fs image reads', () => {
 
     expect(read).toHaveBeenCalledWith(scope, 'pic.png')
     expect(request).not.toHaveBeenCalled()
-    expect(outcome.content).toEqual([
-      {
-        type: 'text',
-        text: '<path>/roots/dev/proj/pic.png</path>\n<type>image</type>\n<content>\nimage/png image, 4x3 px, 68 bytes\n</content>',
-      },
+    expect(outcome.text).toBe(
+      '<path>/roots/dev/proj/pic.png</path>\n<type>image</type>\n<content>\nimage/png image, 4x3 px, 68 bytes\n</content>',
+    )
+    expect(outcome.parts).toEqual([
       {
         type: 'attachment',
         attachment: {
@@ -145,10 +144,7 @@ describe('fs image reads', () => {
 
     const outcome = await source.read(scope, 'big.png', { offset: 1, limit: 200, mode: 'img' })
 
-    expect(outcome.content[0]).toEqual({
-      type: 'text',
-      text: expect.stringContaining('multiply coordinates by 4.00'),
-    })
+    expect(outcome.text).toEqual(expect.stringContaining('multiply coordinates by 4.00'))
   })
 
   it('keeps image mode a hard failure when the deployment has no image port', async () => {

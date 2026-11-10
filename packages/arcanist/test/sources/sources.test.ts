@@ -22,10 +22,10 @@ describe('node source', () => {
     const source = nodeSource(registry)
 
     const list = await source.list()
-    expect(list.content[0]).toEqual({ type: 'text', text: 'dev (online) — desk' })
+    expect(list.text).toBe('dev (online) — desk')
 
     const info = await source.info('dev')
-    expect(JSON.parse((info.content[0] as { text: string }).text)).toMatchObject({
+    expect(JSON.parse(info.text as string)).toMatchObject({
       name: 'dev',
       online: true,
     })
