@@ -40,7 +40,7 @@
  */
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
-import type { SigilToolErrorBoundary } from '#src/tools/harness'
+import type { SigilToolErrorBoundary } from '#dsh-grimoire/tools/harness'
 import { describeError, type SigilLogger } from 'sigil'
 
 /** The tool-registry face one agent scope exposes to the installer. */

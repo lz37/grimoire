@@ -11,7 +11,7 @@ import {
   SIGIL_FAILURE_DETAILS_MAX_CHARS,
   SigilToolErrorBoundary,
   type SigilFailureDetails,
-} from '#src/tools/harness'
+} from '#dsh-grimoire/tools/harness'
 
 function execFor(token: ToolExecutionToken): ToolRunContext {
   return { token, signal: new AbortController().signal } as unknown as ToolRunContext

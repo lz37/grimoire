@@ -21,8 +21,8 @@
  */
 import type { Logger } from '@deepseek-ai/cordis'
 import type { AdviceProvider } from 'arcanist'
-import { LspConfigAdvice } from '#src/lsp-hints/lsp-hints'
-import type { RemoteLink } from '#src/tools/link'
+import { LspConfigAdvice } from '#dsh-grimoire/lsp-hints/lsp-hints'
+import type { RemoteLink } from '#dsh-grimoire/tools/link'
 
 /** Everything the advice reads from its owner. */
 export interface LspAdviceOptions {

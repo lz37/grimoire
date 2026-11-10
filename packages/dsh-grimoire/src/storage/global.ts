@@ -39,7 +39,7 @@
  * that must await a backend remains implementable without changing callers.
  */
 import { z, type ZodType } from 'zod'
-import { fail } from '#src/errors'
+import { fail } from '#dsh-grimoire/errors'
 import { SigilError } from 'sigil'
 
 /**

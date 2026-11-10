@@ -16,7 +16,7 @@ import {
   asMcpIdleStop,
   deliverMcpIdleStopped,
   mcpIdleStoppedText,
-} from '#src/notices/mcp-idle'
+} from '#dsh-grimoire/notices/mcp-idle'
 import { startPlugin, type PluginHost } from '../support/plugin.js'
 
 const hosts: PluginHost[] = []

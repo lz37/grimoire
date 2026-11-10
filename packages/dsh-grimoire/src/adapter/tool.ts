@@ -12,9 +12,9 @@ import {
 } from 'arcanist'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import { describeError } from 'sigil'
-import { asHarnessError, callNode } from '#src/adapter/failure'
-import { renderOutcome, toCanonical, type CanonicalOutcome } from '#src/adapter/result'
-import { toDshParameters } from '#src/adapter/schema'
+import { asHarnessError, callNode } from '#dsh-grimoire/adapter/failure'
+import { renderOutcome, toCanonical, type CanonicalOutcome } from '#dsh-grimoire/adapter/result'
+import { toDshParameters } from '#dsh-grimoire/adapter/schema'
 
 /** How the adapter builds the per-call context (anchor, bindings, sources). */
 export type ContextFor = (call: CallContext) => ToolContext

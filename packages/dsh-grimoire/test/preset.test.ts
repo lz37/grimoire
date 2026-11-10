@@ -12,7 +12,7 @@
 import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry'
 import { afterEach, describe, expect, it } from 'vitest'
 import { waitFor } from 'sigil/testing'
-import { DEFAULT_PRESET_CONFIG, grimoirePreset } from '#src/host/preset'
+import { DEFAULT_PRESET_CONFIG, grimoirePreset } from '#dsh-grimoire/host/preset'
 import { startPlugin, type PluginHost } from './support/plugin.js'
 
 /** Registry double: records declarations and their retraction. */

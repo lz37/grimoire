@@ -15,9 +15,9 @@
  */
 import { afterEach, describe, expect, it } from 'vitest'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
-import { Config } from '#src/index'
+import { Config } from '#dsh-grimoire/index'
 import type { Request, WeavedToSigil } from 'sigil'
-import { parseWorkspaceConfig } from '#src/lsp-hints/lsp-hints'
+import { parseWorkspaceConfig } from '#dsh-grimoire/lsp-hints/lsp-hints'
 import { connectFakeNode, keypair, type FakeNode } from 'sigil/testing'
 import { startPlugin, type FakeAgent, type PluginHost } from '../support/plugin.js'
 

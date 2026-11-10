@@ -57,7 +57,7 @@ import {
   type LspConfigBlock,
   type LspConfigMode,
 } from 'arcanist'
-import type { RemoteLink } from '#src/tools/link'
+import type { RemoteLink } from '#dsh-grimoire/tools/link'
 import {
   exampleGroups,
   exampleText,
@@ -66,7 +66,7 @@ import {
   type ExampleGroup,
   type ServerDeclaration,
   type ServerDeclarations,
-} from '#src/lsp-hints/presets'
+} from '#dsh-grimoire/lsp-hints/presets'
 import {
   describeError,
   isSigilError,

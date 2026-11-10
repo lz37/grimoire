@@ -17,7 +17,7 @@
  *   kept in the data, never emitted in an example: weaved negotiates nothing on a
  *   server's behalf, so an example must not claim a capability.
  */
-import { LSP_DEFAULTS } from '#src/lsp-hints/defaults-content'
+import { LSP_DEFAULTS } from '#dsh-grimoire/lsp-hints/defaults-content'
 
 /** One bundled entry, as `defaults.json` spells it. */
 export interface LspPreset {

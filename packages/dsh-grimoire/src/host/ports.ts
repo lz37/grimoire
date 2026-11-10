@@ -19,14 +19,14 @@ import {
   type RuntimePorts,
 } from 'arcanist'
 import { SigilError, type NodeMeta, type SigilHub } from 'sigil'
-import { dshImageStore } from '#src/host/attachments'
+import { dshImageStore } from '#dsh-grimoire/host/attachments'
 import type { ResultStore } from 'arcanist'
 import {
   GLOBAL_REMOVE_MAX_KEYS,
   globalRemovalTarget,
   globalStorageUnavailable,
   storageGlobalStore,
-} from '#src/storage/global'
+} from '#dsh-grimoire/storage/global'
 
 /** Options a dsh deployment adds to the core ports. */
 export interface HostPortOptions {

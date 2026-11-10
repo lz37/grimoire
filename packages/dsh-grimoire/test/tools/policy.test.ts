@@ -11,7 +11,7 @@
  */
 import { afterEach, describe, expect, it } from 'vitest'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
-import { BUILT_IN_TOOL_POLICY, MASKED_TOOL_NAMES } from '#src/tools/policy'
+import { BUILT_IN_TOOL_POLICY, MASKED_TOOL_NAMES } from '#dsh-grimoire/tools/policy'
 import { startPlugin, type PluginHost } from '../support/plugin.js'
 
 const hosts: PluginHost[] = []

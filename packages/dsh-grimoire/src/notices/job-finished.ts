@@ -23,7 +23,7 @@
  * which machine ran the command.
  */
 import { NOTIFY_JOB_FINISHED, type JobStatus, type NodeNotice } from 'sigil'
-import type { NoticeAgent } from '#src/notices/agent'
+import type { NoticeAgent } from '#dsh-grimoire/notices/agent'
 
 /** Label every injected job-finished message starts with. */
 export const JOB_FINISHED_LABEL = '[job finished]'

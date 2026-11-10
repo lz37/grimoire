@@ -7,7 +7,7 @@
 import { project } from 'arcanist'
 import type { Advisory } from 'arcanist'
 import { describe, expect, it } from 'vitest'
-import { toCanonical } from '#src/adapter/result'
+import { toCanonical } from '#dsh-grimoire/adapter/result'
 
 function advisory(kind: string, order: number): Advisory {
   return {

@@ -18,9 +18,9 @@ vi.mock('arcanist', async (importOriginal) => {
 })
 
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
-import type { ContextFor } from '#src/adapter/tool'
+import type { ContextFor } from '#dsh-grimoire/adapter/tool'
 import { beforeEach, describe, expect, it } from 'vitest'
-import { toDshTool } from '#src/adapter/tool'
+import { toDshTool } from '#dsh-grimoire/adapter/tool'
 
 /** A context the probe tools never read: they answer from the spec itself. */
 const contextFor = (() => ({})) as unknown as ContextFor

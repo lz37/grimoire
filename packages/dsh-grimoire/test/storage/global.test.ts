@@ -25,7 +25,7 @@ import {
   isGlobalSkillName,
   storageGlobalStore,
   type GlobalTableLike,
-} from '#src/storage/global'
+} from '#dsh-grimoire/storage/global'
 
 /** One table over a plain record map, shaped like the domain's KV handle. */
 function tableOf(records: Map<string, unknown>): GlobalTableLike {

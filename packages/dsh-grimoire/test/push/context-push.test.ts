@@ -39,9 +39,9 @@ import {
   type RpcPort,
   type SkillStore,
 } from 'arcanist'
-import { toDshTool } from '#src/adapter/tool'
-import { ContextPush, type PushDelivery } from '#src/push/context-push'
-import type { RemoteLink } from '#src/tools/link'
+import { toDshTool } from '#dsh-grimoire/adapter/tool'
+import { ContextPush, type PushDelivery } from '#dsh-grimoire/push/context-push'
+import type { RemoteLink } from '#dsh-grimoire/tools/link'
 
 const NODE = 'alpha'
 const NODE_ID = 'node-1'

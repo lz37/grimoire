@@ -18,7 +18,7 @@ import {
   asJobFinished,
   deliverJobFinished,
   jobFinishedText,
-} from '#src/notices/job-finished'
+} from '#dsh-grimoire/notices/job-finished'
 import { startPlugin, type PluginHost } from '../support/plugin.js'
 
 const hosts: PluginHost[] = []

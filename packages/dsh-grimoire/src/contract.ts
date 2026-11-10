@@ -7,7 +7,7 @@
  */
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { CallContext, ToolContext } from 'arcanist'
-import type { SigilToolErrorBoundary } from '#src/tools/harness'
+import type { SigilToolErrorBoundary } from '#dsh-grimoire/tools/harness'
 
 /** Cordis service name; unique in one dsh process. */
 export const GRIMOIRE_HOST = 'grimoireHost' as const

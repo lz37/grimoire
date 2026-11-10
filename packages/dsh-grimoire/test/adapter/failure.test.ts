@@ -20,7 +20,7 @@ import {
   type ToolSpec,
 } from 'arcanist'
 import { describe, expect, it } from 'vitest'
-import { toDshTool, type ContextFor } from '#src/adapter/tool'
+import { toDshTool, type ContextFor } from '#dsh-grimoire/adapter/tool'
 
 const exec = {
   signal: new AbortController().signal,

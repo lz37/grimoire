@@ -9,7 +9,7 @@
  * It is example knowledge for Arcanist only: weaved never reads this data, and no
  * workspace configuration is ever merged with it.
  */
-import type { LspPresetTable } from '#src/lsp-hints/presets'
+import type { LspPresetTable } from '#dsh-grimoire/lsp-hints/presets'
 import defaults from './defaults.json' with { type: 'json' }
 
 /** Every bundled preset, keyed by entry name. */

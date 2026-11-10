@@ -24,7 +24,7 @@ import {
   type ToolSpec,
 } from 'arcanist'
 import { describe, expect, it, vi } from 'vitest'
-import { toDshTool, type ContextFor } from '#src/adapter/tool'
+import { toDshTool, type ContextFor } from '#dsh-grimoire/adapter/tool'
 
 const ROOT = '/home/zero/proj'
 const RESULT_PATH = `${ROOT}/main.rs`

@@ -21,7 +21,7 @@
  * dropped rather than rendered into a sentence that would misdescribe it.
  */
 import { NOTIFY_MCP_IDLE_STOPPED, type NodeNotice } from 'sigil'
-import type { NoticeAgent } from '#src/notices/agent'
+import type { NoticeAgent } from '#dsh-grimoire/notices/agent'
 
 /** Label every injected idle-stop notice starts with. */
 export const MCP_IDLE_STOPPED_LABEL = '[mcp idle stopped]'

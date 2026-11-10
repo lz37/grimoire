@@ -2,11 +2,11 @@ import { fileURLToPath } from 'node:url'
 import { defineConfig } from 'vitest/config'
 
 /**
- * Tests resolve `#src/*` and every `sigil` entry to TypeScript sources, not to
+ * Tests resolve `#dsh-grimoire/*` and every `sigil` entry to TypeScript sources, not to
  * either package's `lib/`.
  *
  * `dsh-grimoire`'s `imports` map (`types` → `src`, `default` → `lib`) exists so
- * the published plugin, which ships only `lib/`, can resolve its own `#src/*`
+ * the published plugin, which ships only `lib/`, can resolve its own `#dsh-grimoire/*`
  * specifiers at runtime. Node and Vitest both honour `default`, so without this
  * alias every test would execute the build artifact: a stale `lib/` would make
  * tests pass against code that no longer exists, and stack traces and coverage
@@ -26,7 +26,7 @@ const sdkRoot = fileURLToPath(new URL('../sigil/src/', import.meta.url))
 export default defineConfig({
   resolve: {
     alias: [
-      { find: /^#src\/(.*)$/, replacement: `${sourceRoot}$1` },
+      { find: /^#dsh-grimoire\/(.*)$/, replacement: `${sourceRoot}$1` },
       { find: /^sigil$/, replacement: `${sdkRoot}index.ts` },
       { find: /^sigil\/testing$/, replacement: `${sdkRoot}testing.ts` },
       { find: /^#sigil\/(.*)$/, replacement: `${sdkRoot}$1` },

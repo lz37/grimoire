@@ -46,10 +46,10 @@ import {
   type PushPort,
   type ResultConfig,
 } from 'arcanist'
-import { createLspAdvice } from '#src/lsp-hints/runtime'
-import { asJobFinished, deliverJobFinished } from '#src/notices/job-finished'
-import { asMcpIdleStop, deliverMcpIdleStopped } from '#src/notices/mcp-idle'
-import { ContextPush } from '#src/push/context-push'
+import { createLspAdvice } from '#dsh-grimoire/lsp-hints/runtime'
+import { asJobFinished, deliverJobFinished } from '#dsh-grimoire/notices/job-finished'
+import { asMcpIdleStop, deliverMcpIdleStopped } from '#dsh-grimoire/notices/mcp-idle'
+import { ContextPush } from '#dsh-grimoire/push/context-push'
 import {
   describeError,
   NOTIFY_JOB_FINISHED,
@@ -67,11 +67,11 @@ import {
   ensureStorageDomains,
   storageGlobalStore,
   type OpenedStorageDomains,
-} from '#src/storage/global'
-import { SigilToolErrorBoundary } from '#src/tools/harness'
-import { GRIMOIRE_HOST, setGrimoireHost, type GrimoireHost } from '#src/contract'
-import { buildPorts } from '#src/host/ports'
-import { DEFAULT_PRESET_CONFIG, grimoirePreset, type PresetConfig } from '#src/host/preset'
+} from '#dsh-grimoire/storage/global'
+import { SigilToolErrorBoundary } from '#dsh-grimoire/tools/harness'
+import { GRIMOIRE_HOST, setGrimoireHost, type GrimoireHost } from '#dsh-grimoire/contract'
+import { buildPorts } from '#dsh-grimoire/host/ports'
+import { DEFAULT_PRESET_CONFIG, grimoirePreset, type PresetConfig } from '#dsh-grimoire/host/preset'
 
 /** Plugin name registered with the Loader. */
 export const name = 'dsh-grimoire'

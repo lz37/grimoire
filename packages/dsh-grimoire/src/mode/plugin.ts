@@ -9,11 +9,11 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createTools } from 'arcanist'
-import { toDshTool } from '#src/adapter/tool'
-import { RemoteToolInstaller, type AgentToolTarget } from '#src/tools/install'
-import { getGrimoireHost, onGrimoireHost, type GrimoireHost } from '#src/contract'
-import { MASKED_TOOL_NAMES } from '#src/mode/policy'
-import { registerWorkflowSection } from '#src/mode/prompt'
+import { toDshTool } from '#dsh-grimoire/adapter/tool'
+import { RemoteToolInstaller, type AgentToolTarget } from '#dsh-grimoire/tools/install'
+import { getGrimoireHost, onGrimoireHost, type GrimoireHost } from '#dsh-grimoire/contract'
+import { MASKED_TOOL_NAMES } from '#dsh-grimoire/mode/policy'
+import { registerWorkflowSection } from '#dsh-grimoire/mode/prompt'
 
 export const name = 'dsh-grimoire-mode'
 

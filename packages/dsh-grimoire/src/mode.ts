@@ -1,2 +1,2 @@
-export { name, apply } from '#src/mode/plugin'
-export type { ModeConfig } from '#src/mode/plugin'
+export { name, apply } from '#dsh-grimoire/mode/plugin'
+export type { ModeConfig } from '#dsh-grimoire/mode/plugin'

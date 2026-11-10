@@ -19,7 +19,7 @@ import {
   serversDocument,
   TABLE,
   type ServerDeclaration,
-} from '#src/lsp-hints/presets'
+} from '#dsh-grimoire/lsp-hints/presets'
 
 /**
  * One declaration map for a test: file types and `disabled` are the only fields a

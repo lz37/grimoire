@@ -13,31 +13,32 @@ interface Pattern {
   message: string
 }
 
-/** The plugin names one module through `#src/*`; a suffix resolves stale `lib`. */
+/** The plugin names one module through `#dsh-grimoire/*`; a suffix resolves stale `lib`. */
 const noRelativeJsSuffix: Pattern = {
   regex: '^\\.{1,2}/.*\\.js$',
-  message: 'Use #src/* without a suffix so the editor resolves src/*.ts instead of stale lib/*.js.',
+  message:
+    'Use #dsh-grimoire/* without a suffix so the editor resolves src/*.ts instead of stale lib/*.js.',
 }
 
 /** SigilHub owns the one WebSocketServer; nothing in the plugin opens a socket. */
 const noOwnSocket: Pattern = {
   regex: '^ws$',
   message:
-    'The dsh plugin never opens a socket; SigilHub owns the one WebSocketServer. Use the hub through #src/contract.',
+    'The dsh plugin never opens a socket; SigilHub owns the one WebSocketServer. Use the hub through #dsh-grimoire/contract.',
 }
 
 /** The agent plane reaches the process-wide surface only through the contract. */
 const noHostInternals: Pattern = {
-  regex: '^#src/host(?:/|$)',
+  regex: '^#dsh-grimoire/host(?:/|$)',
   message:
-    'mode is the preset plane; reach the process-wide surface through #src/contract (grimoireHost), not host internals.',
+    'mode is the preset plane; reach the process-wide surface through #dsh-grimoire/contract (grimoireHost), not host internals.',
 }
 
 /** The process plane must not depend on a preset. */
 const noModeInternals: Pattern = {
-  regex: '^#src/mode(?:/|$)',
+  regex: '^#dsh-grimoire/mode(?:/|$)',
   message:
-    'host is the process plane; it must not import the preset plane. Publish through #src/contract instead.',
+    'host is the process plane; it must not import the preset plane. Publish through #dsh-grimoire/contract instead.',
 }
 
 /** Every file of the dsh plugin, planes and entries alike. */

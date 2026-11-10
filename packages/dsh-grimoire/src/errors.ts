@@ -6,7 +6,7 @@
  * is the opposite direction: a condition this plugin decides locally — a bad
  * argument, an unusable node, a malformed answer — raised as the `HarnessError`
  * the dsh registry routes on. A failure a node reported is not re-raised here;
- * the registration boundary retags it (see `#src/tools/harness`).
+ * the registration boundary retags it (see `#dsh-grimoire/tools/harness`).
  */
 import { HarnessError } from '@deepseek-ai/dsh-llm'
 import type { SigilFailureCode } from 'sigil'
