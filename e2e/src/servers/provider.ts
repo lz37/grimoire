@@ -1,6 +1,6 @@
 // Deterministic OpenAI-completions stub for the field-tool E2E harness.
 //
-// Usage: node provider.mjs <scenario.json> <log-dir> <run-id> <port>
+// Usage: node ../src/servers/provider.ts <scenario.json> <log-dir> <run-id> <port>
 //
 // Each non-title chat request consumes one step:
 //   { "tool": "<tool name>", "args": { ... } }  -> one streamed tool call
@@ -19,29 +19,44 @@ import fs from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
 
+import type { Step } from '../mode/scenario.ts'
+
 const [scenarioPath, logDir, runId, portText] = process.argv.slice(2)
+if (
+  scenarioPath === undefined ||
+  logDir === undefined ||
+  runId === undefined ||
+  portText === undefined
+) {
+  throw new Error('usage: provider.ts <scenario.json> <log-dir> <run-id> <port>')
+}
+
 const port = Number(portText)
 const gate = process.env.E2E_GATE
-const scenario = JSON.parse(fs.readFileSync(scenarioPath, 'utf8'))
+const scenario = JSON.parse(fs.readFileSync(scenarioPath, 'utf8')) as { steps: Step[] }
+const steps = [...scenario.steps]
 fs.mkdirSync(logDir, { recursive: true })
 const logPath = path.join(logDir, `${runId}-requests.ndjson`)
-const requests = []
 
-function record(entry) {
+function record(entry: Record<string, unknown>): void {
   fs.appendFileSync(logPath, `${JSON.stringify(entry)}\n`)
 }
 
-function readBody(req) {
-  return new Promise((resolve) => {
-    const chunks = []
-    req.on('data', (chunk) => chunks.push(chunk))
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
-  })
+function readBody(req: http.IncomingMessage): Promise<string> {
+  const { promise, resolve } = Promise.withResolvers<string>()
+  const chunks: Buffer[] = []
+  req.on('data', (chunk: Buffer) => chunks.push(chunk))
+  req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+  return promise
 }
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+const sleep = (ms: number): Promise<void> => {
+  const { promise, resolve } = Promise.withResolvers<void>()
+  setTimeout(resolve, ms)
+  return promise
+}
 
-async function waitForGate() {
+async function waitForGate(): Promise<void> {
   if (gate === undefined) return
   for (let at = 0; at < 600; at += 1) {
     if (fs.existsSync(gate)) return
@@ -50,7 +65,7 @@ async function waitForGate() {
   throw new Error(`gate ${gate} did not appear within 30s`)
 }
 
-function sse(res, chunks) {
+function sse(res: http.ServerResponse, chunks: readonly unknown[]): void {
   res.writeHead(200, {
     'content-type': 'text/event-stream',
     'cache-control': 'no-cache',
@@ -61,11 +76,16 @@ function sse(res, chunks) {
   res.end()
 }
 
-function base(model) {
+function base(model: string): Record<string, unknown> {
   return { id: 'chatcmpl-e2e', object: 'chat.completion.chunk', created: 0, model }
 }
 
-function toolCallChunks(model, name, args, callId) {
+function toolCallChunks(
+  model: string,
+  name: string,
+  args: unknown,
+  callId: string,
+): Record<string, unknown>[] {
   return [
     {
       ...base(model),
@@ -91,7 +111,7 @@ function toolCallChunks(model, name, args, callId) {
   ]
 }
 
-function textChunks(model, text) {
+function textChunks(model: string, text: string): Record<string, unknown>[] {
   return [
     {
       ...base(model),
@@ -102,7 +122,7 @@ function textChunks(model, text) {
 }
 
 /** The most recent result id the conversation has seen. */
-function lastJobId(serialized) {
+function lastJobId(serialized: string): string | undefined {
   // A background start says `started <id>`; a foreground result that crossed the
   // inline budget carries a read hint. The hint may arrive JSON-escaped, so the
   // quotes around the id are optional in the pattern.
@@ -116,7 +136,7 @@ function lastJobId(serialized) {
   return matches.length === 0 ? undefined : matches[matches.length - 1][1]
 }
 
-function substitute(value, jobId) {
+function substitute(value: unknown, jobId: string | undefined): unknown {
   if (typeof value === 'string') {
     return jobId === undefined ? value : value.replaceAll('$JOB_ID', jobId)
   }
@@ -129,6 +149,8 @@ function substitute(value, jobId) {
   return value
 }
 
+let received = 0
+
 const server = http.createServer(async (req, res) => {
   if (req.method === 'GET' && req.url === '/v1/models') {
     res.writeHead(200, { 'content-type': 'application/json' })
@@ -140,19 +162,21 @@ const server = http.createServer(async (req, res) => {
     return
   }
   const bodyText = await readBody(req)
-  let body
+  let body: Record<string, unknown>
   try {
-    body = JSON.parse(bodyText)
+    const parsed: unknown = JSON.parse(bodyText)
+    if (typeof parsed !== 'object' || parsed === null) throw new Error('not an object')
+    body = parsed as Record<string, unknown>
   } catch {
     res.writeHead(400).end()
     return
   }
-  const model = body.model ?? 'grimoire-smoke'
+  const model = typeof body.model === 'string' ? body.model : 'grimoire-smoke'
   const serialized = JSON.stringify(body.messages ?? [])
   const tools = Array.isArray(body.tools) ? body.tools.length : 0
   const isTitle = /Create a concise title/iu.test(serialized) || tools === 0
-  const index = requests.length
-  requests.push({ index, body, serialized, isTitle })
+  const index = received
+  received += 1
 
   if (isTitle) {
     record({ index, runId, kind: 'title', tools })
@@ -161,14 +185,14 @@ const server = http.createServer(async (req, res) => {
   }
 
   await waitForGate()
-  const step = scenario.steps.shift() ?? { text: `SCRIPT_EXHAUSTED after ${index} requests` }
+  const step = steps.shift() ?? { text: `SCRIPT_EXHAUSTED after ${index} requests` }
   record({
     index,
     runId,
     kind: step.tool ? 'tool' : 'text',
     step,
     tools,
-    messageCount: (body.messages ?? []).length,
+    messageCount: Array.isArray(body.messages) ? body.messages.length : 0,
   })
   fs.writeFileSync(path.join(logDir, `${runId}-request-${index}.json`), bodyText)
   if (step.delay_ms) await sleep(step.delay_ms)
@@ -178,7 +202,7 @@ const server = http.createServer(async (req, res) => {
     sse(res, toolCallChunks(model, step.tool, args, `call_${index}`))
     return
   }
-  sse(res, textChunks(model, substitute(step.text ?? 'ok', lastJobId(serialized))))
+  sse(res, textChunks(model, String(substitute(step.text ?? 'ok', lastJobId(serialized)))))
 })
 
 server.listen(port, '127.0.0.1', () => {

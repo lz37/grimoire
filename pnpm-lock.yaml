@@ -172,12 +172,12 @@ importers:
 
   .:
     devDependencies:
-      '@deepseek-ai/cordis':
-        specifier: 4.0.5
-        version: 4.0.5(@deepseek-ai/cordis-plugin-include@1.0.10)(@deepseek-ai/cordis-plugin-loader@1.0.6)
       '@types/node':
         specifier: ^24.0.0
         version: 24.19.2
+      esbuild:
+        specifier: 0.28.2
+        version: 0.28.2
       oxfmt:
         specifier: 0.75.0
         version: 0.75.0
@@ -190,22 +190,17 @@ importers:
       typescript:
         specifier: 7.0.2
         version: 7.0.2
+      vitest:
+        specifier: 5.0.5
+        version: 5.0.5(@types/node@24.19.2)(vite@8.3.5(@types/node@24.19.2)(esbuild@0.28.2)(yaml@2.9.1))
+
+  e2e: {}
 
   packages/arcanist:
     dependencies:
       sigil:
         specifier: workspace:*
         version: link:../sigil
-    devDependencies:
-      '@types/node':
-        specifier: ^24.0.0
-        version: 24.19.2
-      typescript:
-        specifier: 7.0.2
-        version: 7.0.2
-      vitest:
-        specifier: 5.0.5
-        version: 5.0.5(@types/node@24.19.2)(vite@8.3.5(@types/node@24.19.2)(esbuild@0.28.2)(yaml@2.9.1))
 
   packages/dsh-grimoire:
     dependencies:
@@ -252,15 +247,6 @@ importers:
       '@deepseek-ai/schemastery':
         specifier: 3.18.5
         version: 3.18.5
-      '@types/node':
-        specifier: ^24.0.0
-        version: 24.19.2
-      esbuild:
-        specifier: 0.28.2
-        version: 0.28.2
-      vitest:
-        specifier: 5.0.5
-        version: 5.0.5(@types/node@24.19.2)(vite@8.3.5(@types/node@24.19.2)(esbuild@0.28.2)(yaml@2.9.1))
 
   packages/sigil:
     dependencies:
@@ -268,18 +254,9 @@ importers:
         specifier: ^8.22.0
         version: 8.22.0
     devDependencies:
-      '@types/node':
-        specifier: ^24.0.0
-        version: 24.19.2
       '@types/ws':
         specifier: ^8.5.12
         version: 8.18.2
-      typescript:
-        specifier: 7.0.2
-        version: 7.0.2
-      vitest:
-        specifier: 5.0.5
-        version: 5.0.5(@types/node@24.19.2)(vite@8.3.5(@types/node@24.19.2)(esbuild@0.28.2)(yaml@2.9.1))
 
 packages:
 

@@ -48,10 +48,7 @@
     "@deepseek-ai/dsh-llm": "0.2.1-rc.2",
     "@deepseek-ai/dsh-tools": "0.2.1-rc.2",
     "@deepseek-ai/dsh-util-values": "0.2.1-rc.2",
-    "@deepseek-ai/schemastery": "3.18.5",
-    "@types/node": "^24.0.0",
-    "esbuild": "0.28.2",
-    "vitest": "5.0.5"
+    "@deepseek-ai/schemastery": "3.18.5"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.5",

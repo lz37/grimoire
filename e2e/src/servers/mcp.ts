@@ -8,15 +8,16 @@
 import fs from 'node:fs'
 
 const trace = process.argv[2] ?? process.env.E2E_MCP_TRACE
-function record(entry) {
-  if (trace) fs.appendFileSync(trace, `${JSON.stringify(entry)}\n`)
+
+function record(entry: Record<string, unknown>): void {
+  if (trace !== undefined) fs.appendFileSync(trace, `${JSON.stringify(entry)}\n`)
 }
 
-function send(message) {
+function send(message: Record<string, unknown>): void {
   process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`)
 }
 
-const TOOLS = [
+const TOOLS: readonly Record<string, unknown>[] = [
   {
     name: 'echo',
     description: 'Echo the text back',
@@ -33,12 +34,16 @@ const TOOLS = [
   },
 ]
 
-const RESOURCES = [
+const RESOURCES: readonly Record<string, unknown>[] = [
   { uri: 'memo://text', name: 'memo text', mimeType: 'text/plain' },
   { uri: 'memo://blob', name: 'memo blob', mimeType: 'image/png' },
 ]
 
-const READS = {
+interface ResourceRead {
+  readonly contents: readonly Record<string, string>[]
+}
+
+const READS: Readonly<Record<string, ResourceRead>> = {
   'memo://text': {
     contents: [{ uri: 'memo://text', mimeType: 'text/plain', text: 'memo 内容 ok' }],
   },
@@ -47,12 +52,23 @@ const READS = {
   },
 }
 
-function handle(message) {
+interface Message {
+  readonly id?: unknown
+  readonly method?: unknown
+  readonly params?: {
+    readonly protocolVersion?: unknown
+    readonly name?: unknown
+    readonly arguments?: Record<string, unknown>
+    readonly uri?: unknown
+  }
+}
+
+function handle(message: Message): void {
   record({ direction: 'in', message })
   if (message.id === undefined) return // a notification; nothing to answer
   const { id, method, params } = message
-  const reply = (result) => send({ id, result })
-  const fail = (code, text) => send({ id, error: { code, message: text } })
+  const reply = (result: unknown): void => send({ id, result })
+  const fail = (code: number, text: string): void => send({ id, error: { code, message: text } })
 
   switch (method) {
     case 'initialize':
@@ -74,7 +90,8 @@ function handle(message) {
     case 'tools/call': {
       const args = params?.arguments ?? {}
       if (params?.name === 'echo') {
-        reply({ content: [{ type: 'text', text: `echo: ${String(args.text ?? '')}` }] })
+        const text = typeof args.text === 'string' ? args.text : ''
+        reply({ content: [{ type: 'text', text: `echo: ${text}` }] })
         return
       }
       if (params?.name === 'bulk') {
@@ -95,7 +112,8 @@ function handle(message) {
       reply({ resourceTemplates: [] })
       return
     case 'resources/read': {
-      const read = READS[params?.uri]
+      const uri = typeof params?.uri === 'string' ? params.uri : undefined
+      const read = uri === undefined ? undefined : READS[uri]
       if (read === undefined) {
         fail(-32602, `unknown resource ${String(params?.uri)}`)
         return
@@ -113,7 +131,7 @@ function handle(message) {
 
 let buffer = ''
 process.stdin.setEncoding('utf8')
-process.stdin.on('data', (chunk) => {
+process.stdin.on('data', (chunk: string) => {
   buffer += chunk
   for (;;) {
     const newline = buffer.indexOf('\n')
@@ -122,7 +140,7 @@ process.stdin.on('data', (chunk) => {
     buffer = buffer.slice(newline + 1)
     if (line.length === 0) continue
     try {
-      handle(JSON.parse(line))
+      handle(JSON.parse(line) as Message)
     } catch (error) {
       record({ direction: 'decode-error', detail: String(error), line })
     }

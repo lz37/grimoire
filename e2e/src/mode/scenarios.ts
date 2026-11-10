@@ -1,0 +1,29 @@
+// The scenarios, in the order the run prints them and the README lists them.
+import type { Scenario } from './scenario.ts'
+import { s0Standard } from './scenarios/s0-standard.ts'
+import { s1FsCycle } from './scenarios/s1-fs-cycle.ts'
+import { s2AnchorReplace } from './scenarios/s2-anchor-replace.ts'
+import { s3ReadShapes } from './scenarios/s3-read-shapes.ts'
+import { s4Global } from './scenarios/s4-global.ts'
+import { s5Mcp } from './scenarios/s5-mcp.ts'
+import { s6Lsp } from './scenarios/s6-lsp.ts'
+import { s7ShellJob } from './scenarios/s7-shell-job.ts'
+import { s8Errors } from './scenarios/s8-errors.ts'
+import { s9ProtocolVersion } from './scenarios/s9-protocol-version.ts'
+import { s10Image } from './scenarios/s10-image.ts'
+import { s11Stream } from './scenarios/s11-stream.ts'
+
+export const SCENARIOS: readonly Scenario[] = [
+  s0Standard,
+  s1FsCycle,
+  s2AnchorReplace,
+  s3ReadShapes,
+  s4Global,
+  s5Mcp,
+  s6Lsp,
+  s7ShellJob,
+  s11Stream,
+  s8Errors,
+  s9ProtocolVersion,
+  s10Image,
+]

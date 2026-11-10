@@ -4,8 +4,11 @@
 // a raw client can present one and read the answer. Version "2" must be admitted
 // to the challenge; "1" must be refused with the version-mismatch close code.
 //
-// Usage: node probe-version.mjs <url> <version>   -> prints one JSON line
+// Usage: node probe-version.ts <url> <version> [pubkey]   -> prints one JSON line
 const [url, version, pubkey] = process.argv.slice(2)
+if (url === undefined || version === undefined) {
+  throw new Error('usage: probe-version.ts <url> <version> [pubkey]')
+}
 
 const hello = {
   type: 'hello',
@@ -33,9 +36,13 @@ socket.addEventListener('open', () => {
 })
 
 socket.addEventListener('message', (event) => {
-  let frame
+  let frame: { readonly type?: unknown }
   try {
-    frame = JSON.parse(String(event.data))
+    const parsed: unknown = JSON.parse(String(event.data))
+    frame =
+      typeof parsed === 'object' && parsed !== null
+        ? (parsed)
+        : { type: 'unparseable' }
   } catch {
     frame = { type: 'unparseable' }
   }

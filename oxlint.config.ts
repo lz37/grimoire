@@ -142,11 +142,16 @@ export default defineConfig({
       },
     },
     {
-      files: ['e2e/mode/**/*.mjs'],
+      // The harness proves the product through processes and sockets, so it may
+      // import nothing from it: no domain core, no protocol SDK, no plugin. A
+      // library import would make a passing scenario prove less than it claims.
+      files: ['e2e/**/*.ts'],
       rules: {
-        // The harness is plain Node ESM, not part of the TypeScript project.
-        'typescript/no-unsafe-assignment': 'off',
-        'typescript/no-floating-promises': 'off',
+        'no-restricted-imports': restrict({
+          regex: '^(?:arcanist|sigil|dsh-grimoire)(?:/|$)|^@deepseek-ai/|^cordis$',
+          message:
+            'e2e drives dsh and weaved as processes; reach the product through the wire, not an import.',
+        }),
       },
     },
   ],

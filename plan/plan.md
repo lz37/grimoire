@@ -1161,10 +1161,10 @@ mcp.resource            { workspace, server, uri }
 - `packages/sigil` 新增 `SigilHub`，独占 WebSocketServer、accepted set、`node_id -> link`、握手、路由、通知、替换和关闭；dsh 只注册 `/sigil` upgrade。
 - `packages/arcanist` 新增 `runtime/`：`createArcanist`、`Bindings`/`WorkspaceCatalog`/`NodeChains`、deadline 表、MCP/LSP fan-out、镜像 RPC、image/result/push 纯逻辑。
 - `packages/dsh-grimoire` 只保留 host/mode 适配：`host/plugin.ts` 拥有 hub、storage、结果、Agent 生命周期和 `grimoireHost`；`mode/plugin.ts` 只对 `agentPreset === grimoire` 安装远程工具、mask 和 `grimoire-workflow`。
-- `standard` preset 没有 mode 行，保持 dsh 默认本地工具；`grimoire` preset 由 host 插件通过 `agentPresets` 内置声明（`src/host/preset.ts`，`ctx.inject` 等服务出现再注册），`e2e/mode/preset-grimoire.yml` 只剩 host 行与 `default` 覆盖。
+- `standard` preset 没有 mode 行，保持 dsh 默认本地工具；`grimoire` preset 由 host 插件通过 `agentPresets` 内置声明（`src/host/preset.ts`，`ctx.inject` 等服务出现再注册），`e2e/fixtures/preset-grimoire.yml` 只剩 host 行与 `default` 覆盖。
 - 注册是 eager 的：有 registry 的部署即使没人选 grimoire 也会多挂一份组合，`preset.enabled: false` 是退路。registry 是 first-wins，插件先问 roster 再注册，已在册就不注册；若插件先注册，则 composition 自己的行会以重复失败，所以自声明 preset 的 profile 必须关掉内置声明。卸载会返回注销链，reload 不会与下一实例抢同一 id。
 - 旧的 `adapter/runtime.ts`、dsh 侧 image/result/push 实现、`res://` path/selector 模块已删除（`selector_fallback` 的现状见 §13）。
-- 静态 E2E 使用 `e2e/mode/run.mjs`；headless 是单模式 profile（`preset: "*"`）。它实际运行 `s0-standard` 加十个字段场景；`s-mode-*` 是 Web preset 矩阵的目标定义，不是 headless 场景，preset 隔离由真实 Web session 覆盖。
+- 静态 E2E 使用 `e2e/src/bin/mode.ts`；headless 是单模式 profile（`preset: "*"`）。它实际运行 `s0-standard` 加十个字段场景；`s-mode-*` 是 Web preset 矩阵的目标定义，不是 headless 场景，preset 隔离由真实 Web session 覆盖。
 - 每个切片的门禁顺序是：reviewer 审核 → 静态 E2E → 提交，结论写进 commit body 的 `Gate:` 行；依赖边界由 `oxlint.config.ts` 的 `no-restricted-imports` 保证，不靠 review 记忆。
 - 运行时的失败模式（host 未加载、工具安装失败、preset 缺失、插件 reload、`/sigil` 被占用）见 `docs/modes.md`。
 - 2026-11-09 M6 真实模型验收：commit `9f04cd6`，dsh `0.2.1-rc.2`，weaved `0.0.0`，Litellm `deepseek-v4.1-flash`；E1/E2/E6/E7 为 headless 真实模型，E3/E4/E5 为真实 Web 进程/session 检查，E8 清理通过。证据与范围说明见 `docs/mode-acceptance.md`。
@@ -1185,4 +1185,4 @@ mcp.resource            { workspace, server, uri }
 - **建议通道**:`ToolOutcome.advisories` 与正文同源;`CanonicalOutcome.advisories` 是排序后的 `{kind, fields}`,正文里另有同一条 `render()` 句子。`project` 是 `Produced` 到 `ToolOutcome` 的唯一入口。
 - **失败**:`OutcomeError` 保留 code/data/advisories/cause;失败建议进 `HarnessError.message`;节点已有落盘结果时附 `Partial` 的 `result` 读法。
 - **通知**:job 结束写 `end` 之后发 `job_finished`(独立成键,不合并);宿主从已认证 link 取 node,只投递给载荷里的 agent,注入但不 `followup`、不唤醒空闲 Agent。
-- **E2E**:`e2e/mode/run.mjs` 覆盖 standard 基线 + 11 个字段场景(含 stored result 的折叠读回);`e2e/full.mjs` 用真实模型(LiteLLM `deepseek-v4.1-flash`)跑同一套工具面。
+- **E2E**:`e2e/src/bin/mode.ts` 覆盖 standard 基线 + 11 个字段场景(含 stored result 的折叠读回);`e2e/src/bin/full.ts` 用真实模型(LiteLLM `deepseek-v4.1-flash`)跑同一套工具面。

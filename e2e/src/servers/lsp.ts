@@ -11,17 +11,18 @@ import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const trace = process.argv[2] ?? process.env.E2E_LSP_TRACE
-function record(entry) {
-  if (trace) fs.appendFileSync(trace, `${JSON.stringify(entry)}\n`)
+
+function record(entry: Record<string, unknown>): void {
+  if (trace !== undefined) fs.appendFileSync(trace, `${JSON.stringify(entry)}\n`)
 }
 
-function write(message) {
+function write(message: Record<string, unknown>): void {
   const body = JSON.stringify({ jsonrpc: '2.0', ...message })
   process.stdout.write(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`)
 }
 
 /** The answer every navigation request gets: an offset inside a line with an emoji. */
-function targetUri(documentUri) {
+function targetUri(documentUri: string): string {
   const file = fileURLToPath(documentUri)
   return pathToFileURL(path.join(path.dirname(file), 'lib.rs')).href
 }
@@ -31,7 +32,15 @@ const RANGE = {
   end: { line: 0, character: 6 },
 }
 
-function handle(message) {
+interface Message {
+  readonly id?: unknown
+  readonly method?: unknown
+  readonly params?: {
+    readonly textDocument?: { readonly uri?: unknown; readonly version?: unknown }
+  }
+}
+
+function handle(message: Message): void {
   record({ direction: 'in', message })
   const { id, method, params } = message
   if (id === undefined) {
@@ -62,6 +71,8 @@ function handle(message) {
     return
   }
 
+  const documentUri = typeof params?.textDocument?.uri === 'string' ? params.textDocument.uri : ''
+
   switch (method) {
     case 'initialize':
       write({
@@ -81,10 +92,10 @@ function handle(message) {
       write({ id, result: null })
       return
     case 'textDocument/definition':
-      write({ id, result: [{ uri: targetUri(params.textDocument.uri), range: RANGE }] })
+      write({ id, result: [{ uri: targetUri(documentUri), range: RANGE }] })
       return
     case 'textDocument/references':
-      write({ id, result: [{ uri: targetUri(params.textDocument.uri), range: RANGE }] })
+      write({ id, result: [{ uri: targetUri(documentUri), range: RANGE }] })
       return
     case 'textDocument/hover':
       write({
@@ -98,7 +109,7 @@ function handle(message) {
 }
 
 let buffer = Buffer.alloc(0)
-process.stdin.on('data', (chunk) => {
+process.stdin.on('data', (chunk: Buffer) => {
   buffer = Buffer.concat([buffer, chunk])
   for (;;) {
     const headerEnd = buffer.indexOf('\r\n\r\n')
@@ -115,7 +126,7 @@ process.stdin.on('data', (chunk) => {
     const text = buffer.subarray(start, start + body).toString('utf8')
     buffer = buffer.subarray(start + body)
     try {
-      handle(JSON.parse(text))
+      handle(JSON.parse(text) as Message)
     } catch (error) {
       record({ direction: 'decode-error', detail: String(error) })
     }
