@@ -217,6 +217,34 @@ describe('a core failure crossing into dsh', () => {
     expect(failure.cause).toBe(thrown)
   })
 
+  it('names the smallest change for a counted edit_ambiguous', async () => {
+    const thrown = new CoreError('edit_ambiguous', 'src/a.ts contains 3 occurrences', {
+      reason: 'edit_ambiguous',
+      path: 'src/a.ts',
+      matches: 3,
+    })
+
+    const failure = asFailure(await failureOf(thrown))
+
+    // The count moves into the sentence, so the raw JSON detail is not repeated.
+    expect(failure.message.split('\n')).toEqual([
+      'edit_ambiguous: src/a.ts contains 3 occurrences',
+      'Note: 3 matches; extend old_string until it is unique, or pass replace_all.',
+    ])
+    expect(failure.code).toBe('edit_ambiguous')
+  })
+
+  it('keeps the JSON detail when a failure counted nothing', async () => {
+    const thrown = new CoreError('edit_ambiguous', 'src/a.ts contains 0 occurrences', {
+      reason: 'edit_no_match',
+      path: 'src/a.ts',
+    })
+
+    const failure = asFailure(await failureOf(thrown))
+
+    expect(failure.message).toContain('{"reason":"edit_no_match"')
+  })
+
   it('passes a failure it does not own through untouched', async () => {
     const thrown = new Error('port failure')
 

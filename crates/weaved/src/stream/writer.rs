@@ -465,9 +465,10 @@ impl Inner {
             tail.push('\n');
         }
         tail.push_str(text);
-        // Trimming is a memmove of up to a whole budget, so it only runs when the
-        // tails have grown past it by a slack; `tail` and `facts` trim exactly.
-        if self.tail.total() > max_bytes + GROUP_BYTES {
+        // The tail is trimmed the moment it exceeds the budget: the excess is one
+        // segment, so the memmove is a line, not a budget, and the memory bound is
+        // the budget rather than the budget plus a slack.
+        if self.tail.total() > max_bytes {
             self.trim_tails(max_bytes);
         }
         if self.file.is_none()
@@ -1158,9 +1159,9 @@ mod tests {
             stream.write(Channel::Stdout, "y\n".repeat(1024).as_bytes());
             high_water = high_water.max(stream.memory_bytes());
         }
-        // The tails are trimmed by a slack, so the bound is the budget plus that one
-        // step, not the budget alone.
-        let bound = inline + 2 * GROUP_BYTES;
+        // The tail is trimmed at the budget, so the only headroom is the group a
+        // write is assembling when it crosses.
+        let bound = inline + GROUP_BYTES;
         assert!(
             high_water <= bound,
             "peak memory {high_water} exceeds {bound}"

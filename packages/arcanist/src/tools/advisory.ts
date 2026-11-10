@@ -147,3 +147,42 @@ export class LspConfig implements Advisory {
     }
   }
 }
+
+/**
+ * A failure a caller can retry once the shown detail changes.
+ *
+ * The detail is what the retry needs: for `edit_ambiguous` it is the number of
+ * matches, so the sentence names the smallest change that makes the call
+ * unambiguous instead of repeating the message the model already read.
+ */
+export class Retry implements Advisory {
+  readonly kind = 'retry'
+  readonly order = 10
+  readonly #reason: string
+  readonly #matches: number | undefined
+
+  /**
+   * @param reason - the wire-stable code this retry belongs to.
+   * @param matches - how many candidates the failed call found, when it counted them.
+   */
+  constructor(reason: string, matches?: number) {
+    this.#reason = reason
+    this.#matches = matches
+  }
+
+  render(): string {
+    if (this.#reason === 'edit_ambiguous' && this.#matches !== undefined) {
+      const plural = this.#matches === 1 ? 'match' : 'matches'
+      return `Note: ${this.#matches} ${plural}; extend old_string until it is unique, or pass replace_all.`
+    }
+    return `Note: ${this.#reason} is retryable once the input is more specific.`
+  }
+
+  fields(): Json {
+    return {
+      reason: this.#reason,
+      ...(this.#matches === undefined ? {} : { matches: this.#matches }),
+      tool: 'edit',
+    }
+  }
+}

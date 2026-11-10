@@ -22,7 +22,7 @@
  * boundary retags the latter.
  */
 import { HarnessError } from '@deepseek-ai/dsh-llm'
-import { CoreError, OutcomeError, Partial, type Advisory, type ToolContext } from 'arcanist'
+import { CoreError, OutcomeError, Partial, Retry, type Advisory, type ToolContext } from 'arcanist'
 
 /**
  * The node one call means, by the core's own precedence.
@@ -105,12 +105,35 @@ export function asHarnessError(error: unknown, node: string | undefined): unknow
     })
   }
   if (!(error instanceof CoreError)) return error
-  const detail = error.data === undefined ? '' : ` (${JSON.stringify(error.data)})`
+  // `edit_ambiguous` counted its candidates in `data.matches`. The sentence says
+  // what to change; the raw JSON would repeat the same count, so it is dropped
+  // when the advice is present.
+  const retry = retryOf(error)
+  const detail =
+    retry !== undefined || error.data === undefined ? '' : ` (${JSON.stringify(error.data)})`
+  const advice = retry === undefined ? '' : `\n${retry.render()}`
   // The code is part of the model-facing text, not only of the error object: the
   // workflow section tells the model how to repair `node_required`,
   // `ws_ambiguous` and `ws_unknown`, and a result that spelled none of them would
   // make that guidance unusable. Node-reported failures already read this way.
-  return new HarnessError(`${error.code}: ${error.message}${detail}`, error.code, {
+  return new HarnessError(`${error.code}: ${error.message}${detail}${advice}`, error.code, {
     cause: error,
   })
+}
+
+/**
+ * The retry advice a counted failure earns.
+ *
+ * Only `edit_ambiguous` carries a count today; anything else returns nothing
+ * rather than a generic sentence that would not change the next call.
+ * @param error - the core failure being crossed.
+ * @returns the advice, or `undefined` when the failure named no candidates.
+ */
+function retryOf(error: CoreError): Retry | undefined {
+  if (error.code !== 'edit_ambiguous') return undefined
+  const data = error.data
+  if (typeof data !== 'object' || data === null || !('matches' in data)) return undefined
+  const matches = data.matches
+  if (typeof matches !== 'number' || !Number.isSafeInteger(matches) || matches < 2) return undefined
+  return new Retry('edit_ambiguous', matches)
 }

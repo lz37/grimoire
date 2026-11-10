@@ -377,11 +377,30 @@ fn bounded(
     value: serde_json::Value,
     blocks: &[Block],
 ) -> Result<McpResult, ProtocolError> {
-    let stream = Stream::foreground(
-        Arc::clone(streams),
-        agent,
-        max_bytes.unwrap_or(DEFAULT_RESULT_BYTES),
-    );
+    // The node owns the retention rules, so the caller's budget has to sit inside
+    // them: the same refusal `shell.run` gives, not a silent clamp, because a
+    // budget the node cannot store is a broken request.
+    let budget = match max_bytes {
+        None => DEFAULT_RESULT_BYTES,
+        Some(value) if crate::stream::writer::valid_budget(value, streams.limits()) => value,
+        Some(value) => {
+            return Err(ProtocolError::new(
+                ErrorCode::BadFrame,
+                format!(
+                    "max_bytes {value} is outside the retention rules ({}..{})",
+                    4 * crate::stream::fold::FOLD_WIDTH,
+                    streams.limits().retain
+                ),
+            )
+            .with_data(serde_json::json!({
+                "reason": "invalid_params",
+                "field": "max_bytes",
+                "max_bytes": streams.limits().retain,
+                "min_bytes": 4 * crate::stream::fold::FOLD_WIDTH,
+            })));
+        }
+    };
+    let stream = Stream::foreground(Arc::clone(streams), agent, budget);
     let mut truncated = false;
     'blocks: for block in blocks {
         let Some(text) = &block.text else {
@@ -1078,6 +1097,29 @@ mod tests {
             handle.initializes(),
             0,
             "a request that was already withdrawn must not start a process"
+        );
+    }
+
+    #[test]
+    fn a_budget_outside_the_retention_rules_is_refused() {
+        let harness = Harness::new();
+        let error = bounded(
+            &harness.streams,
+            None,
+            Some(1 << 30),
+            json!({}),
+            &[Block {
+                kind: FactPartKind::Text,
+                mime: None,
+                bytes: 0,
+                text: Some(String::new()),
+            }],
+        )
+        .expect_err("a gigabyte budget cannot be stored");
+        assert_eq!(error.code.as_str(), "bad_frame");
+        assert_eq!(
+            error.data.as_ref().and_then(|data| data.get("reason")),
+            Some(&json!("invalid_params"))
         );
     }
 
