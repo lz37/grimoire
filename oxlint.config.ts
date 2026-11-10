@@ -1,4 +1,73 @@
-import { defineConfig } from 'oxlint'
+import { defineConfig, type DummyRuleMap } from 'oxlint'
+
+/**
+ * One pattern object per rule, referenced by every override that needs it.
+ *
+ * Oxlint resolves one matching override per file for a given rule: the last
+ * matching override decides, it does not merge patterns. That is why a plane
+ * override has to restate the package-wide patterns instead of relying on the
+ * package-wide override below it — and why they are written once here.
+ */
+interface Pattern {
+  regex: string
+  message: string
+}
+
+/** The plugin names one module through `#src/*`; a suffix resolves stale `lib`. */
+const noRelativeJsSuffix: Pattern = {
+  regex: '^\\.{1,2}/.*\\.js$',
+  message: 'Use #src/* without a suffix so the editor resolves src/*.ts instead of stale lib/*.js.',
+}
+
+/** SigilHub owns the one WebSocketServer; nothing in the plugin opens a socket. */
+const noOwnSocket: Pattern = {
+  regex: '^ws$',
+  message:
+    'The dsh plugin never opens a socket; SigilHub owns the one WebSocketServer. Use the hub through #src/contract.',
+}
+
+/** The agent plane reaches the process-wide surface only through the contract. */
+const noHostInternals: Pattern = {
+  regex: '^#src/host(?:/|$)',
+  message:
+    'mode is the preset plane; reach the process-wide surface through #src/contract (grimoireHost), not host internals.',
+}
+
+/** The process plane must not depend on a preset. */
+const noModeInternals: Pattern = {
+  regex: '^#src/mode(?:/|$)',
+  message:
+    'host is the process plane; it must not import the preset plane. Publish through #src/contract instead.',
+}
+
+/** Every file of the dsh plugin, planes and entries alike. */
+const noPackageWide: readonly Pattern[] = [noRelativeJsSuffix, noOwnSocket]
+
+/**
+ * The three ways a package that sits below the adapter could reach dsh. Both
+ * packages under the adapter carry all three; only the SDK below arcanist adds a
+ * fourth. Naming the owner keeps the message useful without letting the two lists
+ * drift.
+ */
+const noDshDependency = (owner: string): Pattern[] => [
+  {
+    regex: '^@deepseek-ai/',
+    message: `${owner} must stay independent of dsh; put the adapter in dsh-grimoire.`,
+  },
+  {
+    regex: '^dsh-',
+    message: `${owner} must stay independent of dsh; put the adapter in dsh-grimoire.`,
+  },
+  {
+    regex: '^cordis$',
+    message: `${owner} must stay independent of cordis; put the adapter in dsh-grimoire.`,
+  },
+]
+
+const restrict = (...patterns: Pattern[]): DummyRuleMap['no-restricted-imports'] => [
+  'error',
+  { patterns },
+]
 
 export default defineConfig({
   categories: {
@@ -20,118 +89,47 @@ export default defineConfig({
   },
   overrides: [
     {
-      files: ['packages/arcanist/src/**/*.ts'],
+      // The domain core: no dsh, no cordis, nothing from above. The whole
+      // package, because a test or a config that reaches dsh is the same
+      // dependency as one in `src`.
+      files: ['packages/arcanist/**/*.ts'],
       rules: {
-        'no-restricted-imports': [
-          'error',
-          {
-            patterns: [
-              {
-                regex: '^@deepseek-ai/',
-                message: 'arcanist must stay independent of dsh; put the adapter in dsh-grimoire.',
-              },
-              {
-                regex: '^dsh-',
-                message: 'arcanist must stay independent of dsh; put the adapter in dsh-grimoire.',
-              },
-              {
-                regex: '^cordis$',
-                message:
-                  'arcanist must stay independent of cordis; put the adapter in dsh-grimoire.',
-              },
-            ],
-          },
-        ],
+        'no-restricted-imports': restrict(...noDshDependency('arcanist')),
       },
     },
     {
-      files: ['packages/sigil/src/**/*.ts'],
+      // The protocol SDK: the same three, plus the core that sits above it.
+      files: ['packages/sigil/**/*.ts'],
       rules: {
-        'no-restricted-imports': [
-          'error',
+        'no-restricted-imports': restrict(
           {
-            patterns: [
-              {
-                regex: '^arcanist$|^arcanist/',
-                message:
-                  'sigil is the protocol SDK; arcanist and its runtime sit above it. Keep shared types in sigil/protocol.gen.ts.',
-              },
-              {
-                regex: '^@deepseek-ai/',
-                message: 'sigil must stay independent of dsh; put the adapter in dsh-grimoire.',
-              },
-              {
-                regex: '^dsh-',
-                message: 'sigil must stay independent of dsh; put the adapter in dsh-grimoire.',
-              },
-              {
-                regex: '^cordis$',
-                message: 'sigil must stay independent of cordis; put the adapter in dsh-grimoire.',
-              },
-            ],
+            regex: '^arcanist$|^arcanist/',
+            message:
+              'sigil is the protocol SDK; arcanist and its runtime sit above it. Keep shared types in sigil/protocol.gen.ts.',
           },
-        ],
+          ...noDshDependency('sigil'),
+        ),
       },
     },
     {
-      // Agent plane: only the contract and the dsh adapters are reachable.
+      // Agent plane, including its `src/mode.ts` entry: the directory glob does
+      // not reach a file that sits beside the directory.
       files: ['packages/dsh-grimoire/src/mode/**/*.ts', 'packages/dsh-grimoire/src/mode.ts'],
       rules: {
-        'no-restricted-imports': [
-          'error',
-          {
-            patterns: [
-              {
-                regex: '^\\.{1,2}/.*\\.js$',
-                message:
-                  'Use #src/* without a suffix so the editor resolves src/*.ts instead of stale lib/*.js.',
-              },
-              {
-                regex: '^#src/host(?:/|$)',
-                message:
-                  'mode is the preset plane; reach the process-wide surface through #src/contract (grimoireHost), not host internals.',
-              },
-              {
-                regex: '^ws$',
-                message:
-                  'The dsh plugin never opens a socket; SigilHub owns the one WebSocketServer. Use the hub through #src/contract.',
-              },
-            ],
-          },
-        ],
+        'no-restricted-imports': restrict(...noPackageWide, noHostInternals),
       },
     },
     {
-      // Host plane: the process singleton and the entry that exports it must not
-      // depend on a preset.
+      // Host plane, including the `src/index.ts` entry that exports it.
       files: ['packages/dsh-grimoire/src/host/**/*.ts', 'packages/dsh-grimoire/src/index.ts'],
       rules: {
-        'no-restricted-imports': [
-          'error',
-          {
-            patterns: [
-              {
-                regex: '^\\.{1,2}/.*\\.js$',
-                message:
-                  'Use #src/* without a suffix so the editor resolves src/*.ts instead of stale lib/*.js.',
-              },
-              {
-                regex: '^#src/mode(?:/|$)',
-                message:
-                  'host is the process plane; it must not import the preset plane. Publish through #src/contract instead.',
-              },
-              {
-                regex: '^ws$',
-                message:
-                  'The dsh plugin never opens a socket; SigilHub owns the one WebSocketServer. Use the hub through #src/contract.',
-              },
-            ],
-          },
-        ],
+        'no-restricted-imports': restrict(...noPackageWide, noModeInternals),
       },
     },
     {
-      // Everything outside the two planes. The socket belongs to sigil's hub.
+      // Everything else in the plugin. The two plane globs above carry the same
+      // patterns, because oxlint applies exactly one override per file: without
+      // this exclusion the plane overrides' direction rule would be the one lost.
       files: ['packages/dsh-grimoire/src/**/*.ts'],
       excludeFiles: [
         'packages/dsh-grimoire/src/mode/**',
@@ -140,23 +138,7 @@ export default defineConfig({
         'packages/dsh-grimoire/src/index.ts',
       ],
       rules: {
-        'no-restricted-imports': [
-          'error',
-          {
-            patterns: [
-              {
-                regex: '^\\.{1,2}/.*\\.js$',
-                message:
-                  'Use #src/* without a suffix so the editor resolves src/*.ts instead of stale lib/*.js.',
-              },
-              {
-                regex: '^ws$',
-                message:
-                  'The dsh plugin never opens a socket; SigilHub owns the one WebSocketServer. Use the hub through #src/contract.',
-              },
-            ],
-          },
-        ],
+        'no-restricted-imports': restrict(...noPackageWide),
       },
     },
     {
