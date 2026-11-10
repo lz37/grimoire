@@ -1,0 +1,55 @@
+use super::*;
+
+/// `hello` must describe what this node really answers.
+#[tokio::test]
+async fn hello_advertises_the_shells_and_capabilities_that_exist() {
+    let (listener, address) = bind().await;
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("connection");
+        let mut socket = accept_async(stream).await.expect("websocket handshake");
+        let WeavedToSigil::Hello(hello) = next_frame(&mut socket).await else {
+            panic!("hello must be the first frame");
+        };
+        for capability in ["fs", "image", "job", "lsp", "search", "shell", "workspace"] {
+            assert!(
+                hello
+                    .capabilities
+                    .iter()
+                    .any(|candidate| candidate == capability),
+                "{capability} must be advertised: {:?}",
+                hello.capabilities
+            );
+        }
+        assert!(
+            !hello
+                .capabilities
+                .iter()
+                .any(|capability| capability == "node.ping"),
+            "node.ping is baseline behavior, not a capability"
+        );
+        assert_eq!(
+            hello.shells.keys().collect::<Vec<_>>(),
+            ["bash", "cmd", "fish", "pwsh", "sh", "zsh"],
+            "every shell family is always described"
+        );
+        #[cfg(unix)]
+        {
+            assert!(hello.shells["bash"].available);
+            assert!(hello.shells["bash"].path.is_some());
+            assert!(!hello.shells["pwsh"].available);
+            assert!(hello.shells["pwsh"].path.is_none());
+        }
+        socket
+            .close(Some(CloseFrame {
+                code: CloseCode::from(CLOSE_REPLACED),
+                reason: "done".into(),
+            }))
+            .await
+            .expect("close sent");
+    });
+
+    let end = drive(&config_for(address)).await;
+    assert!(!end.reconnects());
+    server.await.expect("server task");
+}
