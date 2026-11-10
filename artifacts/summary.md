@@ -4,9 +4,9 @@
 
 - 命令：`node e2e/full.mjs`
 - 模型：LiteLLM `deepseek-v4.1-flash`（`anthropic-messages`，baseURL 取 `LITELLM_BASE_URL`，key 取 `LITELLM_API_KEY`，未读任何密钥文件）
-- 结果：14/14 检查 PASS，dsh exit 0
+- 结果：14/14 检查 PASS，dsh exit 0（2026-11-10 末次运行，含 mcp 预算切片）
 - 模型实际调用的工具：node, workspace, anchor, read, write, edit, glob, grep, shell, mcp, result, job, global
-- 日志：`e2e/artifacts/2026-11-10T14-40-13-459Z/{summary.txt,dsh.stdout.log,weaved.log}`
+- 日志：`e2e/artifacts/2026-11-10T15-44-01-358Z/{summary.txt,dsh.stdout.log,weaved.log}`
 - 摘要副本：`artifacts/full-e2e-summary.txt`
 
 ## 静态 E2E

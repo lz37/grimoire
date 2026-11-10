@@ -110,10 +110,7 @@ function bounded(result: McpResult, node: string, render: (value: unknown) => st
   }
   notes.push(...factsNotes(result.facts, id, node))
   const tail = summary.result.endsWith('\n') ? summary.result.slice(0, -1) : summary.result
-  return textProduced(
-    summary,
-    [tail, ...notes].filter((part) => part.length > 0).join('\n'),
-  )
+  return textProduced(summary, [tail, ...notes].filter((part) => part.length > 0).join('\n'))
 }
 
 function renderContent(result: unknown): string {

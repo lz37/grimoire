@@ -1,5 +1,5 @@
 PASS dsh exited 0
-PASS node was called: node, workspace, anchor, read, write, edit, read, glob, grep, glob, workspace, glob, glob, workspace, glob, grep, shell, shell, shell, shell, node, mcp, shell, shell, shell, shell, shell, shell, shell, shell, shell, shell, glob, grep, shell, shell, shell, shell, shell, shell, shell, shell, shell, shell, shell, result, job, job, global, global, anchor, glob, anchor
+PASS node was called: node, workspace, anchor, read, read, write, edit, read, glob, glob, glob, anchor, glob, workspace, workspace, node, grep, workspace, workspace, workspace, glob, anchor, glob, mcp, lsp, shell, shell, shell, shell, shell, shell, shell, shell, shell, shell, shell, shell, shell, result, job, job, global, global, shell, shell, shell
 PASS workspace was called
 PASS anchor was called
 PASS read was called
@@ -13,4 +13,4 @@ PASS job was called (list or kill)
 PASS global was called
 PASS every required tool was reached
 
-tools: node, workspace, anchor, read, write, edit, read, glob, grep, glob, workspace, glob, glob, workspace, glob, grep, shell, shell, shell, shell, node, mcp, shell, shell, shell, shell, shell, shell, shell, shell, shell, shell, glob, grep, shell, shell, shell, shell, shell, shell, shell, shell, shell, shell, shell, result, job, job, global, global, anchor, glob, anchor
+tools: node, workspace, anchor, read, read, write, edit, read, glob, glob, glob, anchor, glob, workspace, workspace, node, grep, workspace, workspace, workspace, glob, anchor, glob, mcp, lsp, shell, shell, shell, shell, shell, shell, shell, shell, shell, shell, shell, shell, shell, result, job, job, global, global, shell, shell, shell
