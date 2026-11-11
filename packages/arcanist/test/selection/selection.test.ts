@@ -102,6 +102,28 @@ describe('selector grammar', () => {
   })
 
   it('describes every action from the same capability table', () => {
+    expect(Object.keys(READ_CAPABILITIES).toSorted()).toEqual([
+      'glob',
+      'global.list',
+      'global.read',
+      'grep.content',
+      'grep.count',
+      'job.list',
+      'lsp.definition',
+      'lsp.diagnostics',
+      'lsp.hover',
+      'lsp.list',
+      'lsp.references',
+      'mcp.list',
+      'mcp.resource.text',
+      'mcp.resources',
+      'node.list',
+      'read.directory',
+      'read.text',
+      'result.list',
+      'result.read',
+      'workspace.list',
+    ])
     const property = selectorPropertyForActions([
       READ_CAPABILITIES['read.text'],
       READ_CAPABILITIES['node.list'],

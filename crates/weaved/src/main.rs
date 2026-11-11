@@ -19,6 +19,7 @@ mod authorize;
 mod cli;
 mod config;
 mod exec;
+mod fold;
 mod fs;
 mod identity;
 mod init;

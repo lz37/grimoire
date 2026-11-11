@@ -23,8 +23,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
 use std::path::Path;
 
-use crate::selection::{RESULT_READ, Selector, Span};
-use crate::stream::fold::CONTINUATION;
+use crate::selection::{LineError, RESULT_READ, Span, read_lines};
 use crate::stream::store::{
     CHECKPOINT_LINES, Checkpoints, EndReason, Record, StreamStore, parse_record,
 };
@@ -110,202 +109,106 @@ pub fn page(
     } else {
         max_bytes
     };
-    let selector = Selector::parse(selector.iter().map(String::as_str), RESULT_READ)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
     // A compaction can rename the file between the scan and the seek, which would
     // make every checkpoint an offset into bytes that are no longer there. The
-    // generation is re-checked after the file is open; a mismatch rescans once.
+    // generation is re-checked after the scan; a mismatch rescans once.
     let mut attempt = 0;
-    let (checkpoints, mut reader) = loop {
+    let checkpoints = loop {
         let checkpoints = scan(store, path)?;
-        let reader = open_at(path, &checkpoints, 0)?;
         if store.generation(path) == checkpoints.generation || attempt > 0 {
-            break (checkpoints, reader);
+            break checkpoints;
         }
         attempt += 1;
     };
-    let total = checkpoints.total_lines;
-    let first = checkpoints.first_line;
-    let mut ranges = selector.normalize(total);
-    // A result whose head was dropped cannot serve the missing lines: the ranges are
-    // clamped to what the file still holds, so a page never claims to have read
-    // lines that are gone.
-    for span in &mut ranges {
-        span.start = span.start.max(first);
-    }
-    ranges.retain(|span| span.start <= span.end);
-
-    let mut page = Page {
-        first_line: first,
-        total_lines: total,
+    let mut source = ResultLines {
+        path: path.to_path_buf(),
+        checkpoints: checkpoints.clone(),
+    };
+    let line_page =
+        read_lines(&mut source, selector, RESULT_READ, budget).map_err(|error| match error {
+            LineError::Selector(error) => {
+                io::Error::new(io::ErrorKind::InvalidInput, error.to_string())
+            }
+            LineError::Source(error) => io::Error::other(error.message),
+        })?;
+    Ok(Page {
+        text: line_page.text,
+        first_line: line_page.first_line,
+        last_line: line_page.last_line,
+        total_lines: line_page.total_lines,
         bytes: std::fs::metadata(path).map_or(0, |meta| meta.len()),
-        head_dropped: first > 1,
+        next_selector: line_page.next_selector,
+        truncated: line_page.truncated,
+        head_dropped: checkpoints.first_line > 1,
         partial_first_line: checkpoints.partial_first_line,
         closed: checkpoints.closed,
         end_reason: checkpoints.end,
-        ..Page::default()
-    };
-    if ranges.is_empty() {
-        return Ok(page);
+    })
+}
+
+/// A stored result's records as a line source for the shared driver.
+struct ResultLines {
+    path: std::path::PathBuf,
+    checkpoints: Checkpoints,
+}
+
+impl crate::selection::LineSource for ResultLines {
+    fn normalize_cr(&self) -> bool {
+        false
     }
 
-    // Seek to the checkpoint at or before the first requested line.
-    seek_to(&mut reader, &checkpoints, ranges[0].start)?;
-    let mut view = View {
-        page: &mut page,
-        budget,
-        raw: selector.raw(),
-        served: Vec::new(),
-        open: None,
-        stopped: false,
-    };
-    let mut line = String::new();
-    let mut current: Option<u64> = None;
-    let mut segments: Vec<(bool, String)> = Vec::new();
-    let mut index = 0usize;
+    fn first_line(&self) -> u64 {
+        self.checkpoints.first_line
+    }
 
-    loop {
-        line.clear();
-        let read = reader.read_line(&mut line)?;
-        let done = read == 0;
-        let record = if done {
-            None
-        } else {
-            parse_record(line.trim_end_matches(['\n', '\r']))
-        };
-        let started = match &record {
-            Some(Record::R { l, .. }) => current != Some(*l),
-            _ => false,
-        };
-        if started {
-            if let Some(previous) = current {
-                while index < ranges.len() && previous > ranges[index].end {
-                    view.close(ranges[index]);
-                    index += 1;
-                }
-                if index >= ranges.len() {
-                    break;
-                }
-                if previous >= ranges[index].start
-                    && !view.group(previous, &segments, ranges[index].start)
+    fn total_lines(&self) -> u64 {
+        self.checkpoints.total_lines
+    }
+
+    fn read_range(
+        &mut self,
+        span: Span,
+        sink: &mut dyn FnMut(u64, &[u8], bool) -> bool,
+    ) -> Result<(), sigil_protocol::ProtocolError> {
+        use sigil_protocol::{ErrorCode, ProtocolError};
+
+        let mut reader = open_at(&self.path, &self.checkpoints, span.start)
+            .map_err(|error| ProtocolError::new(ErrorCode::UpstreamError, error.to_string()))?;
+        let mut line = String::new();
+        let mut current: Option<u64> = None;
+        let mut content = String::new();
+        loop {
+            line.clear();
+            let read = reader
+                .read_line(&mut line)
+                .map_err(|error| ProtocolError::new(ErrorCode::UpstreamError, error.to_string()))?;
+            if read == 0 {
+                if let Some(number) = current
+                    && span.holds(number)
+                    && !sink(number, content.as_bytes(), false)
                 {
-                    break;
+                    return Ok(());
                 }
+                return Ok(());
             }
-            segments.clear();
-        }
-        if done {
-            break;
-        }
-        if let Some(Record::R { l, f, d, .. }) = record {
-            current = Some(l);
-            segments.push((f, d));
-        }
-    }
-    // The last group is closed here, at EOF: the loop only closes a group when the
-    // next one starts. It still has to be inside the selection, exactly like every
-    // group closed inside the loop.
-    if !view.stopped
-        && let (Some(previous), Some(span)) = (current, ranges.get(index))
-        && span.holds(previous)
-    {
-        let start = span.start;
-        let _ = view.group(previous, &segments, start);
-    }
-
-    let served = std::mem::take(&mut view.served);
-    drop(view);
-    page.next_selector = selector.next_selector(total, first, &served);
-    page.truncated = page.truncated || page.next_selector.is_some();
-    Ok(page)
-}
-
-/// The rendering state of one page.
-///
-/// It exists so the scan loop can stay a loop: the budget, the served spans and
-/// the "am I inside a served span" flag move together, and a group that does not
-/// fit ends the page exactly once.
-struct View<'a> {
-    page: &'a mut Page,
-    budget: usize,
-    raw: bool,
-    /// The spans this page served, for the continuation selector.
-    served: Vec<Span>,
-    /// Start of the span being filled, when one is open.
-    open: Option<u64>,
-    stopped: bool,
-}
-
-impl View<'_> {
-    /// Render one group. Answers `false` when the page is full.
-    fn group(&mut self, line: u64, segments: &[(bool, String)], span_start: u64) -> bool {
-        if self.open.is_none() {
-            self.open = Some(span_start);
-        }
-        let rendered = render(line, segments, self.raw);
-        if self.page.text.is_empty() {
-            if rendered.len() > self.budget {
-                // The first line alone is larger than the whole page: its prefix is
-                // all this round can show, and the rest of the line has no selector.
-                let mut cut = self.budget;
-                while cut > 0 && !rendered.is_char_boundary(cut) {
-                    cut -= 1;
+            if let Some(Record::R { l, d, .. }) = parse_record(line.trim_end_matches(['\n', '\r']))
+            {
+                if current != Some(l) {
+                    if let Some(previous) = current {
+                        if span.holds(previous) && !sink(previous, content.as_bytes(), false) {
+                            return Ok(());
+                        }
+                        if previous >= span.end {
+                            return Ok(());
+                        }
+                    }
+                    current = Some(l);
+                    content.clear();
                 }
-                self.page.text.push_str(&rendered[..cut]);
-                self.page.last_line = line;
-                self.page.truncated = true;
-                self.stopped = true;
-                self.close_open(line);
-                return false;
+                content.push_str(&d);
             }
-            self.page.text.push_str(&rendered);
-            self.page.last_line = line;
-            return true;
-        }
-        if self.page.text.len() + 1 + rendered.len() > self.budget {
-            self.page.truncated = true;
-            self.stopped = true;
-            self.close_open(self.page.last_line);
-            return false;
-        }
-        self.page.text.push('\n');
-        self.page.text.push_str(&rendered);
-        self.page.last_line = line;
-        true
-    }
-
-    /// Mark a whole span as served.
-    fn close(&mut self, span: Span) {
-        self.served.push(span);
-        self.open = None;
-    }
-
-    /// Close the span being filled at `last`.
-    fn close_open(&mut self, last: u64) {
-        if let Some(start) = self.open.take()
-            && last >= start
-        {
-            self.served.push(Span { start, end: last });
         }
     }
-}
-
-/// Render one real line: `N:` (unless `raw`), its first segment, then every
-/// continuation on its own line behind the marker.
-fn render(line: u64, segments: &[(bool, String)], raw: bool) -> String {
-    let mut text = String::new();
-    if !raw {
-        text.push_str(&line.to_string());
-        text.push(':');
-    }
-    for (position, (_, segment)) in segments.iter().enumerate() {
-        if position > 0 {
-            text.push('\n');
-            text.push_str(CONTINUATION);
-        }
-        text.push_str(segment);
-    }
-    text
 }
 
 /// Open one file for reading.
@@ -316,15 +219,6 @@ fn open_at(path: &Path, checkpoints: &Checkpoints, line: u64) -> io::Result<BufR
         file.seek(SeekFrom::Start(offset))?;
     }
     Ok(BufReader::new(file))
-}
-
-/// Move an open reader to the checkpoint at or before `line`.
-fn seek_to(reader: &mut BufReader<File>, checkpoints: &Checkpoints, line: u64) -> io::Result<()> {
-    let offset = checkpoint_offset(checkpoints, line);
-    if offset > 0 {
-        reader.seek(SeekFrom::Start(offset))?;
-    }
-    Ok(())
 }
 
 fn checkpoint_offset(checkpoints: &Checkpoints, line: u64) -> u64 {
@@ -404,6 +298,7 @@ mod tests {
 
     use std::sync::Arc;
 
+    use crate::fold::CONTINUATION;
     use crate::stream::store::{Channel, EndReason, Limits};
     use crate::stream::writer::Stream;
     use crate::test_support::temp_dir;
@@ -516,6 +411,16 @@ mod tests {
         for number in ["298:", "299:", "300:"] {
             assert!(page.text.contains(number), "{number} missing: {page:?}");
         }
+    }
+
+    #[test]
+    fn a_bare_carriage_return_is_content_not_a_crlf_terminator() {
+        let store = StreamStore::open(temp_dir("read-bare-cr"), Limits::default()).expect("open");
+        let stream = Stream::create(Arc::clone(&store), None, 1024).expect("create");
+        stream.write(Channel::Stdout, b"a\r");
+        stream.finish(EndReason::SourceEnd);
+        let page = read(&store, &stream, &["1-1", "raw"], 0);
+        assert_eq!(page.text, "a\r");
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use super::*;
 
+use crate::fold::fold_line;
 use crate::stream::fold::CONTINUATION;
 use crate::test_support::temp_dir;
 
