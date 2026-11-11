@@ -1,4 +1,3 @@
-// `node src/bin/mode.ts [scenario...]`
 import { killAll } from '../harness/process.ts'
 import { run } from '../mode/main.ts'
 

@@ -1,32 +1,20 @@
+import type { Context } from '@deepseek-ai/cordis'
+import type { FailureCode } from 'arcanist'
+
 /**
+ * Section name, unique within one prompt assembly.
+ *
  * The one system-prompt section the field-based surface needs.
- *
- * Each tool's schema states its own arguments, and each description states the
- * local rule that cannot be inferred from them (`anchor` replaces rather than
- * merges, `read` is relative only inside a workspace). What no single schema can
- * say is the *order* the tools are meant to be used in: open a workspace before
- * naming it, list servers before calling one, copy a returned field instead of
- * rebuilding it. That is one short block, registered once for the whole plugin
- * rather than repeated in twenty descriptions.
- *
- * It is registered through `ctx.inject` because the service belongs to the
- * deployment, not to this plugin: a composition without a system prompt keeps
- * serving every tool, and a composition that mounts one gets the section
- * whenever it appears — before or after this plugin loads. The service is
- * reached structurally, so this module needs no dependency on the package that
- * provides it.
+ */
+export const WORKFLOW_SECTION_NAME = 'grimoire-workflow'
+
+/**
+ * Position after a deployment's own sections.
  *
  * `order: 100` places the block after the deployment's own instructions, which
  * is where a usage note belongs: the rules it summarizes are the tools', and a
  * deployment's prompt is what the agent is for.
  */
-import type { Context } from '@deepseek-ai/cordis'
-import type { FailureCode } from 'arcanist'
-
-/** Section name, unique within one prompt assembly. */
-export const WORKFLOW_SECTION_NAME = 'grimoire-workflow'
-
-/** Position after a deployment's own sections. */
 export const WORKFLOW_SECTION_ORDER = 100
 
 /**
@@ -55,6 +43,14 @@ const REPAIR_LINE = Object.entries(REPAIRS)
  * without a workspace, a call made before the list that names its arguments, a
  * field rebuilt instead of copied, and the three routing failures that have an
  * exact repair.
+ *
+ * Each tool's schema states its own arguments, and each description states the
+ * local rule that cannot be inferred from them (`anchor` replaces rather than
+ * merges, `read` is relative only inside a workspace). What no single schema can
+ * say is the *order* the tools are meant to be used in: open a workspace before
+ * naming it, list servers before calling one, copy a returned field instead of
+ * rebuilding it. That is one short block, registered once for the whole plugin
+ * rather than repeated in twenty descriptions.
  */
 export const WORKFLOW_SECTION = `Grimoire tools address a node by field: a call names node and workspace, or inherits them from this agent's anchor.
 
@@ -94,6 +90,13 @@ function sectionService(scope: Context): PromptSectionService | undefined {
 
 /**
  * Register the workflow section once the deployment's prompt service is live.
+ *
+ * It is registered through `ctx.inject` because the service belongs to the
+ * deployment, not to this plugin: a composition without a system prompt keeps
+ * serving every tool, and a composition that mounts one gets the section
+ * whenever it appears — before or after this plugin loads. The service is
+ * reached structurally, so this module needs no dependency on the package that
+ * provides it.
  *
  * @param ctx - the plugin context; the child fiber waits for `systemPrompt` and
  *   is disposed with this plugin.

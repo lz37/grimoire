@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
+
 import { CoreError } from '#arcanist/domain/errors'
 import { assertPathShape, isAbsolutePath } from '#arcanist/domain/path'
+
 import type { Scope } from '#arcanist/domain/scope'
 
 const withWorkspace: Scope = { node: 'dev', workspace: 'proj', root: '/roots/dev/proj' }

@@ -1,4 +1,10 @@
+import defaults from './defaults.json' with { type: 'json' }
+
+import type { LspPresetTable } from '#dsh-grimoire/lsp-hints/presets'
+
 /**
+ * Every bundled preset, keyed by entry name.
+ *
  * The bundled LSP preset table, inlined into the plugin at build time.
  *
  * `./defaults.json` is OMP's preset table, kept as readable JSON beside this
@@ -9,8 +15,4 @@
  * It is example knowledge for Arcanist only: weaved never reads this data, and no
  * workspace configuration is ever merged with it.
  */
-import type { LspPresetTable } from '#dsh-grimoire/lsp-hints/presets'
-import defaults from './defaults.json' with { type: 'json' }
-
-/** Every bundled preset, keyed by entry name. */
 export const LSP_DEFAULTS: LspPresetTable = defaults

@@ -1,41 +1,8 @@
-/**
- * The four sources one `res open` pushes into the calling conversation.
- *
- * Everything here is read from the authority that owns it: the node tier and the
- * workspace tier are files on that node (`fs.read` for a body, `search.glob` for
- * the entries under a directory), and the global tier is the dsh-side
- * `grimoire_files` store. Nothing is guessed from this machine, and nothing is
- * cached: an `open` reports the tree the node has now.
- *
- * Two properties shape every read below.
- *
- * **Bounded.** A rule body is cut at {@link RULE_MAX_BYTES}, one skill root
- * contributes at most {@link SKILLS_PER_ROOT} index entries, and a description is
- * cut at {@link SKILL_DESCRIPTION_MAX_CHARS}. Skill *bodies* are never pushed: the
- * index carries a name, a description and the fields of the file, and the model
- * reads the body when it decides the skill applies.
- *
- * **Fail soft.** A source that cannot be read contributes a one-line note and
- * nothing else — an `open` that registered a workspace stays successful even when
- * the rules behind it are unreadable. Absence is not failure: a node with no
- * `agents_root`, a workspace with no `AGENTS.md` and a skills directory that does
- * not exist are all normal, silent outcomes.
- *
- * Discovery goes through `search.glob`, which walks below an explicitly named
- * directory. The walk skips hidden entries, which is why each skills root is
- * named directly (`.agents/skills`, `<agents_root>/skills`) rather than globbing
- * from the workspace root: the walk root itself is entered even when it is
- * hidden, while its children only need to be visible.
- */
+import { describeError, isSigilError, METHOD_FS_READ, METHOD_SEARCH_GLOB } from 'sigil'
+
+import type { FsReadResult, SearchGlobResult } from 'sigil'
+
 import type { RpcPort } from '#arcanist/ports/types'
-import {
-  describeError,
-  isSigilError,
-  METHOD_FS_READ,
-  METHOD_SEARCH_GLOB,
-  type FsReadResult,
-  type SearchGlobResult,
-} from 'sigil'
 
 /**
  * Whether one node failure means "that path is not there".

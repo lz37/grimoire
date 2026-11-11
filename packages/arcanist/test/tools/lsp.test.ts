@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
+
 import { lspTool } from '#arcanist/tools/lsp'
+
 import { makeContext } from '../support/context.js'
 
 describe('lsp tool', () => {

@@ -1,10 +1,8 @@
-// Every child process one run starts, and the two ways a run ends it.
-//
-// Importing this module installs the exit and SIGINT hooks, so a thrown scenario
-// can never leave a `weaved`, a stub provider, or a `dsh` behind.
-import type { ChildProcess, SpawnOptions } from 'node:child_process'
 import { spawn } from 'node:child_process'
 
+import type { ChildProcess, SpawnOptions } from 'node:child_process'
+
+/** Every child process one run starts. */
 const children = new Set<ChildProcess>()
 
 /** Spawn one child and remember it for the exit hook. */
@@ -19,7 +17,11 @@ export function start(
   return child
 }
 
-/** Kill every child this run started. Called on exit and on a thrown scenario. */
+/**
+ * Kill every child this run started. Importing this module installs the exit and
+ * SIGINT hooks, so a thrown scenario can never leave a `weaved`, a stub provider,
+ * or a `dsh` behind.
+ */
 export function killAll(): void {
   for (const child of children) {
     try {

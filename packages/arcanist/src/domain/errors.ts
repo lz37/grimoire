@@ -1,9 +1,3 @@
-/**
- * The core error type and the one failure vocabulary behind it.
- *
- * Codes are stable and shared with the dsh adapter, which maps them onto the
- * harness error type. `data` is structured JSON only; nothing here parses text.
- */
 import type { ErrorCode } from 'sigil'
 
 /** Lossless JSON, as the wire and the tool results speak it. */
@@ -26,7 +20,12 @@ export const LOCAL_CODES = {
 /** One registered local code. */
 export type LocalCode = keyof typeof LOCAL_CODES
 
-/** Every failure name a call can raise: the wire's own plus the ones above. */
+/**
+ * Every failure name a call can raise: the wire's own plus the ones above.
+ *
+ * Codes are stable and shared with the dsh adapter, which maps them onto the
+ * harness error type.
+ */
 export type FailureCode = ErrorCode | LocalCode
 
 /** One typed failure; the adapter maps `code` and `data` without reading text. */

@@ -1,7 +1,6 @@
-// What the real-model run has to prove: every tool the checklist names was
-// actually reached, and the turn exited clean.
-import type { DshEvent } from '../harness/events.ts'
 import { toolOutcomes } from '../harness/events.ts'
+
+import type { DshEvent } from '../harness/events.ts'
 import type { Check } from '../mode/scenario.ts'
 
 const REQUIRED = [
@@ -26,6 +25,10 @@ export const toolNames = (events: readonly DshEvent[]): string[] =>
     )
     .map((event) => event.tool)
 
+/**
+ * What the real-model run has to prove: every tool the checklist names was
+ * actually reached, and the turn exited clean.
+ */
 export function fullChecks(code: number, events: readonly DshEvent[]): Check[] {
   const names = toolNames(events)
   const called = new Set(names)

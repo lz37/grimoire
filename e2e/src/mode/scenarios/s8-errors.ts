@@ -1,4 +1,5 @@
 import { NODES, ROOT_A, ROOT_B } from '../config.ts'
+
 import type { Check, Scenario } from '../scenario.ts'
 
 export const s8Errors: Scenario = {

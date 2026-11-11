@@ -2,6 +2,7 @@ import { CoreError } from '#arcanist/domain/errors'
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
 import { assertSelector, selectorPropertyForActions } from '#arcanist/selection/schema'
 import { optionalScope, requiredScope } from '#arcanist/tools/scope'
+
 import type { ToolSpec } from '#arcanist/tools/spec'
 
 interface LspArgs {

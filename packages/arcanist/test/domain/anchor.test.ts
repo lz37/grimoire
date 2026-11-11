@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+
 import { MemoryAnchorStore } from '#arcanist/domain/anchor'
 
 describe('MemoryAnchorStore', () => {

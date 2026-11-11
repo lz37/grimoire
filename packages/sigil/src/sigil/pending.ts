@@ -1,25 +1,6 @@
-/**
- * Pending-request correlation for one node link.
- *
- * Every request sigil sends carries a ULID and gets exactly one terminal event:
- * the node's `response`, the relative deadline, cancellation from the caller, or
- * the link dying. The table enforces "one terminal event" by construction — the
- * first settlement removes the entry, and a late or duplicate `response` or
- * `event` for an unknown id is simply not found.
- *
- * Events are not terminal: they are forwarded to the request that is still
- * waiting, in arrival order, and a request that has already settled drops them.
- *
- * A local settlement (deadline or caller abort) also asks the caller to tell the
- * node to stop working, because the node is the only side that can free the
- * resource. The request is settled first, so a cancel that cannot be sent still
- * leaves the caller with exactly one outcome.
- *
- * There is no retry here on purpose: a duplicate `write` is not idempotent, so a
- * lost request is reported as a failure and the model decides what to do next.
- */
-import type { ProtocolError } from '#sigil/protocol.gen'
 import { SigilError } from '#sigil/errors'
+
+import type { ProtocolError } from '#sigil/protocol.gen'
 import type { RequestEvent } from '#sigil/sigil/frame'
 
 /** Why a request stopped waiting locally, as the `cancel` reason. */
@@ -54,7 +35,28 @@ interface PendingEntry {
   emit(event: RequestEvent): void
 }
 
-/** Requests one link is waiting on, keyed by request id. */
+/**
+ * Requests one link is waiting on, keyed by request id.
+ *
+ * Pending-request correlation for one node link.
+ *
+ * Every request sigil sends carries a ULID and gets exactly one terminal event:
+ * the node's `response`, the relative deadline, cancellation from the caller, or
+ * the link dying. The table enforces "one terminal event" by construction — the
+ * first settlement removes the entry, and a late or duplicate `response` or
+ * `event` for an unknown id is simply not found.
+ *
+ * Events are not terminal: they are forwarded to the request that is still
+ * waiting, in arrival order, and a request that has already settled drops them.
+ *
+ * A local settlement (deadline or caller abort) also asks the caller to tell the
+ * node to stop working, because the node is the only side that can free the
+ * resource. The request is settled first, so a cancel that cannot be sent still
+ * leaves the caller with exactly one outcome.
+ *
+ * There is no retry here on purpose: a duplicate `write` is not idempotent, so a
+ * lost request is reported as a failure and the model decides what to do next.
+ */
 export class PendingRequests {
   readonly #entries = new Map<string, PendingEntry>()
 

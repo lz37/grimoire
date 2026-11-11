@@ -1,5 +1,6 @@
-import type { ToolSpec } from '#arcanist/tools/spec'
 import { textProduced } from '#arcanist/render/text'
+
+import type { ToolSpec } from '#arcanist/tools/spec'
 
 interface AnchorArgs {
   readonly node?: string

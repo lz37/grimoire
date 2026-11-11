@@ -1,11 +1,9 @@
 import { describe, expect, it } from 'vitest'
+
+import { NodeRegistry } from '#sigil/sigil/registry'
+
 import type { NodeMeta } from '#sigil/protocol.gen'
-import {
-  NodeRegistry,
-  type AdmitResult,
-  type NodeIdentity,
-  type NodeReplacement,
-} from '#sigil/sigil/registry'
+import type { AdmitResult, NodeIdentity, NodeReplacement } from '#sigil/sigil/registry'
 
 function identity(overrides: Partial<NodeIdentity> = {}): NodeIdentity {
   return {

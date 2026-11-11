@@ -1,22 +1,12 @@
-/**
- * Emits the plugin's runtime JavaScript.
- *
- * esbuild transpiles each `src/**.ts` file on its own (`bundle: false`), so the
- * `src/<name>.ts` -> `lib/<name>.js` mapping that the package's `exports` and the
- * tests rely on is preserved, and every intra-package import keeps pointing at
- * its sibling module. The LSP preset table is the one JSON import, so it is bundled
- * separately and
- * inlined; every other module stays a one-file transpile. Declarations are not
- * this script's job; `tsc -p tsconfig.build.json` writes them.
- *
- * Node runs this file directly through its native type stripping, so everything
- * here stays erasable TypeScript.
- */
-import type { Dirent } from 'node:fs'
 import { readdir } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { build, type BuildOptions } from 'esbuild'
+
+import { build } from 'esbuild'
+
+import type { Dirent } from 'node:fs'
+
+import type { BuildOptions } from 'esbuild'
 
 const PACKAGE_ROOT = fileURLToPath(new URL('..', import.meta.url))
 const SRC_DIRECTORY = path.join(PACKAGE_ROOT, 'src')

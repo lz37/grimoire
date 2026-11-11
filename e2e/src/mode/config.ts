@@ -1,13 +1,9 @@
-// The mode suite's fixed facts: two loopback ports, two nodes, three paths.
-//
-// These are module singletons on purpose — a scenario file imports `ROOT_A` or
-// `STANDARD_ROOT` directly, exactly as the single-file harness did. Everything
-// here derives from `CONTEXT`, the one place that knows the repository layout.
 import path from 'node:path'
 
-import type { Node } from '../harness/profile.ts'
-import { rootOf } from '../harness/profile.ts'
 import { createContext } from '../harness/context.ts'
+import { rootOf } from '../harness/profile.ts'
+
+import type { Node } from '../harness/profile.ts'
 
 export const CONTEXT = createContext('mode')
 

@@ -1,8 +1,3 @@
-// A weaved node on disk, and a dsh profile that links this checkout's plugin.
-//
-// The profile is the only thing either suite shares with the product: a
-// `package.json` whose `dsh-grimoire` dependency is a link to `packages/`, and a
-// `cordis.patch.yml` the suite composes.
 import fs from 'node:fs'
 import path from 'node:path'
 
@@ -11,6 +6,7 @@ import { runSync } from './process.ts'
 
 export const PLUGIN_DIR = path.join(REPO_ROOT, 'packages', 'dsh-grimoire')
 
+/** A weaved node on disk. */
 export interface Node {
   readonly alias: string
   readonly dir: string
@@ -91,7 +87,12 @@ export interface ProfileOptions {
   readonly linkPlugin: boolean
 }
 
-/** Create one dsh profile, with a link to this checkout when it carries the plugin. */
+/**
+ * Create one dsh profile, with a link to this checkout when it carries the
+ * plugin. The profile is the only thing either suite shares with the product: a
+ * `package.json` whose `dsh-grimoire` dependency is a link to `packages/`, and a
+ * `cordis.patch.yml` the suite composes.
+ */
 export function writeProfile(options: ProfileOptions): void {
   const profile = path.join(options.dshHome, 'profiles', options.name)
   fs.mkdirSync(profile, { recursive: true })

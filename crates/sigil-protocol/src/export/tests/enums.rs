@@ -2,122 +2,122 @@ use super::*;
 
 #[test]
 fn wire_enums_declare_exactly_the_values_serde_emits() {
-    let module = protocol_ts();
-    fn literals<T: Serialize>(name: &str, decl: &str, values: &[T]) {
-        for value in values {
-            let json = serde_json::to_value(value).expect("variant serialises");
-            let literal = json
-                .as_str()
-                .unwrap_or_else(|| panic!("{name} variant is not a string"));
-            assert!(
-                decl.contains(&ts_string_literal(literal)),
-                "{name} does not declare the {literal} literal: {decl}"
-            );
-        }
+  let module = protocol_ts();
+  fn literals<T: Serialize>(name: &str, decl: &str, values: &[T]) {
+    for value in values {
+      let json = serde_json::to_value(value).expect("variant serialises");
+      let literal = json
+        .as_str()
+        .unwrap_or_else(|| panic!("{name} variant is not a string"));
+      assert!(
+        decl.contains(&ts_string_literal(literal)),
+        "{name} does not declare the {literal} literal: {decl}"
+      );
     }
-    let decl = declaration(&module, "ErrorCode");
-    literals("ErrorCode", decl, &ErrorCode::ALL);
-    let decl = declaration(&module, "NodeStatus");
-    literals("NodeStatus", decl, &NodeStatus::ALL);
-    let decl = declaration(&module, "EntryKind");
-    literals("EntryKind", decl, &EntryKind::ALL);
-    let decl = declaration(&module, "ListEntryKind");
-    literals("ListEntryKind", decl, &ListEntryKind::ALL);
-    let decl = declaration(&module, "ReadResolution");
-    literals("ReadResolution", decl, &ReadResolution::ALL);
-    let decl = declaration(&module, "WriteOperation");
-    literals("WriteOperation", decl, &WriteOperation::ALL);
-    let decl = declaration(&module, "DeletedKind");
-    literals("DeletedKind", decl, &DeletedKind::ALL);
-    let decl = declaration(&module, "FormatStatus");
-    literals("FormatStatus", decl, &FormatStatus::ALL);
-    let decl = declaration(&module, "ShellKind");
-    literals("ShellKind", decl, &ShellKind::ALL);
-    let decl = declaration(&module, "EnvironmentStatus");
-    literals("EnvironmentStatus", decl, &EnvironmentStatus::ALL);
-    let decl = declaration(&module, "WorkspaceStatus");
-    literals("WorkspaceStatus", decl, &WorkspaceStatus::ALL);
-    let decl = declaration(&module, "JobStatus");
-    literals("JobStatus", decl, &JobStatus::ALL);
-    let decl = declaration(&module, "JobKillOutcome");
-    literals("JobKillOutcome", decl, &JobKillOutcome::ALL);
-    let decl = declaration(&module, "IncompleteReason");
-    literals("IncompleteReason", decl, &IncompleteReason::ALL);
-    let decl = declaration(&module, "FactPartKind");
-    literals("FactPartKind", decl, &FactPartKind::ALL);
-    let decl = declaration(&module, "ImageMediaType");
-    literals("ImageMediaType", decl, &ImageMediaType::ALL);
+  }
+  let decl = declaration(&module, "ErrorCode");
+  literals("ErrorCode", decl, &ErrorCode::ALL);
+  let decl = declaration(&module, "NodeStatus");
+  literals("NodeStatus", decl, &NodeStatus::ALL);
+  let decl = declaration(&module, "EntryKind");
+  literals("EntryKind", decl, &EntryKind::ALL);
+  let decl = declaration(&module, "ListEntryKind");
+  literals("ListEntryKind", decl, &ListEntryKind::ALL);
+  let decl = declaration(&module, "ReadResolution");
+  literals("ReadResolution", decl, &ReadResolution::ALL);
+  let decl = declaration(&module, "WriteOperation");
+  literals("WriteOperation", decl, &WriteOperation::ALL);
+  let decl = declaration(&module, "DeletedKind");
+  literals("DeletedKind", decl, &DeletedKind::ALL);
+  let decl = declaration(&module, "FormatStatus");
+  literals("FormatStatus", decl, &FormatStatus::ALL);
+  let decl = declaration(&module, "ShellKind");
+  literals("ShellKind", decl, &ShellKind::ALL);
+  let decl = declaration(&module, "EnvironmentStatus");
+  literals("EnvironmentStatus", decl, &EnvironmentStatus::ALL);
+  let decl = declaration(&module, "WorkspaceStatus");
+  literals("WorkspaceStatus", decl, &WorkspaceStatus::ALL);
+  let decl = declaration(&module, "JobStatus");
+  literals("JobStatus", decl, &JobStatus::ALL);
+  let decl = declaration(&module, "JobKillOutcome");
+  literals("JobKillOutcome", decl, &JobKillOutcome::ALL);
+  let decl = declaration(&module, "IncompleteReason");
+  literals("IncompleteReason", decl, &IncompleteReason::ALL);
+  let decl = declaration(&module, "FactPartKind");
+  literals("FactPartKind", decl, &FactPartKind::ALL);
+  let decl = declaration(&module, "ImageMediaType");
+  literals("ImageMediaType", decl, &ImageMediaType::ALL);
 }
 
 #[test]
 fn precondition_variants_keep_their_wire_tag_fields_and_names() {
-    let module = protocol_ts();
-    let cfg = ts_config();
-    let derived = tagged_variants::<Precondition>(&cfg, "Precondition", "kind");
-    let cases = [
-        (
-            "PreconditionAbsent",
-            to_json(Precondition::Absent),
-            vec!["kind"],
-        ),
-        (
-            "PreconditionObserved",
-            to_json(Precondition::Observed),
-            vec!["kind"],
-        ),
-        (
-            "PreconditionVersion",
-            to_json(Precondition::Version {
-                version: "v1".to_string(),
-            }),
-            vec!["kind", "version"],
-        ),
-    ];
-    for (alias, json, expected_fields) in cases {
-        let tag = json["kind"]
-            .as_str()
-            .unwrap_or_else(|| panic!("{alias} sample has no `kind`"));
-        let decl = declaration(&module, alias);
-        assert!(
-            decl.contains(&format!("\"kind\": {}", ts_string_literal(tag))),
-            "{alias} does not declare its `{tag}` tag: {decl}"
-        );
-        let fields: Vec<String> = declared_fields(decl)
-            .into_iter()
-            .map(|(field, _)| field)
-            .collect();
-        let expected: Vec<String> = expected_fields
-            .iter()
-            .map(|field| (*field).to_string())
-            .collect();
-        assert_eq!(fields, expected, "{alias} field list");
-        // The body is the one `ts-rs` derived for that variant, not a copy.
-        let variant = derived
-            .iter()
-            .find(|variant| variant.alias == alias)
-            .unwrap_or_else(|| panic!("no derived variant named {alias}"));
-        assert_eq!(variant.discriminator, tag);
-        assert_eq!(
-            decl,
-            format!(
-                "type {alias} = {}",
-                escape_comment_terminators(&variant.body)
-            )
-        );
-    }
-    assert_eq!(
-        declaration(&module, "Precondition"),
-        "type Precondition = PreconditionAbsent | PreconditionVersion | PreconditionObserved"
-    );
-    // The declared shapes are what serde accepts, tag included.
-    for value in [
-        serde_json::json!({ "kind": "absent" }),
-        serde_json::json!({ "kind": "version", "version": "v1" }),
-    ] {
-        assert!(accepts::<Precondition>(&value), "{value} must deserialise");
-    }
+  let module = protocol_ts();
+  let cfg = ts_config();
+  let derived = tagged_variants::<Precondition>(&cfg, "Precondition", "kind");
+  let cases = [
+    (
+      "PreconditionAbsent",
+      to_json(Precondition::Absent),
+      vec!["kind"],
+    ),
+    (
+      "PreconditionObserved",
+      to_json(Precondition::Observed),
+      vec!["kind"],
+    ),
+    (
+      "PreconditionVersion",
+      to_json(Precondition::Version {
+        version: "v1".to_string(),
+      }),
+      vec!["kind", "version"],
+    ),
+  ];
+  for (alias, json, expected_fields) in cases {
+    let tag = json["kind"]
+      .as_str()
+      .unwrap_or_else(|| panic!("{alias} sample has no `kind`"));
+    let decl = declaration(&module, alias);
     assert!(
-        !accepts::<Precondition>(&serde_json::json!({ "kind": "stale" })),
-        "an unknown tag must not deserialise"
+      decl.contains(&format!("\"kind\": {}", ts_string_literal(tag))),
+      "{alias} does not declare its `{tag}` tag: {decl}"
     );
+    let fields: Vec<String> = declared_fields(decl)
+      .into_iter()
+      .map(|(field, _)| field)
+      .collect();
+    let expected: Vec<String> = expected_fields
+      .iter()
+      .map(|field| (*field).to_string())
+      .collect();
+    assert_eq!(fields, expected, "{alias} field list");
+    // The body is the one `ts-rs` derived for that variant, not a copy.
+    let variant = derived
+      .iter()
+      .find(|variant| variant.alias == alias)
+      .unwrap_or_else(|| panic!("no derived variant named {alias}"));
+    assert_eq!(variant.discriminator, tag);
+    assert_eq!(
+      decl,
+      format!(
+        "type {alias} = {}",
+        escape_comment_terminators(&variant.body)
+      )
+    );
+  }
+  assert_eq!(
+    declaration(&module, "Precondition"),
+    "type Precondition = PreconditionAbsent | PreconditionVersion | PreconditionObserved"
+  );
+  // The declared shapes are what serde accepts, tag included.
+  for value in [
+    serde_json::json!({ "kind": "absent" }),
+    serde_json::json!({ "kind": "version", "version": "v1" }),
+  ] {
+    assert!(accepts::<Precondition>(&value), "{value} must deserialise");
+  }
+  assert!(
+    !accepts::<Precondition>(&serde_json::json!({ "kind": "stale" })),
+    "an unknown tag must not deserialise"
+  );
 }

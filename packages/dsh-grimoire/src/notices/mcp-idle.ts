@@ -1,26 +1,7 @@
-/**
- * `mcp_idle_stopped`: the node ended an MCP server it had left unused.
- *
- * Reclamation is the node's own decision — `[mcp] idle_ms` — so nothing here asks
- * for it, retries it, or starts the server again. What this module owns is the
- * other half of the contract: turning one notice into one clearly labelled
- * user-source message, and delivering it to the live agents.
- *
- * Two rules shape the delivery:
- *
- * - **the notice is injected, never followed up.** An agent that is idle did not
- *   ask anything, and waking it to learn about a server it is not using would be
- *   this plugin inventing work;
- * - **one reclaim is one message.** The node emits one notice per reclaimed
- *   server, so the frame itself is the once-only mark: a notice that names a kind
- *   this build does not know reaches nobody, and a known one reaches every agent
- *   exactly once.
- *
- * The payload is `unknown` on the wire because a notice's shape belongs to its
- * kind, so the fields are read here, one by one, and a malformed payload is
- * dropped rather than rendered into a sentence that would misdescribe it.
- */
-import { NOTIFY_MCP_IDLE_STOPPED, type NodeNotice } from 'sigil'
+import { NOTIFY_MCP_IDLE_STOPPED } from 'sigil'
+
+import type { NodeNotice } from 'sigil'
+
 import type { NoticeAgent } from '#dsh-grimoire/notices/agent'
 
 /** Label every injected idle-stop notice starts with. */
@@ -42,6 +23,10 @@ export interface McpIdleStop {
  * A kind this build does not know, a payload that is not an object, and a field
  * of the wrong shape all yield `undefined`: a notice is information, and
  * misrendering one would be worse than staying quiet.
+ *
+ * The payload is `unknown` on the wire because a notice's shape belongs to its
+ * kind, so the fields are read here, one by one, and a malformed payload is
+ * dropped rather than rendered into a sentence that would misdescribe it.
  * @param notice - one decoded `notify` frame.
  * @returns the reclaim it describes, or `undefined`.
  */
@@ -103,6 +88,20 @@ export interface McpIdleDelivery {
 /**
  * Deliver one idle-stop to every live agent.
  *
+ * `mcp_idle_stopped`: the node ended an MCP server it had left unused.
+ *
+ * Reclamation is the node's own decision — `[mcp] idle_ms` — so nothing here asks
+ * for it, retries it, or starts the server again.
+ *
+ * Two rules shape the delivery:
+ *
+ * - **the notice is injected, never followed up.** An agent that is idle did not
+ *   ask anything, and waking it to learn about a server it is not using would be
+ *   this plugin inventing work;
+ * - **one reclaim is one message.** The node emits one notice per reclaimed
+ *   server, so the frame itself is the once-only mark: a notice that names a kind
+ *   this build does not know reaches nobody, and a known one reaches every agent
+ *   exactly once.
  * @param delivery - the audience, the notice, and the injector.
  * @returns the ids of the agents the message reached.
  */

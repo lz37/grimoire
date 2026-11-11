@@ -1,9 +1,10 @@
 import { CoreError } from '#arcanist/domain/errors'
-import type { GlobalStorePort } from '#arcanist/ports/types'
 import { textProduced } from '#arcanist/render/text'
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
 import { readItems } from '#arcanist/selection/items'
 import { readLines } from '#arcanist/selection/lines'
+
+import type { GlobalStorePort } from '#arcanist/ports/types'
 import type { GlobalSource } from '#arcanist/sources/types'
 
 function occurrences(haystack: string, needle: string): number {

@@ -1,42 +1,18 @@
-/**
- * In-memory node registry: the addressable state of every node this plugin has
- * ever admitted, keyed by `node_id` for identity and by registry `name` for
- * addressing.
- *
- * The registry is pure data. It owns no sockets, so online/offline transitions
- * are explicit calls the link makes — which is exactly what makes the
- * transition rules testable without a WebSocket anywhere in sight.
- *
- * Naming policy: a name has at most one record. An ONLINE holder keeps it and a
- * different `node_id` offering the same name is refused (the link closes 4007).
- * The same `node_id` reconnecting takes its own record over: the new connection
- * wins immediately and the old socket is closed 4003, which is the only way a
- * restarted or re-dialled node can come back without a manual registry edit. An
- * OFFLINE record is replaced when a different node asks for its name: the dead
- * record's name claim is stale metadata, and keeping both would make
- * the node alias ambiguous. That swap is reported as a `replacement` fact
- * on the successful admission, because the displaced `node_id` is unrecoverable
- * once the name points at its successor.
- *
- * Every admission carries a generation number. Registry mutations are fenced by
- * it, so a link that was already replaced cannot mark its successor offline or
- * rewrite its `last_seen` when its own socket finally closes — the stale-close
- * case is decided here, by data, not by the order socket events happen to run.
- */
-import { MAX_DESCRIPTION_SUMMARY_BYTES } from '#sigil/protocol.gen'
-import type { Hello, NodeMeta } from '#sigil/protocol.gen'
 import { nodeNameMatcher } from '#sigil/names'
+import { MAX_DESCRIPTION_SUMMARY_BYTES } from '#sigil/protocol.gen'
+
+import type { Hello, NodeMeta } from '#sigil/protocol.gen'
 
 /**
  * The subset of a `hello` frame that becomes registry metadata.
  *
  * `agents_root` rides along because it is the only fact that addresses the
- * node's own agent tier — the agent-state root plus `AGENTS.md` and
- * `skills/` — and it is
- * optional on the wire: a platform without a writable agent state simply has no
- * node tier, and the registry must be able to say so rather than invent a path.
- * It is deliberately not part of {@link snapshot}: node metadata is the frozen
- * protocol shape, and a node's state root is an address, not a listing field.
+ * node's own agent tier — the agent-state root plus `AGENTS.md` and `skills/` —
+ * and it is optional on the wire: a platform without a writable agent state
+ * simply has no node tier, and the registry must be able to say so rather than
+ * invent a path. It is deliberately not part of {@link snapshot}: node metadata
+ * is the frozen protocol shape, and a node's state root is an address, not a
+ * listing field.
  */
 export type NodeIdentity = Pick<
   Hello,
@@ -166,7 +142,33 @@ function displaced(
   }
 }
 
-/** Registry of admitted nodes, by id and by name. */
+/**
+ * Registry of admitted nodes, by id and by name.
+ *
+ * In-memory node registry: the addressable state of every node this plugin has
+ * ever admitted, keyed by `node_id` for identity and by registry `name` for
+ * addressing.
+ *
+ * The registry is pure data. It owns no sockets, so online/offline transitions
+ * are explicit calls the link makes — which is exactly what makes the
+ * transition rules testable without a WebSocket anywhere in sight.
+ *
+ * Naming policy: a name has at most one record. An ONLINE holder keeps it and a
+ * different `node_id` offering the same name is refused (the link closes 4007).
+ * The same `node_id` reconnecting takes its own record over: the new connection
+ * wins immediately and the old socket is closed 4003, which is the only way a
+ * restarted or re-dialled node can come back without a manual registry edit. An
+ * OFFLINE record is replaced when a different node asks for its name: the dead
+ * record's name claim is stale metadata, and keeping both would make
+ * the node alias ambiguous. That swap is reported as a `replacement` fact
+ * on the successful admission, because the displaced `node_id` is unrecoverable
+ * once the name points at its successor.
+ *
+ * Every admission carries a generation number. Registry mutations are fenced by
+ * it, so a link that was already replaced cannot mark its successor offline or
+ * rewrite its `last_seen` when its own socket finally closes — the stale-close
+ * case is decided here, by data, not by the order socket events happen to run.
+ */
 export class NodeRegistry {
   readonly #byId = new Map<string, NodeRecord>()
   readonly #byName = new Map<string, NodeRecord>()

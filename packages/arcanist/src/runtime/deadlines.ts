@@ -1,10 +1,3 @@
-/**
- * Relative budgets for one node request, owned by the core.
- *
- * The node answers within the same budget it always had; moving the table here
- * keeps the transport (sigil) from knowing which RPC method is a listing, a
- * mutation, or a long shell run. A deployment may override the whole table.
- */
 import {
   METHOD_FS_DELETE,
   METHOD_FS_EDIT,
@@ -41,7 +34,13 @@ import {
 /** Default request budget for a small read or a listing. */
 export const DEFAULT_DEADLINE_MS = 10_000
 
-/** Longest any one request may take; methods that legitimately run long override it. */
+/**
+ * Longest any one request may take; methods that legitimately run long override it.
+ *
+ * The node answers within the same budget it always had; moving the table here
+ * keeps the transport (sigil) from knowing which RPC method is a listing, a
+ * mutation, or a long shell run. A deployment may override the whole table.
+ */
 export const DEADLINE_BY_METHOD: Readonly<Record<string, number>> = {
   [METHOD_FS_STAT]: 30_000,
   [METHOD_FS_LIST]: 30_000,

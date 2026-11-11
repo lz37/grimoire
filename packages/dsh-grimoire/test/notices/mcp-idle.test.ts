@@ -1,23 +1,22 @@
-/**
- * `mcp_idle_stopped` notices: what the plugin does with the one frame a node
- * sends when it reclaims an MCP server nobody used.
- *
- * The unit cases pin the two halves separately — reading the payload, and
- * choosing the audience — so a malformed payload never becomes a sentence. The plugin case runs the real `apply` over a real
- * socket: a fake node sends the notice, and the assertions are what the agents
- * actually received.
- */
+import { NOTIFY_MCP_IDLE_STOPPED } from 'sigil'
+import { connectFakeNode, keypair, waitFor } from 'sigil/testing'
 import { afterEach, describe, expect, it } from 'vitest'
-import { connectFakeNode, keypair, type FakeNode, waitFor } from 'sigil/testing'
-import { NOTIFY_MCP_IDLE_STOPPED, type NodeNotice } from 'sigil'
+
 import {
   MCP_IDLE_STOPPED_LABEL,
-  type McpIdleStop,
   asMcpIdleStop,
   deliverMcpIdleStopped,
   mcpIdleStoppedText,
 } from '#dsh-grimoire/notices/mcp-idle'
-import { startPlugin, type PluginHost } from '../support/plugin.js'
+
+import { startPlugin } from '../support/plugin.js'
+
+import type { NodeNotice } from 'sigil'
+import type { FakeNode } from 'sigil/testing'
+
+import type { McpIdleStop } from '#dsh-grimoire/notices/mcp-idle'
+
+import type { PluginHost } from '../support/plugin.js'
 
 const hosts: PluginHost[] = []
 const nodes: FakeNode[] = []
@@ -34,6 +33,15 @@ function notice(kind: string, data: unknown): NodeNotice {
 
 const RECLAIM: McpIdleStop = { workspace: 'proj', server: 'docs', idleMs: 900_000 }
 
+/**
+ * `mcp_idle_stopped` notices: what the plugin does with the one frame a node
+ * sends when it reclaims an MCP server nobody used.
+ *
+ * The unit cases pin the two halves separately — reading the payload, and
+ * choosing the audience — so a malformed payload never becomes a sentence. The
+ * plugin case runs the real `apply` over a real socket: a fake node sends the
+ * notice, and the assertions are what the agents actually received.
+ */
 describe('reading an idle-stop payload', () => {
   it('accepts the payload the node writes', () => {
     expect(

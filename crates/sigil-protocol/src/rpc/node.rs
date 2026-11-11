@@ -9,7 +9,7 @@ use ts_rs::TS;
 /// from a machine it never addressed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct NodeDescribeParams {
-    pub name: String,
+  pub name: String,
 }
 
 /// `node.describe` result: the node's own name and the whole operator-written
@@ -17,9 +17,9 @@ pub struct NodeDescribeParams {
 /// [`crate::MAX_DESCRIPTION_SUMMARY_BYTES`] of it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct NodeDescribeResult {
-    /// The name this node declares. It is the answer's own truth, not an echo of
-    /// the request, so a mismatch is visible to the caller.
-    pub name: String,
-    /// The `hello.description` prose, verbatim; empty when the node has none.
-    pub description: String,
+  /// The name this node declares. It is the answer's own truth, not an echo of
+  /// the request, so a mismatch is visible to the caller.
+  pub name: String,
+  /// The `hello.description` prose, verbatim; empty when the node has none.
+  pub description: String,
 }

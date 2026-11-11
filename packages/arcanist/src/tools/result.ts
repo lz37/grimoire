@@ -1,6 +1,7 @@
-import { requiredScope } from '#arcanist/tools/scope'
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
 import { assertSelector, selectorPropertyForActions } from '#arcanist/selection/schema'
+import { requiredScope } from '#arcanist/tools/scope'
+
 import type { ToolSpec } from '#arcanist/tools/spec'
 
 interface ResultArgs {

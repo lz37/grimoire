@@ -1,28 +1,3 @@
-/**
- * The `res open` context push: what it reads, how it renders, and when it stays
- * quiet.
- *
- * The node is a recording stub over an in-memory tree rather than a socket: these
- * tests are about the decisions — which sources exist, what is bounded, what a
- * failure turns into, and whether an agent has already been told — not about the
- * transport, which the `res` workspace tests already cover end to end.
- *
- * The rule the delivery tests exist to protect is the one compaction taught: a
- * "already sent" record that outlives the message it marks does not cause a
- * duplicate, it causes permanent silence. So the state is keyed by agent, node
- * identity and workspace, remembers the content hash, and is cleared by a narrow
- * compaction reset.
- */
-import { describe, expect, it } from 'vitest'
-import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
-import type { JsonValue } from '@deepseek-ai/dsh-util-values'
-import {
-  NodeRegistry,
-  SigilError,
-  type LinkRequestOptions,
-  type NodeIdentity,
-  type NodeMeta,
-} from 'sigil'
 import {
   createArcanist,
   createTools,
@@ -31,16 +6,27 @@ import {
   skillDescription,
   SKILL_DESCRIPTION_MAX_CHARS,
   SKILLS_PER_ROOT,
-  type GatherInput,
-  type ImagePort,
-  type NodeInfo,
-  type NodeRegistryPort,
-  type PushPort,
-  type RpcPort,
-  type SkillStore,
 } from 'arcanist'
+import { NodeRegistry, SigilError } from 'sigil'
+import { describe, expect, it } from 'vitest'
+
 import { toDshTool } from '#dsh-grimoire/adapter/tool'
-import { ContextPush, type PushDelivery } from '#dsh-grimoire/push/context-push'
+import { ContextPush } from '#dsh-grimoire/push/context-push'
+
+import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
+import type { JsonValue } from '@deepseek-ai/dsh-util-values'
+import type {
+  GatherInput,
+  ImagePort,
+  NodeInfo,
+  NodeRegistryPort,
+  PushPort,
+  RpcPort,
+  SkillStore,
+} from 'arcanist'
+import type { LinkRequestOptions, NodeIdentity, NodeMeta } from 'sigil'
+
+import type { PushDelivery } from '#dsh-grimoire/push/context-push'
 import type { RemoteLink } from '#dsh-grimoire/tools/link'
 
 const NODE = 'alpha'
@@ -245,6 +231,21 @@ async function pushText(
   return text
 }
 
+/**
+ * The `res open` context push: what it reads, how it renders, and when it stays
+ * quiet.
+ *
+ * The node is a recording stub over an in-memory tree rather than a socket: these
+ * tests are about the decisions — which sources exist, what is bounded, what a
+ * failure turns into, and whether an agent has already been told — not about the
+ * transport, which the `res` workspace tests already cover end to end.
+ *
+ * The rule the delivery tests exist to protect is the one compaction taught: a
+ * "already sent" record that outlives the message it marks does not cause a
+ * duplicate, it causes permanent silence. So the state is keyed by agent, node
+ * identity and workspace, remembers the content hash, and is cleared by a narrow
+ * compaction reset.
+ */
 describe('rules', () => {
   it('reads the node tier from the reported agents_root, under a provenance wrapper', async () => {
     const node = new VirtualNode({ [`${AGENTS_ROOT}/AGENTS.md`]: 'Be brief.\nUse tabs.' })

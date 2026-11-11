@@ -1,20 +1,7 @@
-/**
- * Decoding of the frames a node sends to sigil.
- *
- * The wire types are generated from the Rust protocol crate; this module is the
- * runtime gate in front of them, because a generated declaration says what a
- * frame looks like, not that the bytes on the socket are one. Every accepted
- * frame is rebuilt field by field, so a Rust change that adds a required field
- * fails to compile here instead of silently shipping an unchecked frame.
- *
- * Only node-to-sigil frames are accepted. A `challenge`, `welcome`, `request`, or
- * `cancel` arriving from a node is a protocol violation, and the caller closes
- * 4006. `notify` is the one node frame that answers no request: it is a notice
- * about something the node did, never a `response`.
- */
-import { MAX_DESCRIPTION_BYTES } from '#sigil/protocol.gen'
-import type { Frame, Hello, ProtocolError } from '#sigil/protocol.gen'
 import { isNodeName } from '#sigil/names'
+import { MAX_DESCRIPTION_BYTES } from '#sigil/protocol.gen'
+
+import type { Frame, Hello, ProtocolError } from '#sigil/protocol.gen'
 
 /** The subset of the protocol frame union a node may send. */
 export type NodeFrame = Extract<Frame, { type: 'hello' | 'auth' | 'response' | 'event' | 'notify' }>
@@ -203,6 +190,10 @@ function decodeNotify(record: Record<string, unknown>): FrameDecode {
 
 /**
  * Validate one parsed JSON value as a node frame.
+ *
+ * Only node-to-sigil frames are accepted. A `challenge`, `welcome`, `request`, or
+ * `cancel` arriving from a node is a protocol violation, and the caller closes
+ * 4006.
  * @param raw - `JSON.parse` output from the socket, of any shape.
  * @returns the frame, or the reason it is not one.
  */

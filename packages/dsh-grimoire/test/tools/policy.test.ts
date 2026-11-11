@@ -1,18 +1,12 @@
-/**
- * Built-in tool policy and the mask lifetime it produces.
- *
- * The policy table is a composition decision, not a runtime switch: `replace`
- * names are re-provided by the remote surface, `disabled` names carry the work
- * that unlocks them, and `excluded` names have no unlock because their contract
- * cannot exist off the host. All three must be masked in an agent scope, and
- * the lifetime differs exactly where it should: plugin unload releases the
- * replace masks so a reload can re-register, while disabled and excluded masks
- * stay until dsh disposes the agent itself.
- */
 import { afterEach, describe, expect, it } from 'vitest'
-import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+
 import { BUILT_IN_TOOL_POLICY, MASKED_TOOL_NAMES } from '#dsh-grimoire/tools/policy'
-import { startPlugin, type PluginHost } from '../support/plugin.js'
+
+import { startPlugin } from '../support/plugin.js'
+
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+
+import type { PluginHost } from '../support/plugin.js'
 
 const hosts: PluginHost[] = []
 
@@ -33,6 +27,17 @@ const REPLACED = ['read', 'write', 'edit', 'glob', 'grep', 'lsp'] as const
 const REPLACED_WITHOUT_REGISTRATION = ['job_output', 'job_list', 'job_kill'] as const
 const DISABLED = ['workflow', 'skill'] as const
 
+/**
+ * Built-in tool policy and the mask lifetime it produces.
+ *
+ * The policy table is a composition decision, not a runtime switch: `replace`
+ * names are re-provided by the remote surface, `disabled` names carry the work
+ * that unlocks them, and `excluded` names have no unlock because their contract
+ * cannot exist off the host. All three must be masked in an agent scope, and
+ * the lifetime differs exactly where it should: plugin unload releases the
+ * replace masks so a reload can re-register, while disabled and excluded masks
+ * stay until dsh disposes the agent itself.
+ */
 describe('built-in tool policy', () => {
   it('declares excluded tools with a developer reason and no unlock', () => {
     for (const name of EXCLUDED) {

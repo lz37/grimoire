@@ -1,6 +1,6 @@
-// The dsh `--json` event stream: one object per line, a truncated tail allowed.
 import fs from 'node:fs'
 
+/** The dsh `--json` event stream: one object per line, a truncated tail allowed. */
 export interface DshEvent {
   readonly type?: string
   readonly tool?: string

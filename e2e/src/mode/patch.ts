@@ -1,11 +1,11 @@
-// The two cordis overlays the mode suite boots: the headless one that mounts
-// this checkout's plugin, and the no-plugin baseline.
 import fs from 'node:fs'
 import path from 'node:path'
 
 import { PACKAGE_ROOT } from '../harness/context.ts'
-import type { NodeKeys } from './scenario.ts'
+
 import { NODES, PATCH, PROVIDER_PORT, SIGIL_PORT, STANDARD_PATCH } from './config.ts'
+
+import type { NodeKeys } from './scenario.ts'
 
 /** The stub provider every profile shares. */
 const stubProvider = (): string => `- id: llm-pi-ai

@@ -1,17 +1,13 @@
-/**
- * A core failure crossing into dsh: what it keeps.
- *
- * The adapter is the one place a thrown core failure becomes the `HarnessError`
- * dsh routes on, so these cases run the real `toDshTool` boundary and assert what
- * a model and the registry actually see: the wire code, the message, the advice
- * line a registered family adds, and the structured half the message has no room
- * for.
- */
 import { HarnessError } from '@deepseek-ai/dsh-llm'
-import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
-import { CoreError, type ToolContext, type ToolSpec } from 'arcanist'
+import { CoreError } from 'arcanist'
 import { describe, expect, it } from 'vitest'
-import { toDshTool, type ContextFor } from '#dsh-grimoire/adapter/tool'
+
+import { toDshTool } from '#dsh-grimoire/adapter/tool'
+
+import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
+import type { ToolContext, ToolSpec } from 'arcanist'
+
+import type { ContextFor } from '#dsh-grimoire/adapter/tool'
 
 const exec = {
   signal: new AbortController().signal,
@@ -56,6 +52,15 @@ function asFailure(error: unknown): HarnessError {
   return error
 }
 
+/**
+ * A core failure crossing into dsh: what it keeps.
+ *
+ * The adapter is the one place a thrown core failure becomes the `HarnessError`
+ * dsh routes on, so these cases run the real `toDshTool` boundary and assert what
+ * a model and the registry actually see: the wire code, the message, the advice
+ * line a registered family adds, and the structured half the message has no room
+ * for.
+ */
 describe('a core failure crossing into dsh', () => {
   it('keeps the core-error mapping for a condition the core decided itself', async () => {
     const thrown = new CoreError('ws_ambiguous', 'workspace proj exists on several nodes', {

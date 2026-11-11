@@ -1,4 +1,6 @@
-import { SigilError, type ImageMediaType } from 'sigil'
+import { SigilError } from 'sigil'
+
+import type { ImageMediaType } from 'sigil'
 
 /**
  * The deployment's image policy and durable store, as far as this port needs it.

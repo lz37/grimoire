@@ -2,6 +2,7 @@ import { assertPathShape } from '#arcanist/domain/path'
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
 import { assertSelector, selectorProperty } from '#arcanist/selection/schema'
 import { requiredScope } from '#arcanist/tools/scope'
+
 import type { ToolSpec } from '#arcanist/tools/spec'
 
 interface GlobArgs {

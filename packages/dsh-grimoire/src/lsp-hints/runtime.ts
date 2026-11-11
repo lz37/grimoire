@@ -1,27 +1,8 @@
-/**
- * LSP configuration advice, assembled.
- *
- * This module is the part of the plugin that talks to the tool-result seam
- * rather than to nodes: it owns the bundled example table, the choice among those
- * examples, the state that decides whether an advisory was already given, and the
- * three doors that touch a lifetime at all — resolving the connection one node
- * identity is served by, and forgetting state when an Agent, its conversation, or
- * a node identity goes away. The tools themselves know none of this; they report
- * the neutral facts in the core's advice offers and this module decides what, if
- * anything, to say.
- *
- * One instance serves the whole plugin process, because the facts it tracks —
- * which agent was already told which group for which node identity and
- * workspace — are process-wide, exactly like the connections they describe.
- *
- * The inputs are deliberately narrow: one link lookup by identity, two cleanup
- * registrations, and the log. No Context, no Agent and no scheduler is involved,
- * so a deployment with `lsp.configHints: false` mounts one inert provider and
- * makes no request at all.
- */
+import { LspConfigAdvice } from '#dsh-grimoire/lsp-hints/lsp-hints'
+
 import type { Logger } from '@deepseek-ai/cordis'
 import type { AdviceProvider } from 'arcanist'
-import { LspConfigAdvice } from '#dsh-grimoire/lsp-hints/lsp-hints'
+
 import type { RemoteLink } from '#dsh-grimoire/tools/link'
 
 /** Everything the advice reads from its owner. */
@@ -59,7 +40,16 @@ export interface LspAdvice {
 }
 
 /**
- * Build the process-wide advice.
+ * Build the process-wide advice — LSP configuration advice, assembled.
+ *
+ * One instance serves the whole plugin process, because the facts it tracks —
+ * which agent was already told which group for which node identity and
+ * workspace — are process-wide, exactly like the connections they describe.
+ *
+ * The inputs are deliberately narrow: one link lookup by identity, two cleanup
+ * registrations, and the log. No Context, no Agent and no scheduler is involved,
+ * so a deployment with `lsp.configHints: false` mounts one inert provider and
+ * makes no request at all.
  *
  * The provider is safe to call for every successful call that offers a fact: an
  * instance built with `enabled: false` makes no request, and a probe that fails,

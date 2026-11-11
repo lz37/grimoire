@@ -1,25 +1,16 @@
-/**
- * LSP configuration advice over a real socket.
- *
- * The advice is a dsh-side behavior: the `open` of a workspace and every
- * successful `write`/`edit` ask the node — through `workspace.status`, one
- * `search.glob`, and the configuration's `fs.stat`/`fs.read` — which bundled
- * example presets match the root and are not declared. What comes back rides
- * beside the tool's value as one `lsp-config` advisory; nothing is appended to the
- * conversation and the value is exactly what the node answered. Delivery is
- * deduplicated per agent, node identity, workspace and group: an unchanged
- * configuration, a later edit or a `close`/`re-open` does not repeat it. An
- * agent-scoped `compaction/end` clears that agent's delivered records so a later
- * trigger may advise again, and a group suppressed because the workspace already
- * declares it was never given, so removing that declaration leaves one chance.
- */
+import { connectFakeNode, keypair } from 'sigil/testing'
 import { afterEach, describe, expect, it } from 'vitest'
-import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
+
 import { Config } from '#dsh-grimoire/index'
-import type { Request, WeavedToSigil } from 'sigil'
 import { parseWorkspaceConfig } from '#dsh-grimoire/lsp-hints/lsp-hints'
-import { connectFakeNode, keypair, type FakeNode } from 'sigil/testing'
-import { startPlugin, type FakeAgent, type PluginHost } from '../support/plugin.js'
+
+import { startPlugin } from '../support/plugin.js'
+
+import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
+import type { Request, WeavedToSigil } from 'sigil'
+import type { FakeNode } from 'sigil/testing'
+
+import type { FakeAgent, PluginHost } from '../support/plugin.js'
 
 const keys = keypair()
 const hosts: PluginHost[] = []
@@ -235,6 +226,21 @@ afterEach(async () => {
   for (const node of nodes.splice(0)) node.close()
 })
 
+/**
+ * LSP configuration advice over a real socket.
+ *
+ * The advice is a dsh-side behavior: the `open` of a workspace and every
+ * successful `write`/`edit` ask the node — through `workspace.status`, one
+ * `search.glob`, and the configuration's `fs.stat`/`fs.read` — which bundled
+ * example presets match the root and are not declared. What comes back rides
+ * beside the tool's value as one `lsp-config` advisory; nothing is appended to the
+ * conversation and the value is exactly what the node answered. Delivery is
+ * deduplicated per agent, node identity, workspace and group: an unchanged
+ * configuration, a later edit or a `close`/`re-open` does not repeat it. An
+ * agent-scoped `compaction/end` clears that agent's delivered records so a later
+ * trigger may advise again, and a group suppressed because the workspace already
+ * declares it was never given, so removing that declaration leaves one chance.
+ */
 describe('LSP configuration advice', () => {
   it('keeps advice independent of format-on-write', () => {
     expect(Config({ lsp: { formatOnWrite: true } }).lsp.configHints).toBe(true)

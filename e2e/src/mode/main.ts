@@ -1,15 +1,15 @@
-// The mode suite's entry logic: profiles, identities, the scenario loop, and
-// the summary a run leaves behind.
 import fs from 'node:fs'
 import path from 'node:path'
 
 import { REPO_ROOT } from '../harness/context.ts'
 import { runSync } from '../harness/process.ts'
 import { ensureIdentity, sigilUrl, writeNodeConfig, writeProfile } from '../harness/profile.ts'
+
 import { BASH, CONTEXT, NODES, SH, SIGIL_PORT } from './config.ts'
 import { headlessPatchBody, writePatch, writeStandardPatch } from './patch.ts'
 import { runScenario } from './runner.ts'
 import { SCENARIOS } from './scenarios.ts'
+
 import type { Check } from './scenario.ts'
 
 const GENERATOR = 'e2e/src/mode/main.ts'
@@ -55,7 +55,12 @@ async function versionOf(command: string): Promise<string> {
   }
 }
 
-/** Run the selected scenarios and return the process exit code. */
+/**
+ * Run the selected scenarios and return the process exit code.
+ *
+ * The suite's entry logic: profiles, identities, the scenario loop, and the
+ * summary a run leaves behind.
+ */
 export async function run(): Promise<number> {
   const only = process.argv.slice(2).filter((arg) => !arg.startsWith('-'))
   const known = new Set(SCENARIOS.map((scenario) => scenario.id))

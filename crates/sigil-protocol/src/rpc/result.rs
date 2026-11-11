@@ -5,67 +5,67 @@ use ts_rs::TS;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "kebab-case")]
 pub enum IncompleteReason {
-    /// The output crossed the node's stop threshold and the command was cancelled.
-    Ceiling,
-    /// The link or the node lost the command.
-    Disconnect,
-    /// Bytes were not decodable as UTF-8, so the text is not a faithful copy.
-    Decode,
-    /// The node stopped while the result was still open.
-    NodeShutdown,
+  /// The output crossed the node's stop threshold and the command was cancelled.
+  Ceiling,
+  /// The link or the node lost the command.
+  Disconnect,
+  /// Bytes were not decodable as UTF-8, so the text is not a faithful copy.
+  Decode,
+  /// The node stopped while the result was still open.
+  NodeShutdown,
 }
 
 impl IncompleteReason {
-    /// Every reason, in emitted order.
-    pub const ALL: [Self; 4] = [
-        Self::Ceiling,
-        Self::Disconnect,
-        Self::Decode,
-        Self::NodeShutdown,
-    ];
+  /// Every reason, in emitted order.
+  pub const ALL: [Self; 4] = [
+    Self::Ceiling,
+    Self::Disconnect,
+    Self::Decode,
+    Self::NodeShutdown,
+  ];
 
-    /// The wire spelling, which is also the generated TypeScript literal.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Ceiling => "ceiling",
-            Self::Disconnect => "disconnect",
-            Self::Decode => "decode",
-            Self::NodeShutdown => "node-shutdown",
-        }
+  /// The wire spelling, which is also the generated TypeScript literal.
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::Ceiling => "ceiling",
+      Self::Disconnect => "disconnect",
+      Self::Decode => "decode",
+      Self::NodeShutdown => "node-shutdown",
     }
+  }
 }
 
 /// What one part of a result was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum FactPartKind {
-    Text,
-    Structured,
-    Image,
-    Audio,
-    Resource,
+  Text,
+  Structured,
+  Image,
+  Audio,
+  Resource,
 }
 
 impl FactPartKind {
-    /// Every kind, in emitted order.
-    pub const ALL: [Self; 5] = [
-        Self::Text,
-        Self::Structured,
-        Self::Image,
-        Self::Audio,
-        Self::Resource,
-    ];
+  /// Every kind, in emitted order.
+  pub const ALL: [Self; 5] = [
+    Self::Text,
+    Self::Structured,
+    Self::Image,
+    Self::Audio,
+    Self::Resource,
+  ];
 
-    /// The wire spelling, which is also the generated TypeScript literal.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Text => "text",
-            Self::Structured => "structured",
-            Self::Image => "image",
-            Self::Audio => "audio",
-            Self::Resource => "resource",
-        }
+  /// The wire spelling, which is also the generated TypeScript literal.
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::Text => "text",
+      Self::Structured => "structured",
+      Self::Image => "image",
+      Self::Audio => "audio",
+      Self::Resource => "resource",
     }
+  }
 }
 
 /// One part of a result that was not plain text.
@@ -75,14 +75,14 @@ impl FactPartKind {
 /// knows it existed and how big it was.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct FactPart {
-    /// Position in the response, from 0.
-    pub index: u64,
-    pub kind: FactPartKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub mime: Option<String>,
-    pub bytes: u64,
-    pub stored: bool,
+  /// Position in the response, from 0.
+  pub index: u64,
+  pub kind: FactPartKind,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub mime: Option<String>,
+  pub bytes: u64,
+  pub stored: bool,
 }
 
 /// What actually happened to one result.
@@ -93,45 +93,45 @@ pub struct FactPart {
 /// model reading either one knows whether it saw everything.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct Facts {
-    /// Folded bytes the producer wrote, whether or not they are still stored.
-    ///
-    /// A page read from storage reports what the file holds here, because the
-    /// number of bytes a compaction dropped is not a fact the file kept;
-    /// `head_dropped` and `partial_first_line` are what say the text is not the
-    /// whole of it.
-    pub bytes_seen: u64,
-    /// Bytes the result still holds.
-    pub bytes_kept: u64,
-    /// Highest line number the result holds, dropped lines included.
-    pub total_lines: u64,
-    /// Whole lines were dropped from the head to stay within the retention budget.
-    pub head_dropped: bool,
-    /// The first line the result holds is only the tail of a larger line.
-    pub partial_first_line: bool,
-    /// The producer reached its own end.
-    ///
-    /// `head_dropped` and `partial_first_line` say whether lines were given up to
-    /// stay within the retention budget: a result can be complete as a *producer*
-    /// and still be missing its first line.
-    pub source_complete: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub incomplete_reason: Option<IncompleteReason>,
-    /// The process exit code, when it ended with one and a caller asked for it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub exit_code: Option<i32>,
-    /// The signal that ended the process, when one did.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub signal: Option<String>,
-    /// Wall-clock milliseconds the command ran.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub duration_ms: Option<u64>,
-    /// Every non-text part of the result, in response order.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub parts: Vec<FactPart>,
+  /// Folded bytes the producer wrote, whether or not they are still stored.
+  ///
+  /// A page read from storage reports what the file holds here, because the
+  /// number of bytes a compaction dropped is not a fact the file kept;
+  /// `head_dropped` and `partial_first_line` are what say the text is not the
+  /// whole of it.
+  pub bytes_seen: u64,
+  /// Bytes the result still holds.
+  pub bytes_kept: u64,
+  /// Highest line number the result holds, dropped lines included.
+  pub total_lines: u64,
+  /// Whole lines were dropped from the head to stay within the retention budget.
+  pub head_dropped: bool,
+  /// The first line the result holds is only the tail of a larger line.
+  pub partial_first_line: bool,
+  /// The producer reached its own end.
+  ///
+  /// `head_dropped` and `partial_first_line` say whether lines were given up to
+  /// stay within the retention budget: a result can be complete as a *producer*
+  /// and still be missing its first line.
+  pub source_complete: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub incomplete_reason: Option<IncompleteReason>,
+  /// The process exit code, when it ended with one and a caller asked for it.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub exit_code: Option<i32>,
+  /// The signal that ended the process, when one did.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub signal: Option<String>,
+  /// Wall-clock milliseconds the command ran.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub duration_ms: Option<u64>,
+  /// Every non-text part of the result, in response order.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub parts: Vec<FactPart>,
 }
 
 /// `result.read` parameters.
@@ -142,13 +142,13 @@ pub struct Facts {
 /// than the whole budget.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ResultReadParams {
-    pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub selector: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub max_bytes: Option<u64>,
+  pub id: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub selector: Option<Vec<String>>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub max_bytes: Option<u64>,
 }
 
 /// `result.read` result: one page of a stored result.
@@ -159,69 +159,69 @@ pub struct ResultReadParams {
 /// for the rest of that line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ResultReadResult {
-    pub text: String,
-    /// `l` of the first line the result still holds.
-    pub first_line: u64,
-    /// `l` of the last line this page returned, or 0 when it returned none.
-    pub last_line: u64,
-    /// Highest `l` the result ever held, dropped lines included.
-    pub total_lines: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub next_selector: Option<Vec<String>>,
-    pub truncated: bool,
-    /// The result has an `end` record: no producer can append to it any more.
-    pub closed: bool,
-    pub facts: Facts,
+  pub text: String,
+  /// `l` of the first line the result still holds.
+  pub first_line: u64,
+  /// `l` of the last line this page returned, or 0 when it returned none.
+  pub last_line: u64,
+  /// Highest `l` the result ever held, dropped lines included.
+  pub total_lines: u64,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub next_selector: Option<Vec<String>>,
+  pub truncated: bool,
+  /// The result has an `end` record: no producer can append to it any more.
+  pub closed: bool,
+  pub facts: Facts,
 }
 
 /// One stored result, as a listing reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ResultInfo {
-    pub id: String,
-    pub bytes: u64,
-    pub lines: u64,
-    /// Unix epoch seconds, from the result's `meta` record.
-    pub created_s: i64,
-    /// Unix epoch seconds of the last read, from the file's mtime.
-    pub last_read_s: i64,
-    /// The result is closed: no producer can append to it any more.
-    pub closed: bool,
+  pub id: String,
+  pub bytes: u64,
+  pub lines: u64,
+  /// Unix epoch seconds, from the result's `meta` record.
+  pub created_s: i64,
+  /// Unix epoch seconds of the last read, from the file's mtime.
+  pub last_read_s: i64,
+  /// The result is closed: no producer can append to it any more.
+  pub closed: bool,
 }
 
 /// `result.list` parameters: the result items to return.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ResultListParams {
-    /// Result item ranges; absent names the default window.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub selector: Option<Vec<String>>,
+  /// Result item ranges; absent names the default window.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub selector: Option<Vec<String>>,
 }
 
 /// `result.list` result, oldest first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ResultListResult {
-    pub results: Vec<ResultInfo>,
-    /// Number of results this agent holds, not the number returned.
-    #[serde(default)]
-    pub total: u32,
-    /// The selector left results unread.
-    #[serde(default)]
-    pub truncated: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub next_selector: Option<Vec<String>>,
+  pub results: Vec<ResultInfo>,
+  /// Number of results this agent holds, not the number returned.
+  #[serde(default)]
+  pub total: u32,
+  /// The selector left results unread.
+  #[serde(default)]
+  pub truncated: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub next_selector: Option<Vec<String>>,
 }
 
 /// `result.release` parameters: the result to delete.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ResultReleaseParams {
-    pub id: String,
+  pub id: String,
 }
 
 /// `result.release` result. Releasing an already released result is not an error.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ResultReleaseResult {
-    /// Whether this call removed the file.
-    pub released: bool,
+  /// Whether this call removed the file.
+  pub released: bool,
 }

@@ -3,6 +3,14 @@
 // next_selector from one call into the next.
 import fs from 'node:fs'
 
+interface Message {
+  readonly id?: unknown
+  readonly method?: unknown
+  readonly params?: {
+    readonly protocolVersion?: unknown
+  }
+}
+
 const tools = Array.from({ length: 34 }, (_, index) => ({
   name: `tool-${String(index + 1).padStart(2, '0')}`,
   description: `Synthetic tool ${index + 1}`,
@@ -15,11 +23,11 @@ const resourceText = Array.from(
   (_, index) => `full memo ${String(index + 1).padStart(3, '0')}`,
 ).join('\n')
 
-function send(message) {
+function send(message: Record<string, unknown>): void {
   process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`)
 }
 
-function handle(message) {
+function handle(message: Message): void {
   if (message.id === undefined) return
   switch (message.method) {
     case 'initialize':
@@ -74,7 +82,7 @@ process.stdin.on('data', (chunk) => {
     buffer = buffer.slice(newline + 1)
     if (line.length === 0) continue
     try {
-      handle(JSON.parse(line))
+      handle(JSON.parse(line) as Message)
     } catch (error) {
       fs.writeSync(2, `${String(error)}\n`)
     }

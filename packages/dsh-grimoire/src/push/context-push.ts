@@ -1,38 +1,12 @@
-/**
- * Delivery state of the context push.
- *
- * The push appends rules and a skill index to one `workspace open` result. Repeating
- * that on every later `open` of the same workspace would spend the conversation's
- * attention on text it already has, so delivery is remembered — but only as long
- * as the message it remembers delivering.
- *
- * The rule the lifetime follows is the one the LSP configuration hints already
- * learned: **a "already sent" record must never outlive the message it marks.**
- * A record that survives a compaction claims the model was told something it no
- * longer has, which is worse than a duplicate — it is silence from then on. So the
- * key is `agent × node identity × workspace` and the value is the content hash of
- * the rendered block:
- *
- * - first `open` of a workspace delivers it;
- * - a later `open` whose content hashes the same delivers nothing;
- * - content that changed (an edited `AGENTS.md`, an added skill) delivers again;
- * - `compaction/end` for that agent forgets what it delivered, so the next `open`
- *   delivers again into the context that no longer has it.
- *
- * The compaction reset is deliberately narrow, like the hints': it clears delivery
- * history only. There is nothing else here to lose, and nothing in flight is
- * cancelled — an `open` that lands just after a compaction may deliver once more,
- * which the hints accept for the same reason: a duplicate costs a little, silence
- * costs the reminder forever.
- *
- * Node identity, not node name, is the third key segment: a renamed or reinstalled
- * node must not inherit the previous machine's delivery history. `forgetNode` is
- * how an identity replacement drops it.
- */
 import { createHash } from 'node:crypto'
-import { gatherPush, renderPush, type GatherInput } from 'arcanist'
 
-/** What one agent was last told about one workspace on one node identity. */
+import { gatherPush, renderPush } from 'arcanist'
+
+import type { GatherInput } from 'arcanist'
+
+/**
+ * What one agent was last told about one workspace on one node identity.
+ */
 interface Delivered {
   readonly agentId: string
   readonly nodeId: string
@@ -77,7 +51,37 @@ function deliveryKey(agentId: string, nodeId: string, workspace: string): string
   return JSON.stringify([agentId, nodeId, workspace])
 }
 
-/** Per-process delivery state for `workspace open` context pushes. */
+/**
+ * Per-process delivery state for `workspace open` context pushes.
+ *
+ * The push appends rules and a skill index to one `workspace open` result. Repeating
+ * that on every later `open` of the same workspace would spend the conversation's
+ * attention on text it already has, so delivery is remembered — but only as long
+ * as the message it remembers delivering.
+ *
+ * The rule the lifetime follows is the one the LSP configuration hints already
+ * learned: **a "already sent" record must never outlive the message it marks.**
+ * A record that survives a compaction claims the model was told something it no
+ * longer has, which is worse than a duplicate — it is silence from then on. So the
+ * key is `agent × node identity × workspace` and the value is the content hash of
+ * the rendered block:
+ *
+ * - first `open` of a workspace delivers it;
+ * - a later `open` whose content hashes the same delivers nothing;
+ * - content that changed (an edited `AGENTS.md`, an added skill) delivers again;
+ * - `compaction/end` for that agent forgets what it delivered, so the next `open`
+ *   delivers again into the context that no longer has it.
+ *
+ * The compaction reset is deliberately narrow, like the hints': it clears delivery
+ * history only. There is nothing else here to lose, and nothing in flight is
+ * cancelled — an `open` that lands just after a compaction may deliver once more,
+ * which the hints accept for the same reason: a duplicate costs a little, silence
+ * costs the reminder forever.
+ *
+ * Node identity, not node name, is the third key segment: a renamed or reinstalled
+ * node must not inherit the previous machine's delivery history. `forgetNode` is
+ * how an identity replacement drops it.
+ */
 export class ContextPush implements PushDelivery {
   readonly #delivered = new Map<string, Delivered>()
 

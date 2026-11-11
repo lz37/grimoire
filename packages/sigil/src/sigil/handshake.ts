@@ -1,20 +1,8 @@
-/**
- * Handshake admission policy, separated from socket plumbing so it is a pure
- * decision: given one decoded `hello` and the trust list, may this peer proceed
- * to the challenge, and if not, with which close code?
- *
- * Version is checked before trust. An incompatible peer cannot be spoken to
- * correctly even when its key is trusted, so the version mismatch is the
- * actionable answer; the key check follows.
- *
- * The admitted identity's `name` is the configured alias of the matching trust
- * entry, never the name the peer reported. `hello.name` is a self-report for
- * logs and meta only: it cannot rename the peer or take over another alias, and
- * a self-report that disagrees with configuration is not an auth failure.
- */
-import type { Hello } from '#sigil/protocol.gen'
 import { CLOSE_UNAUTHORIZED, CLOSE_VERSION_MISMATCH, PROTOCOL_VERSION } from '#sigil/protocol.gen'
-import { findTrustedKey, parsePublicKey, type TrustedKey } from '#sigil/sigil/auth'
+import { findTrustedKey, parsePublicKey } from '#sigil/sigil/auth'
+
+import type { Hello } from '#sigil/protocol.gen'
+import type { TrustedKey } from '#sigil/sigil/auth'
 import type { NodeIdentity } from '#sigil/sigil/registry'
 
 /** Verdict on one `hello` frame. */
@@ -24,6 +12,19 @@ export type HelloVerdict =
 
 /**
  * Decide whether a `hello` may proceed to the challenge.
+ *
+ * Handshake admission policy, kept a pure decision: given one decoded `hello`
+ * and the trust list, may this peer proceed to the challenge, and if not, with
+ * which close code?
+ *
+ * Version is checked before trust. An incompatible peer cannot be spoken to
+ * correctly even when its key is trusted, so the version mismatch is the
+ * actionable answer; the key check follows.
+ *
+ * The admitted identity's `name` is the configured alias of the matching trust
+ * entry, never the name the peer reported. `hello.name` is a self-report for
+ * logs and meta only: it cannot rename the peer or take over another alias, and
+ * a self-report that disagrees with configuration is not an auth failure.
  * @param hello - decoded `hello` frame.
  * @param trusted - parsed trust list.
  * @returns the identity to admit after auth, or the close code and log detail.

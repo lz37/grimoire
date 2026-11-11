@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+
 import { globTool } from '#arcanist/tools/glob'
 import { globalTool } from '#arcanist/tools/global'
 import { grepTool } from '#arcanist/tools/grep'
@@ -9,6 +10,7 @@ import { nodeTool } from '#arcanist/tools/node'
 import { readTool } from '#arcanist/tools/read'
 import { resultTool } from '#arcanist/tools/result'
 import { workspaceTool } from '#arcanist/tools/workspace'
+
 import { makeContext } from '../support/context.js'
 
 const source = () => vi.fn(async () => ({ value: {}, text: 'ok' }))

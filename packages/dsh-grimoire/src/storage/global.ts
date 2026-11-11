@@ -1,46 +1,9 @@
-/**
- * The dsh-side global layer: flat keys in the `grimoire_files` domain.
- *
- * The global layer is a flat virtual directory, not a filesystem. Its keys are
- * relative paths (`AGENTS.md`, `skills/<name>/SKILL.md`), its values are
- * `{ body, updatedAt }` with a body of at most 64 KiB (a write-side constraint;
- * a reader never refuses state that is already stored), and exactly those two
- * path shapes are addressable — the whitelist is defined here, once, so no
- * adapter, tool or future write path can disagree about what a legal global
- * path is.
- *
- * Durable state lives in dsh's storage-domain seam, resolved structurally from
- * the plugin context: this package never imports
- * `@deepseek-ai/dsh-storage-domain`, never opens a file, and never keeps an
- * in-memory shadow of the domain. The runtime shape the lookup expects is the
- * one the installed `dsh-storage-domain` advertises — `ctx.get('storageDomain')`
- * → a facility whose `get(name)` returns an *already open* domain → that
- * domain's `table(name)` → a KV handle whose `get(key)` and `entries()` read
- * synchronously, with each record a `{ body, updatedAt }` value whose
- * `updatedAt` is epoch milliseconds. When the deployment has no mounted
- * `storageDomain`, or the domain is not open, reads fail closed with
- * `path_invalid` + `data.reason: storage_unavailable` rather than inventing an
- * empty directory or quietly reading a local file.
- *
- * {@link ensureStorageDomains} is the owner side: it opens `grimoire_files`
- * from the spec declared here — a plain `DomainSpec` carrying the zod record
- * schema, which is exactly what `defineDomain` validates and `domainTable`
- * wraps — and returns the handle plus a closer for the domain it opened.
- * Opening is idempotent: a domain someone else already opened is reused and
- * never closed by this call. A deployment without the facility is not an error
- * here (the caller decides), but a backend failure while opening is.
- *
- * Writes are unconditional: the store owns the atomic publication, and no
- * caller binds a change to a version it showed somebody first. The `put` runs on
- * one promise chain, because a KV handle offers no compare-and-set of its own.
- *
- * Reads are synchronous in the domain layer (authoritative in-memory state over
- * the medium); the {@link GlobalStore} interface stays asynchronous so a store
- * that must await a backend remains implementable without changing callers.
- */
-import { z, type ZodType } from 'zod'
-import { fail } from '#dsh-grimoire/errors'
 import { SigilError } from 'sigil'
+import { z } from 'zod'
+
+import { fail } from '#dsh-grimoire/errors'
+
+import type { ZodType } from 'zod'
 
 /**
  * The human label stored error payloads use for the global layer.
@@ -185,7 +148,13 @@ export interface GlobalFile {
   readonly version: string
 }
 
-/** The read and write face of the global layer. */
+/**
+ * The read and write face of the global layer.
+ *
+ * Reads are synchronous in the domain layer (authoritative in-memory state over
+ * the medium); this interface stays asynchronous so a store that must await a
+ * backend remains implementable without changing callers.
+ */
 export interface GlobalStore {
   /**
    * Every stored entry whose path starts with `prefix`, sorted by path.
@@ -417,7 +386,13 @@ function fileUnder(path: string, raw: unknown): GlobalFile | undefined {
   return { body: record.body, version: String(record.updatedAt) }
 }
 
-/** The global layer over an already-open `grimoire_files` table. */
+/**
+ * The global layer over an already-open `grimoire_files` table.
+ *
+ * Writes are unconditional: the store owns the atomic publication, and no
+ * caller binds a change to a version it showed somebody first. The `put` runs on
+ * one promise chain, because a KV handle offers no compare-and-set of its own.
+ */
 export class DomainGlobalStore implements GlobalStore {
   readonly #table: GlobalTableLike
   /** Tail of the read-check-write chain; a KV handle has no compare-and-set. */

@@ -1,16 +1,7 @@
-/**
- * Socket-level behaviour of one node link.
- *
- * These tests use a real HTTP server, a real `ws` server, and a real client that
- * signs the real auth payload, because the properties under test — takeover
- * ordering, the stale close of a replaced socket, and the heartbeat watchdog —
- * are decided by transport events and timers, not by pure functions.
- */
 import { sign } from 'node:crypto'
+
 import { afterEach, describe, expect, it } from 'vitest'
-import { parseTrustedKeys, type TrustedKey } from '#sigil/sigil/auth'
-import { MAX_IN_FLIGHT_REQUESTS } from '#sigil/sigil/link'
-import type { NodeNotice } from '#sigil/sigil/frame'
+
 import {
   CLOSE_NAME_CONFLICT,
   CLOSE_REPLACED,
@@ -21,20 +12,21 @@ import {
   METHOD_SHELL_RUN,
   NOTIFY_MCP_IDLE_STOPPED,
   PROTOCOL_VERSION,
-  type Request as NodeRequest,
 } from '#sigil/protocol.gen'
+import { parseTrustedKeys } from '#sigil/sigil/auth'
+import { MAX_IN_FLIGHT_REQUESTS } from '#sigil/sigil/link'
+import { connectFakeNode, keypair, sleep, startSigil, waitFor } from '#sigil/testing'
+
+import type { Request as NodeRequest } from '#sigil/protocol.gen'
+import type { TrustedKey } from '#sigil/sigil/auth'
+import type { NodeNotice } from '#sigil/sigil/frame'
 import type { HeartbeatBudget } from '#sigil/sigil/link'
-import {
-  connectFakeNode,
-  keypair,
-  sleep,
-  startSigil,
-  waitFor,
-  type FakeNode,
-  type FakeNodeOptions,
-  type KeyMaterial,
-  type SigilHarness,
-  type SigilHarnessOptions,
+import type {
+  FakeNode,
+  FakeNodeOptions,
+  KeyMaterial,
+  SigilHarness,
+  SigilHarnessOptions,
 } from '#sigil/testing'
 
 const harnesses: SigilHarness[] = []
@@ -72,6 +64,14 @@ afterEach(async () => {
   for (const node of nodes.splice(0)) node.close()
 })
 
+/**
+ * Socket-level behaviour of one node link.
+ *
+ * These tests use a real HTTP server, a real `ws` server, and a real client that
+ * signs the real auth payload, because the properties under test — takeover
+ * ordering, the stale close of a replaced socket, and the heartbeat watchdog —
+ * are decided by transport events and timers, not by pure functions.
+ */
 describe('node link over a real socket', () => {
   it('advertises the configured heartbeat and publishes the node online', async () => {
     const keys = keypair()

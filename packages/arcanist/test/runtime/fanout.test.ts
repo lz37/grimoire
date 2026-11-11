@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import type { BindingPort, RpcPort, WorkspaceSummary } from '#arcanist/ports/types'
+
 import { lspPort, mcpPort } from '#arcanist/runtime/fanout'
+
+import type { BindingPort, RpcPort, WorkspaceSummary } from '#arcanist/ports/types'
 
 const WORKSPACES: WorkspaceSummary[] = [
   { node: 'alpha', name: 'one', path: '/one', status: 'open' },

@@ -2,9 +2,8 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use super::fs::EntryKind;
-
 #[expect(unused_imports, reason = "named by the doc links below")]
-use super::MAX_SEARCH_RESULTS;
+use super::shared::MAX_SEARCH_RESULTS;
 
 /// `search.glob` parameters.
 ///
@@ -17,47 +16,47 @@ use super::MAX_SEARCH_RESULTS;
 /// those is a way to mean something other than "below this root".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct SearchGlobParams {
-    pub path: String,
-    pub pattern: String,
-    /// Workspace `path` is relative to; absent keeps `path` absolute.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub workspace: Option<String>,
-    /// Maximum matches to return; must be in `1..=`[`MAX_SEARCH_RESULTS`].
-    pub max_results: u64,
-    /// Match ranges; absent names the default window.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub selector: Option<Vec<String>>,
+  pub path: String,
+  pub pattern: String,
+  /// Workspace `path` is relative to; absent keeps `path` absolute.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub workspace: Option<String>,
+  /// Maximum matches to return; must be in `1..=`[`MAX_SEARCH_RESULTS`].
+  pub max_results: u64,
+  /// Match ranges; absent names the default window.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub selector: Option<Vec<String>>,
 }
 
 /// One entry `search.glob` matched. `path` is the target-native absolute path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct SearchPathMatch {
-    pub path: String,
-    pub kind: EntryKind,
+  pub path: String,
+  pub kind: EntryKind,
 }
 
 /// `search.glob` result. `path` is the canonical root the walk started at.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct SearchGlobResult {
-    pub path: String,
-    /// Matches ordered by `path`.
-    pub matches: Vec<SearchPathMatch>,
-    /// Number of matches in this bounded source, not the number returned.
-    #[serde(default)]
-    pub total: u32,
-    /// The walk hit `max_results`, or the selector left matches unread.
-    #[serde(default)]
-    pub truncated: bool,
-    /// The selector for matches this page did not return.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub next_selector: Option<Vec<String>>,
-    /// Workspace the node associated with `path`, when any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub workspace: Option<String>,
+  pub path: String,
+  /// Matches ordered by `path`.
+  pub matches: Vec<SearchPathMatch>,
+  /// Number of matches in this bounded source, not the number returned.
+  #[serde(default)]
+  pub total: u32,
+  /// The walk hit `max_results`, or the selector left matches unread.
+  #[serde(default)]
+  pub truncated: bool,
+  /// The selector for matches this page did not return.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub next_selector: Option<Vec<String>>,
+  /// Workspace the node associated with `path`, when any.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub workspace: Option<String>,
 }
 
 /// `search.grep` parameters.
@@ -74,26 +73,26 @@ pub struct SearchGlobResult {
 /// the root. It is a filter, never an escape: it cannot reach outside the root.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct SearchGrepParams {
-    pub path: String,
-    pub pattern: String,
-    /// Root-relative glob selecting the files to read; absent reads every file.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub include: Option<String>,
-    /// Workspace `path` is relative to; absent keeps `path` absolute.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub workspace: Option<String>,
-    /// Maximum line matches to return; must be in `1..=`[`MAX_SEARCH_RESULTS`].
-    pub max_results: u64,
-    /// Match using Unicode simple case folding; absent means case-sensitive.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub ignore_case: Option<bool>,
-    /// Match ranges; absent names the default window.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub selector: Option<Vec<String>>,
+  pub path: String,
+  pub pattern: String,
+  /// Root-relative glob selecting the files to read; absent reads every file.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub include: Option<String>,
+  /// Workspace `path` is relative to; absent keeps `path` absolute.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub workspace: Option<String>,
+  /// Maximum line matches to return; must be in `1..=`[`MAX_SEARCH_RESULTS`].
+  pub max_results: u64,
+  /// Match using Unicode simple case folding; absent means case-sensitive.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub ignore_case: Option<bool>,
+  /// Match ranges; absent names the default window.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub selector: Option<Vec<String>>,
 }
 
 /// One matching line of one file. `path` is the target-native absolute path,
@@ -101,29 +100,29 @@ pub struct SearchGrepParams {
 /// CRLF file's `\r` is not part of it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct SearchLineMatch {
-    pub path: String,
-    pub line: u64,
-    pub text: String,
+  pub path: String,
+  pub line: u64,
+  pub text: String,
 }
 
 /// `search.grep` result. `path` is the canonical root the walk started at.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct SearchGrepResult {
-    pub path: String,
-    /// Matches ordered by `path`, then by `line`.
-    pub matches: Vec<SearchLineMatch>,
-    /// Number of matches in this bounded source, not the number returned.
-    #[serde(default)]
-    pub total: u32,
-    /// The search hit `max_results`, or the selector left matches unread.
-    #[serde(default)]
-    pub truncated: bool,
-    /// The selector for matches this page did not return.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub next_selector: Option<Vec<String>>,
-    /// Workspace the node associated with `path`, when any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub workspace: Option<String>,
+  pub path: String,
+  /// Matches ordered by `path`, then by `line`.
+  pub matches: Vec<SearchLineMatch>,
+  /// Number of matches in this bounded source, not the number returned.
+  #[serde(default)]
+  pub total: u32,
+  /// The search hit `max_results`, or the selector left matches unread.
+  #[serde(default)]
+  pub truncated: bool,
+  /// The selector for matches this page did not return.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub next_selector: Option<Vec<String>>,
+  /// Workspace the node associated with `path`, when any.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub workspace: Option<String>,
 }

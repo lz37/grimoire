@@ -1,6 +1,7 @@
 import { MemoryAnchorStore } from '#arcanist/domain/anchor'
-import type { ToolContext } from '#arcanist/tools/spec'
+
 import type { Produced } from '#arcanist/tools/produced'
+import type { ToolContext } from '#arcanist/tools/spec'
 
 const ok: Produced = { value: {}, text: 'ok' }
 

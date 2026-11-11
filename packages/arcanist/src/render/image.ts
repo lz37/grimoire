@@ -1,4 +1,15 @@
+import type { Json } from '#arcanist/domain/errors'
+import type { ImageAttachment } from '#arcanist/domain/image'
+import type { StoredImage } from '#arcanist/ports/types'
+import type { Produced } from '#arcanist/tools/produced'
+
 /**
+ * The model-facing envelope of one image read.
+ *
+ * @param path - the node-resolved path the image was read from.
+ * @param image - what the store saved.
+ * @returns the envelope text; the image itself rides the adjacent attachment.
+ *
  * How a stored image becomes a model-facing result.
  *
  * An image is two parts, in this order: a one-element envelope naming the file
@@ -12,18 +23,6 @@
  * be told the factor that maps back onto the file. The factor is derived from
  * the dimensions the store reported, so a store that reports neither dimension
  * simply produces no advice.
- */
-import type { Json } from '#arcanist/domain/errors'
-import type { ImageAttachment } from '#arcanist/domain/image'
-import type { StoredImage } from '#arcanist/ports/types'
-import type { Produced } from '#arcanist/tools/produced'
-
-/**
- * The model-facing envelope of one image read.
- *
- * @param path - the node-resolved path the image was read from.
- * @param image - what the store saved.
- * @returns the envelope text; the image itself rides the adjacent attachment.
  */
 export function imageText(path: string, image: ImageAttachment): string {
   const size =

@@ -1,10 +1,13 @@
+import { DEFAULT_RESULT_BYTES, METHOD_SHELL_RUN, METHOD_SHELL_START } from 'sigil'
+
 import { CoreError } from '#arcanist/domain/errors'
-import type { RpcPort } from '#arcanist/ports/types'
 import { textProduced } from '#arcanist/render/text'
+
+import type { Facts, ShellRunResult, ShellStartResult } from 'sigil'
+
+import type { RpcPort } from '#arcanist/ports/types'
 import type { ShellInput, ShellSource } from '#arcanist/sources/types'
 import type { Produced } from '#arcanist/tools/produced'
-import { DEFAULT_RESULT_BYTES, METHOD_SHELL_RUN, METHOD_SHELL_START } from 'sigil'
-import type { Facts, ShellRunResult, ShellStartResult } from 'sigil'
 
 /**
  * Budget a foreground command gets when the caller names none (`docs/shell.md`).

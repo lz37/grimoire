@@ -1,46 +1,55 @@
 use std::collections::BTreeMap;
 
 use serde::Serialize;
-
 use serde::de::DeserializeOwned;
-
 use serde_json::Value;
 
 use super::*;
-
 use crate::error::{ErrorCode, ProtocolError};
-
 use crate::frame::{
-    Auth, Cancel, Challenge, Event, Heartbeat, Hello, Notify, Request, Response, ShellInfo,
-    SigilToWeaved, WeavedToSigil, Welcome,
+  Auth, Cancel, Challenge, Event, Heartbeat, Hello, Notify, Request, Response, ShellInfo,
+  SigilToWeaved, WeavedToSigil, Welcome,
 };
 use crate::keys::ED25519_KEY_BYTES;
-
 use crate::node::{NodeMeta, NodeStatus};
-
 use crate::nonce::{AuthSignature, NONCE_BYTES, Nonce, SIGNATURE_BYTES};
-
-use crate::rpc::{
-    DeleteFailure, DeletedEntry, DeletedKind, EntryKind, FactPart, FactPartKind, Facts,
-    FormatStatus, FsDeleteParams, FsDeleteResult, FsEditParams, FsEditResult, FsImageParams,
-    FsImageResult, FsReadParams, FsReadResult, FsStatParams, FsStatResult, FsWriteParams,
-    FsWriteResult, ImageMediaType, IncompleteReason, JobGetParams, JobInfo, JobKillOutcome,
-    JobKillParams, JobKillResult, JobListResult, JobStatus, LspDiagnosticsParams,
-    LspDiagnosticsResult, LspFormat, LspServerDiagnostics, LspSync, McpCallParams,
-    McpLifecycleResult, McpListParams, McpListResult, McpServerState, McpServerTools,
-    McpServersParams, McpToolParams, McpToolSummary, Precondition, ReadResolution, ResultInfo,
-    ResultListResult, ResultReadParams, ResultReadResult, ResultReleaseParams, ResultReleaseResult,
-    SearchGlobParams, SearchGlobResult, SearchGrepParams, SearchGrepResult, SearchLineMatch,
-    SearchPathMatch, ShellKind, ShellRunParams, ShellRunResult, ShellStartParams, ShellStartResult,
-    ShellTail, WorkspaceInfo, WorkspaceListResult, WorkspaceNameParams, WorkspaceOpenParams,
-    WorkspaceService, WorkspaceStatus, WriteOperation,
+use crate::rpc::fs::{
+  DeleteFailure, DeletedEntry, DeletedKind, EntryKind, FsDeleteParams, FsDeleteResult,
+  FsEditParams, FsEditResult, FsImageParams, FsImageResult, FsReadParams, FsReadResult,
+  FsStatParams, FsStatResult, FsWriteParams, FsWriteResult, ImageMediaType, Precondition,
+  ReadResolution, WriteOperation,
+};
+use crate::rpc::job::{
+  JobGetParams, JobInfo, JobKillOutcome, JobKillParams, JobKillResult, JobListResult, JobStatus,
+};
+use crate::rpc::lsp::{
+  FormatStatus, LspDiagnosticsParams, LspDiagnosticsResult, LspFormat, LspServerDiagnostics,
+  LspSync,
+};
+use crate::rpc::mcp::{
+  McpCallParams, McpLifecycleResult, McpListParams, McpListResult, McpServerState, McpServerTools,
+  McpServersParams, McpToolParams, McpToolSummary,
+};
+use crate::rpc::result::{
+  FactPart, FactPartKind, Facts, IncompleteReason, ResultInfo, ResultListResult, ResultReadParams,
+  ResultReadResult, ResultReleaseParams, ResultReleaseResult,
+};
+use crate::rpc::search::{
+  SearchGlobParams, SearchGlobResult, SearchGrepParams, SearchGrepResult, SearchLineMatch,
+  SearchPathMatch,
+};
+use crate::rpc::shell::{
+  ShellKind, ShellRunParams, ShellRunResult, ShellStartParams, ShellStartResult, ShellTail,
+};
+use crate::rpc::workspace::{
+  WorkspaceInfo, WorkspaceListResult, WorkspaceNameParams, WorkspaceOpenParams, WorkspaceService,
+  WorkspaceStatus,
 };
 use crate::test_fixtures::public_key;
-
 use crate::version::{
-    CLOSE_BAD_FRAME, CLOSE_NAME_CONFLICT, CLOSE_OVERLOADED, CLOSE_REPLACED, CLOSE_SHUTDOWN,
-    CLOSE_UNAUTHORIZED, CLOSE_VERSION_MISMATCH, HEARTBEAT_PING_INTERVAL_MS,
-    HEARTBEAT_PONG_TIMEOUT_MS, PROTOCOL_VERSION, close_reason,
+  CLOSE_BAD_FRAME, CLOSE_NAME_CONFLICT, CLOSE_OVERLOADED, CLOSE_REPLACED, CLOSE_SHUTDOWN,
+  CLOSE_UNAUTHORIZED, CLOSE_VERSION_MISMATCH, HEARTBEAT_PING_INTERVAL_MS,
+  HEARTBEAT_PONG_TIMEOUT_MS, PROTOCOL_VERSION, close_reason,
 };
 
 const NODE_ID: &str = "8f14e45f-6a1b-4d3c-9e2f-0a1b2c3d4e5f";
@@ -57,304 +66,304 @@ use table::samples;
 const REQUEST_ID: &str = "01JBQ6Z3K8V7Q2N4M5X6P7R8S9";
 
 fn to_json<T: Serialize>(value: T) -> Value {
-    serde_json::to_value(value).expect("sample serialises")
+  serde_json::to_value(value).expect("sample serialises")
 }
 
 fn accepts<T: DeserializeOwned>(value: &Value) -> bool {
-    serde_json::from_value::<T>(value.clone()).is_ok()
+  serde_json::from_value::<T>(value.clone()).is_ok()
 }
 
 fn hello() -> Hello {
-    let mut shells = BTreeMap::new();
-    shells.insert(
-        "pwsh".to_string(),
-        ShellInfo {
-            available: true,
-            path: Some("pwsh.exe".to_string()),
-        },
-    );
-    shells.insert(
-        "bash".to_string(),
-        ShellInfo {
-            available: false,
-            path: None,
-        },
-    );
-    Hello {
-        protocol_version: PROTOCOL_VERSION.to_string(),
-        node_id: NODE_ID.to_string(),
-        name: "win-box".to_string(),
-        description: "Windows build box for the dsh link".to_string(),
-        machine: "desk-1".to_string(),
-        agents_root: Some("C:\\Users\\dev\\.agents".to_string()),
-        pubkey: public_key(),
-        os: "windows".to_string(),
-        arch: "x86_64".to_string(),
-        shells,
-        capabilities: Vec::new(),
-    }
+  let mut shells = BTreeMap::new();
+  shells.insert(
+    "pwsh".to_string(),
+    ShellInfo {
+      available: true,
+      path: Some("pwsh.exe".to_string()),
+    },
+  );
+  shells.insert(
+    "bash".to_string(),
+    ShellInfo {
+      available: false,
+      path: None,
+    },
+  );
+  Hello {
+    protocol_version: PROTOCOL_VERSION.to_string(),
+    node_id: NODE_ID.to_string(),
+    name: "win-box".to_string(),
+    description: "Windows build box for the dsh link".to_string(),
+    machine: "desk-1".to_string(),
+    agents_root: Some("C:\\Users\\dev\\.agents".to_string()),
+    pubkey: public_key(),
+    os: "windows".to_string(),
+    arch: "x86_64".to_string(),
+    shells,
+    capabilities: Vec::new(),
+  }
 }
 
 fn workspace_info() -> WorkspaceInfo {
-    WorkspaceInfo {
-        name: "proj".to_string(),
-        path: "/home/dev/proj".to_string(),
-        status: WorkspaceStatus::Degraded,
-        lsp: vec![WorkspaceService {
-            server: "rust-analyzer".to_string(),
-            status: WorkspaceStatus::Running,
-        }],
-        mcp: vec![WorkspaceService {
-            server: "codegraph".to_string(),
-            status: WorkspaceStatus::Stopped,
-        }],
-        environment: Some(WorkspaceEnvironment {
-            direnv: true,
-            status: EnvironmentStatus::Resolved,
-        }),
-    }
+  WorkspaceInfo {
+    name: "proj".to_string(),
+    path: "/home/dev/proj".to_string(),
+    status: WorkspaceStatus::Degraded,
+    lsp: vec![WorkspaceService {
+      server: "rust-analyzer".to_string(),
+      status: WorkspaceStatus::Running,
+    }],
+    mcp: vec![WorkspaceService {
+      server: "codegraph".to_string(),
+      status: WorkspaceStatus::Stopped,
+    }],
+    environment: Some(WorkspaceEnvironment {
+      direnv: true,
+      status: EnvironmentStatus::Resolved,
+    }),
+  }
 }
 
 fn job(status: JobStatus) -> JobInfo {
-    JobInfo {
-        id: "3-1k".to_string(),
-        kind: ShellKind::Bash,
-        label: "pnpm dev".to_string(),
-        status,
-        detail: None,
-        started_at: 1_761_800_000_000,
-        finished_at: None,
-        bytes: 4096,
-        lines: 42,
-        exit_code: Some(0),
-    }
+  JobInfo {
+    id: "3-1k".to_string(),
+    kind: ShellKind::Bash,
+    label: "pnpm dev".to_string(),
+    status,
+    detail: None,
+    started_at: 1_761_800_000_000,
+    finished_at: None,
+    bytes: 4096,
+    lines: 42,
+    exit_code: Some(0),
+  }
 }
 
 /// One serialised Rust value per generated object, with the deserialiser for
 /// that same Rust type so the declaration can be checked against serde in
 /// both directions.
 struct Sample {
-    name: &'static str,
-    json: Value,
-    accepts: fn(&Value) -> bool,
+  name: &'static str,
+  json: Value,
+  accepts: fn(&Value) -> bool,
 }
 
 fn sample<T: Serialize + DeserializeOwned + 'static>(name: &'static str, value: T) -> Sample {
-    Sample {
-        name,
-        json: to_json(value),
-        accepts: accepts::<T>,
-    }
+  Sample {
+    name,
+    json: to_json(value),
+    accepts: accepts::<T>,
+  }
 }
 
 /// Declarations the sample table does not cover: string aliases, literal
 /// unions, the tagged-variant aliases, and the unions built from the objects
 /// above. Each is asserted by its own test.
 const DEDICATED_TEST_DECLARATIONS: &[&str] = &[
-    "PublicKey",
-    "PrivateKey",
-    "Nonce",
-    "AuthSignature",
-    "ErrorCode",
-    "NodeStatus",
-    "EntryKind",
-    "ListEntryKind",
-    "ReadResolution",
-    "WriteOperation",
-    "DeletedKind",
-    "FormatStatus",
-    "ShellKind",
-    "EnvironmentStatus",
-    "WorkspaceStatus",
-    "JobStatus",
-    "JobKillOutcome",
-    "IncompleteReason",
-    "FactPartKind",
-    "ImageMediaType",
-    "PreconditionAbsent",
-    "PreconditionVersion",
-    "PreconditionObserved",
-    "Precondition",
-    "Response",
-    "SigilToWeaved",
-    "WeavedToSigil",
-    "Frame",
+  "PublicKey",
+  "PrivateKey",
+  "Nonce",
+  "AuthSignature",
+  "ErrorCode",
+  "NodeStatus",
+  "EntryKind",
+  "ListEntryKind",
+  "ReadResolution",
+  "WriteOperation",
+  "DeletedKind",
+  "FormatStatus",
+  "ShellKind",
+  "EnvironmentStatus",
+  "WorkspaceStatus",
+  "JobStatus",
+  "JobKillOutcome",
+  "IncompleteReason",
+  "FactPartKind",
+  "ImageMediaType",
+  "PreconditionAbsent",
+  "PreconditionVersion",
+  "PreconditionObserved",
+  "Precondition",
+  "Response",
+  "SigilToWeaved",
+  "WeavedToSigil",
+  "Frame",
 ];
 
 /// The declaration of `name` in `module`, without `export` or its trailing `;`.
 fn declaration<'a>(module: &'a str, name: &str) -> &'a str {
-    let needle = format!("export type {name} = ");
-    let start = module
-        .find(&needle)
-        .unwrap_or_else(|| panic!("no declaration for {name}"));
-    let rest = &module[start + "export ".len()..];
-    // Declarations are separated by a blank line, and neither a ts-rs doc
-    // comment nor a field list can contain one.
-    let end = rest.find("\n\n").unwrap_or(rest.len());
-    let body = rest[..end].trim();
-    body.strip_suffix(';').unwrap_or(body).trim()
+  let needle = format!("export type {name} = ");
+  let start = module
+    .find(&needle)
+    .unwrap_or_else(|| panic!("no declaration for {name}"));
+  let rest = &module[start + "export ".len()..];
+  // Declarations are separated by a blank line, and neither a ts-rs doc
+  // comment nor a field list can contain one.
+  let end = rest.find("\n\n").unwrap_or(rest.len());
+  let body = rest[..end].trim();
+  body.strip_suffix(';').unwrap_or(body).trim()
 }
 
 /// The declared type of one field, e.g. `string | null`.
 fn field_type(decl: &str, field: &str) -> String {
-    let text: Vec<char> = strip_comments(decl).chars().collect();
-    let needle: Vec<char> = field.chars().collect();
-    let mut start = 0;
-    while start + needle.len() <= text.len() {
-        if text[start..start + needle.len()] == needle[..] {
-            let mut before = start;
-            while before > 0 && text[before - 1].is_whitespace() {
-                before -= 1;
-            }
-            let at_field_start = before == 0 || matches!(text[before - 1], '{' | ',');
-            let mut after = start + needle.len();
-            while after < text.len() && text[after].is_whitespace() {
-                after += 1;
-            }
-            if after < text.len() && text[after] == '?' {
-                after += 1;
-                while after < text.len() && text[after].is_whitespace() {
-                    after += 1;
-                }
-            }
-            if at_field_start && after < text.len() && text[after] == ':' {
-                after += 1;
-                while after < text.len() && text[after].is_whitespace() {
-                    after += 1;
-                }
-                let mut depth = 0usize;
-                let mut end = after;
-                while end < text.len() {
-                    match text[end] {
-                        '<' | '(' | '[' | '{' => depth += 1,
-                        '>' | ')' | ']' => depth = depth.saturating_sub(1),
-                        '}' if depth == 0 => break,
-                        '}' => depth -= 1,
-                        ',' if depth == 0 => break,
-                        _ => {}
-                    }
-                    end += 1;
-                }
-                return text[after..end]
-                    .iter()
-                    .collect::<String>()
-                    .trim()
-                    .to_string();
-            }
+  let text: Vec<char> = strip_comments(decl).chars().collect();
+  let needle: Vec<char> = field.chars().collect();
+  let mut start = 0;
+  while start + needle.len() <= text.len() {
+    if text[start..start + needle.len()] == needle[..] {
+      let mut before = start;
+      while before > 0 && text[before - 1].is_whitespace() {
+        before -= 1;
+      }
+      let at_field_start = before == 0 || matches!(text[before - 1], '{' | ',');
+      let mut after = start + needle.len();
+      while after < text.len() && text[after].is_whitespace() {
+        after += 1;
+      }
+      if after < text.len() && text[after] == '?' {
+        after += 1;
+        while after < text.len() && text[after].is_whitespace() {
+          after += 1;
         }
-        start += 1;
+      }
+      if at_field_start && after < text.len() && text[after] == ':' {
+        after += 1;
+        while after < text.len() && text[after].is_whitespace() {
+          after += 1;
+        }
+        let mut depth = 0usize;
+        let mut end = after;
+        while end < text.len() {
+          match text[end] {
+            '<' | '(' | '[' | '{' => depth += 1,
+            '>' | ')' | ']' => depth = depth.saturating_sub(1),
+            '}' if depth == 0 => break,
+            '}' => depth -= 1,
+            ',' if depth == 0 => break,
+            _ => {}
+          }
+          end += 1;
+        }
+        return text[after..end]
+          .iter()
+          .collect::<String>()
+          .trim()
+          .to_string();
+      }
     }
-    panic!("no field {field} in {decl}")
+    start += 1;
+  }
+  panic!("no field {field} in {decl}")
 }
 
 /// Every `export type Name = ...` name in the module, in emitted order.
 fn declared_names(module: &str) -> Vec<String> {
-    let needle = "export type ";
-    let mut names = Vec::new();
-    let mut rest = module;
-    while let Some(start) = rest.find(needle) {
-        rest = &rest[start + needle.len()..];
-        let end = rest
-            .find(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
-            .unwrap_or(rest.len());
-        names.push(rest[..end].to_string());
-    }
-    names
+  let needle = "export type ";
+  let mut names = Vec::new();
+  let mut rest = module;
+  while let Some(start) = rest.find(needle) {
+    rest = &rest[start + needle.len()..];
+    let end = rest
+      .find(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+      .unwrap_or(rest.len());
+    names.push(rest[..end].to_string());
+  }
+  names
 }
 
 fn strip_comments(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find("/**") {
-        out.push_str(&rest[..start]);
-        match rest[start..].find("*/") {
-            Some(end) => rest = &rest[start + end + 2..],
-            None => return out,
-        }
+  let mut out = String::with_capacity(text.len());
+  let mut rest = text;
+  while let Some(start) = rest.find("/**") {
+    out.push_str(&rest[..start]);
+    match rest[start..].find("*/") {
+      Some(end) => rest = &rest[start + end + 2..],
+      None => return out,
     }
-    out.push_str(rest);
-    out
+  }
+  out.push_str(rest);
+  out
 }
 
 /// The fields `ts-rs` declared inside a top-level object literal, and
 /// whether each was marked optional.
 fn declared_fields(decl: &str) -> Vec<(String, bool)> {
-    let text: Vec<char> = strip_comments(decl).chars().collect();
-    let mut fields = Vec::new();
-    let mut depth = 0usize;
-    let mut at_field_start = false;
-    let mut index = 0usize;
-    while index < text.len() {
-        let ch = text[index];
-        match ch {
-            '{' => {
-                depth += 1;
-                at_field_start = depth == 1;
-                index += 1;
-            }
-            '}' => {
-                depth = depth.saturating_sub(1);
-                at_field_start = false;
-                index += 1;
-            }
-            ',' if depth == 1 => {
-                at_field_start = true;
-                index += 1;
-            }
-            '|' if depth == 0 => {
-                at_field_start = false;
-                index += 1;
-            }
-            ch if ch.is_whitespace() => index += 1,
-            _ if at_field_start && (ch.is_alphanumeric() || ch == '_' || ch == '"') => {
-                let (name, mut next) = read_field_name(&text, index);
-                while next < text.len() && text[next].is_whitespace() {
-                    next += 1;
-                }
-                if next < text.len() && text[next] == ':' {
-                    let optional = name.ends_with('?');
-                    fields.push((name.trim_end_matches('?').to_string(), optional));
-                    index = next + 1;
-                } else {
-                    index += 1;
-                }
-                at_field_start = false;
-            }
-            _ => {
-                at_field_start = false;
-                index += 1;
-            }
+  let text: Vec<char> = strip_comments(decl).chars().collect();
+  let mut fields = Vec::new();
+  let mut depth = 0usize;
+  let mut at_field_start = false;
+  let mut index = 0usize;
+  while index < text.len() {
+    let ch = text[index];
+    match ch {
+      '{' => {
+        depth += 1;
+        at_field_start = depth == 1;
+        index += 1;
+      }
+      '}' => {
+        depth = depth.saturating_sub(1);
+        at_field_start = false;
+        index += 1;
+      }
+      ',' if depth == 1 => {
+        at_field_start = true;
+        index += 1;
+      }
+      '|' if depth == 0 => {
+        at_field_start = false;
+        index += 1;
+      }
+      ch if ch.is_whitespace() => index += 1,
+      _ if at_field_start && (ch.is_alphanumeric() || ch == '_' || ch == '"') => {
+        let (name, mut next) = read_field_name(&text, index);
+        while next < text.len() && text[next].is_whitespace() {
+          next += 1;
         }
+        if next < text.len() && text[next] == ':' {
+          let optional = name.ends_with('?');
+          fields.push((name.trim_end_matches('?').to_string(), optional));
+          index = next + 1;
+        } else {
+          index += 1;
+        }
+        at_field_start = false;
+      }
+      _ => {
+        at_field_start = false;
+        index += 1;
+      }
     }
-    fields
+  }
+  fields
 }
 
 /// Read a field name (bare or quoted) starting at `start`, returning it with
 /// a trailing `?` when the field is optional.
 fn read_field_name(text: &[char], start: usize) -> (String, usize) {
-    let mut index = start;
-    let mut name = String::new();
-    if text[index] == '"' {
-        index += 1;
-        while index < text.len() && text[index] != '"' {
-            name.push(text[index]);
-            index += 1;
-        }
-        index += 1;
-    } else {
-        while index < text.len()
-            && (text[index].is_alphanumeric() || text[index] == '_' || text[index] == '$')
-        {
-            name.push(text[index]);
-            index += 1;
-        }
+  let mut index = start;
+  let mut name = String::new();
+  if text[index] == '"' {
+    index += 1;
+    while index < text.len() && text[index] != '"' {
+      name.push(text[index]);
+      index += 1;
     }
-    while index < text.len() && text[index].is_whitespace() {
-        index += 1;
+    index += 1;
+  } else {
+    while index < text.len()
+      && (text[index].is_alphanumeric() || text[index] == '_' || text[index] == '$')
+    {
+      name.push(text[index]);
+      index += 1;
     }
-    if index < text.len() && text[index] == '?' {
-        name.push('?');
-        index += 1;
-    }
-    (name, index)
+  }
+  while index < text.len() && text[index].is_whitespace() {
+    index += 1;
+  }
+  if index < text.len() && text[index] == '?' {
+    name.push('?');
+    index += 1;
+  }
+  (name, index)
 }

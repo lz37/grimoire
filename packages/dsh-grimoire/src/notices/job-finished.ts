@@ -1,28 +1,7 @@
-/**
- * `job_finished`: the node closed one background job's result.
- *
- * A background job is started by one Agent and outlives the call that started
- * it, so the only way to learn that it ended is this notice. What this module
- * owns is the whole host half of that contract: reading the payload, choosing the
- * one Agent it is for, and turning it into one clearly labelled message.
- *
- * Three rules shape it:
- *
- * - **the notice is addressed, not broadcast.** The payload names the Agent that
- *   started the job, because the job's result is filed under that Agent on the
- *   node; a notice that names nobody, or somebody this plugin no longer serves,
- *   is dropped rather than sent to a neighbour that could not read the result;
- * - **the notice is injected, never followed up.** The Agent may be idle, and
- *   waking it would be this plugin inventing work; the message waits for the next
- *   step, exactly like the notice it stands for;
- * - **one job is one message.** The node emits one notice per job and never
- *   merges two, so the frame itself is the once-only mark.
- *
- * The node alias is never read from the payload: the host resolves it from the
- * authenticated link that delivered the frame, which is the only authority for
- * which machine ran the command.
- */
-import { NOTIFY_JOB_FINISHED, type JobStatus, type NodeNotice } from 'sigil'
+import { NOTIFY_JOB_FINISHED } from 'sigil'
+
+import type { JobStatus, NodeNotice } from 'sigil'
+
 import type { NoticeAgent } from '#dsh-grimoire/notices/agent'
 
 /** Label every injected job-finished message starts with. */
@@ -156,6 +135,23 @@ export interface JobFinishedDelivery {
 
 /**
  * Deliver one finished job to the one Agent that started it.
+ *
+ * `job_finished`: the node closed one background job's result.
+ *
+ * A background job is started by one Agent and outlives the call that started
+ * it, so the only way to learn that it ended is this notice.
+ *
+ * Two rules shape the delivery:
+ *
+ * - **the notice is injected, never followed up.** The Agent may be idle, and
+ *   waking it would be this plugin inventing work; the message waits for the next
+ *   step, exactly like the notice it stands for;
+ * - **one job is one message.** The node emits one notice per job and never
+ *   merges two, so the frame itself is the once-only mark.
+ *
+ * The node alias is never read from the payload: the host resolves it from the
+ * authenticated link that delivered the frame, which is the only authority for
+ * which machine ran the command.
  *
  * Exactly one message: the payload's Agent is the address, never a list. A
  * notice that names no Agent, names one this plugin does not serve, or loses the

@@ -1,13 +1,8 @@
-/**
- * Path shape rules for fs calls.
- *
- * With a workspace, `path` is relative to the bound root; without one it must
- * be absolute. The core validates the shape only; the node canonicalizes and
- * decides what the target filesystem means.
- */
-import { CoreError } from '#arcanist/domain/errors'
-import type { Scope } from '#arcanist/domain/scope'
 import { DETAIL_EMPTY, DETAIL_NOT_ABSOLUTE, DETAIL_NUL } from 'sigil'
+
+import { CoreError } from '#arcanist/domain/errors'
+
+import type { Scope } from '#arcanist/domain/scope'
 
 /** Whether a path is absolute on a POSIX or Windows target. */
 export function isAbsolutePath(path: string): boolean {
@@ -19,7 +14,13 @@ export function isAbsolutePath(path: string): boolean {
   )
 }
 
-/** Refuse a path that does not fit the call's workspace scope. */
+/**
+ * Refuse a path that does not fit the call's workspace scope.
+ *
+ * With a workspace, `path` is relative to the bound root; without one it must
+ * be absolute. The core validates the shape only; the node canonicalizes and
+ * decides what the target filesystem means.
+ */
 export function assertPathShape(scope: Scope, path: string): void {
   if (path.length === 0) {
     throw new CoreError('path_invalid', 'path is empty', { reason: DETAIL_EMPTY })

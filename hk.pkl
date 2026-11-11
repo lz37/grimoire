@@ -23,9 +23,11 @@ steps {
     fix = "statix fix ."
   }
 
-  ["oxfmt"] = (Builtins.oxfmt) {
+  ["oxfmt"] = new Step {
     glob = jsGlobs
     exclude = List("**/lib/**", "**/node_modules/**")
+    check = "pnpm exec oxfmt -c oxfmt.config.ts --check {{files}}"
+    fix = "pnpm exec oxfmt -c oxfmt.config.ts --write {{files}}"
   }
 
   ["oxlint"] = new Step {

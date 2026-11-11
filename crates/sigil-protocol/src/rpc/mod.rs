@@ -98,29 +98,17 @@
 //! through. A mutation carries no consent field: every write is an ordinary
 //! write, and the only guard is the caller's own precondition.
 
-mod fs;
-mod job;
-mod lsp;
-mod mcp;
-mod methods;
-mod node;
-mod result;
-mod search;
-mod shared;
-mod shell;
-mod workspace;
-
-pub use fs::*;
-pub use job::*;
-pub use lsp::*;
-pub use mcp::*;
-pub use methods::*;
-pub use node::*;
-pub use result::*;
-pub use search::*;
-pub use shared::*;
-pub use shell::*;
-pub use workspace::*;
+pub mod fs;
+pub mod job;
+pub mod lsp;
+pub mod mcp;
+pub mod methods;
+pub mod node;
+pub mod result;
+pub mod search;
+pub mod shared;
+pub mod shell;
+pub mod workspace;
 
 #[cfg(test)]
 mod tests;

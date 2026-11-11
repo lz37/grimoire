@@ -1,39 +1,9 @@
-/**
- * The Rust crate's shared JSON fixtures, decoded through the TypeScript gate.
- *
- * `crates/sigil-protocol/fixtures` is the single copy of the wire contract, and
- * `crates/sigil-protocol/tests/fixtures.rs` decodes it. This suite decodes the
- * same files with the runtime decoder the socket actually uses, so the two
- * implementations cannot disagree about what a frame is:
- *
- * - a `valid/` frame a node may send must decode here, field for field;
- * - a `valid/` frame sigil sends must be refused by the direction gate, because
- *   a `challenge`, `welcome`, `request`, or `cancel` arriving from a node is a
- *   violation;
- * - an `invalid/` frame must be rejected, with the exact rejection pinned.
- *
- * Two `invalid/` fixtures are malformed in the *encoding* of a string field
- * rather than in the frame shape. Rust rejects those inside `Deserialize`;
- * TypeScript keeps the shape gate and the encoding rules in separate modules, so
- * those cases pin the second half of the chain (`decodeSignature`,
- * `parsePublicKey`/`evaluateHello`) instead of pretending the gate notices.
- *
- * The table is compared against the fixture directory, so a fixture added on the
- * Rust side without a case here fails instead of going unread.
- */
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+
 import { describe, expect, it } from 'vitest'
-import {
-  authPayload,
-  decodeSignature,
-  encodeBase64,
-  parsePublicKey,
-  parseTrustedKeys,
-} from '#sigil/sigil/auth'
-import { decodeNodeMessage, type NodeFrame } from '#sigil/sigil/frame'
-import { evaluateHello } from '#sigil/sigil/handshake'
+
 import {
   CLOSE_UNAUTHORIZED,
   HEARTBEAT_PING_INTERVAL_MS,
@@ -43,6 +13,17 @@ import {
   PROTOCOL_VERSION,
   REASON_METHOD_UNKNOWN,
 } from '#sigil/protocol.gen'
+import {
+  authPayload,
+  decodeSignature,
+  encodeBase64,
+  parsePublicKey,
+  parseTrustedKeys,
+} from '#sigil/sigil/auth'
+import { decodeNodeMessage } from '#sigil/sigil/frame'
+import { evaluateHello } from '#sigil/sigil/handshake'
+
+import type { NodeFrame } from '#sigil/sigil/frame'
 
 const FIXTURE_ROOT = fileURLToPath(
   new URL('../../../../crates/sigil-protocol/fixtures/', import.meta.url),
@@ -406,6 +387,29 @@ function refused(text: string, detail: string): void {
   expect(decodeNodeMessage(text)).toEqual({ ok: false, detail })
 }
 
+/**
+ * The Rust crate's shared JSON fixtures, decoded through the TypeScript gate.
+ *
+ * `crates/sigil-protocol/fixtures` is the single copy of the wire contract, and
+ * `crates/sigil-protocol/tests/fixtures.rs` decodes it. This suite decodes the
+ * same files with the runtime decoder the socket actually uses, so the two
+ * implementations cannot disagree about what a frame is:
+ *
+ * - a `valid/` frame a node may send must decode here, field for field;
+ * - a `valid/` frame sigil sends must be refused by the direction gate, because
+ *   a `challenge`, `welcome`, `request`, or `cancel` arriving from a node is a
+ *   violation;
+ * - an `invalid/` frame must be rejected, with the exact rejection pinned.
+ *
+ * Two `invalid/` fixtures are malformed in the *encoding* of a string field
+ * rather than in the frame shape. Rust rejects those inside `Deserialize`;
+ * TypeScript keeps the shape gate and the encoding rules in separate modules, so
+ * those cases pin the second half of the chain (`decodeSignature`,
+ * `parsePublicKey`/`evaluateHello`) instead of pretending the gate notices.
+ *
+ * The table is compared against the fixture directory, so a fixture added on the
+ * Rust side without a case here fails instead of going unread.
+ */
 describe('shared fixture table', () => {
   it('covers every fixture on disk', () => {
     expect([...VALID_CASES.map((testCase) => testCase.file), PAYLOAD_FIXTURE].toSorted()).toEqual(

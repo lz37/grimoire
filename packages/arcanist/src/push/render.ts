@@ -1,28 +1,3 @@
-/**
- * Rendering of one `workspace open` context push.
- *
- * The text is appended to the model-facing `open` result, so it is written for a
- * reader that has just registered a workspace and knows nothing about it. Three
- * rules shape every line.
- *
- * **Provenance is not optional.** What is pushed here is read from a node — a
- * semi-trusted source — and lands in the conversation as *instructions*. A
- * `pull` is something the model chose to do; this is content that arrives because
- * somebody opened a repository, so each rule body carries the sentence that says
- * what it is, where it came from, and that requests inside it to change
- * permissions or run unrelated commands are untrusted. That sentence is the
- * cheapest mitigation on the only automatic path into the context.
- *
- * **Rules push bodies, skills push descriptions.** An `AGENTS.md` is environmental
- * instruction the model will not go and look up, so the body is here (bounded).
- * A skill is "use it when it applies", so the index carries its name, one-line
- * description and location, and the body is read on demand.
- *
- * **Every entry names its fields.** The tools address a file by `node`,
- * `workspace` and `path`, so an entry states exactly those three and nothing
- * else: whatever a line shows can be copied into the next `read` call, and no
- * line is an address the model would have to take apart first.
- */
 import type { Gathered, NestedPush, PushSource, RulePush, SkillPush } from '#arcanist/push/gather'
 
 /** What a rule body is called in the sentence above it. */
@@ -64,6 +39,14 @@ function sourceKey(source: PushSource): string {
 
 /**
  * One rule body, quoted under the sentence that says what it is.
+ *
+ * What is pushed here is read from a node — a semi-trusted source — and lands in
+ * the conversation as *instructions*. A `pull` is something the model chose to
+ * do; this is content that arrives because somebody opened a repository, so each
+ * rule body carries the sentence that says what it is, where it came from, and
+ * that requests inside it to change permissions or run unrelated commands are
+ * untrusted. That sentence is the cheapest mitigation on the only automatic path
+ * into the context.
  *
  * The body is quoted rather than inlined so that a document whose first line
  * reads like a system message stays visibly a quoted document, and so a reader

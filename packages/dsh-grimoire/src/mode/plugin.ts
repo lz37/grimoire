@@ -1,19 +1,16 @@
-/**
- * The grimoire preset's tool and prompt plane.
- *
- * This plugin is mounted as a child of the grimoire preset. It installs the
- * remote surface only into Agents whose durable session header belongs to that
- * preset, and it never owns the hub, the registry, the runtime, or storage. The
- * standard preset has no mode row and therefore keeps every local tool.
- */
-import type { Context } from '@deepseek-ai/cordis'
-import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createTools } from 'arcanist'
+
 import { toDshTool } from '#dsh-grimoire/adapter/tool'
-import { RemoteToolInstaller, type AgentToolTarget } from '#dsh-grimoire/tools/install'
-import { getGrimoireHost, onGrimoireHost, type GrimoireHost } from '#dsh-grimoire/contract'
+import { getGrimoireHost, onGrimoireHost } from '#dsh-grimoire/contract'
 import { MASKED_TOOL_NAMES } from '#dsh-grimoire/mode/policy'
 import { registerWorkflowSection } from '#dsh-grimoire/mode/prompt'
+import { RemoteToolInstaller } from '#dsh-grimoire/tools/install'
+
+import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+
+import type { GrimoireHost } from '#dsh-grimoire/contract'
+import type { AgentToolTarget } from '#dsh-grimoire/tools/install'
 
 export const name = 'dsh-grimoire-mode'
 
@@ -25,6 +22,14 @@ export interface ModeConfig {
   readonly preset?: string
 }
 
+/**
+ * The grimoire preset's tool and prompt plane.
+ *
+ * This plugin is mounted as a child of the grimoire preset. It installs the
+ * remote surface only into Agents whose durable session header belongs to that
+ * preset, and it never owns the hub, the registry, the runtime, or storage. The
+ * standard preset has no mode row and therefore keeps every local tool.
+ */
 export function apply(ctx: Context, config: ModeConfig = {}): void {
   const current = getGrimoireHost()
   if (current !== undefined) {

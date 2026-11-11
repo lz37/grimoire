@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+
 import { WorkspaceCatalog } from '#arcanist/runtime/bindings'
 
 /** One workspace descriptor as a caller would pass it. */

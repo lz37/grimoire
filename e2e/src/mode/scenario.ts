@@ -1,5 +1,3 @@
-// What a scenario is: one scripted model turn, the stack it runs on, and the
-// assertions over what came back.
 import type { DshEvent, ToolRow } from '../harness/events.ts'
 
 /** One assertion: the outcome, and the line printed when it fails. */
@@ -30,6 +28,10 @@ export interface ScenarioInput {
   readonly text: string
 }
 
+/**
+ * What a scenario is: one scripted model turn, the stack it runs on, and the
+ * assertions over what came back.
+ */
 export interface Scenario {
   readonly id: string
   readonly task: string

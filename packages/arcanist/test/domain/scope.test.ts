@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest'
+
 import { CoreError } from '#arcanist/domain/errors'
-import { resolveScope, type Bindings } from '#arcanist/domain/scope'
+import { resolveScope } from '#arcanist/domain/scope'
+
+import type { Bindings } from '#arcanist/domain/scope'
 
 const bindings: Bindings = {
   nodesFor: (workspace) => {

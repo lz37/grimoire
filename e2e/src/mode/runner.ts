@@ -1,19 +1,21 @@
-// One scenario end to end: seed, boot the stub, boot dsh, connect the nodes,
-// open the gate, let the scripted turn finish, then tear everything down.
-import type { ChildProcess } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 
 import { PACKAGE_ROOT } from '../harness/context.ts'
-import type { DshEvent } from '../harness/events.ts'
 import { finalText, readNdjson, toolOutcomes } from '../harness/events.ts'
 import { isListening, waitPort } from '../harness/ports.ts'
 import { start } from '../harness/process.ts'
-import type { Node } from '../harness/profile.ts'
 import { configOf, homeOf, stateOf } from '../harness/profile.ts'
 import { sleep, waitLog } from '../harness/wait.ts'
+
 import { CONTEXT, NODES, PATCH, PROVIDER_PORT, SIGIL_PORT, STANDARD_PATCH } from './config.ts'
 import { seedRoots, seedStandard } from './fixtures.ts'
+
+import type { ChildProcess } from 'node:child_process'
+
+import type { DshEvent } from '../harness/events.ts'
+import type { Node } from '../harness/profile.ts'
+
 import type { Scenario, ScenarioInput } from './scenario.ts'
 
 const PROVIDER = path.join(PACKAGE_ROOT, 'src', 'servers', 'provider.ts')
@@ -32,7 +34,12 @@ async function startNode(node: Node, logFile: string, started: ChildProcess[]): 
   await waitLog(logFile, 'authenticated', node.alias)
 }
 
-/** Run one scenario end to end; returns what its check needs. */
+/**
+ * Run one scenario end to end; returns what its check needs.
+ *
+ * Seed, boot the stub, boot dsh, connect the nodes, open the gate, let the
+ * scripted turn finish, then tear everything down.
+ */
 export async function runScenario(scenario: Scenario): Promise<ScenarioInput> {
   const logDir = path.join(CONTEXT.logRoot, scenario.id)
   fs.rmSync(logDir, { recursive: true, force: true })

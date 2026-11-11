@@ -1,5 +1,8 @@
+import { MAX_IMAGE_BYTES, SigilError } from 'sigil'
+
+import type { ImageMediaType } from 'sigil'
+
 import type { ImageAttachmentStore } from '#arcanist/sources/image/store'
-import { MAX_IMAGE_BYTES, SigilError, type ImageMediaType } from 'sigil'
 
 /** `data.reason` for a media type this deployment's image policy will not store. */
 export const IMAGE_REASON_TYPE_NOT_ACCEPTED = 'image_type_not_accepted'

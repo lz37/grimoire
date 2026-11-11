@@ -1,10 +1,9 @@
-// The fixture tree both open workspaces share, and the two child-process
-// configurations a workspace reads out of its own root.
 import fs from 'node:fs'
 import path from 'node:path'
 
 import { PACKAGE_ROOT } from '../harness/context.ts'
 import { rootOf } from '../harness/profile.ts'
+
 import { CONTEXT, NODES, STANDARD_ROOT } from './config.ts'
 
 /** A real 2x2 PNG: the image scenario's subject, so the branch decides on bytes. */
@@ -34,6 +33,9 @@ export function seedStandard(): void {
  * `src/sample.rs` is the document the LSP scenario asks about: its first line
  * holds an emoji, so a character column and a UTF-16 column disagree. `src/lib.rs`
  * is where the server answers, with the same trick on the other side.
+ *
+ * The tree also carries the two child-process configurations (`.mcp.json`,
+ * `.lsp.json`) a workspace reads out of its own root.
  */
 export function seedRoots(traceDir: string): void {
   const a = rootOf(NODES.a)

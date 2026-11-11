@@ -1,7 +1,8 @@
 import { CoreError } from '#arcanist/domain/errors'
-import { requiredScope } from '#arcanist/tools/scope'
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
 import { assertNoSelector, assertSelector, selectorProperty } from '#arcanist/selection/schema'
+import { requiredScope } from '#arcanist/tools/scope'
+
 import type { ToolSpec } from '#arcanist/tools/spec'
 
 interface JobArgs {

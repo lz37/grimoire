@@ -1,49 +1,14 @@
-/**
- * Installing the remote tool surface into every live Agent scope.
- *
- * dsh resolves tools per Agent scope: a registration made through `agent.ctx`
- * lives in that agent's layer and shadows the host's global tool, while a
- * restriction made there masks inherited tools for that agent alone. This module
- * owns exactly that pair of effects for the remote surface — the global tool
- * layer keeps every other tool exactly as it was, `res` stays where the plugin
- * registered it, and nothing here registers a file or shell tool outside an
- * agent scope, so a process with no agents can never end up with a
- * half-installed remote surface.
- *
- * Fail-closed is the ordering rule, not a catch block's ambition: PTC is opted
- * into native presentation and every inherited managed name is masked before
- * any remote definition is registered.
- *
- * - native/mask setup fails: nothing was registered, and prior effects stay in
- *   place so a later backfill cannot silently reopen the surface;
- * - registration fails: Grimoire registrations roll back while every mask and
- *   native presentation remains, never exposing the inherited local tools;
- * - plugin unload: replace masks and Grimoire registrations are released, while
- *   disabled masks/native stay until dsh disposes the Agent scope;
- * - everything succeeds: resolution returns the remote definitions.
- *
- * The one state this module refuses to produce is "remote installation was
- * attempted and a local read, shell, or search is still reachable".
- *
- * Every effect is tracked per agent. `agent/disposed` releases all of them;
- * plugin unload releases only Grimoire's registrations and replace masks so a
- * reload restores remote tools without reopening temporarily disabled built-ins.
- * Installation is idempotent by agent id and by tool name: `agent/created` and
- * the backfill beside it may both name the same agent, and only one registration
- * per name may exist. A retained native presentation makes `run_code` absent,
- * which also lets a new installer skip a duplicate declaration after reload.
- *
- * The same lifetime carries the agent's background work: its factory runs once a
- * complete surface is registered, `agent/disposed` cancels it at once, and plugin
- * unload waits for it to settle. It never exists for an agent whose tools are not
- * installed, so a background notice cannot outlive the surface that produced it.
- */
+import { describeError } from 'sigil'
+
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
-import type { SigilToolErrorBoundary } from '#dsh-grimoire/tools/harness'
-import { describeError, type SigilLogger } from 'sigil'
+import type { SigilLogger } from 'sigil'
 
-/** The tool-registry face one agent scope exposes to the installer. */
+import type { SigilToolErrorBoundary } from '#dsh-grimoire/tools/harness'
+
+/**
+ * The tool-registry face one agent scope exposes to the installer.
+ */
 export interface AgentToolScope {
   /** What this scope resolves for a name: its own layer plus inherited tools. */
   get(name: string): ToolDefinition | undefined
@@ -315,7 +280,46 @@ class ScopeInstallation {
   }
 }
 
-/** Per-agent installation of the remote tool surface. */
+/**
+ * Per-agent installation of the remote tool surface.
+ *
+ * dsh resolves tools per Agent scope: a registration made through `agent.ctx`
+ * lives in that agent's layer and shadows the host's global tool, while a
+ * restriction made there masks inherited tools for that agent alone. This class
+ * owns exactly that pair of effects for the remote surface — the global tool
+ * layer keeps every other tool exactly as it was, `res` stays where the plugin
+ * registered it, and nothing here registers a file or shell tool outside an
+ * agent scope, so a process with no agents can never end up with a
+ * half-installed remote surface.
+ *
+ * Fail-closed is the ordering rule, not a catch block's ambition: PTC is opted
+ * into native presentation and every inherited managed name is masked before
+ * any remote definition is registered.
+ *
+ * - native/mask setup fails: nothing was registered, and prior effects stay in
+ *   place so a later backfill cannot silently reopen the surface;
+ * - registration fails: Grimoire registrations roll back while every mask and
+ *   native presentation remains, never exposing the inherited local tools;
+ * - plugin unload: replace masks and Grimoire registrations are released, while
+ *   disabled masks/native stay until dsh disposes the Agent scope;
+ * - everything succeeds: resolution returns the remote definitions.
+ *
+ * The one state this class refuses to produce is "remote installation was
+ * attempted and a local read, shell, or search is still reachable".
+ *
+ * Every effect is tracked per agent. `agent/disposed` releases all of them;
+ * plugin unload releases only Grimoire's registrations and replace masks so a
+ * reload restores remote tools without reopening temporarily disabled built-ins.
+ * Installation is idempotent by agent id and by tool name: `agent/created` and
+ * the backfill beside it may both name the same agent, and only one registration
+ * per name may exist. A retained native presentation makes `run_code` absent,
+ * which also lets a new installer skip a duplicate declaration after reload.
+ *
+ * The same lifetime carries the agent's background work: its factory runs once a
+ * complete surface is registered, `agent/disposed` cancels it at once, and plugin
+ * unload waits for it to settle. It never exists for an agent whose tools are not
+ * installed, so a background notice cannot outlive the surface that produced it.
+ */
 export class RemoteToolInstaller {
   readonly #surface: RemoteSurface
   readonly #installations = new Map<string, ScopeInstallation>()

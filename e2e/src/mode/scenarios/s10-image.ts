@@ -4,6 +4,7 @@ import path from 'node:path'
 
 import { CONTEXT, NODES, ROOT_A } from '../config.ts'
 import { PIXEL_PNG } from '../fixtures.ts'
+
 import type { Check, Scenario } from '../scenario.ts'
 
 export const s10Image: Scenario = {

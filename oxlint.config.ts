@@ -1,4 +1,6 @@
-import { defineConfig, type DummyRuleMap } from 'oxlint'
+import { defineConfig } from 'oxlint'
+
+import type { DummyRuleMap } from 'oxlint'
 
 /**
  * One pattern object per rule, referenced by every override that needs it.
@@ -83,7 +85,9 @@ export default defineConfig({
     typeCheck: false,
   },
   ignorePatterns: ['**/lib/**', '**/node_modules/**'],
+  jsPlugins: [{ name: 'deps', specifier: '@omnicajs/eslint-plugin-dependencies' }],
   rules: {
+    'deps/separate-type-imports': 'error',
     'typescript/no-floating-promises': 'error',
     'typescript/no-unsafe-assignment': 'warn',
     'typescript/consistent-type-imports': 'warn',

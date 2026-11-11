@@ -1,18 +1,19 @@
-// Minimal MCP stdio server for the field-tool E2E harness.
-//
-// Newline-delimited JSON-RPC over stdin/stdout, which is what the MCP SDK
-// client in weaved speaks. It exposes two tools (`echo`, and `bulk` whose answer
-// crosses the inline budget), one text resource and one binary resource; every
-// message it sees is appended to the trace file so a scenario can assert what
-// actually crossed the pipe.
 import fs from 'node:fs'
 
 const trace = process.argv[2] ?? process.env.E2E_MCP_TRACE
 
+/**
+ * Append one message to the trace file, so a scenario can assert what actually
+ * crossed the pipe.
+ */
 function record(entry: Record<string, unknown>): void {
   if (trace !== undefined) fs.appendFileSync(trace, `${JSON.stringify(entry)}\n`)
 }
 
+/**
+ * Write one newline-delimited JSON-RPC message, which is what the MCP SDK client
+ * in weaved speaks.
+ */
 function send(message: Record<string, unknown>): void {
   process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`)
 }
@@ -90,6 +91,10 @@ function page<T>(all: readonly T[], cursor: unknown, size: number): { items: T[]
   return { items: [...items], ...(next === undefined ? {} : { next }) }
 }
 
+/**
+ * Answer one message for the minimal stdio MCP server this harness runs: the
+ * tools and resources declared above, listed with a cursor.
+ */
 function handle(message: Message): void {
   record({ direction: 'in', message })
   if (message.id === undefined) return // a notification; nothing to answer

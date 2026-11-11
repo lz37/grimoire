@@ -1,17 +1,5 @@
-/**
- * The global store: the path whitelist, both implementations, the domain opener,
- * and the structural seam that finds an open `grimoire_files` domain.
- *
- * The seam is the part worth pinning down: this package resolves dsh's
- * storage-domain facility through `ctx.get` and never imports it, so the tests
- * drive exactly the shape the runtime advertises — a facility with `get`, an
- * open domain with `table`, and a KV table with synchronous `get`/`entries`.
- * Everything a deployment cannot provide resolves to "no store", which the read
- * view turns into `storage_unavailable`; nothing here ever answers from a local
- * file or an in-memory shadow.
- */
 import { describe, expect, it } from 'vitest'
-import type { SigilError } from 'sigil'
+
 import {
   DomainGlobalStore,
   GLOBAL_AGENTS_PATH,
@@ -24,8 +12,11 @@ import {
   globalRemovalTarget,
   isGlobalSkillName,
   storageGlobalStore,
-  type GlobalTableLike,
 } from '#dsh-grimoire/storage/global'
+
+import type { SigilError } from 'sigil'
+
+import type { GlobalTableLike } from '#dsh-grimoire/storage/global'
 
 /** One table over a plain record map, shaped like the domain's KV handle. */
 function tableOf(records: Map<string, unknown>): GlobalTableLike {
@@ -62,6 +53,18 @@ function thrown(run: () => unknown): unknown {
   throw new Error('expected the call to fail')
 }
 
+/**
+ * The global store: the path whitelist, both implementations, the domain opener,
+ * and the structural seam that finds an open `grimoire_files` domain.
+ *
+ * The seam is the part worth pinning down: this package resolves dsh's
+ * storage-domain facility through `ctx.get` and never imports it, so the tests
+ * drive exactly the shape the runtime advertises — a facility with `get`, an
+ * open domain with `table`, and a KV table with synchronous `get`/`entries`.
+ * Everything a deployment cannot provide resolves to "no store", which the read
+ * view turns into `storage_unavailable`; nothing here ever answers from a local
+ * file or an in-memory shadow.
+ */
 describe('global path whitelist', () => {
   it('accepts exactly the rules file and one skill manifest', () => {
     for (const path of [GLOBAL_AGENTS_PATH, 'skills/report/SKILL.md', 'skills/a.b-c_1/SKILL.md']) {

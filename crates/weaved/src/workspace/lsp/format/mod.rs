@@ -25,7 +25,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sigil_protocol::{ErrorCode, ProtocolError};
+use sigil_protocol::error::{ErrorCode, ProtocolError};
 
 /// `data.reason` for a formatting pass that could not be applied.
 pub(crate) const REASON_LSP_FORMAT_FAILED: &str = "lsp_format_failed";
@@ -42,72 +42,72 @@ const EDITORCONFIG: &str = ".editorconfig";
 /// The indentation style a `.editorconfig` declaration pins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IndentStyle {
-    Space,
-    Tab,
+  Space,
+  Tab,
 }
 
 /// The unit one indent level is made of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IndentSize {
-    Spaces(u32),
-    Tab,
+  Spaces(u32),
+  Tab,
 }
 
 /// The declarations the chain made, with the nearest one already applied.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Declared {
-    style: Option<IndentStyle>,
-    size: Option<IndentSize>,
-    tab_width: Option<u32>,
+  style: Option<IndentStyle>,
+  size: Option<IndentSize>,
+  tab_width: Option<u32>,
 }
 
 impl Declared {
-    /// The indent width in columns, if the chain pins one.
-    fn tab_size(&self) -> Option<u32> {
-        match self.size {
-            Some(IndentSize::Spaces(width)) => Some(width),
-            Some(IndentSize::Tab) => self.tab_width,
-            None => self.tab_width,
-        }
+  /// The indent width in columns, if the chain pins one.
+  fn tab_size(&self) -> Option<u32> {
+    match self.size {
+      Some(IndentSize::Spaces(width)) => Some(width),
+      Some(IndentSize::Tab) => self.tab_width,
+      None => self.tab_width,
     }
+  }
 
-    /// Whether indentation is spaces, if the chain pins it.
-    fn insert_spaces(&self) -> Option<bool> {
-        match self.style {
-            Some(IndentStyle::Space) => Some(true),
-            Some(IndentStyle::Tab) => Some(false),
-            // `indent_size = <n>` without a style is read as "indent with n spaces"
-            // by every editor that honours the file; `indent_size = tab` is not.
-            None => match self.size {
-                Some(IndentSize::Spaces(_)) => Some(true),
-                Some(IndentSize::Tab) => Some(false),
-                None => None,
-            },
-        }
+  /// Whether indentation is spaces, if the chain pins it.
+  fn insert_spaces(&self) -> Option<bool> {
+    match self.style {
+      Some(IndentStyle::Space) => Some(true),
+      Some(IndentStyle::Tab) => Some(false),
+      // `indent_size = <n>` without a style is read as "indent with n spaces"
+      // by every editor that honours the file; `indent_size = tab` is not.
+      None => match self.size {
+        Some(IndentSize::Spaces(_)) => Some(true),
+        Some(IndentSize::Tab) => Some(false),
+        None => None,
+      },
     }
+  }
 }
 
 /// The `FormattingOptions` one request carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FormattingOptions {
-    pub tab_size: u32,
-    pub insert_spaces: bool,
+  pub tab_size: u32,
+  pub insert_spaces: bool,
 }
 
 impl FormattingOptions {
-    /// The options in LSP spelling.
-    ///
-    /// The three trim flags have no per-file source and are what every editor sends,
-    /// so they are constants rather than configuration this node invents.
-    pub(crate) fn to_json(self) -> Value {
-        json!({
-            "tabSize": self.tab_size,
-            "insertSpaces": self.insert_spaces,
-            "trimTrailingWhitespace": true,
-            "insertFinalNewline": true,
-            "trimFinalNewlines": true,
-        })
-    }
+  /// The options in LSP spelling.
+  ///
+  /// The three trim flags have no per-file source and are what every editor sends,
+  /// so they are constants rather than configuration this node invents.
+  pub(crate) fn to_json(self) -> Value {
+    json!({
+        "tabSize": self.tab_size,
+        "insertSpaces": self.insert_spaces,
+        "trimTrailingWhitespace": true,
+        "insertFinalNewline": true,
+        "trimFinalNewlines": true,
+    })
+  }
 }
 
 /// The options for formatting `path`, whose new bytes are `content`.
@@ -117,25 +117,25 @@ impl FormattingOptions {
 /// workspace — the user's home directory, say — can never re-indent a file this node
 /// was asked to write.
 pub(crate) fn options_for(root: &Path, path: &Path, content: &str) -> FormattingOptions {
-    let declared = declared_for(root, path);
-    let detected = detect_indent(content);
-    FormattingOptions {
-        tab_size: declared
-            .tab_size()
-            .or(detected.tab_size)
-            .unwrap_or(FALLBACK_TAB_SIZE),
-        insert_spaces: declared
-            .insert_spaces()
-            .or(detected.insert_spaces)
-            .unwrap_or(true),
-    }
+  let declared = declared_for(root, path);
+  let detected = detect_indent(content);
+  FormattingOptions {
+    tab_size: declared
+      .tab_size()
+      .or(detected.tab_size)
+      .unwrap_or(FALLBACK_TAB_SIZE),
+    insert_spaces: declared
+      .insert_spaces()
+      .or(detected.insert_spaces)
+      .unwrap_or(true),
+  }
 }
 
 /// The indentation a file's own bytes already use.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Detected {
-    tab_size: Option<u32>,
-    insert_spaces: Option<bool>,
+  tab_size: Option<u32>,
+  insert_spaces: Option<bool>,
 }
 
 /// Sniff the indent unit from the text, without pinning what it cannot see.
@@ -145,46 +145,46 @@ struct Detected {
 /// reports 2 and a 4/8 file reports 4. A tab-indented file pins only `insertSpaces`:
 /// how wide a tab looks is a display question, not this file's.
 fn detect_indent(content: &str) -> Detected {
-    let mut insert_spaces = None;
-    let mut unit = 0u32;
-    for line in content.split('\n') {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Some(first) = line.chars().next() else {
-            continue;
-        };
-        if first != ' ' && first != '\t' {
-            continue;
-        }
-        if insert_spaces.is_none() {
-            insert_spaces = Some(first == ' ');
-        }
-        if first == '\t' {
-            continue;
-        }
-        // Stop at the first tab: a mixed prefix says nothing reliable about the unit.
-        let width = line.chars().take_while(|c| *c == ' ').count();
-        if width == 0 {
-            continue;
-        }
-        let width = width as u32;
-        unit = if unit == 0 { width } else { gcd(unit, width) };
+  let mut insert_spaces = None;
+  let mut unit = 0u32;
+  for line in content.split('\n') {
+    if line.trim().is_empty() {
+      continue;
     }
-    Detected {
-        tab_size: (unit > 0 && insert_spaces == Some(true)).then_some(unit),
-        insert_spaces,
+    let Some(first) = line.chars().next() else {
+      continue;
+    };
+    if first != ' ' && first != '\t' {
+      continue;
     }
+    if insert_spaces.is_none() {
+      insert_spaces = Some(first == ' ');
+    }
+    if first == '\t' {
+      continue;
+    }
+    // Stop at the first tab: a mixed prefix says nothing reliable about the unit.
+    let width = line.chars().take_while(|c| *c == ' ').count();
+    if width == 0 {
+      continue;
+    }
+    let width = width as u32;
+    unit = if unit == 0 { width } else { gcd(unit, width) };
+  }
+  Detected {
+    tab_size: (unit > 0 && insert_spaces == Some(true)).then_some(unit),
+    insert_spaces,
+  }
 }
 
 fn gcd(a: u32, b: u32) -> u32 {
-    let (mut x, mut y) = (a, b);
-    while y != 0 {
-        let next = x % y;
-        x = y;
-        y = next;
-    }
-    x
+  let (mut x, mut y) = (a, b);
+  while y != 0 {
+    let next = x % y;
+    x = y;
+    y = next;
+  }
+  x
 }
 
 /// Resolve the declaration chain above `path`, nearest file last.
@@ -193,166 +193,166 @@ fn gcd(a: u32, b: u32) -> u32 {
 /// nothing rather than failing a write, and `root = true` in one file ends the walk
 /// at that directory.
 fn declared_for(root: &Path, path: &Path) -> Declared {
-    let mut chain: Vec<(PathBuf, ConfigFile)> = Vec::new();
-    let Some(mut directory) = path.parent().map(Path::to_path_buf) else {
-        return Declared::default();
+  let mut chain: Vec<(PathBuf, ConfigFile)> = Vec::new();
+  let Some(mut directory) = path.parent().map(Path::to_path_buf) else {
+    return Declared::default();
+  };
+  if !directory.starts_with(root) {
+    // A file outside the workspace has no workspace configuration to honour.
+    return Declared::default();
+  }
+  loop {
+    let config = directory.join(EDITORCONFIG);
+    if let Ok(text) = std::fs::read_to_string(&config) {
+      let parsed = parse(&text);
+      let root_here = parsed.root;
+      chain.push((directory.clone(), parsed));
+      if root_here {
+        break;
+      }
+    }
+    if directory == root {
+      break;
+    }
+    let Some(parent) = directory.parent().map(Path::to_path_buf) else {
+      break;
     };
-    if !directory.starts_with(root) {
-        // A file outside the workspace has no workspace configuration to honour.
-        return Declared::default();
+    if !parent.starts_with(root) {
+      break;
     }
-    loop {
-        let config = directory.join(EDITORCONFIG);
-        if let Ok(text) = std::fs::read_to_string(&config) {
-            let parsed = parse(&text);
-            let root_here = parsed.root;
-            chain.push((directory.clone(), parsed));
-            if root_here {
-                break;
-            }
-        }
-        if directory == root {
-            break;
-        }
-        let Some(parent) = directory.parent().map(Path::to_path_buf) else {
-            break;
-        };
-        if !parent.starts_with(root) {
-            break;
-        }
-        directory = parent;
-    }
+    directory = parent;
+  }
 
-    // Farthest first, nearest last: later assignments override earlier ones.
-    let mut declared = Declared::default();
-    for (directory, config) in chain.iter().rev() {
-        let Some(relative) = relative_under(directory, path) else {
-            continue;
-        };
-        for section in &config.sections {
-            if !section_matches(&section.pattern, &relative) {
-                continue;
-            }
-            declared.apply(&section.properties);
-        }
+  // Farthest first, nearest last: later assignments override earlier ones.
+  let mut declared = Declared::default();
+  for (directory, config) in chain.iter().rev() {
+    let Some(relative) = relative_under(directory, path) else {
+      continue;
+    };
+    for section in &config.sections {
+      if !section_matches(&section.pattern, &relative) {
+        continue;
+      }
+      declared.apply(&section.properties);
     }
-    declared
+  }
+  declared
 }
 
 impl Declared {
-    /// Apply one section's properties, with `unset` clearing an inherited value.
-    fn apply(&mut self, properties: &[(String, String)]) {
-        for (key, value) in properties {
-            match key.as_str() {
-                "indent_style" => match value.as_str() {
-                    "space" => self.style = Some(IndentStyle::Space),
-                    "tab" => self.style = Some(IndentStyle::Tab),
-                    "unset" => self.style = None,
-                    _ => {}
-                },
-                "indent_size" => match value.as_str() {
-                    "tab" => self.size = Some(IndentSize::Tab),
-                    "unset" => self.size = None,
-                    other => {
-                        if let Some(width) = positive_width(other) {
-                            self.size = Some(IndentSize::Spaces(width));
-                        }
-                    }
-                },
-                "tab_width" => match value.as_str() {
-                    "unset" => self.tab_width = None,
-                    other => {
-                        if let Some(width) = positive_width(other) {
-                            self.tab_width = Some(width);
-                        }
-                    }
-                },
-                _ => {}
+  /// Apply one section's properties, with `unset` clearing an inherited value.
+  fn apply(&mut self, properties: &[(String, String)]) {
+    for (key, value) in properties {
+      match key.as_str() {
+        "indent_style" => match value.as_str() {
+          "space" => self.style = Some(IndentStyle::Space),
+          "tab" => self.style = Some(IndentStyle::Tab),
+          "unset" => self.style = None,
+          _ => {}
+        },
+        "indent_size" => match value.as_str() {
+          "tab" => self.size = Some(IndentSize::Tab),
+          "unset" => self.size = None,
+          other => {
+            if let Some(width) = positive_width(other) {
+              self.size = Some(IndentSize::Spaces(width));
             }
-        }
+          }
+        },
+        "tab_width" => match value.as_str() {
+          "unset" => self.tab_width = None,
+          other => {
+            if let Some(width) = positive_width(other) {
+              self.tab_width = Some(width);
+            }
+          }
+        },
+        _ => {}
+      }
     }
+  }
 }
 
 /// One `.editorconfig` file as far as formatting is concerned.
 #[derive(Debug, Default)]
 struct ConfigFile {
-    root: bool,
-    sections: Vec<Section>,
+  root: bool,
+  sections: Vec<Section>,
 }
 
 #[derive(Debug)]
 struct Section {
-    pattern: String,
-    properties: Vec<(String, String)>,
+  pattern: String,
+  properties: Vec<(String, String)>,
 }
 
 /// Parse the three things this module needs from the file: `root`, the section
 /// patterns and the indentation properties of each section.
 fn parse(text: &str) -> ConfigFile {
-    let mut config = ConfigFile::default();
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-        if let Some(inner) = line
-            .strip_prefix('[')
-            .and_then(|rest| rest.strip_suffix(']'))
-        {
-            let pattern = inner.trim().to_string();
-            if pattern.is_empty() {
-                continue;
-            }
-            config.sections.push(Section {
-                pattern,
-                properties: Vec::new(),
-            });
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        let key = key.trim().to_ascii_lowercase();
-        let value = value.trim().to_ascii_lowercase();
-        if key.is_empty() {
-            continue;
-        }
-        match config.sections.last_mut() {
-            Some(section) => section.properties.push((key, value)),
-            // `root` is a preamble property; anything else outside a section is not
-            // this file's business.
-            None if key == "root" => config.root = value == "true",
-            None => {}
-        }
+  let mut config = ConfigFile::default();
+  for raw in text.lines() {
+    let line = raw.trim();
+    if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+      continue;
     }
-    config
+    if let Some(inner) = line
+      .strip_prefix('[')
+      .and_then(|rest| rest.strip_suffix(']'))
+    {
+      let pattern = inner.trim().to_string();
+      if pattern.is_empty() {
+        continue;
+      }
+      config.sections.push(Section {
+        pattern,
+        properties: Vec::new(),
+      });
+      continue;
+    }
+    let Some((key, value)) = line.split_once('=') else {
+      continue;
+    };
+    let key = key.trim().to_ascii_lowercase();
+    let value = value.trim().to_ascii_lowercase();
+    if key.is_empty() {
+      continue;
+    }
+    match config.sections.last_mut() {
+      Some(section) => section.properties.push((key, value)),
+      // `root` is a preamble property; anything else outside a section is not
+      // this file's business.
+      None if key == "root" => config.root = value == "true",
+      None => {}
+    }
+  }
+  config
 }
 
 /// A positive, bounded width, or `None` for a value that is not one.
 fn positive_width(raw: &str) -> Option<u32> {
-    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    match raw.parse::<u32>() {
-        Ok(0) | Err(_) => None,
-        Ok(width) => Some(width.min(MAX_TAB_WIDTH)),
-    }
+  if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+    return None;
+  }
+  match raw.parse::<u32>() {
+    Ok(0) | Err(_) => None,
+    Ok(width) => Some(width.min(MAX_TAB_WIDTH)),
+  }
 }
 
 /// The path of `file` relative to `directory`, spelled with `/`.
 fn relative_under(directory: &Path, file: &Path) -> Option<String> {
-    let relative = file.strip_prefix(directory).ok()?;
-    let mut text = String::new();
-    for component in relative.components() {
-        let Component::Normal(part) = component else {
-            return None;
-        };
-        if !text.is_empty() {
-            text.push('/');
-        }
-        text.push_str(&part.to_string_lossy());
+  let relative = file.strip_prefix(directory).ok()?;
+  let mut text = String::new();
+  for component in relative.components() {
+    let Component::Normal(part) = component else {
+      return None;
+    };
+    if !text.is_empty() {
+      text.push('/');
     }
-    (!text.is_empty()).then_some(text)
+    text.push_str(&part.to_string_lossy());
+  }
+  (!text.is_empty()).then_some(text)
 }
 
 /// Whether one section pattern applies to `relative`.
@@ -360,130 +360,128 @@ fn relative_under(directory: &Path, file: &Path) -> Option<String> {
 /// A pattern with a `/` is anchored at the directory holding the file; one without
 /// also matches a name at any depth, which is what `[*]`-style configuration means.
 fn section_matches(pattern: &str, relative: &str) -> bool {
-    expand_braces(pattern)
-        .iter()
-        .any(|expanded| section_matches_expanded(expanded, relative))
+  expand_braces(pattern)
+    .iter()
+    .any(|expanded| section_matches_expanded(expanded, relative))
 }
 
 /// Expand braces before splitting on `/`: an alternative may itself contain path
 /// separators, as in `{src/**,{a,b}.json}`.
 fn expand_braces(pattern: &str) -> Vec<String> {
-    let chars: Vec<char> = pattern.chars().collect();
-    for start in 0..chars.len() {
-        if chars[start] != '{' {
-            continue;
-        }
-        let Some((alternatives, consumed)) = brace(&chars[start..]) else {
-            continue;
-        };
-        let prefix = &chars[..start];
-        let suffix = &chars[start + consumed..];
-        return alternatives
-            .iter()
-            .flat_map(|alternative| {
-                let expanded: Vec<char> = prefix
-                    .iter()
-                    .chain(alternative)
-                    .chain(suffix)
-                    .copied()
-                    .collect();
-                expand_braces(&expanded.into_iter().collect::<String>())
-            })
-            .collect();
+  let chars: Vec<char> = pattern.chars().collect();
+  for start in 0..chars.len() {
+    if chars[start] != '{' {
+      continue;
     }
-    vec![pattern.to_string()]
+    let Some((alternatives, consumed)) = brace(&chars[start..]) else {
+      continue;
+    };
+    let prefix = &chars[..start];
+    let suffix = &chars[start + consumed..];
+    return alternatives
+      .iter()
+      .flat_map(|alternative| {
+        let expanded: Vec<char> = prefix
+          .iter()
+          .chain(alternative)
+          .chain(suffix)
+          .copied()
+          .collect();
+        expand_braces(&expanded.into_iter().collect::<String>())
+      })
+      .collect();
+  }
+  vec![pattern.to_string()]
 }
 
 fn section_matches_expanded(pattern: &str, relative: &str) -> bool {
-    let pattern = pattern.trim_start_matches('/');
-    if pattern.is_empty() {
-        return false;
-    }
-    let name: Vec<&str> = relative.split('/').collect();
-    let segments: Vec<&str> = pattern.split('/').collect();
-    if pattern.contains('/') || pattern.contains("**") {
-        glob_segments(&segments, &name)
-    } else {
-        // A bare name matches the file at any depth.
-        name.last().is_some_and(|last| glob_segment(pattern, last))
-    }
+  let pattern = pattern.trim_start_matches('/');
+  if pattern.is_empty() {
+    return false;
+  }
+  let name: Vec<&str> = relative.split('/').collect();
+  let segments: Vec<&str> = pattern.split('/').collect();
+  if pattern.contains('/') || pattern.contains("**") {
+    glob_segments(&segments, &name)
+  } else {
+    // A bare name matches the file at any depth.
+    name.last().is_some_and(|last| glob_segment(pattern, last))
+  }
 }
 
 /// Match `/`-separated segments, where `**` stands for any number of them.
 fn glob_segments(pattern: &[&str], name: &[&str]) -> bool {
-    match pattern.split_first() {
-        None => name.is_empty(),
-        Some((first, rest)) => {
-            if *first == "**" {
-                (0..=name.len()).any(|skip| glob_segments(rest, &name[skip..]))
-            } else {
-                match name.split_first() {
-                    Some((text, remainder)) => {
-                        glob_segment(first, text) && glob_segments(rest, remainder)
-                    }
-                    None => false,
-                }
-            }
+  match pattern.split_first() {
+    None => name.is_empty(),
+    Some((first, rest)) => {
+      if *first == "**" {
+        (0..=name.len()).any(|skip| glob_segments(rest, &name[skip..]))
+      } else {
+        match name.split_first() {
+          Some((text, remainder)) => glob_segment(first, text) && glob_segments(rest, remainder),
+          None => false,
         }
+      }
     }
+  }
 }
 
 /// Match one path segment against one glob segment.
 fn glob_segment(pattern: &str, text: &str) -> bool {
-    let pattern: Vec<char> = pattern.chars().collect();
-    let text: Vec<char> = text.chars().collect();
-    segment(&pattern, &text)
+  let pattern: Vec<char> = pattern.chars().collect();
+  let text: Vec<char> = text.chars().collect();
+  segment(&pattern, &text)
 }
 
 fn segment(pattern: &[char], text: &[char]) -> bool {
-    let Some((head, rest)) = pattern.split_first() else {
-        return text.is_empty();
-    };
-    match head {
-        '*' => (0..=text.len()).any(|skip| segment(rest, &text[skip..])),
-        '?' => !text.is_empty() && segment(rest, &text[1..]),
-        '\\' => match rest.split_first() {
-            Some((literal, remainder)) => {
-                !text.is_empty() && text[0] == *literal && segment(remainder, &text[1..])
-            }
-            None => text.is_empty(),
-        },
-        '[' => match class(pattern) {
-            Some((class, consumed)) => match text.split_first() {
-                Some((candidate, remainder)) => {
-                    class.matches(*candidate) && segment(&pattern[consumed..], remainder)
-                }
-                None => false,
-            },
-            None => !text.is_empty() && text[0] == '[' && segment(rest, &text[1..]),
-        },
-        '{' => match brace(pattern) {
-            Some((alternatives, consumed)) => alternatives.iter().any(|alternative| {
-                let mut expanded: Vec<char> = alternative.clone();
-                expanded.extend_from_slice(&pattern[consumed..]);
-                segment(&expanded, text)
-            }),
-            None => !text.is_empty() && text[0] == '{' && segment(rest, &text[1..]),
-        },
-        literal => !text.is_empty() && text[0] == *literal && segment(rest, &text[1..]),
-    }
+  let Some((head, rest)) = pattern.split_first() else {
+    return text.is_empty();
+  };
+  match head {
+    '*' => (0..=text.len()).any(|skip| segment(rest, &text[skip..])),
+    '?' => !text.is_empty() && segment(rest, &text[1..]),
+    '\\' => match rest.split_first() {
+      Some((literal, remainder)) => {
+        !text.is_empty() && text[0] == *literal && segment(remainder, &text[1..])
+      }
+      None => text.is_empty(),
+    },
+    '[' => match class(pattern) {
+      Some((class, consumed)) => match text.split_first() {
+        Some((candidate, remainder)) => {
+          class.matches(*candidate) && segment(&pattern[consumed..], remainder)
+        }
+        None => false,
+      },
+      None => !text.is_empty() && text[0] == '[' && segment(rest, &text[1..]),
+    },
+    '{' => match brace(pattern) {
+      Some((alternatives, consumed)) => alternatives.iter().any(|alternative| {
+        let mut expanded: Vec<char> = alternative.clone();
+        expanded.extend_from_slice(&pattern[consumed..]);
+        segment(&expanded, text)
+      }),
+      None => !text.is_empty() && text[0] == '{' && segment(rest, &text[1..]),
+    },
+    literal => !text.is_empty() && text[0] == *literal && segment(rest, &text[1..]),
+  }
 }
 
 /// A parsed `[...]` class: one or more ranges, and whether it is negated.
 #[derive(Debug, Clone)]
 struct CharClass {
-    negated: bool,
-    ranges: Vec<(char, char)>,
+  negated: bool,
+  ranges: Vec<(char, char)>,
 }
 
 impl CharClass {
-    fn matches(&self, candidate: char) -> bool {
-        let found = self
-            .ranges
-            .iter()
-            .any(|(low, high)| *low <= candidate && candidate <= *high);
-        found != self.negated
-    }
+  fn matches(&self, candidate: char) -> bool {
+    let found = self
+      .ranges
+      .iter()
+      .any(|(low, high)| *low <= candidate && candidate <= *high);
+    found != self.negated
+  }
 }
 
 /// Parse a `[...]` class at the front of `pattern`.
@@ -492,91 +490,91 @@ impl CharClass {
 /// `!`/`^` negation leaves nothing, or an unterminated bracket, is not a class and the
 /// caller then matches a literal `[`.
 fn class(pattern: &[char]) -> Option<(CharClass, usize)> {
-    let close = pattern.iter().position(|c| *c == ']')?;
-    if close < 2 {
-        return None;
+  let close = pattern.iter().position(|c| *c == ']')?;
+  if close < 2 {
+    return None;
+  }
+  let mut body = &pattern[1..close];
+  let negated = matches!(body.first(), Some('!') | Some('^'));
+  if negated {
+    body = &body[1..];
+  }
+  if body.is_empty() {
+    return None;
+  }
+  let mut ranges = Vec::new();
+  let mut index = 0;
+  while index < body.len() {
+    if index + 2 < body.len() && body[index + 1] == '-' {
+      ranges.push((body[index], body[index + 2]));
+      index += 3;
+    } else {
+      ranges.push((body[index], body[index]));
+      index += 1;
     }
-    let mut body = &pattern[1..close];
-    let negated = matches!(body.first(), Some('!') | Some('^'));
-    if negated {
-        body = &body[1..];
-    }
-    if body.is_empty() {
-        return None;
-    }
-    let mut ranges = Vec::new();
-    let mut index = 0;
-    while index < body.len() {
-        if index + 2 < body.len() && body[index + 1] == '-' {
-            ranges.push((body[index], body[index + 2]));
-            index += 3;
-        } else {
-            ranges.push((body[index], body[index]));
-            index += 1;
-        }
-    }
-    Some((CharClass { negated, ranges }, close + 1))
+  }
+  Some((CharClass { negated, ranges }, close + 1))
 }
 
 /// Parse a `{a,b}` alternation at the front of `pattern`.
 ///
 /// Returns the alternatives and how many characters of `pattern` the group occupied.
 fn brace(pattern: &[char]) -> Option<(Vec<Vec<char>>, usize)> {
-    let mut depth = 0usize;
-    let mut alternatives: Vec<Vec<char>> = vec![Vec::new()];
-    let mut index = 0;
-    while index < pattern.len() {
-        match pattern[index] {
-            '{' => {
-                depth += 1;
-                if depth > 1 {
-                    alternatives.last_mut()?.push('{');
-                }
-            }
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some((alternatives, index + 1));
-                }
-                alternatives.last_mut()?.push('}');
-            }
-            ',' if depth == 1 => alternatives.push(Vec::new()),
-            c => alternatives.last_mut()?.push(c),
+  let mut depth = 0usize;
+  let mut alternatives: Vec<Vec<char>> = vec![Vec::new()];
+  let mut index = 0;
+  while index < pattern.len() {
+    match pattern[index] {
+      '{' => {
+        depth += 1;
+        if depth > 1 {
+          alternatives.last_mut()?.push('{');
         }
-        index += 1;
+      }
+      '}' => {
+        depth -= 1;
+        if depth == 0 {
+          return Some((alternatives, index + 1));
+        }
+        alternatives.last_mut()?.push('}');
+      }
+      ',' if depth == 1 => alternatives.push(Vec::new()),
+      c => alternatives.last_mut()?.push(c),
     }
-    None
+    index += 1;
+  }
+  None
 }
 
 /// One `TextEdit` from a `textDocument/formatting` answer.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct TextEdit {
-    pub range: EditRange,
-    #[serde(rename = "newText")]
-    pub new_text: String,
-    /// `InsertTextFormat::Snippet` is 2; a snippet is a template, not text.
-    #[serde(rename = "insertTextFormat", default)]
-    pub insert_text_format: Option<u32>,
+  pub range: EditRange,
+  #[serde(rename = "newText")]
+  pub new_text: String,
+  /// `InsertTextFormat::Snippet` is 2; a snippet is a template, not text.
+  #[serde(rename = "insertTextFormat", default)]
+  pub insert_text_format: Option<u32>,
 }
 
 /// The range one edit replaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub(crate) struct EditRange {
-    pub start: Position,
-    pub end: Position,
+  pub start: Position,
+  pub end: Position,
 }
 
 /// One LSP position: zero-based line and UTF-16 code unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub(crate) struct Position {
-    pub line: u64,
-    pub character: u64,
+  pub line: u64,
+  pub character: u64,
 }
 
 impl Position {
-    fn key(self) -> (u64, u64) {
-        (self.line, self.character)
-    }
+  fn key(self) -> (u64, u64) {
+    (self.line, self.character)
+  }
 }
 
 /// Narrow a formatting result to the edits it carries.
@@ -585,25 +583,25 @@ impl Position {
 /// not an array of `TextEdit`, or an edit that asks for snippet expansion, is a
 /// malformed answer this node refuses rather than half-applies.
 pub(crate) fn parse_edits(server: &str, result: &Value) -> Result<Vec<TextEdit>, ProtocolError> {
-    if result.is_null() {
-        return Ok(Vec::new());
-    }
-    let edits: Vec<TextEdit> = serde_json::from_value(result.clone()).map_err(|error| {
-        failed(
-            server,
-            format!("the formatting answer is not a list of edits: {error}"),
-        )
-    })?;
-    if let Some(edit) = edits.iter().find(|edit| edit.insert_text_format == Some(2)) {
-        return Err(failed(
-            server,
-            format!(
-                "the formatting answer asks for snippet expansion at {}:{}",
-                edit.range.start.line, edit.range.start.character
-            ),
-        ));
-    }
-    Ok(edits)
+  if result.is_null() {
+    return Ok(Vec::new());
+  }
+  let edits: Vec<TextEdit> = serde_json::from_value(result.clone()).map_err(|error| {
+    failed(
+      server,
+      format!("the formatting answer is not a list of edits: {error}"),
+    )
+  })?;
+  if let Some(edit) = edits.iter().find(|edit| edit.insert_text_format == Some(2)) {
+    return Err(failed(
+      server,
+      format!(
+        "the formatting answer asks for snippet expansion at {}:{}",
+        edit.range.start.line, edit.range.start.character
+      ),
+    ));
+  }
+  Ok(edits)
 }
 
 /// Apply edits to `text`, addressing each position the way LSP defines it.
@@ -613,145 +611,145 @@ pub(crate) fn parse_edits(server: &str, result: &Value) -> Result<Vec<TextEdit>,
 /// points outside the document is refused: a formatter that answered nonsense must
 /// not be able to truncate the file it was asked to tidy.
 pub(crate) fn apply_edits(
-    server: &str,
-    text: &str,
-    edits: &[TextEdit],
+  server: &str,
+  text: &str,
+  edits: &[TextEdit],
 ) -> Result<String, ProtocolError> {
-    if edits.is_empty() {
-        return Ok(text.to_string());
+  if edits.is_empty() {
+    return Ok(text.to_string());
+  }
+  let lines = LineIndex::new(text);
+  let mut spans: Vec<Span> = Vec::with_capacity(edits.len());
+  for (index, edit) in edits.iter().enumerate() {
+    if edit.range.start.key() > edit.range.end.key() {
+      return Err(failed(
+        server,
+        format!(
+          "edit {index} ends before it starts ({}:{} -> {}:{})",
+          edit.range.start.line,
+          edit.range.start.character,
+          edit.range.end.line,
+          edit.range.end.character
+        ),
+      ));
     }
-    let lines = LineIndex::new(text);
-    let mut spans: Vec<Span> = Vec::with_capacity(edits.len());
-    for (index, edit) in edits.iter().enumerate() {
-        if edit.range.start.key() > edit.range.end.key() {
-            return Err(failed(
-                server,
-                format!(
-                    "edit {index} ends before it starts ({}:{} -> {}:{})",
-                    edit.range.start.line,
-                    edit.range.start.character,
-                    edit.range.end.line,
-                    edit.range.end.character
-                ),
-            ));
-        }
-        let start = lines.offset(edit.range.start).ok_or_else(|| {
-            failed(
-                server,
-                format!(
-                    "edit {index} starts outside the document at {}:{}",
-                    edit.range.start.line, edit.range.start.character
-                ),
-            )
-        })?;
-        let end = lines.offset(edit.range.end).ok_or_else(|| {
-            failed(
-                server,
-                format!(
-                    "edit {index} ends outside the document at {}:{}",
-                    edit.range.end.line, edit.range.end.character
-                ),
-            )
-        })?;
-        spans.push(Span {
-            start,
-            end,
-            new_text: edit.new_text.clone(),
-            index,
-        });
-    }
-
-    // Ascending order is the order overlaps are detectable in; the stable tiebreak on
-    // the edit's own index keeps two insertions at one position in the server's order.
-    spans.sort_by(|left, right| {
-        (left.start, left.end, left.index).cmp(&(right.start, right.end, right.index))
+    let start = lines.offset(edit.range.start).ok_or_else(|| {
+      failed(
+        server,
+        format!(
+          "edit {index} starts outside the document at {}:{}",
+          edit.range.start.line, edit.range.start.character
+        ),
+      )
+    })?;
+    let end = lines.offset(edit.range.end).ok_or_else(|| {
+      failed(
+        server,
+        format!(
+          "edit {index} ends outside the document at {}:{}",
+          edit.range.end.line, edit.range.end.character
+        ),
+      )
+    })?;
+    spans.push(Span {
+      start,
+      end,
+      new_text: edit.new_text.clone(),
+      index,
     });
-    for pair in spans.windows(2) {
-        let (earlier, later) = (&pair[0], &pair[1]);
-        if earlier.end > later.start {
-            return Err(failed(
-                server,
-                format!("edits {} and {} overlap", earlier.index, later.index),
-            ));
-        }
-    }
+  }
 
-    let mut output = text.to_string();
-    for span in spans.iter().rev() {
-        output.replace_range(span.start..span.end, &span.new_text);
+  // Ascending order is the order overlaps are detectable in; the stable tiebreak on
+  // the edit's own index keeps two insertions at one position in the server's order.
+  spans.sort_by(|left, right| {
+    (left.start, left.end, left.index).cmp(&(right.start, right.end, right.index))
+  });
+  for pair in spans.windows(2) {
+    let (earlier, later) = (&pair[0], &pair[1]);
+    if earlier.end > later.start {
+      return Err(failed(
+        server,
+        format!("edits {} and {} overlap", earlier.index, later.index),
+      ));
     }
-    Ok(output)
+  }
+
+  let mut output = text.to_string();
+  for span in spans.iter().rev() {
+    output.replace_range(span.start..span.end, &span.new_text);
+  }
+  Ok(output)
 }
 
 /// One edit resolved to byte offsets in the original text.
 #[derive(Debug)]
 struct Span {
-    start: usize,
-    end: usize,
-    new_text: String,
-    index: usize,
+  start: usize,
+  end: usize,
+  new_text: String,
+  index: usize,
 }
 
 /// The byte offset each line starts at, for position resolution.
 struct LineIndex<'a> {
-    text: &'a str,
-    starts: Vec<usize>,
+  text: &'a str,
+  starts: Vec<usize>,
 }
 
 impl<'a> LineIndex<'a> {
-    fn new(text: &'a str) -> Self {
-        let mut starts = vec![0usize];
-        for (index, byte) in text.bytes().enumerate() {
-            if byte == b'\n' {
-                starts.push(index + 1);
-            }
-        }
-        Self { text, starts }
+  fn new(text: &'a str) -> Self {
+    let mut starts = vec![0usize];
+    for (index, byte) in text.bytes().enumerate() {
+      if byte == b'\n' {
+        starts.push(index + 1);
+      }
     }
+    Self { text, starts }
+  }
 
-    /// The byte offset of one position, or `None` when it lies outside the text.
-    ///
-    /// `character` counts UTF-16 code units of the line's content, excluding the
-    /// line terminator; a position that lands inside a surrogate pair belongs to no
-    /// byte and is refused rather than rounded.
-    fn offset(&self, position: Position) -> Option<usize> {
-        let line = usize::try_from(position.line).ok()?;
-        let &start = self.starts.get(line)?;
-        let content_end = match self.starts.get(line + 1) {
-            Some(&next) => next - 1,
-            None => self.text.len(),
-        };
-        // The terminator's `\r` is not part of the line's content.
-        let content_end = if content_end > start && self.text.as_bytes()[content_end - 1] == b'\r' {
-            content_end - 1
-        } else {
-            content_end
-        };
-        let mut units = 0u64;
-        for (offset, character) in self.text[start..content_end].char_indices() {
-            if units == position.character {
-                return Some(start + offset);
-            }
-            units += character.len_utf16() as u64;
-            if units > position.character {
-                // Inside a surrogate pair: no byte boundary equals this position.
-                return None;
-            }
-        }
-        (units == position.character).then_some(content_end)
+  /// The byte offset of one position, or `None` when it lies outside the text.
+  ///
+  /// `character` counts UTF-16 code units of the line's content, excluding the
+  /// line terminator; a position that lands inside a surrogate pair belongs to no
+  /// byte and is refused rather than rounded.
+  fn offset(&self, position: Position) -> Option<usize> {
+    let line = usize::try_from(position.line).ok()?;
+    let &start = self.starts.get(line)?;
+    let content_end = match self.starts.get(line + 1) {
+      Some(&next) => next - 1,
+      None => self.text.len(),
+    };
+    // The terminator's `\r` is not part of the line's content.
+    let content_end = if content_end > start && self.text.as_bytes()[content_end - 1] == b'\r' {
+      content_end - 1
+    } else {
+      content_end
+    };
+    let mut units = 0u64;
+    for (offset, character) in self.text[start..content_end].char_indices() {
+      if units == position.character {
+        return Some(start + offset);
+      }
+      units += character.len_utf16() as u64;
+      if units > position.character {
+        // Inside a surrogate pair: no byte boundary equals this position.
+        return None;
+      }
     }
+    (units == position.character).then_some(content_end)
+  }
 }
 
 /// One `lsp_format_failed` error for a pass that could not be applied.
 fn failed(server: &str, message: impl Into<String>) -> ProtocolError {
-    ProtocolError::new(
-        ErrorCode::UpstreamError,
-        format!(
-            "language server {server} returned edits this node cannot apply: {}",
-            message.into()
-        ),
-    )
-    .with_data(json!({ "reason": REASON_LSP_FORMAT_FAILED, "server": server }))
+  ProtocolError::new(
+    ErrorCode::UpstreamError,
+    format!(
+      "language server {server} returned edits this node cannot apply: {}",
+      message.into()
+    ),
+  )
+  .with_data(json!({ "reason": REASON_LSP_FORMAT_FAILED, "server": server }))
 }
 
 #[cfg(test)]

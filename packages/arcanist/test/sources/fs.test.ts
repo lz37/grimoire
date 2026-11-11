@@ -1,6 +1,8 @@
-import { describe, expect, it, vi } from 'vitest'
 import { CONTINUATION_MARK } from 'sigil'
+import { describe, expect, it, vi } from 'vitest'
+
 import { fsSource } from '#arcanist/sources/fs'
+
 import type { RpcPort } from '#arcanist/ports/types'
 
 const scope = { node: 'dev', workspace: 'proj', root: '/roots/dev/proj' }

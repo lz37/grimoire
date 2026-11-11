@@ -1,18 +1,7 @@
-/**
- * The workspace alias mirror and the request-shaped binding operations.
- *
- * The mirror is a synchronous projection of what each node last reported. A
- * request that needs a workspace root (path resolution, fan-out planning) reads
- * it without another round trip; the node remains the authority and the request
- * that follows carries the alias, not a path this side invented.
- *
- * The mirror is keyed by registry name but fenced by `node_id`: a reinstalled or
- * re-keyed machine never inherits the previous machine's workspaces or roots.
- * Liveness is deliberately absent — an offline node keeps its last listing,
- * because a fan-out should report it as skipped rather than pretend it vanished.
- */
 import { METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN } from 'sigil'
+
 import type { WorkspaceInfo } from 'sigil'
+
 import type { NodeRegistryPort, RpcPort, WorkspaceSummary } from '#arcanist/ports/types'
 
 /** One workspace root as the mirror remembers it. */
@@ -43,7 +32,19 @@ function entriesOf(node: string, record: NodeWorkspaces): WorkspaceCatalogEntry[
     .map(([name, path]) => ({ node, nodeId: record.nodeId, name, path }))
 }
 
-/** Mirror of every node's reported workspaces. */
+/**
+ * Mirror of every node's reported workspaces.
+ *
+ * The mirror is a synchronous projection of what each node last reported. A
+ * request that needs a workspace root (path resolution, fan-out planning) reads
+ * it without another round trip; the node remains the authority and the request
+ * that follows carries the alias, not a path this side invented.
+ *
+ * The mirror is keyed by registry name but fenced by `node_id`: a reinstalled or
+ * re-keyed machine never inherits the previous machine's workspaces or roots.
+ * Liveness is deliberately absent — an offline node keeps its last listing,
+ * because a fan-out should report it as skipped rather than pretend it vanished.
+ */
 export class WorkspaceCatalog {
   readonly #nodes = new Map<string, NodeWorkspaces>()
 

@@ -1,10 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
-import type { ReadCapability } from '#arcanist/selection/capabilities'
+
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
 import { selectorProperty, selectorPropertyForActions } from '#arcanist/selection/schema'
-import type { SelectorProperty } from '#arcanist/selection/schema'
-import type { Produced } from '#arcanist/tools/produced'
-import type { ToolContext, ToolSpec } from '#arcanist/tools/spec'
 import { globTool } from '#arcanist/tools/glob'
 import { globalTool } from '#arcanist/tools/global'
 import { grepTool } from '#arcanist/tools/grep'
@@ -15,7 +12,13 @@ import { nodeTool } from '#arcanist/tools/node'
 import { readTool } from '#arcanist/tools/read'
 import { resultTool } from '#arcanist/tools/result'
 import { workspaceTool } from '#arcanist/tools/workspace'
+
 import { makeContext } from '../support/context.js'
+
+import type { ReadCapability } from '#arcanist/selection/capabilities'
+import type { SelectorProperty } from '#arcanist/selection/schema'
+import type { Produced } from '#arcanist/tools/produced'
+import type { ToolContext, ToolSpec } from '#arcanist/tools/spec'
 
 const scope = { node: 'dev', workspace: 'proj', root: '/srv' }
 const ok = async (): Promise<Produced> => ({ value: {}, text: 'a\n↳b' })

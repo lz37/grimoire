@@ -1,4 +1,11 @@
 import { describe, expect, it, vi } from 'vitest'
+
+import { globalSource } from '#arcanist/sources/global'
+import { lspSource } from '#arcanist/sources/lsp'
+import { nodeSource } from '#arcanist/sources/node'
+import { resultSource } from '#arcanist/sources/result'
+import { workspaceSource } from '#arcanist/sources/workspace'
+
 import type {
   BindingPort,
   GlobalStorePort,
@@ -6,11 +13,6 @@ import type {
   RpcPort,
   WorkspaceSummary,
 } from '#arcanist/ports/types'
-import { globalSource } from '#arcanist/sources/global'
-import { lspSource } from '#arcanist/sources/lsp'
-import { nodeSource } from '#arcanist/sources/node'
-import { resultSource } from '#arcanist/sources/result'
-import { workspaceSource } from '#arcanist/sources/workspace'
 
 describe('node source', () => {
   it('lists and describes nodes', async () => {

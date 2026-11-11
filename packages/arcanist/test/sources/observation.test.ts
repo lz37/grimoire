@@ -1,16 +1,9 @@
-/**
- * Read-before-write, plugin side.
- *
- * The node owns the watch: it decides whether a remembered version still
- * authorizes a mutation, and it answers `precondition_failed` (or its own `fs_*`
- * code) when it does not. The plugin therefore has exactly one job — remember
- * the version each read produced and name it on the next mutation, or say
- * `observed` when it has nothing to name — and these tests pin that contract so
- * no window, stat, or local refusal creeps back in.
- */
 import { describe, expect, it, vi } from 'vitest'
-import { MemoryObservationStore, type RpcPort } from '#arcanist/ports/types'
+
+import { MemoryObservationStore } from '#arcanist/ports/types'
 import { fsSource } from '#arcanist/sources/fs'
+
+import type { RpcPort } from '#arcanist/ports/types'
 
 const scope = { node: 'dev', workspace: 'proj', root: '/roots/dev/proj' }
 
@@ -29,6 +22,16 @@ function paramsOf(request: ReturnType<typeof vi.fn>, method: string): Record<str
   return call[2] as Record<string, unknown>
 }
 
+/**
+ * Read-before-write, plugin side.
+ *
+ * The node owns the watch: it decides whether a remembered version still
+ * authorizes a mutation, and it answers `precondition_failed` (or its own `fs_*`
+ * code) when it does not. The plugin therefore has exactly one job — remember
+ * the version each read produced and name it on the next mutation, or say
+ * `observed` when it has nothing to name — and these tests pin that contract so
+ * no window, stat, or local refusal creeps back in.
+ */
 describe('read-before-write', () => {
   it('sends observed when the target was never read', async () => {
     const { port, request } = makeRpc(() => ({ path: 'a.ts', version: 'v1' }))

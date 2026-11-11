@@ -1,21 +1,15 @@
-/**
- * Cross-workspace discovery for `mcp` and `lsp`.
- *
- * A scope-less listing is a question about the deployment, not a guess: it
- * enumerates the workspaces each online node last reported, reads each one with
- * bounded concurrency, and folds the rows into one table whose rows carry the
- * node and workspace a follow-up call must pass. A workspace that cannot answer
- * is one error row; the listing itself stays a success.
- */
-import type { Json } from '#arcanist/domain/errors'
-import { CoreError } from '#arcanist/domain/errors'
-import type { BindingPort, RpcPort } from '#arcanist/ports/types'
-import { textProduced } from '#arcanist/render/text'
-import type { LspSource, McpSource } from '#arcanist/sources/types'
 import { describeError, METHOD_WORKSPACE_STATUS } from 'sigil'
-import type { WorkspaceInfo } from 'sigil'
+
+import { CoreError } from '#arcanist/domain/errors'
+import { textProduced } from '#arcanist/render/text'
 import { lspSource } from '#arcanist/sources/lsp'
 import { mcpSource } from '#arcanist/sources/mcp'
+
+import type { WorkspaceInfo } from 'sigil'
+
+import type { Json } from '#arcanist/domain/errors'
+import type { BindingPort, RpcPort } from '#arcanist/ports/types'
+import type { LspSource, McpSource } from '#arcanist/sources/types'
 
 /** Default workspace and concurrency budgets for one fan-out. */
 export const DEFAULT_FANOUT = {

@@ -5,6 +5,7 @@
 // to the challenge; "1" must be refused with the version-mismatch close code.
 //
 // Usage: node probe-version.ts <url> <version> [pubkey]   -> prints one JSON line
+
 const [url, version, pubkey] = process.argv.slice(2)
 if (url === undefined || version === undefined) {
   throw new Error('usage: probe-version.ts <url> <version> [pubkey]')

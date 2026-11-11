@@ -1,11 +1,8 @@
+import { DETAIL_IMAGE_TOO_LARGE, IMAGE_CHUNK_BYTES, MAX_IMAGE_BYTES, SigilError } from 'sigil'
+
+import type { ImageMediaType } from 'sigil'
+
 import type { ImageStream } from '#arcanist/sources/image/stream'
-import {
-  DETAIL_IMAGE_TOO_LARGE,
-  IMAGE_CHUNK_BYTES,
-  MAX_IMAGE_BYTES,
-  SigilError,
-  type ImageMediaType,
-} from 'sigil'
 
 /**
  * `data.reason` of a `path_invalid` failure the target's own path policy raised.

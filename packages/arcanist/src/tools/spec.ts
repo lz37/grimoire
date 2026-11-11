@@ -1,5 +1,5 @@
-import type { Anchor } from '#arcanist/domain/scope'
 import type { AnchorStore } from '#arcanist/domain/anchor'
+import type { Anchor } from '#arcanist/domain/scope'
 import type { BindingPort, Metrics } from '#arcanist/ports/types'
 import type { AdviceSeam } from '#arcanist/runtime/advice'
 import type {
@@ -13,11 +13,14 @@ import type {
   ShellSource,
   WorkspaceSource,
 } from '#arcanist/sources/types'
-import type { JsonSchemaObject } from '#arcanist/tools/schema'
 import type { Produced } from '#arcanist/tools/produced'
+import type { JsonSchemaObject } from '#arcanist/tools/schema'
 
-/** Everything one call can read besides its own arguments. */
-/** The id a call from outside any Agent is filed under. */
+/**
+ * Everything one call can read besides its own arguments.
+ *
+ * The id a call from outside any Agent is filed under.
+ */
 export const ANONYMOUS_AGENT_ID = 'unknown'
 
 export interface CallContext {

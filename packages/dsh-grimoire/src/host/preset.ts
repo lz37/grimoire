@@ -1,19 +1,3 @@
-/**
- * The grimoire preset declaration, shipped with the plugin.
- *
- * A preset is a child plugin list, nothing else: `@deepseek-ai/dsh-agent-preset`
- * is a thirty-line row whose whole body is `registry.register(config)`. Declaring
- * it here means a deployment writes one row for the host plugin instead of
- * copying this list into YAML, and the two rows that are easiest to get wrong —
- * the cleared instruction candidates and the mode row's preset id — cannot drift
- * from the plugin that implements them.
- *
- * The declaration composes only what a remote session needs: the persona, the
- * instruction chain, the time context, the mode plane, and dsh's own todo, web,
- * ask-user, compaction, and delegation rows. It deliberately has no `tool-bash`,
- * `tool-fs`, `tool-fs-search`, or `tool-jobs` row: the whole point of this preset
- * is that the local execution surface is replaced, not augmented.
- */
 import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry'
 
 /** The preset id every deployment uses unless it renames one. */
@@ -61,7 +45,24 @@ export const DEFAULT_PRESET_CONFIG: PresetConfig = {
   groups: true,
 }
 
-/** The one child list, as `@deepseek-ai/dsh-agent-preset` would receive it. */
+/**
+ * The one child list, as `@deepseek-ai/dsh-agent-preset` would receive it.
+ *
+ * The grimoire preset declaration, shipped with the plugin.
+ *
+ * A preset is a child plugin list, nothing else: `@deepseek-ai/dsh-agent-preset`
+ * is a thirty-line row whose whole body is `registry.register(config)`. Declaring
+ * it here means a deployment writes one row for the host plugin instead of
+ * copying this list into YAML, and the two rows that are easiest to get wrong —
+ * the cleared instruction candidates and the mode row's preset id — cannot drift
+ * from the plugin that implements them.
+ *
+ * The declaration composes only what a remote session needs: the persona, the
+ * instruction chain, the time context, the mode plane, and dsh's own todo, web,
+ * ask-user, compaction, and delegation rows. It deliberately has no `tool-bash`,
+ * `tool-fs`, `tool-fs-search`, or `tool-jobs` row: the whole point of this preset
+ * is that the local execution surface is replaced, not augmented.
+ */
 export function grimoirePreset(config: PresetConfig): PresetDefinition {
   const id = config.id
   return {

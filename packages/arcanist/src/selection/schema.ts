@@ -1,5 +1,6 @@
-import type { ReadCapability } from '#arcanist/selection/capabilities'
 import { CoreError } from '#arcanist/domain/errors'
+
+import type { ReadCapability } from '#arcanist/selection/capabilities'
 
 export interface SelectorProperty {
   readonly type: 'array'

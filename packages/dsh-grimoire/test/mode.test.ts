@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+
 import { startPlugin } from './support/plugin.js'
+
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 
 const localRead = { name: 'read' } as ToolDefinition
 

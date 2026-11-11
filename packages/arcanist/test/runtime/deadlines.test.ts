@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+
 import { DEADLINE_BY_METHOD, DEFAULT_DEADLINE_MS, deadlineFor } from '#arcanist/runtime/deadlines'
 
 describe('deadlineFor', () => {

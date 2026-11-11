@@ -1,10 +1,12 @@
-import type { Json } from '#arcanist/domain/errors'
-import type { BindingPort, RpcPort, WorkspaceSummary } from '#arcanist/ports/types'
+import { METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS } from 'sigil'
+
 import { textProduced } from '#arcanist/render/text'
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
 import { readItems } from '#arcanist/selection/items'
+
+import type { Json } from '#arcanist/domain/errors'
+import type { BindingPort, RpcPort, WorkspaceSummary } from '#arcanist/ports/types'
 import type { WorkspaceSource } from '#arcanist/sources/types'
-import { METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS } from 'sigil'
 
 function summaryValue(workspace: WorkspaceSummary): Json {
   return {

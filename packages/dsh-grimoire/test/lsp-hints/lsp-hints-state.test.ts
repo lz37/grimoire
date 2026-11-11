@@ -1,23 +1,12 @@
-/**
- * The LSP advice provider's delivery rules, driven by a scripted link.
- *
- * These are the cases a socket-level test cannot time reliably: a probe still in
- * flight when its agent is disposed or its node identity replaced, compaction
- * clearing history under a probe, and a probe that fails. Delivery is scoped to
- * `agent × node identity × workspace × group` and survives a `close`/`re-open`
- * until the agent or the identity is forgotten or that agent's compaction ends; a
- * failed, empty or stale probe consumes nothing and leaves the group reachable.
- *
- * The message itself is asserted here too: the canonical result carries only the
- * structured half, so the wording a model reads is observable on the advisory
- * object alone.
- */
+import { METHOD_FS_STAT, METHOD_SEARCH_GLOB, METHOD_WORKSPACE_STATUS, SigilError } from 'sigil'
 import { describe, expect, it } from 'vitest'
+
+import { LSP_HINT_LABEL, LspConfigAdvice } from '#dsh-grimoire/lsp-hints/lsp-hints'
+
 import type { Logger } from '@deepseek-ai/cordis'
 import type { AdviceInput, Advisory } from 'arcanist'
-import { METHOD_FS_STAT, METHOD_SEARCH_GLOB, METHOD_WORKSPACE_STATUS, SigilError } from 'sigil'
+
 import type { RemoteLink } from '#dsh-grimoire/tools/link'
-import { LSP_HINT_LABEL, LspConfigAdvice } from '#dsh-grimoire/lsp-hints/lsp-hints'
 
 const ROOT = '/home/zero/proj'
 const OTHER_ROOT = '/home/zero/other'
@@ -202,6 +191,20 @@ function jsonBlocks(text: string): string[] {
   return [...text.matchAll(/```json\n([\s\S]*?)\n```/g)].map((match) => match[1] ?? '')
 }
 
+/**
+ * The LSP advice provider's delivery rules, driven by a scripted link.
+ *
+ * These are the cases a socket-level test cannot time reliably: a probe still in
+ * flight when its agent is disposed or its node identity replaced, compaction
+ * clearing history under a probe, and a probe that fails. Delivery is scoped to
+ * `agent × node identity × workspace × group` and survives a `close`/`re-open`
+ * until the agent or the identity is forgotten or that agent's compaction ends; a
+ * failed, empty or stale probe consumes nothing and leaves the group reachable.
+ *
+ * The message itself is asserted here too: the canonical result carries only the
+ * structured half, so the wording a model reads is observable on the advisory
+ * object alone.
+ */
 describe('LSP advice delivery', () => {
   it('delivers a group once, and never again without adoption', async () => {
     const link = new ScriptedLink()

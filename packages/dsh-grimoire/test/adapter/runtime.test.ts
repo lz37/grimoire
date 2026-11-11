@@ -1,21 +1,17 @@
-/**
- * The field-based surface as this plugin actually registers it.
- *
- * Four properties are load-bearing and none of them is visible from the core's
- * own tests: the parameter dialect survives dsh's compiler, the whole surface
- * lands in each Agent scope with nothing global, an Agent's anchor is inherited
- * from the Agent that created it and forgotten when it goes, and one call still
- * reaches a real link. The first three are checked against the plugin host; the
- * fourth connects a fake node over the real transport.
- */
+import { createTools } from 'arcanist'
+import { connectFakeNode, keypair, waitFor } from 'sigil/testing'
+import { afterEach, describe, expect, it } from 'vitest'
+
+import { toDshParameters } from '#dsh-grimoire/adapter/schema'
+
+import { startPlugin } from '../support/plugin.js'
+
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
-import { createTools } from 'arcanist'
-import { afterEach, describe, expect, it } from 'vitest'
-import { toDshParameters } from '#dsh-grimoire/adapter/schema'
 import type { Request, WeavedToSigil } from 'sigil'
-import { connectFakeNode, keypair, waitFor, type FakeNode } from 'sigil/testing'
-import { startPlugin, type FakeAgent, type PluginHost } from '../support/plugin.js'
+import type { FakeNode } from 'sigil/testing'
+
+import type { FakeAgent, PluginHost } from '../support/plugin.js'
 
 const hosts: PluginHost[] = []
 const nodes: FakeNode[] = []
@@ -94,6 +90,16 @@ function ok(request: Request, result: unknown): WeavedToSigil {
   return { type: 'response', id: request.id, ok: true, result }
 }
 
+/**
+ * The field-based surface as this plugin actually registers it.
+ *
+ * Four properties are load-bearing and none of them is visible from the core's
+ * own tests: the parameter dialect survives dsh's compiler, the whole surface
+ * lands in each Agent scope with nothing global, an Agent's anchor is inherited
+ * from the Agent that created it and forgotten when it goes, and one call still
+ * reaches a real link. The first three are checked against the plugin host; the
+ * fourth connects a fake node over the real transport.
+ */
 describe('parameter conversion', () => {
   it('carries a numeric bound as text instead of an unsupported keyword', () => {
     const read = createTools().find((spec) => spec.name === 'read')

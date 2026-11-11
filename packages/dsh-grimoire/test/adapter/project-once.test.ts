@@ -1,13 +1,7 @@
-/**
- * The adapter must run exactly one projection per executed result.
- *
- * This is the only test that observes the real `toDshTool` path rather than
- * calling `project` itself, so it is what makes "one projector" a property of the
- * adapter instead of a convention the tests happen to share.
- */
+import { vi } from 'vitest'
+
 import type * as Arcanist from 'arcanist'
 import type { Produced } from 'arcanist'
-import { vi } from 'vitest'
 
 const projectSpy = vi.hoisted(() => vi.fn())
 
@@ -17,10 +11,13 @@ vi.mock('arcanist', async (importOriginal) => {
   return { ...actual, project: projectSpy }
 })
 
-import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
-import type { ContextFor } from '#dsh-grimoire/adapter/tool'
 import { beforeEach, describe, expect, it } from 'vitest'
+
 import { toDshTool } from '#dsh-grimoire/adapter/tool'
+
+import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
+
+import type { ContextFor } from '#dsh-grimoire/adapter/tool'
 
 /** A context the probe tools never read: they answer from the spec itself. */
 const contextFor = (() => ({})) as unknown as ContextFor
@@ -47,6 +44,13 @@ beforeEach(() => {
   projectSpy.mockClear()
 })
 
+/**
+ * The adapter must run exactly one projection per executed result.
+ *
+ * This is the only test that observes the real `toDshTool` path rather than
+ * calling `project` itself, so it is what makes "one projector" a property of the
+ * adapter instead of a convention the tests happen to share.
+ */
 describe('toDshTool', () => {
   it('projects each result exactly once', async () => {
     const tool = toDshTool(probe({ value: { ok: true }, text: 'body' }), contextFor, () => {})

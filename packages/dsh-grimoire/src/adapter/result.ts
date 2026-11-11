@@ -1,8 +1,9 @@
-/** Convert core outcomes into the canonical value dsh validates and renders. */
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { ContentPart, Json, ToolOutcome } from 'arcanist'
 
-/** The canonical value one adapter tool returns. */
+/**
+ * The canonical value one adapter tool returns.
+ */
 export interface CanonicalOutcome {
   readonly value: Json
   readonly content: readonly ContentPart[]
@@ -15,6 +16,8 @@ type ImageBlock = Extract<ContentBlock, { type: 'image' }>
 
 /**
  * Wrap a core outcome; dsh validates this object against `{type:"json"}`.
+ *
+ * Convert core outcomes into the canonical value dsh validates and renders.
  *
  * The content parts travel whole, attachment reference included: the reference is
  * the attachment store's own identity for bytes it already holds, and dropping

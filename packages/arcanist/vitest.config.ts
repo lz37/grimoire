@@ -1,4 +1,5 @@
 import { fileURLToPath } from 'node:url'
+
 import { defineConfig } from 'vitest/config'
 
 /** Tests resolve `#arcanist/*` to sources, never to a stale `lib/`. */

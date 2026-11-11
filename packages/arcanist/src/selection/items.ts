@@ -1,5 +1,6 @@
-import type { ReadCapability } from '#arcanist/selection/capabilities'
 import { normalize, nextSelector, parseSelector } from '#arcanist/selection/select'
+
+import type { ReadCapability } from '#arcanist/selection/capabilities'
 import type { Span } from '#arcanist/selection/select'
 
 export interface ItemPage<T> {

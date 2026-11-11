@@ -1,4 +1,44 @@
+import { basename, extname } from 'node:path'
+
+import { isSigilError, METHOD_FS_IMAGE, SigilError } from 'sigil'
+
+import { imageResult } from '#arcanist/sources/image/render'
+import {
+  assertDeploymentAccepts,
+  effectiveImageLimit,
+  IMAGE_EXTENSIONS,
+  refuseCapability,
+} from '#arcanist/sources/image/sniff'
+import { saveFailure } from '#arcanist/sources/image/store'
+import { ImageStream } from '#arcanist/sources/image/stream'
+
+import type { FsImageParams, RequestEvent } from 'sigil'
+
+import type { ImageAttachment } from '#arcanist/domain/image'
+import type { Scope } from '#arcanist/domain/scope'
+import type { ImagePort, ImageReadOptions, RpcPort, StoredImage } from '#arcanist/ports/types'
+import type { ImageAttachmentStore } from '#arcanist/sources/image/store'
+
+export { IMAGE_REASON_TYPE_NOT_ACCEPTED } from '#arcanist/sources/image/sniff'
+export type { ImageAttachmentStore }
+
+/** Relative deadline for one `fs.image`, matching the documented image budget. */
+export const IMAGE_DEADLINE_MS = 60_000
+
+/** `data.reason` for a deployment with no image attachment store mounted. */
+export const IMAGE_REASON_ATTACHMENTS_UNAVAILABLE = 'attachments_unavailable'
+
+/** What building the image port needs: the routed request face and the store. */
+export interface ImagePortDeps {
+  /** Per-call request face; routing stays in the RPC port. */
+  readonly rpc: RpcPort
+  /** The deployment's attachment store, when one is mounted. */
+  readonly store?: ImageAttachmentStore
+}
+
 /**
+ * Build the image port this deployment's `read` uses.
+ *
  * The `read ... :img` branch as this deployment can actually complete it.
  *
  * An image is not a text window with a different renderer: the node opens the
@@ -44,47 +84,6 @@
  * reports is re-raised with its own code and structured `data` intact, so
  * `data.reason` and `data.detail` reach the caller. Nothing here can read this
  * machine's disk.
- */
-import { basename, extname } from 'node:path'
-import type { ImageAttachment } from '#arcanist/domain/image'
-import type { Scope } from '#arcanist/domain/scope'
-import type { ImagePort, ImageReadOptions, RpcPort, StoredImage } from '#arcanist/ports/types'
-import { imageResult } from '#arcanist/sources/image/render'
-import {
-  assertDeploymentAccepts,
-  effectiveImageLimit,
-  IMAGE_EXTENSIONS,
-  refuseCapability,
-} from '#arcanist/sources/image/sniff'
-import { type ImageAttachmentStore, saveFailure } from '#arcanist/sources/image/store'
-import { ImageStream } from '#arcanist/sources/image/stream'
-import {
-  isSigilError,
-  METHOD_FS_IMAGE,
-  SigilError,
-  type FsImageParams,
-  type RequestEvent,
-} from 'sigil'
-
-export { IMAGE_REASON_TYPE_NOT_ACCEPTED } from '#arcanist/sources/image/sniff'
-export type { ImageAttachmentStore }
-
-/** Relative deadline for one `fs.image`, matching the documented image budget. */
-export const IMAGE_DEADLINE_MS = 60_000
-
-/** `data.reason` for a deployment with no image attachment store mounted. */
-export const IMAGE_REASON_ATTACHMENTS_UNAVAILABLE = 'attachments_unavailable'
-
-/** What building the image port needs: the routed request face and the store. */
-export interface ImagePortDeps {
-  /** Per-call request face; routing stays in the RPC port. */
-  readonly rpc: RpcPort
-  /** The deployment's attachment store, when one is mounted. */
-  readonly store?: ImageAttachmentStore
-}
-
-/**
- * Build the image port this deployment's `read` uses.
  *
  * @param deps - the registry, the live links, and the plugin context.
  * @param call - the running call, whose signal and Agent label the request carries.

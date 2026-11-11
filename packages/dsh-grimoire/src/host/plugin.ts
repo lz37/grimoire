@@ -1,78 +1,41 @@
-/**
- * dsh-grimoire — the dsh host adapter for the grimoire node link.
- *
- * `SigilHub` owns the exact WebSocket upgrade path (`/sigil`), the handshake
- * that proves a node holds the private half of a trusted Ed25519 key, the
- * in-memory registry of admitted nodes, and the accepted sockets. This plugin
- * mounts the route on dsh's web server and closes the hub when its fiber is
- * disposed, so a reload cannot leave a half-served node behind.
- *
- * Two live sockets for one `node_id` are never allowed: the newer authenticated
- * connection replaces the older one, which is closed 4003, and the registry's
- * generation fence keeps the losing socket from touching the winner on its way
- * out. Liveness is proven by the link's own ping watchdog rather than assumed
- * from the registry, with the budget this configuration advertises in `welcome`.
- *
- * The model-facing surface is arcanist's, and it is Agent-scoped. One
- * process-wide runtime backs the field-based tools — `node`, `workspace`,
- * `anchor`, `read`, `write`, `edit`, `delete`, `global*`, `result`, `mcp`,
- * `lsp`, `shell`, `glob`, `grep`, and the three `job_*` tools — and every one of
- * them is registered into each Agent scope, so an agent that cannot be served
- * remotely keeps no read, write, edit, shell, or search rather than falling back
- * to this machine. Nothing is registered globally: a process with no agents has
- * an empty model surface, and masking the inherited local tools is the closed
- * state rather than a fallback. The tool descriptions live in the core; this
- * module only decides what they run against.
- *
- * Two per-Agent facts outlive a call. The anchor table remembers the default
- * node and workspace each Agent pinned, copied to a subagent at creation so a
- * delegated conversation starts where its creator was, and the `result`
- * snapshots belong to the Agent that produced them.
- *
- * The remote file tools no longer own an `FsTarget` or a policy plane: the core
- * addresses a node by field and the node decides what a path means, which is the
- * field-addressed contract this slice implements.
- *
- * The body of this module is one orchestrator and eight named phases. `apply`
- * resolves the configuration, builds the one `Host` record every phase shares,
- * and calls the phases in dependency order; each phase owns its own closures, so
- * a reader looking for "where does a notice get delivered" lands in
- * {@link createNotices} instead of scanning a 400-line function.
- */
-import type { Context, Logger } from '@deepseek-ai/cordis'
-import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import z from '@deepseek-ai/schemastery'
-import { type Arcanist, createArcanist, type PushPort } from 'arcanist'
-import { createLspAdvice, type LspAdvice } from '#dsh-grimoire/lsp-hints/runtime'
-import { asJobFinished, deliverJobFinished } from '#dsh-grimoire/notices/job-finished'
-import { asMcpIdleStop, deliverMcpIdleStopped } from '#dsh-grimoire/notices/mcp-idle'
-import { ContextPush } from '#dsh-grimoire/push/context-push'
+import { createArcanist } from 'arcanist'
 import {
   describeError,
   NOTIFY_JOB_FINISHED,
   NOTIFY_MCP_IDLE_STOPPED,
   parseTrustedKeys,
-  type SigilLink,
-  type HeartbeatBudget,
   HEARTBEAT_PING_INTERVAL_MS,
   HEARTBEAT_PONG_TIMEOUT_MS,
-  type NodeNotice,
   SIGIL_WS_PATH,
   SigilHub,
 } from 'sigil'
-import {
-  ensureStorageDomains,
-  storageGlobalStore,
-  type OpenedStorageDomains,
-} from '#dsh-grimoire/storage/global'
-import { SigilToolErrorBoundary } from '#dsh-grimoire/tools/harness'
-import { GRIMOIRE_HOST, setGrimoireHost, type GrimoireHost } from '#dsh-grimoire/contract'
-import { buildPorts } from '#dsh-grimoire/host/ports'
-import { DEFAULT_PRESET_CONFIG, grimoirePreset, type PresetConfig } from '#dsh-grimoire/host/preset'
 
-/** Plugin name registered with the Loader. */
+import { GRIMOIRE_HOST, setGrimoireHost } from '#dsh-grimoire/contract'
+import { buildPorts } from '#dsh-grimoire/host/ports'
+import { DEFAULT_PRESET_CONFIG, grimoirePreset } from '#dsh-grimoire/host/preset'
+import { createLspAdvice } from '#dsh-grimoire/lsp-hints/runtime'
+import { asJobFinished, deliverJobFinished } from '#dsh-grimoire/notices/job-finished'
+import { asMcpIdleStop, deliverMcpIdleStopped } from '#dsh-grimoire/notices/mcp-idle'
+import { ContextPush } from '#dsh-grimoire/push/context-push'
+import { ensureStorageDomains, storageGlobalStore } from '#dsh-grimoire/storage/global'
+import { SigilToolErrorBoundary } from '#dsh-grimoire/tools/harness'
+
+import type { Context, Logger } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
+import type { Arcanist, PushPort } from 'arcanist'
+import type { SigilLink, HeartbeatBudget, NodeNotice } from 'sigil'
+
+import type { GrimoireHost } from '#dsh-grimoire/contract'
+import type { PresetConfig } from '#dsh-grimoire/host/preset'
+import type { LspAdvice } from '#dsh-grimoire/lsp-hints/runtime'
+import type { OpenedStorageDomains } from '#dsh-grimoire/storage/global'
+
+/**
+ * Plugin name registered with the Loader.
+ */
 export const name = 'dsh-grimoire'
 
 /** Services this plugin consumes: the socket to serve, tools, and live agents. */
@@ -631,7 +594,15 @@ function installNodeReplacement(host: Host, parts: ArcanistParts): void {
   })
 }
 
-/** Serve `/sigil` on dsh's web server for the life of this fiber. */
+/**
+ * Serve `/sigil` on dsh's web server for the life of this fiber.
+ *
+ * `SigilHub` owns the exact WebSocket upgrade path (`/sigil`), the handshake
+ * that proves a node holds the private half of a trusted Ed25519 key, the
+ * in-memory registry of admitted nodes, and the accepted sockets. This plugin
+ * mounts the route on dsh's web server and closes the hub when its fiber is
+ * disposed, so a reload cannot leave a half-served node behind.
+ */
 function installSigilRoute({ ctx, hub }: Host): void {
   ctx.effect(() => {
     const route: WebUpgradeRoute = {
@@ -646,7 +617,20 @@ function installSigilRoute({ ctx, hub }: Host): void {
   })
 }
 
-/** Install and remove one Agent's facts as its scope comes and goes. */
+/**
+ * Install and remove one Agent's facts as its scope comes and goes.
+ *
+ * The model-facing surface is arcanist's, and it is Agent-scoped. One
+ * process-wide runtime backs the field-based tools — `node`, `workspace`,
+ * `anchor`, `read`, `write`, `edit`, `delete`, `global*`, `result`, `mcp`,
+ * `lsp`, `shell`, `glob`, `grep`, and the three `job_*` tools — and every one of
+ * them is registered into each Agent scope, so an agent that cannot be served
+ * remotely keeps no read, write, edit, shell, or search rather than falling back
+ * to this machine. Nothing is registered globally: a process with no agents has
+ * an empty model surface, and masking the inherited local tools is the closed
+ * state rather than a fallback. The tool descriptions live in the core; this
+ * module only decides what they run against.
+ */
 function installAgentPlane(host: Host, arcanist: Arcanist): void {
   const { ctx, agentCreated, agentDisposed, disposeHooks, compactHooks } = host
   /**

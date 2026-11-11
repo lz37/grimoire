@@ -1,14 +1,10 @@
-/**
- * Build the runtime every Arcanist tool runs on.
- *
- * One instance per process owns the anchor table, the read observations, and
- * the workspace mirror; only the RPC face and the alias table are per call,
- * because only they carry a signal and an Agent label.
- */
+import { describeError } from 'sigil'
+
 import { MemoryAnchorStore } from '#arcanist/domain/anchor'
-import type { Json } from '#arcanist/domain/errors'
 import { MemoryObservationStore } from '#arcanist/ports/types'
-import type { ObservationStore } from '#arcanist/ports/types'
+import { Bindings, NodeChains, WorkspaceCatalog } from '#arcanist/runtime/bindings'
+import { DEFAULT_FANOUT, lspPort, mcpPort } from '#arcanist/runtime/fanout'
+import { MirroringRpc } from '#arcanist/runtime/rpc'
 import { fsSource } from '#arcanist/sources/fs'
 import { globalSource } from '#arcanist/sources/global'
 import { jobSource } from '#arcanist/sources/job'
@@ -16,15 +12,15 @@ import { nodeSource } from '#arcanist/sources/node'
 import { resultSource } from '#arcanist/sources/result'
 import { shellSource } from '#arcanist/sources/shell'
 import { workspaceSource } from '#arcanist/sources/workspace'
-import type { FsSource, WorkspaceSource } from '#arcanist/sources/types'
-import { Bindings, NodeChains, WorkspaceCatalog } from '#arcanist/runtime/bindings'
-import { DEFAULT_FANOUT, lspPort, mcpPort } from '#arcanist/runtime/fanout'
-import type { AdviceOffer } from '#arcanist/runtime/advice'
-import { MirroringRpc } from '#arcanist/runtime/rpc'
-import type { Arcanist, ArcanistOptions, ContextFor, RuntimePorts } from '#arcanist/runtime/types'
+import { ANONYMOUS_AGENT_ID } from '#arcanist/tools/spec'
+
+import type { Json } from '#arcanist/domain/errors'
+import type { ObservationStore } from '#arcanist/ports/types'
 import type { RpcPort } from '#arcanist/ports/types'
-import { describeError } from 'sigil'
-import { ANONYMOUS_AGENT_ID, type CallContext } from '#arcanist/tools/spec'
+import type { AdviceOffer } from '#arcanist/runtime/advice'
+import type { Arcanist, ArcanistOptions, ContextFor, RuntimePorts } from '#arcanist/runtime/types'
+import type { FsSource, WorkspaceSource } from '#arcanist/sources/types'
+import type { CallContext } from '#arcanist/tools/spec'
 
 /** A record view of a JSON value, for the fields a projection reads. */
 function recordOf(value: unknown): Record<string, unknown> | undefined {
@@ -155,7 +151,13 @@ function workspacePort(
   }
 }
 
-/** Build the process-wide core. */
+/**
+ * Build the runtime every Arcanist tool runs on.
+ *
+ * One instance per process owns the anchor table, the read observations, and
+ * the workspace mirror; only the RPC face and the alias table are per call,
+ * because only they carry a signal and an Agent label.
+ */
 export function createArcanist(ports: RuntimePorts, options: ArcanistOptions = {}): Arcanist {
   const anchors = new MemoryAnchorStore()
   const observations = new MemoryObservationStore()

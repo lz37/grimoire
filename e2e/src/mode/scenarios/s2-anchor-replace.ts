@@ -2,6 +2,7 @@ import path from 'node:path'
 
 import { valueOf } from '../../harness/events.ts'
 import { NODES, ROOT_A } from '../config.ts'
+
 import type { Check, Scenario } from '../scenario.ts'
 
 export const s2AnchorReplace: Scenario = {

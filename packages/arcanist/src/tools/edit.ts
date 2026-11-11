@@ -1,5 +1,6 @@
 import { assertPathShape } from '#arcanist/domain/path'
 import { resolveScope } from '#arcanist/domain/scope'
+
 import type { ToolSpec } from '#arcanist/tools/spec'
 
 interface EditArgs {

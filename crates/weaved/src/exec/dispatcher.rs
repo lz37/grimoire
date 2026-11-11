@@ -3,149 +3,150 @@ use super::*;
 
 /// `timeout` for a request whose relative deadline elapsed.
 pub fn deadline_error(deadline: Duration) -> ProtocolError {
-    ProtocolError::new(
-        ErrorCode::Timeout,
-        format!("deadline of {} ms exceeded", deadline.as_millis()),
-    )
-    .with_data(serde_json::json!({
-        "reason": REASON_DEADLINE,
-        "deadline_ms": deadline.as_millis() as u64,
-    }))
+  ProtocolError::new(
+    ErrorCode::Timeout,
+    format!("deadline of {} ms exceeded", deadline.as_millis()),
+  )
+  .with_data(serde_json::json!({
+      "reason": REASON_DEADLINE,
+      "deadline_ms": deadline.as_millis() as u64,
+  }))
 }
 
 /// `cancelled` for a request the sigil withdrew, carrying its reason.
 pub fn cancelled(reason: &str) -> ProtocolError {
-    ProtocolError::new(ErrorCode::Cancelled, "request cancelled")
-        .with_data(serde_json::json!({ "reason": reason }))
+  ProtocolError::new(ErrorCode::Cancelled, "request cancelled")
+    .with_data(serde_json::json!({ "reason": reason }))
 }
 
 type Slots = Mutex<HashMap<String, StopSignal>>;
 
 /// Owns the in-flight requests of one link.
 pub struct Dispatcher {
-    out: mpsc::Sender<WeavedToSigil>,
-    backend: Arc<dyn Backend>,
-    slots: Arc<Slots>,
-    tasks: JoinSet<()>,
-    /// What this link has read. One dispatcher is one connection, so this is
-    /// dropped when the link is, and a reconnect starts with nothing observed.
-    watch: Arc<Watch>,
+  out: mpsc::Sender<WeavedToSigil>,
+  backend: Arc<dyn Backend>,
+  slots: Arc<Slots>,
+  tasks: JoinSet<()>,
+  /// What this link has read. One dispatcher is one connection, so this is
+  /// dropped when the link is, and a reconnect starts with nothing observed.
+  watch: Arc<Watch>,
 }
 
 impl Dispatcher {
-    pub fn new(
-        out: mpsc::Sender<WeavedToSigil>,
-        backend: Arc<dyn Backend>,
-        watch: Arc<Watch>,
-    ) -> Self {
-        Self {
-            out,
-            backend,
-            slots: Arc::new(Mutex::new(HashMap::new())),
-            tasks: JoinSet::new(),
-            watch,
-        }
+  pub fn new(
+    out: mpsc::Sender<WeavedToSigil>,
+    backend: Arc<dyn Backend>,
+    watch: Arc<Watch>,
+  ) -> Self {
+    Self {
+      out,
+      backend,
+      slots: Arc::new(Mutex::new(HashMap::new())),
+      tasks: JoinSet::new(),
+      watch,
     }
+  }
 
-    /// Run one request in the background.
-    pub fn spawn(&mut self, request: Request) {
-        let stop = StopSignal::new();
-        lock(&self.slots).insert(request.id.clone(), stop.clone());
-        let backend = Arc::clone(&self.backend);
-        let out = self.out.clone();
-        let slots = Arc::clone(&self.slots);
-        let watch = Arc::clone(&self.watch);
-        self.tasks
-            .spawn(async move { run(request, backend, out, slots, stop, watch).await });
-    }
+  /// Run one request in the background.
+  pub fn spawn(&mut self, request: Request) {
+    let stop = StopSignal::new();
+    lock(&self.slots).insert(request.id.clone(), stop.clone());
+    let backend = Arc::clone(&self.backend);
+    let out = self.out.clone();
+    let slots = Arc::clone(&self.slots);
+    let watch = Arc::clone(&self.watch);
+    self
+      .tasks
+      .spawn(async move { run(request, backend, out, slots, stop, watch).await });
+  }
 
-    /// Take a live request's slot. `Some` means this cancel is the one that
-    /// answers; `None` means the request already settled (or never existed), so
-    /// the caller must stay quiet. The returned signal stops the work itself.
-    pub fn cancel(&mut self, id: &str) -> Option<StopSignal> {
-        lock(&self.slots).remove(id)
-    }
+  /// Take a live request's slot. `Some` means this cancel is the one that
+  /// answers; `None` means the request already settled (or never existed), so
+  /// the caller must stay quiet. The returned signal stops the work itself.
+  pub fn cancel(&mut self, id: &str) -> Option<StopSignal> {
+    lock(&self.slots).remove(id)
+  }
 
-    /// Abort every task and forget every slot: a lost link answers nothing.
-    ///
-    /// Each in-flight request is told to stop first. Aborting a task drops its
-    /// future, but work already handed to the blocking pool cannot be aborted, so
-    /// a tree search would otherwise keep walking a tree nobody can receive an
-    /// answer about; the latch is what ends it at its next entry.
-    pub fn abort_all(&mut self) {
-        {
-            let slots = lock(&self.slots);
-            for stop in slots.values() {
-                stop.stop();
-            }
-        }
-        self.tasks.abort_all();
-        lock(&self.slots).clear();
+  /// Abort every task and forget every slot: a lost link answers nothing.
+  ///
+  /// Each in-flight request is told to stop first. Aborting a task drops its
+  /// future, but work already handed to the blocking pool cannot be aborted, so
+  /// a tree search would otherwise keep walking a tree nobody can receive an
+  /// answer about; the latch is what ends it at its next entry.
+  pub fn abort_all(&mut self) {
+    {
+      let slots = lock(&self.slots);
+      for stop in slots.values() {
+        stop.stop();
+      }
     }
+    self.tasks.abort_all();
+    lock(&self.slots).clear();
+  }
 }
 
 impl Drop for Dispatcher {
-    fn drop(&mut self) {
-        self.abort_all();
-    }
+  fn drop(&mut self) {
+    self.abort_all();
+  }
 }
 
 async fn run(
-    request: Request,
-    backend: Arc<dyn Backend>,
-    out: mpsc::Sender<WeavedToSigil>,
-    slots: Arc<Slots>,
-    stop: StopSignal,
-    watch: Arc<Watch>,
+  request: Request,
+  backend: Arc<dyn Backend>,
+  out: mpsc::Sender<WeavedToSigil>,
+  slots: Arc<Slots>,
+  stop: StopSignal,
+  watch: Arc<Watch>,
 ) {
-    let id = request.id.clone();
-    let deadline = Duration::from_millis(request.deadline_ms);
+  let id = request.id.clone();
+  let deadline = Duration::from_millis(request.deadline_ms);
 
-    let terminal = match backend.stream(StreamTask {
-        request: request.clone(),
-        out: out.clone(),
-        stop: stop.clone(),
-        watch: Arc::clone(&watch),
-    }) {
-        // A streaming backend owns its events, its deadline and its cleanup: the
-        // dispatcher only asks whether this task still owns the slot.
-        Some(streaming) => streaming.await,
-        None => {
-            let work = tokio::task::spawn_blocking(move || backend.execute(&request, &watch));
-            tokio::select! {
-                biased;
-                // The loop already answered `cancelled`; this task only stops.
-                () = stop.stopped() => return,
-                () = tokio::time::sleep(deadline) => Terminal::Err(deadline_error(deadline)),
-                joined = work => match joined {
-                    Ok(terminal) => terminal,
-                    Err(error) => Terminal::Err(
-                        ProtocolError::new(
-                            ErrorCode::UpstreamError,
-                            format!("request task failed: {error}"),
-                        )
-                        .with_data(serde_json::json!({ "reason": REASON_TASK_FAILED })),
-                    ),
-                },
-            }
-        }
-    };
-
-    // Losing the race to a cancel means the loop already settled this id.
-    if lock(&slots).remove(&id).is_none() {
-        return;
+  let terminal = match backend.stream(StreamTask {
+    request: request.clone(),
+    out: out.clone(),
+    stop: stop.clone(),
+    watch: Arc::clone(&watch),
+  }) {
+    // A streaming backend owns its events, its deadline and its cleanup: the
+    // dispatcher only asks whether this task still owns the slot.
+    Some(streaming) => streaming.await,
+    None => {
+      let work = tokio::task::spawn_blocking(move || backend.execute(&request, &watch));
+      tokio::select! {
+          biased;
+          // The loop already answered `cancelled`; this task only stops.
+          () = stop.stopped() => return,
+          () = tokio::time::sleep(deadline) => Terminal::Err(deadline_error(deadline)),
+          joined = work => match joined {
+              Ok(terminal) => terminal,
+              Err(error) => Terminal::Err(
+                  ProtocolError::new(
+                      ErrorCode::UpstreamError,
+                      format!("request task failed: {error}"),
+                  )
+                  .with_data(serde_json::json!({ "reason": REASON_TASK_FAILED })),
+              ),
+          },
+      }
     }
-    let response = match terminal {
-        Terminal::Ok(result) => Response::ok(id, result),
-        Terminal::Err(error) => Response::err(id, error),
-    };
-    let _ = out.send(WeavedToSigil::Response(response)).await;
+  };
+
+  // Losing the race to a cancel means the loop already settled this id.
+  if lock(&slots).remove(&id).is_none() {
+    return;
+  }
+  let response = match terminal {
+    Terminal::Ok(result) => Response::ok(id, result),
+    Terminal::Err(error) => Response::err(id, error),
+  };
+  let _ = out.send(WeavedToSigil::Response(response)).await;
 }
 
 /// A poisoned slot map still holds valid data; recovering it is better than
 /// failing a request because another task panicked.
 fn lock(slots: &Slots) -> MutexGuard<'_, HashMap<String, StopSignal>> {
-    slots
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+  slots
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner())
 }

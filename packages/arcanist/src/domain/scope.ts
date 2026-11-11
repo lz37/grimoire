@@ -1,10 +1,3 @@
-/**
- * Scope resolution: explicit fields first, then the agent's anchor.
- *
- * The core never resolves paths against the filesystem. It only decides which
- * `(node, workspace)` pair a call means and, when a workspace is named, which
- * real root the binding table reports.
- */
 import { CoreError } from '#arcanist/domain/errors'
 
 /** A node alias, as the registry reports it. */
@@ -43,9 +36,15 @@ export interface ScopeInput {
 /**
  * Resolve one call's node/workspace.
  *
+ * Explicit fields first, then the agent's anchor.
+ *
  * A workspace-only request is resolved against the connected nodes: one match
  * is used, several are `ws_ambiguous`, none is `ws_unknown`. A node-only
  * request has no root. Neither explicit nor anchored means `node_required`.
+ *
+ * The core never resolves paths against the filesystem. It only decides which
+ * `(node, workspace)` pair a call means and, when a workspace is named, which
+ * real root the binding table reports.
  */
 export function resolveScope(input: ScopeInput, anchor: Anchor, bindings: Bindings): Scope {
   const node = input.node ?? anchor.node

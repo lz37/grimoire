@@ -5,6 +5,7 @@ import { PACKAGE_ROOT } from '../../harness/context.ts'
 import { runSync } from '../../harness/process.ts'
 import { stateOf } from '../../harness/profile.ts'
 import { CONTEXT, NODES, SIGIL_PORT } from '../config.ts'
+
 import type { Check, Scenario } from '../scenario.ts'
 
 interface ProbeOutcome {

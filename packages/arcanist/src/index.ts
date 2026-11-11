@@ -1,5 +1,5 @@
-/** Arcanist core: field-based scopes, sources, tool specs, and projections. */
 export { CoreError } from '#arcanist/domain/errors'
+
 export type { FailureCode, Json } from '#arcanist/domain/errors'
 export type {
   Anchor,

@@ -1,13 +1,5 @@
-/**
- * The bundled example table and the pure rules that turn it into a suggestion.
- *
- * These assertions are about the *knowledge*, not about a node: the table is
- * inlined data, and every function here is pure. What matters is that the data
- * stays OMP's preset table, that an example can never carry Arcanist's metadata or
- * OMP's runtime hints, that alternatives stay an explicit choice, and that marker
- * and file-type filtering matches what weaved would do with a written entry.
- */
 import { describe, expect, it } from 'vitest'
+
 import {
   exampleEntry,
   exampleGroups,
@@ -18,8 +10,9 @@ import {
   MAX_EXAMPLE_GROUPS,
   serversDocument,
   TABLE,
-  type ServerDeclaration,
 } from '#dsh-grimoire/lsp-hints/presets'
+
+import type { ServerDeclaration } from '#dsh-grimoire/lsp-hints/presets'
 
 /**
  * One declaration map for a test: file types and `disabled` are the only fields a
@@ -56,6 +49,15 @@ const INTERNAL_FIELDS = [
   'warmupTimeoutMs',
 ]
 
+/**
+ * The bundled example table and the pure rules that turn it into a suggestion.
+ *
+ * These assertions are about the *knowledge*, not about a node: the table is
+ * inlined data, and every function here is pure. What matters is that the data
+ * stays OMP's preset table, that an example can never carry Arcanist's metadata or
+ * OMP's runtime hints, that alternatives stay an explicit choice, and that marker
+ * and file-type filtering matches what weaved would do with a written entry.
+ */
 describe('the bundled LSP example table', () => {
   it('is OMP’s whole preset table, with this project as the host', () => {
     expect(Object.keys(TABLE)).toHaveLength(55)

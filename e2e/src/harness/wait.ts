@@ -1,5 +1,3 @@
-// Time, and the only two things the harness ever waits for: a log line and the
-// next poll.
 import fs from 'node:fs'
 
 export const sleep = (ms: number): Promise<void> => {

@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from 'vitest'
-import type { CoreError } from '#arcanist/domain/errors'
+
 import { readTool } from '#arcanist/tools/read'
+
 import { makeContext } from '../support/context.js'
+
+import type { CoreError } from '#arcanist/domain/errors'
 
 describe('read tool', () => {
   it('resolves the anchor and passes the default window', async () => {

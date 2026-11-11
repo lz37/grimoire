@@ -1,10 +1,12 @@
 import { describe, expect, it, vi } from 'vitest'
-import type { RpcPort } from '#arcanist/ports/types'
+
 import { fsSource } from '#arcanist/sources/fs'
 import { jobSource } from '#arcanist/sources/job'
 import { lspSource } from '#arcanist/sources/lsp'
 import { mcpSource } from '#arcanist/sources/mcp'
 import { DEFAULT_SHELL_TIMEOUT_MS, shellSource } from '#arcanist/sources/shell'
+
+import type { RpcPort } from '#arcanist/ports/types'
 
 const scope = { node: 'dev', workspace: 'proj', root: '/roots/dev/proj' }
 

@@ -1,21 +1,19 @@
-// Minimal language server for the field-tool E2E harness.
-//
-// Content-Length framed JSON-RPC over stdio. It answers one handshake, pushes
-// one diagnostic on every document sync, and answers `definition`,
-// `references` and `hover` with fixed results. Every received message is
-// appended to the trace file, so a scenario can prove the position weaved put on
-// the wire (the LSP wire counts UTF-16 code units, the tool surface counts
-// characters).
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const trace = process.argv[2] ?? process.env.E2E_LSP_TRACE
 
+/**
+ * Append one received message to the trace file, so a scenario can prove the
+ * position weaved put on the wire (the LSP wire counts UTF-16 code units, the
+ * tool surface counts characters).
+ */
 function record(entry: Record<string, unknown>): void {
   if (trace !== undefined) fs.appendFileSync(trace, `${JSON.stringify(entry)}\n`)
 }
 
+/** Write one Content-Length framed JSON-RPC message over stdio. */
 function write(message: Record<string, unknown>): void {
   const body = JSON.stringify({ jsonrpc: '2.0', ...message })
   process.stdout.write(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`)
@@ -40,6 +38,11 @@ interface Message {
   }
 }
 
+/**
+ * Answer one message for the minimal language server this harness runs: one
+ * handshake, one diagnostic per document sync, and fixed `definition`,
+ * `references` and `hover` results.
+ */
 function handle(message: Message): void {
   record({ direction: 'in', message })
   const { id, method, params } = message

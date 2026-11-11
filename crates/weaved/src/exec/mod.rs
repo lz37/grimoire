@@ -26,33 +26,39 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-
-use sigil_protocol::{
-    ErrorCode, FormatStatus, FsDeleteParams, FsEditParams, FsListParams, FsReadParams,
-    FsStatParams, FsWriteParams, JobGetParams, JobKillParams, JobListParams, LspFormat, LspSync,
-    Method, NodeDescribeParams, NodeDescribeResult, ProtocolError, REASON_INVALID_PARAMS,
-    REASON_TASK_FAILED, RESULT_PAGE_BYTES, Request, Response, ResultInfo, ResultListParams,
-    ResultListResult, ResultReadParams, ResultReadResult, ResultReleaseParams, ResultReleaseResult,
-    WeavedToSigil, WorkspaceInfo, WorkspaceListParams, WorkspaceListResult, WorkspaceNameParams,
-    WorkspaceOpenParams,
+use sigil_protocol::error::{ErrorCode, ProtocolError};
+use sigil_protocol::frame::{Request, Response, WeavedToSigil};
+use sigil_protocol::rpc::fs::{
+  FsDeleteParams, FsEditParams, FsListParams, FsReadParams, FsStatParams, FsWriteParams,
+};
+use sigil_protocol::rpc::job::{JobGetParams, JobKillParams, JobListParams};
+use sigil_protocol::rpc::lsp::{FormatStatus, LspFormat, LspSync};
+use sigil_protocol::rpc::methods::Method;
+use sigil_protocol::rpc::node::{NodeDescribeParams, NodeDescribeResult};
+use sigil_protocol::rpc::result::{
+  ResultInfo, ResultListParams, ResultListResult, ResultReadParams, ResultReadResult,
+  ResultReleaseParams, ResultReleaseResult,
+};
+use sigil_protocol::rpc::shared::{REASON_INVALID_PARAMS, REASON_TASK_FAILED, RESULT_PAGE_BYTES};
+use sigil_protocol::rpc::workspace::{
+  WorkspaceInfo, WorkspaceListParams, WorkspaceListResult, WorkspaceNameParams, WorkspaceOpenParams,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
 use crate::config::EnvironmentConfig;
-use crate::fs;
 use crate::job::JobManager;
 use crate::notices::{Notices, Ready};
 use crate::observe::Watch;
-use crate::search;
 use crate::selection::{
-    JOB_LIST, RESULT_LIST, RESULT_READ, Selector, WORKSPACE_LIST, select_items,
+  JOB_LIST, RESULT_LIST, RESULT_READ, Selector, WORKSPACE_LIST, select_items,
 };
 use crate::session::Surface;
 use crate::shell::{self, Shells};
 use crate::stream::read;
 use crate::stream::store::StreamStore;
 use crate::workspace::{self, IdleStop, LspRuntime, McpRuntime, Registry, lsp, mcp};
+use crate::{fs, search};
 
 /// High-level capabilities this build answers, as `hello.capabilities` advertises them.
 ///
@@ -70,14 +76,14 @@ use crate::workspace::{self, IdleStop, LspRuntime, McpRuntime, Registry, lsp, mc
 /// family is answered, which is a promise about the methods and not about any
 /// workspace having started a server.
 pub const CAPABILITIES: [&str; 8] = [
-    "fs",
-    "image",
-    "job",
-    "lsp",
-    "mcp",
-    "search",
-    "shell",
-    "workspace",
+  "fs",
+  "image",
+  "job",
+  "lsp",
+  "mcp",
+  "search",
+  "shell",
+  "workspace",
 ];
 
 /// `data.reason` for an id that names no result this caller holds.

@@ -1,31 +1,18 @@
-/**
- * The plugin as the model meets it: configuration in, field-based tool results
- * out, over a real socket.
- *
- * The cordis side is the shared test host, because the surface is now Agent
- * scoped: every tool resolves an Agent's anchor, so a test observes what one
- * Agent can call. What stays plugin-level here is the configuration schema, the
- * trust list that must be refused before anything is served, the heartbeat the
- * node is told about, and the routing rules — an alias from configuration, the
- * registry's offline record, and a same-id takeover — which the `node` and
- * `workspace` tools report without any virtual address in sight.
- */
+import { HEARTBEAT_PING_INTERVAL_MS, HEARTBEAT_PONG_TIMEOUT_MS, SIGIL_WS_PATH } from 'sigil'
+import { connectFakeNode, keypair, recordingLogger, waitFor } from 'sigil/testing'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+import { Config, apply } from '#dsh-grimoire/index'
+
+import { startPlugin } from './support/plugin.js'
+
 import type { Context } from '@deepseek-ai/cordis'
 import type { WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
-import { afterEach, describe, expect, it, vi } from 'vitest'
-import { Config, apply } from '#dsh-grimoire/index'
 import type { NodeMeta } from 'sigil'
-import { HEARTBEAT_PING_INTERVAL_MS, HEARTBEAT_PONG_TIMEOUT_MS, SIGIL_WS_PATH } from 'sigil'
-import {
-  connectFakeNode,
-  keypair,
-  recordingLogger,
-  waitFor,
-  type FakeNode,
-  type KeyMaterial,
-} from 'sigil/testing'
-import { startPlugin, type FakeAgent, type PluginHost } from './support/plugin.js'
+import type { FakeNode, KeyMaterial } from 'sigil/testing'
+
+import type { FakeAgent, PluginHost } from './support/plugin.js'
 
 /** The canonical outcome every adapter tool returns. */
 interface Canonical<Value> {
@@ -152,6 +139,18 @@ async function listWorkspaces(
   )) as Canonical<{ readonly workspaces: readonly unknown[] }>
 }
 
+/**
+ * The plugin as the model meets it: configuration in, field-based tool results
+ * out, over a real socket.
+ *
+ * The cordis side is the shared test host, because the surface is now Agent
+ * scoped: every tool resolves an Agent's anchor, so a test observes what one
+ * Agent can call. What stays plugin-level here is the configuration schema, the
+ * trust list that must be refused before anything is served, the heartbeat the
+ * node is told about, and the routing rules — an alias from configuration, the
+ * registry's offline record, and a same-id takeover — which the `node` and
+ * `workspace` tools report without any virtual address in sight.
+ */
 describe('plugin configuration', () => {
   it('fills the protocol defaults', () => {
     // The host validates raw patch data with this schema; `as Config` stands in

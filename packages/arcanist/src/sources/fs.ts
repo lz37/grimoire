@@ -1,21 +1,3 @@
-import { CoreError, type Json } from '#arcanist/domain/errors'
-import type { Scope } from '#arcanist/domain/scope'
-import type { Window } from '#arcanist/domain/window'
-import {
-  MemoryObservationStore,
-  type ImagePort,
-  type ObservationStore,
-  type Precondition,
-  type RpcPort,
-} from '#arcanist/ports/types'
-import { imageProduced } from '#arcanist/render/image'
-import { textProduced } from '#arcanist/render/text'
-import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
-import { readItems } from '#arcanist/selection/items'
-import { assertSelector } from '#arcanist/selection/schema'
-import type { EditOp, FsSource } from '#arcanist/sources/types'
-import type { Produced } from '#arcanist/tools/produced'
-import type { CallContext } from '#arcanist/tools/spec'
 import {
   METHOD_FS_DELETE,
   METHOD_FS_EDIT,
@@ -26,6 +8,22 @@ import {
   METHOD_SEARCH_GLOB,
   METHOD_SEARCH_GREP,
 } from 'sigil'
+
+import { CoreError } from '#arcanist/domain/errors'
+import { MemoryObservationStore } from '#arcanist/ports/types'
+import { imageProduced } from '#arcanist/render/image'
+import { textProduced } from '#arcanist/render/text'
+import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
+import { readItems } from '#arcanist/selection/items'
+import { assertSelector } from '#arcanist/selection/schema'
+
+import type { Json } from '#arcanist/domain/errors'
+import type { Scope } from '#arcanist/domain/scope'
+import type { Window } from '#arcanist/domain/window'
+import type { ImagePort, ObservationStore, Precondition, RpcPort } from '#arcanist/ports/types'
+import type { EditOp, FsSource } from '#arcanist/sources/types'
+import type { Produced } from '#arcanist/tools/produced'
+import type { CallContext } from '#arcanist/tools/spec'
 
 /**
  * `fs.stat`'s kind, which is the node's `EntryKind`.

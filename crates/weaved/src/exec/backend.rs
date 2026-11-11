@@ -3,64 +3,64 @@ use super::*;
 /// The single terminal outcome of one request.
 #[derive(Debug, Clone)]
 pub enum Terminal {
-    Ok(Value),
-    Err(ProtocolError),
+  Ok(Value),
+  Err(ProtocolError),
 }
 
 /// What can answer a request. Blocking by design: the dispatcher runs it on the
 /// blocking pool, so an implementation may do real filesystem work.
 pub trait Backend: Send + Sync {
-    /// Answer one request inline. `watch` is this connection's record of what it
-    /// has read, which is what an `Observed` precondition is compared against.
-    fn execute(&self, request: &Request, watch: &Watch) -> Terminal;
+  /// Answer one request inline. `watch` is this connection's record of what it
+  /// has read, which is what an `Observed` precondition is compared against.
+  fn execute(&self, request: &Request, watch: &Watch) -> Terminal;
 
-    /// Long-running methods that stream `event` frames and control their own
-    /// cleanup. `None` means [`Backend::execute`] owns the request.
-    fn stream(&self, task: StreamTask) -> Option<BoxFuture<'static, Terminal>> {
-        let _ = task;
-        None
-    }
+  /// Long-running methods that stream `event` frames and control their own
+  /// cleanup. `None` means [`Backend::execute`] owns the request.
+  fn stream(&self, task: StreamTask) -> Option<BoxFuture<'static, Terminal>> {
+    let _ = task;
+    None
+  }
 
-    /// End every MCP server that has gone `idle` without an operation, and report
-    /// each one so the serving path can announce it.
-    ///
-    /// The reclamation policy is the node's (`[mcp] idle_ms`), so the threshold is
-    /// passed in rather than baked into the backend. A backend with no MCP services
-    /// reclaims nothing, which is the default: the serving path can ask any
-    /// backend without knowing what it implements.
-    fn reclaim_idle(&self, idle: Duration) -> BoxFuture<'static, Vec<IdleStop>> {
-        let _ = idle;
-        Box::pin(async { Vec::new() })
-    }
+  /// End every MCP server that has gone `idle` without an operation, and report
+  /// each one so the serving path can announce it.
+  ///
+  /// The reclamation policy is the node's (`[mcp] idle_ms`), so the threshold is
+  /// passed in rather than baked into the backend. A backend with no MCP services
+  /// reclaims nothing, which is the default: the serving path can ask any
+  /// backend without knowing what it implements.
+  fn reclaim_idle(&self, idle: Duration) -> BoxFuture<'static, Vec<IdleStop>> {
+    let _ = idle;
+    Box::pin(async { Vec::new() })
+  }
 
-    /// Take every notice whose coalescing window has elapsed.
-    ///
-    /// The serving path polls this on its own clock and sends one `notify` frame
-    /// per entry. A backend that produces no notices never answers with one, which
-    /// is the default: the loop can poll any backend without knowing what it
-    /// implements.
-    fn drain_notices(&self) -> Vec<Ready> {
-        Vec::new()
-    }
+  /// Take every notice whose coalescing window has elapsed.
+  ///
+  /// The serving path polls this on its own clock and sends one `notify` frame
+  /// per entry. A backend that produces no notices never answers with one, which
+  /// is the default: the loop can poll any backend without knowing what it
+  /// implements.
+  fn drain_notices(&self) -> Vec<Ready> {
+    Vec::new()
+  }
 
-    /// What `hello` advertises beyond the node identity.
-    fn surface(&self) -> Surface {
-        Surface::default()
-    }
+  /// What `hello` advertises beyond the node identity.
+  fn surface(&self) -> Surface {
+    Surface::default()
+  }
 }
 
 /// One streaming request handed to a [`Backend`].
 pub struct StreamTask {
-    /// The request as it arrived; the future reads `params`, `id` and the
-    /// relative deadline from it.
-    pub request: Request,
-    /// Where `event` frames go. The terminal frame is the dispatcher's job.
-    pub out: mpsc::Sender<WeavedToSigil>,
-    /// Set when the loop cancelled the request or the link is gone.
-    pub stop: StopSignal,
-    /// What this connection has read, so a read that streams also feeds the
-    /// predicates a later write relies on.
-    pub watch: Arc<Watch>,
+  /// The request as it arrived; the future reads `params`, `id` and the
+  /// relative deadline from it.
+  pub request: Request,
+  /// Where `event` frames go. The terminal frame is the dispatcher's job.
+  pub out: mpsc::Sender<WeavedToSigil>,
+  /// Set when the loop cancelled the request or the link is gone.
+  pub stop: StopSignal,
+  /// What this connection has read, so a read that streams also feeds the
+  /// predicates a later write relies on.
+  pub watch: Arc<Watch>,
 }
 
 /// One request's stop signal.
@@ -69,51 +69,51 @@ pub struct StreamTask {
 /// starts polling is still observed, and setting it twice is harmless.
 #[derive(Debug, Clone)]
 pub struct StopSignal {
-    stop: Arc<watch::Sender<bool>>,
+  stop: Arc<watch::Sender<bool>>,
 }
 
 impl StopSignal {
-    pub fn new() -> Self {
-        Self {
-            stop: Arc::new(watch::channel(false).0),
-        }
+  pub fn new() -> Self {
+    Self {
+      stop: Arc::new(watch::channel(false).0),
     }
+  }
 
-    /// Latch the signal. Later callers have nothing left to do.
-    pub fn stop(&self) {
-        self.stop.send_replace(true);
-    }
+  /// Latch the signal. Later callers have nothing left to do.
+  pub fn stop(&self) {
+    self.stop.send_replace(true);
+  }
 
-    /// Resolve when the signal is latched, or when the dispatcher is gone.
-    pub async fn stopped(&self) {
-        let mut state = self.stop.subscribe();
-        loop {
-            if *state.borrow_and_update() {
-                return;
-            }
-            if state.changed().await.is_err() {
-                // Nobody can signal any more: the link that owned this request
-                // is gone, which stops the work just as surely.
-                return;
-            }
-        }
+  /// Resolve when the signal is latched, or when the dispatcher is gone.
+  pub async fn stopped(&self) {
+    let mut state = self.stop.subscribe();
+    loop {
+      if *state.borrow_and_update() {
+        return;
+      }
+      if state.changed().await.is_err() {
+        // Nobody can signal any more: the link that owned this request
+        // is gone, which stops the work just as surely.
+        return;
+      }
     }
+  }
 
-    /// True when the signal is already latched.
-    ///
-    /// A blocking worker cannot await [`StopSignal::stopped`], so a traversal asks
-    /// this between entries and between read chunks: a cancel or the caller's
-    /// deadline ends the work instead of running it to completion for an answer
-    /// nobody will read.
-    pub fn is_stopped(&self) -> bool {
-        *self.stop.borrow()
-    }
+  /// True when the signal is already latched.
+  ///
+  /// A blocking worker cannot await [`StopSignal::stopped`], so a traversal asks
+  /// this between entries and between read chunks: a cancel or the caller's
+  /// deadline ends the work instead of running it to completion for an answer
+  /// nobody will read.
+  pub fn is_stopped(&self) -> bool {
+    *self.stop.borrow()
+  }
 }
 
 impl Default for StopSignal {
-    fn default() -> Self {
-        Self::new()
-    }
+  fn default() -> Self {
+    Self::new()
+  }
 }
 
 /// The M1 backend plus the workspace registry, its language-server and MCP
@@ -121,389 +121,386 @@ impl Default for StopSignal {
 /// `shell.start`, `job.*`, `workspace.*`, `lsp.diagnostics` and the `mcp.*` family.
 #[derive(Debug)]
 pub struct NodeBackend {
-    /// Every result this process wrote, one JSONL file each.
-    pub(super) streams: Arc<StreamStore>,
-    pub(super) shells: Arc<Shells>,
-    /// One job table for the whole process. A new link reuses it, so a job started
-    /// before a reconnect is still listed, readable and killable afterwards.
-    pub(super) jobs: Arc<JobManager>,
-    /// One registry for the whole process. A new link reuses it, so a workspace
-    /// opened before a reconnect is still there afterwards.
-    pub(super) workspaces: Arc<Registry>,
-    /// The language servers those workspaces have started, one per workspace,
-    /// shared by every agent and every link. They belong to the process, so a link
-    /// that drops does not stop them.
-    pub(super) lsp: Arc<LspRuntime>,
-    /// The MCP servers those workspaces have started, shared the same way and
-    /// ending with the process.
-    pub(super) mcp: Arc<McpRuntime>,
-    /// Whether `shell.*` may run outside every open workspace.
-    pub(super) global_shell: bool,
-    /// Every notice this process is holding, shared with the runtimes that post.
-    pub(super) notices: Arc<Notices>,
-    /// This node's registry name, as `node.describe` must confirm it.
-    pub(super) name: String,
-    /// The operator's prose, which `node.describe` returns in full.
-    pub(super) description: String,
+  /// Every result this process wrote, one JSONL file each.
+  pub(super) streams: Arc<StreamStore>,
+  pub(super) shells: Arc<Shells>,
+  /// One job table for the whole process. A new link reuses it, so a job started
+  /// before a reconnect is still listed, readable and killable afterwards.
+  pub(super) jobs: Arc<JobManager>,
+  /// One registry for the whole process. A new link reuses it, so a workspace
+  /// opened before a reconnect is still there afterwards.
+  pub(super) workspaces: Arc<Registry>,
+  /// The language servers those workspaces have started, one per workspace,
+  /// shared by every agent and every link. They belong to the process, so a link
+  /// that drops does not stop them.
+  pub(super) lsp: Arc<LspRuntime>,
+  /// The MCP servers those workspaces have started, shared the same way and
+  /// ending with the process.
+  pub(super) mcp: Arc<McpRuntime>,
+  /// Whether `shell.*` may run outside every open workspace.
+  pub(super) global_shell: bool,
+  /// Every notice this process is holding, shared with the runtimes that post.
+  pub(super) notices: Arc<Notices>,
+  /// This node's registry name, as `node.describe` must confirm it.
+  pub(super) name: String,
+  /// The operator's prose, which `node.describe` returns in full.
+  pub(super) description: String,
 }
 
 /// What one landed mutation settles to, once its bytes and its servers agree.
 pub(super) struct Settled {
-    /// The bytes the file holds now: what was written, or the formatter's result.
-    pub(super) text: String,
-    /// The file version of the final bytes, when a second write replaced them.
-    pub(super) version: Option<String>,
-    /// Receipts that describe exactly [`Settled::text`].
-    pub(super) receipts: Vec<LspSync>,
-    /// The formatting pass that produced those bytes, when one ran.
-    pub(super) format: Option<LspFormat>,
+  /// The bytes the file holds now: what was written, or the formatter's result.
+  pub(super) text: String,
+  /// The file version of the final bytes, when a second write replaced them.
+  pub(super) version: Option<String>,
+  /// Receipts that describe exactly [`Settled::text`].
+  pub(super) receipts: Vec<LspSync>,
+  /// The formatting pass that produced those bytes, when one ran.
+  pub(super) format: Option<LspFormat>,
 }
 
 impl NodeBackend {
-    /// A backend for tests: no name, no description, no direnv, no shell outside
-    /// a workspace, and a result directory of its own.
-    #[cfg(test)]
-    pub fn new(shells: Arc<Shells>) -> Self {
-        let streams = StreamStore::open(
-            crate::test_support::temp_dir("backend-streams"),
-            crate::stream::store::Limits::default(),
-        )
-        .expect("a result directory");
-        Self::with_config(
-            String::new(),
-            String::new(),
-            shells,
-            EnvironmentConfig::default(),
-            false,
-            streams,
-        )
-    }
+  /// A backend for tests: no name, no description, no direnv, no shell outside
+  /// a workspace, and a result directory of its own.
+  #[cfg(test)]
+  pub fn new(shells: Arc<Shells>) -> Self {
+    let streams = StreamStore::open(
+      crate::test_support::temp_dir("backend-streams"),
+      crate::stream::store::Limits::default(),
+    )
+    .expect("a result directory");
+    Self::with_config(
+      String::new(),
+      String::new(),
+      shells,
+      EnvironmentConfig::default(),
+      false,
+      streams,
+    )
+  }
 
-    pub(super) fn with_config(
-        name: String,
-        description: String,
-        shells: Arc<Shells>,
-        environment: EnvironmentConfig,
-        global_shell: bool,
-        streams: Arc<StreamStore>,
-    ) -> Self {
-        let notices = Notices::new();
-        Self {
-            streams,
-            shells,
-            jobs: Arc::new(JobManager::new()),
-            workspaces: Arc::new(Registry::with_environment(environment)),
-            lsp: Arc::new(LspRuntime::with_notices(Arc::clone(&notices))),
-            mcp: Arc::new(McpRuntime::with_notices(Arc::clone(&notices))),
-            global_shell,
-            notices,
-            name,
-            description,
-        }
+  pub(super) fn with_config(
+    name: String,
+    description: String,
+    shells: Arc<Shells>,
+    environment: EnvironmentConfig,
+    global_shell: bool,
+    streams: Arc<StreamStore>,
+  ) -> Self {
+    let notices = Notices::new();
+    Self {
+      streams,
+      shells,
+      jobs: Arc::new(JobManager::new()),
+      workspaces: Arc::new(Registry::with_environment(environment)),
+      lsp: Arc::new(LspRuntime::with_notices(Arc::clone(&notices))),
+      mcp: Arc::new(McpRuntime::with_notices(Arc::clone(&notices))),
+      global_shell,
+      notices,
+      name,
+      description,
     }
+  }
 
-    /// The backend a config resolves to: its identity prose, its shells, its
-    /// environment, its shell scope, and the result store the serving path opened.
-    pub fn from_config(config: &crate::config::Config, streams: Arc<StreamStore>) -> Self {
-        let shells = Arc::new(Shells::resolve(&config.shells));
-        Self::with_config(
-            config.name.clone(),
-            config.description.clone(),
-            shells,
-            config.environment.clone(),
-            config.global_shell,
-            streams,
-        )
-    }
+  /// The backend a config resolves to: its identity prose, its shells, its
+  /// environment, its shell scope, and the result store the serving path opened.
+  pub fn from_config(config: &crate::config::Config, streams: Arc<StreamStore>) -> Self {
+    let shells = Arc::new(Shells::resolve(&config.shells));
+    Self::with_config(
+      config.name.clone(),
+      config.description.clone(),
+      shells,
+      config.environment.clone(),
+      config.global_shell,
+      streams,
+    )
+  }
 
-    /// Queue one written document for every language server that handles it.
-    ///
-    /// `ordered` is the mutation slot the caller still holds, which is what makes the
-    /// queue order the disk order. Every receipt names the same document version: the
-    /// bytes reached the disk once, and each server was handed that one revision.
-    ///
-    /// Nothing here can fail the write it describes: a path outside every workspace, a
-    /// file type no server handles, a workspace without a startable entry, or a program
-    /// that cannot be started all answer an empty list, and the caller then sends no
-    /// receipt at all.
-    pub(super) fn synced(
-        &self,
-        workspace: Option<&str>,
-        path: &str,
-        text: &str,
-        ordered: &fs::mutate::Exclusive,
-    ) -> Vec<LspSync> {
-        let Some(workspace) = workspace else {
-            return Vec::new();
-        };
-        let Ok(root) = self.workspaces.root(workspace) else {
-            return Vec::new();
-        };
-        let Ok(servers) = self.workspaces.lsp_servers(workspace) else {
-            return Vec::new();
-        };
-        let Ok(environment) = self.workspaces.environment(workspace) else {
-            return Vec::new();
-        };
-        self.lsp.synced(
-            workspace,
-            &root,
-            &servers,
-            &environment,
-            std::path::Path::new(path),
-            text,
-            ordered,
-        )
-    }
+  /// Queue one written document for every language server that handles it.
+  ///
+  /// `ordered` is the mutation slot the caller still holds, which is what makes the
+  /// queue order the disk order. Every receipt names the same document version: the
+  /// bytes reached the disk once, and each server was handed that one revision.
+  ///
+  /// Nothing here can fail the write it describes: a path outside every workspace, a
+  /// file type no server handles, a workspace without a startable entry, or a program
+  /// that cannot be started all answer an empty list, and the caller then sends no
+  /// receipt at all.
+  pub(super) fn synced(
+    &self,
+    workspace: Option<&str>,
+    path: &str,
+    text: &str,
+    ordered: &fs::mutate::Exclusive,
+  ) -> Vec<LspSync> {
+    let Some(workspace) = workspace else {
+      return Vec::new();
+    };
+    let Ok(root) = self.workspaces.root(workspace) else {
+      return Vec::new();
+    };
+    let Ok(servers) = self.workspaces.lsp_servers(workspace) else {
+      return Vec::new();
+    };
+    let Ok(environment) = self.workspaces.environment(workspace) else {
+      return Vec::new();
+    };
+    self.lsp.synced(
+      workspace,
+      &root,
+      &servers,
+      &environment,
+      std::path::Path::new(path),
+      text,
+      ordered,
+    )
+  }
 
-    /// Bring one landed mutation to its final state inside the caller's slot.
-    ///
-    /// The order is fixed by the contract: the bytes the caller wrote are queued for
-    /// the workspace's servers, then — only when the caller asked for formatting and
-    /// a workspace was associated — one formatter is asked about exactly those bytes,
-    /// its result is written over the file, and that final version is queued again.
-    /// Holding the mutation slot across all four steps is what makes every version a
-    /// server sees describe the bytes that were on disk when it was queued.
-    ///
-    /// A formatter that is absent, unsupported, slow or broken changes nothing that
-    /// already succeeded: the original bytes stay on disk, the original receipts stay
-    /// valid for them, and the failure travels in the returned report. A final write
-    /// that fails for a filesystem reason is treated the same way — the mutation
-    /// already happened, and rewriting the file again is a second operation whose
-    /// failure is not the first one's.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn settle(
-        &self,
-        workspace: Option<&str>,
-        display: &str,
-        text: &str,
-        wants_format: bool,
-        allow_lsp: bool,
-        budget: Duration,
-        watch: &Watch,
-        ordered: &fs::mutate::Exclusive,
-    ) -> Settled {
-        let mut settled = Settled {
-            text: text.to_string(),
-            version: None,
-            receipts: if allow_lsp {
-                self.synced(workspace, display, text, ordered)
-            } else {
-                Vec::new()
-            },
-            format: None,
-        };
-        if !wants_format || !allow_lsp {
-            return settled;
-        }
-        let Some(workspace) = workspace else {
-            return settled;
-        };
-        let Ok(root) = self.workspaces.root(workspace) else {
-            return settled;
-        };
-        let Ok(servers) = self.workspaces.lsp_servers(workspace) else {
-            return settled;
-        };
-        let Ok(environment) = self.workspaces.environment(workspace) else {
-            return settled;
-        };
-        let path = std::path::Path::new(display);
-        let outcome = self.lsp.formatted(
-            workspace,
-            &root,
-            &servers,
-            &environment,
-            lsp::FormatSource { path, text },
-            budget,
-            ordered,
-        );
-        if outcome.text == settled.text {
-            settled.format = outcome.format;
-            return settled;
-        }
-        let params = FsWriteParams {
-            path: display.to_string(),
-            content: outcome.text.clone(),
-            precondition: None,
-            workspace: None,
-            format: None,
-        };
-        match fs::mutate::write_ordered(&params, watch, ordered) {
-            Ok(rewritten) => {
-                // The formatter's result is the document's final revision, so the
-                // receipts are re-queued against it rather than carried over from the
-                // version that only ever existed mid-pass.
-                settled.receipts = self.synced(Some(workspace), display, &outcome.text, ordered);
-                settled.text = outcome.text;
-                settled.version = Some(rewritten.version);
-                settled.format = outcome.format;
-            }
-            Err(error) => {
-                settled.format = outcome.format.map(|report| LspFormat {
-                    status: FormatStatus::Failed,
-                    error: Some(error),
-                    ..report
-                });
-            }
-        }
-        settled
+  /// Bring one landed mutation to its final state inside the caller's slot.
+  ///
+  /// The order is fixed by the contract: the bytes the caller wrote are queued for
+  /// the workspace's servers, then — only when the caller asked for formatting and
+  /// a workspace was associated — one formatter is asked about exactly those bytes,
+  /// its result is written over the file, and that final version is queued again.
+  /// Holding the mutation slot across all four steps is what makes every version a
+  /// server sees describe the bytes that were on disk when it was queued.
+  ///
+  /// A formatter that is absent, unsupported, slow or broken changes nothing that
+  /// already succeeded: the original bytes stay on disk, the original receipts stay
+  /// valid for them, and the failure travels in the returned report. A final write
+  /// that fails for a filesystem reason is treated the same way — the mutation
+  /// already happened, and rewriting the file again is a second operation whose
+  /// failure is not the first one's.
+  #[allow(clippy::too_many_arguments)]
+  pub(super) fn settle(
+    &self,
+    workspace: Option<&str>,
+    display: &str,
+    text: &str,
+    wants_format: bool,
+    allow_lsp: bool,
+    budget: Duration,
+    watch: &Watch,
+    ordered: &fs::mutate::Exclusive,
+  ) -> Settled {
+    let mut settled = Settled {
+      text: text.to_string(),
+      version: None,
+      receipts: if allow_lsp {
+        self.synced(workspace, display, text, ordered)
+      } else {
+        Vec::new()
+      },
+      format: None,
+    };
+    if !wants_format || !allow_lsp {
+      return settled;
     }
+    let Some(workspace) = workspace else {
+      return settled;
+    };
+    let Ok(root) = self.workspaces.root(workspace) else {
+      return settled;
+    };
+    let Ok(servers) = self.workspaces.lsp_servers(workspace) else {
+      return settled;
+    };
+    let Ok(environment) = self.workspaces.environment(workspace) else {
+      return settled;
+    };
+    let path = std::path::Path::new(display);
+    let outcome = self.lsp.formatted(
+      workspace,
+      &root,
+      &servers,
+      &environment,
+      lsp::FormatSource { path, text },
+      budget,
+      ordered,
+    );
+    if outcome.text == settled.text {
+      settled.format = outcome.format;
+      return settled;
+    }
+    let params = FsWriteParams {
+      path: display.to_string(),
+      content: outcome.text.clone(),
+      precondition: None,
+      workspace: None,
+      format: None,
+    };
+    match fs::mutate::write_ordered(&params, watch, ordered) {
+      Ok(rewritten) => {
+        // The formatter's result is the document's final revision, so the
+        // receipts are re-queued against it rather than carried over from the
+        // version that only ever existed mid-pass.
+        settled.receipts = self.synced(Some(workspace), display, &outcome.text, ordered);
+        settled.text = outcome.text;
+        settled.version = Some(rewritten.version);
+        settled.format = outcome.format;
+      }
+      Err(error) => {
+        settled.format = outcome.format.map(|report| LspFormat {
+          status: FormatStatus::Failed,
+          error: Some(error),
+          ..report
+        });
+      }
+    }
+    settled
+  }
 
-    /// Layer the live service statuses over one workspace record.
-    ///
-    /// The registry reports what was configured; a server that has been started
-    /// since is `running`, one that failed or exited is `degraded`, and the workspace
-    /// status is the worst of them. An MCP status is only asked of the registration
-    /// this record belongs to: a runtime entry left over from a closed or reloaded
-    /// generation describes a workspace that no longer exists.
-    pub(super) fn decorate(&self, mut info: WorkspaceInfo) -> WorkspaceInfo {
-        for service in &mut info.lsp {
-            service.status = self.lsp.service_status(&info.name, &service.server);
-        }
-        let registration = self.workspaces.identity(&info.name);
-        if let Some(registration) = registration {
-            for service in &mut info.mcp {
-                service.status = self.mcp.status(&info.name, registration, &service.server);
-            }
-        }
-        info.status = workspace::aggregate(&info.lsp, &info.mcp);
-        info
+  /// Layer the live service statuses over one workspace record.
+  ///
+  /// The registry reports what was configured; a server that has been started
+  /// since is `running`, one that failed or exited is `degraded`, and the workspace
+  /// status is the worst of them. An MCP status is only asked of the registration
+  /// this record belongs to: a runtime entry left over from a closed or reloaded
+  /// generation describes a workspace that no longer exists.
+  pub(super) fn decorate(&self, mut info: WorkspaceInfo) -> WorkspaceInfo {
+    for service in &mut info.lsp {
+      service.status = self.lsp.service_status(&info.name, &service.server);
     }
+    let registration = self.workspaces.identity(&info.name);
+    if let Some(registration) = registration {
+      for service in &mut info.mcp {
+        service.status = self.mcp.status(&info.name, registration, &service.server);
+      }
+    }
+    info.status = workspace::aggregate(&info.lsp, &info.mcp);
+    info
+  }
 
-    /// Every workspace, with the same overlay `workspace.status` applies.
-    pub(super) fn decorated_list(
-        &self,
-        params: &WorkspaceListParams,
-    ) -> Result<WorkspaceListResult, ProtocolError> {
-        let mut listed = self.workspaces.list();
-        let items = std::mem::take(&mut listed.workspaces)
-            .into_iter()
-            .map(|info| self.decorate(info))
-            .collect();
-        let page = select_items(
-            items,
-            params.selector.as_deref().unwrap_or_default(),
-            WORKSPACE_LIST,
-            WORKSPACE_LIST.default_items as usize,
-        )?;
-        Ok(WorkspaceListResult {
-            workspaces: page.items,
-            total: page.total,
-            truncated: page.truncated,
-            next_selector: page.next_selector,
-        })
-    }
+  /// Every workspace, with the same overlay `workspace.status` applies.
+  pub(super) fn decorated_list(
+    &self,
+    params: &WorkspaceListParams,
+  ) -> Result<WorkspaceListResult, ProtocolError> {
+    let mut listed = self.workspaces.list();
+    let items = std::mem::take(&mut listed.workspaces)
+      .into_iter()
+      .map(|info| self.decorate(info))
+      .collect();
+    let page = select_items(
+      items,
+      params.selector.as_deref().unwrap_or_default(),
+      WORKSPACE_LIST,
+      WORKSPACE_LIST.default_items as usize,
+    )?;
+    Ok(WorkspaceListResult {
+      workspaces: page.items,
+      total: page.total,
+      truncated: page.truncated,
+      next_selector: page.next_selector,
+    })
+  }
 }
 
 impl NodeBackend {
-    /// `result.read`: one page of one stored result.
-    ///
-    /// The page is rendered by the node ([`crate::stream::read`]), so the caller
-    /// never parses a selector, never slices bytes and never learns where the file
-    /// is. A read also slides the result's idle clock: the results someone keeps
-    /// reading are the ones that survive the janitor.
-    pub(super) fn result_read(&self, request: &Request) -> Terminal {
-        let params: ResultReadParams = match decode(request) {
-            Ok(params) => params,
-            Err(error) => return Terminal::Err(error),
-        };
-        let agent = request.agent.as_deref();
-        let path = match self.streams.resolve(agent, &params.id) {
-            Ok(path) => path,
-            Err(_) => return Terminal::Err(result_unavailable(&params.id)),
-        };
-        let selector = params.selector.unwrap_or_default();
-        if let Err(error) = Selector::parse(selector.iter().map(String::as_str), RESULT_READ) {
-            return Terminal::Err(error.protocol(RESULT_READ.action));
-        }
-        let max_bytes =
-            usize::try_from(params.max_bytes.unwrap_or(RESULT_PAGE_BYTES)).unwrap_or(usize::MAX);
-        match read::page(&self.streams, &path, &selector, max_bytes) {
-            Ok(page) => {
-                self.streams.touch(&path);
-                Terminal::Ok(serde_json::json!(ResultReadResult {
-                    facts: page.facts(),
-                    text: page.text,
-                    first_line: page.first_line,
-                    last_line: page.last_line,
-                    total_lines: page.total_lines,
-                    next_selector: page.next_selector,
-                    truncated: page.truncated,
-                    closed: page.closed,
-                }))
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => Terminal::Err(
-                ProtocolError::new(ErrorCode::BadFrame, error.to_string()).with_data(
-                    serde_json::json!({ "reason": REASON_INVALID_PARAMS, "field": "selector" }),
-                ),
-            ),
-            Err(_) => Terminal::Err(result_unavailable(&params.id)),
-        }
+  /// `result.read`: one page of one stored result.
+  ///
+  /// The page is rendered by the node ([`crate::stream::read`]), so the caller
+  /// never parses a selector, never slices bytes and never learns where the file
+  /// is. A read also slides the result's idle clock: the results someone keeps
+  /// reading are the ones that survive the janitor.
+  pub(super) fn result_read(&self, request: &Request) -> Terminal {
+    let params: ResultReadParams = match decode(request) {
+      Ok(params) => params,
+      Err(error) => return Terminal::Err(error),
+    };
+    let agent = request.agent.as_deref();
+    let path = match self.streams.resolve(agent, &params.id) {
+      Ok(path) => path,
+      Err(_) => return Terminal::Err(result_unavailable(&params.id)),
+    };
+    let selector = params.selector.unwrap_or_default();
+    if let Err(error) = Selector::parse(selector.iter().map(String::as_str), RESULT_READ) {
+      return Terminal::Err(error.protocol(RESULT_READ.action));
     }
+    let max_bytes =
+      usize::try_from(params.max_bytes.unwrap_or(RESULT_PAGE_BYTES)).unwrap_or(usize::MAX);
+    match read::page(&self.streams, &path, &selector, max_bytes) {
+      Ok(page) => {
+        self.streams.touch(&path);
+        Terminal::Ok(serde_json::json!(ResultReadResult {
+          facts: page.facts(),
+          text: page.text,
+          first_line: page.first_line,
+          last_line: page.last_line,
+          total_lines: page.total_lines,
+          next_selector: page.next_selector,
+          truncated: page.truncated,
+          closed: page.closed,
+        }))
+      }
+      Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => Terminal::Err(
+        ProtocolError::new(ErrorCode::BadFrame, error.to_string())
+          .with_data(serde_json::json!({ "reason": REASON_INVALID_PARAMS, "field": "selector" })),
+      ),
+      Err(_) => Terminal::Err(result_unavailable(&params.id)),
+    }
+  }
 
-    /// `result.list`: the results this caller still has on this node.
-    pub(super) fn result_list(&self, request: &Request) -> Terminal {
-        let params: ResultListParams = match decode(request) {
-            Ok(params) => params,
-            Err(error) => return Terminal::Err(error),
-        };
-        let agent = request.agent.as_deref();
-        let results = self.streams.list(agent).unwrap_or_default();
-        let items: Vec<ResultInfo> = results
-            .into_iter()
-            .map(|file| ResultInfo {
-                id: file.id,
-                bytes: file.bytes,
-                lines: file.lines,
-                created_s: file.created_s,
-                last_read_s: file
-                    .modified
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|elapsed| elapsed.as_secs() as i64)
-                    .unwrap_or(0),
-                closed: file.closed,
-            })
-            .collect();
-        match select_items(
-            items,
-            params.selector.as_deref().unwrap_or_default(),
-            RESULT_LIST,
-            RESULT_LIST.default_items as usize,
-        ) {
-            Ok(page) => encode(Ok(ResultListResult {
-                results: page.items,
-                total: page.total,
-                truncated: page.truncated,
-                next_selector: page.next_selector,
-            })),
-            Err(error) => Terminal::Err(error),
-        }
+  /// `result.list`: the results this caller still has on this node.
+  pub(super) fn result_list(&self, request: &Request) -> Terminal {
+    let params: ResultListParams = match decode(request) {
+      Ok(params) => params,
+      Err(error) => return Terminal::Err(error),
+    };
+    let agent = request.agent.as_deref();
+    let results = self.streams.list(agent).unwrap_or_default();
+    let items: Vec<ResultInfo> = results
+      .into_iter()
+      .map(|file| ResultInfo {
+        id: file.id,
+        bytes: file.bytes,
+        lines: file.lines,
+        created_s: file.created_s,
+        last_read_s: file
+          .modified
+          .duration_since(std::time::UNIX_EPOCH)
+          .map(|elapsed| elapsed.as_secs() as i64)
+          .unwrap_or(0),
+        closed: file.closed,
+      })
+      .collect();
+    match select_items(
+      items,
+      params.selector.as_deref().unwrap_or_default(),
+      RESULT_LIST,
+      RESULT_LIST.default_items as usize,
+    ) {
+      Ok(page) => encode(Ok(ResultListResult {
+        results: page.items,
+        total: page.total,
+        truncated: page.truncated,
+        next_selector: page.next_selector,
+      })),
+      Err(error) => Terminal::Err(error),
     }
+  }
 
-    /// `result.release`: delete one result. Releasing twice is not an error.
-    pub(super) fn result_release(&self, request: &Request) -> Terminal {
-        let params: ResultReleaseParams = match decode(request) {
-            Ok(params) => params,
-            Err(error) => return Terminal::Err(error),
-        };
-        let agent = request.agent.as_deref();
-        let Ok(path) = self.streams.resolve(agent, &params.id) else {
-            return Terminal::Ok(serde_json::json!(ResultReleaseResult { released: false }));
-        };
-        match self.streams.remove(&path) {
-            Ok(_) => encode(Ok(ResultReleaseResult { released: true })),
-            Err(error) => Terminal::Err(
-                ProtocolError::new(
-                    ErrorCode::UpstreamError,
-                    format!("cannot release result {}: {error}", params.id),
-                )
-                .with_data(
-                    serde_json::json!({ "reason": REASON_RESULT_UNAVAILABLE, "id": params.id }),
-                ),
-            ),
-        }
+  /// `result.release`: delete one result. Releasing twice is not an error.
+  pub(super) fn result_release(&self, request: &Request) -> Terminal {
+    let params: ResultReleaseParams = match decode(request) {
+      Ok(params) => params,
+      Err(error) => return Terminal::Err(error),
+    };
+    let agent = request.agent.as_deref();
+    let Ok(path) = self.streams.resolve(agent, &params.id) else {
+      return Terminal::Ok(serde_json::json!(ResultReleaseResult { released: false }));
+    };
+    match self.streams.remove(&path) {
+      Ok(_) => encode(Ok(ResultReleaseResult { released: true })),
+      Err(error) => Terminal::Err(
+        ProtocolError::new(
+          ErrorCode::UpstreamError,
+          format!("cannot release result {}: {error}", params.id),
+        )
+        .with_data(serde_json::json!({ "reason": REASON_RESULT_UNAVAILABLE, "id": params.id })),
+      ),
     }
+  }
 }
 
 /// `result_unavailable`: the id does not name a result this caller holds.
@@ -511,8 +508,8 @@ impl NodeBackend {
 /// It names neither the node nor the agent: an id is only unique inside one agent's
 /// results, so "wrong agent" and "expired" must look the same from outside.
 pub(crate) fn result_unavailable(id: &str) -> ProtocolError {
-    ProtocolError::new(ErrorCode::Gone, format!("no result {id} on this node"))
-        .with_data(serde_json::json!({ "reason": REASON_RESULT_UNAVAILABLE, "id": id }))
+  ProtocolError::new(ErrorCode::Gone, format!("no result {id} on this node"))
+    .with_data(serde_json::json!({ "reason": REASON_RESULT_UNAVAILABLE, "id": id }))
 }
 
 /// The target-native path a `fs.*` request names.
@@ -521,16 +518,16 @@ pub(crate) fn result_unavailable(id: &str) -> ProtocolError {
 /// M1 absolute-path semantics apply unchanged, which is why the string is handed
 /// back untouched rather than validated twice.
 pub(crate) fn routed_path(
-    registry: &Registry,
-    workspace: &Option<String>,
-    raw: &str,
+  registry: &Registry,
+  workspace: &Option<String>,
+  raw: &str,
 ) -> Result<String, ProtocolError> {
-    match workspace {
-        Some(name) => registry
-            .resolve(name, raw)
-            .map(|path| fs::path::display(&path)),
-        None => Ok(raw.to_string()),
-    }
+  match workspace {
+    Some(name) => registry
+      .resolve(name, raw)
+      .map(|path| fs::path::display(&path)),
+    None => Ok(raw.to_string()),
+  }
 }
 
 /// Which workspace a successful result belongs to.
@@ -540,39 +537,39 @@ pub(crate) fn routed_path(
 /// registered root that contains the path the operation actually produced, or
 /// with none — association observes, it never registers.
 pub(crate) fn associated(
-    explicit: Option<String>,
-    registry: &Registry,
-    path: &str,
+  explicit: Option<String>,
+  registry: &Registry,
+  path: &str,
 ) -> Option<String> {
-    explicit.or_else(|| registry.attribute(path))
+  explicit.or_else(|| registry.attribute(path))
 }
 
 /// Serialize a result for the wire. A shape that cannot be encoded is a local
 /// bug, and it must not take the link down.
 pub(crate) fn encode<T: serde::Serialize>(result: Result<T, ProtocolError>) -> Terminal {
-    match result {
-        Ok(value) => match serde_json::to_value(value) {
-            Ok(value) => Terminal::Ok(value),
-            Err(error) => Terminal::Err(
-                ProtocolError::new(
-                    ErrorCode::UpstreamError,
-                    format!("cannot encode result: {error}"),
-                )
-                .with_data(serde_json::json!({ "reason": REASON_ENCODE_FAILED })),
-            ),
-        },
-        Err(error) => Terminal::Err(error),
-    }
+  match result {
+    Ok(value) => match serde_json::to_value(value) {
+      Ok(value) => Terminal::Ok(value),
+      Err(error) => Terminal::Err(
+        ProtocolError::new(
+          ErrorCode::UpstreamError,
+          format!("cannot encode result: {error}"),
+        )
+        .with_data(serde_json::json!({ "reason": REASON_ENCODE_FAILED })),
+      ),
+    },
+    Err(error) => Terminal::Err(error),
+  }
 }
 
 /// Decode `params` into the frozen shape. A wire-shape mismatch is a broken
 /// request, not an operation outcome.
 pub(crate) fn decode<T: DeserializeOwned>(request: &Request) -> Result<T, ProtocolError> {
-    serde_json::from_value(request.params.clone()).map_err(|error| {
-        ProtocolError::new(
-            ErrorCode::BadFrame,
-            format!("invalid params for {}: {error}", request.method),
-        )
-        .with_data(serde_json::json!({ "reason": REASON_INVALID_PARAMS, "field": "params" }))
-    })
+  serde_json::from_value(request.params.clone()).map_err(|error| {
+    ProtocolError::new(
+      ErrorCode::BadFrame,
+      format!("invalid params for {}: {error}", request.method),
+    )
+    .with_data(serde_json::json!({ "reason": REASON_INVALID_PARAMS, "field": "params" }))
+  })
 }

@@ -1,5 +1,3 @@
-// The scenarios, in the order the run prints them and the README lists them.
-import type { Scenario } from './scenario.ts'
 import { s0Standard } from './scenarios/s0-standard.ts'
 import { s1FsCycle } from './scenarios/s1-fs-cycle.ts'
 import { s2AnchorReplace } from './scenarios/s2-anchor-replace.ts'
@@ -13,6 +11,9 @@ import { s9ProtocolVersion } from './scenarios/s9-protocol-version.ts'
 import { s10Image } from './scenarios/s10-image.ts'
 import { s11Stream } from './scenarios/s11-stream.ts'
 
+import type { Scenario } from './scenario.ts'
+
+/** The scenarios, in the order the run prints them and the README lists them. */
 export const SCENARIOS: readonly Scenario[] = [
   s0Standard,
   s1FsCycle,

@@ -1,11 +1,3 @@
-import { CoreError, type Json } from '#arcanist/domain/errors'
-import type { Scope } from '#arcanist/domain/scope'
-import type { RpcPort } from '#arcanist/ports/types'
-import { textProduced } from '#arcanist/render/text'
-import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
-import { readItems } from '#arcanist/selection/items'
-import type { LspInput, LspOp, LspSource } from '#arcanist/sources/types'
-import type { Produced } from '#arcanist/tools/produced'
 import {
   METHOD_LSP_DEFINITION,
   METHOD_LSP_DIAGNOSTICS,
@@ -13,6 +5,17 @@ import {
   METHOD_LSP_REFERENCES,
   METHOD_WORKSPACE_STATUS,
 } from 'sigil'
+
+import { CoreError } from '#arcanist/domain/errors'
+import { textProduced } from '#arcanist/render/text'
+import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
+import { readItems } from '#arcanist/selection/items'
+
+import type { Json } from '#arcanist/domain/errors'
+import type { Scope } from '#arcanist/domain/scope'
+import type { RpcPort } from '#arcanist/ports/types'
+import type { LspInput, LspOp, LspSource } from '#arcanist/sources/types'
+import type { Produced } from '#arcanist/tools/produced'
 
 /**
  * The `lsp` half of a `workspace.status` answer.

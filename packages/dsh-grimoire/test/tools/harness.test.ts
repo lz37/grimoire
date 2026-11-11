@@ -1,4 +1,11 @@
+import { SigilError } from 'sigil'
 import { describe, expect, it } from 'vitest'
+
+import {
+  SIGIL_FAILURE_DETAILS_MAX_CHARS,
+  SigilToolErrorBoundary,
+} from '#dsh-grimoire/tools/harness'
+
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type {
   ToolDefinition,
@@ -6,12 +13,8 @@ import type {
   ToolExecutionToken,
   ToolRunContext,
 } from '@deepseek-ai/dsh-tools'
-import { SigilError } from 'sigil'
-import {
-  SIGIL_FAILURE_DETAILS_MAX_CHARS,
-  SigilToolErrorBoundary,
-  type SigilFailureDetails,
-} from '#dsh-grimoire/tools/harness'
+
+import type { SigilFailureDetails } from '#dsh-grimoire/tools/harness'
 
 function execFor(token: ToolExecutionToken): ToolRunContext {
   return { token, signal: new AbortController().signal } as unknown as ToolRunContext

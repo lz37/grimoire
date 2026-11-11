@@ -1,72 +1,4 @@
-/**
- * LSP configuration advice.
- *
- * A workspace starts with no language servers: weaved reads only the workspace's
- * own `.lsp.json`, and nothing is merged in from anywhere else. A visible
- * `lsp.json` is not read at all, so a workspace that has only one is treated
- * exactly like a workspace with no configuration file. That is correct but easy
- * to miss, so the `open` of a workspace and every successful `write`/`edit` carry
- * one `lsp-config` advisory: Arcanist checks — through the node's existing
- * `workspace.status`, `search.glob`, `fs.stat` and `fs.read` methods — which
- * bundled example presets match the root and which the workspace already
- * declares. The advisory rides beside the tool's value; nothing is appended to
- * the conversation and nothing is written to a node.
- *
- * Every path it reads is read through the node that triggered it: the `open`,
- * `write` or `edit` already resolved the node and workspace, and the advice
- * request names both plus the node identity they belong to. The connection is
- * resolved from that identity, never from the alias, so a replaced node is never
- * asked over the previous machine's socket. `workspace.status` is addressed by
- * name and needs only the node.
- *
- * Selection is driven by exactly two facts: the declarations in the workspace's
- * current configuration file, and the markers/file name observed for this
- * advisory. A declaration is user intent — `disabled` included — so a declared
- * `my-rs` that claims `.rs` means the Rust language is configured and the bundled
- * `rust-analyzer` is not suggested. Nothing here consults running services or
- * probes a binary.
- *
- * The message is advice only. It is labelled `LSP CONFIG EXAMPLE — NOT APPLIED`,
- * it says the programs are examples that may differ per node, and nothing here
- * ever writes a file or starts a server. Advice never adds a wire method.
- *
- * Three shapes follow from what the workspace file says:
- *
- * * no file → a complete `{"servers": {…}}` document to create;
- * * a file without `servers` → the `servers` object to add, keeping its other
- *   top-level fields;
- * * a file with `servers` → only the missing `"name": {…}` members to insert.
- *
- * Delivery is per agent × node identity × workspace × group (`alternativeGroup` or
- * the server name), shared by `open` and `write`/`edit`: an unchanged
- * configuration, an unadopted example, or a `close` + re-open does not repeat it.
- * Forgetting the agent or node identity clears it; an agent's `compaction/end`
- * clears only that agent's delivered groups. A probe first reads the candidates,
- * then atomically claims the groups that are neither delivered nor pending; the
- * groups an advisory was composed from are marked only when that advisory is
- * returned, so a failed probe, an unreadable or invalid configuration, a trigger
- * no group matched, an agent disposed or a node identity replaced under the same
- * alias releases the claim and consumes nothing.
- */
-import type { Logger } from '@deepseek-ai/cordis'
-import {
-  LspConfig,
-  type Advisory,
-  type AdviceInput,
-  type AdviceProvider,
-  type LspConfigBlock,
-  type LspConfigMode,
-} from 'arcanist'
-import type { RemoteLink } from '#dsh-grimoire/tools/link'
-import {
-  exampleGroups,
-  exampleText,
-  MAX_EXAMPLE_GROUPS,
-  TABLE,
-  type ExampleGroup,
-  type ServerDeclaration,
-  type ServerDeclarations,
-} from '#dsh-grimoire/lsp-hints/presets'
+import { LspConfig } from 'arcanist'
 import {
   CONTINUATION_MARK as CONTINUATION,
   describeError,
@@ -75,8 +7,25 @@ import {
   METHOD_FS_STAT,
   METHOD_SEARCH_GLOB,
   METHOD_WORKSPACE_STATUS,
-  type LinkRequestOptions,
 } from 'sigil'
+
+import {
+  exampleGroups,
+  exampleText,
+  MAX_EXAMPLE_GROUPS,
+  TABLE,
+} from '#dsh-grimoire/lsp-hints/presets'
+
+import type { Logger } from '@deepseek-ai/cordis'
+import type { Advisory, AdviceInput, AdviceProvider, LspConfigBlock, LspConfigMode } from 'arcanist'
+import type { LinkRequestOptions } from 'sigil'
+
+import type {
+  ExampleGroup,
+  ServerDeclaration,
+  ServerDeclarations,
+} from '#dsh-grimoire/lsp-hints/presets'
+import type { RemoteLink } from '#dsh-grimoire/tools/link'
 
 /** The label every advisory starts with; the model must never mistake it for a change. */
 export const LSP_HINT_LABEL = 'LSP CONFIG EXAMPLE — NOT APPLIED'
@@ -164,8 +113,39 @@ function groupKey(agentId: string, nodeId: string, workspace: string, group: str
 }
 
 /**
+ * LSP configuration advice.
+ *
  * The process-wide LSP advice state: groups already delivered, and the probes
  * currently claiming them.
+ *
+ * A workspace starts with no language servers: weaved reads only the workspace's
+ * own `.lsp.json`, and nothing is merged in from anywhere else. A visible
+ * `lsp.json` is not read at all, so a workspace that has only one is treated
+ * exactly like a workspace with no configuration file. That is correct but easy
+ * to miss, so the `open` of a workspace and every successful `write`/`edit` carry
+ * one `lsp-config` advisory: Arcanist checks — through the node's existing
+ * `workspace.status`, `search.glob`, `fs.stat` and `fs.read` methods — which
+ * bundled example presets match the root and which the workspace already
+ * declares. The advisory rides beside the tool's value; nothing is appended to
+ * the conversation and nothing is written to a node.
+ *
+ * Every path it reads is read through the node that triggered it: the `open`,
+ * `write` or `edit` already resolved the node and workspace, and the advice
+ * request names both plus the node identity they belong to. The connection is
+ * resolved from that identity, never from the alias, so a replaced node is never
+ * asked over the previous machine's socket. `workspace.status` is addressed by
+ * name and needs only the node.
+ *
+ * The message is advice only. It is labelled `LSP CONFIG EXAMPLE — NOT APPLIED`,
+ * it says the programs are examples that may differ per node, and nothing here
+ * ever writes a file or starts a server. Advice never adds a wire method.
+ *
+ * Three shapes follow from what the workspace file says:
+ *
+ * * no file → a complete `{"servers": {…}}` document to create;
+ * * a file without `servers` → the `servers` object to add, keeping its other
+ * top-level fields;
+ * * a file with `servers` → only the missing `"name": {…}` members to insert.
  *
  * Delivery is scoped to `agent × node identity × workspace × (alternativeGroup ??
  * serverName)`: an unchanged configuration, a later edit, or a `close`/`re-open`

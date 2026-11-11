@@ -1,4 +1,6 @@
-import { IMAGE_CHUNK_BYTES, MAX_IMAGE_BYTES, type RequestEvent } from 'sigil'
+import { IMAGE_CHUNK_BYTES, MAX_IMAGE_BYTES } from 'sigil'
+
+import type { RequestEvent } from 'sigil'
 
 /** Standard padded base64, the only encoding one image fragment may use. */
 const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/u

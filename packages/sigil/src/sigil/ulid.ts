@@ -1,16 +1,3 @@
-/**
- * ULID generation for request correlation ids.
- *
- * A ULID is 26 Crockford base32 characters: ten characters of millisecond
- * timestamp followed by sixteen characters of randomness. Lexicographic order
- * follows issue time, which makes logs readable; the 80 random bits are what
- * make the id unique, and correlation only ever needs uniqueness — never order
- * or monotonicity inside one millisecond.
- *
- * Generated locally rather than pulled from a package because correlation ids
- * sit on the wire, so the exact encoding is part of this repository's contract
- * and is covered by `test/ulid.test.ts`.
- */
 import { randomFillSync } from 'node:crypto'
 
 /** Crockford base32 alphabet in ULID encoding order. */
@@ -48,6 +35,12 @@ function randomValue(): bigint {
 
 /**
  * Generate one ULID for the given instant.
+ *
+ * A ULID is 26 Crockford base32 characters: ten characters of millisecond
+ * timestamp followed by sixteen characters of randomness. Lexicographic order
+ * follows issue time, which makes logs readable; the 80 random bits are what
+ * make the id unique, and correlation only ever needs uniqueness — never order
+ * or monotonicity inside one millisecond.
  * @param now - millisecond timestamp, defaulting to the current clock.
  * @returns 26 characters of Crockford base32.
  * @throws RangeError when the timestamp does not fit the 48-bit field.

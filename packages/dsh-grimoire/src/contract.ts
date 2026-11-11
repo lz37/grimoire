@@ -1,15 +1,13 @@
-/**
- * The one service the host plane publishes to the agent plane.
- *
- * The host owns the hub, the runtime, storage, and the Agent lifetime facts.
- * The mode plugin owns only what a grimoire-preset Agent may call, so it asks
- * the host for one call's context and the process-wide failure boundary.
- */
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { CallContext, ToolContext } from 'arcanist'
+
 import type { SigilToolErrorBoundary } from '#dsh-grimoire/tools/harness'
 
-/** Cordis service name; unique in one dsh process. */
+/**
+ * Cordis service name; unique in one dsh process.
+ *
+ * The one service the host plane publishes to the agent plane.
+ */
 export const GRIMOIRE_HOST = 'grimoireHost' as const
 
 /**
@@ -59,7 +57,11 @@ export function onGrimoireHost(listener: (host: GrimoireHost) => void): () => vo
   return () => ready.delete(listener)
 }
 
-/** The host plane surface a preset-scoped mode plugin consumes. */
+/**
+ * The host plane surface a preset-scoped mode plugin consumes.
+ *
+ * The host owns the hub, the runtime, storage, and the Agent lifetime facts.
+ */
 export interface GrimoireHost {
   /** Build one call's complete arcanist context. */
   contextFor(call: CallContext): ToolContext

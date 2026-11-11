@@ -1,15 +1,17 @@
-import { describe, expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
+
+import { describe, expect, it } from 'vitest'
+
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
 import { readItems } from '#arcanist/selection/items'
 import { readLines } from '#arcanist/selection/lines'
-import { normalize, parseSelector } from '#arcanist/selection/select'
 import {
   assertNoSelector,
   assertSelector,
   selectorProperty,
   selectorPropertyForActions,
 } from '#arcanist/selection/schema'
+import { normalize, parseSelector } from '#arcanist/selection/select'
 
 describe('selector grammar', () => {
   it('matches the shared Rust/TS fixture', () => {

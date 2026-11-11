@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 
 import { NODES, ROOT_A } from '../config.ts'
+
 import type { Check, Scenario } from '../scenario.ts'
 
 interface TraceEntry {

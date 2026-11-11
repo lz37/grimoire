@@ -2,253 +2,253 @@ use super::*;
 
 #[test]
 fn workspace_payloads_report_services_and_states() {
-    assert_eq!(
-        to_json(WorkspaceService {
-            server: "rust-analyzer".to_string(),
-            status: WorkspaceStatus::Running,
-        }),
-        json!({ "server": "rust-analyzer", "status": "running" })
-    );
-    assert_eq!(
-        to_json(WorkspaceOpenParams {
-            path: "/home/dev/proj".to_string(),
-            name: None,
-            direnv: None,
-            timeout_ms: None,
-        }),
-        json!({ "path": "/home/dev/proj" })
-    );
-    assert_eq!(
-        to_json(WorkspaceOpenParams {
-            path: "/home/dev/proj".to_string(),
-            name: Some("proj".to_string()),
-            direnv: Some(false),
-            timeout_ms: Some(5_000),
-        }),
-        json!({
-            "path": "/home/dev/proj",
-            "name": "proj",
-            "direnv": false,
-            "timeout_ms": 5000
-        })
-    );
-    assert_eq!(
-        to_json(WorkspaceNameParams {
-            name: "proj".to_string(),
-        }),
-        json!({ "name": "proj" })
-    );
-    let info = WorkspaceInfo {
-        name: "proj".to_string(),
-        path: "/home/dev/proj".to_string(),
-        status: WorkspaceStatus::Degraded,
-        lsp: vec![WorkspaceService {
-            server: "rust-analyzer".to_string(),
-            status: WorkspaceStatus::Running,
-        }],
-        mcp: vec![WorkspaceService {
-            server: "codegraph".to_string(),
-            status: WorkspaceStatus::Stopped,
-        }],
-        environment: Some(WorkspaceEnvironment {
-            direnv: false,
-            status: EnvironmentStatus::Skipped,
-        }),
-    };
-    assert_eq!(
-        to_json(info.clone()),
-        json!({
+  assert_eq!(
+    to_json(WorkspaceService {
+      server: "rust-analyzer".to_string(),
+      status: WorkspaceStatus::Running,
+    }),
+    json!({ "server": "rust-analyzer", "status": "running" })
+  );
+  assert_eq!(
+    to_json(WorkspaceOpenParams {
+      path: "/home/dev/proj".to_string(),
+      name: None,
+      direnv: None,
+      timeout_ms: None,
+    }),
+    json!({ "path": "/home/dev/proj" })
+  );
+  assert_eq!(
+    to_json(WorkspaceOpenParams {
+      path: "/home/dev/proj".to_string(),
+      name: Some("proj".to_string()),
+      direnv: Some(false),
+      timeout_ms: Some(5_000),
+    }),
+    json!({
+        "path": "/home/dev/proj",
+        "name": "proj",
+        "direnv": false,
+        "timeout_ms": 5000
+    })
+  );
+  assert_eq!(
+    to_json(WorkspaceNameParams {
+      name: "proj".to_string(),
+    }),
+    json!({ "name": "proj" })
+  );
+  let info = WorkspaceInfo {
+    name: "proj".to_string(),
+    path: "/home/dev/proj".to_string(),
+    status: WorkspaceStatus::Degraded,
+    lsp: vec![WorkspaceService {
+      server: "rust-analyzer".to_string(),
+      status: WorkspaceStatus::Running,
+    }],
+    mcp: vec![WorkspaceService {
+      server: "codegraph".to_string(),
+      status: WorkspaceStatus::Stopped,
+    }],
+    environment: Some(WorkspaceEnvironment {
+      direnv: false,
+      status: EnvironmentStatus::Skipped,
+    }),
+  };
+  assert_eq!(
+    to_json(info.clone()),
+    json!({
+        "name": "proj",
+        "path": "/home/dev/proj",
+        "status": "degraded",
+        "lsp": [{ "server": "rust-analyzer", "status": "running" }],
+        "mcp": [{ "server": "codegraph", "status": "stopped" }],
+        "environment": { "direnv": false, "status": "skipped" },
+    })
+  );
+  assert_eq!(
+    to_json(WorkspaceListResult {
+      workspaces: vec![info],
+      total: 1,
+      truncated: false,
+      next_selector: None,
+    }),
+    json!({
+        "workspaces": [{
             "name": "proj",
             "path": "/home/dev/proj",
             "status": "degraded",
             "lsp": [{ "server": "rust-analyzer", "status": "running" }],
             "mcp": [{ "server": "codegraph", "status": "stopped" }],
             "environment": { "direnv": false, "status": "skipped" },
-        })
-    );
-    assert_eq!(
-        to_json(WorkspaceListResult {
-            workspaces: vec![info],
-            total: 1,
-            truncated: false,
-            next_selector: None,
-        }),
-        json!({
-            "workspaces": [{
-                "name": "proj",
-                "path": "/home/dev/proj",
-                "status": "degraded",
-                "lsp": [{ "server": "rust-analyzer", "status": "running" }],
-                "mcp": [{ "server": "codegraph", "status": "stopped" }],
-                "environment": { "direnv": false, "status": "skipped" },
-            }],
-            "total": 1,
-            "truncated": false,
-        })
-    );
+        }],
+        "total": 1,
+        "truncated": false,
+    })
+  );
 }
 
 #[test]
 fn absent_workspace_keeps_the_m1_json_byte_for_byte() {
-    assert_eq!(
-        serde_json::to_string(&FsStatParams {
-            path: "/home/dev/proj/src/a.ts".to_string(),
-            workspace: None,
-        })
-        .expect("serialises"),
-        r#"{"path":"/home/dev/proj/src/a.ts"}"#
-    );
-    assert_eq!(
-        serde_json::to_string(&ShellRunParams {
-            shell: Some(ShellKind::Bash),
-            command: "ls".to_string(),
-            workdir: "/w".to_string(),
-            timeout_ms: 1,
-            workspace: None,
-            max_bytes: None,
-        })
-        .expect("serialises"),
-        r#"{"shell":"bash","command":"ls","workdir":"/w","timeout_ms":1}"#
-    );
-    assert_eq!(
-        serde_json::to_string(&FsEditParams {
-            path: "a.ts".to_string(),
-            old_string: "42".to_string(),
-            new_string: "43".to_string(),
-            replace_all: false,
-            precondition: None,
-            workspace: None,
-            format: None,
-        })
-        .expect("serialises"),
-        r#"{"path":"a.ts","old_string":"42","new_string":"43","replace_all":false}"#
-    );
+  assert_eq!(
+    serde_json::to_string(&FsStatParams {
+      path: "/home/dev/proj/src/a.ts".to_string(),
+      workspace: None,
+    })
+    .expect("serialises"),
+    r#"{"path":"/home/dev/proj/src/a.ts"}"#
+  );
+  assert_eq!(
+    serde_json::to_string(&ShellRunParams {
+      shell: Some(ShellKind::Bash),
+      command: "ls".to_string(),
+      workdir: "/w".to_string(),
+      timeout_ms: 1,
+      workspace: None,
+      max_bytes: None,
+    })
+    .expect("serialises"),
+    r#"{"shell":"bash","command":"ls","workdir":"/w","timeout_ms":1}"#
+  );
+  assert_eq!(
+    serde_json::to_string(&FsEditParams {
+      path: "a.ts".to_string(),
+      old_string: "42".to_string(),
+      new_string: "43".to_string(),
+      replace_all: false,
+      precondition: None,
+      workspace: None,
+      format: None,
+    })
+    .expect("serialises"),
+    r#"{"path":"a.ts","old_string":"42","new_string":"43","replace_all":false}"#
+  );
 }
 
 #[test]
 fn a_named_workspace_makes_paths_and_workdir_relative() {
-    assert_eq!(
-        to_json(ShellRunParams {
-            shell: Some(ShellKind::Bash),
-            command: "pnpm build".to_string(),
-            workdir: "src".to_string(),
-            timeout_ms: 120_000,
-            workspace: Some("proj".to_string()),
-            max_bytes: Some(65_536),
-        }),
-        json!({
-            "shell": "bash",
-            "command": "pnpm build",
-            "workdir": "src",
-            "timeout_ms": 120_000,
-            "workspace": "proj",
-            "max_bytes": 65_536,
-        })
-    );
-    assert_eq!(
-        to_json(FsWriteParams {
-            path: "src/a.ts".to_string(),
-            content: "hello\n".to_string(),
-            precondition: None,
-            workspace: Some("proj".to_string()),
-            format: None,
-        }),
-        json!({
-            "path": "src/a.ts",
-            "content": "hello\n",
-            "workspace": "proj",
-        })
-    );
+  assert_eq!(
+    to_json(ShellRunParams {
+      shell: Some(ShellKind::Bash),
+      command: "pnpm build".to_string(),
+      workdir: "src".to_string(),
+      timeout_ms: 120_000,
+      workspace: Some("proj".to_string()),
+      max_bytes: Some(65_536),
+    }),
+    json!({
+        "shell": "bash",
+        "command": "pnpm build",
+        "workdir": "src",
+        "timeout_ms": 120_000,
+        "workspace": "proj",
+        "max_bytes": 65_536,
+    })
+  );
+  assert_eq!(
+    to_json(FsWriteParams {
+      path: "src/a.ts".to_string(),
+      content: "hello\n".to_string(),
+      precondition: None,
+      workspace: Some("proj".to_string()),
+      format: None,
+    }),
+    json!({
+        "path": "src/a.ts",
+        "content": "hello\n",
+        "workspace": "proj",
+    })
+  );
 }
 
 #[test]
 fn results_report_the_workspace_the_node_resolved() {
-    assert_eq!(
-        to_json(FsStatResult {
-            path: "src/a.ts".to_string(),
-            kind: EntryKind::File,
-            size: 42,
-            version: "v1".to_string(),
-            mtime_ms: None,
-            workspace: Some("proj".to_string()),
-        }),
-        json!({
-            "path": "src/a.ts",
-            "kind": "file",
-            "size": 42,
-            "version": "v1",
-            "workspace": "proj",
-        })
-    );
-    assert_eq!(
-        to_json(FsReadResult {
-            path: "src/a.ts".to_string(),
-            text: String::new(),
-            first_line: 1,
-            last_line: 0,
-            total_lines: 0,
-            next_selector: None,
-            truncated: false,
-            version: "v1".to_string(),
-            resolved_as: ReadResolution::Literal,
-            workspace: Some("proj".to_string()),
-        }),
-        json!({
-            "path": "src/a.ts",
-            "text": "",
-            "first_line": 1,
-            "last_line": 0,
-            "total_lines": 0,
-            "truncated": false,
-            "version": "v1",
-            "resolved_as": "literal",
-            "workspace": "proj",
-        })
-    );
-    assert_eq!(
-        to_json(FsEditResult {
-            path: "src/a.ts".to_string(),
-            version: "v2".to_string(),
-            replacements: 1,
-            before: "42".to_string(),
-            after: "43".to_string(),
-            workspace: Some("proj".to_string()),
-            lsp: Vec::new(),
-            format: None,
-        }),
-        json!({
-            "path": "src/a.ts",
-            "version": "v2",
-            "replacements": 1,
-            "before": "42",
-            "after": "43",
-            "workspace": "proj",
-        })
-    );
-    // No associated workspace means no `workspace` key at all.
-    assert!(
-        to_json(FsWriteResult {
-            path: "/tmp/new.txt".to_string(),
-            operation: WriteOperation::Created,
-            version: "v1".to_string(),
-            before: None,
-            after: "hello\n".to_string(),
-            workspace: None,
-            lsp: Vec::new(),
-            format: None,
-        })
-        .get("workspace")
-        .is_none()
-    );
+  assert_eq!(
+    to_json(FsStatResult {
+      path: "src/a.ts".to_string(),
+      kind: EntryKind::File,
+      size: 42,
+      version: "v1".to_string(),
+      mtime_ms: None,
+      workspace: Some("proj".to_string()),
+    }),
+    json!({
+        "path": "src/a.ts",
+        "kind": "file",
+        "size": 42,
+        "version": "v1",
+        "workspace": "proj",
+    })
+  );
+  assert_eq!(
+    to_json(FsReadResult {
+      path: "src/a.ts".to_string(),
+      text: String::new(),
+      first_line: 1,
+      last_line: 0,
+      total_lines: 0,
+      next_selector: None,
+      truncated: false,
+      version: "v1".to_string(),
+      resolved_as: ReadResolution::Literal,
+      workspace: Some("proj".to_string()),
+    }),
+    json!({
+        "path": "src/a.ts",
+        "text": "",
+        "first_line": 1,
+        "last_line": 0,
+        "total_lines": 0,
+        "truncated": false,
+        "version": "v1",
+        "resolved_as": "literal",
+        "workspace": "proj",
+    })
+  );
+  assert_eq!(
+    to_json(FsEditResult {
+      path: "src/a.ts".to_string(),
+      version: "v2".to_string(),
+      replacements: 1,
+      before: "42".to_string(),
+      after: "43".to_string(),
+      workspace: Some("proj".to_string()),
+      lsp: Vec::new(),
+      format: None,
+    }),
+    json!({
+        "path": "src/a.ts",
+        "version": "v2",
+        "replacements": 1,
+        "before": "42",
+        "after": "43",
+        "workspace": "proj",
+    })
+  );
+  // No associated workspace means no `workspace` key at all.
+  assert!(
+    to_json(FsWriteResult {
+      path: "/tmp/new.txt".to_string(),
+      operation: WriteOperation::Created,
+      version: "v1".to_string(),
+      before: None,
+      after: "hello\n".to_string(),
+      workspace: None,
+      lsp: Vec::new(),
+      format: None,
+    })
+    .get("workspace")
+    .is_none()
+  );
 }
 
 #[test]
 fn workspace_is_optional_when_parsing() {
-    let params: FsStatParams = serde_json::from_str(r#"{"path":"/tmp/a.txt"}"#).expect("parses");
-    assert_eq!(params.workspace, None);
-    let params: FsStatParams =
-        serde_json::from_str(r#"{"path":"a.txt","workspace":"proj"}"#).expect("parses");
-    assert_eq!(params.workspace.as_deref(), Some("proj"));
-    let list: WorkspaceListResult = serde_json::from_str(r#"{"workspaces":[]}"#).expect("parses");
-    assert!(list.workspaces.is_empty());
+  let params: FsStatParams = serde_json::from_str(r#"{"path":"/tmp/a.txt"}"#).expect("parses");
+  assert_eq!(params.workspace, None);
+  let params: FsStatParams =
+    serde_json::from_str(r#"{"path":"a.txt","workspace":"proj"}"#).expect("parses");
+  assert_eq!(params.workspace.as_deref(), Some("proj"));
+  let list: WorkspaceListResult = serde_json::from_str(r#"{"workspaces":[]}"#).expect("parses");
+  assert!(list.workspaces.is_empty());
 }

@@ -29,6 +29,7 @@ use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 #[cfg(windows)]
 use process_wrap::tokio::JobObject;
@@ -37,25 +38,21 @@ use process_wrap::tokio::ProcessGroup;
 use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
 use rmcp::model::{ClientCapabilities, ClientConfig, Implementation};
 use rmcp::service::{
-    ClientInitializeError, MaybeSendFuture, NotificationContext, RoleClient, RunningService,
+  ClientInitializeError, MaybeSendFuture, NotificationContext, RoleClient, RunningService,
 };
 use rmcp::transport::IntoTransport;
 use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::{ClientCacheConfig, ClientHandler, ServiceError, ServiceExt};
 use serde_json::{Value, json};
-use sigil_protocol::{ErrorCode, ProtocolError};
-use std::time::Duration;
-
+use sigil_protocol::error::{ErrorCode, ProtocolError};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::fs::path;
-
 use super::REASON_MCP_START_FAILED;
-use crate::notices::NoticeContext;
-
 use super::catalog::{Catalog, ResourceCapability, Resources};
 use super::config::McpServer;
 use super::tap::Tap;
+use crate::fs::path;
+use crate::notices::NoticeContext;
 
 /// The client a connection runs: a catalog watcher over the SDK's client service.
 pub(crate) type ToolClient = CatalogWatcher;
@@ -68,79 +65,80 @@ pub(crate) type ToolClient = CatalogWatcher;
 /// arrives with no client listening is the SDK's to drop.
 #[derive(Debug, Clone)]
 pub(crate) struct CatalogWatcher {
-    catalog: Arc<Catalog>,
-    resources: Arc<Resources>,
-    notice: NoticeContext,
+  catalog: Arc<Catalog>,
+  resources: Arc<Resources>,
+  notice: NoticeContext,
 }
 
 impl CatalogWatcher {
-    pub(crate) fn new(
-        catalog: Arc<Catalog>,
-        resources: Arc<Resources>,
-        notice: NoticeContext,
-    ) -> Self {
-        Self {
-            catalog,
-            resources,
-            notice,
-        }
+  pub(crate) fn new(
+    catalog: Arc<Catalog>,
+    resources: Arc<Resources>,
+    notice: NoticeContext,
+  ) -> Self {
+    Self {
+      catalog,
+      resources,
+      notice,
     }
+  }
 
-    /// The resource state this connection declares into.
-    pub(crate) fn resources(&self) -> Arc<Resources> {
-        Arc::clone(&self.resources)
-    }
+  /// The resource state this connection declares into.
+  pub(crate) fn resources(&self) -> Arc<Resources> {
+    Arc::clone(&self.resources)
+  }
 
-    /// Report that one of this server's catalogs changed.
-    fn changed(&self, tools: bool, resources: bool) {
-        let mut fields = serde_json::Map::new();
-        fields.insert("tools".to_string(), Value::Bool(tools));
-        fields.insert("resources".to_string(), Value::Bool(resources));
-        self.notice
-            .post(sigil_protocol::NOTIFY_MCP_CATALOG_CHANGED, fields);
-    }
+  /// Report that one of this server's catalogs changed.
+  fn changed(&self, tools: bool, resources: bool) {
+    let mut fields = serde_json::Map::new();
+    fields.insert("tools".to_string(), Value::Bool(tools));
+    fields.insert("resources".to_string(), Value::Bool(resources));
+    self
+      .notice
+      .post(sigil_protocol::frame::NOTIFY_MCP_CATALOG_CHANGED, fields);
+  }
 }
 
 impl ClientHandler for CatalogWatcher {
-    /// The upstream invalidated its own catalog. The previous enumeration no
-    /// longer describes it, so `mcp.describe` must answer `mcp_unavailable` until
-    /// a `mcp.list` enumerates again.
-    fn on_tool_list_changed(
-        &self,
-        _context: NotificationContext<RoleClient>,
-    ) -> impl Future<Output = ()> + MaybeSendFuture + '_ {
-        self.catalog.invalidate();
-        self.changed(true, false);
-        std::future::ready(())
-    }
+  /// The upstream invalidated its own catalog. The previous enumeration no
+  /// longer describes it, so `mcp.describe` must answer `mcp_unavailable` until
+  /// a `mcp.list` enumerates again.
+  fn on_tool_list_changed(
+    &self,
+    _context: NotificationContext<RoleClient>,
+  ) -> impl Future<Output = ()> + MaybeSendFuture + '_ {
+    self.catalog.invalidate();
+    self.changed(true, false);
+    std::future::ready(())
+  }
 
-    /// The upstream invalidated its resource catalog. The cached snapshot no
-    /// longer describes it, so an old continuation must list again before it can
-    /// be read.
-    fn on_resource_list_changed(
-        &self,
-        _context: NotificationContext<RoleClient>,
-    ) -> impl Future<Output = ()> + MaybeSendFuture + '_ {
-        self.resources.invalidate();
-        self.changed(false, true);
-        std::future::ready(())
-    }
+  /// The upstream invalidated its resource catalog. The cached snapshot no
+  /// longer describes it, so an old continuation must list again before it can
+  /// be read.
+  fn on_resource_list_changed(
+    &self,
+    _context: NotificationContext<RoleClient>,
+  ) -> impl Future<Output = ()> + MaybeSendFuture + '_ {
+    self.resources.invalidate();
+    self.changed(false, true);
+    std::future::ready(())
+  }
 
-    fn get_info(&self) -> ClientConfig {
-        ClientConfig::new(
-            ClientCapabilities::default(),
-            Implementation::new("weaved", env!("CARGO_PKG_VERSION")),
-        )
-    }
+  fn get_info(&self) -> ClientConfig {
+    ClientConfig::new(
+      ClientCapabilities::default(),
+      Implementation::new("weaved", env!("CARGO_PKG_VERSION")),
+    )
+  }
 }
 
 /// A started connection: the SDK service that owns the protocol, and the child it
 /// speaks to.
 pub(crate) struct Started {
-    pub(crate) service: RunningService<RoleClient, ToolClient>,
-    /// `None` when the peer is in-process (the tests' fixture), which has no child
-    /// to end.
-    pub(crate) child: Option<Box<dyn ChildWrapper>>,
+  pub(crate) service: RunningService<RoleClient, ToolClient>,
+  /// `None` when the peer is in-process (the tests' fixture), which has no child
+  /// to end.
+  pub(crate) child: Option<Box<dyn ChildWrapper>>,
 }
 
 /// Start `server` in `root` and complete the `initialize` handshake.
@@ -152,94 +150,93 @@ pub(crate) struct Started {
 /// make the child the root of its own tree so that "no process" means the tree too.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn connect(
-    server: &McpServer,
-    root: &Path,
-    catalog: Arc<Catalog>,
-    resources: Arc<Resources>,
-    tap: Arc<Tap>,
-    notice: NoticeContext,
-    base_env: &BTreeMap<String, String>,
+  server: &McpServer,
+  root: &Path,
+  catalog: Arc<Catalog>,
+  resources: Arc<Resources>,
+  tap: Arc<Tap>,
+  notice: NoticeContext,
+  base_env: &BTreeMap<String, String>,
 ) -> Result<Started, ProtocolError> {
-    let program = Path::new(&server.command).to_path_buf();
-    let args = server.args.clone();
-    let mut command = CommandWrap::with_new(&program, |process| {
-        process
-            .args(&args)
-            .current_dir(root)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            // A server that logs generously must not fill a pipe nobody drains.
-            .stderr(Stdio::null());
-        // The workspace environment first, then the server's own declarations:
-        // a server's explicit `env` is the more specific statement.
-        for (key, value) in base_env {
-            process.env(key.as_str(), value.as_str());
-        }
-        for (key, value) in &server.env {
-            process.env(key.as_str(), value.as_str());
-        }
-    });
-    command.wrap(KillOnDrop);
-    configure_tree(&mut command);
-    let mut child = command.spawn().map_err(|error| {
-        start_failure(
-            server,
-            root,
-            format!("cannot run {}: {error}", server.command),
-        )
-    })?;
-    let Some(stdin) = child.stdin().take() else {
-        // A server nobody can talk to is ended here rather than left to the drop of
-        // a child that may already have started a tree of its own.
-        let _ = child.start_kill();
-        return Err(start_failure(
-            server,
-            root,
-            format!("{} has no stdin pipe", server.command),
-        ));
-    };
-    let Some(stdout) = child.stdout().take() else {
-        let _ = child.start_kill();
-        return Err(start_failure(
-            server,
-            root,
-            format!("{} has no stdout pipe", server.command),
-        ));
-    };
-    let transport = AsyncRwTransport::new(
-        RecordedRead::new(stdout, Arc::clone(&tap)),
-        RecordedWrite::new(stdin, tap),
-    );
-    let service = match handshake(transport, CatalogWatcher::new(catalog, resources, notice)).await
-    {
-        Ok(service) => service,
-        // A start that never completed ends its tree here: the future that owned it
-        // is about to return an error, and the drop that follows only reaches the
-        // leader.
-        Err(error) => {
-            let _ = child.start_kill();
-            return Err(start_failure(
-                server,
-                root,
-                format!("initialize failed: {error}"),
-            ));
-        }
-    };
-    Ok(Started {
-        service,
-        child: Some(child),
-    })
+  let program = Path::new(&server.command).to_path_buf();
+  let args = server.args.clone();
+  let mut command = CommandWrap::with_new(&program, |process| {
+    process
+      .args(&args)
+      .current_dir(root)
+      .stdin(Stdio::piped())
+      .stdout(Stdio::piped())
+      // A server that logs generously must not fill a pipe nobody drains.
+      .stderr(Stdio::null());
+    // The workspace environment first, then the server's own declarations:
+    // a server's explicit `env` is the more specific statement.
+    for (key, value) in base_env {
+      process.env(key.as_str(), value.as_str());
+    }
+    for (key, value) in &server.env {
+      process.env(key.as_str(), value.as_str());
+    }
+  });
+  command.wrap(KillOnDrop);
+  configure_tree(&mut command);
+  let mut child = command.spawn().map_err(|error| {
+    start_failure(
+      server,
+      root,
+      format!("cannot run {}: {error}", server.command),
+    )
+  })?;
+  let Some(stdin) = child.stdin().take() else {
+    // A server nobody can talk to is ended here rather than left to the drop of
+    // a child that may already have started a tree of its own.
+    let _ = child.start_kill();
+    return Err(start_failure(
+      server,
+      root,
+      format!("{} has no stdin pipe", server.command),
+    ));
+  };
+  let Some(stdout) = child.stdout().take() else {
+    let _ = child.start_kill();
+    return Err(start_failure(
+      server,
+      root,
+      format!("{} has no stdout pipe", server.command),
+    ));
+  };
+  let transport = AsyncRwTransport::new(
+    RecordedRead::new(stdout, Arc::clone(&tap)),
+    RecordedWrite::new(stdin, tap),
+  );
+  let service = match handshake(transport, CatalogWatcher::new(catalog, resources, notice)).await {
+    Ok(service) => service,
+    // A start that never completed ends its tree here: the future that owned it
+    // is about to return an error, and the drop that follows only reaches the
+    // leader.
+    Err(error) => {
+      let _ = child.start_kill();
+      return Err(start_failure(
+        server,
+        root,
+        format!("initialize failed: {error}"),
+      ));
+    }
+  };
+  Ok(Started {
+    service,
+    child: Some(child),
+  })
 }
 
 /// Make the server the root of the tree this connection owns: the leader of its
 /// own process group on Unix, the root of its own job object on Windows.
 fn configure_tree(command: &mut CommandWrap) {
-    #[cfg(unix)]
-    command.wrap(ProcessGroup::leader());
-    #[cfg(windows)]
-    command.wrap(JobObject);
-    #[cfg(not(any(unix, windows)))]
-    let _ = command;
+  #[cfg(unix)]
+  command.wrap(ProcessGroup::leader());
+  #[cfg(windows)]
+  command.wrap(JobObject);
+  #[cfg(not(any(unix, windows)))]
+  let _ = command;
 }
 
 /// Complete the SDK handshake over one transport and finish configuring the client.
@@ -249,34 +246,38 @@ fn configure_tree(command: &mut CommandWrap) {
 /// answer with no frame behind it. Every enumeration therefore asks the server, and
 /// the recorder always has the pages the answer is built from.
 pub(crate) async fn handshake<T, E, A>(
-    transport: T,
-    client: CatalogWatcher,
+  transport: T,
+  client: CatalogWatcher,
 ) -> Result<RunningService<RoleClient, ToolClient>, Box<ClientInitializeError>>
 where
-    T: IntoTransport<RoleClient, E, A>,
-    E: std::error::Error + Send + Sync + 'static,
+  T: IntoTransport<RoleClient, E, A>,
+  E: std::error::Error + Send + Sync + 'static,
 {
-    // Callers report this error as text next to the servers that did start, so the
-    // SDK's own handshake error travels boxed rather than inlined into every
-    // result on this path.
-    let resources = client.resources();
-    let service = client.serve(transport).await.map_err(Box::new)?;
-    service
-        .peer()
-        .set_response_cache_config(ClientCacheConfig::disabled())
-        .await;
-    // What the server said it can do about resources decides whether
-    // `mcp.resources` answers a page or `mcp_unsupported`. A server that declared
-    // nothing declares no capability: absence is not "empty".
-    if let Some(info) = service.peer().peer_info() {
-        resources.declare(info.capabilities.resources.as_ref().map(|declared| {
-            ResourceCapability {
-                list_changed: declared.list_changed.unwrap_or(false),
-                subscribe: declared.subscribe.unwrap_or(false),
-            }
-        }));
-    }
-    Ok(service)
+  // Callers report this error as text next to the servers that did start, so the
+  // SDK's own handshake error travels boxed rather than inlined into every
+  // result on this path.
+  let resources = client.resources();
+  let service = client.serve(transport).await.map_err(Box::new)?;
+  service
+    .peer()
+    .set_response_cache_config(ClientCacheConfig::disabled())
+    .await;
+  // What the server said it can do about resources decides whether
+  // `mcp.resources` answers a page or `mcp_unsupported`. A server that declared
+  // nothing declares no capability: absence is not "empty".
+  if let Some(info) = service.peer().peer_info() {
+    resources.declare(
+      info
+        .capabilities
+        .resources
+        .as_ref()
+        .map(|declared| ResourceCapability {
+          list_changed: declared.list_changed.unwrap_or(false),
+          subscribe: declared.subscribe.unwrap_or(false),
+        }),
+    );
+  }
+  Ok(service)
 }
 
 /// Let one child exit on its own, then end its tree.
@@ -287,17 +288,17 @@ where
 /// close and the supervision of a connection that ended on its own cannot race for
 /// the same process.
 pub(crate) async fn end_child(
-    child: &std::sync::Mutex<Option<Box<dyn ChildWrapper>>>,
-    patience: Duration,
+  child: &std::sync::Mutex<Option<Box<dyn ChildWrapper>>>,
+  patience: Duration,
 ) {
-    let Some(child) = child
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take()
-    else {
-        return;
-    };
-    reap(child, patience).await;
+  let Some(child) = child
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner())
+    .take()
+  else {
+    return;
+  };
+  reap(child, patience).await;
 }
 
 /// Give one owned child its bounded chance to end, then kill its tree.
@@ -318,24 +319,24 @@ pub(crate) async fn end_child(
 /// the leader a zombie, so its pid, and with it its group id, stays reserved — and
 /// the status is only taken by the final wait, once the group has been signalled.
 pub(crate) async fn reap(mut child: Box<dyn ChildWrapper>, patience: Duration) {
-    #[cfg(unix)]
-    let leader = wait_leader(child.id().map(|pid| pid as libc::pid_t), patience).await;
-    #[cfg(not(unix))]
-    {
-        // A job object is a handle rather than a number, so waiting here cannot make
-        // the kill below address anything but this child's own tree.
-        let _ = tokio::time::timeout(patience, child.wait()).await;
-    }
-    // The one case with no tree this connection may signal: an id nothing reserves
-    // any more, because the leader was reaped elsewhere or was never observed.
-    #[cfg(unix)]
-    let reserved = matches!(leader, Leader::Reserved | Leader::Running);
-    #[cfg(not(unix))]
-    let reserved = true;
-    if reserved {
-        let _ = child.start_kill();
-    }
+  #[cfg(unix)]
+  let leader = wait_leader(child.id().map(|pid| pid as libc::pid_t), patience).await;
+  #[cfg(not(unix))]
+  {
+    // A job object is a handle rather than a number, so waiting here cannot make
+    // the kill below address anything but this child's own tree.
     let _ = tokio::time::timeout(patience, child.wait()).await;
+  }
+  // The one case with no tree this connection may signal: an id nothing reserves
+  // any more, because the leader was reaped elsewhere or was never observed.
+  #[cfg(unix)]
+  let reserved = matches!(leader, Leader::Reserved | Leader::Running);
+  #[cfg(not(unix))]
+  let reserved = true;
+  if reserved {
+    let _ = child.start_kill();
+  }
+  let _ = tokio::time::timeout(patience, child.wait()).await;
 }
 
 /// How long one poll of a leader's exit waits before asking again.
@@ -346,14 +347,14 @@ const LEADER_POLL: Duration = Duration::from_millis(10);
 #[cfg(unix)]
 #[derive(Debug, PartialEq, Eq)]
 enum Leader {
-    /// Exited and still unreaped: its pid — and with it its process-group id — is
-    /// still reserved for this child, so a group kill is still addressed to it.
-    Reserved,
-    /// Nothing reserves this numeric id any more: it was reaped elsewhere, or was
-    /// never observed, so a signal addressed to it is no longer this child's.
-    Unreserved,
-    /// Still running when the patience ran out, which is what the kill is for.
-    Running,
+  /// Exited and still unreaped: its pid — and with it its process-group id — is
+  /// still reserved for this child, so a group kill is still addressed to it.
+  Reserved,
+  /// Nothing reserves this numeric id any more: it was reaped elsewhere, or was
+  /// never observed, so a signal addressed to it is no longer this child's.
+  Unreserved,
+  /// Still running when the patience ran out, which is what the kill is for.
+  Running,
 }
 
 /// Watch `pid` until it exits, without taking its exit status.
@@ -365,29 +366,29 @@ enum Leader {
 /// cannot use is answered conservatively rather than retried without end.
 #[cfg(unix)]
 async fn wait_leader(pid: Option<libc::pid_t>, patience: Duration) -> Leader {
-    let Some(pid) = pid else {
-        // No id was ever observed, so no id can be shown to still be this child's:
-        // no numeric group is signalled, and only the final bounded wait remains.
-        return Leader::Unreserved;
-    };
-    let deadline = tokio::time::Instant::now() + patience;
-    loop {
-        match unreaped_exit(pid) {
-            Ok(true) => return Leader::Reserved,
-            // No unreaped child carries this id, so its group id is the kernel's to
-            // hand out again: the kill is skipped rather than aimed at a number that
-            // may name something else by now. Any other error leaves ownership just
-            // as unproven, so it fails closed too instead of becoming a licence to kill.
-            Err(_) => return Leader::Unreserved,
-            // The leader is still running; keep polling until the bounded deadline.
-            Ok(false) => {}
-        }
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if left.is_zero() {
-            return Leader::Running;
-        }
-        tokio::time::sleep(left.min(LEADER_POLL)).await;
+  let Some(pid) = pid else {
+    // No id was ever observed, so no id can be shown to still be this child's:
+    // no numeric group is signalled, and only the final bounded wait remains.
+    return Leader::Unreserved;
+  };
+  let deadline = tokio::time::Instant::now() + patience;
+  loop {
+    match unreaped_exit(pid) {
+      Ok(true) => return Leader::Reserved,
+      // No unreaped child carries this id, so its group id is the kernel's to
+      // hand out again: the kill is skipped rather than aimed at a number that
+      // may name something else by now. Any other error leaves ownership just
+      // as unproven, so it fails closed too instead of becoming a licence to kill.
+      Err(_) => return Leader::Unreserved,
+      // The leader is still running; keep polling until the bounded deadline.
+      Ok(false) => {}
     }
+    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if left.is_zero() {
+      return Leader::Running;
+    }
+    tokio::time::sleep(left.min(LEADER_POLL)).await;
+  }
 }
 
 /// Whether `pid` has exited and is still waitable, asked without reaping it.
@@ -397,43 +398,43 @@ async fn wait_leader(pid: Option<libc::pid_t>, patience: Duration) -> Leader {
 /// stays reserved until a real wait takes the status.
 #[cfg(unix)]
 fn unreaped_exit(pid: libc::pid_t) -> std::io::Result<bool> {
-    loop {
-        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
-        // SAFETY: `info` is a zeroed, correctly aligned `siginfo_t` that `waitid`
-        // fills before it returns success; the flags ask for a report that consumes
-        // no exit status, so the later `wait` still sees this child.
-        let result = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                pid as libc::id_t,
-                info.as_mut_ptr(),
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            )
-        };
-        if result == 0 {
-            // SAFETY: a successful `waitid` initialized `info`. Under `WNOHANG` a
-            // zero `si_pid` is the report that nothing has exited yet.
-            return Ok(unsafe { info.assume_init_ref().si_pid() } != 0);
-        }
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::EINTR) {
-            return Err(error);
-        }
+  loop {
+    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+    // SAFETY: `info` is a zeroed, correctly aligned `siginfo_t` that `waitid`
+    // fills before it returns success; the flags ask for a report that consumes
+    // no exit status, so the later `wait` still sees this child.
+    let result = unsafe {
+      libc::waitid(
+        libc::P_PID,
+        pid as libc::id_t,
+        info.as_mut_ptr(),
+        libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+      )
+    };
+    if result == 0 {
+      // SAFETY: a successful `waitid` initialized `info`. Under `WNOHANG` a
+      // zero `si_pid` is the report that nothing has exited yet.
+      return Ok(unsafe { info.assume_init_ref().si_pid() } != 0);
     }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() != Some(libc::EINTR) {
+      return Err(error);
+    }
+  }
 }
 
 /// `degraded` for a server whose process or handshake did not come up.
 fn start_failure(server: &McpServer, root: &Path, detail: String) -> ProtocolError {
-    ProtocolError::new(
-        ErrorCode::McpUnavailable,
-        format!("MCP server {} cannot be started: {detail}", server.name),
-    )
-    .with_data(json!({
-        "reason": REASON_MCP_START_FAILED,
-        "server": server.name,
-        "command": server.command,
-        "root": path::display(root),
-    }))
+  ProtocolError::new(
+    ErrorCode::McpUnavailable,
+    format!("MCP server {} cannot be started: {detail}", server.name),
+  )
+  .with_data(json!({
+      "reason": REASON_MCP_START_FAILED,
+      "server": server.name,
+      "command": server.command,
+      "root": path::display(root),
+  }))
 }
 
 /// One failed protocol operation, described in this crate's terms.
@@ -443,131 +444,131 @@ fn start_failure(server: &McpServer, root: &Path, detail: String) -> ProtocolErr
 /// `mcp_unavailable`. Everything else is the upstream's own answer or failure, and
 /// is reported as such: a server that rejects a tool call is not a broken link.
 pub(crate) fn service_failure(reason: &str, server: &str, error: &ServiceError) -> ProtocolError {
-    let mut data = json!({ "reason": reason, "server": server });
-    let (code, message) = match error {
-        ServiceError::TransportClosed | ServiceError::TransportSend(_) => (
-            ErrorCode::McpUnavailable,
-            format!("MCP server {server} is no longer connected"),
+  let mut data = json!({ "reason": reason, "server": server });
+  let (code, message) = match error {
+    ServiceError::TransportClosed | ServiceError::TransportSend(_) => (
+      ErrorCode::McpUnavailable,
+      format!("MCP server {server} is no longer connected"),
+    ),
+    ServiceError::McpError(error) => {
+      data["upstream"] = json!({
+          "code": error.code,
+          "message": error.message,
+          "data": error.data,
+      });
+      (
+        ErrorCode::UpstreamError,
+        format!(
+          "MCP server {server} answered with an error: {}",
+          error.message
         ),
-        ServiceError::McpError(error) => {
-            data["upstream"] = json!({
-                "code": error.code,
-                "message": error.message,
-                "data": error.data,
-            });
-            (
-                ErrorCode::UpstreamError,
-                format!(
-                    "MCP server {server} answered with an error: {}",
-                    error.message
-                ),
-            )
-        }
-        other => (
-            ErrorCode::UpstreamError,
-            format!("MCP server {server} failed: {other}"),
-        ),
-    };
-    ProtocolError::new(code, message).with_data(data)
+      )
+    }
+    other => (
+      ErrorCode::UpstreamError,
+      format!("MCP server {server} failed: {other}"),
+    ),
+  };
+  ProtocolError::new(code, message).with_data(data)
 }
 
 /// A reader that records what it read before handing it to the SDK.
 pub(crate) struct RecordedRead<R> {
-    inner: R,
-    tap: Arc<Tap>,
+  inner: R,
+  tap: Arc<Tap>,
 }
 
 impl<R> RecordedRead<R> {
-    pub(crate) fn new(inner: R, tap: Arc<Tap>) -> Self {
-        Self { inner, tap }
-    }
+  pub(crate) fn new(inner: R, tap: Arc<Tap>) -> Self {
+    Self { inner, tap }
+  }
 }
 
 impl<R: AsyncRead + Unpin> AsyncRead for RecordedRead<R> {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-        buffer: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        let this = self.get_mut();
-        let before = buffer.filled().len();
-        let polled = Pin::new(&mut this.inner).poll_read(context, buffer);
-        match &polled {
-            // End of stream: the peer is gone, so whatever supervises this
-            // connection must finish.
-            Poll::Ready(Ok(())) => {
-                let filled = buffer.filled();
-                if filled.len() > before {
-                    this.tap.observe_inbound(&filled[before..]);
-                } else {
-                    this.tap.halt();
-                }
-            }
-            Poll::Ready(Err(_)) => this.tap.halt(),
-            Poll::Pending => {}
+  fn poll_read(
+    self: Pin<&mut Self>,
+    context: &mut Context<'_>,
+    buffer: &mut ReadBuf<'_>,
+  ) -> Poll<std::io::Result<()>> {
+    let this = self.get_mut();
+    let before = buffer.filled().len();
+    let polled = Pin::new(&mut this.inner).poll_read(context, buffer);
+    match &polled {
+      // End of stream: the peer is gone, so whatever supervises this
+      // connection must finish.
+      Poll::Ready(Ok(())) => {
+        let filled = buffer.filled();
+        if filled.len() > before {
+          this.tap.observe_inbound(&filled[before..]);
+        } else {
+          this.tap.halt();
         }
-        polled
+      }
+      Poll::Ready(Err(_)) => this.tap.halt(),
+      Poll::Pending => {}
     }
+    polled
+  }
 }
 
 /// A writer that records what it is about to write.
 pub(crate) struct RecordedWrite<W> {
-    inner: W,
-    tap: Arc<Tap>,
+  inner: W,
+  tap: Arc<Tap>,
 }
 
 impl<W> RecordedWrite<W> {
-    pub(crate) fn new(inner: W, tap: Arc<Tap>) -> Self {
-        Self { inner, tap }
-    }
+  pub(crate) fn new(inner: W, tap: Arc<Tap>) -> Self {
+    Self { inner, tap }
+  }
 }
 
 impl<W: AsyncWrite + Unpin> AsyncWrite for RecordedWrite<W> {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-        buffer: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        let this = self.get_mut();
-        let polled = Pin::new(&mut this.inner).poll_write(context, buffer);
-        if let Poll::Ready(Ok(written)) = &polled {
-            this.tap.observe_outbound(&buffer[..*written]);
+  fn poll_write(
+    self: Pin<&mut Self>,
+    context: &mut Context<'_>,
+    buffer: &[u8],
+  ) -> Poll<std::io::Result<usize>> {
+    let this = self.get_mut();
+    let polled = Pin::new(&mut this.inner).poll_write(context, buffer);
+    if let Poll::Ready(Ok(written)) = &polled {
+      this.tap.observe_outbound(&buffer[..*written]);
+    }
+    polled
+  }
+
+  fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    Pin::new(&mut self.get_mut().inner).poll_flush(context)
+  }
+
+  fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    Pin::new(&mut self.get_mut().inner).poll_shutdown(context)
+  }
+
+  fn poll_write_vectored(
+    self: Pin<&mut Self>,
+    context: &mut Context<'_>,
+    buffers: &[std::io::IoSlice<'_>],
+  ) -> Poll<std::io::Result<usize>> {
+    let this = self.get_mut();
+    let polled = Pin::new(&mut this.inner).poll_write_vectored(context, buffers);
+    if let Poll::Ready(Ok(written)) = &polled {
+      let mut remaining = *written;
+      for buffer in buffers {
+        if remaining == 0 {
+          break;
         }
-        polled
+        let taken = remaining.min(buffer.len());
+        this.tap.observe_outbound(&buffer[..taken]);
+        remaining -= taken;
+      }
     }
+    polled
+  }
 
-    fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(context)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(context)
-    }
-
-    fn poll_write_vectored(
-        self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-        buffers: &[std::io::IoSlice<'_>],
-    ) -> Poll<std::io::Result<usize>> {
-        let this = self.get_mut();
-        let polled = Pin::new(&mut this.inner).poll_write_vectored(context, buffers);
-        if let Poll::Ready(Ok(written)) = &polled {
-            let mut remaining = *written;
-            for buffer in buffers {
-                if remaining == 0 {
-                    break;
-                }
-                let taken = remaining.min(buffer.len());
-                this.tap.observe_outbound(&buffer[..taken]);
-                remaining -= taken;
-            }
-        }
-        polled
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.inner.is_write_vectored()
-    }
+  fn is_write_vectored(&self) -> bool {
+    self.inner.is_write_vectored()
+  }
 }
 
 #[cfg(test)]

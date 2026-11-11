@@ -1,10 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import type {
-  BindingPort,
-  GlobalStorePort,
-  NodeRegistryPort,
-  WorkspaceSummary,
-} from '#arcanist/ports/types'
+
 import { globalSource } from '#arcanist/sources/global'
 import { nodeSource } from '#arcanist/sources/node'
 import { workspaceSource } from '#arcanist/sources/workspace'
@@ -13,7 +8,15 @@ import { nodeTool } from '#arcanist/tools/node'
 import { readTool } from '#arcanist/tools/read'
 import { resultTool } from '#arcanist/tools/result'
 import { workspaceTool } from '#arcanist/tools/workspace'
+
 import { makeContext } from '../support/context.js'
+
+import type {
+  BindingPort,
+  GlobalStorePort,
+  NodeRegistryPort,
+  WorkspaceSummary,
+} from '#arcanist/ports/types'
 
 const nodes: NodeRegistryPort = {
   list: async () => ['a', 'b', 'c', 'd', 'e'].map((name) => ({ name, online: true })),

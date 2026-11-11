@@ -24,10 +24,11 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
-use sigil_protocol::{
-    DeleteFailure, DeletedEntry, DeletedKind, FsDeleteParams, FsDeleteResult, MAX_DELETE_ENTRIES,
-    ProtocolError,
+use sigil_protocol::error::ProtocolError;
+use sigil_protocol::rpc::fs::{
+  DeleteFailure, DeletedEntry, DeletedKind, FsDeleteParams, FsDeleteResult,
 };
+use sigil_protocol::rpc::shared::MAX_DELETE_ENTRIES;
 
 use super::mutate::Exclusive;
 use super::path;
@@ -47,51 +48,51 @@ pub const DETAIL_NOT_A_FILE_NAME: &str = "not_a_file_name";
 /// order against it.
 #[cfg(test)]
 pub fn delete(params: &FsDeleteParams) -> Result<FsDeleteResult, ProtocolError> {
-    let ordered = super::mutate::exclusive();
-    delete_ordered(params, &ordered)
+  let ordered = super::mutate::exclusive();
+  delete_ordered(params, &ordered)
 }
 
 /// `fs.delete` for a caller that already holds the mutation slot.
 pub(crate) fn delete_ordered(
-    params: &FsDeleteParams,
-    _ordered: &Exclusive,
+  params: &FsDeleteParams,
+  _ordered: &Exclusive,
 ) -> Result<FsDeleteResult, ProtocolError> {
-    let requested = path::validate(&params.path)?;
-    let target = resolve(&requested)?;
-    let display = path::display(&target.path);
-    let recursive = params.recursive.unwrap_or(false);
-    let mut deleted = Vec::new();
-    let mut failed = Vec::new();
-    let mut changed = HashSet::new();
+  let requested = path::validate(&params.path)?;
+  let target = resolve(&requested)?;
+  let display = path::display(&target.path);
+  let recursive = params.recursive.unwrap_or(false);
+  let mut deleted = Vec::new();
+  let mut failed = Vec::new();
+  let mut changed = HashSet::new();
 
-    if target.kind == DeletedKind::Dir && recursive {
-        // Everything the call would remove, in post-order. The requested
-        // directory itself is removed last, once everything inside it is gone.
-        let members = plan(&target.path)?;
-        for entry in members {
-            record(entry, &mut deleted, &mut failed, &mut changed);
-        }
-    } else if target.kind == DeletedKind::Dir {
-        ensure_empty(&target.path, &display)?;
+  if target.kind == DeletedKind::Dir && recursive {
+    // Everything the call would remove, in post-order. The requested
+    // directory itself is removed last, once everything inside it is gone.
+    let members = plan(&target.path)?;
+    for entry in members {
+      record(entry, &mut deleted, &mut failed, &mut changed);
     }
-    record(target, &mut deleted, &mut failed, &mut changed);
+  } else if target.kind == DeletedKind::Dir {
+    ensure_empty(&target.path, &display)?;
+  }
+  record(target, &mut deleted, &mut failed, &mut changed);
 
-    Ok(FsDeleteResult {
-        path: display,
-        count: deleted.len() as u32,
-        deleted,
-        failed,
-        // The caller that owns the workspace registry fills this in.
-        workspace: None,
-    })
+  Ok(FsDeleteResult {
+    path: display,
+    count: deleted.len() as u32,
+    deleted,
+    failed,
+    // The caller that owns the workspace registry fills this in.
+    workspace: None,
+  })
 }
 
 /// One entry the call would remove.
 #[derive(Debug, Clone)]
 struct Planned {
-    path: PathBuf,
-    kind: DeletedKind,
-    bytes: Option<u64>,
+  path: PathBuf,
+  kind: DeletedKind,
+  bytes: Option<u64>,
 }
 
 /// Resolve the requested path to the entry it names, without following that
@@ -104,40 +105,40 @@ struct Planned {
 /// path with no file name at all — a filesystem root — is not something a delete
 /// can name.
 fn resolve(requested: &Path) -> Result<Planned, ProtocolError> {
-    let display = path::display(requested);
-    let Some(name) = requested.file_name() else {
-        return Err(path::invalid(
-            format!("{display} does not name an entry inside a directory"),
-            json!({
-                "reason": path::REASON_ILLEGAL_ON_TARGET,
-                "detail": DETAIL_NOT_A_FILE_NAME,
-                "path": display,
-            }),
-        ));
-    };
-    let Some(parent) = requested.parent() else {
-        return Err(path::invalid(
-            format!("{display} does not name an entry inside a directory"),
-            json!({
-                "reason": path::REASON_ILLEGAL_ON_TARGET,
-                "detail": DETAIL_NOT_A_FILE_NAME,
-                "path": display,
-            }),
-        ));
-    };
-    let canonical_parent = match std::fs::canonicalize(parent) {
-        Ok(canonical) => canonical,
-        Err(error) if path::is_missing(&error) => return Err(path::not_found(&[display])),
-        Err(error) => return Err(path::from_io(&path::display(parent), "resolve", &error)),
-    };
-    let entry = canonical_parent.join(name);
-    let entry_display = path::display(&entry);
-    let metadata = match std::fs::symlink_metadata(&entry) {
-        Ok(metadata) => metadata,
-        Err(error) if path::is_missing(&error) => return Err(path::not_found(&[display])),
-        Err(error) => return Err(path::from_io(&entry_display, "stat", &error)),
-    };
-    Ok(observed(entry, &metadata))
+  let display = path::display(requested);
+  let Some(name) = requested.file_name() else {
+    return Err(path::invalid(
+      format!("{display} does not name an entry inside a directory"),
+      json!({
+          "reason": path::REASON_ILLEGAL_ON_TARGET,
+          "detail": DETAIL_NOT_A_FILE_NAME,
+          "path": display,
+      }),
+    ));
+  };
+  let Some(parent) = requested.parent() else {
+    return Err(path::invalid(
+      format!("{display} does not name an entry inside a directory"),
+      json!({
+          "reason": path::REASON_ILLEGAL_ON_TARGET,
+          "detail": DETAIL_NOT_A_FILE_NAME,
+          "path": display,
+      }),
+    ));
+  };
+  let canonical_parent = match std::fs::canonicalize(parent) {
+    Ok(canonical) => canonical,
+    Err(error) if path::is_missing(&error) => return Err(path::not_found(&[display])),
+    Err(error) => return Err(path::from_io(&path::display(parent), "resolve", &error)),
+  };
+  let entry = canonical_parent.join(name);
+  let entry_display = path::display(&entry);
+  let metadata = match std::fs::symlink_metadata(&entry) {
+    Ok(metadata) => metadata,
+    Err(error) if path::is_missing(&error) => return Err(path::not_found(&[display])),
+    Err(error) => return Err(path::from_io(&entry_display, "stat", &error)),
+  };
+  Ok(observed(entry, &metadata))
 }
 
 /// What one entry is, as the wire reports it.
@@ -146,21 +147,21 @@ fn resolve(requested: &Path) -> Result<Planned, ProtocolError> {
 /// directory nor a symlink is removed as one `file` entry, which is the only
 /// vocabulary the result has for "not a directory, not a link".
 fn observed(path: PathBuf, metadata: &std::fs::Metadata) -> Planned {
-    let kind = kind_of(metadata);
-    let bytes = (kind == DeletedKind::File).then_some(metadata.len());
-    Planned { path, kind, bytes }
+  let kind = kind_of(metadata);
+  let bytes = (kind == DeletedKind::File).then_some(metadata.len());
+  Planned { path, kind, bytes }
 }
 
 /// The wire kind of one entry read with `symlink_metadata`.
 fn kind_of(metadata: &std::fs::Metadata) -> DeletedKind {
-    let file_type = metadata.file_type();
-    if file_type.is_dir() {
-        DeletedKind::Dir
-    } else if file_type.is_symlink() {
-        DeletedKind::Link
-    } else {
-        DeletedKind::File
-    }
+  let file_type = metadata.file_type();
+  if file_type.is_dir() {
+    DeletedKind::Dir
+  } else if file_type.is_symlink() {
+    DeletedKind::Link
+  } else {
+    DeletedKind::File
+  }
 }
 
 /// Every entry a recursive removal would remove, children before their parent.
@@ -169,82 +170,81 @@ fn kind_of(metadata: &std::fs::Metadata) -> DeletedKind {
 /// of the whole call, so the tree is still intact when the caller reads the
 /// error.
 fn plan(root: &Path) -> Result<Vec<Planned>, ProtocolError> {
-    let display = path::display(root);
-    let mut entries = Vec::new();
-    let mut seen = 0usize;
-    let mut stack: Vec<(Planned, bool)> = Vec::new();
-    for child in children(root, &display, &mut seen)? {
-        stack.push((child, false));
-    }
-    // `pop` walks the stack from the end, so pushing the children in reverse
-    // removes siblings in name order.
-    stack.reverse();
+  let display = path::display(root);
+  let mut entries = Vec::new();
+  let mut seen = 0usize;
+  let mut stack: Vec<(Planned, bool)> = Vec::new();
+  for child in children(root, &display, &mut seen)? {
+    stack.push((child, false));
+  }
+  // `pop` walks the stack from the end, so pushing the children in reverse
+  // removes siblings in name order.
+  stack.reverse();
 
-    while let Some((entry, expanded)) = stack.pop() {
-        if entry.kind != DeletedKind::Dir || expanded {
-            entries.push(entry);
-            continue;
-        }
-        // A directory is emitted after everything below it, so the removal
-        // happens bottom-up and a non-empty directory is never attempted.
-        stack.push((entry.clone(), true));
-        let mut below = children(&entry.path, &display, &mut seen)?;
-        below.reverse();
-        for child in below {
-            stack.push((child, false));
-        }
+  while let Some((entry, expanded)) = stack.pop() {
+    if entry.kind != DeletedKind::Dir || expanded {
+      entries.push(entry);
+      continue;
     }
-    Ok(entries)
+    // A directory is emitted after everything below it, so the removal
+    // happens bottom-up and a non-empty directory is never attempted.
+    stack.push((entry.clone(), true));
+    let mut below = children(&entry.path, &display, &mut seen)?;
+    below.reverse();
+    for child in below {
+      stack.push((child, false));
+    }
+  }
+  Ok(entries)
 }
 
 /// The direct children of one directory, sorted, with the tree bound enforced
 /// before anything is returned.
 fn children(dir: &Path, target: &str, seen: &mut usize) -> Result<Vec<Planned>, ProtocolError> {
-    let display = path::display(dir);
-    let listing =
-        std::fs::read_dir(dir).map_err(|error| path::from_io(&display, "list", &error))?;
-    let mut paths: Vec<PathBuf> = Vec::new();
-    for item in listing {
-        let item = item.map_err(|error| path::from_io(&display, "list", &error))?;
-        paths.push(item.path());
-    }
-    paths.sort();
-    *seen += paths.len();
-    if *seen > MAX_DELETE_ENTRIES as usize {
-        return Err(path::invalid(
-            format!("{target} holds more entries than one fs.delete may remove"),
-            json!({
-                "reason": REASON_TOO_MANY_ENTRIES,
-                "path": target,
-                "limit": MAX_DELETE_ENTRIES,
-            }),
-        ));
-    }
+  let display = path::display(dir);
+  let listing = std::fs::read_dir(dir).map_err(|error| path::from_io(&display, "list", &error))?;
+  let mut paths: Vec<PathBuf> = Vec::new();
+  for item in listing {
+    let item = item.map_err(|error| path::from_io(&display, "list", &error))?;
+    paths.push(item.path());
+  }
+  paths.sort();
+  *seen += paths.len();
+  if *seen > MAX_DELETE_ENTRIES as usize {
+    return Err(path::invalid(
+      format!("{target} holds more entries than one fs.delete may remove"),
+      json!({
+          "reason": REASON_TOO_MANY_ENTRIES,
+          "path": target,
+          "limit": MAX_DELETE_ENTRIES,
+      }),
+    ));
+  }
 
-    let mut out = Vec::with_capacity(paths.len());
-    for path in paths {
-        let entry_display = path::display(&path);
-        let metadata = std::fs::symlink_metadata(&path)
-            .map_err(|error| path::from_io(&entry_display, "stat", &error))?;
-        out.push(observed(path, &metadata));
-    }
-    Ok(out)
+  let mut out = Vec::with_capacity(paths.len());
+  for path in paths {
+    let entry_display = path::display(&path);
+    let metadata = std::fs::symlink_metadata(&path)
+      .map_err(|error| path::from_io(&entry_display, "stat", &error))?;
+    out.push(observed(path, &metadata));
+  }
+  Ok(out)
 }
 
 /// Refuse a directory that still holds entries when the call did not ask for a
 /// recursive removal. Nothing is removed in that case, including the entries the
 /// check found.
 fn ensure_empty(dir: &Path, display: &str) -> Result<(), ProtocolError> {
-    let mut listing =
-        std::fs::read_dir(dir).map_err(|error| path::from_io(display, "list", &error))?;
-    match listing.next() {
-        None => Ok(()),
-        Some(Ok(_)) => Err(path::invalid(
-            format!("{display} is not empty; pass recursive to remove it and everything below it"),
-            json!({ "reason": REASON_NOT_EMPTY, "path": display }),
-        )),
-        Some(Err(error)) => Err(path::from_io(display, "list", &error)),
-    }
+  let mut listing =
+    std::fs::read_dir(dir).map_err(|error| path::from_io(display, "list", &error))?;
+  match listing.next() {
+    None => Ok(()),
+    Some(Ok(_)) => Err(path::invalid(
+      format!("{display} is not empty; pass recursive to remove it and everything below it"),
+      json!({ "reason": REASON_NOT_EMPTY, "path": display }),
+    )),
+    Some(Err(error)) => Err(path::from_io(display, "list", &error)),
+  }
 }
 
 /// Remove one planned entry, reporting the removal or the reason it stayed.
@@ -256,35 +256,35 @@ fn ensure_empty(dir: &Path, display: &str) -> Result<(), ProtocolError> {
 /// being attempted, because removing it would either fail or take a tree the
 /// plan no longer describes.
 fn record(
-    entry: Planned,
-    deleted: &mut Vec<DeletedEntry>,
-    failed: &mut Vec<DeleteFailure>,
-    changed: &mut HashSet<PathBuf>,
+  entry: Planned,
+  deleted: &mut Vec<DeletedEntry>,
+  failed: &mut Vec<DeleteFailure>,
+  changed: &mut HashSet<PathBuf>,
 ) {
-    let display = path::display(&entry.path);
-    let changed_below = entry.kind == DeletedKind::Dir
-        && changed
-            .iter()
-            .any(|path| path != &entry.path && path.starts_with(&entry.path));
-    if changed_below || !still_planned(&entry) {
-        changed.insert(entry.path);
-        failed.push(DeleteFailure {
-            path: display,
-            reason: REASON_CHANGED.to_string(),
-        });
-        return;
-    }
-    match unlink(&entry.path, entry.kind) {
-        Ok(()) => deleted.push(DeletedEntry {
-            path: display,
-            kind: entry.kind,
-            bytes: entry.bytes,
-        }),
-        Err(error) => failed.push(DeleteFailure {
-            path: display,
-            reason: error.to_string(),
-        }),
-    }
+  let display = path::display(&entry.path);
+  let changed_below = entry.kind == DeletedKind::Dir
+    && changed
+      .iter()
+      .any(|path| path != &entry.path && path.starts_with(&entry.path));
+  if changed_below || !still_planned(&entry) {
+    changed.insert(entry.path);
+    failed.push(DeleteFailure {
+      path: display,
+      reason: REASON_CHANGED.to_string(),
+    });
+    return;
+  }
+  match unlink(&entry.path, entry.kind) {
+    Ok(()) => deleted.push(DeletedEntry {
+      path: display,
+      kind: entry.kind,
+      bytes: entry.bytes,
+    }),
+    Err(error) => failed.push(DeleteFailure {
+      path: display,
+      reason: error.to_string(),
+    }),
+  }
 }
 
 /// Whether the entry is still the entry the plan approved: the same kind, below
@@ -297,17 +297,17 @@ fn record(
 /// the name below it now names an entry outside the plan. A missing entry is the
 /// same answer: what the plan approved is no longer there.
 fn still_planned(entry: &Planned) -> bool {
-    let Some(parent) = entry.path.parent() else {
-        return false;
-    };
-    match std::fs::canonicalize(parent) {
-        Ok(canonical) if canonical == parent => {}
-        _ => return false,
-    }
-    match std::fs::symlink_metadata(&entry.path) {
-        Ok(metadata) => kind_of(&metadata) == entry.kind,
-        Err(_) => false,
-    }
+  let Some(parent) = entry.path.parent() else {
+    return false;
+  };
+  match std::fs::canonicalize(parent) {
+    Ok(canonical) if canonical == parent => {}
+    _ => return false,
+  }
+  match std::fs::symlink_metadata(&entry.path) {
+    Ok(metadata) => kind_of(&metadata) == entry.kind,
+    Err(_) => false,
+  }
 }
 
 /// Remove the entry itself: `remove_dir` for a directory, `remove_file` for
@@ -316,17 +316,17 @@ fn still_planned(entry: &Planned) -> bool {
 /// A symlink to a directory is still a link; on Windows `remove_file` refuses it,
 /// so the directory form is the one fallback. Neither call follows the link.
 fn unlink(path: &Path, kind: DeletedKind) -> std::io::Result<()> {
-    match kind {
-        DeletedKind::Dir => std::fs::remove_dir(path),
-        DeletedKind::Link => std::fs::remove_file(path).or_else(|error| {
-            if error.kind() == std::io::ErrorKind::IsADirectory {
-                std::fs::remove_dir(path)
-            } else {
-                Err(error)
-            }
-        }),
-        DeletedKind::File => std::fs::remove_file(path),
-    }
+  match kind {
+    DeletedKind::Dir => std::fs::remove_dir(path),
+    DeletedKind::Link => std::fs::remove_file(path).or_else(|error| {
+      if error.kind() == std::io::ErrorKind::IsADirectory {
+        std::fs::remove_dir(path)
+      } else {
+        Err(error)
+      }
+    }),
+    DeletedKind::File => std::fs::remove_file(path),
+  }
 }
 
 #[cfg(test)]

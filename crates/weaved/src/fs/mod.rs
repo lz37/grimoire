@@ -48,199 +48,200 @@ pub mod selector;
 
 use std::path::PathBuf;
 
-use crate::observe::Watch;
-
 use serde_json::json;
-use sigil_protocol::{
-    DETAIL_NOT_A_REGULAR_FILE, DETAIL_NOT_UTF8, EntryKind, ErrorCode, FsReadParams, FsReadResult,
-    FsStatParams, FsStatResult, ProtocolError, REASON_INVALID_PARAMS, REASON_INVALID_SELECTOR,
-    ReadResolution,
+use sigil_protocol::error::{ErrorCode, ProtocolError};
+use sigil_protocol::rpc::fs::{
+  EntryKind, FsReadParams, FsReadResult, FsStatParams, FsStatResult, ReadResolution,
+};
+use sigil_protocol::rpc::shared::{
+  DETAIL_NOT_A_REGULAR_FILE, DETAIL_NOT_UTF8, REASON_INVALID_PARAMS, REASON_INVALID_SELECTOR,
 };
 
 use self::selector::Suffix;
+use crate::observe::Watch;
 
 /// `fs.stat`: canonical path, entry kind, size, opaque version and mtime.
 pub fn stat(params: &FsStatParams) -> Result<FsStatResult, ProtocolError> {
-    path::validate(&params.path)?;
-    let canonical = std::fs::canonicalize(&params.path)
-        .map_err(|error| path::from_io(&params.path, "resolve", &error))?;
-    let metadata = std::fs::metadata(&canonical)
-        .map_err(|error| path::from_io(&path::display(&canonical), "stat", &error))?;
+  path::validate(&params.path)?;
+  let canonical = std::fs::canonicalize(&params.path)
+    .map_err(|error| path::from_io(&params.path, "resolve", &error))?;
+  let metadata = std::fs::metadata(&canonical)
+    .map_err(|error| path::from_io(&path::display(&canonical), "stat", &error))?;
 
-    let kind = if metadata.is_file() {
-        EntryKind::File
-    } else if metadata.is_dir() {
-        EntryKind::Directory
-    } else {
-        EntryKind::Other
-    };
-    let size = if kind == EntryKind::Directory {
-        0
-    } else {
-        metadata.len()
-    };
-    Ok(FsStatResult {
-        path: path::display(&canonical),
-        kind,
-        size,
-        version: path::version(&metadata),
-        mtime_ms: path::mtime_ms(&metadata),
-        // Association is decided by the caller that knows the registry; the
-        // filesystem layer reports only what it saw.
-        workspace: None,
-    })
+  let kind = if metadata.is_file() {
+    EntryKind::File
+  } else if metadata.is_dir() {
+    EntryKind::Directory
+  } else {
+    EntryKind::Other
+  };
+  let size = if kind == EntryKind::Directory {
+    0
+  } else {
+    metadata.len()
+  };
+  Ok(FsStatResult {
+    path: path::display(&canonical),
+    kind,
+    size,
+    version: path::version(&metadata),
+    mtime_ms: path::mtime_ms(&metadata),
+    // Association is decided by the caller that knows the registry; the
+    // filesystem layer reports only what it saw.
+    workspace: None,
+  })
 }
 
 /// `fs.read`: a literal-file read, or the selector over its base path.
 pub fn read(params: &FsReadParams, watch: &Watch) -> Result<FsReadResult, ProtocolError> {
-    let selector = params.selector.clone().unwrap_or_default();
-    let max_bytes = usize::try_from(params.max_bytes.unwrap_or(0)).unwrap_or(usize::MAX);
+  let selector = params.selector.clone().unwrap_or_default();
+  let max_bytes = usize::try_from(params.max_bytes.unwrap_or(0)).unwrap_or(usize::MAX);
 
-    path::validate(&params.path)?;
-    let attempt = attempts(&params.path, params.selector_fallback.as_deref())?;
-    path::validate(&attempt.literal)?;
-    path::validate(&attempt.base)?;
+  path::validate(&params.path)?;
+  let attempt = attempts(&params.path, params.selector_fallback.as_deref())?;
+  path::validate(&attempt.literal)?;
+  path::validate(&attempt.base)?;
 
-    // Literal first: the full path, selector-like suffix included, may be a real
-    // file. Only `NotFound` may fall through to the selector.
-    match std::fs::canonicalize(&attempt.literal) {
-        Ok(canonical) => {
-            // A literal path keeps the request's selector: its own suffix-shaped
-            // tail is part of the file's name, not a selection.
-            let outcome = read::read_file(&canonical, &selector, max_bytes)?;
-            // A read is the observation a later write is compared against, keyed by
-            // the canonical path this node resolved rather than by its spelling.
-            watch.record(&canonical, &outcome.version);
-            return Ok(result(canonical, outcome, ReadResolution::Literal));
-        }
-        Err(error) if path::is_missing(&error) && attempt.fallback.is_some() => {}
-        Err(error) if path::is_missing(&error) => {
-            return Err(path::not_found(&attempt.tried()));
-        }
-        Err(error) => return Err(path::from_io(&attempt.literal, "resolve", &error)),
+  // Literal first: the full path, selector-like suffix included, may be a real
+  // file. Only `NotFound` may fall through to the selector.
+  match std::fs::canonicalize(&attempt.literal) {
+    Ok(canonical) => {
+      // A literal path keeps the request's selector: its own suffix-shaped
+      // tail is part of the file's name, not a selection.
+      let outcome = read::read_file(&canonical, &selector, max_bytes)?;
+      // A read is the observation a later write is compared against, keyed by
+      // the canonical path this node resolved rather than by its spelling.
+      watch.record(&canonical, &outcome.version);
+      return Ok(result(canonical, outcome, ReadResolution::Literal));
     }
+    Err(error) if path::is_missing(&error) && attempt.fallback.is_some() => {}
+    Err(error) if path::is_missing(&error) => {
+      return Err(path::not_found(&attempt.tried()));
+    }
+    Err(error) => return Err(path::from_io(&attempt.literal, "resolve", &error)),
+  }
 
-    let Some(suffix) = attempt.fallback.as_deref() else {
-        return Err(path::not_found(&attempt.tried()));
-    };
-    let suffix = Suffix::parse(suffix).ok_or_else(|| invalid_selector(suffix))?;
-    let selector = suffix.apply(&selector);
-    let canonical = match std::fs::canonicalize(&attempt.base) {
-        Ok(canonical) => canonical,
-        Err(error) if path::is_missing(&error) => {
-            return Err(path::not_found(&attempt.tried()));
-        }
-        Err(error) => return Err(path::from_io(&attempt.base, "resolve", &error)),
-    };
-    let outcome = read::read_file(&canonical, &selector, max_bytes)?;
-    watch.record(&canonical, &outcome.version);
-    Ok(result(canonical, outcome, ReadResolution::Lines))
+  let Some(suffix) = attempt.fallback.as_deref() else {
+    return Err(path::not_found(&attempt.tried()));
+  };
+  let suffix = Suffix::parse(suffix).ok_or_else(|| invalid_selector(suffix))?;
+  let selector = suffix.apply(&selector);
+  let canonical = match std::fs::canonicalize(&attempt.base) {
+    Ok(canonical) => canonical,
+    Err(error) if path::is_missing(&error) => {
+      return Err(path::not_found(&attempt.tried()));
+    }
+    Err(error) => return Err(path::from_io(&attempt.base, "resolve", &error)),
+  };
+  let outcome = read::read_file(&canonical, &selector, max_bytes)?;
+  watch.record(&canonical, &outcome.version);
+  Ok(result(canonical, outcome, ReadResolution::Lines))
 }
 
 /// The two paths a selector-bearing read may name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Attempt {
-    /// The path with the selector-like suffix, as a real file could be named.
-    literal: String,
-    /// The path the selector applies to.
-    base: String,
-    fallback: Option<String>,
+  /// The path with the selector-like suffix, as a real file could be named.
+  literal: String,
+  /// The path the selector applies to.
+  base: String,
+  fallback: Option<String>,
 }
 
 impl Attempt {
-    fn tried(&self) -> Vec<String> {
-        if self.literal == self.base {
-            vec![self.base.clone()]
-        } else {
-            vec![self.literal.clone(), self.base.clone()]
-        }
+  fn tried(&self) -> Vec<String> {
+    if self.literal == self.base {
+      vec![self.base.clone()]
+    } else {
+      vec![self.literal.clone(), self.base.clone()]
     }
+  }
 }
 
 /// Accept both conventions the caller may use: `path` already carrying the
 /// suffix, or `path` stripped with the suffix beside it. Both describe the same
 /// literal candidate and the same base, so one normalization serves both.
 fn attempts(path: &str, fallback: Option<&str>) -> Result<Attempt, ProtocolError> {
-    let Some(suffix) = fallback else {
-        return Ok(Attempt {
-            literal: path.to_string(),
-            base: path.to_string(),
-            fallback: None,
-        });
-    };
-    if !suffix.starts_with(':') {
-        return Err(invalid_selector(suffix));
-    }
-    let (literal, base) = match path.strip_suffix(suffix) {
-        Some(base) if !base.is_empty() => (path.to_string(), base.to_string()),
-        Some(_) => return Err(invalid_selector(suffix)),
-        None => (format!("{path}{suffix}"), path.to_string()),
-    };
-    Ok(Attempt {
-        literal,
-        base,
-        fallback: Some(suffix.to_string()),
-    })
+  let Some(suffix) = fallback else {
+    return Ok(Attempt {
+      literal: path.to_string(),
+      base: path.to_string(),
+      fallback: None,
+    });
+  };
+  if !suffix.starts_with(':') {
+    return Err(invalid_selector(suffix));
+  }
+  let (literal, base) = match path.strip_suffix(suffix) {
+    Some(base) if !base.is_empty() => (path.to_string(), base.to_string()),
+    Some(_) => return Err(invalid_selector(suffix)),
+    None => (format!("{path}{suffix}"), path.to_string()),
+  };
+  Ok(Attempt {
+    literal,
+    base,
+    fallback: Some(suffix.to_string()),
+  })
 }
 
 fn result(canonical: PathBuf, outcome: read::Outcome, resolved_as: ReadResolution) -> FsReadResult {
-    FsReadResult {
-        path: path::display(&canonical),
-        text: outcome.text,
-        first_line: outcome.first_line,
-        last_line: outcome.last_line,
-        total_lines: outcome.total_lines,
-        next_selector: outcome.next_selector,
-        truncated: outcome.truncated,
-        version: outcome.version,
-        resolved_as,
-        workspace: None,
-    }
+  FsReadResult {
+    path: path::display(&canonical),
+    text: outcome.text,
+    first_line: outcome.first_line,
+    last_line: outcome.last_line,
+    total_lines: outcome.total_lines,
+    next_selector: outcome.next_selector,
+    truncated: outcome.truncated,
+    version: outcome.version,
+    resolved_as,
+    workspace: None,
+  }
 }
 
 /// A `bad_frame` failure for one broken parameter. The method names itself, so
 /// every operation reports a malformed request the same way.
 pub(crate) fn invalid_param(method: &str, field: &str, detail: &str) -> ProtocolError {
-    ProtocolError::new(
-        ErrorCode::BadFrame,
-        format!("invalid {method} parameter `{field}`: {detail}"),
-    )
-    .with_data(json!({ "reason": REASON_INVALID_PARAMS, "field": field }))
+  ProtocolError::new(
+    ErrorCode::BadFrame,
+    format!("invalid {method} parameter `{field}`: {detail}"),
+  )
+  .with_data(json!({ "reason": REASON_INVALID_PARAMS, "field": field }))
 }
 
 /// `path_invalid` for a target that exists but is not a regular file.
 fn not_a_file(display: &str, kind: &str) -> ProtocolError {
-    path::invalid(
-        format!("{display} is not a regular file"),
-        json!({
-            "reason": path::REASON_ILLEGAL_ON_TARGET,
-            "detail": DETAIL_NOT_A_REGULAR_FILE,
-            "kind": kind,
-            "path": display,
-        }),
-    )
+  path::invalid(
+    format!("{display} is not a regular file"),
+    json!({
+        "reason": path::REASON_ILLEGAL_ON_TARGET,
+        "detail": DETAIL_NOT_A_REGULAR_FILE,
+        "kind": kind,
+        "path": display,
+    }),
+  )
 }
 
 /// `path_invalid` for a file whose bytes are not UTF-8 text.
 fn not_utf8(display: &str, byte_offset: u64, line_number: u64) -> ProtocolError {
-    path::invalid(
-        format!("{display} is not UTF-8 text"),
-        json!({
-            "reason": path::REASON_ILLEGAL_ON_TARGET,
-            "detail": DETAIL_NOT_UTF8,
-            "path": display,
-            "byte_offset": byte_offset,
-            "line": line_number,
-        }),
-    )
+  path::invalid(
+    format!("{display} is not UTF-8 text"),
+    json!({
+        "reason": path::REASON_ILLEGAL_ON_TARGET,
+        "detail": DETAIL_NOT_UTF8,
+        "path": display,
+        "byte_offset": byte_offset,
+        "line": line_number,
+    }),
+  )
 }
 
 fn invalid_selector(suffix: &str) -> ProtocolError {
-    ProtocolError::new(
-        ErrorCode::BadFrame,
-        format!("invalid line selector `{suffix}`"),
-    )
-    .with_data(json!({ "reason": REASON_INVALID_SELECTOR, "selector": suffix }))
+  ProtocolError::new(
+    ErrorCode::BadFrame,
+    format!("invalid line selector `{suffix}`"),
+  )
+  .with_data(json!({ "reason": REASON_INVALID_SELECTOR, "selector": suffix }))
 }
 
 #[cfg(test)]

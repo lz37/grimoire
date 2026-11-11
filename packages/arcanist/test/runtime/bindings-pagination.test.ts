@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
+
 import { Bindings, NodeChains, WorkspaceCatalog } from '#arcanist/runtime/bindings'
+
 import type { NodeRegistryPort, RpcPort } from '#arcanist/ports/types'
 
 describe('Bindings.list', () => {

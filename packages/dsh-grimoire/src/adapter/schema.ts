@@ -1,20 +1,9 @@
-/**
- * Convert the core's small JSON Schema subset into dsh's parameter spec.
- *
- * The two dialects are close but not identical, and the difference that matters
- * is numeric bounds: the core states `minimum`/`maximum` on fields such as
- * `max_bytes` and `timeout`, while dsh's value-schema DSL has no bound keyword at
- * all and refuses one at registration time. A bound is therefore projected into
- * the property's description — the wording the model reads — instead of being
- * dropped, so the declared range stays visible even though the argument schema
- * cannot enforce it. Nothing else is loosened: every other keyword the core emits
- * has an exact dsh spelling, and an unknown shape is still a registration-time
- * failure rather than a silently wider schema.
- */
 import type { ParameterPropertySpec, ParameterSchemaSpec } from '@deepseek-ai/dsh-tools'
 import type { JsonSchema, JsonSchemaObject } from 'arcanist'
 
-/** The declared range as model-facing text. */
+/**
+ * The declared range as model-facing text.
+ */
 function boundsText(node: {
   readonly minimum?: number
   readonly maximum?: number
@@ -59,7 +48,20 @@ function valueSpec(node: JsonSchema): ParameterPropertySpec {
   }
 }
 
-/** Build one dsh parameter map; `required` becomes the per-property annotation. */
+/**
+ * Build one dsh parameter map; `required` becomes the per-property annotation.
+ *
+ * Convert the core's small JSON Schema subset into dsh's parameter spec. The two
+ * dialects are close but not identical, and the difference that matters is
+ * numeric bounds: the core states `minimum`/`maximum` on fields such as
+ * `max_bytes` and `timeout`, while dsh's value-schema DSL has no bound keyword at
+ * all and refuses one at registration time. A bound is therefore projected into
+ * the property's description — the wording the model reads — instead of being
+ * dropped, so the declared range stays visible even though the argument schema
+ * cannot enforce it. Nothing else is loosened: every other keyword the core emits
+ * has an exact dsh spelling, and an unknown shape is still a registration-time
+ * failure rather than a silently wider schema.
+ */
 export function toDshParameters(schema: JsonSchemaObject): ParameterSchemaSpec {
   const required = new Set(schema.required ?? [])
   const parameters: ParameterSchemaSpec = {}

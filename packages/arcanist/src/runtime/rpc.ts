@@ -1,16 +1,3 @@
-/**
- * The per-call RPC face: deadlines, cancellation, failure labels, and the
- * workspace mirror.
- *
- * The transport below this wrapper only routes and sends. Everything a core
- * caller needs — the method budget, the Agent label, the node prefix on a
- * failure, and the alias mirror that a successful workspace answer updates — is
- * decided here, exactly once for every source.
- */
-import type { RpcPort } from '#arcanist/ports/types'
-import type { WorkspaceCatalog } from '#arcanist/runtime/bindings'
-import { deadlineFor } from '#arcanist/runtime/deadlines'
-import type { CallContext } from '#arcanist/tools/spec'
 import {
   SigilError,
   isSigilError,
@@ -20,7 +7,14 @@ import {
   METHOD_WORKSPACE_RELOAD,
   METHOD_WORKSPACE_STATUS,
 } from 'sigil'
+
+import { deadlineFor } from '#arcanist/runtime/deadlines'
+
 import type { WorkspaceInfo } from 'sigil'
+
+import type { RpcPort } from '#arcanist/ports/types'
+import type { WorkspaceCatalog } from '#arcanist/runtime/bindings'
+import type { CallContext } from '#arcanist/tools/spec'
 
 /** A record view of a JSON value, for the fields a projection reads. */
 function recordOf(value: unknown): Record<string, unknown> | undefined {
@@ -36,7 +30,14 @@ function isWorkspaceInfo(value: unknown): value is WorkspaceInfo {
   return typeof row.name === 'string' && typeof row.path === 'string'
 }
 
-/** The transport plus the two facts every request carries from its call. */
+/**
+ * The transport plus the two facts every request carries from its call.
+ *
+ * The transport below this wrapper only routes and sends. Everything a core
+ * caller needs — the method budget, the Agent label, the node prefix on a
+ * failure, and the alias mirror that a successful workspace answer updates — is
+ * decided here, exactly once for every source.
+ */
 export class MirroringRpc implements RpcPort {
   readonly #inner: RpcPort
   readonly #catalog: WorkspaceCatalog

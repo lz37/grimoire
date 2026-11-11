@@ -1,23 +1,6 @@
-/**
- * The dsh side of every arcanist port.
- *
- * Each function here answers one question the core is not allowed to know:
- * which service holds global files, where result snapshots live, how an image
- * is saved, how a node is projected, and which transport carries a request.
- * Nothing here owns a tool, a prompt, an Agent, or a workspace mirror.
- */
-import type { Context } from '@deepseek-ai/cordis'
-import {
-  imagePort,
-  type AdviceProvider,
-  type GlobalStorePort,
-  type NodeInfo,
-  type NodeRegistryPort,
-  type PushPort,
-  type RpcPort,
-  type RuntimePorts,
-} from 'arcanist'
-import { METHOD_FS_EDIT, METHOD_FS_WRITE, SigilError, type NodeMeta, type SigilHub } from 'sigil'
+import { imagePort } from 'arcanist'
+import { METHOD_FS_EDIT, METHOD_FS_WRITE, SigilError } from 'sigil'
+
 import { dshImageStore } from '#dsh-grimoire/host/attachments'
 import {
   GLOBAL_REMOVE_MAX_KEYS,
@@ -26,7 +9,21 @@ import {
   storageGlobalStore,
 } from '#dsh-grimoire/storage/global'
 
-/** Options a dsh deployment adds to the core ports. */
+import type { Context } from '@deepseek-ai/cordis'
+import type {
+  AdviceProvider,
+  GlobalStorePort,
+  NodeInfo,
+  NodeRegistryPort,
+  PushPort,
+  RpcPort,
+  RuntimePorts,
+} from 'arcanist'
+import type { NodeMeta, SigilHub } from 'sigil'
+
+/**
+ * Options a dsh deployment adds to the core ports.
+ */
 export interface HostPortOptions {
   /** Ask the node to format `write`/`edit` inside the mutation. */
   readonly formatOnWrite: boolean
@@ -136,7 +133,15 @@ function globalPort(ctx: Context): GlobalStorePort {
   }
 }
 
-/** Build the one runtime-port set the host hands to arcanist. */
+/**
+ * Build the one runtime-port set the host hands to arcanist.
+ *
+ * The dsh side of every arcanist port. Each port answers one question the core
+ * is not allowed to know: which service holds global files, where result
+ * snapshots live, how an image is saved, how a node is projected, and which
+ * transport carries a request. Nothing here owns a tool, a prompt, an Agent, or
+ * a workspace mirror.
+ */
 export function buildPorts(ctx: Context, hub: SigilHub, options: HostPortOptions): RuntimePorts {
   const rpc: RpcPort = {
     async request(node, method, params, requestOptions) {

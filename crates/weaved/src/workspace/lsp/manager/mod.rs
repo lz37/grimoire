@@ -37,30 +37,29 @@ use std::time::{Duration, Instant};
 
 use futures_util::future::join_all;
 use serde_json::Value;
-use sigil_protocol::{
-    DETAIL_NOT_UTF8, ErrorCode, FormatStatus, LspDiagnosticsParams, LspDiagnosticsResult,
-    LspFormat, LspHoverResult, LspHoverServer, LspLocation, LspLocationsResult, LspLocationsServer,
-    LspPositionParams, LspRange, LspServerDiagnostics, LspSync, ProtocolError, REASON_TASK_FAILED,
-    WorkspaceStatus,
+use sigil_protocol::error::{ErrorCode, ProtocolError};
+use sigil_protocol::rpc::lsp::{
+  FormatStatus, LspDiagnosticsParams, LspDiagnosticsResult, LspFormat, LspHoverResult,
+  LspHoverServer, LspLocation, LspLocationsResult, LspLocationsServer, LspPositionParams, LspRange,
+  LspServerDiagnostics, LspSync,
 };
-
-use crate::exec::{
-    REASON_ENCODE_FAILED, StreamTask, Terminal, cancelled, deadline_error, decode, encode,
-};
-use crate::fs::mutate::Exclusive;
-use crate::fs::path;
-use crate::notices::{NoticeContext, Notices};
-use crate::selection::{
-    LSP_DEFINITION, LSP_DIAGNOSTICS, LSP_HOVER, LSP_REFERENCES, SelectedItems, select_items,
-};
-use crate::workspace::Environment;
-use crate::workspace::REASON_UNKNOWN_WORKSPACE;
-use crate::workspace::Registry;
+use sigil_protocol::rpc::shared::{DETAIL_NOT_UTF8, REASON_TASK_FAILED};
+use sigil_protocol::rpc::workspace::WorkspaceStatus;
 
 use super::config::LspServer;
 use super::docs::{Docs, VersionState, Wait};
 use super::file_uri;
 use super::server::{self, Navigation, Server};
+use crate::exec::{
+  REASON_ENCODE_FAILED, StreamTask, Terminal, cancelled, deadline_error, decode, encode,
+};
+use crate::fs::mutate::Exclusive;
+use crate::fs::path;
+use crate::notices::{NoticeContext, Notices};
+use crate::selection::{
+  LSP_DEFINITION, LSP_DIAGNOSTICS, LSP_HOVER, LSP_REFERENCES, SelectedItems, select_items,
+};
+use crate::workspace::{Environment, REASON_UNKNOWN_WORKSPACE, Registry};
 
 /// How long a query waits for a publish when it names no `wait_ms`.
 pub const DEFAULT_WAIT_MS: u64 = 1_000;
@@ -103,26 +102,26 @@ pub const REASON_LSP_FILE_TYPE: &str = "lsp_file_type";
 /// could not answer, so one failed server leaves the others intact.
 #[derive(Debug, Clone)]
 pub struct ServerNavigation {
-    pub server: String,
-    pub value: Option<Value>,
-    pub error: Option<ProtocolError>,
+  pub server: String,
+  pub value: Option<Value>,
+  pub error: Option<ProtocolError>,
 }
 
 /// One document version and every server's answer for it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Answer {
-    /// Version every entry describes.
-    pub version: u64,
-    /// One entry per server that was asked, in the workspace's declared order.
-    pub servers: Vec<ServerAnswer>,
+  /// Version every entry describes.
+  pub version: u64,
+  /// One entry per server that was asked, in the workspace's declared order.
+  pub servers: Vec<ServerAnswer>,
 }
 
 /// One server's answer: diagnostics, or the reason it has none.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ServerAnswer {
-    pub server: String,
-    pub diagnostics: Vec<Value>,
-    pub error: Option<ProtocolError>,
+  pub server: String,
+  pub diagnostics: Vec<Value>,
+  pub error: Option<ProtocolError>,
 }
 
 /// What one format-on-write pass produced.
@@ -133,702 +132,708 @@ pub struct ServerAnswer {
 /// workspace with no formatter has no pass to describe.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Formatted {
-    pub text: String,
-    pub format: Option<LspFormat>,
+  pub text: String,
+  pub format: Option<LspFormat>,
 }
 
 /// The path and bytes one formatter pass is asked about.
 #[derive(Debug, Clone, Copy)]
 pub struct FormatSource<'a> {
-    pub path: &'a Path,
-    pub text: &'a str,
+  pub path: &'a Path,
+  pub text: &'a str,
 }
 
 /// Every workspace's language-server services, keyed by workspace name.
 pub struct LspRuntime {
-    workspaces: Mutex<BTreeMap<String, Arc<WorkspaceLsp>>>,
-    /// Where a session's end-of-life notice goes.
-    notices: Arc<Notices>,
+  workspaces: Mutex<BTreeMap<String, Arc<WorkspaceLsp>>>,
+  /// Where a session's end-of-life notice goes.
+  notices: Arc<Notices>,
 }
 
 impl Default for LspRuntime {
-    fn default() -> Self {
-        Self::new()
-    }
+  fn default() -> Self {
+    Self::new()
+  }
 }
 
 impl std::fmt::Debug for LspRuntime {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LspRuntime")
-            .field("workspaces", &self.lock().keys().collect::<Vec<_>>())
-            .finish()
-    }
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("LspRuntime")
+      .field("workspaces", &self.lock().keys().collect::<Vec<_>>())
+      .finish()
+  }
 }
 
 impl LspRuntime {
-    /// A process with no server started, reporting into a hub nobody reads.
-    pub fn new() -> Self {
-        Self::with_notices(Notices::new())
-    }
+  /// A process with no server started, reporting into a hub nobody reads.
+  pub fn new() -> Self {
+    Self::with_notices(Notices::new())
+  }
 
-    /// A process whose servers report their end of life into `notices`.
-    pub fn with_notices(notices: Arc<Notices>) -> Self {
-        Self {
-            workspaces: Mutex::new(BTreeMap::new()),
-            notices,
-        }
+  /// A process whose servers report their end of life into `notices`.
+  pub fn with_notices(notices: Arc<Notices>) -> Self {
+    Self {
+      workspaces: Mutex::new(BTreeMap::new()),
+      notices,
     }
+  }
 
-    /// Queue `text`, which is already on disk at `path`, for every server that
-    /// handles it.
-    ///
-    /// `_ordered` is the mutation slot the caller still holds: holding it is what
-    /// makes the queue order the disk order. One version is assigned for the whole
-    /// fan-out, so every receipt names the same revision. An empty answer means
-    /// nothing was queued — no entry handles the path, or no process could be started
-    /// — and the caller then sends no receipt: the write itself already succeeded and
-    /// must not fail because a language server did not.
-    #[allow(clippy::too_many_arguments)]
-    pub fn synced(
-        &self,
-        workspace: &str,
-        root: &Path,
-        servers: &[LspServer],
-        access: &Environment,
-        path: &Path,
-        text: &str,
-        _ordered: &Exclusive,
-    ) -> Vec<LspSync> {
-        let matching: Vec<&LspServer> = servers
-            .iter()
-            .filter(|server| server.is_startable() && server.handles(path))
-            .collect();
-        if matching.is_empty() {
-            return Vec::new();
-        }
-        let Ok(uri) = file_uri(path) else {
-            return Vec::new();
+  /// Queue `text`, which is already on disk at `path`, for every server that
+  /// handles it.
+  ///
+  /// `_ordered` is the mutation slot the caller still holds: holding it is what
+  /// makes the queue order the disk order. One version is assigned for the whole
+  /// fan-out, so every receipt names the same revision. An empty answer means
+  /// nothing was queued — no entry handles the path, or no process could be started
+  /// — and the caller then sends no receipt: the write itself already succeeded and
+  /// must not fail because a language server did not.
+  #[allow(clippy::too_many_arguments)]
+  pub fn synced(
+    &self,
+    workspace: &str,
+    root: &Path,
+    servers: &[LspServer],
+    access: &Environment,
+    path: &Path,
+    text: &str,
+    _ordered: &Exclusive,
+  ) -> Vec<LspSync> {
+    let matching: Vec<&LspServer> = servers
+      .iter()
+      .filter(|server| server.is_startable() && server.handles(path))
+      .collect();
+    if matching.is_empty() {
+      return Vec::new();
+    }
+    let Ok(uri) = file_uri(path) else {
+      return Vec::new();
+    };
+    let service = self.workspace(workspace, root, access);
+    let mut live = Vec::with_capacity(matching.len());
+    for config in matching {
+      // A server that cannot start queues nothing; the others still do.
+      if let Ok(server) = service.ensure(config) {
+        live.push((config, server));
+      }
+    }
+    if live.is_empty() {
+      return Vec::new();
+    }
+    let display = path::display(path);
+    let version = service.docs.begin(&uri, &display);
+    let mut receipts = Vec::with_capacity(live.len());
+    for (config, server) in live {
+      let language_id = config.language_id(path);
+      if server.enqueue(uri.clone(), text.to_string(), version, language_id) {
+        receipts.push(LspSync {
+          server: config.name.clone(),
+          version,
+        });
+      }
+    }
+    receipts
+  }
+
+  /// Format `text`, which the caller has just put on disk and queued for `servers`.
+  ///
+  /// The pass happens inside the caller's mutation slot: the version the formatter
+  /// sees is the bytes that just landed, and no other write can slip between the
+  /// request, the final write and the final queue. Exactly one server performs it —
+  /// the first entry, in declared order, that handles the path and advertised
+  /// `documentFormattingProvider`. A server that does not advertise it is skipped,
+  /// because asking would only buy an error; the first server that does advertise it
+  /// owns the outcome, so a workspace never has two formatters fighting over one
+  /// file.
+  ///
+  /// Nothing here can fail the mutation. The returned `text` is what the file
+  /// should hold — the input unchanged when no server could format it — and the
+  /// returned report is present only when a server actually performed a pass.
+  #[allow(clippy::too_many_arguments)]
+  pub fn formatted(
+    &self,
+    workspace: &str,
+    root: &Path,
+    servers: &[LspServer],
+    access: &Environment,
+    source: FormatSource<'_>,
+    budget: Duration,
+    _ordered: &Exclusive,
+  ) -> Formatted {
+    let FormatSource { path, text } = source;
+    let unchanged = |text: &str| Formatted {
+      text: text.to_string(),
+      format: None,
+    };
+    let matching: Vec<&LspServer> = servers
+      .iter()
+      .filter(|server| server.is_startable() && server.handles(path))
+      .collect();
+    if matching.is_empty() {
+      return unchanged(text);
+    }
+    let Ok(uri) = file_uri(path) else {
+      return unchanged(text);
+    };
+    let service = self.workspace(workspace, root, access);
+    let options = super::format::options_for(root, path, text).to_json();
+    let deadline = Instant::now() + budget;
+    for config in matching {
+      // A server that cannot start is not this document's formatter; the next
+      // entry still may be.
+      let Ok(server) = service.ensure(config) else {
+        continue;
+      };
+      let remaining = deadline.saturating_duration_since(Instant::now());
+      if remaining.is_zero() {
+        return Formatted {
+          text: text.to_string(),
+          format: Some(LspFormat {
+            server: config.name.clone(),
+            status: FormatStatus::Failed,
+            error: Some(server::format_timeout(&config.name, budget)),
+          }),
         };
-        let service = self.workspace(workspace, root, access);
-        let mut live = Vec::with_capacity(matching.len());
-        for config in matching {
-            // A server that cannot start queues nothing; the others still do.
-            if let Ok(server) = service.ensure(config) {
-                live.push((config, server));
-            }
+      }
+      let failure = |error: ProtocolError| Formatted {
+        text: text.to_string(),
+        format: Some(LspFormat {
+          server: config.name.clone(),
+          status: FormatStatus::Failed,
+          error: Some(error),
+        }),
+      };
+      match server.format(uri.clone(), options.clone(), remaining) {
+        Ok(server::FormatAnswer::Unsupported) => continue,
+        Ok(server::FormatAnswer::Edits(result)) => {
+          let edits = match super::format::parse_edits(&config.name, &result) {
+            Ok(edits) => edits,
+            Err(error) => return failure(error),
+          };
+          let formatted = match super::format::apply_edits(&config.name, text, &edits) {
+            Ok(formatted) => formatted,
+            Err(error) => return failure(error),
+          };
+          let status = if formatted == text {
+            FormatStatus::Unchanged
+          } else {
+            FormatStatus::Formatted
+          };
+          return Formatted {
+            text: formatted,
+            format: Some(LspFormat {
+              server: config.name.clone(),
+              status,
+              error: None,
+            }),
+          };
         }
-        if live.is_empty() {
-            return Vec::new();
-        }
-        let display = path::display(path);
-        let version = service.docs.begin(&uri, &display);
-        let mut receipts = Vec::with_capacity(live.len());
-        for (config, server) in live {
-            let language_id = config.language_id(path);
-            if server.enqueue(uri.clone(), text.to_string(), version, language_id) {
-                receipts.push(LspSync {
-                    server: config.name.clone(),
-                    version,
-                });
-            }
-        }
-        receipts
+        Err(error) => return failure(error),
+      }
     }
+    unchanged(text)
+  }
 
-    /// Format `text`, which the caller has just put on disk and queued for `servers`.
-    ///
-    /// The pass happens inside the caller's mutation slot: the version the formatter
-    /// sees is the bytes that just landed, and no other write can slip between the
-    /// request, the final write and the final queue. Exactly one server performs it —
-    /// the first entry, in declared order, that handles the path and advertised
-    /// `documentFormattingProvider`. A server that does not advertise it is skipped,
-    /// because asking would only buy an error; the first server that does advertise it
-    /// owns the outcome, so a workspace never has two formatters fighting over one
-    /// file.
-    ///
-    /// Nothing here can fail the mutation. The returned `text` is what the file
-    /// should hold — the input unchanged when no server could format it — and the
-    /// returned report is present only when a server actually performed a pass.
-    #[allow(clippy::too_many_arguments)]
-    pub fn formatted(
-        &self,
-        workspace: &str,
-        root: &Path,
-        servers: &[LspServer],
-        access: &Environment,
-        source: FormatSource<'_>,
-        budget: Duration,
-        _ordered: &Exclusive,
-    ) -> Formatted {
-        let FormatSource { path, text } = source;
-        let unchanged = |text: &str| Formatted {
-            text: text.to_string(),
-            format: None,
-        };
-        let matching: Vec<&LspServer> = servers
-            .iter()
-            .filter(|server| server.is_startable() && server.handles(path))
-            .collect();
-        if matching.is_empty() {
-            return unchanged(text);
-        }
-        let Ok(uri) = file_uri(path) else {
-            return unchanged(text);
-        };
-        let service = self.workspace(workspace, root, access);
-        let options = super::format::options_for(root, path, text).to_json();
-        let deadline = Instant::now() + budget;
-        for config in matching {
-            // A server that cannot start is not this document's formatter; the next
-            // entry still may be.
-            let Ok(server) = service.ensure(config) else {
-                continue;
-            };
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Formatted {
-                    text: text.to_string(),
-                    format: Some(LspFormat {
-                        server: config.name.clone(),
-                        status: FormatStatus::Failed,
-                        error: Some(server::format_timeout(&config.name, budget)),
-                    }),
-                };
-            }
-            let failure = |error: ProtocolError| Formatted {
-                text: text.to_string(),
-                format: Some(LspFormat {
-                    server: config.name.clone(),
-                    status: FormatStatus::Failed,
-                    error: Some(error),
-                }),
-            };
-            match server.format(uri.clone(), options.clone(), remaining) {
-                Ok(server::FormatAnswer::Unsupported) => continue,
-                Ok(server::FormatAnswer::Edits(result)) => {
-                    let edits = match super::format::parse_edits(&config.name, &result) {
-                        Ok(edits) => edits,
-                        Err(error) => return failure(error),
-                    };
-                    let formatted = match super::format::apply_edits(&config.name, text, &edits) {
-                        Ok(formatted) => formatted,
-                        Err(error) => return failure(error),
-                    };
-                    let status = if formatted == text {
-                        FormatStatus::Unchanged
-                    } else {
-                        FormatStatus::Formatted
-                    };
-                    return Formatted {
-                        text: formatted,
-                        format: Some(LspFormat {
-                            server: config.name.clone(),
-                            status,
-                            error: None,
-                        }),
-                    };
-                }
-                Err(error) => return failure(error),
-            }
-        }
-        unchanged(text)
+  /// Stop every server of this workspace.
+  ///
+  /// Called by a close and by a reload that took effect: the configuration a
+  /// running process was started from no longer describes the workspace. The next
+  /// matching operation starts fresh processes lazily.
+  pub fn stop_workspace(&self, workspace: &str) {
+    if let Some(service) = self.take(workspace) {
+      service.stop();
     }
+  }
 
-    /// Stop every server of this workspace.
-    ///
-    /// Called by a close and by a reload that took effect: the configuration a
-    /// running process was started from no longer describes the workspace. The next
-    /// matching operation starts fresh processes lazily.
-    pub fn stop_workspace(&self, workspace: &str) {
-        if let Some(service) = self.take(workspace) {
-            service.stop();
-        }
+  /// The live status of one configured server, for the workspace wire shape.
+  ///
+  /// A server this runtime has never started is `stopped`; one whose process is
+  /// still driving documents is `running`; one that failed to start or exited on
+  /// its own is `degraded`.
+  pub fn service_status(&self, workspace: &str, server: &str) -> WorkspaceStatus {
+    let service = {
+      let services = self.lock();
+      services.get(workspace).map(Arc::clone)
+    };
+    match service {
+      Some(service) => service.status(server),
+      None => WorkspaceStatus::Stopped,
     }
+  }
 
-    /// The live status of one configured server, for the workspace wire shape.
-    ///
-    /// A server this runtime has never started is `stopped`; one whose process is
-    /// still driving documents is `running`; one that failed to start or exited on
-    /// its own is `degraded`.
-    pub fn service_status(&self, workspace: &str, server: &str) -> WorkspaceStatus {
-        let service = {
-            let services = self.lock();
-            services.get(workspace).map(Arc::clone)
-        };
-        match service {
-            Some(service) => service.status(server),
-            None => WorkspaceStatus::Stopped,
-        }
+  /// Answer one explicit query, one entry per matching server.
+  ///
+  /// `servers` are the workspace's configured entries, in declared order; the ones
+  /// that may run and that handle the path are asked. A versionless query assigns
+  /// the document's next version once and queues it for all of them; an exact query
+  /// waits for the version a receipt named without queueing anything. Only two
+  /// things fail the whole call: no server may serve the path (`lsp_unavailable`),
+  /// and a version that was superseded or never queued (`gone`).
+  #[allow(clippy::too_many_arguments)]
+  pub async fn diagnostics(
+    &self,
+    workspace: &str,
+    root: &Path,
+    servers: &[LspServer],
+    access: &Environment,
+    path: &Path,
+    version: Option<u64>,
+    wait: Duration,
+  ) -> Result<Answer, ProtocolError> {
+    let matching: Vec<LspServer> = servers
+      .iter()
+      .filter(|server| server.is_startable() && server.handles(path))
+      .cloned()
+      .collect();
+    if matching.is_empty() {
+      return Err(unavailable_for(workspace, servers, path, None));
     }
+    let uri = file_uri(path)?;
+    let display = path::display(path);
+    let service = self.workspace(workspace, root, access);
 
-    /// Answer one explicit query, one entry per matching server.
-    ///
-    /// `servers` are the workspace's configured entries, in declared order; the ones
-    /// that may run and that handle the path are asked. A versionless query assigns
-    /// the document's next version once and queues it for all of them; an exact query
-    /// waits for the version a receipt named without queueing anything. Only two
-    /// things fail the whole call: no server may serve the path (`lsp_unavailable`),
-    /// and a version that was superseded or never queued (`gone`).
-    #[allow(clippy::too_many_arguments)]
-    pub async fn diagnostics(
-        &self,
-        workspace: &str,
-        root: &Path,
-        servers: &[LspServer],
-        access: &Environment,
-        path: &Path,
-        version: Option<u64>,
-        wait: Duration,
-    ) -> Result<Answer, ProtocolError> {
-        let matching: Vec<LspServer> = servers
-            .iter()
-            .filter(|server| server.is_startable() && server.handles(path))
-            .cloned()
-            .collect();
-        if matching.is_empty() {
-            return Err(unavailable_for(workspace, servers, path, None));
-        }
-        let uri = file_uri(path)?;
-        let display = path::display(path);
-        let service = self.workspace(workspace, root, access);
+    // Start what can start, and queue one version for all of them.
+    let prepared = {
+      let service = Arc::clone(&service);
+      let uri = uri.clone();
+      let display = display.clone();
+      let path = path.to_path_buf();
+      tokio::task::spawn_blocking(move || {
+        service.prepare(&matching, &uri, &display, &path, version)
+      })
+      .await
+      .map_err(task_failed)?
+    };
+    let prepared = prepared?;
 
-        // Start what can start, and queue one version for all of them.
-        let prepared = {
-            let service = Arc::clone(&service);
-            let uri = uri.clone();
-            let display = display.clone();
-            let path = path.to_path_buf();
-            tokio::task::spawn_blocking(move || {
-                service.prepare(&matching, &uri, &display, &path, version)
-            })
+    // Every server then answers on its own, on the same version.
+    let waits: Vec<_> = prepared
+      .entries
+      .into_iter()
+      .map(|entry| {
+        let service = Arc::clone(&service);
+        let uri = uri.clone();
+        let display = display.clone();
+        async move {
+          service
+            .ask(&entry, &uri, &display, prepared.version, wait)
             .await
-            .map_err(task_failed)?
-        };
-        let prepared = prepared?;
-
-        // Every server then answers on its own, on the same version.
-        let waits: Vec<_> = prepared
-            .entries
-            .into_iter()
-            .map(|entry| {
-                let service = Arc::clone(&service);
-                let uri = uri.clone();
-                let display = display.clone();
-                async move {
-                    service
-                        .ask(&entry, &uri, &display, prepared.version, wait)
-                        .await
-                }
-            })
-            .collect();
-        let mut answers = Vec::with_capacity(waits.len());
-        for outcome in join_all(waits).await {
-            // The only whole-call failure left: the version stopped being current
-            // while this call was starting.
-            answers.push(outcome?);
         }
-        Ok(Answer {
-            version: prepared.version,
-            servers: answers,
-        })
+      })
+      .collect();
+    let mut answers = Vec::with_capacity(waits.len());
+    for outcome in join_all(waits).await {
+      // The only whole-call failure left: the version stopped being current
+      // while this call was starting.
+      answers.push(outcome?);
     }
+    Ok(Answer {
+      version: prepared.version,
+      servers: answers,
+    })
+  }
 
-    /// Ask every server that already tracks the document one navigation question.
-    ///
-    /// `servers` are the workspace's entries that may serve the path, in declared
-    /// order; the ones with a live session holding the document are asked, the rest
-    /// are silent. Nothing is started and no version is queued: a navigation is a
-    /// question about what a server already knows. Each answer is that server's own
-    /// result, and one server's failure is reported next to the others' answers
-    /// rather than failing the call.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn navigation(
-        &self,
-        workspace: &str,
-        root: &Path,
-        servers: &[LspServer],
-        access: &Environment,
-        uri: &str,
-        position: Value,
-        navigation: Navigation,
-        extra: Value,
-        budget: Duration,
-    ) -> Result<Vec<ServerNavigation>, ProtocolError> {
-        let service = self.workspace(workspace, root, access);
-        let tracked = service.tracked(servers, uri);
-        if tracked.is_empty() {
-            return Ok(Vec::new());
+  /// Ask every server that already tracks the document one navigation question.
+  ///
+  /// `servers` are the workspace's entries that may serve the path, in declared
+  /// order; the ones with a live session holding the document are asked, the rest
+  /// are silent. Nothing is started and no version is queued: a navigation is a
+  /// question about what a server already knows. Each answer is that server's own
+  /// result, and one server's failure is reported next to the others' answers
+  /// rather than failing the call.
+  #[allow(clippy::too_many_arguments)]
+  pub async fn navigation(
+    &self,
+    workspace: &str,
+    root: &Path,
+    servers: &[LspServer],
+    access: &Environment,
+    uri: &str,
+    position: Value,
+    navigation: Navigation,
+    extra: Value,
+    budget: Duration,
+  ) -> Result<Vec<ServerNavigation>, ProtocolError> {
+    let service = self.workspace(workspace, root, access);
+    let tracked = service.tracked(servers, uri);
+    if tracked.is_empty() {
+      return Ok(Vec::new());
+    }
+    let deadline = Instant::now() + budget;
+    let waits: Vec<_> = tracked
+      .into_iter()
+      .map(|(config, server)| {
+        let uri = uri.to_string();
+        let position = position.clone();
+        let extra = extra.clone();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let name = config.name;
+        async move {
+          let outcome = tokio::task::spawn_blocking(move || {
+            server.navigate(navigation, &uri, position, extra, remaining)
+          })
+          .await
+          .map_err(task_failed)?;
+          Ok(match outcome {
+            Ok(value) => ServerNavigation {
+              server: name,
+              value: Some(value),
+              error: None,
+            },
+            Err(error) => ServerNavigation {
+              server: name,
+              value: None,
+              error: Some(error),
+            },
+          })
         }
-        let deadline = Instant::now() + budget;
-        let waits: Vec<_> = tracked
-            .into_iter()
-            .map(|(config, server)| {
-                let uri = uri.to_string();
-                let position = position.clone();
-                let extra = extra.clone();
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                let name = config.name;
-                async move {
-                    let outcome = tokio::task::spawn_blocking(move || {
-                        server.navigate(navigation, &uri, position, extra, remaining)
-                    })
-                    .await
-                    .map_err(task_failed)?;
-                    Ok(match outcome {
-                        Ok(value) => ServerNavigation {
-                            server: name,
-                            value: Some(value),
-                            error: None,
-                        },
-                        Err(error) => ServerNavigation {
-                            server: name,
-                            value: None,
-                            error: Some(error),
-                        },
-                    })
-                }
-            })
-            .collect();
-        let mut answers = Vec::with_capacity(waits.len());
-        for outcome in join_all(waits).await {
-            answers.push(outcome?);
-        }
-        Ok(answers)
+      })
+      .collect();
+    let mut answers = Vec::with_capacity(waits.len());
+    for outcome in join_all(waits).await {
+      answers.push(outcome?);
     }
+    Ok(answers)
+  }
 
-    fn workspace(&self, name: &str, root: &Path, access: &Environment) -> Arc<WorkspaceLsp> {
-        let mut services = self.lock();
-        Arc::clone(services.entry(name.to_string()).or_insert_with(|| {
-            Arc::new(WorkspaceLsp::new(
-                name,
-                root,
-                access.clone(),
-                Arc::clone(&self.notices),
-            ))
-        }))
-    }
+  fn workspace(&self, name: &str, root: &Path, access: &Environment) -> Arc<WorkspaceLsp> {
+    let mut services = self.lock();
+    Arc::clone(services.entry(name.to_string()).or_insert_with(|| {
+      Arc::new(WorkspaceLsp::new(
+        name,
+        root,
+        access.clone(),
+        Arc::clone(&self.notices),
+      ))
+    }))
+  }
 
-    fn take(&self, name: &str) -> Option<Arc<WorkspaceLsp>> {
-        self.lock().remove(name)
-    }
+  fn take(&self, name: &str) -> Option<Arc<WorkspaceLsp>> {
+    self.lock().remove(name)
+  }
 
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, Arc<WorkspaceLsp>>> {
-        self.workspaces
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
+  fn lock(&self) -> MutexGuard<'_, BTreeMap<String, Arc<WorkspaceLsp>>> {
+    self
+      .workspaces
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+  }
 }
 
 impl Drop for LspRuntime {
-    fn drop(&mut self) {
-        let services = std::mem::take(&mut *self.lock());
-        for (_, service) in services {
-            service.stop();
-        }
+  fn drop(&mut self) {
+    let services = std::mem::take(&mut *self.lock());
+    for (_, service) in services {
+      service.stop();
     }
+  }
 }
 
 /// One workspace's servers and documents.
 struct WorkspaceLsp {
-    name: String,
-    root: PathBuf,
-    environment: Environment,
-    /// Where this workspace's servers report their end of life.
-    notices: Arc<Notices>,
-    docs: Arc<Docs>,
-    servers: Mutex<BTreeMap<String, Slot>>,
+  name: String,
+  root: PathBuf,
+  environment: Environment,
+  /// Where this workspace's servers report their end of life.
+  notices: Arc<Notices>,
+  docs: Arc<Docs>,
+  servers: Mutex<BTreeMap<String, Slot>>,
 }
 
 /// One configured server in one workspace.
 #[derive(Default)]
 struct Slot {
-    server: Option<Arc<Server>>,
-    /// Why the last start failed, cleared by the next attempt that works.
-    failure: Option<String>,
+  server: Option<Arc<Server>>,
+  /// Why the last start failed, cleared by the next attempt that works.
+  failure: Option<String>,
 }
 
 /// One configured server and whether it may answer.
 struct Entry {
-    config: LspServer,
-    /// The live actor, or why there is none.
-    server: Result<Arc<Server>, ProtocolError>,
+  config: LspServer,
+  /// The live actor, or why there is none.
+  server: Result<Arc<Server>, ProtocolError>,
 }
 
 /// Everything a query needs before it can wait: the document version it is about,
 /// and one entry per server that was asked.
 struct Prepared {
-    version: u64,
-    entries: Vec<Entry>,
+  version: u64,
+  entries: Vec<Entry>,
 }
 
 impl WorkspaceLsp {
-    fn new(name: &str, root: &Path, environment: Environment, notices: Arc<Notices>) -> Self {
-        Self {
-            name: name.to_string(),
-            root: root.to_path_buf(),
-            environment,
-            notices,
-            docs: Arc::new(Docs::new()),
-            servers: Mutex::new(BTreeMap::new()),
-        }
+  fn new(name: &str, root: &Path, environment: Environment, notices: Arc<Notices>) -> Self {
+    Self {
+      name: name.to_string(),
+      root: root.to_path_buf(),
+      environment,
+      notices,
+      docs: Arc::new(Docs::new()),
+      servers: Mutex::new(BTreeMap::new()),
     }
+  }
 
-    fn status(&self, server: &str) -> WorkspaceStatus {
-        let servers = self.lock();
-        let Some(slot) = servers.get(server) else {
-            return WorkspaceStatus::Stopped;
-        };
-        match &slot.server {
-            Some(server) if server.is_alive() => WorkspaceStatus::Running,
-            // A process that exited on its own is degraded until something asks for
-            // it again and a fresh one starts.
-            Some(_) => WorkspaceStatus::Degraded,
-            None if slot.failure.is_some() => WorkspaceStatus::Degraded,
-            None => WorkspaceStatus::Stopped,
-        }
+  fn status(&self, server: &str) -> WorkspaceStatus {
+    let servers = self.lock();
+    let Some(slot) = servers.get(server) else {
+      return WorkspaceStatus::Stopped;
+    };
+    match &slot.server {
+      Some(server) if server.is_alive() => WorkspaceStatus::Running,
+      // A process that exited on its own is degraded until something asks for
+      // it again and a fresh one starts.
+      Some(_) => WorkspaceStatus::Degraded,
+      None if slot.failure.is_some() => WorkspaceStatus::Degraded,
+      None => WorkspaceStatus::Stopped,
     }
+  }
 
-    /// The live server for one configured entry, started on first use.
-    ///
-    /// A server that died is replaced here, which is why a later operation after a
-    /// crash — or after a missing binary was installed — works again without any
-    /// explicit start.
-    fn ensure(&self, config: &LspServer) -> Result<Arc<Server>, ProtocolError> {
-        let mut servers = self.lock();
-        let slot = servers.entry(config.name.clone()).or_default();
-        if let Some(server) = &slot.server
-            && server.is_alive()
-        {
-            return Ok(Arc::clone(server));
-        }
-        slot.server = None;
-        // The actor carries the *server's* name, not the workspace's: publishes,
-        // waiter failures and error bodies are all keyed by it.
-        match Server::spawn(
-            &config.name,
-            &self.root,
-            config,
-            Arc::clone(&self.docs),
-            &self.environment,
-            NoticeContext::new(&self.name, &config.name, Arc::clone(&self.notices)),
-        ) {
-            Ok(server) => {
-                slot.failure = None;
-                slot.server = Some(Arc::clone(&server));
-                Ok(server)
-            }
-            Err(error) => {
-                let detail = error.to_string();
-                slot.failure = Some(detail.clone());
-                Err(ProtocolError::new(
-                    ErrorCode::LspUnavailable,
-                    format!(
-                        "language server {} cannot be started: {detail}",
-                        config.name
-                    ),
-                )
-                .with_data(serde_json::json!({
-                    "reason": REASON_LSP_UNCONFIGURED,
-                    "server": config.name,
-                    "command": config.program(),
-                    "root": path::display(&self.root),
-                })))
-            }
-        }
+  /// The live server for one configured entry, started on first use.
+  ///
+  /// A server that died is replaced here, which is why a later operation after a
+  /// crash — or after a missing binary was installed — works again without any
+  /// explicit start.
+  fn ensure(&self, config: &LspServer) -> Result<Arc<Server>, ProtocolError> {
+    let mut servers = self.lock();
+    let slot = servers.entry(config.name.clone()).or_default();
+    if let Some(server) = &slot.server
+      && server.is_alive()
+    {
+      return Ok(Arc::clone(server));
     }
+    slot.server = None;
+    // The actor carries the *server's* name, not the workspace's: publishes,
+    // waiter failures and error bodies are all keyed by it.
+    match Server::spawn(
+      &config.name,
+      &self.root,
+      config,
+      Arc::clone(&self.docs),
+      &self.environment,
+      NoticeContext::new(&self.name, &config.name, Arc::clone(&self.notices)),
+    ) {
+      Ok(server) => {
+        slot.failure = None;
+        slot.server = Some(Arc::clone(&server));
+        Ok(server)
+      }
+      Err(error) => {
+        let detail = error.to_string();
+        slot.failure = Some(detail.clone());
+        Err(
+          ProtocolError::new(
+            ErrorCode::LspUnavailable,
+            format!(
+              "language server {} cannot be started: {detail}",
+              config.name
+            ),
+          )
+          .with_data(serde_json::json!({
+              "reason": REASON_LSP_UNCONFIGURED,
+              "server": config.name,
+              "command": config.program(),
+              "root": path::display(&self.root),
+          })),
+        )
+      }
+    }
+  }
 
-    /// The servers of this workspace that already hold `uri`.
-    ///
-    /// A navigation never starts a process, so this is the whole selection: an
-    /// entry with no live session, or one that was never handed the document, is
-    /// simply not asked.
-    fn tracked(&self, configs: &[LspServer], uri: &str) -> Vec<(LspServer, Arc<Server>)> {
-        let servers = self.lock();
-        configs
-            .iter()
-            .filter_map(|config| {
-                let server = servers.get(&config.name)?.server.as_ref()?;
-                server
-                    .tracks(uri)
-                    .then(|| (config.clone(), Arc::clone(server)))
-            })
-            .collect()
-    }
+  /// The servers of this workspace that already hold `uri`.
+  ///
+  /// A navigation never starts a process, so this is the whole selection: an
+  /// entry with no live session, or one that was never handed the document, is
+  /// simply not asked.
+  fn tracked(&self, configs: &[LspServer], uri: &str) -> Vec<(LspServer, Arc<Server>)> {
+    let servers = self.lock();
+    configs
+      .iter()
+      .filter_map(|config| {
+        let server = servers.get(&config.name)?.server.as_ref()?;
+        server
+          .tracks(uri)
+          .then(|| (config.clone(), Arc::clone(server)))
+      })
+      .collect()
+  }
 
-    /// Start the servers that may answer and, for a versionless query, queue the
-    /// document as its next version for all of them.
-    fn prepare(
-        &self,
-        configs: &[LspServer],
-        uri: &str,
-        display: &str,
-        path: &Path,
-        version: Option<u64>,
-    ) -> Result<Prepared, ProtocolError> {
-        let entries: Vec<Entry> = configs
-            .iter()
-            .map(|config| Entry {
-                config: config.clone(),
-                server: self.ensure(config),
-            })
-            .collect();
-        let Some(version) = version else {
-            if entries.iter().all(|entry| entry.server.is_err()) {
-                // Nothing can be asked, so nothing is queued; the answer still names
-                // the version the document is at, so a caller can see what was asked
-                // about.
-                return Ok(Prepared {
-                    version: self.docs.current(uri).unwrap_or(0),
-                    entries,
-                });
-            }
-            // Read and queue under the mutation slot: the version this query waits for
-            // has to describe the bytes on disk, and no write may slip between the read
-            // and the queue.
-            let ordered = crate::fs::mutate::exclusive();
-            let text = read_text(path, display)?;
-            let version = self.docs.begin(uri, display);
-            for entry in &entries {
-                if let Ok(server) = &entry.server {
-                    let language_id = entry.config.language_id(path);
-                    server.enqueue(uri.to_string(), text.clone(), version, language_id);
-                }
-            }
-            drop(ordered);
-            return Ok(Prepared { version, entries });
-        };
-        match self.docs.state(uri, version) {
-            VersionState::Current => Ok(Prepared { version, entries }),
-            VersionState::Superseded { current } => {
-                Err(super::docs::stale(None, display, version, current))
-            }
-            VersionState::Unknown => Err(unknown_version(None, display, version)),
+  /// Start the servers that may answer and, for a versionless query, queue the
+  /// document as its next version for all of them.
+  fn prepare(
+    &self,
+    configs: &[LspServer],
+    uri: &str,
+    display: &str,
+    path: &Path,
+    version: Option<u64>,
+  ) -> Result<Prepared, ProtocolError> {
+    let entries: Vec<Entry> = configs
+      .iter()
+      .map(|config| Entry {
+        config: config.clone(),
+        server: self.ensure(config),
+      })
+      .collect();
+    let Some(version) = version else {
+      if entries.iter().all(|entry| entry.server.is_err()) {
+        // Nothing can be asked, so nothing is queued; the answer still names
+        // the version the document is at, so a caller can see what was asked
+        // about.
+        return Ok(Prepared {
+          version: self.docs.current(uri).unwrap_or(0),
+          entries,
+        });
+      }
+      // Read and queue under the mutation slot: the version this query waits for
+      // has to describe the bytes on disk, and no write may slip between the read
+      // and the queue.
+      let ordered = crate::fs::mutate::exclusive();
+      let text = read_text(path, display)?;
+      let version = self.docs.begin(uri, display);
+      for entry in &entries {
+        if let Ok(server) = &entry.server {
+          let language_id = entry.config.language_id(path);
+          server.enqueue(uri.to_string(), text.clone(), version, language_id);
         }
+      }
+      drop(ordered);
+      return Ok(Prepared { version, entries });
+    };
+    match self.docs.state(uri, version) {
+      VersionState::Current => Ok(Prepared { version, entries }),
+      VersionState::Superseded { current } => {
+        Err(super::docs::stale(None, display, version, current))
+      }
+      VersionState::Unknown => Err(unknown_version(None, display, version)),
     }
+  }
 
-    /// Ask one server for one version.
-    ///
-    /// A server that cannot start, or whose wait expires, answers with `error` and no
-    /// diagnostics: an absent answer from one server is not a reason to fail the
-    /// others. Only a document version that moved on is a whole-call `gone`.
-    async fn ask(
-        &self,
-        entry: &Entry,
-        uri: &str,
-        display: &str,
-        version: u64,
-        wait: Duration,
-    ) -> Result<ServerAnswer, ProtocolError> {
-        let name = &entry.config.name;
-        if let Err(error) = &entry.server {
-            // A server that could not start has nothing to wait for; it is reported
-            // as that one entry's failure.
-            return Ok(ServerAnswer {
-                server: name.clone(),
-                diagnostics: Vec::new(),
-                error: Some(error.clone()),
-            });
-        }
-        let diagnostics = match self.docs.wait(uri, name, version) {
-            Wait::Ready { diagnostics, .. } => Ok((*diagnostics).clone()),
-            // A server that never names a version answers through a settled publish.
-            // It is the best this node can know and the entry carries no error, but it
-            // is not proof that the diagnostics describe this version: see the `docs`
-            // module for what only a versioning server can establish.
-            Wait::Settled { diagnostics } => Ok((*diagnostics).clone()),
-            Wait::Pending { receiver, .. } => match tokio::time::timeout(wait, receiver).await {
-                Ok(Ok(Ok(diagnostics))) => Ok((*diagnostics).clone()),
-                Ok(Ok(Err(error))) => Err(error),
-                Ok(Err(_)) => Err(server::unavailable(name, REASON_LSP_EXITED)),
-                Err(_) => Err(ProtocolError::new(
-                    ErrorCode::Timeout,
-                    format!(
-                        "no diagnostics for {display} arrived within {} ms",
-                        wait.as_millis()
-                    ),
-                )
-                .with_data(serde_json::json!({
-                    "reason": REASON_LSP_WAIT_EXPIRED,
-                    "server": name,
-                    "path": display,
-                    "version": version,
-                    "wait_ms": wait.as_millis() as u64,
-                }))),
-            },
-            Wait::Stale { current } => {
-                return Err(super::docs::stale(None, display, version, current));
-            }
-            Wait::Unknown => return Err(unknown_version(None, display, version)),
-        };
-        match diagnostics {
-            Ok(diagnostics) => Ok(ServerAnswer {
-                server: name.clone(),
-                diagnostics,
-                error: None,
-            }),
-            Err(error) => Ok(ServerAnswer {
-                server: name.clone(),
-                diagnostics: Vec::new(),
-                error: Some(error),
-            }),
-        }
+  /// Ask one server for one version.
+  ///
+  /// A server that cannot start, or whose wait expires, answers with `error` and no
+  /// diagnostics: an absent answer from one server is not a reason to fail the
+  /// others. Only a document version that moved on is a whole-call `gone`.
+  async fn ask(
+    &self,
+    entry: &Entry,
+    uri: &str,
+    display: &str,
+    version: u64,
+    wait: Duration,
+  ) -> Result<ServerAnswer, ProtocolError> {
+    let name = &entry.config.name;
+    if let Err(error) = &entry.server {
+      // A server that could not start has nothing to wait for; it is reported
+      // as that one entry's failure.
+      return Ok(ServerAnswer {
+        server: name.clone(),
+        diagnostics: Vec::new(),
+        error: Some(error.clone()),
+      });
     }
+    let diagnostics = match self.docs.wait(uri, name, version) {
+      Wait::Ready { diagnostics, .. } => Ok((*diagnostics).clone()),
+      // A server that never names a version answers through a settled publish.
+      // It is the best this node can know and the entry carries no error, but it
+      // is not proof that the diagnostics describe this version: see the `docs`
+      // module for what only a versioning server can establish.
+      Wait::Settled { diagnostics } => Ok((*diagnostics).clone()),
+      Wait::Pending { receiver, .. } => match tokio::time::timeout(wait, receiver).await {
+        Ok(Ok(Ok(diagnostics))) => Ok((*diagnostics).clone()),
+        Ok(Ok(Err(error))) => Err(error),
+        Ok(Err(_)) => Err(server::unavailable(name, REASON_LSP_EXITED)),
+        Err(_) => Err(
+          ProtocolError::new(
+            ErrorCode::Timeout,
+            format!(
+              "no diagnostics for {display} arrived within {} ms",
+              wait.as_millis()
+            ),
+          )
+          .with_data(serde_json::json!({
+              "reason": REASON_LSP_WAIT_EXPIRED,
+              "server": name,
+              "path": display,
+              "version": version,
+              "wait_ms": wait.as_millis() as u64,
+          })),
+        ),
+      },
+      Wait::Stale { current } => {
+        return Err(super::docs::stale(None, display, version, current));
+      }
+      Wait::Unknown => return Err(unknown_version(None, display, version)),
+    };
+    match diagnostics {
+      Ok(diagnostics) => Ok(ServerAnswer {
+        server: name.clone(),
+        diagnostics,
+        error: None,
+      }),
+      Err(error) => Ok(ServerAnswer {
+        server: name.clone(),
+        diagnostics: Vec::new(),
+        error: Some(error),
+      }),
+    }
+  }
 
-    /// Stop every server, answer every waiter, and forget the failures.
-    fn stop(&self) {
-        let slots: Vec<Slot> = {
-            let mut servers = self.lock();
-            std::mem::take(&mut *servers).into_values().collect()
-        };
-        for slot in slots {
-            if let Some(server) = slot.server {
-                server.shutdown();
-            }
-        }
-        self.docs.fail_all(
-            &ProtocolError::new(
-                ErrorCode::LspUnavailable,
-                format!("workspace {:?} stopped its language servers", self.name),
-            )
-            .with_data(serde_json::json!({ "reason": REASON_LSP_EXITED })),
-        );
+  /// Stop every server, answer every waiter, and forget the failures.
+  fn stop(&self) {
+    let slots: Vec<Slot> = {
+      let mut servers = self.lock();
+      std::mem::take(&mut *servers).into_values().collect()
+    };
+    for slot in slots {
+      if let Some(server) = slot.server {
+        server.shutdown();
+      }
     }
+    self.docs.fail_all(
+      &ProtocolError::new(
+        ErrorCode::LspUnavailable,
+        format!("workspace {:?} stopped its language servers", self.name),
+      )
+      .with_data(serde_json::json!({ "reason": REASON_LSP_EXITED })),
+    );
+  }
 
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, Slot>> {
-        self.servers
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
+  fn lock(&self) -> MutexGuard<'_, BTreeMap<String, Slot>> {
+    self
+      .servers
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+  }
 
-    /// Install a controlled peer as one server's process.
-    #[cfg(test)]
-    fn attach(
-        &self,
-        config: &LspServer,
-        reader: Box<dyn futures_util::io::AsyncRead + Send + Unpin>,
-        writer: Box<dyn futures_util::io::AsyncWrite + Send + Unpin>,
-    ) -> std::io::Result<()> {
-        let server = Server::attach(
-            &config.name,
-            &self.root,
-            config,
-            Arc::clone(&self.docs),
-            reader,
-            writer,
-            NoticeContext::new(&self.name, &config.name, Arc::clone(&self.notices)),
-        )?;
-        self.lock().entry(config.name.clone()).or_default().server = Some(server);
-        Ok(())
-    }
+  /// Install a controlled peer as one server's process.
+  #[cfg(test)]
+  fn attach(
+    &self,
+    config: &LspServer,
+    reader: Box<dyn futures_util::io::AsyncRead + Send + Unpin>,
+    writer: Box<dyn futures_util::io::AsyncWrite + Send + Unpin>,
+  ) -> std::io::Result<()> {
+    let server = Server::attach(
+      &config.name,
+      &self.root,
+      config,
+      Arc::clone(&self.docs),
+      reader,
+      writer,
+      NoticeContext::new(&self.name, &config.name, Arc::clone(&self.notices)),
+    )?;
+    self.lock().entry(config.name.clone()).or_default().server = Some(server);
+    Ok(())
+  }
 }
 
 /// A blocking task that could not even run is an upstream failure, not a diagnosis.
 fn task_failed(error: tokio::task::JoinError) -> ProtocolError {
-    ProtocolError::new(
-        ErrorCode::UpstreamError,
-        format!("the language-server query task failed: {error}"),
-    )
-    .with_data(serde_json::json!({ "reason": REASON_TASK_FAILED }))
+  ProtocolError::new(
+    ErrorCode::UpstreamError,
+    format!("the language-server query task failed: {error}"),
+  )
+  .with_data(serde_json::json!({ "reason": REASON_TASK_FAILED }))
 }
 
 /// One `lsp.diagnostics` request, answered without events.
@@ -841,119 +846,119 @@ fn task_failed(error: tokio::task::JoinError) -> ProtocolError {
 /// a short deadline is answered `timeout` at the deadline rather than held until the
 /// wait expires.
 pub fn diagnostics(
-    task: StreamTask,
-    registry: Arc<Registry>,
-    services: Arc<LspRuntime>,
+  task: StreamTask,
+  registry: Arc<Registry>,
+  services: Arc<LspRuntime>,
 ) -> futures_util::future::BoxFuture<'static, Terminal> {
-    Box::pin(async move { answer(task, &registry, &services).await })
+  Box::pin(async move { answer(task, &registry, &services).await })
 }
 
 async fn answer(task: StreamTask, registry: &Registry, services: &LspRuntime) -> Terminal {
-    let StreamTask {
-        request,
-        out: _out,
-        stop,
-        ..
-    } = task;
-    let params: LspDiagnosticsParams = match decode(&request) {
-        Ok(params) => params,
-        Err(error) => return Terminal::Err(error),
-    };
-    // A request withdrawn before this task started must not start a server or
-    // queue a document version: the loop that withdrew it already answered
-    // `cancelled`, and a version queued for nobody would only age a receipt.
-    if stop.is_stopped() {
-        return Terminal::Err(cancelled("cancelled"));
-    }
-    let deadline = Duration::from_millis(request.deadline_ms);
-    tokio::select! {
-        biased;
-        // The loop already answered `cancelled`; this task only drops its waiters.
-        () = stop.stopped() => Terminal::Err(cancelled("cancelled")),
-        // The answer is decided at the deadline: the waits that were still pending
-        // are dropped with the future, so no receiver outlives this call.
-        () = tokio::time::sleep(deadline) => Terminal::Err(deadline_error(deadline)),
-        outcome = query(&params, registry, services) => match outcome {
-            Ok(result) => encode(Ok::<_, ProtocolError>(result)),
-            Err(error) => Terminal::Err(error),
-        },
-    }
+  let StreamTask {
+    request,
+    out: _out,
+    stop,
+    ..
+  } = task;
+  let params: LspDiagnosticsParams = match decode(&request) {
+    Ok(params) => params,
+    Err(error) => return Terminal::Err(error),
+  };
+  // A request withdrawn before this task started must not start a server or
+  // queue a document version: the loop that withdrew it already answered
+  // `cancelled`, and a version queued for nobody would only age a receipt.
+  if stop.is_stopped() {
+    return Terminal::Err(cancelled("cancelled"));
+  }
+  let deadline = Duration::from_millis(request.deadline_ms);
+  tokio::select! {
+      biased;
+      // The loop already answered `cancelled`; this task only drops its waiters.
+      () = stop.stopped() => Terminal::Err(cancelled("cancelled")),
+      // The answer is decided at the deadline: the waits that were still pending
+      // are dropped with the future, so no receiver outlives this call.
+      () = tokio::time::sleep(deadline) => Terminal::Err(deadline_error(deadline)),
+      outcome = query(&params, registry, services) => match outcome {
+          Ok(result) => encode(Ok::<_, ProtocolError>(result)),
+          Err(error) => Terminal::Err(error),
+      },
+  }
 }
 
 async fn query(
-    params: &LspDiagnosticsParams,
-    registry: &Registry,
-    services: &LspRuntime,
+  params: &LspDiagnosticsParams,
+  registry: &Registry,
+  services: &LspRuntime,
 ) -> Result<LspDiagnosticsResult, ProtocolError> {
-    let wait = Duration::from_millis(params.wait_ms.unwrap_or(DEFAULT_WAIT_MS).min(MAX_WAIT_MS));
-    let (workspace, path) = target(params.workspace.as_deref(), &params.path, registry)?;
-    let root = registry.root(&workspace)?;
-    let servers = configured(registry, &workspace, &path, params.server.as_deref())?;
-    let environment = registry.environment(&workspace)?;
-    let answer = services
-        .diagnostics(
-            &workspace,
-            &root,
-            &servers,
-            &environment,
-            &path,
-            params.version,
-            wait,
-        )
-        .await?;
-    let servers = answer
-        .servers
-        .into_iter()
-        .map(|answer| {
-            let page: SelectedItems<serde_json::Value> = select_items(
-                answer.diagnostics,
-                params.selector.as_deref().unwrap_or_default(),
-                LSP_DIAGNOSTICS,
-                LSP_DIAGNOSTICS.default_items as usize,
-            )?;
-            Ok(LspServerDiagnostics {
-                server: answer.server,
-                diagnostics: page.items,
-                total: page.total,
-                truncated: page.truncated,
-                next_selector: page.next_selector,
-                error: answer.error,
-            })
-        })
-        .collect::<Result<Vec<_>, ProtocolError>>()?;
-    Ok(LspDiagnosticsResult {
-        workspace,
-        path: path::display(&path),
-        version: answer.version,
-        servers,
+  let wait = Duration::from_millis(params.wait_ms.unwrap_or(DEFAULT_WAIT_MS).min(MAX_WAIT_MS));
+  let (workspace, path) = target(params.workspace.as_deref(), &params.path, registry)?;
+  let root = registry.root(&workspace)?;
+  let servers = configured(registry, &workspace, &path, params.server.as_deref())?;
+  let environment = registry.environment(&workspace)?;
+  let answer = services
+    .diagnostics(
+      &workspace,
+      &root,
+      &servers,
+      &environment,
+      &path,
+      params.version,
+      wait,
+    )
+    .await?;
+  let servers = answer
+    .servers
+    .into_iter()
+    .map(|answer| {
+      let page: SelectedItems<serde_json::Value> = select_items(
+        answer.diagnostics,
+        params.selector.as_deref().unwrap_or_default(),
+        LSP_DIAGNOSTICS,
+        LSP_DIAGNOSTICS.default_items as usize,
+      )?;
+      Ok(LspServerDiagnostics {
+        server: answer.server,
+        diagnostics: page.items,
+        total: page.total,
+        truncated: page.truncated,
+        next_selector: page.next_selector,
+        error: answer.error,
+      })
     })
+    .collect::<Result<Vec<_>, ProtocolError>>()?;
+  Ok(LspDiagnosticsResult {
+    workspace,
+    path: path::display(&path),
+    version: answer.version,
+    servers,
+  })
 }
 
 /// One `lsp.definition` request.
 pub fn definition(
-    task: StreamTask,
-    registry: Arc<Registry>,
-    services: Arc<LspRuntime>,
+  task: StreamTask,
+  registry: Arc<Registry>,
+  services: Arc<LspRuntime>,
 ) -> futures_util::future::BoxFuture<'static, Terminal> {
-    Box::pin(navigation(task, registry, services, Navigation::Definition))
+  Box::pin(navigation(task, registry, services, Navigation::Definition))
 }
 
 /// One `lsp.references` request.
 pub fn references(
-    task: StreamTask,
-    registry: Arc<Registry>,
-    services: Arc<LspRuntime>,
+  task: StreamTask,
+  registry: Arc<Registry>,
+  services: Arc<LspRuntime>,
 ) -> futures_util::future::BoxFuture<'static, Terminal> {
-    Box::pin(navigation(task, registry, services, Navigation::References))
+  Box::pin(navigation(task, registry, services, Navigation::References))
 }
 
 /// One `lsp.hover` request.
 pub fn hover(
-    task: StreamTask,
-    registry: Arc<Registry>,
-    services: Arc<LspRuntime>,
+  task: StreamTask,
+  registry: Arc<Registry>,
+  services: Arc<LspRuntime>,
 ) -> futures_util::future::BoxFuture<'static, Terminal> {
-    Box::pin(navigation(task, registry, services, Navigation::Hover))
+  Box::pin(navigation(task, registry, services, Navigation::Hover))
 }
 
 /// One navigation request: decode, bound it by the caller's deadline, answer.
@@ -961,147 +966,146 @@ pub fn hover(
 /// It lives on the streaming side for the same reason `lsp.diagnostics` does — the
 /// relative deadline and the stop latch — and answers without events.
 async fn navigation(
-    task: StreamTask,
-    registry: Arc<Registry>,
-    services: Arc<LspRuntime>,
-    which: Navigation,
+  task: StreamTask,
+  registry: Arc<Registry>,
+  services: Arc<LspRuntime>,
+  which: Navigation,
 ) -> Terminal {
-    let StreamTask {
-        request,
-        out: _out,
-        stop,
-        ..
-    } = task;
-    let params: LspPositionParams = match decode(&request) {
-        Ok(params) => params,
-        Err(error) => return Terminal::Err(error),
-    };
-    if stop.is_stopped() {
-        return Terminal::Err(cancelled("cancelled"));
-    }
-    let budget = Duration::from_millis(request.deadline_ms.max(1));
-    tokio::select! {
-        biased;
-        // The loop already answered `cancelled`; this task only stops.
-        () = stop.stopped() => Terminal::Err(cancelled("cancelled")),
-        () = tokio::time::sleep(budget) => Terminal::Err(deadline_error(budget)),
-        outcome = asked(&params, &registry, &services, which, budget) => match outcome {
-            Ok(result) => encode(Ok::<_, ProtocolError>(result)),
-            Err(error) => Terminal::Err(error),
-        },
-    }
+  let StreamTask {
+    request,
+    out: _out,
+    stop,
+    ..
+  } = task;
+  let params: LspPositionParams = match decode(&request) {
+    Ok(params) => params,
+    Err(error) => return Terminal::Err(error),
+  };
+  if stop.is_stopped() {
+    return Terminal::Err(cancelled("cancelled"));
+  }
+  let budget = Duration::from_millis(request.deadline_ms.max(1));
+  tokio::select! {
+      biased;
+      // The loop already answered `cancelled`; this task only stops.
+      () = stop.stopped() => Terminal::Err(cancelled("cancelled")),
+      () = tokio::time::sleep(budget) => Terminal::Err(deadline_error(budget)),
+      outcome = asked(&params, &registry, &services, which, budget) => match outcome {
+          Ok(result) => encode(Ok::<_, ProtocolError>(result)),
+          Err(error) => Terminal::Err(error),
+      },
+  }
 }
 
 /// Resolve the document, convert the position, and project every answer.
 async fn asked(
-    params: &LspPositionParams,
-    registry: &Registry,
-    services: &LspRuntime,
-    which: Navigation,
-    budget: Duration,
+  params: &LspPositionParams,
+  registry: &Registry,
+  services: &LspRuntime,
+  which: Navigation,
+  budget: Duration,
 ) -> Result<serde_json::Value, ProtocolError> {
-    let (workspace, path) = target(Some(&params.workspace), &params.path, registry)?;
-    let root = registry.root(&workspace)?;
-    let environment = registry.environment(&workspace)?;
-    // No server configured for the file is the same `lsp_unavailable` a query
-    // answers; servers that are merely not running are a silent empty answer.
-    let servers = configured(registry, &workspace, &path, None)?;
-    let uri = file_uri(&path)?;
-    // The caller counts characters; the server counts UTF-16 code units. The
-    // document is the only thing that knows how the two differ.
-    let position = super::position::to_utf16(&path, params.line, params.column)?;
-    let extra = match which {
-        Navigation::References => serde_json::json!({
-            "context": { "includeDeclaration": params.include_declaration.unwrap_or(true) },
-        }),
-        Navigation::Definition | Navigation::Hover => serde_json::json!({}),
-    };
-    let answers = services
-        .navigation(
-            &workspace,
-            &root,
-            &servers,
-            &environment,
-            &uri,
-            position,
-            which,
-            extra,
-            budget,
-        )
-        .await?;
-    let display = path::display(&path);
-    let mut files = super::position::Files::new();
-    let value = match which {
-        Navigation::Definition | Navigation::References => {
-            let capability = match which {
-                Navigation::Definition => LSP_DEFINITION,
-                _ => LSP_REFERENCES,
-            };
-            let selector = params.selector.as_deref().unwrap_or_default();
-            let servers = answers
-                .iter()
-                .map(|answer| {
-                    let all = answer
-                        .value
-                        .as_ref()
-                        .map(|value| locations(&mut files, value))
-                        .unwrap_or_default();
-                    let page =
-                        select_items(all, selector, capability, capability.default_items as usize)?;
-                    Ok(LspLocationsServer {
-                        server: answer.server.clone(),
-                        locations: page.items,
-                        total: page.total,
-                        truncated: page.truncated,
-                        next_selector: page.next_selector,
-                        error: answer.error.clone(),
-                    })
-                })
-                .collect::<Result<Vec<_>, ProtocolError>>()?;
-            encode_navigation(LspLocationsResult {
-                workspace,
-                path: display,
-                servers,
-            })?
-        }
-        Navigation::Hover => {
-            let all = answers
-                .iter()
-                .map(|answer| match (&answer.value, &answer.error) {
-                    (Some(value), _) => {
-                        let (contents, range) = hovered(&mut files, &path, value);
-                        LspHoverServer {
-                            server: answer.server.clone(),
-                            contents,
-                            range,
-                            error: None,
-                        }
-                    }
-                    (None, error) => LspHoverServer {
-                        server: answer.server.clone(),
-                        contents: String::new(),
-                        range: None,
-                        error: error.clone(),
-                    },
-                })
-                .collect();
-            let page = select_items(
-                all,
-                params.selector.as_deref().unwrap_or_default(),
-                LSP_HOVER,
-                LSP_HOVER.default_items as usize,
-            )?;
-            encode_navigation(LspHoverResult {
-                workspace,
-                path: display,
-                servers: page.items,
-                total: page.total,
-                truncated: page.truncated,
-                next_selector: page.next_selector,
-            })?
-        }
-    };
-    Ok(value)
+  let (workspace, path) = target(Some(&params.workspace), &params.path, registry)?;
+  let root = registry.root(&workspace)?;
+  let environment = registry.environment(&workspace)?;
+  // No server configured for the file is the same `lsp_unavailable` a query
+  // answers; servers that are merely not running are a silent empty answer.
+  let servers = configured(registry, &workspace, &path, None)?;
+  let uri = file_uri(&path)?;
+  // The caller counts characters; the server counts UTF-16 code units. The
+  // document is the only thing that knows how the two differ.
+  let position = super::position::to_utf16(&path, params.line, params.column)?;
+  let extra = match which {
+    Navigation::References => serde_json::json!({
+        "context": { "includeDeclaration": params.include_declaration.unwrap_or(true) },
+    }),
+    Navigation::Definition | Navigation::Hover => serde_json::json!({}),
+  };
+  let answers = services
+    .navigation(
+      &workspace,
+      &root,
+      &servers,
+      &environment,
+      &uri,
+      position,
+      which,
+      extra,
+      budget,
+    )
+    .await?;
+  let display = path::display(&path);
+  let mut files = super::position::Files::new();
+  let value = match which {
+    Navigation::Definition | Navigation::References => {
+      let capability = match which {
+        Navigation::Definition => LSP_DEFINITION,
+        _ => LSP_REFERENCES,
+      };
+      let selector = params.selector.as_deref().unwrap_or_default();
+      let servers = answers
+        .iter()
+        .map(|answer| {
+          let all = answer
+            .value
+            .as_ref()
+            .map(|value| locations(&mut files, value))
+            .unwrap_or_default();
+          let page = select_items(all, selector, capability, capability.default_items as usize)?;
+          Ok(LspLocationsServer {
+            server: answer.server.clone(),
+            locations: page.items,
+            total: page.total,
+            truncated: page.truncated,
+            next_selector: page.next_selector,
+            error: answer.error.clone(),
+          })
+        })
+        .collect::<Result<Vec<_>, ProtocolError>>()?;
+      encode_navigation(LspLocationsResult {
+        workspace,
+        path: display,
+        servers,
+      })?
+    }
+    Navigation::Hover => {
+      let all = answers
+        .iter()
+        .map(|answer| match (&answer.value, &answer.error) {
+          (Some(value), _) => {
+            let (contents, range) = hovered(&mut files, &path, value);
+            LspHoverServer {
+              server: answer.server.clone(),
+              contents,
+              range,
+              error: None,
+            }
+          }
+          (None, error) => LspHoverServer {
+            server: answer.server.clone(),
+            contents: String::new(),
+            range: None,
+            error: error.clone(),
+          },
+        })
+        .collect();
+      let page = select_items(
+        all,
+        params.selector.as_deref().unwrap_or_default(),
+        LSP_HOVER,
+        LSP_HOVER.default_items as usize,
+      )?;
+      encode_navigation(LspHoverResult {
+        workspace,
+        path: display,
+        servers: page.items,
+        total: page.total,
+        truncated: page.truncated,
+        next_selector: page.next_selector,
+      })?
+    }
+  };
+  Ok(value)
 }
 
 /// One server's definition or references answer, projected into field triples.
@@ -1110,48 +1114,48 @@ async fn asked(
 /// either. A location that is not a `file:` URI has no path to report and is
 /// dropped: this protocol reports files, not opaque addresses.
 fn locations(files: &mut super::position::Files, value: &Value) -> Vec<LspLocation> {
-    let entries: Vec<&Value> = match value {
-        Value::Null => Vec::new(),
-        Value::Array(items) => items.iter().collect(),
-        other => vec![other],
+  let entries: Vec<&Value> = match value {
+    Value::Null => Vec::new(),
+    Value::Array(items) => items.iter().collect(),
+    other => vec![other],
+  };
+  let mut out = Vec::with_capacity(entries.len());
+  for entry in entries {
+    // `Location` names `uri`; `LocationLink` names `targetUri` and gives the
+    // selection inside the target, which is the position a caller jumps to.
+    let (uri, range) = if let Some(uri) = entry.get("uri") {
+      (uri, entry.get("range"))
+    } else if let Some(uri) = entry.get("targetUri") {
+      (
+        uri,
+        entry
+          .get("targetSelectionRange")
+          .or_else(|| entry.get("targetRange")),
+      )
+    } else {
+      continue;
     };
-    let mut out = Vec::with_capacity(entries.len());
-    for entry in entries {
-        // `Location` names `uri`; `LocationLink` names `targetUri` and gives the
-        // selection inside the target, which is the position a caller jumps to.
-        let (uri, range) = if let Some(uri) = entry.get("uri") {
-            (uri, entry.get("range"))
-        } else if let Some(uri) = entry.get("targetUri") {
-            (
-                uri,
-                entry
-                    .get("targetSelectionRange")
-                    .or_else(|| entry.get("targetRange")),
-            )
-        } else {
-            continue;
-        };
-        let Some(uri) = uri.as_str() else { continue };
-        let Some(target) = file_path(uri) else {
-            continue;
-        };
-        let Some(start) = range.and_then(|range| range.get("start")) else {
-            continue;
-        };
-        let (Some(line), Some(character)) = (
-            start.get("line").and_then(Value::as_u64),
-            start.get("character").and_then(Value::as_u64),
-        ) else {
-            continue;
-        };
-        let point = files.point(&target, line as u32 + 1, character as u32);
-        out.push(LspLocation {
-            path: path::display(&target),
-            line: point.line,
-            column: point.column,
-        });
-    }
-    out
+    let Some(uri) = uri.as_str() else { continue };
+    let Some(target) = file_path(uri) else {
+      continue;
+    };
+    let Some(start) = range.and_then(|range| range.get("start")) else {
+      continue;
+    };
+    let (Some(line), Some(character)) = (
+      start.get("line").and_then(Value::as_u64),
+      start.get("character").and_then(Value::as_u64),
+    ) else {
+      continue;
+    };
+    let point = files.point(&target, line as u32 + 1, character as u32);
+    out.push(LspLocation {
+      path: path::display(&target),
+      line: point.line,
+      column: point.column,
+    });
+  }
+  out
 }
 
 /// One server's hover answer: its text, flattened, and the range it names.
@@ -1160,57 +1164,57 @@ fn locations(files: &mut super::position::Files, value: &Value) -> Vec<LspLocati
 /// `value`), or an array of those; the parts are joined with a blank line. An empty
 /// result means the server found nothing at the position.
 fn hovered(
-    files: &mut super::position::Files,
-    path: &Path,
-    value: &Value,
+  files: &mut super::position::Files,
+  path: &Path,
+  value: &Value,
 ) -> (String, Option<LspRange>) {
-    let contents = value.get("contents").and_then(text_of).unwrap_or_default();
-    let range = value.get("range").and_then(|range| {
-        let start = range.get("start")?;
-        let end = range.get("end")?;
-        Some(LspRange {
-            start: files.point(
-                path,
-                start.get("line")?.as_u64()? as u32 + 1,
-                start.get("character")?.as_u64()? as u32,
-            ),
-            end: files.point(
-                path,
-                end.get("line")?.as_u64()? as u32 + 1,
-                end.get("character")?.as_u64()? as u32,
-            ),
-        })
-    });
-    (contents, range)
+  let contents = value.get("contents").and_then(text_of).unwrap_or_default();
+  let range = value.get("range").and_then(|range| {
+    let start = range.get("start")?;
+    let end = range.get("end")?;
+    Some(LspRange {
+      start: files.point(
+        path,
+        start.get("line")?.as_u64()? as u32 + 1,
+        start.get("character")?.as_u64()? as u32,
+      ),
+      end: files.point(
+        path,
+        end.get("line")?.as_u64()? as u32 + 1,
+        end.get("character")?.as_u64()? as u32,
+      ),
+    })
+  });
+  (contents, range)
 }
 
 /// The plain text of one `MarkedString`/`MarkupContent`/string hover part.
 fn text_of(value: &Value) -> Option<String> {
-    match value {
-        Value::String(text) => Some(text.clone()),
-        Value::Array(items) => {
-            let parts: Vec<String> = items.iter().filter_map(text_of).collect();
-            (!parts.is_empty()).then(|| parts.join("\n\n"))
-        }
-        Value::Object(map) => map.get("value")?.as_str().map(str::to_string),
-        _ => None,
+  match value {
+    Value::String(text) => Some(text.clone()),
+    Value::Array(items) => {
+      let parts: Vec<String> = items.iter().filter_map(text_of).collect();
+      (!parts.is_empty()).then(|| parts.join("\n\n"))
     }
+    Value::Object(map) => map.get("value")?.as_str().map(str::to_string),
+    _ => None,
+  }
 }
 
 /// The target-native path a `file:` URI names, or `None` for any other scheme.
 fn file_path(uri: &str) -> Option<PathBuf> {
-    url::Url::parse(uri).ok()?.to_file_path().ok()
+  url::Url::parse(uri).ok()?.to_file_path().ok()
 }
 
 /// Encode one of this module's own answers.
 fn encode_navigation<T: serde::Serialize>(value: T) -> Result<serde_json::Value, ProtocolError> {
-    serde_json::to_value(value).map_err(|error| {
-        ProtocolError::new(
-            ErrorCode::UpstreamError,
-            format!("cannot encode the navigation answer: {error}"),
-        )
-        .with_data(serde_json::json!({ "reason": REASON_ENCODE_FAILED }))
-    })
+  serde_json::to_value(value).map_err(|error| {
+    ProtocolError::new(
+      ErrorCode::UpstreamError,
+      format!("cannot encode the navigation answer: {error}"),
+    )
+    .with_data(serde_json::json!({ "reason": REASON_ENCODE_FAILED }))
+  })
 }
 
 /// The workspace and the canonical file a query names.
@@ -1219,26 +1223,26 @@ fn encode_navigation<T: serde::Serialize>(value: T) -> Result<serde_json::Value,
 /// and is associated with the deepest open root that contains it. Either way the file
 /// must exist.
 fn target(
-    workspace: Option<&str>,
-    raw: &str,
-    registry: &Registry,
+  workspace: Option<&str>,
+  raw: &str,
+  registry: &Registry,
 ) -> Result<(String, PathBuf), ProtocolError> {
-    let joined = match workspace {
-        Some(name) => registry.resolve(name, raw)?,
-        None => {
-            path::validate(raw)?;
-            PathBuf::from(raw)
-        }
-    };
-    let canonical =
-        std::fs::canonicalize(&joined).map_err(|error| path::from_io(raw, "resolve", &error))?;
-    let workspace = match workspace {
-        Some(name) => name.to_string(),
-        None => registry
-            .attribute(&path::display(&canonical))
-            .ok_or_else(|| unassociated(raw, registry))?,
-    };
-    Ok((workspace, canonical))
+  let joined = match workspace {
+    Some(name) => registry.resolve(name, raw)?,
+    None => {
+      path::validate(raw)?;
+      PathBuf::from(raw)
+    }
+  };
+  let canonical =
+    std::fs::canonicalize(&joined).map_err(|error| path::from_io(raw, "resolve", &error))?;
+  let workspace = match workspace {
+    Some(name) => name.to_string(),
+    None => registry
+      .attribute(&path::display(&canonical))
+      .ok_or_else(|| unassociated(raw, registry))?,
+  };
+  Ok((workspace, canonical))
 }
 
 /// The servers that may answer for `path` in `workspace`, in declared order.
@@ -1249,112 +1253,114 @@ fn target(
 /// drops an entry: an entry that may not run is reported by
 /// [`LspRuntime::diagnostics`].
 fn configured(
-    registry: &Registry,
-    workspace: &str,
-    path: &Path,
-    requested: Option<&str>,
+  registry: &Registry,
+  workspace: &str,
+  path: &Path,
+  requested: Option<&str>,
 ) -> Result<Vec<LspServer>, ProtocolError> {
-    let servers = registry.lsp_servers(workspace)?;
-    if servers.is_empty() {
+  let servers = registry.lsp_servers(workspace)?;
+  if servers.is_empty() {
+    return Err(unavailable_for(workspace, &servers, path, requested));
+  }
+  match requested {
+    Some(name) => {
+      if !servers.iter().any(|server| server.name == name) {
         return Err(unavailable_for(workspace, &servers, path, requested));
+      }
+      Ok(
+        servers
+          .into_iter()
+          .filter(|server| server.name == name)
+          .collect(),
+      )
     }
-    match requested {
-        Some(name) => {
-            if !servers.iter().any(|server| server.name == name) {
-                return Err(unavailable_for(workspace, &servers, path, requested));
-            }
-            Ok(servers
-                .into_iter()
-                .filter(|server| server.name == name)
-                .collect())
-        }
-        None => Ok(servers),
-    }
+    None => Ok(servers),
+  }
 }
 
 /// `lsp_unavailable` for a workspace that configures nothing this node can ask.
 fn unavailable_for(
-    workspace: &str,
-    servers: &[LspServer],
-    path: &Path,
-    requested: Option<&str>,
+  workspace: &str,
+  servers: &[LspServer],
+  path: &Path,
+  requested: Option<&str>,
 ) -> ProtocolError {
-    // A workspace that declares a server this node runs, but for other file types,
-    // is a file-type answer; one that declares none is a configuration answer.
-    let reason = if servers.iter().any(LspServer::is_startable) {
-        REASON_LSP_FILE_TYPE
-    } else {
-        REASON_LSP_UNCONFIGURED
-    };
-    ProtocolError::new(
-        ErrorCode::LspUnavailable,
-        format!(
-            "workspace {workspace:?} configures no language server this node can ask about {}",
-            path::display(path)
-        ),
-    )
-    .with_data(serde_json::json!({
-        "reason": reason,
-        "workspace": workspace,
-        "path": path::display(path),
-        "server": requested,
-        "configured": servers
-            .iter()
-            .map(|server| server.name.as_str())
-            .collect::<Vec<_>>(),
-    }))
+  // A workspace that declares a server this node runs, but for other file types,
+  // is a file-type answer; one that declares none is a configuration answer.
+  let reason = if servers.iter().any(LspServer::is_startable) {
+    REASON_LSP_FILE_TYPE
+  } else {
+    REASON_LSP_UNCONFIGURED
+  };
+  ProtocolError::new(
+    ErrorCode::LspUnavailable,
+    format!(
+      "workspace {workspace:?} configures no language server this node can ask about {}",
+      path::display(path)
+    ),
+  )
+  .with_data(serde_json::json!({
+      "reason": reason,
+      "workspace": workspace,
+      "path": path::display(path),
+      "server": requested,
+      "configured": servers
+          .iter()
+          .map(|server| server.name.as_str())
+          .collect::<Vec<_>>(),
+  }))
 }
 
 /// `ws_unknown` for an absolute path no open workspace contains.
 fn unassociated(raw: &str, registry: &Registry) -> ProtocolError {
-    let known: Vec<String> = registry
-        .list()
-        .workspaces
-        .into_iter()
-        .map(|workspace| workspace.name)
-        .collect();
-    ProtocolError::new(
-        ErrorCode::WsUnknown,
-        format!("no open workspace on this node contains {raw}"),
-    )
-    .with_data(serde_json::json!({
-        "reason": REASON_UNKNOWN_WORKSPACE,
-        "path": raw,
-        "known": known,
-    }))
+  let known: Vec<String> = registry
+    .list()
+    .workspaces
+    .into_iter()
+    .map(|workspace| workspace.name)
+    .collect();
+  ProtocolError::new(
+    ErrorCode::WsUnknown,
+    format!("no open workspace on this node contains {raw}"),
+  )
+  .with_data(serde_json::json!({
+      "reason": REASON_UNKNOWN_WORKSPACE,
+      "path": raw,
+      "known": known,
+  }))
 }
 
 /// The whole file a version is built from, or why it cannot be one.
 fn read_text(path: &Path, display: &str) -> Result<String, ProtocolError> {
-    let bytes = std::fs::read(path).map_err(|error| path::from_io(display, "read", &error))?;
-    String::from_utf8(bytes).map_err(|error| {
-        path::invalid(
-            format!("{display} is not UTF-8 text"),
-            serde_json::json!({
-                "reason": path::REASON_ILLEGAL_ON_TARGET,
-                "detail": DETAIL_NOT_UTF8,
-                "path": display,
-                "byte_offset": error.utf8_error().valid_up_to(),
-            }),
-        )
-    })
+  let bytes = std::fs::read(path).map_err(|error| path::from_io(display, "read", &error))?;
+  String::from_utf8(bytes).map_err(|error| {
+    path::invalid(
+      format!("{display} is not UTF-8 text"),
+      serde_json::json!({
+          "reason": path::REASON_ILLEGAL_ON_TARGET,
+          "detail": DETAIL_NOT_UTF8,
+          "path": display,
+          "byte_offset": error.utf8_error().valid_up_to(),
+      }),
+    )
+  })
 }
 
 /// `gone`/`stale_lsp_version` for a version this node never queued.
 pub(crate) fn unknown_version(server: Option<&str>, display: &str, version: u64) -> ProtocolError {
-    let mut data = serde_json::json!({
-        "reason": super::REASON_STALE_LSP_VERSION,
-        "path": display,
-        "version": version,
-    });
-    if let Some(server) = server {
-        data["server"] = serde_json::Value::from(server);
-    }
-    ProtocolError::new(
-        ErrorCode::Gone,
-        format!("version {version} of {display} was never queued on this node"),
-    )
-    .with_data(data)
+  let mut data = serde_json::json!({
+      "reason": super::REASON_STALE_LSP_VERSION,
+      "path": display,
+      "version": version,
+  });
+  if let Some(server) = server {
+    data["server"] = serde_json::Value::from(server);
+  }
+  ProtocolError::new(
+    ErrorCode::Gone,
+    format!("version {version} of {display} was never queued on this node"),
+  )
+  .with_data(data)
 }
 
 #[cfg(test)]

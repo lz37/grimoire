@@ -1,4 +1,6 @@
-import { resolveScope, type Scope } from '#arcanist/domain/scope'
+import { resolveScope } from '#arcanist/domain/scope'
+
+import type { Scope } from '#arcanist/domain/scope'
 import type { ToolContext } from '#arcanist/tools/spec'
 
 interface ScopeFields {

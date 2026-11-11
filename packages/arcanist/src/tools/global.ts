@@ -5,6 +5,7 @@ import {
   assertSelector,
   selectorPropertyForActions,
 } from '#arcanist/selection/schema'
+
 import type { ToolSpec } from '#arcanist/tools/spec'
 
 type GlobalAction = 'list' | 'read' | 'write' | 'edit' | 'delete'

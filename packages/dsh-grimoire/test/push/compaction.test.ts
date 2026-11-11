@@ -1,20 +1,13 @@
-/**
- * The push's wiring in the plugin: compaction re-enables it.
- *
- * The delivery class is tested on its own; this test exists for the seam the
- * class cannot see — `session/event` `compaction/end` reaching the push state
- * through the plugin's Agent subscriptions. A state that survives compaction is
- * not a duplicate bug, it is a permanent-silence bug: the model would never be
- * told the rules again because something claimed it already had been.
- *
- * The node is the harness's real protocol peer, so the push is exercised over the
- * same frames production uses.
- */
+import { connectFakeNode, keypair } from 'sigil/testing'
 import { afterEach, describe, expect, it } from 'vitest'
+
+import { startPlugin } from '../support/plugin.js'
+
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
-import { connectFakeNode, keypair, type FakeNode } from 'sigil/testing'
 import type { Request, WeavedToSigil } from 'sigil'
-import { startPlugin, type PluginHost } from '../support/plugin.js'
+import type { FakeNode } from 'sigil/testing'
+
+import type { PluginHost } from '../support/plugin.js'
 
 const keys = keypair()
 const hosts: PluginHost[] = []
@@ -125,6 +118,18 @@ async function open(tool: ToolDefinition): Promise<string> {
     .join('\n')
 }
 
+/**
+ * The push's wiring in the plugin: compaction re-enables it.
+ *
+ * The delivery class is tested on its own; this test exists for the seam the
+ * class cannot see — `session/event` `compaction/end` reaching the push state
+ * through the plugin's Agent subscriptions. A state that survives compaction is
+ * not a duplicate bug, it is a permanent-silence bug: the model would never be
+ * told the rules again because something claimed it already had been.
+ *
+ * The node is the harness's real protocol peer, so the push is exercised over the
+ * same frames production uses.
+ */
 describe('context push and compaction', () => {
   it('pushes once, stays quiet, and pushes again after compaction ends', async () => {
     const { agent, tool } = await serve()

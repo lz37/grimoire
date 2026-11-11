@@ -1,6 +1,5 @@
-// `node src/bin/full.ts` — needs LITELLM_BASE_URL and LITELLM_API_KEY.
-import { killAll } from '../harness/process.ts'
 import { run } from '../full/runner.ts'
+import { killAll } from '../harness/process.ts'
 
 run().then(
   (code) => {

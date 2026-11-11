@@ -1,36 +1,28 @@
-/**
- * Test harness around the real transport, shipped as the `sigil/testing` entry.
- *
- * Nothing here mocks the protocol: `connectFakeNode` is a real `ws` client that
- * performs the real handshake with a real Ed25519 signature, and
- * `startSigil` serves real `SigilLink` instances over a real socket. That is
- * deliberate — takeover, the heartbeat watchdog, and the pending-request
- * failures are all decided by event ordering, so a fake socket would test the
- * mock instead of the code.
- *
- * It lives in the package rather than in this repository's test tree because a
- * consumer of the link — the dsh plugin, for one — has to drive the same real
- * transport, and a second hand-written client would be a second interpretation
- * of the protocol. The `./testing` export keeps that helper out of the
- * production entry point.
- */
-import { generateKeyPairSync, sign, type KeyObject } from 'node:crypto'
+import { generateKeyPairSync, sign } from 'node:crypto'
 import { createServer } from 'node:http'
-import type { AddressInfo } from 'node:net'
-import type { SigilLogger } from '#sigil/logger'
-import { WebSocket, WebSocketServer, type RawData } from 'ws'
+
+import { WebSocket, WebSocketServer } from 'ws'
+
+import { PROTOCOL_VERSION } from '#sigil/protocol.gen'
 import { encodeBase64, formatPublicKey } from '#sigil/sigil/auth'
-import { SigilLink, type HeartbeatBudget, type SigilLinkOptions } from '#sigil/sigil/link'
-import {
-  PROTOCOL_VERSION,
-  type Cancel,
-  type Hello,
-  type Request,
-  type SigilToWeaved,
-  type WeavedToSigil,
-  type Welcome,
-} from '#sigil/protocol.gen'
+import { SigilLink } from '#sigil/sigil/link'
 import { NodeRegistry } from '#sigil/sigil/registry'
+
+import type { KeyObject } from 'node:crypto'
+import type { AddressInfo } from 'node:net'
+
+import type { RawData } from 'ws'
+
+import type { SigilLogger } from '#sigil/logger'
+import type {
+  Cancel,
+  Hello,
+  Request,
+  SigilToWeaved,
+  WeavedToSigil,
+  Welcome,
+} from '#sigil/protocol.gen'
+import type { HeartbeatBudget, SigilLinkOptions } from '#sigil/sigil/link'
 
 /** One Ed25519 identity in both wire forms. */
 export interface KeyMaterial {

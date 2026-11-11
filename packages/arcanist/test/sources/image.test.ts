@@ -1,19 +1,13 @@
-/**
- * The image branch of `read`, as this deployment completes it.
- *
- * Two properties matter and neither is visible from the core's own tests: the
- * wire stream is validated rather than trusted, and the bytes reach the
- * deployment's attachment store exactly once, in order, before any reference is
- * handed back. The fake link below speaks the real frame contract — ordered
- * base64 `event` frames followed by one metadata response — and the fake store
- * records what it was asked to save, so a reassembly bug shows up as the wrong
- * bytes rather than as a plausible reference.
- */
+import { IMAGE_CHUNK_BYTES } from 'sigil'
 import { describe, expect, it } from 'vitest'
-import { IMAGE_CHUNK_BYTES, type ImageMediaType, type RequestEvent } from 'sigil'
+
+import { imagePort } from '#arcanist/sources/image'
+
+import type { ImageMediaType, RequestEvent } from 'sigil'
+
 import type { Scope } from '#arcanist/domain/scope'
 import type { ImagePort, RpcPort } from '#arcanist/ports/types'
-import { imagePort, type ImageAttachmentStore } from '#arcanist/sources/image'
+import type { ImageAttachmentStore } from '#arcanist/sources/image'
 
 /** One 2x2 PNG; its bytes are irrelevant to the port, which never decodes them. */
 const PNG = Buffer.from(
@@ -115,6 +109,17 @@ function build(options: { rpc?: RpcPort; store?: ImageAttachmentStore | undefine
   })
 }
 
+/**
+ * The image branch of `read`, as this deployment completes it.
+ *
+ * Two properties matter and neither is visible from the core's own tests: the
+ * wire stream is validated rather than trusted, and the bytes reach the
+ * deployment's attachment store exactly once, in order, before any reference is
+ * handed back. The fake link below speaks the real frame contract — ordered
+ * base64 `event` frames followed by one metadata response — and the fake store
+ * records what it was asked to save, so a reassembly bug shows up as the wrong
+ * bytes rather than as a plausible reference.
+ */
 describe('image port', () => {
   it('streams one image, saves its bytes once, and returns the store reference', async () => {
     const { rpc, calls } = scriptedRpc(

@@ -4,7 +4,9 @@
 //! method missing from this table cannot be constructed, and a new protocol
 //! variant without a class row fails the exhaustive `Class::of` match.
 
-use sigil_protocol::{Method, ProtocolError, REASON_METHOD_UNKNOWN};
+use sigil_protocol::error::ProtocolError;
+use sigil_protocol::frame::REASON_METHOD_UNKNOWN;
+use sigil_protocol::rpc::methods::Method;
 
 macro_rules! classes {
     (
@@ -62,5 +64,5 @@ classes! {
 
 /// `method_unknown` for a name outside the protocol registry.
 pub(crate) fn unknown(method: &str) -> ProtocolError {
-    ProtocolError::upstream(REASON_METHOD_UNKNOWN, format!("unknown method: {method}"))
+  ProtocolError::upstream(REASON_METHOD_UNKNOWN, format!("unknown method: {method}"))
 }

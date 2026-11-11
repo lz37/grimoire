@@ -1,30 +1,22 @@
-/**
- * Advice rides the result the tool returns, and never changes it.
- *
- * The adapter is where a call's recorded facts meet the canonical outcome, so
- * this is the only place that can show three properties at once: the value and
- * content are exactly what the tool produced, the advisory is attached to the
- * same result, and a provider that fails or overruns its budget is invisible to
- * the tool. The tool used here is the real `write`, so the path a model calls is
- * the path these assertions cover.
- */
-import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
-import {
-  ADVICE_DEADLINE_MS,
-  LspConfig,
-  createTools,
-  type AdviceInput,
-  type AdviceProvider,
-  type AdviceSeam,
-  type Advisory,
-  type Json,
-  type LspConfigData,
-  type Produced,
-  type ToolContext,
-  type ToolSpec,
-} from 'arcanist'
+import { ADVICE_DEADLINE_MS, LspConfig, createTools } from 'arcanist'
 import { describe, expect, it, vi } from 'vitest'
-import { toDshTool, type ContextFor } from '#dsh-grimoire/adapter/tool'
+
+import { toDshTool } from '#dsh-grimoire/adapter/tool'
+
+import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
+import type {
+  AdviceInput,
+  AdviceProvider,
+  AdviceSeam,
+  Advisory,
+  Json,
+  LspConfigData,
+  Produced,
+  ToolContext,
+  ToolSpec,
+} from 'arcanist'
+
+import type { ContextFor } from '#dsh-grimoire/adapter/tool'
 
 const ROOT = '/home/zero/proj'
 const RESULT_PATH = `${ROOT}/main.rs`
@@ -116,6 +108,16 @@ function mutationOffer(): AdviceSeam['offers'][number] {
 
 const writeArgs = { path: 'main.rs', content: 'fn main() {}\n' }
 
+/**
+ * Advice rides the result the tool returns, and never changes it.
+ *
+ * The adapter is where a call's recorded facts meet the canonical outcome, so
+ * this is the only place that can show three properties at once: the value and
+ * content are exactly what the tool produced, the advisory is attached to the
+ * same result, and a provider that fails or overruns its budget is invisible to
+ * the tool. The tool used here is the real `write`, so the path a model calls is
+ * the path these assertions cover.
+ */
 describe('advice at the result exit', () => {
   it('attaches the advisory beside an unchanged value', async () => {
     const value = { path: RESULT_PATH, operation: 'created', version: 'v1', workspace: 'proj' }

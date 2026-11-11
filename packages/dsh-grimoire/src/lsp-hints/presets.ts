@@ -1,12 +1,9 @@
+import { LSP_DEFAULTS } from '#dsh-grimoire/lsp-hints/defaults-content'
+
 /**
- * The bundled LSP preset table as example knowledge, and the pure rules that turn
- * it into a suggestion for one workspace.
+ * One bundled entry, as `defaults.json` spells it.
  *
- * OMP's `packages/coding-agent/src/lsp/defaults.json` is copied into
- * `./defaults.json` and inlined at build time. It is *only* a knowledge base for
- * the sentences Arcanist appends to a conversation: weaved never reads it, no
- * workspace configuration is merged with it, and nothing in this module starts a
- * server or writes a file. The table carries three kinds of metadata:
+ * The table carries three kinds of metadata:
  *
  * * `alternativeGroup` — entries that are alternatives for one language. An Agent
  *   has to pick one, so they are shown with an explicit `OR` rather than as a
@@ -17,9 +14,6 @@
  *   kept in the data, never emitted in an example: weaved negotiates nothing on a
  *   server's behalf, so an example must not claim a capability.
  */
-import { LSP_DEFAULTS } from '#dsh-grimoire/lsp-hints/defaults-content'
-
-/** One bundled entry, as `defaults.json` spells it. */
 export interface LspPreset {
   readonly command: string
   readonly args?: readonly string[]

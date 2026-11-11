@@ -1,10 +1,11 @@
-// Port probing. Both suites use fixed loopback ports, so an occupied port is a
-// refusal to start rather than a retry.
 import net from 'node:net'
 
 import { sleep } from './wait.ts'
 
-/** Whether anything already listens on `port`. */
+/**
+ * Whether anything already listens on `port`. Both suites use fixed loopback
+ * ports, so an occupied port is a refusal to start rather than a retry.
+ */
 export function isListening(port: number): Promise<boolean> {
   const { promise, resolve } = Promise.withResolvers<boolean>()
   const socket = net.connect({ port, host: '127.0.0.1' })

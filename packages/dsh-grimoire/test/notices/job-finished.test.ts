@@ -1,25 +1,23 @@
-/**
- * `job_finished` notices: the one frame a node sends when one background job's
- * result is closed.
- *
- * The unit cases pin the halves separately — reading the payload, and choosing the
- * single Agent it is addressed to — so a malformed payload never becomes a
- * sentence and a missing address never becomes a broadcast. The live-link cases
- * run the real `apply` over a real socket: a fake node finishes two jobs for two
- * Agents, and the assertions are what each Agent actually received.
- */
-import type { UserMessage } from '@deepseek-ai/dsh-llm'
-import { NOTIFY_JOB_FINISHED, type NodeNotice } from 'sigil'
-import { connectFakeNode, keypair, type FakeNode, waitFor } from 'sigil/testing'
+import { NOTIFY_JOB_FINISHED } from 'sigil'
+import { connectFakeNode, keypair, waitFor } from 'sigil/testing'
 import { afterEach, describe, expect, it } from 'vitest'
+
 import {
   JOB_FINISHED_LABEL,
-  type JobFinished,
   asJobFinished,
   deliverJobFinished,
   jobFinishedText,
 } from '#dsh-grimoire/notices/job-finished'
-import { startPlugin, type PluginHost } from '../support/plugin.js'
+
+import { startPlugin } from '../support/plugin.js'
+
+import type { UserMessage } from '@deepseek-ai/dsh-llm'
+import type { NodeNotice } from 'sigil'
+import type { FakeNode } from 'sigil/testing'
+
+import type { JobFinished } from '#dsh-grimoire/notices/job-finished'
+
+import type { PluginHost } from '../support/plugin.js'
 
 const hosts: PluginHost[] = []
 const nodes: FakeNode[] = []
@@ -58,6 +56,16 @@ function textOf(message: UserMessage | undefined): string {
   return content.map((part) => (part.type === 'text' ? part.text : '')).join('\n')
 }
 
+/**
+ * `job_finished` notices: the one frame a node sends when one background job's
+ * result is closed.
+ *
+ * The unit cases pin the halves separately — reading the payload, and choosing the
+ * single Agent it is addressed to — so a malformed payload never becomes a
+ * sentence and a missing address never becomes a broadcast. The live-link cases
+ * run the real `apply` over a real socket: a fake node finishes two jobs for two
+ * Agents, and the assertions are what each Agent actually received.
+ */
 describe('reading a finished-job payload', () => {
   it('accepts the payload the node writes', () => {
     expect(asJobFinished(notice(NOTIFY_JOB_FINISHED, finished('agent-1', '3-1k')))).toEqual({

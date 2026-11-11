@@ -7,12 +7,12 @@
 /// One RPC method row.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MethodSpec {
-    /// Rust constant name, without `METHOD_`.
-    pub constant: &'static str,
-    /// Wire spelling.
-    pub wire: &'static str,
-    /// Human documentation carried by the constant.
-    pub documentation: &'static str,
+  /// Rust constant name, without `METHOD_`.
+  pub constant: &'static str,
+  /// Wire spelling.
+  pub wire: &'static str,
+  /// Human documentation carried by the constant.
+  pub documentation: &'static str,
 }
 
 macro_rules! methods {

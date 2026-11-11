@@ -1,3 +1,6 @@
+import { imageProduced, project, textProduced } from 'arcanist'
+import { describe, expect, it } from 'vitest'
+
 /**
  * `project` is the one place a `Produced` becomes a `ToolOutcome`, so the
  * properties worth pinning are the ones a caller could notice if it were not:
@@ -5,9 +8,6 @@
  * is the same part, and the suggestion list starts empty rather than inventing
  * an entry.
  */
-import { imageProduced, project, textProduced } from 'arcanist'
-import { describe, expect, it } from 'vitest'
-
 describe('project', () => {
   it('keeps the value reference and the body bytes', () => {
     const value = { path: 'src/a.ts', version: 'v1' }

@@ -2,268 +2,268 @@ use super::*;
 
 #[test]
 fn mcp_selection_distinguishes_every_server_from_none() {
-    assert_eq!(
-        to_json(McpServersParams {
-            workspace: "proj".to_string(),
-            servers: None,
-        }),
-        json!({ "workspace": "proj" })
-    );
-    assert_eq!(
-        to_json(McpServersParams {
-            workspace: "proj".to_string(),
-            servers: Some(Vec::new()),
-        }),
-        json!({ "workspace": "proj", "servers": [] })
-    );
-    assert_eq!(
-        to_json(McpServersParams {
-            workspace: "proj".to_string(),
-            servers: Some(vec!["git".to_string(), "codegraph".to_string()]),
-        }),
-        json!({ "workspace": "proj", "servers": ["git", "codegraph"] })
-    );
-    let absent: McpServersParams =
-        serde_json::from_str(r#"{"workspace":"proj"}"#).expect("servers is optional");
-    assert_eq!(absent.servers, None);
-    let none: McpServersParams = serde_json::from_str(r#"{"workspace":"proj","servers":[]}"#)
-        .expect("an empty selection is a selection");
-    assert_eq!(none.servers, Some(Vec::new()));
+  assert_eq!(
+    to_json(McpServersParams {
+      workspace: "proj".to_string(),
+      servers: None,
+    }),
+    json!({ "workspace": "proj" })
+  );
+  assert_eq!(
+    to_json(McpServersParams {
+      workspace: "proj".to_string(),
+      servers: Some(Vec::new()),
+    }),
+    json!({ "workspace": "proj", "servers": [] })
+  );
+  assert_eq!(
+    to_json(McpServersParams {
+      workspace: "proj".to_string(),
+      servers: Some(vec!["git".to_string(), "codegraph".to_string()]),
+    }),
+    json!({ "workspace": "proj", "servers": ["git", "codegraph"] })
+  );
+  let absent: McpServersParams =
+    serde_json::from_str(r#"{"workspace":"proj"}"#).expect("servers is optional");
+  assert_eq!(absent.servers, None);
+  let none: McpServersParams = serde_json::from_str(r#"{"workspace":"proj","servers":[]}"#)
+    .expect("an empty selection is a selection");
+  assert_eq!(none.servers, Some(Vec::new()));
 }
 
 #[test]
 fn mcp_lifecycle_reports_each_server_state_and_keeps_partial_success() {
-    assert_eq!(
-        to_json(McpLifecycleResult {
-            workspace: "proj".to_string(),
-            servers: vec![
-                McpServerState {
-                    server: "git".to_string(),
-                    status: WorkspaceStatus::Running,
-                    error: None,
-                },
-                McpServerState {
-                    server: "codegraph".to_string(),
-                    status: WorkspaceStatus::Stopped,
-                    error: Some(ProtocolError::new(ErrorCode::UpstreamError, "spawn failed")),
-                },
-            ],
-        }),
-        json!({
-            "workspace": "proj",
-            "servers": [
-                { "server": "git", "status": "running" },
-                {
-                    "server": "codegraph",
-                    "status": "stopped",
-                    "error": { "code": "upstream_error", "message": "spawn failed" },
-                },
-            ],
-        })
-    );
-    // A stop that leaves nothing running is a successful result, not an error.
-    assert_eq!(
-        to_json(McpLifecycleResult {
-            workspace: "proj".to_string(),
-            servers: Vec::new(),
-        }),
-        json!({ "workspace": "proj", "servers": [] })
-    );
+  assert_eq!(
+    to_json(McpLifecycleResult {
+      workspace: "proj".to_string(),
+      servers: vec![
+        McpServerState {
+          server: "git".to_string(),
+          status: WorkspaceStatus::Running,
+          error: None,
+        },
+        McpServerState {
+          server: "codegraph".to_string(),
+          status: WorkspaceStatus::Stopped,
+          error: Some(ProtocolError::new(ErrorCode::UpstreamError, "spawn failed")),
+        },
+      ],
+    }),
+    json!({
+        "workspace": "proj",
+        "servers": [
+            { "server": "git", "status": "running" },
+            {
+                "server": "codegraph",
+                "status": "stopped",
+                "error": { "code": "upstream_error", "message": "spawn failed" },
+            },
+        ],
+    })
+  );
+  // A stop that leaves nothing running is a successful result, not an error.
+  assert_eq!(
+    to_json(McpLifecycleResult {
+      workspace: "proj".to_string(),
+      servers: Vec::new(),
+    }),
+    json!({ "workspace": "proj", "servers": [] })
+  );
 }
 
 #[test]
 fn mcp_list_projects_native_tools_into_discovery_summaries() {
-    assert_eq!(
-        to_json(McpServerTools {
-            server: "git".to_string(),
-            tools: vec![McpToolSummary {
-                name: "status".to_string(),
-                description: Some("Show the working tree status".to_string()),
-            }],
-            total: 1,
-            truncated: false,
-            next_selector: None,
-        }),
-        json!({
+  assert_eq!(
+    to_json(McpServerTools {
+      server: "git".to_string(),
+      tools: vec![McpToolSummary {
+        name: "status".to_string(),
+        description: Some("Show the working tree status".to_string()),
+      }],
+      total: 1,
+      truncated: false,
+      next_selector: None,
+    }),
+    json!({
+        "server": "git",
+        "tools": [{
+            "name": "status",
+            "description": "Show the working tree status",
+        }],
+        "total": 1,
+        "truncated": false,
+    })
+  );
+  // An empty successful enumeration is a valid catalog.
+  assert_eq!(
+    to_json(McpListResult {
+      workspace: "proj".to_string(),
+      servers: vec![McpServerTools {
+        server: "git".to_string(),
+        tools: Vec::new(),
+        total: 0,
+        truncated: false,
+        next_selector: None,
+      }],
+    }),
+    json!({
+        "workspace": "proj",
+        "servers": [{
             "server": "git",
-            "tools": [{
-                "name": "status",
-                "description": "Show the working tree status",
-            }],
-            "total": 1,
+            "tools": [],
+            "total": 0,
             "truncated": false,
-        })
-    );
-    // An empty successful enumeration is a valid catalog.
-    assert_eq!(
-        to_json(McpListResult {
-            workspace: "proj".to_string(),
-            servers: vec![McpServerTools {
-                server: "git".to_string(),
-                tools: Vec::new(),
-                total: 0,
-                truncated: false,
-                next_selector: None,
-            }],
-        }),
-        json!({
-            "workspace": "proj",
-            "servers": [{
-                "server": "git",
-                "tools": [],
-                "total": 0,
-                "truncated": false,
-            }],
-        })
-    );
+        }],
+    })
+  );
 }
 
 #[test]
 fn mcp_describe_and_call_name_one_tool_and_default_to_no_arguments() {
-    assert_eq!(
-        to_json(McpToolParams {
-            workspace: "proj".to_string(),
-            server: "git".to_string(),
-            tool: "status".to_string(),
-        }),
-        json!({ "workspace": "proj", "server": "git", "tool": "status" })
-    );
-    let omitted: McpCallParams =
-        serde_json::from_str(r#"{"workspace":"proj","server":"git","tool":"status"}"#)
-            .expect("arguments defaults to an empty object");
-    assert!(omitted.arguments.is_empty());
-    assert_eq!(
-        to_json(omitted),
-        json!({
-            "workspace": "proj",
-            "server": "git",
-            "tool": "status",
-            "arguments": {},
-        })
-    );
-    let mut arguments = serde_json::Map::new();
-    arguments.insert("path".to_string(), json!("src"));
-    arguments.insert("short".to_string(), json!(true));
-    let supplied = McpCallParams {
-        workspace: "proj".to_string(),
-        server: "git".to_string(),
-        tool: "status".to_string(),
-        arguments,
-        max_bytes: Some(4096),
-    };
-    assert_eq!(
-        to_json(supplied.clone()),
-        json!({
-            "workspace": "proj",
-            "server": "git",
-            "tool": "status",
-            "arguments": { "path": "src", "short": true },
-            "max_bytes": 4096,
-        })
-    );
-    let text = serde_json::to_string(&supplied).expect("serialises");
-    assert_eq!(
-        serde_json::from_str::<McpCallParams>(&text).expect("parses"),
-        supplied
-    );
+  assert_eq!(
+    to_json(McpToolParams {
+      workspace: "proj".to_string(),
+      server: "git".to_string(),
+      tool: "status".to_string(),
+    }),
+    json!({ "workspace": "proj", "server": "git", "tool": "status" })
+  );
+  let omitted: McpCallParams =
+    serde_json::from_str(r#"{"workspace":"proj","server":"git","tool":"status"}"#)
+      .expect("arguments defaults to an empty object");
+  assert!(omitted.arguments.is_empty());
+  assert_eq!(
+    to_json(omitted),
+    json!({
+        "workspace": "proj",
+        "server": "git",
+        "tool": "status",
+        "arguments": {},
+    })
+  );
+  let mut arguments = serde_json::Map::new();
+  arguments.insert("path".to_string(), json!("src"));
+  arguments.insert("short".to_string(), json!(true));
+  let supplied = McpCallParams {
+    workspace: "proj".to_string(),
+    server: "git".to_string(),
+    tool: "status".to_string(),
+    arguments,
+    max_bytes: Some(4096),
+  };
+  assert_eq!(
+    to_json(supplied.clone()),
+    json!({
+        "workspace": "proj",
+        "server": "git",
+        "tool": "status",
+        "arguments": { "path": "src", "short": true },
+        "max_bytes": 4096,
+    })
+  );
+  let text = serde_json::to_string(&supplied).expect("serialises");
+  assert_eq!(
+    serde_json::from_str::<McpCallParams>(&text).expect("parses"),
+    supplied
+  );
 }
 
 #[test]
 fn mcp_answers_keep_the_upstream_value_or_its_summary() {
-    // An answer that fit: the upstream object is the value, unchanged.
-    let fitting = McpResult {
-        value: json!({ "content": [{ "type": "text", "text": "ok" }] }),
-        id: None,
-        facts: Facts::default(),
-    };
-    assert_eq!(
-        to_json(fitting),
-        json!({
-            "value": { "content": [{ "type": "text", "text": "ok" }] },
-            "facts": Facts::default(),
-        })
-    );
+  // An answer that fit: the upstream object is the value, unchanged.
+  let fitting = McpResult {
+    value: json!({ "content": [{ "type": "text", "text": "ok" }] }),
+    id: None,
+    facts: Facts::default(),
+  };
+  assert_eq!(
+    to_json(fitting),
+    json!({
+        "value": { "content": [{ "type": "text", "text": "ok" }] },
+        "facts": Facts::default(),
+    })
+  );
 
-    // A stored answer: the id addresses it, and the value is the summary.
-    let stored = McpResult {
-        value: to_json(McpSummary {
-            result: "ok\n".to_string(),
-            bytes: 2,
-            complete: true,
-            parts: vec![FactPart {
-                index: 0,
-                kind: FactPartKind::Text,
-                mime: None,
-                bytes: 2,
-                stored: true,
-            }],
-        }),
-        id: Some("3-1k".to_string()),
-        facts: Facts {
-            bytes_seen: 3,
-            bytes_kept: 3,
-            total_lines: 1,
-            source_complete: true,
-            ..Facts::default()
-        },
-    };
-    assert_eq!(
-        to_json(stored),
-        json!({
-            "value": {
-                "result": "ok\n",
+  // A stored answer: the id addresses it, and the value is the summary.
+  let stored = McpResult {
+    value: to_json(McpSummary {
+      result: "ok\n".to_string(),
+      bytes: 2,
+      complete: true,
+      parts: vec![FactPart {
+        index: 0,
+        kind: FactPartKind::Text,
+        mime: None,
+        bytes: 2,
+        stored: true,
+      }],
+    }),
+    id: Some("3-1k".to_string()),
+    facts: Facts {
+      bytes_seen: 3,
+      bytes_kept: 3,
+      total_lines: 1,
+      source_complete: true,
+      ..Facts::default()
+    },
+  };
+  assert_eq!(
+    to_json(stored),
+    json!({
+        "value": {
+            "result": "ok\n",
+            "bytes": 2,
+            "complete": true,
+            "parts": [{
+                "index": 0,
+                "kind": "text",
                 "bytes": 2,
-                "complete": true,
-                "parts": [{
-                    "index": 0,
-                    "kind": "text",
-                    "bytes": 2,
-                    "stored": true,
-                }],
-            },
-            "id": "3-1k",
-            "facts": {
-                "bytes_seen": 3,
-                "bytes_kept": 3,
-                "total_lines": 1,
-                "head_dropped": false,
-                "partial_first_line": false,
-                "source_complete": true,
-            },
-        })
-    );
+                "stored": true,
+            }],
+        },
+        "id": "3-1k",
+        "facts": {
+            "bytes_seen": 3,
+            "bytes_kept": 3,
+            "total_lines": 1,
+            "head_dropped": false,
+            "partial_first_line": false,
+            "source_complete": true,
+        },
+    })
+  );
 }
 
 #[test]
 fn mcp_budgets_default_to_absent_and_cross_as_one_number() {
-    let omitted: McpCallParams =
-        serde_json::from_str(r#"{"workspace":"proj","server":"git","tool":"status"}"#)
-            .expect("max_bytes is optional");
-    assert_eq!(omitted.max_bytes, None);
-    assert!(
-        !serde_json::to_string(&omitted)
-            .expect("serialises")
-            .contains("max_bytes")
-    );
+  let omitted: McpCallParams =
+    serde_json::from_str(r#"{"workspace":"proj","server":"git","tool":"status"}"#)
+      .expect("max_bytes is optional");
+  assert_eq!(omitted.max_bytes, None);
+  assert!(
+    !serde_json::to_string(&omitted)
+      .expect("serialises")
+      .contains("max_bytes")
+  );
 
-    assert_eq!(
-        to_json(McpResourceParams {
-            workspace: "proj".to_string(),
-            server: "docs".to_string(),
-            uri: "file:///srv/a.md".to_string(),
-            selector: Some(vec!["2-3".to_string()]),
-            max_bytes: Some(1024),
-        }),
-        json!({
-            "workspace": "proj",
-            "server": "docs",
-            "uri": "file:///srv/a.md",
-            "selector": ["2-3"],
-            "max_bytes": 1024,
-        })
-    );
-    let omitted: McpResourceParams =
-        serde_json::from_str(r#"{"workspace":"proj","server":"docs","uri":"file:///srv/a.md"}"#)
-            .expect("max_bytes is optional");
-    assert_eq!(omitted.max_bytes, None);
+  assert_eq!(
+    to_json(McpResourceParams {
+      workspace: "proj".to_string(),
+      server: "docs".to_string(),
+      uri: "file:///srv/a.md".to_string(),
+      selector: Some(vec!["2-3".to_string()]),
+      max_bytes: Some(1024),
+    }),
+    json!({
+        "workspace": "proj",
+        "server": "docs",
+        "uri": "file:///srv/a.md",
+        "selector": ["2-3"],
+        "max_bytes": 1024,
+    })
+  );
+  let omitted: McpResourceParams =
+    serde_json::from_str(r#"{"workspace":"proj","server":"docs","uri":"file:///srv/a.md"}"#)
+      .expect("max_bytes is optional");
+  assert_eq!(omitted.max_bytes, None);
 }

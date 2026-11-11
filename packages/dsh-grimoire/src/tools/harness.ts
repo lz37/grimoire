@@ -1,27 +1,13 @@
-/**
- * The one place a wire failure becomes a dsh failure.
- *
- * The link SDK is host-neutral: it must run without dsh, so its `SigilError` is
- * an ordinary `Error` carrying the frozen wire code and the node's structured
- * `data` body. dsh, in turn, routes a failed tool call by `HarnessError.code`.
- * This module is that crossing and nothing else: it retags an SDK failure as a
- * `HarnessError` subtype while keeping the message, the wire code, the `data`
- * body, the `name` the SDK gave it, and the SDK error itself as `cause`, and it
- * rethrows every other value untouched — `fail()` already raises a
- * `HarnessError`, and a native `FsError` is one too.
- *
- * Adaptation happens at registration, not inside each tool. A definition made by
- * `create*Tool` therefore keeps throwing the SDK error its unit tests assert on,
- * and each registration path wraps once: the global `res` tool before
- * `ctx.tools.register`, and every Agent definition as the installer takes them.
- */
-import { HarnessError, type ContentBlock } from '@deepseek-ai/dsh-llm'
+import { HarnessError } from '@deepseek-ai/dsh-llm'
+import { isSigilError } from 'sigil'
+
+import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type {
   ToolDefinition,
   ToolExecutionResult,
   ToolExecutionToken,
 } from '@deepseek-ai/dsh-tools'
-import { isSigilError, type SigilError } from 'sigil'
+import type { SigilError } from 'sigil'
 
 /**
  * A node-reported failure as dsh sees it.
@@ -76,6 +62,22 @@ export const encodeSigilFailureContent: SigilFailureContentEncoder = (details) =
 
 /**
  * Adapt SDK failures and project their structured details into dsh tool content.
+ *
+ * The one place a wire failure becomes a dsh failure.
+ *
+ * The link SDK is host-neutral: it must run without dsh, so its `SigilError` is
+ * an ordinary `Error` carrying the frozen wire code and the node's structured
+ * `data` body. dsh, in turn, routes a failed tool call by `HarnessError.code`.
+ * This class is that crossing: it retags an SDK failure as a `HarnessError`
+ * subtype while keeping the message, the wire code, the `data` body, the `name`
+ * the SDK gave it, and the SDK error itself as `cause`, and it rethrows every
+ * other value untouched — `fail()` already raises a `HarnessError`, and a native
+ * `FsError` is one too.
+ *
+ * Adaptation happens at registration, not inside each tool. A definition made by
+ * `create*Tool` therefore keeps throwing the SDK error its unit tests assert on,
+ * and each registration path wraps once: the global `res` tool before
+ * `ctx.tools.register`, and every Agent definition as the installer takes them.
  *
  * One boundary is shared by every registration in a plugin instance. Captures are
  * keyed by dsh's per-call token, consumed once by `finalizeContent`, and can also

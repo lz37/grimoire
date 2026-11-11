@@ -1,11 +1,12 @@
 import { CoreError } from '#arcanist/domain/errors'
-import type { NodeRegistryPort } from '#arcanist/ports/types'
-import type { NodeInfo } from '#arcanist/ports/types'
 import { textProduced } from '#arcanist/render/text'
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
 import { readItems } from '#arcanist/selection/items'
-import type { NodeSource } from '#arcanist/sources/types'
+
 import type { Json } from '#arcanist/domain/errors'
+import type { NodeRegistryPort } from '#arcanist/ports/types'
+import type { NodeInfo } from '#arcanist/ports/types'
+import type { NodeSource } from '#arcanist/sources/types'
 
 function nodeValue(info: NodeInfo): Json {
   return {

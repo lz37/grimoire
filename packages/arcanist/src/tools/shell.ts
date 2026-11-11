@@ -1,5 +1,6 @@
 import { assertPathShape } from '#arcanist/domain/path'
 import { requiredScope } from '#arcanist/tools/scope'
+
 import type { ToolSpec } from '#arcanist/tools/spec'
 
 interface ShellArgs {

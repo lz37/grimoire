@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
+
 import { MemoryAnchorStore } from '#arcanist/domain/anchor'
 import { anchorTool } from '#arcanist/tools/anchor'
+
 import { makeContext } from '../support/context.js'
 
 describe('anchor tool', () => {

@@ -1,16 +1,5 @@
-/**
- * The ports and public shape of the arcanist runtime composition.
- *
- * Everything here is independent of dsh: an RPC transport, a registry
- * projection, the global layer, result snapshots, images, a clock, metrics, and
- * two optional seams the host may implement — advice for what a successful call
- * did, and the context one workspace open pushes. The composition turns one call
- * into a complete `ToolContext`.
- */
 import type { AnchorStore } from '#arcanist/domain/anchor'
 import type { ObservationStore } from '#arcanist/ports/types'
-import type { AdviceProvider } from '#arcanist/runtime/advice'
-import type { CallContext, ToolContext } from '#arcanist/tools/spec'
 import type {
   Clock,
   GlobalStorePort,
@@ -19,7 +8,9 @@ import type {
   NodeRegistryPort,
   RpcPort,
 } from '#arcanist/ports/types'
+import type { AdviceProvider } from '#arcanist/runtime/advice'
 import type { FanoutOptions } from '#arcanist/runtime/fanout'
+import type { CallContext, ToolContext } from '#arcanist/tools/spec'
 
 /** Optional context push applied to one successful workspace open. */
 export interface PushPort {

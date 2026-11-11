@@ -1,6 +1,7 @@
 import { CoreError } from '#arcanist/domain/errors'
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
 import { assertNoSelector, assertSelector, selectorProperty } from '#arcanist/selection/schema'
+
 import type { ToolSpec } from '#arcanist/tools/spec'
 
 interface WorkspaceArgs {

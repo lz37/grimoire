@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
+
 import { mcpTool } from '#arcanist/tools/mcp'
+
 import { makeContext } from '../support/context.js'
 
 describe('mcp tool', () => {

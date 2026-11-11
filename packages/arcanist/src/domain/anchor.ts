@@ -1,4 +1,8 @@
+import type { Anchor } from '#arcanist/domain/scope'
+
 /**
+ * Read and replace one agent's anchor.
+ *
  * The per-agent anchor: the default node/workspace.
  *
  * `replace` is a whole-set replacement, not a merge. Passing only `node` clears
@@ -6,9 +10,6 @@
  * the anchor predictable; a merge would let a stale workspace survive a node
  * change.
  */
-import type { Anchor } from '#arcanist/domain/scope'
-
-/** Read and replace one agent's anchor. */
 export interface AnchorStore {
   get(agentId: string): Anchor
   replace(agentId: string, anchor: Anchor): Anchor

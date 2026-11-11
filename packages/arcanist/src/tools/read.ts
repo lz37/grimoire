@@ -2,6 +2,7 @@ import { assertPathShape } from '#arcanist/domain/path'
 import { resolveScope } from '#arcanist/domain/scope'
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
 import { assertNoSelector, selectorPropertyForActions } from '#arcanist/selection/schema'
+
 import type { ToolSpec } from '#arcanist/tools/spec'
 
 interface ReadArgs {

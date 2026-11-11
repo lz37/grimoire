@@ -1,9 +1,3 @@
-import { CoreError, type Json } from '#arcanist/domain/errors'
-import type { Scope } from '#arcanist/domain/scope'
-import type { RpcPort } from '#arcanist/ports/types'
-import { textProduced } from '#arcanist/render/text'
-import type { McpSource } from '#arcanist/sources/types'
-import type { Produced } from '#arcanist/tools/produced'
 import {
   DEFAULT_RESULT_BYTES,
   METHOD_MCP_CALL,
@@ -15,7 +9,17 @@ import {
   METHOD_MCP_START,
   METHOD_MCP_STOP,
 } from 'sigil'
+
+import { CoreError } from '#arcanist/domain/errors'
+import { textProduced } from '#arcanist/render/text'
+
 import type { Facts, McpListResult, McpResourcesResult, McpResult, McpSummary } from 'sigil'
+
+import type { Json } from '#arcanist/domain/errors'
+import type { Scope } from '#arcanist/domain/scope'
+import type { RpcPort } from '#arcanist/ports/types'
+import type { McpSource } from '#arcanist/sources/types'
+import type { Produced } from '#arcanist/tools/produced'
 
 function recordOf(value: unknown): Record<string, unknown> | undefined {
   return typeof value === 'object' && value !== null && !Array.isArray(value)

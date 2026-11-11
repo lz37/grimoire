@@ -1,8 +1,11 @@
-import type { RpcPort } from '#arcanist/ports/types'
-import { textProduced } from '#arcanist/render/text'
-import type { JobSource } from '#arcanist/sources/types'
 import { METHOD_JOB_KILL, METHOD_JOB_LIST } from 'sigil'
+
+import { textProduced } from '#arcanist/render/text'
+
 import type { JobInfo, JobKillResult, JobListResult } from 'sigil'
+
+import type { RpcPort } from '#arcanist/ports/types'
+import type { JobSource } from '#arcanist/sources/types'
 
 /** One job as one line: the id first, because that is what gets copied. */
 function renderJob(job: JobInfo): string {

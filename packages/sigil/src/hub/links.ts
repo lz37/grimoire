@@ -1,4 +1,8 @@
+import type { SigilLink } from '#sigil/sigil/link'
+
 /**
+ * Live links by admitted node identity.
+ *
  * The `node_id -> link` index owned by one hub.
  *
  * The replacement decision is intentionally a map write: whoever attaches last
@@ -6,9 +10,6 @@
  * it why it lost. A stale close can only remove its own entry, never a newer
  * link that reused the same `node_id`.
  */
-import type { SigilLink } from '#sigil/sigil/link'
-
-/** Live links by admitted node identity. */
 export class LinkDirectory {
   readonly #links = new Map<string, SigilLink>()
 

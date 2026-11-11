@@ -1,12 +1,13 @@
 import { CoreError } from '#arcanist/domain/errors'
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
-import type { ReadCapability } from '#arcanist/selection/capabilities'
 import {
   assertNoSelector,
   assertSelector,
   selectorPropertyForActions,
 } from '#arcanist/selection/schema'
 import { optionalScope, requiredScope } from '#arcanist/tools/scope'
+
+import type { ReadCapability } from '#arcanist/selection/capabilities'
 import type { Produced } from '#arcanist/tools/produced'
 import type { ToolContext, ToolSpec } from '#arcanist/tools/spec'
 

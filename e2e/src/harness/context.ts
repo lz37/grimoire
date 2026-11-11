@@ -1,12 +1,12 @@
-// The one place that computes a path for the harness.
-//
-// `PACKAGE_ROOT` is this `e2e` package and `REPO_ROOT` its parent, so a module
-// that moves one directory deeper never silently reinterprets a fixture or the
-// plugin link. Everything else derives from these two.
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
+/**
+ * This `e2e` package; `REPO_ROOT` is its parent, so a module that moves one
+ * directory deeper never silently reinterprets a fixture or the plugin link.
+ * Everything else derives from these two.
+ */
 export const PACKAGE_ROOT = path.resolve(import.meta.dirname, '..', '..')
 export const REPO_ROOT = path.resolve(PACKAGE_ROOT, '..')
 

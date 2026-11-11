@@ -40,18 +40,18 @@ mod test_server;
 use std::path::Path;
 
 use serde_json::json;
-use sigil_protocol::{DETAIL_NOT_ABSOLUTE, ErrorCode, ProtocolError};
-
-use crate::fs::path;
+use sigil_protocol::error::{ErrorCode, ProtocolError};
+use sigil_protocol::rpc::shared::DETAIL_NOT_ABSOLUTE;
 
 pub use self::config::LspServer;
 pub(crate) use self::config::discover;
 pub use self::manager::{
-    FormatSource, LspRuntime, REASON_LSP_EXITED, REASON_LSP_NAVIGATION_FAILED,
-    REASON_LSP_NAVIGATION_TIMEOUT, REASON_LSP_NOT_TRACKING, REASON_LSP_SESSION_EXITED,
-    REASON_LSP_SESSION_FAILED, REASON_LSP_SESSION_STOPPED, definition, diagnostics, hover,
-    references,
+  FormatSource, LspRuntime, REASON_LSP_EXITED, REASON_LSP_NAVIGATION_FAILED,
+  REASON_LSP_NAVIGATION_TIMEOUT, REASON_LSP_NOT_TRACKING, REASON_LSP_SESSION_EXITED,
+  REASON_LSP_SESSION_FAILED, REASON_LSP_SESSION_STOPPED, definition, diagnostics, hover,
+  references,
 };
+use crate::fs::path;
 
 /// `data.reason` for a version that was superseded before its publish arrived.
 ///
@@ -64,48 +64,48 @@ pub const REASON_STALE_LSP_VERSION: &str = "stale_lsp_version";
 /// hand: a path with a space, a `#`, or a non-ASCII character must round-trip
 /// through `to_file_path` on the server's side unchanged.
 pub(crate) fn file_uri(path: &Path) -> Result<String, ProtocolError> {
-    url::Url::from_file_path(path)
-        .map(|url| url.to_string())
-        .map_err(|()| {
-            let display = path::display(path);
-            ProtocolError::new(
-                ErrorCode::PathInvalid,
-                format!("{display} cannot be addressed as a file URI"),
-            )
-            .with_data(json!({
-                "reason": path::REASON_ILLEGAL_ON_TARGET,
-                "detail": DETAIL_NOT_ABSOLUTE,
-                "path": display,
-            }))
-        })
+  url::Url::from_file_path(path)
+    .map(|url| url.to_string())
+    .map_err(|()| {
+      let display = path::display(path);
+      ProtocolError::new(
+        ErrorCode::PathInvalid,
+        format!("{display} cannot be addressed as a file URI"),
+      )
+      .with_data(json!({
+          "reason": path::REASON_ILLEGAL_ON_TARGET,
+          "detail": DETAIL_NOT_ABSOLUTE,
+          "path": display,
+      }))
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+  use std::path::PathBuf;
 
-    use std::path::PathBuf;
+  use super::*;
 
-    #[test]
-    fn a_file_uri_round_trips_every_awkward_name() {
-        for raw in [
-            "/work/proj/src/main.rs",
-            "/work/my project/src/a b.rs",
-            "/work/proj/src/日本語.rs",
-            "/work/odd#name/x.rs",
-        ] {
-            let path = PathBuf::from(raw);
-            let uri = file_uri(&path).expect("a file uri");
-            assert!(uri.starts_with("file://"), "{uri}");
-            let parsed = url::Url::parse(&uri).expect("valid url");
-            let back = parsed.to_file_path().expect("a file path");
-            assert_eq!(back, path, "{uri}");
-        }
+  #[test]
+  fn a_file_uri_round_trips_every_awkward_name() {
+    for raw in [
+      "/work/proj/src/main.rs",
+      "/work/my project/src/a b.rs",
+      "/work/proj/src/日本語.rs",
+      "/work/odd#name/x.rs",
+    ] {
+      let path = PathBuf::from(raw);
+      let uri = file_uri(&path).expect("a file uri");
+      assert!(uri.starts_with("file://"), "{uri}");
+      let parsed = url::Url::parse(&uri).expect("valid url");
+      let back = parsed.to_file_path().expect("a file path");
+      assert_eq!(back, path, "{uri}");
     }
+  }
 
-    #[test]
-    fn a_relative_path_has_no_file_uri() {
-        let error = file_uri(Path::new("src/main.rs")).expect_err("relative");
-        assert_eq!(error.code, ErrorCode::PathInvalid);
-    }
+  #[test]
+  fn a_relative_path_has_no_file_uri() {
+    let error = file_uri(Path::new("src/main.rs")).expect_err("relative");
+    assert_eq!(error.code, ErrorCode::PathInvalid);
+  }
 }

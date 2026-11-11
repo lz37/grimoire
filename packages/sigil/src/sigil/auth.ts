@@ -1,19 +1,9 @@
-/**
- * Ed25519 handshake authentication in Node's own crypto.
- *
- * The wire rules are fixed by the protocol contract: keys are `ed25519:` plus 64
- * lowercase hex characters, the nonce is 32 raw random bytes and the signature
- * 64 raw Ed25519 bytes, both standard padded base64, and the signed payload is
- * `raw_nonce || utf8(node_id) || utf8(protocol_version)` with no separators.
- *
- * Verification happens against a KeyObject rebuilt from the raw 32-byte public
- * key, so a key that is not a valid curve point fails verification instead of
- * being trusted because it was configured. Nothing here logs or stores key
- * material: the caller decides what a rejection says.
- */
-import { createPublicKey, randomBytes, timingSafeEqual, verify, type KeyObject } from 'node:crypto'
-import { ED25519_PREFIX } from '#sigil/protocol.gen'
+import { createPublicKey, randomBytes, timingSafeEqual, verify } from 'node:crypto'
+
 import { isNodeName } from '#sigil/names'
+import { ED25519_PREFIX } from '#sigil/protocol.gen'
+
+import type { KeyObject } from 'node:crypto'
 
 /** Raw Ed25519 public key length in bytes. */
 const KEY_BYTES = 32
@@ -179,6 +169,10 @@ export function authPayload(nonce: Buffer, nodeId: string, protocolVersion: stri
 
 /**
  * Verify one handshake signature.
+ *
+ * Verification happens against a KeyObject rebuilt from the raw 32-byte public
+ * key, so a key that is not a valid curve point fails verification instead of
+ * being trusted because it was configured.
  * @param publicKey - raw 32-byte public key.
  * @param payload - bytes the node was asked to sign.
  * @param signature - decoded 64-byte signature.

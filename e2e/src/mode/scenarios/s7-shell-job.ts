@@ -1,4 +1,5 @@
 import { NODES, ROOT_A } from '../config.ts'
+
 import type { Check, Scenario } from '../scenario.ts'
 
 export const s7ShellJob: Scenario = {

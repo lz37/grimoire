@@ -1,28 +1,20 @@
-/**
- * The one endpoint that serves every node connection in a process.
- *
- * `SigilHub` is the transport owner: it accepts upgrades, runs the handshake
- * through `SigilLink`, keeps the `node_id -> link` index, and routes a request
- * by registry name. It deliberately knows nothing about dsh, tools, prompts, or
- * Agent scopes; the host adapts those concerns around this class.
- *
- * The hub's callbacks are the seam a host uses to react to facts it owns:
- * `onIdentityReplaced` when an offline name is reused by a new node,
- * `onNotify` for unsolicited node messages, and `onClosed` when any accepted
- * socket is gone. None of those callbacks are required to exist.
- */
-import type { IncomingMessage } from 'node:http'
-import type { Duplex } from 'node:stream'
-import type { WebSocket } from 'ws'
 import { describeError, SigilError } from '#sigil/errors'
-import type { SigilLogger } from '#sigil/logger'
-import { MAX_FRAME_BYTES } from '#sigil/protocol.gen'
-import type { TrustedKey } from '#sigil/sigil/auth'
-import type { NodeNotice } from '#sigil/sigil/frame'
-import { SigilLink, type HeartbeatBudget, type LinkRequestOptions } from '#sigil/sigil/link'
-import { NodeRegistry, type NodeReplacement } from '#sigil/sigil/registry'
 import { LinkDirectory } from '#sigil/hub/links'
 import { SigilServer } from '#sigil/hub/server'
+import { MAX_FRAME_BYTES } from '#sigil/protocol.gen'
+import { SigilLink } from '#sigil/sigil/link'
+import { NodeRegistry } from '#sigil/sigil/registry'
+
+import type { IncomingMessage } from 'node:http'
+import type { Duplex } from 'node:stream'
+
+import type { WebSocket } from 'ws'
+
+import type { SigilLogger } from '#sigil/logger'
+import type { TrustedKey } from '#sigil/sigil/auth'
+import type { NodeNotice } from '#sigil/sigil/frame'
+import type { HeartbeatBudget, LinkRequestOptions } from '#sigil/sigil/link'
+import type { NodeReplacement } from '#sigil/sigil/registry'
 
 /** Default request budget for a caller that does not have a method policy. */
 const DEFAULT_DEADLINE_MS = 10_000
@@ -62,7 +54,21 @@ export type NoticeListener = (link: SigilLink, notice: NodeNotice) => void
 /** A listener the hub calls when any accepted socket is gone. */
 export type LinkClosedListener = (link: SigilLink) => void
 
-/** One owned WebSocket endpoint and its admitted links. */
+/**
+ * One owned WebSocket endpoint and its admitted links.
+ *
+ * The one endpoint that serves every node connection in a process.
+ *
+ * `SigilHub` is the transport owner: it accepts upgrades, runs the handshake
+ * through `SigilLink`, keeps the `node_id -> link` index, and routes a request
+ * by registry name. It deliberately knows nothing about dsh, tools, prompts, or
+ * Agent scopes; the host adapts those concerns around this class.
+ *
+ * The hub's callbacks are the seam a host uses to react to facts it owns:
+ * `onIdentityReplaced` when an offline name is reused by a new node,
+ * `onNotify` for unsolicited node messages, and `onClosed` when any accepted
+ * socket is gone. None of those callbacks are required to exist.
+ */
 export class SigilHub {
   /** Registry of every node this hub has admitted, by id and by name. */
   readonly registry = new NodeRegistry()

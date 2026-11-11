@@ -1,9 +1,10 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
-import type { ProviderEntry } from '../../harness/events.ts'
 import { readNdjson } from '../../harness/events.ts'
 import { STANDARD_ROOT } from '../config.ts'
+
+import type { ProviderEntry } from '../../harness/events.ts'
 import type { Check, Scenario } from '../scenario.ts'
 
 /** The tool names a request body declares, tolerating either wire shape. */

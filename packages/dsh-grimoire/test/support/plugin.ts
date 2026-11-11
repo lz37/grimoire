@@ -1,25 +1,20 @@
-/**
- * A plugin host whose cordis side models the parts sigil actually uses: the
- * global tool layer, one layer per agent scope, per-agent restrictions, the
- * agent lifecycle events, and the `/sigil` upgrade route.
- *
- * The registry stand-in follows dsh's resolution rules that matter here: a
- * scope's own registrations shadow inherited ones, a restriction masks only
- * INHERITED names for that scope, and registration inside one layer refuses a
- * duplicate name. That is enough to observe where the remote `read` lands and
- * what an agent can resolve, without standing up a whole dsh process.
- */
 import { createServer } from 'node:http'
-import type { AddressInfo } from 'node:net'
+
 import { Context } from '@deepseek-ai/cordis'
+import { SIGIL_WS_PATH } from 'sigil'
+import { recordingLogger } from 'sigil/testing'
+
+import { Config, apply } from '#dsh-grimoire/index'
+import { apply as applyMode } from '#dsh-grimoire/mode'
+
+import type { AddressInfo } from 'node:net'
+
 import type { WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
-import { Config, apply } from '#dsh-grimoire/index'
-import { apply as applyMode } from '#dsh-grimoire/mode'
+import type { LogLine } from 'sigil/testing'
+
 import type { AgentToolScope } from '#dsh-grimoire/tools/install'
-import { SIGIL_WS_PATH } from 'sigil'
-import { recordingLogger, type LogLine } from 'sigil/testing'
 
 /** What one agent scope may mask and register. */
 interface Layer {
@@ -69,7 +64,15 @@ export interface FakeAgent {
   disposeEvents(): void
 }
 
-/** The tool registry stand-in: global layer, per-agent layers, restrictions. */
+/**
+ * The tool registry stand-in: global layer, per-agent layers, restrictions.
+ *
+ * It follows dsh's resolution rules that matter here: a scope's own
+ * registrations shadow inherited ones, a restriction masks only INHERITED names
+ * for that scope, and registration inside one layer refuses a duplicate name.
+ * That is enough to observe where the remote `read` lands and what an agent can
+ * resolve, without standing up a whole dsh process.
+ */
 export class FakeToolRegistry {
   readonly global = new Map<string, ToolDefinition>()
   readonly layers = new Map<string, Layer>()
@@ -170,7 +173,13 @@ export class FakeToolRegistry {
   }
 }
 
-/** One running plugin, its socket endpoint, and the fake agent plane. */
+/**
+ * One running plugin, its socket endpoint, and the fake agent plane.
+ *
+ * A plugin host whose cordis side models the parts sigil actually uses: the
+ * global tool layer, one layer per agent scope, per-agent restrictions, the
+ * agent lifecycle events, and the `/sigil` upgrade route.
+ */
 export interface PluginHost {
   readonly registry: FakeToolRegistry
   readonly url: string

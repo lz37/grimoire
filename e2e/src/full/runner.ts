@@ -1,22 +1,17 @@
-// Full E2E: real dsh, real weaved, and the real model behind LiteLLM.
-//
-// The static suite scripts the model so a turn is exact. This run does the
-// opposite on purpose: the model is a gateway model, the prompt is a checklist,
-// and the assertions are about which tools the model actually reached and what
-// came back. Nothing here reads a secret: the gateway URL and key come from the
-// environment, exactly as the deployment profile declares them.
 import fs from 'node:fs'
 import path from 'node:path'
 
-import type { DshEvent } from '../harness/events.ts'
 import { readNdjson } from '../harness/events.ts'
 import { isListening, waitPort } from '../harness/ports.ts'
 import { start } from '../harness/process.ts'
-import type { Node } from '../harness/profile.ts'
 import { ensureIdentity, sigilUrl, writeNodeConfig, writeProfile } from '../harness/profile.ts'
 import { sleep, waitLog } from '../harness/wait.ts'
+
 import { fullChecks, toolNames } from './checks.ts'
 import { API_KEY, BASE_URL, CONTEXT, MODEL, PORT } from './config.ts'
+
+import type { DshEvent } from '../harness/events.ts'
+import type { Node } from '../harness/profile.ts'
 
 const GENERATOR = 'e2e/src/full/runner.ts'
 const NODE: Node = { alias: 'full-node', dir: path.join(CONTEXT.runRoot, 'node') }
@@ -104,7 +99,16 @@ function setupProfile(key: string): void {
   fs.writeFileSync(OVERLAY, overlay(key))
 }
 
-/** Run the real-model turn and print the checklist result. */
+/**
+ * Run the real-model turn and print the checklist result.
+ *
+ * Full E2E: real dsh, real weaved, and the real model behind LiteLLM. The static
+ * suite scripts the model so a turn is exact; this run does the opposite on
+ * purpose: the model is a gateway model, the prompt is a checklist, and the
+ * assertions are about which tools the model actually reached and what came
+ * back. Nothing here reads a secret: the gateway URL and key come from the
+ * environment, exactly as the deployment profile declares them.
+ */
 export async function run(): Promise<number> {
   fs.mkdirSync(CONTEXT.logRoot, { recursive: true })
   fs.mkdirSync(ROOT, { recursive: true })
@@ -117,7 +121,7 @@ export async function run(): Promise<number> {
       mcpServers: {
         full: {
           command: process.execPath,
-          args: [new URL('./mcp-server.mjs', import.meta.url).pathname],
+          args: [new URL('./mcp-server.ts', import.meta.url).pathname],
         },
       },
     }),

@@ -1,30 +1,6 @@
-/**
- * One node link: the handshake state machine, the request/response correlation,
- * the heartbeat watchdog, and the online/offline transitions of one accepted
- * `/sigil` socket.
- *
- * The link owns exactly what a socket owns — its challenge nonce, its pending
- * requests, the generation of its registry record, and its own timers — and
- * nothing global. The plugin keeps the `node_id -> link` index, so a socket that
- * dies can only retract its own node: every registry mutation presents the
- * generation its admission returned, and a link that was already replaced can
- * no longer mark its successor offline or rewrite its `last_seen`.
- *
- * Liveness is proven, not assumed. A registry entry outlives its socket, and a
- * socket outlives a wedged peer, so the link pings on a timer and drops itself
- * once a ping has gone unanswered for the whole pong budget. The peer learns
- * both budgets in `welcome`, so the values are a negotiation, not a constant.
- *
- * Failure vocabulary is the close codes from the protocol contract: 4001 for a
- * rejected key or signature, 4002 for an incompatible version, 4003 for a
- * connection replaced by a newer one for the same `node_id`, 4006 for bytes that
- * are not a legal frame in this phase, 4007 for a name another online node
- * holds. A close reason is short and machine-irrelevant; the diagnostic detail
- * (which includes the full public key on a rejected handshake) goes to the log.
- */
-import { WebSocket, type RawData } from 'ws'
-import type { SigilLogger } from '#sigil/logger'
-import type { SigilToWeaved } from '#sigil/protocol.gen'
+import { WebSocket } from 'ws'
+
+import { SigilError, describeError } from '#sigil/errors'
 import {
   CLOSE_BAD_FRAME,
   CLOSE_NAME_CONFLICT,
@@ -42,19 +18,20 @@ import {
   encodeBase64,
   formatPublicKey,
   verifyAuth,
-  type TrustedKey,
 } from '#sigil/sigil/auth'
-import { SigilError, describeError } from '#sigil/errors'
-import {
-  decodeNodeMessage,
-  type NodeFrame,
-  type NodeNotice,
-  type RequestEvent,
-} from '#sigil/sigil/frame'
+import { decodeNodeMessage } from '#sigil/sigil/frame'
 import { evaluateHello } from '#sigil/sigil/handshake'
-import { PendingRequests, type CancelReason } from '#sigil/sigil/pending'
-import type { NodeIdentity, NodeRegistry, NodeReplacement } from '#sigil/sigil/registry'
+import { PendingRequests } from '#sigil/sigil/pending'
 import { createUlid } from '#sigil/sigil/ulid'
+
+import type { RawData } from 'ws'
+
+import type { SigilLogger } from '#sigil/logger'
+import type { SigilToWeaved } from '#sigil/protocol.gen'
+import type { TrustedKey } from '#sigil/sigil/auth'
+import type { NodeFrame, NodeNotice, RequestEvent } from '#sigil/sigil/frame'
+import type { CancelReason } from '#sigil/sigil/pending'
+import type { NodeIdentity, NodeRegistry, NodeReplacement } from '#sigil/sigil/registry'
 
 /** Handshake phases this link can be in. */
 type Phase = 'hello' | 'auth' | 'ready' | 'closed'
@@ -146,7 +123,32 @@ function toText(data: RawData): string {
   return data.toString('utf8')
 }
 
-/** The plugin's side of one node connection. */
+/**
+ * The plugin's side of one node connection.
+ *
+ * One node link: the handshake state machine, the request/response correlation,
+ * the heartbeat watchdog, and the online/offline transitions of one accepted
+ * `/sigil` socket.
+ *
+ * The link owns exactly what a socket owns — its challenge nonce, its pending
+ * requests, the generation of its registry record, and its own timers — and
+ * nothing global. The plugin keeps the `node_id -> link` index, so a socket that
+ * dies can only retract its own node: every registry mutation presents the
+ * generation its admission returned, and a link that was already replaced can
+ * no longer mark its successor offline or rewrite its `last_seen`.
+ *
+ * Liveness is proven, not assumed. A registry entry outlives its socket, and a
+ * socket outlives a wedged peer, so the link pings on a timer and drops itself
+ * once a ping has gone unanswered for the whole pong budget. The peer learns
+ * both budgets in `welcome`, so the values are a negotiation, not a constant.
+ *
+ * Failure vocabulary is the close codes from the protocol contract: 4001 for a
+ * rejected key or signature, 4002 for an incompatible version, 4003 for a
+ * connection replaced by a newer one for the same `node_id`, 4006 for bytes that
+ * are not a legal frame in this phase, 4007 for a name another online node
+ * holds. A close reason is short and machine-irrelevant; the diagnostic detail
+ * (which includes the full public key on a rejected handshake) goes to the log.
+ */
 export class SigilLink {
   readonly #options: SigilLinkOptions
   readonly #pending = new PendingRequests()

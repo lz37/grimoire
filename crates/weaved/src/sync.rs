@@ -8,7 +8,7 @@ use std::sync::{Mutex, MutexGuard};
 /// a job record, a stream's inner state — so recovering the guard is better than
 /// failing a request or dropping a result over somebody else's panic.
 pub(crate) fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
-    value
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+  value
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner())
 }

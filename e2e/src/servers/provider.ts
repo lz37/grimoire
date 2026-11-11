@@ -1,20 +1,3 @@
-// Deterministic OpenAI-completions stub for the field-tool E2E harness.
-//
-// Usage: node ../src/servers/provider.ts <scenario.json> <log-dir> <run-id> <port>
-//
-// Each non-title chat request consumes one step:
-//   { "tool": "<tool name>", "args": { ... } }  -> one streamed tool call
-//   { "text": "..." }                            -> one streamed text answer
-//   { "delay_ms": 0 }                            -> optional pause before answering
-//
-// `$JOB_ID` in any argument string is replaced with the job id the harness
-// scenario last saw, which is read back out of the conversation: the model has
-// no memory between steps here, so this is the only way a scripted turn can
-// continue a background job it just started.
-//
-// Before the first non-title request it waits for the gate file (`E2E_GATE`),
-// which the harness creates once every node reports `authenticated`; that is
-// what makes the first tool call land on a live link instead of a sleep.
 import fs from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
@@ -56,6 +39,11 @@ const sleep = (ms: number): Promise<void> => {
   return promise
 }
 
+/**
+ * Wait for the gate file (`E2E_GATE`), which the harness creates once every node
+ * reports `authenticated`; that is what makes the first tool call land on a live
+ * link instead of a sleep.
+ */
 async function waitForGate(): Promise<void> {
   if (gate === undefined) return
   for (let at = 0; at < 600; at += 1) {
@@ -136,6 +124,12 @@ function lastJobId(serialized: string): string | undefined {
   return matches.length === 0 ? undefined : matches[matches.length - 1][1]
 }
 
+/**
+ * `$JOB_ID` in any argument string is replaced with the job id the harness
+ * scenario last saw, read back out of the conversation: the model has no memory
+ * between steps here, so this is the only way a scripted turn can continue a
+ * background job it just started.
+ */
 function substitute(value: unknown, jobId: string | undefined): unknown {
   if (typeof value === 'string') {
     return jobId === undefined ? value : value.replaceAll('$JOB_ID', jobId)
@@ -151,6 +145,11 @@ function substitute(value: unknown, jobId: string | undefined): unknown {
 
 let received = 0
 
+/**
+ * The deterministic OpenAI-completions stub. Each non-title chat request
+ * consumes one step: a `tool` step streams one tool call, a `text` step streams
+ * one text answer, and `delay_ms` pauses before answering.
+ */
 const server = http.createServer(async (req, res) => {
   if (req.method === 'GET' && req.url === '/v1/models') {
     res.writeHead(200, { 'content-type': 'application/json' })

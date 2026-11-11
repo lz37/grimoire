@@ -1,9 +1,12 @@
-import type { RpcPort } from '#arcanist/ports/types'
+import { METHOD_RESULT_LIST, METHOD_RESULT_READ } from 'sigil'
+
 import { textProduced } from '#arcanist/render/text'
+
+import type { ResultListResult, ResultReadResult } from 'sigil'
+
+import type { RpcPort } from '#arcanist/ports/types'
 import type { ResultSource } from '#arcanist/sources/types'
 import type { Produced } from '#arcanist/tools/produced'
-import { METHOD_RESULT_LIST, METHOD_RESULT_READ } from 'sigil'
-import type { ResultListResult, ResultReadResult } from 'sigil'
 
 /** One stored result as one line: what it costs to read is the line count. */
 function renderResult(result: ResultListResult['results'][number]): string {

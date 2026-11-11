@@ -1,8 +1,8 @@
 import { createServer } from 'node:http'
-import type { AddressInfo } from 'node:net'
+
 import { describe, expect, it } from 'vitest'
-import { SigilHub, type SigilHubOptions } from '#sigil/hub/hub'
-import { parseTrustedKeys } from '#sigil/sigil/auth'
+
+import { SigilHub } from '#sigil/hub/hub'
 import {
   CLOSE_NAME_CONFLICT,
   CLOSE_REPLACED,
@@ -10,16 +10,14 @@ import {
   METHOD_NODE_PING,
   SIGIL_WS_PATH,
 } from '#sigil/protocol.gen'
+import { parseTrustedKeys } from '#sigil/sigil/auth'
+import { connectFakeNode, keypair, recordingLogger, waitFor } from '#sigil/testing'
+
+import type { AddressInfo } from 'node:net'
+
+import type { SigilHubOptions } from '#sigil/hub/hub'
 import type { NodeReplacement } from '#sigil/sigil/registry'
-import {
-  connectFakeNode,
-  keypair,
-  recordingLogger,
-  waitFor,
-  type FakeNode,
-  type KeyMaterial,
-  type LogLine,
-} from '#sigil/testing'
+import type { FakeNode, KeyMaterial, LogLine } from '#sigil/testing'
 
 interface ServedHub {
   readonly hub: SigilHub

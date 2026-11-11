@@ -1,14 +1,3 @@
-/**
- * The one failure type the node link throws.
- *
- * Its `code` is drawn from the frozen wire error table, so a failure raised
- * while talking to a node reaches the caller with the same identifier weaved
- * would have reported for it — no private vocabulary to translate.
- *
- * It is an ordinary `Error` carrying a `cause`, deliberately: the link must work
- * without the dsh runtime, and the host decides how a coded failure maps onto
- * its own error surface.
- */
 import type { ErrorCode } from '#sigil/protocol.gen'
 
 /**
@@ -22,7 +11,18 @@ import type { ErrorCode } from '#sigil/protocol.gen'
  */
 export type SigilFailureCode = ErrorCode
 
-/** Internal failure carrying a wire-stable code. */
+/**
+ * Internal failure carrying a wire-stable code.
+ *
+ * The one failure type the node link throws. Its `code` is drawn from the frozen
+ * wire error table, so a failure raised while talking to a node reaches the
+ * caller with the same identifier weaved would have reported for it — no private
+ * vocabulary to translate.
+ *
+ * It is an ordinary `Error` carrying a `cause`, deliberately: the link must work
+ * without the dsh runtime, and the host decides how a coded failure maps onto
+ * its own error surface.
+ */
 export class SigilError extends Error {
   readonly code: SigilFailureCode
   /**

@@ -1,4 +1,9 @@
+import { HarnessError } from '@deepseek-ai/dsh-llm'
+import { adviceFor, CoreError } from 'arcanist'
+
 /**
+ * Retag one core failure as the dsh failure the registry routes on.
+ *
  * The failure crossing: what the core throws becomes what dsh routes on.
  *
  * The core runs without dsh, so its failures are ordinary `Error`s carrying a
@@ -14,12 +19,6 @@
  * Every other thrown value passes through untouched: the ports already raise
  * `HarnessError` or `SigilError` for what they decide, and the registration
  * boundary retags the latter.
- */
-import { HarnessError } from '@deepseek-ai/dsh-llm'
-import { adviceFor, CoreError } from 'arcanist'
-
-/**
- * Retag one core failure as the dsh failure the registry routes on.
  * @param error - whatever the call threw.
  * @returns the dsh failure, or the original value when somebody else owns it.
  */

@@ -1,15 +1,12 @@
-/**
- * The WebSocket server owned by a hub.
- *
- * It is deliberately separate from the HTTP server that supplies upgrades:
- * dsh's host mounts `handleUpgrade` on its own route, while the SDK's tests can
- * listen on a loopback port directly. The server never knows about registries,
- * handshakes, or dsh; it hands each upgraded socket to the hub.
- */
+import { WebSocketServer } from 'ws'
+
+import { describeError } from '#sigil/errors'
+
 import type { IncomingMessage } from 'node:http'
 import type { Duplex } from 'node:stream'
-import { WebSocketServer, type WebSocket } from 'ws'
-import { describeError } from '#sigil/errors'
+
+import type { WebSocket } from 'ws'
+
 import type { SigilLogger } from '#sigil/logger'
 
 /** Everything one hub server needs. */
@@ -22,7 +19,16 @@ export interface SigilServerOptions {
   readonly log: SigilLogger
 }
 
-/** One `noServer` WebSocket server with an idempotent close. */
+/**
+ * One `noServer` WebSocket server with an idempotent close.
+ *
+ * The WebSocket server owned by a hub.
+ *
+ * It is deliberately separate from the HTTP server that supplies upgrades:
+ * dsh's host mounts `handleUpgrade` on its own route, while the SDK's tests can
+ * listen on a loopback port directly. The server never knows about registries,
+ * handshakes, or dsh; it hands each upgraded socket to the hub.
+ */
 export class SigilServer {
   readonly #server: WebSocketServer
   readonly #options: SigilServerOptions

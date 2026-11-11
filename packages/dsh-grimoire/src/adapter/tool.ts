@@ -1,20 +1,16 @@
-/** Adapt one core `ToolSpec` into a dsh tool definition. */
-import { defineTool, type ToolDefinition, type ToolRunContext } from '@deepseek-ai/dsh-tools'
-import {
-  ADVICE_DEADLINE_MS,
-  ANONYMOUS_AGENT_ID,
-  project,
-  type AdviceInput,
-  type Advisory,
-  type CallContext,
-  type ToolContext,
-  type ToolSpec,
-} from 'arcanist'
-import type { JsonValue } from '@deepseek-ai/dsh-util-values'
+import { defineTool } from '@deepseek-ai/dsh-tools'
+import { ADVICE_DEADLINE_MS, ANONYMOUS_AGENT_ID, project } from 'arcanist'
 import { describeError } from 'sigil'
+
 import { asHarnessError } from '#dsh-grimoire/adapter/failure'
-import { renderOutcome, toCanonical, type CanonicalOutcome } from '#dsh-grimoire/adapter/result'
+import { renderOutcome, toCanonical } from '#dsh-grimoire/adapter/result'
 import { toDshParameters } from '#dsh-grimoire/adapter/schema'
+
+import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
+import type { JsonValue } from '@deepseek-ai/dsh-util-values'
+import type { AdviceInput, Advisory, CallContext, ToolContext, ToolSpec } from 'arcanist'
+
+import type { CanonicalOutcome } from '#dsh-grimoire/adapter/result'
 
 /** How the adapter builds the per-call context (anchor, bindings, sources). */
 export type ContextFor = (call: CallContext) => ToolContext

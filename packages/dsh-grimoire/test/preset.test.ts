@@ -1,21 +1,17 @@
-/**
- * The preset this plugin declares, and the two facts that make it a declaration
- * rather than a runtime: it exists only where a registry does, and it goes away
- * with that service.
- *
- * What the declaration must never get wrong is the coupling: the mode row's
- * `preset` and the declaration id are written in two places, and a mismatch makes
- * a grimoire session silently keep every local tool. The rest of the rows are
- * asserted where they encode a decision rather than a copy — the cleared host
- * instruction chain, and the absence of the local execution rows.
- */
-import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry'
-import { afterEach, describe, expect, it } from 'vitest'
 import { waitFor } from 'sigil/testing'
-import { DEFAULT_PRESET_CONFIG, grimoirePreset } from '#dsh-grimoire/host/preset'
-import { startPlugin, type PluginHost } from './support/plugin.js'
+import { afterEach, describe, expect, it } from 'vitest'
 
-/** Registry double: records declarations and their retraction. */
+import { DEFAULT_PRESET_CONFIG, grimoirePreset } from '#dsh-grimoire/host/preset'
+
+import { startPlugin } from './support/plugin.js'
+
+import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry'
+
+import type { PluginHost } from './support/plugin.js'
+
+/**
+ * Registry double: records declarations and their retraction.
+ */
 interface RegistryDouble {
   list(): Promise<readonly { readonly id: string }[]>
   register(definition: PresetDefinition): Promise<() => Promise<void>>
@@ -56,6 +52,17 @@ const recording = (): {
   }
 }
 
+/**
+ * The preset this plugin declares, and the two facts that make it a declaration
+ * rather than a runtime: it exists only where a registry does, and it goes away
+ * with that service.
+ *
+ * What the declaration must never get wrong is the coupling: the mode row's
+ * `preset` and the declaration id are written in two places, and a mismatch makes
+ * a grimoire session silently keep every local tool. The rest of the rows are
+ * asserted where they encode a decision rather than a copy — the cleared host
+ * instruction chain, and the absence of the local execution rows.
+ */
 describe('the bundled declaration', () => {
   it('declares the mode row for its own id', () => {
     for (const id of ['grimoire', 'remote-only']) {
