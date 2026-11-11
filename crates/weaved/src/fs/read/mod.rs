@@ -28,9 +28,9 @@ use sigil_protocol::{ErrorCode, ProtocolError, REASON_FILE_CHANGED, REASON_INVAL
 use super::path;
 use super::{not_a_file, not_utf8};
 
+use crate::selection::{FS_READ, Selector, SelectorError, Span};
 use crate::stream::fold::fold_line;
 use crate::stream::read::DEFAULT_PAGE_BYTES;
-use crate::stream::selector::{Selector, SelectorError, Span};
 
 /// Read size. Large enough to amortize syscalls, small enough that neither pass
 /// ever holds a whole file.
@@ -75,7 +75,7 @@ pub fn read_file(
         return Err(not_a_file(&display, "special"));
     }
 
-    let selector = Selector::parse(selector.iter().map(String::as_str))
+    let selector = Selector::parse(selector.iter().map(String::as_str), FS_READ)
         .map_err(|error| invalid_selector(selector, &error))?;
     let total_lines = count_lines(&mut file, &display)?;
     let spans = selector.normalize(total_lines);
@@ -85,11 +85,8 @@ pub fn read_file(
         max_bytes
     };
     let page = render(&mut file, &display, &spans, selector.raw(), budget)?;
-    let next_selector = if page.truncated {
-        selector.next_selector(total_lines, &page.served)
-    } else {
-        None
-    };
+    let next_selector = selector.next_selector(total_lines, 1, &page.served);
+    let truncated = page.truncated || next_selector.is_some();
 
     let after = file
         .metadata()
@@ -109,7 +106,7 @@ pub fn read_file(
         last_line: page.last_line,
         total_lines,
         next_selector,
-        truncated: page.truncated,
+        truncated,
         version,
     })
 }

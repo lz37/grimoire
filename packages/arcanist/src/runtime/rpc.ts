@@ -67,6 +67,7 @@ export class MirroringRpc implements RpcPort {
       readonly deadlineMs?: number
       readonly agent?: string
       readonly onEvent?: (event: unknown) => void
+      readonly mirror?: boolean
     } = {},
   ): Promise<Result> {
     let result: Result
@@ -86,7 +87,7 @@ export class MirroringRpc implements RpcPort {
         data: error.data,
       })
     }
-    this.#mirror(node, method, params, result)
+    if (options.mirror ?? true) this.#mirror(node, method, params, result)
     return result
   }
 

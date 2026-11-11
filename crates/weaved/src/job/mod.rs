@@ -39,9 +39,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 use sigil_protocol::{
-    ErrorCode, Facts, JobInfo, JobKillOutcome, JobKillParams, JobKillResult, JobListResult,
-    JobStatus, MAX_RETAINED_JOBS, ProtocolError, REASON_JOB_CAPACITY, REASON_JOB_UNKNOWN,
-    ShellKind,
+    ErrorCode, Facts, JobInfo, JobKillOutcome, JobKillParams, JobKillResult, JobStatus,
+    MAX_RETAINED_JOBS, ProtocolError, REASON_JOB_CAPACITY, REASON_JOB_UNKNOWN, ShellKind,
 };
 use tokio::sync::watch;
 
@@ -234,16 +233,13 @@ impl JobManager {
     }
 
     /// Every retained job, oldest admission first.
-    pub(crate) fn list(&self) -> JobListResult {
+    pub(crate) fn list(&self) -> Vec<JobInfo> {
         let jobs = lock(&self.inner);
-        JobListResult {
-            jobs: jobs
-                .order
-                .iter()
-                .filter_map(|id| jobs.by_id.get(id))
-                .map(|job| job.snapshot())
-                .collect(),
-        }
+        jobs.order
+            .iter()
+            .filter_map(|id| jobs.by_id.get(id))
+            .map(|job| job.snapshot())
+            .collect()
     }
 
     /// Stop one job's process group.

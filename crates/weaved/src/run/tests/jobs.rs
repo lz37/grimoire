@@ -45,6 +45,24 @@ async fn a_background_job_is_started_listed_read_and_killed() {
         );
         assert_eq!(started.workdir, canonical);
 
+        // A malformed selector is the shared bad_frame, not a page or an io
+        // failure: the caller can tell which field to fix.
+        let refused = call(
+            &mut socket,
+            "rrbad",
+            METHOD_RESULT_READ,
+            serde_json::json!({ "id": started.id, "selector": ["nonsense"] }),
+        )
+        .await;
+        let Response::Err { error, .. } = refused else {
+            panic!("a malformed result selector must fail");
+        };
+        assert_eq!(error.code.as_str(), "bad_frame");
+        assert_eq!(
+            error.data.as_ref().and_then(|data| data["reason"].as_str()),
+            Some("invalid_selector")
+        );
+
         // The job's output is a stored result, so it is readable while the
         // command still runs: both lines arrive without waiting for the job.
         let mut text = String::new();

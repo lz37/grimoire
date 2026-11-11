@@ -1,6 +1,9 @@
 import { CoreError } from '#arcanist/domain/errors'
 import type { GlobalStorePort } from '#arcanist/ports/types'
 import { textProduced } from '#arcanist/render/text'
+import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
+import { readItems } from '#arcanist/selection/items'
+import { readLines } from '#arcanist/selection/lines'
 import type { GlobalSource } from '#arcanist/sources/types'
 
 function occurrences(haystack: string, needle: string): number {
@@ -17,21 +20,47 @@ function occurrences(haystack: string, needle: string): number {
 /** The dsh-side global layer over a key/value store port. */
 export function globalSource(store: GlobalStorePort): GlobalSource {
   return {
-    async list() {
+    async list(selector) {
       const rows = await store.list()
-      const files = rows.map((row) => ({
-        file: row.file,
-        bytes: row.bytes,
-        updatedAt: row.updatedAt,
-      }))
+      const page = readItems(rows, selector, READ_CAPABILITIES['global.list'])
+      const text = page.items.map((row) => `${row.file} (${row.bytes} B)`).join('\n')
+      const notes =
+        page.nextSelector === undefined
+          ? text || '(no global files)'
+          : `${text || '(no global files)'}\nnext: global { action: "list", selector: ${JSON.stringify(page.nextSelector)} }`
       return textProduced(
-        { files },
-        rows.map((row) => `${row.file} (${row.bytes} B)`).join('\n') || '(no global files)',
+        {
+          files: page.items.map((row) => ({
+            file: row.file,
+            bytes: row.bytes,
+            updatedAt: row.updatedAt,
+          })),
+          total: page.total,
+          truncated: page.truncated,
+          ...(page.nextSelector === undefined ? {} : { next_selector: [...page.nextSelector] }),
+        },
+        notes,
       )
     },
-    async read(file) {
+    async read(file, selector) {
       const row = await store.read(file)
-      return textProduced({ file, updatedAt: row.updatedAt }, row.body)
+      const page = readLines(row.body, selector, READ_CAPABILITIES['global.read'])
+      const notes =
+        page.nextSelector === undefined
+          ? page.text
+          : `${page.text}\nnext: global { action: "read", file: ${JSON.stringify(file)}, selector: ${JSON.stringify(page.nextSelector)} }`
+      return textProduced(
+        {
+          file,
+          updatedAt: row.updatedAt,
+          first_line: page.firstLine,
+          last_line: page.lastLine,
+          total_lines: page.totalLines,
+          truncated: page.truncated,
+          ...(page.nextSelector === undefined ? {} : { next_selector: [...page.nextSelector] }),
+        },
+        notes,
+      )
     },
     async write(file, body) {
       const row = await store.write(file, body)

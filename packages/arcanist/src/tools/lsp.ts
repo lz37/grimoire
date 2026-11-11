@@ -1,4 +1,6 @@
 import { CoreError } from '#arcanist/domain/errors'
+import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
+import { assertSelector, selectorPropertyForActions } from '#arcanist/selection/schema'
 import { optionalScope, requiredScope } from '#arcanist/tools/scope'
 import type { ToolSpec } from '#arcanist/tools/spec'
 
@@ -11,6 +13,7 @@ interface LspArgs {
   readonly line?: number
   readonly column?: number
   readonly include_declaration?: boolean
+  readonly selector?: readonly string[]
 }
 
 /** `lsp` lists servers, runs diagnostics, or navigates. */
@@ -32,11 +35,29 @@ export const lspTool: ToolSpec<LspArgs> = {
       line: { type: 'integer', minimum: 1 },
       column: { type: 'integer', minimum: 1 },
       include_declaration: { type: 'boolean' },
+      selector: selectorPropertyForActions([
+        READ_CAPABILITIES['lsp.list'],
+        READ_CAPABILITIES['lsp.diagnostics'],
+        READ_CAPABILITIES['lsp.definition'],
+        READ_CAPABILITIES['lsp.references'],
+        READ_CAPABILITIES['lsp.hover'],
+      ]),
     },
   },
   async execute(args, ctx) {
     const action = args.action ?? 'list'
-    if (action === 'list') return ctx.lsp.list(optionalScope(args, ctx))
+    const capability =
+      action === 'list'
+        ? READ_CAPABILITIES['lsp.list']
+        : action === 'diagnostics'
+          ? READ_CAPABILITIES['lsp.diagnostics']
+          : action === 'definition'
+            ? READ_CAPABILITIES['lsp.definition']
+            : action === 'references'
+              ? READ_CAPABILITIES['lsp.references']
+              : READ_CAPABILITIES['lsp.hover']
+    assertSelector(capability, args.selector)
+    if (action === 'list') return ctx.lsp.list(optionalScope(args, ctx), args.selector)
 
     const scope = requiredScope(args, ctx)
     if (args.path === undefined) {
@@ -52,6 +73,7 @@ export const lspTool: ToolSpec<LspArgs> = {
       line: args.line,
       column: args.column,
       includeDeclaration: args.include_declaration,
+      selector: args.selector,
     })
   },
 }

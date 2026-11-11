@@ -7,6 +7,7 @@ import type {
   WorkspaceSummary,
 } from '#arcanist/ports/types'
 import { globalSource } from '#arcanist/sources/global'
+import { lspSource } from '#arcanist/sources/lsp'
 import { nodeSource } from '#arcanist/sources/node'
 import { resultSource } from '#arcanist/sources/result'
 import { workspaceSource } from '#arcanist/sources/workspace'
@@ -30,6 +31,25 @@ describe('node source', () => {
     })
 
     await expect(source.info('missing')).rejects.toMatchObject({ code: 'node_unknown' })
+  })
+
+  it('continues after the default node window', async () => {
+    const rows = Array.from({ length: 301 }, (_, index) => ({
+      name: `n${String(index + 1).padStart(3, '0')}`,
+      online: true,
+    }))
+    const source = nodeSource({
+      list: async () => rows,
+      info: async () => undefined,
+      nodeId: () => undefined,
+    })
+    const outcome = await source.list()
+    expect(outcome.value).toMatchObject({
+      total: 301,
+      truncated: true,
+      next_selector: ['301-301'],
+    })
+    expect(outcome.text).toContain('next: node { selector: ["301-301"] }')
   })
 })
 
@@ -67,6 +87,20 @@ describe('workspace source', () => {
       value: { status: 'running' },
     })
     await expect(source.status('dev', 'proj')).resolves.toMatchObject({ value: { name: 'proj' } })
+  })
+
+  it('continues after the default workspace window', async () => {
+    const rows = Array.from({ length: 301 }, (_, index) => ({
+      ...summary,
+      name: `w${String(index + 1).padStart(3, '0')}`,
+    }))
+    const source = workspaceSource({ request: vi.fn() }, { ...bindings, list: async () => rows })
+    const outcome = await source.list()
+    expect(outcome.value).toMatchObject({
+      total: 301,
+      truncated: true,
+      next_selector: ['301-301'],
+    })
   })
 })
 
@@ -107,6 +141,101 @@ describe('global source', () => {
     await expect(
       source.edit('AGENTS.md', { oldString: 'x', newString: 'y', replaceAll: false }),
     ).rejects.toMatchObject({ code: 'edit_no_match' })
+  })
+
+  it('continues after the default file window and applies line selectors', async () => {
+    const files = Array.from({ length: 301 }, (_, index) => ({
+      file: `f${String(index + 1).padStart(3, '0')}.md`,
+      bytes: 1,
+      updatedAt: 1,
+    }))
+    const source = globalSource({
+      list: async () => files,
+      read: async () => ({ body: 'a\nb\nc\n', updatedAt: 1 }),
+      write: async () => ({ updatedAt: 1 }),
+      delete: async () => {},
+    })
+
+    const list = await source.list()
+    expect(list.value).toMatchObject({
+      total: 301,
+      truncated: true,
+      next_selector: ['301-301'],
+    })
+
+    const page = await source.read('f001.md', ['2-3', 'raw'])
+    expect(page.text).toBe('b\nc')
+    expect(page.value).toMatchObject({
+      total_lines: 3,
+      last_line: 3,
+      truncated: false,
+    })
+  })
+
+  it('keeps an oversized first global line to a prefix', async () => {
+    const body = 'x'.repeat(70_000)
+    const source = globalSource({
+      list: async () => [],
+      read: async () => ({ body, updatedAt: 1 }),
+      write: async () => ({ updatedAt: 1 }),
+      delete: async () => {},
+    })
+    const page = await source.read('README.md')
+    expect(page.value).toMatchObject({ truncated: true })
+    expect(page.text).toHaveLength(64 * 1024)
+  })
+})
+
+describe('lsp source', () => {
+  it('renders the node continuation for each server action', async () => {
+    const rpc: RpcPort = {
+      request: vi.fn(async (_node, method) =>
+        method === 'lsp.diagnostics'
+          ? {
+              workspace: 'proj',
+              path: '/srv/a.ts',
+              version: 1,
+              servers: [
+                {
+                  server: 'ra',
+                  diagnostics: [{ message: 'bad' }],
+                  total: 2,
+                  truncated: true,
+                  next_selector: ['2-2'],
+                },
+              ],
+            }
+          : {
+              workspace: 'proj',
+              path: '/srv/a.ts',
+              servers: [
+                {
+                  server: 'ra',
+                  locations: [{ path: '/srv/b.ts', line: 3, column: 1 }],
+                  total: 2,
+                  truncated: true,
+                  next_selector: ['2-2'],
+                },
+              ],
+            },
+      ) as unknown as RpcPort['request'],
+    }
+    const source = lspSource(rpc)
+    const scope = { node: 'dev', workspace: 'proj', root: '/srv' }
+
+    const diagnostics = await source.query(scope, 'diagnostics', { path: 'a.ts' })
+    expect(diagnostics.text).toContain(
+      'next: lsp { action: "diagnostics", server: "ra", selector: ["2-2"] }',
+    )
+
+    const definition = await source.query(scope, 'definition', {
+      path: 'a.ts',
+      line: 1,
+      column: 1,
+    })
+    expect(definition.text).toContain(
+      'next: lsp { action: "definition", server: "ra", selector: ["2-2"] }',
+    )
   })
 })
 

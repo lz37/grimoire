@@ -67,6 +67,35 @@ describe('MCP fan-out', () => {
 })
 
 describe('LSP fan-out', () => {
+  it('rejects a selector without one workspace', async () => {
+    const source = lspPort(
+      rpc(() => ({})),
+      bindings(),
+    )
+    await expect(source.list(undefined, ['1-2'])).rejects.toMatchObject({
+      code: 'target_required',
+    })
+  })
+
+  it('forwards a scoped selector to the scoped source', async () => {
+    const source = lspPort(
+      rpc(() => ({
+        name: 'one',
+        path: '/one',
+        status: 'open',
+        mcp: [],
+        lsp: [{ server: 'alpha', status: 'ready' }],
+      })),
+      bindings(),
+    )
+    const outcome = await source.list({ node: 'alpha', workspace: 'one', root: '/one' }, ['1-1'])
+    expect(outcome.value).toMatchObject({
+      servers: [{ server: 'alpha', status: 'ready' }],
+      total: 1,
+      truncated: false,
+    })
+  })
+
   it('reads workspace.status for each workspace and names the server', async () => {
     const source = lspPort(
       rpc((node, method) => {

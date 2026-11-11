@@ -69,6 +69,9 @@ fn workspace_payloads_report_services_and_states() {
     assert_eq!(
         to_json(WorkspaceListResult {
             workspaces: vec![info],
+            total: 1,
+            truncated: false,
+            next_selector: None,
         }),
         json!({
             "workspaces": [{
@@ -79,6 +82,8 @@ fn workspace_payloads_report_services_and_states() {
                 "mcp": [{ "server": "codegraph", "status": "stopped" }],
                 "environment": { "direnv": false, "status": "skipped" },
             }],
+            "total": 1,
+            "truncated": false,
         })
     );
 }

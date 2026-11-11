@@ -21,12 +21,18 @@ function renderJob(job: JobInfo): string {
  */
 export function jobSource(rpc: RpcPort): JobSource {
   return {
-    async list(scope) {
-      const result = await rpc.request<JobListResult>(scope.node, METHOD_JOB_LIST, {})
-      return textProduced(
-        { jobs: result.jobs },
-        result.jobs.map(renderJob).join('\n') || '(no jobs)',
+    async list(scope, selector) {
+      const result = await rpc.request<JobListResult>(
+        scope.node,
+        METHOD_JOB_LIST,
+        selector === undefined ? {} : { selector },
       )
+      const text = result.jobs.map(renderJob).join('\n') || '(no jobs)'
+      const notes =
+        result.next_selector === undefined
+          ? text
+          : `${text}\nnext: job { node: "${scope.node}", action: "list", selector: ${JSON.stringify(result.next_selector)} }`
+      return textProduced(result, notes)
     },
 
     async kill(input) {

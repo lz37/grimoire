@@ -175,19 +175,30 @@ export class Bindings {
   }
 
   async list(node?: string): Promise<readonly WorkspaceSummary[]> {
-    const names =
+    const metas =
       node === undefined
-        ? (await this.#registry.list()).filter((meta) => meta.online).map((meta) => meta.name)
-        : [node]
+        ? (await this.#registry.list()).filter((meta) => meta.online)
+        : [await this.#registry.info(node)].filter((meta) => meta !== undefined)
     const rows: WorkspaceSummary[] = []
-    for (const name of names) {
-      const answer = await this.#rpc.request<{ readonly workspaces?: readonly WorkspaceInfo[] }>(
-        name,
-        METHOD_WORKSPACE_LIST,
-        {},
-      )
-      const workspaces = Array.isArray(answer?.workspaces) ? answer.workspaces : []
-      for (const info of workspaces) rows.push(summaryOf(name, info))
+    for (const meta of metas) {
+      const collected: WorkspaceInfo[] = []
+      let selector: readonly string[] | undefined
+      for (;;) {
+        const answer = await this.#rpc.request<{
+          readonly workspaces?: readonly WorkspaceInfo[]
+          readonly next_selector?: readonly string[]
+        }>(meta.name, METHOD_WORKSPACE_LIST, selector === undefined ? {} : { selector }, {
+          mirror: false,
+        })
+        const page = Array.isArray(answer?.workspaces) ? answer.workspaces : []
+        collected.push(...page)
+        if (answer?.next_selector === undefined) break
+        selector = answer.next_selector
+      }
+      if (meta.nodeId !== undefined) {
+        this.#catalog.replace(meta.name, meta.nodeId, collected)
+      }
+      for (const info of collected) rows.push(summaryOf(meta.name, info))
     }
     return rows
   }

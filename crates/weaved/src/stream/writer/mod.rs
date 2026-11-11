@@ -42,6 +42,7 @@ use sigil_protocol::{DEFAULT_RESULT_BYTES, Facts, IncompleteReason};
 
 use crate::stream::fold::{CONTINUATION, FOLD_WIDTH, Folder, Segment};
 use crate::stream::now_s;
+#[cfg(test)]
 use crate::stream::read;
 use crate::stream::store::{
     Channel, EndReason, Handle, Limits, Record, StreamStore, parse_record, render_record,
@@ -205,6 +206,7 @@ impl Stream {
 
     /// Allocate a result and start it spilled, which is what a background job and
     /// any result that must be addressable before it ends both need.
+    #[cfg(test)]
     pub fn create(
         store: Arc<StreamStore>,
         agent: Option<String>,
@@ -342,6 +344,7 @@ impl Stream {
     }
 
     /// One page of this result, addressed by the selector a file read uses.
+    #[cfg(test)]
     pub fn page(&self, selector: &[String], max_bytes: usize) -> io::Result<read::Page> {
         let path = self
             .path()

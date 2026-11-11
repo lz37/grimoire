@@ -12,7 +12,7 @@ describe('lsp tool', () => {
 
     await lspTool.execute({}, ctx)
 
-    expect(list).toHaveBeenCalledWith(undefined)
+    expect(list).toHaveBeenCalledWith(undefined, undefined)
   })
 
   it('requires line and column for navigation', async () => {
@@ -37,7 +37,14 @@ describe('lsp tool', () => {
     expect(query).toHaveBeenCalledWith(
       { node: 'dev', workspace: 'proj', root: '/roots/dev/proj' },
       'definition',
-      { server: undefined, path: 'src/a.ts', line: 10, column: 5, includeDeclaration: undefined },
+      {
+        server: undefined,
+        path: 'src/a.ts',
+        line: 10,
+        column: 5,
+        includeDeclaration: undefined,
+        selector: undefined,
+      },
     )
   })
 })

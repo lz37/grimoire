@@ -342,7 +342,12 @@ fn the_default_page_is_the_first_three_hundred_lines() {
     assert_eq!(result.total_lines, 3000);
     assert_eq!(result.last_line, 300);
     assert_eq!(result.text.lines().count(), 300);
-    assert!(!result.truncated);
+    assert!(result.truncated);
+    assert_eq!(
+        result.next_selector,
+        Some(vec!["301-3000".to_string()]),
+        "a default window leaves the rest addressable"
+    );
 }
 
 #[test]

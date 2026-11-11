@@ -218,6 +218,7 @@ fn diagnostics_params_bind_a_workspace_or_an_absolute_path() {
             server: None,
             version: None,
             wait_ms: None,
+            selector: None,
         }),
         json!({ "path": "/home/dev/proj/src/a.rs" })
     );
@@ -228,6 +229,7 @@ fn diagnostics_params_bind_a_workspace_or_an_absolute_path() {
             server: Some("rust-analyzer".to_string()),
             version: Some(3),
             wait_ms: Some(2_000),
+            selector: Some(vec!["1-5".to_string()]),
         }),
         json!({
             "path": "src/a.rs",
@@ -235,6 +237,7 @@ fn diagnostics_params_bind_a_workspace_or_an_absolute_path() {
             "server": "rust-analyzer",
             "version": 3,
             "wait_ms": 2_000,
+            "selector": ["1-5"],
         })
     );
     // Naming a server and a version narrows the wait to that pair; either may
@@ -247,6 +250,7 @@ fn diagnostics_params_bind_a_workspace_or_an_absolute_path() {
             server: None,
             version: Some(3),
             wait_ms: None,
+            selector: None,
         }),
         json!({ "path": "/home/dev/proj/src/a.rs", "version": 3 })
     );
@@ -281,11 +285,17 @@ fn diagnostics_result_answers_per_server_and_keeps_partial_success() {
             LspServerDiagnostics {
                 server: "rust-analyzer".to_string(),
                 diagnostics: vec![published.clone()],
+                total: 1,
+                truncated: false,
+                next_selector: None,
                 error: None,
             },
             LspServerDiagnostics {
                 server: "typescript-language-server".to_string(),
                 diagnostics: Vec::new(),
+                total: 0,
+                truncated: false,
+                next_selector: None,
                 error: Some(ProtocolError::new(
                     ErrorCode::LspUnavailable,
                     "server exited",
@@ -303,10 +313,14 @@ fn diagnostics_result_answers_per_server_and_keeps_partial_success() {
                 {
                     "server": "rust-analyzer",
                     "diagnostics": [published],
+                    "total": 1,
+                    "truncated": false,
                 },
                 {
                     "server": "typescript-language-server",
                     "diagnostics": [],
+                    "total": 0,
+                    "truncated": false,
                     "error": { "code": "lsp_unavailable", "message": "server exited" },
                 },
             ],

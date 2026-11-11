@@ -147,6 +147,7 @@ pub enum Record {
 impl Record {
     /// The record kind, without paying for a full parse at a call site that only
     /// needs to know whether a file is closed.
+    #[cfg(test)]
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Meta { .. } => "meta",
@@ -318,6 +319,7 @@ impl StreamStore {
     }
 
     /// The epoch of this process, in base 36.
+    #[cfg(test)]
     pub fn epoch(&self) -> u64 {
         self.epoch
     }
@@ -519,6 +521,7 @@ impl StreamStore {
     }
 
     /// The `end` record of a closed file, for a listing that wants the reason.
+    #[cfg(test)]
     pub fn end_reason(&self, path: &Path) -> Option<EndReason> {
         inspect(path).and_then(|inspected| inspected.reason)
     }
@@ -529,6 +532,7 @@ struct Inspected {
     created_s: i64,
     closed: bool,
     lines: u64,
+    #[allow(dead_code)]
     reason: Option<EndReason>,
 }
 

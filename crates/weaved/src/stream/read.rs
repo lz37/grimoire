@@ -23,8 +23,8 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
 use std::path::Path;
 
+use crate::selection::{RESULT_READ, Selector, Span};
 use crate::stream::fold::CONTINUATION;
-use crate::stream::selector::{Selector, Span};
 use crate::stream::store::{
     CHECKPOINT_LINES, Checkpoints, EndReason, Record, StreamStore, parse_record,
 };
@@ -110,7 +110,7 @@ pub fn page(
     } else {
         max_bytes
     };
-    let selector = Selector::parse(selector.iter().map(String::as_str))
+    let selector = Selector::parse(selector.iter().map(String::as_str), RESULT_READ)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
     // A compaction can rename the file between the scan and the seek, which would
     // make every checkpoint an offset into bytes that are no longer there. The
@@ -215,70 +215,9 @@ pub fn page(
 
     let served = std::mem::take(&mut view.served);
     drop(view);
-    let truncated = page.truncated;
-    page.next_selector = if truncated {
-        next_selector(&selector, total, first, &served)
-    } else {
-        None
-    };
+    page.next_selector = selector.next_selector(total, first, &served);
+    page.truncated = page.truncated || page.next_selector.is_some();
     Ok(page)
-}
-
-/// What to read next, with everything before the first retained line removed.
-///
-/// The selector grammar knows about the file's line count, not about a head that a
-/// compaction dropped: a token that still names lines 1..`first-1` would send the
-/// next read to lines that no longer exist.
-fn next_selector(
-    selector: &Selector,
-    total: u64,
-    first: u64,
-    served: &[Span],
-) -> Option<Vec<String>> {
-    let mut remaining: Vec<Span> = selector
-        .normalize(total)
-        .into_iter()
-        .filter_map(|span| {
-            let start = span.start.max(first);
-            (start <= span.end).then_some(Span {
-                start,
-                end: span.end,
-            })
-        })
-        .collect();
-    for served in served {
-        let mut kept = Vec::with_capacity(remaining.len());
-        for span in remaining {
-            if served.end < span.start || served.start > span.end {
-                kept.push(span);
-                continue;
-            }
-            if span.start < served.start {
-                kept.push(Span {
-                    start: span.start,
-                    end: served.start - 1,
-                });
-            }
-            if served.end < span.end {
-                kept.push(Span {
-                    start: served.end + 1,
-                    end: span.end,
-                });
-            }
-        }
-        remaining = kept;
-    }
-    if remaining.is_empty() {
-        return None;
-    }
-    let mut tokens: Vec<String> = remaining
-        .iter()
-        .map(|span| format!("{}-{}", span.start, span.end))
-        .collect();
-    if selector.raw() {
-        tokens.push("raw".to_string());
-    }
-    Some(tokens)
 }
 
 /// The rendering state of one page.

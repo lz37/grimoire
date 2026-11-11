@@ -12,6 +12,7 @@ export interface EditOp {
 /** Search options. */
 export interface GrepOpts {
   readonly mode?: 'content' | 'count'
+  readonly selector?: readonly string[]
 }
 
 /** One LSP operation. */
@@ -24,6 +25,7 @@ export interface LspInput {
   readonly line?: number
   readonly column?: number
   readonly includeDeclaration?: boolean
+  readonly selector?: readonly string[]
 }
 
 /**
@@ -57,13 +59,13 @@ export interface ResultReadInput {
 
 /** Node registry. */
 export interface NodeSource {
-  list(): Promise<Produced>
+  list(selector?: readonly string[]): Promise<Produced>
   info(node: string): Promise<Produced>
 }
 
 /** Workspace aliases and lifecycle. */
 export interface WorkspaceSource {
-  list(node?: string): Promise<Produced>
+  list(node?: string, selector?: readonly string[]): Promise<Produced>
   open(node: string, path: string, name?: string): Promise<Produced>
   close(node: string, name: string): Promise<Produced>
   reload(node: string, name: string): Promise<Produced>
@@ -76,7 +78,7 @@ export interface FsSource {
   write(scope: Scope, path: string, content: string): Promise<Produced>
   edit(scope: Scope, path: string, op: EditOp): Promise<Produced>
   delete(scope: Scope, path: string, recursive: boolean): Promise<Produced>
-  glob(scope: Scope, path: string, pattern: string): Promise<Produced>
+  glob(scope: Scope, path: string, pattern: string, selector?: readonly string[]): Promise<Produced>
   grep(scope: Scope, path: string, pattern: string, options: GrepOpts): Promise<Produced>
 }
 
@@ -96,14 +98,14 @@ export interface McpSource {
 
 /** Language servers. */
 export interface LspSource {
-  list(scope: Scope | undefined): Promise<Produced>
+  list(scope: Scope | undefined, selector?: readonly string[]): Promise<Produced>
   query(scope: Scope, op: LspOp, input: LspInput): Promise<Produced>
 }
 
 /** The dsh-side global layer. */
 export interface GlobalSource {
-  list(): Promise<Produced>
-  read(file: string): Promise<Produced>
+  list(selector?: readonly string[]): Promise<Produced>
+  read(file: string, selector?: readonly string[]): Promise<Produced>
   write(file: string, body: string): Promise<Produced>
   edit(file: string, op: EditOp): Promise<Produced>
   delete(file: string): Promise<Produced>
@@ -111,7 +113,7 @@ export interface GlobalSource {
 
 /** Stored results on a node: the ones `shell` and `job` produced. */
 export interface ResultSource {
-  list(scope: Scope): Promise<Produced>
+  list(scope: Scope, selector?: readonly string[]): Promise<Produced>
   read(scope: Scope, id: string, input: ResultReadInput): Promise<Produced>
 }
 
@@ -122,6 +124,6 @@ export interface ShellSource {
 
 /** Background jobs. Their output is a stored result, read through `result`. */
 export interface JobSource {
-  list(scope: Scope): Promise<Produced>
+  list(scope: Scope, selector?: readonly string[]): Promise<Produced>
   kill(input: JobKillInput): Promise<Produced>
 }

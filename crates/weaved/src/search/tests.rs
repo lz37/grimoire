@@ -39,6 +39,7 @@ fn glob_params(root: &Path, pattern: &str, limit: u64) -> SearchGlobParams {
         pattern: pattern.to_string(),
         workspace: None,
         max_results: limit,
+        selector: None,
     }
 }
 
@@ -50,6 +51,7 @@ fn grep_params(root: &Path, pattern: &str, limit: u64) -> SearchGrepParams {
         workspace: None,
         max_results: limit,
         ignore_case: None,
+        selector: None,
     }
 }
 
@@ -187,6 +189,26 @@ fn glob_stops_at_the_limit_and_says_so() {
 
     let ample = run_glob(&glob_params(&root, "*.rs", 50)).expect("a walk");
     assert!(!ample.truncated);
+}
+
+#[test]
+fn a_search_selector_windows_the_bounded_matches() {
+    let root = tree("search-selector");
+    let mut params = glob_params(&root, "*.rs", 100);
+    params.selector = Some(vec!["2-2".to_string()]);
+    let result = run_glob(&params).expect("a walk");
+    assert_eq!(glob_paths(&root, &result), vec!["src/c.rs"]);
+    assert_eq!(result.total, 3);
+    assert!(!result.truncated);
+    assert_eq!(result.next_selector, None);
+
+    params.selector = Some(vec!["raw".to_string()]);
+    let error = run_glob(&params).expect_err("matches are items, not numbered lines");
+    assert_eq!(error.code.as_str(), "bad_frame");
+    assert_eq!(
+        error.data.as_ref().map(|data| data["reason"].clone()),
+        Some(serde_json::json!("selector_unsupported"))
+    );
 }
 
 #[test]

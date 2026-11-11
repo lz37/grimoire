@@ -1,4 +1,6 @@
 import { requiredScope } from '#arcanist/tools/scope'
+import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
+import { assertSelector, selectorPropertyForActions } from '#arcanist/selection/schema'
 import type { ToolSpec } from '#arcanist/tools/spec'
 
 interface ResultArgs {
@@ -27,19 +29,20 @@ export const resultTool: ToolSpec<ResultArgs> = {
       node: { type: 'string', description: 'Node alias; falls back to anchor' },
       workspace: { type: 'string' },
       id: { type: 'string', description: 'Result id from shell, shell.start or job' },
-      selector: {
-        type: 'array',
-        items: { type: 'string' },
-        description: 'Line ranges, plus "raw" to suppress line numbers',
-      },
+      selector: selectorPropertyForActions([
+        READ_CAPABILITIES['result.read'],
+        READ_CAPABILITIES['result.list'],
+      ]),
       max_bytes: { type: 'integer', minimum: 1 },
     },
   },
   async execute(args, ctx) {
     const scope = requiredScope(args, ctx)
     if (args.id === undefined) {
-      return ctx.results.list(scope)
+      assertSelector(READ_CAPABILITIES['result.list'], args.selector)
+      return ctx.results.list(scope, args.selector)
     }
+    assertSelector(READ_CAPABILITIES['result.read'], args.selector)
     return ctx.results.read(scope, args.id, {
       selector: args.selector,
       maxBytes: args.max_bytes,

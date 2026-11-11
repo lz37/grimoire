@@ -23,6 +23,7 @@ use sigil_protocol::{
 };
 
 use super::path;
+use crate::selection::{FS_LIST, SliceItems, read_items};
 
 /// `fs.list`: the immediate entries of one directory.
 pub fn list(params: &FsListParams) -> Result<FsListResult, ProtocolError> {
@@ -70,11 +71,23 @@ pub fn list(params: &FsListParams) -> Result<FsListResult, ProtocolError> {
     }
 
     let entries: Vec<FsListEntry> = kept.into_values().collect();
+    let source = SliceItems {
+        items: &entries,
+        source_truncated: total as usize > entries.len(),
+    };
+    let page = read_items(
+        &source,
+        params.selector.as_deref().unwrap_or_default(),
+        FS_LIST,
+        MAX_LIST_ENTRIES as usize,
+    )
+    .map_err(|error| error.protocol(FS_LIST.action))?;
     Ok(FsListResult {
         path: display,
-        truncated: total as usize > entries.len(),
+        truncated: page.truncated,
         total,
-        entries,
+        entries: page.items.into_iter().cloned().collect(),
+        next_selector: page.next_selector,
     })
 }
 
@@ -121,6 +134,7 @@ mod tests {
         FsListParams {
             path: path::display(dir),
             workspace: None,
+            selector: None,
         }
     }
 
@@ -161,6 +175,26 @@ mod tests {
         assert_eq!(entry(&result, "a.txt").size, Some(1));
         assert_eq!(entry(&result, "sub").kind, ListEntryKind::Dir);
         assert_eq!(entry(&result, "sub").size, None);
+    }
+
+    #[test]
+    fn a_selector_names_a_slice_of_the_sorted_entries() {
+        let dir = temp_dir("list-selector");
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(dir.join(name), "").expect("write");
+        }
+
+        let mut chosen = params(&dir);
+        chosen.selector = Some(vec!["2-2".to_string()]);
+        let result = list(&chosen).expect("list");
+        assert_eq!(names(&result), vec!["b.txt"]);
+        assert_eq!(result.total, 3, "total counts the whole bounded source");
+        assert!(!result.truncated);
+        assert_eq!(result.next_selector, None);
+
+        chosen.selector = Some(vec!["raw".to_string()]);
+        let error = list(&chosen).expect_err("directory entries have no numbering");
+        assert_eq!(error.reason(), Some("selector_unsupported"));
     }
 
     #[cfg(unix)]
@@ -269,6 +303,7 @@ mod tests {
         let error = list(&FsListParams {
             path: "relative/dir".to_string(),
             workspace: None,
+            selector: None,
         })
         .expect_err("relative");
         assert_eq!(error.reason(), Some(path::REASON_ILLEGAL_ON_TARGET));

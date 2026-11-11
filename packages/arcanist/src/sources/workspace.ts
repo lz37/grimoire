@@ -1,6 +1,8 @@
 import type { Json } from '#arcanist/domain/errors'
 import type { BindingPort, RpcPort, WorkspaceSummary } from '#arcanist/ports/types'
 import { textProduced } from '#arcanist/render/text'
+import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
+import { readItems } from '#arcanist/selection/items'
 import type { WorkspaceSource } from '#arcanist/sources/types'
 import { METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS } from 'sigil'
 
@@ -39,11 +41,22 @@ function render(workspace: WorkspaceSummary): string {
 /** Workspace aliases and lifecycle over the binding port plus workspace RPCs. */
 export function workspaceSource(rpc: RpcPort, bindings: BindingPort): WorkspaceSource {
   return {
-    async list(node) {
+    async list(node, selector) {
       const rows = await bindings.list(node)
+      const page = readItems(rows, selector, READ_CAPABILITIES['workspace.list'])
+      const text = page.items.map(render).join('\n') || '(no workspaces)'
+      const notes =
+        page.nextSelector === undefined
+          ? text
+          : `${text}\nnext: workspace { selector: ${JSON.stringify(page.nextSelector)} }`
       return textProduced(
-        { workspaces: rows.map(summaryValue) },
-        rows.map(render).join('\n') || '(no workspaces)',
+        {
+          workspaces: page.items.map(summaryValue),
+          total: page.total,
+          truncated: page.truncated,
+          ...(page.nextSelector === undefined ? {} : { next_selector: [...page.nextSelector] }),
+        },
+        notes,
       )
     },
     async open(node, path, name) {

@@ -10,7 +10,10 @@ import {
 } from '#arcanist/ports/types'
 import { imageProduced } from '#arcanist/render/image'
 import { textProduced } from '#arcanist/render/text'
-import type { EditOp, FsSource, GrepOpts } from '#arcanist/sources/types'
+import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
+import { readItems } from '#arcanist/selection/items'
+import { assertSelector } from '#arcanist/selection/schema'
+import type { EditOp, FsSource } from '#arcanist/sources/types'
 import type { Produced } from '#arcanist/tools/produced'
 import type { CallContext } from '#arcanist/tools/spec'
 import {
@@ -65,6 +68,7 @@ interface ListResult {
   readonly entries: readonly ListEntry[]
   readonly total: number
   readonly truncated: boolean
+  readonly next_selector?: readonly string[]
 }
 
 interface WriteResult {
@@ -95,13 +99,15 @@ function renderPage(page: ReadPage, path: string): string {
   return notes.length === 0 ? page.text : `${page.text}\n${notes.join('\n')}`
 }
 
-function renderEntries(result: ListResult): string {
-  return result.entries
+function renderEntries(result: ListResult, path: string): string {
+  const text = result.entries
     .map(
       (entry) =>
         `${entry.name} (${entry.kind}${entry.size === undefined ? '' : `, ${entry.size} B`})`,
     )
     .join('\n')
+  if (result.next_selector === undefined) return text
+  return `${text}\nnext: read { path: ${JSON.stringify(path)}, selector: ${JSON.stringify(result.next_selector)} }`
 }
 
 /**
@@ -166,12 +172,12 @@ export function fsSource(
         scopeParams(scope, path),
       )
       if (stat.kind === 'directory') {
-        const list = await rpc.request<ListResult>(
-          scope.node,
-          METHOD_FS_LIST,
-          scopeParams(scope, path),
-        )
-        return textProduced(list as unknown as Json, renderEntries(list))
+        assertSelector(READ_CAPABILITIES['read.directory'], window.selector)
+        const list = await rpc.request<ListResult>(scope.node, METHOD_FS_LIST, {
+          ...scopeParams(scope, path),
+          ...(window.selector === undefined ? {} : { selector: window.selector }),
+        })
+        return textProduced(list as unknown as Json, renderEntries(list, path))
       }
 
       const page = await rpc.request<ReadPage>(scope.node, METHOD_FS_READ, {
@@ -226,36 +232,73 @@ export function fsSource(
       return textProduced(result, `deleted ${result.count} entries under ${result.path}`)
     },
 
-    async glob(scope, path, pattern) {
+    async glob(scope, path, pattern, selector) {
       const result = await rpc.request<{
         matches: readonly { path: string }[]
+        total: number
         truncated: boolean
+        next_selector?: readonly string[]
       }>(scope.node, METHOD_SEARCH_GLOB, {
         ...scopeParams(scope, path),
         pattern,
-        max_results: 2000,
+        max_results: 1000,
+        ...(selector === undefined ? {} : { selector }),
       })
-      return textProduced(
-        result as unknown as Json,
-        result.matches.map((match) => match.path).join('\n') || '(no matches)',
-      )
+      const text = result.matches.map((match) => match.path).join('\n') || '(no matches)'
+      const notes =
+        result.next_selector === undefined
+          ? text
+          : `${text}\nnext: glob { path: ${JSON.stringify(path)}, selector: ${JSON.stringify(result.next_selector)} }`
+      return textProduced(result as unknown as Json, notes)
     },
 
-    async grep(scope, path, pattern, options: GrepOpts) {
+    async grep(scope, path, pattern, options) {
       const result = await rpc.request<{
         matches: readonly { path: string; line: number; text: string }[]
+        total: number
         truncated: boolean
+        next_selector?: readonly string[]
       }>(scope.node, METHOD_SEARCH_GREP, {
         ...scopeParams(scope, path),
         pattern,
-        max_results: 2000,
-        ...(options.mode === 'count' ? {} : {}),
+        max_results: 1000,
+        ...(options.mode === 'count' || options.selector === undefined
+          ? {}
+          : { selector: options.selector }),
       })
-      const text =
-        options.mode === 'count'
-          ? `${result.matches.length} matches`
-          : result.matches.map((match) => `${match.path}:${match.line}: ${match.text}`).join('\n')
-      return textProduced(result as unknown as Json, text || '(no matches)')
+      if (options.mode === 'count') {
+        const counts = new Map<string, number>()
+        for (const match of result.matches) {
+          counts.set(match.path, (counts.get(match.path) ?? 0) + 1)
+        }
+        const rows = [...counts.entries()]
+          .toSorted(([left], [right]) => left.localeCompare(right))
+          .map(([file, count]) => ({ path: file, count }))
+        const page = readItems(rows, options.selector, READ_CAPABILITIES['grep.count'])
+        const text =
+          page.items.map((row) => `${row.path}: ${row.count}`).join('\n') || '(no matches)'
+        const notes =
+          page.nextSelector === undefined
+            ? text
+            : `${text}\nnext: grep { path: ${JSON.stringify(path)}, mode: "count", selector: ${JSON.stringify(page.nextSelector)} }`
+        return textProduced(
+          {
+            counts: page.items.map((row) => ({ path: row.path, count: row.count })),
+            total: page.total,
+            truncated: result.truncated || page.truncated,
+            ...(page.nextSelector === undefined ? {} : { next_selector: [...page.nextSelector] }),
+          },
+          notes,
+        )
+      }
+      const text = result.matches
+        .map((match) => `${match.path}:${match.line}: ${match.text}`)
+        .join('\n')
+      const notes =
+        result.next_selector === undefined
+          ? text || '(no matches)'
+          : `${text || '(no matches)'}\nnext: grep { path: ${JSON.stringify(path)}, selector: ${JSON.stringify(result.next_selector)} }`
+      return textProduced(result as unknown as Json, notes)
     },
   }
 }

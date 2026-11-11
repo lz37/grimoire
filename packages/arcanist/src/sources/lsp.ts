@@ -2,6 +2,8 @@ import { CoreError, type Json } from '#arcanist/domain/errors'
 import type { Scope } from '#arcanist/domain/scope'
 import type { RpcPort } from '#arcanist/ports/types'
 import { textProduced } from '#arcanist/render/text'
+import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
+import { readItems } from '#arcanist/selection/items'
 import type { LspInput, LspOp, LspSource } from '#arcanist/sources/types'
 import type { Produced } from '#arcanist/tools/produced'
 import {
@@ -41,6 +43,16 @@ function countOf(value: unknown): number | undefined {
   return typeof value === 'number' ? value : undefined
 }
 
+function nextNote(
+  action: 'diagnostics' | 'definition' | 'references',
+  server: string,
+  next: unknown,
+): string {
+  return Array.isArray(next)
+    ? `\nnext: lsp { action: "${action}", server: ${JSON.stringify(server)}, selector: ${JSON.stringify(next)} }`
+    : ''
+}
+
 function renderDiagnostics(result: unknown): string {
   const servers = arrayOf(recordOf(result)?.servers)
   return (
@@ -57,13 +69,13 @@ function renderDiagnostics(result: unknown): string {
           const line = countOf(start?.line)
           return `${line === undefined ? '' : `${line + 1}: `}${message}`
         })
-        return `${name}: ${lines.join('; ') || 'ok'}`
+        return `${name}: ${lines.join('; ') || 'ok'}${nextNote('diagnostics', name, row?.next_selector)}`
       })
       .join('\n') || '(no diagnostics)'
   )
 }
 
-function renderLocations(result: unknown): string {
+function renderLocations(result: unknown, action: 'definition' | 'references'): string {
   const servers = arrayOf(recordOf(result)?.servers)
   return (
     servers
@@ -76,7 +88,7 @@ function renderLocations(result: unknown): string {
           const item = recordOf(location)
           return `${textOf(item?.path) ?? '?'}:${countOf(item?.line) ?? '?'}:${countOf(item?.column) ?? '?'}`
         })
-        return `${name}: ${locations.join(', ') || '(none)'}`
+        return `${name}: ${locations.join(', ') || '(none)'}${nextNote(action, name, row?.next_selector)}`
       })
       .join('\n') || '(no locations)'
   )
@@ -85,7 +97,7 @@ function renderLocations(result: unknown): string {
 /** Language servers for one workspace. */
 export function lspSource(rpc: RpcPort): LspSource {
   return {
-    async list(scope: Scope | undefined): Promise<Produced> {
+    async list(scope: Scope | undefined, selector): Promise<Produced> {
       if (scope?.workspace === undefined) {
         throw new CoreError(
           'target_required',
@@ -96,15 +108,23 @@ export function lspSource(rpc: RpcPort): LspSource {
         name: scope.workspace,
       })
       const rows = status.lsp ?? []
+      const page = readItems(rows, selector, READ_CAPABILITIES['lsp.list'])
+      const text = page.items.map((row) => `${row.server} (${row.status ?? 'unknown'})`).join('\n')
+      const notes =
+        page.nextSelector === undefined
+          ? text || '(no language servers)'
+          : `${text || '(no language servers)'}\nnext: lsp { action: "list", selector: ${JSON.stringify(page.nextSelector)} }`
       return textProduced(
         {
-          servers: rows.map((row) => ({
+          servers: page.items.map((row) => ({
             server: row.server,
             ...(row.status === undefined ? {} : { status: row.status }),
           })),
+          total: page.total,
+          truncated: page.truncated,
+          ...(page.nextSelector === undefined ? {} : { next_selector: [...page.nextSelector] }),
         },
-        rows.map((row) => `${row.server} (${row.status ?? 'unknown'})`).join('\n') ||
-          '(no language servers)',
+        notes,
       )
     },
 
@@ -130,6 +150,7 @@ export function lspSource(rpc: RpcPort): LspSource {
         ...(input.server === undefined ? {} : { server: input.server }),
         ...(op === 'diagnostics' ? {} : { line: input.line ?? 1, column: input.column ?? 1 }),
         ...(op === 'references' ? { include_declaration: input.includeDeclaration ?? true } : {}),
+        ...(input.selector === undefined ? {} : { selector: input.selector }),
       }
       const result = await rpc.request<unknown>(scope.node, method, params)
       return textProduced(
@@ -138,7 +159,7 @@ export function lspSource(rpc: RpcPort): LspSource {
           ? renderDiagnostics(result)
           : op === 'hover'
             ? JSON.stringify(result, null, 2)
-            : renderLocations(result),
+            : renderLocations(result, op === 'definition' ? 'definition' : 'references'),
       )
     },
   }

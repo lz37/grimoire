@@ -168,6 +168,8 @@ where
 
 // ---- plans ---------------------------------------------------------------
 
+use crate::selection::{SEARCH_GLOB, SEARCH_GREP, Selector, SliceItems, read_items};
+
 /// Everything `search.glob` decided before touching the tree.
 #[derive(Debug)]
 struct GlobPlan {
@@ -175,6 +177,7 @@ struct GlobPlan {
     root: PathBuf,
     pattern: Pattern,
     limit: usize,
+    selector: Vec<String>,
     /// Workspace the node associated with `root`, when any.
     workspace: Option<String>,
 }
@@ -188,6 +191,7 @@ struct GrepPlan {
     regex: Regex,
     include: Option<Pattern>,
     limit: usize,
+    selector: Vec<String>,
     workspace: Option<String>,
 }
 
@@ -198,6 +202,9 @@ fn plan_glob(
 ) -> Result<GlobPlan, ProtocolError> {
     let method = "search.glob";
     let limit = limit_of(params.max_results, method)?;
+    let selector = params.selector.clone().unwrap_or_default();
+    Selector::parse(selector.iter().map(String::as_str), SEARCH_GLOB)
+        .map_err(|error| error.protocol(SEARCH_GLOB.action))?;
     let pattern = Pattern::compile(&params.pattern, method, "pattern", false)?;
     let root = resolve_root(&params.path)?;
     if !root.is_dir() {
@@ -214,6 +221,7 @@ fn plan_glob(
     Ok(GlobPlan {
         pattern,
         limit,
+        selector,
         workspace: associated(explicit.clone(), workspaces, &display),
         root,
     })
@@ -226,6 +234,9 @@ fn plan_grep(
 ) -> Result<GrepPlan, ProtocolError> {
     let method = "search.grep";
     let limit = limit_of(params.max_results, method)?;
+    let selector = params.selector.clone().unwrap_or_default();
+    Selector::parse(selector.iter().map(String::as_str), SEARCH_GREP)
+        .map_err(|error| error.protocol(SEARCH_GREP.action))?;
     let regex = compile_regex(&params.pattern, params.ignore_case.unwrap_or(false), method)?;
     let include = params
         .include
@@ -256,6 +267,7 @@ fn plan_grep(
         regex,
         include,
         limit,
+        selector,
         workspace: associated(explicit.clone(), workspaces, &display),
         root,
     })
@@ -415,10 +427,23 @@ fn walk_glob(plan: &GlobPlan, stop: &StopSignal) -> Result<SearchGlobResult, Pro
         }
     }
     matches.sort_by(|left, right| left.path.cmp(&right.path));
+    let source = SliceItems {
+        items: &matches,
+        source_truncated: truncated,
+    };
+    let page = read_items(
+        &source,
+        &plan.selector,
+        SEARCH_GLOB,
+        SEARCH_GLOB.default_items as usize,
+    )
+    .map_err(|error| error.protocol(SEARCH_GLOB.action))?;
     Ok(SearchGlobResult {
         path: path::display(&plan.root),
-        matches,
-        truncated,
+        matches: page.items.into_iter().cloned().collect(),
+        total: page.total as u32,
+        truncated: page.truncated,
+        next_selector: page.next_selector,
         workspace: plan.workspace.clone(),
     })
 }
@@ -470,10 +495,23 @@ fn walk_grep(plan: &GrepPlan, stop: &StopSignal) -> Result<SearchGrepResult, Pro
             .cmp(&right.path)
             .then_with(|| left.line.cmp(&right.line))
     });
+    let source = SliceItems {
+        items: &matches,
+        source_truncated: truncated,
+    };
+    let page = read_items(
+        &source,
+        &plan.selector,
+        SEARCH_GREP,
+        SEARCH_GREP.default_items as usize,
+    )
+    .map_err(|error| error.protocol(SEARCH_GREP.action))?;
     Ok(SearchGrepResult {
         path: path::display(&plan.root),
-        matches,
-        truncated,
+        matches: page.items.into_iter().cloned().collect(),
+        total: page.total as u32,
+        truncated: page.truncated,
+        next_selector: page.next_selector,
         workspace: plan.workspace.clone(),
     })
 }

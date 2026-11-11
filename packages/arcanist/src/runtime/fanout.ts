@@ -8,6 +8,7 @@
  * is one error row; the listing itself stays a success.
  */
 import type { Json } from '#arcanist/domain/errors'
+import { CoreError } from '#arcanist/domain/errors'
 import type { BindingPort, RpcPort } from '#arcanist/ports/types'
 import { textProduced } from '#arcanist/render/text'
 import type { LspSource, McpSource } from '#arcanist/sources/types'
@@ -161,8 +162,14 @@ export function lspPort(
   const inner = lspSource(rpc)
   return {
     ...inner,
-    async list(scope) {
-      if (scope !== undefined) return inner.list(scope)
+    async list(scope, selector) {
+      if (scope !== undefined) return inner.list(scope, selector)
+      if (selector !== undefined) {
+        throw new CoreError(
+          'target_required',
+          'lsp { action: "list" } with selector needs one workspace; pass node/workspace or set anchor',
+        )
+      }
       const { targets, total } = await fanoutTargets(bindings, options)
       const answers = await inChunks<
         FanoutTarget,

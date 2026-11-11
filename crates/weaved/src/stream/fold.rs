@@ -248,6 +248,7 @@ impl Folder {
 /// terminator, a long line becomes several lines whose continuations start with
 /// [`CONTINUATION`], and CRLF becomes LF because the carriage return is not part
 /// of the line.
+#[cfg(test)]
 #[must_use]
 pub fn fold_display(text: &str) -> String {
     let mut out = String::with_capacity(text.len());

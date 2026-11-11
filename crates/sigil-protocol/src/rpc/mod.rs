@@ -312,6 +312,8 @@ pub const REASON_CURSOR_AHEAD: &str = "cursor_ahead";
 pub const REASON_INVALID_PARAMS: &str = "invalid_params";
 /// `data.reason` for a line or range selector outside the shared grammar.
 pub const REASON_INVALID_SELECTOR: &str = "invalid_selector";
+/// `data.reason` for a selector feature an action does not support.
+pub const REASON_SELECTOR_UNSUPPORTED: &str = "selector_unsupported";
 /// `data.reason` for a background task that ended without an answer.
 pub const REASON_TASK_FAILED: &str = "task_failed";
 /// `data.reason` for a path the OS refused to use for another reason.
@@ -431,6 +433,10 @@ pub struct FsListParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub workspace: Option<String>,
+    /// Entry ranges; absent names the default window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub selector: Option<Vec<String>>,
 }
 
 /// One immediate entry of a listed directory.
@@ -458,7 +464,12 @@ pub struct FsListResult {
     pub entries: Vec<FsListEntry>,
     /// Number of entries in the directory, not the number returned.
     pub total: u32,
+    /// The source cap or the selector left entries unread.
     pub truncated: bool,
+    /// The selector for entries this page did not return.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub next_selector: Option<Vec<String>>,
 }
 
 /// `fs.read` parameters.
@@ -1192,10 +1203,28 @@ pub struct JobInfo {
     pub exit_code: Option<i32>,
 }
 
+/// `job.list` parameters: the job items to return.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct JobListParams {
+    /// Job item ranges; absent names the default window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub selector: Option<Vec<String>>,
+}
+
 /// `job.list` result, oldest admission first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct JobListResult {
     pub jobs: Vec<JobInfo>,
+    /// Number of retained jobs, not the number returned.
+    #[serde(default)]
+    pub total: u32,
+    /// The selector left jobs unread.
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub next_selector: Option<Vec<String>>,
 }
 
 /// Parameters of `job.get`: the job's result id alone.
@@ -1298,10 +1327,28 @@ pub struct ResultInfo {
     pub closed: bool,
 }
 
+/// `result.list` parameters: the result items to return.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ResultListParams {
+    /// Result item ranges; absent names the default window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub selector: Option<Vec<String>>,
+}
+
 /// `result.list` result, oldest first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ResultListResult {
     pub results: Vec<ResultInfo>,
+    /// Number of results this agent holds, not the number returned.
+    #[serde(default)]
+    pub total: u32,
+    /// The selector left results unread.
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub next_selector: Option<Vec<String>>,
 }
 
 /// `result.release` parameters: the result to delete.
@@ -1486,11 +1533,29 @@ pub struct WorkspaceNameParams {
     pub name: String,
 }
 
+/// `workspace.list` parameters: the workspace items to return.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WorkspaceListParams {
+    /// Workspace item ranges; absent names the default window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub selector: Option<Vec<String>>,
+}
+
 /// `workspace.list` result. `open`, `close`, `reload` and `status` all answer
 /// with a single [`WorkspaceInfo`] instead.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct WorkspaceListResult {
     pub workspaces: Vec<WorkspaceInfo>,
+    /// Number of registered workspaces, not the number returned.
+    #[serde(default)]
+    pub total: u32,
+    /// The selector left workspaces unread.
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub next_selector: Option<Vec<String>>,
 }
 
 /// `search.glob` parameters.
@@ -1512,6 +1577,10 @@ pub struct SearchGlobParams {
     pub workspace: Option<String>,
     /// Maximum matches to return; must be in `1..=`[`MAX_SEARCH_RESULTS`].
     pub max_results: u64,
+    /// Match ranges; absent names the default window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub selector: Option<Vec<String>>,
 }
 
 /// One entry `search.glob` matched. `path` is the target-native absolute path.
@@ -1527,8 +1596,16 @@ pub struct SearchGlobResult {
     pub path: String,
     /// Matches ordered by `path`.
     pub matches: Vec<SearchPathMatch>,
-    /// The walk stopped at `max_results`; more entries may match.
+    /// Number of matches in this bounded source, not the number returned.
+    #[serde(default)]
+    pub total: u32,
+    /// The walk hit `max_results`, or the selector left matches unread.
+    #[serde(default)]
     pub truncated: bool,
+    /// The selector for matches this page did not return.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub next_selector: Option<Vec<String>>,
     /// Workspace the node associated with `path`, when any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -1565,6 +1642,10 @@ pub struct SearchGrepParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub ignore_case: Option<bool>,
+    /// Match ranges; absent names the default window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub selector: Option<Vec<String>>,
 }
 
 /// One matching line of one file. `path` is the target-native absolute path,
@@ -1583,8 +1664,16 @@ pub struct SearchGrepResult {
     pub path: String,
     /// Matches ordered by `path`, then by `line`.
     pub matches: Vec<SearchLineMatch>,
-    /// The search stopped at `max_results`; more lines may match.
+    /// Number of matches in this bounded source, not the number returned.
+    #[serde(default)]
+    pub total: u32,
+    /// The search hit `max_results`, or the selector left matches unread.
+    #[serde(default)]
     pub truncated: bool,
+    /// The selector for matches this page did not return.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub next_selector: Option<Vec<String>>,
     /// Workspace the node associated with `path`, when any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -1620,6 +1709,10 @@ pub struct LspDiagnosticsParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub wait_ms: Option<u64>,
+    /// Diagnostic item ranges applied independently to each server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub selector: Option<Vec<String>>,
 }
 
 /// One language server's answer for the requested document version.
@@ -1636,6 +1729,15 @@ pub struct LspServerDiagnostics {
     // The server's own `publishDiagnostics` objects, passed through untyped.
     #[ts(type = "Array<unknown>")]
     pub diagnostics: Vec<serde_json::Value>,
+    /// Number of diagnostics this server published, not the number returned.
+    #[serde(default)]
+    pub total: u32,
+    /// The selector left diagnostics unread.
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub next_selector: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub error: Option<ProtocolError>,
@@ -1682,6 +1784,10 @@ pub struct LspPositionParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub include_declaration: Option<bool>,
+    /// Location item ranges applied independently to each server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub selector: Option<Vec<String>>,
 }
 
 /// One position inside one file, both numbers 1-based and counted in characters.
@@ -1722,6 +1828,15 @@ pub struct LspLocation {
 pub struct LspLocationsServer {
     pub server: String,
     pub locations: Vec<LspLocation>,
+    /// Number of locations this server named, not the number returned.
+    #[serde(default)]
+    pub total: u32,
+    /// The selector left locations unread.
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub next_selector: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub error: Option<ProtocolError>,
@@ -1764,6 +1879,15 @@ pub struct LspHoverResult {
     pub workspace: String,
     pub path: String,
     pub servers: Vec<LspHoverServer>,
+    /// Number of server answers, not the number returned.
+    #[serde(default)]
+    pub total: u32,
+    /// The selector left server answers unread.
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub next_selector: Option<Vec<String>>,
 }
 
 /// Parameters of `mcp.start`, `mcp.stop`, `mcp.restart` and `mcp.list`: one

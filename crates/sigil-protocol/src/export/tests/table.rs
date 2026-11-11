@@ -138,6 +138,7 @@ pub(super) fn samples() -> Vec<Sample> {
             FsListParams {
                 path: "src".to_string(),
                 workspace: Some("proj".to_string()),
+                selector: Some(vec!["1-32".to_string()]),
             },
         ),
         sample(
@@ -171,6 +172,7 @@ pub(super) fn samples() -> Vec<Sample> {
                 ],
                 total: 3,
                 truncated: false,
+                next_selector: None,
             },
         ),
         sample(
@@ -419,6 +421,9 @@ pub(super) fn samples() -> Vec<Sample> {
             "JobListResult",
             JobListResult {
                 jobs: vec![job(JobStatus::Running)],
+                total: 1,
+                truncated: false,
+                next_selector: None,
             },
         ),
         sample(
@@ -477,6 +482,9 @@ pub(super) fn samples() -> Vec<Sample> {
                     last_read_s: 1_762_761_660,
                     closed: true,
                 }],
+                total: 1,
+                truncated: false,
+                next_selector: None,
             },
         ),
         sample(
@@ -548,6 +556,9 @@ pub(super) fn samples() -> Vec<Sample> {
             "WorkspaceListResult",
             WorkspaceListResult {
                 workspaces: vec![workspace_info()],
+                total: 1,
+                truncated: false,
+                next_selector: None,
             },
         ),
         sample(
@@ -557,6 +568,7 @@ pub(super) fn samples() -> Vec<Sample> {
                 pattern: "src/**/*.ts".to_string(),
                 workspace: Some("proj".to_string()),
                 max_results: 200,
+                selector: Some(vec!["1-50".to_string()]),
             },
         ),
         sample(
@@ -574,7 +586,9 @@ pub(super) fn samples() -> Vec<Sample> {
                     path: "/home/dev/proj/src/a.ts".to_string(),
                     kind: EntryKind::File,
                 }],
+                total: 1,
                 truncated: false,
+                next_selector: None,
                 workspace: Some("proj".to_string()),
             },
         ),
@@ -587,6 +601,7 @@ pub(super) fn samples() -> Vec<Sample> {
                 workspace: Some("proj".to_string()),
                 max_results: 50,
                 ignore_case: Some(true),
+                selector: Some(vec!["1-10".to_string()]),
             },
         ),
         sample(
@@ -606,7 +621,9 @@ pub(super) fn samples() -> Vec<Sample> {
                     line: 7,
                     text: "// TODO: drop this".to_string(),
                 }],
+                total: 1,
                 truncated: true,
+                next_selector: Some(vec!["2-3".to_string()]),
                 workspace: None,
             },
         ),
@@ -618,6 +635,7 @@ pub(super) fn samples() -> Vec<Sample> {
                 server: Some("rust-analyzer".to_string()),
                 version: Some(2),
                 wait_ms: Some(2_000),
+                selector: Some(vec!["1-10".to_string()]),
             },
         ),
         sample(
@@ -625,6 +643,9 @@ pub(super) fn samples() -> Vec<Sample> {
             LspServerDiagnostics {
                 server: "rust-analyzer".to_string(),
                 diagnostics: vec![diagnostics()],
+                total: 1,
+                truncated: false,
+                next_selector: None,
                 error: None,
             },
         ),
@@ -638,11 +659,17 @@ pub(super) fn samples() -> Vec<Sample> {
                     LspServerDiagnostics {
                         server: "rust-analyzer".to_string(),
                         diagnostics: vec![diagnostics()],
+                        total: 1,
+                        truncated: false,
+                        next_selector: None,
                         error: None,
                     },
                     LspServerDiagnostics {
                         server: "typescript-language-server".to_string(),
                         diagnostics: Vec::new(),
+                        total: 0,
+                        truncated: false,
+                        next_selector: None,
                         error: Some(ProtocolError::new(
                             ErrorCode::LspUnavailable,
                             "server exited",
@@ -730,6 +757,7 @@ pub(super) fn samples() -> Vec<Sample> {
                 line: 12,
                 column: 7,
                 include_declaration: Some(false),
+                selector: Some(vec!["1-20".to_string()]),
             },
         ),
         sample(
@@ -769,6 +797,9 @@ pub(super) fn samples() -> Vec<Sample> {
                     line: 3,
                     column: 1,
                 }],
+                total: 1,
+                truncated: false,
+                next_selector: None,
                 error: None,
             },
         ),
@@ -780,6 +811,9 @@ pub(super) fn samples() -> Vec<Sample> {
                 servers: vec![LspLocationsServer {
                     server: "rust-analyzer".to_string(),
                     locations: Vec::new(),
+                    total: 0,
+                    truncated: false,
+                    next_selector: None,
                     error: None,
                 }],
             },
@@ -813,6 +847,9 @@ pub(super) fn samples() -> Vec<Sample> {
                     range: None,
                     error: None,
                 }],
+                total: 1,
+                truncated: false,
+                next_selector: None,
             },
         ),
         sample(

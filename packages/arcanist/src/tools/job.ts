@@ -1,5 +1,7 @@
 import { CoreError } from '#arcanist/domain/errors'
 import { requiredScope } from '#arcanist/tools/scope'
+import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
+import { assertNoSelector, assertSelector, selectorProperty } from '#arcanist/selection/schema'
 import type { ToolSpec } from '#arcanist/tools/spec'
 
 interface JobArgs {
@@ -7,6 +9,7 @@ interface JobArgs {
   readonly workspace?: string
   readonly action: 'list' | 'kill'
   readonly id?: string
+  readonly selector?: readonly string[]
 }
 
 /**
@@ -27,14 +30,17 @@ export const jobTool: ToolSpec<JobArgs> = {
       workspace: { type: 'string' },
       action: { type: 'string', enum: ['list', 'kill'] },
       id: { type: 'string', description: 'Job id from shell or job list' },
+      selector: selectorProperty(READ_CAPABILITIES['job.list']),
     },
     required: ['action'],
   },
   async execute(args, ctx) {
     const scope = requiredScope(args, ctx)
     if (args.action === 'list') {
-      return ctx.job.list(scope)
+      assertSelector(READ_CAPABILITIES['job.list'], args.selector)
+      return ctx.job.list(scope, args.selector)
     }
+    assertNoSelector('job.kill', args.selector)
     if (args.id === undefined) {
       throw new CoreError('target_required', 'job { action: "kill" } needs an id')
     }

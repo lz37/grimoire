@@ -494,7 +494,7 @@ async fn a_refused_start_never_runs_the_command() {
     tokio::time::sleep(Duration::from_millis(250)).await;
     assert!(!marker.exists(), "the refused command must never have run");
     assert_eq!(
-        jobs.list().jobs.len(),
+        jobs.list().len(),
         sigil_protocol::MAX_RETAINED_JOBS as usize,
         "a refusal adds no record"
     );

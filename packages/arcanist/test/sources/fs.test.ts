@@ -137,6 +137,21 @@ describe('fs source', () => {
     expect(outcome.text).toBe('1:a very long li\nthe page stopped at its byte budget')
   })
 
+  it('rejects raw directory selectors before fs.list', async () => {
+    const { port, request } = makeRpc((_node, method) =>
+      method === 'fs.stat' ? { kind: 'directory' } : { entries: [], total: 0, truncated: false },
+    )
+    const source = fsSource(port)
+    await expect(
+      source.read(scope, '.', { selector: ['raw'], mode: 'text' }),
+    ).rejects.toMatchObject({ data: { reason: 'selector_unsupported', kind: 'raw' } })
+    expect(request).toHaveBeenCalledTimes(1)
+    expect(request).toHaveBeenCalledWith('dev', 'fs.stat', {
+      path: '.',
+      workspace: 'proj',
+    })
+  })
+
   it('lists a directory', async () => {
     const { port } = makeRpc((_node, method) => {
       if (method === 'fs.stat') return { kind: 'directory' }
@@ -193,6 +208,34 @@ describe('fs source', () => {
       'dev',
       'search.grep',
       expect.objectContaining({ path: '.', workspace: 'proj', pattern: 'ok' }),
+    )
+  })
+
+  it('counts per file and windows those rows, not matching lines', async () => {
+    const { port, request } = makeRpc(() => ({
+      matches: [
+        { path: '/x/a.ts', line: 1, text: 'ok' },
+        { path: '/x/a.ts', line: 2, text: 'ok' },
+        { path: '/x/b.ts', line: 9, text: 'ok' },
+      ],
+      truncated: false,
+    }))
+    const source = fsSource(port)
+    const outcome = await source.grep(scope, '.', 'ok', {
+      mode: 'count',
+      selector: ['2-2'],
+    })
+
+    expect(outcome.text).toBe('/x/b.ts: 1')
+    expect(outcome.value).toMatchObject({
+      counts: [{ path: '/x/b.ts', count: 1 }],
+      total: 2,
+      truncated: false,
+    })
+    expect(request).toHaveBeenCalledWith(
+      'dev',
+      'search.grep',
+      expect.not.objectContaining({ selector: expect.anything() }),
     )
   })
 })

@@ -50,6 +50,9 @@ use crate::exec::{
 use crate::fs::mutate::Exclusive;
 use crate::fs::path;
 use crate::notices::{NoticeContext, Notices};
+use crate::selection::{
+    LSP_DEFINITION, LSP_DIAGNOSTICS, LSP_HOVER, LSP_REFERENCES, SelectedItems, select_items,
+};
 use crate::workspace::Environment;
 use crate::workspace::REASON_UNKNOWN_WORKSPACE;
 use crate::workspace::Registry;
@@ -898,19 +901,31 @@ async fn query(
             wait,
         )
         .await?;
+    let servers = answer
+        .servers
+        .into_iter()
+        .map(|answer| {
+            let page: SelectedItems<serde_json::Value> = select_items(
+                answer.diagnostics,
+                params.selector.as_deref().unwrap_or_default(),
+                LSP_DIAGNOSTICS,
+                LSP_DIAGNOSTICS.default_items as usize,
+            )?;
+            Ok(LspServerDiagnostics {
+                server: answer.server,
+                diagnostics: page.items,
+                total: page.total,
+                truncated: page.truncated,
+                next_selector: page.next_selector,
+                error: answer.error,
+            })
+        })
+        .collect::<Result<Vec<_>, ProtocolError>>()?;
     Ok(LspDiagnosticsResult {
         workspace,
         path: path::display(&path),
         version: answer.version,
-        servers: answer
-            .servers
-            .into_iter()
-            .map(|answer| LspServerDiagnostics {
-                server: answer.server,
-                diagnostics: answer.diagnostics,
-                error: answer.error,
-            })
-            .collect(),
+        servers,
     })
 }
 
@@ -1018,18 +1033,31 @@ async fn asked(
     let mut files = super::position::Files::new();
     let value = match which {
         Navigation::Definition | Navigation::References => {
+            let capability = match which {
+                Navigation::Definition => LSP_DEFINITION,
+                _ => LSP_REFERENCES,
+            };
+            let selector = params.selector.as_deref().unwrap_or_default();
             let servers = answers
                 .iter()
-                .map(|answer| LspLocationsServer {
-                    server: answer.server.clone(),
-                    locations: answer
+                .map(|answer| {
+                    let all = answer
                         .value
                         .as_ref()
                         .map(|value| locations(&mut files, value))
-                        .unwrap_or_default(),
-                    error: answer.error.clone(),
+                        .unwrap_or_default();
+                    let page =
+                        select_items(all, selector, capability, capability.default_items as usize)?;
+                    Ok(LspLocationsServer {
+                        server: answer.server.clone(),
+                        locations: page.items,
+                        total: page.total,
+                        truncated: page.truncated,
+                        next_selector: page.next_selector,
+                        error: answer.error.clone(),
+                    })
                 })
-                .collect();
+                .collect::<Result<Vec<_>, ProtocolError>>()?;
             encode_navigation(LspLocationsResult {
                 workspace,
                 path: display,
@@ -1037,7 +1065,7 @@ async fn asked(
             })?
         }
         Navigation::Hover => {
-            let servers = answers
+            let all = answers
                 .iter()
                 .map(|answer| match (&answer.value, &answer.error) {
                     (Some(value), _) => {
@@ -1057,10 +1085,19 @@ async fn asked(
                     },
                 })
                 .collect();
+            let page = select_items(
+                all,
+                params.selector.as_deref().unwrap_or_default(),
+                LSP_HOVER,
+                LSP_HOVER.default_items as usize,
+            )?;
             encode_navigation(LspHoverResult {
                 workspace,
                 path: display,
-                servers,
+                servers: page.items,
+                total: page.total,
+                truncated: page.truncated,
+                next_selector: page.next_selector,
             })?
         }
     };

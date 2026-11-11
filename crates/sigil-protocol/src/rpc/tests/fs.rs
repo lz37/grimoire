@@ -53,6 +53,7 @@ fn list_shapes_carry_names_kinds_and_sizes() {
         to_json(FsListParams {
             path: "/home/dev/proj/src".to_string(),
             workspace: None,
+            selector: None,
         }),
         json!({ "path": "/home/dev/proj/src" })
     );
@@ -60,8 +61,9 @@ fn list_shapes_carry_names_kinds_and_sizes() {
         to_json(FsListParams {
             path: "src".to_string(),
             workspace: Some("proj".to_string()),
+            selector: Some(vec!["10-20".to_string()]),
         }),
-        json!({ "path": "src", "workspace": "proj" })
+        json!({ "path": "src", "workspace": "proj", "selector": ["10-20"] })
     );
 
     // `size` is a regular file's own bytes; a directory and a link have none.
@@ -97,12 +99,14 @@ fn list_shapes_carry_names_kinds_and_sizes() {
             }],
             total: 9,
             truncated: true,
+            next_selector: Some(vec!["11-20".to_string()]),
         }),
         json!({
             "path": "/home/dev/proj/src",
             "entries": [{ "name": "a.ts", "kind": "file", "size": 42 }],
             "total": 9,
             "truncated": true,
+            "next_selector": ["11-20"],
         })
     );
     assert_eq!(MAX_LIST_ENTRIES, 2000);
@@ -146,6 +150,7 @@ fn navigation_shapes_are_field_triples_with_no_address() {
             line: 3,
             column: 5,
             include_declaration: None,
+            selector: None,
         }),
         json!({ "workspace": "proj", "path": "src/a.rs", "line": 3, "column": 5 })
     );
@@ -156,6 +161,7 @@ fn navigation_shapes_are_field_triples_with_no_address() {
             line: 3,
             column: 5,
             include_declaration: Some(false),
+            selector: Some(vec!["1-5".to_string()]),
         })["include_declaration"],
         json!(false)
     );
@@ -174,11 +180,17 @@ fn navigation_shapes_are_field_triples_with_no_address() {
             LspLocationsServer {
                 server: "rust-analyzer".to_string(),
                 locations: Vec::new(),
+                total: 0,
+                truncated: false,
+                next_selector: None,
                 error: None,
             },
             LspLocationsServer {
                 server: "eslint".to_string(),
                 locations: Vec::new(),
+                total: 0,
+                truncated: false,
+                next_selector: None,
                 error: Some(ProtocolError::new(ErrorCode::LspUnavailable, "exited")),
             },
         ],
@@ -205,6 +217,9 @@ fn navigation_shapes_are_field_triples_with_no_address() {
                 }),
                 error: None,
             }],
+            total: 1,
+            truncated: false,
+            next_selector: None,
         })["servers"][0],
         json!({
             "server": "rust-analyzer",

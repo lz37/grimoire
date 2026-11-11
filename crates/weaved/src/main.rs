@@ -29,9 +29,10 @@ mod paths;
 mod reconnect;
 mod run;
 mod search;
+#[cfg_attr(not(test), allow(dead_code))]
+mod selection;
 mod session;
 mod shell;
-#[cfg_attr(not(test), allow(dead_code))]
 mod stream;
 mod sync;
 #[cfg(test)]

@@ -14,6 +14,8 @@ export interface RpcPort {
       readonly agent?: string
       /** Streaming fragments for a request that answers with events. */
       readonly onEvent?: (event: unknown) => void
+      /** Whether a workspace answer should replace the alias mirror. */
+      readonly mirror?: boolean
     },
   ): Promise<T>
 }

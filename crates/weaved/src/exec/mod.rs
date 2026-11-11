@@ -28,19 +28,20 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sigil_protocol::{
     ErrorCode, FormatStatus, FsDeleteParams, FsEditParams, FsListParams, FsReadParams,
-    FsStatParams, FsWriteParams, JobGetParams, JobKillParams, LspFormat, LspSync, METHOD_FS_DELETE,
-    METHOD_FS_EDIT, METHOD_FS_IMAGE, METHOD_FS_LIST, METHOD_FS_READ, METHOD_FS_STAT,
-    METHOD_FS_WRITE, METHOD_JOB_GET, METHOD_JOB_KILL, METHOD_JOB_LIST, METHOD_LSP_DEFINITION,
-    METHOD_LSP_DIAGNOSTICS, METHOD_LSP_HOVER, METHOD_LSP_REFERENCES, METHOD_MCP_CALL,
-    METHOD_MCP_DESCRIBE, METHOD_MCP_LIST, METHOD_MCP_RESOURCE, METHOD_MCP_RESOURCES,
-    METHOD_MCP_RESTART, METHOD_MCP_START, METHOD_MCP_STOP, METHOD_NODE_DESCRIBE, METHOD_NODE_PING,
-    METHOD_RESULT_LIST, METHOD_RESULT_READ, METHOD_RESULT_RELEASE, METHOD_SEARCH_GLOB,
-    METHOD_SEARCH_GREP, METHOD_SHELL_RUN, METHOD_SHELL_START, METHOD_WORKSPACE_CLOSE,
-    METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS,
-    NodeDescribeParams, NodeDescribeResult, ProtocolError, REASON_INVALID_PARAMS,
-    REASON_TASK_FAILED, RESULT_PAGE_BYTES, Request, Response, ResultInfo, ResultListResult,
-    ResultReadParams, ResultReadResult, ResultReleaseParams, ResultReleaseResult, WeavedToSigil,
-    WorkspaceInfo, WorkspaceNameParams, WorkspaceOpenParams,
+    FsStatParams, FsWriteParams, JobGetParams, JobKillParams, JobListParams, LspFormat, LspSync,
+    METHOD_FS_DELETE, METHOD_FS_EDIT, METHOD_FS_IMAGE, METHOD_FS_LIST, METHOD_FS_READ,
+    METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_JOB_GET, METHOD_JOB_KILL, METHOD_JOB_LIST,
+    METHOD_LSP_DEFINITION, METHOD_LSP_DIAGNOSTICS, METHOD_LSP_HOVER, METHOD_LSP_REFERENCES,
+    METHOD_MCP_CALL, METHOD_MCP_DESCRIBE, METHOD_MCP_LIST, METHOD_MCP_RESOURCE,
+    METHOD_MCP_RESOURCES, METHOD_MCP_RESTART, METHOD_MCP_START, METHOD_MCP_STOP,
+    METHOD_NODE_DESCRIBE, METHOD_NODE_PING, METHOD_RESULT_LIST, METHOD_RESULT_READ,
+    METHOD_RESULT_RELEASE, METHOD_SEARCH_GLOB, METHOD_SEARCH_GREP, METHOD_SHELL_RUN,
+    METHOD_SHELL_START, METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN,
+    METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS, NodeDescribeParams, NodeDescribeResult,
+    ProtocolError, REASON_INVALID_PARAMS, REASON_TASK_FAILED, RESULT_PAGE_BYTES, Request, Response,
+    ResultInfo, ResultListParams, ResultListResult, ResultReadParams, ResultReadResult,
+    ResultReleaseParams, ResultReleaseResult, WeavedToSigil, WorkspaceInfo, WorkspaceListParams,
+    WorkspaceListResult, WorkspaceNameParams, WorkspaceOpenParams,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
@@ -52,6 +53,9 @@ use crate::job::JobManager;
 use crate::notices::{Notices, Ready};
 use crate::observe::Watch;
 use crate::search;
+use crate::selection::{
+    JOB_LIST, RESULT_LIST, RESULT_READ, Selector, WORKSPACE_LIST, select_items,
+};
 use crate::session::Surface;
 use crate::shell::{self, Shells};
 use crate::stream::read;
@@ -463,14 +467,27 @@ impl NodeBackend {
     }
 
     /// Every workspace, with the same overlay `workspace.status` applies.
-    fn decorated_list(&self) -> sigil_protocol::WorkspaceListResult {
+    fn decorated_list(
+        &self,
+        params: &WorkspaceListParams,
+    ) -> Result<WorkspaceListResult, ProtocolError> {
         let mut listed = self.workspaces.list();
-        listed.workspaces = listed
-            .workspaces
+        let items = std::mem::take(&mut listed.workspaces)
             .into_iter()
             .map(|info| self.decorate(info))
             .collect();
-        listed
+        let page = select_items(
+            items,
+            params.selector.as_deref().unwrap_or_default(),
+            WORKSPACE_LIST,
+            WORKSPACE_LIST.default_items as usize,
+        )?;
+        Ok(WorkspaceListResult {
+            workspaces: page.items,
+            total: page.total,
+            truncated: page.truncated,
+            next_selector: page.next_selector,
+        })
     }
 }
 
@@ -626,8 +643,24 @@ impl Backend for NodeBackend {
                     .and_then(|params| self.workspaces.status(&params))
                     .map(|info| self.decorate(info)),
             ),
-            METHOD_WORKSPACE_LIST => encode(Ok(self.decorated_list())),
-            METHOD_JOB_LIST => encode(Ok(self.jobs.list())),
+            METHOD_WORKSPACE_LIST => encode(
+                decode::<WorkspaceListParams>(request)
+                    .and_then(|params| self.decorated_list(&params)),
+            ),
+            METHOD_JOB_LIST => encode(decode::<JobListParams>(request).and_then(|params| {
+                let page = select_items(
+                    self.jobs.list(),
+                    params.selector.as_deref().unwrap_or_default(),
+                    JOB_LIST,
+                    JOB_LIST.default_items as usize,
+                )?;
+                Ok(sigil_protocol::JobListResult {
+                    jobs: page.items,
+                    total: page.total,
+                    truncated: page.truncated,
+                    next_selector: page.next_selector,
+                })
+            })),
             METHOD_JOB_GET => encode(
                 decode::<JobGetParams>(request)
                     .and_then(|params| self.jobs.get(&params.id))
@@ -637,7 +670,7 @@ impl Backend for NodeBackend {
                 encode(decode::<JobKillParams>(request).and_then(|params| self.jobs.kill(&params)))
             }
             METHOD_RESULT_READ => self.result_read(request),
-            METHOD_RESULT_LIST => encode(Ok(self.result_list(request))),
+            METHOD_RESULT_LIST => self.result_list(request),
             METHOD_RESULT_RELEASE => self.result_release(request),
             other => Terminal::Err(authorize::unknown_method(other)),
         }
@@ -797,6 +830,9 @@ impl NodeBackend {
             Err(_) => return Terminal::Err(result_unavailable(&params.id)),
         };
         let selector = params.selector.unwrap_or_default();
+        if let Err(error) = Selector::parse(selector.iter().map(String::as_str), RESULT_READ) {
+            return Terminal::Err(error.protocol(RESULT_READ.action));
+        }
         let max_bytes =
             usize::try_from(params.max_bytes.unwrap_or(RESULT_PAGE_BYTES)).unwrap_or(usize::MAX);
         match read::page(&self.streams, &path, &selector, max_bytes) {
@@ -823,25 +859,41 @@ impl NodeBackend {
     }
 
     /// `result.list`: the results this caller still has on this node.
-    fn result_list(&self, request: &Request) -> ResultListResult {
+    fn result_list(&self, request: &Request) -> Terminal {
+        let params: ResultListParams = match decode(request) {
+            Ok(params) => params,
+            Err(error) => return Terminal::Err(error),
+        };
         let agent = request.agent.as_deref();
         let results = self.streams.list(agent).unwrap_or_default();
-        ResultListResult {
-            results: results
-                .into_iter()
-                .map(|file| ResultInfo {
-                    id: file.id,
-                    bytes: file.bytes,
-                    lines: file.lines,
-                    created_s: file.created_s,
-                    last_read_s: file
-                        .modified
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|elapsed| elapsed.as_secs() as i64)
-                        .unwrap_or(0),
-                    closed: file.closed,
-                })
-                .collect(),
+        let items: Vec<ResultInfo> = results
+            .into_iter()
+            .map(|file| ResultInfo {
+                id: file.id,
+                bytes: file.bytes,
+                lines: file.lines,
+                created_s: file.created_s,
+                last_read_s: file
+                    .modified
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_secs() as i64)
+                    .unwrap_or(0),
+                closed: file.closed,
+            })
+            .collect();
+        match select_items(
+            items,
+            params.selector.as_deref().unwrap_or_default(),
+            RESULT_LIST,
+            RESULT_LIST.default_items as usize,
+        ) {
+            Ok(page) => encode(Ok(ResultListResult {
+                results: page.items,
+                total: page.total,
+                truncated: page.truncated,
+                next_selector: page.next_selector,
+            })),
+            Err(error) => Terminal::Err(error),
         }
     }
 

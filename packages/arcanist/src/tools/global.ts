@@ -1,4 +1,10 @@
 import { CoreError } from '#arcanist/domain/errors'
+import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
+import {
+  assertNoSelector,
+  assertSelector,
+  selectorPropertyForActions,
+} from '#arcanist/selection/schema'
 import type { ToolSpec } from '#arcanist/tools/spec'
 
 type GlobalAction = 'list' | 'read' | 'write' | 'edit' | 'delete'
@@ -10,6 +16,7 @@ interface GlobalArgs {
   readonly old_string?: string
   readonly new_string?: string
   readonly replace_all?: boolean
+  readonly selector?: readonly string[]
 }
 
 /**
@@ -44,21 +51,29 @@ export const globalTool: ToolSpec<GlobalArgs> = {
       old_string: { type: 'string', description: 'Literal text to replace for edit' },
       new_string: { type: 'string', description: 'Replacement text for edit' },
       replace_all: { type: 'boolean', description: 'Replace every match for edit' },
+      selector: selectorPropertyForActions([
+        READ_CAPABILITIES['global.list'],
+        READ_CAPABILITIES['global.read'],
+      ]),
     },
     required: ['action'],
   },
   async execute(args, ctx) {
     switch (args.action) {
       case 'list':
-        return ctx.global.list()
+        assertSelector(READ_CAPABILITIES['global.list'], args.selector)
+        return ctx.global.list(args.selector)
       case 'read':
-        return ctx.global.read(file(args))
+        assertSelector(READ_CAPABILITIES['global.read'], args.selector)
+        return ctx.global.read(file(args), args.selector)
       case 'write':
+        assertNoSelector('global.write', args.selector)
         if (args.content === undefined) {
           throw new CoreError('path_invalid', 'write needs content')
         }
         return ctx.global.write(file(args), args.content)
       case 'edit': {
+        assertNoSelector('global.edit', args.selector)
         if (args.old_string === undefined || args.new_string === undefined) {
           throw new CoreError('path_invalid', 'edit needs old_string and new_string')
         }
@@ -69,8 +84,11 @@ export const globalTool: ToolSpec<GlobalArgs> = {
         })
       }
       case 'delete':
+        assertNoSelector('global.delete', args.selector)
         return ctx.global.delete(file(args))
     }
+    const unhandled: never = args.action
+    throw new CoreError('bad_frame', `unknown global action ${String(unhandled)}`)
   },
 }
 

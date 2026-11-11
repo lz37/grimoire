@@ -44,9 +44,18 @@ function renderPage(page: ResultReadResult, node: string, id: string): string {
  */
 export function resultSource(rpc: RpcPort): ResultSource {
   return {
-    async list(scope) {
-      const result = await rpc.request<ResultListResult>(scope.node, METHOD_RESULT_LIST, {})
-      return textProduced(result, result.results.map(renderResult).join('\n') || '(no results)')
+    async list(scope, selector) {
+      const result = await rpc.request<ResultListResult>(
+        scope.node,
+        METHOD_RESULT_LIST,
+        selector === undefined ? {} : { selector },
+      )
+      const text = result.results.map(renderResult).join('\n') || '(no results)'
+      const notes =
+        result.next_selector === undefined
+          ? text
+          : `${text}\nnext: result { node: "${scope.node}", selector: ${JSON.stringify(result.next_selector)} }`
+      return textProduced(result, notes)
     },
 
     async read(scope, id, input): Promise<Produced> {

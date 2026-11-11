@@ -133,6 +133,9 @@ fn job_info_omits_what_a_live_job_does_not_have() {
     assert_eq!(
         to_json(JobListResult {
             jobs: vec![settled],
+            total: 1,
+            truncated: false,
+            next_selector: None,
         }),
         json!({
             "jobs": [{
@@ -147,6 +150,8 @@ fn job_info_omits_what_a_live_job_does_not_have() {
                 "lines": 42,
                 "exit_code": 1,
             }],
+            "total": 1,
+            "truncated": false,
         })
     );
     assert_eq!(
@@ -213,6 +218,9 @@ fn result_shapes_carry_a_page_its_facts_and_a_continuation() {
             last_read_s: 1_762_761_660,
             closed: true,
         }],
+        total: 1,
+        truncated: false,
+        next_selector: None,
     });
     assert_eq!(
         listing,
@@ -225,6 +233,8 @@ fn result_shapes_carry_a_page_its_facts_and_a_continuation() {
                 "last_read_s": 1_762_761_660i64,
                 "closed": true,
             }],
+            "total": 1,
+            "truncated": false,
         })
     );
     assert_eq!(

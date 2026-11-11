@@ -2,6 +2,8 @@ import { CoreError } from '#arcanist/domain/errors'
 import type { NodeRegistryPort } from '#arcanist/ports/types'
 import type { NodeInfo } from '#arcanist/ports/types'
 import { textProduced } from '#arcanist/render/text'
+import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
+import { readItems } from '#arcanist/selection/items'
 import type { NodeSource } from '#arcanist/sources/types'
 import type { Json } from '#arcanist/domain/errors'
 
@@ -26,11 +28,22 @@ function render(info: NodeInfo): string {
 /** Node listings and info over the registry projection. */
 export function nodeSource(registry: NodeRegistryPort): NodeSource {
   return {
-    async list() {
+    async list(selector) {
       const nodes = await registry.list()
+      const page = readItems(nodes, selector, READ_CAPABILITIES['node.list'])
+      const text = page.items.map(render).join('\n') || '(no nodes)'
+      const notes =
+        page.nextSelector === undefined
+          ? text
+          : `${text}\nnext: node { selector: ${JSON.stringify(page.nextSelector)} }`
       return textProduced(
-        { nodes: nodes.map(nodeValue) },
-        nodes.map(render).join('\n') || '(no nodes)',
+        {
+          nodes: page.items.map(nodeValue),
+          total: page.total,
+          truncated: page.truncated,
+          ...(page.nextSelector === undefined ? {} : { next_selector: [...page.nextSelector] }),
+        },
+        notes,
       )
     },
     async info(name) {

@@ -1,5 +1,7 @@
 import { assertPathShape } from '#arcanist/domain/path'
 import { resolveScope } from '#arcanist/domain/scope'
+import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
+import { assertNoSelector, selectorPropertyForActions } from '#arcanist/selection/schema'
 import type { ToolSpec } from '#arcanist/tools/spec'
 
 interface ReadArgs {
@@ -25,11 +27,10 @@ export const readTool: ToolSpec<ReadArgs> = {
         type: 'string',
         description: 'Relative path when workspace is set, absolute otherwise',
       },
-      selector: {
-        type: 'array',
-        items: { type: 'string' },
-        description: 'Line ranges, plus "raw" to suppress line numbers',
-      },
+      selector: selectorPropertyForActions([
+        READ_CAPABILITIES['read.text'],
+        READ_CAPABILITIES['read.directory'],
+      ]),
       max_bytes: {
         type: 'integer',
         minimum: 1,
@@ -47,6 +48,7 @@ export const readTool: ToolSpec<ReadArgs> = {
   async execute(args, ctx) {
     const scope = resolveScope(args, ctx.anchor, ctx.bindings)
     assertPathShape(scope, args.path)
+    if ((args.mode ?? 'text') === 'img') assertNoSelector('read.img', args.selector)
     return ctx.fs.read(scope, args.path, {
       ...(args.selector === undefined ? {} : { selector: args.selector }),
       ...(args.max_bytes === undefined ? {} : { maxBytes: args.max_bytes }),

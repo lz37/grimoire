@@ -8,6 +8,7 @@ fn search_params_carry_the_workspace_budget_and_case_switch() {
             pattern: "src/**/*.ts".to_string(),
             workspace: None,
             max_results: 200,
+            selector: None,
         }),
         json!({
             "path": "/home/dev/proj",
@@ -23,6 +24,7 @@ fn search_params_carry_the_workspace_budget_and_case_switch() {
             workspace: Some("proj".to_string()),
             max_results: 50,
             ignore_case: Some(true),
+            selector: Some(vec!["1-20".to_string()]),
         }),
         json!({
             "path": "src",
@@ -31,6 +33,7 @@ fn search_params_carry_the_workspace_budget_and_case_switch() {
             "workspace": "proj",
             "max_results": 50,
             "ignore_case": true,
+            "selector": ["1-20"],
         })
     );
     // Absent `ignore_case` means case-sensitive, and an omitted field keeps
@@ -43,6 +46,7 @@ fn search_params_carry_the_workspace_budget_and_case_switch() {
             workspace: None,
             max_results: 50,
             ignore_case: None,
+            selector: None,
         }),
         json!({ "path": "src", "pattern": "todo", "max_results": 50 })
     );
@@ -57,13 +61,17 @@ fn search_results_are_path_matches_and_line_matches() {
                 path: "/home/dev/proj/src/a.ts".to_string(),
                 kind: EntryKind::File,
             }],
+            total: 2,
             truncated: true,
+            next_selector: Some(vec!["2-2".to_string()]),
             workspace: Some("proj".to_string()),
         }),
         json!({
             "path": "/home/dev/proj",
             "matches": [{ "path": "/home/dev/proj/src/a.ts", "kind": "file" }],
+            "total": 2,
             "truncated": true,
+            "next_selector": ["2-2"],
             "workspace": "proj",
         })
     );
@@ -75,7 +83,9 @@ fn search_results_are_path_matches_and_line_matches() {
                 line: 7,
                 text: "  // TODO: drop this".to_string(),
             }],
+            total: 1,
             truncated: false,
+            next_selector: None,
             workspace: None,
         }),
         json!({
@@ -85,6 +95,7 @@ fn search_results_are_path_matches_and_line_matches() {
                 "line": 7,
                 "text": "  // TODO: drop this",
             }],
+            "total": 1,
             "truncated": false,
         })
     );

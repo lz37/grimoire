@@ -265,7 +265,7 @@ fn the_table_evicts_the_oldest_settled_job_and_refuses_when_all_are_live() {
         )
         .expect("room was made")
         .commit();
-    let listed = manager.list().jobs;
+    let listed = manager.list();
     assert_eq!(listed.len(), MAX_RETAINED_JOBS as usize);
     assert!(listed.iter().all(|job| job.id != admitted[0].id()));
     assert!(listed.iter().any(|job| job.id == replacement.id()));
@@ -284,13 +284,10 @@ fn a_slot_is_held_before_the_process_exists() {
             64 * 1024,
         )
         .expect("a free slot");
-    assert!(
-        manager.list().jobs.is_empty(),
-        "a reservation is not a job yet"
-    );
+    assert!(manager.list().is_empty(), "a reservation is not a job yet");
     let job = held.commit();
-    assert_eq!(manager.list().jobs.len(), 1);
-    assert_eq!(manager.list().jobs[0].id, job.id());
+    assert_eq!(manager.list().len(), 1);
+    assert_eq!(manager.list()[0].id, job.id());
 }
 
 #[test]
@@ -327,7 +324,7 @@ fn a_reservation_that_is_never_committed_drops_its_file_and_restores_the_record(
         );
         drop(reservation);
     }
-    let listed = manager.list().jobs;
+    let listed = manager.list();
     assert_eq!(listed.len(), MAX_RETAINED_JOBS as usize);
     assert!(
         listed.iter().any(|job| job.id == first.id()),
