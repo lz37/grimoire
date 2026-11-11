@@ -10,3 +10,4 @@ packages/sigil/src/protocol.gen.ts
 node_modules
 target.md
 /e2e/.artifacts
+/plan/todos.md
