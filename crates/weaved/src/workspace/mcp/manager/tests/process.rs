@@ -1,3 +1,4 @@
+use super::super::process::State;
 use super::*;
 
 #[tokio::test]
@@ -249,4 +250,83 @@ async fn a_connection_that_ends_on_its_own_is_degraded() {
         .await
         .expect_err("a degraded server answers no calls");
     assert_eq!(error.reason(), Some(REASON_MCP_STOPPED));
+}
+
+/// `mcp.stop` is the operator's own end, so the slot is `Empty` afterwards: the
+/// next operation answers the plain `mcp_stopped` of a server nobody started, and
+/// the idle mark or the failure of the process that was stopped is forgotten.
+#[tokio::test]
+async fn a_stop_moves_the_slot_to_empty() {
+    let harness = Harness::new();
+    harness.server("alpha", Fixture::default());
+    harness.server("broken", Fixture::default().refusing());
+    let (_registry, workspace) = project("mcp-stop-empty", &["alpha", "broken"]);
+    let (alpha, broken) = (&workspace.servers[0], &workspace.servers[1]);
+
+    harness
+        .runtime
+        .start(&workspace, &[alpha])
+        .await
+        .expect("start alpha");
+    let failed = harness
+        .runtime
+        .start(&workspace, &[broken])
+        .await
+        .expect("a refused start is an answer, not a transport failure");
+    assert_eq!(failed[0].status, WorkspaceStatus::Degraded);
+
+    // The idle ticker is the other state a stop has to clear.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    assert_eq!(
+        harness.runtime.reclaim(Duration::from_secs(60)).await.len(),
+        1
+    );
+    let idle = harness
+        .runtime
+        .list(&workspace, &[alpha], None)
+        .await
+        .expect_err("the server was reclaimed");
+    assert_eq!(idle.reason(), Some(REASON_MCP_IDLE_STOPPED));
+
+    let stopped = harness
+        .runtime
+        .stop(&workspace, &[alpha, broken])
+        .await
+        .expect("stop both");
+    assert_eq!(
+        stopped
+            .iter()
+            .map(|answer| answer.status)
+            .collect::<Vec<_>>(),
+        vec![WorkspaceStatus::Stopped, WorkspaceStatus::Stopped]
+    );
+    assert_eq!(
+        harness
+            .runtime
+            .status(&workspace.name, workspace.registration, "broken"),
+        WorkspaceStatus::Stopped,
+        "a stopped server is stopped, not degraded by the failure it forgot"
+    );
+    let after = harness
+        .runtime
+        .list(&workspace, &[alpha], None)
+        .await
+        .expect_err("a stopped server is not running");
+    assert_eq!(
+        after.reason(),
+        Some(REASON_MCP_STOPPED),
+        "an explicit stop must not keep answering idle_stopped"
+    );
+}
+
+#[test]
+fn a_failed_start_keeps_the_idle_marker() {
+    let slot = Slot::default();
+    slot.lock().state = State::IdleStopped;
+    slot.fail(sigil_protocol::ProtocolError::upstream(
+        "failed",
+        "start failed after reclaim",
+    ));
+    assert!(matches!(slot.absent(), Absent::IdleStopped));
 }
