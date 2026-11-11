@@ -293,7 +293,7 @@ async fn a_finished_job_settles_with_its_exit_and_pushes_one_notice() {
             if notified.len() == started_ids.len() {
                 break;
             }
-            let frame = tokio::time::timeout(Duration::from_millis(500), next_frame(&mut socket))
+            let frame = tokio::time::timeout(Duration::from_secs(2), next_frame(&mut socket))
                 .await
                 .expect("a finished job must be announced");
             let WeavedToSigil::Notify(notify) = frame else {

@@ -64,7 +64,7 @@ must also set `preset.enabled: false`.
 A tool result that is too large to inline is **not** kept by the host. The node
 writes it to its own `streams` directory (one append-only JSONL per result) and
 answers with an id; `result { node, id, selector }` pages it. The host keeps no
-bytes, no index, and no cursor — the preset plane only forwards the call and, when
+bytes, no index, and no page token — the preset plane only forwards the call and, when
 the output is cut, renders the `Next:` line the node computed.
 
 That split is why a result survives a host restart but not a node restart, and why

@@ -83,7 +83,7 @@ dsh 进程
 - 心跳：20s ping / 45s 无 pong 视为掉线；未完成 request 以 `node_offline` 失败。
 - 关闭码：`4001` 未认证、`4002` 版本不兼容、`4003` 被顶替、`4004` 过载、`4005` 服务端关停、`4006` 帧非法、`4007` 名字冲突。
 - 自动重连：`4001/4002/4003/4006/4007` 终止；其余 backoff 1s→30s；request 不排队重放。
-- `protocol_version` 为 `"1"`；`grant_roots` 已删除，版本号暂不回收。
+- `protocol_version` 为 `"3"`；`"2"` 在握手阶段被拒。
 
 ### 3.2 方法
 
@@ -408,14 +408,15 @@ anchor { "node": "dev", "workspace": "proj" }
 
 ### 10.1 发现与调用
 
-- `mcp` 空参列 server（字段：`node/workspace/server/status/tools/resources`）。
-- `mcp {node, workspace, server}` 展开 tools/resources（摘要）。
-- `mcp {action: "call", …, tool, arguments}` 调用。
-- `mcp {action: "resource", …, uri}` 读资源。
-- `mcp {action: "start"|"stop"|"restart", …}` 生命周期。
+- `mcp` 默认 `action:"list"` 返回每个 server 的 tool summary（`name`/`description?`），每批 32 条并返回 `next_selector`。
+- `mcp {action:"describe", …, server, tool}` 返回唯一完整 `Tool` 对象。
+- `mcp {action:"resources", …, server, selector?}` 读节点缓存的完整 resource 快照；模板只在第一批。
+- `mcp {action:"resource", …, server, uri, selector?}` 读一个资源；文本资源使用行 selector/raw，非文本保持 attachment/result 规则。
+- `mcp {action:"call", …, tool, arguments}` 调用。
+- `mcp {action:"start"|"stop"|"restart", …}` 生命周期。
 - `lsp` 空参列 server；`diagnostics` 需要 `path`；`definition`/`references`/`hover` 需要 `line`/`column`。
 - 所有结果返回字段；模型复制字段。
-- `mcp.resources` 一次一页：协议带 `cursor`、回 `next_cursor`；模板只在未给 cursor 时列出。工具层还没有 `cursor` 参数，模型的续读在 `next_cursor` 处断掉（§15.1）。
+- `mcp.resources` 不在 wire 上暴露上游分页：节点拉完上游所有页并缓存，按资源 selector 分批；`resources/list_changed` 清空快照，续读旧 selector 报 `mcp_not_listed`。
 - `lsp` 的 server 行来自 `workspace.status` 的 `{server, status}`，没有单独的 `lsp.list`；跨 workspace fan-out 在 `packages/arcanist/src/runtime/fanout.ts`，默认上限 32 个 workspace。
 - 跨部署 fan-out 只枚举镜像里的 live workspace；离线节点不贡献任何行（而不是贡献超时行）。
 - LSP 导航超时结束该 LSP 会话，与格式化失败同一规则。
@@ -492,7 +493,7 @@ shell  → { resolved_as, tail: { stdout, stderr }, id?, facts }
 | sigil          | `scope_invalid` / `scope_too_broad` / `scope_empty` | 搜索 scope 语法/预算/空匹配                                                                                                                  |
 | sigil          | `timeout` / `cancelled`                             | 超时/取消                                                                                                                                    |
 | sigil          | `version_mismatch`                                  | 协议版本不兼容                                                                                                                               |
-| sigil / weaved | `bad_frame`                                         | 帧非法，或 cursor 越界                                                                                                                       |
+| sigil / weaved | `bad_frame`                                         | 帧非法，或 selector 参数不在协议允许的形状                                                                                                   |
 | sigil / weaved | `overloaded`                                        | 在飞请求或 retained job 超限                                                                                                                 |
 | weaved         | `ws_name_taken` / `ws_path_taken`                   | workspace 重名/路径占用                                                                                                                      |
 | weaved         | `ws_not_started`                                    | workspace 未 start                                                                                                                           |
@@ -508,7 +509,7 @@ shell  → { resolved_as, tail: { stdout, stderr }, id?, facts }
 - `error.data` 只放结构化补充；程序按 code 路由，不解析 message。
 - 图片失败复用 `path_invalid` + `data.reason: illegal_on_target`。
 - 分工：`node_*` / `ws_*` 由 sigil 在路由前判；`path_*` / 能力类由 weaved 判。
-- 握手只接受 `"2"`；`"1"` 在握手阶段直接被拒。
+- 握手只接受 `"3"`；`"2"` 在握手阶段直接被拒。
 - `WsConfigDenied` 仍在校验表里，但安全面移除后没有产生方（§15.1）。
 - `selector_fallback` 仍是生成协议里的可选字段，只为旧节点兼容：arcanist 无生产/消费方，weaved 仍消费旧对端发来的拆分 selector；它不是工具地址。
 
@@ -519,7 +520,7 @@ shell  → { resolved_as, tail: { stdout, stderr }, id?, facts }
 - Rust：protocol 115 项（lib 92 + export 3 + fixtures 19 + generated 1）+ weaved 604 项；`cargo fmt`、严格 clippy、`cargo test` 通过。
 - Node：arcanist 99 项 + sigil 122 项 + 插件 181 项；`pnpm check`、`pnpm test` 通过。
 - 已实现：字段化 §10 工具面、`anchor`（整组替换/子 Agent 继承/跨 Agent 设置）、`node`/`workspace` 列表与生命周期、`read`（文件/目录/图片）、`write`/`edit`/`delete`、`global*`、`result`、`mcp`（列表/调用/资源/生命周期/跨 workspace fan-out）、`lsp`（列表/诊断/定义/引用/hover）、`shell`/`job_*`、`glob`/`grep`、`grimoire-workflow` system section。
-- 已实现（Rust §17）：`fs.list`、`node.describe`、`machine`、LSP UTF-16 navigation、MCP resources/templates、`lsp_exited`/`mcp_catalog_changed`、协议 `"2"`。
+- 已实现（Rust §17）：`fs.list`、`node.describe`、`machine`、LSP UTF-16 navigation、MCP resources/templates、`lsp_exited`/`mcp_catalog_changed`、协议 `"3"`。
 - 已移除：沙盒、保护面、审批、grants、`res://` 工具面与旧 `docs` 工具；`docs/` 保留给人。
 - 真实 dsh + weaved E2E：12 个场景通过（standard 基线、文件循环、anchor、文件页/目录、global、MCP、LSP、shell/job、错误码、协议版本、图片、stored result）；真实模型全量 E2E 见 §20。
 - 未实现：Windows Job Object、PTC、macOS/Android/iOS 特定工作；macOS Seatbelt 随沙盒删除。
@@ -543,7 +544,6 @@ shell  → { resolved_as, tail: { stdout, stderr }, id?, facts }
 | `node.describe` 未被工具调用  | 协议与 weaved 都有；`node` 仍从 registry 的 `hello.description` 回答（离线也答） |
 | `WsConfigDenied` 无产生方     | 安全面移除后的死条目：删除或复用，未定                                           |
 | observe TTL 是常量            | `WATCH_TTL = 10 min`，未做成节点配置                                             |
-| MCP 资源游标未暴露            | 节点支持 `cursor`/`next_cursor`，工具层缺参数，模型读不到第二页                  |
 | 大结果/建议通道               | 已落地（2026-11-10，见 §20）；`plan/target.md` 已删除                            |
 
 ### 15.2 已否决
@@ -841,28 +841,36 @@ const anchorTool: ToolSpec = {
 const mcp: ToolSpec = {
   name: 'mcp',
   description:
-    'List MCP servers/tools or call one tool. List first, then copy node/workspace/server/tool fields.',
+    'List tool summaries, describe one tool, list/read resources, call one tool, or control a server.',
   parameters: {
     type: 'object',
     properties: {
-      action: { type: 'string', enum: ['list', 'call', 'resource', 'start', 'stop', 'restart'] },
+      action: {
+        type: 'string',
+        enum: ['list', 'describe', 'resources', 'resource', 'call', 'start', 'stop', 'restart'],
+      },
       node: { type: 'string' },
       workspace: { type: 'string' },
       server: { type: 'string' },
       tool: { type: 'string' },
       arguments: { type: 'object' },
       uri: { type: 'string' },
+      selector: { type: 'array', items: { type: 'string' } },
     },
   },
   async execute(args, ctx) {
     const scope = resolveScope(args, ctx.anchor, ctx.bindings)
     switch (args.action ?? 'list') {
       case 'list':
-        return ctx.mcp.list(scope, args.server)
+        return ctx.mcp.list(scope, args.server, args.selector)
+      case 'describe':
+        return ctx.mcp.describe(scope, args.server!, args.tool!)
+      case 'resources':
+        return ctx.mcp.resources(scope, args.server!, args.selector)
+      case 'resource':
+        return ctx.mcp.resource(scope, args.server!, args.uri!, args.selector)
       case 'call':
         return ctx.mcp.call(scope, args.server!, args.tool!, args.arguments ?? {})
-      case 'resource':
-        return ctx.mcp.resource(scope, args.server!, args.uri!)
       default:
         return ctx.mcp.control(scope, args.action, args.server)
     }
@@ -1098,10 +1106,10 @@ lsp.hover       { workspace, path, line, column } → { servers: [{ server, cont
 #### MCP resources
 
 ```text
-mcp.resources           { workspace, servers?, cursor? }
-                        → { servers: [{ server, resources[], templates[], next_cursor?, error? }] }
-mcp.resource            { workspace, server, uri }
-                        → { server, contents: [{ uri, mimeType?, text }] }
+mcp.resources           { workspace, servers?, selector? }
+                        → { servers: [{ server, resources[], templates[], total, truncated, next_selector?, error? }] }
+mcp.resource            { workspace, server, uri, selector? }
+                        → { server, contents: [{ uri, mimeType?, text }], first_line?, last_line?, total_lines?, truncated, next_selector? }
 ```
 
 - `initialize` 解析 `capabilities.resources`（`listChanged`、`subscribe`）；能力缺失时资源操作返回 `mcp_unsupported`，不是空列表。
@@ -1115,7 +1123,7 @@ mcp.resource            { workspace, server, uri }
 | ------------- | --------------------------------------------------------------------------------------------------------------------- |
 | `notify` kind | 新增 `lsp_exited`（`{workspace, server, reason?}`）、`mcp_catalog_changed`（`{workspace, server, tools, resources}`） |
 | 合并          | 节点侧按 `(workspace, server, kind)` 1s 合并，防崩溃循环                                                              |
-| 协议版本      | 删除 `grant_roots` 后语义变化；升 `"2"`，`"1"` 在握手拒绝，避免新旧插件静默错配                                       |
+| 协议版本      | MCP list/resources 改为 summary + selector 快照；升 `"3"`，`"2"` 在握手拒绝，避免旧插件按上游分页形状解析             |
 
 ### 17.5 安全删除（简述）
 
@@ -1139,7 +1147,7 @@ mcp.resource            { workspace, server, uri }
 - `fs.list` 的 link/排序/上限/truncated 有用例；
 - LSP 导航覆盖非 ASCII 位置的 UTF-16 换算；
 - MCP 无 resources 能力时返回 `mcp_unsupported`；
-- `"1"` 连接被拒绝，`"2"` 完成握手；
+- `"2"` 连接被拒绝，`"3"` 完成握手；
 - `cargo fmt`、严格 clippy、`cargo test` 全绿。
 
 ## 18. 术语

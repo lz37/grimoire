@@ -708,14 +708,31 @@ pub(super) fn samples() -> Vec<Sample> {
             },
         ),
         sample(
+            "McpListParams",
+            McpListParams {
+                workspace: "proj".to_string(),
+                servers: Some(vec!["git".to_string()]),
+                selector: Some(vec!["1-32".to_string()]),
+            },
+        ),
+        sample(
+            "McpToolSummary",
+            McpToolSummary {
+                name: "status".to_string(),
+                description: Some("Show the working tree status".to_string()),
+            },
+        ),
+        sample(
             "McpServerTools",
             McpServerTools {
                 server: "git".to_string(),
-                tools: vec![serde_json::json!({
-                    "name": "status",
-                    "description": "Show the working tree status",
-                    "inputSchema": { "type": "object" },
-                })],
+                tools: vec![McpToolSummary {
+                    name: "status".to_string(),
+                    description: Some("Show the working tree status".to_string()),
+                }],
+                total: 1,
+                truncated: false,
+                next_selector: None,
             },
         ),
         sample(
@@ -725,6 +742,9 @@ pub(super) fn samples() -> Vec<Sample> {
                 servers: vec![McpServerTools {
                     server: "git".to_string(),
                     tools: Vec::new(),
+                    total: 0,
+                    truncated: false,
+                    next_selector: None,
                 }],
             },
         ),
@@ -857,7 +877,7 @@ pub(super) fn samples() -> Vec<Sample> {
             McpResourcesParams {
                 workspace: "proj".to_string(),
                 servers: Some(vec!["docs".to_string()]),
-                cursor: Some("page-2".to_string()),
+                selector: Some(vec!["1-32".to_string()]),
             },
         ),
         sample(
@@ -873,7 +893,9 @@ pub(super) fn samples() -> Vec<Sample> {
                     "uriTemplate": "file:///srv/docs/{path}",
                     "name": "doc",
                 })],
-                next_cursor: Some("page-3".to_string()),
+                total: 1,
+                truncated: false,
+                next_selector: None,
                 error: None,
             },
         ),
@@ -885,7 +907,9 @@ pub(super) fn samples() -> Vec<Sample> {
                     server: "docs".to_string(),
                     resources: Vec::new(),
                     templates: Vec::new(),
-                    next_cursor: None,
+                    total: 0,
+                    truncated: false,
+                    next_selector: None,
                     error: None,
                 }],
             },
@@ -896,6 +920,7 @@ pub(super) fn samples() -> Vec<Sample> {
                 workspace: "proj".to_string(),
                 server: "docs".to_string(),
                 uri: "file:///srv/docs/README.md".to_string(),
+                selector: Some(vec!["1-10".to_string()]),
                 max_bytes: None,
             },
         ),
@@ -914,8 +939,13 @@ pub(super) fn samples() -> Vec<Sample> {
                 contents: vec![McpResourceContents {
                     uri: "file:///srv/docs/README.md".to_string(),
                     mime_type: Some("text/markdown".to_string()),
-                    text: Some("# Docs".to_string()),
+                    text: Some("1:# Docs".to_string()),
                 }],
+                first_line: Some(1),
+                last_line: Some(1),
+                total_lines: Some(1),
+                truncated: false,
+                next_selector: None,
             },
         ),
         sample(

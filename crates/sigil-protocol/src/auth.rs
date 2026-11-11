@@ -28,7 +28,7 @@ mod tests {
     /// `fixtures/valid/auth_payload.json`.
     const PAYLOAD_HEX: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\
 38663134653435662d366131622d346433632d396532662d3061316232633364346535663\
-2";
+3";
 
     fn nonce() -> Nonce {
         let mut raw = [0u8; NONCE_BYTES];

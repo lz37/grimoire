@@ -114,9 +114,9 @@ impl ClientHandler for CatalogWatcher {
         std::future::ready(())
     }
 
-    /// The upstream invalidated its resource catalog. This client keeps no cached
-    /// resource page, so the only state to move is the generation; the notice is
-    /// what a caller acts on.
+    /// The upstream invalidated its resource catalog. The cached snapshot no
+    /// longer describes it, so an old continuation must list again before it can
+    /// be read.
     fn on_resource_list_changed(
         &self,
         _context: NotificationContext<RoleClient>,

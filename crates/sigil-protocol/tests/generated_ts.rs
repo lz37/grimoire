@@ -28,7 +28,7 @@ fn the_module_carries_the_header_and_the_named_constants() {
     // version, the upgrade path, a method, an error reason, and the union the
     // failure vocabulary is derived from.
     for expected in [
-        "export const PROTOCOL_VERSION = \"2\" as const;",
+        "export const PROTOCOL_VERSION = \"3\" as const;",
         "export const SIGIL_WS_PATH = \"/sigil\" as const;",
         "export const METHOD_FS_READ = \"fs.read\" as const;",
         "export const REASON_FILE_CHANGED = \"file_changed\" as const;",

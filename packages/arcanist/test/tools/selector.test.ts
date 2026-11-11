@@ -4,6 +4,7 @@ import { globalTool } from '#arcanist/tools/global'
 import { grepTool } from '#arcanist/tools/grep'
 import { jobTool } from '#arcanist/tools/job'
 import { lspTool } from '#arcanist/tools/lsp'
+import { mcpTool } from '#arcanist/tools/mcp'
 import { nodeTool } from '#arcanist/tools/node'
 import { readTool } from '#arcanist/tools/read'
 import { resultTool } from '#arcanist/tools/result'
@@ -68,6 +69,8 @@ describe('selector tool contracts', () => {
         { action: 'hover', path: 'a.ts', line: 1, column: 1, selector: ['raw'] },
         'lsp.hover',
       ],
+      [mcpTool, { action: 'list', selector: ['raw'] }, 'mcp.list'],
+      [mcpTool, { action: 'resources', server: 'docs', selector: ['raw'] }, 'mcp.resources'],
       [globTool, { path: 'src', pattern: '*.ts', selector: ['raw'] }, 'glob'],
       [grepTool, { path: 'src', pattern: 'x', selector: ['raw'] }, 'grep.content'],
       [grepTool, { path: 'src', pattern: 'x', mode: 'count', selector: ['raw'] }, 'grep.count'],
@@ -118,6 +121,7 @@ describe('selector tool contracts', () => {
       [grepTool, 'grep.content'],
       [resultTool, 'result.list'],
       [readTool, 'read.text'],
+      [mcpTool, 'mcp.list'],
     ] as const
 
     for (const [tool, action] of cases) {

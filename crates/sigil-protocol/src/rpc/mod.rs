@@ -74,12 +74,12 @@
 //! node, which reads the document text itself.
 //!
 //! The resource slice adds `mcp.resources` and `mcp.resource`. `mcp.resources`
-//! answers one upstream page per server (with its `next_cursor`) plus that
-//! server's templates, which are listed but never expanded. `mcp.resource` reads
-//! one URI: text is passed through, and a binary resource is projected as
-//! `[Binary content: <mime>, <n> base64 chars]` instead of its
-//! bytes. A server that did not declare the `resources` capability answers
-//! `mcp_unsupported` rather than an empty list.
+//! answers a selector page from the node's complete, cached resource snapshot,
+//! plus that server's templates on the first batch. `mcp.resource` reads one URI:
+//! a text resource is paged by lines and `raw`, and a binary resource is projected
+//! as `[Binary content: <mime>, <n> base64 chars]` instead of its bytes. A server
+//! that did not declare the `resources` capability answers `mcp_unsupported`
+//! rather than an empty list.
 //!
 //! These are contract shapes only: this module declares and validates them.
 //! Weaved answers every method above; whether a given node can is advertised in
@@ -306,8 +306,6 @@ pub const REASON_FILE_CHANGED: &str = "file_changed";
 pub const REASON_JOB_UNKNOWN: &str = "job_unknown";
 /// `data.reason` for refusing to admit a job while every retained job is live.
 pub const REASON_JOB_CAPACITY: &str = "job_capacity";
-/// `data.reason` for a `job.output` cursor past everything the job produced.
-pub const REASON_CURSOR_AHEAD: &str = "cursor_ahead";
 /// `data.reason` for a request whose parameters do not fit the method.
 pub const REASON_INVALID_PARAMS: &str = "invalid_params";
 /// `data.reason` for a line or range selector outside the shared grammar.
@@ -1931,25 +1929,45 @@ pub struct McpLifecycleResult {
     pub servers: Vec<McpServerState>,
 }
 
-/// One running MCP server's enumerated tool catalog.
-///
-/// `tools` holds that server's own `tools/list` `Tool` objects unchanged, so
-/// `name`, `description`, `inputSchema` and every field this crate has never
-/// heard of reach the caller verbatim. There is no second, hand-maintained MCP
-/// schema here: the catalog is the upstream's JSON.
+/// One tool as a discovery result: enough to choose it, not its full schema.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct McpToolSummary {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub description: Option<String>,
+}
+
+/// One running MCP server's selected tool summaries.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct McpServerTools {
     pub server: String,
-    // The server's own `tools/list` objects, passed through untyped.
-    #[ts(type = "Array<unknown>")]
-    pub tools: Vec<serde_json::Value>,
+    pub tools: Vec<McpToolSummary>,
+    /// Number of tools the server listed, not the number returned.
+    #[serde(default)]
+    pub total: u32,
+    /// The selector left tools unread.
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub next_selector: Option<Vec<String>>,
 }
 
-/// `mcp.list` result: one catalog per selected server that is running.
-///
-/// A server that enumerated zero tools is a valid empty catalog, distinct from a
-/// server that was never enumerated; `mcp.list` never starts a stopped server,
-/// so naming one is `mcp_unavailable` rather than an implicit start.
+/// Parameters of `mcp.list`: one workspace, optional server selection, and a tool window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct McpListParams {
+    pub workspace: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub servers: Option<Vec<String>>,
+    /// Tool item ranges; absent names the default window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub selector: Option<Vec<String>>,
+}
+
+/// `mcp.list` result: one selected page per server that is running.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct McpListResult {
     pub workspace: String,
@@ -1993,13 +2011,9 @@ pub struct McpCallParams {
     pub max_bytes: Option<u64>,
 }
 
-/// Parameters of `mcp.resources`: one workspace, which of its servers, and where
-/// in the upstream's own pagination to continue.
-///
-/// `cursor` is the `next_cursor` a previous answer carried, passed back verbatim;
-/// absent starts at the first page. Templates are listed only on that first page,
-/// because they are a description of the server's URI space rather than a list to
-/// page through.
+/// Parameters of `mcp.resources`: one workspace, which of its servers, and a
+/// resource item window. The node caches the complete upstream enumeration and
+/// never exposes its pagination tokens.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct McpResourcesParams {
     /// Workspace whose MCP servers are asked.
@@ -2008,23 +2022,18 @@ pub struct McpResourcesParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub servers: Option<Vec<String>>,
-    /// Upstream cursor from a previous `next_cursor`; absent asks the first page.
+    /// Resource item ranges; absent names the default window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub cursor: Option<String>,
+    pub selector: Option<Vec<String>>,
 }
 
-/// One server's resource page.
+/// One server's selected resource page.
 ///
 /// `resources` and `templates` are the server's own `resources/list` and
 /// `resources/templates/list` objects, unchanged. A template is listed, never
-/// expanded: the caller decides which URI to build and read. `next_cursor` is the
-/// upstream's own cursor for the next page and absent on the last page.
-///
-/// `error` is per server. A server that did not declare the `resources`
-/// capability answers `mcp_unsupported` here instead of an empty list, so "this
-/// server has no resources" and "this server cannot list resources" stay
-/// distinguishable.
+/// expanded: the caller decides which URI to build and read. Templates appear
+/// only in the first batch.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct McpServerResources {
     pub server: String,
@@ -2034,9 +2043,15 @@ pub struct McpServerResources {
     // The server's own `resources/templates/list` objects, passed through untyped.
     #[ts(type = "Array<unknown>")]
     pub templates: Vec<serde_json::Value>,
+    /// Number of resources the server listed, not the number returned.
+    #[serde(default)]
+    pub total: u32,
+    /// The selector left resources unread.
+    #[serde(default)]
+    pub truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub next_cursor: Option<String>,
+    pub next_selector: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub error: Option<ProtocolError>,
@@ -2058,6 +2073,10 @@ pub struct McpResourceParams {
     pub server: String,
     /// The resource URI exactly as the server listed it, or as a template expands it.
     pub uri: String,
+    /// Text resource line ranges; absent names the default window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub selector: Option<Vec<String>>,
     /// Inline budget of the whole answer (`X`). Absent means
     /// [`DEFAULT_RESULT_BYTES`]. An answer that crosses it is stored on the node,
     /// under the `id` the result carries, and `value` becomes its summary.
@@ -2094,6 +2113,24 @@ pub struct McpResourceContents {
 pub struct McpResourceResult {
     pub server: String,
     pub contents: Vec<McpResourceContents>,
+    /// First line this page selected, when one was selected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub first_line: Option<u64>,
+    /// Last line of this page, or 0 when it returned none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub last_line: Option<u64>,
+    /// Number of lines in the text resource.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub total_lines: Option<u64>,
+    /// The page stopped at its byte budget or left text unread.
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub next_selector: Option<Vec<String>>,
 }
 
 /// What one `mcp.call` or `mcp.resource` answers.

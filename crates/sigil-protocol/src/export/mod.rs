@@ -49,16 +49,17 @@ use crate::rpc::{
     METHOD_RESULT_LIST, METHOD_RESULT_READ, METHOD_RESULT_RELEASE, METHOD_SEARCH_GLOB,
     METHOD_SEARCH_GREP, METHOD_SHELL_RUN, METHOD_SHELL_START, METHOD_WORKSPACE_CLOSE,
     METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS,
-    McpCallParams, McpLifecycleResult, McpListResult, McpResourceContents, McpResourceParams,
-    McpResourceResult, McpResourcesParams, McpResourcesResult, McpResult, McpServerResources,
-    McpServerState, McpServerTools, McpServersParams, McpSummary, McpToolParams,
-    NodeDescribeParams, NodeDescribeResult, Precondition, REASON_CURSOR_AHEAD, REASON_FILE_CHANGED,
-    REASON_JOB_CAPACITY, REASON_JOB_UNKNOWN, RESULT_PAGE_BYTES, ReadResolution, ResultInfo,
-    ResultListResult, ResultReadParams, ResultReadResult, ResultReleaseParams, ResultReleaseResult,
-    SearchGlobParams, SearchGlobResult, SearchGrepParams, SearchGrepResult, SearchLineMatch,
-    SearchPathMatch, ShellKind, ShellRunParams, ShellRunResult, ShellStartParams, ShellStartResult,
-    ShellTail, WorkspaceEnvironment, WorkspaceInfo, WorkspaceListResult, WorkspaceNameParams,
-    WorkspaceOpenParams, WorkspaceService, WorkspaceStatus, WriteOperation,
+    McpCallParams, McpLifecycleResult, McpListParams, McpListResult, McpResourceContents,
+    McpResourceParams, McpResourceResult, McpResourcesParams, McpResourcesResult, McpResult,
+    McpServerResources, McpServerState, McpServerTools, McpServersParams, McpSummary,
+    McpToolParams, McpToolSummary, NodeDescribeParams, NodeDescribeResult, Precondition,
+    REASON_FILE_CHANGED, REASON_JOB_CAPACITY, REASON_JOB_UNKNOWN, RESULT_PAGE_BYTES,
+    ReadResolution, ResultInfo, ResultListResult, ResultReadParams, ResultReadResult,
+    ResultReleaseParams, ResultReleaseResult, SearchGlobParams, SearchGlobResult, SearchGrepParams,
+    SearchGrepResult, SearchLineMatch, SearchPathMatch, ShellKind, ShellRunParams, ShellRunResult,
+    ShellStartParams, ShellStartResult, ShellTail, WorkspaceEnvironment, WorkspaceInfo,
+    WorkspaceListResult, WorkspaceNameParams, WorkspaceOpenParams, WorkspaceService,
+    WorkspaceStatus, WriteOperation,
 };
 use crate::version::{
     CLOSE_BAD_FRAME, CLOSE_NAME_CONFLICT, CLOSE_OVERLOADED, CLOSE_REPLACED, CLOSE_SHUTDOWN,
@@ -228,7 +229,6 @@ const CONSTANTS: &[Constant] = &[
     text("REASON_FILE_CHANGED", REASON_FILE_CHANGED),
     text("REASON_JOB_UNKNOWN", REASON_JOB_UNKNOWN),
     text("REASON_JOB_CAPACITY", REASON_JOB_CAPACITY),
-    text("REASON_CURSOR_AHEAD", REASON_CURSOR_AHEAD),
     text("ED25519_PREFIX", ED25519_PREFIX),
     text("NODE_NAME_REGEX", NODE_NAME_REGEX),
     documented(
@@ -584,7 +584,9 @@ fn push_declarations(out: &mut String, cfg: &Config) {
     push_type::<McpServersParams>(out, cfg);
     push_type::<McpServerState>(out, cfg);
     push_type::<McpLifecycleResult>(out, cfg);
+    push_type::<McpToolSummary>(out, cfg);
     push_type::<McpServerTools>(out, cfg);
+    push_type::<McpListParams>(out, cfg);
     push_type::<McpListResult>(out, cfg);
     push_type::<McpToolParams>(out, cfg);
     push_type::<McpCallParams>(out, cfg);

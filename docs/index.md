@@ -104,7 +104,7 @@ A foreground `shell` past its inline budget, or a background job, is a **stored 
 - `shell` answers `{ tail, id?, facts }`. The id appears only when the output crossed `max_bytes` (default 50 KiB); a background job always has one.
 - `result { "node": "dev", "id": "7-1", "selector": ["-200"] }` reads a page. The selector is the same grammar a file read takes: `"100-200"`, `"100-"`, `"-100"`, `"100+20"`, several ranges at once, and `"raw"` to suppress `N:` numbering.
 - `result { "node": "dev" }` lists `{ results: [{ id, bytes, lines, created_s, last_read_s }] }`.
-- Line numbers are one monotonic sequence over the merged stream: any channel's newline ends a real line, and `↳` marks the continuation of a folded long line. There is no channel parameter and no cursor.
+- Line numbers are one monotonic sequence over the merged stream: any channel's newline ends a real line, and `↳` marks the continuation of a folded long line. There is no channel parameter and no page token.
 - `facts` reports `total_lines`, `head_dropped`, `partial_first_line`, `source_complete`, `incomplete_reason`, and, for a command, `exit_code`, `signal`, `duration_ms`.
 - A page that hits the byte budget cuts on a real-line boundary and returns `next_selector`; a page whose first line is larger than the budget returns its prefix with `truncated: true` and no continuation for that line.
 - Results are private to the Agent that produced them: another Agent's id, a missing id, and an expired id are all `result_unavailable` (`data.reason`). The host keeps no bytes and no index; the node is the only holder.

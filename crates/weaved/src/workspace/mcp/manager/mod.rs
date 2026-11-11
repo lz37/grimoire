@@ -35,8 +35,8 @@ use futures_util::future::BoxFuture;
 use process_wrap::tokio::ChildWrapper;
 use rmcp::model::{
     CallToolRequest, CallToolRequestParams, CallToolResult, CancelledNotificationParam,
-    ClientRequest, ContentBlock, PaginatedRequestParams, ReadResourceRequestParams, RequestId,
-    ResourceContents, ServerResult,
+    ClientRequest, ContentBlock, ReadResourceRequestParams, RequestId, ResourceContents,
+    ServerResult,
 };
 use rmcp::service::{
     Peer, PeerRequestOptions, RequestHandle, RoleClient, RunningService, ServiceError,
@@ -44,22 +44,27 @@ use rmcp::service::{
 use serde_json::{Map, Value, json};
 use sigil_protocol::{
     ErrorCode, FactPartKind, McpResourceContents, McpResourceResult, McpServerResources,
-    McpServerState, McpServerTools, ProtocolError, WorkspaceStatus,
+    McpServerState, McpServerTools, McpToolSummary, ProtocolError, REASON_SELECTOR_UNSUPPORTED,
+    WorkspaceStatus,
 };
 use tokio::sync::watch;
 
 use crate::notices::{NoticeContext, Notices};
+use crate::selection::{
+    MCP_LIST, MCP_RESOURCE_TEXT, MCP_RESOURCES, Selector, TextPage, read_text, select_items,
+};
+use crate::stream::read::DEFAULT_PAGE_BYTES;
 
-use super::catalog::{Catalog, Resources};
+use super::catalog::{Catalog, ResourceSnapshot, Resources};
 use super::client::{self, Started, ToolClient};
 use super::config::McpServer;
 use super::tap::Tap;
 use super::{
-    Block, CallAnswer, IdleStop, McpWorkspace, REASON_MCP_CALL_FAILED, REASON_MCP_ENCODE_FAILED,
-    REASON_MCP_FRAME_UNAVAILABLE, REASON_MCP_IDLE_STOPPED, REASON_MCP_LIST_FAILED,
-    REASON_MCP_NOT_LISTED, REASON_MCP_RESOURCE_FAILED, REASON_MCP_RESOURCES_FAILED,
-    REASON_MCP_STOP_INCOMPLETE, REASON_MCP_STOPPED, REASON_MCP_UNKNOWN_TOOL,
-    REASON_MCP_UNSUPPORTED, REASON_STALE_REGISTRATION, ResourceAnswer,
+    Block, CallAnswer, IdleStop, McpWorkspace, REASON_MCP_CALL_FAILED, REASON_MCP_CATALOG_CHANGED,
+    REASON_MCP_ENCODE_FAILED, REASON_MCP_FRAME_UNAVAILABLE, REASON_MCP_IDLE_STOPPED,
+    REASON_MCP_LIST_FAILED, REASON_MCP_NOT_LISTED, REASON_MCP_RESOURCE_FAILED,
+    REASON_MCP_RESOURCES_FAILED, REASON_MCP_STOP_INCOMPLETE, REASON_MCP_STOPPED,
+    REASON_MCP_UNKNOWN_TOOL, REASON_MCP_UNSUPPORTED, REASON_STALE_REGISTRATION, ResourceAnswer,
 };
 
 /// How long one stop waits for a child to end before it settles for cancellation.
@@ -258,6 +263,7 @@ impl McpRuntime {
         &self,
         workspace: &McpWorkspace,
         selected: &[&McpServer],
+        selector: Option<&[String]>,
     ) -> Result<Vec<McpServerTools>, ProtocolError> {
         // Every selected server is claimed before the first walk starts, so a
         // server whose answer will be part of this result cannot be reclaimed
@@ -269,9 +275,31 @@ impl McpRuntime {
         let mut servers = Vec::with_capacity(claims.len());
         for (config, active) in claims {
             let _walk = active.instance().walk.lock().await;
+            let tools = if selector.is_some() {
+                active
+                    .instance()
+                    .catalog
+                    .snapshot()
+                    .ok_or_else(|| not_listed(workspace, config))?
+            } else {
+                enumerate(active.instance(), config).await?
+            };
+            let page = select_items(
+                tools,
+                selector.unwrap_or_default(),
+                MCP_LIST,
+                MCP_LIST.default_items as usize,
+            )?;
             servers.push(McpServerTools {
                 server: config.name.clone(),
-                tools: enumerate(active.instance(), config).await?,
+                tools: page
+                    .items
+                    .into_iter()
+                    .map(|tool| tool_summary(&tool))
+                    .collect(),
+                total: page.total,
+                truncated: page.truncated,
+                next_selector: page.next_selector,
             });
         }
         Ok(servers)
@@ -1221,12 +1249,15 @@ async fn enumerate(instance: &Instance, config: &McpServer) -> Result<Vec<Value>
         // caller to mistake for its own.
         instance.tap.release_pages_since(mark);
         let tools = tools?;
-        if instance.catalog.publish(generation, &tools) || attempt == LIST_ATTEMPTS {
+        if instance.catalog.publish(generation, &tools) {
             return Ok(tools);
         }
+        if attempt == LIST_ATTEMPTS {
+            return Err(catalog_changed(&config.name));
+        }
         // The catalog kept changing under the walk. Enumerating again is what makes
-        // the answer describe the current generation; giving up after the last
-        // attempt returns this one without publishing it.
+        // the answer describe the current generation; after the last attempt the
+        // caller must ask for a fresh list rather than receive an unpublished one.
         attempt += 1;
     }
 }
@@ -1390,6 +1421,34 @@ fn not_listed(workspace: &McpWorkspace, config: &McpServer) -> ProtocolError {
     }))
 }
 
+fn resources_not_listed(workspace: &McpWorkspace, config: &McpServer) -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::McpUnavailable,
+        format!(
+            "MCP server {} in workspace {:?} has no current resource catalog; call mcp.resources first",
+            config.name, workspace.name
+        ),
+    )
+    .with_data(json!({
+        "reason": REASON_MCP_NOT_LISTED,
+        "workspace": workspace.name,
+        "server": config.name,
+    }))
+}
+
+fn catalog_changed(server: &str) -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::McpUnavailable,
+        format!(
+            "MCP server {server} kept changing its tool catalog while it was being listed; call mcp.list again"
+        ),
+    )
+    .with_data(json!({
+        "reason": REASON_MCP_CATALOG_CHANGED,
+        "server": server,
+    }))
+}
+
 fn unknown_tool(
     workspace: &McpWorkspace,
     config: &McpServer,
@@ -1498,26 +1557,24 @@ fn frame_unavailable(server: &str, detail: &str) -> ProtocolError {
 }
 
 impl McpRuntime {
-    /// One page of every selected server's resources, and its templates.
+    /// One selector page of every selected server's cached resources and templates.
     ///
-    /// Pagination is the upstream's own: `cursor` is a `next_cursor` this node
-    /// returned earlier, and the answer carries the next one. Templates are listed
-    /// only on the first page — they describe a server's URI space rather than a
-    /// list to page through — and are never expanded into URIs this node invented.
-    ///
-    /// A server that is stopped, or that never declared the `resources` capability,
-    /// is that entry's error: the other servers still answer. `mcp_unsupported` is
-    /// the capability answer, never an empty list.
+    /// The node owns the complete upstream enumeration; a continuation selector
+    /// addresses that snapshot and never an upstream pagination token. Templates
+    /// appear only in the first batch. A server that is stopped, or that never
+    /// declared the `resources` capability, is that entry's error: the other
+    /// servers still answer. `mcp_unsupported` is the capability answer, never an
+    /// empty list.
     pub async fn resources(
         &self,
         workspace: &McpWorkspace,
         selected: &[&McpServer],
-        cursor: Option<String>,
+        selector: Option<&[String]>,
     ) -> Result<Vec<McpServerResources>, ProtocolError> {
         let mut pages = Vec::with_capacity(selected.len());
         for config in selected {
             let page = match self.enter(workspace, config) {
-                Ok(active) => resource_page(&active, workspace, config, cursor.clone()).await,
+                Ok(active) => resource_items(&active, workspace, config, selector).await,
                 Err(error) => failed_page(config, error),
             };
             pages.push(page);
@@ -1535,6 +1592,7 @@ impl McpRuntime {
         workspace: &McpWorkspace,
         config: &McpServer,
         uri: &str,
+        selector: Option<&[String]>,
     ) -> Result<ResourceAnswer, ProtocolError> {
         let active = self.enter(workspace, config)?;
         let instance = active.instance();
@@ -1556,65 +1614,95 @@ impl McpRuntime {
                 blocks.push(block);
             }
         }
-        Ok(ResourceAnswer {
-            result: McpResourceResult {
-                server: config.name.clone(),
-                contents,
-            },
-            blocks,
-        })
+        let mut result = McpResourceResult {
+            server: config.name.clone(),
+            contents,
+            first_line: None,
+            last_line: None,
+            total_lines: None,
+            truncated: false,
+            next_selector: None,
+        };
+        select_resource_text(&mut result, &blocks, selector)?;
+        Ok(ResourceAnswer { result, blocks })
     }
 }
 
-/// One server's resource page, or the reason it has none to give.
-async fn resource_page(
+/// One server's selected resource items, or the reason it has none to give.
+async fn resource_items(
     active: &Active,
     workspace: &McpWorkspace,
     config: &McpServer,
-    cursor: Option<String>,
+    selector: Option<&[String]>,
 ) -> McpServerResources {
     let instance = active.instance();
     if instance.resources.capability().is_none() {
         return failed_page(config, capability_unsupported(workspace, config));
     }
-    let params = cursor
-        .clone()
-        .map(|cursor| PaginatedRequestParams::default().with_cursor(Some(cursor)));
-    let page = match instance.peer.list_resources(params).await {
-        Ok(page) => page,
-        Err(error) => {
-            return failed_page(
-                config,
-                client::service_failure(REASON_MCP_RESOURCES_FAILED, &config.name, &error),
-            );
+    let snapshot = match instance.resources.snapshot() {
+        Some(snapshot) => snapshot,
+        None if selector.is_some() => {
+            return failed_page(config, resources_not_listed(workspace, config));
         }
+        None => match enumerate_resources(instance, config).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => return failed_page(config, error),
+        },
     };
-    let resources = match encoded(&config.name, page.resources) {
-        Ok(resources) => resources,
+    let tokens = selector.unwrap_or_default();
+    let page = match select_items(
+        snapshot.resources,
+        tokens,
+        MCP_RESOURCES,
+        MCP_RESOURCES.default_items as usize,
+    ) {
+        Ok(page) => page,
         Err(error) => return failed_page(config, error),
     };
-    let templates = if cursor.is_none() {
-        match instance.peer.list_all_resource_templates().await {
-            Ok(templates) => match encoded(&config.name, templates) {
-                Ok(templates) => templates,
-                Err(error) => return failed_page(config, error),
-            },
-            Err(error) => {
-                return failed_page(
-                    config,
-                    client::service_failure(REASON_MCP_RESOURCES_FAILED, &config.name, &error),
-                );
-            }
-        }
-    } else {
-        Vec::new()
-    };
+    let first_batch = selector.is_none()
+        || Selector::parse(tokens.iter().map(String::as_str), MCP_RESOURCES)
+            .is_ok_and(|chosen| chosen.holds(1, page.total as u64));
     McpServerResources {
         server: config.name.clone(),
-        resources,
-        templates,
-        next_cursor: page.next_cursor,
+        resources: page.items,
+        templates: if first_batch {
+            snapshot.templates
+        } else {
+            Vec::new()
+        },
+        total: page.total,
+        truncated: page.truncated,
+        next_selector: page.next_selector,
         error: None,
+    }
+}
+
+/// Walk every upstream page once, publishing the complete snapshot.
+async fn enumerate_resources(
+    instance: &Instance,
+    config: &McpServer,
+) -> Result<ResourceSnapshot, ProtocolError> {
+    let mut attempt = 1;
+    loop {
+        let generation = instance.resources.generation();
+        let resources = instance.peer.list_all_resources().await.map_err(|error| {
+            client::service_failure(REASON_MCP_RESOURCES_FAILED, &config.name, &error)
+        })?;
+        let templates = instance
+            .peer
+            .list_all_resource_templates()
+            .await
+            .map_err(|error| {
+                client::service_failure(REASON_MCP_RESOURCES_FAILED, &config.name, &error)
+            })?;
+        let snapshot = ResourceSnapshot {
+            resources: encoded(&config.name, resources)?,
+            templates: encoded(&config.name, templates)?,
+        };
+        if instance.resources.publish(generation, snapshot.clone()) || attempt == LIST_ATTEMPTS {
+            return Ok(snapshot);
+        }
+        attempt += 1;
     }
 }
 
@@ -1624,8 +1712,25 @@ fn failed_page(config: &McpServer, error: ProtocolError) -> McpServerResources {
         server: config.name.clone(),
         resources: Vec::new(),
         templates: Vec::new(),
-        next_cursor: None,
+        total: 0,
+        truncated: false,
+        next_selector: None,
         error: Some(error),
+    }
+}
+
+/// The discovery projection of one upstream tool object.
+fn tool_summary(tool: &Value) -> McpToolSummary {
+    McpToolSummary {
+        name: tool
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        description: tool
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::to_string),
     }
 }
 
@@ -1652,6 +1757,48 @@ fn capability_unsupported(workspace: &McpWorkspace, config: &McpServer) -> Proto
         "workspace": workspace.name,
         "capability": "resources",
     }))
+}
+
+/// Page the text of one resource, or reject a selector on a non-text answer.
+fn select_resource_text(
+    result: &mut McpResourceResult,
+    blocks: &[Block],
+    selector: Option<&[String]>,
+) -> Result<(), ProtocolError> {
+    let one_text = result.contents.len() == 1
+        && blocks.len() == 1
+        && blocks[0].kind == FactPartKind::Text
+        && result.contents[0].text.is_some();
+    if !one_text {
+        if selector.is_some() {
+            return Err(ProtocolError::new(
+                ErrorCode::BadFrame,
+                "mcp.resource selector needs one text resource",
+            )
+            .with_data(json!({
+                "reason": REASON_SELECTOR_UNSUPPORTED,
+                "field": "selector",
+                "action": MCP_RESOURCE_TEXT.action,
+                "accepted": [],
+            })));
+        }
+        return Ok(());
+    }
+    let text = result.contents[0].text.take().unwrap_or_default();
+    let page: TextPage = read_text(
+        &text,
+        selector.unwrap_or_default(),
+        MCP_RESOURCE_TEXT,
+        DEFAULT_PAGE_BYTES,
+    )
+    .map_err(|error| error.protocol(MCP_RESOURCE_TEXT.action))?;
+    result.contents[0].text = Some(page.text);
+    result.first_line = Some(page.first_line);
+    result.last_line = Some(page.last_line);
+    result.total_lines = Some(page.total_lines);
+    result.truncated = page.truncated;
+    result.next_selector = page.next_selector;
+    Ok(())
 }
 
 /// One part of a `resources/read` answer, projected for this protocol, together

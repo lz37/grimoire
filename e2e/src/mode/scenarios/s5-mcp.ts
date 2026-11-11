@@ -14,6 +14,8 @@ export const s5Mcp: Scenario = {
     { tool: 'mcp', args: { action: 'start' } },
     { tool: 'mcp', args: { action: 'list' } },
     { tool: 'mcp', args: { action: 'list', server: 'e2e' } },
+    { tool: 'mcp', args: { action: 'describe', server: 'e2e', tool: 'echo' } },
+    { tool: 'mcp', args: { action: 'resources', server: 'e2e' } },
     {
       tool: 'mcp',
       args: { action: 'call', server: 'e2e', tool: 'echo', arguments: { text: 'hi' } },
@@ -29,7 +31,8 @@ export const s5Mcp: Scenario = {
     { text: 'mcp complete' },
   ],
   check({ rows, traceDir }) {
-    const [open, , start, list, expand, call, bulk, page, text, blob, stop] = rows
+    const [open, , start, list, expand, describe, resources, call, bulk, page, text, blob, stop] =
+      rows
     const checks: Check[] = []
     checks.push([
       open.result.includes('mcp [e2e]'),
@@ -41,8 +44,16 @@ export const s5Mcp: Scenario = {
       `mcp list names the tools: ${list.result.slice(0, 300)}`,
     ])
     checks.push([
-      expand.result.includes('memo://text') && expand.result.includes('memo://blob'),
-      `mcp list with a server adds resources: ${expand.result.slice(0, 300)}`,
+      expand.result.includes('e2e: tools [echo, bulk]'),
+      `mcp list with a server names the tools: ${expand.result.slice(0, 300)}`,
+    ])
+    checks.push([
+      describe.result.includes('"inputSchema"') && describe.result.includes('"name": "echo"'),
+      `mcp describe returns the full tool: ${describe.result.slice(0, 300)}`,
+    ])
+    checks.push([
+      resources.result.includes('memo://text') && resources.result.includes('memo://blob'),
+      `mcp resources lists both resources: ${resources.result.slice(0, 300)}`,
     ])
     checks.push([
       call.result.includes('echo: hi'),

@@ -232,14 +232,14 @@ fn welcome_must_match_version_and_node_id() {
     // The previous version is refused rather than served a frame shape this
     // build no longer honours.
     assert_eq!(
-        session.on_frame(welcome(NODE_ID, "1")),
+        session.on_frame(welcome(NODE_ID, "2")),
         Action::Close {
             code: CLOSE_VERSION_MISMATCH
         }
     );
     assert_eq!(session.phase(), Phase::AwaitWelcome);
     assert_eq!(
-        session.on_frame(welcome(NODE_ID, "3")),
+        session.on_frame(welcome(NODE_ID, "4")),
         Action::Close {
             code: CLOSE_VERSION_MISMATCH
         }

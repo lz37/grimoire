@@ -3,7 +3,6 @@ import type {
   BindingPort,
   GlobalStorePort,
   NodeRegistryPort,
-  RpcPort,
   WorkspaceSummary,
 } from '#arcanist/ports/types'
 import { globalSource } from '#arcanist/sources/global'

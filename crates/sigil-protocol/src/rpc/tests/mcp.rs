@@ -72,24 +72,27 @@ fn mcp_lifecycle_reports_each_server_state_and_keeps_partial_success() {
 }
 
 #[test]
-fn mcp_catalog_passes_native_tool_objects_through() {
-    let tool = json!({
-        "name": "status",
-        "description": "Show the working tree status",
-        "inputSchema": {
-            "type": "object",
-            "properties": { "short": { "type": "boolean" } },
-        },
-        "outputSchema": { "type": "object" },
-        "annotations": { "readOnlyHint": true },
-        "futureField": { "kept": true },
-    });
+fn mcp_list_projects_native_tools_into_discovery_summaries() {
     assert_eq!(
         to_json(McpServerTools {
             server: "git".to_string(),
-            tools: vec![tool.clone()],
+            tools: vec![McpToolSummary {
+                name: "status".to_string(),
+                description: Some("Show the working tree status".to_string()),
+            }],
+            total: 1,
+            truncated: false,
+            next_selector: None,
         }),
-        json!({ "server": "git", "tools": [tool] })
+        json!({
+            "server": "git",
+            "tools": [{
+                "name": "status",
+                "description": "Show the working tree status",
+            }],
+            "total": 1,
+            "truncated": false,
+        })
     );
     // An empty successful enumeration is a valid catalog.
     assert_eq!(
@@ -98,11 +101,19 @@ fn mcp_catalog_passes_native_tool_objects_through() {
             servers: vec![McpServerTools {
                 server: "git".to_string(),
                 tools: Vec::new(),
+                total: 0,
+                truncated: false,
+                next_selector: None,
             }],
         }),
         json!({
             "workspace": "proj",
-            "servers": [{ "server": "git", "tools": [] }],
+            "servers": [{
+                "server": "git",
+                "tools": [],
+                "total": 0,
+                "truncated": false,
+            }],
         })
     );
 }
@@ -240,12 +251,14 @@ fn mcp_budgets_default_to_absent_and_cross_as_one_number() {
             workspace: "proj".to_string(),
             server: "docs".to_string(),
             uri: "file:///srv/a.md".to_string(),
+            selector: Some(vec!["2-3".to_string()]),
             max_bytes: Some(1024),
         }),
         json!({
             "workspace": "proj",
             "server": "docs",
             "uri": "file:///srv/a.md",
+            "selector": ["2-3"],
             "max_bytes": 1024,
         })
     );

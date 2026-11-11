@@ -73,8 +73,9 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use sigil_protocol::{
     DEFAULT_RESULT_BYTES, ErrorCode, FactPart, FactPartKind, McpCallParams, McpLifecycleResult,
-    McpListResult, McpResourceParams, McpResourceResult, McpResourcesParams, McpResourcesResult,
-    McpResult, McpServersParams, McpSummary, McpToolParams, ProtocolError, REASON_INVALID_PARAMS,
+    McpListParams, McpListResult, McpResourceParams, McpResourceResult, McpResourcesParams,
+    McpResourcesResult, McpResult, McpServersParams, McpSummary, McpToolParams, ProtocolError,
+    REASON_INVALID_PARAMS,
 };
 
 use crate::exec::{StreamTask, Terminal, cancelled, deadline_error, decode, encode};
@@ -109,6 +110,9 @@ pub const REASON_MCP_STOP_INCOMPLETE: &str = "mcp_stop_incomplete";
 
 /// `data.reason` for a `tools/list` that failed.
 pub const REASON_MCP_LIST_FAILED: &str = "mcp_list_failed";
+
+/// `data.reason` for a first tool batch the upstream kept invalidating.
+pub const REASON_MCP_CATALOG_CHANGED: &str = "mcp_catalog_changed";
 
 /// `data.reason` for a `resources/list` or `resources/templates/list` that failed.
 pub const REASON_MCP_RESOURCES_FAILED: &str = "mcp_resources_failed";
@@ -260,10 +264,15 @@ pub fn list(
 ) -> BoxFuture<'static, Terminal> {
     Box::pin(answer(
         task,
-        move |params: McpServersParams, _agent| async move {
+        move |params: McpListParams, _agent| async move {
             let workspace = registry.mcp(&params.workspace)?;
             let selected = select(&workspace, params.servers.as_deref())?;
-            let servers = runtime.list(&workspace, &selected).await?;
+            if params.selector.is_some() && selected.len() != 1 {
+                return Err(selector_needs_one_server("mcp.list"));
+            }
+            let servers = runtime
+                .list(&workspace, &selected, params.selector.as_deref())
+                .await?;
             Ok(McpListResult {
                 workspace: params.workspace,
                 servers,
@@ -290,6 +299,19 @@ pub fn describe(
 
 /// Answer one `mcp.resources`.
 ///
+/// A selector on an MCP reading action needs one logical server.
+fn selector_needs_one_server(action: &str) -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::BadFrame,
+        format!("{action} selector needs exactly one server"),
+    )
+    .with_data(json!({
+        "reason": REASON_INVALID_PARAMS,
+        "field": "selector",
+        "action": action,
+    }))
+}
+
 /// One page per selected server, plus that server's templates on the first page.
 /// A server that is stopped, or that never declared the `resources` capability, is
 /// reported in its own entry: the other servers still answer.
@@ -303,8 +325,11 @@ pub fn resources(
         move |params: McpResourcesParams, _agent| async move {
             let workspace = registry.mcp(&params.workspace)?;
             let selected = select(&workspace, params.servers.as_deref())?;
+            if params.selector.is_some() && selected.len() != 1 {
+                return Err(selector_needs_one_server("mcp.resources"));
+            }
             let servers = runtime
-                .resources(&workspace, &selected, params.cursor)
+                .resources(&workspace, &selected, params.selector.as_deref())
                 .await?;
             Ok(McpResourcesResult {
                 workspace: params.workspace,
@@ -326,7 +351,9 @@ pub fn resource(
         move |params: McpResourceParams, agent| async move {
             let workspace = registry.mcp(&params.workspace)?;
             let server = select_one(&workspace, &params.server)?;
-            let answer = runtime.resource(&workspace, server, &params.uri).await?;
+            let answer = runtime
+                .resource(&workspace, server, &params.uri, params.selector.as_deref())
+                .await?;
             let value = encode_value(answer.result)?;
             bounded(&streams, agent, params.max_bytes, value, &answer.blocks)
         },

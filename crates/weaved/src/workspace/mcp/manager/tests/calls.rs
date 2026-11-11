@@ -119,7 +119,7 @@ async fn an_empty_catalog_is_a_valid_answer_and_is_not_the_same_as_none() {
 
     let catalog = harness
         .runtime
-        .list(&workspace, &[server])
+        .list(&workspace, &[server], None)
         .await
         .expect("list");
     assert_eq!(catalog.len(), 1, "a running server always answers");
@@ -232,7 +232,7 @@ async fn an_answer_the_recorder_could_not_keep_is_an_explicit_error() {
 
     let error = harness
         .runtime
-        .list(&workspace, &[server])
+        .list(&workspace, &[server], None)
         .await
         .expect_err("the recorded pages are gone");
     assert_eq!(error.reason(), Some(REASON_MCP_FRAME_UNAVAILABLE));

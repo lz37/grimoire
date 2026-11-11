@@ -27,13 +27,13 @@ use crate::rpc::{
     FsWriteResult, ImageMediaType, IncompleteReason, JobGetParams, JobInfo, JobKillOutcome,
     JobKillParams, JobKillResult, JobListResult, JobStatus, LspDiagnosticsParams,
     LspDiagnosticsResult, LspFormat, LspServerDiagnostics, LspSync, McpCallParams,
-    McpLifecycleResult, McpListResult, McpServerState, McpServerTools, McpServersParams,
-    McpToolParams, Precondition, ReadResolution, ResultInfo, ResultListResult, ResultReadParams,
-    ResultReadResult, ResultReleaseParams, ResultReleaseResult, SearchGlobParams, SearchGlobResult,
-    SearchGrepParams, SearchGrepResult, SearchLineMatch, SearchPathMatch, ShellKind,
-    ShellRunParams, ShellRunResult, ShellStartParams, ShellStartResult, ShellTail, WorkspaceInfo,
-    WorkspaceListResult, WorkspaceNameParams, WorkspaceOpenParams, WorkspaceService,
-    WorkspaceStatus, WriteOperation,
+    McpLifecycleResult, McpListParams, McpListResult, McpServerState, McpServerTools,
+    McpServersParams, McpToolParams, McpToolSummary, Precondition, ReadResolution, ResultInfo,
+    ResultListResult, ResultReadParams, ResultReadResult, ResultReleaseParams, ResultReleaseResult,
+    SearchGlobParams, SearchGlobResult, SearchGrepParams, SearchGrepResult, SearchLineMatch,
+    SearchPathMatch, ShellKind, ShellRunParams, ShellRunResult, ShellStartParams, ShellStartResult,
+    ShellTail, WorkspaceInfo, WorkspaceListResult, WorkspaceNameParams, WorkspaceOpenParams,
+    WorkspaceService, WorkspaceStatus, WriteOperation,
 };
 use crate::test_fixtures::public_key;
 

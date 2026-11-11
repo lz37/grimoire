@@ -238,7 +238,7 @@ fn resource_shapes_carry_pages_templates_and_text_only() {
         to_json(McpResourcesParams {
             workspace: "proj".to_string(),
             servers: None,
-            cursor: None,
+            selector: None,
         }),
         json!({ "workspace": "proj" })
     );
@@ -246,23 +246,27 @@ fn resource_shapes_carry_pages_templates_and_text_only() {
         to_json(McpResourcesParams {
             workspace: "proj".to_string(),
             servers: Some(vec!["docs".to_string()]),
-            cursor: Some("page-2".to_string()),
+            selector: Some(vec!["2-2".to_string()]),
         }),
-        json!({ "workspace": "proj", "servers": ["docs"], "cursor": "page-2" })
+        json!({ "workspace": "proj", "servers": ["docs"], "selector": ["2-2"] })
     );
     assert_eq!(
         to_json(McpServerResources {
             server: "docs".to_string(),
             resources: vec![json!({ "uri": "file:///a", "name": "a" })],
             templates: vec![json!({ "uriTemplate": "file:///{p}", "name": "t" })],
-            next_cursor: Some("page-3".to_string()),
+            total: 3,
+            truncated: true,
+            next_selector: Some(vec!["3-3".to_string()]),
             error: None,
         }),
         json!({
             "server": "docs",
             "resources": [{ "uri": "file:///a", "name": "a" }],
             "templates": [{ "uriTemplate": "file:///{p}", "name": "t" }],
-            "next_cursor": "page-3",
+            "total": 3,
+            "truncated": true,
+            "next_selector": ["3-3"],
         })
     );
     assert_eq!(
@@ -270,6 +274,7 @@ fn resource_shapes_carry_pages_templates_and_text_only() {
             workspace: "proj".to_string(),
             server: "docs".to_string(),
             uri: "file:///a".to_string(),
+            selector: None,
             max_bytes: None,
         }),
         json!({ "workspace": "proj", "server": "docs", "uri": "file:///a" })
@@ -294,12 +299,21 @@ fn resource_shapes_carry_pages_templates_and_text_only() {
             contents: vec![McpResourceContents {
                 uri: "file:///a".to_string(),
                 mime_type: None,
-                text: Some("hi".to_string()),
+                text: Some("1:hi".to_string()),
             }],
+            first_line: Some(1),
+            last_line: Some(1),
+            total_lines: Some(1),
+            truncated: false,
+            next_selector: None,
         }),
         json!({
             "server": "docs",
-            "contents": [{ "uri": "file:///a", "text": "hi" }],
+            "contents": [{ "uri": "file:///a", "text": "1:hi" }],
+            "first_line": 1,
+            "last_line": 1,
+            "total_lines": 1,
+            "truncated": false,
         })
     );
 }

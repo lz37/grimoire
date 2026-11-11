@@ -16,7 +16,7 @@ async fn opening_a_workspace_starts_nothing_and_reads_never_start_one() {
 
     let error = harness
         .runtime
-        .list(&workspace, &[server])
+        .list(&workspace, &[server], None)
         .await
         .expect_err("no server is running");
     assert_eq!(error.code.as_str(), "mcp_unavailable");
@@ -87,7 +87,7 @@ async fn an_idle_server_is_reclaimed_and_says_so_afterwards() {
     // the node reclaimed it, and the answer says exactly that.
     let error = harness
         .runtime
-        .list(&workspace, &[server])
+        .list(&workspace, &[server], None)
         .await
         .expect_err("the server was reclaimed");
     assert_eq!(error.code.as_str(), "mcp_unavailable");
@@ -112,7 +112,7 @@ async fn an_idle_server_is_reclaimed_and_says_so_afterwards() {
     assert_eq!(handle.initializes(), 2, "a new process was started");
     harness
         .runtime
-        .list(&workspace, &[server])
+        .list(&workspace, &[server], None)
         .await
         .expect("the restarted server lists again");
 }
@@ -185,7 +185,7 @@ async fn using_a_server_restarts_its_idle_window() {
     // A list is a use: the window starts again here, not at the start.
     harness
         .runtime
-        .list(&workspace, &[server])
+        .list(&workspace, &[server], None)
         .await
         .expect("list");
     tokio::time::advance(Duration::from_secs(50)).await;

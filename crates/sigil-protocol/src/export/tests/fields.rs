@@ -82,7 +82,7 @@ fn json_passthrough_fields_stay_untyped() {
         type_of("LspServerDiagnostics", "diagnostics"),
         "Array<unknown>"
     );
-    assert_eq!(type_of("McpServerTools", "tools"), "Array<unknown>");
+    assert_eq!(type_of("McpServerTools", "tools"), "Array<McpToolSummary>");
     assert_eq!(type_of("McpServerResources", "resources"), "Array<unknown>");
     assert_eq!(type_of("McpServerResources", "templates"), "Array<unknown>");
     assert_eq!(
@@ -106,7 +106,13 @@ fn json_passthrough_fields_stay_untyped() {
     assert_eq!(to_json(&call)["arguments"], serde_json::json!({}));
     let tools = McpServerTools {
         server: "git".to_string(),
-        tools: vec![serde_json::json!({ "name": "status" })],
+        tools: vec![McpToolSummary {
+            name: "status".to_string(),
+            description: None,
+        }],
+        total: 1,
+        truncated: false,
+        next_selector: None,
     };
     assert_eq!(to_json(&tools)["tools"][0]["name"], "status");
 }

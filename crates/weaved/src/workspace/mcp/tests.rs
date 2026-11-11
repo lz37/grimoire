@@ -2,9 +2,10 @@ use super::*;
 
 use serde_json::Value;
 use sigil_protocol::{
-    FactPartKind, METHOD_MCP_CALL, METHOD_MCP_DESCRIBE, METHOD_MCP_LIST, METHOD_MCP_RESOURCE,
-    METHOD_MCP_RESOURCES, METHOD_MCP_RESTART, METHOD_MCP_START, METHOD_MCP_STOP, McpResourceResult,
-    McpResourcesResult, McpResult, McpSummary, Request, WorkspaceStatus,
+    ErrorCode, FactPartKind, METHOD_MCP_CALL, METHOD_MCP_DESCRIBE, METHOD_MCP_LIST,
+    METHOD_MCP_RESOURCE, METHOD_MCP_RESOURCES, METHOD_MCP_RESTART, METHOD_MCP_START,
+    METHOD_MCP_STOP, McpResourceResult, McpResourcesResult, McpResult, McpSummary,
+    REASON_SELECTOR_UNSUPPORTED, Request, WorkspaceStatus,
 };
 use tokio::sync::mpsc;
 
@@ -59,15 +60,17 @@ async fn started(
 async fn resources_answer_a_page_templates_and_both_content_kinds() {
     const TEXT: &str = "file:///srv/README.md";
     const BLOB: &str = "file:///srv/logo.png";
+    const NOTES: &str = "file:///srv/notes.txt";
     let harness = Harness::new();
-    harness.server(
+    let alpha_handle = harness.server(
         "alpha",
         Fixture::default()
             .listing(&[
                 json!({ "uri": TEXT, "name": "readme", "mimeType": "text/markdown" }),
                 json!({ "uri": BLOB, "name": "logo", "mimeType": "image/png" }),
+                json!({ "uri": NOTES, "name": "notes", "mimeType": "text/plain" }),
             ])
-            // One resource per page, so the cursor is exercised.
+            // One resource per upstream page, so complete enumeration is exercised.
             .paged_resources(1)
             .templates(&[json!({ "uriTemplate": "file:///srv/{path}", "name": "doc" })])
             .reading(
@@ -77,6 +80,10 @@ async fn resources_answer_a_page_templates_and_both_content_kinds() {
             .reading(
                 BLOB,
                 json!({ "uri": BLOB, "mimeType": "image/png", "blob": "AAAABBBB" }),
+            )
+            .reading(
+                NOTES,
+                json!({ "uri": NOTES, "mimeType": "text/plain", "text": "note one\nnote two" }),
             ),
     );
     // A second server declares the capability and has no resources at all: that
@@ -101,23 +108,29 @@ async fn resources_answer_a_page_templates_and_both_content_kinds() {
     let alpha = &page.servers[0];
     assert_eq!(alpha.server, "alpha");
     assert!(alpha.error.is_none());
-    assert_eq!(alpha.resources.len(), 1, "one page is one page");
+    assert_eq!(
+        alpha.resources.len(),
+        3,
+        "the node caches the whole listing"
+    );
     assert_eq!(alpha.resources[0]["uri"], TEXT);
     assert_eq!(alpha.resources[0]["name"], "readme");
     // Templates describe the URI space and are listed once, on the first page.
     assert_eq!(alpha.templates.len(), 1);
     assert_eq!(alpha.templates[0]["name"], "doc");
-    assert_eq!(alpha.next_cursor.as_deref(), Some("1"));
+    assert_eq!(alpha.total, 3);
+    assert!(!alpha.truncated);
+    assert_eq!(alpha.next_selector, None);
 
     let (stream, _stop) = task(request(
         "r2",
         METHOD_MCP_RESOURCES,
-        json!({ "workspace": workspace.name, "cursor": "1" }),
+        json!({ "workspace": workspace.name, "servers": ["alpha"], "selector": ["2-2"] }),
         5_000,
     ));
     let Terminal::Ok(value) = resources(stream, Arc::clone(&registry), Arc::clone(&runtime)).await
     else {
-        panic!("the next page must succeed");
+        panic!("the selected page must succeed");
     };
     let second: McpResourcesResult = serde_json::from_value(value).expect("resources shape");
     assert_eq!(second.servers[0].resources[0]["uri"], BLOB);
@@ -125,7 +138,7 @@ async fn resources_answer_a_page_templates_and_both_content_kinds() {
         second.servers[0].templates.is_empty(),
         "templates are not re-listed for a later page"
     );
-    assert_eq!(second.servers[0].next_cursor, None);
+    assert_eq!(second.servers[0].next_selector, None);
     let beta = &page.servers[1];
     assert_eq!(beta.server, "beta");
     assert!(
@@ -133,7 +146,30 @@ async fn resources_answer_a_page_templates_and_both_content_kinds() {
         "declared and empty is not unsupported"
     );
     assert!(beta.resources.is_empty());
-    assert_eq!(beta.next_cursor, None);
+    assert_eq!(beta.next_selector, None);
+
+    // A list_changed invalidates the complete snapshot; an old continuation
+    // selector must ask for a fresh list instead of re-enumerating silently.
+    alpha_handle.resources_changed();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let (stream, _stop) = task(request(
+        "r3",
+        METHOD_MCP_RESOURCES,
+        json!({ "workspace": workspace.name, "servers": ["alpha"], "selector": ["2-2"] }),
+        5_000,
+    ));
+    let Terminal::Ok(value) = resources(stream, Arc::clone(&registry), Arc::clone(&runtime)).await
+    else {
+        panic!("an invalidated snapshot must answer per server");
+    };
+    let blocked: McpResourcesResult = serde_json::from_value(value).expect("resources shape");
+    assert_eq!(
+        blocked.servers[0]
+            .error
+            .as_ref()
+            .and_then(|error| error.reason()),
+        Some(REASON_MCP_NOT_LISTED)
+    );
 
     // Text is passed through as the server sent it.
     let (stream, _stop) = task(request(
@@ -159,7 +195,68 @@ async fn resources_answer_a_page_templates_and_both_content_kinds() {
     assert_eq!(read.contents.len(), 1);
     assert_eq!(read.contents[0].uri, TEXT);
     assert_eq!(read.contents[0].mime_type.as_deref(), Some("text/markdown"));
+    assert_eq!(read.contents[0].text.as_deref(), Some("1:# Docs"));
+    assert_eq!(read.first_line, Some(1));
+    assert_eq!(read.last_line, Some(1));
+    assert_eq!(read.total_lines, Some(1));
+    assert!(!read.truncated);
+    assert_eq!(read.next_selector, None);
+
+    // The same text resource with `raw` suppresses only Grimoire's numbering.
+    let (stream, _stop) = task(request(
+        "d1raw",
+        METHOD_MCP_RESOURCE,
+        json!({
+            "workspace": workspace.name,
+            "server": "alpha",
+            "uri": TEXT,
+            "selector": ["raw"],
+        }),
+        5_000,
+    ));
+    let Terminal::Ok(value) = resource(
+        stream,
+        Arc::clone(&registry),
+        Arc::clone(&runtime),
+        Arc::clone(&harness.streams),
+    )
+    .await
+    else {
+        panic!("a raw text resource must succeed");
+    };
+    let answer: McpResult = serde_json::from_value(value).expect("answer shape");
+    let read: McpResourceResult = serde_json::from_value(answer.value).expect("resource shape");
     assert_eq!(read.contents[0].text.as_deref(), Some("# Docs"));
+
+    let (stream, _stop) = task(request(
+        "d1range",
+        METHOD_MCP_RESOURCE,
+        json!({
+            "workspace": workspace.name,
+            "server": "alpha",
+            "uri": NOTES,
+            "selector": ["2-2"],
+        }),
+        5_000,
+    ));
+    let Terminal::Ok(value) = resource(
+        stream,
+        Arc::clone(&registry),
+        Arc::clone(&runtime),
+        Arc::clone(&harness.streams),
+    )
+    .await
+    else {
+        panic!("a ranged text resource must succeed");
+    };
+    let answer: McpResult = serde_json::from_value(value).expect("answer shape");
+    let read: McpResourceResult = serde_json::from_value(answer.value).expect("resource shape");
+    assert_eq!(read.contents[0].text.as_deref(), Some("2:note two"));
+    assert_eq!(read.first_line, Some(2));
+    assert_eq!(read.last_line, Some(2));
+    assert_eq!(read.total_lines, Some(2));
+    assert!(!read.truncated);
+    assert_eq!(read.next_selector, None);
 
     // A binary part is one placeholder line: never the base64 bytes.
     let (stream, _stop) = task(request(
@@ -185,6 +282,82 @@ async fn resources_answer_a_page_templates_and_both_content_kinds() {
     assert_eq!(
         read.contents[0].text.as_deref(),
         Some("[Binary content: image/png, 8 base64 chars]")
+    );
+
+    let (stream, _stop) = task(request(
+        "d2sel",
+        METHOD_MCP_RESOURCE,
+        json!({
+            "workspace": workspace.name,
+            "server": "alpha",
+            "uri": BLOB,
+            "selector": ["1-1"],
+        }),
+        5_000,
+    ));
+    let Terminal::Err(error) = resource(
+        stream,
+        Arc::clone(&registry),
+        Arc::clone(&runtime),
+        Arc::clone(&harness.streams),
+    )
+    .await
+    else {
+        panic!("a binary resource has no text lines to select");
+    };
+    assert_eq!(error.code, ErrorCode::BadFrame);
+    assert_eq!(error.reason(), Some(REASON_SELECTOR_UNSUPPORTED));
+}
+
+#[tokio::test]
+async fn a_text_resource_default_window_offers_a_continuation() {
+    const URI: &str = "file:///srv/long.txt";
+    let text = (1..=301)
+        .map(|line| format!("line {line:03}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let harness = Harness::new();
+    harness.server(
+        "alpha",
+        Fixture::default()
+            .listing(&[json!({ "uri": URI, "name": "long", "mimeType": "text/plain" })])
+            .reading(
+                URI,
+                json!({ "uri": URI, "mimeType": "text/plain", "text": text }),
+            ),
+    );
+    let (registry, workspace) = project("mcp-resource-window", &["alpha"]);
+    let runtime = Arc::clone(&harness.runtime);
+    started(&registry, &runtime, &workspace.name).await;
+
+    let (stream, _stop) = task(request(
+        "r1",
+        METHOD_MCP_RESOURCE,
+        json!({ "workspace": workspace.name, "server": "alpha", "uri": URI }),
+        5_000,
+    ));
+    let Terminal::Ok(value) = resource(
+        stream,
+        Arc::clone(&registry),
+        Arc::clone(&runtime),
+        Arc::clone(&harness.streams),
+    )
+    .await
+    else {
+        panic!("a text resource must answer");
+    };
+    let answer: McpResult = serde_json::from_value(value).expect("answer shape");
+    let read: McpResourceResult = serde_json::from_value(answer.value).expect("resource shape");
+    assert_eq!(read.total_lines, Some(301));
+    assert_eq!(read.last_line, Some(300));
+    assert!(read.truncated);
+    assert_eq!(read.next_selector, Some(vec!["301-301".to_string()]));
+    assert!(
+        read.contents[0]
+            .text
+            .as_deref()
+            .unwrap_or_default()
+            .contains("300:")
     );
 }
 
@@ -294,7 +467,7 @@ async fn every_mcp_method_is_answered_on_the_streaming_path() {
     };
     let listed: McpListResult = serde_json::from_value(value).expect("list result shape");
     assert_eq!(listed.servers[0].server, "alpha");
-    assert_eq!(listed.servers[0].tools[0]["name"], "echo");
+    assert_eq!(listed.servers[0].tools[0].name, "echo");
 
     let (stream, _stop) = task(request(
         "d1",

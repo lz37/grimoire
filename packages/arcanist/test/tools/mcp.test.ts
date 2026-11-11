@@ -8,11 +8,20 @@ describe('mcp tool', () => {
       value: {},
       text: 'ok',
     }))
-    const ctx = makeContext({ mcp: { list, call: vi.fn(), resource: vi.fn(), control: vi.fn() } })
+    const ctx = makeContext({
+      mcp: {
+        list,
+        describe: vi.fn(),
+        resources: vi.fn(),
+        call: vi.fn(),
+        resource: vi.fn(),
+        control: vi.fn(),
+      },
+    })
 
     await mcpTool.execute({}, ctx)
 
-    expect(list).toHaveBeenCalledWith(undefined, undefined)
+    expect(list).toHaveBeenCalledWith(undefined, undefined, undefined)
   })
 
   it('calls with explicit fields and the resolved root', async () => {
@@ -22,7 +31,14 @@ describe('mcp tool', () => {
     }))
     const ctx = makeContext({
       anchor: { node: 'dev', workspace: 'proj' },
-      mcp: { list: vi.fn(), call, resource: vi.fn(), control: vi.fn() },
+      mcp: {
+        list: vi.fn(),
+        describe: vi.fn(),
+        resources: vi.fn(),
+        call,
+        resource: vi.fn(),
+        control: vi.fn(),
+      },
     })
 
     await mcpTool.execute(
@@ -44,7 +60,14 @@ describe('mcp tool', () => {
     const resource = vi.fn(async () => ({ value: {}, text: 'ok' }))
     const ctx = makeContext({
       anchor: { node: 'dev', workspace: 'proj' },
-      mcp: { list: vi.fn(), call, resource, control: vi.fn() },
+      mcp: {
+        list: vi.fn(),
+        describe: vi.fn(),
+        resources: vi.fn(),
+        call,
+        resource,
+        control: vi.fn(),
+      },
     })
 
     await mcpTool.execute(
@@ -67,6 +90,7 @@ describe('mcp tool', () => {
       { node: 'dev', workspace: 'proj', root: '/roots/dev/proj' },
       'files',
       'file:///tmp/a',
+      undefined,
       8192,
     )
   })
@@ -78,6 +102,7 @@ describe('mcp tool', () => {
       'arguments',
       'max_bytes',
       'node',
+      'selector',
       'server',
       'tool',
       'uri',
@@ -91,5 +116,68 @@ describe('mcp tool', () => {
     await expect(
       mcpTool.execute({ action: 'call', server: 'files', tool: 'x' }, ctx),
     ).rejects.toMatchObject({ code: 'node_required' })
+  })
+
+  it('describes one full tool and reads a selected resource page', async () => {
+    const describe = vi.fn(async () => ({ value: {}, text: 'ok' }))
+    const resources = vi.fn(async () => ({ value: {}, text: 'ok' }))
+    const resource = vi.fn(async () => ({ value: {}, text: 'ok' }))
+    const ctx = makeContext({
+      anchor: { node: 'dev', workspace: 'proj' },
+      mcp: {
+        list: vi.fn(),
+        describe,
+        resources,
+        call: vi.fn(),
+        resource,
+        control: vi.fn(),
+      },
+    })
+
+    await mcpTool.execute({ action: 'describe', server: 'files', tool: 'read' }, ctx)
+    await mcpTool.execute({ action: 'resources', server: 'files', selector: ['2-2'] }, ctx)
+    await mcpTool.execute(
+      { action: 'resource', server: 'files', uri: 'file:///a', selector: ['1-2', 'raw'] },
+      ctx,
+    )
+
+    expect(describe).toHaveBeenCalledWith(
+      { node: 'dev', workspace: 'proj', root: '/roots/dev/proj' },
+      'files',
+      'read',
+    )
+    expect(resources).toHaveBeenCalledWith(
+      { node: 'dev', workspace: 'proj', root: '/roots/dev/proj' },
+      'files',
+      ['2-2'],
+    )
+    expect(resource).toHaveBeenCalledWith(
+      { node: 'dev', workspace: 'proj', root: '/roots/dev/proj' },
+      'files',
+      'file:///a',
+      ['1-2', 'raw'],
+      undefined,
+    )
+  })
+
+  it('requires one server for a list selector', async () => {
+    const ctx = makeContext({ anchor: { node: 'dev', workspace: 'proj' } })
+    await expect(mcpTool.execute({ action: 'list', selector: ['2-2'] }, ctx)).rejects.toMatchObject(
+      {
+        code: 'bad_frame',
+        data: { reason: 'target_required', field: 'selector' },
+      },
+    )
+  })
+
+  it('rejects list with a tool and points at describe', async () => {
+    const ctx = makeContext({ anchor: { node: 'dev', workspace: 'proj' } })
+    await expect(mcpTool.execute({ action: 'list', tool: 'read_file' }, ctx)).rejects.toMatchObject(
+      {
+        code: 'bad_frame',
+        message: 'list does not take tool; use action describe',
+        data: { reason: 'invalid_params', field: 'tool' },
+      },
+    )
   })
 })

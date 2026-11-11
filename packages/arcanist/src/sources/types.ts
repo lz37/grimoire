@@ -84,7 +84,9 @@ export interface FsSource {
 
 /** MCP servers and tools. */
 export interface McpSource {
-  list(scope: Scope | undefined, server?: string): Promise<Produced>
+  list(scope: Scope | undefined, server?: string, selector?: readonly string[]): Promise<Produced>
+  describe(scope: Scope, server: string, tool: string): Promise<Produced>
+  resources(scope: Scope, server: string, selector?: readonly string[]): Promise<Produced>
   call(
     scope: Scope,
     server: string,
@@ -92,7 +94,13 @@ export interface McpSource {
     args: unknown,
     maxBytes?: number,
   ): Promise<Produced>
-  resource(scope: Scope, server: string, uri: string, maxBytes?: number): Promise<Produced>
+  resource(
+    scope: Scope,
+    server: string,
+    uri: string,
+    selector?: readonly string[],
+    maxBytes?: number,
+  ): Promise<Produced>
   control(scope: Scope, op: 'start' | 'stop' | 'restart', server?: string): Promise<Produced>
 }
 

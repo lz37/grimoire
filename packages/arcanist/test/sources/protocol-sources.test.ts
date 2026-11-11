@@ -49,7 +49,10 @@ describe('mcp source', () => {
     const source = mcpSource(port)
 
     const list = await source.list(scope, 'files')
-    expect(list.text).toBe('files: tools [read_file] resources [file:///tmp/a.txt]')
+    expect(list.text).toBe('files: tools [read_file]')
+
+    const resources = await source.resources(scope, 'files')
+    expect(resources.text).toBe('files: resources [file:///tmp/a.txt] templates [none]')
 
     const call = await source.call(scope, 'files', 'read_file', { path: '/tmp/a' })
     expect(call.text).toBe('ok')
@@ -137,10 +140,32 @@ describe('mcp source', () => {
     const { port } = makeRpc(() => ({ value: summary, id: '4-2k', facts: mcpFacts }))
     const source = mcpSource(port)
 
-    const read = await source.resource(scope, 'files', 'file:///tmp/a.txt', 8192)
+    const read = await source.resource(scope, 'files', 'file:///tmp/a.txt', undefined, 8192)
 
     expect(read.value).toBe(summary)
     expect(read.text).toContain('read with result { node: "dev", id: "4-2k"')
+  })
+
+  it('renders a text resource continuation from the node selector', async () => {
+    const { port } = makeRpc(() => ({
+      value: {
+        server: 'files',
+        contents: [{ uri: 'file:///tmp/a.txt', text: '1:a' }],
+        first_line: 1,
+        last_line: 1,
+        total_lines: 301,
+        truncated: true,
+        next_selector: ['2-301'],
+      },
+      facts: mcpFacts,
+    }))
+    const source = mcpSource(port)
+    const read = await source.resource(scope, 'files', 'file:///tmp/a.txt')
+
+    expect(read.text).toContain('1:a')
+    expect(read.text).toContain(
+      'next: mcp { action: "resource", server: "files", uri: "file:///tmp/a.txt", selector: ["2-301"] }',
+    )
   })
 
   it('requires a workspace', async () => {

@@ -14,7 +14,7 @@
 //!
 //! Encoding rules ([`version`], [`keys`], [`nonce`]):
 //!
-//! - `protocol_version` is the string `"2"`; a peer that speaks `"1"` is refused
+//! - `protocol_version` is the string `"3"`; a peer that speaks `"2"` is refused
 //!   at the handshake.
 //! - Public and private keys are `ed25519:` followed by 64 lowercase hex characters.
 //! - Nonces are 32 random bytes in standard padded base64.
@@ -85,10 +85,10 @@ pub use rpc::{
     METHOD_RESULT_LIST, METHOD_RESULT_READ, METHOD_RESULT_RELEASE, METHOD_SEARCH_GLOB,
     METHOD_SEARCH_GREP, METHOD_SHELL_RUN, METHOD_SHELL_START, METHOD_WORKSPACE_CLOSE,
     METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS,
-    METHODS, McpCallParams, McpLifecycleResult, McpListResult, McpResourceContents,
+    METHODS, McpCallParams, McpLifecycleResult, McpListParams, McpListResult, McpResourceContents,
     McpResourceParams, McpResourceResult, McpResourcesParams, McpResourcesResult, McpResult,
     McpServerResources, McpServerState, McpServerTools, McpServersParams, McpSummary,
-    McpToolParams, NodeDescribeParams, NodeDescribeResult, Precondition, REASON_CURSOR_AHEAD,
+    McpToolParams, McpToolSummary, NodeDescribeParams, NodeDescribeResult, Precondition,
     REASON_FILE_CHANGED, REASON_INVALID_PARAMS, REASON_INVALID_SELECTOR, REASON_IO_ERROR,
     REASON_JOB_CAPACITY, REASON_JOB_UNKNOWN, REASON_SELECTOR_UNSUPPORTED, REASON_TASK_FAILED,
     RESULT_PAGE_BYTES, ReadResolution, ResultInfo, ResultListParams, ResultListResult,

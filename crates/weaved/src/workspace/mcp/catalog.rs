@@ -53,6 +53,15 @@ struct ResourcesState {
     capability: Option<ResourceCapability>,
     /// Bumped by every `resources/list_changed`.
     generation: u64,
+    /// The complete upstream enumeration for the current generation.
+    snapshot: Option<ResourceSnapshot>,
+}
+
+/// One complete resources and templates enumeration.
+#[derive(Debug, Clone)]
+pub(crate) struct ResourceSnapshot {
+    pub resources: Vec<Value>,
+    pub templates: Vec<Value>,
 }
 
 impl Resources {
@@ -70,12 +79,27 @@ impl Resources {
     pub(crate) fn invalidate(&self) {
         let mut state = self.lock();
         state.generation = state.generation.wrapping_add(1);
+        state.snapshot = None;
     }
 
     /// The generation an answer describes.
-    #[cfg(test)]
     pub(crate) fn generation(&self) -> u64 {
         self.lock().generation
+    }
+
+    /// The complete resource enumeration for the current generation.
+    pub(crate) fn snapshot(&self) -> Option<ResourceSnapshot> {
+        self.lock().snapshot.clone()
+    }
+
+    /// Publish one complete enumeration unless a list_changed raced it.
+    pub(crate) fn publish(&self, generation: u64, snapshot: ResourceSnapshot) -> bool {
+        let mut state = self.lock();
+        if state.generation != generation {
+            return false;
+        }
+        state.snapshot = Some(snapshot);
+        true
     }
 
     fn lock(&self) -> MutexGuard<'_, ResourcesState> {

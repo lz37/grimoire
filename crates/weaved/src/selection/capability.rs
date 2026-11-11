@@ -64,7 +64,13 @@ pub const RESULT_LIST: Capability = items("result.list", 300);
 pub const WORKSPACE_LIST: Capability = items("workspace.list", 300);
 /// `job` listing background jobs.
 pub const JOB_LIST: Capability = items("job.list", 64);
-/// `lsp` listing language servers.
+/// `mcp` listing tool summaries per server.
+pub const MCP_LIST: Capability = items("mcp.list", 32);
+/// `mcp` listing resources per server.
+pub const MCP_RESOURCES: Capability = items("mcp.resources", 32);
+/// `mcp` reading one text resource.
+pub const MCP_RESOURCE_TEXT: Capability = line("mcp.resource.text", 300);
+/// `lsp.diagnostics` item ranges per server.
 pub const LSP_DIAGNOSTICS: Capability = items("lsp.diagnostics", 300);
 /// One server's `lsp.definition` locations.
 pub const LSP_DEFINITION: Capability = items("lsp.definition", 300);

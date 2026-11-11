@@ -27,7 +27,7 @@
 //! * `partial` marks the first segment a compaction kept of a single real line
 //!   that is larger than the whole retention budget.
 //!
-//! Nothing here reads or writes through a cursor, and there is no side index: a
+//! Nothing here reads or writes through a page token, and there is no side index: a
 //! first read of a file scans it and remembers a checkpoint every
 //! [`CHECKPOINT_LINES`] groups in this process only. A rewrite invalidates those
 //! checkpoints through [`StreamStore::generation`].

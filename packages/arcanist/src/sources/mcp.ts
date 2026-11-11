@@ -7,6 +7,7 @@ import type { Produced } from '#arcanist/tools/produced'
 import {
   DEFAULT_RESULT_BYTES,
   METHOD_MCP_CALL,
+  METHOD_MCP_DESCRIBE,
   METHOD_MCP_LIST,
   METHOD_MCP_RESOURCE,
   METHOD_MCP_RESOURCES,
@@ -14,57 +15,7 @@ import {
   METHOD_MCP_START,
   METHOD_MCP_STOP,
 } from 'sigil'
-import type { Facts, McpResult, McpSummary } from 'sigil'
-
-interface McpServerRow {
-  readonly server: string
-  readonly tools?: readonly { readonly name: string; readonly description?: string }[]
-}
-
-interface McpCatalog {
-  readonly servers: readonly McpServerRow[]
-}
-
-interface McpResourceRow {
-  readonly uri: string
-  readonly mimeType?: string
-}
-
-interface McpTemplateRow {
-  readonly uriTemplate: string
-  readonly name?: string
-}
-
-interface McpResourcesRow {
-  readonly server: string
-  readonly resources?: readonly McpResourceRow[]
-  readonly templates?: readonly McpTemplateRow[]
-  readonly error?: { readonly code?: string; readonly message?: string }
-}
-
-interface McpResources {
-  readonly servers: readonly McpResourcesRow[]
-}
-
-interface McpServerView extends McpServerRow {
-  readonly resources?: readonly McpResourceRow[]
-  readonly templates?: readonly McpTemplateRow[]
-  readonly resourcesError?: string
-}
-
-function renderCatalog(catalog: { readonly servers: readonly McpServerView[] }): string {
-  return (
-    catalog.servers
-      .map((server) => {
-        const tools = server.tools?.map((tool) => tool.name).join(', ') ?? ''
-        const resources = server.resources?.map((resource) => resource.uri).join(', ') ?? ''
-        const error =
-          server.resourcesError === undefined ? '' : ` (resources: ${server.resourcesError})`
-        return `${server.server}: tools [${tools || 'none'}] resources [${resources || 'none'}]${error}`
-      })
-      .join('\n') || '(no MCP servers)'
-  )
-}
+import type { Facts, McpListResult, McpResourcesResult, McpResult, McpSummary } from 'sigil'
 
 function recordOf(value: unknown): Record<string, unknown> | undefined {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -91,13 +42,7 @@ function factsNotes(facts: Facts, id: string, node: string): string[] {
   return notes
 }
 
-/**
- * One bounded answer: the upstream value when it fit, the summary when it did not.
- *
- * The node owns the bytes either way. A fitting answer is handed back exactly as
- * the server sent it, with its own renderer; a stored one is only its tail plus the
- * facts and the `result` read that reaches the rest.
- */
+/** One bounded answer: the upstream value when it fit, the summary when it did not. */
 function bounded(result: McpResult, node: string, render: (value: unknown) => string): Produced {
   if (result.id === undefined) {
     return textProduced(result.value as Json, render(result.value))
@@ -122,6 +67,75 @@ function bounded(result: McpResult, node: string, render: (value: unknown) => st
   return textProduced(summary, [tail, ...notes].filter((part) => part.length > 0).join('\n'))
 }
 
+function nextLine(
+  action: 'list' | 'resources',
+  server: string,
+  selector: readonly string[] | undefined,
+): string {
+  return selector === undefined
+    ? ''
+    : `\nnext: mcp { action: "${action}", server: ${JSON.stringify(server)}, selector: ${JSON.stringify(selector)} }`
+}
+
+function renderCatalog(result: McpListResult): string {
+  return (
+    result.servers
+      .map((row) => {
+        const tools = row.tools.map((tool) => tool.name).join(', ')
+        return `${row.server}: tools [${tools || 'none'}]${nextLine('list', row.server, row.next_selector)}`
+      })
+      .join('\n') || '(no MCP servers)'
+  )
+}
+
+function renderResources(result: McpResourcesResult): string {
+  return (
+    result.servers
+      .map((row) => {
+        if (row.error !== undefined) {
+          return `${row.server}: ${row.error.message ?? row.error.code ?? 'unavailable'}`
+        }
+        const resources = row.resources
+          .map((resource) => {
+            const value = recordOf(resource)
+            return typeof value?.uri === 'string' ? value.uri : JSON.stringify(resource)
+          })
+          .join(', ')
+        const templates = row.templates
+          .map((template) => {
+            const value = recordOf(template)
+            return typeof value?.uriTemplate === 'string'
+              ? value.uriTemplate
+              : JSON.stringify(template)
+          })
+          .join(', ')
+        return `${row.server}: resources [${resources || 'none'}] templates [${templates || 'none'}]${nextLine('resources', row.server, row.next_selector)}`
+      })
+      .join('\n') || '(no resources)'
+  )
+}
+
+function renderResource(value: unknown): string {
+  const resource = recordOf(value)
+  if (Array.isArray(resource?.contents)) {
+    const text =
+      resource.contents
+        .map((part) => {
+          const block = recordOf(part)
+          return typeof block?.text === 'string' ? block.text : JSON.stringify(part)
+        })
+        .join('\n') || '(empty resource)'
+    const next = resource.next_selector
+    const server = typeof resource.server === 'string' ? resource.server : '?'
+    const first = recordOf(resource.contents[0])
+    const uri = typeof first?.uri === 'string' ? first.uri : '?'
+    return Array.isArray(next)
+      ? `${text}\nnext: mcp { action: "resource", server: ${JSON.stringify(server)}, uri: ${JSON.stringify(uri)}, selector: ${JSON.stringify(next)} }`
+      : text
+  }
+  return JSON.stringify(value, null, 2)
+}
+
 function renderContent(result: unknown): string {
   const envelope = recordOf(result)
   if (envelope === undefined || !Array.isArray(envelope.content)) {
@@ -136,88 +150,79 @@ function renderContent(result: unknown): string {
     .join('\n')
 }
 
+function workspaceOf(scope: Scope | undefined): Scope {
+  if (scope?.workspace === undefined) {
+    throw new CoreError(
+      'target_required',
+      'MCP needs a workspace; pass node/workspace or set anchor',
+    )
+  }
+  return scope
+}
+
 /** MCP servers and tools over one workspace. */
 export function mcpSource(rpc: RpcPort): McpSource {
   return {
-    async list(scope: Scope | undefined, server?: string): Promise<Produced> {
-      if (scope?.workspace === undefined) {
-        throw new CoreError(
-          'target_required',
-          'MCP needs a workspace; pass node/workspace or set anchor',
-        )
-      }
-      const catalog = await rpc.request<McpCatalog>(scope.node, METHOD_MCP_LIST, {
-        workspace: scope.workspace,
+    async list(scope, server, selector) {
+      const current = workspaceOf(scope)
+      const result = await rpc.request<McpListResult>(current.node, METHOD_MCP_LIST, {
+        workspace: current.workspace,
         ...(server === undefined ? {} : { servers: [server] }),
+        ...(selector === undefined ? {} : { selector }),
       })
+      return textProduced(result, renderCatalog(result))
+    },
 
-      if (server === undefined) {
-        return textProduced(catalog as unknown as Json, renderCatalog(catalog))
-      }
+    async describe(scope, server, tool) {
+      const current = workspaceOf(scope)
+      const result = await rpc.request<unknown>(current.node, METHOD_MCP_DESCRIBE, {
+        workspace: current.workspace,
+        server,
+        tool,
+      })
+      return textProduced(result as Json, JSON.stringify(result, null, 2))
+    },
 
-      let resources: McpResources | undefined
-      let resourcesError: string | undefined
-      try {
-        resources = await rpc.request<McpResources>(scope.node, METHOD_MCP_RESOURCES, {
-          workspace: scope.workspace,
-          servers: [server],
-        })
-      } catch (error) {
-        resourcesError = error instanceof Error ? error.message : String(error)
-      }
-
-      const view: { servers: McpServerView[] } = {
-        servers: catalog.servers.map((row) => {
-          const extra = resources?.servers.find((entry) => entry.server === row.server)
-          return {
-            ...row,
-            ...(extra?.resources === undefined ? {} : { resources: extra.resources }),
-            ...(extra?.templates === undefined ? {} : { templates: extra.templates }),
-            ...(extra?.error === undefined
-              ? {}
-              : { resourcesError: extra.error.message ?? extra.error.code ?? 'unavailable' }),
-            ...(extra === undefined && resourcesError !== undefined ? { resourcesError } : {}),
-          }
-        }),
-      }
-      return textProduced(view as unknown as Json, renderCatalog(view))
+    async resources(scope, server, selector) {
+      const current = workspaceOf(scope)
+      const result = await rpc.request<McpResourcesResult>(current.node, METHOD_MCP_RESOURCES, {
+        workspace: current.workspace,
+        servers: [server],
+        ...(selector === undefined ? {} : { selector }),
+      })
+      return textProduced(result as unknown as Json, renderResources(result))
     },
 
     async call(scope, server, tool, args, maxBytes) {
-      if (scope.workspace === undefined) {
-        throw new CoreError('target_required', 'MCP needs a workspace')
-      }
-      const result = await rpc.request<McpResult>(scope.node, METHOD_MCP_CALL, {
-        workspace: scope.workspace,
+      const current = workspaceOf(scope)
+      const result = await rpc.request<McpResult>(current.node, METHOD_MCP_CALL, {
+        workspace: current.workspace,
         server,
         tool,
         arguments: args,
         max_bytes: maxBytes ?? DEFAULT_RESULT_BYTES,
       })
-      return bounded(result, scope.node, renderContent)
+      return bounded(result, current.node, renderContent)
     },
 
-    async resource(scope, server, uri, maxBytes) {
-      if (scope.workspace === undefined) {
-        throw new CoreError('target_required', 'MCP needs a workspace')
-      }
-      const result = await rpc.request<McpResult>(scope.node, METHOD_MCP_RESOURCE, {
-        workspace: scope.workspace,
+    async resource(scope, server, uri, selector, maxBytes) {
+      const current = workspaceOf(scope)
+      const result = await rpc.request<McpResult>(current.node, METHOD_MCP_RESOURCE, {
+        workspace: current.workspace,
         server,
         uri,
+        ...(selector === undefined ? {} : { selector }),
         max_bytes: maxBytes ?? DEFAULT_RESULT_BYTES,
       })
-      return bounded(result, scope.node, (value) => JSON.stringify(value, null, 2))
+      return bounded(result, current.node, renderResource)
     },
 
     async control(scope, op, server) {
-      if (scope.workspace === undefined) {
-        throw new CoreError('target_required', 'MCP needs a workspace')
-      }
+      const current = workspaceOf(scope)
       const method =
         op === 'start' ? METHOD_MCP_START : op === 'stop' ? METHOD_MCP_STOP : METHOD_MCP_RESTART
-      const result = await rpc.request<unknown>(scope.node, method, {
-        workspace: scope.workspace,
+      const result = await rpc.request<unknown>(current.node, method, {
+        workspace: current.workspace,
         ...(server === undefined ? {} : { servers: [server] }),
       })
       return textProduced(result as Json, `${op} ${server ?? 'all servers'}`)

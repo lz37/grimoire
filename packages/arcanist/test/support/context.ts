@@ -39,6 +39,8 @@ export function makeContext(overrides: Partial<ToolContext> = {}): ToolContext {
     },
     mcp: {
       list: unused,
+      describe: unused,
+      resources: unused,
       call: unused,
       resource: unused,
       control: unused,
