@@ -12,7 +12,7 @@ fn close_reason_function_is_generated_from_rust() {
         CLOSE_BAD_FRAME,
         CLOSE_NAME_CONFLICT,
     ] {
-        assert!(CONSTANTS.iter().any(|constant| {
+        assert!(constants().iter().any(|constant| {
             constant.name.starts_with("CLOSE_")
                 && matches!(constant.value, ConstantValue::Number(value) if value == u64::from(code))
         }));
@@ -41,7 +41,7 @@ fn constants_carry_the_values_the_rust_side_sends() {
         "export const REASON_METHOD_UNKNOWN = {} as const;",
         ts_string_literal(REASON_METHOD_UNKNOWN)
     )));
-    for constant in CONSTANTS {
+    for constant in constants() {
         let prefix = format!("export const {} = ", constant.name);
         assert!(text.contains(&prefix), "missing constant {}", constant.name);
     }

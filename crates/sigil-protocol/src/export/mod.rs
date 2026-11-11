@@ -40,15 +40,7 @@ use crate::rpc::{
     JobListResult, JobStatus, ListEntryKind, LspDiagnosticsParams, LspDiagnosticsResult, LspFormat,
     LspHoverResult, LspHoverServer, LspLocation, LspLocationsResult, LspLocationsServer, LspPoint,
     LspPositionParams, LspRange, LspServerDiagnostics, LspSync, MAX_DELETE_ENTRIES,
-    MAX_IMAGE_BYTES, MAX_LIST_ENTRIES, MAX_RETAINED_JOBS, MAX_SEARCH_RESULTS, METHOD_FS_DELETE,
-    METHOD_FS_EDIT, METHOD_FS_IMAGE, METHOD_FS_LIST, METHOD_FS_READ, METHOD_FS_STAT,
-    METHOD_FS_WRITE, METHOD_JOB_GET, METHOD_JOB_KILL, METHOD_JOB_LIST, METHOD_LSP_DEFINITION,
-    METHOD_LSP_DIAGNOSTICS, METHOD_LSP_HOVER, METHOD_LSP_REFERENCES, METHOD_MCP_CALL,
-    METHOD_MCP_DESCRIBE, METHOD_MCP_LIST, METHOD_MCP_RESOURCE, METHOD_MCP_RESOURCES,
-    METHOD_MCP_RESTART, METHOD_MCP_START, METHOD_MCP_STOP, METHOD_NODE_DESCRIBE, METHOD_NODE_PING,
-    METHOD_RESULT_LIST, METHOD_RESULT_READ, METHOD_RESULT_RELEASE, METHOD_SEARCH_GLOB,
-    METHOD_SEARCH_GREP, METHOD_SHELL_RUN, METHOD_SHELL_START, METHOD_WORKSPACE_CLOSE,
-    METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS,
+    MAX_IMAGE_BYTES, MAX_LIST_ENTRIES, MAX_RETAINED_JOBS, MAX_SEARCH_RESULTS, METHOD_SPECS,
     McpCallParams, McpLifecycleResult, McpListParams, McpListResult, McpResourceContents,
     McpResourceParams, McpResourceResult, McpResourcesParams, McpResourcesResult, McpResult,
     McpServerResources, McpServerState, McpServerTools, McpServersParams, McpSummary,
@@ -81,6 +73,7 @@ const GENERATED_HEADER: &str = "\
 struct Constant {
     name: &'static str,
     doc: Option<&'static str>,
+    emit_doc: bool,
     value: ConstantValue,
 }
 
@@ -94,6 +87,7 @@ const fn text(name: &'static str, value: &'static str) -> Constant {
     Constant {
         name,
         doc: None,
+        emit_doc: false,
         value: ConstantValue::Text(value),
     }
 }
@@ -102,16 +96,35 @@ const fn number(name: &'static str, value: u64) -> Constant {
     Constant {
         name,
         doc: None,
+        emit_doc: false,
         value: ConstantValue::Number(value),
     }
 }
 
 const fn documented(mut constant: Constant, doc: &'static str) -> Constant {
     constant.doc = Some(doc);
+    constant.emit_doc = true;
+    constant
+}
+
+/// Record documentation without emitting it into the frozen generated module.
+const fn recorded(mut constant: Constant, doc: &'static str) -> Constant {
+    constant.doc = Some(doc);
     constant
 }
 
 /// The exported constants. Order is the emitted order and must stay stable.
+fn constants() -> Vec<Constant> {
+    let mut all = CONSTANTS.to_vec();
+    all.extend(
+        METHOD_SPECS
+            .iter()
+            .map(|spec| recorded(text(spec.constant, spec.wire), spec.documentation)),
+    );
+    all.extend(CONSTANTS_AFTER_METHODS.iter().copied());
+    all
+}
+
 const CONSTANTS: &[Constant] = &[
     text("PROTOCOL_VERSION", PROTOCOL_VERSION),
     text("SIGIL_WS_PATH", SIGIL_WS_PATH),
@@ -134,42 +147,9 @@ const CONSTANTS: &[Constant] = &[
     number("CLOSE_SHUTDOWN", CLOSE_SHUTDOWN as u64),
     number("CLOSE_BAD_FRAME", CLOSE_BAD_FRAME as u64),
     number("CLOSE_NAME_CONFLICT", CLOSE_NAME_CONFLICT as u64),
-    text("METHOD_NODE_PING", METHOD_NODE_PING),
-    text("METHOD_NODE_DESCRIBE", METHOD_NODE_DESCRIBE),
-    text("METHOD_FS_STAT", METHOD_FS_STAT),
-    text("METHOD_FS_LIST", METHOD_FS_LIST),
-    text("METHOD_FS_READ", METHOD_FS_READ),
-    text("METHOD_FS_WRITE", METHOD_FS_WRITE),
-    text("METHOD_FS_EDIT", METHOD_FS_EDIT),
-    text("METHOD_FS_DELETE", METHOD_FS_DELETE),
-    text("METHOD_SHELL_RUN", METHOD_SHELL_RUN),
-    text("METHOD_SHELL_START", METHOD_SHELL_START),
-    text("METHOD_JOB_LIST", METHOD_JOB_LIST),
-    text("METHOD_JOB_GET", METHOD_JOB_GET),
-    text("METHOD_JOB_KILL", METHOD_JOB_KILL),
-    text("METHOD_RESULT_READ", METHOD_RESULT_READ),
-    text("METHOD_RESULT_LIST", METHOD_RESULT_LIST),
-    text("METHOD_RESULT_RELEASE", METHOD_RESULT_RELEASE),
-    text("METHOD_FS_IMAGE", METHOD_FS_IMAGE),
-    text("METHOD_WORKSPACE_OPEN", METHOD_WORKSPACE_OPEN),
-    text("METHOD_WORKSPACE_CLOSE", METHOD_WORKSPACE_CLOSE),
-    text("METHOD_WORKSPACE_RELOAD", METHOD_WORKSPACE_RELOAD),
-    text("METHOD_WORKSPACE_STATUS", METHOD_WORKSPACE_STATUS),
-    text("METHOD_WORKSPACE_LIST", METHOD_WORKSPACE_LIST),
-    text("METHOD_SEARCH_GLOB", METHOD_SEARCH_GLOB),
-    text("METHOD_SEARCH_GREP", METHOD_SEARCH_GREP),
-    text("METHOD_LSP_DIAGNOSTICS", METHOD_LSP_DIAGNOSTICS),
-    text("METHOD_LSP_DEFINITION", METHOD_LSP_DEFINITION),
-    text("METHOD_LSP_REFERENCES", METHOD_LSP_REFERENCES),
-    text("METHOD_LSP_HOVER", METHOD_LSP_HOVER),
-    text("METHOD_MCP_START", METHOD_MCP_START),
-    text("METHOD_MCP_STOP", METHOD_MCP_STOP),
-    text("METHOD_MCP_RESTART", METHOD_MCP_RESTART),
-    text("METHOD_MCP_LIST", METHOD_MCP_LIST),
-    text("METHOD_MCP_DESCRIBE", METHOD_MCP_DESCRIBE),
-    text("METHOD_MCP_CALL", METHOD_MCP_CALL),
-    text("METHOD_MCP_RESOURCES", METHOD_MCP_RESOURCES),
-    text("METHOD_MCP_RESOURCE", METHOD_MCP_RESOURCE),
+];
+
+const CONSTANTS_AFTER_METHODS: &[Constant] = &[
     text("NOTIFY_MCP_IDLE_STOPPED", NOTIFY_MCP_IDLE_STOPPED),
     text("NOTIFY_LSP_EXITED", NOTIFY_LSP_EXITED),
     text("NOTIFY_MCP_CATALOG_CHANGED", NOTIFY_MCP_CATALOG_CHANGED),
@@ -308,7 +288,9 @@ fn push_doc(out: &mut String, doc: Option<&str>) {
 }
 
 fn push_constant(out: &mut String, constant: &Constant) {
-    push_doc(out, constant.doc);
+    if constant.emit_doc {
+        push_doc(out, constant.doc);
+    }
     match constant.value {
         ConstantValue::Text(value) => out.push_str(&format!(
             "export const {} = {} as const;\n",
@@ -327,7 +309,7 @@ fn push_constant(out: &mut String, constant: &Constant) {
 fn push_close_reason(out: &mut String) {
     out.push_str("/** Human-readable close reason. Never machine-parsed. */\n");
     out.push_str("export function closeReason(code: number): string {\n  switch (code) {\n");
-    for constant in CONSTANTS {
+    for constant in constants() {
         let ConstantValue::Number(value) = constant.value else {
             continue;
         };
@@ -638,8 +620,8 @@ pub fn protocol_ts() -> String {
     let mut out = String::new();
     out.push_str(GENERATED_HEADER);
     out.push('\n');
-    for constant in CONSTANTS {
-        push_constant(&mut out, constant);
+    for constant in constants() {
+        push_constant(&mut out, &constant);
     }
     push_close_reason(&mut out);
     push_declarations(&mut out, &cfg);

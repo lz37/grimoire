@@ -1,4 +1,5 @@
 use super::*;
+use crate::rpc::METHOD_NODE_PING;
 
 pub(super) fn samples() -> Vec<Sample> {
     let request = Request {

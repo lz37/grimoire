@@ -1,4 +1,5 @@
 use super::*;
+use crate::rpc::METHOD_NODE_PING;
 
 #[test]
 fn frame_discriminants_match_serde_and_their_declarations() {

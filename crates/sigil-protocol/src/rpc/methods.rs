@@ -1,0 +1,116 @@
+//! The one method table: constant, internal variant, wire spelling and doc.
+//!
+//! Everything that names an RPC method reads from this table. The generated
+//! TypeScript constants and the node's dispatch policy compare against
+//! [`METHODS`]; [`MethodSpec`] exposes the same row for tests and exporters.
+
+/// One RPC method row.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MethodSpec {
+    /// Rust constant name, without `METHOD_`.
+    pub constant: &'static str,
+    /// Wire spelling.
+    pub wire: &'static str,
+    /// Human documentation carried by the constant.
+    pub documentation: &'static str,
+}
+
+macro_rules! methods {
+    (
+        $(
+            $constant:ident => $variant:ident => $wire:literal => $doc:literal
+        ),* $(,)?
+    ) => {
+        $(
+            #[doc = $doc]
+            pub const $constant: &str = $wire;
+        )*
+
+        /// One internal method identity.
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub enum Method {
+            $($variant),*
+        }
+
+        impl Method {
+            /// Every method, in table order.
+            pub const ALL: &'static [Self] = &[$(Self::$variant),*];
+
+            /// The wire spelling.
+            #[must_use]
+            pub const fn wire(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $wire),*
+                }
+            }
+
+            /// The wire spelling, named for callers that parse a method.
+            #[must_use]
+            pub const fn as_str(self) -> &'static str {
+                self.wire()
+            }
+
+            /// Parse one wire method name.
+            #[must_use]
+            pub fn parse(value: &str) -> Option<Self> {
+                Self::ALL.iter().copied().find(|method| method.wire() == value)
+            }
+        }
+
+        /// Every RPC method this protocol version defines, in table order.
+        pub const METHODS: &[&str] = &[$($wire),*];
+
+        /// Constant name and wire spelling, in table order.
+        pub const METHOD_NAMES: &[(&str, &str)] = &[$((stringify!($constant), $wire)),*];
+
+        /// The same table with its Rust constant name and documentation.
+        pub const METHOD_SPECS: &[MethodSpec] = &[
+            $(
+                MethodSpec {
+                    constant: stringify!($constant),
+                    wire: $wire,
+                    documentation: $doc,
+                }
+            ),*
+        ];
+    };
+}
+
+methods! {
+    METHOD_NODE_PING => NodePing => "node.ping" => "The baseline RPC method. Protocol behavior, not a node capability.",
+    METHOD_NODE_DESCRIBE => NodeDescribe => "node.describe" => "Report this node's full name and description.",
+    METHOD_FS_STAT => FsStat => "fs.stat" => "Stat one path on the node.",
+    METHOD_FS_LIST => FsList => "fs.list" => "List one directory's immediate entries.",
+    METHOD_FS_READ => FsRead => "fs.read" => "Read a line range from one file.",
+    METHOD_FS_WRITE => FsWrite => "fs.write" => "Create or replace one file under a version precondition.",
+    METHOD_FS_EDIT => FsEdit => "fs.edit" => "Replace text inside one file under a version precondition.",
+    METHOD_FS_DELETE => FsDelete => "fs.delete" => "Remove one entry, or one directory tree, from the node.",
+    METHOD_SHELL_RUN => ShellRun => "shell.run" => "Run one command and collect its bounded output.",
+    METHOD_SHELL_START => ShellStart => "shell.start" => "Start one command as a job and return its id.",
+    METHOD_JOB_LIST => JobList => "job.list" => "List one node's jobs.",
+    METHOD_JOB_GET => JobGet => "job.get" => "Read one job's state.",
+    METHOD_JOB_KILL => JobKill => "job.kill" => "Stop one job.",
+    METHOD_RESULT_READ => ResultRead => "result.read" => "Read a page of one stored result.",
+    METHOD_RESULT_LIST => ResultList => "result.list" => "List one node's stored results.",
+    METHOD_RESULT_RELEASE => ResultRelease => "result.release" => "Release one stored result.",
+    METHOD_FS_IMAGE => FsImage => "fs.image" => "Stream one image's bytes and metadata.",
+    METHOD_WORKSPACE_OPEN => WorkspaceOpen => "workspace.open" => "Bind one directory to a workspace alias.",
+    METHOD_WORKSPACE_CLOSE => WorkspaceClose => "workspace.close" => "Unbind one workspace alias.",
+    METHOD_WORKSPACE_RELOAD => WorkspaceReload => "workspace.reload" => "Re-read a workspace's service configuration.",
+    METHOD_WORKSPACE_STATUS => WorkspaceStatus => "workspace.status" => "Read one workspace's live state.",
+    METHOD_WORKSPACE_LIST => WorkspaceList => "workspace.list" => "List one node's workspaces.",
+    METHOD_SEARCH_GLOB => SearchGlob => "search.glob" => "List paths matching a glob under one root.",
+    METHOD_SEARCH_GREP => SearchGrep => "search.grep" => "Search file contents under one root.",
+    METHOD_LSP_DIAGNOSTICS => LspDiagnostics => "lsp.diagnostics" => "Read language-server diagnostics for one document.",
+    METHOD_LSP_DEFINITION => LspDefinition => "lsp.definition" => "Find a symbol's definition.",
+    METHOD_LSP_REFERENCES => LspReferences => "lsp.references" => "Find a symbol's references.",
+    METHOD_LSP_HOVER => LspHover => "lsp.hover" => "Read hover text at one position.",
+    METHOD_MCP_START => McpStart => "mcp.start" => "Start the selected MCP servers of one workspace.",
+    METHOD_MCP_STOP => McpStop => "mcp.stop" => "Stop the selected MCP servers of one workspace.",
+    METHOD_MCP_RESTART => McpRestart => "mcp.restart" => "Replace the selected MCP servers with fresh processes.",
+    METHOD_MCP_LIST => McpList => "mcp.list" => "Enumerate the tools of the selected running MCP servers.",
+    METHOD_MCP_DESCRIBE => McpDescribe => "mcp.describe" => "Describe one tool of one running, enumerated MCP server.",
+    METHOD_MCP_CALL => McpCall => "mcp.call" => "Call one tool of one running MCP server.",
+    METHOD_MCP_RESOURCES => McpResources => "mcp.resources" => "List the resources and templates of the selected MCP servers.",
+    METHOD_MCP_RESOURCE => McpResource => "mcp.resource" => "Read one resource from one running MCP server.",
+}
