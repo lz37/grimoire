@@ -1,4 +1,5 @@
 use super::*;
+use sigil_protocol::*;
 
 use std::path::{Path, PathBuf};
 

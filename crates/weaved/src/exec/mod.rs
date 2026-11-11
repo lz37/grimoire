@@ -26,27 +26,22 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+mod methods;
+
+use methods::{Class, InlineMethod, StreamMethod};
+
 use sigil_protocol::{
     ErrorCode, FormatStatus, FsDeleteParams, FsEditParams, FsListParams, FsReadParams,
     FsStatParams, FsWriteParams, JobGetParams, JobKillParams, JobListParams, LspFormat, LspSync,
-    METHOD_FS_DELETE, METHOD_FS_EDIT, METHOD_FS_IMAGE, METHOD_FS_LIST, METHOD_FS_READ,
-    METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_JOB_GET, METHOD_JOB_KILL, METHOD_JOB_LIST,
-    METHOD_LSP_DEFINITION, METHOD_LSP_DIAGNOSTICS, METHOD_LSP_HOVER, METHOD_LSP_REFERENCES,
-    METHOD_MCP_CALL, METHOD_MCP_DESCRIBE, METHOD_MCP_LIST, METHOD_MCP_RESOURCE,
-    METHOD_MCP_RESOURCES, METHOD_MCP_RESTART, METHOD_MCP_START, METHOD_MCP_STOP,
-    METHOD_NODE_DESCRIBE, METHOD_NODE_PING, METHOD_RESULT_LIST, METHOD_RESULT_READ,
-    METHOD_RESULT_RELEASE, METHOD_SEARCH_GLOB, METHOD_SEARCH_GREP, METHOD_SHELL_RUN,
-    METHOD_SHELL_START, METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN,
-    METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS, NodeDescribeParams, NodeDescribeResult,
-    ProtocolError, REASON_INVALID_PARAMS, REASON_TASK_FAILED, RESULT_PAGE_BYTES, Request, Response,
-    ResultInfo, ResultListParams, ResultListResult, ResultReadParams, ResultReadResult,
-    ResultReleaseParams, ResultReleaseResult, WeavedToSigil, WorkspaceInfo, WorkspaceListParams,
-    WorkspaceListResult, WorkspaceNameParams, WorkspaceOpenParams,
+    Method, NodeDescribeParams, NodeDescribeResult, ProtocolError, REASON_INVALID_PARAMS,
+    REASON_TASK_FAILED, RESULT_PAGE_BYTES, Request, Response, ResultInfo, ResultListParams,
+    ResultListResult, ResultReadParams, ResultReadResult, ResultReleaseParams, ResultReleaseResult,
+    WeavedToSigil, WorkspaceInfo, WorkspaceListParams, WorkspaceListResult, WorkspaceNameParams,
+    WorkspaceOpenParams,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
-use crate::authorize;
 use crate::config::EnvironmentConfig;
 use crate::fs;
 use crate::job::JobManager;
@@ -493,19 +488,21 @@ impl NodeBackend {
 
 impl Backend for NodeBackend {
     fn execute(&self, request: &Request, watch: &Watch) -> Terminal {
-        // The only dispatch decision left: this build answers the method at all.
-        if authorize::policy_for(&request.method).is_none() {
-            return Terminal::Err(authorize::unknown_method(&request.method));
-        }
-        match request.method.as_str() {
-            METHOD_NODE_PING => Terminal::Ok(serde_json::json!({})),
+        let Some(method) = Method::parse(&request.method) else {
+            return Terminal::Err(methods::unknown(&request.method));
+        };
+        let Class::Inline(method) = Class::of(method) else {
+            return Terminal::Err(methods::unknown(&request.method));
+        };
+        match method {
+            InlineMethod::NodePing => Terminal::Ok(serde_json::json!({})),
             // The one place the full description leaves this node. `name` is the
             // alias the caller resolved, and it need not equal the name this
             // config declares, so the field is decoded (a request without one is
             // a bad frame) and then answered with the truth: the result names the
             // node that actually answered, which is how a caller routed to the
             // wrong machine sees the difference.
-            METHOD_NODE_DESCRIBE => {
+            InlineMethod::NodeDescribe => {
                 encode(
                     decode::<NodeDescribeParams>(request).map(|_| NodeDescribeResult {
                         name: self.name.clone(),
@@ -513,83 +510,93 @@ impl Backend for NodeBackend {
                     }),
                 )
             }
-            METHOD_FS_STAT => encode(decode::<FsStatParams>(request).and_then(|mut params| {
-                let explicit = params.workspace.clone();
-                params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
-                let mut result = fs::stat(&params)?;
-                result.workspace = associated(explicit, &self.workspaces, &result.path);
-                Ok(result)
-            })),
-            METHOD_FS_LIST => encode(decode::<FsListParams>(request).and_then(|mut params| {
-                let explicit = params.workspace.clone();
-                params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
-                fs::list::list(&params)
-            })),
-            METHOD_FS_READ => encode(decode::<FsReadParams>(request).and_then(|mut params| {
-                let explicit = params.workspace.clone();
-                params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
-                let mut result = fs::read(&params, watch)?;
-                result.workspace = associated(explicit, &self.workspaces, &result.path);
-                Ok(result)
-            })),
+            InlineMethod::FsStat => {
+                encode(decode::<FsStatParams>(request).and_then(|mut params| {
+                    let explicit = params.workspace.clone();
+                    params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
+                    let mut result = fs::stat(&params)?;
+                    result.workspace = associated(explicit, &self.workspaces, &result.path);
+                    Ok(result)
+                }))
+            }
+            InlineMethod::FsList => {
+                encode(decode::<FsListParams>(request).and_then(|mut params| {
+                    let explicit = params.workspace.clone();
+                    params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
+                    fs::list::list(&params)
+                }))
+            }
+            InlineMethod::FsRead => {
+                encode(decode::<FsReadParams>(request).and_then(|mut params| {
+                    let explicit = params.workspace.clone();
+                    params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
+                    let mut result = fs::read(&params, watch)?;
+                    result.workspace = associated(explicit, &self.workspaces, &result.path);
+                    Ok(result)
+                }))
+            }
             // A write, its language-server sync and its formatter pass are one
             // critical section: the version queued for the server is the version
             // whose bytes this call put on disk, and no later write can slip between
             // them. Neither a receipt nor a formatting outcome can fail a mutation
             // that already landed.
-            METHOD_FS_WRITE => encode(decode::<FsWriteParams>(request).and_then(|mut params| {
-                let explicit = params.workspace.clone();
-                params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
-                let wants_format = params.format == Some(true);
-                let budget = Duration::from_millis(request.deadline_ms);
-                let ordered = fs::mutate::exclusive();
-                let mut result = fs::mutate::write_ordered(&params, watch, &ordered)?;
-                result.workspace = associated(explicit, &self.workspaces, &result.path);
-                let settled = self.settle(
-                    result.workspace.as_deref(),
-                    &result.path,
-                    &result.after,
-                    wants_format,
-                    true,
-                    budget,
-                    watch,
-                    &ordered,
-                );
-                if let Some(version) = settled.version {
-                    result.version = version;
-                }
-                result.after = settled.text;
-                result.lsp = settled.receipts;
-                result.format = settled.format;
-                Ok(result)
-            })),
-            METHOD_FS_EDIT => encode(decode::<FsEditParams>(request).and_then(|mut params| {
-                let explicit = params.workspace.clone();
-                params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
-                let wants_format = params.format == Some(true);
-                let budget = Duration::from_millis(request.deadline_ms);
-                let ordered = fs::mutate::exclusive();
-                let mut result = fs::mutate::edit_ordered(&params, watch, &ordered)?;
-                result.workspace = associated(explicit, &self.workspaces, &result.path);
-                let settled = self.settle(
-                    result.workspace.as_deref(),
-                    &result.path,
-                    &result.after,
-                    wants_format,
-                    true,
-                    budget,
-                    watch,
-                    &ordered,
-                );
-                if let Some(version) = settled.version {
-                    result.version = version;
-                }
-                result.after = settled.text;
-                result.lsp = settled.receipts;
-                result.format = settled.format;
-                Ok(result)
-            })),
-            METHOD_FS_DELETE => {
+            InlineMethod::FsWrite => {
+                encode(decode::<FsWriteParams>(request).and_then(|mut params| {
+                    let explicit = params.workspace.clone();
+                    params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
+                    let wants_format = params.format == Some(true);
+                    let budget = Duration::from_millis(request.deadline_ms);
+                    let ordered = fs::mutate::exclusive();
+                    let mut result = fs::mutate::write_ordered(&params, watch, &ordered)?;
+                    result.workspace = associated(explicit, &self.workspaces, &result.path);
+                    let settled = self.settle(
+                        result.workspace.as_deref(),
+                        &result.path,
+                        &result.after,
+                        wants_format,
+                        true,
+                        budget,
+                        watch,
+                        &ordered,
+                    );
+                    if let Some(version) = settled.version {
+                        result.version = version;
+                    }
+                    result.after = settled.text;
+                    result.lsp = settled.receipts;
+                    result.format = settled.format;
+                    Ok(result)
+                }))
+            }
+            InlineMethod::FsEdit => {
+                encode(decode::<FsEditParams>(request).and_then(|mut params| {
+                    let explicit = params.workspace.clone();
+                    params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
+                    let wants_format = params.format == Some(true);
+                    let budget = Duration::from_millis(request.deadline_ms);
+                    let ordered = fs::mutate::exclusive();
+                    let mut result = fs::mutate::edit_ordered(&params, watch, &ordered)?;
+                    result.workspace = associated(explicit, &self.workspaces, &result.path);
+                    let settled = self.settle(
+                        result.workspace.as_deref(),
+                        &result.path,
+                        &result.after,
+                        wants_format,
+                        true,
+                        budget,
+                        watch,
+                        &ordered,
+                    );
+                    if let Some(version) = settled.version {
+                        result.version = version;
+                    }
+                    result.after = settled.text;
+                    result.lsp = settled.receipts;
+                    result.format = settled.format;
+                    Ok(result)
+                }))
+            }
+            InlineMethod::FsDelete => {
                 encode(decode::<FsDeleteParams>(request).and_then(|mut params| {
                     let explicit = params.workspace.clone();
                     params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
@@ -602,7 +609,7 @@ impl Backend for NodeBackend {
                     Ok(result)
                 }))
             }
-            METHOD_WORKSPACE_OPEN => encode(
+            InlineMethod::WorkspaceOpen => encode(
                 decode::<WorkspaceOpenParams>(request)
                     .and_then(|params| {
                         self.workspaces.open_with_deadline(
@@ -614,7 +621,7 @@ impl Backend for NodeBackend {
             ),
             // A closed or reloaded workspace loses the servers the old
             // configuration started; the next matching operation starts one again.
-            METHOD_WORKSPACE_CLOSE => {
+            InlineMethod::WorkspaceClose => {
                 encode(decode::<WorkspaceNameParams>(request).and_then(|params| {
                     let closed = self.workspaces.close(&params)?;
                     self.lsp.stop_workspace(&params.name);
@@ -625,7 +632,7 @@ impl Backend for NodeBackend {
                     Ok(closed.info)
                 }))
             }
-            METHOD_WORKSPACE_RELOAD => {
+            InlineMethod::WorkspaceReload => {
                 encode(decode::<WorkspaceNameParams>(request).and_then(|params| {
                     let reloaded = self.workspaces.reload_with_deadline(
                         &params,
@@ -638,16 +645,16 @@ impl Backend for NodeBackend {
                     Ok(self.decorate(reloaded.info))
                 }))
             }
-            METHOD_WORKSPACE_STATUS => encode(
+            InlineMethod::WorkspaceStatus => encode(
                 decode::<WorkspaceNameParams>(request)
                     .and_then(|params| self.workspaces.status(&params))
                     .map(|info| self.decorate(info)),
             ),
-            METHOD_WORKSPACE_LIST => encode(
+            InlineMethod::WorkspaceList => encode(
                 decode::<WorkspaceListParams>(request)
                     .and_then(|params| self.decorated_list(&params)),
             ),
-            METHOD_JOB_LIST => encode(decode::<JobListParams>(request).and_then(|params| {
+            InlineMethod::JobList => encode(decode::<JobListParams>(request).and_then(|params| {
                 let page = select_items(
                     self.jobs.list(),
                     params.selector.as_deref().unwrap_or_default(),
@@ -661,35 +668,30 @@ impl Backend for NodeBackend {
                     next_selector: page.next_selector,
                 })
             })),
-            METHOD_JOB_GET => encode(
+            InlineMethod::JobGet => encode(
                 decode::<JobGetParams>(request)
                     .and_then(|params| self.jobs.get(&params.id))
                     .map(|job| job.snapshot()),
             ),
-            METHOD_JOB_KILL => {
+            InlineMethod::JobKill => {
                 encode(decode::<JobKillParams>(request).and_then(|params| self.jobs.kill(&params)))
             }
-            METHOD_RESULT_READ => self.result_read(request),
-            METHOD_RESULT_LIST => self.result_list(request),
-            METHOD_RESULT_RELEASE => self.result_release(request),
-            other => Terminal::Err(authorize::unknown_method(other)),
+            InlineMethod::ResultRead => self.result_read(request),
+            InlineMethod::ResultList => self.result_list(request),
+            InlineMethod::ResultRelease => self.result_release(request),
         }
     }
 
     fn stream(&self, task: StreamTask) -> Option<BoxFuture<'static, Terminal>> {
-        // Streaming is a property of the method, not of its params: an
-        // unregistered method is refused here instead of falling through to
-        // `execute`, and a method the table does not mark streaming stays with
-        // `execute`, which runs the same decision.
-        let Some(method) = authorize::policy_for(&task.request.method) else {
-            let error = authorize::unknown_method(&task.request.method);
+        let Some(method) = Method::parse(&task.request.method) else {
+            let error = methods::unknown(&task.request.method);
             return Some(Box::pin(async move { Terminal::Err(error) }));
         };
-        if !method.streaming {
+        let Class::Stream(method) = Class::of(method) else {
             return None;
-        }
-        match task.request.method.as_str() {
-            METHOD_SHELL_RUN => Some(shell::run(
+        };
+        match method {
+            StreamMethod::ShellRun => Some(shell::run(
                 task,
                 Arc::clone(&self.shells),
                 Arc::clone(&self.workspaces),
@@ -699,36 +701,36 @@ impl Backend for NodeBackend {
             // A search streams no events but needs the stop latch and the relative
             // deadline: a tree walk cannot be interrupted from `execute`, which has
             // no way to ask whether the request still matters.
-            METHOD_SEARCH_GLOB => Some(search::glob(task, Arc::clone(&self.workspaces))),
-            METHOD_SEARCH_GREP => Some(search::grep(task, Arc::clone(&self.workspaces))),
+            StreamMethod::SearchGlob => Some(search::glob(task, Arc::clone(&self.workspaces))),
+            StreamMethod::SearchGrep => Some(search::grep(task, Arc::clone(&self.workspaces))),
             // Diagnostics stream no events but need the stop latch and the relative
             // deadline: `wait_ms` bounds one server's wait inside a call whose
             // overall budget and cancellation are the request's own.
-            METHOD_LSP_DIAGNOSTICS => Some(lsp::diagnostics(
+            StreamMethod::LspDiagnostics => Some(lsp::diagnostics(
                 task,
                 Arc::clone(&self.workspaces),
                 Arc::clone(&self.lsp),
             )),
             // Navigation asks only the servers that already hold the document; it
             // starts nothing, so it needs no registry write and no version queue.
-            METHOD_LSP_DEFINITION => Some(lsp::definition(
+            StreamMethod::LspDefinition => Some(lsp::definition(
                 task,
                 Arc::clone(&self.workspaces),
                 Arc::clone(&self.lsp),
             )),
-            METHOD_LSP_REFERENCES => Some(lsp::references(
+            StreamMethod::LspReferences => Some(lsp::references(
                 task,
                 Arc::clone(&self.workspaces),
                 Arc::clone(&self.lsp),
             )),
-            METHOD_LSP_HOVER => Some(lsp::hover(
+            StreamMethod::LspHover => Some(lsp::hover(
                 task,
                 Arc::clone(&self.workspaces),
                 Arc::clone(&self.lsp),
             )),
             // A background job is spawned and registered inside this short future;
             // its output is not part of this request, so no events are sent.
-            METHOD_SHELL_START => Some(shell::start_job(
+            StreamMethod::ShellStart => Some(shell::start_job(
                 task,
                 Arc::clone(&self.shells),
                 Arc::clone(&self.workspaces),
@@ -741,32 +743,32 @@ impl Backend for NodeBackend {
             // handshake, a pagination walk or a tool: every one of them needs the
             // stop latch and the relative deadline, and a dropped call is what makes
             // the SDK send `notifications/cancelled` upstream.
-            METHOD_MCP_START => Some(mcp::start(
+            StreamMethod::McpStart => Some(mcp::start(
                 task,
                 Arc::clone(&self.workspaces),
                 Arc::clone(&self.mcp),
             )),
-            METHOD_MCP_STOP => Some(mcp::stop(
+            StreamMethod::McpStop => Some(mcp::stop(
                 task,
                 Arc::clone(&self.workspaces),
                 Arc::clone(&self.mcp),
             )),
-            METHOD_MCP_RESTART => Some(mcp::restart(
+            StreamMethod::McpRestart => Some(mcp::restart(
                 task,
                 Arc::clone(&self.workspaces),
                 Arc::clone(&self.mcp),
             )),
-            METHOD_MCP_LIST => Some(mcp::list(
+            StreamMethod::McpList => Some(mcp::list(
                 task,
                 Arc::clone(&self.workspaces),
                 Arc::clone(&self.mcp),
             )),
-            METHOD_MCP_DESCRIBE => Some(mcp::describe(
+            StreamMethod::McpDescribe => Some(mcp::describe(
                 task,
                 Arc::clone(&self.workspaces),
                 Arc::clone(&self.mcp),
             )),
-            METHOD_MCP_CALL => Some(mcp::call(
+            StreamMethod::McpCall => Some(mcp::call(
                 task,
                 Arc::clone(&self.workspaces),
                 Arc::clone(&self.mcp),
@@ -774,12 +776,12 @@ impl Backend for NodeBackend {
             )),
             // Resource pages and reads are upstream calls like a tool call: bounded
             // by the request's deadline, and dropped when the caller withdraws.
-            METHOD_MCP_RESOURCES => Some(mcp::resources(
+            StreamMethod::McpResources => Some(mcp::resources(
                 task,
                 Arc::clone(&self.workspaces),
                 Arc::clone(&self.mcp),
             )),
-            METHOD_MCP_RESOURCE => Some(mcp::resource(
+            StreamMethod::McpResource => Some(mcp::resource(
                 task,
                 Arc::clone(&self.workspaces),
                 Arc::clone(&self.mcp),
@@ -787,8 +789,7 @@ impl Backend for NodeBackend {
             )),
             // The image bytes are the events, so this request owns its stream, its
             // stop latch and its deadline.
-            METHOD_FS_IMAGE => Some(fs::image::image(task, Arc::clone(&self.workspaces))),
-            _ => None,
+            StreamMethod::FsImage => Some(fs::image::image(task, Arc::clone(&self.workspaces))),
         }
     }
 

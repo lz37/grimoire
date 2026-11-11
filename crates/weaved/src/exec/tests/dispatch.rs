@@ -225,22 +225,3 @@ fn fs_list_routes_a_workspace_relative_path_and_an_absolute_one() {
     };
     assert_eq!(error.reason(), Some("escapes_workspace"));
 }
-
-/// The table's `streaming` flag is the dispatch contract: exactly those
-/// methods are answered by the stream entry.
-#[tokio::test]
-async fn the_streaming_flag_matches_the_stream_entry() {
-    let backend = NodeBackend::new(Arc::new(Shells::detect()));
-    for (method, policy) in authorize::POLICIES {
-        let request = request(method, method, serde_json::json!({}), 5_000);
-        let streaming = backend
-            .stream(StreamTask {
-                request,
-                out: mpsc::channel(4).0,
-                stop: StopSignal::new(),
-                watch: crate::observe::Watch::new(),
-            })
-            .is_some();
-        assert_eq!(streaming, policy.streaming, "{method} streams");
-    }
-}

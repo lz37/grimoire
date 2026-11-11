@@ -15,7 +15,6 @@
 //! configuration lists: opening one starts no service and no LSP/MCP lifecycle
 //! exists yet.
 
-mod authorize;
 mod cli;
 mod config;
 mod exec;

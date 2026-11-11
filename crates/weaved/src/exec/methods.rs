@@ -1,0 +1,66 @@
+//! One class table: every method is inline or streamed, and nothing else.
+//!
+//! `execute` and `stream` match the generated enums, not string constants. A
+//! method missing from this table cannot be constructed, and a new protocol
+//! variant without a class row fails the exhaustive `Class::of` match.
+
+use sigil_protocol::{Method, ProtocolError, REASON_METHOD_UNKNOWN};
+
+macro_rules! classes {
+    (
+        inline { $($inline:ident),* $(,)? }
+        stream { $($stream:ident),* $(,)? }
+    ) => {
+        /// A method answered by `execute`.
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub enum InlineMethod {
+            $($inline),*
+        }
+
+        /// A method answered by `stream`.
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub enum StreamMethod {
+            $($stream),*
+        }
+
+        /// The dispatch class of one method.
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub enum Class {
+            Inline(InlineMethod),
+            Stream(StreamMethod),
+        }
+
+        impl Class {
+            /// Classify every protocol method exhaustively.
+            #[must_use]
+            pub fn of(method: Method) -> Self {
+                match method {
+                    $(Method::$inline => Class::Inline(InlineMethod::$inline),)*
+                    $(Method::$stream => Class::Stream(StreamMethod::$stream),)*
+                }
+            }
+        }
+    };
+}
+
+classes! {
+    inline {
+        NodePing, NodeDescribe,
+        FsStat, FsList, FsRead, FsWrite, FsEdit, FsDelete,
+        JobList, JobGet, JobKill,
+        ResultRead, ResultList, ResultRelease,
+        WorkspaceOpen, WorkspaceClose, WorkspaceReload, WorkspaceStatus, WorkspaceList
+    }
+    stream {
+        FsImage,
+        ShellRun, ShellStart,
+        SearchGlob, SearchGrep,
+        LspDiagnostics, LspDefinition, LspReferences, LspHover,
+        McpStart, McpStop, McpRestart, McpList, McpDescribe, McpCall, McpResources, McpResource
+    }
+}
+
+/// `method_unknown` for a name outside the protocol registry.
+pub(crate) fn unknown(method: &str) -> ProtocolError {
+    ProtocolError::upstream(REASON_METHOD_UNKNOWN, format!("unknown method: {method}"))
+}
