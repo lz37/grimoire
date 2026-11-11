@@ -1,0 +1,95 @@
+/// Most results one `search.*` call may return.
+///
+/// A larger `max_results` is a broken request (`bad_frame`), not a clamp: the
+/// caller asked for more than the protocol allows, and silently returning less
+/// would hide that. A search that reaches this many results stops and reports
+/// `truncated`, so `truncated` means "at least `max_results`", not "more".
+pub const MAX_SEARCH_RESULTS: u64 = 1000;
+
+/// Most jobs one node retains at a time.
+///
+/// Admitting a job when every slot is taken evicts the oldest settled job; when
+/// nothing has settled yet the node answers `overloaded` instead of growing.
+pub const MAX_RETAINED_JOBS: u64 = 64;
+
+/// Inline budget of one result (`X`) when the caller omits `max_bytes`.
+///
+/// It is one budget for the whole result, not one per channel: a command that
+/// prints 30 KiB on each pipe has crossed it. A result within it is answered
+/// inline and never gets an id.
+pub const DEFAULT_RESULT_BYTES: u64 = 50 * 1024;
+
+/// Bytes one page of a stored result returns when the caller names no budget.
+pub const RESULT_PAGE_BYTES: u64 = 256 * 1024;
+
+/// The marker that starts every continuation line of a folded result.
+///
+/// The node folds a rendered line at its grapheme budget and prefixes each
+/// continuation with this marker; the host renders and unfolds with it too, so
+/// the marker is part of the result contract rather than a node-local choice.
+pub const CONTINUATION_MARK: &str = "↳";
+
+/// Largest image `fs.image` will read, in bytes.
+pub const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+/// Raw bytes per `fs.image` event; each frame carries this many bytes' worth of
+/// standard padded base64, independently encoded.
+pub const IMAGE_CHUNK_BYTES: u64 = 256 * 1024;
+
+/// Most entries one `fs.delete` call may enumerate.
+///
+/// The whole target tree is walked before anything is removed, and a tree larger
+/// than this is refused as `path_invalid` with `data.reason:
+/// "too_many_entries"` without deleting anything: a bound the caller cannot see
+/// must not turn into a half-removed tree.
+pub const MAX_DELETE_ENTRIES: u32 = 10_000;
+
+/// Most entries one `fs.list` answer carries.
+///
+/// A directory with more entries is answered with its first
+/// [`MAX_LIST_ENTRIES`] names in ascending order and `truncated: true`; `total`
+/// still counts every entry, so a caller can tell how much it did not see.
+pub const MAX_LIST_ENTRIES: u32 = 2000;
+
+// The image-specific `data.detail` values. Every one of them travels with
+// `path_invalid` and `data.reason = "illegal_on_target"`, exactly like the `fs.read`
+// details for a non-regular file or non-UTF-8 bytes: the frozen error table has no
+// code per image problem, so the code stays the path classification and `detail`
+// says what about the file was wrong.
+
+/// `data.detail` for a path that exists but is not a regular file.
+pub const DETAIL_NOT_A_REGULAR_FILE: &str = "not_a_regular_file";
+/// `data.detail` for bytes that are not UTF-8 text.
+pub const DETAIL_NOT_UTF8: &str = "not_utf8";
+/// `data.detail` for a line longer than a node will buffer or count.
+pub const DETAIL_LINE_TOO_LONG: &str = "line_too_long";
+/// `data.detail` for a name containing a NUL byte.
+pub const DETAIL_NUL: &str = "nul";
+/// `data.detail` for a path that is not absolute.
+pub const DETAIL_NOT_ABSOLUTE: &str = "not_absolute";
+/// `data.detail` for an existing file with no bytes.
+pub const DETAIL_EMPTY: &str = "empty";
+/// `data.detail` for a path whose extension is not an image extension.
+pub const DETAIL_UNSUPPORTED_IMAGE_TYPE: &str = "unsupported_image_type";
+/// `data.detail` for an extension-less file whose content is no known image.
+pub const DETAIL_NOT_AN_IMAGE: &str = "not_an_image";
+/// `data.detail` for a file whose extension and content name different types.
+pub const DETAIL_IMAGE_TYPE_MISMATCH: &str = "image_type_mismatch";
+/// `data.detail` for an image larger than [`MAX_IMAGE_BYTES`].
+pub const DETAIL_IMAGE_TOO_LARGE: &str = "image_too_large";
+/// `data.reason` for a file that changed between the two reads of it.
+pub const REASON_FILE_CHANGED: &str = "file_changed";
+/// `data.reason` for a job id the node does not hold, including one from before a
+/// weaved restart.
+pub const REASON_JOB_UNKNOWN: &str = "job_unknown";
+/// `data.reason` for refusing to admit a job while every retained job is live.
+pub const REASON_JOB_CAPACITY: &str = "job_capacity";
+/// `data.reason` for a request whose parameters do not fit the method.
+pub const REASON_INVALID_PARAMS: &str = "invalid_params";
+/// `data.reason` for a line or range selector outside the shared grammar.
+pub const REASON_INVALID_SELECTOR: &str = "invalid_selector";
+/// `data.reason` for a selector feature an action does not support.
+pub const REASON_SELECTOR_UNSUPPORTED: &str = "selector_unsupported";
+/// `data.reason` for a background task that ended without an answer.
+pub const REASON_TASK_FAILED: &str = "task_failed";
+/// `data.reason` for a path the OS refused to use for another reason.
+pub const REASON_IO_ERROR: &str = "io_error";
