@@ -1,0 +1,18 @@
+[
+  { "name": "closed", "tokens": ["2-4"], "total": 5, "spans": [[2, 4]] },
+  { "name": "open", "tokens": ["3-"], "total": 5, "spans": [[3, 5]] },
+  { "name": "tail", "tokens": ["-2"], "total": 5, "spans": [[4, 5]] },
+  { "name": "count", "tokens": ["2+2"], "total": 5, "spans": [[2, 3]] },
+  { "name": "single", "tokens": ["4"], "total": 5, "spans": [[4, 4]] },
+  {
+    "name": "union",
+    "tokens": ["4-5", "1-2"],
+    "total": 5,
+    "spans": [
+      [1, 2],
+      [4, 5]
+    ]
+  },
+  { "name": "clamp", "tokens": ["1-500"], "total": 40, "spans": [[1, 40]] },
+  { "name": "beyond", "tokens": ["100-200"], "total": 40, "spans": [] }
+]

@@ -419,6 +419,40 @@ mod tests {
     }
 
     #[test]
+    fn matches_the_shared_ts_fixture() {
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../../../../fixtures/selector-cases.json"))
+                .expect("fixture");
+        for case in cases {
+            let tokens: Vec<&str> = case["tokens"]
+                .as_array()
+                .expect("tokens")
+                .iter()
+                .map(|token| token.as_str().expect("token"))
+                .collect();
+            let total = case["total"].as_u64().expect("total");
+            let expected: Vec<Span> = case["spans"]
+                .as_array()
+                .expect("spans")
+                .iter()
+                .map(|pair| {
+                    let pair = pair.as_array().expect("pair");
+                    Span {
+                        start: pair[0].as_u64().expect("start"),
+                        end: pair[1].as_u64().expect("end"),
+                    }
+                })
+                .collect();
+            assert_eq!(
+                parse(&tokens).normalize(total),
+                expected,
+                "{}",
+                case["name"]
+            );
+        }
+    }
+
+    #[test]
     fn clamps_to_the_real_line_count() {
         assert_eq!(
             parse(&["1-500"]).normalize(40),

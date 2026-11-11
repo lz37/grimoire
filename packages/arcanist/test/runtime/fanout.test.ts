@@ -47,6 +47,41 @@ describe('MCP fan-out', () => {
     expect(calls).toEqual(['alpha:mcp.list:{"workspace":"one"}'])
   })
 
+  it('rejects a scope-less MCP list selector', async () => {
+    const source = mcpPort(
+      rpc(() => ({})),
+      bindings(),
+    )
+    await expect(source.list(undefined, 'e2e', ['1-32'])).rejects.toMatchObject({
+      code: 'target_required',
+    })
+  })
+
+  it('forwards a scoped selector to the MCP source', async () => {
+    const calls: unknown[] = []
+    const source = mcpPort(
+      rpc((_node, _method, params) => {
+        calls.push(params)
+        return {
+          servers: [
+            {
+              server: 'e2e',
+              tools: [{ name: 'tool-33' }],
+              total: 40,
+              truncated: false,
+            },
+          ],
+        }
+      }),
+      bindings(),
+    )
+    const outcome = await source.list({ node: 'alpha', workspace: 'one', root: '/one' }, 'e2e', [
+      '33-64',
+    ])
+    expect(calls).toEqual([{ workspace: 'one', servers: ['e2e'], selector: ['33-64'] }])
+    expect(outcome.value).toMatchObject({ servers: [{ server: 'e2e', total: 40 }] })
+  })
+
   it('keeps a failed workspace as one error row', async () => {
     const source = mcpPort(
       rpc((node) => {

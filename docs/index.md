@@ -45,25 +45,27 @@ explicit node/workspace  >  anchor.node/anchor.workspace  >  error
 
 ## Tool surface
 
-| Tool        | Parameters                                                                                            | Does                                                  |
-| ----------- | ----------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
-| `node`      | `name?`                                                                                               | List nodes; with `name`, describe one.                |
-| `workspace` | `action?`, `node?`, `name?`, `path?`                                                                  | List, open, close, reload, or show status.            |
-| `anchor`    | `node?`, `workspace?`, `agent?`                                                                       | Replace the default node/workspace.                   |
-| `read`      | `node?`, `workspace?`, `path`, `selector?`, `mode?`, `max_bytes?`                                     | File page, directory entries, or an image             |
-| `write`     | `node?`, `workspace?`, `path`, `content`                                                              | Create or replace one file.                           |
-| `edit`      | `node?`, `workspace?`, `path`, `old_string`, `new_string`, `replace_all?`                             | Literal replacement in one file.                      |
-| `delete`    | `node?`, `workspace?`, `path`, `recursive?`                                                           | Remove one entry or a tree.                           |
-| `global`    | `action`, `file?`, `content?`, `old_string?`, `new_string?`, `replace_all?`                           | List/read/write/edit/delete one global file.          |
-| `result`    | `node?`, `workspace?`, `id?`, `selector?`, `max_bytes?`                                               | List stored results, or read one by line range.       |
-| `mcp`       | `action?`, `node?`, `workspace?`, `server?`, `tool?`, `arguments?`, `uri?`, `max_bytes?`              | List servers/tools, call, read a resource, lifecycle. |
-| `lsp`       | `action?`, `node?`, `workspace?`, `server?`, `path?`, `line?`, `column?`, `include_declaration?`      | List servers, diagnostics, navigation.                |
-| `shell`     | `node?`, `workspace?`, `workdir`, `command`, `shell?`, `run_in_background?`, `timeout?`, `max_bytes?` | Run one command in a fresh shell.                     |
-| `glob`      | `node?`, `workspace?`, `path`, `pattern`                                                              | List matching paths under one directory.              |
-| `grep`      | `node?`, `workspace?`, `path`, `pattern`, `mode?`                                                     | Search file contents under one directory.             |
-| `job`       | `action`, `node?`, `workspace?`, `id?`                                                                | List a node's jobs, or kill one.                      |
+| Tool        | Parameters                                                                                                    | Does                                                  |
+| ----------- | ------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| `node`      | `name?`, `selector?`                                                                                          | List nodes; with `name`, describe one.                |
+| `workspace` | `action?`, `node?`, `name?`, `path?`, `selector?`                                                             | List, open, close, reload, or show status.            |
+| `anchor`    | `node?`, `workspace?`, `agent?`                                                                               | Replace the default node/workspace.                   |
+| `read`      | `node?`, `workspace?`, `path`, `selector?`, `mode?`, `max_bytes?`                                             | File page, directory entries, or an image             |
+| `write`     | `node?`, `workspace?`, `path`, `content`                                                                      | Create or replace one file.                           |
+| `edit`      | `node?`, `workspace?`, `path`, `old_string`, `new_string`, `replace_all?`                                     | Literal replacement in one file.                      |
+| `delete`    | `node?`, `workspace?`, `path`, `recursive?`                                                                   | Remove one entry or a tree.                           |
+| `global`    | `action`, `file?`, `content?`, `old_string?`, `new_string?`, `replace_all?`, `selector?`                      | List/read/write/edit/delete one global file.          |
+| `result`    | `node?`, `workspace?`, `id?`, `selector?`, `max_bytes?`                                                       | List stored results, or read one by line range.       |
+| `mcp`       | `action?`, `node?`, `workspace?`, `server?`, `tool?`, `arguments?`, `uri?`, `selector?`, `max_bytes?`         | List servers/tools, call, read a resource, lifecycle. |
+| `lsp`       | `action?`, `node?`, `workspace?`, `server?`, `path?`, `line?`, `column?`, `include_declaration?`, `selector?` | List servers, diagnostics, navigation.                |
+| `shell`     | `node?`, `workspace?`, `workdir`, `command`, `shell?`, `run_in_background?`, `timeout?`, `max_bytes?`         | Run one command in a fresh shell.                     |
+| `glob`      | `node?`, `workspace?`, `path`, `pattern`, `selector?`                                                         | List matching paths under one directory.              |
+| `grep`      | `node?`, `workspace?`, `path`, `pattern`, `mode?`, `selector?`                                                | Search file contents under one directory.             |
+| `job`       | `action`, `node?`, `workspace?`, `id?`, `selector?`                                                           | List a node's jobs, or kill one.                      |
 
 The surface does not grow with the number of nodes, workspaces, servers, or jobs: those are values inside results, and the listing tools report them. `node` and `workspace` are how the model discovers names; both accept an optional filter, and the fields a row returns are the fields the next call takes.
+
+Every reading action shares one `selector`: line ranges plus optional `raw` for text, item ranges for listings. Omitted means that action's default page. A result that stops early carries `next_selector`; pass it back unchanged. `raw` is accepted only where the tool description says so, and is rejected on item listings. `docs/files.md` defines the tokens once; `docs/search.md`, `docs/jobs.md`, and `docs/lsp.md` only state their own unit and default.
 
 ## How calls flow
 
@@ -72,8 +74,8 @@ The cross-tool rules live in one system section rather than in twenty descriptio
 1. `workspace open {node, path}` returns a `name`; every later call passes that name as `workspace`.
 2. `anchor {node?, workspace?}` replaces the defaults wholesale; explicit fields always win.
 3. With a workspace, `path` is relative; without one, `path` is absolute.
-4. List before calling: `mcp` lists a workspace's servers, naming one expands its tools, then `mcp` with `action: "call"` runs a tool. `lsp` lists servers, then `action: "diagnostics" | "definition" | "references" | "hover"`.
-5. Results are fields. Copy `node`, `workspace`, `path`, `server`, `tool`, and ids into the next call instead of building strings.
+4. List before calling: `mcp` lists a workspace's servers, naming one expands its tools, then `mcp` with `action: "call"` runs a tool. A long list or resource stops at its page and returns `next_selector`; copy that into the next call instead of guessing an offset.
+5. Results are fields. Copy `node`, `workspace`, `path`, `server`, `tool`, `selector`, and ids into the next call instead of building strings.
 6. The common errors name the fix: `node_required` means pass `node` or set the anchor; `ws_ambiguous` means also pass `node`; `ws_unknown` means `workspace open` or `workspace list`.
 
 ## The global layer
@@ -85,7 +87,7 @@ The cross-tool rules live in one system section rather than in twenty descriptio
 | `AGENTS.md`              | The global rules file.       |
 | `skills/<name>/SKILL.md` | One global skill's manifest. |
 
-- `global { "action": "list" }` lists `{ files: [{ file, bytes, updatedAt }] }`.
+- `global { "action": "list" }` lists `{ files: [{ file, bytes, updatedAt }] }`; both listing and reading accept the shared selector. A listing is an item range, default 300; a read is a line range, default 300 and accepts `raw`. Either page returns `next_selector` when it stopped early.
 - `global { "action": "read", "file": "AGENTS.md" }` returns the stored text, with `file` and `updatedAt` alongside it.
 - `global { "action": "write" | "edit" | "delete" }` changes one entry each. The write is the write: no preview and no second step.
 - `global` with `action: "edit"` follows the same literal rule as `edit`: zero matches is `edit_no_match`, several without `replace_all` is `edit_ambiguous`.
@@ -103,7 +105,7 @@ A foreground `shell` past its inline budget, or a background job, is a **stored 
 
 - `shell` answers `{ tail, id?, facts }`. The id appears only when the output crossed `max_bytes` (default 50 KiB); a background job always has one.
 - `result { "node": "dev", "id": "7-1", "selector": ["-200"] }` reads a page. The selector is the same grammar a file read takes: `"100-200"`, `"100-"`, `"-100"`, `"100+20"`, several ranges at once, and `"raw"` to suppress `N:` numbering.
-- `result { "node": "dev" }` lists `{ results: [{ id, bytes, lines, created_s, last_read_s }] }`.
+- `result { "node": "dev" }` lists `{ results: [{ id, bytes, lines, created_s, last_read_s }] }`; the list is an item window, default 300, and returns `next_selector` when more remain.
 - Line numbers are one monotonic sequence over the merged stream: any channel's newline ends a real line, and `↳` marks the continuation of a folded long line. There is no channel parameter and no page token.
 - `facts` reports `total_lines`, `head_dropped`, `partial_first_line`, `source_complete`, `incomplete_reason`, and, for a command, `exit_code`, `signal`, `duration_ms`.
 - A page that hits the byte budget cuts on a real-line boundary and returns `next_selector`; a page whose first line is larger than the budget returns its prefix with `truncated: true` and no continuation for that line.

@@ -96,25 +96,12 @@ export interface GlobalEntry {
   readonly updatedAt: number
 }
 
-/** One result snapshot summary. */
-export interface ResultSummary {
-  readonly id: string
-  readonly kind: string
-  readonly bytes: number
-}
-
 /** The global layer, backed by the storage domain. */
 export interface GlobalStorePort {
   list(): Promise<readonly GlobalEntry[]>
   read(file: string): Promise<{ readonly body: string; readonly updatedAt: number }>
   write(file: string, body: string): Promise<{ readonly updatedAt: number }>
   delete(file: string): Promise<void>
-}
-
-/** In-memory result snapshots. */
-export interface ResultStorePort {
-  list(agentId: string): Promise<readonly ResultSummary[]>
-  read(agentId: string, id: string, offset: number, limit: number): Promise<unknown>
 }
 
 /** Time, injected so tests do not sleep. */

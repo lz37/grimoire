@@ -79,9 +79,10 @@ const task = (root: string): string =>
     `1. List the nodes, then open the workspace at ${root} named ${WORKSPACE}, then anchor to that node and workspace.`,
     `2. read ${root}/notes.txt, then write a new file ${root}/cycle.txt with "alpha\\n", then edit it to "beta", then read it back.`,
     '3. Use glob for "*.txt" and grep for "beta" under the workspace.',
-    '4. Run `printf "fg-ok\\n"` in the workspace with shell, then start `sleep 5` in the background.',
+    '4. Run `printf "fg-ok\\n"` in the workspace with shell, then start `seq 1 5000` in the background.',
     '5. Read the background job with result using selector ["-20"], then list the jobs and kill it.',
     '6. Write a global file named AGENTS.md with the text "# full e2e", then read it back.',
+    '7. Use mcp: list the workspace server, read the first 32 tools with selector ["1-32"], then copy its next_selector into a second list, describe the last tool, and read resource memo://full with selector ["301-301"].',
     'When every step succeeded, reply with the single line ALL-COMPLETE.',
   ].join('\n')
 
@@ -110,6 +111,17 @@ export async function run(): Promise<number> {
   fs.writeFileSync(path.join(ROOT, 'notes.txt'), 'hello from the full e2e node\n')
   fs.writeFileSync(path.join(ROOT, 'alpha.txt'), 'alpha line\n')
   fs.writeFileSync(path.join(ROOT, 'beta.txt'), 'beta line\n')
+  fs.writeFileSync(
+    path.join(ROOT, '.mcp.json'),
+    JSON.stringify({
+      mcpServers: {
+        full: {
+          command: process.execPath,
+          args: [new URL('./mcp-server.mjs', import.meta.url).pathname],
+        },
+      },
+    }),
+  )
 
   if (await isListening(PORT)) throw new Error(`port ${PORT} is already in use`)
   const url = sigilUrl(PORT)

@@ -12,7 +12,7 @@ A node is one machine running `weaved` and connected to this dsh. Its alias is t
 { "name": "dev" }
 ```
 
-`node` with no arguments lists `{ "nodes": [...] }`; with `name` it answers one row plus the fields only an explicit lookup carries. Listing is a registry read: it contacts no node and works while every node is offline.
+`node` with no arguments lists `{ "nodes": [...] }`; with `name` it answers one row plus the fields only an explicit lookup carries. Listing is a registry read: it contacts no node and works while every node is offline. The listing selector is an item range, default 300; a page with more carries `next_selector`, and `node { name }` takes no selector.
 
 A row has these fields:
 

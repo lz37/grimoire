@@ -17,7 +17,6 @@ import type {
   ImagePort,
   Metrics,
   NodeRegistryPort,
-  ResultStorePort,
   RpcPort,
 } from '#arcanist/ports/types'
 import type { FanoutOptions } from '#arcanist/runtime/fanout'
@@ -40,8 +39,6 @@ export interface RuntimePorts {
   readonly registry: NodeRegistryPort
   /** Global-layer storage. */
   readonly global: GlobalStorePort
-  /** Per-Agent result snapshots. */
-  readonly results: ResultStorePort
   /** Image bytes plus the deployment's attachment store. */
   readonly image: ImagePort
   /** Time source for deterministic tests. */

@@ -32,11 +32,26 @@ const TOOLS: readonly Record<string, unknown>[] = [
     description: 'Return more text than one inline budget holds',
     inputSchema: { type: 'object', properties: {} },
   },
+  ...Array.from({ length: 38 }, (_, index) => ({
+    name: `tool-${String(index + 2).padStart(2, '0')}`,
+    description: `Synthetic tool ${index + 2}`,
+    inputSchema: { type: 'object', properties: {} },
+  })),
 ]
+
+const LONG_TEXT = Array.from(
+  { length: 301 },
+  (_, index) => `memo line ${String(index + 1).padStart(3, '0')}`,
+).join('\n')
 
 const RESOURCES: readonly Record<string, unknown>[] = [
   { uri: 'memo://text', name: 'memo text', mimeType: 'text/plain' },
   { uri: 'memo://blob', name: 'memo blob', mimeType: 'image/png' },
+  { uri: 'memo://third', name: 'third resource', mimeType: 'text/plain' },
+]
+
+const RESOURCE_TEMPLATES: readonly Record<string, unknown>[] = [
+  { uriTemplate: 'memo://{name}', name: 'memo template', mimeType: 'text/plain' },
 ]
 
 interface ResourceRead {
@@ -45,10 +60,13 @@ interface ResourceRead {
 
 const READS: Readonly<Record<string, ResourceRead>> = {
   'memo://text': {
-    contents: [{ uri: 'memo://text', mimeType: 'text/plain', text: 'memo 内容 ok' }],
+    contents: [{ uri: 'memo://text', mimeType: 'text/plain', text: LONG_TEXT }],
   },
   'memo://blob': {
     contents: [{ uri: 'memo://blob', mimeType: 'image/png', blob: 'iVBORw0KGgoAAAANSUhEUg==' }],
+  },
+  'memo://third': {
+    contents: [{ uri: 'memo://third', mimeType: 'text/plain', text: 'memo 内容 ok' }],
   },
 }
 
@@ -60,7 +78,16 @@ interface Message {
     readonly name?: unknown
     readonly arguments?: Record<string, unknown>
     readonly uri?: unknown
+    readonly cursor?: unknown
   }
+}
+
+function page<T>(all: readonly T[], cursor: unknown, size: number): { items: T[]; next?: string } {
+  const start = typeof cursor === 'string' ? Number.parseInt(cursor, 10) : 0
+  const from = Number.isSafeInteger(start) && start > 0 ? start : 0
+  const items = all.slice(from, from + size)
+  const next = from + size < all.length ? String(from + size) : undefined
+  return { items: [...items], ...(next === undefined ? {} : { next }) }
 }
 
 function handle(message: Message): void {
@@ -105,12 +132,22 @@ function handle(message: Message): void {
       fail(-32602, `unknown tool ${String(params?.name)}`)
       return
     }
-    case 'resources/list':
-      reply({ resources: RESOURCES })
+    case 'resources/list': {
+      const listing = page(RESOURCES, params?.cursor, 1)
+      reply({
+        resources: listing.items,
+        ...(listing.next === undefined ? {} : { nextCursor: listing.next }),
+      })
       return
-    case 'resources/templates/list':
-      reply({ resourceTemplates: [] })
+    }
+    case 'resources/templates/list': {
+      const listing = page(RESOURCE_TEMPLATES, params?.cursor, 1)
+      reply({
+        resourceTemplates: listing.items,
+        ...(listing.next === undefined ? {} : { nextCursor: listing.next }),
+      })
       return
+    }
     case 'resources/read': {
       const uri = typeof params?.uri === 'string' ? params.uri : undefined
       const read = uri === undefined ? undefined : READS[uri]

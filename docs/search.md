@@ -12,6 +12,7 @@ Use `glob` when you want names, `grep` when you want text.
 | `workspace` | Workspace alias. Falls back to the anchor.                               |
 | `path`      | Required. The root to walk. Relative with a workspace, absolute without. |
 | `pattern`   | Required. A glob for `glob`; a Rust regular expression for `grep`.       |
+| `selector`  | Item ranges over matches. Default `["1-1000"]`; `raw` is rejected.       |
 
 `path` follows the file path rules (`docs/files.md`): relative and inside the workspace root when one is set, absolute otherwise. The root must exist. A wildcard in `path` is a literal path character, and a path that contains one is usually just not found.
 
@@ -67,7 +68,7 @@ Use `glob` when you want names, `grep` when you want text.
 ## Results and budgets
 
 - `glob` answers `{ path, matches, truncated, workspace? }`; `grep` answers the same shape with line matches, or count rows in `count` mode. `path` is the canonical root the walk started at; `workspace` is present when the node tied the root to one.
-- One call returns at most 1000 matches. `truncated: true` means there are more; narrow the `path` or the pattern rather than paging.
+- One call returns at most 1000 matches by default. `truncated: true` means the walk stopped early or the selector left matches unread; `next_selector` is the range to pass back. Narrow the `path` or the pattern, or continue with `next_selector` instead of guessing an offset. `raw` is rejected because matches are items, not numbered lines.
 - There is no size, mtime, or kind filter on `glob`, and no include-file filter on `grep`.
 - Both tools are bounded and interruptible: a call that is cancelled stops the walk.
 

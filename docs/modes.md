@@ -70,11 +70,19 @@ the output is cut, renders the `Next:` line the node computed.
 That split is why a result survives a host restart but not a node restart, and why
 the janitor (idle TTL, absolute lifetime, quota) runs on the node.
 
+## Selectors
+
+Every reading action takes one shared `selector`; the mode plane forwards it
+unchanged. Remote file, result, MCP and shell-result reads parse and page on the
+node. Host-local collections — `node`, `workspace`, `global`, LSP answers and
+`grep` count rows — use the arcanist selection driver in `packages/arcanist`.
+The dsh-grimoire mode plane never parses a selector, computes a page, or rewrites
+a continuation.
+
 ## Retired surface
 
 The virtual `res://` tool surface is gone. Files are addressed by the fields
 `node`, `workspace`, and `path`; lists return fields and the model copies them.
-The optional `selector_fallback` field remains in the generated wire contract
-for old peers. Arcanist has no producer or consumer; weaved still consumes it
-when an old peer sends a split selector. The global
-storage label `grimoire:global` is diagnostic text, not a route.
+Protocol `"3"` matches exactly: a `"2"` peer is rejected at the handshake, so
+there is no old-peer selector path. The global storage label `grimoire:global`
+is diagnostic text, not a route.

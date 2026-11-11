@@ -12,23 +12,8 @@ export type {
 export { createTools } from '#arcanist/tools/index'
 export { ANONYMOUS_AGENT_ID } from '#arcanist/tools/spec'
 export type { CallContext, ToolContext, ToolSpec } from '#arcanist/tools/spec'
-export {
-  RESULT_MAX_BYTES_PER_AGENT,
-  RESULT_TTL_MS,
-  ResultStore,
-  ResultTooLargeError,
-} from '#arcanist/results/store'
-export type { ResultConfig } from '#arcanist/results/store'
-export {
-  RESULT_LINE_MAX_BYTES,
-  RESULT_PREVIEW_BYTES,
-  RESULT_PREVIEW_LINES,
-  needsResult,
-  prepareResultText,
-  resultPreview,
-} from '#arcanist/results/preview'
-export type { ContentPart, ToolOutcome } from '#arcanist/tools/outcome'
 export { adviceFor, LspConfig } from '#arcanist/tools/advisory'
+export type { ContentPart, ToolOutcome } from '#arcanist/tools/outcome'
 export type {
   Advisory,
   FailureFacts,
@@ -93,8 +78,6 @@ export type {
   NodeRegistryPort,
   ObservationStore,
   Precondition,
-  ResultStorePort,
-  ResultSummary,
   RpcPort,
   StoredImage,
   WorkspaceSummary,

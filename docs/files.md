@@ -26,13 +26,13 @@ The core checks the shape only. The node canonicalizes the path and decides the 
 { "node": "dev", "workspace": "proj", "path": "src/a.ts", "selector": ["1-200"] }
 ```
 
-| Field       | Notes                                                                                             |
-| ----------- | ------------------------------------------------------------------------------------------------- |
-| `selector`  | Line ranges plus optional `raw`. Omitted means `["1-300"]`. Same grammar as `result` (see below). |
-| `mode`      | `text` (default) or `img`. `img` is valid only for a file.                                        |
-| `max_bytes` | Page budget. Default 256 KiB; a page never cuts inside a real line.                               |
+| Field       | Notes                                                                                           |
+| ----------- | ----------------------------------------------------------------------------------------------- |
+| `selector`  | Line ranges for text (default `["1-300"]`), item ranges for a directory (default `["1-2000"]`). |
+| `mode`      | `text` (default) or `img`. `img` is valid only for a file and rejects `selector`.               |
+| `max_bytes` | Page budget. Default 256 KiB; a page never cuts inside a real line.                             |
 
-The selector is a list of tokens:
+The selector is a list of tokens; `raw` is accepted only for text:
 
 | Token | Meaning                             |
 | ----- | ----------------------------------- |
@@ -45,7 +45,12 @@ The selector is a list of tokens:
 
 Several tokens form the union, sorted and merged: `["1-20", "100-120"]`. A long
 line is folded at 240 graphemes; its continuation lines start with `↳` and share
-the first line's number.
+the first line's number. A directory's unit is one entry; `raw` is rejected there
+and in every other item listing. Because the node decides whether a path is a
+file or a directory by `stat`, a directory's `raw` rejection happens at the node,
+after that one stat; a file's `raw` is accepted and the page is unchanged. An
+empty page keeps `first_line = 1` and `last_line = 0`; the next call copies
+`next_selector` unchanged instead of guessing an offset.
 
 The node stats the path once before reading and once after:
 

@@ -14,6 +14,8 @@ The `lsp` tool talks to language servers running on the selected node, inside on
 
 `lsp` needs a workspace, from the call or the anchor; without one it is `target_required`. `path` follows the file rules: relative when `workspace` is set, absolute otherwise. `server` is optional and narrows the call to one configured server.
 
+Every action accepts the shared `selector` as an item range: servers for `list`, diagnostics for `diagnostics`, and locations/contents for navigation. The default is 300 items, `raw` is rejected, and a page that leaves items unread carries `next_selector`; a selector on a workspace-wide `list` needs one resolved workspace. The rendered answer also prints the next call.
+
 `line` and `column` are **1-based and counted in characters**, not bytes and not UTF-16 code units. The node converts the pair to the position LSP speaks by reading the document, so a line with non-ASCII text before the column still addresses the character you meant.
 
 ### list

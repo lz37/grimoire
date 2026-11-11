@@ -41,7 +41,7 @@ A workspace is not a filesystem boundary. With `node` alone, an absolute `path` 
 }
 ```
 
-Omitting `node` lists every connected node's workspaces. Listing reports the bindings this session holds; `status` is the call that asks the node for its live state.
+Omitting `node` lists every connected node's workspaces. Listing reports the bindings this session holds; `status` is the call that asks the node for its live state. `list` accepts an item `selector`, default 300; a page with more carries `next_selector`, and the other actions reject a selector.
 
 ### open
 
@@ -181,18 +181,18 @@ A server that fails carries `error` next to the servers that succeeded.
   "servers": [
     {
       "server": "files",
-      "status": "running",
       "tools": [{ "name": "read_file", "description": "Read one file" }],
-      "total": 12,
-      "truncated": false
+      "total": 40,
+      "truncated": true,
+      "next_selector": ["33-64"]
     }
   ]
 }
 ```
 
-- The workspace-wide listing returns tool summaries only, at most 32 per server, with `truncated` and `total` when there are more.
-- Naming `server` expands that server and adds its resources (`uri`, `mimeType?`) and resource templates. Resource listing is per server; a server that did not declare the resources capability reports `mcp_unsupported` instead of an empty list.
-- Naming `server` and `tool` without an action returns that one tool's full definition, including `inputSchema`. Large schemas are never inlined into a listing.
+- `action: "list"` returns tool summaries only, at most 32 per server, with `truncated`, `total`, and `next_selector` when tools remain. The selector is an item range over tools, rejects `raw`, and needs exactly one `server`.
+- The default list covers every running server and never expands resources. Use `action: "resources"` with one `server` for the resource catalog; its selector is the same item range (default 32, `raw` rejected) and a page that leaves resources unread carries `next_selector`. A server that did not declare the resources capability reports `mcp_unsupported` instead of an empty list. The resource catalog is a node-side snapshot: the node pages through the upstream list once, and a later `list_changed` clears it.
+- `action: "describe"` with `server` and `tool` returns that one tool's full definition, including `inputSchema`. Large schemas are never inlined into a listing.
 
 ```json
 {
@@ -210,7 +210,7 @@ A server that fails carries `error` next to the servers that succeeded.
 { "action": "resource", "workspace": "proj", "server": "files", "uri": "file:///notes.md" }
 ```
 
-Resource reads answer `{ "server": ..., "contents": [{ "uri", "mimeType?", "text?" }] }`. A binary part is never returned as base64: `text` carries one placeholder line, `[Binary content: <mime>, <n> base64 chars]`. Templates are listed, never expanded.
+Resource reads answer `{ "server": ..., "contents": [{ "uri", "mimeType?", "text?" }] }`, plus `first_line`, `last_line`, `total_lines`, `truncated`, and `next_selector` for text. The text selector is a line range and accepts `raw`; omit it for the first 300 lines. A binary part is never returned as base64: `text` carries one placeholder line, `[Binary content: <mime>, <n> base64 chars]`. Templates are listed, never expanded; a call that crosses `max_bytes` follows the stored-result rules and returns an `id` instead of the whole answer.
 
 `mcp` never starts a server implicitly. A stopped server, or one that has not been enumerated, answers `mcp_unavailable`; call `start` first. Prompts and MCP tasks are not exposed.
 

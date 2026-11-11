@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest'
+import { readFileSync } from 'node:fs'
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
 import { readItems } from '#arcanist/selection/items'
 import { readLines } from '#arcanist/selection/lines'
+import { normalize, parseSelector } from '#arcanist/selection/select'
 import {
   assertNoSelector,
   assertSelector,
@@ -10,6 +12,24 @@ import {
 } from '#arcanist/selection/schema'
 
 describe('selector grammar', () => {
+  it('matches the shared Rust/TS fixture', () => {
+    const cases = JSON.parse(
+      readFileSync(new URL('../../../../fixtures/selector-cases.json', import.meta.url), 'utf8'),
+    ) as readonly {
+      readonly name: string
+      readonly tokens: readonly string[]
+      readonly total: number
+      readonly spans: readonly (readonly [number, number])[]
+    }[]
+    for (const entry of cases) {
+      const spans = normalize(
+        parseSelector(entry.tokens, READ_CAPABILITIES['read.text']),
+        entry.total,
+      ).map((span) => [span.start, span.end])
+      expect(spans, entry.name).toEqual(entry.spans)
+    }
+  })
+
   it('selects closed, open, tail, count and single ranges', () => {
     const items = ['a', 'b', 'c', 'd', 'e']
     const capability = READ_CAPABILITIES['node.list']
@@ -95,10 +115,89 @@ describe('selector grammar', () => {
     const raw = readLines('a\nb\n', ['raw'], READ_CAPABILITIES['global.read'])
     expect(raw.text).toBe('a\nb')
 
+    const folded = readLines('a\n↳b\n', ['raw'], READ_CAPABILITIES['global.read'])
+    expect(folded.text).toBe('a\n↳b')
+
     const cut = readLines('aaaa\nbbbb\n', ['1-2'], READ_CAPABILITIES['global.read'], 10)
     expect(cut.text).toBe('1:aaaa')
     expect(cut.truncated).toBe(true)
     expect(cut.nextSelector).toEqual(['2-2'])
+  })
+
+  it('covers first, middle, union, tail, open, count, empty and out-of-range for every action', () => {
+    for (const capability of Object.values(READ_CAPABILITIES)) {
+      const lines = 'one\ntwo\nthree\nfour\nfive\n'
+      const items = ['a', 'b', 'c', 'd', 'e']
+      const read = (tokens: string[]) =>
+        capability.unit === 'real-line'
+          ? readLines(lines, tokens, capability)
+          : readItems(items, tokens, capability)
+      const selected = (tokens: string[]) => {
+        const page = read(tokens)
+        return capability.unit === 'real-line'
+          ? (page as ReturnType<typeof readLines>).text
+          : (page as ReturnType<typeof readItems>).items.join('')
+      }
+
+      expect(selected(['1-2']), `${capability.action} first`).toBe(
+        capability.unit === 'real-line' ? '1:one\n2:two' : 'ab',
+      )
+      expect(selected(['3-4']), `${capability.action} middle`).toBe(
+        capability.unit === 'real-line' ? '3:three\n4:four' : 'cd',
+      )
+      expect(selected(['1-1', '4-5']), `${capability.action} union`).toBe(
+        capability.unit === 'real-line' ? '1:one\n4:four\n5:five' : 'ade',
+      )
+      expect(selected(['-2']), `${capability.action} tail`).toBe(
+        capability.unit === 'real-line' ? '4:four\n5:five' : 'de',
+      )
+      expect(selected(['3-']), `${capability.action} open`).toBe(
+        capability.unit === 'real-line' ? '3:three\n4:four\n5:five' : 'cde',
+      )
+      expect(selected(['2+2']), `${capability.action} count`).toBe(
+        capability.unit === 'real-line' ? '2:two\n3:three' : 'bc',
+      )
+      expect(selected(['9-10']), `${capability.action} empty`).toBe('')
+      expect(selected(['10-20']), `${capability.action} beyond`).toBe('')
+    }
+  })
+
+  it('applies every action default window and continuation', () => {
+    for (const capability of Object.values(READ_CAPABILITIES)) {
+      const [start, end] = capability.defaultRange.split('-').map(Number)
+      const total = end + 1
+      if (capability.unit === 'real-line') {
+        const text = `${Array.from({ length: total }, (_, index) => String(index + 1)).join('\n')}\n`
+        const page = readLines(text, undefined, capability)
+        expect(page.firstLine, capability.action).toBe(start)
+        expect(page.lastLine, capability.action).toBe(end)
+        expect(page.truncated, capability.action).toBe(true)
+        expect(page.nextSelector, capability.action).toEqual([`${end + 1}-${end + 1}`])
+      } else {
+        const items = Array.from({ length: total }, (_, index) => String(index + 1))
+        const page = readItems(items, undefined, capability)
+        expect(page.items, capability.action).toHaveLength(end)
+        expect(page.total, capability.action).toBe(total)
+        expect(page.truncated, capability.action).toBe(true)
+        expect(page.nextSelector, capability.action).toEqual([`${end + 1}-${end + 1}`])
+      }
+    }
+  })
+
+  it('declares and enforces raw for every reading action', () => {
+    for (const capability of Object.values(READ_CAPABILITIES)) {
+      const property = selectorProperty(capability)
+      expect(property.description).toContain(`${capability.action}:`)
+      expect(property.description).toContain(
+        capability.raw ? '"raw" suppresses numbering' : '"raw" is rejected',
+      )
+      const readRaw = () =>
+        capability.unit === 'real-line'
+          ? readLines('a\n', ['raw'], capability).text
+          : readItems(['a'], ['raw'], capability).items.join('')
+      if (capability.raw) expect(readRaw()).toBe('a')
+      else expect(readRaw).toThrowError(/raw is not supported/)
+    }
   })
 
   it('describes every action from the same capability table', () => {

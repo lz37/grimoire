@@ -14,8 +14,10 @@ export const s5Mcp: Scenario = {
     { tool: 'mcp', args: { action: 'start' } },
     { tool: 'mcp', args: { action: 'list' } },
     { tool: 'mcp', args: { action: 'list', server: 'e2e' } },
-    { tool: 'mcp', args: { action: 'describe', server: 'e2e', tool: 'echo' } },
+    { tool: 'mcp', args: { action: 'list', server: 'e2e', selector: ['33-64'] } },
+    { tool: 'mcp', args: { action: 'describe', server: 'e2e', tool: 'tool-39' } },
     { tool: 'mcp', args: { action: 'resources', server: 'e2e' } },
+    { tool: 'mcp', args: { action: 'resources', server: 'e2e', selector: ['2-2'] } },
     {
       tool: 'mcp',
       args: { action: 'call', server: 'e2e', tool: 'echo', arguments: { text: 'hi' } },
@@ -26,13 +28,35 @@ export const s5Mcp: Scenario = {
     },
     { tool: 'result', args: { node: NODES.a.alias, id: '$JOB_ID', selector: ['-50'] } },
     { tool: 'mcp', args: { action: 'resource', server: 'e2e', uri: 'memo://text' } },
+    {
+      tool: 'mcp',
+      args: { action: 'resource', server: 'e2e', uri: 'memo://text', selector: ['2-3'] },
+    },
+    { tool: 'mcp', args: { action: 'resource', server: 'e2e', uri: 'memo://third' } },
     { tool: 'mcp', args: { action: 'resource', server: 'e2e', uri: 'memo://blob' } },
     { tool: 'mcp', args: { action: 'stop' } },
     { text: 'mcp complete' },
   ],
   check({ rows, traceDir }) {
-    const [open, , start, list, expand, describe, resources, call, bulk, page, text, blob, stop] =
-      rows
+    const [
+      open,
+      ,
+      start,
+      list,
+      expand,
+      next,
+      describe,
+      resources,
+      resourcesPage,
+      call,
+      bulk,
+      page,
+      text,
+      ranged,
+      third,
+      blob,
+      stop,
+    ] = rows
     const checks: Check[] = []
     checks.push([
       open.result.includes('mcp [e2e]'),
@@ -40,20 +64,36 @@ export const s5Mcp: Scenario = {
     ])
     checks.push([start.status === 'completed', `mcp start: ${start.result.slice(0, 300)}`])
     checks.push([
-      list.result.includes('e2e: tools [echo, bulk]'),
-      `mcp list names the tools: ${list.result.slice(0, 300)}`,
+      list.result.includes('e2e: tools [echo, bulk') && list.result.includes('next: mcp'),
+      `mcp list names the first summary batch: ${list.result.slice(0, 300)}`,
     ])
     checks.push([
-      expand.result.includes('e2e: tools [echo, bulk]'),
+      expand.result.includes('e2e: tools [echo, bulk'),
       `mcp list with a server names the tools: ${expand.result.slice(0, 300)}`,
     ])
     checks.push([
-      describe.result.includes('"inputSchema"') && describe.result.includes('"name": "echo"'),
+      next.result.includes('tool-39') && !next.result.includes('next: mcp'),
+      `mcp list continuation carries the remaining tools: ${next.result.slice(0, 300)}`,
+    ])
+    checks.push([
+      describe.result.includes('"inputSchema"') && describe.result.includes('"name": "tool-39"'),
       `mcp describe returns the full tool: ${describe.result.slice(0, 300)}`,
     ])
     checks.push([
-      resources.result.includes('memo://text') && resources.result.includes('memo://blob'),
-      `mcp resources lists both resources: ${resources.result.slice(0, 300)}`,
+      resources.result.includes('memo://text') &&
+        resources.result.includes('memo://blob') &&
+        resources.result.includes('memo://third'),
+      `mcp resources lists all three resources: ${resources.result.slice(0, 300)}`,
+    ])
+    checks.push([
+      resources.result.includes('memo://{name}'),
+      `mcp resources keeps the first-batch template: ${resources.result.slice(0, 300)}`,
+    ])
+    checks.push([
+      resourcesPage.result.includes('memo://blob') &&
+        !resourcesPage.result.includes('memo://text') &&
+        !resourcesPage.result.includes('memo://third'),
+      `mcp resources range reads one item from the cached page: ${resourcesPage.result.slice(0, 300)}`,
     ])
     checks.push([
       call.result.includes('echo: hi'),
@@ -79,7 +119,15 @@ export const s5Mcp: Scenario = {
       !page.result.includes('bulk line 0000'),
       `a -50 page of the stored answer is its last lines: ${page.result.slice(0, 400)}`,
     ])
-    checks.push([text.result.includes('memo 内容 ok'), `mcp text resource: ${text.result}`])
+    checks.push([
+      text.result.includes('memo line 300') && text.result.includes('next: mcp'),
+      `mcp text resource carries a 300-line page and a continuation: ${text.result.slice(-300)}`,
+    ])
+    checks.push([
+      ranged.result === '2:memo line 002\n3:memo line 003',
+      `mcp text resource honours an explicit window: ${JSON.stringify(ranged.result)}`,
+    ])
+    checks.push([third.result.includes('memo 内容 ok'), `mcp third resource: ${third.result}`])
     checks.push([
       /\[Binary content: image\/png, \d+ base64 chars\]/u.test(blob.result),
       `mcp blob resource is summarised, not inlined: ${blob.result.slice(0, 300)}`,

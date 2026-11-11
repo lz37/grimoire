@@ -33,12 +33,12 @@ The result carries `facts`: `total_lines`, `head_dropped`, `partial_first_line`,
 
 ## The two actions
 
-| Action | Arguments             | Returns                                                             |
-| ------ | --------------------- | ------------------------------------------------------------------- |
-| `list` | `node?`, `workspace?` | That node's jobs, oldest first: `<id> (<status>) <kind>: <label> …` |
-| `kill` | `node?`, `id`         | What the kill did, and the job after it.                            |
+| Action | Arguments                          | Returns                                                                                |
+| ------ | ---------------------------------- | -------------------------------------------------------------------------------------- |
+| `list` | `node?`, `workspace?`, `selector?` | That node's jobs, oldest first: `<id> (<status>) <kind>: <label> …`; default 64 items. |
+| `kill` | `node?`, `id`                      | What the kill did, and the job after it.                                               |
 
-`list` needs a node, from the call or the anchor; without one it is `node_required`.
+`list` needs a node, from the call or the anchor; without one it is `node_required`. Its selector is an item range and rejects `raw`; a page that leaves jobs unread carries `next_selector`, which the next call passes back unchanged. `kill` takes no selector.
 
 ## job_finished
 

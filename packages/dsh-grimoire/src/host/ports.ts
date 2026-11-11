@@ -14,13 +14,11 @@ import {
   type NodeInfo,
   type NodeRegistryPort,
   type PushPort,
-  type ResultStorePort,
   type RpcPort,
   type RuntimePorts,
 } from 'arcanist'
 import { METHOD_FS_EDIT, METHOD_FS_WRITE, SigilError, type NodeMeta, type SigilHub } from 'sigil'
 import { dshImageStore } from '#dsh-grimoire/host/attachments'
-import type { ResultStore } from 'arcanist'
 import {
   GLOBAL_REMOVE_MAX_KEYS,
   globalRemovalTarget,
@@ -138,44 +136,8 @@ function globalPort(ctx: Context): GlobalStorePort {
   }
 }
 
-/** Per-Agent snapshots, windowed the same way every other text read is. */
-function resultPort(results: ResultStore): ResultStorePort {
-  return {
-    async list(agentId) {
-      return results.list(agentId).map((stored) => ({
-        id: stored.id,
-        kind: 'text',
-        bytes: stored.bytes,
-      }))
-    },
-    async read(agentId, id, offset, limit) {
-      const stored = results.read(agentId, id)
-      if (stored === undefined) {
-        throw new SigilError('path_invalid', `result ${id} is not readable by this agent`, {
-          data: { reason: 'not_found' },
-        })
-      }
-      const lines = stored.text.split('\n')
-      const start = Math.max(0, offset - 1)
-      return {
-        id,
-        offset: start + 1,
-        totalLines: lines.length,
-        lines: lines
-          .slice(start, start + limit)
-          .map((text, index) => ({ number: start + index + 1, text })),
-      }
-    },
-  }
-}
-
 /** Build the one runtime-port set the host hands to arcanist. */
-export function buildPorts(
-  ctx: Context,
-  hub: SigilHub,
-  results: ResultStore,
-  options: HostPortOptions,
-): RuntimePorts {
+export function buildPorts(ctx: Context, hub: SigilHub, options: HostPortOptions): RuntimePorts {
   const rpc: RpcPort = {
     async request(node, method, params, requestOptions) {
       return hub.request(node, method, wireParams(method, params, options.formatOnWrite), {
@@ -192,7 +154,6 @@ export function buildPorts(
     rpc,
     registry: registryPort(hub),
     global: globalPort(ctx),
-    results: resultPort(results),
     image: {
       read: (scope, path, readOptions) => {
         const store = dshImageStore(ctx)

@@ -15,7 +15,6 @@ import type { WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Config, apply } from '#dsh-grimoire/index'
-import { RESULT_MAX_BYTES_PER_AGENT, RESULT_TTL_MS } from 'arcanist'
 import type { NodeMeta } from 'sigil'
 import { HEARTBEAT_PING_INTERVAL_MS, HEARTBEAT_PONG_TIMEOUT_MS, SIGIL_WS_PATH } from 'sigil'
 import {
@@ -154,7 +153,7 @@ async function listWorkspaces(
 }
 
 describe('plugin configuration', () => {
-  it('fills the protocol and result defaults', () => {
+  it('fills the protocol defaults', () => {
     // The host validates raw patch data with this schema; `as Config` stands in
     // for the untyped row the loader hands over.
     const config = Config({})
@@ -165,11 +164,6 @@ describe('plugin configuration', () => {
     // A trust list is opt-in, but the handshake path must never read through a
     // missing array: an absent section defaults to "trust nobody".
     expect(config.trusted).toEqual([])
-    // Result snapshots are an Agent-local safety valve, not durable storage.
-    expect(config.results).toEqual({
-      ttlMs: RESULT_TTL_MS,
-      maxBytesPerAgent: RESULT_MAX_BYTES_PER_AGENT,
-    })
   })
 
   it('enables format-on-write only when the configuration says so', () => {

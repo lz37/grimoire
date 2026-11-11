@@ -44,15 +44,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import z from '@deepseek-ai/schemastery'
-import {
-  type Arcanist,
-  createArcanist,
-  RESULT_MAX_BYTES_PER_AGENT,
-  RESULT_TTL_MS,
-  ResultStore,
-  type PushPort,
-  type ResultConfig,
-} from 'arcanist'
+import { type Arcanist, createArcanist, type PushPort } from 'arcanist'
 import { createLspAdvice, type LspAdvice } from '#dsh-grimoire/lsp-hints/runtime'
 import { asJobFinished, deliverJobFinished } from '#dsh-grimoire/notices/job-finished'
 import { asMcpIdleStop, deliverMcpIdleStopped } from '#dsh-grimoire/notices/mcp-idle'
@@ -140,8 +132,6 @@ export interface Config {
   readonly heartbeat: HeartbeatConfig
   /** Language-server behavior applied to `write` and `edit`. */
   readonly lsp: LspConfig
-  /** Per-Agent result snapshot limits. */
-  readonly results: ResultConfig
   /** The grimoire preset this plugin declares to the composition. */
   readonly preset: PresetConfig
 }
@@ -172,14 +162,6 @@ export const Config: z<any, Config> = z.object({
       // On by default: a workspace starts with no servers, and one short labelled
       // example is what keeps that from looking like a broken tool.
       configHints: z.boolean().default(true),
-    })
-    .default({}),
-  // Result snapshots are an Agent-local safety valve, not durable storage. The
-  // defaults are the contract: one hour sliding TTL and 64 MiB per Agent.
-  results: z
-    .object({
-      ttlMs: z.natural().min(1).default(RESULT_TTL_MS),
-      maxBytesPerAgent: z.natural().min(1).default(RESULT_MAX_BYTES_PER_AGENT),
     })
     .default({}),
   // On by default: a Web composition already mounts a registry, and the preset is
@@ -223,8 +205,6 @@ export function apply(ctx: Context, config?: Config): void {
     pingIntervalMs: config?.heartbeat.pingIntervalMs ?? HEARTBEAT_PING_INTERVAL_MS,
     pongTimeoutMs: config?.heartbeat.pongTimeoutMs ?? HEARTBEAT_PONG_TIMEOUT_MS,
   }
-  /** Per-Agent result snapshots: in memory, never durable, never logged. */
-  const results = new ResultStore(config?.results ?? {})
   const toolErrors = new SigilToolErrorBoundary()
   ctx.on('tools/result', (exec) => {
     toolErrors.clear(exec.token)
@@ -245,7 +225,6 @@ export function apply(ctx: Context, config?: Config): void {
      * concern; the hub knows none of those.
      */
     hub: new SigilHub({ trusted, heartbeat, now: () => new Date(), log }),
-    results,
     toolErrors,
     /** Agents whose mode plane installed the remote surface; notices stay here. */
     modeAgents: new Set<string>(),
@@ -280,7 +259,6 @@ interface Host {
   readonly ctx: Context
   readonly log: Logger
   readonly hub: SigilHub
-  readonly results: ResultStore
   readonly toolErrors: SigilToolErrorBoundary
   readonly modeAgents: Set<string>
   readonly agentCreated: Set<(agent: Agent) => void>
@@ -461,7 +439,7 @@ interface ArcanistParts {
  * @returns the runtime and the two objects whose lifetimes its listeners own.
  */
 function installArcanist(host: Host): ArcanistParts {
-  const { ctx, hub, log, results, disposeHooks, compactHooks } = host
+  const { ctx, hub, log, disposeHooks, compactHooks } = host
   const { formatOnWrite, configHints } = host
 
   /**
@@ -524,7 +502,7 @@ function installArcanist(host: Host): ArcanistParts {
   }
 
   const arcanist = createArcanist(
-    buildPorts(ctx, hub, results, {
+    buildPorts(ctx, hub, {
       formatOnWrite,
       advice: lspAdvice.provider,
       push,
@@ -670,7 +648,7 @@ function installSigilRoute({ ctx, hub }: Host): void {
 
 /** Install and remove one Agent's facts as its scope comes and goes. */
 function installAgentPlane(host: Host, arcanist: Arcanist): void {
-  const { ctx, results, agentCreated, agentDisposed, disposeHooks, compactHooks } = host
+  const { ctx, agentCreated, agentDisposed, disposeHooks, compactHooks } = host
   /**
    * Install one Agent, inheriting the anchor of whoever created it.
    *
@@ -711,9 +689,6 @@ function installAgentPlane(host: Host, arcanist: Arcanist): void {
     // The anchor belongs to the Agent: a later Agent created under the same id
     // must not inherit a node and workspace it never chose.
     arcanist.anchors.delete(String(agent.id))
-    // Snapshots belong to the Agent, not to the node or the conversation that
-    // produced them; a later Agent reusing an id starts with no old results.
-    results.disposeAgent(String(agent.id))
     // A probe that outlived the agent must not deliver into a later agent that
     // reuses the same id.
     for (const listener of disposeHooks) listener(String(agent.id))
@@ -722,7 +697,6 @@ function installAgentPlane(host: Host, arcanist: Arcanist): void {
   ctx.effect(() => {
     for (const agent of ctx.agents.list()) attachAgent(agent)
     return () => {
-      results.dispose()
       // The version map describes reads made by this plugin instance; a reload
       // starts with nothing observed, so a stale version can never authorize a
       // write the new instance did not see.

@@ -104,8 +104,14 @@ export function mcpPort(
   const inner = mcpSource(rpc)
   return {
     ...inner,
-    async list(scope, server) {
-      if (scope !== undefined) return inner.list(scope, server)
+    async list(scope, server, selector) {
+      if (scope !== undefined) return inner.list(scope, server, selector)
+      if (selector !== undefined) {
+        throw new CoreError(
+          'target_required',
+          'mcp { action: "list" } with selector needs one workspace; pass node/workspace or set anchor',
+        )
+      }
       const { targets, total } = await fanoutTargets(bindings, options)
       const answers = await inChunks<
         FanoutTarget,

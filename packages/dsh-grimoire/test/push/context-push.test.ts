@@ -542,12 +542,6 @@ describe('open', () => {
         write: async () => ({ updatedAt: 0 }),
         delete: async () => {},
       },
-      results: {
-        list: async () => [],
-        read: async () => {
-          throw new SigilError('path_invalid', 'unused in this test')
-        },
-      },
       image: {
         read: async () => {
           throw new SigilError('path_invalid', 'unused in this test')
