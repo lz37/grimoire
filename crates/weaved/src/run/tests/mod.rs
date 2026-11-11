@@ -352,6 +352,20 @@ async fn next_response(socket: &mut Server) -> Response {
     }
 }
 
+/// The next answer plus any notices that arrived before it.
+async fn next_response_with_notices(
+    socket: &mut Server,
+) -> (Response, Vec<sigil_protocol::Notify>) {
+    let mut notices = Vec::new();
+    loop {
+        match next_frame(socket).await {
+            WeavedToSigil::Notify(notify) => notices.push(notify),
+            WeavedToSigil::Response(response) => return (response, notices),
+            other => panic!("unexpected frame before the answer: {other:?}"),
+        }
+    }
+}
+
 /// One `workspace.*` call, decoded into the workspace shape on success.
 async fn workspace_call(
     socket: &mut Server,

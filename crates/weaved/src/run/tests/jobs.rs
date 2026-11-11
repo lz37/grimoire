@@ -215,7 +215,8 @@ async fn a_finished_job_settles_with_its_exit_and_pushes_one_notice() {
 
     let server = tokio::spawn(async move {
         let mut socket = handshake(&listener, &node_id).await;
-        let mut started_ids: Vec<String> = Vec::new();
+        let mut started: Vec<(String, String, JobStatus)> = Vec::new();
+        let mut notices = Vec::new();
 
         for (id, command, expected) in [
             ("ok", "printf 'done\\n'", JobStatus::Completed),
@@ -235,19 +236,66 @@ async fn a_finished_job_settles_with_its_exit_and_pushes_one_notice() {
                 )),
             )
             .await;
-            let started: ShellStartResult = match next_response(&mut socket).await {
+            let (response, arrived) = next_response_with_notices(&mut socket).await;
+            notices.extend(arrived);
+            let started_job: ShellStartResult = match response {
                 Response::Ok { result, .. } => serde_json::from_value(result).expect("shape"),
                 Response::Err { error, .. } => panic!("shell.start failed: {error:?}"),
             };
-            started_ids.push(started.id.clone());
+            started.push((id.to_string(), started_job.id, expected));
+        }
 
+        // Collect the announcements before any `job.get`/`read` call can consume
+        // them as noise while waiting for its response.
+        for _ in 0..200 {
+            if notices.len() == started.len() {
+                break;
+            }
+            let frame = tokio::time::timeout(Duration::from_secs(10), next_frame(&mut socket))
+                .await
+                .expect("a finished job must be announced");
+            let WeavedToSigil::Notify(notify) = frame else {
+                panic!("only notices are due now, got {frame:?}");
+            };
+            notices.push(notify);
+        }
+        assert_eq!(notices.len(), started.len(), "one notice per finished job");
+        let mut notified: Vec<(String, String, Option<i64>)> = Vec::new();
+        for notify in notices {
+            assert_eq!(notify.kind, sigil_protocol::NOTIFY_JOB_FINISHED);
+            let id = notify.data["id"].as_str().expect("id").to_string();
+            let status = notify.data["status"].as_str().expect("status").to_string();
+            assert!(notify.data["bytes"].as_u64().expect("bytes") > 0);
+            let lines = notify.data["lines"].as_u64().expect("lines");
+            assert_eq!(
+                lines,
+                if status == "completed" { 1 } else { 0 },
+                "the notice counts the lines the result holds"
+            );
+            notified.push((id, status, notify.data["exit_code"].as_i64()));
+        }
+        let started_ids: Vec<String> = started.iter().map(|(_, id, _)| id.clone()).collect();
+        assert_eq!(
+            notified
+                .iter()
+                .map(|(id, _, _)| id.clone())
+                .collect::<Vec<_>>(),
+            started_ids,
+            "each job is announced under its own id, in settle order"
+        );
+        assert_eq!(notified[0].1, "completed");
+        assert_eq!(notified[0].2, Some(0));
+        assert_eq!(notified[1].1, "failed");
+        assert_eq!(notified[1].2, Some(3));
+
+        for (label, result_id, expected) in started {
             let mut record: Option<JobInfo> = None;
             for attempt in 0..200 {
                 let candidate: JobInfo = decoded_call(
                     &mut socket,
-                    &format!("get-{id}-{attempt}"),
+                    &format!("get-{label}-{attempt}"),
                     METHOD_JOB_GET,
-                    serde_json::json!({ "id": started.id }),
+                    serde_json::json!({ "id": result_id }),
                 )
                 .await
                 .expect("job.get");
@@ -258,7 +306,7 @@ async fn a_finished_job_settles_with_its_exit_and_pushes_one_notice() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             let record = record.expect("the job answered");
-            assert_eq!(record.status, expected, "command `{command}`");
+            assert_eq!(record.status, expected, "job {label}");
             assert!(record.finished_at.is_some());
             match expected {
                 JobStatus::Completed => {
@@ -266,8 +314,8 @@ async fn a_finished_job_settles_with_its_exit_and_pushes_one_notice() {
                     assert_eq!(record.exit_code, Some(0));
                     let page = read_result(
                         &mut socket,
-                        &format!("rr-{id}"),
-                        &started.id,
+                        &format!("rr-{label}"),
+                        &result_id,
                         serde_json::json!(["1-10", "raw"]),
                         65_536,
                     )
@@ -286,43 +334,6 @@ async fn a_finished_job_settles_with_its_exit_and_pushes_one_notice() {
                 }
             }
         }
-
-        // One notice per finished job, after the `end` record, in settle order.
-        let mut notified: Vec<(String, String, Option<i64>)> = Vec::new();
-        for _ in 0..200 {
-            if notified.len() == started_ids.len() {
-                break;
-            }
-            let frame = tokio::time::timeout(Duration::from_secs(2), next_frame(&mut socket))
-                .await
-                .expect("a finished job must be announced");
-            let WeavedToSigil::Notify(notify) = frame else {
-                panic!("only notices are due now, got {frame:?}");
-            };
-            assert_eq!(notify.kind, sigil_protocol::NOTIFY_JOB_FINISHED);
-            let id = notify.data["id"].as_str().expect("id").to_string();
-            let status = notify.data["status"].as_str().expect("status").to_string();
-            assert!(notify.data["bytes"].as_u64().expect("bytes") > 0);
-            let lines = notify.data["lines"].as_u64().expect("lines");
-            assert_eq!(
-                lines,
-                if status == "completed" { 1 } else { 0 },
-                "the notice counts the lines the result holds"
-            );
-            notified.push((id, status, notify.data["exit_code"].as_i64()));
-        }
-        assert_eq!(
-            notified
-                .iter()
-                .map(|(id, _, _)| id.clone())
-                .collect::<Vec<_>>(),
-            started_ids,
-            "each job is announced under its own id, in settle order"
-        );
-        assert_eq!(notified[0].1, "completed");
-        assert_eq!(notified[0].2, Some(0));
-        assert_eq!(notified[1].1, "failed");
-        assert_eq!(notified[1].2, Some(3));
 
         // Nothing else is pushed: the notices were the last frames.
         quiet(&mut socket, 200).await;
