@@ -10,9 +10,30 @@ import { fileNameOf, offerBlocks, renderHint } from '#dsh-grimoire/lsp-hints/ren
 import type { Logger } from '@deepseek-ai/cordis'
 import type { Advisory, AdviceInput, AdviceProvider } from 'arcanist'
 
-import type { Claim } from '#dsh-grimoire/lsp-hints/ledger'
-import type { RequestScope } from '#dsh-grimoire/lsp-hints/probe'
+import type { Claim, ProbeScope } from '#dsh-grimoire/lsp-hints/ledger'
+import type { ExampleGroup } from '#dsh-grimoire/lsp-hints/presets'
+import type { Observation, RequestScope } from '#dsh-grimoire/lsp-hints/probe'
 import type { RemoteLink } from '#dsh-grimoire/tools/link'
+
+function requestScopeOf(input: AdviceInput): RequestScope {
+  return {
+    agentId: input.agentId,
+    deadlineMs: input.deadlineMs ?? LSP_HINT_DEADLINE_MS,
+    signal: input.signal,
+  }
+}
+
+function groupsOf(observed: Observation, fileName: string | undefined): ExampleGroup[] {
+  return exampleGroups({
+    table: TABLE,
+    declared: observed.config.declarations,
+    present: observed.present.entries,
+    // The render cap applies after delivered/pending groups are removed; a
+    // capped list here would leave groups beyond it permanently unreachable.
+    limit: Number.MAX_SAFE_INTEGER,
+    ...(fileName === undefined ? {} : { fileName }),
+  })
+}
 
 /**
  * LSP configuration advice.
@@ -92,11 +113,7 @@ export class LspConfigAdvice implements AdviceProvider {
     if (!this.#enabled) return []
     const link = this.#link(input.nodeId)
     if (link === undefined) return []
-    const request: RequestScope = {
-      agentId: input.agentId,
-      deadlineMs: input.deadlineMs ?? LSP_HINT_DEADLINE_MS,
-      signal: input.signal,
-    }
+    const request = requestScopeOf(input)
     // Identity is pinned before the first await: an identity replaced while the
     // probe is in flight invalidates these tokens, and the result is dropped.
     const scope = this.#ledger.scope({
@@ -107,23 +124,29 @@ export class LspConfigAdvice implements AdviceProvider {
     // The file name is what the example table's file types are matched against; an
     // `open` names no file, so its selection is driven by the root markers alone.
     const fileName = input.tool === 'workspace' ? undefined : fileNameOf(input.path ?? '')
-    let claim: Claim | undefined
     try {
       const observed = await observe(link, request, input.workspace)
-      if (observed === undefined) return []
-      if (!this.#ledger.current(scope)) return []
-      const groups = exampleGroups({
-        table: TABLE,
-        declared: observed.config.declarations,
-        present: observed.present.entries,
-        // The render cap applies after delivered/pending groups are removed; a
-        // capped list here would leave groups beyond it permanently unreachable.
-        limit: Number.MAX_SAFE_INTEGER,
-        ...(fileName === undefined ? {} : { fileName }),
-      })
+      if (observed === undefined || !this.#ledger.current(scope)) return []
+      const groups = groupsOf(observed, fileName)
       if (groups.length === 0) return []
-      claim = this.#ledger.claim(scope, groups)
-      if (claim === undefined) return []
+      const advisory = this.#deliver(scope, groups, observed, input, fileName)
+      return advisory === undefined ? [] : [advisory]
+    } catch (error) {
+      this.#log.warn(`arcanist: LSP configuration advice failed: ${describeError(error)}`)
+      return []
+    }
+  }
+
+  #deliver(
+    scope: ProbeScope,
+    groups: readonly ExampleGroup[],
+    observed: Observation,
+    input: AdviceInput,
+    fileName: string | undefined,
+  ): Advisory | undefined {
+    let claim: Claim | undefined = this.#ledger.claim(scope, groups)
+    if (claim === undefined) return undefined
+    try {
       const text = renderHint({
         node: input.node,
         workspace: input.workspace,
@@ -132,7 +155,7 @@ export class LspConfigAdvice implements AdviceProvider {
         ...(fileName === undefined ? {} : { fileName }),
         mode: input.trigger === 'open' ? 'open' : 'mutation',
       })
-      if (text === undefined) return []
+      if (text === undefined) return undefined
       const advisory = new LspConfig({
         text,
         data: {
@@ -148,10 +171,7 @@ export class LspConfigAdvice implements AdviceProvider {
       // exactly the groups it contains and no later trigger repeats them.
       this.#ledger.commit(claim)
       claim = undefined
-      return [advisory]
-    } catch (error) {
-      this.#log.warn(`arcanist: LSP configuration advice failed: ${describeError(error)}`)
-      return []
+      return advisory
     } finally {
       if (claim !== undefined) this.#ledger.release(claim)
     }
