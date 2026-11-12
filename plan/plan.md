@@ -514,19 +514,18 @@ shell  → { resolved_as, tail: { stdout, stderr }, id?, facts }
 - 图片失败复用 `path_invalid` + `data.reason: illegal_on_target`。
 - 分工：`node_*` / `ws_*` 由 sigil 在路由前判；`path_*` / 能力类由 weaved 判。
 - 握手只接受 `"3"`；`"2"` 在握手阶段直接被拒，所以没有跨版本 selector 兼容路径。
-- `WsConfigDenied` 仍在校验表里，但安全面移除后没有产生方（§15.1）。
 
 ---
 
 ## 14. 实现状态与门禁
 
-- Rust：protocol 118 项（lib 94 + export 3 + fixtures 19 + generated 2）+ weaved 635 项；`cargo fmt`、严格 clippy、`cargo test` 通过。
-- Node：arcanist 129 项 + sigil 122 项 + 插件 180 项；`pnpm check`、`pnpm test` 通过。
+- Rust：`cargo fmt`、严格 clippy、`cargo test` 通过；测试计数见测试输出。
+- Node：`pnpm check`、`pnpm test` 通过；测试计数见各包 `pnpm test` 输出。
 - 已实现：字段化 §10 工具面、`anchor`（整组替换/子 Agent 继承/跨 Agent 设置）、`node`/`workspace` 列表与生命周期、`read`（文件/目录/图片）、`write`/`edit`/`delete`、`global*`、`result`、`mcp`（列表/调用/资源/生命周期/跨 workspace fan-out）、`lsp`（列表/诊断/定义/引用/hover）、`shell`/`job_*`、`glob`/`grep`、`grimoire-workflow` system section。
-- 已实现（Rust §17）：`fs.list`、`node.describe`、`machine`、LSP UTF-16 navigation、MCP resources/templates、`lsp_exited`/`mcp_catalog_changed`、协议 `"3"`。
+- 已实现（Rust §17）：`fs.list`、`machine`、LSP UTF-16 navigation、MCP resources/templates、`lsp_exited`/`mcp_catalog_changed`、协议 `"3"`。
 - 已移除：沙盒、保护面、审批、grants、`res://` 工具面与旧 `docs` 工具；`docs/` 保留给人。
 - 真实 dsh + weaved E2E：12 个场景通过（standard 基线、文件循环、anchor、文件页/目录、global、MCP 40 tools/3 resources 含 selector 翻页、LSP、shell/job、错误码、协议版本、图片、stored result）；真实模型全量 E2E 见 §20，含 `mcp list → next_selector → list → describe → resource`。
-- 未实现：Windows Job Object、PTC、macOS/Android/iOS 特定工作；macOS Seatbelt 随沙盒删除。
+- 未实现：Windows Job Object、PTC、macOS/Android/iOS 特定工作；macOS Seatbelt 随沙盒删除。本轮不做，见 §15.1。
 - 2026-11-10 归并：原 `plan/pending.md` 的实现差异已并入 §5.1 / §7.2 / §8.1 / §10.1 / §13 / §16.3 / §19，未完成项进了 §15.1；该文件随后删除。
 
 ---
@@ -544,10 +543,8 @@ shell  → { resolved_as, tail: { stdout, stderr }, id?, facts }
 | 每 Agent 并发配额             | 未决                                                                             |
 | Windows Job Object            | 未修正                                                                           |
 | anchor 是否跨 compaction 保留 | 已定：保留（工具状态，不是上下文）；`compaction/end` 只清 push 与 lsp-hints 状态 |
-| `node.describe` 未被工具调用  | 协议与 weaved 都有；`node` 仍从 registry 的 `hello.description` 回答（离线也答） |
-| `WsConfigDenied` 无产生方     | 安全面移除后的死条目：删除或复用，未定                                           |
 | observe TTL 是常量            | `WATCH_TTL = 10 min`，未做成节点配置                                             |
-| 大结果/建议通道               | 已落地（2026-11-10，见 §20）；`plan/target.md` 已删除                            |
+| 大结果/建议通道               | 已落地（2026-11-10，见 §20）；后续结构收敛见 §21                                 |
 
 ### 15.2 已否决
 
@@ -1196,3 +1193,18 @@ mcp.resource            { workspace, server, uri, selector? }
 - **失败**:`OutcomeError` 保留 code/data/advisories/cause;失败建议进 `HarnessError.message`;节点已有落盘结果时附 `Partial` 的 `result` 读法。
 - **通知**:job 结束写 `end` 之后发 `job_finished`(独立成键,不合并);宿主从已认证 link 取 node,只投递给载荷里的 agent,注入但不 `followup`、不唤醒空闲 Agent。
 - **E2E**:`e2e/src/bin/mode.ts` 覆盖 standard 基线 + 11 个字段场景(含 stored result 的折叠读回);`e2e/src/bin/full.ts` 用真实模型(LiteLLM `deepseek-v4.1-flash`)跑同一套工具面。
+
+---
+
+## 21. 结构收敛落地状态（2026-11-12）
+
+本轮以冻结外部行为为基线完成结构收敛；各切片独立提交，以下结论取代主计划中对应的旧结构描述：
+
+- 协议死面：`node.describe` 与 `ws_config_denied` 已删除；`ErrorCode` 由一张 `codes!` 表生成 enum、`ALL` 与 `as_str`，删码只需改一行。§17.2 的 `node.describe` 段落作废，`node` 仍由 registry 的全文回答（在线与离线相同）。（`9698f9d`、`2a4035a`）
+- Result writer：`Retention`（策略数据）、`LineSequencer`（行序）、`TailWindow`（尾窗）、`ResultSink`（唯一写盘者）四单元 + `Parts` 编排；`Y/Yp/D`、`↳` 折行、`end` 提交时机、`facts` 字段全部不变，golden 固定。（`2a2be48`、`13a9e9b`、`bf3e968`）
+- LSP 请求管线：`Call` + `Reply` + 一次 `exchange`；`navigate`/`format` 只保留参数与投影。请求超时结束会话、断连映射、错误文案各自只有一个实现。（`4a08549`、`9308e51`）
+- lsp-hints：ledger / probe / config / render / 编排五层；去重键、token 寿命、清理时机不变。（`de62c8e`、`1edb3d6`、`4865e95`）
+- GlobalStore：`planWrite`/`planRemove` 纯策略 + `refuseWrite` 唯一错误投影 + 两个 applier；串行化仍归 Domain，单调版本与 exact seed 语义固定。（`198425e`）
+- 共享语料：`fixtures/selector-cases.json` 改名为 `conformance/selector-cases.json`，Rust 仍由 `include_str!` 读取，内容与顺序不变。（`7b33454`）
+- TS 侧直接静态导入：`selection.test.ts` 使用 `with { type: 'json' }` 导入同一语料，不再有 `readFileSync`/`JSON.parse`；不引入 macro、依赖或 Vitest 插件，只在 noEmit tsconfig 开启 `resolveJsonModule`。（`d95897c`）
+- 本轮执行契约 `plan/target.md` 与临时待办 `plan/todos.md` 在 §21 落地后删除；后续状态以本节为准。
