@@ -483,7 +483,13 @@ async fn every_mcp_method_is_answered_on_the_streaming_path() {
   else {
     panic!("describe must succeed");
   };
-  assert_eq!(value["name"], "echo");
+  assert_eq!(value["tool"]["name"], "echo");
+  assert!(
+    value["sdk"]
+      .as_str()
+      .unwrap_or_default()
+      .contains("type Alpha_EchoArgs")
+  );
 
   let (stream, _stop) = task(request(
     "c0",

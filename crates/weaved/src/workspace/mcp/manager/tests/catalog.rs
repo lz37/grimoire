@@ -37,12 +37,12 @@ async fn start_initializes_lists_describes_and_calls_the_native_objects() {
     .describe(&workspace, server, "echo")
     .await
     .expect("describe");
-  assert_eq!(described["name"], "echo");
+  assert_eq!(described.tool["name"], "echo");
   assert_eq!(
-    described["inputSchema"]["properties"]["text"]["type"], "string",
+    described.tool["inputSchema"]["properties"]["text"]["type"], "string",
     "describe carries the tool's own JSON, not the summary"
   );
-  assert_eq!(described["annotations"]["readOnlyHint"], true);
+  assert_eq!(described.tool["annotations"]["readOnlyHint"], true);
 
   let result = harness
     .runtime
@@ -87,12 +87,12 @@ async fn a_tool_field_this_crate_never_heard_of_survives_list_and_describe() {
     .await
     .expect("describe");
   assert_eq!(
-    described["x-native"],
+    described.tool["x-native"],
     json!({ "keep": true }),
     "a field the SDK's Tool model drops must still reach describe"
   );
   assert_eq!(
-    described,
+    described.tool,
     json!({
         "name": "echo",
         "description": "echoes its input",
@@ -145,8 +145,10 @@ async fn a_large_catalog_is_batched_by_summary_selector() {
     .describe(&workspace, server, "tool-39")
     .await
     .expect("describe");
-  assert_eq!(described["name"], "tool-39");
-  assert_eq!(described["inputSchema"]["type"], "object");
+  assert_eq!(described.tool["name"], "tool-39");
+  assert_eq!(described.tool["inputSchema"]["type"], "object");
+  assert!(described.sdk.contains("type Alpha_Tool39Args"));
+  assert!(described.sdk.contains("```json"));
 
   handle.list_changed();
   tokio::time::sleep(Duration::from_millis(400)).await;

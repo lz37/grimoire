@@ -27,8 +27,8 @@ use crate::rpc::lsp::{
   LspSync,
 };
 use crate::rpc::mcp::{
-  McpCallParams, McpLifecycleResult, McpListParams, McpListResult, McpServerState, McpServerTools,
-  McpServersParams, McpToolParams, McpToolSummary,
+  McpCallParams, McpDescribeResult, McpLifecycleResult, McpListParams, McpListResult,
+  McpServerState, McpServerTools, McpServersParams, McpToolParams, McpToolSummary,
 };
 use crate::rpc::result::{
   FactPart, FactPartKind, Facts, IncompleteReason, ResultInfo, ResultListResult, ResultReadParams,

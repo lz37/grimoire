@@ -43,10 +43,10 @@ use crate::rpc::lsp::{
   LspRange, LspServerDiagnostics, LspSync,
 };
 use crate::rpc::mcp::{
-  McpCallParams, McpLifecycleResult, McpListParams, McpListResult, McpResourceContents,
-  McpResourceParams, McpResourceResult, McpResourcesParams, McpResourcesResult, McpResult,
-  McpServerResources, McpServerState, McpServerTools, McpServersParams, McpSummary, McpToolParams,
-  McpToolSummary,
+  McpCallParams, McpDescribeResult, McpLifecycleResult, McpListParams, McpListResult,
+  McpResourceContents, McpResourceParams, McpResourceResult, McpResourcesParams,
+  McpResourcesResult, McpResult, McpServerResources, McpServerState, McpServerTools,
+  McpServersParams, McpSummary, McpToolParams, McpToolSummary,
 };
 use crate::rpc::methods::METHOD_SPECS;
 use crate::rpc::result::{
@@ -587,6 +587,7 @@ fn push_declarations(out: &mut String, cfg: &Config) {
   push_type::<McpListParams>(out, cfg);
   push_type::<McpListResult>(out, cfg);
   push_type::<McpToolParams>(out, cfg);
+  push_type::<McpDescribeResult>(out, cfg);
   push_type::<McpCallParams>(out, cfg);
   push_type::<McpResourcesParams>(out, cfg);
   push_type::<McpServerResources>(out, cfg);

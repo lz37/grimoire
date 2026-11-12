@@ -104,6 +104,18 @@ pub struct McpToolParams {
   pub tool: String,
 }
 
+/// Answer of `mcp.describe`: the tool's own JSON plus its model-facing SDK text.
+///
+/// `tool` is the catalog entry unchanged; `sdk` is the deterministic Markdown
+/// document with the TypeScript argument type and the raw schema block. The host
+/// projects `sdk`, not the raw object.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct McpDescribeResult {
+  #[ts(type = "Record<string, unknown>")]
+  pub tool: serde_json::Value,
+  pub sdk: String,
+}
+
 /// Parameters of `mcp.call`: the tool to run and the arguments to run it with.
 ///
 /// `arguments` is the JSON object the tool's `inputSchema` describes, passed

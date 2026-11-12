@@ -3,6 +3,7 @@
 //! None of these starts a server: each takes one claim on a running instance and
 //! answers from it, so a name that is not running is an error and never a process.
 
+use familiar_schema_ts::{ToolSchema, render_mcp_describe};
 use rmcp::model::{
   CallToolRequest, CallToolRequestParams, CancelledNotificationParam, ClientRequest,
   ReadResourceRequestParams, RequestId, ServerResult,
@@ -11,7 +12,7 @@ use rmcp::service::{Peer, PeerRequestOptions, RequestHandle, RoleClient, Service
 use serde_json::{Map, Value, json};
 use sigil_protocol::error::{ErrorCode, ProtocolError};
 use sigil_protocol::rpc::mcp::{
-  McpResourceResult, McpServerResources, McpServerTools, McpToolSummary,
+  McpDescribeResult, McpResourceResult, McpServerResources, McpServerTools, McpToolSummary,
 };
 
 use super::content::{call_blocks, content_of, encode_failure, encoded, select_resource_text};
@@ -95,7 +96,7 @@ impl McpRuntime {
     workspace: &McpWorkspace,
     config: &McpServer,
     name: &str,
-  ) -> Result<Value, ProtocolError> {
+  ) -> Result<McpDescribeResult, ProtocolError> {
     let active = self.enter(workspace, config)?;
     let instance = active.instance();
     let Some(tools) = instance.catalog.snapshot() else {
@@ -107,7 +108,11 @@ impl McpRuntime {
     else {
       return Err(unknown_tool(workspace, config, name, &tools));
     };
-    Ok(tool.clone())
+    let sdk = describe_sdk(&config.name, name, tool);
+    Ok(McpDescribeResult {
+      tool: tool.clone(),
+      sdk,
+    })
   }
 
   /// Run one tool and answer with the upstream's own result object.
@@ -166,6 +171,18 @@ impl McpRuntime {
       )),
     }
   }
+}
+
+fn describe_sdk(server: &str, name: &str, tool: &Value) -> String {
+  let empty = json!({});
+  let input_schema = tool.get("inputSchema").unwrap_or(&empty);
+  render_mcp_describe(&ToolSchema {
+    server,
+    name,
+    description: tool.get("description").and_then(Value::as_str),
+    input_schema,
+    output_schema: tool.get("outputSchema"),
+  })
 }
 
 impl McpRuntime {
@@ -662,4 +679,18 @@ fn capability_unsupported(workspace: &McpWorkspace, config: &McpServer) -> Proto
       "workspace": workspace.name,
       "capability": "resources",
   }))
+}
+
+#[cfg(test)]
+mod tests {
+  use serde_json::json;
+
+  #[test]
+  fn missing_input_schema_renders_unknown_without_mutating_the_tool() {
+    let tool = json!({ "name": "echo", "description": "echoes its input" });
+    let sdk = super::describe_sdk("alpha", "echo", &tool);
+    assert!(sdk.contains("type Alpha_EchoArgs = unknown;"));
+    assert!(sdk.contains("```json"));
+    assert!(tool.get("inputSchema").is_none());
+  }
 }

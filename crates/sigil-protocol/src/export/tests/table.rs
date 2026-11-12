@@ -745,6 +745,16 @@ pub(super) fn samples() -> Vec<Sample> {
       },
     ),
     sample(
+      "McpDescribeResult",
+      McpDescribeResult {
+        tool: serde_json::json!({
+          "name": "status",
+          "inputSchema": { "type": "object" }
+        }),
+        sdk: "## status\n\n```ts\ntype Git_StatusArgs = Record<string, unknown>;\n```".to_string(),
+      },
+    ),
+    sample(
       "McpCallParams",
       McpCallParams {
         workspace: "proj".to_string(),
