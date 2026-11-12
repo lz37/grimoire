@@ -235,7 +235,14 @@ async fn the_workdir_and_the_documented_environment_are_all_it_gets() {
     let shell: ShellRunResult = serde_json::from_value(result).expect("shell result");
     assert_eq!(shell.facts.exit_code, Some(0));
 
-    let mut lines = shell.tail.stdout.lines();
+    // `tail` is folded display text: a long environment value is split into a
+    // first segment and `↳` continuation segments. Join them before treating a
+    // line as one environment variable, or a long PATH looks like extra keys.
+    let stdout = shell
+      .tail
+      .stdout
+      .replace(&format!("\n{CONTINUATION_MARK}")[..], "");
+    let mut lines = stdout.lines();
     assert_eq!(
       lines.next(),
       Some(canonical.as_str()),
@@ -259,11 +266,7 @@ async fn the_workdir_and_the_documented_environment_are_all_it_gets() {
         let found = inherited.iter().any(|line| line == key);
         assert!(found, "{key} must be injected");
         assert!(
-          shell
-            .tail
-            .stdout
-            .replace(&format!("\n{CONTINUATION_MARK}")[..], "")
-            .contains(&format!("{key}={expected}")),
+          stdout.contains(&format!("{key}={expected}")),
           "{key} must carry the daemon's value"
         );
       }
