@@ -424,3 +424,331 @@ fn a_compaction_keeps_meta_and_invalidates_the_checkpoints() {
   assert_eq!(first.2, after.first_line, "and it is `first_line`");
   assert!(!first.1, "a whole line was kept, not a partial one");
 }
+
+// ---------------------------------------------------------------------------
+// Byte-level goldens.
+//
+// The one part of a result file a test cannot predict is the wall-clock stamp
+// (`t` in `meta`/`end`, `ts` in `r`). `stamped` replaces that one number with
+// `STAMP`, so the rest of every line is compared byte for byte. The templates
+// below spell the expectation out themselves: nothing here re-renders a record
+// through `render_record`, so a wire-format change cannot move a golden with it.
+// ---------------------------------------------------------------------------
+
+/// The seconds value every golden carries where the writer stamped the clock.
+const STAMP: &str = "1762761601";
+
+/// Replace each record's wall-clock stamp with [`STAMP`].
+fn stamped(text: &str) -> String {
+  let mut out = String::with_capacity(text.len());
+  let mut rest = text;
+  while let Some(at) = [rest.find("\"t\":"), rest.find("\"ts\":")]
+    .into_iter()
+    .flatten()
+    .min()
+  {
+    // `"t":` is `meta`/`end`, `"ts":` is `r`; the two never prefix each other.
+    let key = if rest[at..].starts_with("\"ts\":") {
+      5
+    } else {
+      4
+    };
+    out.push_str(&rest[..at + key]);
+    out.push_str(STAMP);
+    rest = rest[at + key..].trim_start_matches(|c: char| c == '-' || c.is_ascii_digit());
+  }
+  out.push_str(rest);
+  out
+}
+
+/// The `meta` record every file begins with.
+fn meta_record() -> String {
+  format!("{{\"k\":\"meta\",\"v\":1,\"t\":{STAMP}}}")
+}
+
+/// One `r` record: a folded segment of one real line.
+fn segment_record(line: u64, continuation: bool, channel: &str, text: &str) -> String {
+  format!(
+    "{{\"k\":\"r\",\"l\":{line},\"f\":{continuation},\"c\":\"{channel}\",\"p\":false,\"ts\":{STAMP},\"d\":\"{text}\"}}"
+  )
+}
+
+/// The first `r` record a rewrite kept of a line larger than the whole budget.
+fn partial_record(line: u64, channel: &str, text: &str) -> String {
+  format!(
+    "{{\"k\":\"r\",\"l\":{line},\"f\":false,\"c\":\"{channel}\",\"p\":false,\"ts\":{STAMP},\"d\":\"{text}\",\"partial\":true}}"
+  )
+}
+
+/// The `end` record a closed file ends with.
+fn end_record(reason: &str) -> String {
+  format!("{{\"k\":\"end\",\"t\":{STAMP},\"reason\":\"{reason}\"}}")
+}
+
+/// The whole file those lines describe, each record carrying its newline.
+fn file_of(lines: &[String]) -> String {
+  let mut text = lines.join("\n");
+  text.push('\n');
+  text
+}
+
+/// A foreground result that stays inside its budget is one buffer of records and
+/// nothing else: no file, no id, and exactly the bytes a spill would have moved.
+///
+/// The buffer is only observable as a length, so the goldens' stamp width is
+/// checked first: with it pinned, the length is an exact statement about bytes.
+#[test]
+fn a_buffered_result_is_one_exact_sequence_of_records() {
+  let store = store("writer-golden-buffered", Limits::default());
+  let stream = Stream::foreground(Arc::clone(&store), None, 4096);
+  stream.write(Channel::Stdout, b"one\ntwo\n");
+  stream.write(Channel::Stderr, b"warn\n");
+  assert_eq!(stream.id(), None, "no file, so no id");
+  assert_eq!(stream.path(), None);
+  let facts = stream.finish(EndReason::SourceEnd);
+  assert_eq!(
+    now_s().to_string().len(),
+    STAMP.len(),
+    "the golden's stamp width"
+  );
+  // Neither a `meta` nor an `end` record: this result never became a file.
+  let golden = file_of(&[
+    segment_record(1, false, "stdout", "one"),
+    segment_record(2, false, "stdout", "two"),
+    segment_record(3, false, "stderr", "warn"),
+  ]);
+  assert_eq!(stamped(&lock(&stream.inner).buffered), golden);
+  assert_eq!(facts.bytes_kept as usize, golden.len(), "{golden}");
+  assert_eq!(
+    facts,
+    Facts {
+      bytes_seen: 10,
+      bytes_kept: golden.len() as u64,
+      total_lines: 3,
+      head_dropped: false,
+      partial_first_line: false,
+      source_complete: true,
+      incomplete_reason: None,
+      exit_code: None,
+      signal: None,
+      duration_ms: None,
+      parts: Vec::new(),
+    }
+  );
+  assert!(store.list(None).expect("list").is_empty(), "no file at all");
+}
+
+/// Crossing the inline budget turns the buffer into a file whose bytes are the
+/// same records, with the `meta` record in front and the `end` record behind.
+#[test]
+fn a_spilled_result_is_exact_jsonl_from_meta_to_end() {
+  let store = store("writer-golden-spill", Limits::default());
+  // 961 is the narrowest legal budget, and six 100-byte lines render to 1032
+  // bytes of records, so the sixth line is the one that spills.
+  let stream = Stream::foreground(Arc::clone(&store), None, 961);
+  let body = "x".repeat(100);
+  for _ in 0..6 {
+    stream.write(Channel::Stdout, format!("{body}\n").as_bytes());
+  }
+  let facts = stream.finish(EndReason::SourceEnd);
+  let path = stream.path().expect("the sixth line spilled the result");
+  let text = std::fs::read_to_string(&path).expect("read");
+  let golden = file_of(&[
+    meta_record(),
+    segment_record(1, false, "stdout", &body),
+    segment_record(2, false, "stdout", &body),
+    segment_record(3, false, "stdout", &body),
+    segment_record(4, false, "stdout", &body),
+    segment_record(5, false, "stdout", &body),
+    segment_record(6, false, "stdout", &body),
+    end_record("source-end"),
+  ]);
+  assert_eq!(stamped(&text), golden);
+  assert_eq!(facts.bytes_seen, 600, "six 100-byte lines, no terminators");
+  assert_eq!(
+    facts.bytes_kept as usize + meta_record().len() + 1,
+    text.len(),
+    "a foreground spill's written count starts after the meta record"
+  );
+  assert_eq!(facts.total_lines, 6);
+  assert!(facts.source_complete);
+  assert!(!facts.head_dropped);
+  assert!(!facts.partial_first_line);
+}
+
+/// Two channels writing at once still produce one monotonic sequence of whole
+/// lines: a line that finishes while another is open waits for its number, and
+/// the open line's last segment keeps the byte it was holding.
+#[test]
+fn cross_channel_lines_are_numbered_in_the_order_they_complete() {
+  let store = store("writer-golden-order", Limits::default());
+  let stream = Stream::create(Arc::clone(&store), None, 4096).expect("create");
+  stream.write(Channel::Stdout, b"a\nb");
+  stream.write(Channel::Stderr, b"c\nd\n");
+  stream.write(Channel::Stdout, b"e\n");
+  stream.finish(EndReason::SourceEnd);
+  let text = std::fs::read_to_string(stream.path().expect("path")).expect("read");
+  // `a` takes 1 when `b` starts; the two finished stderr lines then take 2 and
+  // 3; `b` is still holding its last byte, so it joins `e` as one segment of
+  // line 4 rather than opening a line of its own.
+  let golden = file_of(&[
+    meta_record(),
+    segment_record(1, false, "stdout", "a"),
+    segment_record(2, false, "stderr", "c"),
+    segment_record(3, false, "stderr", "d"),
+    segment_record(4, false, "stdout", "be"),
+    end_record("source-end"),
+  ]);
+  assert_eq!(stamped(&text), golden);
+  assert_eq!(page(&stream, &["1-10", "raw"], 0).text, "a\nc\nd\nbe");
+  assert_eq!(page(&stream, &["1-10"], 0).total_lines, 4);
+}
+
+/// Folding does not number anything: every continuation of one real line carries
+/// that line's `l` and differs only in `f`.
+#[test]
+fn a_folded_line_keeps_one_number_for_every_continuation() {
+  let store = store("writer-golden-fold", Limits::default());
+  let stream = Stream::create(Arc::clone(&store), None, 4096).expect("create");
+  let long = "y".repeat(500);
+  stream.write(Channel::Stdout, long.as_bytes());
+  stream.write(Channel::Stderr, b"z\n");
+  stream.write(Channel::Stdout, b"\n");
+  stream.finish(EndReason::SourceEnd);
+  let text = std::fs::read_to_string(stream.path().expect("path")).expect("read");
+  let full = "y".repeat(FOLD_WIDTH);
+  let rest = "y".repeat(500 - 2 * FOLD_WIDTH);
+  let golden = file_of(&[
+    meta_record(),
+    segment_record(1, false, "stdout", &full),
+    segment_record(1, true, "stdout", &full),
+    segment_record(1, true, "stdout", &rest),
+    segment_record(2, false, "stderr", "z"),
+    end_record("source-end"),
+  ]);
+  assert_eq!(stamped(&text), golden);
+  let shown = page(&stream, &["1-2"], 0);
+  assert_eq!(shown.first_line, 1);
+  assert_eq!(shown.last_line, 2, "the 500-byte line is one number");
+  assert_eq!(shown.total_lines, 2);
+}
+
+/// `Y` is folded bytes: repeated rewrites of twelve hundred nine-byte lines
+/// leave the exact whole-line tail 1104..=1200, with the `meta` record in front.
+#[test]
+fn a_compaction_drops_whole_lines_and_keeps_an_exact_tail() {
+  let store = narrow("writer-golden-retention");
+  let stream = Stream::create(Arc::clone(&store), None, 2048).expect("create");
+  for index in 0..1200 {
+    stream.write(Channel::Stdout, format!("line {index:04}\n").as_bytes());
+  }
+  let facts = stream.finish(EndReason::SourceEnd);
+  let path = stream.path().expect("path");
+  let text = std::fs::read_to_string(&path).expect("read");
+  let mut expected = vec![meta_record()];
+  for line in 1104..=1200 {
+    expected.push(segment_record(
+      line,
+      false,
+      "stdout",
+      &format!("line {:04}", line - 1),
+    ));
+  }
+  expected.push(end_record("source-end"));
+  assert_eq!(stamped(&text), file_of(&expected));
+  assert!(facts.head_dropped, "whole lines were dropped");
+  assert!(!facts.partial_first_line, "no line was cut");
+  assert_eq!(facts.bytes_seen, 10_800);
+  assert_eq!(facts.bytes_kept as usize, text.len());
+  assert_eq!(facts.total_lines, 1200, "the numbering never resets");
+  let page = page(&stream, &["1104-1108"], 0);
+  assert_eq!(page.first_line, 1104);
+  assert_eq!(page.total_lines, 1200);
+  assert!(page.head_dropped);
+  assert!(page.text.starts_with("1104:line 1103\n"), "{:?}", page.text);
+}
+
+/// A single line larger than the whole retention budget cannot be dropped as a
+/// whole: its tail is kept and its first kept segment says it is the remainder.
+#[test]
+fn one_line_past_the_retention_budget_keeps_an_exact_partial_tail() {
+  let store = narrow("writer-golden-partial");
+  let stream = Stream::create(Arc::clone(&store), None, 2048).expect("create");
+  let chunk = vec![b'z'; 512];
+  for _ in 0..24 {
+    stream.write(Channel::Stdout, &chunk);
+  }
+  stream.write(Channel::Stdout, b"\n");
+  let facts = stream.finish(EndReason::SourceEnd);
+  let path = stream.path().expect("path");
+  let text = std::fs::read_to_string(&path).expect("read");
+  let full = "z".repeat(FOLD_WIDTH);
+  let rest = "z".repeat(12_288 - 51 * FOLD_WIDTH);
+  let mut expected = vec![meta_record(), partial_record(1, "stdout", &full)];
+  for _ in 0..15 {
+    expected.push(segment_record(1, true, "stdout", &full));
+  }
+  expected.push(segment_record(1, true, "stdout", &rest));
+  expected.push(end_record("source-end"));
+  assert_eq!(stamped(&text), file_of(&expected));
+  assert!(facts.partial_first_line);
+  assert!(!facts.head_dropped, "a cut line is not a dropped head");
+  assert_eq!(facts.bytes_seen, 12_288);
+  assert_eq!(facts.total_lines, 1, "one real line, one number");
+  assert_eq!(facts.bytes_kept as usize, text.len());
+  let page = page(&stream, &["1-1"], 0);
+  assert!(page.partial_first_line);
+  assert_eq!(page.first_line, 1);
+  assert!(!page.head_dropped);
+}
+
+/// The stop threshold is reported by the one write that crosses it, and the
+/// chunk that crossed is absorbed whole; afterwards the result is frozen and the
+/// file says why.
+#[test]
+fn the_ceiling_is_reported_once_and_the_file_says_why() {
+  let store = narrow("writer-golden-ceiling");
+  let stream = Stream::create(Arc::clone(&store), None, 2048).expect("create");
+  let chunk = vec![b'y'; 512];
+  for _ in 0..32 {
+    assert_eq!(
+      stream.write(Channel::Stdout, &chunk),
+      Verdict::Continue,
+      "32 chunks are 16320 folded bytes, still below the 16384 threshold"
+    );
+  }
+  assert_eq!(stream.write(Channel::Stdout, &chunk), Verdict::Ceiling);
+  // The chunk that crossed was absorbed whole, but `seen` counts only folded
+  // segments: of 33 * 512 bytes the folder has emitted 70 segments (16800) and
+  // still holds the rest as pending graphemes until the line ends.
+  assert_eq!(stream.seen(), 16_800);
+  assert_eq!(
+    stream.write(Channel::Stdout, &chunk),
+    Verdict::Continue,
+    "the ceiling is reported once, and nothing follows it"
+  );
+  assert_eq!(
+    stream.seen(),
+    16_800,
+    "nothing after the ceiling is absorbed"
+  );
+  let facts = stream.finish(EndReason::Ceiling);
+  let path = stream.path().expect("path");
+  let text = std::fs::read_to_string(&path).expect("read");
+  let full = "y".repeat(FOLD_WIDTH);
+  let rest = "y".repeat(16_896 - 70 * FOLD_WIDTH);
+  let mut expected = vec![meta_record(), partial_record(1, "stdout", &full)];
+  for _ in 0..15 {
+    expected.push(segment_record(1, true, "stdout", &full));
+  }
+  expected.push(segment_record(1, true, "stdout", &rest));
+  expected.push(end_record("ceiling"));
+  assert_eq!(stamped(&text), file_of(&expected));
+  assert!(!facts.source_complete);
+  assert_eq!(facts.incomplete_reason, Some(IncompleteReason::Ceiling));
+  assert_eq!(facts.bytes_seen, 16_896);
+  assert_eq!(facts.bytes_kept as usize, text.len());
+  assert_eq!(facts.total_lines, 1);
+  assert!(facts.partial_first_line);
+  assert!(!facts.head_dropped);
+}
