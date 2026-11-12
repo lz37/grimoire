@@ -16,7 +16,7 @@ fn wire_enums_declare_exactly_the_values_serde_emits() {
     }
   }
   let decl = declaration(&module, "ErrorCode");
-  literals("ErrorCode", decl, &ErrorCode::ALL);
+  literals("ErrorCode", decl, ErrorCode::ALL);
   let decl = declaration(&module, "NodeStatus");
   literals("NodeStatus", decl, &NodeStatus::ALL);
   let decl = declaration(&module, "EntryKind");

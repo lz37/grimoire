@@ -4,58 +4,79 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
 
-/// Stable error identifier. Codes are never reused; `message` is free-form and
-/// must not be parsed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "snake_case")]
-pub enum ErrorCode {
-  NodeUnknown,
-  NodeOffline,
-  NodeDegraded,
-  Unauthorized,
-  NameConflict,
-  WsUnknown,
-  WsNameTaken,
-  WsPathTaken,
+macro_rules! codes {
+  ($($(#[$meta:meta])* $variant:ident => $wire:literal),* $(,)?) => {
+    /// Stable error identifier. Codes are never reused; `message` is free-form and
+    /// must not be parsed.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ErrorCode {
+      $($(#[$meta])* #[serde(rename = $wire)] $variant,)*
+    }
+
+    impl ErrorCode {
+      /// Every code, in wire-registry order.
+      pub const ALL: &'static [ErrorCode] = &[$(ErrorCode::$variant),*];
+
+      /// Wire spelling of this code.
+      #[must_use]
+      pub const fn as_str(self) -> &'static str {
+        match self {
+          $(ErrorCode::$variant => $wire,)*
+        }
+      }
+    }
+  };
+}
+
+codes! {
+  NodeUnknown => "node_unknown",
+  NodeOffline => "node_offline",
+  NodeDegraded => "node_degraded",
+  Unauthorized => "unauthorized",
+  NameConflict => "name_conflict",
+  WsUnknown => "ws_unknown",
+  WsNameTaken => "ws_name_taken",
+  WsPathTaken => "ws_path_taken",
   /// A workspace policy asks for access the node policy does not allow.
-  WsConfigDenied,
+  WsConfigDenied => "ws_config_denied",
   /// direnv is requested where the node cannot run it.
-  EnvironmentUnsupported,
+  EnvironmentUnsupported => "environment_unsupported",
   /// `direnv export json` exceeded its budget.
-  EnvironmentTimeout,
+  EnvironmentTimeout => "environment_timeout",
   /// The workspace's `.envrc` has not been approved by a human.
-  EnvironmentUntrusted,
+  EnvironmentUntrusted => "environment_untrusted",
   /// direnv returned something this node cannot use as an environment.
-  EnvironmentInvalid,
-  TargetRequired,
-  ScopeInvalid,
-  ScopeTooBroad,
-  ScopeEmpty,
-  Timeout,
-  Cancelled,
-  VersionMismatch,
-  BadFrame,
-  Overloaded,
-  WsNotStarted,
-  PathInvalid,
-  ShellUnavailable,
-  LspUnavailable,
-  McpUnavailable,
+  EnvironmentInvalid => "environment_invalid",
+  TargetRequired => "target_required",
+  ScopeInvalid => "scope_invalid",
+  ScopeTooBroad => "scope_too_broad",
+  ScopeEmpty => "scope_empty",
+  Timeout => "timeout",
+  Cancelled => "cancelled",
+  VersionMismatch => "version_mismatch",
+  BadFrame => "bad_frame",
+  Overloaded => "overloaded",
+  WsNotStarted => "ws_not_started",
+  PathInvalid => "path_invalid",
+  ShellUnavailable => "shell_unavailable",
+  LspUnavailable => "lsp_unavailable",
+  McpUnavailable => "mcp_unavailable",
   /// The MCP server did not declare the capability the call needs, so it cannot
   /// answer at all — distinct from an empty answer.
-  McpUnsupported,
-  Gone,
-  UpstreamError,
+  McpUnsupported => "mcp_unsupported",
+  Gone => "gone",
+  UpstreamError => "upstream_error",
   /// A write or edit precondition was not satisfied. `data.reason` is
   /// [`REASON_ALREADY_EXISTS`] for a failed absent/create guard and
   /// [`REASON_STALE_VERSION`] for any failed version guard, including the
   /// target disappearing.
-  PreconditionFailed,
+  PreconditionFailed => "precondition_failed",
   /// `fs.edit` found no occurrence of `old_string`.
-  EditNoMatch,
+  EditNoMatch => "edit_no_match",
   /// `fs.edit` with `replace_all = false` found more than one occurrence of
   /// `old_string`.
-  EditAmbiguous,
+  EditAmbiguous => "edit_ambiguous",
 }
 
 /// `precondition_failed` `data.reason`: an absent/create guard failed because
@@ -74,84 +95,6 @@ pub const REASON_NOT_OBSERVED: &str = "not_observed";
 /// `precondition_failed` `data.reason`: the connection's last read of the path is
 /// older than the node's window. The caller reads again.
 pub const REASON_WATCH_EXPIRED: &str = "watch_expired";
-
-impl ErrorCode {
-  /// Every code, in wire-registry order.
-  pub const ALL: [ErrorCode; 33] = [
-    ErrorCode::NodeUnknown,
-    ErrorCode::NodeOffline,
-    ErrorCode::NodeDegraded,
-    ErrorCode::Unauthorized,
-    ErrorCode::NameConflict,
-    ErrorCode::WsUnknown,
-    ErrorCode::WsNameTaken,
-    ErrorCode::WsPathTaken,
-    ErrorCode::WsConfigDenied,
-    ErrorCode::EnvironmentUnsupported,
-    ErrorCode::EnvironmentTimeout,
-    ErrorCode::EnvironmentUntrusted,
-    ErrorCode::EnvironmentInvalid,
-    ErrorCode::TargetRequired,
-    ErrorCode::ScopeInvalid,
-    ErrorCode::ScopeTooBroad,
-    ErrorCode::ScopeEmpty,
-    ErrorCode::Timeout,
-    ErrorCode::Cancelled,
-    ErrorCode::VersionMismatch,
-    ErrorCode::BadFrame,
-    ErrorCode::Overloaded,
-    ErrorCode::WsNotStarted,
-    ErrorCode::PathInvalid,
-    ErrorCode::ShellUnavailable,
-    ErrorCode::LspUnavailable,
-    ErrorCode::McpUnavailable,
-    ErrorCode::McpUnsupported,
-    ErrorCode::Gone,
-    ErrorCode::UpstreamError,
-    ErrorCode::PreconditionFailed,
-    ErrorCode::EditNoMatch,
-    ErrorCode::EditAmbiguous,
-  ];
-
-  /// Wire spelling of this code.
-  pub fn as_str(self) -> &'static str {
-    match self {
-      ErrorCode::NodeUnknown => "node_unknown",
-      ErrorCode::NodeOffline => "node_offline",
-      ErrorCode::NodeDegraded => "node_degraded",
-      ErrorCode::Unauthorized => "unauthorized",
-      ErrorCode::NameConflict => "name_conflict",
-      ErrorCode::WsUnknown => "ws_unknown",
-      ErrorCode::WsNameTaken => "ws_name_taken",
-      ErrorCode::WsPathTaken => "ws_path_taken",
-      ErrorCode::WsConfigDenied => "ws_config_denied",
-      ErrorCode::EnvironmentUnsupported => "environment_unsupported",
-      ErrorCode::EnvironmentTimeout => "environment_timeout",
-      ErrorCode::EnvironmentUntrusted => "environment_untrusted",
-      ErrorCode::EnvironmentInvalid => "environment_invalid",
-      ErrorCode::TargetRequired => "target_required",
-      ErrorCode::ScopeInvalid => "scope_invalid",
-      ErrorCode::ScopeTooBroad => "scope_too_broad",
-      ErrorCode::ScopeEmpty => "scope_empty",
-      ErrorCode::Timeout => "timeout",
-      ErrorCode::Cancelled => "cancelled",
-      ErrorCode::VersionMismatch => "version_mismatch",
-      ErrorCode::BadFrame => "bad_frame",
-      ErrorCode::Overloaded => "overloaded",
-      ErrorCode::WsNotStarted => "ws_not_started",
-      ErrorCode::PathInvalid => "path_invalid",
-      ErrorCode::ShellUnavailable => "shell_unavailable",
-      ErrorCode::LspUnavailable => "lsp_unavailable",
-      ErrorCode::McpUnavailable => "mcp_unavailable",
-      ErrorCode::McpUnsupported => "mcp_unsupported",
-      ErrorCode::Gone => "gone",
-      ErrorCode::UpstreamError => "upstream_error",
-      ErrorCode::PreconditionFailed => "precondition_failed",
-      ErrorCode::EditNoMatch => "edit_no_match",
-      ErrorCode::EditAmbiguous => "edit_ambiguous",
-    }
-  }
-}
 
 /// Body of a failed response: `{ code, message, data? }`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -218,7 +161,6 @@ mod tests {
     spellings.sort_unstable();
     spellings.dedup();
     assert_eq!(spellings.len(), ErrorCode::ALL.len());
-    assert_eq!(spellings.len(), 33);
   }
 
   #[test]
