@@ -168,3 +168,58 @@ ALL-COMPLETE
 - 后台 `seq 1 5000` 在 kill 前已经完成；`job` 返回 `killed 1-1 (already-finished)`，不是失败。
 - `mcp describe tool-34` 返回 `type Full_Tool34Args = Record<string, unknown>;`、`mcp({ ... })` 和 raw `inputSchema`，与本次 schema→TS 契约一致。
 - 最终 weaved 的 4005 shutdown 是 harness 关闭流程。
+
+## 7. selector 反复误用的设计根因
+
+跨 run 已经出现两种错误 token：
+
+- 旧 run：resource URI 被放进 `selector`，`resource:memo://full`。
+- 新 run：workspace 名被放进 `selector`，`workspace`。
+
+这不是随机幻觉，代码里有两个直接原因。
+
+### 7.1 selector 的 action 描述被适配器丢掉
+
+`packages/arcanist/src/selection/schema.ts:23-37` 的 `selectorPropertyForActions` 会生成一段按 action 区分的描述，例如 `list: items, raw unsupported; resources: items...`。`packages/arcanist/src/tools/mcp.ts:173` 把它放进 `mcp` 的 `selector` 属性。
+
+但 `packages/dsh-grimoire/src/adapter/schema.ts:42-47` 的 `case 'array'` 只返回 `{ type: 'array', items: ... }`，没有复制 `node.description`。模型实际看到的 `selector` 只是“字符串数组”，看不到单位、默认页、`raw` 支持情况，也看不到 `next_selector` 的用途。于是 `workspace`、`server`、URI 都会变成看似合理的数组项。
+
+这是确定的适配器缺陷，不是提示工程问题。最小修复是把 array 的 `description`（以及 `title`/`examples` 如果核心 Schema 带）传进 dsh 的 `ArrayValueSchemaSpec`；dsh 的类型定义本身支持这些注解。
+
+临时探针直接比较 `mcpTool.parameters.selector` 与 `toDshParameters(...).selector`：
+
+```text
+core selector:
+{
+  "type": "array",
+  "items": { "type": "string" },
+  "description": "Selector rules by action — mcp.list: items, raw unsupported; mcp.resources: items, raw unsupported; mcp.resource.text: real lines, raw supported."
+}
+
+dsh selector:
+{
+  "type": "array",
+  "items": { "type": "string" }
+}
+```
+
+所以不是“多段调用把提示词挤掉了”。工具 schema 在注册时就已经丢了描述，和调用次数、上下文长度、工具结果分片都无关；模型从头到尾只看到裸 `string[]`。
+
+### 7.2 一个 selector 同时承担“分页范围”和“目标选择”的语义
+
+`mcp` 是扁平 action 联合：`action`、`node`、`workspace`、`server`、`tool`、`uri`、`selector` 同时存在。JSON Schema 无法表达“selector 只在 list/resources/resource 上合法”“list 的 selector 需要 server”“describe/call 的 selector 应拒绝”。这些约束只在运行时由 `assertNoSelector`/`assertSelector` 执行，模型只能通过错误反馈学习。
+
+同时 `selector` 这个名字在自然语言里也会被理解为“选择哪个对象”。当任务说“list the workspace server”时，`["workspace"]` 是一个很自然的错误猜测；`selector` 与相邻的 `workspace`/`server` 字段没有类型层面的区分。
+
+### 7.3 错误文案没有纠正语义
+
+`list selector needs server` 只说“selector 需要 server”，没有说“selector 是 tool 项范围，不是 workspace/server 名”。模型随后用空参数触发 `mcp_stopped`，走了两步才恢复。
+
+### 7.4 建议的处理顺序
+
+1. **P0 修适配器**：`case 'array'` 传播 `description`，让现有的 per-action selector 规则真正进入模型可见 schema。
+2. **P0 补负例**：在 `selectorPropertyForActions` 的描述里明确“only ranges like `33-34` / `-20`; never node, workspace, server, tool, or URI names”，并给 `mcp` 的 error 文案补一句 `selector tokens are item ranges`。
+3. **P1 观察**：如果 P0 后仍复发，把模型面字段从 `selector` 改名为 `range`/`page`，并同步 `next_selector` → `next_range`；这是 API 改名，不是行为变化，但能消除“selector 选对象”的歧义。
+4. **P2 才考虑拆分**：把 `mcp.list` / `mcp.describe` / `mcp.call` 拆成独立工具，或给 `mcp` 做 action 级 `oneOf` schema。成本高，先不要做。
+
+之前 §5 的“单次样本不足以改”结论现在不再成立：已经跨 run 复发，且根因是确定的信息丢失。先修 P0，再用同一真实模型任务回放。
