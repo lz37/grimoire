@@ -1,5 +1,3 @@
-import { readFileSync } from 'node:fs'
-
 import { describe, expect, it } from 'vitest'
 
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
@@ -13,16 +11,10 @@ import {
 } from '#arcanist/selection/schema'
 import { normalize, parseSelector } from '#arcanist/selection/select'
 
+import cases from '../../../../conformance/selector-cases.json' with { type: 'json' }
+
 describe('selector grammar', () => {
   it('matches the shared Rust/TS fixture', () => {
-    const cases = JSON.parse(
-      readFileSync(new URL('../../../../conformance/selector-cases.json', import.meta.url), 'utf8'),
-    ) as readonly {
-      readonly name: string
-      readonly tokens: readonly string[]
-      readonly total: number
-      readonly spans: readonly (readonly [number, number])[]
-    }[]
     for (const entry of cases) {
       const spans = normalize(
         parseSelector(entry.tokens, READ_CAPABILITIES['read.text']),
