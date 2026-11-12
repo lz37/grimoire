@@ -244,28 +244,34 @@ fn object_type(
     .flatten()
     .filter_map(Value::as_str)
     .collect::<BTreeSet<_>>();
-  let properties = schema.get("properties").and_then(Value::as_object);
+  let properties = schema
+    .get("properties")
+    .and_then(Value::as_object)
+    .map(|properties| {
+      let mut entries = properties.iter().collect::<Vec<_>>();
+      entries.sort_by_key(|(left, _)| left.as_str());
+      entries
+    })
+    .unwrap_or_default();
   let mut fields = Vec::new();
 
-  if let Some(properties) = properties {
-    for (name, value) in properties {
-      let field_indent = format!("{indent}  ");
-      if let Some(description) = value.get("description").and_then(Value::as_str)
-        && !description.is_empty()
-      {
-        fields.push(format!("{field_indent}/** {} */", escape_doc(description)));
-      }
-      let optional = if required.contains(name.as_str()) {
-        ""
-      } else {
-        "?"
-      };
-      let rendered = convert(value, context, depth + 1, seen, &field_indent);
-      fields.push(format!(
-        "{field_indent}{}{optional}: {rendered};",
-        quote_property(name)
-      ));
+  for (name, value) in properties {
+    let field_indent = format!("{indent}  ");
+    if let Some(description) = value.get("description").and_then(Value::as_str)
+      && !description.is_empty()
+    {
+      fields.push(format!("{field_indent}/** {} */", escape_doc(description)));
     }
+    let optional = if required.contains(name.as_str()) {
+      ""
+    } else {
+      "?"
+    };
+    let rendered = convert(value, context, depth + 1, seen, &field_indent);
+    fields.push(format!(
+      "{field_indent}{}{optional}: {rendered};",
+      quote_property(name)
+    ));
   }
 
   let has_fields = !fields.is_empty();

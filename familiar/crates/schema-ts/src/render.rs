@@ -63,9 +63,32 @@ pub(crate) fn mcp_call(tool: &ToolSchema<'_>, args_name: &str) -> String {
 }
 
 pub(crate) fn raw_schema(schema: &serde_json::Value) -> String {
-  let text = serde_json::to_string_pretty(schema).unwrap_or_else(|_| "null".to_string());
-  let fence = "`".repeat(3.max(longest_backtick_run(&text) + 1));
-  format!("{fence}json\n{text}\n{fence}")
+  let text =
+    serde_json::to_string_pretty(&canonicalize(schema)).unwrap_or_else(|_| "null".to_string());
+  fenced("json", &text)
+}
+
+fn fenced(language: &str, body: &str) -> String {
+  let fence = "`".repeat(3.max(longest_backtick_run(body) + 1));
+  format!("{fence}{language}\n{body}\n{fence}")
+}
+
+fn canonicalize(value: &serde_json::Value) -> serde_json::Value {
+  match value {
+    serde_json::Value::Object(object) => {
+      let mut entries = object.iter().collect::<Vec<_>>();
+      entries.sort_by_key(|(left, _)| left.as_str());
+      let mut sorted = serde_json::Map::new();
+      for (key, value) in entries {
+        sorted.insert(key.clone(), canonicalize(value));
+      }
+      serde_json::Value::Object(sorted)
+    }
+    serde_json::Value::Array(items) => {
+      serde_json::Value::Array(items.iter().map(canonicalize).collect())
+    }
+    value => value.clone(),
+  }
 }
 
 fn longest_backtick_run(value: &str) -> usize {
@@ -90,12 +113,10 @@ pub(crate) fn mcp_describe(tool: &ToolSchema<'_>, rendered: &RenderedTool) -> St
     output.push_str(description);
     output.push_str("\n\n");
   }
-  output.push_str("```ts\n");
-  output.push_str(&rendered.args_type);
-  output.push_str("\n```\n\n");
-  output.push_str("```ts\n");
-  output.push_str(&rendered.mcp_call);
-  output.push_str("\n```\n\n");
+  output.push_str(&fenced("ts", &rendered.args_type));
+  output.push_str("\n\n");
+  output.push_str(&fenced("ts", &rendered.mcp_call));
+  output.push_str("\n\n");
   output.push_str(&rendered.raw_schema);
   output.push('\n');
   output

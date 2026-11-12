@@ -46,7 +46,17 @@ fn renders_objects_refs_unions_and_enums() {
   assert_eq!(rendered.args_name, "E2e_ReadFileArgs");
   assert_eq!(
     rendered.args_type,
-    "type E2e_ReadFileArgs = {\n  count?: number;\n  cursor?: string | null;\n  match?: \"all\" | \"any\";\n  mode?: \"text\" | \"base64\";\n  options?: {\n    encoding?: string;\n  };\n  /** Absolute or workspace-relative path. */\n  path: string;\n};"
+    r#"type E2e_ReadFileArgs = {
+  count?: number;
+  cursor?: string | null;
+  match?: "all" | "any";
+  mode?: "text" | "base64";
+  options?: {
+    encoding?: string;
+  };
+  /** Absolute or workspace-relative path. */
+  path: string;
+};"#
   );
   assert!(rendered.raw_schema.starts_with("```json\n"));
   assert!(
@@ -100,4 +110,395 @@ fn rendering_is_byte_identical() {
     render_mcp_describe(&rendered),
     render_mcp_describe(&rendered)
   );
+}
+
+fn render_named(schema: &serde_json::Value, name: &str) -> familiar_schema_ts::RenderedTool {
+  render_tool(&ToolSchema {
+    server: "s",
+    name,
+    description: None,
+    input_schema: schema,
+    output_schema: None,
+  })
+}
+
+#[test]
+fn nullable_and_primitive_type_arrays() {
+  let schema = json!({
+    "type": "object",
+    "properties": {
+      "cursor": { "type": ["string", "null"] },
+      "legacy": { "type": "string", "nullable": true }
+    },
+    "additionalProperties": false
+  });
+  let rendered = render_named(&schema, "t");
+  assert!(rendered.args_type.contains("cursor?: string | null;"));
+  assert!(rendered.args_type.contains("legacy?: string | null;"));
+}
+
+#[test]
+fn type_arrays_with_structured_members_degrade() {
+  let rendered = render_named(&json!({ "type": ["string", "object"] }), "t");
+  assert_eq!(rendered.args_type, "type S_TArgs = unknown;");
+  assert!(
+    rendered
+      .degraded
+      .contains(&"unsupported_type_array_member".to_string())
+  );
+}
+
+#[test]
+fn prefix_and_draft_tuples_preserve_trailing_items() {
+  let closed = render_named(
+    &json!({
+      "type": "array",
+      "prefixItems": [{ "type": "string" }, { "type": "number" }],
+      "items": false
+    }),
+    "t",
+  );
+  assert_eq!(closed.args_type, "type S_TArgs = [string, number];");
+
+  let open = render_named(
+    &json!({
+      "type": "array",
+      "prefixItems": [{ "type": "string" }],
+      "items": true
+    }),
+    "t",
+  );
+  assert_eq!(open.args_type, "type S_TArgs = [string, ...unknown[]];");
+
+  let typed = render_named(
+    &json!({
+      "type": "array",
+      "prefixItems": [{ "type": "string" }],
+      "items": { "type": "string" }
+    }),
+    "t",
+  );
+  assert_eq!(typed.args_type, "type S_TArgs = [string, ...string[]];");
+
+  let draft = render_named(
+    &json!({
+      "type": "array",
+      "items": [{ "type": "string" }, { "type": "number" }],
+      "additionalItems": false
+    }),
+    "t",
+  );
+  assert_eq!(draft.args_type, "type S_TArgs = [string, number];");
+
+  let draft_open = render_named(
+    &json!({
+      "type": "array",
+      "items": [{ "type": "string" }, { "type": "number" }]
+    }),
+    "t",
+  );
+  assert_eq!(
+    draft_open.args_type,
+    "type S_TArgs = [string, number, ...unknown[]];"
+  );
+
+  let draft_typed = render_named(
+    &json!({
+      "type": "array",
+      "items": [{ "type": "string" }],
+      "additionalItems": { "type": "boolean" }
+    }),
+    "t",
+  );
+  assert_eq!(
+    draft_typed.args_type,
+    "type S_TArgs = [string, ...boolean[]];"
+  );
+}
+
+#[test]
+fn additional_properties_forms_are_valid_typescript() {
+  let closed = render_named(
+    &json!({
+      "type": "object",
+      "properties": { "a": { "type": "string" } },
+      "additionalProperties": false
+    }),
+    "t",
+  );
+  assert!(!closed.args_type.contains("[key: string]:"));
+
+  let closed_empty = render_named(
+    &json!({ "type": "object", "additionalProperties": false }),
+    "t",
+  );
+  assert_eq!(closed_empty.args_type, "type S_TArgs = {};");
+
+  let open_empty = render_named(
+    &json!({ "type": "object", "additionalProperties": true }),
+    "t",
+  );
+  assert_eq!(
+    open_empty.args_type,
+    r#"type S_TArgs = {
+  [key: string]: unknown;
+};"#
+  );
+
+  let open = render_named(
+    &json!({
+      "type": "object",
+      "properties": { "a": { "type": "string" } },
+      "additionalProperties": true
+    }),
+    "t",
+  );
+  assert!(open.args_type.contains("[key: string]: unknown;"));
+
+  let untyped = render_named(
+    &json!({ "type": "object", "additionalProperties": { "type": "string" } }),
+    "t",
+  );
+  assert_eq!(
+    untyped.args_type,
+    r#"type S_TArgs = {
+  [key: string]: string;
+};"#
+  );
+
+  let conflict = render_named(
+    &json!({
+      "type": "object",
+      "properties": { "a": { "type": "string" } },
+      "additionalProperties": { "type": "number" }
+    }),
+    "t",
+  );
+  assert!(!conflict.args_type.contains("[key: string]:"));
+  assert!(conflict.args_type.contains("a?: string;"));
+  assert!(
+    conflict
+      .degraded
+      .contains(&"additional_properties_with_fields".to_string())
+  );
+}
+
+#[test]
+fn union_and_intersection_precedence_is_parenthesized() {
+  let intersection = render_named(
+    &json!({
+      "allOf": [
+        { "anyOf": [{ "type": "string" }, { "type": "number" }] },
+        { "type": "boolean" }
+      ]
+    }),
+    "t",
+  );
+  assert_eq!(
+    intersection.args_type,
+    "type S_TArgs = (string | number) & boolean;"
+  );
+
+  let union = render_named(
+    &json!({
+      "anyOf": [
+        { "allOf": [{ "type": "string" }, { "type": "number" }] },
+        { "type": "boolean" }
+      ]
+    }),
+    "t",
+  );
+  assert_eq!(
+    union.args_type,
+    "type S_TArgs = (string & number) | boolean;"
+  );
+
+  let array = render_named(
+    &json!({
+      "type": "array",
+      "items": { "anyOf": [{ "type": "string" }, { "type": "number" }] }
+    }),
+    "t",
+  );
+  assert_eq!(array.args_type, "type S_TArgs = (string | number)[];");
+}
+
+#[test]
+fn recursive_refs_and_unsupported_keywords_degrade() {
+  let recursive = render_named(
+    &json!({
+      "$ref": "#/$defs/Node",
+      "$defs": {
+        "Node": {
+          "type": "object",
+          "properties": {
+            "value": { "type": "string" },
+            "next": { "$ref": "#/$defs/Node" }
+          },
+          "additionalProperties": false
+        }
+      }
+    }),
+    "t",
+  );
+  assert!(recursive.args_type.contains("next?: unknown;"));
+  assert!(recursive.degraded.contains(&"recursive_ref".to_string()));
+
+  let pattern = render_named(
+    &json!({ "type": "object", "patternProperties": { "^x": { "type": "string" } } }),
+    "t",
+  );
+  assert_eq!(pattern.args_type, "type S_TArgs = unknown;");
+  assert!(
+    pattern
+      .degraded
+      .contains(&"unsupported_keyword".to_string())
+  );
+
+  let conditional = render_named(
+    &json!({ "if": { "type": "string" }, "then": { "type": "number" } }),
+    "t",
+  );
+  assert_eq!(conditional.args_type, "type S_TArgs = unknown;");
+  assert!(
+    conditional
+      .degraded
+      .contains(&"unsupported_keyword".to_string())
+  );
+
+  for schema in [
+    json!({ "then": { "type": "number" } }),
+    json!({ "if": { "type": "string" } }),
+  ] {
+    let rendered = render_named(&schema, "t");
+    assert_eq!(rendered.args_type, "type S_TArgs = unknown;");
+    assert!(
+      rendered
+        .degraded
+        .contains(&"unsupported_keyword".to_string())
+    );
+  }
+}
+
+#[test]
+fn depth_limit_does_not_hang() {
+  let mut schema = json!({ "type": "string" });
+  for _ in 0..25 {
+    schema = json!({
+      "type": "object",
+      "properties": { "next": schema },
+      "additionalProperties": false
+    });
+  }
+  let rendered = render_named(&schema, "t");
+  assert!(rendered.degraded.contains(&"depth_limit".to_string()));
+  assert!(rendered.args_type.contains("next?: unknown;"));
+}
+
+#[test]
+fn jsdoc_and_identifier_normalization_are_stable() {
+  let rendered = render_named(
+    &json!({
+      "type": "object",
+      "properties": { "x-y": { "type": "string", "description": "close */ here" } }
+    }),
+    "read-file",
+  );
+  assert_eq!(rendered.args_name, "S_ReadFileArgs");
+  assert!(rendered.args_type.contains("/** close *\\/ here */"));
+  assert!(rendered.args_type.contains("\"x-y\"?: string;"));
+
+  let empty = render_named(&json!({ "type": "object" }), "");
+  assert_eq!(empty.args_name, "S_TArgs");
+
+  let digit = render_named(&json!({ "type": "object" }), "123");
+  assert_eq!(digit.args_name, "S_T123Args");
+
+  let non_ascii = render_named(&json!({ "type": "object" }), "日本");
+  assert_eq!(non_ascii.args_name, "S_TArgs");
+}
+
+#[test]
+fn sdk_renames_colliding_type_names_deterministically() {
+  let schema = json!({ "type": "object" });
+  let tools = [
+    ToolSchema {
+      server: "s",
+      name: "a-b",
+      description: None,
+      input_schema: &schema,
+      output_schema: None,
+    },
+    ToolSchema {
+      server: "s",
+      name: "a_b",
+      description: None,
+      input_schema: &schema,
+      output_schema: None,
+    },
+  ];
+  let sdk = render_code_mode_sdk(&tools);
+  assert!(sdk.contains("type S_ABArgs = Record<string, unknown>;"));
+  assert!(sdk.contains("type S_ABArgs_2 = Record<string, unknown>;"));
+  assert!(sdk.contains("\"a-b\"(input: S_ABArgs): Promise<unknown>;"));
+  assert!(sdk.contains("a_b(input: S_ABArgs_2): Promise<unknown>;"));
+}
+
+#[test]
+fn output_and_raw_schema_are_sorted_and_deterministic() {
+  let schema = json!({
+    "type": "object",
+    "properties": {
+      "z": { "type": "string" },
+      "a": { "type": "string" }
+    },
+    "additionalProperties": false
+  });
+  let first = render_named(&schema, "t");
+  let second = render_named(&schema, "t");
+  assert_eq!(first, second);
+  assert!(
+    first.args_type.find("a?: string;").unwrap() < first.args_type.find("z?: string;").unwrap()
+  );
+  assert!(first.raw_schema.find("\"a\"").unwrap() < first.raw_schema.find("\"z\"").unwrap());
+}
+
+#[test]
+fn model_facing_types_never_use_any() {
+  let schema = json!({
+    "type": "object",
+    "properties": {
+      "value": { "type": "string", "enum": ["any"] }
+    },
+    "additionalProperties": false
+  });
+  let rendered = render_named(&schema, "t");
+  assert!(rendered.args_type.contains("\"any\""));
+  for forbidden in [": any", "<any", "any>", "any[]", "any |", "| any"] {
+    assert!(
+      !rendered.args_type.contains(forbidden),
+      "model-facing type contains `{forbidden}`: {}",
+      rendered.args_type
+    );
+  }
+}
+
+#[test]
+fn raw_schema_fence_expands_when_content_contains_backticks() {
+  let rendered = render_named(&json!({ "type": "object", "description": "```" }), "t");
+  assert!(rendered.raw_schema.starts_with("````json\n"));
+  assert!(rendered.raw_schema.ends_with("\n````"));
+  assert!(rendered.raw_schema.contains("\"description\": \"```\""));
+}
+
+#[test]
+fn describe_fences_expand_for_backticks_in_jsdoc() {
+  let schema = json!({
+    "type": "object",
+    "properties": {
+      "value": { "type": "string", "description": "```" }
+    }
+  });
+  let document = render_mcp_describe(&tool(&schema));
+  assert!(document.contains("````ts\n"));
 }
