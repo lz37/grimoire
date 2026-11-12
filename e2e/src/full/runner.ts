@@ -77,7 +77,7 @@ const task = (root: string): string =>
     '4. Run `printf "fg-ok\\n"` in the workspace with shell, then start `seq 1 5000` in the background.',
     '5. Read the background job with result using selector ["-20"], then list the jobs and kill it.',
     '6. Write a global file named AGENTS.md with the text "# full e2e", then read it back.',
-    '7. Use mcp: list the workspace server, read the first 32 tools with selector ["1-32"], then copy its next_selector into a second list, describe the last tool, and read resource memo://full with selector ["301-301"].',
+    '7. Use mcp: list the workspace server, copy the default page\'s next_selector into a second list, describe the last tool, and read resource memo://full with selector ["301-301"].',
     'When every step succeeded, reply with the single line ALL-COMPLETE.',
   ].join('\n')
 

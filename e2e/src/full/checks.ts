@@ -38,7 +38,7 @@ export function fullChecks(code: number, events: readonly DshEvent[]): Check[] {
       ? (value as Record<string, unknown>)
       : {}
   const mcp = rows.filter((row) => row.tool === 'mcp').map((row) => input(row.input))
-  const mcpList = mcp.filter((entry) => entry.action === 'list')
+  const mcpList = mcp.filter((entry) => (entry.action ?? 'list') === 'list')
   const mcpDescribe = mcp.filter((entry) => entry.action === 'describe')
   const mcpResource = mcp.filter((entry) => entry.action === 'resource')
   const resultRead = rows.filter((row) => row.tool === 'result').map((row) => input(row.input))
