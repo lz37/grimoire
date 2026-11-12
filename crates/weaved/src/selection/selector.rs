@@ -424,7 +424,7 @@ mod tests {
   #[test]
   fn matches_the_shared_ts_fixture() {
     let cases: Vec<serde_json::Value> =
-      serde_json::from_str(include_str!("../../../../fixtures/selector-cases.json"))
+      serde_json::from_str(include_str!("../../../../conformance/selector-cases.json"))
         .expect("fixture");
     for case in cases {
       let tokens: Vec<&str> = case["tokens"]

@@ -16,7 +16,7 @@ import { normalize, parseSelector } from '#arcanist/selection/select'
 describe('selector grammar', () => {
   it('matches the shared Rust/TS fixture', () => {
     const cases = JSON.parse(
-      readFileSync(new URL('../../../../fixtures/selector-cases.json', import.meta.url), 'utf8'),
+      readFileSync(new URL('../../../../conformance/selector-cases.json', import.meta.url), 'utf8'),
     ) as readonly {
       readonly name: string
       readonly tokens: readonly string[]
