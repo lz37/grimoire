@@ -1,0 +1,157 @@
+use std::collections::BTreeMap;
+
+use crate::{RenderedTool, ToolSchema};
+
+pub(crate) fn base_type_name(server: &str, tool: &str) -> String {
+  format!("{}_{}Args", pascal(server), pascal(tool))
+}
+
+fn pascal(value: &str) -> String {
+  let mut result = String::new();
+  let mut capitalize = true;
+  for character in value.chars() {
+    if character.is_ascii_alphanumeric() {
+      if capitalize {
+        result.push(character.to_ascii_uppercase());
+        capitalize = false;
+      } else {
+        result.push(character);
+      }
+    } else {
+      capitalize = true;
+    }
+  }
+  if result.is_empty() {
+    "T".to_string()
+  } else if result.starts_with(|character: char| character.is_ascii_digit()) {
+    format!("T{result}")
+  } else {
+    result
+  }
+}
+
+pub(crate) fn quote_property(value: &str) -> String {
+  if is_identifier(value) {
+    value.to_string()
+  } else {
+    serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
+  }
+}
+
+fn is_identifier(value: &str) -> bool {
+  let mut characters = value.chars();
+  let Some(first) = characters.next() else {
+    return false;
+  };
+  if !(first.is_ascii_alphabetic() || first == '_' || first == '$') {
+    return false;
+  }
+  characters
+    .all(|character| character.is_ascii_alphanumeric() || character == '_' || character == '$')
+}
+
+pub(crate) fn escape_doc(value: &str) -> String {
+  value.replace("*/", "*\\/").replace(['\r', '\n'], " ")
+}
+
+pub(crate) fn mcp_call(tool: &ToolSchema<'_>, args_name: &str) -> String {
+  format!(
+    "mcp({{\n  action: \"call\",\n  server: {},\n  tool: {},\n  arguments: {args_name},\n}});",
+    serde_json::to_string(tool.server).unwrap_or_else(|_| "\"\"".to_string()),
+    serde_json::to_string(tool.name).unwrap_or_else(|_| "\"\"".to_string()),
+  )
+}
+
+pub(crate) fn raw_schema(schema: &serde_json::Value) -> String {
+  let text = serde_json::to_string_pretty(schema).unwrap_or_else(|_| "null".to_string());
+  let fence = "`".repeat(3.max(longest_backtick_run(&text) + 1));
+  format!("{fence}json\n{text}\n{fence}")
+}
+
+fn longest_backtick_run(value: &str) -> usize {
+  let mut longest = 0;
+  let mut current = 0;
+  for character in value.chars() {
+    if character == '`' {
+      current += 1;
+      longest = longest.max(current);
+    } else {
+      current = 0;
+    }
+  }
+  longest
+}
+
+pub(crate) fn mcp_describe(tool: &ToolSchema<'_>, rendered: &RenderedTool) -> String {
+  let mut output = format!("## {}\n\n", tool.name);
+  if let Some(description) = tool.description
+    && !description.is_empty()
+  {
+    output.push_str(description);
+    output.push_str("\n\n");
+  }
+  output.push_str("```ts\n");
+  output.push_str(&rendered.args_type);
+  output.push_str("\n```\n\n");
+  output.push_str("```ts\n");
+  output.push_str(&rendered.mcp_call);
+  output.push_str("\n```\n\n");
+  output.push_str(&rendered.raw_schema);
+  output.push('\n');
+  output
+}
+
+pub(crate) fn code_mode_sdk(tools: &[ToolSchema<'_>]) -> String {
+  let assigned = assigned_names(tools);
+  let mut type_declarations = String::new();
+  let mut members = String::new();
+
+  for (index, tool) in tools.iter().enumerate() {
+    let rendered = crate::render_tool_named(tool, assigned[index].clone());
+    type_declarations.push_str(&rendered.args_type);
+    type_declarations.push('\n');
+    if let Some(description) = tool.description
+      && !description.is_empty()
+    {
+      members.push_str(&format!("  /** {} */\n", escape_doc(description)));
+    }
+    members.push_str(&format!(
+      "  {}(input: {}): Promise<unknown>;\n",
+      rendered.code_mode_member, rendered.args_name
+    ));
+  }
+
+  if type_declarations.is_empty() {
+    return "declare const tools: {};\n".to_string();
+  }
+  format!("{type_declarations}\ndeclare const tools: {{\n{members}}};\n")
+}
+
+fn assigned_names(tools: &[ToolSchema<'_>]) -> Vec<String> {
+  let mut order = (0..tools.len()).collect::<Vec<_>>();
+  order.sort_by(|left, right| {
+    let left_tool = &tools[*left];
+    let right_tool = &tools[*right];
+    (left_tool.server, left_tool.name).cmp(&(right_tool.server, right_tool.name))
+  });
+
+  let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+  for index in order {
+    groups
+      .entry(base_type_name(tools[index].server, tools[index].name))
+      .or_default()
+      .push(index);
+  }
+
+  let mut assigned = vec![String::new(); tools.len()];
+  for (base, indexes) in groups {
+    for (offset, index) in indexes.into_iter().enumerate() {
+      assigned[index] = if offset == 0 {
+        base.clone()
+      } else {
+        format!("{base}_{}", offset + 1)
+      };
+    }
+  }
+  assigned
+}
