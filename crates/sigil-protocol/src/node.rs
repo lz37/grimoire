@@ -72,8 +72,9 @@ impl NodeStatus {
 ///
 /// The record is fields only: it carries no virtual address resource, so
 /// a consumer never has to parse one to reach the node's full description —
-/// `node.describe` answers that, and `description_summary` is the only prose a
-/// listing shows.
+/// the registry keeps the whole `hello.description` and the `node` tool
+/// answers from it, while `description_summary` is the only prose a listing
+/// shows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct NodeMeta {
   pub node_id: String,
@@ -151,8 +152,9 @@ mod tests {
   }
 
   /// The record is fields only. No address may leak into it: a consumer that
-  /// wants the prose asks `node.describe`, and one that wants the files
-  /// passes `node`/`path`.
+  /// wants the prose asks the `node` tool, which answers from the whole
+  /// `hello.description` the registry kept; one that wants the files passes
+  /// `node`/`path`.
   #[test]
   fn node_meta_carries_no_address_or_resource() {
     let meta = NodeMeta {

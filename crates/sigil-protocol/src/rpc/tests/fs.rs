@@ -113,35 +113,6 @@ fn list_shapes_carry_names_kinds_and_sizes() {
 }
 
 #[test]
-fn describe_shapes_carry_the_name_and_the_full_description() {
-  assert_eq!(
-    to_json(NodeDescribeParams {
-      name: "win-box".to_string(),
-    }),
-    json!({ "name": "win-box" })
-  );
-  assert_eq!(
-    to_json(NodeDescribeResult {
-      name: "win-box".to_string(),
-      description: "Two lines.\nSecond line.".to_string(),
-    }),
-    json!({
-        "name": "win-box",
-        "description": "Two lines.\nSecond line.",
-    })
-  );
-  // An empty description is still the field: the caller distinguishes
-  // "no prose" from "no answer".
-  assert_eq!(
-    to_json(NodeDescribeResult {
-      name: "win-box".to_string(),
-      description: String::new(),
-    })["description"],
-    json!("")
-  );
-}
-
-#[test]
 fn navigation_shapes_are_field_triples_with_no_address() {
   assert_eq!(
     to_json(LspPositionParams {

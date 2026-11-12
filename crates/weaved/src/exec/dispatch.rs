@@ -12,20 +12,6 @@ impl Backend for NodeBackend {
     };
     match method {
       InlineMethod::NodePing => Terminal::Ok(serde_json::json!({})),
-      // The one place the full description leaves this node. `name` is the
-      // alias the caller resolved, and it need not equal the name this
-      // config declares, so the field is decoded (a request without one is
-      // a bad frame) and then answered with the truth: the result names the
-      // node that actually answered, which is how a caller routed to the
-      // wrong machine sees the difference.
-      InlineMethod::NodeDescribe => {
-        encode(
-          decode::<NodeDescribeParams>(request).map(|_| NodeDescribeResult {
-            name: self.name.clone(),
-            description: self.description.clone(),
-          }),
-        )
-      }
       InlineMethod::FsStat => encode(decode::<FsStatParams>(request).and_then(|mut params| {
         let explicit = params.workspace.clone();
         params.path = routed_path(&self.workspaces, &explicit, &params.path)?;

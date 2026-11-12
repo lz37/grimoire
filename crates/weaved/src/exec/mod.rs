@@ -34,7 +34,6 @@ use sigil_protocol::rpc::fs::{
 use sigil_protocol::rpc::job::{JobGetParams, JobKillParams, JobListParams};
 use sigil_protocol::rpc::lsp::{FormatStatus, LspFormat, LspSync};
 use sigil_protocol::rpc::methods::Method;
-use sigil_protocol::rpc::node::{NodeDescribeParams, NodeDescribeResult};
 use sigil_protocol::rpc::result::{
   ResultInfo, ResultListParams, ResultListResult, ResultReadParams, ResultReadResult,
   ResultReleaseParams, ResultReleaseResult,
@@ -62,10 +61,12 @@ use crate::{fs, search};
 
 /// High-level capabilities this build answers, as `hello.capabilities` advertises them.
 ///
-/// `node.ping` and `node.describe` are baseline protocol behavior rather than
-/// capabilities, so neither is listed. `fs` covers `fs.list` as well as the
-/// per-file methods. `shell` is listed even on a node with no shell installed: the
-/// capability exists, and `hello.shells` says which shells can actually run.
+/// `node.ping` is baseline protocol behavior rather than a capability, so it is
+/// not listed. Neither is a node's operator-written description: the registry
+/// retains the whole `hello.description`, and the `node` tool answers from it.
+/// `fs` covers `fs.list` as well as the per-file methods. `shell` is listed even
+/// on a node with no shell installed: the capability exists, and `hello.shells`
+/// says which shells can actually run.
 /// `workspace` says the `workspace.*` family is answered; it does not promise a
 /// running LSP or MCP service. `search` says `search.glob` and `search.grep` are
 /// answered against a real tree. `lsp` says `lsp.diagnostics` is answered, which is

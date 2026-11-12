@@ -38,8 +38,6 @@ codes! {
   WsUnknown => "ws_unknown",
   WsNameTaken => "ws_name_taken",
   WsPathTaken => "ws_path_taken",
-  /// A workspace policy asks for access the node policy does not allow.
-  WsConfigDenied => "ws_config_denied",
   /// direnv is requested where the node cannot run it.
   EnvironmentUnsupported => "environment_unsupported",
   /// `direnv export json` exceeded its budget.

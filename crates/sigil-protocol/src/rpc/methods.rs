@@ -78,7 +78,6 @@ macro_rules! methods {
 
 methods! {
     METHOD_NODE_PING => NodePing => "node.ping" => "The baseline RPC method. Protocol behavior, not a node capability.",
-    METHOD_NODE_DESCRIBE => NodeDescribe => "node.describe" => "Report this node's full name and description.",
     METHOD_FS_STAT => FsStat => "fs.stat" => "Stat one path on the node.",
     METHOD_FS_LIST => FsList => "fs.list" => "List one directory's immediate entries.",
     METHOD_FS_READ => FsRead => "fs.read" => "Read a line range from one file.",

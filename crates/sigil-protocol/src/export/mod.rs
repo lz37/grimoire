@@ -49,7 +49,6 @@ use crate::rpc::mcp::{
   McpToolSummary,
 };
 use crate::rpc::methods::METHOD_SPECS;
-use crate::rpc::node::{NodeDescribeParams, NodeDescribeResult};
 use crate::rpc::result::{
   FactPart, FactPartKind, Facts, IncompleteReason, ResultInfo, ResultListResult, ResultReadParams,
   ResultReadResult, ResultReleaseParams, ResultReleaseResult,
@@ -519,8 +518,6 @@ fn push_declarations(out: &mut String, cfg: &Config) {
   push_tagged::<ResponseErrRef<'static>>(out, cfg, FRAME_TYPE_RESPONSE);
   push_type::<ProtocolError>(out, cfg);
   push_type::<NodeMeta>(out, cfg);
-  push_type::<NodeDescribeParams>(out, cfg);
-  push_type::<NodeDescribeResult>(out, cfg);
 
   // Per-call payloads.
   push_type::<FsStatParams>(out, cfg);

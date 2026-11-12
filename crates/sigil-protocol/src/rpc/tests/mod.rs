@@ -7,7 +7,6 @@ use crate::rpc::job::*;
 use crate::rpc::lsp::*;
 use crate::rpc::mcp::*;
 use crate::rpc::methods::*;
-use crate::rpc::node::*;
 use crate::rpc::result::*;
 use crate::rpc::search::*;
 use crate::rpc::shared::*;

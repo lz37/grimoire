@@ -64,8 +64,9 @@ pub struct Session {
 
 impl Session {
   /// `description` is the operator's prose from the config, advertised
-  /// verbatim so sigil can answer `node.describe` for this node even while it
-  /// is offline.
+  /// verbatim so the registry retains the whole `hello.description` for this
+  /// node and the `node` tool can answer from it even while the node is
+  /// offline.
   ///
   /// `machine` is the operator's grouping, advertised so a listing can group
   /// several nodes of one physical machine. It routes nothing.

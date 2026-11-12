@@ -47,7 +47,7 @@ macro_rules! classes {
 
 classes! {
     inline {
-        NodePing, NodeDescribe,
+        NodePing,
         FsStat, FsList, FsRead, FsWrite, FsEdit, FsDelete,
         JobList, JobGet, JobKill,
         ResultRead, ResultList, ResultRelease,

@@ -115,19 +115,6 @@ pub(super) fn samples() -> Vec<Sample> {
       },
     ),
     sample(
-      "NodeDescribeParams",
-      NodeDescribeParams {
-        name: "win-box".to_string(),
-      },
-    ),
-    sample(
-      "NodeDescribeResult",
-      NodeDescribeResult {
-        name: "win-box".to_string(),
-        description: "Windows build box for the dsh link".to_string(),
-      },
-    ),
-    sample(
       "FsStatParams",
       FsStatParams {
         path: "/home/dev/proj/src/a.ts".to_string(),

@@ -141,10 +141,6 @@ pub struct NodeBackend {
   pub(super) global_shell: bool,
   /// Every notice this process is holding, shared with the runtimes that post.
   pub(super) notices: Arc<Notices>,
-  /// This node's registry name, as `node.describe` must confirm it.
-  pub(super) name: String,
-  /// The operator's prose, which `node.describe` returns in full.
-  pub(super) description: String,
 }
 
 /// What one landed mutation settles to, once its bytes and its servers agree.
@@ -160,8 +156,8 @@ pub(super) struct Settled {
 }
 
 impl NodeBackend {
-  /// A backend for tests: no name, no description, no direnv, no shell outside
-  /// a workspace, and a result directory of its own.
+  /// A backend for tests: no direnv, no shell outside a workspace, and a result
+  /// directory of its own.
   #[cfg(test)]
   pub fn new(shells: Arc<Shells>) -> Self {
     let streams = StreamStore::open(
@@ -169,19 +165,10 @@ impl NodeBackend {
       crate::stream::store::Limits::default(),
     )
     .expect("a result directory");
-    Self::with_config(
-      String::new(),
-      String::new(),
-      shells,
-      EnvironmentConfig::default(),
-      false,
-      streams,
-    )
+    Self::with_config(shells, EnvironmentConfig::default(), false, streams)
   }
 
   pub(super) fn with_config(
-    name: String,
-    description: String,
     shells: Arc<Shells>,
     environment: EnvironmentConfig,
     global_shell: bool,
@@ -197,18 +184,14 @@ impl NodeBackend {
       mcp: Arc::new(McpRuntime::with_notices(Arc::clone(&notices))),
       global_shell,
       notices,
-      name,
-      description,
     }
   }
 
-  /// The backend a config resolves to: its identity prose, its shells, its
-  /// environment, its shell scope, and the result store the serving path opened.
+  /// The backend a config resolves to: its shells, its environment, its shell
+  /// scope, and the result store the serving path opened.
   pub fn from_config(config: &crate::config::Config, streams: Arc<StreamStore>) -> Self {
     let shells = Arc::new(Shells::resolve(&config.shells));
     Self::with_config(
-      config.name.clone(),
-      config.description.clone(),
       shells,
       config.environment.clone(),
       config.global_shell,

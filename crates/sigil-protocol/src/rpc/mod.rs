@@ -88,8 +88,8 @@
 //!
 //! The listing slice adds `fs.list`: one directory's immediate entries, sorted by
 //! name, with the entry kinds a caller has to tell apart before it opens one.
-//! `node.describe` answers one node's full operator-written description, which a
-//! listing (`NodeMeta`) only ever summarises.
+//! A listing (`NodeMeta`) only ever summarises the operator-written description;
+//! the registry keeps that text in full, and the `node` tool answers from it.
 //!
 //! The deletion slice adds `fs.delete`: one entry, or one whole directory tree
 //! when `recursive` is set. The node enumerates the tree before removing
@@ -103,7 +103,6 @@ pub mod job;
 pub mod lsp;
 pub mod mcp;
 pub mod methods;
-pub mod node;
 pub mod result;
 pub mod search;
 pub mod shared;
