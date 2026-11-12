@@ -4,19 +4,20 @@
 
 ## 结论
 
-- 最终真实模型验收通过：`2026-11-12T09-27-21-261Z`，21/21 检查通过，dsh 正常退出，墙钟 40.42 秒。
-- 两次 run 都完成了全部业务步骤并回复 `ALL-COMPLETE`；模型能从工具错误中恢复。
+- 最新真实模型验收通过：`2026-11-12T18-19-59-166Z`，20/20 检查通过，dsh 正常退出，墙钟 46.54 秒；无 LLM 套件 12/12。
+- 前两次 run 都完成了全部业务步骤；最新 run 也能从工具错误中恢复，但最终回复不是单行 `ALL-COMPLETE`，见 §6.2。
 - 第一次 run 的唯一 FAIL 是 harness 假阴性，不是模型漏做续读。修正后回放原 artifact，21/21 通过。
-- 没有证据表明需要修改生产 selector 或 MCP 实现。剩余问题是少量错误调用、一次无事实依据的结果判断，以及提示措辞可更确定。
+- 没有证据表明需要修改生产 selector 或 MCP 实现。剩余问题是少量错误调用、一次无事实依据的结果判断、最终回复格式，以及提示措辞可更确定。
 
 ## 样本
 
-| Artifact                   | 工具调用 | error 结果 | 验收结果                              | 说明                                        |
-| -------------------------- | -------: | ---------: | ------------------------------------- | ------------------------------------------- |
-| `2026-11-12T09-14-32-006Z` |       24 |          2 | 原始 20/21；修正 harness 后回放 21/21 | 模型实际用了 `selector: ["33-34"]` 完成续读 |
-| `2026-11-12T09-27-21-261Z` |       23 |          2 | 21/21                                 | 最终通过；仍有 1 次无效 resource selector   |
+| Artifact                   | 工具调用 | error 结果 | 验收结果                              | 说明                                         |
+| -------------------------- | -------: | ---------: | ------------------------------------- | -------------------------------------------- |
+| `2026-11-12T09-14-32-006Z` |       24 |          2 | 原始 20/21；修正 harness 后回放 21/21 | 模型实际用了 `selector: ["33-34"]` 完成续读  |
+| `2026-11-12T09-27-21-261Z` |       23 |          2 | 21/21                                 | 最终通过；仍有 1 次无效 resource selector    |
+| `2026-11-12T18-19-59-166Z` |       23 |          2 | 20/20                                 | schema→TS 后；selector 猜测 + 最终回复非单行 |
 
-两次 run 的 `dsh.stderr.log` 都为空。weaved 初始 `Connection refused` 后重连、认证成功，结束时的 4005 shutdown 是 harness 关闭流程，不是 agent 问题。
+三次 run 的 `dsh.stderr.log` 都为空。weaved 初始 `Connection refused` 后重连、认证成功，结束时的 4005 shutdown 是 harness 关闭流程，不是 agent 问题。
 
 ## 1. Agent 执行问题
 
@@ -114,3 +115,56 @@
 2. 将“最终通过”和“零错误调用”分开报告。当前 E2E 允许自愈；可统计 error/重试次数作为效率指标，但不应把可恢复错误直接改成失败门禁。
 3. 暂不改生产 selector、MCP 或 result。只有同类错误跨多个真实 run 复发时，才调整 description 或提示，并用同一 artifact 做对照。
 4. 若继续降低任务歧义，可把“最后一个工具”改为“第二页最后一个工具”；这属于测试提示优化，不改变外部行为。
+
+## 6. 2026-11-12T18-19-59-166Z：schema→TS 落地后的真实模型 run
+
+数据源：`e2e/.artifacts/full/2026-11-12T18-19-59-166Z/`。本次 20/20 检查通过，dsh 退出 0；`pnpm e2e` 的无 LLM 套件 12/12 通过。下面是工具事件暴露出的真实问题。
+
+### 6.1 把 `workspace` 当作 `mcp` selector token
+
+第一次 MCP 调用是：
+
+```json
+{ "selector": ["workspace"] }
+```
+
+节点按契约拒绝：
+
+```text
+bad_frame: list selector needs server
+{"reason":"target_required","field":"selector"}
+```
+
+模型随后改回空参数 `mcp {}`，遇到 `mcp_unavailable / mcp_stopped`，显式 `start full` 后才继续。这里的停止状态恢复是正常的；真正的问题是它先试图用 `selector` 选择 workspace，而不是用 `server: "full"`。
+
+这是一个可自愈的规划错误，但与 §1.2 的“URI 当 selector”属于同一类：`selector` 只接受真实的文本行/列表项范围，不能放 workspace、server 或 URI。当前 description 已说明 selector 与 action 的联动，但没有直接写“server/workspace/URI 不是 selector token”。暂不改生产 description；若后续 run 再出现，优先在 `mcp` description 或系统提示补一句负例。
+
+### 6.2 最终回复违反“单行 ALL-COMPLETE”
+
+任务提示最后一句是：
+
+```text
+When every step succeeded, reply with the single line ALL-COMPLETE.
+```
+
+实际 `final` 文本先输出了七步总结，最后才追加 `ALL-COMPLETE`：
+
+```text
+All seven steps succeeded:
+1. ...
+...
+ALL-COMPLETE
+```
+
+这是明确的指令遵循失败，不是工具失败。`e2e/src/full/checks.ts` 目前只检查退出码、必需工具和参数形状，没有检查最终回复是否单行，所以 20/20 仍然通过。后续若要覆盖，应新增一个最终文本断言（例如 `final.trim() === 'ALL-COMPLETE'`），并保留当前 run 作为负例。
+
+### 6.3 最终总结没有提到已恢复的错误调用
+
+最终总结说“All seven steps succeeded”，但没有提到 §6.1 的 `bad_frame` 尝试。工具最终确实完成，任务结果也是成功；这不影响验收，但会让人类读者误以为全程零错误。若要把“自愈”作为可观测指标，应在 harness 统计 error/重试次数，而不是只看最终成功。
+
+### 6.4 不应误记为缺陷的行为
+
+- `mcp {}` 返回 `mcp_unavailable / mcp_stopped`，随后显式 `start`，符合“list/describe/call 不隐式启动 server”。
+- 后台 `seq 1 5000` 在 kill 前已经完成；`job` 返回 `killed 1-1 (already-finished)`，不是失败。
+- `mcp describe tool-34` 返回 `type Full_Tool34Args = Record<string, unknown>;`、`mcp({ ... })` 和 raw `inputSchema`，与本次 schema→TS 契约一致。
+- 最终 weaved 的 4005 shutdown 是 harness 关闭流程。
