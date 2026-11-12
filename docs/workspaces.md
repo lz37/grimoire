@@ -192,7 +192,7 @@ A server that fails carries `error` next to the servers that succeeded.
 
 - `action: "list"` returns tool summaries only, at most 32 per server, with `truncated`, `total`, and `next_selector` when tools remain. The selector is an item range over tools, rejects `raw`, and needs exactly one `server`.
 - The default list covers every running server and never expands resources. Use `action: "resources"` with one `server` for the resource catalog; its selector is the same item range (default 32, `raw` rejected) and a page that leaves resources unread carries `next_selector`. A server that did not declare the resources capability reports `mcp_unsupported` instead of an empty list. The resource catalog is a node-side snapshot: the node pages through the upstream list once, and a later `list_changed` clears it.
-- `action: "describe"` with `server` and `tool` returns that one tool's full definition, including `inputSchema`. Large schemas are never inlined into a listing.
+- `action: "describe"` with `server` and `tool` returns the tool's model-facing SDK text: a generated TypeScript type, the `mcp({ action: "call", ... })` fragment, and the raw `inputSchema` in a JSON fence. The wire envelope also carries the original tool object, but the model only receives the SDK text. Large schemas are never inlined into a listing.
 
 ```json
 {

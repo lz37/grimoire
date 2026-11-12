@@ -74,7 +74,7 @@ The cross-tool rules live in one system section rather than in twenty descriptio
 1. `workspace open {node, path}` returns a `name`; every later call passes that name as `workspace`.
 2. `anchor {node?, workspace?}` replaces the defaults wholesale; explicit fields always win.
 3. With a workspace, `path` is relative; without one, `path` is absolute.
-4. List before calling: `mcp` lists a workspace's servers, naming one expands its tools, then `mcp` with `action: "call"` runs a tool. A long list or resource stops at its page and returns `next_selector`; copy that into the next call instead of guessing an offset.
+4. List before calling: `mcp` lists a workspace's servers, naming one expands its tools, then `mcp` with `action: "call"` runs a tool. `action: "describe"` returns the tool's generated TypeScript type, call fragment, and raw `inputSchema`. A long list or resource stops at its page and returns `next_selector`; copy that into the next call instead of guessing an offset.
 5. Results are fields. Copy `node`, `workspace`, `path`, `server`, `tool`, `selector`, and ids into the next call instead of building strings.
 6. The common errors name the fix: `node_required` means pass `node` or set the anchor; `ws_ambiguous` means also pass `node`; `ws_unknown` means `workspace open` or `workspace list`.
 

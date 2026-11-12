@@ -1545,7 +1545,7 @@ mcp.resource            { workspace, server, uri, selector? }
 
 ## 23. familiar：code-mode 与 MCP schema→TS（2026-11-13）
 
-> 状态：设计已定，**未实现**。本节实现 §22.7 的 `mcp describe` TS 块；§22.7 里 `type Args` 的命名细节由本节取代，其余不变。暂不做 host code-mode，不引入 JS runtime。
+> 状态：**已实现**（2026-11-13）。本节实现 §22.7 的 `mcp describe` TS 块；§22.7 里 `type Args` 的命名细节由本节取代，其余不变。暂不做 host code-mode，不引入 JS runtime，不做 wasm。
 
 ### 23.0 为什么单独建 `familiar/`
 
@@ -1630,7 +1630,7 @@ pub fn render_code_mode_sdk(tools: &[ToolSchema<'_>]) -> String;
 
 ### 23.3 输出契约
 
-现在 `mcp describe` 给模型：
+现在 `mcp describe` 给模型（示例为缩写；实际字段与 JSON 键按字典序全量输出）：
 
 ````text
 ## read_file
@@ -1663,9 +1663,11 @@ mcp({
 
 ```json
 {
-  "name": "read_file",
-  "description": "Read a file from the workspace.",
-  "inputSchema": { "...": "原始 schema，始终附加" }
+  "type": "object",
+  "properties": {
+    "path": { "type": "string" }
+  },
+  "required": ["path"]
 }
 ```
 ````
@@ -1701,20 +1703,12 @@ declare const tools: {
 - **降级**：不支持的结构返回 `unknown` 并记录 `degraded`；不使用 `any`，不静默丢约束；raw schema 仍强制附加。
 - **确定性**：同一输入两次输出逐字节相同；对象键按字典序（`serde_json` 默认 BTreeMap），不依赖插入顺序，不插时间戳/随机名。
 
-### 23.5 `mcp describe` 接入
-
-当前：
-
-- `packages/arcanist/src/sources/mcp.ts:180` 拿 `METHOD_MCP_DESCRIBE` 的原始 Tool 后直接 `JSON.stringify`。
-- `crates/weaved/src/workspace/mcp/manager/query.rs:93` 返回原始 Tool JSON。
-- 协议方法在 `crates/sigil-protocol/src/rpc/methods.rs:111`。
-
-改为：
+### 23.5 `mcp describe` 接入（已实现）
 
 - `mcp.describe` 返回 `{ tool: <原始 Tool>, sdk: "<Markdown + ts 块>" }`；`value` 就是这个 envelope，`value.tool` 是原始 Tool，模型只读 `sdk`。
-- `packages/arcanist` 的 describe action 用 `textProduced({ tool, sdk }, sdk)`；不再对模型 `JSON.stringify`。
-- `weaved` 增加 `familiar-schema-ts` path 依赖，在 `query.rs` 生成 `sdk`；不新增 RPC 方法，不改 `mcp call`。
-- 同步更新 `McpDescribe` 的协议结果类型、`packages/sigil` 生成类型、host 消费方和 E2E：`s5-mcp` 的 describe 断言从“文本里含 `inputSchema`/`name`”改为“文本含 `type ...Args` + `mcp({ action: "call"`，且 `value.tool.inputSchema` 仍可读”。
+- `weaved` 的 `query.rs` 用 `familiar-schema-ts` 生成 `sdk`；`tool` 原样保留。缺 `inputSchema` 时用空对象渲染为 `unknown`，不修改 `tool`。
+- `packages/arcanist` 的 describe action 用 `textProduced(result, result.sdk)`；不再对模型 `JSON.stringify`。
+- 同步更新 `McpDescribeResult` 的协议类型、`packages/sigil` 生成类型、host 消费方和 E2E：`s5-mcp` 断言文本含 `type ...Args`、`mcp({ action: "call"`、`json` fence 与 raw schema 内容；原始 `tool` 的 `inputSchema` 由 weaved 的 catalog 测试验证。
 - 不改协议版本号；版本仍取 `packages/sigil/package.json`（见 §22.14）；这是 pre-release 的原子契约替换，所有消费方必须同一提交迁移。
 - `mcp describe` 的 selector 语义属于 §22.7，本切片不改；先保持“一次 describe 一份文档”。
 
@@ -1742,10 +1736,12 @@ declare const tools: {
   - 同一输入两次输出逐字节相同，对象键按字典序。
 - `cargo clippy -p familiar-schema-ts -- -D warnings`。
 - `cargo tree -p familiar-schema-ts` 不出现 `tokio`、`rmcp`、`weaved`、`incurs` runtime。
-- E2E：`mcp describe` 文本包含 `type <Server>_<Tool>Args`、`mcp({ action: "call"`、raw `json` 块；`value.tool.inputSchema` 仍可读；`s5-mcp` 的 describe 断言同步更新。
+- E2E：`mcp describe` 文本包含 `type <Server>_<Tool>Args`、`mcp({ action: "call"`、raw `json` 块；原始 `tool.inputSchema` 由 weaved catalog 测试覆盖；`s5-mcp` 的 describe 断言同步更新。
 - 协议/消费方：`McpDescribe` 结果类型、`packages/sigil` 生成类型、host `textProduced` 参数全部同一提交更新；不允许旧消费方读到裸 Tool。
 - 测试禁止模型面出现 `any`；`degraded` 必须伴随 raw schema。
 - `pnpm test`/现有 Rust 门禁不回归；`pnpm exec oxfmt --check plan/` 通过。
+- 最终无 LLM 验收：`pnpm e2e` 的 12/12 场景通过。
+- 最终真实模型验收：`pnpm e2e:full` 退出 0，20/20 检查通过，dsh 正常退出；`mcp` 的 list → next_selector → list → describe → resource 路径必须走通。
 
 ### 23.8 工作量与风险
 
