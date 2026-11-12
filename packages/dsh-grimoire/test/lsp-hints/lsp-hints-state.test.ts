@@ -1,7 +1,8 @@
 import { METHOD_FS_STAT, METHOD_SEARCH_GLOB, METHOD_WORKSPACE_STATUS, SigilError } from 'sigil'
 import { describe, expect, it } from 'vitest'
 
-import { LSP_HINT_LABEL, LspConfigAdvice } from '#dsh-grimoire/lsp-hints/lsp-hints'
+import { LspConfigAdvice } from '#dsh-grimoire/lsp-hints/lsp-hints'
+import { LSP_HINT_LABEL } from '#dsh-grimoire/lsp-hints/render'
 
 import type { Logger } from '@deepseek-ai/cordis'
 import type { AdviceInput, Advisory } from 'arcanist'

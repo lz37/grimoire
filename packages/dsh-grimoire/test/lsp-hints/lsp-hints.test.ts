@@ -2,7 +2,7 @@ import { connectFakeNode, keypair } from 'sigil/testing'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { Config } from '#dsh-grimoire/index'
-import { parseWorkspaceConfig } from '#dsh-grimoire/lsp-hints/lsp-hints'
+import { parseWorkspaceConfig } from '#dsh-grimoire/lsp-hints/config'
 
 import { startPlugin } from '../support/plugin.js'
 
