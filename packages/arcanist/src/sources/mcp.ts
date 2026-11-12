@@ -13,7 +13,14 @@ import {
 import { CoreError } from '#arcanist/domain/errors'
 import { textProduced } from '#arcanist/render/text'
 
-import type { Facts, McpListResult, McpResourcesResult, McpResult, McpSummary } from 'sigil'
+import type {
+  Facts,
+  McpDescribeResult,
+  McpListResult,
+  McpResourcesResult,
+  McpResult,
+  McpSummary,
+} from 'sigil'
 
 import type { Json } from '#arcanist/domain/errors'
 import type { Scope } from '#arcanist/domain/scope'
@@ -179,12 +186,12 @@ export function mcpSource(rpc: RpcPort): McpSource {
 
     async describe(scope, server, tool) {
       const current = workspaceOf(scope)
-      const result = await rpc.request<unknown>(current.node, METHOD_MCP_DESCRIBE, {
+      const result = await rpc.request<McpDescribeResult>(current.node, METHOD_MCP_DESCRIBE, {
         workspace: current.workspace,
         server,
         tool,
       })
-      return textProduced(result as Json, JSON.stringify(result, null, 2))
+      return textProduced(result as unknown as Json, result.sdk)
     },
 
     async resources(scope, server, selector) {

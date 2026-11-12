@@ -77,8 +77,11 @@ export const s5Mcp: Scenario = {
       `mcp list continuation carries the remaining tools: ${next.result.slice(0, 300)}`,
     ])
     checks.push([
-      describe.result.includes('"inputSchema"') && describe.result.includes('"name": "tool-39"'),
-      `mcp describe returns the full tool: ${describe.result.slice(0, 300)}`,
+      describe.result.includes('type E2e_Tool39Args') &&
+        describe.result.includes('mcp({') &&
+        describe.result.includes('```json') &&
+        describe.result.includes('"properties"'),
+      `mcp describe renders the SDK and raw schema: ${describe.result.slice(0, 300)}`,
     ])
     checks.push([
       resources.result.includes('memo://text') &&

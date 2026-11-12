@@ -170,6 +170,24 @@ describe('mcp source', () => {
     )
   })
 
+  it('projects the describe sdk text instead of stringified JSON', async () => {
+    const sdk = '## read_file\n\ntype Files_ReadFileArgs = Record<string, unknown>;\n'
+    const { port, request } = makeRpc(() => ({
+      tool: { name: 'read_file' },
+      sdk,
+    }))
+    const source = mcpSource(port)
+
+    const described = await source.describe(scope, 'files', 'read_file')
+
+    expect(described.text).toBe(sdk)
+    expect(request).toHaveBeenCalledWith('dev', 'mcp.describe', {
+      workspace: 'proj',
+      server: 'files',
+      tool: 'read_file',
+    })
+  })
+
   it('requires a workspace', async () => {
     const source = mcpSource({ request: vi.fn() })
     await expect(source.list({ node: 'dev' })).rejects.toMatchObject({ code: 'target_required' })
