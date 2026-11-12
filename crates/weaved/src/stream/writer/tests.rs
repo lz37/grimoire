@@ -281,9 +281,9 @@ fn a_budget_outside_the_rules_falls_back_to_the_node_default() {
   let store = store("writer-budget", Limits::default());
   let stream = Stream::foreground(Arc::clone(&store), None, 1 << 30);
   assert!(
-    stream.max_bytes < limits.retain as usize,
+    stream.retention.inline() < limits.retain as usize,
     "the fallback is inside the rules, got {}",
-    stream.max_bytes
+    stream.retention.inline()
   );
   let chunk = vec![b'x'; 512 * 1024];
   let mut verdicts = 0;
@@ -517,7 +517,7 @@ fn a_buffered_result_is_one_exact_sequence_of_records() {
     segment_record(2, false, "stdout", "two"),
     segment_record(3, false, "stderr", "warn"),
   ]);
-  assert_eq!(stamped(&lock(&stream.inner).buffered), golden);
+  assert_eq!(stamped(&lock(&stream.parts).sink.buffered), golden);
   assert_eq!(facts.bytes_kept as usize, golden.len(), "{golden}");
   assert_eq!(
     facts,
@@ -751,4 +751,15 @@ fn the_ceiling_is_reported_once_and_the_file_says_why() {
   assert_eq!(facts.total_lines, 1);
   assert!(facts.partial_first_line);
   assert!(!facts.head_dropped);
+
+  let store = narrow("writer-golden-finish-ceiling");
+  let stream = Stream::create(Arc::clone(&store), None, 2048).expect("create");
+  for _ in 0..32 {
+    assert_eq!(stream.write(Channel::Stdout, &chunk), Verdict::Continue);
+  }
+  assert_eq!(stream.write(Channel::Stdout, b"y"), Verdict::Continue);
+  stream.finish(EndReason::SourceEnd);
+  assert!(stream.closed());
+  assert!(stream.seen() > store.limits().discard);
+  assert_eq!(stream.write(Channel::Stdout, &chunk), Verdict::Continue);
 }
