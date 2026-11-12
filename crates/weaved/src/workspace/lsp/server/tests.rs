@@ -577,3 +577,63 @@ async fn a_formatting_timeout_ends_the_session_that_holds_the_request() {
   assert!(!server.is_alive());
   server.join();
 }
+
+#[tokio::test]
+async fn navigation_refuses_a_document_the_server_does_not_hold() {
+  let root = crate::test_support::temp_dir("lsp-navigation-not-opened");
+  let (hands, mut peer) = Peer::pair();
+  let (_docs, server) = attach(&root, hands);
+  peer.expect_initialize();
+  peer.expect("initialized");
+
+  let error = server
+    .navigate(
+      Navigation::Definition,
+      URI,
+      json!({ "line": 0, "character": 0 }),
+      json!({}),
+      Duration::from_secs(1),
+    )
+    .expect_err("an unopened document is not a navigation request");
+  assert_eq!(
+    error,
+    ProtocolError::new(
+      ErrorCode::LspUnavailable,
+      "language server rust-analyzer does not hold this document"
+    )
+    .with_data(json!({
+      "reason": REASON_LSP_NOT_TRACKING,
+      "server": "rust-analyzer",
+      "uri": URI,
+    }))
+  );
+  drop(peer);
+  server.shutdown();
+}
+
+#[tokio::test]
+async fn formatting_refuses_a_document_the_server_was_not_given() {
+  let root = crate::test_support::temp_dir("lsp-format-not-opened");
+  let (hands, mut peer) = Peer::pair();
+  let (_docs, server) = attach(&root, hands);
+  peer.expect_initialize_with(json!({ "documentFormattingProvider": true }));
+  peer.expect("initialized");
+
+  let Err(error) = server.format(URI.to_string(), json!({}), Duration::from_secs(1)) else {
+    panic!("an unopened document is not a formatting request");
+  };
+  assert_eq!(
+    error,
+    ProtocolError::new(
+      ErrorCode::LspUnavailable,
+      "language server rust-analyzer has not been given this document"
+    )
+    .with_data(json!({
+      "reason": REASON_LSP_EXITED,
+      "server": "rust-analyzer",
+      "uri": URI,
+    }))
+  );
+  drop(peer);
+  server.shutdown();
+}
