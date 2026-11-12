@@ -32,6 +32,8 @@
 //! façade waits on plain channels — every call that returns is bounded by its own
 //! budget, and none of them needs a runtime.
 
+mod exchange;
+
 use std::collections::{HashSet, VecDeque};
 use std::future::ready;
 use std::io;
@@ -45,8 +47,7 @@ use std::time::{Duration, Instant};
 
 use async_lsp::router::Router;
 use async_lsp::{
-  AnyNotification, AnyRequest, Error as LspError, MainLoop, ResponseError, ServerSocket,
-  lsp_types as lsp,
+  AnyNotification, AnyRequest, MainLoop, ResponseError, ServerSocket, lsp_types as lsp,
 };
 use futures_util::io::{AsyncRead, AsyncWrite, BufReader, BufWriter};
 use serde_json::{Value, json};
@@ -54,6 +55,7 @@ use sigil_protocol::error::{ErrorCode, ProtocolError};
 use tokio::runtime::{Builder as RuntimeBuilder, Handle};
 use tokio::sync::Notify;
 
+use self::exchange::{FormatCall, NavigationCall};
 use super::config::LspServer;
 use super::docs::Docs;
 use super::frame::Guarded;
@@ -129,17 +131,6 @@ pub(crate) enum Navigation {
   Definition,
   References,
   Hover,
-}
-
-impl Navigation {
-  /// The LSP method name, taken from the request type so it is spelled once.
-  pub(crate) fn method(self) -> &'static str {
-    match self {
-      Self::Definition => <Definition as lsp::request::Request>::METHOD,
-      Self::References => <References as lsp::request::Request>::METHOD,
-      Self::Hover => <Hover as lsp::request::Request>::METHOD,
-    }
-  }
 }
 
 /// The polite stop.
@@ -459,54 +450,17 @@ impl Server {
     extra: Value,
     timeout: Duration,
   ) -> Result<Value, ProtocolError> {
-    // A caller with no budget left must not be charged a session: the request
-    // below would be sent and abandoned, and this end of life would take the
-    // server down for a deadline that had already expired.
-    if timeout.is_zero() {
-      return Err(navigation_timeout(&self.name, navigation, timeout));
-    }
-    let deadline = Instant::now() + timeout;
-    match self.gate.settle(deadline) {
-      None => return Err(navigation_timeout(&self.name, navigation, timeout)),
-      Some(None) => return Err(unavailable(&self.name, REASON_LSP_EXITED)),
-      Some(Some(_)) => {}
-    }
-    if !self.gate.opened(uri) {
-      return Err(not_tracking(&self.name, uri));
-    }
-    let mut params = json!({ "textDocument": { "uri": uri }, "position": position });
-    if let Value::Object(extra) = extra {
-      for (key, value) in extra {
-        params[key] = value;
-      }
-    }
-    let budget = deadline.saturating_duration_since(Instant::now());
-    let (reply, answer) = mpsc::channel();
-    let socket = self.socket.clone();
-    let name = self.name.clone();
-    self.handle.spawn(async move {
-      let requested = async {
-        match navigation {
-          Navigation::Definition => socket.request::<Definition>(params).await,
-          Navigation::References => socket.request::<References>(params).await,
-          Navigation::Hover => socket.request::<Hover>(params).await,
-        }
-      };
-      let outcome = tokio::time::timeout(budget, requested).await;
-      let _ = reply.send(outcome);
-    });
-    match answer.recv_timeout(budget + HANDOVER) {
-      Ok(Ok(Ok(result))) => Ok(result),
-      Ok(Ok(Err(LspError::Response(error)))) => Err(navigation_error(&name, navigation, &error)),
-      // A request still unanswered costs the session: the loop would keep it
-      // until a response that is never coming.
-      Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Timeout) => {
-        self.end_now();
-        Err(navigation_timeout(&name, navigation, timeout))
-      }
-      Ok(Ok(Err(_))) => Err(unavailable(&name, REASON_LSP_EXITED)),
-      Err(mpsc::RecvTimeoutError::Disconnected) => Err(unavailable(&name, REASON_LSP_EXITED)),
-    }
+    self.exchange(
+      NavigationCall {
+        navigation,
+        uri,
+        position,
+        extra,
+        timeout,
+        server: &self.name,
+      },
+      timeout,
+    )
   }
 
   /// Ask this server to format one document it already holds.
@@ -529,57 +483,15 @@ impl Server {
     options: Value,
     timeout: Duration,
   ) -> Result<FormatAnswer, ProtocolError> {
-    let deadline = Instant::now() + timeout;
-    // Nothing may be sent before the handshake, and whether this server can
-    // format at all is only known once it answered.
-    match self.gate.settle(deadline) {
-      None => return Err(format_timeout(&self.name, timeout)),
-      Some(None) => return Err(unavailable(&self.name, REASON_LSP_EXITED)),
-      Some(Some(capabilities)) if !supports_formatting(&capabilities) => {
-        return Ok(FormatAnswer::Unsupported);
-      }
-      Some(Some(_)) => {}
-    }
-    if !self.gate.opened(&uri) {
-      return Err(
-        ProtocolError::new(
-          ErrorCode::LspUnavailable,
-          format!(
-            "language server {} has not been given this document",
-            self.name
-          ),
-        )
-        .with_data(json!({
-            "reason": REASON_LSP_EXITED,
-            "server": self.name,
-            "uri": uri,
-        })),
-      );
-    }
-    let params = json!({ "textDocument": { "uri": uri }, "options": options });
-    let budget = deadline.saturating_duration_since(Instant::now());
-    let (reply, answer) = mpsc::channel();
-    let socket = self.socket.clone();
-    let name = self.name.clone();
-    self.handle.spawn(async move {
-      let outcome = tokio::time::timeout(budget, socket.request::<Formatting>(params)).await;
-      let _ = reply.send(outcome);
-    });
-    match answer.recv_timeout(budget + HANDOVER) {
-      Ok(Ok(Ok(edits))) => Ok(FormatAnswer::Edits(edits)),
-      Ok(Ok(Err(LspError::Response(error)))) => Err(format_error(&name, &error)),
-      // The request is still unanswered, either because its own budget expired
-      // or because the task that carried it never reported back. The session's
-      // loop would keep it, so this end of life takes the request with it.
-      Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Timeout) => {
-        self.end_now();
-        Err(format_timeout(&name, timeout))
-      }
-      // A session that stopped between the request and its answer.
-      Ok(Ok(Err(_))) => Err(unavailable(&name, REASON_LSP_EXITED)),
-      // The request task was dropped with its runtime without answering.
-      Err(mpsc::RecvTimeoutError::Disconnected) => Err(unavailable(&name, REASON_LSP_EXITED)),
-    }
+    self.exchange(
+      FormatCall {
+        uri,
+        options,
+        timeout,
+        server: &self.name,
+      },
+      timeout,
+    )
   }
 
   /// Answer every waiter and stop the process, then wait for the session.
@@ -1183,18 +1095,6 @@ fn capabilities() -> lsp::ClientCapabilities {
     }),
     ..Default::default()
   }
-}
-
-/// Whether a server's answer advertised a document formatter.
-///
-/// `documentFormattingProvider` is either a boolean or an options object; either is
-/// a yes. Anything else — including a server that never answered a handshake — is a
-/// no, and the caller moves on to the next entry rather than asking.
-fn supports_formatting(capabilities: &Value) -> bool {
-  matches!(
-    capabilities.get("documentFormattingProvider"),
-    Some(Value::Bool(true)) | Some(Value::Object(_))
-  )
 }
 
 /// The `lsp_exited` notice payload: why this server no longer answers.
