@@ -9,17 +9,14 @@ import {
   METHOD_WORKSPACE_STATUS,
 } from 'sigil'
 
-import {
-  exampleGroups,
-  exampleText,
-  MAX_EXAMPLE_GROUPS,
-  TABLE,
-} from '#dsh-grimoire/lsp-hints/presets'
+import { AdviceLedger } from '#dsh-grimoire/lsp-hints/ledger'
+import { exampleGroups, exampleText, TABLE } from '#dsh-grimoire/lsp-hints/presets'
 
 import type { Logger } from '@deepseek-ai/cordis'
 import type { Advisory, AdviceInput, AdviceProvider, LspConfigBlock, LspConfigMode } from 'arcanist'
 import type { LinkRequestOptions } from 'sigil'
 
+import type { Claim } from '#dsh-grimoire/lsp-hints/ledger'
 import type {
   ExampleGroup,
   ServerDeclaration,
@@ -61,35 +58,6 @@ interface RequestScope {
   readonly signal: AbortSignal
 }
 
-/** One group already delivered to one agent; kept until the agent or node is forgotten. */
-interface DeliveredRecord {
-  readonly agentId: string
-  readonly nodeId: string
-  readonly workspace: string
-  readonly group: string
-}
-
-/**
- * One probe's standing: the tokens its agent and node identity were pinned to.
- *
- * A token is replaced only by forgetting its subject, so a probe captured before
- * one can neither deliver, mark, nor release a newer identity's claim.
- */
-interface ProbeScope {
-  readonly agentId: string
-  readonly nodeId: string
-  readonly agentToken: symbol
-  readonly nodeToken: symbol
-}
-
-/** One probe's claim over the groups it is about to advise; its identity is the record. */
-interface PendingRecord {
-  readonly agentId: string
-  readonly nodeId: string
-  readonly workspace: string
-  readonly groups: readonly ExampleGroup[]
-}
-
 /** The entries that exist below one root, plus the root the node canonicalized. */
 interface PresentEntries {
   readonly root: string
@@ -107,16 +75,13 @@ type ConfigProbe =
   | { readonly kind: 'config'; readonly config: ConfigState }
   | { readonly kind: 'abandoned' }
 
-/** The group key one advisory section is deduplicated by. */
-function groupKey(agentId: string, nodeId: string, workspace: string, group: string): string {
-  return JSON.stringify([agentId, nodeId, workspace, group])
-}
-
 /**
  * LSP configuration advice.
  *
- * The process-wide LSP advice state: groups already delivered, and the probes
- * currently claiming them.
+ * The process-wide LSP advice state — which agent was already told which group
+ * for which node identity and workspace, and which probes are claiming groups
+ * right now — belongs to {@link AdviceLedger}; this class only orchestrates
+ * detection, rendering and delivery around it.
  *
  * A workspace starts with no language servers: weaved reads only the workspace's
  * own `.lsp.json`, and nothing is merged in from anywhere else. A visible
@@ -159,14 +124,8 @@ export class LspConfigAdvice implements AdviceProvider {
   readonly #enabled: boolean
   readonly #link: (nodeId: string) => RemoteLink | undefined
   readonly #log: Logger
-  /** Agent token per live agent; removed by `forgetAgent`. */
-  readonly #agents = new Map<string, symbol>()
-  /** Node identity token per live identity; removed by `forgetNode`. */
-  readonly #nodes = new Map<string, symbol>()
-  /** Groups already delivered, keyed by agent/node/workspace/group. */
-  readonly #delivered = new Map<string, DeliveredRecord>()
-  /** Groups a probe is currently about to advise, same key space. */
-  readonly #pending = new Map<string, PendingRecord>()
+  /** The only owner of delivered history, pending claims and identity tokens. */
+  readonly #ledger: AdviceLedger = new AdviceLedger()
 
   constructor(options: {
     /** `lsp.configHints`; when false, no detection request is made at all. */
@@ -199,16 +158,17 @@ export class LspConfigAdvice implements AdviceProvider {
       deadlineMs: input.deadlineMs ?? LSP_HINT_DEADLINE_MS,
       signal: input.signal,
     }
-    const probe: ProbeScope = {
+    // Identity is pinned before the first await: an identity replaced while the
+    // probe is in flight invalidates these tokens, and the result is dropped.
+    const scope = this.#ledger.scope({
       agentId: input.agentId,
       nodeId: input.nodeId,
-      agentToken: this.#agentToken(input.agentId),
-      nodeToken: this.#nodeToken(input.nodeId),
-    }
+      workspace: input.workspace,
+    })
     // The file name is what the example table's file types are matched against; an
     // `open` names no file, so its selection is driven by the root markers alone.
     const fileName = input.tool === 'workspace' ? undefined : fileNameOf(input.path ?? '')
-    let record: PendingRecord | undefined
+    let claim: Claim | undefined
     try {
       const root = await workspaceRoot(link, request, input.workspace)
       if (root === undefined) return []
@@ -217,7 +177,7 @@ export class LspConfigAdvice implements AdviceProvider {
         readConfig(link, request, root),
       ])
       if (present === undefined || config.kind === 'abandoned') return []
-      if (!this.#current(probe)) return []
+      if (!this.#ledger.current(scope)) return []
       const groups = exampleGroups({
         table: TABLE,
         declared: config.config.declarations,
@@ -228,13 +188,13 @@ export class LspConfigAdvice implements AdviceProvider {
         ...(fileName === undefined ? {} : { fileName }),
       })
       if (groups.length === 0) return []
-      record = this.#claim(groups, probe, input.workspace)
-      if (record === undefined) return []
+      claim = this.#ledger.claim(scope, groups)
+      if (claim === undefined) return []
       const text = renderHint({
         node: input.node,
         workspace: input.workspace,
         config: config.config,
-        groups: record.groups,
+        groups: claim.groups,
         ...(fileName === undefined ? {} : { fileName }),
         mode: input.trigger === 'open' ? 'open' : 'mutation',
       })
@@ -246,145 +206,50 @@ export class LspConfigAdvice implements AdviceProvider {
           workspace: input.workspace,
           path: CONFIG_FILE,
           mode: config.config.mode,
-          missing: record.groups.flatMap((group) => group.members.map((member) => member.name)),
-          example: offerBlocks(record.groups, config.config.mode === 'append-entries'),
+          missing: claim.groups.flatMap((group) => group.members.map((member) => member.name)),
+          example: offerBlocks(claim.groups, config.config.mode === 'append-entries'),
         },
       })
       // This advisory is about to ride the tool's result, so this trigger consumes
       // exactly the groups it contains and no later trigger repeats them.
-      this.#commit(record)
-      record = undefined
+      this.#ledger.commit(claim)
+      claim = undefined
       return [advisory]
     } catch (error) {
       this.#log.warn(`arcanist: LSP configuration advice failed: ${describeError(error)}`)
       return []
     } finally {
-      if (record !== undefined) this.#release(record)
+      if (claim !== undefined) this.#ledger.release(claim)
     }
   }
 
   /**
    * Forget what this agent was told before compaction removed those messages.
-   * Agent and node tokens and pending probes stay intact; advice that lands after
+   * Agent and node tokens and pending claims stay intact; advice that lands after
    * a compaction may therefore be given once more, which is cheaper than losing
    * the reminder forever.
    */
   compacted(agentId: string): void {
-    this.#forgetDelivered((record) => record.agentId === agentId)
+    this.#ledger.compacted(agentId)
   }
 
   /**
-   * Drop every delivered group and pending probe one agent owns, and remove its
+   * Drop every delivered group and pending claim one agent owns, and remove its
    * token so an in-flight probe for the previous agent cannot mark a later agent
    * that reuses the same id.
    */
   forgetAgent(agentId: string): void {
-    this.#agents.delete(agentId)
-    this.#cancel((record) => record.agentId === agentId)
-    this.#forgetDelivered((record) => record.agentId === agentId)
+    this.#ledger.forgetAgent(agentId)
   }
 
   /**
-   * Drop every delivered group and pending probe one node identity owns, and
+   * Drop every delivered group and pending claim one node identity owns, and
    * remove its token. Called on identity replacement: the previous `node_id` no
    * longer names the machine behind the alias, so nothing filed under it may
    * answer again, and the identity is re-armed for the machine that replaced it.
    */
   forgetNode(nodeId: string): void {
-    this.#nodes.delete(nodeId)
-    this.#cancel((record) => record.nodeId === nodeId)
-    this.#forgetDelivered((record) => record.nodeId === nodeId)
-  }
-
-  /** The agent's current token, created on first use. */
-  #agentToken(agentId: string): symbol {
-    let token = this.#agents.get(agentId)
-    if (token === undefined) {
-      token = Symbol('agent')
-      this.#agents.set(agentId, token)
-    }
-    return token
-  }
-
-  /** The node identity's current token, created on first use. */
-  #nodeToken(nodeId: string): symbol {
-    let token = this.#nodes.get(nodeId)
-    if (token === undefined) {
-      token = Symbol('node')
-      this.#nodes.set(nodeId, token)
-    }
-    return token
-  }
-
-  /** Whether a probe's agent and node tokens are both still current. */
-  #current(probe: ProbeScope): boolean {
-    return (
-      this.#agents.get(probe.agentId) === probe.agentToken &&
-      this.#nodes.get(probe.nodeId) === probe.nodeToken
-    )
-  }
-
-  /** Drop every pending claim a predicate selects. */
-  #cancel(predicate: (record: PendingRecord) => boolean): void {
-    for (const [key, record] of this.#pending) {
-      if (predicate(record)) this.#pending.delete(key)
-    }
-  }
-
-  /** Drop every delivered record a predicate selects. */
-  #forgetDelivered(predicate: (record: DeliveredRecord) => boolean): void {
-    for (const [key, record] of this.#delivered) {
-      if (predicate(record)) this.#delivered.delete(key)
-    }
-  }
-
-  /** Atomically claim the candidate groups that are neither delivered nor pending. */
-  #claim(
-    groups: readonly ExampleGroup[],
-    probe: ProbeScope,
-    workspace: string,
-  ): PendingRecord | undefined {
-    if (!this.#current(probe)) return undefined
-    const free = groups
-      .filter((group) => {
-        const key = groupKey(probe.agentId, probe.nodeId, workspace, group.key)
-        return !this.#delivered.has(key) && !this.#pending.has(key)
-      })
-      .slice(0, MAX_EXAMPLE_GROUPS)
-    if (free.length === 0) return undefined
-    const record: PendingRecord = {
-      agentId: probe.agentId,
-      nodeId: probe.nodeId,
-      workspace,
-      groups: free,
-    }
-    for (const group of free) {
-      this.#pending.set(groupKey(probe.agentId, probe.nodeId, workspace, group.key), record)
-    }
-    return record
-  }
-
-  /** Turn a returned advisory into delivery history for every group it contained. */
-  #commit(record: PendingRecord): void {
-    for (const group of record.groups) {
-      const key = groupKey(record.agentId, record.nodeId, record.workspace, group.key)
-      if (this.#pending.get(key) !== record) continue
-      this.#pending.delete(key)
-      this.#delivered.set(key, {
-        agentId: record.agentId,
-        nodeId: record.nodeId,
-        workspace: record.workspace,
-        group: group.key,
-      })
-    }
-  }
-
-  /** Release a claim that did not produce advice. */
-  #release(record: PendingRecord): void {
-    for (const group of record.groups) {
-      const key = groupKey(record.agentId, record.nodeId, record.workspace, group.key)
-      if (this.#pending.get(key) === record) this.#pending.delete(key)
-    }
+    this.#ledger.forgetNode(nodeId)
   }
 }
 
