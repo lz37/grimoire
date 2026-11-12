@@ -321,24 +321,184 @@ function globalRecord(value: unknown): GlobalRecord | undefined {
   return { body, updatedAt }
 }
 
+/** What a decision answered: the decided value, or the one refusal that stopped it. */
+export type Result<TValue, TRefusal> =
+  | { readonly ok: true; readonly value: TValue }
+  | { readonly ok: false; readonly error: TRefusal }
+
+/** How far one body overshoots the write cap: the data a body refusal is made of. */
+interface OversizeBody {
+  /** Path inside the global layer, for the refusal message. */
+  readonly path: string
+  /** UTF-8 byte length the body would occupy. */
+  readonly bytes: number
+}
+
 /**
- * Refuse a body the domain would not store.
+ * Measure a body against the write cap.
  *
  * The cap is a write-side constraint: a reader never refuses state that is
  * already stored, because a deployment that once stored more must still be
- * readable.
+ * readable. Returning the measurement rather than raising it keeps the whole
+ * write rule in one decision; only {@link refuseWrite} turns a refusal into a
+ * failure.
  *
- * @param path - the global path being written, for the message.
+ * @param path - the global path being written, for the refusal message.
  * @param body - the exact text a write would send.
+ * @returns the size a refusal reports, or undefined when the body fits.
  */
-export function assertGlobalBody(path: string, body: string): void {
+export function globalBodyRefusal(path: string, body: string): OversizeBody | undefined {
   const bytes = Buffer.byteLength(body, 'utf8')
-  if (bytes <= GLOBAL_BODY_MAX_BYTES) return
-  throw new SigilError(
-    'path_invalid',
-    `${GLOBAL_ROOT}/${path} would hold ${bytes} bytes; a global file is at most ${GLOBAL_BODY_MAX_BYTES} bytes`,
-    { data: { reason: GLOBAL_REASON_BODY_TOO_LARGE, path: `${GLOBAL_ROOT}/${path}`, bytes } },
-  )
+  return bytes <= GLOBAL_BODY_MAX_BYTES ? undefined : { path, bytes }
+}
+
+/** Why one write or removal was refused, before any of it reaches a caller. */
+export type WriteRefusal =
+  | {
+      readonly kind: 'path_invalid'
+      readonly path: string
+      /**
+       * Which operation refused the path. The three are one refusal — the same
+       * whitelist answered all of them — but each keeps the wording it had
+       * before the rule was shared, so a caller reading the message sees no
+       * change. Only {@link refuseWrite} reads it.
+       */
+      readonly operation: 'write' | 'seed' | 'remove'
+    }
+  | { readonly kind: 'body_too_large'; readonly path: string; readonly bytes: number }
+  | { readonly kind: 'unreadable_record'; readonly path: string }
+
+/** One write, decided: the key to store under and the record to store. */
+export interface WritePlan {
+  /** The stored key the path names. */
+  readonly key: string
+  /** The record to publish, its write stamp included. */
+  readonly record: GlobalRecord
+}
+
+/** How a write picks the stamp that becomes the record's version. */
+export type Stamp =
+  | { readonly kind: 'monotonic' }
+  | { readonly kind: 'exact'; readonly updatedAt: number }
+
+/**
+ * The whole write rule, pure apart from the clock an applier injects.
+ *
+ * Both stores apply this decision instead of each stating the rules again. The
+ * rules, in the order they decide:
+ *
+ * - the whitelist decides the key, and a path outside it names nothing;
+ * - the body cap decides whether the record may exist at all;
+ * - a stored value this layer cannot read is corruption, and overwriting it
+ *   would destroy state the model was never shown, so the write refuses;
+ * - the stamp becomes the version, and it must move even inside one
+ *   millisecond, or two writes in the same tick would share a version.
+ *
+ * Serialization is not a rule here: the caller decides when a decision runs.
+ * @param input - the path, body, stored value, stamp mode and clock.
+ * @returns the key and record to publish, or the refusal that stopped it.
+ */
+export function planWrite(input: {
+  /** Path inside the global layer; the whitelist decides the key. */
+  readonly path: string
+  /** The file's complete new text. */
+  readonly body: string
+  /**
+   * The raw value already stored under the key this plan derives, read once
+   * after the path and body rules accept. It is a function so the key is
+   * derived here and nowhere else — no caller parses the path a second time.
+   */
+  readonly current: (key: string) => unknown
+  /** How the stamp is chosen. A seed is exact; every write is monotonic. */
+  readonly stamp: Stamp
+  /** Wall clock; consulted only for a `monotonic` stamp. */
+  readonly now: () => number
+}): Result<WritePlan, WriteRefusal> {
+  const { path, body, current, stamp, now } = input
+  const key = globalFilePath(path)
+  if (key === undefined) {
+    // A seed is the exact-stamp caller; every other plan is a write.
+    const operation = stamp.kind === 'exact' ? 'seed' : 'write'
+    return { ok: false, error: { kind: 'path_invalid', path, operation } }
+  }
+  const oversize = globalBodyRefusal(path, body)
+  if (oversize !== undefined) {
+    return {
+      ok: false,
+      error: { kind: 'body_too_large', path: oversize.path, bytes: oversize.bytes },
+    }
+  }
+  const stored = current(key)
+  const previous = stored === undefined ? undefined : globalRecord(stored)
+  if (stored !== undefined && previous === undefined) {
+    return { ok: false, error: { kind: 'unreadable_record', path } }
+  }
+  const updatedAt =
+    stamp.kind === 'exact' ? stamp.updatedAt : Math.max(now(), (previous?.updatedAt ?? 0) + 1)
+  return { ok: true, value: { key, record: { body, updatedAt } } }
+}
+
+/**
+ * The key one removal deletes, decided from the same whitelist a write uses.
+ *
+ * A `SKILL.md` write and its removal address the same key; the store never
+ * re-derives it, so the two paths cannot drift.
+ * @param path - path inside the global layer.
+ * @returns the key to delete, or the refusal that stopped it.
+ */
+export function planRemove(path: string): Result<string, WriteRefusal> {
+  const key = globalFilePath(path)
+  return key === undefined
+    ? { ok: false, error: { kind: 'path_invalid', path, operation: 'remove' } }
+    : { ok: true, value: key }
+}
+
+/**
+ * The clause each refused path operation uses, verbatim from before the rule was
+ * shared: the three call sites each had their own wording, and a shared refusal
+ * must not rewrite text a caller may have read.
+ */
+const PATH_INVALID_CLAUSE: Record<'write' | 'seed' | 'remove', string> = {
+  write: 'is not a writable path in',
+  seed: 'is not a file path in',
+  remove: 'is not a path in',
+}
+
+/**
+ * Raise the one failure a refusal names.
+ *
+ * This is the only place a refusal becomes an error, so no applier branches on
+ * a refusal kind and no rule can be re-stated as a `throw` somewhere else. A
+ * body refusal keeps its `data.reason` because a host branches on the refusal
+ * rather than parsing the message; the other two carry only the wire code.
+ * @param refusal - the refusal a plan answered.
+ * @returns never; the failure is thrown.
+ */
+export function refuseWrite(refusal: WriteRefusal): never {
+  switch (refusal.kind) {
+    case 'path_invalid':
+      fail(
+        'path_invalid',
+        `${JSON.stringify(refusal.path)} ${PATH_INVALID_CLAUSE[refusal.operation]} ${GLOBAL_ROOT}`,
+      )
+    case 'body_too_large':
+      throw new SigilError(
+        'path_invalid',
+        `${GLOBAL_ROOT}/${refusal.path} would hold ${refusal.bytes} bytes; a global file is at most ${GLOBAL_BODY_MAX_BYTES} bytes`,
+        {
+          data: {
+            reason: GLOBAL_REASON_BODY_TOO_LARGE,
+            path: `${GLOBAL_ROOT}/${refusal.path}`,
+            bytes: refusal.bytes,
+          },
+        },
+      )
+    case 'unreadable_record':
+      fail(
+        'upstream_error',
+        `the stored record for ${GLOBAL_ROOT}/${refusal.path} is not a { body, updatedAt } value; refusing to overwrite ${GLOBAL_FILES_DOMAIN} state this layer cannot read`,
+      )
+  }
 }
 
 /**
@@ -367,6 +527,11 @@ function entriesUnder(records: Iterable<[string, unknown]>, prefix: string): Glo
   )
 }
 
+/** The file a caller sees for one stored record; the stamp is the version. */
+function toGlobalFile(record: GlobalRecord): GlobalFile {
+  return { body: record.body, version: String(record.updatedAt) }
+}
+
 /**
  * Resolve one stored file from a raw record.
  *
@@ -383,7 +548,7 @@ function fileUnder(path: string, raw: unknown): GlobalFile | undefined {
       `the stored record for ${GLOBAL_ROOT}/${path} is not a { body, updatedAt } value; the ${GLOBAL_FILES_DOMAIN} domain is corrupt for that key`,
     )
   }
-  return { body: record.body, version: String(record.updatedAt) }
+  return toGlobalFile(record)
 }
 
 /**
@@ -416,38 +581,31 @@ export class DomainGlobalStore implements GlobalStore {
   }
 
   async write(path: string, body: string): Promise<GlobalFile> {
-    const key = globalFilePath(path)
-    if (key === undefined) {
-      fail('path_invalid', `${JSON.stringify(path)} is not a writable path in ${GLOBAL_ROOT}`)
-    }
-    assertGlobalBody(key, body)
+    // The decision runs on the chain: it reads the record it overwrites, and a
+    // KV handle offers no compare-and-set to read and publish atomically.
     return this.#serialized(async () => {
-      const current = this.#table.get(key)
-      const record = current === undefined ? undefined : globalRecord(current)
-      if (current !== undefined && record === undefined) {
-        fail(
-          'upstream_error',
-          `the stored record for ${GLOBAL_ROOT}/${path} is not a { body, updatedAt } value; refusing to overwrite ${GLOBAL_FILES_DOMAIN} state this layer cannot read`,
-        )
-      }
-      // The stamp is the version: it must move even inside one millisecond, or
-      // two writes in the same tick would share a version.
-      const updatedAt = Math.max(Date.now(), (record?.updatedAt ?? 0) + 1)
-      await this.#table.put(key, { body, updatedAt })
-      return { body, version: String(updatedAt) }
+      const plan = planWrite({
+        path,
+        body,
+        current: (key) => this.#table.get(key),
+        stamp: { kind: 'monotonic' },
+        now: Date.now,
+      })
+      if (!plan.ok) refuseWrite(plan.error)
+      await this.#table.put(plan.value.key, plan.value.record)
+      return toGlobalFile(plan.value.record)
     })
   }
 
   async remove(path: string): Promise<boolean> {
-    const key = globalFilePath(path)
-    if (key === undefined) {
-      fail('path_invalid', `${JSON.stringify(path)} is not a path in ${GLOBAL_ROOT}`)
-    }
+    const plan = planRemove(path)
+    if (!plan.ok) refuseWrite(plan.error)
+    const key = plan.value
     return this.#serialized(() => this.#table.delete(key))
   }
 
   /** Run one read-check-write on the store's single chain. */
-  #serialized<Result>(work: () => Promise<Result>): Promise<Result> {
+  #serialized<Outcome>(work: () => Promise<Outcome>): Promise<Outcome> {
     const next = this.#chain.then(work, work)
     // The chain must never stay rejected: the next writer has to run.
     this.#chain = next.then(
@@ -487,17 +645,26 @@ export class MemoryGlobalStore implements GlobalStore {
   }
 
   /**
-   * Store one file.
+   * Store one seed file.
+   *
+   * A seed states the stamp it means, so the plan is exact: `updatedAt: 0` is a
+   * version like any other and must survive as `0` rather than be pushed to the
+   * clock. Every other rule is the shared write rule, and nothing stored is
+   * read first because a seed replaces whatever the memory store held.
    * @param path - path inside the global layer, whitelist enforced.
    * @param body - the file's text.
    * @param updatedAt - write stamp in epoch milliseconds.
    */
   put(path: string, body: string, updatedAt = 0): void {
-    const key = globalFilePath(path)
-    if (key === undefined) {
-      fail('path_invalid', `${JSON.stringify(path)} is not a file path in ${GLOBAL_ROOT}`)
-    }
-    this.#files.set(key, { body, updatedAt })
+    const plan = planWrite({
+      path,
+      body,
+      current: () => undefined,
+      stamp: { kind: 'exact', updatedAt },
+      now: Date.now,
+    })
+    if (!plan.ok) refuseWrite(plan.error)
+    this.#files.set(plan.value.key, plan.value.record)
   }
 
   async list(prefix: string): Promise<readonly GlobalEntry[]> {
@@ -511,23 +678,22 @@ export class MemoryGlobalStore implements GlobalStore {
   }
 
   async write(path: string, body: string): Promise<GlobalFile> {
-    const key = globalFilePath(path)
-    if (key === undefined) {
-      fail('path_invalid', `${JSON.stringify(path)} is not a writable path in ${GLOBAL_ROOT}`)
-    }
-    assertGlobalBody(key, body)
-    const current = this.#files.get(key)
-    const updatedAt = Math.max(Date.now(), (current?.updatedAt ?? 0) + 1)
-    this.#files.set(key, { body, updatedAt })
-    return { body, version: String(updatedAt) }
+    const plan = planWrite({
+      path,
+      body,
+      current: (key) => this.#files.get(key),
+      stamp: { kind: 'monotonic' },
+      now: Date.now,
+    })
+    if (!plan.ok) refuseWrite(plan.error)
+    this.#files.set(plan.value.key, plan.value.record)
+    return toGlobalFile(plan.value.record)
   }
 
   async remove(path: string): Promise<boolean> {
-    const key = globalFilePath(path)
-    if (key === undefined) {
-      fail('path_invalid', `${JSON.stringify(path)} is not a path in ${GLOBAL_ROOT}`)
-    }
-    return this.#files.delete(key)
+    const plan = planRemove(path)
+    if (!plan.ok) refuseWrite(plan.error)
+    return this.#files.delete(plan.value)
   }
 }
 
