@@ -7,7 +7,6 @@
 //! segment — so the memmove a trim costs is a line, not a budget.
 
 use super::sequencer::Fold;
-use super::{trim_from_the_front, trim_one_line};
 use crate::fold::CONTINUATION;
 use crate::stream::store::Channel;
 
@@ -106,5 +105,46 @@ impl TailWindow {
 
   fn slot(&mut self, channel: Channel) -> &mut String {
     &mut self.slots[channel.index()]
+  }
+}
+
+/// Cut a rendered tail down to `cap` bytes, on a real-line boundary.
+fn trim_from_the_front(text: &mut String, cap: usize) {
+  if text.len() <= cap {
+    return;
+  }
+  let mut cut = text.len() - cap;
+  while cut < text.len() && !text.is_char_boundary(cut) {
+    cut += 1;
+  }
+  // A suffix has to start at a real line, not in the middle of a folded one: the
+  // first line break at or after the cut is that boundary.
+  match text[cut..].find('\n') {
+    Some(index) => {
+      cut += index + 1;
+      text.drain(..cut);
+    }
+    // One line bigger than the whole budget: keep its tail as it is.
+    None => {
+      text.drain(..cut);
+    }
+  }
+}
+
+/// Drop the oldest line of one tail, and report how many bytes that freed.
+fn trim_one_line(text: &mut String) -> usize {
+  match text.find('\n') {
+    Some(index) => {
+      text.drain(..index + 1);
+      index + 1
+    }
+    None => {
+      let mut cut = text.len() / 2;
+      while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+      }
+      text.drain(..cut);
+      cut
+    }
   }
 }

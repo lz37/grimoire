@@ -9,12 +9,12 @@
 
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
 
 use super::retention::Retention;
 use super::sequencer::Line;
-use super::{Start, copy_from, retained_start, temporary_path};
 use crate::stream::now_s;
-use crate::stream::store::{EndReason, Handle, Record, StreamStore, render_record};
+use crate::stream::store::{EndReason, Handle, Record, StreamStore, parse_record, render_record};
 
 /// What a caller needs to know about where the bytes ended up.
 pub(super) struct SinkFacts {
@@ -273,4 +273,158 @@ impl ResultSink {
     self.file = Some(store.open_append(&handle.path)?);
     Ok(())
   }
+}
+
+/// Where the retained part of a rewritten file begins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Start {
+  /// A whole real line begins at `offset`.
+  Group { offset: u64, line: u64 },
+  /// Only the tail of one real line fits, so the first segment kept is marked
+  /// `partial`.
+  Segments { offset: u64, line: u64 },
+  /// The file holds no whole line at all.
+  Nothing,
+}
+
+/// Find where the last `retain` folded bytes begin.
+///
+/// `drop` is how many folded bytes have to go. The walk counts whole lines first;
+/// only when one line alone holds more than `drop` does it fall back to segment
+/// offsets inside that line.
+fn retained_start(path: &Path, drop: u64) -> io::Result<Start> {
+  let file = File::open(path)?;
+  let mut reader = BufReader::new(file);
+  let mut offset = 0u64;
+  let mut line = String::new();
+  let mut current: Option<u64> = None;
+  let mut dropped = 0u64;
+  let mut last: Option<(u64, u64, u64)> = None;
+  loop {
+    line.clear();
+    let read = reader.read_line(&mut line)?;
+    if read == 0 {
+      break;
+    }
+    if let Some(Record::R { l, d, .. }) = parse_record(line.trim_end_matches(['\n', '\r'])) {
+      if current != Some(l) {
+        if let Some((_, _, size)) = last.take() {
+          dropped += size;
+          if dropped >= drop {
+            return Ok(Start::Group { offset, line: l });
+          }
+        }
+        last = Some((offset, l, d.len() as u64));
+        current = Some(l);
+      } else if let Some(group) = last.as_mut() {
+        group.2 += d.len() as u64;
+      }
+    }
+    offset += read as u64;
+  }
+  let Some((start, group_line, _)) = last else {
+    return Ok(Start::Nothing);
+  };
+  // One line holds everything that is left: keep its tail, segment by segment.
+  let remaining = drop.saturating_sub(dropped);
+  Ok(Start::Segments {
+    offset: segment_at(path, start, remaining)?,
+    line: group_line,
+  })
+}
+
+/// The offset of the first segment in the group at `start` whose tail is within
+/// `keep` bytes.
+fn segment_at(path: &Path, start: u64, keep: u64) -> io::Result<u64> {
+  let file = File::open(path)?;
+  let mut reader = BufReader::new(file);
+  let mut offset = 0u64;
+  let mut line = String::new();
+  let mut accumulated = 0u64;
+  loop {
+    line.clear();
+    let read = reader.read_line(&mut line)?;
+    if read == 0 {
+      return Ok(start);
+    }
+    if offset < start {
+      offset += read as u64;
+      continue;
+    }
+    if let Some(Record::R { d, .. }) = parse_record(line.trim_end_matches(['\n', '\r'])) {
+      // Stop at the first segment whose suffix fits: the one before it would
+      // still hold more than the budget.
+      if accumulated >= keep {
+        return Ok(offset);
+      }
+      accumulated += d.len() as u64;
+    }
+    offset += read as u64;
+  }
+}
+
+/// Copy one file from `offset`, keeping the record that straddles it.
+///
+/// `consumed` starts after the `meta` line, because `offset` is an absolute file
+/// position: starting at zero would silently shift every comparison by the meta
+/// record's length. A record that starts before `offset` and ends after it is kept
+/// (not skipped) and rewritten as the first segment of a partial line.
+fn copy_from<R: BufRead, W: Write>(
+  reader: &mut R,
+  writer: &mut W,
+  offset: u64,
+  meta_len: u64,
+  force_partial: bool,
+) -> io::Result<(u64, bool)> {
+  let mut consumed = meta_len;
+  let mut retained = 0u64;
+  let mut first = true;
+  let mut line = String::new();
+  loop {
+    line.clear();
+    let read = reader.read_line(&mut line)?;
+    if read == 0 {
+      return Ok((retained, false));
+    }
+    if consumed + read as u64 <= offset {
+      consumed += read as u64;
+      continue;
+    }
+    // A group boundary keeps its first record as it is; a segment boundary means
+    // the line began before the kept part, so its first record must say so.
+    let straddles = force_partial || consumed < offset;
+    match parse_record(line.trim_end_matches(['\n', '\r'])) {
+      Some(Record::R { l, c, p, ts, d, .. }) => {
+        if first && straddles {
+          let record = Record::R {
+            l,
+            f: false,
+            c,
+            p,
+            ts,
+            d: d.clone(),
+            partial: true,
+          };
+          writer.write_all(render_record(&record)?.as_bytes())?;
+          retained += d.len() as u64;
+          first = false;
+        } else {
+          writer.write_all(line.as_bytes())?;
+          retained += d.len() as u64;
+          first = false;
+        }
+      }
+      _ => writer.write_all(line.as_bytes())?,
+    }
+    consumed += read as u64;
+  }
+}
+
+fn temporary_path(path: &Path) -> PathBuf {
+  let mut name = path
+    .file_name()
+    .map(|name| name.to_owned())
+    .unwrap_or_default();
+  name.push(".tmp");
+  path.with_file_name(name)
 }
