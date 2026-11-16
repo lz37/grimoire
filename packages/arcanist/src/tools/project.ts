@@ -6,13 +6,14 @@ import type { Produced } from '#arcanist/tools/produced'
  * The one place a `Produced` becomes a `ToolOutcome`.
  *
  * Producers hand back a body and its following parts; this function orders them
- * into content, keeps the value untouched, and starts the suggestion list empty.
+ * into content, keeps the value untouched, and carries the suggestions the call
+ * already produced — in the order it produced them — into the outcome.
  * A slice that later measures, folds, or replaces the body edits this function,
  * and every tool inherits the change without being rewritten.
  *
  * Identity, in the sense that matters to a caller: the value is the same
  * reference, an attachment part is the same part, and the body keeps its exact
- * bytes. Nothing here trims, reformats, or reorders text.
+ * bytes. Nothing here trims, reformats, or reorders text or advice.
  *
  * @param produced - what one tool call produced.
  * @returns the outcome the adapter validates and renders.
@@ -22,7 +23,7 @@ export function project(produced: Produced): ToolOutcome {
   if (produced.text !== undefined) content.push({ type: 'text', text: produced.text })
   if (produced.parts !== undefined) content.push(...produced.parts)
 
-  const advisories: Advisory[] = []
+  const advisories: Advisory[] = produced.advisories === undefined ? [] : [...produced.advisories]
   return {
     value: produced.value,
     content,

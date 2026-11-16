@@ -33,6 +33,31 @@ export type {
 export type { Produced } from '#arcanist/tools/produced'
 export { project } from '#arcanist/tools/project'
 export type { JsonSchema, JsonSchemaObject } from '#arcanist/tools/schema'
+export type { Target } from '#arcanist/domain/target'
+export type {
+  ContractParameters,
+  ContractSchema,
+  ToolAdvisory,
+  ToolContract,
+} from '#arcanist/contracts/types'
+export {
+  assertExactAdapters,
+  createContractTools,
+  defineOperations,
+} from '#arcanist/tools/registry'
+export type {
+  Operation,
+  OperationContext,
+  OperationTable,
+  ValidatedArgs,
+} from '#arcanist/tools/registry'
+export { OPERATIONS } from '#arcanist/operations/index'
+export { executeContract, validateArguments } from '#arcanist/tools/pipeline'
+export type {
+  AuthorizeTargetStage,
+  ContractStages,
+  ResolveTargetStage,
+} from '#arcanist/tools/pipeline'
 export { imageProduced } from '#arcanist/render/image'
 export {
   imagePort,

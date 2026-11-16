@@ -1,0 +1,283 @@
+import { describe, expect, it, vi } from 'vitest'
+
+import { CoreError } from '#arcanist/domain/errors'
+import {
+  mcpList,
+  mcpReload,
+  mcpResource,
+  mcpResources,
+  mcpToolCall,
+  mcpToolDescribe,
+} from '#arcanist/operations/mcp'
+
+import { makeContext } from '../support/context.js'
+
+import type { Target } from '#arcanist/domain/target'
+import type { OperationContext } from '#arcanist/tools/pipeline'
+import type { ToolContext } from '#arcanist/tools/spec'
+
+const ok = async () => ({ value: {}, text: 'ok' })
+
+function context(target: Target, overrides: Partial<ToolContext> = {}): OperationContext {
+  return { ...makeContext(overrides), target }
+}
+
+/** Bindings that hold one workspace on `dev`, so a ws target resolves. */
+function bindingsHolding(node: string): ToolContext['bindings'] {
+  return {
+    ...makeContext().bindings,
+    nodesFor: () => [node],
+    root: (owner, workspace) => `/roots/${owner}/${workspace}`,
+  }
+}
+
+const dev: Target = { kind: 'node', node: 'dev' }
+const project: Target = { kind: 'workspace', workspace: 'proj' }
+const host: Target = { kind: 'global' }
+
+describe('mcpList', () => {
+  it('forwards the server and item selector through a workspace target', async () => {
+    const list = vi.fn(ok)
+    const ctx = context(project, { bindings: bindingsHolding('dev'), mcp: mcpWith({ list }) })
+
+    await mcpList({ server: 'files', selector: ['1-32'] }, ctx)
+
+    expect(list).toHaveBeenCalledWith(
+      { node: 'dev', workspace: 'proj', root: '/roots/dev/proj' },
+      'files',
+      ['1-32'],
+    )
+  })
+
+  it('lists every server from a node target', async () => {
+    const list = vi.fn(ok)
+    const ctx = context(dev, { mcp: mcpWith({ list }) })
+
+    await mcpList({}, ctx)
+
+    expect(list).toHaveBeenCalledWith(
+      { node: 'dev', workspace: undefined, root: undefined },
+      undefined,
+      undefined,
+    )
+  })
+
+  it('needs a server before a selector can page tools', async () => {
+    const list = vi.fn(ok)
+    const ctx = context(dev, { mcp: mcpWith({ list }) })
+
+    await expect(mcpList({ selector: ['1-32'] }, ctx)).rejects.toMatchObject({
+      code: 'bad_frame',
+      data: { reason: 'target_required', field: 'selector' },
+    })
+    expect(list).not.toHaveBeenCalled()
+  })
+
+  it('rejects raw on an item selector', async () => {
+    const list = vi.fn(ok)
+    const ctx = context(dev, { mcp: mcpWith({ list }) })
+
+    await expect(mcpList({ server: 'files', selector: ['raw'] }, ctx)).rejects.toMatchObject({
+      code: 'bad_frame',
+      data: { reason: 'selector_unsupported', kind: 'raw' },
+    })
+    expect(list).not.toHaveBeenCalled()
+  })
+
+  it('refuses a global target instead of inventing a node', async () => {
+    const list = vi.fn(ok)
+    const ctx = context(host, { mcp: mcpWith({ list }) })
+
+    await expect(mcpList({}, ctx)).rejects.toMatchObject({ code: 'node_required' })
+    expect(list).not.toHaveBeenCalled()
+  })
+})
+
+describe('mcpResources', () => {
+  it('forwards the one required server and its item selector', async () => {
+    const resources = vi.fn(ok)
+    const ctx = context(dev, { mcp: mcpWith({ resources }) })
+
+    await mcpResources({ server: 'files', selector: ['33-64'] }, ctx)
+
+    expect(resources).toHaveBeenCalledWith(
+      { node: 'dev', workspace: undefined, root: undefined },
+      'files',
+      ['33-64'],
+    )
+  })
+
+  it('rejects raw on an item selector', async () => {
+    const resources = vi.fn(ok)
+    const ctx = context(dev, { mcp: mcpWith({ resources }) })
+
+    await expect(mcpResources({ server: 'files', selector: ['raw'] }, ctx)).rejects.toMatchObject({
+      code: 'bad_frame',
+      data: { reason: 'selector_unsupported', kind: 'raw' },
+    })
+    expect(resources).not.toHaveBeenCalled()
+  })
+})
+
+describe('mcpResource', () => {
+  it('forwards the URI and real-line selector without an inline budget', async () => {
+    const resource = vi.fn(ok)
+    const ctx = context(dev, { mcp: mcpWith({ resource }) })
+
+    await mcpResource({ server: 'files', uri: 'file:///tmp/a', selector: ['100-200'] }, ctx)
+
+    expect(resource).toHaveBeenCalledWith(
+      { node: 'dev', workspace: undefined, root: undefined },
+      'files',
+      'file:///tmp/a',
+      ['100-200'],
+    )
+    expect(resource.mock.calls[0]).toHaveLength(4)
+  })
+
+  it('accepts raw because a resource read is real lines', async () => {
+    const resource = vi.fn(ok)
+    const ctx = context(dev, { mcp: mcpWith({ resource }) })
+
+    await mcpResource({ server: 'files', uri: 'file:///tmp/a', selector: ['raw'] }, ctx)
+
+    expect(resource).toHaveBeenCalledWith(
+      { node: 'dev', workspace: undefined, root: undefined },
+      'files',
+      'file:///tmp/a',
+      ['raw'],
+    )
+  })
+})
+
+describe('mcpToolDescribe', () => {
+  it('forwards the server and tool', async () => {
+    const describeTool = vi.fn(ok)
+    const ctx = context(project, {
+      bindings: bindingsHolding('dev'),
+      mcp: mcpWith({ describe: describeTool }),
+    })
+
+    await mcpToolDescribe({ server: 'files', tool: 'read_file' }, ctx)
+
+    expect(describeTool).toHaveBeenCalledWith(
+      { node: 'dev', workspace: 'proj', root: '/roots/dev/proj' },
+      'files',
+      'read_file',
+    )
+  })
+
+  it('refuses a selector the description has nothing to page', async () => {
+    const describeTool = vi.fn(ok)
+    const ctx = context(dev, { mcp: mcpWith({ describe: describeTool }) })
+
+    await expect(
+      mcpToolDescribe({ server: 'files', tool: 'read_file', selector: ['1-5'] }, ctx),
+    ).rejects.toMatchObject({
+      code: 'bad_frame',
+      data: { reason: 'selector_unsupported', field: 'selector' },
+    })
+    expect(describeTool).not.toHaveBeenCalled()
+  })
+})
+
+describe('mcpToolCall', () => {
+  it('passes the arguments object through unchanged', async () => {
+    let received: unknown
+    const call = vi.fn(async (_scope: unknown, _server: unknown, _tool: unknown, args: unknown) => {
+      received = args
+      return { value: {}, text: 'ok' }
+    })
+    const ctx = context(dev, { mcp: mcpWith({ call }) })
+    const args = { path: '/tmp/a', options: { lines: [1, 2] } }
+
+    await mcpToolCall({ server: 'files', tool: 'read_file', arguments: args, timeout: 5000 }, ctx)
+
+    expect(call).toHaveBeenCalledWith(
+      { node: 'dev', workspace: undefined, root: undefined },
+      'files',
+      'read_file',
+      args,
+    )
+    expect(received).toBe(args)
+  })
+
+  it('calls with an empty object when the tool takes no arguments', async () => {
+    const call = vi.fn(ok)
+    const ctx = context(dev, { mcp: mcpWith({ call }) })
+
+    await mcpToolCall({ server: 'files', tool: 'ping', timeout: 5000 }, ctx)
+
+    expect(call).toHaveBeenCalledWith(
+      { node: 'dev', workspace: undefined, root: undefined },
+      'files',
+      'ping',
+      {},
+    )
+  })
+
+  it('keeps the required timeout out of the forwarded call', async () => {
+    const call = vi.fn(ok)
+    const ctx = context(dev, { mcp: mcpWith({ call }) })
+
+    await mcpToolCall({ server: 'files', tool: 'ping', timeout: 5 }, ctx)
+
+    expect(call.mock.calls[0]).toHaveLength(4)
+  })
+})
+
+describe('mcpReload', () => {
+  it('restarts the named server from the resolved target', async () => {
+    const control = vi.fn(ok)
+    const ctx = context(project, { bindings: bindingsHolding('dev'), mcp: mcpWith({ control }) })
+
+    await mcpReload({ server: 'files', timeout: 5000 }, ctx)
+
+    expect(control).toHaveBeenCalledWith(
+      { node: 'dev', workspace: 'proj', root: '/roots/dev/proj' },
+      'restart',
+      'files',
+    )
+  })
+
+  it('acts on every configured server when none is named', async () => {
+    const control = vi.fn(ok)
+    const ctx = context(dev, { mcp: mcpWith({ control }) })
+
+    await mcpReload({ timeout: 5000 }, ctx)
+
+    expect(control).toHaveBeenCalledWith(
+      { node: 'dev', workspace: undefined, root: undefined },
+      'restart',
+      undefined,
+    )
+    expect(control.mock.calls[0]).toHaveLength(3)
+  })
+})
+
+describe('structured failures', () => {
+  it('lets a source failure cross with its code and data intact', async () => {
+    const list = vi.fn(async () => {
+      throw new CoreError('mcp_unavailable', 'server is down', { reason: 'idle_stopped' })
+    })
+    const ctx = context(dev, { mcp: mcpWith({ list }) })
+
+    await expect(mcpList({}, ctx)).rejects.toMatchObject({
+      code: 'mcp_unavailable',
+      message: 'server is down',
+      data: { reason: 'idle_stopped' },
+    })
+  })
+})
+
+function mcpWith(overrides: Partial<ToolContext['mcp']>): ToolContext['mcp'] {
+  return {
+    list: vi.fn(ok),
+    describe: vi.fn(ok),
+    resources: vi.fn(ok),
+    call: vi.fn(ok),
+    resource: vi.fn(ok),
+    control: vi.fn(ok),
+    ...overrides,
+  }
+}

@@ -1,0 +1,40 @@
+import { optionalString, optionalStrings, requiredString } from '#arcanist/operations/args'
+import { operationScope } from '#arcanist/operations/scope'
+import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
+import { assertSelector } from '#arcanist/selection/schema'
+
+import type { Operation } from '#arcanist/tools/pipeline'
+import type { OperationTable } from '#arcanist/tools/registry'
+
+export const workspaceList: Operation = async (args, ctx) => {
+  const scope = operationScope(ctx)
+  const selector = optionalStrings(args, 'selector')
+  assertSelector(READ_CAPABILITIES['workspace.list'], selector)
+  return ctx.workspace.list(scope.node, selector)
+}
+
+export const workspaceOpen: Operation = async (args, ctx) => {
+  const scope = operationScope(ctx)
+  return ctx.workspace.open(scope.node, requiredString(args, 'path'), optionalString(args, 'name'))
+}
+
+export const workspaceClose: Operation = async (_args, ctx) => {
+  const scope = operationScope(ctx)
+  if (scope.workspace === undefined) throw new Error('workspace target resolved without a name')
+  // P8 adds the lease hold and graceful timeout; the current port owns unbind.
+  return ctx.workspace.close(scope.node, scope.workspace)
+}
+
+export const workspaceStatus: Operation = async (_args, ctx) => {
+  const scope = operationScope(ctx)
+  if (scope.workspace === undefined) throw new Error('workspace target resolved without a name')
+  // P8 adds the combined, selector-pageable service view.
+  return ctx.workspace.status(scope.node, scope.workspace)
+}
+
+export const workspaceOperations: OperationTable = {
+  'workspace.list': workspaceList,
+  'workspace.open': workspaceOpen,
+  'workspace.close': workspaceClose,
+  'workspace.status': workspaceStatus,
+}

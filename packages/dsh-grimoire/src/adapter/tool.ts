@@ -28,12 +28,33 @@ export function toCallContext(exec: ToolRunContext, log: AdapterLogger): CallCon
 }
 
 /**
- * The tools whose results may carry advice.
+ * The tools whose results may carry advice when the spec predates contracts.
+ *
+ * A contract states its own synchronous advisory kinds, so this table is read
+ * only for a hand-written spec that carries none.
  */
 const ADVISED_TOOLS: Readonly<Record<string, boolean>> = {
   workspace: true,
   write: true,
   edit: true,
+}
+
+/**
+ * The synchronous advisory kinds one spec may carry.
+ *
+ * `undefined` means the spec predates the catalog: no declaration exists to
+ * limit, and the legacy tool-name table decides eligibility. A contract always
+ * answers, including with an empty set, so an async-only declaration never
+ * collects synchronously.
+ */
+function declaredAdvice(spec: ToolSpec): ReadonlySet<string> | undefined {
+  const contract = spec.contract
+  if (contract === undefined) return undefined
+  return new Set(
+    contract.advisories
+      .filter((advisory) => advisory.delivery === 'sync')
+      .map((advisory) => advisory.kind),
+  )
 }
 
 /**
@@ -66,21 +87,28 @@ async function withinBudget(
  * the tool's value and content are exactly what the tool produced. A call with no
  * recorded offer, a tool whose result never carries advice, and a deployment that
  * mounted no provider all ask nothing at all.
+ *
+ * The declaration is the limit: a contract carries only the sync kinds it names,
+ * while a pre-catalog spec keeps the tool-name eligibility and carries every
+ * collected suggestion.
+ *
  * @param ctx - the context the call ran on.
- * @param tool - the tool name, which decides whether advice is collected.
+ * @param spec - the tool, which decides whether advice is collected.
  * @param call - the call's agent, cancellation and budget.
  * @param log - where a provider failure is reported.
  * @returns the advisories to append, in collection order.
  */
 async function collectAdvice(
   ctx: ToolContext,
-  tool: string,
+  spec: ToolSpec,
   call: CallContext,
   log: AdapterLogger,
 ): Promise<readonly Advisory[]> {
   const seam = ctx.advice
   if (seam === undefined || seam.provider === undefined || seam.offers.length === 0) return []
-  if (!ADVISED_TOOLS[tool]) return []
+  const declared = declaredAdvice(spec)
+  const eligible = declared === undefined ? ADVISED_TOOLS[spec.name] === true : declared.size > 0
+  if (!eligible) return []
   const provider = seam.provider
   const deadlineMs = call.deadlineMs ?? ADVICE_DEADLINE_MS
   const collected: Advisory[] = []
@@ -94,10 +122,12 @@ async function collectAdvice(
     try {
       collected.push(...(await withinBudget(provider.collect(input), deadlineMs)))
     } catch (error) {
-      log(`arcanist: cannot collect advice for ${tool}: ${describeError(error)}`)
+      log(`arcanist: cannot collect advice for ${spec.name}: ${describeError(error)}`)
     }
   }
-  return collected
+  return declared === undefined
+    ? collected
+    : collected.filter((advisory) => declared.has(advisory.kind))
 }
 
 /** Register one core tool as a dsh tool. */
@@ -120,9 +150,10 @@ export function toDshTool(
       try {
         const produced = await spec.execute(args as object, ctx)
         const outcome = project(produced)
-        const advisories = await collectAdvice(ctx, spec.name, call, log)
+        const advisories = await collectAdvice(ctx, spec, call, log)
         // `toCanonical` orders the advisories, so appending is the whole join:
-        // the value, the content parts and the empty starting list are untouched.
+        // the value and the content parts are untouched, and the call's own
+        // suggestions keep their place ahead of the collected ones.
         return toCanonical(
           advisories.length === 0
             ? outcome

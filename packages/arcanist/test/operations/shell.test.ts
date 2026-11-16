@@ -1,0 +1,147 @@
+import { describe, expect, it, vi } from 'vitest'
+
+import { shellRun } from '#arcanist/operations/shell'
+
+import { makeContext } from '../support/context.js'
+
+import type { Target } from '#arcanist/domain/target'
+import type { BindingPort } from '#arcanist/ports/types'
+import type { ShellSource } from '#arcanist/sources/types'
+import type { OperationContext } from '#arcanist/tools/pipeline'
+import type { Produced } from '#arcanist/tools/produced'
+
+const ran: Produced = { value: { id: 'r1' }, text: '[exit 0]\nok' }
+
+const bindings: BindingPort = {
+  nodesFor: () => ['dev'],
+  root: (node, workspace) => `/real/${node}/${workspace}`,
+  list: async () => [],
+  bind: async (node, path) => ({ node, name: 'proj', path, status: 'stopped' }),
+  unbind: async () => {},
+}
+
+const nodeTarget: Target = { kind: 'node', node: 'dev' }
+const workspaceTarget: Target = { kind: 'workspace', workspace: 'proj' }
+const globalTarget: Target = { kind: 'global' }
+
+describe('shell.run', () => {
+  it('runs on a node with the caller timeout and no background flag', async () => {
+    const run = vi.fn<ShellSource['run']>(async () => ran)
+    const ctx: OperationContext = {
+      ...makeContext({ shell: { run } }),
+      target: nodeTarget,
+    }
+
+    const produced = await shellRun({ workdir: '/srv/app', command: 'ls -l', timeout: 2500 }, ctx)
+
+    expect(produced).toBe(ran)
+    expect(run.mock.calls).toEqual([
+      [
+        { node: 'dev' },
+        {
+          workdir: '/srv/app',
+          command: 'ls -l',
+          shell: undefined,
+          runInBackground: false,
+          timeoutMs: 2500,
+        },
+      ],
+    ])
+  })
+
+  it('runs inside a workspace root with the shell and background flag forwarded', async () => {
+    const run = vi.fn<ShellSource['run']>(async () => ran)
+    const ctx: OperationContext = {
+      ...makeContext({ shell: { run }, bindings }),
+      target: workspaceTarget,
+    }
+
+    await shellRun(
+      {
+        workdir: 'src',
+        command: 'npm test',
+        shell: 'bash',
+        run_in_background: true,
+        timeout: 1,
+      },
+      ctx,
+    )
+
+    expect(run.mock.calls).toEqual([
+      [
+        { node: 'dev', workspace: 'proj', root: '/real/dev/proj' },
+        {
+          workdir: 'src',
+          command: 'npm test',
+          shell: 'bash',
+          runInBackground: true,
+          timeoutMs: 1,
+        },
+      ],
+    ])
+  })
+
+  it('does not claim to store the description the contract carries', async () => {
+    const run = vi.fn<ShellSource['run']>(async () => ran)
+    const ctx: OperationContext = {
+      ...makeContext({ shell: { run } }),
+      target: nodeTarget,
+    }
+
+    await shellRun(
+      { workdir: '/srv/app', command: 'ls', description: 'list files', timeout: 1000 },
+      ctx,
+    )
+
+    const input = run.mock.calls[0]?.[1]
+    expect(Object.keys(input ?? {})).toEqual([
+      'workdir',
+      'command',
+      'shell',
+      'runInBackground',
+      'timeoutMs',
+    ])
+  })
+
+  it('refuses a relative workdir on a node target before the node runs anything', async () => {
+    const run = vi.fn<ShellSource['run']>(async () => ran)
+    const ctx: OperationContext = {
+      ...makeContext({ shell: { run } }),
+      target: nodeTarget,
+    }
+
+    await expect(
+      shellRun({ workdir: 'src', command: 'ls', timeout: 1000 }, ctx),
+    ).rejects.toMatchObject({ code: 'path_invalid', data: { reason: 'not_absolute' } })
+    expect(run).not.toHaveBeenCalled()
+  })
+
+  it('refuses an absolute workdir inside a workspace', async () => {
+    const run = vi.fn<ShellSource['run']>(async () => ran)
+    const ctx: OperationContext = {
+      ...makeContext({ shell: { run }, bindings }),
+      target: workspaceTarget,
+    }
+
+    await expect(
+      shellRun({ workdir: '/etc', command: 'ls', timeout: 1000 }, ctx),
+    ).rejects.toMatchObject({
+      code: 'path_invalid',
+      data: { reason: 'absolute_in_workspace' },
+    })
+    expect(run).not.toHaveBeenCalled()
+  })
+
+  it('refuses the global target: a command needs a node', async () => {
+    const run = vi.fn<ShellSource['run']>(async () => ran)
+    const ctx: OperationContext = {
+      ...makeContext({ shell: { run } }),
+      target: globalTarget,
+    }
+
+    await expect(
+      shellRun({ workdir: '/srv/app', command: 'ls', timeout: 1000 }, ctx),
+    ).rejects.toMatchObject({ code: 'node_required' })
+    expect(run).not.toHaveBeenCalled()
+  })
+})

@@ -1,3 +1,4 @@
+import type { ToolContract } from '#arcanist/contracts/types'
 import type { AnchorStore } from '#arcanist/domain/anchor'
 import type { Anchor } from '#arcanist/domain/scope'
 import type { BindingPort, Metrics } from '#arcanist/ports/types'
@@ -64,5 +65,11 @@ export interface ToolSpec<A extends object = object> {
   readonly name: string
   readonly description: string
   readonly parameters: JsonSchemaObject
+  /**
+   * The declaration this spec was composed from, when it came from the contract
+   * catalog. Hand-written specs written before the catalog omit it; the adapter
+   * keeps their legacy advice eligibility.
+   */
+  readonly contract?: ToolContract
   execute(args: A, ctx: ToolContext): Promise<Produced>
 }
