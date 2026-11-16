@@ -130,7 +130,7 @@ export class NodeChains {
 }
 
 /** One workspace row, mapped onto the model-facing summary. */
-function summaryOf(node: string, info: WorkspaceInfo): WorkspaceSummary {
+export function summaryOf(node: string, info: WorkspaceInfo): WorkspaceSummary {
   return {
     node,
     name: info.name,

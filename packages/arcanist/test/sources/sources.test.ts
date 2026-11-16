@@ -72,8 +72,15 @@ describe('workspace source', () => {
   }
 
   it('lists, opens, closes, reloads, and reports status', async () => {
+    const wire = {
+      name: 'proj',
+      path: '/home/dev/proj',
+      status: 'stopped',
+      mcp: [{ server: 'full', status: 'stopped' }],
+      lsp: [{ server: 'tsgo', status: 'running' }],
+    }
     const request = vi.fn(async (_node: string, method: string) =>
-      method === 'workspace.reload' ? { ...summary, status: 'running' } : summary,
+      method === 'workspace.reload' ? { ...wire, status: 'running' } : wire,
     )
     const rpc: RpcPort = { request: request as unknown as RpcPort['request'] }
     const source = workspaceSource(rpc, bindings)
@@ -86,9 +93,20 @@ describe('workspace source', () => {
     })
     await expect(source.close('dev', 'proj')).resolves.toMatchObject({ value: { closed: true } })
     await expect(source.reload('dev', 'proj')).resolves.toMatchObject({
-      value: { status: 'running' },
+      value: { node: 'dev', status: 'running', mcp: ['full'], lsp: ['tsgo'] },
     })
-    await expect(source.status('dev', 'proj')).resolves.toMatchObject({ value: { name: 'proj' } })
+    const status = await source.status('dev', 'proj')
+    expect(status.value).toStrictEqual({
+      node: 'dev',
+      name: 'proj',
+      path: '/home/dev/proj',
+      status: 'stopped',
+      mcp: ['full'],
+      lsp: ['tsgo'],
+    })
+    expect(status.text).toBe(
+      'node=dev workspace=proj path=/home/dev/proj (stopped) mcp [full] lsp [tsgo]',
+    )
   })
 
   it('continues after the default workspace window', async () => {

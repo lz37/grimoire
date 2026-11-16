@@ -1,8 +1,11 @@
 import { METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS } from 'sigil'
 
 import { textProduced } from '#arcanist/render/text'
+import { summaryOf } from '#arcanist/runtime/bindings'
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
 import { readItems } from '#arcanist/selection/items'
+
+import type { WorkspaceInfo } from 'sigil'
 
 import type { Json } from '#arcanist/domain/errors'
 import type { BindingPort, RpcPort, WorkspaceSummary } from '#arcanist/ports/types'
@@ -70,12 +73,14 @@ export function workspaceSource(rpc: RpcPort, bindings: BindingPort): WorkspaceS
       return textProduced({ node, name, closed: true }, `closed ${node}/${name}`)
     },
     async reload(node, name) {
-      const raw = await rpc.request<WorkspaceSummary>(node, METHOD_WORKSPACE_RELOAD, { name })
-      return textProduced(summaryValue(raw), render(raw))
+      const raw = await rpc.request<WorkspaceInfo>(node, METHOD_WORKSPACE_RELOAD, { name })
+      const workspace = summaryOf(node, raw)
+      return textProduced(summaryValue(workspace), render(workspace))
     },
     async status(node, name) {
-      const raw = await rpc.request<WorkspaceSummary>(node, METHOD_WORKSPACE_STATUS, { name })
-      return textProduced(summaryValue(raw), render(raw))
+      const raw = await rpc.request<WorkspaceInfo>(node, METHOD_WORKSPACE_STATUS, { name })
+      const workspace = summaryOf(node, raw)
+      return textProduced(summaryValue(workspace), render(workspace))
     },
   }
 }
