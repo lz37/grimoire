@@ -22,9 +22,14 @@
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "gen:contracts": "pkl-gen-typescript ../../conformance/tools/shared/Tool.pkl -o src/contracts/generated",
+    "prebuild": "pnpm gen:contracts",
+    "build": "tsc -p tsconfig.build.json && node scripts/build.ts",
     "typecheck": "pnpm build && tsc -p tsconfig.json",
-    "test": "vitest run"
+    "pretest": "pnpm build",
+    "test": "vitest run",
+    "precheck": "pnpm gen:contracts",
+    "check": "tsc -p tsconfig.json"
   },
   "dependencies": {
     "sigil": "workspace:*"

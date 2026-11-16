@@ -168,6 +168,10 @@ overrides:
   undici: 8.12.3
   zod: 4.6.7
 
+patchedDependencies:
+  '@pkl-community/pkl-typescript@0.0.17': efca942b9458e244e8c1ca42b27dd8e0a0497d0f799d274327b6721e8dcf65ef
+  unplugin-macros@0.23.4: 1ee7ee56c998a08321f46923f4953febd8bfd10b5c0594527a818536c157ac9a
+
 importers:
 
   .:
@@ -180,7 +184,7 @@ importers:
         version: 0.30.2
       '@pkl-community/pkl-typescript':
         specifier: 0.0.17
-        version: 0.0.17(@pkl-community/pkl@0.30.2)(supports-color@7.2.0)
+        version: 0.0.17(patch_hash=efca942b9458e244e8c1ca42b27dd8e0a0497d0f799d274327b6721e8dcf65ef)(@pkl-community/pkl@0.30.2)(supports-color@7.2.0)
       '@types/node':
         specifier: ^24.0.0
         version: 24.19.2
@@ -201,7 +205,7 @@ importers:
         version: 7.0.2
       unplugin-macros:
         specifier: 0.23.4
-        version: 0.23.4(esbuild@0.28.2)(rolldown@1.2.15)(vite@8.3.5(@types/node@24.19.2)(esbuild@0.28.2)(yaml@2.9.1))(vitest@5.0.5(@types/node@24.19.2)(vite@8.3.5(@types/node@24.19.2)(esbuild@0.28.2)(yaml@2.9.1)))
+        version: 0.23.4(patch_hash=1ee7ee56c998a08321f46923f4953febd8bfd10b5c0594527a818536c157ac9a)(esbuild@0.28.2)(rolldown@1.2.15)(vite@8.3.5(@types/node@24.19.2)(esbuild@0.28.2)(yaml@2.9.1))(vitest@5.0.5(@types/node@24.19.2)(vite@8.3.5(@types/node@24.19.2)(esbuild@0.28.2)(yaml@2.9.1)))
       vitest:
         specifier: 5.0.5
         version: 5.0.5(@types/node@24.19.2)(vite@8.3.5(@types/node@24.19.2)(esbuild@0.28.2)(yaml@2.9.1))
@@ -2980,7 +2984,7 @@ snapshots:
   '@pkl-community/pkl-linux-x64@0.30.2':
     optional: true
 
-  '@pkl-community/pkl-typescript@0.0.17(@pkl-community/pkl@0.30.2)(supports-color@7.2.0)':
+  '@pkl-community/pkl-typescript@0.0.17(patch_hash=efca942b9458e244e8c1ca42b27dd8e0a0497d0f799d274327b6721e8dcf65ef)(@pkl-community/pkl@0.30.2)(supports-color@7.2.0)':
     dependencies:
       '@pkl-community/pkl': 0.30.2
       chalk: 4.1.2
@@ -3888,7 +3892,7 @@ snapshots:
 
   undici-types@7.24.6: {}
 
-  unplugin-macros@0.23.4(esbuild@0.28.2)(rolldown@1.2.15)(vite@8.3.5(@types/node@24.19.2)(esbuild@0.28.2)(yaml@2.9.1))(vitest@5.0.5(@types/node@24.19.2)(vite@8.3.5(@types/node@24.19.2)(esbuild@0.28.2)(yaml@2.9.1))):
+  unplugin-macros@0.23.4(patch_hash=1ee7ee56c998a08321f46923f4953febd8bfd10b5c0594527a818536c157ac9a)(esbuild@0.28.2)(rolldown@1.2.15)(vite@8.3.5(@types/node@24.19.2)(esbuild@0.28.2)(yaml@2.9.1))(vitest@5.0.5(@types/node@24.19.2)(vite@8.3.5(@types/node@24.19.2)(esbuild@0.28.2)(yaml@2.9.1))):
     dependencies:
       import-without-cache: 0.4.1
       magic-string-ast: 2.1.1

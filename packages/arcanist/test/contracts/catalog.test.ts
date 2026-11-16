@@ -1,0 +1,420 @@
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+
+import { UriSource, newEvaluator } from '@pkl-community/pkl-typescript'
+import { build } from 'esbuild'
+import Macros from 'unplugin-macros/esbuild'
+import { describe, expect, it } from 'vitest'
+
+import { CONTRACTS } from '#arcanist/contracts/catalog'
+import { normalizeTools } from '#arcanist/contracts/normalize'
+
+import type { ContractSchema, ToolContract } from '#arcanist/contracts/types'
+
+const REPOSITORY = fileURLToPath(new URL('../../../..', import.meta.url))
+const TOOLS_DIRECTORY = path.join(REPOSITORY, 'conformance', 'tools')
+
+function contract(name: string): ToolContract {
+  const found = CONTRACTS.find((entry) => entry.name === name)
+  if (!found) throw new Error(`missing contract: ${name}`)
+  return found
+}
+
+function schemaAt(entry: ToolContract, schemaPath: readonly string[]): ContractSchema | undefined {
+  let schema: ContractSchema = entry.parameters
+  for (const segment of schemaPath) {
+    if (segment === '[]') {
+      if (schema.type !== 'array') return undefined
+      schema = schema.items
+      continue
+    }
+    if (schema.type !== 'object') return undefined
+    const next: ContractSchema | undefined = schema.properties[segment]
+    if (!next) return undefined
+    schema = next
+  }
+  return schema
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+interface ExpectedMetadata {
+  readonly targetKinds: unknown[]
+  readonly selectorProfiles: unknown[]
+}
+
+function expectRecord(value: unknown, owner: string): Record<string, unknown> {
+  if (!isRecord(value)) throw new Error(`${owner} is not an object`)
+  return value
+}
+
+/** Compares the direct Pkl value with the catalog without reusing its normalizer. */
+function expectRawSchema(
+  raw: Record<string, unknown>,
+  schema: ContractSchema,
+  path: readonly string[],
+  metadata: ExpectedMetadata,
+): void {
+  expect(schema.type).toBe(raw.type)
+  expect(schema.description).toBe(raw.description ?? undefined)
+  switch (schema.type) {
+    case 'string':
+      expect(schema.enum).toEqual(raw.enum ?? undefined)
+      expect(schema).not.toHaveProperty('kinds')
+      if (raw.kinds != null) metadata.targetKinds.push({ path, kinds: raw.kinds })
+      return
+    case 'integer':
+      expect(schema.minimum).toBe(raw.minimum ?? undefined)
+      expect(schema.maximum).toBe(raw.maximum ?? undefined)
+      return
+    case 'boolean':
+      return
+    case 'object': {
+      expect(schema.additionalProperties).toBe(raw.additionalProperties)
+      expect(schema.required).toEqual(raw.required)
+      const properties = raw.properties == null ? new Map() : raw.properties
+      if (!(properties instanceof Map)) throw new Error('raw object properties are not a mapping')
+      expect(Object.keys(schema.properties)).toEqual([...properties.keys()])
+      for (const [name, child] of properties) {
+        expectRawSchema(
+          expectRecord(child, `raw property ${String(name)}`),
+          schema.properties[String(name)],
+          [...path, String(name)],
+          metadata,
+        )
+      }
+      return
+    }
+    case 'array':
+      expect(schema).not.toHaveProperty('profile')
+      if (raw.profile != null) metadata.selectorProfiles.push({ path, profile: raw.profile })
+      expectRawSchema(
+        expectRecord(raw.items, 'raw array items'),
+        schema.items,
+        [...path, '[]'],
+        metadata,
+      )
+  }
+}
+
+async function evaluateRawTools(): Promise<{ file: string; value: Record<string, unknown> }[]> {
+  const files = (await readdir(TOOLS_DIRECTORY)).filter((name) => name.endsWith('.pkl')).toSorted()
+  const evaluator = await newEvaluator({
+    allowedModules: ['pkl:', 'file:'],
+    allowedResources: [],
+    env: {},
+    properties: {},
+    rootDir: REPOSITORY,
+  })
+  try {
+    return await Promise.all(
+      files.map(async (file) => {
+        const value: unknown = await evaluator.evaluateOutputValue(
+          UriSource(pathToFileURL(path.join(TOOLS_DIRECTORY, file)).href),
+        )
+        if (!isRecord(value)) throw new Error(`raw tool ${file} is not an object`)
+        return { file, value }
+      }),
+    )
+  } finally {
+    evaluator.close()
+  }
+}
+
+describe('tool contract catalog', () => {
+  it('preserves __proto__ as own schema data across macro serialization', async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), 'arcanist-macro-'))
+    try {
+      await writeFile(
+        path.join(directory, 'fixture.macro.ts'),
+        `export function value() {
+          return Object.fromEntries([[
+            '__proto__',
+            { properties: Object.fromEntries([['__proto__', { type: 'string' }]]) },
+          ]])
+        }\n`,
+      )
+      await writeFile(
+        path.join(directory, 'entry.ts'),
+        `import { value } from './fixture.macro.ts' with { type: 'macro' }
+         export const result = value()\n`,
+      )
+      const output = await build({
+        absWorkingDir: directory,
+        entryPoints: ['entry.ts'],
+        format: 'esm',
+        logLevel: 'silent',
+        platform: 'node',
+        plugins: [Macros()],
+        target: 'es2023',
+        write: false,
+      })
+      if (output.outputFiles.length !== 1) throw new Error('macro regression did not build once')
+      const code = output.outputFiles[0].text
+      // The module exists only as generated bytes in this module-loading regression.
+      const loaded = expectRecord(
+        await import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`),
+        'compiled macro module',
+      )
+      const root = expectRecord(loaded.result, 'compiled macro result')
+      expect(Object.hasOwn(root, '__proto__')).toBe(true)
+      expect(Object.getPrototypeOf(root)).toBe(Object.prototype)
+      const nested = expectRecord(root['__proto__'], 'nested prototype property')
+      const properties = expectRecord(nested.properties, 'nested schema properties')
+      expect(Object.hasOwn(properties, '__proto__')).toBe(true)
+      expect(Object.getPrototypeOf(properties)).toBe(Object.prototype)
+      expect(properties['__proto__']).toEqual({ type: 'string' })
+    } finally {
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
+  it('pins the frozen tool sets', () => {
+    expect(CONTRACTS).toHaveLength(41)
+    expect(new Set(CONTRACTS.map((entry) => entry.name)).size).toBe(41)
+    expect(new Set(CONTRACTS.map((entry) => entry.adapter)).size).toBe(41)
+    expect(CONTRACTS.filter((entry) => entry.nextSelectable)).toHaveLength(23)
+    expect(CONTRACTS.filter((entry) => entry.resultable).map((entry) => entry.name)).toEqual([
+      'mcp_tool_call',
+      'shell',
+    ])
+    expect(CONTRACTS.filter((entry) => entry.interruptible).map((entry) => entry.name)).toEqual([
+      'wait',
+    ])
+    expect(
+      CONTRACTS.filter((entry) => entry.execution === 'async').map((entry) => entry.name),
+    ).toEqual(['subagent'])
+    expect(
+      CONTRACTS.filter((entry) => entry.execution === 'by_parameter').map((entry) => [
+        entry.name,
+        entry.executionParameter,
+      ]),
+    ).toEqual([['shell', 'run_in_background']])
+    expect(CONTRACTS.filter((entry) => entry.execution === 'sync')).toHaveLength(39)
+    for (const entry of CONTRACTS) {
+      if (entry.execution === 'by_parameter') continue
+      expect(entry.executionParameter).toBeNull()
+    }
+  })
+
+  it('rejects split output ownership and filename mismatches during the build', () => {
+    const value = {
+      name: 'invalid',
+      description: 'Invalid contract used to prove build validation',
+      adapter: 'invalid.operation',
+      execution: 'sync',
+      execution_parameter: null,
+      interruptible: false,
+      parameters: new Map(),
+      required: [],
+      resultable: false,
+      next_selectable: true,
+      advisories: [],
+    }
+    expect(() =>
+      normalizeTools([{ source: 'invalid.pkl', value: { ...value, resultable: true } }]),
+    ).toThrow('resultable and next_selectable are mutually exclusive')
+    expect(() => normalizeTools([{ source: 'other.pkl', value }])).toThrow(
+      'tool name "invalid" must match its filename',
+    )
+  })
+
+  it('keeps advisory keys and declaration order', () => {
+    const shell = contract('shell').advisories
+    expect(shell).toHaveLength(1)
+    expect(Object.keys(shell[0])).toEqual([
+      'kind',
+      'delivery',
+      'occurrence',
+      'trigger',
+      'condition',
+      'carries',
+      'wakeIdle',
+    ])
+    expect(shell[0]).toMatchObject({
+      kind: 'job_finished',
+      delivery: 'async',
+      occurrence: 'always',
+      carries: 'result_id',
+      wakeIdle: true,
+    })
+    expect(
+      contract('subagent').advisories.map(({ kind, carries, wakeIdle }) => [
+        kind,
+        carries,
+        wakeIdle,
+      ]),
+    ).toEqual([['subagent_finished', 'final_result', true]])
+    expect(contract('edit').advisories.map(({ kind }) => kind)).toEqual([
+      'lsp-diagnostics',
+      'lsp-config',
+      'retry',
+    ])
+    expect(contract('write').advisories.map(({ kind }) => kind)).toEqual([
+      'lsp-diagnostics',
+      'lsp-config',
+    ])
+    expect(contract('ws_open').advisories.map(({ kind }) => kind)).toEqual([
+      'lsp-config',
+      'mcp_startup',
+    ])
+    expect(contract('wait').advisories).toEqual([])
+    expect(contract('delete').advisories).toEqual([])
+  })
+
+  it('keeps nested object shapes, closure, and required names', () => {
+    const permissions = schemaAt(contract('subagent'), ['permissions'])
+    expect(permissions).toMatchObject({
+      type: 'object',
+      additionalProperties: false,
+      required: [],
+    })
+    if (permissions?.type !== 'object') throw new Error('permissions is not an object')
+
+    const allow = permissions.properties.allow
+    expect(allow).toMatchObject({ type: 'array' })
+    if (allow?.type !== 'array') throw new Error('allow is not an array')
+    expect(allow.items).toEqual({ type: 'string' })
+
+    const argumentsSchema = schemaAt(contract('mcp_tool_call'), ['arguments'])
+    expect(argumentsSchema).toMatchObject({
+      type: 'object',
+      additionalProperties: true,
+      properties: {},
+      required: [],
+    })
+
+    const job = schemaAt(contract('wait'), ['jobs', '[]'])
+    expect(job).toMatchObject({
+      type: 'object',
+      additionalProperties: false,
+      required: ['id'],
+    })
+    if (job?.type !== 'object') throw new Error('wait job is not an object')
+    expect(Object.keys(job.properties)).toEqual(['target', 'id'])
+  })
+
+  it('preserves enums, integer bounds, and array items', () => {
+    expect(schemaAt(contract('grep'), ['mode'])).toMatchObject({
+      type: 'string',
+      enum: ['content', 'count'],
+    })
+    expect(schemaAt(contract('wait'), ['timeout'])).toMatchObject({
+      type: 'integer',
+      minimum: 1,
+      maximum: 600000,
+    })
+    expect(schemaAt(contract('mcp_reload'), ['timeout'])).toMatchObject({
+      type: 'integer',
+      minimum: 1,
+    })
+    expect(schemaAt(contract('mcp_reload'), ['timeout'])).not.toHaveProperty('maximum')
+    expect(schemaAt(contract('lsp_definition'), ['line'])).toEqual({
+      type: 'integer',
+      description: 'One-based line number',
+      minimum: 1,
+    })
+    expect(schemaAt(contract('glob'), ['selector'])).toMatchObject({
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Item ranges over matched paths, e.g. "1-100" or "-20"; "raw" is rejected.',
+    })
+  })
+
+  it('extracts target kinds and selector profiles without schema leakage', () => {
+    expect(contract('glob').targetKinds).toEqual([
+      { path: ['target'], kinds: ['node', 'workspace'] },
+    ])
+    expect(contract('glob').selectorProfiles).toEqual([{ path: ['selector'], profile: 'item' }])
+    expect(contract('subagent').targetKinds).toEqual([
+      { path: ['default_target'], kinds: ['global', 'node', 'workspace'] },
+      { path: ['permissions', 'allow', '[]'], kinds: ['global', 'node', 'workspace'] },
+      { path: ['permissions', 'deny', '[]'], kinds: ['global', 'node', 'workspace'] },
+    ])
+    expect(contract('wait').targetKinds).toEqual([
+      { path: ['jobs', '[]', 'target'], kinds: ['node', 'workspace'] },
+    ])
+
+    for (const entry of CONTRACTS) {
+      for (const { path: schemaPath, kinds } of entry.targetKinds) {
+        const schema = schemaAt(entry, schemaPath)
+        expect(schema?.type).toBe('string')
+        expect(kinds.length).toBeGreaterThan(0)
+        expect(JSON.stringify(schema)).not.toContain('"kinds"')
+      }
+      for (const { path: schemaPath } of entry.selectorProfiles) {
+        expect(schemaAt(entry, schemaPath)?.type).toBe('array')
+        expect(JSON.stringify(entry.parameters)).not.toContain('"profile"')
+      }
+    }
+    expect(JSON.stringify(CONTRACTS.map((entry) => entry.parameters))).not.toContain('"kinds"')
+  })
+
+  it('matches every direct-evaluation field, nested schema, and description', async () => {
+    const raw = await evaluateRawTools()
+    expect(raw.map(({ file }) => file.replace(/\.pkl$/, ''))).toEqual(
+      CONTRACTS.map((entry) => entry.name),
+    )
+
+    for (const [index, entry] of CONTRACTS.entries()) {
+      const value = raw[index].value
+      expect(entry.description).toBe(value.description)
+      expect(entry.adapter).toBe(value.adapter)
+      expect(entry.execution).toBe(value.execution)
+      expect(entry.executionParameter).toBe(value.execution_parameter ?? null)
+      expect(entry.interruptible).toBe(value.interruptible)
+      expect(entry.resultable).toBe(value.resultable)
+      expect(entry.nextSelectable).toBe(value.next_selectable)
+      expect(entry.parameters.required).toEqual(value.required)
+
+      if (!(value.parameters instanceof Map)) throw new Error(`${entry.name} has no parameters`)
+      expect(Object.keys(entry.parameters.properties)).toEqual([...value.parameters.keys()])
+      const metadata: ExpectedMetadata = { targetKinds: [], selectorProfiles: [] }
+      for (const [name, parameter] of value.parameters) {
+        expectRawSchema(
+          expectRecord(parameter, `${entry.name}.${String(name)}`),
+          entry.parameters.properties[String(name)],
+          [String(name)],
+          metadata,
+        )
+      }
+      expect(entry.targetKinds).toEqual(metadata.targetKinds)
+      expect(entry.selectorProfiles).toEqual(metadata.selectorProfiles)
+
+      if (!Array.isArray(value.advisories)) throw new Error(`${entry.name} has no advisories`)
+      expect(entry.advisories).toEqual(
+        value.advisories.map((item) => {
+          const advisory = expectRecord(item, `${entry.name} advisory`)
+          return {
+            kind: advisory.kind,
+            delivery: advisory.delivery,
+            occurrence: advisory.occurrence,
+            trigger: advisory.trigger,
+            condition: advisory.condition,
+            carries: advisory.carries,
+            wakeIdle: advisory.wake_idle,
+          }
+        }),
+      )
+    }
+  })
+
+  it('matches the built catalog and ships no Pkl runtime', async () => {
+    // The built catalog cannot be a static import: this test asserts the
+    // artifact boundary, so it must resolve lib/ only after pretest built it.
+    const built = await import('../../lib/contracts/catalog.js')
+    expect(built.CONTRACTS).toEqual(CONTRACTS)
+
+    const artifact = await readFile(
+      new URL('../../lib/contracts/catalog.js', import.meta.url),
+      'utf8',
+    )
+    expect(artifact).not.toContain('.pkl')
+    expect(artifact).not.toContain('pkl.macro')
+    expect(artifact).not.toMatch(/^import /m)
+  })
+})

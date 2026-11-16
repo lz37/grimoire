@@ -1,3 +1,7 @@
+// The generator's own annotation module: no published Pkl package exists for
+// pkl-typescript 0.0.17, so the installed copy is imported by path.
+import "../../../node_modules/@pkl-community/pkl-typescript/codegen/src/typescript.pkl"
+
 /// One tool-linked advisory. `always` applies whenever `condition` holds, not to every call.
 class Advisory {
   kind: String
@@ -11,6 +15,7 @@ class Advisory {
 }
 
 /// A flat, model-facing tool declaration. `adapter` names its TypeScript executor.
+@typescript.Name { value = "ToolContract" }
 class Tool {
   name: String
   description: String

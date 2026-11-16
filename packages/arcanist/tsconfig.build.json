@@ -4,8 +4,13 @@
     "rootDir": "src",
     "outDir": "lib",
     "lib": ["ES2024"],
+    "emitDeclarationOnly": true,
+    "declaration": true,
     "sourceMap": false,
-    "declarationMap": false
+    "declarationMap": false,
+    "allowImportingTsExtensions": true,
+    "resolveJsonModule": true
   },
-  "include": ["src"]
+  "include": ["src"],
+  "exclude": ["src/contracts/generated"]
 }

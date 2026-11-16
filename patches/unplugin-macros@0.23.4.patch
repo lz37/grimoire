@@ -1,0 +1,1198 @@
+diff --git a/dist/src-CHA9-pLX.mjs b/dist/src-CHA9-pLX.mjs
+index 24c0b8f560149fa44a77edc1e7e15a2d1f2e0a18..94f3ccf8624dc0dced561d092eb796041fe16db4 100644
+--- a/dist/src-CHA9-pLX.mjs
++++ b/dist/src-CHA9-pLX.mjs
+@@ -10,592 +10,669 @@ import { clearRequireCache, depsStore, init, isSupported } from "import-without-
+ import { realpathSync } from "node:fs";
+ //#region src/core/utils.ts
+ /**
+-* Flattens a member chain into its root identifier and the dotted path leading
+-* to it, e.g. `ns.foo.bar` -> `['ns', 'foo', 'bar']`. Returns `undefined` when
+-* the chain is not statically resolvable.
+-*/
++ * Flattens a member chain into its root identifier and the dotted path leading
++ * to it, e.g. `ns.foo.bar` -> `['ns', 'foo', 'bar']`. Returns `undefined` when
++ * the chain is not statically resolvable.
++ */
+ function resolveMemberChain(node) {
+-	const id = [];
+-	let current = node;
+-	while (current.type === "MemberExpression") {
+-		if (current.computed) {
+-			if (!is.StringLiteral(current.property) && !is.NumericLiteral(current.property)) return;
+-			id.unshift(String(current.property.value));
+-		} else if (is.Identifier(current.property)) id.unshift(current.property.name);
+-		else return;
+-		current = current.object;
+-	}
+-	if (!is.Identifier(current)) return;
+-	id.unshift(current.name);
+-	return {
+-		root: current,
+-		id
+-	};
++  const id = [];
++  let current = node;
++  while (current.type === "MemberExpression") {
++    if (current.computed) {
++      if (!is.StringLiteral(current.property) && !is.NumericLiteral(current.property)) return;
++      id.unshift(String(current.property.value));
++    } else if (is.Identifier(current.property)) id.unshift(current.property.name);
++    else return;
++    current = current.object;
++  }
++  if (!is.Identifier(current)) return;
++  id.unshift(current.name);
++  return {
++    root: current,
++    id,
++  };
+ }
+ function escapeRegExp(str) {
+-	return str.replaceAll(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`);
++  return str.replaceAll(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`);
+ }
+ /**
+-* Cheaply checks whether the source may import a macro, i.e. whether every
+-* expected import attribute appears as a `key: 'value'` pair. It may report
+-* false positives, but never misses a macro import.
+-*/
++ * Cheaply checks whether the source may import a macro, i.e. whether every
++ * expected import attribute appears as a `key: 'value'` pair. It may report
++ * false positives, but never misses a macro import.
++ */
+ function mayContainMacros(source, attrs) {
+-	return Object.entries(attrs).every(([key, value]) => {
+-		const k = escapeRegExp(key);
+-		const v = escapeRegExp(value);
+-		return new RegExp(String.raw`(?:(?<![\w$])${k}(?![\w$])|(['"])${k}\1)\s*:\s*(['"])${v}\2`).test(source);
+-	});
++  return Object.entries(attrs).every(([key, value]) => {
++    const k = escapeRegExp(key);
++    const v = escapeRegExp(value);
++    return new RegExp(String.raw`(?:(?<![\w$])${k}(?![\w$])|(['"])${k}\1)\s*:\s*(['"])${v}\2`).test(
++      source,
++    );
++  });
+ }
+ //#endregion
+ //#region src/core/index.ts
+ /** Node types whose children are a statement list, where `;` is a no-op. */
+ const STATEMENT_LIST_TYPES = /* @__PURE__ */ new Set([
+-	"BlockStatement",
+-	"Program",
+-	"StaticBlock",
+-	"SwitchCase"
++  "BlockStatement",
++  "Program",
++  "StaticBlock",
++  "SwitchCase",
+ ]);
+ const VIRTUAL_ID_PREFIX = "virtual:unplugin-macros/";
+ const VIRTUAL_ID_PATTERN = /^virtual:unplugin-macros\//;
+ /**
+-* Transforms macros in the given source code.
+-*/
++ * Transforms macros in the given source code.
++ */
+ async function transformMacros(context) {
+-	const { id, unpluginContext, deps, attrs, getRunner } = context;
+-	const source = context.s.toString();
+-	const mod = analyze(source, { path: id });
+-	const program = mod.ast;
+-	const s = new MagicStringAST(context.s);
+-	const imports = recordImports();
+-	const macroExports = program.body.filter(isMacroExportDeclaration);
+-	const macros = collectMacros();
+-	if (!macros.length && !macroExports.length) {
+-		deps.delete(id);
+-		return;
+-	}
+-	const skip = /* @__PURE__ */ new Set();
+-	const virtualImports = /* @__PURE__ */ new Map();
+-	const runner = await getRunner();
+-	deps.set(id, /* @__PURE__ */ new Set());
+-	let generatedExportIndex = 0;
+-	let needWrap = false;
+-	for (const declaration of macroExports) {
+-		const transformed = await executeMacroExport(declaration, runner, id);
+-		s.overwriteNode(declaration, transformed);
+-	}
+-	for (const macro of macros) {
+-		if (skip.has(macro)) continue;
+-		const result = await executeMacro(macro, runner, id);
+-		overwriteMacro(s, macro, parenthesize(macro, context.virtualModules ? importValue(result) : stringifyValue(result)));
+-	}
+-	if (needWrap) s.prepend(`function $macros$wrap(value) { return value }\n`);
+-	function importValue(value) {
+-		const outerNeedWrap = needWrap;
+-		needWrap = false;
+-		const stringified = stringifyValue(value);
+-		const wrap = needWrap ? `function $macros$wrap(value) { return value }\n` : "";
+-		needWrap = outerNeedWrap;
+-		const key = hash("sha256", stringified).slice(0, 16);
+-		let local = virtualImports.get(key);
+-		if (!local) {
+-			local = `_macro_${key}`;
+-			virtualImports.set(key, local);
+-			context.virtualModules?.set(key, `${wrap}export default ${stringified}\n`);
+-			s.prepend(`import ${local} from ${JSON.stringify(VIRTUAL_ID_PREFIX + key)};\n`);
+-		}
+-		return local;
+-	}
+-	/**
+-	* An object literal at the head of an expression statement parses as a
+-	* block, so a macro inlined there has to be parenthesized: `macro().foo`
+-	* -> `({ ... }).foo`.
+-	*/
+-	function parenthesize(macro, value) {
+-		if (!value.startsWith("{")) return value;
+-		let node = macro.parent;
+-		while (node && node.start === macro.node.start) {
+-			if (node.type === "ExpressionStatement") {
+-				const parent = mod.parentOf(node);
+-				return STATEMENT_LIST_TYPES.has(parent?.type) ? `;(${value})` : `(${value})`;
+-			}
+-			node = mod.parentOf(node);
+-		}
+-		return value;
+-	}
+-	/**
+-	* Resolves an expression to the macro it references, or `undefined` when its
+-	* root identifier is not a macro import. The analyzer resolves the
+-	* identifier against its scope, so shadowed bindings and identifiers in
+-	* non-reference positions (property keys, declarations) never match.
+-	*/
+-	function resolveMacro(node) {
+-		const chain = resolveMemberChain(node);
+-		if (!chain) return;
+-		const local = mod.referenceOf(chain.root)?.binding;
+-		if (!local) return;
+-		const binding = imports.get(local);
+-		if (!binding) return;
+-		return {
+-			id: chain.id,
+-			binding
+-		};
+-	}
+-	function collectMacros() {
+-		const macros = [];
+-		const skippedNodes = /* @__PURE__ */ new Set();
+-		mod.walk({ enter(node, ctx) {
+-			if (skippedNodes.has(node)) return ctx.skip();
+-			if (node.type.startsWith("TS") && !isWrapper(node)) return ctx.skip();
+-			const { parent } = ctx;
+-			const isAwait = parent?.type === "AwaitExpression";
+-			const call = node.type === "CallExpression" ? node : node.type === "TaggedTemplateExpression" ? {
+-				...node,
+-				type: "CallExpression",
+-				callee: node.tag,
+-				arguments: [node.quasi],
+-				optional: false
+-			} : void 0;
+-			if (call) {
+-				if (!is.oneOf(call.callee, ["Identifier", "MemberExpression"])) return;
+-				const resolved = resolveMacro(call.callee);
+-				if (!resolved) return;
+-				skippedNodes.add(call.callee);
+-				macros.push({
+-					type: "call",
+-					node: isAwait ? parent : call,
+-					id: resolved.id,
+-					binding: resolved.binding,
+-					args: call.arguments,
+-					isAwait,
+-					parent
+-				});
+-			} else if (is.oneOf(node, ["Identifier", "MemberExpression"])) {
+-				const resolved = resolveMacro(node);
+-				if (!resolved) return;
+-				if (parent?.type === "ExportSpecifier") throw new Error("Exporting macros is not allowed.");
+-				macros.push({
+-					type: "identifier",
+-					node: isAwait ? parent : node,
+-					id: resolved.id,
+-					binding: resolved.binding,
+-					isAwait,
+-					parent
+-				});
+-				ctx.skip();
+-			}
+-		} });
+-		return macros;
+-	}
+-	function isMacroExportDeclaration(node) {
+-		if (!node) return false;
+-		if (node.type !== "ExportNamedDeclaration" && node.type !== "ExportAllDeclaration") return false;
+-		return node.exportKind !== "type" && !!node.source && checkImportAttributes(attrs, node.attributes);
+-	}
+-	async function resolveMacroModule(source, runner, id) {
+-		const resolved = await runner.resolve(source, id);
+-		deps.get(id).add(resolved);
+-		return isBuiltin(resolved) ? await import(resolved) : await runner.import(resolved);
+-	}
+-	async function executeMacroExport(declaration, runner, id) {
+-		const exported = await resolveMacroModule(declaration.source.value, runner, id);
+-		const out = [];
+-		const exportValue = (nameToken, value) => {
+-			const localName = nextGeneratedExportLocal();
+-			out.push(`const ${localName} = ${stringifyValue(value)}`, `export { ${localName} as ${nameToken} }`);
+-		};
+-		if (declaration.type === "ExportNamedDeclaration") for (const specifier of declaration.specifiers) {
+-			const sourceName = nameOf(specifier.local);
+-			if (!(sourceName in exported)) throw new Error(`Macro ${sourceName} is not existed.`);
+-			exportValue(source.slice(specifier.exported.start, specifier.exported.end), exported[sourceName]);
+-		}
+-		else if (declaration.exported) exportValue(source.slice(declaration.exported.start, declaration.exported.end), Object.fromEntries(Object.entries(exported).filter(([name]) => name !== "__esModule")));
+-		else {
+-			const names = Object.keys(exported).filter((name) => name !== "default" && name !== "__esModule");
+-			for (const name of names) exportValue(/^[A-Za-z_$][\w$]*$/u.test(name) ? name : JSON.stringify(name), exported[name]);
+-		}
+-		return out.length > 0 ? `${out.join(";\n")};` : "";
+-	}
+-	function nextGeneratedExportLocal() {
+-		while (true) {
+-			const local = `__macro_export_${generatedExportIndex++}`;
+-			if (source.includes(local)) continue;
+-			return local;
+-		}
+-	}
+-	async function executeMacro(macro, runner, id) {
+-		const { id: [local], binding, isAwait } = macro;
+-		let exported = await resolveMacroModule(binding.source, runner, id);
+-		const props = macro.id.slice(1);
+-		if (binding.imported !== "*") {
+-			if (!(binding.imported in exported)) throw new Error(`Macro ${local} is not existed.`);
+-			props.unshift(binding.imported);
+-		}
+-		for (const key of props) exported = exported?.[key];
+-		let result;
+-		if (macro.type === "call") {
+-			const callNode = macro.node.type === "AwaitExpression" ? macro.node.argument : macro.node;
+-			const ctx = {
+-				id,
+-				source,
+-				emitFile: unpluginContext.emitFile,
+-				ast: {
+-					call: callNode,
+-					program
+-				},
+-				unpluginContext
+-			};
+-			const args = [];
+-			for (const arg of macro.args) {
+-				if (is.Literal(arg)) {
+-					args.push(literalValue(arg));
+-					continue;
+-				}
+-				const code = source.slice(arg.start, arg.end);
+-				const s = new MagicStringAST(code, { offset: -arg.start });
+-				await walkAsync(arg, { async enter(node, ctx) {
+-					const subMacro = macros.find((macro) => macro.node === node);
+-					if (subMacro) {
+-						skip.add(subMacro);
+-						const result = await executeMacro(subMacro, runner, id);
+-						overwriteMacro(s, subMacro, stringifyValue(result));
+-						ctx.skip();
+-					}
+-				} });
+-				const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
+-				try {
+-					args.push(await new AsyncFunction(`return (${s.toString()})`)());
+-					continue;
+-				} catch {}
+-				throw new Error("Macro arguments cannot be resolved.");
+-			}
+-			result = exported.apply(ctx, args);
+-		} else result = exported;
+-		if (isAwait) result = await result;
+-		return result;
+-	}
+-	function recordImports() {
+-		const imports = /* @__PURE__ */ new Map();
+-		for (const node of program.body) {
+-			if (node.type !== "ImportDeclaration" || node.importKind === "type" || !checkImportAttributes(attrs, node.attributes)) continue;
+-			s.removeNode(node);
+-			for (const specifier of node.specifiers) {
+-				const binding = mod.bindingOf(specifier.local);
+-				if (!binding) continue;
+-				const imported = specifier.type === "ImportDefaultSpecifier" ? "default" : specifier.type === "ImportNamespaceSpecifier" ? "*" : nameOf(specifier.imported);
+-				imports.set(binding, {
+-					source: node.source.value,
+-					imported
+-				});
+-			}
+-		}
+-		return imports;
+-	}
+-	function stringifyValue(value) {
+-		const ty = typeof value;
+-		if (ty === "bigint") return `${value}n`;
+-		if (ty === "function") {
+-			needWrap = true;
+-			return `$macros$wrap(${value.toString()})`;
+-		}
+-		if (ty === "symbol") throw new SyntaxError(`Cannot stringify value of type ${ty}`);
+-		if (Array.isArray(value)) return `[${value.map(stringifyValue).join(", ")}]`;
+-		const type = Object.prototype.toString.call(value);
+-		if (type === "[object Promise]") throw new SyntaxError(`Cannot stringify a Promise value`);
+-		if (value == null || type === "[object RegExp]") return String(value);
+-		if (ty === "object" && type === "[object Object]") return `{ ${Object.entries(value).map(([k, v]) => `${JSON.stringify(k)}: ${stringifyValue(v)}`).join(", ")} }`;
+-		if (type === "[object Date]") return `new Date(${value.getTime()})`;
+-		return JSON.stringify(value);
+-	}
++  const { id, unpluginContext, deps, attrs, getRunner } = context;
++  const source = context.s.toString();
++  const mod = analyze(source, { path: id });
++  const program = mod.ast;
++  const s = new MagicStringAST(context.s);
++  const imports = recordImports();
++  const macroExports = program.body.filter(isMacroExportDeclaration);
++  const macros = collectMacros();
++  if (!macros.length && !macroExports.length) {
++    deps.delete(id);
++    return;
++  }
++  const skip = /* @__PURE__ */ new Set();
++  const virtualImports = /* @__PURE__ */ new Map();
++  const runner = await getRunner();
++  deps.set(id, /* @__PURE__ */ new Set());
++  let generatedExportIndex = 0;
++  let needWrap = false;
++  for (const declaration of macroExports) {
++    const transformed = await executeMacroExport(declaration, runner, id);
++    s.overwriteNode(declaration, transformed);
++  }
++  for (const macro of macros) {
++    if (skip.has(macro)) continue;
++    const result = await executeMacro(macro, runner, id);
++    overwriteMacro(
++      s,
++      macro,
++      parenthesize(macro, context.virtualModules ? importValue(result) : stringifyValue(result)),
++    );
++  }
++  if (needWrap) s.prepend(`function $macros$wrap(value) { return value }\n`);
++  function importValue(value) {
++    const outerNeedWrap = needWrap;
++    needWrap = false;
++    const stringified = stringifyValue(value);
++    const wrap = needWrap ? `function $macros$wrap(value) { return value }\n` : "";
++    needWrap = outerNeedWrap;
++    const key = hash("sha256", stringified).slice(0, 16);
++    let local = virtualImports.get(key);
++    if (!local) {
++      local = `_macro_${key}`;
++      virtualImports.set(key, local);
++      context.virtualModules?.set(key, `${wrap}export default ${stringified}\n`);
++      s.prepend(`import ${local} from ${JSON.stringify(VIRTUAL_ID_PREFIX + key)};\n`);
++    }
++    return local;
++  }
++  /**
++   * An object literal at the head of an expression statement parses as a
++   * block, so a macro inlined there has to be parenthesized: `macro().foo`
++   * -> `({ ... }).foo`.
++   */
++  function parenthesize(macro, value) {
++    if (!value.startsWith("{")) return value;
++    let node = macro.parent;
++    while (node && node.start === macro.node.start) {
++      if (node.type === "ExpressionStatement") {
++        const parent = mod.parentOf(node);
++        return STATEMENT_LIST_TYPES.has(parent?.type) ? `;(${value})` : `(${value})`;
++      }
++      node = mod.parentOf(node);
++    }
++    return value;
++  }
++  /**
++   * Resolves an expression to the macro it references, or `undefined` when its
++   * root identifier is not a macro import. The analyzer resolves the
++   * identifier against its scope, so shadowed bindings and identifiers in
++   * non-reference positions (property keys, declarations) never match.
++   */
++  function resolveMacro(node) {
++    const chain = resolveMemberChain(node);
++    if (!chain) return;
++    const local = mod.referenceOf(chain.root)?.binding;
++    if (!local) return;
++    const binding = imports.get(local);
++    if (!binding) return;
++    return {
++      id: chain.id,
++      binding,
++    };
++  }
++  function collectMacros() {
++    const macros = [];
++    const skippedNodes = /* @__PURE__ */ new Set();
++    mod.walk({
++      enter(node, ctx) {
++        if (skippedNodes.has(node)) return ctx.skip();
++        if (node.type.startsWith("TS") && !isWrapper(node)) return ctx.skip();
++        const { parent } = ctx;
++        const isAwait = parent?.type === "AwaitExpression";
++        const call =
++          node.type === "CallExpression"
++            ? node
++            : node.type === "TaggedTemplateExpression"
++              ? {
++                  ...node,
++                  type: "CallExpression",
++                  callee: node.tag,
++                  arguments: [node.quasi],
++                  optional: false,
++                }
++              : void 0;
++        if (call) {
++          if (!is.oneOf(call.callee, ["Identifier", "MemberExpression"])) return;
++          const resolved = resolveMacro(call.callee);
++          if (!resolved) return;
++          skippedNodes.add(call.callee);
++          macros.push({
++            type: "call",
++            node: isAwait ? parent : call,
++            id: resolved.id,
++            binding: resolved.binding,
++            args: call.arguments,
++            isAwait,
++            parent,
++          });
++        } else if (is.oneOf(node, ["Identifier", "MemberExpression"])) {
++          const resolved = resolveMacro(node);
++          if (!resolved) return;
++          if (parent?.type === "ExportSpecifier")
++            throw new Error("Exporting macros is not allowed.");
++          macros.push({
++            type: "identifier",
++            node: isAwait ? parent : node,
++            id: resolved.id,
++            binding: resolved.binding,
++            isAwait,
++            parent,
++          });
++          ctx.skip();
++        }
++      },
++    });
++    return macros;
++  }
++  function isMacroExportDeclaration(node) {
++    if (!node) return false;
++    if (node.type !== "ExportNamedDeclaration" && node.type !== "ExportAllDeclaration")
++      return false;
++    return (
++      node.exportKind !== "type" && !!node.source && checkImportAttributes(attrs, node.attributes)
++    );
++  }
++  async function resolveMacroModule(source, runner, id) {
++    const resolved = await runner.resolve(source, id);
++    deps.get(id).add(resolved);
++    return isBuiltin(resolved) ? await import(resolved) : await runner.import(resolved);
++  }
++  async function executeMacroExport(declaration, runner, id) {
++    const exported = await resolveMacroModule(declaration.source.value, runner, id);
++    const out = [];
++    const exportValue = (nameToken, value) => {
++      const localName = nextGeneratedExportLocal();
++      out.push(
++        `const ${localName} = ${stringifyValue(value)}`,
++        `export { ${localName} as ${nameToken} }`,
++      );
++    };
++    if (declaration.type === "ExportNamedDeclaration")
++      for (const specifier of declaration.specifiers) {
++        const sourceName = nameOf(specifier.local);
++        if (!(sourceName in exported)) throw new Error(`Macro ${sourceName} is not existed.`);
++        exportValue(
++          source.slice(specifier.exported.start, specifier.exported.end),
++          exported[sourceName],
++        );
++      }
++    else if (declaration.exported)
++      exportValue(
++        source.slice(declaration.exported.start, declaration.exported.end),
++        Object.fromEntries(Object.entries(exported).filter(([name]) => name !== "__esModule")),
++      );
++    else {
++      const names = Object.keys(exported).filter(
++        (name) => name !== "default" && name !== "__esModule",
++      );
++      for (const name of names)
++        exportValue(/^[A-Za-z_$][\w$]*$/u.test(name) ? name : JSON.stringify(name), exported[name]);
++    }
++    return out.length > 0 ? `${out.join(";\n")};` : "";
++  }
++  function nextGeneratedExportLocal() {
++    while (true) {
++      const local = `__macro_export_${generatedExportIndex++}`;
++      if (source.includes(local)) continue;
++      return local;
++    }
++  }
++  async function executeMacro(macro, runner, id) {
++    const {
++      id: [local],
++      binding,
++      isAwait,
++    } = macro;
++    let exported = await resolveMacroModule(binding.source, runner, id);
++    const props = macro.id.slice(1);
++    if (binding.imported !== "*") {
++      if (!(binding.imported in exported)) throw new Error(`Macro ${local} is not existed.`);
++      props.unshift(binding.imported);
++    }
++    for (const key of props) exported = exported?.[key];
++    let result;
++    if (macro.type === "call") {
++      const callNode = macro.node.type === "AwaitExpression" ? macro.node.argument : macro.node;
++      const ctx = {
++        id,
++        source,
++        emitFile: unpluginContext.emitFile,
++        ast: {
++          call: callNode,
++          program,
++        },
++        unpluginContext,
++      };
++      const args = [];
++      for (const arg of macro.args) {
++        if (is.Literal(arg)) {
++          args.push(literalValue(arg));
++          continue;
++        }
++        const code = source.slice(arg.start, arg.end);
++        const s = new MagicStringAST(code, { offset: -arg.start });
++        await walkAsync(arg, {
++          async enter(node, ctx) {
++            const subMacro = macros.find((macro) => macro.node === node);
++            if (subMacro) {
++              skip.add(subMacro);
++              const result = await executeMacro(subMacro, runner, id);
++              overwriteMacro(s, subMacro, stringifyValue(result));
++              ctx.skip();
++            }
++          },
++        });
++        const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
++        try {
++          args.push(await new AsyncFunction(`return (${s.toString()})`)());
++          continue;
++        } catch {}
++        throw new Error("Macro arguments cannot be resolved.");
++      }
++      result = exported.apply(ctx, args);
++    } else result = exported;
++    if (isAwait) result = await result;
++    return result;
++  }
++  function recordImports() {
++    const imports = /* @__PURE__ */ new Map();
++    for (const node of program.body) {
++      if (
++        node.type !== "ImportDeclaration" ||
++        node.importKind === "type" ||
++        !checkImportAttributes(attrs, node.attributes)
++      )
++        continue;
++      s.removeNode(node);
++      for (const specifier of node.specifiers) {
++        const binding = mod.bindingOf(specifier.local);
++        if (!binding) continue;
++        const imported =
++          specifier.type === "ImportDefaultSpecifier"
++            ? "default"
++            : specifier.type === "ImportNamespaceSpecifier"
++              ? "*"
++              : nameOf(specifier.imported);
++        imports.set(binding, {
++          source: node.source.value,
++          imported,
++        });
++      }
++    }
++    return imports;
++  }
++  function stringifyValue(value) {
++    const ty = typeof value;
++    if (ty === "bigint") return `${value}n`;
++    if (ty === "function") {
++      needWrap = true;
++      return `$macros$wrap(${value.toString()})`;
++    }
++    if (ty === "symbol") throw new SyntaxError(`Cannot stringify value of type ${ty}`);
++    if (Array.isArray(value)) return `[${value.map(stringifyValue).join(", ")}]`;
++    const type = Object.prototype.toString.call(value);
++    if (type === "[object Promise]") throw new SyntaxError(`Cannot stringify a Promise value`);
++    if (value == null || type === "[object RegExp]") return String(value);
++    if (ty === "object" && type === "[object Object]")
++      return `{ ${Object.entries(value)
++        .map(
++          ([k, v]) =>
++            `${k === "__proto__" ? '["__proto__"]' : JSON.stringify(k)}: ${stringifyValue(v)}`,
++        )
++        .join(", ")} }`;
++    if (type === "[object Date]") return `new Date(${value.getTime()})`;
++    return JSON.stringify(value);
++  }
+ }
+ /**
+-* Writes a macro's value over the node it came from. A shorthand property has
+-* to keep its key — `{ foo }` -> `{ foo: value }` — or the object literal
+-* becomes invalid.
+-*/
++ * Writes a macro's value over the node it came from. A shorthand property has
++ * to keep its key — `{ foo }` -> `{ foo: value }` — or the object literal
++ * becomes invalid.
++ */
+ function overwriteMacro(s, macro, value) {
+-	const { parent } = macro;
+-	if (parent?.type === "Property" && parent.shorthand && macro.type === "identifier" && parent.key.type === "Identifier") s.overwriteNode(macro.node, `${parent.key.name}: ${value}`);
+-	else s.overwriteNode(macro.node, value);
++  const { parent } = macro;
++  if (
++    parent?.type === "Property" &&
++    parent.shorthand &&
++    macro.type === "identifier" &&
++    parent.key.type === "Identifier"
++  )
++    s.overwriteNode(macro.node, `${parent.key.name}: ${value}`);
++  else s.overwriteNode(macro.node, value);
+ }
+ function checkImportAttributes(expected, actual) {
+-	const actualAttrs = Object.fromEntries(actual.map((attr) => [nameOf(attr.key), attr.value.value]));
+-	return Object.entries(expected).every(([key, expectedValue]) => actualAttrs[key] === expectedValue);
++  const actualAttrs = Object.fromEntries(
++    actual.map((attr) => [nameOf(attr.key), attr.value.value]),
++  );
++  return Object.entries(expected).every(
++    ([key, expectedValue]) => actualAttrs[key] === expectedValue,
++  );
+ }
+ //#endregion
+ //#region src/runner/resolve.ts
+ const RE_RELATIVE = /^\.{1,2}\//;
+ /**
+-* Node's ESM loader resolves symlinks, so the paths it reports for a module's
+-* dependencies are real paths. Macro paths have to be normalized the same way
+-* or they will not line up — bundlers report real paths too.
+-*/
++ * Node's ESM loader resolves symlinks, so the paths it reports for a module's
++ * dependencies are real paths. Macro paths have to be normalized the same way
++ * or they will not line up — bundlers report real paths too.
++ */
+ function realpath(file) {
+-	try {
+-		return realpathSync(file);
+-	} catch {
+-		return file;
+-	}
++  try {
++    return realpathSync(file);
++  } catch {
++    return file;
++  }
+ }
+ /**
+-* Resolves a macro specifier following Node.js' ESM resolution, so relative
+-* specifiers need their file extension (`'./macros.ts'`, not `'./macros'`).
+-*
+-* Shared by the built-in runners so that the same macro import works
+-* whichever one is in use.
+-*/
++ * Resolves a macro specifier following Node.js' ESM resolution, so relative
++ * specifiers need their file extension (`'./macros.ts'`, not `'./macros'`).
++ *
++ * Shared by the built-in runners so that the same macro import works
++ * whichever one is in use.
++ */
+ function resolveMacroPath(source, importer) {
+-	if (isBuiltin(source)) return source;
+-	if (source.startsWith("file:")) return realpath(fileURLToPath(source));
+-	if (RE_RELATIVE.test(source) || source.startsWith("/")) return realpath(fileURLToPath(new URL(source, pathToFileURL(importer))));
+-	return realpath(createRequire(importer).resolve(source));
++  if (isBuiltin(source)) return source;
++  if (source.startsWith("file:")) return realpath(fileURLToPath(source));
++  if (RE_RELATIVE.test(source) || source.startsWith("/"))
++    return realpath(fileURLToPath(new URL(source, pathToFileURL(importer))));
++  return realpath(createRequire(importer).resolve(source));
+ }
+ //#endregion
+ //#region src/runner/native.ts
+ /**
+-* The hooks installed by `import-without-cache` are process-global and
+-* shared by every runner instance, so they are reference counted.
+-*/
++ * The hooks installed by `import-without-cache` are process-global and
++ * shared by every runner instance, so they are reference counted.
++ */
+ let hooksRefCount = 0;
+ let deregisterHooks;
+ function acquireHooks() {
+-	if (hooksRefCount++ !== 0) return;
+-	deregisterHooks = init({ skipNodeModules: true });
++  if (hooksRefCount++ !== 0) return;
++  deregisterHooks = init({ skipNodeModules: true });
+ }
+ function releaseHooks() {
+-	if (--hooksRefCount !== 0) return;
+-	deregisterHooks?.();
+-	deregisterHooks = void 0;
++  if (--hooksRefCount !== 0) return;
++  deregisterHooks?.();
++  deregisterHooks = void 0;
+ }
+ /**
+-* Executes macro modules with Node.js' native ESM loader.
+-*
+-* Nothing is bundled or transpiled ahead of time, which makes this the
+-* cheapest runner. TypeScript relies on Node's native type stripping, so
+-* non-erasable syntax (`enum`, `namespace`, parameter properties) is not
+-* supported — use {@link unrunRunner} for those.
+-*
+-* This is the default runner.
+-*/
++ * Executes macro modules with Node.js' native ESM loader.
++ *
++ * Nothing is bundled or transpiled ahead of time, which makes this the
++ * cheapest runner. TypeScript relies on Node's native type stripping, so
++ * non-erasable syntax (`enum`, `namespace`, parameter properties) is not
++ * supported — use {@link unrunRunner} for those.
++ *
++ * This is the default runner.
++ */
+ function nativeRunner(options = {}) {
+-	const track = options.track ?? isSupported;
+-	/** Macro entry file -> its exports. */
+-	const modules = /* @__PURE__ */ new Map();
+-	/** Macro entry file -> every file its execution touched, including itself. */
+-	const graphs = /* @__PURE__ */ new Map();
+-	let hooksAcquired = false;
+-	function ensureHooks() {
+-		if (!track || hooksAcquired) return;
+-		hooksAcquired = true;
+-		acquireHooks();
+-	}
+-	return {
+-		init: ensureHooks,
+-		resolve: resolveMacroPath,
+-		import(resolved) {
+-			let module = modules.get(resolved);
+-			if (module) return module;
+-			const url = pathToFileURL(resolved).href;
+-			if (track) {
+-				ensureHooks();
+-				const deps = /* @__PURE__ */ new Set();
+-				graphs.set(resolved, deps);
+-				module = depsStore.run(deps, () => import(url, { with: { cache: "no" } }));
+-			} else module = import(url);
+-			modules.set(resolved, module);
+-			return module;
+-		},
+-		invalidate(file) {
+-			const stale = [];
+-			for (const [entry, deps] of graphs) {
+-				if (entry !== file && !deps.has(file)) continue;
+-				modules.delete(entry);
+-				graphs.delete(entry);
+-				stale.push(entry);
+-			}
+-			if (!track && modules.delete(file)) stale.push(file);
+-			if (stale.length) clearRequireCache();
+-			return stale;
+-		},
+-		close() {
+-			modules.clear();
+-			graphs.clear();
+-			if (!hooksAcquired) return;
+-			hooksAcquired = false;
+-			releaseHooks();
+-		}
+-	};
++  const track = options.track ?? isSupported;
++  /** Macro entry file -> its exports. */
++  const modules = /* @__PURE__ */ new Map();
++  /** Macro entry file -> every file its execution touched, including itself. */
++  const graphs = /* @__PURE__ */ new Map();
++  let hooksAcquired = false;
++  function ensureHooks() {
++    if (!track || hooksAcquired) return;
++    hooksAcquired = true;
++    acquireHooks();
++  }
++  return {
++    init: ensureHooks,
++    resolve: resolveMacroPath,
++    import(resolved) {
++      let module = modules.get(resolved);
++      if (module) return module;
++      const url = pathToFileURL(resolved).href;
++      if (track) {
++        ensureHooks();
++        const deps = /* @__PURE__ */ new Set();
++        graphs.set(resolved, deps);
++        module = depsStore.run(deps, () => import(url, { with: { cache: "no" } }));
++      } else module = import(url);
++      modules.set(resolved, module);
++      return module;
++    },
++    invalidate(file) {
++      const stale = [];
++      for (const [entry, deps] of graphs) {
++        if (entry !== file && !deps.has(file)) continue;
++        modules.delete(entry);
++        graphs.delete(entry);
++        stale.push(entry);
++      }
++      if (!track && modules.delete(file)) stale.push(file);
++      if (stale.length) clearRequireCache();
++      return stale;
++    },
++    close() {
++      modules.clear();
++      graphs.clear();
++      if (!hooksAcquired) return;
++      hooksAcquired = false;
++      releaseHooks();
++    },
++  };
+ }
+ //#endregion
+ //#region src/core/options.ts
+ /**
+-* Resolves the options for the plugin.
+-*
+-* @param options - The options to resolve.
+-* @returns The resolved options.
+-*/
++ * Resolves the options for the plugin.
++ *
++ * @param options - The options to resolve.
++ * @returns The resolved options.
++ */
+ function resolveOptions(options) {
+-	return {
+-		include: options.include || [/\.[cm]?[jt]sx?$/],
+-		exclude: options.exclude || [/node_modules/, /\.d\.[cm]?ts$/],
+-		runner: options.runner || nativeRunner(),
+-		enforce: "enforce" in options ? options.enforce : "pre",
+-		attrs: options.attrs || { type: "macro" },
+-		virtualModules: options.virtualModules ?? false
+-	};
++  return {
++    include: options.include || [/\.[cm]?[jt]sx?$/],
++    exclude: options.exclude || [/node_modules/, /\.d\.[cm]?ts$/],
++    runner: options.runner || nativeRunner(),
++    enforce: "enforce" in options ? options.enforce : "pre",
++    attrs: options.attrs || { type: "macro" },
++    virtualModules: options.virtualModules ?? false,
++  };
+ }
+ //#endregion
+ //#region src/core/define.ts
+ /**
+-* A TypeScript helper function that defines a macro.
+-*
+-* @param fn - The function that represents the macro.
+-* @returns A function that can be called with the macro arguments.
+-*/
++ * A TypeScript helper function that defines a macro.
++ *
++ * @param fn - The function that represents the macro.
++ * @returns A function that can be called with the macro arguments.
++ */
+ function defineMacro(fn) {
+-	return fn;
++  return fn;
+ }
+ //#endregion
+ //#region src/runner/unrun.ts
+ /**
+-* Executes macro modules through [unrun](https://github.com/Gugustinette/unrun),
+-* which bundles them with Rolldown first.
+-*
+-* Because macro modules are compiled rather than type-stripped, everything
+-* Rolldown understands works: `enum` and other non-erasable TypeScript syntax,
+-* JSX, extensionless imports inside the macro module, `tsconfig` paths, and
+-* aliases or plugins passed through `inputOptions`.
+-*
+-* Requires `unrun` to be installed.
+-*/
++ * Executes macro modules through [unrun](https://github.com/Gugustinette/unrun),
++ * which bundles them with Rolldown first.
++ *
++ * Because macro modules are compiled rather than type-stripped, everything
++ * Rolldown understands works: `enum` and other non-erasable TypeScript syntax,
++ * JSX, extensionless imports inside the macro module, `tsconfig` paths, and
++ * aliases or plugins passed through `inputOptions`.
++ *
++ * Requires `unrun` to be installed.
++ */
+ function unrunRunner(options = {}) {
+-	/** Macro entry file -> its exports. */
+-	const modules = /* @__PURE__ */ new Map();
+-	/** Macro entry file -> every local file it was bundled from, including itself. */
+-	const graphs = /* @__PURE__ */ new Map();
+-	let unrunPromise;
+-	function loadUnrun() {
+-		return unrunPromise ??= import("unrun");
+-	}
+-	return {
+-		async init() {
+-			await loadUnrun();
+-		},
+-		resolve: resolveMacroPath,
+-		import(resolved) {
+-			let module = modules.get(resolved);
+-			if (module) return module;
+-			const deps = /* @__PURE__ */ new Set([resolved]);
+-			graphs.set(resolved, deps);
+-			module = loadUnrun().then(async ({ unrun }) => {
+-				const result = await unrun({
+-					...options,
+-					path: resolved,
+-					preset: "bundle-require"
+-				});
+-				for (const dep of result.dependencies) deps.add(dep);
+-				return result.module;
+-			});
+-			modules.set(resolved, module);
+-			return module;
+-		},
+-		invalidate(file) {
+-			const stale = [];
+-			for (const [entry, deps] of graphs) {
+-				if (!deps.has(file)) continue;
+-				modules.delete(entry);
+-				graphs.delete(entry);
+-				stale.push(entry);
+-			}
+-			return stale;
+-		},
+-		close() {
+-			modules.clear();
+-			graphs.clear();
+-		}
+-	};
++  /** Macro entry file -> its exports. */
++  const modules = /* @__PURE__ */ new Map();
++  /** Macro entry file -> every local file it was bundled from, including itself. */
++  const graphs = /* @__PURE__ */ new Map();
++  let unrunPromise;
++  function loadUnrun() {
++    return (unrunPromise ??= import("unrun"));
++  }
++  return {
++    async init() {
++      await loadUnrun();
++    },
++    resolve: resolveMacroPath,
++    import(resolved) {
++      let module = modules.get(resolved);
++      if (module) return module;
++      const deps = /* @__PURE__ */ new Set([resolved]);
++      graphs.set(resolved, deps);
++      module = loadUnrun().then(async ({ unrun }) => {
++        const result = await unrun({
++          ...options,
++          path: resolved,
++          preset: "bundle-require",
++        });
++        for (const dep of result.dependencies) deps.add(dep);
++        return result.module;
++      });
++      modules.set(resolved, module);
++      return module;
++    },
++    invalidate(file) {
++      const stale = [];
++      for (const [entry, deps] of graphs) {
++        if (!deps.has(file)) continue;
++        modules.delete(entry);
++        graphs.delete(entry);
++        stale.push(entry);
++      }
++      return stale;
++    },
++    close() {
++      modules.clear();
++      graphs.clear();
++    },
++  };
+ }
+ //#endregion
+ //#region src/index.ts
+ /**
+-* This entry file is for main unplugin.
+-* @module
+-*/
++ * This entry file is for main unplugin.
++ * @module
++ */
+ /**
+-* The main unplugin instance.
+-*/
++ * The main unplugin instance.
++ */
+ const Macros = createUnplugin((rawOptions = {}) => {
+-	const options = resolveOptions(rawOptions);
+-	const { include, exclude, runner } = options;
+-	const deps = /* @__PURE__ */ new Map();
+-	/**
+-	* The registry of virtual modules that hold deduplicated macro results,
+-	* mapping a content hash to the module code.
+-	* Entries are content-addressed, so they can be safely shared
+-	* across plugin instances.
+-	*/
+-	const virtualModules = options.virtualModules ? /* @__PURE__ */ new Map() : void 0;
+-	let initPromise;
+-	function getRunner() {
+-		return initPromise ??= Promise.resolve(runner.init?.()).then(() => runner);
+-	}
+-	return {
+-		name: "unplugin-macros",
+-		enforce: options.enforce,
+-		async buildEnd() {
+-			await runner.close?.();
+-		},
+-		...virtualModules && {
+-			resolveId: {
+-				filter: { id: VIRTUAL_ID_PATTERN },
+-				handler: (id) => id
+-			},
+-			load: {
+-				filter: { id: VIRTUAL_ID_PATTERN },
+-				handler(id) {
+-					const code = virtualModules.get(id.slice(24));
+-					if (code == null) throw new Error(`Macro virtual module ${id} is not found. It may be caused by a stale bundler cache from a previous build; try clearing the cache.`);
+-					return code;
+-				}
+-			}
+-		},
+-		transform: {
+-			filter: { id: {
+-				include,
+-				exclude
+-			} },
+-			handler: withMagicString(function(s, id) {
+-				return transformMacros({
+-					s,
+-					id,
+-					getRunner,
+-					deps,
+-					attrs: options.attrs,
+-					virtualModules,
+-					unpluginContext: this
+-				});
+-			})
+-		},
+-		vite: {
+-			async handleHotUpdate({ file, server, modules }) {
+-				const invalidated = await runner.invalidate?.(file);
+-				if (!invalidated) return;
+-				const stale = [...invalidated];
+-				if (!stale.length) return;
+-				const affected = /* @__PURE__ */ new Set();
+-				for (const [id, macrosIds] of deps) {
+-					if (stale.every((macro) => !macrosIds.has(macro))) continue;
+-					server.moduleGraph.getModulesByFile(id)?.forEach((m) => affected.add(m));
+-				}
+-				return [...affected, ...modules];
+-			},
+-			configureVitest({ defineCacheKeyGenerator }) {
+-				defineCacheKeyGenerator?.(({ sourceCode }) => {
+-					if (mayContainMacros(sourceCode, options.attrs)) return false;
+-				});
+-			}
+-		}
+-	};
++  const options = resolveOptions(rawOptions);
++  const { include, exclude, runner } = options;
++  const deps = /* @__PURE__ */ new Map();
++  /**
++   * The registry of virtual modules that hold deduplicated macro results,
++   * mapping a content hash to the module code.
++   * Entries are content-addressed, so they can be safely shared
++   * across plugin instances.
++   */
++  const virtualModules = options.virtualModules ? /* @__PURE__ */ new Map() : void 0;
++  let initPromise;
++  function getRunner() {
++    return (initPromise ??= Promise.resolve(runner.init?.()).then(() => runner));
++  }
++  return {
++    name: "unplugin-macros",
++    enforce: options.enforce,
++    async buildEnd() {
++      await runner.close?.();
++    },
++    ...(virtualModules && {
++      resolveId: {
++        filter: { id: VIRTUAL_ID_PATTERN },
++        handler: (id) => id,
++      },
++      load: {
++        filter: { id: VIRTUAL_ID_PATTERN },
++        handler(id) {
++          const code = virtualModules.get(id.slice(24));
++          if (code == null)
++            throw new Error(
++              `Macro virtual module ${id} is not found. It may be caused by a stale bundler cache from a previous build; try clearing the cache.`,
++            );
++          return code;
++        },
++      },
++    }),
++    transform: {
++      filter: {
++        id: {
++          include,
++          exclude,
++        },
++      },
++      handler: withMagicString(function (s, id) {
++        return transformMacros({
++          s,
++          id,
++          getRunner,
++          deps,
++          attrs: options.attrs,
++          virtualModules,
++          unpluginContext: this,
++        });
++      }),
++    },
++    vite: {
++      async handleHotUpdate({ file, server, modules }) {
++        const invalidated = await runner.invalidate?.(file);
++        if (!invalidated) return;
++        const stale = [...invalidated];
++        if (!stale.length) return;
++        const affected = /* @__PURE__ */ new Set();
++        for (const [id, macrosIds] of deps) {
++          if (stale.every((macro) => !macrosIds.has(macro))) continue;
++          server.moduleGraph.getModulesByFile(id)?.forEach((m) => affected.add(m));
++        }
++        return [...affected, ...modules];
++      },
++      configureVitest({ defineCacheKeyGenerator }) {
++        defineCacheKeyGenerator?.(({ sourceCode }) => {
++          if (mayContainMacros(sourceCode, options.attrs)) return false;
++        });
++      },
++    },
++  };
+ });
+ //#endregion
+-export { nativeRunner as a, resolveOptions as i, unrunRunner as n, resolveMacroPath as o, defineMacro as r, transformMacros as s, Macros as t };
++export {
++  nativeRunner as a,
++  resolveOptions as i,
++  unrunRunner as n,
++  resolveMacroPath as o,
++  defineMacro as r,
++  transformMacros as s,
++  Macros as t,
++};

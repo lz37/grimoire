@@ -1,0 +1,34 @@
+diff --git a/codegen/src/internal/ClassGen.pkl b/codegen/src/internal/ClassGen.pkl
+--- a/codegen/src/internal/ClassGen.pkl
++++ b/codegen/src/internal/ClassGen.pkl
+@@ -161,13 +161,6 @@
+     + "{"
+   )
+ 
+-  when (isSuperOpen) {
+-    // TODO(Jason): what was this for?
+-    // "\t" + superClass!!.struct.type.render(classInfo.goPackage)
+-    when (!properties.isEmpty) {
+-      ""
+-    }
+-  }
+   for (pklPropertyName, field in fields) {
+     when (pklPropertyName != fields.keys.first) {
+       ""
+diff --git a/dist/codegen/src/internal/ClassGen.pkl b/dist/codegen/src/internal/ClassGen.pkl
+--- a/dist/codegen/src/internal/ClassGen.pkl
++++ b/dist/codegen/src/internal/ClassGen.pkl
+@@ -161,13 +161,6 @@
+     + "{"
+   )
+ 
+-  when (isSuperOpen) {
+-    // TODO(Jason): what was this for?
+-    // "\t" + superClass!!.struct.type.render(classInfo.goPackage)
+-    when (!properties.isEmpty) {
+-      ""
+-    }
+-  }
+   for (pklPropertyName, field in fields) {
+     when (pklPropertyName != fields.keys.first) {
+       ""
