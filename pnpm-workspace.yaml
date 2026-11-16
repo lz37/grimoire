@@ -15,5 +15,6 @@ allowBuilds:
   '@google/genai': true
   esbuild: true
   koffi: true
+  msgpackr-extract: true
   node-pty: true
   protobufjs: true

@@ -21,12 +21,15 @@
   },
   "devDependencies": {
     "@omnicajs/eslint-plugin-dependencies": "^0.0.4",
+    "@pkl-community/pkl": "0.30.2",
+    "@pkl-community/pkl-typescript": "0.0.17",
     "@types/node": "^24.0.0",
     "esbuild": "0.28.2",
     "oxfmt": "0.78.0",
     "oxlint": "1.90.0",
     "oxlint-tsgolint": "7.0.2005",
     "typescript": "7.0.2",
+    "unplugin-macros": "0.23.4",
     "vitest": "5.0.5"
   },
   "devEngines": {
