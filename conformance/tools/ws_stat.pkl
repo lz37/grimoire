@@ -1,0 +1,18 @@
+import "shared/Tool.pkl"
+
+tool = new Tool.Tool {
+  name = "ws_stat"
+  description =
+    "Report live workspace status. selector pages the combined LSP/MCP service entries, each carrying kind, server and status; workspace identity, path, overall status and environment stay complete. Copy next_selector to continue."
+  adapter = "workspace.status"
+  next_selectable = true
+
+  parameters {
+    ["target"] = Tool.workspaceTarget
+    ["selector"] = Tool.selector
+  }
+}
+
+output {
+  value = tool
+}

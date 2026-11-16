@@ -1,0 +1,26 @@
+import "shared/Tool.pkl"
+
+tool = new Tool.Tool {
+  name = "mcp_call"
+  description =
+    "Call one tool on an MCP server; oversized execution output may become a stored result on the selected node or global host."
+  adapter = "mcp.call"
+  resultable = true
+
+  parameters {
+    ["target"] =
+      Tool.string("Target: global, node:<node>, or ws:<workspace>; omit to use the default target")
+    ["server"] = Tool.string("MCP server name.")
+    ["tool"] = Tool.string("Name of the tool to call.")
+    ["arguments"] = Tool.object("Arguments passed directly to the MCP tool.")
+  }
+
+  required {
+    "server"
+    "tool"
+  }
+}
+
+output {
+  value = tool
+}

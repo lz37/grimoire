@@ -103,27 +103,23 @@ The cross-tool rules live in one system section rather than in twenty descriptio
 
 A foreground `shell` past its inline budget, or a background job, is a **stored result**: one append-only file on the node, addressed by an id.
 
+Target declaration metadata (plan §§27–29, runtime consumption not implemented): each tool declaration carries mutually exclusive `resultable` and `next_selectable`, an `execution` mode with an optional `execution_parameter`, `interruptible` execution, and structured `advisories`. Each advisory fixes its kind, sync/async delivery, always/conditional occurrence, trigger and condition, carried data, and idle wake-up behavior. These fields sit outside `parameters`; they are not call arguments, and the Pkl declarations are authoritative.
+
 - `shell` answers `{ tail, id?, facts }`. The id appears only when the output crossed `max_bytes` (default 50 KiB); a background job always has one.
-- `result { "node": "dev", "id": "7-1", "selector": ["-200"] }` reads a page. The selector is the same grammar a file read takes: `"100-200"`, `"100-"`, `"-100"`, `"100+20"`, several ranges at once, and `"raw"` to suppress `N:` numbering.
-- `result { "node": "dev" }` lists `{ results: [{ id, bytes, lines, created_s, last_read_s }] }`; the list is an item window, default 300, and returns `next_selector` when more remain.
+- `result_read { "target": "node:dev", "id": "7-1", "selector": ["-200"] }` reads a page. The selector is the same grammar a file read takes: `"100-200"`, `"100-"`, `"-100"`, `"100+20"`, several ranges at once, and `"raw"` to suppress `N:` numbering. The target contract adds `target:"global"` for host MCP execution results (plan §28, not implemented); global files never enter result listings.
+- `result_ls { "target": "node:dev" }` lists `{ results: [{ id, bytes, lines, created_s, last_read_s }] }`; the list is an item window, default 300, and returns `next_selector` when more remain. The global target lists only host execution results.
 - Line numbers are one monotonic sequence over the merged stream: any channel's newline ends a real line, and `↳` marks the continuation of a folded long line. There is no channel parameter and no page token.
 - `facts` reports `total_lines`, `head_dropped`, `partial_first_line`, `source_complete`, `incomplete_reason`, and, for a command, `exit_code`, `signal`, `duration_ms`.
 - A page that hits the byte budget cuts on a real-line boundary and returns `next_selector`; a page whose first line is larger than the budget returns its prefix with `truncated: true` and no continuation for that line.
-- Results are private to the Agent that produced them: another Agent's id, a missing id, and an expired id are all `result_unavailable` (`data.reason`). The host keeps no bytes and no index; the node is the only holder.
+- Results are private to the Agent that produced them: another Agent's id, a missing id, and an expired id are all `result_unavailable` (`data.reason`). For node/ws targets the dsh host keeps no persisted copy or index; the node is the holder. For global execution results the dedicated host provider is the holder. Bytes never move to the other provider.
 
 ## Big MCP responses
 
-`mcp` with `action: "call"` or `action: "resource"` takes `max_bytes` (default
-50 KiB). A response that fits keeps the tool's own structured value untouched. A
-larger one becomes a stored result on the node, exactly like a big shell run: the
-answer carries the tail, an `id`, `facts.parts` (one entry per content block:
-index, kind, mime, bytes, stored) and a summary value
-`{ result, bytes, complete, parts }`, and the body is read with
-`result { node, id, selector }`.
+Target contract (plan §§27–28; the global host result provider is not implemented):
 
-Blocks that are not text (image, audio, a binary resource) never enter the stored
-body; they are listed in `facts.parts` and reach the model as their own content
-blocks.
+- `mcp_call` is dynamic execution and takes `max_bytes` (default 50 KiB). A response that fits keeps the tool's structured value untouched. A larger one becomes a stored result on the selected provider: a node for node/ws targets, or the host for global. The answer carries the tail, an `id`, `facts.parts` (one entry per content block: index, kind, mime, bytes, stored) and a summary value `{ result, bytes, complete, parts }`; read the body with `result_read { target, id, selector }`.
+- Blocks that are not text (image, audio, a binary resource) never enter the stored body; they are listed in `facts.parts` and reach the model as their own content blocks.
+- `mcp_res` is a static, re-readable resource on every target. Its text is paged directly with `selector` and `next_selector`; it never creates a stored-result id, even when large. This supersedes the earlier resource-to-result overflow rule.
 
 ## Errors
 

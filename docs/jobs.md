@@ -40,6 +40,8 @@ The result carries `facts`: `total_lines`, `head_dropped`, `partial_first_line`,
 
 `list` needs a node, from the call or the anchor; without one it is `node_required`. Its selector is an item range and rejects `raw`; a page that leaves jobs unread carries `next_selector`, which the next call passes back unchanged. `kill` takes no selector.
 
+Target discovery (plan §26, not implemented): `job_ls` accepts `targets?: string[]`. Omitting it lists jobs across every visible target; supplying it filters one or more targets. Running jobs are included even with redirected or empty output, each row carries its target, and per-target failures are reported rather than silently omitted.
+
 ## job_finished
 
 When the command ends, the node writes the result's `end` record and sends a `job_finished` notification. The host injects one labelled message into the Agent that started the job:
@@ -49,7 +51,7 @@ job 7-1 finished (exit 0, 24188 lines); read: result { node: "dev", id: "7-1", s
 ```
 
 - The notification is one event per job, never coalesced with another job's.
-- It does not wake an idle Agent and is not a follow-up turn.
+- Target delivery of the completion advisory (plan §26): a busy Agent receives it as a next-step injection; an idle Agent is woken with a follow-up turn. Advisories belong to the job or subagent, never to `wait`; any message or advisory interrupts an active `wait`. The wake-up and unified `wait` are not implemented yet.
 - Losing it costs nothing: `job { action: "list" }` still reports the job and its id.
 
 ## Lifetime

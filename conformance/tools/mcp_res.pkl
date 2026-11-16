@@ -1,0 +1,27 @@
+import "shared/Tool.pkl"
+
+tool = new Tool.Tool {
+  name = "mcp_res"
+  description =
+    "Read one MCP resource by URI; selector pages its text directly without creating a stored result."
+  adapter = "mcp.resource"
+  next_selectable = true
+
+  parameters {
+    ["target"] =
+      Tool.string("Target: global, node:<node>, or ws:<workspace>; omit to use the default target")
+    ["server"] = Tool.string("MCP server name")
+    ["uri"] = Tool.string("URI of the resource to read")
+    ["selector"] =
+      Tool.selectorProperty("Real lines, e.g. \"100-200\"; \"raw\" suppresses numbering.")
+  }
+
+  required {
+    "server"
+    "uri"
+  }
+}
+
+output {
+  value = tool
+}

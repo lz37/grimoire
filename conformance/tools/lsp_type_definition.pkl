@@ -1,0 +1,29 @@
+import "shared/Tool.pkl"
+
+tool = new Tool.Tool {
+  name = "lsp_type_definition"
+  description = "Find type definitions using either line and column or line and symbol."
+  adapter = "lsp.type_definition"
+  next_selectable = true
+
+  parameters {
+    ["target"] =
+      Tool.string("Target: node:<node> or ws:<workspace>; omit to use the default target")
+    ["server"] = Tool.string("Language server name; omit to let the node choose one for the path")
+    ["path"] = Tool.string("File path: relative for a ws target, absolute otherwise")
+    ["line"] = Tool.integer("One-based line number", 1)
+    ["column"] = Tool.integer("One-based character column; alternative to symbol", 1)
+    ["symbol"] = Tool.string("Symbol substring; #N selects the Nth match; alternative to column")
+    ["selector"] = Tool.selectorProperty("Item ranges over locations; \"raw\" is rejected.")
+    ["timeout"] = Tool.integer("Request timeout in seconds, between 5 and 300", 5)
+  }
+
+  required {
+    "path"
+    "line"
+  }
+}
+
+output {
+  value = tool
+}

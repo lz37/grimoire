@@ -1,0 +1,21 @@
+import "shared/Tool.pkl"
+
+tool = new Tool.Tool {
+  name = "job_kill"
+  description =
+    "Stop one background job by the id shell with run_in_background or job_ls returned. Stopping a job does not delete its stored result; read whatever it produced with result_read."
+  adapter = "job.kill"
+
+  parameters {
+    ["target"] = Tool.nodeTarget
+    ["id"] = Tool.string("Job id from shell with run_in_background or job_ls")
+  }
+
+  required {
+    "id"
+  }
+}
+
+output {
+  value = tool
+}

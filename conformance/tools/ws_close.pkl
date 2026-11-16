@@ -1,0 +1,15 @@
+import "shared/Tool.pkl"
+
+tool = new Tool.Tool {
+  name = "ws_close"
+  description = "Close the selected workspace target."
+  adapter = "workspace.close"
+
+  parameters {
+    ["target"] = Tool.workspaceTarget
+  }
+}
+
+output {
+  value = tool
+}

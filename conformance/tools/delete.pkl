@@ -1,0 +1,22 @@
+import "shared/Tool.pkl"
+
+tool = new Tool.Tool {
+  name = "delete"
+  description =
+    "Remove a file or directory on the selected target. Non-empty directories need recursive."
+  adapter = "fs.delete"
+
+  parameters {
+    ["target"] = Tool.target
+    ["path"] = Tool.string("Relative path for a ws target, absolute otherwise")
+    ["recursive"] = Tool.boolean("Remove a directory tree; required for non-empty directories")
+  }
+
+  required {
+    "path"
+  }
+}
+
+output {
+  value = tool
+}

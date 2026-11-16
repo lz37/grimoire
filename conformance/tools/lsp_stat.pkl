@@ -1,0 +1,17 @@
+import "shared/Tool.pkl"
+
+tool = new Tool.Tool {
+  name = "lsp_stat"
+  description =
+    "Report language-server lifecycle and indexing status for every language server of the selected workspace."
+  adapter = "lsp.status"
+
+  parameters {
+    ["target"] = Tool.workspaceTarget
+    ["timeout"] = Tool.integer("Request timeout in seconds, between 5 and 300", 5)
+  }
+}
+
+output {
+  value = tool
+}

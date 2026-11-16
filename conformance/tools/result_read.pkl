@@ -1,0 +1,23 @@
+import "shared/Tool.pkl"
+
+tool = new Tool.Tool {
+  name = "result_read"
+  description =
+    "Read one stored execution result by id on a node or the global host. The selected provider renders the page: numbering, folded continuations and the cut all happen there, so nothing here parses a range."
+  adapter = "result.read"
+  next_selectable = true
+
+  parameters {
+    ["target"] = Tool.target
+    ["id"] = Tool.string("Result id returned by shell, a job, or mcp_call")
+    ["selector"] = Tool.selector
+  }
+
+  required {
+    "id"
+  }
+}
+
+output {
+  value = tool
+}

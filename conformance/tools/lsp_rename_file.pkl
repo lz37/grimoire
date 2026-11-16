@@ -1,0 +1,24 @@
+import "shared/Tool.pkl"
+
+tool = new Tool.Tool {
+  name = "lsp_rename_file"
+  description = "Move a file and rewrite imports and references; set apply=false to preview."
+  adapter = "lsp.rename_file"
+
+  parameters {
+    ["target"] = Tool.workspaceTarget
+    ["path"] = Tool.string("Current file path")
+    ["new_name"] = Tool.string("Destination file path")
+    ["apply"] = Tool.boolean("Apply the move and edits; defaults to true, false previews them")
+    ["timeout"] = Tool.integer("Request timeout in seconds, between 5 and 300", 5)
+  }
+
+  required {
+    "path"
+    "new_name"
+  }
+}
+
+output {
+  value = tool
+}

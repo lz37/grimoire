@@ -1,0 +1,26 @@
+import "shared/Tool.pkl"
+
+tool = new Tool.Tool {
+  name = "lsp_hover"
+  description = "Read hover documentation for the symbol at a position"
+  adapter = "lsp.hover"
+  next_selectable = true
+
+  parameters {
+    ["target"] = Tool.workspaceTarget
+    ["path"] = Tool.string("File path: relative for a ws target, absolute otherwise")
+    ["line"] = Tool.integer("One-based line number", 1)
+    ["column"] = Tool.integer("One-based character column on that line", 1)
+    ["selector"] = Tool.selector
+  }
+
+  required {
+    "path"
+    "line"
+    "column"
+  }
+}
+
+output {
+  value = tool
+}

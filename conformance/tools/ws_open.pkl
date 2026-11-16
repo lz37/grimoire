@@ -1,0 +1,43 @@
+import "shared/Tool.pkl"
+
+tool = new Tool.Tool {
+  name = "ws_open"
+  description =
+    "Bind a real path to a workspace alias on a node target; other tools then use that alias."
+  adapter = "workspace.open"
+
+  advisories {
+    new Tool.Advisory {
+      kind = "lsp-config"
+      delivery = "sync"
+      occurrence = "conditional"
+      trigger = "workspace_open_succeeded"
+      condition =
+        "The workspace opened; an enabled provider finds a new LSP config example and collects it within budget. Provider absence, no new example, dedupe, timeout, or failure yields none and never fails the open."
+      carries = "lsp_config"
+    }
+    new Tool.Advisory {
+      kind = "mcp_startup"
+      delivery = "sync"
+      occurrence = "always"
+      trigger = "workspace_mcp_start_settled"
+      condition =
+        "The workspace opened and its .mcp.json declares at least one server. Start every configured workspace MCP server and wait for every start attempt; emit one advisory containing each server's running or error outcome. A server failure is reported here and never rolls back the open. No configured server yields none. LSP remains lazy and is unrelated."
+      carries = "mcp_server_statuses"
+    }
+  }
+
+  parameters {
+    ["target"] = Tool.string("Node target: node:<node>; omit to use a default node target")
+    ["path"] = Tool.string("Real absolute path to open")
+    ["name"] = Tool.string("Workspace alias to bind; omit to derive one from path")
+  }
+
+  required {
+    "path"
+  }
+}
+
+output {
+  value = tool
+}

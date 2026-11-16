@@ -1,0 +1,20 @@
+import "shared/Tool.pkl"
+
+tool = new Tool.Tool {
+  name = "ws_ls"
+  description = "List workspace aliases this caller may use."
+  adapter = "workspace.list"
+  next_selectable = true
+
+  parameters {
+    ["target"] = Tool.string("Optional node:<node> filter; omit to list every permitted workspace")
+    ["selector"] =
+      Tool.selectorProperty(
+        "Item ranges over workspaces, e.g. \"1-10\" or \"-5\"; \"raw\" is rejected.",
+      )
+  }
+}
+
+output {
+  value = tool
+}

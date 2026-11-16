@@ -1,0 +1,139 @@
+/// One tool-linked advisory. `always` applies whenever `condition` holds, not to every call.
+class Advisory {
+  kind: String
+  /// `sync` rides the tool result; `async` is actively delivered to the Agent.
+  delivery: String
+  occurrence: String
+  trigger: String
+  condition: String
+  carries: String
+  wake_idle: Boolean = false
+}
+
+/// A flat, model-facing tool declaration. `adapter` names its TypeScript executor.
+class Tool {
+  name: String
+  description: String
+  adapter: String
+  /// `sync`, `async`, or `by_parameter`; the latter names the boolean selecting async execution.
+  execution: String = "sync"
+  execution_parameter: String? = null
+  /// Any incoming message or advisory ends this call early; accepted work continues.
+  interruptible: Boolean = false
+  parameters: Mapping<String, Parameter>
+  required: Listing<String> = new Listing {}
+
+  /// This call may return a stored-result id that the business must read separately.
+  resultable: Boolean = false
+
+  /// This response may carry next_selector for continuing the same resource.
+  next_selectable: Boolean = false
+
+  advisories: Listing<Advisory> = new Listing {}
+}
+
+/// The deliberately small schema vocabulary shared by every tool declaration.
+abstract class Parameter {
+  type: String
+  description: String? = null
+}
+
+class StringParameter extends Parameter {
+  type = "string"
+  enum: Listing<String>? = null
+}
+
+class IntegerParameter extends Parameter {
+  type = "integer"
+  minimum: Int? = null
+  maximum: Int? = null
+}
+
+class BooleanParameter extends Parameter {
+  type = "boolean"
+}
+
+class ObjectParameter extends Parameter {
+  type = "object"
+  additionalProperties: Boolean = true
+  properties: Mapping<String, Parameter>? = null
+  required: Listing<String> = new Listing {}
+}
+
+class ArrayParameter extends Parameter {
+  type = "array"
+  items: Parameter
+}
+
+function string(text: String?): StringParameter = new StringParameter {
+  description = text
+}
+
+function enumeration(text: String?, values: Listing<String>): StringParameter = new StringParameter {
+  description = text
+  enum = values
+}
+
+/// Shared target for tools that accept global, node-global, and workspace calls.
+target: StringParameter = new StringParameter {
+  description = "Target: global, node:<node>, or ws:<workspace>; omit to use the default target"
+}
+
+/// Shared target for tools that do not expose the global virtual node.
+nodeTarget: StringParameter = new StringParameter {
+  description = "Target: node:<node> or ws:<workspace>; omit to use the default target"
+}
+
+/// Shared target for services that exist only inside an opened workspace.
+workspaceTarget: StringParameter = new StringParameter {
+  description = "Workspace target: ws:<workspace>; omit to use the default workspace target"
+}
+
+/// All readable documents use the same logical-line, folded-line, and raw grammar.
+selector: ArrayParameter = new ArrayParameter {
+  description =
+    "Logical ranges (\"100-200\", \"-100\", \"100+20\"), folded ranges (\"folded:1-2000\"), or \"raw\" to drop line numbers; omit for folded:1-2000. Do not mix logical and folded coordinates; raw is incompatible with folded."
+  items = new StringParameter {}
+}
+
+/// A selector with action-specific units, defaults, and raw rules.
+function selectorProperty(text: String?): ArrayParameter = new ArrayParameter {
+  description = text
+  items = new StringParameter {}
+}
+
+/// Only image-capable filesystem reads additionally accept one exclusive image token.
+imageSelector: ArrayParameter = new ArrayParameter {
+  description =
+    "Logical ranges (\"100-200\", \"-100\", \"100+20\"), folded ranges (\"folded:1-2000\"), \"raw\", or one image token (\"img\", \"img:rect=X,Y,W,H\", \"img:scale=R\"); omit for folded:1-2000. Do not mix coordinates; raw excludes folded, and img excludes every other token."
+  items = new StringParameter {}
+}
+
+function integer(text: String?, min: Int?): IntegerParameter = new IntegerParameter {
+  description = text
+  minimum = min
+}
+
+function boolean(text: String?): BooleanParameter = new BooleanParameter {
+  description = text
+}
+
+function object(text: String?): ObjectParameter = new ObjectParameter {
+  description = text
+}
+
+function shape(
+  text: String?,
+  fields: Mapping<String, Parameter>,
+  requiredFields: Listing<String>,
+): ObjectParameter = new ObjectParameter {
+  description = text
+  additionalProperties = false
+  properties = fields
+  required = requiredFields
+}
+
+function array(text: String?, item: Parameter): ArrayParameter = new ArrayParameter {
+  description = text
+  items = item
+}

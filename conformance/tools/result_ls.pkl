@@ -1,0 +1,21 @@
+import "shared/Tool.pkl"
+
+tool = new Tool.Tool {
+  name = "result_ls"
+  description =
+    "List this caller's stored execution results on the selected node or global host. Read one with result_read."
+  adapter = "result.list"
+  next_selectable = true
+
+  parameters {
+    ["target"] = Tool.target
+    ["selector"] =
+      Tool.selectorProperty(
+        "result.list: items; ranges like \"100-200\", \"-100\", \"100+20\"; \"raw\" is rejected",
+      )
+  }
+}
+
+output {
+  value = tool
+}

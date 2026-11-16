@@ -1,0 +1,28 @@
+import "shared/Tool.pkl"
+
+tool = new Tool.Tool {
+  name = "lsp_rename"
+  description = "Rename a symbol and its references; set apply=false to preview the edits."
+  adapter = "lsp.rename"
+
+  parameters {
+    ["target"] = Tool.workspaceTarget
+    ["path"] = Tool.string("File path: relative for a ws target, absolute otherwise")
+    ["line"] = Tool.integer("One-based line number", 1)
+    ["column"] = Tool.integer("One-based character column; alternative to symbol", 1)
+    ["symbol"] = Tool.string("Symbol substring; #N selects the Nth match; alternative to column")
+    ["new_name"] = Tool.string("Replacement symbol name")
+    ["apply"] = Tool.boolean("Apply the edits; defaults to true, false previews them")
+    ["timeout"] = Tool.integer("Request timeout in seconds, between 5 and 300", 5)
+  }
+
+  required {
+    "path"
+    "line"
+    "new_name"
+  }
+}
+
+output {
+  value = tool
+}

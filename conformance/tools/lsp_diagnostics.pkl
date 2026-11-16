@@ -1,0 +1,22 @@
+import "shared/Tool.pkl"
+
+tool = new Tool.Tool {
+  name = "lsp_diagnostics"
+  description = "Collect the diagnostics a language server reports for one file"
+  adapter = "lsp.diagnostics"
+  next_selectable = true
+
+  parameters {
+    ["target"] = Tool.workspaceTarget
+    ["path"] = Tool.string("File path: relative for a ws target, absolute otherwise")
+    ["selector"] = Tool.selector
+  }
+
+  required {
+    "path"
+  }
+}
+
+output {
+  value = tool
+}

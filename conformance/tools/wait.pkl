@@ -1,0 +1,41 @@
+import "shared/Tool.pkl"
+
+tool = new Tool.Tool {
+  name = "wait"
+  description =
+    "Wait for background jobs and subagents until any message or advisory arrives. Completion advisories belong to the job or subagent, never to wait. mode all waits until every reference is terminal; mode any returns on the first terminal reference. Failure and cancellation count as terminal. Timeout, interruption, or cancellation returns pending references without cancelling the work."
+  adapter = "wait.settle"
+  interruptible = true
+
+  parameters {
+    ["jobs"] =
+      Tool.array(
+        "Jobs to wait for, on any mix of node and workspace targets; each target is resolved independently",
+        Tool.shape(
+          "A background job reference returned by shell with run_in_background or job_ls",
+          new Mapping {
+            ["target"] = Tool.nodeTarget
+            ["id"] = Tool.string("Job id returned by shell with run_in_background or job_ls")
+          },
+          new Listing { "id" },
+        ),
+      )
+    ["subagents"] =
+      Tool.array("Subagent ids returned by subagent; may be combined with jobs in one wait", new Tool
+        .StringParameter {})
+    ["mode"] =
+      Tool.enumeration("all (default): wait until every reference is terminal; any: return on the first terminal reference; any incoming message or advisory returns early", new Listing {
+        "all"
+        "any"
+      })
+    ["timeout"] =
+      Tool.integer(
+        "Maximum wait in milliseconds; defaults to 30000 and is capped at 600000. Timeout, interruption, or cancellation returns pending references without stopping the work",
+        1,
+      )
+  }
+}
+
+output {
+  value = tool
+}

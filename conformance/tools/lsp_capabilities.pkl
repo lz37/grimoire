@@ -1,0 +1,18 @@
+import "shared/Tool.pkl"
+
+tool = new Tool.Tool {
+  name = "lsp_capabilities"
+  description =
+    "Describe the capabilities of every language server matching path, or of all servers when path is omitted."
+  adapter = "lsp.capabilities"
+
+  parameters {
+    ["target"] = Tool.workspaceTarget
+    ["path"] = Tool.string("Optional file path used to select the matching language servers")
+    ["timeout"] = Tool.integer("Request timeout in seconds, between 5 and 300", 5)
+  }
+}
+
+output {
+  value = tool
+}

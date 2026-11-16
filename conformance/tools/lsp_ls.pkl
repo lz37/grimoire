@@ -1,0 +1,19 @@
+import "shared/Tool.pkl"
+
+tool = new Tool.Tool {
+  name = "lsp_ls"
+  description = "List language servers and their status for the selected target"
+  adapter = "lsp.list"
+  next_selectable = true
+
+  parameters {
+    ["target"] =
+      Tool.string("Target: node:<node> or ws:<workspace>; omit to use the default target")
+    ["selector"] =
+      Tool.selectorProperty("Item ranges over servers, e.g. \"1-300\"; \"raw\" is rejected.")
+  }
+}
+
+output {
+  value = tool
+}

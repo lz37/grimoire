@@ -1,0 +1,28 @@
+import "shared/Tool.pkl"
+
+tool = new Tool.Tool {
+  name = "glob"
+  description = "List paths matching a glob under one directory."
+  adapter = "fs.glob"
+  next_selectable = true
+
+  parameters {
+    ["target"] =
+      Tool.string("Target: node:<node> or ws:<workspace>; omit to use the default target")
+    ["path"] = Tool.string("Directory to search: relative for a ws target, absolute otherwise")
+    ["pattern"] = Tool.string("Glob pattern matched against paths under path")
+    ["selector"] =
+      Tool.selectorProperty(
+        "Item ranges over matched paths, e.g. \"1-100\" or \"-20\"; \"raw\" is rejected.",
+      )
+  }
+
+  required {
+    "path"
+    "pattern"
+  }
+}
+
+output {
+  value = tool
+}

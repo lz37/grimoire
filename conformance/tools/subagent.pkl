@@ -1,0 +1,54 @@
+import "shared/Tool.pkl"
+
+tool = new Tool.Tool {
+  name = "subagent"
+  description =
+    "Start a managed child with an optional default target and explicit target permissions. The child does not inherit the parent's default target or permissions and cannot widen its own permissions. Returns its activation id immediately. Completion actively pushes an advisory containing the complete final result; use wait to block for it."
+  adapter = "subagent.start"
+  execution = "async"
+
+  advisories {
+    new Tool.Advisory {
+      kind = "subagent_finished"
+      delivery = "async"
+      occurrence = "always"
+      trigger = "subagent_terminal"
+      condition =
+        "An accepted activation reached success, failure, or cancellation; emit exactly once with the complete final answer or failure diagnosis, not only its id."
+      carries = "final_result"
+      wake_idle = true
+    }
+  }
+
+  parameters {
+    ["description"] = Tool.string("A short 3-5 word description of the delegated task")
+    ["prompt"] = Tool.string("Complete task for the child; it does not see this conversation")
+    ["default_target"] =
+      Tool.string(
+        "Target: global, node:<node>, or ws:<workspace>; omit for no default target; never inherited from the parent",
+      )
+    ["permissions"] =
+      Tool.shape(
+        "Target rules fixed at creation. Entries use global, node:<node>, or ws:<workspace>; a node entry covers that node and all of its workspaces. The child may later change only its own default target within these rules, which must remain a subset of the parent's.",
+        new Mapping {
+          ["allow"] =
+            Tool.array("If present, only these target scopes are allowed; omitted allows every target before deny; [] allows none", new Tool
+              .StringParameter {})
+          ["deny"] =
+            Tool.array("Target scopes to forbid after allow; denying a node also forbids all of its workspaces", new Tool
+              .StringParameter {})
+        },
+        new Listing {},
+      )
+  }
+
+  required {
+    "description"
+    "prompt"
+    "permissions"
+  }
+}
+
+output {
+  value = tool
+}

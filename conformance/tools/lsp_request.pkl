@@ -1,0 +1,27 @@
+import "shared/Tool.pkl"
+
+tool = new Tool.Tool {
+  name = "lsp_request"
+  description =
+    "Send a raw LSP method with JSON payload, or auto-build payload from path and position fields."
+  adapter = "lsp.request"
+
+  parameters {
+    ["target"] = Tool.workspaceTarget
+    ["query"] = Tool.string("Raw LSP method name")
+    ["payload"] = Tool.string("JSON method parameters; omit to auto-build from path and position")
+    ["path"] = Tool.string("Optional file path: selects the primary language server and builds parameters")
+    ["line"] = Tool.integer("Optional one-based line number", 1)
+    ["column"] = Tool.integer("Optional one-based character column", 1)
+    ["symbol"] = Tool.string("Optional symbol substring; #N selects the Nth match")
+    ["timeout"] = Tool.integer("Request timeout in seconds, between 5 and 300", 5)
+  }
+
+  required {
+    "query"
+  }
+}
+
+output {
+  value = tool
+}

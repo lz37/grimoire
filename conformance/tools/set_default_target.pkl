@@ -1,0 +1,19 @@
+import "shared/Tool.pkl"
+
+tool = new Tool.Tool {
+  name = "set_default_target"
+  description =
+    "Set this agent's default target. An omitted target clears the default; a per-call target always wins over it."
+  adapter = "default_target.set"
+
+  parameters {
+    ["target"] =
+      Tool.string(
+        "Target: global, node:<node>, or ws:<workspace>; omit to clear the default target",
+      )
+  }
+}
+
+output {
+  value = tool
+}

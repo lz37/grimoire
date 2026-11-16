@@ -1,0 +1,35 @@
+import "shared/Tool.pkl"
+
+tool = new Tool.Tool {
+  name = "write"
+  description = "Create or fully replace a UTF-8 file on the selected target."
+  adapter = "fs.write"
+
+  advisories {
+    new Tool.Advisory {
+      kind = "lsp-config"
+      delivery = "sync"
+      occurrence = "conditional"
+      trigger = "workspace_mutation_succeeded"
+      condition =
+        "The write succeeded and resolved to a workspace; an enabled provider finds a new LSP config example and collects it within budget. Provider absence, no new example, dedupe, timeout, or failure yields none and never fails the write."
+      carries = "lsp_config"
+    }
+  }
+
+  parameters {
+    ["target"] =
+      Tool.string("Target: global, node:<node>, or ws:<workspace>; omit to use the default target")
+    ["path"] = Tool.string("Relative path for a ws target, absolute otherwise")
+    ["content"] = Tool.string("Full new UTF-8 file content")
+  }
+
+  required {
+    "path"
+    "content"
+  }
+}
+
+output {
+  value = tool
+}

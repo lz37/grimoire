@@ -1,0 +1,46 @@
+import "shared/Tool.pkl"
+
+tool = new Tool.Tool {
+  name = "shell"
+  description =
+    "Run one command in a fresh shell; workdir is relative for a ws target, absolute otherwise. run_in_background=true returns a job id; completion actively pushes an advisory with that id for result_read. Use wait to block for jobs and subagents."
+  adapter = "shell.run"
+  execution = "by_parameter"
+  execution_parameter = "run_in_background"
+  resultable = true
+
+  advisories {
+    new Tool.Advisory {
+      kind = "job_finished"
+      delivery = "async"
+      occurrence = "always"
+      trigger = "background_job_terminal_result_closed"
+      condition =
+        "run_in_background=true admitted a job; the job reached a terminal state and its result end record committed. Emit exactly once after the close. Foreground shell has no advisory. Agent disposal or injection failure can drop delivery without changing the job."
+      carries = "result_id"
+      wake_idle = true
+    }
+  }
+
+  parameters {
+    ["target"] = Tool.nodeTarget
+    ["workdir"] = Tool.string("Working directory: relative for a ws target, absolute otherwise")
+    ["command"] = Tool.string("Command line to run")
+    ["shell"] = Tool.string("Shell executable to run the command with")
+    ["run_in_background"] =
+      Tool.boolean(
+        "Start a background job and return its id instead of waiting for foreground output",
+      )
+    ["timeout"] =
+      Tool.integer("Foreground budget in milliseconds; the node kills the command at it", 1)
+  }
+
+  required {
+    "workdir"
+    "command"
+  }
+}
+
+output {
+  value = tool
+}

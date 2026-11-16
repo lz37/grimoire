@@ -1,0 +1,18 @@
+import "shared/Tool.pkl"
+
+tool = new Tool.Tool {
+  name = "lsp_reload"
+  description =
+    "Restart one language server, or every server with \"*\", and re-read LSP configuration."
+  adapter = "lsp.reload"
+
+  parameters {
+    ["target"] = Tool.workspaceTarget
+    ["server"] = Tool.string("Language server name, or \"*\" for every server")
+    ["timeout"] = Tool.integer("Request timeout in seconds, between 5 and 300", 5)
+  }
+}
+
+output {
+  value = tool
+}

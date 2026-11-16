@@ -1,0 +1,33 @@
+import "shared/Tool.pkl"
+
+tool = new Tool.Tool {
+  name = "grep"
+  description = "Search file contents under one directory. mode=count returns match counts."
+  adapter = "fs.grep"
+  next_selectable = true
+
+  parameters {
+    ["target"] =
+      Tool.string("Target: node:<node> or ws:<workspace>; omit to use the default target")
+    ["path"] = Tool.string("Directory to search: relative for a ws target, absolute otherwise")
+    ["pattern"] = Tool.string("Regular expression matched against file contents")
+    ["mode"] =
+      Tool.enumeration("content returns matching lines; count returns match counts", new Listing {
+        "content"
+        "count"
+      })
+    ["selector"] =
+      Tool.selectorProperty(
+        "Item ranges over results for both content and count modes, e.g. \"1-100\"; \"raw\" is rejected.",
+      )
+  }
+
+  required {
+    "path"
+    "pattern"
+  }
+}
+
+output {
+  value = tool
+}

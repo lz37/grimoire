@@ -1,0 +1,24 @@
+import "shared/Tool.pkl"
+
+tool = new Tool.Tool {
+  name = "mcp_describe"
+  description = "Describe one MCP tool in full, including its input schema"
+  adapter = "mcp.describe"
+  next_selectable = true
+
+  parameters {
+    ["target"] = Tool.target
+    ["server"] = Tool.string("MCP server name")
+    ["tool"] = Tool.string("Name of the tool to describe")
+    ["selector"] = Tool.selector
+  }
+
+  required {
+    "server"
+    "tool"
+  }
+}
+
+output {
+  value = tool
+}

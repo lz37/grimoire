@@ -1,0 +1,23 @@
+import "shared/Tool.pkl"
+
+tool = new Tool.Tool {
+  name = "mcp_ls"
+  description =
+    "List MCP tool summaries for the selected target; narrow to a single server with server"
+  adapter = "mcp.list"
+  next_selectable = true
+
+  parameters {
+    ["target"] =
+      Tool.string("Target: global, node:<node>, or ws:<workspace>; omit to use the default target")
+    ["server"] = Tool.string("MCP server name; omit to list every server")
+    ["selector"] =
+      Tool.selectorProperty(
+        "Item ranges over tool summaries, e.g. \"1-32\"; needs server; \"raw\" is rejected.",
+      )
+  }
+}
+
+output {
+  value = tool
+}

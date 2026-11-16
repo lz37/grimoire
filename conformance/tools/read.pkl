@@ -1,0 +1,23 @@
+import "shared/Tool.pkl"
+
+tool = new Tool.Tool {
+  name = "read"
+  description =
+    "Read a file or list a directory on the selected target. selector is a list of line ranges (\"100-200\", \"-100\", \"100+20\"), folded ranges (\"folded:1-2000\"), or \"raw\", the same grammar result takes; lines are numbered and folded continuations marked. An image token (\"img\", \"img:rect=X,Y,W,H\", or \"img:scale=R\") reads a PNG/JPEG/WebP/GIF file as an image attachment instead. target may be omitted when a default target is set."
+  adapter = "fs.read"
+  next_selectable = true
+
+  parameters {
+    ["target"] = Tool.target
+    ["path"] = Tool.string("Relative path for a ws target, absolute otherwise")
+    ["selector"] = Tool.imageSelector
+  }
+
+  required {
+    "path"
+  }
+}
+
+output {
+  value = tool
+}

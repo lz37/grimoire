@@ -41,7 +41,9 @@ A workspace is not a filesystem boundary. With `node` alone, an absolute `path` 
 }
 ```
 
-Omitting `node` lists every connected node's workspaces. Listing reports the bindings this session holds; `status` is the call that asks the node for its live state. `list` accepts an item `selector`, default 300; a page with more carries `next_selector`, and the other actions reject a selector.
+Omitting `node` lists every connected node's workspaces. Listing reports the bindings this session holds; `status` is the call that asks the node for its live state. `list` accepts an item `selector`, default 300; a page with more carries `next_selector`, and currently the other actions reject a selector.
+
+Target contract (plan §25, not implemented): `ws_stat` accepts an item `selector` over one combined `services` list, whose rows carry `kind` (`lsp` or `mcp`), `server`, and live `status`. Workspace identity, path, overall status, and environment remain complete; unread services carry `next_selector`. The host applies the page after the existing `workspace.status` RPC, whose wire shape does not change.
 
 ### open
 
@@ -62,7 +64,7 @@ Omitting `node` lists every connected node's workspaces. Listing reports the bin
 - `name` is optional. Without it the node derives one from the directory's basename. A basename that is not a valid name is refused (with `data.derived: true` and suggestions) rather than mangled into one.
 - Reusing a name on that node is `ws_name_taken` (with suggested alternatives in `error.data`). Registering a path that is already open under another name is `ws_path_taken`. `open` is not idempotent.
 - Names use lowercase letters, digits, `.`, `_`, `-`.
-- Opening reads the workspace's `.lsp.json` and `.mcp.json`. It starts no language server and no MCP server; a later `status` reports every service as stopped. There is no built-in server table: a workspace with no configuration file has no services.
+- Target lifecycle (plan §24.1, not implemented): opening reads the workspace's `.lsp.json` and `.mcp.json`, starts every configured MCP server, and waits for every start attempt. With at least one configured server, the result includes one synchronous `mcp_startup` advisory carrying each server's running/error outcome; a startup failure does not roll back the open. Language servers still start lazily. Current code starts neither service during open.
 - A node with direnv enabled resolves the workspace environment during `open` and gives the exported variables to later shell, LSP, and MCP children. A failed resolution fails the open and registers nothing.
 - File access never registers a workspace implicitly. `read`, `write`, `edit`, `delete`, `glob`, and `grep` work on absolute paths without one.
 
@@ -79,7 +81,7 @@ Omitting `node` lists every connected node's workspaces. Listing reports the bin
   "path": "/home/dev/proj",
   "status": "running",
   "lsp": [{ "server": "pyright", "status": "running" }],
-  "mcp": [{ "server": "files", "status": "stopped" }]
+  "mcp": [{ "server": "files", "status": "running" }]
 }
 ```
 
@@ -89,7 +91,7 @@ Omitting `node` lists every connected node's workspaces. Listing reports the bin
 
 Re-reads exactly two files at the workspace root: `.lsp.json` and `.mcp.json`. The undotted `lsp.json` and `mcp.json` are never read, even when the dotted file is absent, so a workspace that only has the visible one behaves as if it had no configuration.
 
-A reload that parses starts nothing: it stops the old language servers and MCP servers, and the next matching operation starts language servers lazily. MCP servers always need an explicit start. A reload that fails keeps the old configuration and processes.
+A reload that parses stops the old language servers and MCP servers; the next matching operation starts language servers lazily. Target lifecycle (plan §24.1): `mcp_reload` is the only model-facing MCP lifecycle/recovery operation, and a failed reload keeps the old configuration and processes. Current code still requires an explicit MCP start.
 
 ### close
 
@@ -103,10 +105,10 @@ Removes the binding and stops the workspace's language servers and MCP servers. 
 
 A workspace owns two configuration files, each read only at `open` and `reload`:
 
-| File        | Declares                          | Started by                                       |
-| ----------- | --------------------------------- | ------------------------------------------------ |
-| `.lsp.json` | Language servers (`servers` map). | A matching `write`/`edit`, or `lsp diagnostics`. |
-| `.mcp.json` | MCP servers (`mcpServers` map).   | `mcp` with `action: "start"` or `"restart"`.     |
+| File        | Declares                          | Started by                                                      |
+| ----------- | --------------------------------- | --------------------------------------------------------------- |
+| `.lsp.json` | Language servers (`servers` map). | A matching `write`/`edit`, or `lsp diagnostics`.                |
+| `.mcp.json` | MCP servers (`mcpServers` map).   | Target: `ws_open`; after idle reclaim or failure, `mcp_reload`. |
 
 Both are documented where their tools are: `docs/lsp.md` and the MCP section below. Neither file has a fallback name, a second search location, or a built-in entry list.
 
@@ -212,13 +214,13 @@ A server that fails carries `error` next to the servers that succeeded.
 
 Resource reads answer `{ "server": ..., "contents": [{ "uri", "mimeType?", "text?" }] }`, plus `first_line`, `last_line`, `total_lines`, `truncated`, and `next_selector` for text. The text selector is a line range and accepts `raw`; omit it for the first 300 lines. A binary part is never returned as base64: `text` carries one placeholder line, `[Binary content: <mime>, <n> base64 chars]`. Templates are listed, never expanded; a call that crosses `max_bytes` follows the stored-result rules and returns an `id` instead of the whole answer.
 
-`mcp` never starts a server implicitly. A stopped server, or one that has not been enumerated, answers `mcp_unavailable`; call `start` first. Prompts and MCP tasks are not exposed.
+Target lifecycle (plan §24.1): `ws_open` performs the initial start for configured workspace servers. Ordinary `mcp` operations never implicitly restart a stopped or idle-reclaimed server; they answer `mcp_unavailable`, and `mcp_reload` is the recovery entrypoint. Current code instead requires the old explicit `start` action. Prompts and MCP tasks are not exposed.
 
 ### Idle reclaim
 
-A node with `[mcp] idle_ms` set stops servers nobody used for that long (`0`, the default, never reclaims). Listing, calling, starting, and restarting all count as use; a server with a call in flight is never reclaimed, and its idle window restarts when that call answers.
+Target lifecycle (plan §24.1): `[mcp] idle_ms` defaults to `900000` (15 minutes); `0` disables reclaim. A node stops workspace servers nobody used for that long. Listing, describing, calling, reading resources, and reloading all count as use; a server with a call in flight is never reclaimed, and its idle window restarts when that call answers. Node/global MCP servers have no idle TTL. Current configuration still defaults to `0`.
 
-After a reclaim, listing or calling that server answers `mcp_unavailable` with `data.reason: "idle_stopped"` until something starts it again. The node also sends one unsolicited notification, `mcp_idle_stopped`, carrying `{ workspace, server, idle_ms }`. The plugin delivers it once as a labelled message to every live Agent; it never restarts the server on the model's behalf.
+After a reclaim, listing or calling that server answers `mcp_unavailable` with `data.reason: "idle_stopped"` until `mcp_reload` starts it again. The node also sends one unsolicited notification, `mcp_idle_stopped`, carrying `{ workspace, server, idle_ms }`. The plugin delivers it once as a labelled message to every live Agent; it never restarts the server on the model's behalf.
 
 ## Ordering
 

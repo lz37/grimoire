@@ -1,0 +1,46 @@
+import "shared/Tool.pkl"
+
+tool = new Tool.Tool {
+  name = "edit"
+  description = "Replace a literal string in a file. Ambiguous matches require replace_all."
+  adapter = "fs.edit"
+
+  advisories {
+    new Tool.Advisory {
+      kind = "lsp-config"
+      delivery = "sync"
+      occurrence = "conditional"
+      trigger = "workspace_mutation_succeeded"
+      condition =
+        "The edit succeeded and resolved to a workspace; an enabled provider finds a new LSP config example and collects it within budget. Provider absence, no new example, dedupe, timeout, or failure yields none and never fails the edit."
+      carries = "lsp_config"
+    }
+    new Tool.Advisory {
+      kind = "retry"
+      delivery = "sync"
+      occurrence = "always"
+      trigger = "edit_ambiguous"
+      condition = "The edit failed with edit_ambiguous and data.matches is a safe integer >= 2."
+      carries = "retry_matches"
+    }
+  }
+
+  parameters {
+    ["target"] =
+      Tool.string("Target: global, node:<node>, or ws:<workspace>; omit to use the default target")
+    ["path"] = Tool.string("Relative path for a ws target, absolute otherwise")
+    ["old_string"] = Tool.string("Exact literal text to replace")
+    ["new_string"] = Tool.string("Replacement text")
+    ["replace_all"] = Tool.boolean("Replace every match instead of requiring a unique one")
+  }
+
+  required {
+    "path"
+    "old_string"
+    "new_string"
+  }
+}
+
+output {
+  value = tool
+}

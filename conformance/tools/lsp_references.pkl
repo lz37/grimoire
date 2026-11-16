@@ -1,0 +1,30 @@
+import "shared/Tool.pkl"
+
+tool = new Tool.Tool {
+  name = "lsp_references"
+  description = "Find every reference to the symbol at a position"
+  adapter = "lsp.references"
+  next_selectable = true
+
+  parameters {
+    ["target"] =
+      Tool.string("Target: node:<node> or ws:<workspace>; omit to use the default target")
+    ["server"] = Tool.string("Language server name; omit to let the node choose one for the path")
+    ["path"] = Tool.string("File path: relative for a ws target, absolute otherwise")
+    ["line"] = Tool.integer("One-based line number", 1)
+    ["column"] = Tool.integer("One-based character column on that line", 1)
+    ["include_declaration"] = Tool.boolean("Include the declaration itself; defaults to true")
+    ["selector"] =
+      Tool.selectorProperty("Item ranges over locations, e.g. \"1-300\"; \"raw\" is rejected.")
+  }
+
+  required {
+    "path"
+    "line"
+    "column"
+  }
+}
+
+output {
+  value = tool
+}
