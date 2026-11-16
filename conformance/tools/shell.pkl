@@ -3,7 +3,7 @@ import "shared/Tool.pkl"
 tool = new Tool.Tool {
   name = "shell"
   description =
-    "Run one command in a fresh shell; workdir is relative for a ws target, absolute otherwise. run_in_background=true returns a job id; completion actively pushes an advisory with that id for result_read. Use wait to block for jobs and subagents."
+    "Run one command in a fresh shell; workdir is relative for a ws target, absolute otherwise. run_in_background=true returns a job id; completion actively pushes an advisory with that id for `result_read`. Use `wait` to block for jobs and subagents."
   adapter = "shell.run"
   execution = "by_parameter"
   execution_parameter = "run_in_background"
@@ -26,6 +26,8 @@ tool = new Tool.Tool {
     ["target"] = Tool.nodeTarget
     ["workdir"] = Tool.string("Working directory: relative for a ws target, absolute otherwise")
     ["command"] = Tool.string("Command line to run")
+    ["description"] =
+      Tool.string("Short human-readable command summary for tool cards and background job listings")
     ["shell"] = Tool.string("Shell executable to run the command with")
     ["run_in_background"] =
       Tool.boolean(
@@ -38,6 +40,7 @@ tool = new Tool.Tool {
   required {
     "workdir"
     "command"
+    "timeout"
   }
 }
 

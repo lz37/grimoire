@@ -7,6 +7,15 @@ tool = new Tool.Tool {
 
   advisories {
     new Tool.Advisory {
+      kind = "lsp-diagnostics"
+      delivery = "sync"
+      occurrence = "conditional"
+      trigger = "workspace_mutation_succeeded"
+      condition =
+        "The write succeeded and resolved to a workspace; a configured LSP server matches the changed document. Return its non-empty error, warning, information, and hint diagnostics for the exact mutation version. No matching server, empty diagnostics, a superseded version, dedupe, timeout, or provider failure yields none and never fails the write."
+      carries = "lsp_diagnostics"
+    }
+    new Tool.Advisory {
       kind = "lsp-config"
       delivery = "sync"
       occurrence = "conditional"
@@ -18,8 +27,7 @@ tool = new Tool.Tool {
   }
 
   parameters {
-    ["target"] =
-      Tool.string("Target: global, node:<node>, or ws:<workspace>; omit to use the default target")
+    ["target"] = Tool.target
     ["path"] = Tool.string("Relative path for a ws target, absolute otherwise")
     ["content"] = Tool.string("Full new UTF-8 file content")
   }

@@ -9,5 +9,6 @@ packages/sigil/src/protocol.gen.ts
 *.tsbuildinfo
 node_modules
 target.md
+!plan/target.md
 /e2e/.artifacts
 /plan/todos.md

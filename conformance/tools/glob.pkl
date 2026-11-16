@@ -7,12 +7,11 @@ tool = new Tool.Tool {
   next_selectable = true
 
   parameters {
-    ["target"] =
-      Tool.string("Target: node:<node> or ws:<workspace>; omit to use the default target")
+    ["target"] = Tool.nodeTarget
     ["path"] = Tool.string("Directory to search: relative for a ws target, absolute otherwise")
     ["pattern"] = Tool.string("Glob pattern matched against paths under path")
     ["selector"] =
-      Tool.selectorProperty(
+      Tool.itemSelector(
         "Item ranges over matched paths, e.g. \"1-100\" or \"-20\"; \"raw\" is rejected.",
       )
   }

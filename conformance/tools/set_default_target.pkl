@@ -8,8 +8,9 @@ tool = new Tool.Tool {
 
   parameters {
     ["target"] =
-      Tool.string(
+      Tool.targetParameter(
         "Target: global, node:<node>, or ws:<workspace>; omit to clear the default target",
+        Tool.allTargetKinds,
       )
   }
 }

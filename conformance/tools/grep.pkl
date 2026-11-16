@@ -7,8 +7,7 @@ tool = new Tool.Tool {
   next_selectable = true
 
   parameters {
-    ["target"] =
-      Tool.string("Target: node:<node> or ws:<workspace>; omit to use the default target")
+    ["target"] = Tool.nodeTarget
     ["path"] = Tool.string("Directory to search: relative for a ws target, absolute otherwise")
     ["pattern"] = Tool.string("Regular expression matched against file contents")
     ["mode"] =
@@ -17,7 +16,7 @@ tool = new Tool.Tool {
         "count"
       })
     ["selector"] =
-      Tool.selectorProperty(
+      Tool.itemSelector(
         "Item ranges over results for both content and count modes, e.g. \"1-100\"; \"raw\" is rejected.",
       )
   }

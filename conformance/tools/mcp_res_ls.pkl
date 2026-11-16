@@ -7,11 +7,10 @@ tool = new Tool.Tool {
   next_selectable = true
 
   parameters {
-    ["target"] =
-      Tool.string("Target: global, node:<node>, or ws:<workspace>; omit to use the default target")
+    ["target"] = Tool.target
     ["server"] = Tool.string("MCP server name")
     ["selector"] =
-      Tool.selectorProperty("Item ranges over resources, e.g. \"1-32\"; \"raw\" is rejected.")
+      Tool.itemSelector("Item ranges over resources, e.g. \"1-32\"; \"raw\" is rejected.")
   }
 
   required {

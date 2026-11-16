@@ -8,12 +8,11 @@ tool = new Tool.Tool {
   next_selectable = true
 
   parameters {
-    ["target"] =
-      Tool.string("Target: global, node:<node>, or ws:<workspace>; omit to use the default target")
+    ["target"] = Tool.target
     ["server"] = Tool.string("MCP server name")
     ["uri"] = Tool.string("URI of the resource to read")
     ["selector"] =
-      Tool.selectorProperty("Real lines, e.g. \"100-200\"; \"raw\" suppresses numbering.")
+      Tool.realLineSelector("Real lines, e.g. \"100-200\"; \"raw\" suppresses numbering.")
   }
 
   required {

@@ -3,7 +3,7 @@ import "shared/Tool.pkl"
 tool = new Tool.Tool {
   name = "job_ls"
   description =
-    "List background jobs across targets. Omit targets to list every visible target, or provide one or more node/ws targets to filter. Running jobs appear even when they emit no output. Each row carries target, id and status. The listing is re-queryable metadata: completion advisories announce state changes, and a fresh call obtains current state. Read job output with result_read { target, id, selector }."
+    "List background jobs across targets. Omit targets to list every visible target, or provide one or more node/ws targets to filter. Running jobs appear even when they emit no output. Each row carries target, id and status. The listing is re-queryable metadata: completion advisories announce state changes, and a fresh call obtains current state. Read job output with `result_read` using `{ target, id, selector }`."
   adapter = "job.list"
   next_selectable = true
 
@@ -11,7 +11,7 @@ tool = new Tool.Tool {
     ["targets"] =
       Tool.array(
         "Targets to query; omit to list all visible targets. An explicitly empty list is invalid",
-        Tool.string("Target: node:<node> or ws:<workspace>"),
+        Tool.targetParameter("Target: node:<node> or ws:<workspace>", Tool.nodeTargetKinds),
       )
     ["selector"] = Tool.selector
   }

@@ -8,11 +8,10 @@ tool = new Tool.Tool {
   next_selectable = true
 
   parameters {
-    ["target"] =
-      Tool.string("Target: global, node:<node>, or ws:<workspace>; omit to use the default target")
+    ["target"] = Tool.target
     ["server"] = Tool.string("MCP server name; omit to list every server")
     ["selector"] =
-      Tool.selectorProperty(
+      Tool.itemSelector(
         "Item ranges over tool summaries, e.g. \"1-32\"; needs server; \"raw\" is rejected.",
       )
   }

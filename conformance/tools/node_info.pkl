@@ -8,7 +8,11 @@ tool = new Tool.Tool {
   next_selectable = true
 
   parameters {
-    ["target"] = Tool.string("Target: global or node:<node>; omit to use the default target")
+    ["target"] =
+      Tool.targetParameter(
+        "Target: global or node:<node>; omit to use the default target",
+        Tool.globalNodeTargetKinds,
+      )
     ["selector"] = Tool.selector
   }
 }

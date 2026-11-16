@@ -3,7 +3,7 @@ import "shared/Tool.pkl"
 tool = new Tool.Tool {
   name = "ws_open"
   description =
-    "Bind a real path to a workspace alias on a node target; other tools then use that alias."
+    "Bind a real path to a workspace alias on a node target and acquire this Agent's lease; other tools then use that alias. Reopening the same node/path acquires your own lease without replacing other Agents' holds."
   adapter = "workspace.open"
 
   advisories {
@@ -28,7 +28,11 @@ tool = new Tool.Tool {
   }
 
   parameters {
-    ["target"] = Tool.string("Node target: node:<node>; omit to use a default node target")
+    ["target"] =
+      Tool.targetParameter(
+        "Node target: node:<node>; omit to use a default node target",
+        Tool.nodeOnlyTargetKinds,
+      )
     ["path"] = Tool.string("Real absolute path to open")
     ["name"] = Tool.string("Workspace alias to bind; omit to derive one from path")
   }

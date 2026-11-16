@@ -10,14 +10,16 @@ tool = new Tool.Tool {
     ["target"] = Tool.workspaceTarget
     ["query"] = Tool.string("Raw LSP method name")
     ["payload"] = Tool.string("JSON method parameters; omit to auto-build from path and position")
-    ["path"] = Tool.string("Optional file path: selects the primary language server and builds parameters")
+    ["path"] =
+      Tool.string("Optional file path: selects the primary language server and builds parameters")
     ["line"] = Tool.integer("Optional one-based line number", 1)
     ["column"] = Tool.integer("Optional one-based character column", 1)
     ["symbol"] = Tool.string("Optional symbol substring; #N selects the Nth match")
-    ["timeout"] = Tool.integer("Request timeout in seconds, between 5 and 300", 5)
+    ["timeout"] = Tool.boundedInteger("Request timeout in seconds, between 5 and 300", 5, 300)
   }
 
   required {
+    "timeout"
     "query"
   }
 }

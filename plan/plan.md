@@ -514,7 +514,7 @@ shell  → { resolved_as, tail: { stdout, stderr }, id?, facts }
 | weaved         | `ws_name_taken` / `ws_path_taken`                   | workspace 重名/路径占用                                                                                                                      |
 | weaved         | `ws_not_started`                                    | workspace 未 start                                                                                                                           |
 | weaved         | `path_invalid`                                      | 相对/绝对形态不合法、越界、不存在；`data.reason` 区分 `not_found`、`escapes_workspace`、`illegal_on_target`、`not_empty`、`too_many_entries` |
-| weaved         | `precondition_failed`                               | `already_exists` 或 `stale_version`                                                                                                          |
+| weaved         | `precondition_failed`                               | `already_exists`、`stale_version`，或 `ws_in_use`（其他 Agent 仍持有 workspace，close 未改变状态）                                           |
 | weaved         | `edit_no_match` / `edit_ambiguous`                  | 字面替换零命中/多处命中                                                                                                                      |
 | weaved         | `shell_unavailable`                                 | 节点未配置对应 shell                                                                                                                         |
 | weaved         | `lsp_unavailable` / `mcp_unavailable`               | 服务不可用                                                                                                                                   |
@@ -1397,6 +1397,8 @@ mcp.resource            { workspace, server, uri, selector? }
 - 构建：`wasm32-unknown-unknown` + wasm-bindgen；产物不进 git；Nix / pnpm 构建。
 - 测试：Rust 单测 + 同一组 selector / fold / merge 语料通过 WASM 在 TS 测试里再跑一遍。
 - 为什么 WASM：`global`、node 注册表、workspace list 的数据在 host，不能转发给节点（会反转所有权、破坏离线可读）；在 TS 再写一份折行/分页又回到漂移。共享 core 是唯一不重复的办法。
+- **该规则适用于所有双实现模块，不限于 VFS**（2026-11-17）：建立 dual-implementation inventory；selector/fold/page、schema 渲染、result JSONL/facts/retention/TTL 及后续发现的同算法副本都抽成单一纯 Rust core，经 native/WASM 两种编译产物复用，迁移后删除旧实现与兼容 re-export。
+- `selector-cases.json` 只是同一核心的 native/WASM 回归语料，不是两套实现长期互相追平的完成判据。当前 TS `selection/select.ts` 与 weaved `selection/selector.rs` 必须迁入 `vfs-core`，最终删除 TS parse/normalize/next 算法；schema-ts 与 result-core 同样不得保留第二 renderer/结果核心。
 
 ### 22.12 能力与边界
 
@@ -1571,7 +1573,7 @@ mcp.resource            { workspace, server, uri, selector? }
 - 文件读取走同一套文件管线（逻辑行 + `folded:` + `raw` + `next_selector`）；写入 / 编辑 / 删除直接改 host storage，返回一个确认，不是 result。
 - 文件仅有的上限来自存储层：单文件 body 64 KiB；一次 skill 删除最多 32 个 key。它们是文件/存储限制，不是 result 上限。
 - `updatedAt` / version 是存储元数据；不是 fs 的读后写 version，也不参与 LSP。
-- §24.1 的 global `mcp_call` 是动态执行，推翻本节早期“global 没有执行输出”的前提。其超预算输出进入**宿主侧 result provider**，由 `result_read` / `result_ls` 的 `target:"global"` 访问；global 文件仍永不出现在 result 列表里。
+- §24.1 的 global `mcp_tool_call` 是动态执行，推翻本节早期“global 没有执行输出”的前提。其超预算输出进入**宿主侧 result provider**，由 `result_read` / `result_ls` 的 `target:"global"` 访问；global 文件仍永不出现在 result 列表里。
 - 能力：`global` 文件可写、无 LSP、无 result；global MCP 静态读取只有 next，动态 call 有 host result。宿主 result 的实现与共享核心见 §27–§28，尚未实现。
 
 ---
@@ -1642,19 +1644,19 @@ pub struct ToolSchema<'a> {
 pub struct RenderedTool {
     pub args_name: String,       // E2e_ReadFileArgs
     pub args_type: String,       // 完整 `type ...;` 声明
-    pub mcp_call: String,
+    pub mcp_tool_call: String,
     pub code_mode_member: String,
     pub degraded: Vec<String>,
     pub raw_schema: String,      // 已包好的 JSON fence 块；始终存在
 }
 
 pub fn render_tool(tool: &ToolSchema<'_>) -> RenderedTool;
-pub fn render_mcp_describe(tool: &ToolSchema<'_>) -> String;
+pub fn render_mcp_tool_describe(tool: &ToolSchema<'_>) -> String;
 pub fn render_code_mode_sdk(tools: &[ToolSchema<'_>]) -> String;
 ```
 
 - `render_tool` 只做 schema→类型和两个展示片段；不拼 Markdown 页。
-- `render_mcp_describe` 输出 `## <tool>`、描述、`ts` 类型块、`mcp call` 片段，**并始终附 raw `inputSchema` 的 `json` 块**；降级时也必须附。
+- `render_mcp_tool_describe` 输出 `## <tool>`、描述、`ts` 类型块、`mcp_tool_call` 调用片段，**并始终附 raw `inputSchema` 的 `json` 块**；降级时也必须附。
 - `render_code_mode_sdk` 输出未来 `tools.<tool>(input: <PascalServer>_<PascalTool>Args)` 的声明；本切片只测试，不接入运行时。
 - `degraded` 记录降级原因；`raw_schema` 是唯一兜底，不依赖调用方再决定是否附。
 - **命名与单/多 tool 无关**：类型名始终 `<PascalServer>_<PascalTool>Args`。单 tool 的 `mcp describe` 与多 tool 的 SDK 用同一个名字，不做“有冲突才加 server”的上下文判断。
@@ -1836,14 +1838,14 @@ declare const tools: {
 
 ### 24.1 生命周期：workspace 自动启停，node/global 常驻
 
-- **workspace MCP**：`workspace open` 成功后自动启动该 ws 配置的全部 MCP server，不再默认停在 `stopped`；`workspace close` 仍结束该 ws 的 MCP server。
+- **workspace MCP**：`workspace open` 成功后自动启动该 ws 配置的全部 MCP server，不再默认停在 `stopped`；`workspace close` 按 §24.4 的 lease、优雅退出和 timeout 契约结束该 ws 的 MCP server。
 - `workspace open` 仍是同步调用：启动该 ws 配置的全部 server，并等待每个启动尝试结束。只要 `.mcp.json` 声明了 server，就同步产生一次 `mcp_startup` advisory，携带逐 server 的 running/error 结果；无配置 server 时不产生。单个 server 启动失败写入 advisory，不回滚已经打开的 workspace；LSP 仍按原规则懒启动。
 - **node/global MCP**：分别随 node/host 的生命周期启动并常驻，不参与 `workspace open`，也没有 idle TTL。
 - **TTL 只用于 workspace MCP**：`[mcp] idle_ms` 默认 `900000`（15 分钟），`0` 可禁用回收；node/global MCP 永不因 idle 被回收。
 - 对一个 workspace server 的 list、describe、call、resources、resource、reload 都刷新它的 idle deadline。有操作在途时不得回收；该次操作结束后重新计算 idle 窗口。
 - TTL 到期后节点结束 server 并发送现有 `mcp_idle_stopped`。之后的普通访问返回 `mcp_unavailable` + `idle_stopped`，**不隐式重启**；恢复入口是 `mcp_reload`。
 - 所有 MCP 模型操作（list、describe、call、resources、resource、reload；后续 prompts 同样）都覆盖 global/node/ws 三层，并统一使用 `target`：`"global"` 选择内置 global 虚拟节点，`"node:<node>"` 选择 node 全局，`"ws:<workspace>"` 选择 workspace；省略时使用调用者默认目标。完整规则见 §25.1，不新增 `provider` 字段。
-- 模型面删除 `mcp_stat`、`mcp_start`、`mcp_stop`、`mcp_restart`，只保留 `mcp_reload`。`server` 可省，省略时作用于该目标全部已配置 server；down → start，running → restart，结果仍逐 server 返回。
+- 模型面删除 `mcp_stat`、`mcp_start`、`mcp_stop`、`mcp_restart`，只保留 `mcp_reload`。`server` 可省，省略时作用于该目标全部已配置 server；重读配置并 reconcile added/changed/removed/disabled，down → start，running → restart，结果仍逐 server 返回；timeout 与 single-flight 语义见 §24.4。
 
 验收：
 
@@ -1864,7 +1866,7 @@ declare const tools: {
 | 3    | [MRTR / elicitation](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr)  | 接 dsh `ask` 收集输入并重试原请求，不新增 `mcp_elicit`；`requestState` 原样回传，不解析、不修改。                                                                                                     |
 | 4    | [Resource subscriptions](https://modelcontextprotocol.io/specification/2026-07-28/server/resources) | 用 `subscriptions/listen` 接收单资源 `updated` 并使对应读取失效，不新增订阅工具；不新做旧式 `resources/subscribe` / `unsubscribe`。                                                                   |
 | 5    | [Completion](https://modelcontextprotocol.io/specification/2026-07-28/server/utilities/completion)  | 用 `completion/complete` 辅助 prompt 与 resource template 参数；先作为客户端能力，不急着增加模型工具。                                                                                                |
-| 6    | Tool annotations                                                                                    | 在 `mcp_describe` 渲染 `readOnlyHint` / `destructiveHint` / `idempotentHint` / `openWorldHint`，帮助模型判断副作用；不新增工具。                                                                      |
+| 6    | Tool annotations                                                                                    | 在 `mcp_tool_describe` 渲染 `readOnlyHint` / `destructiveHint` / `idempotentHint` / `openWorldHint`，帮助模型判断副作用；不新增工具。                                                                 |
 
 ### 24.3 暂缓与边界
 
@@ -1874,6 +1876,21 @@ declare const tools: {
 - **stateless / `server/discover`**：协议版本迁移单独切片，不与 Prompts、transport 或生命周期改动混合。
 
 版本依据：[MCP 2026-07-28 changelog](https://modelcontextprotocol.io/specification/2026-07-28/changelog)。
+
+### 24.4 工具命名、reload timeout 与共享 workspace close（2026-11-17）
+
+> 本小节取代此前的 `mcp_call` / `mcp_describe` 模型名、`ws_reload` 组合入口，以及无持有检查的 workspace close；历史实现记录不改写。
+
+- 模型工具改为 `mcp_tool_call` / `mcp_tool_describe`，分别执行和描述 MCP server 暴露的工具；`mcp_reload` 等只管理 server。旧模型名与 adapter 不保留 alias。
+- 删除 `ws_reload`。`lsp_reload` 与 `mcp_reload` 分别重读并 reconcile LSP/MCP 配置；不保留 `workspace.reload` 模型 adapter 或转发 shim，内部 RPC 在无其他消费者后删除。
+- `mcp_reload.timeout` 是必填毫秒，`lsp_reload.timeout` 保持必填秒。它们是调用方等待预算：到期分别返回 `timeout` + `data.reason = "mcp_reload_in_progress" / "lsp_reload_in_progress"`，已接受的实际 reload 继续，不重叠重启；模型通过 `ws_stat` / `lsp_stat` / `mcp_ls` 观察后续状态。
+- 同一 target/server 的 reload single-flight，并发等待同一 operation。`mcp_tool_call.timeout` 则仍会取消上游工具调用，不与 lifecycle 等待混淆。
+- `ws_open` 为调用 Agent 获取 lease；同一 node/path 的重复 open 幂等获取自己的 lease，Agent dispose 释放自己的 lease。`ws_close.timeout` 为必填毫秒。
+- `ws_close` 发现其他 Agent lease 时，在改变 binding、状态或进程之前返回 `precondition_failed` + `data.reason = "ws_in_use"` 与 `holder_count`；没有 force 参数，也不强清其他 Agent。
+- 无其他 holder 后进入 `closing`，拒绝新 lease/业务操作，等待在途操作，优雅停止 LSP/MCP，清理完成后才删除 binding。timeout 到期返回 `timeout` + `data.reason = "ws_close_in_progress"`，不得假报成功；剩余进程在优雅期限后强制终止并继续清理，`ws_stat` 可观察，最终删除后为 `ws_unknown`。
+- closing 后的基础设施失败返回 `upstream_error` + `data.reason = "workspace_close_failed"`，保留可重试状态，不删除 binding 后遗留进程。
+
+验收：两个新 MCP 工具名注册且旧名消失；没有 `ws_reload`；两种 reload 超时后实际状态仍推进且模型收到结构化 timeout；两个 Agent 持有同一 ws 时 close 为 `ws_in_use` 且服务不受影响，释放其他 lease 后可优雅关闭，超时和失败不制造假关闭。
 
 ---
 
@@ -1902,7 +1919,7 @@ declare const tools: {
 - 列表与管理动作只有以下例外，不另造目标字段：
   - `node_ls` 没有 `target`；
   - `ws_open` 的 `target` 只能是 `node:<node>`；省略时默认目标也必须是 node；`path` 仍必填，`name` 仍可省略并由 basename 推导；
-  - `ws_close` / `ws_reload` / `ws_stat` 的 `target` 只能是 `ws:<workspace>`；省略时使用默认 workspace；
+  - `ws_close` / `ws_stat` 的 `target` 只能是 `ws:<workspace>`；省略时使用默认 workspace；`ws_close.timeout` 为必填毫秒，持有冲突与关闭语义见 §24.4；`ws_reload` 不注册；
   - `ws_ls` 的 `target` 是可选 `node:<node>` 筛选器，省略时列出所有有权限的 workspace，**不回落到默认目标**；
   - `node_info` 只接受 `global` / `node:<node>`；省略时使用默认目标，目标种类不符则报 `target_invalid`；其 `selector` 只分页 description 正文，身份与元数据始终完整返回，未读完带 `next_selector`。宿主直接对 registry 保留的全文做共享选择，**不恢复已删除的 `node.describe` RPC**，离线读取语义相同；
   - 所有 `lsp_*` 只接受 `ws:<workspace>`；省略时使用默认 workspace，node 全局与 global 都不能执行 LSP。
@@ -2066,7 +2083,7 @@ permissions {
 `Tool.Tool` 的两个标记默认都是 `false`，只有可能产生相应响应的工具显式写 `true`。global 引入动态 MCP call 后，result 按执行位置选择 provider，而不是给能力标记增加 target 例外：
 
 - `result_read` / `result_ls` 的 `target` 使用 `Tool.target`；node/ws 解析到对应节点 provider，`global` 解析到宿主 provider。
-- `mcp_call` 在 global/node/ws 上都可能产生执行 result，统一 `resultable=true, next_selectable=false`。
+- `mcp_tool_call` 在 global/node/ws 上都可能产生执行 result，统一 `resultable=true, next_selectable=false`。
 - `mcp_res` 在所有 target 上都是静态资源读取，统一 `resultable=false, next_selectable=true`。
 - global 文件永不进入 result；`target:"global"` 的 result 列表只包含宿主执行结果。
 - 删除目前没有消费者的 `TargetCapabilities` / `target_capabilities`。未来若出现真实 target 差异，再带调用方与测试重新引入，不预留空转抽象。
@@ -2076,21 +2093,21 @@ permissions {
 | 声明                                                                                                                                                                 | resultable | next_selectable | 说明                                                            |
 | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- | --------------- | --------------------------------------------------------------- |
 | `shell`                                                                                                                                                              | `true`     | `false`         | 前台超预算或后台任务可能给 id，分页由 `result_read` 承担        |
-| `mcp_call`                                                                                                                                                           | `true`     | `false`         | 所有 target 都是动态执行；global 使用宿主 result provider       |
+| `mcp_tool_call`                                                                                                                                                      | `true`     | `false`         | 所有 target 都是动态执行；global 使用宿主 result provider       |
 | `mcp_res`                                                                                                                                                            | `false`    | `true`          | 所有 target 都直接分页，大资源也不转 result                     |
 | `read`                                                                                                                                                               | `false`    | `true`          | 所有 target 都是文件页，不是执行 result                         |
 | `result_read` / `result_ls`                                                                                                                                          | `false`    | `true`          | 只消费已有 result；接受 global/node/ws target                   |
 | `job_ls`                                                                                                                                                             | `false`    | `true`          | 动态元数据列表；状态漂移靠 advisory 与重查，job 输出仍走 result |
 | `glob` / `grep` / `node_ls` / `node_info` / `ws_ls` / `ws_stat`                                                                                                      | `false`    | `true`          | 静态列表或搜索页                                                |
 | `lsp_code_actions` / `lsp_definition` / `lsp_diagnostics` / `lsp_hover` / `lsp_implementation` / `lsp_ls` / `lsp_references` / `lsp_symbols` / `lsp_type_definition` | `false`    | `true`          | 静态导航或列表页                                                |
-| `mcp_describe` / `mcp_ls` / `mcp_res_ls`                                                                                                                             | `false`    | `true`          | 静态 MCP 目录页                                                 |
+| `mcp_tool_describe` / `mcp_ls` / `mcp_res_ls`                                                                                                                        | `false`    | `true`          | 静态 MCP 目录页                                                 |
 | 其余声明                                                                                                                                                             | `false`    | `false`         | 无后续 result 或 selector 通道                                  |
 
 ### 27.4 验收
 
 1. 每份声明都导出两个布尔默认值；未标注工具均为 false/false，元数据不出现在 `parameters`，不再导出 `target_capabilities`。
 2. 每个带 `selector` / `imageSelector` 的声明都有 `next_selectable=true`，没有 selector 的声明不得误标 true；`shell` 的下游分页不误传给 shell 自己。
-3. `resultable=true` 只出现在 `shell`、`mcp_call`；全部 42 份声明中没有任何双 true。`read`、`mcp_res`、`result_read`、`subagent`、`wait` 明确为 false。
+3. `resultable=true` 只出现在 `shell`、`mcp_tool_call`；全部 41 份声明中没有任何双 true。`read`、`mcp_res`、`result_read`、`subagent`、`wait` 明确为 false。
 4. `result_read` / `result_ls` 的 target schema 接受 global/node/ws；业务解析覆盖显式 target 与省略 target 后的实际默认目标，global 文件不会因此进入 result。
 5. 全部 Pkl 解析通过，并对全部声明做矩阵一致性检查，而不是只检查几个示例。
 
@@ -2098,7 +2115,7 @@ permissions {
 
 ## 28. 共享 result-core：native 与 WASM（2026-11-13）
 
-> 本节是目标契约，尚未实现。global `mcp_call` 需要宿主执行结果，因此取代 §22.20 早期“global 完全无 result”的规则；§27 的标记与工具 target 以本节为最终语义。§23 的“不做 wasm”仅属于 familiar/host code-mode，不阻止这里为 result 引入专用 WASM 构建。
+> 本节是目标契约，尚未实现。global `mcp_tool_call` 需要宿主执行结果，因此取代 §22.20 早期“global 完全无 result”的规则；§27 的标记与工具 target 以本节为最终语义。§23 的“不做 wasm”仅属于 familiar/host code-mode，不阻止这里为 result 引入专用 WASM 构建。
 
 ### 28.1 一份 Rust 核心，不在 TypeScript 重写
 
@@ -2130,7 +2147,7 @@ permissions {
 
 1. **纯抽取**：把 `fold`、`selection` 与 `stream` 的确定性核心移入 `result-core`，weaved 改调 native crate；先固定现有 JSONL、页面、facts、next 与测试语料，节点行为不变。
 2. **WASM provider**：增加 WASM 构建和宿主存储适配，让 `result_read` / `result_ls` 接受 global；先通过宿主 provider 的独立一致性测试。
-3. **接入动态调用**：global `mcp_call` 超预算时写宿主 result 并返回 id；node/ws 继续走 native provider。
+3. **接入动态调用**：global `mcp_tool_call` 超预算时写宿主 result 并返回 id；node/ws 继续走 native provider。
 4. **收束静态读取**：`mcp_res` 在所有 target 上只按 selector 直接分页，删除资源超预算转 result 的旧路径与文案。
 5. **删除重复**：业务层只按 §27 标记选择 result 或 next；不得保留 TS 版结果核心、global result 禁用分支或 target capability 空覆盖。
 
@@ -2143,7 +2160,7 @@ permissions {
 ### 28.5 验收
 
 1. 同一 conformance 语料在 native 与 WASM 上产生逐字节相同的 JSONL、页面、facts 和 `next_selector`；覆盖跨块 emoji、CRLF、空行、非法 UTF-8、单行超预算、压缩与 head drop。
-2. global `mcp_call` 超预算返回 id，`result_read { target:"global" }` 能续读，`result_ls` 只列调用者自己的宿主执行结果；TTL、关闭、释放与宿主重启后的 open 文件封存行为同节点一致。
+2. global `mcp_tool_call` 超预算返回 id，`result_read { target:"global" }` 能续读，`result_ls` 只列调用者自己的宿主执行结果；TTL、关闭、释放与宿主重启后的 open 文件封存行为同节点一致。
 3. 大 `mcp_res` 在 global/node/ws 上都直接返回 `next_selector`，不产生 id，也不进入任何 result 列表。
 4. global 文件仍不进入 result；跨 Agent id、过期 id、未知 id 都保持同一错误模型，宿主存储不能借 result id 越权读任意路径。
 5. native/WASM 构建来自同一 crate；代码检查能证明 TS 侧没有第二套 fold、selector、JSONL、压缩或 janitor 语义实现。

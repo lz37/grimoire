@@ -7,9 +7,13 @@ tool = new Tool.Tool {
   next_selectable = true
 
   parameters {
-    ["target"] = Tool.string("Optional node:<node> filter; omit to list every permitted workspace")
+    ["target"] =
+      Tool.targetParameter(
+        "Optional node:<node> filter; omit to list every permitted workspace",
+        Tool.nodeOnlyTargetKinds,
+      )
     ["selector"] =
-      Tool.selectorProperty(
+      Tool.itemSelector(
         "Item ranges over workspaces, e.g. \"1-10\" or \"-5\"; \"raw\" is rejected.",
       )
   }

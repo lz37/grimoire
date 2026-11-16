@@ -7,10 +7,9 @@ tool = new Tool.Tool {
   next_selectable = true
 
   parameters {
-    ["target"] =
-      Tool.string("Target: node:<node> or ws:<workspace>; omit to use the default target")
+    ["target"] = Tool.workspaceTarget
     ["selector"] =
-      Tool.selectorProperty("Item ranges over servers, e.g. \"1-300\"; \"raw\" is rejected.")
+      Tool.itemSelector("Item ranges over servers, e.g. \"1-300\"; \"raw\" is rejected.")
   }
 }
 

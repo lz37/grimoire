@@ -3,12 +3,21 @@ import "shared/Tool.pkl"
 tool = new Tool.Tool {
   name = "mcp_reload"
   description =
-    "Reload MCP servers at the selected target: start servers that are down and restart servers that are running; omit server to act on every server"
+    "Reload MCP configuration at the selected target: reconcile changed configuration, start servers that are down and restart servers that are running; omit server to act on every server. timeout bounds only the caller wait; an accepted reload continues and expiry returns timeout."
   adapter = "mcp.reload"
 
   parameters {
     ["target"] = Tool.target
     ["server"] = Tool.string("MCP server name; omit to act on every server")
+    ["timeout"] =
+      Tool.integer(
+        "Caller wait budget in milliseconds; expiry does not cancel the accepted reload",
+        1,
+      )
+  }
+
+  required {
+    "timeout"
   }
 }
 

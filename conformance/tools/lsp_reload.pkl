@@ -3,13 +3,22 @@ import "shared/Tool.pkl"
 tool = new Tool.Tool {
   name = "lsp_reload"
   description =
-    "Restart one language server, or every server with \"*\", and re-read LSP configuration."
+    "Reload LSP configuration and restart one language server, or every server with \"*\". timeout bounds only the caller wait; an accepted reload continues and expiry returns timeout."
   adapter = "lsp.reload"
 
   parameters {
     ["target"] = Tool.workspaceTarget
     ["server"] = Tool.string("Language server name, or \"*\" for every server")
-    ["timeout"] = Tool.integer("Request timeout in seconds, between 5 and 300", 5)
+    ["timeout"] =
+      Tool.boundedInteger(
+        "Caller wait budget in seconds, between 5 and 300; expiry does not cancel the accepted reload",
+        5,
+        300,
+      )
+  }
+
+  required {
+    "timeout"
   }
 }
 

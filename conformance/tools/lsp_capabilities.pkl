@@ -9,7 +9,11 @@ tool = new Tool.Tool {
   parameters {
     ["target"] = Tool.workspaceTarget
     ["path"] = Tool.string("Optional file path used to select the matching language servers")
-    ["timeout"] = Tool.integer("Request timeout in seconds, between 5 and 300", 5)
+    ["timeout"] = Tool.boundedInteger("Request timeout in seconds, between 5 and 300", 5, 300)
+  }
+
+  required {
+    "timeout"
   }
 }
 

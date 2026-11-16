@@ -12,12 +12,14 @@ tool = new Tool.Tool {
     ["line"] = Tool.integer("One-based line number", 1)
     ["column"] = Tool.integer("One-based character column on that line", 1)
     ["selector"] = Tool.selector
+    ["timeout"] = Tool.boundedInteger("Request timeout in seconds, between 5 and 300", 5, 300)
   }
 
   required {
     "path"
     "line"
     "column"
+    "timeout"
   }
 }
 

@@ -38,9 +38,14 @@ abstract class Parameter {
   description: String? = null
 }
 
-class StringParameter extends Parameter {
+open class StringParameter extends Parameter {
   type = "string"
   enum: Listing<String>? = null
+}
+
+/// A target string plus machine-readable routing kinds, removed from model JSON Schema.
+class TargetParameter extends StringParameter {
+  kinds: Listing<String>
 }
 
 class IntegerParameter extends Parameter {
@@ -60,9 +65,14 @@ class ObjectParameter extends Parameter {
   required: Listing<String> = new Listing {}
 }
 
-class ArrayParameter extends Parameter {
+open class ArrayParameter extends Parameter {
   type = "array"
   items: Parameter
+}
+
+/// A selector plus its machine-readable coordinate profile, removed from model JSON Schema.
+class SelectorParameter extends ArrayParameter {
+  profile: String
 }
 
 function string(text: String?): StringParameter = new StringParameter {
@@ -74,45 +84,93 @@ function enumeration(text: String?, values: Listing<String>): StringParameter = 
   enum = values
 }
 
-/// Shared target for tools that accept global, node-global, and workspace calls.
-target: StringParameter = new StringParameter {
-  description = "Target: global, node:<node>, or ws:<workspace>; omit to use the default target"
+allTargetKinds: Listing<String> = new Listing {
+  "global"
+  "node"
+  "workspace"
 }
+
+nodeTargetKinds: Listing<String> = new Listing {
+  "node"
+  "workspace"
+}
+
+workspaceTargetKinds: Listing<String> = new Listing {
+  "workspace"
+}
+
+globalNodeTargetKinds: Listing<String> = new Listing {
+  "global"
+  "node"
+}
+
+nodeOnlyTargetKinds: Listing<String> = new Listing {
+  "node"
+}
+
+function targetParameter(text: String?, allowedKinds: Listing<String>): TargetParameter = new TargetParameter {
+  description = text
+  kinds = allowedKinds
+}
+
+/// Shared target for tools that accept global, node-global, and workspace calls.
+target: TargetParameter =
+  targetParameter(
+    "Target: global, node:<node>, or ws:<workspace>; omit to use the default target",
+    allTargetKinds,
+  )
 
 /// Shared target for tools that do not expose the global virtual node.
-nodeTarget: StringParameter = new StringParameter {
-  description = "Target: node:<node> or ws:<workspace>; omit to use the default target"
-}
+nodeTarget: TargetParameter =
+  targetParameter(
+    "Target: node:<node> or ws:<workspace>; omit to use the default target",
+    nodeTargetKinds,
+  )
 
 /// Shared target for services that exist only inside an opened workspace.
-workspaceTarget: StringParameter = new StringParameter {
-  description = "Workspace target: ws:<workspace>; omit to use the default workspace target"
-}
+workspaceTarget: TargetParameter =
+  targetParameter(
+    "Workspace target: ws:<workspace>; omit to use the default workspace target",
+    workspaceTargetKinds,
+  )
 
 /// All readable documents use the same logical-line, folded-line, and raw grammar.
-selector: ArrayParameter = new ArrayParameter {
+selector: SelectorParameter = new SelectorParameter {
+  profile = "logical"
   description =
     "Logical ranges (\"100-200\", \"-100\", \"100+20\"), folded ranges (\"folded:1-2000\"), or \"raw\" to drop line numbers; omit for folded:1-2000. Do not mix logical and folded coordinates; raw is incompatible with folded."
   items = new StringParameter {}
 }
 
-/// A selector with action-specific units, defaults, and raw rules.
-function selectorProperty(text: String?): ArrayParameter = new ArrayParameter {
+/// Item-numbered selector: raw is rejected.
+function itemSelector(text: String?): SelectorParameter = new SelectorParameter {
+  profile = "item"
+  description = text
+  items = new StringParameter {}
+}
+
+/// Real-file-line selector: raw suppresses numbering rather than being rejected.
+function realLineSelector(text: String?): SelectorParameter = new SelectorParameter {
+  profile = "real-line"
   description = text
   items = new StringParameter {}
 }
 
 /// Only image-capable filesystem reads additionally accept one exclusive image token.
-imageSelector: ArrayParameter = new ArrayParameter {
+imageSelector: SelectorParameter = new SelectorParameter {
+  profile = "image"
   description =
     "Logical ranges (\"100-200\", \"-100\", \"100+20\"), folded ranges (\"folded:1-2000\"), \"raw\", or one image token (\"img\", \"img:rect=X,Y,W,H\", \"img:scale=R\"); omit for folded:1-2000. Do not mix coordinates; raw excludes folded, and img excludes every other token."
   items = new StringParameter {}
 }
 
-function integer(text: String?, min: Int?): IntegerParameter = new IntegerParameter {
+function boundedInteger(text: String?, min: Int?, max: Int?): IntegerParameter = new IntegerParameter {
   description = text
   minimum = min
+  maximum = max
 }
+
+function integer(text: String?, min: Int?): IntegerParameter = boundedInteger(text, min, null)
 
 function boolean(text: String?): BooleanParameter = new BooleanParameter {
   description = text

@@ -1,9 +1,9 @@
 import "shared/Tool.pkl"
 
 tool = new Tool.Tool {
-  name = "mcp_describe"
-  description = "Describe one MCP tool in full, including its input schema"
-  adapter = "mcp.describe"
+  name = "mcp_tool_describe"
+  description = "Describe one tool exposed by an MCP server in full, including its input schema"
+  adapter = "mcp.tool_describe"
   next_selectable = true
 
   parameters {

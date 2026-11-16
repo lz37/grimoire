@@ -9,7 +9,7 @@ tool = new Tool.Tool {
 
   parameters {
     ["target"] = Tool.target
-    ["id"] = Tool.string("Result id returned by shell, a job, or mcp_call")
+    ["id"] = Tool.string("Result id returned by `shell`, a job, or `mcp_tool_call`")
     ["selector"] = Tool.selector
   }
 
