@@ -3,5 +3,5 @@
   "compilerOptions": {
     "noEmit": true
   },
-  "include": ["tools.test.ts"]
+  "include": ["tools.test.ts", "check-wasm-toolchain.ts"]
 }

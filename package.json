@@ -18,7 +18,8 @@
     "e2e:full": "pnpm --filter e2e e2e:full",
     "fmt": "oxfmt -c oxfmt.config.ts --write .",
     "fmt:check": "oxfmt -c oxfmt.config.ts --check .",
-    "check": "pnpm typecheck && pnpm lint && pnpm fmt:check"
+    "check": "pnpm typecheck && pnpm lint && pnpm fmt:check",
+    "check:wasm-toolchain": "node conformance/check-wasm-toolchain.ts"
   },
   "devDependencies": {
     "@omnicajs/eslint-plugin-dependencies": "^0.0.4",

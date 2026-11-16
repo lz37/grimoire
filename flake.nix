@@ -81,6 +81,8 @@
               deadnix
               statix
               osv-scanner
+              # 版本必须与 Cargo.lock 的 wasm-bindgen crate 对齐；conformance/check-wasm-toolchain.ts 校验。
+              wasm-bindgen-cli
             ])
             ++ [inputs.deepseek-harness.packages.${system}.dsh]
             ++ lib.optional (builtins.hasAttr system inputs.hk.packages) (

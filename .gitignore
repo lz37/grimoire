@@ -6,6 +6,7 @@ private
 /target
 packages/*/lib
 packages/sigil/src/protocol.gen.ts
+packages/arcanist/src/contracts/generated/
 *.tsbuildinfo
 node_modules
 target.md
