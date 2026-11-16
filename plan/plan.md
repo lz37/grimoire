@@ -2183,28 +2183,29 @@ permissions {
   - `delivery`：`sync` 随本次工具结果或失败返回，`async` 主动投递到 Agent 消息流；
   - `occurrence`：`always` 表示条件满足时必产一次，不是每次工具调用都产；`conditional` 表示条件窗口出现后可以没有 advisory；
   - `trigger` + `condition`：稳定触发名及完整边界，包括结果封存、provider、去重、超时和失败；
-  - `carries`：`result_id` / `final_result` / `lsp_config` / `retry_matches` / `mcp_server_statuses`；
+  - `carries`：`result_id` / `final_result` / `lsp_config` / `lsp_diagnostics` / `retry_matches` / `mcp_server_statuses`；
   - `wake_idle`：异步 advisory 是否必须 follow-up 唤醒空闲 Agent；同步 advisory 为 false。
 
 这些字段都在 `parameters` 之外，不是模型调用参数。后续实现必须由 Pkl 生成或校验 adapter/advisory 注册表，禁止在 TS 手维护第二份无 drift test 的表。
 
 ### 29.2 非默认工具矩阵
 
-| 工具       | execution                         | advisory 契约                                                                                                                            |
-| ---------- | --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `edit`     | `sync`                            | 成功且解析到 workspace 时可同步产 `lsp-config`；`edit_ambiguous` 且 `data.matches` 为 >=2 的安全整数时必同步产 `retry`                   |
-| `write`    | `sync`                            | 成功且解析到 workspace 时可同步产 `lsp-config`                                                                                           |
-| `ws_open`  | `sync`                            | 成功 open 后可同步产 `lsp-config`；`.mcp.json` 有 server 时等待全部启动尝试并必产一次 `mcp_startup`，携带逐 server 状态，失败不回滚 open |
-| `shell`    | `by_parameter(run_in_background)` | 前台 sync，**即使返回 result id 也没有 advisory**；后台 async，job 终态且 result `end` 已提交后必产一次 `job_finished`，携带 result id   |
-| `subagent` | `async`                           | accepted activation 进入成功/失败/取消终态后必产一次 `subagent_finished`，携带完整最终回答或失败诊断                                     |
-| `wait`     | `sync` (`interruptible`)          | 无 advisory；不拥有、持有或转发他人的完成 advisory；任意消息或 advisory 到达即返回 pending，底层工作继续                                 |
-| 其余工具   | `sync`                            | 无工具关联 advisory                                                                                                                      |
+| 工具       | execution                         | advisory 契约                                                                                                                                                                                                                                     |
+| ---------- | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `edit`     | `sync`                            | 成功且解析到 workspace 时可同步产 `lsp-config`；有匹配 LSP 且同一 mutation version 的四级诊断非空时可同步产 `lsp-diagnostics`，携带 `{path,version,server,diagnostics[]}`；`edit_ambiguous` 且 `data.matches` 为 >=2 的安全整数时必同步产 `retry` |
+| `write`    | `sync`                            | 成功且解析到 workspace 时可同步产 `lsp-config`；有匹配 LSP 且同一 mutation version 的四级诊断非空时可同步产 `lsp-diagnostics`，携带 `{path,version,server,diagnostics[]}`                                                                         |
+| `ws_open`  | `sync`                            | 成功 open 后可同步产 `lsp-config`；`.mcp.json` 有 server 时等待全部启动尝试并必产一次 `mcp_startup`，携带逐 server 状态，失败不回滚 open                                                                                                          |
+| `shell`    | `by_parameter(run_in_background)` | 前台 sync，**即使返回 result id 也没有 advisory**；后台 async，job 终态且 result `end` 已提交后必产一次 `job_finished`，携带 result id                                                                                                            |
+| `subagent` | `async`                           | accepted activation 进入成功/失败/取消终态后必产一次 `subagent_finished`，携带完整最终回答或失败诊断                                                                                                                                              |
+| `wait`     | `sync` (`interruptible`)          | 无 advisory；不拥有、持有或转发他人的完成 advisory；任意消息或 advisory 到达即返回 pending，底层工作继续                                                                                                                                          |
+| 其余工具   | `sync`                            | 无工具关联 advisory                                                                                                                                                                                                                               |
 
 `job_ls` 不生产 advisory；它只重新查询元数据。`job_kill` 也不另产一份：完成 advisory 仍归原 background job 所有，整个 job 只能有一次终态投递。
 
 ### 29.3 与当前代码的对齐及目标差异
 
 - 当前 `AdviceProvider` 只接受 workspace open 与 write/edit mutation；`lsp-config` 是条件 advisory。provider 未挂载、没有新例子、已去重、探测超时或失败都返回空，且绝不把成功工具调用改成失败。
+- 当前 write/edit 不产 `lsp-diagnostics`；Pkl 目标是复用同一 mutation version 返回四级非空诊断，空结果、版本取代、去重、超时或失败都不改变写入结果。`delete` 保持无 advisory，不查询 deleted URI。
 - 当前 workspace open 不启动 MCP，也没有 `mcp_startup`；Pkl 声明的是 §24.1 目标：同步等待全部启动尝试，有配置 server 时必带逐 server 结果，失败不回滚 open。
 - 当前 `retry` 由 `edit_ambiguous` 的错误码和 `matches>=2` 唯一决定；它不是 provider 建议，也不依赖 LSP。
 - 当前 foreground shell 不进入 advice seam；后台 `supervise` 先关闭 result，只有 `job.closed()` 为真才 post `job_finished`。所以“必出”指该触发条件满足后的节点事件，不承诺 Agent 已 dispose 或 host inject 失败时仍能送达。
@@ -2217,7 +2218,7 @@ permissions {
 1. 全部工具 Pkl 解析并导出 execution/advisories；默认工具均为 sync、空 advisory，元数据不进入 `parameters`。
 2. 只有 `subagent` 为 async，只有 `shell` 为 by_parameter 且参数必须是 boolean，只有 `wait` 为 `interruptible=true`；其余均 sync 且不可打断。
 3. 生产者集合恰好为 `edit` / `write` / `ws_open` / `shell` / `subagent`；`wait` 的 advisories 恰为空，不拥有或释放他人的完成 advisory；不存在 `release` 角色。kind、delivery、occurrence、carries 和 wake_idle 与矩阵逐项一致。
-4. `edit` 同时有 conditional `lsp-config` 与条件满足时 always 的 `retry`；不得把 retry 漏掉，也不得把 lsp-config 写成必出或 LSP diagnostics。
+4. `edit` / `write` 同时有 conditional `lsp-config` 与 conditional `lsp-diagnostics`；后者只在匹配 LSP 的同一 mutation version 上携带非空 error/warning/information/hint，空数组不产，provider 失败不改变已成功写入。`edit` 另有条件满足时 always 的 `retry`；不得把 retry 漏掉，也不得把 lsp-config 写成必出。`delete` 的 advisories 恰为空，不得对 deleted URI 伪造诊断。
 5. foreground shell 没有任何 advisory；background 的 `job_finished` 必须在 result close 之后且每 job 一次。异步丢投递与节点不产事件不能被混写成一种“可能”。
 6. `ws_open` 同时有 conditional `lsp-config` 与条件满足时 always 的同步 `mcp_startup`；后者必须等待逐 server 启动结果，不能写成 async、ambient notice 或可选 provider 建议。
 7. 后续代码变更必须通过 Pkl↔adapter/producer drift test；新增 MD 描述不能绕过 Pkl 改执行或 advisory 契约。

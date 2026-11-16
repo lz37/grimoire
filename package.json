@@ -9,8 +9,9 @@
   "type": "module",
   "scripts": {
     "build": "pnpm -r build",
-    "typecheck": "pnpm -r typecheck",
-    "test": "pnpm -r test",
+    "typecheck": "tsc -p conformance/tsconfig.json && pnpm -r typecheck",
+    "test": "pnpm test:contracts && pnpm -r test",
+    "test:contracts": "node --test conformance/tools.test.ts",
     "lint": "oxlint",
     "lint:fix": "oxlint --fix . && oxlint --fix .",
     "e2e": "pnpm --filter e2e e2e:mode",

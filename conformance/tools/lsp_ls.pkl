@@ -10,6 +10,11 @@ tool = new Tool.Tool {
     ["target"] = Tool.workspaceTarget
     ["selector"] =
       Tool.itemSelector("Item ranges over servers, e.g. \"1-300\"; \"raw\" is rejected.")
+    ["timeout"] = Tool.boundedInteger("Request timeout in seconds, between 5 and 300", 5, 300)
+  }
+
+  required {
+    "timeout"
   }
 }
 
