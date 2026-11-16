@@ -12,7 +12,9 @@ A node is one machine running `weaved` and connected to this dsh. Its alias is t
 { "name": "dev" }
 ```
 
-`node` with no arguments lists `{ "nodes": [...] }`; with `name` it answers one row plus the fields only an explicit lookup carries. Listing is a registry read: it contacts no node and works while every node is offline. The listing selector is an item range, default 300; a page with more carries `next_selector`, and `node { name }` takes no selector.
+`node` with no arguments lists `{ "nodes": [...] }`; with `name` it answers one row plus the fields only an explicit lookup carries. Listing is a registry read: it contacts no node and works while every node is offline. The listing selector is an item range, default 300; a page with more carries `next_selector`. Currently `node { name }` takes no selector.
+
+Target contract (plan §25, not implemented): `node_info` accepts the shared `selector` for the description text. Identity and metadata remain complete, and a partial description carries `next_selector`. Selection happens over the host registry's retained full text, so offline info pages the same way and no node RPC is reintroduced.
 
 A row has these fields:
 
