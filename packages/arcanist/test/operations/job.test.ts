@@ -4,7 +4,7 @@ import { jobKill, jobList } from '#arcanist/operations/job'
 
 import { makeContext } from '../support/context.js'
 
-import type { Target } from '#arcanist/domain/target'
+import type { ResolvedTarget } from '#arcanist/domain/target'
 import type { BindingPort } from '#arcanist/ports/types'
 import type { JobSource } from '#arcanist/sources/types'
 import type { OperationContext } from '#arcanist/tools/pipeline'
@@ -21,9 +21,13 @@ const bindings: BindingPort = {
   unbind: async () => {},
 }
 
-const nodeTarget: Target = { kind: 'node', node: 'dev' }
-const workspaceTarget: Target = { kind: 'workspace', workspace: 'proj' }
-const globalTarget: Target = { kind: 'global' }
+const nodeResolvedTarget: ResolvedTarget = { kind: 'node', node: 'dev' }
+const workspaceResolvedTarget: ResolvedTarget = {
+  kind: 'workspace',
+  node: 'dev',
+  workspace: 'proj',
+}
+const globalResolvedTarget: ResolvedTarget = { kind: 'global' }
 
 describe('job.list', () => {
   it('lists the jobs of the node the target names', async () => {
@@ -31,7 +35,7 @@ describe('job.list', () => {
     const kill = vi.fn<JobSource['kill']>(async () => killed)
     const ctx: OperationContext = {
       ...makeContext({ job: { list, kill } }),
-      target: nodeTarget,
+      target: nodeResolvedTarget,
     }
 
     const produced = await jobList({ selector: ['2-4'] }, ctx)
@@ -45,7 +49,7 @@ describe('job.list', () => {
     const kill = vi.fn<JobSource['kill']>(async () => killed)
     const ctx: OperationContext = {
       ...makeContext({ job: { list, kill }, bindings }),
-      target: workspaceTarget,
+      target: workspaceResolvedTarget,
     }
 
     await jobList({}, ctx)
@@ -60,7 +64,7 @@ describe('job.list', () => {
     const kill = vi.fn<JobSource['kill']>(async () => killed)
     const ctx: OperationContext = {
       ...makeContext({ job: { list, kill } }),
-      target: nodeTarget,
+      target: nodeResolvedTarget,
     }
 
     await expect(jobList({ selector: ['raw'] }, ctx)).rejects.toMatchObject({
@@ -75,7 +79,7 @@ describe('job.list', () => {
     const kill = vi.fn<JobSource['kill']>(async () => killed)
     const ctx: OperationContext = {
       ...makeContext({ job: { list, kill } }),
-      target: globalTarget,
+      target: globalResolvedTarget,
     }
 
     await expect(jobList({}, ctx)).rejects.toMatchObject({ code: 'node_required' })
@@ -89,7 +93,7 @@ describe('job.kill', () => {
     const kill = vi.fn<JobSource['kill']>(async () => killed)
     const ctx: OperationContext = {
       ...makeContext({ job: { list, kill }, bindings }),
-      target: workspaceTarget,
+      target: workspaceResolvedTarget,
     }
 
     const produced = await jobKill({ id: 'j1' }, ctx)
@@ -105,7 +109,7 @@ describe('job.kill', () => {
     const kill = vi.fn<JobSource['kill']>(async () => killed)
     const ctx: OperationContext = {
       ...makeContext({ job: { list, kill } }),
-      target: nodeTarget,
+      target: nodeResolvedTarget,
     }
 
     await jobKill({ id: 'j2' }, ctx)
@@ -118,7 +122,7 @@ describe('job.kill', () => {
     const kill = vi.fn<JobSource['kill']>(async () => killed)
     const ctx: OperationContext = {
       ...makeContext({ job: { list, kill } }),
-      target: globalTarget,
+      target: globalResolvedTarget,
     }
 
     await expect(jobKill({ id: 'j1' }, ctx)).rejects.toMatchObject({ code: 'node_required' })

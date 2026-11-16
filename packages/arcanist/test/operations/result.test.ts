@@ -4,7 +4,7 @@ import { resultList, resultRead } from '#arcanist/operations/result'
 
 import { makeContext } from '../support/context.js'
 
-import type { Target } from '#arcanist/domain/target'
+import type { ResolvedTarget } from '#arcanist/domain/target'
 import type { BindingPort } from '#arcanist/ports/types'
 import type { OperationContext } from '#arcanist/tools/pipeline'
 import type { Produced } from '#arcanist/tools/produced'
@@ -20,9 +20,13 @@ const bindings: BindingPort = {
   unbind: async () => {},
 }
 
-const nodeTarget: Target = { kind: 'node', node: 'dev' }
-const workspaceTarget: Target = { kind: 'workspace', workspace: 'proj' }
-const globalTarget: Target = { kind: 'global' }
+const nodeResolvedTarget: ResolvedTarget = { kind: 'node', node: 'dev' }
+const workspaceResolvedTarget: ResolvedTarget = {
+  kind: 'workspace',
+  node: 'dev',
+  workspace: 'proj',
+}
+const globalResolvedTarget: ResolvedTarget = { kind: 'global' }
 
 describe('result.list', () => {
   it('lists on the node the target names and forwards the item selector', async () => {
@@ -30,7 +34,7 @@ describe('result.list', () => {
     const read = vi.fn(async () => page)
     const ctx: OperationContext = {
       ...makeContext({ results: { list, read } }),
-      target: nodeTarget,
+      target: nodeResolvedTarget,
     }
 
     const produced = await resultList({ selector: ['1-5'] }, ctx)
@@ -44,7 +48,7 @@ describe('result.list', () => {
     const read = vi.fn(async () => page)
     const ctx: OperationContext = {
       ...makeContext({ results: { list, read }, bindings }),
-      target: workspaceTarget,
+      target: workspaceResolvedTarget,
     }
 
     await resultList({}, ctx)
@@ -59,7 +63,7 @@ describe('result.list', () => {
     const read = vi.fn(async () => page)
     const ctx: OperationContext = {
       ...makeContext({ results: { list, read } }),
-      target: globalTarget,
+      target: globalResolvedTarget,
     }
 
     await expect(resultList({}, ctx)).rejects.toMatchObject({ code: 'node_required' })
@@ -71,7 +75,7 @@ describe('result.list', () => {
     const read = vi.fn(async () => page)
     const ctx: OperationContext = {
       ...makeContext({ results: { list, read } }),
-      target: nodeTarget,
+      target: nodeResolvedTarget,
     }
 
     await expect(resultList({ selector: ['raw'] }, ctx)).rejects.toMatchObject({
@@ -88,7 +92,7 @@ describe('result.read', () => {
     const read = vi.fn(async () => page)
     const ctx: OperationContext = {
       ...makeContext({ results: { list, read } }),
-      target: nodeTarget,
+      target: nodeResolvedTarget,
     }
 
     const produced = await resultRead({ id: 'r1', selector: ['raw'] }, ctx)
@@ -102,7 +106,7 @@ describe('result.read', () => {
     const read = vi.fn(async () => page)
     const ctx: OperationContext = {
       ...makeContext({ results: { list, read }, bindings }),
-      target: workspaceTarget,
+      target: workspaceResolvedTarget,
     }
 
     await resultRead({ id: 'r2' }, ctx)
@@ -117,7 +121,7 @@ describe('result.read', () => {
     const read = vi.fn(async () => page)
     const ctx: OperationContext = {
       ...makeContext({ results: { list, read } }),
-      target: globalTarget,
+      target: globalResolvedTarget,
     }
 
     await expect(resultRead({ id: 'r1' }, ctx)).rejects.toMatchObject({ code: 'node_required' })

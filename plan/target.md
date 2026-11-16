@@ -662,3 +662,13 @@ Prompts、remote transport、MRTR、subscriptions、completion、annotations 仍
 7. mcp_tool_call/mcp_tool_describe 与 server 管理隔离，mcp_reload 超时继续执行并报错；ws_close 的多 Agent 持有、优雅退出和失败路径可观察。
 8. 图片 transform 使用受限解码和真实像素处理，不是仅改 selector 文案。
 9. 所有静态/单元/集成/WASM/浏览器/真实 dsh 验收通过，文档与当前代码一致。
+
+## 18. P4 落地记录（2026-11-17）
+
+- `domain/target.ts` 只解析 `global` / `node:<name>` / `ws:<name>`；`runtime/target-stages.ts` 接入固定管线，权限拒绝发生在节点/workspace 存在性检查和 RPC 之前。默认目标按调用者替换或清空，拒绝时不改旧值；无持久记录的 managed Session 失败关闭。
+- `domain/permissions.ts` 固定 allow 省略/空数组、deny 优先、node 子树和独立 global 语义。`node_ls` / `ws_ls` 在分页前过滤 RPC 与行；缺少策略时列表同样失败关闭，不能退化成全量可见。
+- workspace catalog 可跨在线/离线绑定定位唯一名字。flat `ws_open` 的显式重名预检、省略名字后的冲突回滚，以及 `ws_close` 后名字复用都走同一宿主级顺序链；grouped 工具在 P10 前保留原逐 node 行为，lease 与 close timeout 仍归 P8。
+- `grimoire_agents` 以 child Session id 保存权限和当前默认目标。root 只存在宿主内存；managed `get` 每次读取并解码权威 table，读不到或解不开都拒绝，不用私有快照或 root 兜底。check-write 在 table 级共享顺序链上执行，持久记录 create-only。
+- 宿主按 facility/domain 共享 in-flight open，按 lease 计数并等待最后关闭；关闭期间的新 attach 等旧 domain 释放后再开。外部已打开但不归协调器所有的 domain 拒绝接管。root/resumed-child 分类有直接 host 测试，不依赖 mock 的 port 返回形状。
+- P9 才接入实际 `subagent` 包装器、创建失败 `removeManaged` 和完成通知；P10 才原子公开 41 个工具并删除 grouped/anchor/global_*。因此本阶段不更新公开工具文档，也不宣称 §25.4 的端到端子 Agent 验收已提前完成。
+- 验证：`pnpm check`、`pnpm test`、`pnpm e2e`、`pnpm e2e:full` 全绿；Arcanist 284、dsh-grimoire 230、Sigil 122、契约 5 项测试通过，12 个真实 dsh/weaved 场景与 21 项 scripted full acceptance 通过。

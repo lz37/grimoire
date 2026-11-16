@@ -1,10 +1,12 @@
+import { isSigilError } from 'sigil'
+
 import { CoreError } from '#arcanist/domain/errors'
 import { isJson, isRecord } from '#arcanist/domain/json'
 import { adviceFor } from '#arcanist/tools/advisory'
 
 import type { ContractParameters, ContractSchema, ToolContract } from '#arcanist/contracts/types'
 import type { Json } from '#arcanist/domain/errors'
-import type { Target } from '#arcanist/domain/target'
+import type { ResolvedTarget, Target } from '#arcanist/domain/target'
 import type { Advisory } from '#arcanist/tools/advisory'
 import type { Produced } from '#arcanist/tools/produced'
 import type { ToolContext } from '#arcanist/tools/spec'
@@ -14,7 +16,8 @@ export type ValidatedArgs = Readonly<Record<string, Json>>
 
 /** The context one operation runs on: the call's ports plus its resolved target. */
 export interface OperationContext extends ToolContext {
-  readonly target: Target
+  /** Undefined only for target-free listings such as `node_ls` and an unfiltered `ws_ls`. */
+  readonly target: ResolvedTarget | undefined
 }
 
 /** One tool's executor; the registry binds it to a contract by adapter name. */
@@ -23,11 +26,15 @@ export type Operation = (args: ValidatedArgs, ctx: OperationContext) => Promise<
 /**
  * Resolve the target one call addresses, including the caller's default.
  *
- * Required, not optional: every operation runs with a resolved target, and P4
- * supplies the store this stage reads.
+ * Required, not optional: target-free listings resolve to `undefined`; every
+ * other operation selects its explicit target or the caller's default.
  */
 export interface ResolveTargetStage {
-  (contract: ToolContract, args: ValidatedArgs, ctx: ToolContext): Target | Promise<Target>
+  (
+    contract: ToolContract,
+    args: ValidatedArgs,
+    ctx: ToolContext,
+  ): Target | undefined | Promise<Target | undefined>
 }
 
 /**
@@ -41,8 +48,8 @@ export interface AuthorizeTargetStage {
     contract: ToolContract,
     args: ValidatedArgs,
     ctx: ToolContext,
-    target: Target,
-  ): void | Promise<void>
+    target: Target | undefined,
+  ): ResolvedTarget | undefined | Promise<ResolvedTarget | undefined>
 }
 
 /** The two target stages every contract call passes through, in this order. */
@@ -272,6 +279,15 @@ function failureProduced(error: CoreError): Produced {
   }
 }
 
+/** Expected local and node wire failures share one neutral outcome; defects do not. */
+function codedFailure(error: unknown): CoreError | undefined {
+  if (error instanceof CoreError) return error
+  if (!isSigilError(error)) return undefined
+  const data = error.data
+  if (data !== undefined && !isJson(data)) return undefined
+  return new CoreError(error.code, error.message, data)
+}
+
 /**
  * Run one contract call through the one fixed pipeline.
  *
@@ -298,10 +314,11 @@ export async function executeContract(
   try {
     const args = validateArguments(contract.parameters, rawArgs)
     const target = await stages.resolveTarget(contract, args, ctx)
-    await stages.authorizeTarget(contract, args, ctx, target)
-    return projectOutcome(contract, await operation(args, { ...ctx, target }))
+    const resolved = await stages.authorizeTarget(contract, args, ctx, target)
+    return projectOutcome(contract, await operation(args, { ...ctx, target: resolved }))
   } catch (error) {
-    if (!(error instanceof CoreError)) throw error
-    return projectOutcome(contract, failureProduced(error))
+    const failure = codedFailure(error)
+    if (failure === undefined) throw error
+    return projectOutcome(contract, failureProduced(failure))
   }
 }

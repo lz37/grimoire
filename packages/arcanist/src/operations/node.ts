@@ -1,4 +1,5 @@
 import { CoreError } from '#arcanist/domain/errors'
+import { nodeFilter } from '#arcanist/operations/access'
 import { optionalStrings } from '#arcanist/operations/args'
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
 import { assertNoSelector, assertSelector } from '#arcanist/selection/schema'
@@ -10,7 +11,7 @@ import type { OperationTable } from '#arcanist/tools/registry'
 export const nodeList: Operation = async (args, ctx) => {
   const selector = optionalStrings(args, 'selector')
   assertSelector(READ_CAPABILITIES['node.list'], selector)
-  return ctx.node.list(selector)
+  return ctx.node.list(selector, nodeFilter(ctx))
 }
 
 /**
@@ -28,7 +29,7 @@ export const nodeList: Operation = async (args, ctx) => {
 export const nodeInfo: Operation = async (args, ctx) => {
   const target = ctx.target
   assertNoSelector('node.info', optionalStrings(args, 'selector'))
-  if (target.kind !== 'node') {
+  if (target?.kind !== 'node') {
     throw new CoreError(
       'node_required',
       'node_info describes one node; the global host has no description source',

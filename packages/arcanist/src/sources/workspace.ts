@@ -46,9 +46,13 @@ function render(workspace: WorkspaceSummary): string {
 /** Workspace aliases and lifecycle over the binding port plus workspace RPCs. */
 export function workspaceSource(rpc: RpcPort, bindings: BindingPort): WorkspaceSource {
   return {
-    async list(node, selector) {
-      const rows = await bindings.list(node)
-      const page = readItems(rows, selector, READ_CAPABILITIES['workspace.list'])
+    async list(node, selector, filter) {
+      const rows = await bindings.list(node, filter?.node)
+      const visible =
+        filter === undefined
+          ? rows
+          : rows.filter((workspace) => filter.workspace(workspace.node, workspace.name))
+      const page = readItems(visible, selector, READ_CAPABILITIES['workspace.list'])
       const text = page.items.map(render).join('\n') || '(no workspaces)'
       const notes =
         page.nextSelector === undefined
@@ -64,12 +68,12 @@ export function workspaceSource(rpc: RpcPort, bindings: BindingPort): WorkspaceS
         notes,
       )
     },
-    async open(node, path, name) {
-      const workspace = await bindings.bind(node, path, name)
+    async open(node, path, name, enforceUniqueName) {
+      const workspace = await bindings.bind(node, path, name, enforceUniqueName)
       return textProduced(summaryValue(workspace), render(workspace))
     },
-    async close(node, name) {
-      await bindings.unbind(node, name)
+    async close(node, name, coordinateOpen) {
+      await bindings.unbind(node, name, coordinateOpen)
       return textProduced({ node, name, closed: true }, `closed ${node}/${name}`)
     },
     async reload(node, name) {

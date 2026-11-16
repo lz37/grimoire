@@ -10,7 +10,7 @@ import {
 
 import { makeContext } from '../support/context.js'
 
-import type { Target } from '#arcanist/domain/target'
+import type { ResolvedTarget } from '#arcanist/domain/target'
 import type { OperationContext } from '#arcanist/tools/pipeline'
 import type { Produced } from '#arcanist/tools/produced'
 import type { ToolContext } from '#arcanist/tools/spec'
@@ -28,7 +28,7 @@ const bindings = {
 
 function context(
   overrides: Partial<ToolContext> = {},
-  target: Target = { kind: 'workspace', workspace: 'proj' },
+  target: ResolvedTarget = { kind: 'workspace', node: 'dev', workspace: 'proj' },
 ): OperationContext {
   return { ...makeContext({ bindings, ...overrides }), target }
 }
@@ -54,23 +54,7 @@ describe('lsp operations', () => {
     expect(list).not.toHaveBeenCalled()
   })
 
-  it('rejects a workspace target that exists on several nodes', async () => {
-    const ctx = context({ bindings: { ...bindings, nodesFor: () => ['a', 'b'] } })
-
-    await expect(lspDiagnostics({ path: 'src/a.ts', timeout: 10 }, ctx)).rejects.toMatchObject({
-      code: 'ws_ambiguous',
-      data: { candidates: ['a', 'b'] },
-    })
-  })
-
-  it('rejects a workspace target no node holds', async () => {
-    const ctx = context({ bindings: { ...bindings, nodesFor: () => [] } })
-
-    await expect(lspDiagnostics({ path: 'src/a.ts', timeout: 10 }, ctx)).rejects.toMatchObject({
-      code: 'ws_unknown',
-    })
-  })
-
+  /** Ambiguous and unknown workspaces are refused by target authorization before this operation. */
   it('queries diagnostics with only the path and selector it was given', async () => {
     const query = vi.fn(async () => produced)
     const ctx = context({ lsp: { list: vi.fn(), query } })

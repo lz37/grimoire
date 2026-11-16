@@ -33,7 +33,18 @@ export type {
 export type { Produced } from '#arcanist/tools/produced'
 export { project } from '#arcanist/tools/project'
 export type { JsonSchema, JsonSchemaObject } from '#arcanist/tools/schema'
-export type { Target } from '#arcanist/domain/target'
+export { MemoryAgentAccessStore, requireAgentAccess } from '#arcanist/domain/access'
+export type { AgentAccess, AgentAccessStore } from '#arcanist/domain/access'
+export { TARGET_KINDS, formatTarget, parseTarget, selectTarget } from '#arcanist/domain/target'
+export type { ResolvedTarget, Target, TargetKind, WorkspaceLocation } from '#arcanist/domain/target'
+export {
+  assertPermissionsSubset,
+  authorizeTarget,
+  evaluateTarget,
+  isPermissionsSubset,
+  parsePermissions,
+} from '#arcanist/domain/permissions'
+export type { Permissions, TargetVerdict } from '#arcanist/domain/permissions'
 export type {
   ContractParameters,
   ContractSchema,

@@ -28,6 +28,8 @@ export interface FakeAgentOptions {
   readonly agentPreset?: string
   /** Id of the live Agent whose scoped context created this one, when any. */
   readonly owner?: string
+  /** Durable session origin; a resumed subagent may have no live owner. */
+  readonly origin?: string
 }
 
 /** One live fake agent: identity plus the scoped registry face. */
@@ -39,6 +41,7 @@ export interface FakeAgent {
   readonly session: {
     readonly header: {
       readonly agentPreset?: string
+      readonly origin?: string
     }
   }
   readonly ctx: {
@@ -253,8 +256,12 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
       id,
       status: 'idle',
       session: {
-        header:
-          agentOptions.agentPreset === undefined ? {} : { agentPreset: agentOptions.agentPreset },
+        header: {
+          ...(agentOptions.agentPreset === undefined
+            ? {}
+            : { agentPreset: agentOptions.agentPreset }),
+          ...(agentOptions.origin === undefined ? {} : { origin: agentOptions.origin }),
+        },
       },
       ctx: {
         tools: registry.scope(id),

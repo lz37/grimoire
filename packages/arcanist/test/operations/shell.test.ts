@@ -4,7 +4,7 @@ import { shellRun } from '#arcanist/operations/shell'
 
 import { makeContext } from '../support/context.js'
 
-import type { Target } from '#arcanist/domain/target'
+import type { ResolvedTarget } from '#arcanist/domain/target'
 import type { BindingPort } from '#arcanist/ports/types'
 import type { ShellSource } from '#arcanist/sources/types'
 import type { OperationContext } from '#arcanist/tools/pipeline'
@@ -20,16 +20,20 @@ const bindings: BindingPort = {
   unbind: async () => {},
 }
 
-const nodeTarget: Target = { kind: 'node', node: 'dev' }
-const workspaceTarget: Target = { kind: 'workspace', workspace: 'proj' }
-const globalTarget: Target = { kind: 'global' }
+const nodeResolvedTarget: ResolvedTarget = { kind: 'node', node: 'dev' }
+const workspaceResolvedTarget: ResolvedTarget = {
+  kind: 'workspace',
+  node: 'dev',
+  workspace: 'proj',
+}
+const globalResolvedTarget: ResolvedTarget = { kind: 'global' }
 
 describe('shell.run', () => {
   it('runs on a node with the caller timeout and no background flag', async () => {
     const run = vi.fn<ShellSource['run']>(async () => ran)
     const ctx: OperationContext = {
       ...makeContext({ shell: { run } }),
-      target: nodeTarget,
+      target: nodeResolvedTarget,
     }
 
     const produced = await shellRun({ workdir: '/srv/app', command: 'ls -l', timeout: 2500 }, ctx)
@@ -53,7 +57,7 @@ describe('shell.run', () => {
     const run = vi.fn<ShellSource['run']>(async () => ran)
     const ctx: OperationContext = {
       ...makeContext({ shell: { run }, bindings }),
-      target: workspaceTarget,
+      target: workspaceResolvedTarget,
     }
 
     await shellRun(
@@ -85,7 +89,7 @@ describe('shell.run', () => {
     const run = vi.fn<ShellSource['run']>(async () => ran)
     const ctx: OperationContext = {
       ...makeContext({ shell: { run } }),
-      target: nodeTarget,
+      target: nodeResolvedTarget,
     }
 
     await shellRun(
@@ -107,7 +111,7 @@ describe('shell.run', () => {
     const run = vi.fn<ShellSource['run']>(async () => ran)
     const ctx: OperationContext = {
       ...makeContext({ shell: { run } }),
-      target: nodeTarget,
+      target: nodeResolvedTarget,
     }
 
     await expect(
@@ -120,7 +124,7 @@ describe('shell.run', () => {
     const run = vi.fn<ShellSource['run']>(async () => ran)
     const ctx: OperationContext = {
       ...makeContext({ shell: { run }, bindings }),
-      target: workspaceTarget,
+      target: workspaceResolvedTarget,
     }
 
     await expect(
@@ -136,7 +140,7 @@ describe('shell.run', () => {
     const run = vi.fn<ShellSource['run']>(async () => ran)
     const ctx: OperationContext = {
       ...makeContext({ shell: { run } }),
-      target: globalTarget,
+      target: globalResolvedTarget,
     }
 
     await expect(

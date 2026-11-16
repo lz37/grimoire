@@ -26,7 +26,7 @@ describe('node.list', () => {
     const produced = await nodeList({ selector: ['2-3'] }, ctx)
 
     expect(produced).toBe(listed)
-    expect(list.mock.calls).toEqual([[['2-3']]])
+    expect(list.mock.calls).toEqual([[['2-3'], expect.any(Function)]])
   })
 
   it('lists from the start when the call carries no selector', async () => {
@@ -39,7 +39,7 @@ describe('node.list', () => {
 
     await nodeList({}, ctx)
 
-    expect(list.mock.calls).toEqual([[undefined]])
+    expect(list.mock.calls).toEqual([[undefined, expect.any(Function)]])
   })
 
   it('refuses raw with the item selector error and never reaches the registry', async () => {

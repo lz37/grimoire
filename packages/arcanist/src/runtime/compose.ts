@@ -5,6 +5,7 @@ import { MemoryObservationStore } from '#arcanist/ports/types'
 import { Bindings, NodeChains, WorkspaceCatalog } from '#arcanist/runtime/bindings'
 import { DEFAULT_FANOUT, lspPort, mcpPort } from '#arcanist/runtime/fanout'
 import { MirroringRpc } from '#arcanist/runtime/rpc'
+import { createTargetStages } from '#arcanist/runtime/target-stages'
 import { fsSource } from '#arcanist/sources/fs'
 import { globalSource } from '#arcanist/sources/global'
 import { jobSource } from '#arcanist/sources/job'
@@ -123,8 +124,8 @@ function workspacePort(
   if (record === undefined && push === undefined) return inner
   return {
     ...inner,
-    async open(node, path, name) {
-      const outcome = await inner.open(node, path, name)
+    async open(node, path, name, enforceUniqueName) {
+      const outcome = await inner.open(node, path, name, enforceUniqueName)
       const opened = recordOf(outcome.value)
       const workspace = typeof opened?.name === 'string' ? opened.name : undefined
       if (workspace === undefined) return outcome
@@ -162,6 +163,7 @@ export function createArcanist(ports: RuntimePorts, options: ArcanistOptions = {
   const anchors = new MemoryAnchorStore()
   const observations = new MemoryObservationStore()
   const catalog = new WorkspaceCatalog()
+  const targetStages = createTargetStages(catalog)
   const chains = new NodeChains()
   const fanout = options.fanout ?? DEFAULT_FANOUT
   const identity = (node: string): string => nodeIdentity(ports, node)
@@ -198,12 +200,16 @@ export function createArcanist(ports: RuntimePorts, options: ArcanistOptions = {
       ...call,
       ...runtime,
       anchor: anchors.get(call.agentId),
+      access: ports.access.get(call.agentId),
+      setDefaultTarget: (target) => ports.access.setDefaultTarget(call.agentId, target),
       ...(provider === undefined ? {} : { advice: { provider, offers } }),
     }
   }
 
   return {
     anchors,
+    access: ports.access,
+    targetStages,
     observations,
     contextFor,
     forgetNodeId: (nodeId) => catalog.clearNodeId(nodeId),

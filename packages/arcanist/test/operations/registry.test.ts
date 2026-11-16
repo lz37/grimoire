@@ -9,6 +9,7 @@ import { makeContext } from '../support/context.js'
 import type { ContractStages } from '#arcanist/tools/pipeline'
 
 const implementedKeys = [
+  'default_target.set',
   'fs.delete',
   'fs.edit',
   'fs.glob',
@@ -40,7 +41,6 @@ const implementedKeys = [
 ]
 
 const laterKeys = [
-  'default_target.set',
   'lsp.capabilities',
   'lsp.code_actions',
   'lsp.implementation',
@@ -57,11 +57,12 @@ const laterKeys = [
 
 const stages: ContractStages = {
   resolveTarget: () => ({ kind: 'node', node: 'dev' }),
-  authorizeTarget: () => {},
+  authorizeTarget: (_contract, _args, _ctx, target) =>
+    target?.kind === 'workspace' ? { ...target, node: 'dev' } : target,
 }
 
 describe('P3 operation composition', () => {
-  it('binds exactly the 28 existing implementations and names the 13 later adapters', () => {
+  it('binds exactly the 29 existing implementations and names the 12 later adapters', () => {
     expect(Object.keys(OPERATIONS).toSorted()).toEqual(implementedKeys)
     expect(
       CONTRACTS.filter((contract) => !(contract.adapter in OPERATIONS))
@@ -79,7 +80,7 @@ describe('P3 operation composition', () => {
   it('runs a real registered operation through validation, target resolution and permission', async () => {
     const write = vi.fn(async () => ({ value: { written: true }, text: 'wrote' }))
     const base = makeContext()
-    const authorizeTarget = vi.fn()
+    const authorizeTarget = vi.fn(stages.authorizeTarget)
     const tools = createContractTools(
       CONTRACTS.filter((contract) => contract.name === 'write'),
       {

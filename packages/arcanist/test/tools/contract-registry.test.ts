@@ -13,7 +13,8 @@ const operation: Operation = async () => ({ value: {} })
 
 const stages: ContractStages = {
   resolveTarget: () => ({ kind: 'global' }),
-  authorizeTarget: () => {},
+  authorizeTarget: (_contract, _args, _ctx, target) =>
+    target?.kind === 'workspace' ? { ...target, node: 'dev' } : target,
 }
 
 const empty: ContractParameters = {

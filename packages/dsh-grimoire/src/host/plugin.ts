@@ -19,6 +19,7 @@ import { createLspAdvice } from '#dsh-grimoire/lsp-hints/runtime'
 import { asJobFinished, deliverJobFinished } from '#dsh-grimoire/notices/job-finished'
 import { asMcpIdleStop, deliverMcpIdleStopped } from '#dsh-grimoire/notices/mcp-idle'
 import { ContextPush } from '#dsh-grimoire/push/context-push'
+import { attachAgentAccessStorage, DurableAgentAccessStore } from '#dsh-grimoire/storage/agents'
 import { ensureStorageDomains, storageGlobalStore } from '#dsh-grimoire/storage/global'
 import { SigilToolErrorBoundary } from '#dsh-grimoire/tools/harness'
 
@@ -31,6 +32,7 @@ import type { SigilLink, HeartbeatBudget, NodeNotice } from 'sigil'
 import type { GrimoireHost } from '#dsh-grimoire/contract'
 import type { PresetConfig } from '#dsh-grimoire/host/preset'
 import type { LspAdvice } from '#dsh-grimoire/lsp-hints/runtime'
+import type { AgentAccessStorage } from '#dsh-grimoire/storage/agents'
 import type { OpenedStorageDomains } from '#dsh-grimoire/storage/global'
 
 /**
@@ -189,6 +191,15 @@ export function apply(ctx: Context, config?: Config): void {
      */
     hub: new SigilHub({ trusted, heartbeat, now: () => new Date(), log }),
     toolErrors,
+    /**
+     * The Agent target-policy index.
+     *
+     * Built before any domain opens: the runtime holds this exact object for the
+     * life of the plugin, and the `grimoire_agents` domain attaches to it when
+     * (and if) the storage facility appears. Roots work without a medium;
+     * managed records do not, which is the fail-closed half of that seam.
+     */
+    access: new DurableAgentAccessStore(),
     /** Agents whose mode plane installed the remote surface; notices stay here. */
     modeAgents: new Set<string>(),
     /** Listeners the host surface publishes to the preset-scoped mode plane. */
@@ -223,6 +234,8 @@ interface Host {
   readonly log: Logger
   readonly hub: SigilHub
   readonly toolErrors: SigilToolErrorBoundary
+  /** The Agent target-policy index the core's ports read. */
+  readonly access: DurableAgentAccessStore
   readonly modeAgents: Set<string>
   readonly agentCreated: Set<(agent: Agent) => void>
   readonly agentDisposed: Set<(agent: Agent) => void>
@@ -232,8 +245,15 @@ interface Host {
   readonly configHints: boolean
 }
 
-/** Open the global layer's domains once the storage facility is live. */
-function openStorageDomains({ ctx, log }: Host): void {
+/**
+ * Open the global layer's domain and the Agent access index once storage is live.
+ *
+ * The two domains are separate state with separate owners: `grimoire_files` is
+ * the model-editable global layer, `grimoire_agents` is the host's own record of
+ * what each managed Session may reach. Each one fails on its own, so a medium
+ * that refuses one still serves the other.
+ */
+function openStorageDomains({ ctx, log, access }: Host): void {
   // Tool paths resolve them structurally (`ctx.get('storageDomain')`), so a
   // missing facility simply means the global tools answer `storage_unavailable`;
   // an open failure is logged and leaves the same behaviour rather than failing
@@ -249,23 +269,56 @@ function openStorageDomains({ ctx, log }: Host): void {
   // what it opened, when it goes away.
   ctx.inject(['storageDomain'], (scope) => {
     let opened: OpenedStorageDomains | undefined
+    let agentAccess: AgentAccessStorage | undefined
     let disposed = false
+    // Both opens settle into these two chains, and disposal awaits them. A
+    // reload therefore cannot race a domain that is still opening, cannot leave
+    // a close running in the background, and cannot re-open a name the previous
+    // instance still holds: an open that finishes after its owner is gone closes
+    // itself before its chain resolves.
+    const files = (async () => {
+      const domains = await ensureStorageDomains(scope)
+      if (domains === undefined) return
+      if (disposed) {
+        await domains.close()
+        return
+      }
+      opened = domains
+    })().catch((error: unknown) => {
+      log.warn(`sigil: global storage is unavailable: ${describeError(error)}`)
+    })
+    // Without this domain the deployment keeps working: roots still resolve,
+    // managed Sessions stay closed, and registering one fails loudly instead of
+    // falling back to memory.
+    const agents = (async () => {
+      const storage = await attachAgentAccessStorage(scope, access)
+      if (storage === undefined) return
+      if (disposed) {
+        await storage.close()
+        return
+      }
+      agentAccess = storage
+    })().catch((error: unknown) => {
+      log.warn(
+        `sigil: agent access storage is unavailable: ${describeError(error)}; ` +
+          'managed agent target policies stay closed',
+      )
+    })
     scope.effect(() => () => {
       disposed = true
-      void opened?.close()
-    })
-    void ensureStorageDomains(scope)
-      .then((domains) => {
-        if (domains === undefined) return
-        if (disposed) {
-          void domains.close()
-          return
+      return (async () => {
+        await Promise.allSettled([files, agents])
+        // Closing forgets every managed policy before its domain goes, and each
+        // closer is idempotent, so a chain that closed its own result above is
+        // not closed again.
+        const closes = await Promise.allSettled([opened?.close(), agentAccess?.close()])
+        for (const result of closes) {
+          if (result.status === 'rejected') {
+            log.warn(`sigil: storage did not close cleanly: ${describeError(result.reason)}`)
+          }
         }
-        opened = domains
-      })
-      .catch((error: unknown) => {
-        log.warn(`sigil: global storage is unavailable: ${describeError(error)}`)
-      })
+      })()
+    })
   })
 }
 
@@ -402,7 +455,7 @@ interface ArcanistParts {
  * @returns the runtime and the two objects whose lifetimes its listeners own.
  */
 function installArcanist(host: Host): ArcanistParts {
-  const { ctx, hub, log, disposeHooks, compactHooks } = host
+  const { ctx, hub, log, access, disposeHooks, compactHooks } = host
   const { formatOnWrite, configHints } = host
 
   /**
@@ -466,6 +519,9 @@ function installArcanist(host: Host): ArcanistParts {
 
   const arcanist = createArcanist(
     buildPorts(ctx, hub, {
+      // The one index the core consults: roots answer from this process, managed
+      // Sessions answer from the durable medium, and an absent row stays absent.
+      access,
       formatOnWrite,
       advice: lspAdvice.provider,
       push,
@@ -632,7 +688,7 @@ function installSigilRoute({ ctx, hub }: Host): void {
  * module only decides what they run against.
  */
 function installAgentPlane(host: Host, arcanist: Arcanist): void {
-  const { ctx, agentCreated, agentDisposed, disposeHooks, compactHooks } = host
+  const { ctx, access, agentCreated, agentDisposed, disposeHooks, compactHooks } = host
   /**
    * Install one Agent, inheriting the anchor of whoever created it.
    *
@@ -653,6 +709,14 @@ function installAgentPlane(host: Host, arcanist: Arcanist): void {
       .find((candidate) => candidate.id !== agent.id && ctx.agents.isOwnedBy(agent.id, candidate))
     if (parent !== undefined) {
       arcanist.anchors.replace(String(agent.id), arcanist.anchors.get(String(parent.id)))
+    } else if (agent.session.header.origin !== 'subagent') {
+      // Only a recognized top-level Session becomes an unrestricted root. The
+      // durable subagent marker outlives the runtime parent: a resumed child is
+      // a runtime root with no owner left, but it is still a managed Session,
+      // and its policy is the row the medium holds — registering it as a root
+      // would hand it everything. Its absence from the index denies the new
+      // contract pipeline while the legacy tools keep working until P9.
+      access.registerRoot(String(agent.id))
     }
     agent.ctx.on('session/event', (_session, event) => {
       // SessionEventMap is merge-extensible: observing compaction does not make
@@ -673,6 +737,10 @@ function installAgentPlane(host: Host, arcanist: Arcanist): void {
     // The anchor belongs to the Agent: a later Agent created under the same id
     // must not inherit a node and workspace it never chose.
     arcanist.anchors.delete(String(agent.id))
+    // Only a root's in-memory policy goes here. A managed row belongs to the
+    // Session, not to this runtime Agent, and its one cleanup path is a failed
+    // creation (P9); disposal must never delete durable access.
+    access.releaseRoot(String(agent.id))
     // A probe that outlived the agent must not deliver into a later agent that
     // reuses the same id.
     for (const listener of disposeHooks) listener(String(agent.id))

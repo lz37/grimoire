@@ -29,9 +29,10 @@ function render(info: NodeInfo): string {
 /** Node listings and info over the registry projection. */
 export function nodeSource(registry: NodeRegistryPort): NodeSource {
   return {
-    async list(selector) {
+    async list(selector, filter) {
       const nodes = await registry.list()
-      const page = readItems(nodes, selector, READ_CAPABILITIES['node.list'])
+      const visible = filter === undefined ? nodes : nodes.filter((info) => filter(info.name))
+      const page = readItems(visible, selector, READ_CAPABILITIES['node.list'])
       const text = page.items.map(render).join('\n') || '(no nodes)'
       const notes =
         page.nextSelector === undefined

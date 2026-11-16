@@ -57,17 +57,26 @@ export interface ResultReadInput {
   readonly maxBytes?: number
 }
 
+/** A target permission predicate applied before listing and pagination. */
+export type NodeFilter = (node: string) => boolean
+
 /** Node registry. */
 export interface NodeSource {
-  list(selector?: readonly string[]): Promise<Produced>
+  list(selector?: readonly string[], filter?: NodeFilter): Promise<Produced>
   info(node: string): Promise<Produced>
+}
+
+/** Node/RPC and workspace-row predicates for one permission-filtered listing. */
+export interface WorkspaceFilter {
+  readonly node: NodeFilter
+  readonly workspace: (node: string, workspace: string) => boolean
 }
 
 /** Workspace aliases and lifecycle. */
 export interface WorkspaceSource {
-  list(node?: string, selector?: readonly string[]): Promise<Produced>
-  open(node: string, path: string, name?: string): Promise<Produced>
-  close(node: string, name: string): Promise<Produced>
+  list(node?: string, selector?: readonly string[], filter?: WorkspaceFilter): Promise<Produced>
+  open(node: string, path: string, name?: string, enforceUniqueName?: boolean): Promise<Produced>
+  close(node: string, name: string, coordinateOpen?: boolean): Promise<Produced>
   reload(node: string, name: string): Promise<Produced>
   status(node: string, name: string): Promise<Produced>
 }

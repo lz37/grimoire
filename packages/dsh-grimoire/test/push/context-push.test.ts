@@ -2,6 +2,7 @@ import {
   createArcanist,
   createTools,
   gatherPush,
+  MemoryAgentAccessStore,
   renderPush,
   skillDescription,
   SKILL_DESCRIPTION_MAX_CHARS,
@@ -526,6 +527,7 @@ describe('open', () => {
             },
           }
     const arcanist = createArcanist({
+      access: new MemoryAgentAccessStore(),
       rpc: {
         request: (nodeName, method, params, requestOptions) =>
           node.link.request(method, params, {

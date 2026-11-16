@@ -1,3 +1,4 @@
+import { SigilError } from 'sigil'
 import { describe, expect, it } from 'vitest'
 
 import { CoreError } from '#arcanist/domain/errors'
@@ -21,7 +22,8 @@ const ok = async (): Promise<Produced> => ({ value: { ok: true } })
 
 const stages: ContractStages = {
   resolveTarget: () => ({ kind: 'global' }),
-  authorizeTarget: () => {},
+  authorizeTarget: (_contract, _args, _ctx, target) =>
+    target?.kind === 'workspace' ? { ...target, node: 'dev' } : target,
 }
 
 function parameters(
@@ -82,9 +84,11 @@ function failureData(produced: Produced): Json {
   return value['data'] ?? null
 }
 
-/** Two matches in one file: the failure the `edit_ambiguous` code owns. */
+/** Two matches reported by weaved: the failure the `edit_ambiguous` code owns. */
 const fileAmbiguous: Operation = async () => {
-  throw new CoreError('edit_ambiguous', '2 matches in src/a.ts', { matches: 2 })
+  throw new SigilError('edit_ambiguous', 'dev: 2 matches in src/a.ts', {
+    data: { matches: 2 },
+  })
 }
 
 /** Three advisory families, only some of which a contract may declare. */
@@ -126,6 +130,7 @@ describe('executeContract ordering', () => {
       },
       authorizeTarget: () => {
         order.push('authorize')
+        return { kind: 'global' }
       },
     }
 
@@ -148,7 +153,7 @@ describe('executeContract ordering', () => {
   it('authorizes a resolved target before the operation runs', async () => {
     const order: string[] = []
     const operation: Operation = async (_args, ctx) => {
-      order.push(`operation:${ctx.target.kind}`)
+      order.push(`operation:${ctx.target?.kind}`)
       return ok()
     }
     const watched: ContractStages = {
@@ -157,7 +162,8 @@ describe('executeContract ordering', () => {
         return { kind: 'node', node: 'alpha' }
       },
       authorizeTarget: (_contract, _args, _ctx, target) => {
-        order.push(`authorize:${target.kind}`)
+        order.push(`authorize:${target?.kind}`)
+        return target?.kind === 'workspace' ? { ...target, node: 'dev' } : target
       },
     }
 
@@ -339,10 +345,10 @@ describe('failure projection', () => {
     expect(produced.isError).toBe(true)
     expect(produced.value).toMatchObject({
       code: 'edit_ambiguous',
-      message: '2 matches in src/a.ts',
+      message: 'dev: 2 matches in src/a.ts',
       data: { matches: 2 },
     })
-    expect(produced.text).toBe('edit_ambiguous: 2 matches in src/a.ts')
+    expect(produced.text).toBe('edit_ambiguous: dev: 2 matches in src/a.ts')
     expect(failureData(produced)).toEqual({ matches: 2 })
     expect(produced.advisories?.map((advisory) => advisory.kind)).toEqual(['retry'])
     expect(produced.advisories?.[0]?.fields()).toEqual({

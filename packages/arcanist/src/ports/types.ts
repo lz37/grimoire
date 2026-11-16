@@ -54,9 +54,17 @@ export interface ImagePort {
 
 /** Workspace alias operations on top of pure resolution. */
 export interface BindingPort extends Bindings {
-  list(node?: NodeName): Promise<readonly WorkspaceSummary[]>
-  bind(node: NodeName, path: string, name?: string): Promise<WorkspaceSummary>
-  unbind(node: NodeName, name: string): Promise<void>
+  list(
+    node?: NodeName,
+    permitNode?: (node: string) => boolean,
+  ): Promise<readonly WorkspaceSummary[]>
+  bind(
+    node: NodeName,
+    path: string,
+    name?: string,
+    enforceUniqueName?: boolean,
+  ): Promise<WorkspaceSummary>
+  unbind(node: NodeName, name: string, coordinateOpen?: boolean): Promise<void>
 }
 
 /** One workspace alias as the model sees it. */

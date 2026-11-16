@@ -1,6 +1,8 @@
 import type { ToolContract } from '#arcanist/contracts/types'
+import type { AgentAccess } from '#arcanist/domain/access'
 import type { AnchorStore } from '#arcanist/domain/anchor'
 import type { Anchor } from '#arcanist/domain/scope'
+import type { Target } from '#arcanist/domain/target'
 import type { BindingPort, Metrics } from '#arcanist/ports/types'
 import type { AdviceSeam } from '#arcanist/runtime/advice'
 import type {
@@ -57,6 +59,10 @@ export interface Runtime {
  */
 export interface ToolContext extends CallContext, Runtime {
   readonly anchor: Anchor
+  /** Undefined means a managed Agent has no policy record and must fail closed. */
+  readonly access: AgentAccess | undefined
+  /** Persist a whole replacement, or clear when the target is omitted. */
+  readonly setDefaultTarget: (target: Target | undefined) => Promise<void>
   readonly advice?: AdviceSeam
 }
 

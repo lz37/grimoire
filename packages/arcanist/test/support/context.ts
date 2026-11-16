@@ -14,6 +14,8 @@ export function makeContext(overrides: Partial<ToolContext> = {}): ToolContext {
     signal: new AbortController().signal,
     log: () => {},
     anchor: {},
+    access: { permissions: { deny: [] } },
+    setDefaultTarget: async () => {},
     anchors: new MemoryAnchorStore(),
     bindings: {
       nodesFor: () => [],

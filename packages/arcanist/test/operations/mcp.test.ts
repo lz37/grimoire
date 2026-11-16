@@ -12,13 +12,13 @@ import {
 
 import { makeContext } from '../support/context.js'
 
-import type { Target } from '#arcanist/domain/target'
+import type { ResolvedTarget } from '#arcanist/domain/target'
 import type { OperationContext } from '#arcanist/tools/pipeline'
 import type { ToolContext } from '#arcanist/tools/spec'
 
 const ok = async () => ({ value: {}, text: 'ok' })
 
-function context(target: Target, overrides: Partial<ToolContext> = {}): OperationContext {
+function context(target: ResolvedTarget, overrides: Partial<ToolContext> = {}): OperationContext {
   return { ...makeContext(overrides), target }
 }
 
@@ -31,9 +31,9 @@ function bindingsHolding(node: string): ToolContext['bindings'] {
   }
 }
 
-const dev: Target = { kind: 'node', node: 'dev' }
-const project: Target = { kind: 'workspace', workspace: 'proj' }
-const host: Target = { kind: 'global' }
+const dev: ResolvedTarget = { kind: 'node', node: 'dev' }
+const project: ResolvedTarget = { kind: 'workspace', node: 'dev', workspace: 'proj' }
+const host: ResolvedTarget = { kind: 'global' }
 
 describe('mcpList', () => {
   it('forwards the server and item selector through a workspace target', async () => {

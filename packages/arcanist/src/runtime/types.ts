@@ -1,3 +1,4 @@
+import type { AgentAccessStore } from '#arcanist/domain/access'
 import type { AnchorStore } from '#arcanist/domain/anchor'
 import type { ObservationStore } from '#arcanist/ports/types'
 import type {
@@ -10,6 +11,7 @@ import type {
 } from '#arcanist/ports/types'
 import type { AdviceProvider } from '#arcanist/runtime/advice'
 import type { FanoutOptions } from '#arcanist/runtime/fanout'
+import type { ContractStages } from '#arcanist/tools/pipeline'
 import type { CallContext, ToolContext } from '#arcanist/tools/spec'
 
 /** Optional context push applied to one successful workspace open. */
@@ -24,6 +26,8 @@ export interface PushPort {
 
 /** Everything the core runtime is built from. */
 export interface RuntimePorts {
+  /** Agent target policies and durable defaults. */
+  readonly access: AgentAccessStore
   /** The transport; routing and link policy stay outside the core. */
   readonly rpc: RpcPort
   /** Registry projection used for online-node enumeration. */
@@ -56,6 +60,8 @@ export type ContextFor = (call: CallContext) => ToolContext
 /** The process-wide core: anchors, observations, and the per-call factory. */
 export interface Arcanist {
   readonly anchors: AnchorStore
+  readonly access: AgentAccessStore
+  readonly targetStages: ContractStages
   readonly observations: ObservationStore
   readonly contextFor: ContextFor
   /** Drop workspace listings that came from one replaced node identity. */

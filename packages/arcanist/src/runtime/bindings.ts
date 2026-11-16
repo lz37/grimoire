@@ -1,7 +1,10 @@
 import { METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN } from 'sigil'
 
+import { CoreError } from '#arcanist/domain/errors'
+
 import type { WorkspaceInfo } from 'sigil'
 
+import type { WorkspaceLocation } from '#arcanist/domain/target'
 import type { NodeRegistryPort, RpcPort, WorkspaceSummary } from '#arcanist/ports/types'
 
 /** One workspace root as the mirror remembers it. */
@@ -88,6 +91,33 @@ export class WorkspaceCatalog {
     this.#nodes.delete(node)
   }
 
+  /**
+   * Where one workspace name lives, across every mirrored node.
+   *
+   * Workspace names are unique host-wide, so one name normally yields exactly
+   * one node — offline bindings included, because the mirror is not a liveness
+   * view. Several nodes reporting one name is a state the caller must refuse,
+   * not a choice to make here.
+   */
+  locate(name: string): WorkspaceLocation {
+    const matches: WorkspaceCatalogEntry[] = []
+    for (const [node, record] of this.#nodes) {
+      const path = record.workspaces.get(name)
+      if (path === undefined) continue
+      matches.push({ node, nodeId: record.nodeId, name, path })
+    }
+    if (matches.length === 0) return { kind: 'unknown' }
+    if (matches.length === 1) {
+      return { kind: 'unique', node: matches[0].node, path: matches[0].path }
+    }
+    return {
+      kind: 'ambiguous',
+      nodes: matches
+        .map((match) => match.node)
+        .toSorted((left, right) => (left < right ? -1 : left > right ? 1 : 0)),
+    }
+  }
+
   /** Drop every listing that came from one node identity, wherever it is filed. */
   clearNodeId(nodeId: string): void {
     for (const [node, record] of this.#nodes) {
@@ -116,10 +146,19 @@ export class NodeChains {
   readonly #chains = new Map<string, Promise<unknown>>()
 
   serialize<Result>(node: string, work: () => Promise<Result>): Promise<Result> {
-    const previous = this.#chains.get(node) ?? Promise.resolve()
+    return this.#serialize(`node:${node}`, work)
+  }
+
+  /** Opens serialize host-wide because an omitted name is chosen by the node. */
+  serializeOpen<Result>(work: () => Promise<Result>): Promise<Result> {
+    return this.#serialize('workspace-open', work)
+  }
+
+  #serialize<Result>(key: string, work: () => Promise<Result>): Promise<Result> {
+    const previous = this.#chains.get(key) ?? Promise.resolve()
     const next = previous.then(work, work)
     this.#chains.set(
-      node,
+      key,
       next.then(
         () => undefined,
         () => undefined,
@@ -168,6 +207,11 @@ export class Bindings {
     return [...nodes]
   }
 
+  /** Where one workspace name lives, without another round trip. */
+  locate(workspace: string): WorkspaceLocation {
+    return this.#catalog.locate(workspace)
+  }
+
   root(node: string, workspace: string): string {
     const entry = this.#catalog.list(node).find((row) => row.name === workspace)
     // An unmirrored binding answers with no root rather than failing the call:
@@ -175,13 +219,17 @@ export class Bindings {
     return entry?.path ?? ''
   }
 
-  async list(node?: string): Promise<readonly WorkspaceSummary[]> {
+  async list(
+    node?: string,
+    permitNode?: (node: string) => boolean,
+  ): Promise<readonly WorkspaceSummary[]> {
     const metas =
       node === undefined
         ? (await this.#registry.list()).filter((meta) => meta.online)
         : [await this.#registry.info(node)].filter((meta) => meta !== undefined)
+    const visible = permitNode === undefined ? metas : metas.filter((meta) => permitNode(meta.name))
     const rows: WorkspaceSummary[] = []
-    for (const meta of metas) {
+    for (const meta of visible) {
       const collected: WorkspaceInfo[] = []
       let selector: readonly string[] | undefined
       for (;;) {
@@ -204,19 +252,60 @@ export class Bindings {
     return rows
   }
 
-  bind(node: string, path: string, name?: string): Promise<WorkspaceSummary> {
-    return this.#chains.serialize(node, async () => {
-      const info = await this.#rpc.request<WorkspaceInfo>(node, METHOD_WORKSPACE_OPEN, {
-        path,
-        ...(name === undefined ? {} : { name }),
+  bind(
+    node: string,
+    path: string,
+    name?: string,
+    enforceUniqueName = false,
+  ): Promise<WorkspaceSummary> {
+    const open = () =>
+      this.#chains.serialize(node, async () => {
+        if (enforceUniqueName && name !== undefined) {
+          const existing = this.#catalog.locate(name)
+          if (
+            existing.kind === 'ambiguous' ||
+            (existing.kind === 'unique' && existing.node !== node)
+          ) {
+            throw new CoreError('ws_name_taken', `workspace name ${name} is already in use`, {
+              name,
+            })
+          }
+        }
+        const info = await this.#rpc.request<WorkspaceInfo>(node, METHOD_WORKSPACE_OPEN, {
+          path,
+          ...(name === undefined ? {} : { name }),
+        })
+        if (!enforceUniqueName) return summaryOf(node, info)
+        const location = this.#catalog.locate(info.name)
+        const conflict =
+          location.kind === 'ambiguous' || (location.kind === 'unique' && location.node !== node)
+        if (!conflict) return summaryOf(node, info)
+
+        // The node derives an omitted name from its canonical root. Only its
+        // answer reveals that name, so a cross-node collision is rolled back here.
+        try {
+          await this.#rpc.request(node, METHOD_WORKSPACE_CLOSE, { name: info.name })
+        } catch {
+          throw new CoreError(
+            'upstream_error',
+            `workspace ${info.name} conflict rollback failed on ${node}`,
+            { reason: 'workspace_open_rollback_failed', workspace: info.name },
+          )
+        }
+        throw new CoreError('ws_name_taken', `workspace name ${info.name} is already in use`, {
+          name: info.name,
+        })
       })
-      return summaryOf(node, info)
-    })
+    return enforceUniqueName ? this.#chains.serializeOpen(open) : open()
   }
 
-  async unbind(node: string, name: string): Promise<void> {
-    await this.#chains.serialize(node, () =>
-      this.#rpc.request<unknown>(node, METHOD_WORKSPACE_CLOSE, { name }),
-    )
+  async unbind(node: string, name: string, coordinateOpen = false): Promise<void> {
+    const close = () =>
+      this.#chains.serialize(node, () =>
+        this.#rpc.request<unknown>(node, METHOD_WORKSPACE_CLOSE, { name }),
+      )
+    // Flat opens may reuse a name only after its old close has updated the
+    // mirror. Grouped opens keep their legacy per-node ordering.
+    await (coordinateOpen ? this.#chains.serializeOpen(close) : close())
   }
 }

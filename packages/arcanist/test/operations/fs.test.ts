@@ -4,14 +4,14 @@ import { fsDelete, fsEdit, fsGlob, fsGrep, fsRead, fsWrite } from '#arcanist/ope
 
 import { makeContext } from '../support/context.js'
 
-import type { Target } from '#arcanist/domain/target'
+import type { ResolvedTarget } from '#arcanist/domain/target'
 import type { FsSource } from '#arcanist/sources/types'
 import type { OperationContext } from '#arcanist/tools/pipeline'
 import type { Produced } from '#arcanist/tools/produced'
 
 const ok: Produced = { value: { ok: true }, text: 'ok' }
 
-function context(target: Target, fs: Partial<FsSource>): OperationContext {
+function context(target: ResolvedTarget, fs: Partial<FsSource>): OperationContext {
   const base = makeContext({
     bindings: {
       nodesFor: (workspace) => (workspace === 'proj' ? ['dev'] : []),
@@ -27,7 +27,7 @@ function context(target: Target, fs: Partial<FsSource>): OperationContext {
 describe('flat filesystem operations', () => {
   it('maps text and whole-image selectors to the existing read window', async () => {
     const read = vi.fn(async () => ok)
-    const ctx = context({ kind: 'workspace', workspace: 'proj' }, { read })
+    const ctx = context({ kind: 'workspace', node: 'dev', workspace: 'proj' }, { read })
 
     await expect(fsRead({ path: 'src/a.ts', selector: ['1-20', 'raw'] }, ctx)).resolves.toBe(ok)
     await fsRead({ path: 'pic.png', selector: ['img'] }, ctx)
@@ -61,7 +61,7 @@ describe('flat filesystem operations', () => {
 
   it('rejects an absolute workspace path before touching the node', async () => {
     const read = vi.fn(async () => ok)
-    const ctx = context({ kind: 'workspace', workspace: 'proj' }, { read })
+    const ctx = context({ kind: 'workspace', node: 'dev', workspace: 'proj' }, { read })
 
     await expect(fsRead({ path: '/etc/passwd' }, ctx)).rejects.toMatchObject({
       code: 'path_invalid',

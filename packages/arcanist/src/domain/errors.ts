@@ -13,6 +13,8 @@ export type Json = null | boolean | number | string | Json[] | { readonly [key: 
  */
 export const LOCAL_CODES = {
   node_required: {},
+  target_denied: {},
+  target_invalid: {},
   ws_ambiguous: {},
   result_too_large: {},
 } as const satisfies Record<string, unknown>

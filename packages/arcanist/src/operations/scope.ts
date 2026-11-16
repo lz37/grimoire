@@ -1,15 +1,39 @@
 import { CoreError } from '#arcanist/domain/errors'
 import { resolveScope } from '#arcanist/domain/scope'
+import { formatTarget } from '#arcanist/domain/target'
+import { operationAccess } from '#arcanist/operations/access'
+import { textProduced } from '#arcanist/render/text'
 
 import type { Scope } from '#arcanist/domain/scope'
-import type { OperationContext } from '#arcanist/tools/pipeline'
+import type { Target } from '#arcanist/domain/target'
+import type { Operation, OperationContext } from '#arcanist/tools/pipeline'
 
 /** Resolve a node/ws contract target through the existing binding semantics. */
 export function operationScope(ctx: OperationContext): Scope {
   const target = ctx.target
-  if (target.kind === 'node') return resolveScope({ node: target.node }, {}, ctx.bindings)
-  if (target.kind === 'workspace') {
-    return resolveScope({ workspace: target.workspace }, {}, ctx.bindings)
+  if (target?.kind === 'node') return resolveScope({ node: target.node }, {}, ctx.bindings)
+  if (target?.kind === 'workspace') {
+    return resolveScope({ node: target.node, workspace: target.workspace }, {}, ctx.bindings)
   }
   throw new CoreError('node_required', 'this operation needs a node or workspace target')
+}
+
+/** Store the target spelling, not the workspace's current resolution. */
+function defaultValue(target: OperationContext['target']): Target | undefined {
+  if (target?.kind === 'workspace') {
+    return { kind: 'workspace', workspace: target.workspace }
+  }
+  return target
+}
+
+/** Replace or clear the caller's persisted default after target authorization. */
+export const setDefaultTarget: Operation = async (_args, ctx) => {
+  operationAccess(ctx)
+  const target = defaultValue(ctx.target)
+  await ctx.setDefaultTarget(target)
+  const formatted = target === undefined ? null : formatTarget(target)
+  return textProduced(
+    { target: formatted },
+    formatted === null ? 'default target cleared' : `default target: ${formatted}`,
+  )
 }

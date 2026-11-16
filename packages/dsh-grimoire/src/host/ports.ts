@@ -12,6 +12,7 @@ import {
 import type { Context } from '@deepseek-ai/cordis'
 import type {
   AdviceProvider,
+  AgentAccessStore,
   GlobalStorePort,
   NodeInfo,
   NodeRegistryPort,
@@ -25,6 +26,8 @@ import type { NodeMeta, SigilHub } from 'sigil'
  * Options a dsh deployment adds to the core ports.
  */
 export interface HostPortOptions {
+  /** Agent target policies and their durable defaults. */
+  readonly access: AgentAccessStore
   /** Ask the node to format `write`/`edit` inside the mutation. */
   readonly formatOnWrite: boolean
   /** Advice for the facts a successful `workspace open`, `write` or `edit` offers. */
@@ -156,6 +159,7 @@ export function buildPorts(ctx: Context, hub: SigilHub, options: HostPortOptions
     },
   }
   return {
+    access: options.access,
     rpc,
     registry: registryPort(hub),
     global: globalPort(ctx),
