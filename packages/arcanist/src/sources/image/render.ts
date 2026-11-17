@@ -2,6 +2,7 @@ import { DETAIL_IMAGE_TOO_LARGE, IMAGE_CHUNK_BYTES, MAX_IMAGE_BYTES, SigilError 
 
 import type { ImageMediaType } from 'sigil'
 
+import type { ImageTransform } from '#arcanist/ports/types'
 import type { ImageStream } from '#arcanist/sources/image/stream'
 
 /**
@@ -51,6 +52,7 @@ function refuseTooLarge(displayPath: string, limit: number): never {
  * @param declared - the media type the path extension declared, when any.
  * @param node - node name, for the failure message.
  * @param limit - the effective image byte limit for this deployment.
+ * @param transform - the crop or scale that was requested, when any.
  * @returns the display path, media type, and assembled bytes.
  * @throws SigilError `bad_frame`, `upstream_error`, or `path_invalid` when they
  *   disagree or when the file is above the deployment's limit.
@@ -61,7 +63,13 @@ export function imageResult(
   declared: ImageMediaType | undefined,
   node: string,
   limit: number,
-): { readonly path: string; readonly mediaType: ImageMediaType; readonly data: Uint8Array } {
+  transform: ImageTransform | undefined,
+): {
+  readonly path: string
+  readonly mediaType: ImageMediaType
+  readonly data: Uint8Array
+  readonly version: string
+} {
   if (stream.failure !== undefined) {
     throw new SigilError('bad_frame', `node ${node} sent ${stream.failure}`)
   }
@@ -88,11 +96,37 @@ export function imageResult(
       `node ${node} answered fs.image with an unsupported media type`,
     )
   }
-  if (declared !== undefined && wireType !== declared) {
+  if (declared !== undefined && transform === undefined && wireType !== declared) {
     throw new SigilError(
       'upstream_error',
       `node ${node} answered fs.image with ${wireType} for a path that declares ${declared}`,
     )
+  }
+  // A transform is re-encoded as PNG whatever the source was, so its answer
+  // names the output's type rather than the extension's. Anything else means the
+  // node streamed something other than what the contract says it produced.
+  if (transform !== undefined && wireType !== 'image/png') {
+    throw new SigilError(
+      'upstream_error',
+      `node ${node} answered a transformed fs.image with ${wireType}; a transform is always image/png`,
+    )
+  }
+  // A transformed answer may describe the pixels it streamed, and a raw one
+  // never decoded the file. Either way the store measures the bytes it actually
+  // saved, so these are optional metadata rather than the attachment's size:
+  // only a present value has to be a plausible pixel count.
+  const { width, height } = record
+  for (const [name, value] of [
+    ['width', width],
+    ['height', height],
+  ] as const) {
+    if (value === undefined) continue
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) {
+      throw new SigilError(
+        'upstream_error',
+        `node ${node} answered fs.image with an invalid ${name}`,
+      )
+    }
   }
   if (typeof bytes !== 'number' || !Number.isSafeInteger(bytes) || bytes < 0) {
     throw new SigilError('upstream_error', `node ${node} answered fs.image without a byte count`)
@@ -100,8 +134,8 @@ export function imageResult(
   if (typeof chunks !== 'number' || !Number.isSafeInteger(chunks) || chunks < 0) {
     throw new SigilError('upstream_error', `node ${node} answered fs.image without a chunk count`)
   }
-  // The wire contract requires a version even though nothing on this surface
-  // observes one; an answer that omits it is malformed, not merely unused.
+  // The source version authorizes a later write. A transformed image has new
+  // attachment bytes but still observes the same source file, so keep the token.
   if (typeof record.version !== 'string' || record.version.length === 0) {
     throw new SigilError('upstream_error', `node ${node} answered fs.image without a version`)
   }
@@ -155,5 +189,5 @@ export function imageResult(
   if (data === undefined) {
     throw new SigilError('bad_frame', `node ${node} sent an unusable image stream`)
   }
-  return { path, mediaType: wireType, data }
+  return { path, mediaType: wireType, data, version: record.version }
 }

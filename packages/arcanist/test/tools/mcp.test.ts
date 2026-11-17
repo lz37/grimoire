@@ -120,7 +120,7 @@ describe('mcp tool', () => {
     ).rejects.toMatchObject({ code: 'node_required' })
   })
 
-  it('describes one full tool and reads a selected resource page', async () => {
+  it('describes one selected tool page and reads a selected resource page', async () => {
     const describe = vi.fn(async () => ({ value: {}, text: 'ok' }))
     const resources = vi.fn(async () => ({ value: {}, text: 'ok' }))
     const resource = vi.fn(async () => ({ value: {}, text: 'ok' }))
@@ -136,7 +136,10 @@ describe('mcp tool', () => {
       },
     })
 
-    await mcpTool.execute({ action: 'describe', server: 'files', tool: 'read' }, ctx)
+    await mcpTool.execute(
+      { action: 'describe', server: 'files', tool: 'read', selector: ['3-3'] },
+      ctx,
+    )
     await mcpTool.execute({ action: 'resources', server: 'files', selector: ['2-2'] }, ctx)
     await mcpTool.execute(
       { action: 'resource', server: 'files', uri: 'file:///a', selector: ['1-2', 'raw'] },
@@ -147,6 +150,7 @@ describe('mcp tool', () => {
       { node: 'dev', workspace: 'proj', root: '/roots/dev/proj' },
       'files',
       'read',
+      ['3-3'],
     )
     expect(resources).toHaveBeenCalledWith(
       { node: 'dev', workspace: 'proj', root: '/roots/dev/proj' },

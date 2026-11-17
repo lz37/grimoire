@@ -6,8 +6,9 @@
 //! line at a time until the total fits, and the excess of one append is one
 //! segment — so the memmove a trim costs is a line, not a budget.
 
+use vfs_core::fold::CONTINUATION;
+
 use super::sequencer::Fold;
-use crate::fold::CONTINUATION;
 use crate::stream::store::Channel;
 
 /// One channel's rendered tail: the suffix of that channel's part of the virtual

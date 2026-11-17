@@ -1,0 +1,13 @@
+[package]
+name = "vfs-core"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Selector grammar, folding and page planning shared by every reading surface"
+
+[dependencies]
+# 只允许纯 DTO 与 `ProtocolError` 投影；不得引入 fs/net/time/async。
+serde_json.workspace = true
+sigil-protocol = { path = "../sigil-protocol" }
+unicode-segmentation.workspace = true

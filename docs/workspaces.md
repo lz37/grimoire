@@ -41,9 +41,9 @@ A workspace is not a filesystem boundary. With `node` alone, an absolute `path` 
 }
 ```
 
-Omitting `node` lists every connected node's workspaces. Listing reports the bindings this session holds; `status` is the call that asks the node for its live state. `list` accepts an item `selector`, default 300; a page with more carries `next_selector`, and currently the other actions reject a selector.
+Omitting `node` lists every connected node's workspaces. Listing reports the bindings this session holds; `status` is the call that asks the node for its live state. `list` accepts an item `selector`, default 300; a page with more carries `next_selector`. Open, close, and reload reject a selector.
 
-Target contract (plan §25, not implemented): `ws_stat` accepts an item `selector` over one combined `services` list, whose rows carry `kind` (`lsp` or `mcp`), `server`, and live `status`. Workspace identity, path, overall status, and environment remain complete; unread services carry `next_selector`. The host applies the page after the existing `workspace.status` RPC, whose wire shape does not change.
+`status` also accepts an item selector over one combined `services` list, whose rows carry `kind` (`lsp` or `mcp`), `server`, and live `status`. Omitting the selector keeps the legacy whole list; passing `[]` selects the default 300-item page. Workspace identity, path, overall status, and environment remain complete; unread services carry `next_selector` and a fully populated `next: workspace { action: "status", ... }` call. The host applies the page after the existing `workspace.status` RPC, whose wire shape does not change.
 
 ### open
 
@@ -194,7 +194,7 @@ A server that fails carries `error` next to the servers that succeeded.
 
 - `action: "list"` returns tool summaries only, at most 32 per server, with `truncated`, `total`, and `next_selector` when tools remain. The selector is an item range over tools, rejects `raw`, and needs exactly one `server`.
 - The default list covers every running server and never expands resources. Use `action: "resources"` with one `server` for the resource catalog; its selector is the same item range (default 32, `raw` rejected) and a page that leaves resources unread carries `next_selector`. A server that did not declare the resources capability reports `mcp_unsupported` instead of an empty list. The resource catalog is a node-side snapshot: the node pages through the upstream list once, and a later `list_changed` clears it.
-- `action: "describe"` with `server` and `tool` returns the tool's model-facing SDK text: a generated TypeScript type, the `mcp({ action: "call", ... })` fragment, and the raw `inputSchema` in a JSON fence. The wire envelope also carries the original tool object, but the model only receives the SDK text. Large schemas are never inlined into a listing.
+- `action: "describe"` with `server` and `tool` returns the tool's model-facing SDK text: a generated TypeScript type, the `mcp({ action: "call", ... })` fragment, and the raw `inputSchema` in a JSON fence. It accepts a logical/folded selector over that text: omitting it keeps the legacy whole document, while `[]` selects `folded:1-2000`. A partial page carries `next_selector` and a complete `next: mcp { action: "describe", ... }` call. The wire envelope also carries the original tool object, but the model only receives the SDK text. Large schemas are never inlined into a listing.
 
 ```json
 {
@@ -212,7 +212,9 @@ A server that fails carries `error` next to the servers that succeeded.
 { "action": "resource", "workspace": "proj", "server": "files", "uri": "file:///notes.md" }
 ```
 
-Resource reads answer `{ "server": ..., "contents": [{ "uri", "mimeType?", "text?" }] }`, plus `first_line`, `last_line`, `total_lines`, `truncated`, and `next_selector` for text. The text selector is a line range and accepts `raw`; omit it for the first 300 lines. A binary part is never returned as base64: `text` carries one placeholder line, `[Binary content: <mime>, <n> base64 chars]`. Templates are listed, never expanded; a call that crosses `max_bytes` follows the stored-result rules and returns an `id` instead of the whole answer.
+Resource reads answer `{ "server": ..., "contents": [{ "uri", "mimeType?", "text?" }] }`, plus `first_line`, `last_line`, `total_lines`, `truncated`, and `next_selector` for text. The text selector is a real-line range and accepts `raw`; omit it for the first 300 lines. All text parts form one document in response order. The first text part carries the current page with its own URI/MIME; a later text part with empty `text` contributed no lines to that page, not an invented blank line. A binary part is never returned as base64: its placeholder is `[Binary content: <mime>, <n> base64 chars]`. Templates are listed, never expanded.
+
+`max_bytes` bounds the returned text page even when the resource has multiple parts. Unread text carries `next_selector`, and the rendered `next: mcp { action: "resource", ... }` reuses the original request URI. Resource reads never create a stored result or return an `id`; only dynamic `action: "call"` answers use the stored-result path.
 
 Target lifecycle (plan §24.1): `ws_open` performs the initial start for configured workspace servers. Ordinary `mcp` operations never implicitly restart a stopped or idle-reclaimed server; they answer `mcp_unavailable`, and `mcp_reload` is the recovery entrypoint. Current code instead requires the old explicit `start` action. Prompts and MCP tasks are not exposed.
 

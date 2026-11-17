@@ -52,12 +52,33 @@ describe('flat workspace operations', () => {
 
     await expect(workspaceClose({ timeout: 1000 }, ctx)).resolves.toBe(ok)
     await expect(workspaceStatus({}, ctx)).resolves.toBe(ok)
-    await expect(workspaceStatus({ selector: ['1-1'] }, ctx)).rejects.toMatchObject({
-      code: 'bad_frame',
-    })
+    await expect(workspaceStatus({ selector: ['1-32'] }, ctx)).resolves.toBe(ok)
 
     expect(close).toHaveBeenCalledWith('dev', 'proj', true)
-    expect(status).toHaveBeenCalledTimes(1)
-    expect(status).toHaveBeenCalledWith('dev', 'proj')
+    expect(status.mock.calls).toEqual([
+      ['dev', 'proj', []],
+      ['dev', 'proj', ['1-32']],
+    ])
+  })
+
+  it('rejects raw on the combined service page before the node is asked', async () => {
+    const status = vi.fn(async () => ok)
+    const ctx = context({ kind: 'workspace', node: 'dev', workspace: 'proj' }, { status })
+
+    await expect(workspaceStatus({ selector: ['raw'] }, ctx)).rejects.toMatchObject({
+      code: 'bad_frame',
+      data: { reason: 'selector_unsupported', action: 'workspace.status' },
+    })
+    expect(status).not.toHaveBeenCalled()
+  })
+
+  it('stays workspace-only: a node target has no status page to report', async () => {
+    const status = vi.fn(async () => ok)
+    const ctx = context({ kind: 'node', node: 'dev' }, { status })
+
+    await expect(workspaceStatus({}, ctx)).rejects.toThrow(
+      'workspace target resolved without a name',
+    )
+    expect(status).not.toHaveBeenCalled()
   })
 })

@@ -1,4 +1,5 @@
 import { CoreError } from '#arcanist/domain/errors'
+import { validateSelector } from '#arcanist/selection/core'
 
 import type { ReadCapability } from '#arcanist/selection/capabilities'
 
@@ -8,14 +9,22 @@ export interface SelectorProperty {
   readonly description: string
 }
 
+/** How one capability's ranges are counted, as the schema spells it. */
+function unitWords(capability: ReadCapability): string {
+  if (capability.unit === 'logical') return 'logical lines and folded ranges ("folded:1-2000")'
+  return capability.unit === 'real-line' ? 'real lines' : 'items'
+}
+
 /** The schema fragment one action's selector property carries. */
 export function selectorProperty(capability: ReadCapability): SelectorProperty {
-  const unit = capability.unit === 'real-line' ? 'real lines' : 'items'
+  const unit = unitWords(capability)
   const raw = capability.raw ? '"raw" suppresses numbering' : '"raw" is rejected'
+  const fallback =
+    capability.unit === 'logical' ? `; omit for folded:1-${capability.defaultItems}` : ''
   return {
     type: 'array',
     items: { type: 'string' },
-    description: `${capability.action}: ${unit}; ranges like "100-200", "-100", "100+20"; ${raw}`,
+    description: `${capability.action}: ${unit}; ranges like "100-200", "-100", "100+20"; ${raw}${fallback}`,
   }
 }
 
@@ -25,9 +34,8 @@ export function selectorPropertyForActions(
 ): SelectorProperty {
   const rules = capabilities
     .map((capability) => {
-      const unit = capability.unit === 'real-line' ? 'real lines' : 'items'
       const raw = capability.raw ? 'raw supported' : 'raw unsupported'
-      return `${capability.action}: ${unit}, ${raw}`
+      return `${capability.action}: ${unitWords(capability)}, ${raw}`
     })
     .join('; ')
   return {
@@ -48,23 +56,11 @@ export function assertNoSelector(action: string, selector: readonly string[] | u
   })
 }
 
-/** Reject a selector form the action's capability does not support. */
+/** Validate one selector through the shared core before the source is asked. */
 export function assertSelector(
   capability: ReadCapability,
   selector: readonly string[] | undefined,
 ): void {
   if (selector === undefined) return
-  if (selector.includes('raw') && !capability.raw) {
-    throw new CoreError(
-      'bad_frame',
-      `raw is not supported for ${capability.action}; use an item range`,
-      {
-        reason: 'selector_unsupported',
-        field: 'selector',
-        kind: 'raw',
-        action: capability.action,
-        accepted: ['range'],
-      },
-    )
-  }
+  validateSelector(selector, capability)
 }

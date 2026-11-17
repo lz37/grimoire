@@ -7,7 +7,7 @@ tool = new Tool.Tool {
   next_selectable = true
 
   parameters {
-    ["selector"] = Tool.selector
+    ["selector"] = Tool.itemSelector("Item ranges over nodes; raw is rejected.")
   }
 }
 

@@ -1,6 +1,10 @@
 import { CoreError } from '#arcanist/domain/errors'
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
-import { assertNoSelector, assertSelector, selectorProperty } from '#arcanist/selection/schema'
+import {
+  assertNoSelector,
+  assertSelector,
+  selectorPropertyForActions,
+} from '#arcanist/selection/schema'
 
 import type { ToolSpec } from '#arcanist/tools/spec'
 
@@ -28,7 +32,10 @@ export const workspaceTool: ToolSpec<WorkspaceArgs> = {
       node: { type: 'string', description: 'Node alias; falls back to anchor' },
       name: { type: 'string', description: 'Workspace alias' },
       path: { type: 'string', description: 'Real absolute path for open' },
-      selector: selectorProperty(READ_CAPABILITIES['workspace.list']),
+      selector: selectorPropertyForActions([
+        READ_CAPABILITIES['workspace.list'],
+        READ_CAPABILITIES['workspace.status'],
+      ]),
     },
   },
   async execute(args, ctx) {
@@ -39,7 +46,11 @@ export const workspaceTool: ToolSpec<WorkspaceArgs> = {
       assertSelector(READ_CAPABILITIES['workspace.list'], args.selector)
       return ctx.workspace.list(node, args.selector)
     }
-    assertNoSelector(`workspace.${action}`, args.selector)
+    if (action === 'status') {
+      assertSelector(READ_CAPABILITIES['workspace.status'], args.selector)
+    } else {
+      assertNoSelector(`workspace.${action}`, args.selector)
+    }
 
     if (node === undefined) {
       throw new CoreError('node_required', 'pass node or set anchor')
@@ -57,6 +68,6 @@ export const workspaceTool: ToolSpec<WorkspaceArgs> = {
     }
     if (action === 'close') return ctx.workspace.close(node, args.name)
     if (action === 'reload') return ctx.workspace.reload(node, args.name)
-    return ctx.workspace.status(node, args.name)
+    return ctx.workspace.status(node, args.name, args.selector)
   },
 }

@@ -96,12 +96,14 @@ const MCP_ACTIONS = {
     },
   }),
   describe: defineAction({
+    read: READ_CAPABILITIES['mcp.tool_describe'],
     required: ['server', 'tool'],
     run: (args, ctx) =>
       ctx.mcp.describe(
         requiredScope(args, ctx),
         requiredField(args, 'server'),
         requiredField(args, 'tool'),
+        args.selector,
       ),
   }),
   resources: defineAction({

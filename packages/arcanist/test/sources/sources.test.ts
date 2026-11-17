@@ -9,30 +9,136 @@ import { workspaceSource } from '#arcanist/sources/workspace'
 import type {
   BindingPort,
   GlobalStorePort,
+  NodeInfo,
   NodeRegistryPort,
   RpcPort,
   WorkspaceSummary,
 } from '#arcanist/ports/types'
+import type { Produced } from '#arcanist/tools/produced'
+
+/** The body every source answer here carries; a missing one is a test failure. */
+function textOf(produced: Produced): string {
+  if (produced.text === undefined) throw new Error('the source answered without text')
+  return produced.text
+}
+
+/** A registry projection over one fixed node list. */
+function registryOf(nodes: readonly NodeInfo[]): NodeRegistryPort {
+  return {
+    list: async () => nodes,
+    info: async (name) => nodes.find((node) => node.name === name),
+    nodeId: (name) => (name === 'dev' ? 'node-dev' : undefined),
+  }
+}
 
 describe('node source', () => {
-  it('lists and describes nodes', async () => {
-    const registry: NodeRegistryPort = {
-      list: async () => [{ name: 'dev', online: true, machine: 'desk' }],
-      info: async (name) => (name === 'dev' ? { name, online: true, machine: 'desk' } : undefined),
-      nodeId: (name) => (name === 'dev' ? 'node-dev' : undefined),
-    }
+  it('lists nodes and answers the legacy whole document when no selector is given', async () => {
+    const registry = registryOf([{ name: 'dev', online: true, machine: 'desk' }])
     const source = nodeSource(registry)
 
     const list = await source.list()
     expect(list.text).toBe('dev (online) — desk')
 
+    // No selector is the grouped `node { name }` projection: the whole record,
+    // pretty-printed, with no page coordinates and no continuation.
     const info = await source.info('dev')
-    expect(JSON.parse(info.text as string)).toMatchObject({
+    expect(info.value).toStrictEqual({ name: 'dev', online: true, machine: 'desk' })
+    expect(JSON.parse(textOf(info))).toStrictEqual({
       name: 'dev',
       online: true,
+      machine: 'desk',
     })
 
     await expect(source.info('missing')).rejects.toMatchObject({ code: 'node_unknown' })
+  })
+
+  it('keeps a legacy document complete even when the description is long', async () => {
+    const description = Array.from({ length: 301 }, (_, index) => `line ${index + 1}`).join('\n')
+    const source = nodeSource(
+      registryOf([{ name: 'dev', online: true, machine: 'desk', description }]),
+    )
+
+    const info = await source.info('dev')
+
+    expect(info.value).toStrictEqual({
+      name: 'dev',
+      online: true,
+      machine: 'desk',
+      description,
+    })
+    // The model-facing body carries the whole prose, not a first window.
+    expect(info.text).toContain('line 301')
+  })
+
+  it('pages one description and keeps every identity field complete', async () => {
+    const description = Array.from({ length: 2001 }, (_, index) => `line ${index + 1}`).join('\n')
+    const node: NodeInfo = {
+      name: 'dev',
+      online: false,
+      machine: 'desk',
+      nodeId: 'node-dev',
+      version: '0.4.0',
+      agentsRoot: '/var/lib/weaved/agents',
+      capabilities: ['fs', 'shell'],
+      description,
+    }
+    const source = nodeSource(registryOf([node]))
+
+    // `[]` is the flat call's omitted selector: the default folded page.
+    const first = await source.info('dev', [])
+
+    expect(first.value).toMatchObject({
+      name: 'dev',
+      online: false,
+      machine: 'desk',
+      nodeId: 'node-dev',
+      version: '0.4.0',
+      agentsRoot: '/var/lib/weaved/agents',
+      capabilities: ['fs', 'shell'],
+      first_line: 1,
+      last_line: 2000,
+      total_lines: 2001,
+      truncated: true,
+      next_selector: ['folded:2001-2001'],
+    })
+    // The description is the paged body, not a second copy of metadata.
+    expect(first.value).not.toHaveProperty('description')
+    expect(first.text).not.toContain('line 2001')
+    expect(first.text).toContain('next: node { name: "dev", selector: ["folded:2001-2001"] }')
+
+    const continuation = await source.info('dev', ['folded:2001-2001'])
+    expect(continuation.text).toBe('2001:line 2001')
+    expect(continuation.value).toMatchObject({ total_lines: 2001, truncated: false })
+
+    const empty = await source.info('dev', ['2002-2100'])
+    expect(empty.value).toMatchObject({ total_lines: 2001, last_line: 0 })
+    expect(empty.text).toBe('(empty page)')
+  })
+
+  it('answers the global target with real identity and an empty description page', async () => {
+    const source = nodeSource(registryOf([{ name: 'dev', online: true }]))
+
+    const global = await source.global([])
+    expect(global.value).toStrictEqual({
+      name: 'global',
+      online: true,
+      first_line: 1,
+      last_line: 0,
+      total_lines: 0,
+      truncated: false,
+    })
+    expect(global.text).toBe('(no description)')
+
+    // No description port exists, so a selector names nothing rather than
+    // borrowing a node row or listing global files.
+    const selected = await source.global(['1-5'])
+    expect(selected.value).toStrictEqual(global.value)
+    expect(selected.text).toBe('(no description)')
+
+    // A caller with no selector at all keeps the whole (identity-only) record.
+    const whole = await source.global()
+    expect(whole.value).toStrictEqual({ name: 'global', online: true })
+    expect(JSON.parse(textOf(whole))).toStrictEqual({ name: 'global', online: true })
   })
 
   it('continues after the default node window', async () => {
@@ -40,11 +146,7 @@ describe('node source', () => {
       name: `n${String(index + 1).padStart(3, '0')}`,
       online: true,
     }))
-    const source = nodeSource({
-      list: async () => rows,
-      info: async () => undefined,
-      nodeId: () => undefined,
-    })
+    const source = nodeSource(registryOf(rows))
     const outcome = await source.list()
     expect(outcome.value).toMatchObject({
       total: 301,
@@ -96,6 +198,7 @@ describe('workspace source', () => {
       value: { node: 'dev', status: 'running', mcp: ['full'], lsp: ['tsgo'] },
     })
     const status = await source.status('dev', 'proj')
+    // No selector is the legacy grouped projection: the split name lists.
     expect(status.value).toStrictEqual({
       node: 'dev',
       name: 'proj',
@@ -107,6 +210,116 @@ describe('workspace source', () => {
     expect(status.text).toBe(
       'node=dev workspace=proj path=/home/dev/proj (stopped) mcp [full] lsp [tsgo]',
     )
+  })
+
+  it('pages the combined service list with a stable order', async () => {
+    const wire = {
+      name: 'proj',
+      path: '/home/dev/proj',
+      status: 'degraded',
+      environment: { direnv: true, status: 'resolved' },
+      lsp: [
+        { server: 'zeta', status: 'running' },
+        { server: 'alpha', status: 'degraded' },
+      ],
+      mcp: [
+        { server: 'beta', status: 'stopped' },
+        { server: 'alpha', status: 'running' },
+      ],
+    }
+    const source = workspaceSource({ request: vi.fn(async () => wire) } as unknown as RpcPort, {
+      ...bindings,
+      list: async () => [],
+    })
+
+    const page = await source.status('dev', 'proj', ['1-3'])
+
+    // Kind first, then server: the same workspace always pages the same order,
+    // and the shared `alpha` stays two rows because `kind` differs.
+    expect(page.value).toMatchObject({
+      node: 'dev',
+      name: 'proj',
+      path: '/home/dev/proj',
+      status: 'degraded',
+      environment: { direnv: true, status: 'resolved' },
+      services: [
+        { kind: 'lsp', server: 'alpha', status: 'degraded' },
+        { kind: 'lsp', server: 'zeta', status: 'running' },
+        { kind: 'mcp', server: 'alpha', status: 'running' },
+      ],
+      total: 4,
+      truncated: false,
+    })
+    expect(page.text).not.toContain('next: ws_stat')
+
+    const rest = await source.status('dev', 'proj', ['4-4'])
+    expect(rest.value).toMatchObject({
+      services: [{ kind: 'mcp', server: 'beta', status: 'stopped' }],
+      truncated: false,
+    })
+    expect(rest.text).toContain('mcp beta stopped')
+  })
+
+  it('starts the flat paged form at the default service window', async () => {
+    const services = Array.from({ length: 301 }, (_, index) => ({
+      server: `s${String(index + 1).padStart(3, '0')}`,
+      status: 'running',
+    }))
+    const wire = {
+      name: 'proj',
+      path: '/home/dev/proj',
+      status: 'running',
+      lsp: [],
+      mcp: services,
+    }
+    const source = workspaceSource({ request: vi.fn(async () => wire) } as unknown as RpcPort, {
+      ...bindings,
+      list: async () => [],
+    })
+
+    // `[]` is the flat call's omitted selector: the default first page plus a
+    // continuation, never the legacy whole answer.
+    const page = await source.status('dev', 'proj', [])
+    expect(page.value).toMatchObject({
+      total: 301,
+      truncated: true,
+      next_selector: ['301-301'],
+    })
+    expect(page.text).toContain(
+      'next: workspace { action: "status", node: "dev", name: "proj", selector: ["301-301"] }',
+    )
+
+    const continuation = await source.status('dev', 'proj', ['301-301'])
+    expect(continuation.value).toMatchObject({
+      services: [{ kind: 'mcp', server: 's301', status: 'running' }],
+      truncated: false,
+    })
+
+    const empty = await source.status('dev', 'proj', ['400-400'])
+    expect(empty.value).toMatchObject({ total: 301 })
+    expect(empty.text).toContain('(empty page)')
+    expect(empty.text).not.toContain('(no services)')
+  })
+
+  it('keeps identity complete when a workspace has no services', async () => {
+    const wire = { name: 'proj', path: '/home/dev/proj', status: 'stopped', lsp: [], mcp: [] }
+    const source = workspaceSource({ request: vi.fn(async () => wire) } as unknown as RpcPort, {
+      ...bindings,
+      list: async () => [],
+    })
+
+    const status = await source.status('dev', 'proj', ['1-3'])
+
+    expect(status.value).toStrictEqual({
+      node: 'dev',
+      name: 'proj',
+      path: '/home/dev/proj',
+      status: 'stopped',
+      services: [],
+      total: 0,
+      truncated: false,
+    })
+    expect(status.text).toBe('node=dev workspace=proj path=/home/dev/proj (stopped)\n(no services)')
   })
 
   it('continues after the default workspace window', async () => {
@@ -202,7 +415,9 @@ describe('global source', () => {
     })
     const page = await source.read('README.md')
     expect(page.value).toMatchObject({ truncated: true })
-    expect(page.text).toHaveLength(64 * 1024)
+    const text = textOf(page)
+    expect(text.startsWith('1:')).toBe(true)
+    expect(Buffer.byteLength(text, 'utf8')).toBeLessThanOrEqual(64 * 1024)
   })
 })
 

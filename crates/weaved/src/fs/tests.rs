@@ -327,7 +327,7 @@ fn an_invalid_suffix_is_only_an_error_when_it_is_needed() {
 }
 
 #[test]
-fn the_default_page_is_the_first_three_hundred_lines() {
+fn the_default_page_is_folded_1_to_2000() {
   let mut content = String::new();
   for index in 0..3000 {
     content.push_str(&format!("{index}\n"));
@@ -339,13 +339,13 @@ fn the_default_page_is_the_first_three_hundred_lines() {
   )
   .expect("read");
   assert_eq!(result.total_lines, 3000);
-  assert_eq!(result.last_line, 300);
-  assert_eq!(result.text.lines().count(), 300);
+  assert_eq!(result.last_line, 2000);
+  assert_eq!(result.text.lines().count(), 2000);
   assert!(result.truncated);
   assert_eq!(
     result.next_selector,
-    Some(vec!["301-3000".to_string()]),
-    "a default window leaves the rest addressable"
+    Some(vec!["folded:2001-3000".to_string()]),
+    "a folded default window leaves the rest addressable"
   );
 }
 

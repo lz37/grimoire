@@ -121,3 +121,77 @@ fn precondition_variants_keep_their_wire_tag_fields_and_names() {
     "an unknown tag must not deserialise"
   );
 }
+
+#[test]
+fn image_transform_variants_keep_their_wire_tag_fields_and_names() {
+  let module = protocol_ts();
+  let cfg = ts_config();
+  let derived = tagged_variants::<FsImageTransform>(&cfg, "FsImageTransform", "kind");
+  let cases = [
+    (
+      "FsImageTransformRect",
+      to_json(FsImageTransform::Rect {
+        x: 4,
+        y: 8,
+        width: 16,
+        height: 32,
+      }),
+      vec!["kind", "x", "y", "width", "height"],
+    ),
+    (
+      "FsImageTransformScale",
+      to_json(FsImageTransform::Scale { scale: 0.5 }),
+      vec!["kind", "scale"],
+    ),
+  ];
+  for (alias, json, expected_fields) in cases {
+    let tag = json["kind"]
+      .as_str()
+      .unwrap_or_else(|| panic!("{alias} sample has no `kind`"));
+    let decl = declaration(&module, alias);
+    assert!(
+      decl.contains(&format!("\"kind\": {}", ts_string_literal(tag))),
+      "{alias} does not declare its `{tag}` tag: {decl}"
+    );
+    let fields: Vec<String> = declared_fields(decl)
+      .into_iter()
+      .map(|(field, _)| field)
+      .collect();
+    let expected: Vec<String> = expected_fields
+      .iter()
+      .map(|field| (*field).to_string())
+      .collect();
+    assert_eq!(fields, expected, "{alias} field list");
+    // The body is the one `ts-rs` derived for that variant, not a copy.
+    let variant = derived
+      .iter()
+      .find(|variant| variant.alias == alias)
+      .unwrap_or_else(|| panic!("no derived variant named {alias}"));
+    assert_eq!(variant.discriminator, tag);
+    assert_eq!(
+      decl,
+      format!(
+        "type {alias} = {}",
+        escape_comment_terminators(&variant.body)
+      )
+    );
+  }
+  assert_eq!(
+    declaration(&module, "FsImageTransform"),
+    "type FsImageTransform = FsImageTransformRect | FsImageTransformScale"
+  );
+  // The declared shapes are what serde accepts, tag included.
+  for value in [
+    serde_json::json!({ "kind": "rect", "x": 0, "y": 0, "width": 1, "height": 1 }),
+    serde_json::json!({ "kind": "scale", "scale": 2.0 }),
+  ] {
+    assert!(
+      accepts::<FsImageTransform>(&value),
+      "{value} must deserialise"
+    );
+  }
+  assert!(
+    !accepts::<FsImageTransform>(&serde_json::json!({ "kind": "rotate" })),
+    "an unknown tag must not deserialise"
+  );
+}

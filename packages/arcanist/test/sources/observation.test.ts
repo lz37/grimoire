@@ -102,6 +102,32 @@ describe('read-before-write', () => {
     expect(store.get(scope, 'pic.png')).toBe('v9')
   })
 
+  it('keeps the source version for a transformed image read', async () => {
+    const store = new MemoryObservationStore()
+    const { port, request } = makeRpc(() => ({ path: 'pic.png', version: 'v10' }))
+    const source = fsSource(
+      port,
+      {
+        read: async () => ({
+          path: '/roots/dev/proj/pic.png',
+          image: { attachmentId: 'att_2', mediaType: 'image/png', bytes: 8, width: 1, height: 1 },
+          version: 'v9',
+        }),
+      },
+      store,
+    )
+
+    await source.read(scope, 'pic.png', { mode: 'img', selector: ['img:rect=0,0,1,1'] })
+
+    // A transform is a view of the source file, so the observation token a
+    // later write must name is the file's own, not a second document's.
+    expect(store.get(scope, 'pic.png')).toBe('v9')
+    await source.write(scope, 'pic.png', 'x')
+    expect(paramsOf(request, 'fs.write')).toMatchObject({
+      precondition: { kind: 'version', version: 'v9' },
+    })
+  })
+
   it('passes a stale-precondition failure through and records nothing', async () => {
     const store = new MemoryObservationStore()
     const stale = Object.assign(new Error('stale version'), {

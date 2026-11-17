@@ -7,8 +7,8 @@
 //! asks for a gigabyte is corrected in one place instead of at three call sites.
 
 use sigil_protocol::rpc::shared::DEFAULT_RESULT_BYTES;
+use vfs_core::fold::FOLD_WIDTH;
 
-use crate::fold::FOLD_WIDTH;
 use crate::stream::store::Limits;
 
 /// The rules one result is written under, derived once from the caller's request

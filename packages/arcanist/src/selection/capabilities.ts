@@ -3,158 +3,183 @@
  *
  * This table is the only place a host-side reader may learn whether an action
  * accepts `raw`, how its ranges are counted, and what an absent selector means.
- * Schemas, runtime validation and host-local drivers all read it.
+ * Schemas, runtime validation, host-local drivers, and the shared Rust core all
+ * read it; `defaultItems` is the count an absent selector names, not a range.
+ * A `logical` action counts folded lines by default — the profile the Pkl
+ * freezes as `folded:1-N` — while `real-line`, `item` and a `raw`-only selector
+ * count the source's own units.
  */
-export type CapabilityUnit = 'real-line' | 'item'
+export type CapabilityUnit = 'real-line' | 'item' | 'logical'
 
 export interface ReadCapability {
   readonly action: string
   readonly unit: CapabilityUnit
   readonly raw: boolean
   readonly multipleRanges: boolean
-  readonly defaultRange: string
+  readonly defaultItems: number
 }
 
 export const READ_CAPABILITIES = {
   'read.text': {
     action: 'read.text',
-    unit: 'real-line',
+    unit: 'logical',
     raw: true,
     multipleRanges: true,
-    defaultRange: '1-300',
+    defaultItems: 2000,
   },
   'read.directory': {
     action: 'read.directory',
     unit: 'item',
     raw: false,
     multipleRanges: true,
-    defaultRange: '1-2000',
+    defaultItems: 2000,
   },
   'result.read': {
     action: 'result.read',
     unit: 'real-line',
     raw: true,
     multipleRanges: true,
-    defaultRange: '1-300',
+    defaultItems: 300,
   },
   'result.list': {
     action: 'result.list',
     unit: 'item',
     raw: false,
     multipleRanges: true,
-    defaultRange: '1-300',
+    defaultItems: 300,
   },
   'global.read': {
     action: 'global.read',
     unit: 'real-line',
     raw: true,
     multipleRanges: true,
-    defaultRange: '1-300',
+    defaultItems: 300,
   },
   'global.list': {
     action: 'global.list',
     unit: 'item',
     raw: false,
     multipleRanges: true,
-    defaultRange: '1-300',
+    defaultItems: 300,
   },
   'node.list': {
     action: 'node.list',
     unit: 'item',
     raw: false,
     multipleRanges: true,
-    defaultRange: '1-300',
+    defaultItems: 300,
+  },
+  'node.info': {
+    action: 'node.info',
+    unit: 'logical',
+    raw: true,
+    multipleRanges: true,
+    defaultItems: 2000,
   },
   'workspace.list': {
     action: 'workspace.list',
     unit: 'item',
     raw: false,
     multipleRanges: true,
-    defaultRange: '1-300',
+    defaultItems: 300,
+  },
+  'workspace.status': {
+    action: 'workspace.status',
+    unit: 'item',
+    raw: false,
+    multipleRanges: true,
+    defaultItems: 300,
   },
   'job.list': {
     action: 'job.list',
     unit: 'item',
     raw: false,
     multipleRanges: true,
-    defaultRange: '1-64',
+    defaultItems: 64,
   },
   'mcp.list': {
     action: 'mcp.list',
     unit: 'item',
     raw: false,
     multipleRanges: true,
-    defaultRange: '1-32',
+    defaultItems: 32,
   },
   'mcp.resources': {
     action: 'mcp.resources',
     unit: 'item',
     raw: false,
     multipleRanges: true,
-    defaultRange: '1-32',
+    defaultItems: 32,
   },
   'mcp.resource.text': {
     action: 'mcp.resource.text',
     unit: 'real-line',
     raw: true,
     multipleRanges: true,
-    defaultRange: '1-300',
+    defaultItems: 300,
+  },
+  'mcp.tool_describe': {
+    action: 'mcp.tool_describe',
+    unit: 'logical',
+    raw: true,
+    multipleRanges: true,
+    defaultItems: 2000,
   },
   'lsp.list': {
     action: 'lsp.list',
     unit: 'item',
     raw: false,
     multipleRanges: true,
-    defaultRange: '1-300',
+    defaultItems: 300,
   },
   'lsp.diagnostics': {
     action: 'lsp.diagnostics',
     unit: 'item',
     raw: false,
     multipleRanges: true,
-    defaultRange: '1-300',
+    defaultItems: 300,
   },
   'lsp.definition': {
     action: 'lsp.definition',
     unit: 'item',
     raw: false,
     multipleRanges: true,
-    defaultRange: '1-300',
+    defaultItems: 300,
   },
   'lsp.references': {
     action: 'lsp.references',
     unit: 'item',
     raw: false,
     multipleRanges: true,
-    defaultRange: '1-300',
+    defaultItems: 300,
   },
   'lsp.hover': {
     action: 'lsp.hover',
     unit: 'item',
     raw: false,
     multipleRanges: true,
-    defaultRange: '1-300',
+    defaultItems: 300,
   },
   glob: {
     action: 'glob',
     unit: 'item',
     raw: false,
     multipleRanges: true,
-    defaultRange: '1-1000',
+    defaultItems: 1000,
   },
   'grep.content': {
     action: 'grep.content',
     unit: 'item',
     raw: false,
     multipleRanges: true,
-    defaultRange: '1-1000',
+    defaultItems: 1000,
   },
   'grep.count': {
     action: 'grep.count',
     unit: 'item',
     raw: false,
     multipleRanges: true,
-    defaultRange: '1-1000',
+    defaultItems: 1000,
   },
 } as const satisfies Record<string, ReadCapability>
 

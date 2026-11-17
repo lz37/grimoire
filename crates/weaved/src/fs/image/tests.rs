@@ -1,5 +1,6 @@
 use std::io::Write;
 
+use image::ImageEncoder;
 use serde_json::json;
 
 use super::*;
@@ -24,6 +25,16 @@ fn write_sample(dir: &Path, name: &str, bytes: &[u8]) -> String {
 fn params(path: &str) -> FsImageParams {
   FsImageParams {
     path: path.to_string(),
+    transform: None,
+    workspace: None,
+  }
+}
+
+/// `fs.image` params that name a transform.
+fn transformed(path: &str, transform: FsImageTransform) -> FsImageParams {
+  FsImageParams {
+    path: path.to_string(),
+    transform: Some(transform),
     workspace: None,
   }
 }
@@ -327,5 +338,169 @@ fn a_file_that_changed_between_the_two_observations_is_refused() {
       .expect_err("a short read is a change")
       .reason(),
     Some(REASON_FILE_CHANGED)
+  );
+}
+
+// ---- transforms ---------------------------------------------------------
+//
+// The transform path decodes what it is given, so these fixtures are real
+// images rather than the signature-only bytes the raw tests use.
+
+/// An RGBA PNG encoded in memory, with one distinct colour per pixel.
+fn encoded_png(width: u32, height: u32) -> Vec<u8> {
+  let image = image::RgbaImage::from_fn(width, height, |x, y| {
+    image::Rgba([(x as u8) * 40, (y as u8) * 40, 7, 200])
+  });
+  let mut bytes = Vec::new();
+  image::codecs::png::PngEncoder::new(&mut bytes)
+    .write_image(
+      image.as_raw(),
+      width,
+      height,
+      image::ExtendedColorType::Rgba8,
+    )
+    .expect("encode PNG fixture");
+  bytes
+}
+
+/// `data.detail` of a refused image call, when it has one.
+fn detail(error: &ProtocolError) -> Option<&str> {
+  error
+    .data
+    .as_ref()
+    .and_then(|data| data.get("detail"))
+    .and_then(|value| value.as_str())
+}
+
+#[test]
+fn a_transform_streams_a_png_and_reports_the_bytes_it_sent() {
+  let dir = temp_dir("image-transform");
+  let source = encoded_png(4, 3);
+  let path = write_sample(&dir, "crop.png", &source);
+  let image = read(
+    &transformed(
+      &path,
+      FsImageTransform::Rect {
+        x: 1,
+        y: 1,
+        width: 2,
+        height: 2,
+      },
+    ),
+    &crate::observe::Watch::default(),
+  )
+  .expect("transform");
+
+  assert_eq!(image.media_type, ImageMediaType::Png);
+  assert_eq!(image.width, Some(2));
+  assert_eq!(image.height, Some(2));
+  assert_eq!(image.bytes, image.data.len() as u64);
+  assert_ne!(image.data, source, "the transform re-encodes");
+  assert!(image.data.starts_with(&PNG_SIGNATURE));
+  let decoded = image::load_from_memory_with_format(&image.data, image::ImageFormat::Png)
+    .expect("transformed bytes are a PNG")
+    .to_rgba8();
+  assert_eq!(decoded.dimensions(), (2, 2));
+}
+
+#[test]
+fn a_transform_and_a_raw_read_share_the_source_version() {
+  let dir = temp_dir("image-version-shared");
+  let source = encoded_png(4, 3);
+  let path = write_sample(&dir, "same.png", &source);
+  let watch = crate::observe::Watch::default();
+  let raw = read(&params(&path), &watch).expect("raw");
+  let scaled = read(
+    &transformed(&path, FsImageTransform::Scale { scale: 0.5 }),
+    &watch,
+  )
+  .expect("transform");
+
+  // One file, one version: a transform is a view of the source, not a write.
+  assert_eq!(scaled.version, raw.version);
+  assert_eq!(raw.bytes, source.len() as u64);
+  assert_eq!(raw.width, None, "a raw read never decodes the file");
+  assert_eq!(raw.height, None);
+  assert_eq!(scaled.width, Some(2));
+  assert_eq!(scaled.height, Some(2));
+}
+
+#[test]
+fn a_gif_transform_is_refused_though_the_raw_read_is_served() {
+  let dir = temp_dir("image-gif-transform");
+  let path = write_sample(&dir, "loop.gif", b"GIF89a animated bytes");
+  let raw = read(&params(&path), &crate::observe::Watch::default()).expect("raw gif");
+  assert_eq!(raw.media_type, ImageMediaType::Gif);
+
+  let error = read(
+    &transformed(&path, FsImageTransform::Scale { scale: 1.0 }),
+    &crate::observe::Watch::default(),
+  )
+  .expect_err("a GIF has no single frame to transform");
+  assert_eq!(error.code, ErrorCode::PathInvalid);
+  assert_eq!(detail(&error), Some(DETAIL_IMAGE_TRANSFORM_UNSUPPORTED));
+}
+
+#[test]
+fn an_out_of_bounds_rect_is_refused_with_its_detail() {
+  let dir = temp_dir("image-rect-bounds");
+  let path = write_sample(&dir, "small.png", &encoded_png(4, 3));
+  let error = read(
+    &transformed(
+      &path,
+      FsImageTransform::Rect {
+        x: 3,
+        y: 0,
+        width: 2,
+        height: 2,
+      },
+    ),
+    &crate::observe::Watch::default(),
+  )
+  .expect_err("the rect reaches past the right edge");
+  assert_eq!(detail(&error), Some(DETAIL_IMAGE_TRANSFORM_INVALID));
+}
+
+#[test]
+fn a_declared_type_mismatch_is_refused_before_the_transform_runs() {
+  let dir = temp_dir("image-mismatch-transform");
+  let mut jpeg = vec![0xFF, 0xD8, 0xFF];
+  jpeg.extend_from_slice(b"not actually a JPEG body");
+  let path = write_sample(&dir, "photo.png", &jpeg);
+  let error = read(
+    &transformed(&path, FsImageTransform::Scale { scale: 1.0 }),
+    &crate::observe::Watch::default(),
+  )
+  .expect_err("the name and the content disagree");
+  assert_eq!(detail(&error), Some(DETAIL_IMAGE_TYPE_MISMATCH));
+}
+
+#[test]
+fn a_corrupt_source_is_a_decode_failure() {
+  let dir = temp_dir("image-corrupt-transform");
+  let path = write_sample(&dir, "broken.png", &png(b"not a chunk stream".to_vec()));
+  let error = read(
+    &transformed(&path, FsImageTransform::Scale { scale: 1.0 }),
+    &crate::observe::Watch::default(),
+  )
+  .expect_err("the body is not a PNG");
+  assert_eq!(detail(&error), Some(DETAIL_IMAGE_DECODE_FAILED));
+}
+
+#[test]
+fn a_refused_transform_records_no_observation() {
+  let dir = temp_dir("image-no-observation");
+  let path = write_sample(&dir, "broken.png", &png(b"not a chunk stream".to_vec()));
+  let watch = crate::observe::Watch::default();
+  read(
+    &transformed(&path, FsImageTransform::Scale { scale: 1.0 }),
+    &watch,
+  )
+  .expect_err("the body is not a PNG");
+  // A version the caller never received must not authorise a later write.
+  let canonical = std::fs::canonicalize(&path).expect("canonical");
+  assert!(
+    watch.fresh(&canonical).is_err(),
+    "a refused transform must not record an observation"
   );
 }

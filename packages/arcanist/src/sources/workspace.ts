@@ -9,6 +9,7 @@ import type { WorkspaceInfo } from 'sigil'
 
 import type { Json } from '#arcanist/domain/errors'
 import type { BindingPort, RpcPort, WorkspaceSummary } from '#arcanist/ports/types'
+import type { ItemPage } from '#arcanist/selection/items'
 import type { WorkspaceSource } from '#arcanist/sources/types'
 
 function summaryValue(workspace: WorkspaceSummary): Json {
@@ -41,6 +42,81 @@ function render(workspace: WorkspaceSummary): string {
   ].filter((part) => part !== undefined)
   const suffix = services.length === 0 ? '' : ` ${services.join(' ')}`
   return `node=${workspace.node} workspace=${workspace.name} path=${workspace.path} (${workspace.status})${suffix}`
+}
+
+/** One row of the combined service list `ws_stat` pages. */
+interface WorkspaceServiceRow {
+  readonly kind: 'lsp' | 'mcp'
+  readonly server: string
+  readonly status: string
+}
+
+/**
+ * Identity, path, overall status and environment: never part of the page.
+ *
+ * The environment keeps both halves the node reported, so a paged service list
+ * still tells the caller whether direnv actually ran.
+ */
+function identityOf(node: string, info: WorkspaceInfo): Record<string, Json> {
+  return {
+    node,
+    name: info.name,
+    path: info.path,
+    status: info.status,
+    ...(info.environment === undefined
+      ? {}
+      : {
+          environment: {
+            direnv: info.environment.direnv,
+            status: info.environment.status,
+          },
+        }),
+  }
+}
+
+/**
+ * The one stable service order.
+ *
+ * Kind first, then server, both by code point: the same workspace always pages
+ * the same list, and an LSP and an MCP server that share a name stay distinct
+ * because `kind` is part of the sort key.
+ */
+function servicesOf(info: WorkspaceInfo): WorkspaceServiceRow[] {
+  const rows: WorkspaceServiceRow[] = [
+    ...info.lsp.map((service) => ({
+      kind: 'lsp' as const,
+      server: service.server,
+      status: service.status,
+    })),
+    ...info.mcp.map((service) => ({
+      kind: 'mcp' as const,
+      server: service.server,
+      status: service.status,
+    })),
+  ]
+  return rows.toSorted((left, right) => {
+    if (left.kind !== right.kind) return left.kind < right.kind ? -1 : 1
+    return left.server < right.server ? -1 : left.server > right.server ? 1 : 0
+  })
+}
+
+/** Identity line, the service page, and the same call continued. */
+function renderStatus(
+  node: string,
+  info: WorkspaceInfo,
+  page: ItemPage<WorkspaceServiceRow>,
+): string {
+  const environment =
+    info.environment === undefined ? '' : ` environment=direnv:${info.environment.status}`
+  const head = `node=${node} workspace=${info.name} path=${info.path} (${info.status})${environment}`
+  const body =
+    page.total === 0
+      ? '(no services)'
+      : page.items.map((row) => `${row.kind} ${row.server} ${row.status}`).join('\n') ||
+        '(empty page)'
+  const text = `${head}\n${body}`
+  if (page.nextSelector === undefined) return text
+  return `${text}\nnext: workspace { action: "status", node: ${JSON.stringify(node)}, name: ${JSON.stringify(info.name)}, selector: ${JSON.stringify(page.nextSelector)} }`
 }
 
 /** Workspace aliases and lifecycle over the binding port plus workspace RPCs. */
@@ -81,10 +157,33 @@ export function workspaceSource(rpc: RpcPort, bindings: BindingPort): WorkspaceS
       const workspace = summaryOf(node, raw)
       return textProduced(summaryValue(workspace), render(workspace))
     },
-    async status(node, name) {
+    async status(node, name, selector) {
       const raw = await rpc.request<WorkspaceInfo>(node, METHOD_WORKSPACE_STATUS, { name })
-      const workspace = summaryOf(node, raw)
-      return textProduced(summaryValue(workspace), render(workspace))
+      // An absent selector is the legacy whole answer — the split `mcp`/`lsp`
+      // name lists. A selector array is the merged service page, even when it is
+      // empty, so the flat call's omitted selector gets the default first page.
+      if (selector === undefined) {
+        const workspace = summaryOf(node, raw)
+        return textProduced(summaryValue(workspace), render(workspace))
+      }
+      // The wire keeps its split `lsp[]`/`mcp[]`; only this projection merges
+      // them, so the node's request and answer shape are unchanged.
+      const page = readItems(servicesOf(raw), selector, READ_CAPABILITIES['workspace.status'])
+      const identity = identityOf(node, raw)
+      return textProduced(
+        {
+          ...identity,
+          services: page.items.map((row) => ({
+            kind: row.kind,
+            server: row.server,
+            status: row.status,
+          })),
+          total: page.total,
+          truncated: page.truncated,
+          ...(page.nextSelector === undefined ? {} : { next_selector: [...page.nextSelector] }),
+        },
+        renderStatus(node, raw, page),
+      )
     },
   }
 }

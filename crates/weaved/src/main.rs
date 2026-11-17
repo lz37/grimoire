@@ -18,7 +18,6 @@
 mod cli;
 mod config;
 mod exec;
-mod fold;
 mod fs;
 mod identity;
 mod init;
@@ -29,8 +28,6 @@ mod paths;
 mod reconnect;
 mod run;
 mod search;
-#[cfg_attr(not(test), allow(dead_code))]
-mod selection;
 mod session;
 mod shell;
 mod stream;

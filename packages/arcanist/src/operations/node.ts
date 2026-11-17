@@ -2,7 +2,7 @@ import { CoreError } from '#arcanist/domain/errors'
 import { nodeFilter } from '#arcanist/operations/access'
 import { optionalStrings } from '#arcanist/operations/args'
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
-import { assertNoSelector, assertSelector } from '#arcanist/selection/schema'
+import { assertSelector } from '#arcanist/selection/schema'
 
 import type { Operation } from '#arcanist/tools/pipeline'
 import type { OperationTable } from '#arcanist/tools/registry'
@@ -15,27 +15,30 @@ export const nodeList: Operation = async (args, ctx) => {
 }
 
 /**
- * `node.info`: describe exactly one node.
+ * `node.info`: describe the global host or exactly one node.
  *
- * The contract also offers the global target, but the current surface has no
- * global description source: `node` listed nodes and described a named one, and
- * nothing in `GlobalSource` answers "what is this host". Refusing keeps the call
- * honest instead of dressing the global host up as a node.
+ * The target is already resolved and authorized, so a call that may not address
+ * a node never reaches the registry. The selector pages the description text
+ * only: identity and metadata come back complete, and the continuation is the
+ * same `node_info` target with the next selector.
  *
- * The declared selector is likewise not implemented yet: the node source
- * answers the whole record in one reply and has no page to continue, so a
- * selector is refused exactly as the grouped tool refused it.
+ * The global target answers from what the host really has, not from files or a
+ * borrowed node row: when the global layer holds no description the page is
+ * empty rather than invented prose.
  */
 export const nodeInfo: Operation = async (args, ctx) => {
+  const selector = optionalStrings(args, 'selector')
+  assertSelector(READ_CAPABILITIES['node.info'], selector)
+  // The flat tool's omitted selector asks for the target's default first page,
+  // not the whole document: `[]` is how that reaches the source, while a legacy
+  // caller that passes nothing at all keeps the whole projection.
+  const page = selector ?? []
   const target = ctx.target
-  assertNoSelector('node.info', optionalStrings(args, 'selector'))
+  if (target?.kind === 'global') return ctx.node.global(page)
   if (target?.kind !== 'node') {
-    throw new CoreError(
-      'node_required',
-      'node_info describes one node; the global host has no description source',
-    )
+    throw new CoreError('node_required', 'node_info describes the global host or one node')
   }
-  return ctx.node.info(target.node)
+  return ctx.node.info(target.node, page)
 }
 
 /** The P3 node adapters, keyed by the contract adapter names that select them. */

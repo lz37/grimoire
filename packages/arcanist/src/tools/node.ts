@@ -1,5 +1,5 @@
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
-import { assertNoSelector, assertSelector, selectorProperty } from '#arcanist/selection/schema'
+import { assertSelector, selectorPropertyForActions } from '#arcanist/selection/schema'
 
 import type { ToolSpec } from '#arcanist/tools/spec'
 
@@ -16,13 +16,16 @@ export const nodeTool: ToolSpec<NodeArgs> = {
     type: 'object',
     properties: {
       name: { type: 'string', description: 'Node alias' },
-      selector: selectorProperty(READ_CAPABILITIES['node.list']),
+      selector: selectorPropertyForActions([
+        READ_CAPABILITIES['node.list'],
+        READ_CAPABILITIES['node.info'],
+      ]),
     },
   },
   async execute(args, ctx) {
     if (args.name !== undefined) {
-      assertNoSelector('node.info', args.selector)
-      return ctx.node.info(args.name)
+      assertSelector(READ_CAPABILITIES['node.info'], args.selector)
+      return ctx.node.info(args.name, args.selector)
     }
     assertSelector(READ_CAPABILITIES['node.list'], args.selector)
     return ctx.node.list(args.selector)

@@ -22,10 +22,10 @@
 //!   continue UTF-8 increments [`Folder::lost_bytes`] and is skipped, so a broken
 //!   stream still ends instead of retrying the same byte forever.
 //!
-//! Memory is bounded by construction: `pending` holds at most `width + 1`
-//! graphemes, `carry` at most three undecoded bytes, and `tail` one grapheme.
+//! Memory retains at most `width + 1` pending graphemes, the undecided grapheme,
+//! a bounded emitted prefix, and at most three undecoded bytes.
 
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete};
 
 /// Graphemes per emitted segment.
 pub const FOLD_WIDTH: usize = 240;
@@ -52,8 +52,16 @@ pub struct Folder {
   carry: Vec<u8>,
   /// Graphemes waiting for a segment boundary; never more than `width + 1`.
   pending: Vec<String>,
-  /// The last grapheme of the current chunk, held for possible recombination.
-  tail: Option<String>,
+  /// Current line text, including an emitted prefix until amortized compaction.
+  line: String,
+  /// Start of the unemitted grapheme within `line`.
+  start: usize,
+  /// Valid-text byte offset of `line[0]` within the current real line.
+  line_start: usize,
+  /// Incremental segmentation over the valid text of the current real line.
+  graphemes: GraphemeCursor,
+  /// Valid-text byte offset at the end of the fragments already pushed for this line.
+  offset: usize,
   /// Whether the current real line already emitted a segment.
   started: bool,
   /// Bytes skipped because they were not valid UTF-8.
@@ -74,7 +82,11 @@ impl Folder {
       width,
       carry: Vec::with_capacity(3),
       pending: Vec::with_capacity(width + 1),
-      tail: None,
+      line: String::new(),
+      start: 0,
+      line_start: 0,
+      graphemes: GraphemeCursor::new(0, usize::MAX, true),
+      offset: 0,
       started: false,
       lost_bytes: 0,
     }
@@ -98,13 +110,13 @@ impl Folder {
   /// Finish the stream: flush an incomplete tail, then whatever is pending.
   pub fn finish(&mut self, emit: &mut impl FnMut(Segment, &str)) {
     self.decode(false, emit);
-    if let Some(tail) = self.tail.take() {
+    if let Some(tail) = self.take_tail() {
       self.pending.push(tail);
     }
     while !self.pending.is_empty() {
       self.emit_one(emit);
     }
-    self.started = false;
+    self.reset_line();
   }
 
   /// Bytes skipped as invalid UTF-8 so far.
@@ -169,30 +181,95 @@ impl Folder {
 
   /// Add one fragment of a real line, holding back its final grapheme.
   fn push_fragment(&mut self, fragment: &str, emit: &mut impl FnMut(Segment, &str)) {
-    let joined = match self.tail.take() {
-      None => fragment.to_owned(),
-      Some(tail) => format!("{tail}{fragment}"),
-    };
-    // Stream the clusters with one grapheme of lookbehind: collecting them
-    // first would hold the whole chunk, defeating the memory bound.
-    let mut graphemes = joined.graphemes(true);
-    let mut previous = graphemes.next();
-    for next in graphemes {
-      if let Some(grapheme) = previous {
-        self.push_grapheme(grapheme, emit);
-      }
-      previous = Some(next);
+    if fragment.is_empty() {
+      return;
     }
-    self.tail = previous.map(str::to_owned);
+    self.compact_line();
+    if self.line.is_empty() {
+      self.line_start = self.offset;
+      self.start = 0;
+    }
+    debug_assert_eq!(self.line_start + self.line.len(), self.offset);
+    self.line.push_str(fragment);
+    let mut cursor = std::mem::replace(
+      &mut self.graphemes,
+      GraphemeCursor::new(0, usize::MAX, true),
+    );
+    loop {
+      let chunk_start = self.line_start + self.start;
+      match cursor.next_boundary(&self.line[self.start..], chunk_start) {
+        Ok(Some(boundary)) => {
+          let end = boundary - self.line_start;
+          if end > self.start {
+            let grapheme = self.line[self.start..end].to_owned();
+            self.start = end;
+            self.push_grapheme(grapheme, emit);
+          }
+        }
+        Err(GraphemeIncomplete::NextChunk) => {
+          self.offset += fragment.len();
+          break;
+        }
+        Err(GraphemeIncomplete::PreContext(offset)) => {
+          let end = offset
+            .checked_sub(self.line_start)
+            .filter(|end| *end > 0)
+            .expect("context requests stay inside the retained line buffer");
+          cursor.provide_context(&self.line[..end], self.line_start);
+        }
+        Ok(None) => unreachable!("the streaming line has no known end offset"),
+        Err(GraphemeIncomplete::PrevChunk | GraphemeIncomplete::InvalidOffset) => {
+          unreachable!("next_boundary receives a consistent forward chunk")
+        }
+      }
+    }
+    self.graphemes = cursor;
+  }
+
+  /// Start another real line with no carried grapheme or boundary state.
+  fn reset_line(&mut self) {
+    self.line.clear();
+    self.start = 0;
+    self.line_start = 0;
+    self.graphemes = GraphemeCursor::new(0, usize::MAX, true);
+    self.offset = 0;
+    self.started = false;
+  }
+
+  /// Discard emitted prefixes infrequently enough to keep byte-at-a-time input linear.
+  fn compact_line(&mut self) {
+    if self.start >= 4096 && self.start >= self.line.len() - self.start {
+      let start = self.start;
+      self.line.replace_range(..start, "");
+      self.line_start += start;
+      self.start = 0;
+    }
+  }
+
+  /// Take the undecided suffix without copying when it owns the whole buffer.
+  fn take_tail(&mut self) -> Option<String> {
+    if self.start == self.line.len() {
+      self.line.clear();
+      self.start = 0;
+      return None;
+    }
+    let tail = if self.start == 0 {
+      std::mem::take(&mut self.line)
+    } else {
+      let tail = self.line[self.start..].to_owned();
+      self.line.clear();
+      tail
+    };
+    self.start = 0;
+    Some(tail)
   }
 
   /// Close one real line: its held grapheme is final, and an empty line still counts.
   fn end_line(&mut self, emit: &mut impl FnMut(Segment, &str)) {
     // A CR held from the previous chunk is CRLF's first half, not content.
-    if self.tail.as_deref() == Some("\r") {
-      self.tail = None;
-    }
-    if let Some(tail) = self.tail.take() {
+    if let Some(tail) = self.take_tail()
+      && tail != "\r"
+    {
       self.pending.push(tail);
     }
     if self.pending.is_empty() {
@@ -204,12 +281,12 @@ impl Folder {
         self.emit_one(emit);
       }
     }
-    self.started = false;
+    self.reset_line();
   }
 
   /// Append one grapheme, emitting whenever the buffer passes the width.
-  fn push_grapheme(&mut self, grapheme: &str, emit: &mut impl FnMut(Segment, &str)) {
-    self.pending.push(grapheme.to_owned());
+  fn push_grapheme(&mut self, grapheme: String, emit: &mut impl FnMut(Segment, &str)) {
+    self.pending.push(grapheme);
     while self.pending.len() > self.width {
       self.emit_one(emit);
     }
@@ -240,6 +317,173 @@ impl Folder {
     );
     self.started = true;
   }
+}
+
+/// One event of a folded stream.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FoldedEvent<'a> {
+  /// One folded line of the real line being streamed. Its first segment is a
+  /// [`Segment::Start`], every later one a [`Segment::Continuation`].
+  Segment {
+    /// Whether this is the first segment of its real line.
+    kind: Segment,
+    /// The segment's text, without a line number or continuation marker.
+    text: &'a str,
+  },
+  /// The real line ended; the next segment belongs to the next line.
+  EndLine,
+}
+
+/// Streams folded lines from bytes pushed in any chunking, one real line at a time.
+///
+/// This is the streaming half of [`fold_line`]: the same 240-grapheme widths,
+/// the same preference for a whitespace cut, the same empty line, and the same
+/// treatment of a trailing `\r` as the first half of a CRLF. A source that
+/// cannot hold a whole file — the node's file reader — folds while it reads, so
+/// the segments it serves are exactly the ones an in-memory text would.
+///
+/// The consumer sees one [`FoldedEvent::Segment`] per folded line in order and
+/// one [`FoldedEvent::EndLine`] after the last segment of each real line. An
+/// empty real line is still one folded line and reports one empty `Start`
+/// segment, so counting segments counts folded lines.
+pub struct FoldedStream {
+  folder: Folder,
+  /// The last byte of the current line, withheld until the next byte says
+  /// whether it closes a CRLF pair.
+  last: Option<u8>,
+  /// Whether any byte of the current real line has arrived.
+  open: bool,
+  /// Whether the current real line already emitted a segment.
+  emitted: bool,
+}
+
+impl Default for FoldedStream {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+impl FoldedStream {
+  /// One stream over one text.
+  #[must_use]
+  pub fn new() -> Self {
+    Self {
+      folder: Folder::display(),
+      last: None,
+      open: false,
+      emitted: false,
+    }
+  }
+
+  /// Feed bytes in any chunking; every complete line is emitted as it ends.
+  ///
+  /// Returns `false` as soon as `emit` asked to stop, and emits nothing more
+  /// until the caller stops calling. A stop can only leave the current line
+  /// half folded, never the stream's numbering.
+  pub fn push(&mut self, bytes: &[u8], emit: &mut impl FnMut(FoldedEvent<'_>) -> bool) -> bool {
+    for &byte in bytes {
+      if byte == b'\n' {
+        if !self.end_line(emit) {
+          return false;
+        }
+        continue;
+      }
+      self.open = true;
+      if let Some(previous) = self.last.replace(byte)
+        && !self.feed(previous, emit)
+      {
+        return false;
+      }
+    }
+    true
+  }
+
+  /// Finish the stream: a last line without a line feed is still a line, and a
+  /// stream that ended with a line feed adds none.
+  pub fn finish(&mut self, emit: &mut impl FnMut(FoldedEvent<'_>) -> bool) -> bool {
+    if self.open || self.last.is_some() {
+      self.end_line(emit)
+    } else {
+      true
+    }
+  }
+
+  /// Feed one byte that is definitely line content.
+  fn feed(&mut self, byte: u8, emit: &mut impl FnMut(FoldedEvent<'_>) -> bool) -> bool {
+    let mut keep = true;
+    let mut emitted = false;
+    {
+      let mut out = |kind: Segment, text: &str| {
+        emitted = true;
+        if keep && !emit(FoldedEvent::Segment { kind, text }) {
+          keep = false;
+        }
+      };
+      self.folder.push(&[byte], &mut out);
+    }
+    self.emitted |= emitted;
+    keep
+  }
+
+  /// Close one real line, dropping a final `\r` because it opened a CRLF pair.
+  ///
+  /// [`Folder::finish`] leaves the folder empty and ready for the next line, so
+  /// one stream folds a whole text without a fresh allocation per line.
+  fn end_line(&mut self, emit: &mut impl FnMut(FoldedEvent<'_>) -> bool) -> bool {
+    let last = self.last.take();
+    if let Some(byte) = last.filter(|byte| *byte != b'\r')
+      && !self.feed(byte, emit)
+    {
+      self.emitted = false;
+      self.open = false;
+      return false;
+    }
+    let mut keep = true;
+    let mut emitted = false;
+    {
+      let mut out = |kind: Segment, text: &str| {
+        emitted = true;
+        if keep && !emit(FoldedEvent::Segment { kind, text }) {
+          keep = false;
+        }
+      };
+      self.folder.finish(&mut out);
+    }
+    let had_segment = self.emitted || emitted;
+    self.emitted = false;
+    self.open = false;
+    if !keep {
+      return false;
+    }
+    if !had_segment {
+      // An empty line is a line: it occupies one folded line even though the
+      // folder emitted nothing for it.
+      keep = emit(FoldedEvent::Segment {
+        kind: Segment::Start,
+        text: "",
+      });
+    }
+    keep && emit(FoldedEvent::EndLine)
+  }
+}
+
+/// The folded lines one real line occupies: one per segment, and one for an
+/// empty line.
+///
+/// `line` carries no line feed; a source splits lines before asking.
+#[must_use]
+pub fn folded_lines(line: &str) -> u64 {
+  let mut stream = FoldedStream::new();
+  let mut count = 0u64;
+  let mut emit = |event: FoldedEvent<'_>| {
+    if matches!(event, FoldedEvent::Segment { .. }) {
+      count = count.saturating_add(1);
+    }
+    true
+  };
+  stream.push(line.as_bytes(), &mut emit);
+  stream.finish(&mut emit);
+  count.max(1)
 }
 
 /// Fold one complete text for display, preserving its line terminators.
@@ -286,7 +530,12 @@ pub fn fold_line(line: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-  use super::{CONTINUATION, FOLD_WIDTH, Folder, Segment, fold_display, fold_line};
+  use unicode_segmentation::UnicodeSegmentation;
+
+  use super::{
+    CONTINUATION, FOLD_WIDTH, FoldedEvent, FoldedStream, Folder, Segment, fold_display, fold_line,
+    folded_lines,
+  };
 
   /// Collect what a folder emits, keeping the segment kind.
   fn fold(chunks: &[&[u8]]) -> Vec<(Segment, String)> {
@@ -360,6 +609,46 @@ mod tests {
         .iter()
         .all(|(_, text)| !text.starts_with('\u{0301}'))
     );
+  }
+
+  #[test]
+  fn one_long_combining_grapheme_survives_byte_chunks() {
+    let input = format!("a{}", "\u{0301}".repeat(20_000));
+    let whole = fold(&[input.as_bytes()]);
+    let chunks: Vec<&[u8]> = input.as_bytes().chunks(1).collect();
+    let split = fold(&chunks);
+    assert_eq!(split, whole);
+    assert_eq!(whole.concat_text(), input);
+  }
+
+  #[test]
+  fn complex_graphemes_match_the_segmenter_at_every_byte_boundary() {
+    let input = concat!(
+      "a\u{0301}\u{0327}x",
+      "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}y",
+      "\u{1F1F7}\u{1F1F8}\u{1F1EE}\u{1F1F4}z",
+      "\u{0600}A",
+      "\u{0915}\u{094D}\u{0937}B",
+      "\u{0031}\u{FE0F}\u{20E3}C"
+    );
+    let expected: Vec<String> = input.graphemes(true).map(str::to_owned).collect();
+    let mut folder = Folder::new(1);
+    let mut actual = Vec::new();
+    let mut emit = |_: Segment, text: &str| actual.push(text.to_owned());
+    for byte in input.bytes() {
+      folder.push(&[byte], &mut emit);
+    }
+    folder.finish(&mut emit);
+    assert_eq!(actual, expected);
+  }
+
+  #[test]
+  fn compaction_preserves_bytewise_output_and_ri_parity() {
+    let input = format!("{}🇷🇸🇮🇴x", "abc ".repeat(2048));
+    let whole = fold(&[input.as_bytes()]);
+    let chunks: Vec<&[u8]> = input.as_bytes().chunks(1).collect();
+    let split = fold(&chunks);
+    assert_eq!(split, whole);
   }
 
   #[test]
@@ -446,5 +735,89 @@ mod tests {
     fn concat_text(&self) -> String {
       self.iter().map(|(_, text)| text.as_str()).collect()
     }
+  }
+
+  /// Count the segments one stream emits for a whole text.
+  fn streamed_segments(text: &str, chunk: usize) -> Vec<(Segment, String)> {
+    let mut stream = FoldedStream::new();
+    let mut segments = Vec::new();
+    let mut emit = |event: FoldedEvent<'_>| {
+      if let FoldedEvent::Segment { kind, text } = event {
+        segments.push((kind, text.to_owned()));
+      }
+      true
+    };
+    for bytes in text.as_bytes().chunks(chunk.max(1)) {
+      stream.push(bytes, &mut emit);
+    }
+    stream.finish(&mut emit);
+    segments
+  }
+
+  #[test]
+  fn the_streaming_fold_matches_a_folded_line() {
+    let cases = [
+      String::new(),
+      "a".to_string(),
+      "x".repeat(FOLD_WIDTH - 1),
+      "x".repeat(FOLD_WIDTH),
+      "x".repeat(FOLD_WIDTH + 1),
+      format!("{}{}", "word ".repeat(80), "tail"),
+      "中".repeat(FOLD_WIDTH + 60),
+      "a\rb".to_string(),
+      "a\r".to_string(),
+      "\r".to_string(),
+    ];
+    for line in cases {
+      // A trailing `\r` is the first half of a CRLF and is not content, which is
+      // the rule every line reader applies before folding.
+      let content = line.strip_suffix('\r').unwrap_or(&line);
+      let expected: Vec<String> = fold_line(content)
+        .split('\n')
+        .map(|part| part.strip_prefix(CONTINUATION).unwrap_or(part).to_string())
+        .collect();
+      assert_eq!(folded_lines(&line), expected.len() as u64, "{line:?}");
+      if line.is_empty() {
+        // A whole text with no bytes has no lines; one empty *line* is one
+        // folded line, which `folded_lines` reports.
+        assert!(streamed_segments("", 7).is_empty());
+        continue;
+      }
+      let streamed: Vec<String> = streamed_segments(&line, 7)
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect();
+      assert_eq!(streamed, expected, "{line:?}");
+    }
+  }
+
+  #[test]
+  fn the_streaming_fold_agrees_across_chunk_boundaries() {
+    let text = format!(
+      "{}\n\n{}\r\nlast",
+      "y".repeat(FOLD_WIDTH * 2 + 7),
+      "中".repeat(300)
+    );
+    let whole = streamed_segments(&text, text.len().max(1));
+    let split = streamed_segments(&text, 3);
+    assert_eq!(split, whole);
+    let counted = whole.len() as u64;
+    let by_line: u64 = text.split('\n').map(folded_lines).sum();
+    assert_eq!(counted, by_line, "a trailing newline adds no line");
+    assert_eq!(counted, 3 + 1 + 2 + folded_lines("last"));
+  }
+
+  #[test]
+  fn the_streaming_fold_keeps_a_lone_carriage_return_as_content() {
+    let (kind, text) = streamed_segments("one\rtwo\n", 4)
+      .into_iter()
+      .next()
+      .expect("one segment");
+    assert_eq!(kind, Segment::Start);
+    assert_eq!(text, "one\rtwo");
+    assert_eq!(folded_lines("one\rtwo"), 1);
+    // A final CR without a newline is the CRLF half and is dropped, which must
+    // not create a phantom segment either.
+    assert_eq!(folded_lines(&format!("{}\r", "x".repeat(FOLD_WIDTH))), 1);
   }
 }

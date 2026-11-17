@@ -45,6 +45,9 @@ use sigil_protocol::rpc::lsp::{
 };
 use sigil_protocol::rpc::shared::{DETAIL_NOT_UTF8, REASON_TASK_FAILED};
 use sigil_protocol::rpc::workspace::WorkspaceStatus;
+use vfs_core::{
+  LSP_DEFINITION, LSP_DIAGNOSTICS, LSP_HOVER, LSP_REFERENCES, SelectedItems, select_items,
+};
 
 use super::config::LspServer;
 use super::docs::{Docs, VersionState, Wait};
@@ -56,9 +59,6 @@ use crate::exec::{
 use crate::fs::mutate::Exclusive;
 use crate::fs::path;
 use crate::notices::{NoticeContext, Notices};
-use crate::selection::{
-  LSP_DEFINITION, LSP_DIAGNOSTICS, LSP_HOVER, LSP_REFERENCES, SelectedItems, select_items,
-};
 use crate::workspace::{Environment, REASON_UNKNOWN_WORKSPACE, Registry};
 
 /// How long a query waits for a publish when it names no `wait_ms`.
@@ -1042,6 +1042,7 @@ async fn asked(
         Navigation::Definition => LSP_DEFINITION,
         _ => LSP_REFERENCES,
       };
+      let budget = capability.default_items as usize;
       let selector = params.selector.as_deref().unwrap_or_default();
       let servers = answers
         .iter()
@@ -1051,7 +1052,7 @@ async fn asked(
             .as_ref()
             .map(|value| locations(&mut files, value))
             .unwrap_or_default();
-          let page = select_items(all, selector, capability, capability.default_items as usize)?;
+          let page = select_items(all, selector, capability.clone(), budget)?;
           Ok(LspLocationsServer {
             server: answer.server.clone(),
             locations: page.items,

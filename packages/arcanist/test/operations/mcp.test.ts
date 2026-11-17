@@ -164,20 +164,36 @@ describe('mcpToolDescribe', () => {
       { node: 'dev', workspace: 'proj', root: '/roots/dev/proj' },
       'files',
       'read_file',
+      [],
     )
   })
 
-  it('refuses a selector the description has nothing to page', async () => {
+  it('forwards the selector that pages the static description', async () => {
     const describeTool = vi.fn(ok)
     const ctx = context(dev, { mcp: mcpWith({ describe: describeTool }) })
 
-    await expect(
-      mcpToolDescribe({ server: 'files', tool: 'read_file', selector: ['1-5'] }, ctx),
-    ).rejects.toMatchObject({
-      code: 'bad_frame',
-      data: { reason: 'selector_unsupported', field: 'selector' },
-    })
-    expect(describeTool).not.toHaveBeenCalled()
+    await mcpToolDescribe({ server: 'files', tool: 'read_file', selector: ['1-40'] }, ctx)
+
+    expect(describeTool).toHaveBeenCalledWith(
+      { node: 'dev', workspace: undefined, root: undefined },
+      'files',
+      'read_file',
+      ['1-40'],
+    )
+  })
+
+  it('accepts raw because the description is paged as real lines', async () => {
+    const describeTool = vi.fn(ok)
+    const ctx = context(dev, { mcp: mcpWith({ describe: describeTool }) })
+
+    await mcpToolDescribe({ server: 'files', tool: 'read_file', selector: ['raw'] }, ctx)
+
+    expect(describeTool).toHaveBeenCalledWith(
+      { node: 'dev', workspace: undefined, root: undefined },
+      'files',
+      'read_file',
+      ['raw'],
+    )
   })
 })
 

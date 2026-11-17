@@ -15,9 +15,9 @@ use crate::node::{NodeMeta, NodeStatus};
 use crate::nonce::{AuthSignature, NONCE_BYTES, Nonce, SIGNATURE_BYTES};
 use crate::rpc::fs::{
   DeleteFailure, DeletedEntry, DeletedKind, EntryKind, FsDeleteParams, FsDeleteResult,
-  FsEditParams, FsEditResult, FsImageParams, FsImageResult, FsReadParams, FsReadResult,
-  FsStatParams, FsStatResult, FsWriteParams, FsWriteResult, ImageMediaType, Precondition,
-  ReadResolution, WriteOperation,
+  FsEditParams, FsEditResult, FsImageParams, FsImageResult, FsImageTransform, FsReadParams,
+  FsReadResult, FsStatParams, FsStatResult, FsWriteParams, FsWriteResult, ImageMediaType,
+  Precondition, ReadResolution, WriteOperation,
 };
 use crate::rpc::job::{
   JobGetParams, JobInfo, JobKillOutcome, JobKillParams, JobKillResult, JobListResult, JobStatus,
@@ -184,6 +184,9 @@ const DEDICATED_TEST_DECLARATIONS: &[&str] = &[
   "PreconditionVersion",
   "PreconditionObserved",
   "Precondition",
+  "FsImageTransformRect",
+  "FsImageTransformScale",
+  "FsImageTransform",
   "Response",
   "SigilToWeaved",
   "WeavedToSigil",

@@ -325,6 +325,7 @@ fn fs_image_names_its_four_media_types() {
   assert_eq!(
     to_json(FsImageParams {
       path: "/home/dev/proj/logo.png".to_string(),
+      transform: None,
       workspace: None,
     }),
     json!({ "path": "/home/dev/proj/logo.png" })
@@ -332,15 +333,31 @@ fn fs_image_names_its_four_media_types() {
   assert_eq!(
     to_json(FsImageParams {
       path: "assets/logo.png".to_string(),
+      transform: Some(FsImageTransform::Rect {
+        x: 1,
+        y: 2,
+        width: 30,
+        height: 40,
+      }),
       workspace: Some("proj".to_string()),
     }),
-    json!({ "path": "assets/logo.png", "workspace": "proj" })
+    json!({
+        "path": "assets/logo.png",
+        "transform": { "kind": "rect", "x": 1, "y": 2, "width": 30, "height": 40 },
+        "workspace": "proj",
+    })
+  );
+  assert_eq!(
+    to_json(FsImageTransform::Scale { scale: 0.5 }),
+    json!({ "kind": "scale", "scale": 0.5 })
   );
   let result = FsImageResult {
     path: "/home/dev/proj/logo.png".to_string(),
     media_type: ImageMediaType::Webp,
     bytes: 5_242_880,
     chunks: 20,
+    width: Some(800),
+    height: Some(600),
     version: "v1".to_string(),
     workspace: Some("proj".to_string()),
   };
@@ -351,6 +368,8 @@ fn fs_image_names_its_four_media_types() {
         "media_type": "image/webp",
         "bytes": 5_242_880u64,
         "chunks": 20,
+        "width": 800,
+        "height": 600,
         "version": "v1",
         "workspace": "proj",
     })

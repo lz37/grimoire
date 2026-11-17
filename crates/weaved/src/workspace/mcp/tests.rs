@@ -204,6 +204,16 @@ async fn resources_answer_a_page_templates_and_both_content_kinds() {
   assert_eq!(read.total_lines, Some(1));
   assert!(!read.truncated);
   assert_eq!(read.next_selector, None);
+  assert_eq!(answer.facts.parts.len(), 1);
+  assert_eq!(answer.facts.parts[0].kind, FactPartKind::Text);
+  assert!(!answer.facts.parts[0].stored);
+  assert!(
+    answer.facts.source_complete,
+    "a fully served resource is complete"
+  );
+  assert_eq!(answer.facts.bytes_seen, 6, "the server's own text bytes");
+  assert_eq!(answer.facts.bytes_kept, 8, "the numbered page crossed");
+  assert_eq!(answer.facts.total_lines, 1);
 
   // The same text resource with `raw` suppresses only Grimoire's numbering.
   let (stream, _stop) = task(request(
@@ -286,6 +296,22 @@ async fn resources_answer_a_page_templates_and_both_content_kinds() {
     read.contents[0].text.as_deref(),
     Some("[Binary content: image/png, 8 base64 chars]")
   );
+  assert_eq!(answer.facts.parts.len(), 1);
+  assert_eq!(answer.facts.parts[0].kind, FactPartKind::Resource);
+  assert_eq!(answer.facts.parts[0].mime.as_deref(), Some("image/png"));
+  assert_eq!(
+    answer.facts.parts[0].bytes, 6,
+    "base64 counts decoded bytes"
+  );
+  assert!(
+    !answer.facts.parts[0].stored,
+    "a binary part is a direct part, never a result"
+  );
+  assert!(
+    answer.facts.source_complete,
+    "a binary resource has no text left unread"
+  );
+  assert_eq!(answer.facts.bytes_seen, 0, "no text part carried bytes");
 
   let (stream, _stop) = task(request(
     "d2sel",
@@ -361,6 +387,594 @@ async fn a_text_resource_default_window_offers_a_continuation() {
       .as_deref()
       .unwrap_or_default()
       .contains("300:")
+  );
+}
+
+#[tokio::test]
+async fn a_large_text_resource_pages_without_writing_a_result() {
+  const URI: &str = "file:///srv/huge.txt";
+  const LINES: usize = 4_000;
+  let text = (0..LINES)
+    .map(|line| format!("payload line {line:04} ok"))
+    .collect::<Vec<_>>()
+    .join("\n");
+  let harness = Harness::new();
+  harness.server(
+    "alpha",
+    Fixture::default()
+      .listing(&[json!({ "uri": URI, "name": "huge", "mimeType": "text/plain" })])
+      .reading(
+        URI,
+        json!({ "uri": URI, "mimeType": "text/plain", "text": text }),
+      ),
+  );
+  let (registry, workspace) = project("mcp-resource-large", &["alpha"]);
+  let runtime = Arc::clone(&harness.runtime);
+  started(&registry, &runtime, &workspace.name).await;
+
+  let (stream, _stop) = task(request(
+    "r1",
+    METHOD_MCP_RESOURCE,
+    json!({
+        "workspace": workspace.name,
+        "server": "alpha",
+        "uri": URI,
+        "max_bytes": 4_096,
+    }),
+    5_000,
+  ));
+  let Terminal::Ok(value) = resource(
+    stream,
+    Arc::clone(&registry),
+    Arc::clone(&runtime),
+    Arc::clone(&harness.streams),
+  )
+  .await
+  else {
+    panic!("a large text resource must answer its first page");
+  };
+  let answer: McpResult = serde_json::from_value(value).expect("answer shape");
+  assert!(
+    answer.id.is_none(),
+    "a static resource never names a stored result"
+  );
+  assert!(
+    harness.streams.scan().expect("the store scans").is_empty(),
+    "a resource page never writes a result"
+  );
+  assert_eq!(answer.facts.parts.len(), 1);
+  assert_eq!(answer.facts.parts[0].kind, FactPartKind::Text);
+  assert!(
+    !answer.facts.parts[0].stored,
+    "nothing of a resource is stored"
+  );
+  assert!(
+    !answer.facts.source_complete,
+    "a page that left text unread is not the whole resource"
+  );
+  assert_eq!(answer.facts.total_lines, LINES as u64);
+  assert_eq!(answer.facts.bytes_seen, text.len() as u64);
+
+  let read: McpResourceResult = serde_json::from_value(answer.value).expect("resource shape");
+  assert_eq!(read.first_line, Some(1));
+  assert_eq!(read.total_lines, Some(LINES as u64));
+  assert!(read.truncated, "the page stopped at its byte budget");
+  let last = read.last_line.expect("the page returned lines");
+  assert!(last < LINES as u64, "the page left text unread");
+  let next = read
+    .next_selector
+    .clone()
+    .expect("the page names what to read next");
+  assert_eq!(next, vec![format!("{}-{}", last + 1, LINES)]);
+  let page = read.contents[0].text.clone().unwrap_or_default();
+  assert!(
+    page.len() <= 4_096,
+    "the page stayed inside the caller's budget: {} bytes",
+    page.len()
+  );
+  assert!(page.contains(&format!("{last}:")));
+  assert!(!page.contains(&format!("{LINES}:")));
+
+  // The continuation selector reads the lines the first page left unread.
+  let (stream, _stop) = task(request(
+    "r2",
+    METHOD_MCP_RESOURCE,
+    json!({
+        "workspace": workspace.name,
+        "server": "alpha",
+        "uri": URI,
+        "selector": next,
+        "max_bytes": 4_096,
+    }),
+    5_000,
+  ));
+  let Terminal::Ok(value) = resource(
+    stream,
+    Arc::clone(&registry),
+    Arc::clone(&runtime),
+    Arc::clone(&harness.streams),
+  )
+  .await
+  else {
+    panic!("a continuation page must answer");
+  };
+  let answer: McpResult = serde_json::from_value(value).expect("answer shape");
+  assert!(answer.id.is_none());
+  assert!(
+    harness.streams.scan().expect("the store scans").is_empty(),
+    "a continuation page writes no result either"
+  );
+  let read: McpResourceResult = serde_json::from_value(answer.value).expect("resource shape");
+  assert_eq!(read.first_line, Some(last + 1));
+  let page = read.contents[0].text.clone().unwrap_or_default();
+  assert!(
+    page.contains(&format!("{}:payload line {:04} ok", last + 1, last)),
+    "the continuation starts on the line the first page stopped before"
+  );
+}
+
+#[tokio::test]
+async fn a_multipart_text_resource_pages_as_one_document() {
+  const URI: &str = "file:///srv/pair.txt";
+  const FIRST: &str = "file:///srv/pair.txt#a";
+  const SECOND: &str = "file:///srv/pair.txt#b";
+  let first = (1..=100)
+    .map(|line| format!("part one line {line:03} with some payload text"))
+    .collect::<Vec<_>>()
+    .join("\n");
+  let second = (101..=200)
+    .map(|line| format!("part two line {line:03} with some payload text"))
+    .collect::<Vec<_>>()
+    .join("\n");
+  let harness = Harness::new();
+  harness.server(
+    "alpha",
+    Fixture::default()
+      .listing(&[json!({ "uri": URI, "name": "pair", "mimeType": "text/plain" })])
+      .reading_parts(
+        URI,
+        &[
+          json!({ "uri": FIRST, "mimeType": "text/plain", "text": first }),
+          json!({ "uri": SECOND, "mimeType": "text/plain", "text": second }),
+        ],
+      ),
+  );
+  let (registry, workspace) = project("mcp-resource-multipart", &["alpha"]);
+  let runtime = Arc::clone(&harness.runtime);
+  started(&registry, &runtime, &workspace.name).await;
+
+  let (stream, _stop) = task(request(
+    "m1",
+    METHOD_MCP_RESOURCE,
+    json!({
+        "workspace": workspace.name,
+        "server": "alpha",
+        "uri": URI,
+        "max_bytes": 4_096,
+    }),
+    5_000,
+  ));
+  let Terminal::Ok(value) = resource(
+    stream,
+    Arc::clone(&registry),
+    Arc::clone(&runtime),
+    Arc::clone(&harness.streams),
+  )
+  .await
+  else {
+    panic!("a multipart text resource must answer one page");
+  };
+  let answer: McpResult = serde_json::from_value(value).expect("answer shape");
+  assert!(answer.id.is_none(), "a multipart page is never stored");
+  assert!(
+    harness.streams.scan().expect("the store scans").is_empty(),
+    "a multipart page writes no result"
+  );
+  let read: McpResourceResult = serde_json::from_value(answer.value).expect("resource shape");
+  assert_eq!(read.contents.len(), 2, "every part keeps its identity");
+  assert_eq!(read.contents[0].uri, FIRST);
+  assert_eq!(read.contents[0].mime_type.as_deref(), Some("text/plain"));
+  assert_eq!(read.contents[1].uri, SECOND);
+  assert_eq!(read.contents[1].mime_type.as_deref(), Some("text/plain"));
+  assert_eq!(
+    read.contents[1].text.as_deref(),
+    Some(""),
+    "a later text part is named, not repeated, in the page"
+  );
+  assert_eq!(read.total_lines, Some(200));
+  assert!(read.truncated);
+  let last = read.last_line.expect("the page returned lines");
+  assert!(last < 200, "the page left text unread");
+  let page = read.contents[0].text.clone().unwrap_or_default();
+  assert!(
+    page.len() <= 4_096,
+    "the page stayed inside the caller's budget: {} bytes",
+    page.len()
+  );
+  assert!(!page.contains("200:part two"));
+  let next = read
+    .next_selector
+    .clone()
+    .expect("the page names what to read next");
+  assert_eq!(next, vec![format!("{}-200", last + 1)]);
+  assert_eq!(answer.facts.parts.len(), 2);
+  assert!(
+    answer
+      .facts
+      .parts
+      .iter()
+      .all(|part| part.kind == FactPartKind::Text && !part.stored)
+  );
+  assert_eq!(answer.facts.parts[0].bytes, first.len() as u64);
+  assert_eq!(answer.facts.parts[1].bytes, second.len() as u64);
+  assert!(!answer.facts.source_complete, "text remains unread");
+  assert_eq!(answer.facts.total_lines, 200);
+  assert_eq!(
+    answer.facts.bytes_seen,
+    (first.len() + second.len()) as u64,
+    "the text the server sent"
+  );
+  assert_eq!(answer.facts.bytes_kept, page.len() as u64);
+
+  // The continuation crosses the part boundary: part one ends at line 100 and
+  // part two begins at line 101 in the same document.
+  let (stream, _stop) = task(request(
+    "m2",
+    METHOD_MCP_RESOURCE,
+    json!({
+        "workspace": workspace.name,
+        "server": "alpha",
+        "uri": URI,
+        "selector": next,
+        "max_bytes": 8_192,
+    }),
+    5_000,
+  ));
+  let Terminal::Ok(value) = resource(
+    stream,
+    Arc::clone(&registry),
+    Arc::clone(&runtime),
+    Arc::clone(&harness.streams),
+  )
+  .await
+  else {
+    panic!("a multipart continuation must answer");
+  };
+  let answer: McpResult = serde_json::from_value(value).expect("answer shape");
+  assert!(answer.id.is_none());
+  let read: McpResourceResult = serde_json::from_value(answer.value).expect("resource shape");
+  assert_eq!(read.first_line, Some(last + 1));
+  assert_eq!(read.last_line, Some(200));
+  assert!(!read.truncated);
+  assert_eq!(read.next_selector, None);
+  let page = read.contents[0].text.clone().unwrap_or_default();
+  assert!(page.contains("100:part one line 100"));
+  assert!(page.contains("101:part two line 101"));
+  assert!(answer.facts.source_complete);
+}
+
+#[tokio::test]
+async fn a_multipart_text_page_stays_inside_an_explicit_budget() {
+  const URI: &str = "file:///srv/wide.txt";
+  // Two parts of one 4 KiB line each: a page cannot take both, and neither part
+  // may be returned whole just because it arrived beside another.
+  let first = "a".repeat(4_096);
+  let second = "b".repeat(4_096);
+  let harness = Harness::new();
+  harness.server(
+    "alpha",
+    Fixture::default()
+      .listing(&[json!({ "uri": URI, "name": "wide", "mimeType": "text/plain" })])
+      .reading_parts(
+        URI,
+        &[
+          json!({ "uri": URI, "mimeType": "text/plain", "text": first }),
+          json!({ "uri": URI, "mimeType": "text/plain", "text": second }),
+        ],
+      ),
+  );
+  let (registry, workspace) = project("mcp-resource-wide", &["alpha"]);
+  let runtime = Arc::clone(&harness.runtime);
+  started(&registry, &runtime, &workspace.name).await;
+
+  let (stream, _stop) = task(request(
+    "m1",
+    METHOD_MCP_RESOURCE,
+    json!({
+        "workspace": workspace.name,
+        "server": "alpha",
+        "uri": URI,
+        "max_bytes": 4_096,
+    }),
+    5_000,
+  ));
+  let Terminal::Ok(value) = resource(
+    stream,
+    Arc::clone(&registry),
+    Arc::clone(&runtime),
+    Arc::clone(&harness.streams),
+  )
+  .await
+  else {
+    panic!("an oversized multipart resource must answer a bounded page");
+  };
+  let answer: McpResult = serde_json::from_value(value).expect("answer shape");
+  assert!(answer.id.is_none());
+  assert!(harness.streams.scan().expect("the store scans").is_empty());
+  let read: McpResourceResult = serde_json::from_value(answer.value).expect("resource shape");
+  assert_eq!(read.contents.len(), 2);
+  let page = read.contents[0].text.clone().unwrap_or_default();
+  assert!(
+    page.len() <= 4_096,
+    "the page stayed inside the caller's budget: {} bytes",
+    page.len()
+  );
+  assert!(page.starts_with("1:"));
+  assert!(
+    page.chars().filter(|character| *character == 'a').count() > 3_000,
+    "the page carries the first part's bytes"
+  );
+  assert!(!page.contains('b'), "the second part is not in this page");
+  assert_eq!(read.total_lines, Some(2));
+  assert!(read.truncated);
+  assert_eq!(read.next_selector, Some(vec!["2-2".to_string()]));
+  assert!(!answer.facts.source_complete);
+  assert_eq!(answer.facts.bytes_seen, (4_096 + 4_096) as u64);
+  assert_eq!(answer.facts.bytes_kept, page.len() as u64);
+
+  // The continuation selector that used to be rejected reads the second part.
+  let (stream, _stop) = task(request(
+    "m2",
+    METHOD_MCP_RESOURCE,
+    json!({
+        "workspace": workspace.name,
+        "server": "alpha",
+        "uri": URI,
+        "selector": ["2-2"],
+        "max_bytes": 4_096,
+    }),
+    5_000,
+  ));
+  let Terminal::Ok(value) = resource(
+    stream,
+    Arc::clone(&registry),
+    Arc::clone(&runtime),
+    Arc::clone(&harness.streams),
+  )
+  .await
+  else {
+    panic!("a multipart selector must page the second part");
+  };
+  let answer: McpResult = serde_json::from_value(value).expect("answer shape");
+  assert!(answer.id.is_none());
+  let read: McpResourceResult = serde_json::from_value(answer.value).expect("resource shape");
+  let page = read.contents[0].text.clone().unwrap_or_default();
+  assert!(page.len() <= 4_096);
+  assert!(page.starts_with("2:"));
+  assert!(page.contains('b'), "the second part's bytes are paged");
+  assert!(!page.contains('a'), "the first part is not repeated");
+}
+
+#[tokio::test]
+async fn a_part_that_ends_with_a_newline_does_not_add_a_blank_line() {
+  const URI: &str = "file:///srv/lines.txt";
+  let harness = Harness::new();
+  harness.server(
+    "alpha",
+    Fixture::default()
+      .listing(&[json!({ "uri": URI, "name": "lines", "mimeType": "text/plain" })])
+      .reading_parts(
+        URI,
+        &[
+          json!({ "uri": URI, "mimeType": "text/plain", "text": "alpha\n" }),
+          json!({ "uri": URI, "mimeType": "text/plain", "text": "beta\n" }),
+        ],
+      ),
+  );
+  let (registry, workspace) = project("mcp-resource-newlines", &["alpha"]);
+  let runtime = Arc::clone(&harness.runtime);
+  started(&registry, &runtime, &workspace.name).await;
+
+  let (stream, _stop) = task(request(
+    "m1",
+    METHOD_MCP_RESOURCE,
+    json!({ "workspace": workspace.name, "server": "alpha", "uri": URI }),
+    5_000,
+  ));
+  let Terminal::Ok(value) = resource(
+    stream,
+    Arc::clone(&registry),
+    Arc::clone(&runtime),
+    Arc::clone(&harness.streams),
+  )
+  .await
+  else {
+    panic!("a multipart text resource must answer");
+  };
+  let answer: McpResult = serde_json::from_value(value).expect("answer shape");
+  let read: McpResourceResult = serde_json::from_value(answer.value).expect("resource shape");
+  assert_eq!(
+    read.total_lines,
+    Some(2),
+    "the terminated parts spell two lines, not four"
+  );
+  assert_eq!(read.contents[0].text.as_deref(), Some("1:alpha\n2:beta"));
+  assert!(!read.truncated);
+  assert_eq!(read.next_selector, None);
+  assert_eq!(answer.facts.bytes_seen, 11, "the parts' own text only");
+  assert!(answer.facts.source_complete);
+}
+
+#[tokio::test]
+async fn a_multipart_text_resource_pages_inside_the_default_budget() {
+  const URI: &str = "file:///srv/defaults.txt";
+  let first = (1..=500)
+    .map(|line| format!("first part {line:03} {}", "payload ".repeat(12)))
+    .collect::<Vec<_>>()
+    .join("\n");
+  let second = (501..=1000)
+    .map(|line| format!("second part {line:03} {}", "payload ".repeat(12)))
+    .collect::<Vec<_>>()
+    .join("\n");
+  let harness = Harness::new();
+  harness.server(
+    "alpha",
+    Fixture::default()
+      .listing(&[json!({ "uri": URI, "name": "defaults", "mimeType": "text/plain" })])
+      .reading_parts(
+        URI,
+        &[
+          json!({ "uri": URI, "mimeType": "text/plain", "text": first }),
+          json!({ "uri": URI, "mimeType": "text/plain", "text": second }),
+        ],
+      ),
+  );
+  let (registry, workspace) = project("mcp-resource-multipart-default", &["alpha"]);
+  let runtime = Arc::clone(&harness.runtime);
+  started(&registry, &runtime, &workspace.name).await;
+
+  // No `max_bytes`: the default page budget bounds the page even though the
+  // answer arrives as two parts.
+  let (stream, _stop) = task(request(
+    "m1",
+    METHOD_MCP_RESOURCE,
+    json!({ "workspace": workspace.name, "server": "alpha", "uri": URI }),
+    5_000,
+  ));
+  let Terminal::Ok(value) = resource(
+    stream,
+    Arc::clone(&registry),
+    Arc::clone(&runtime),
+    Arc::clone(&harness.streams),
+  )
+  .await
+  else {
+    panic!("a multipart text resource must answer its first page");
+  };
+  let answer: McpResult = serde_json::from_value(value).expect("answer shape");
+  assert!(answer.id.is_none());
+  assert!(harness.streams.scan().expect("the store scans").is_empty());
+  let read: McpResourceResult = serde_json::from_value(answer.value).expect("resource shape");
+  assert_eq!(read.contents.len(), 2);
+  assert_eq!(read.total_lines, Some(1_000));
+  let page = read.contents[0].text.clone().unwrap_or_default();
+  assert!(
+    page.len() <= 50 * 1024,
+    "the default budget bounds the page: {} bytes",
+    page.len()
+  );
+  assert!(read.truncated);
+  assert_eq!(
+    read.next_selector,
+    Some(vec!["301-1000".to_string()]),
+    "the default window and the rest of the document"
+  );
+  assert!(!answer.facts.source_complete);
+  assert_eq!(answer.facts.total_lines, 1_000);
+}
+
+#[tokio::test]
+async fn a_binary_part_keeps_its_placeholder_beside_a_text_page() {
+  const URI: &str = "file:///srv/mixed.txt";
+  const BLOB: &str = "file:///srv/mixed.png";
+  let text = (1..=400)
+    .map(|line| format!("note line {line:03}"))
+    .collect::<Vec<_>>()
+    .join("\n");
+  let harness = Harness::new();
+  harness.server(
+    "alpha",
+    Fixture::default()
+      .listing(&[json!({ "uri": URI, "name": "mixed", "mimeType": "text/markdown" })])
+      .reading_parts(
+        URI,
+        &[
+          json!({ "uri": URI, "mimeType": "text/markdown", "text": text }),
+          json!({ "uri": BLOB, "mimeType": "image/png", "blob": "AAAABBBB" }),
+        ],
+      ),
+  );
+  let (registry, workspace) = project("mcp-resource-mixed", &["alpha"]);
+  let runtime = Arc::clone(&harness.runtime);
+  started(&registry, &runtime, &workspace.name).await;
+
+  let (stream, _stop) = task(request(
+    "m1",
+    METHOD_MCP_RESOURCE,
+    json!({ "workspace": workspace.name, "server": "alpha", "uri": URI }),
+    5_000,
+  ));
+  let Terminal::Ok(value) = resource(
+    stream,
+    Arc::clone(&registry),
+    Arc::clone(&runtime),
+    Arc::clone(&harness.streams),
+  )
+  .await
+  else {
+    panic!("a mixed resource must answer its text page");
+  };
+  let answer: McpResult = serde_json::from_value(value).expect("answer shape");
+  assert!(answer.id.is_none());
+  let read: McpResourceResult = serde_json::from_value(answer.value).expect("resource shape");
+  assert_eq!(read.contents.len(), 2, "the binary part is named too");
+  assert_eq!(read.contents[0].uri, URI);
+  assert_eq!(read.contents[0].mime_type.as_deref(), Some("text/markdown"));
+  assert!(
+    read.contents[0]
+      .text
+      .as_deref()
+      .unwrap_or_default()
+      .contains("300:note line 300")
+  );
+  assert_eq!(read.contents[1].uri, BLOB);
+  assert_eq!(read.contents[1].mime_type.as_deref(), Some("image/png"));
+  assert_eq!(
+    read.contents[1].text.as_deref(),
+    Some("[Binary content: image/png, 8 base64 chars]"),
+    "the binary part is never base64 in the answer"
+  );
+  assert_eq!(read.next_selector, Some(vec!["301-400".to_string()]));
+  assert_eq!(answer.facts.parts.len(), 2);
+  assert_eq!(answer.facts.parts[0].kind, FactPartKind::Text);
+  assert_eq!(answer.facts.parts[1].kind, FactPartKind::Resource);
+  assert_eq!(answer.facts.parts[1].mime.as_deref(), Some("image/png"));
+  assert_eq!(answer.facts.parts[1].bytes, 6);
+
+  // A selector addresses the text of a mixed answer; the binary part stays a
+  // named placeholder instead of blocking the page.
+  let (stream, _stop) = task(request(
+    "m2",
+    METHOD_MCP_RESOURCE,
+    json!({
+        "workspace": workspace.name,
+        "server": "alpha",
+        "uri": URI,
+        "selector": ["2-2"],
+    }),
+    5_000,
+  ));
+  let Terminal::Ok(value) = resource(
+    stream,
+    Arc::clone(&registry),
+    Arc::clone(&runtime),
+    Arc::clone(&harness.streams),
+  )
+  .await
+  else {
+    panic!("a mixed resource selector must page its text");
+  };
+  let answer: McpResult = serde_json::from_value(value).expect("answer shape");
+  assert!(answer.id.is_none());
+  let read: McpResourceResult = serde_json::from_value(answer.value).expect("resource shape");
+  assert_eq!(read.contents[0].text.as_deref(), Some("2:note line 002"));
+  assert_eq!(read.first_line, Some(2));
+  assert_eq!(read.last_line, Some(2));
+  assert!(!read.truncated);
+  assert_eq!(read.next_selector, None);
+  assert_eq!(
+    read.contents[1].text.as_deref(),
+    Some("[Binary content: image/png, 8 base64 chars]")
   );
 }
 

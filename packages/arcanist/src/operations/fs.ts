@@ -8,6 +8,7 @@ import {
 } from '#arcanist/operations/args'
 import { operationScope } from '#arcanist/operations/scope'
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
+import { parseImageSelector } from '#arcanist/selection/core'
 import { assertSelector } from '#arcanist/selection/schema'
 
 import type { Operation } from '#arcanist/tools/pipeline'
@@ -23,12 +24,15 @@ function pathFor(args: Parameters<Operation>[0], ctx: Parameters<Operation>[1]) 
 export const fsRead: Operation = async (args, ctx) => {
   const { scope, path } = pathFor(args, ctx)
   const selector = optionalStrings(args, 'selector')
-  // P5 owns rect/scale parsing. The existing source already reads whole images.
-  const image = selector?.length === 1 && selector[0] === 'img'
-  if (!image) assertSelector(READ_CAPABILITIES['read.text'], selector)
+  // One selector, one switch: an image token selects an image read and, for
+  // rect/scale, the transform the node applies; every other selector is the
+  // text grammar. Both refusals — a mixed selector and a malformed image token —
+  // happen here, before the node is asked anything.
+  const image = parseImageSelector(selector)
+  if (!image.image) assertSelector(READ_CAPABILITIES['read.text'], selector)
   return ctx.fs.read(scope, path, {
-    ...(selector === undefined || image ? {} : { selector }),
-    mode: image ? 'img' : 'text',
+    ...(selector === undefined ? {} : { selector }),
+    mode: image.image ? 'img' : 'text',
   })
 }
 

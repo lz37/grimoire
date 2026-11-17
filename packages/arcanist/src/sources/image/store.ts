@@ -45,6 +45,7 @@ export interface ImageAttachmentStore {
  * @param declared - the media type the extension declared, when any.
  * @param extension - the extension that declared it.
  * @param mediaType - the media type the node reported.
+ * @param transformed - whether the node re-encoded the bytes as a transform.
  * @throws SigilError with the mapped code.
  */
 export function saveFailure(
@@ -53,6 +54,7 @@ export function saveFailure(
   declared: ImageMediaType | undefined,
   extension: string,
   mediaType: ImageMediaType,
+  transformed: boolean,
 ): never {
   const code =
     typeof error === 'object' && error !== null && 'code' in error ? String(error.code) : undefined
@@ -74,6 +76,15 @@ export function saveFailure(
         `cannot read "${displayPath}": the image cannot be stored within the deployment's byte limits; downscale the image and read the smaller copy`,
       )
     case 'IMAGE_TYPE_MISMATCH':
+      // A transformed read is judged on the bytes the node produced, not on the
+      // extension it read: the store saw what was streamed, so a disagreement
+      // here is the node's encoder, not a misnamed file.
+      if (transformed) {
+        throw new SigilError(
+          'upstream_error',
+          `cannot read "${displayPath}": the node answered the transform as ${mediaType}, but the bytes decode as a different image format`,
+        )
+      }
       throw new SigilError(
         'path_invalid',
         declared === undefined

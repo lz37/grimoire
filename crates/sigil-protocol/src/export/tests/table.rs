@@ -496,6 +496,7 @@ pub(super) fn samples() -> Vec<Sample> {
       "FsImageParams",
       FsImageParams {
         path: "/home/dev/proj/logo.png".to_string(),
+        transform: Some(FsImageTransform::Scale { scale: 0.5 }),
         workspace: Some("proj".to_string()),
       },
     ),
@@ -506,6 +507,8 @@ pub(super) fn samples() -> Vec<Sample> {
         media_type: ImageMediaType::Png,
         bytes: 5_242_880,
         chunks: 20,
+        width: Some(1024),
+        height: Some(512),
         version: "v1".to_string(),
         workspace: None,
       },

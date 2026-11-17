@@ -15,6 +15,7 @@ futures-util.workspace = true
 getrandom.workspace = true
 globset.workspace = true
 ignore.workspace = true
+image-core = { path = "../image-core" }
 process-wrap.workspace = true
 regex.workspace = true
 rmcp.workspace = true
@@ -28,14 +29,17 @@ tokio.workspace = true
 tokio-tungstenite.workspace = true
 tokio-util.workspace = true
 toml.workspace = true
-unicode-segmentation.workspace = true
 url.workspace = true
 uuid.workspace = true
+vfs-core = { path = "../vfs-core" }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
 [dev-dependencies]
+# Fixtures for the `fs.image` transform tests are encoded with the same crate the
+# node decodes with, so a pixel test needs no binary blob in the tree.
+image.workspace = true
 # `tokio::time::pause`/`advance`, which the idle-reclamation tests use to make the
 # ticker's schedule exact instead of wall-clock dependent. `full` does not include
 # `test-util`; this unifies the feature into test builds only.

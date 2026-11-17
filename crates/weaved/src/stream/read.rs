@@ -23,7 +23,8 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
 use std::path::Path;
 
-use crate::selection::{LineError, RESULT_READ, Span, read_lines};
+use vfs_core::{LineError, RESULT_READ, Span, read_lines};
+
 use crate::stream::store::{
   CHECKPOINT_LINES, Checkpoints, EndReason, Record, StreamStore, parse_record,
 };
@@ -150,7 +151,7 @@ struct ResultLines {
   checkpoints: Checkpoints,
 }
 
-impl crate::selection::LineSource for ResultLines {
+impl vfs_core::LineSource for ResultLines {
   fn normalize_cr(&self) -> bool {
     false
   }
@@ -293,8 +294,9 @@ fn scan(store: &StreamStore, path: &Path) -> io::Result<Checkpoints> {
 mod tests {
   use std::sync::Arc;
 
+  use vfs_core::fold::CONTINUATION;
+
   use super::*;
-  use crate::fold::CONTINUATION;
   use crate::stream::store::{Channel, EndReason, Limits};
   use crate::stream::writer::Stream;
   use crate::test_support::temp_dir;

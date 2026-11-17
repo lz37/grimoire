@@ -24,6 +24,13 @@
 //! its own as standard padded base64. `seq` starts at 0 and increases by one, so a
 //! caller reassembles the file by decoding and concatenating exactly `chunks`
 //! frames in order.
+//!
+//! A requested transform changes only *what* the frames carry. The file is still
+//! resolved, type-checked, read under the same byte ceiling, and observed before
+//! and after; `image-core` then turns the bytes into a PNG and the frames stream
+//! that instead. The result names the media type and pixel size of the bytes that
+//! were actually sent, while `version` stays the source file's observation token:
+//! a transform is a view of one file, never a second file on disk.
 
 use std::fs::Metadata;
 use std::io::Read;
@@ -37,9 +44,10 @@ use futures_util::future::BoxFuture;
 use serde_json::json;
 use sigil_protocol::error::{ErrorCode, ProtocolError};
 use sigil_protocol::frame::{Event, WeavedToSigil};
-use sigil_protocol::rpc::fs::{FsImageParams, FsImageResult, ImageMediaType};
+use sigil_protocol::rpc::fs::{FsImageParams, FsImageResult, FsImageTransform, ImageMediaType};
 use sigil_protocol::rpc::shared::{
-  DETAIL_EMPTY, DETAIL_IMAGE_TOO_LARGE, DETAIL_IMAGE_TYPE_MISMATCH, DETAIL_NOT_A_REGULAR_FILE,
+  DETAIL_EMPTY, DETAIL_IMAGE_DECODE_FAILED, DETAIL_IMAGE_TOO_LARGE, DETAIL_IMAGE_TRANSFORM_INVALID,
+  DETAIL_IMAGE_TRANSFORM_UNSUPPORTED, DETAIL_IMAGE_TYPE_MISMATCH, DETAIL_NOT_A_REGULAR_FILE,
   DETAIL_NOT_AN_IMAGE, DETAIL_UNSUPPORTED_IMAGE_TYPE, IMAGE_CHUNK_BYTES, MAX_IMAGE_BYTES,
   REASON_FILE_CHANGED, REASON_TASK_FAILED,
 };
@@ -62,6 +70,12 @@ pub struct Image {
   pub media_type: ImageMediaType,
   /// Number of bytes in `data`.
   pub bytes: u64,
+  /// Pixel size of `data`, when a transform produced it.
+  ///
+  /// A raw read never decodes the file, so it cannot report a size and does not
+  /// invent one.
+  pub width: Option<u32>,
+  pub height: Option<u32>,
   /// Opaque observation token of the bytes that were read.
   pub version: String,
   pub data: Vec<u8>,
@@ -153,17 +167,136 @@ pub fn read(params: &FsImageParams, watch: &Watch) -> Result<Image, ProtocolErro
   let after =
     std::fs::metadata(&canonical).map_err(|error| path::from_io(&display, "stat", &error))?;
   let version = verify_unchanged(&display, &before, &after, data.len() as u64)?;
+
+  // The transform runs on the bytes that were just verified, so the version
+  // describes the source of exactly what is streamed. A raw read moves `data`
+  // through untouched; a transform replaces it with PNG bytes and reports their
+  // real size.
+  let (data, media_type, width, height) = match params.transform.as_ref() {
+    None => (data, media_type, None, None),
+    Some(transform) => {
+      let image_core::Processed {
+        bytes,
+        media_type: encoded_type,
+        dimensions,
+      } = transform_bytes(data, media_type, transform, &display)?;
+      let (width, height) = match dimensions {
+        Some(size) => (Some(size.width), Some(size.height)),
+        None => (None, None),
+      };
+      (bytes, protocol_media_type(encoded_type), width, height)
+    }
+  };
+
   // An image read is an observation like any other read: what it returns is what
-  // a later write is compared against.
+  // a later write is compared against. It is recorded only once the bytes that
+  // will be streamed are in hand, so a refused transform never leaves behind a
+  // version the caller never saw.
   watch.record(&canonical, &version);
 
   Ok(Image {
     path: display,
     media_type,
     bytes: data.len() as u64,
+    width,
+    height,
     version,
     data,
   })
+}
+
+/// Run one transform with the contract's output ceilings.
+///
+/// The encoded-byte ceiling is the same [`MAX_IMAGE_BYTES`] a raw read is held
+/// to, so a transformed image can never be one the caller could not have received
+/// untransformed.
+fn transform_bytes(
+  data: Vec<u8>,
+  media_type: ImageMediaType,
+  transform: &FsImageTransform,
+  display: &str,
+) -> Result<image_core::Processed, ProtocolError> {
+  let limits = image_core::Limits {
+    max_output_bytes: MAX_IMAGE_BYTES,
+    ..image_core::Limits::default()
+  };
+  image_core::process(
+    data,
+    core_media_type(media_type),
+    Some(core_transform(transform)),
+    &limits,
+  )
+  .map_err(|error| transform_error(display, &error))
+}
+
+/// The `image-core` view of a protocol media type.
+fn core_media_type(media_type: ImageMediaType) -> image_core::MediaType {
+  match media_type {
+    ImageMediaType::Png => image_core::MediaType::Png,
+    ImageMediaType::Jpeg => image_core::MediaType::Jpeg,
+    ImageMediaType::Webp => image_core::MediaType::Webp,
+    ImageMediaType::Gif => image_core::MediaType::Gif,
+  }
+}
+
+/// The `image-core` view of a wire transform.
+fn core_transform(transform: &FsImageTransform) -> image_core::Transform {
+  match transform {
+    FsImageTransform::Rect {
+      x,
+      y,
+      width,
+      height,
+    } => image_core::Transform::Rect(image_core::Rect {
+      x: *x,
+      y: *y,
+      width: *width,
+      height: *height,
+    }),
+    FsImageTransform::Scale { scale } => {
+      image_core::Transform::Scale(image_core::Scale { factor: *scale })
+    }
+  }
+}
+
+/// The protocol media type of the bytes a transform produced.
+fn protocol_media_type(media_type: image_core::MediaType) -> ImageMediaType {
+  match media_type {
+    image_core::MediaType::Png => ImageMediaType::Png,
+    image_core::MediaType::Jpeg => ImageMediaType::Jpeg,
+    image_core::MediaType::Webp => ImageMediaType::Webp,
+    image_core::MediaType::Gif => ImageMediaType::Gif,
+  }
+}
+
+/// The `path_invalid` failure for a transform that could not run.
+///
+/// The code stays the path classification, as it does for every other image
+/// problem: `detail` says what about the image or the request was refused, and an
+/// encoder failure — which is the node's own fault, not the caller's — is the one
+/// case that leaves this shape for `upstream_error`.
+fn transform_error(display: &str, error: &image_core::Error) -> ProtocolError {
+  let detail = match error.kind() {
+    image_core::ErrorKind::Unsupported => DETAIL_IMAGE_TRANSFORM_UNSUPPORTED,
+    image_core::ErrorKind::InvalidTransform => DETAIL_IMAGE_TRANSFORM_INVALID,
+    image_core::ErrorKind::InputTooLarge | image_core::ErrorKind::OutputTooLarge => {
+      DETAIL_IMAGE_TOO_LARGE
+    }
+    image_core::ErrorKind::Decode => DETAIL_IMAGE_DECODE_FAILED,
+    image_core::ErrorKind::Encode => {
+      return ProtocolError::new(
+        ErrorCode::UpstreamError,
+        format!("image transform failed for {display}: {}", error.message()),
+      )
+      .with_data(json!({ "reason": REASON_TASK_FAILED }));
+    }
+  };
+  invalid(
+    detail,
+    display,
+    format!("{display}: {}", error.message()),
+    json!({}),
+  )
 }
 
 /// One image's bytes, and never more than the contract allows.
@@ -245,6 +378,7 @@ async fn run(task: StreamTask, workspaces: Arc<Registry>) -> Terminal {
   };
   let owned = FsImageParams {
     path: resolved,
+    transform: params.transform.clone(),
     workspace: None,
   };
   let budget = Duration::from_millis(request.deadline_ms.max(1));
@@ -308,6 +442,8 @@ async fn run(task: StreamTask, workspaces: Arc<Registry>) -> Terminal {
     media_type: image.media_type,
     bytes: image.bytes,
     chunks: seq,
+    width: image.width,
+    height: image.height,
     version: image.version,
     workspace,
   }))

@@ -7,7 +7,7 @@ import {
 } from '#arcanist/operations/args'
 import { operationScope } from '#arcanist/operations/scope'
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
-import { assertNoSelector, assertSelector } from '#arcanist/selection/schema'
+import { assertSelector } from '#arcanist/selection/schema'
 
 import type { OperationContext, ValidatedArgs } from '#arcanist/tools/pipeline'
 import type { Produced } from '#arcanist/tools/produced'
@@ -58,8 +58,8 @@ export async function mcpResource(args: ValidatedArgs, ctx: OperationContext): P
 /**
  * Describe one tool a server exposes, including its input schema.
  *
- * The node answers the whole rendered description, so a selector has nothing to
- * page yet and is refused rather than silently dropped.
+ * The node answers one rendered document — argument type and raw schema — and
+ * the host pages that static text; nothing here stores it as a result.
  */
 export async function mcpToolDescribe(
   args: ValidatedArgs,
@@ -68,8 +68,10 @@ export async function mcpToolDescribe(
   const server = requiredString(args, 'server')
   const tool = requiredString(args, 'tool')
   const selector = optionalStrings(args, 'selector')
-  assertNoSelector('mcp_tool_describe', selector)
-  return ctx.mcp.describe(operationScope(ctx), server, tool)
+  assertSelector(READ_CAPABILITIES['mcp.tool_describe'], selector)
+  // `[]` asks for the default first page so an omitted selector still pages;
+  // a legacy caller that passes no selector keeps the whole document.
+  return ctx.mcp.describe(operationScope(ctx), server, tool, selector ?? [])
 }
 
 /**

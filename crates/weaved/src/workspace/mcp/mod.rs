@@ -35,12 +35,17 @@
 //!   needs no catalog and never starts a server. A tool-level `isError` result stays
 //!   a successful call.
 //!
-//! `mcp.call` and `mcp.resource` keep one answer inside the caller's `max_bytes`
-//! (default [`DEFAULT_RESULT_BYTES`]): the text blocks are folded into one
-//! node-owned [`Stream`], an answer that fits keeps the upstream object as its
-//! value and never touches the disk, and a larger one is stored under an `id` and
-//! answered with its tail plus an [`McpSummary`]. Blocks that are not text never
-//! enter the stored body; they are named in `facts.parts`.
+//! `mcp.call` keeps one answer inside the caller's `max_bytes` (default
+//! [`DEFAULT_RESULT_BYTES`]): the text blocks are folded into one node-owned
+//! [`Stream`], an answer that fits keeps the upstream object as its value and
+//! never touches the disk, and a larger one is stored under an `id` and answered
+//! with its tail plus an [`McpSummary`]. Blocks that are not text never enter the
+//! stored body; they are named in `facts.parts`.
+//!
+//! `mcp.resource` is a static, re-readable resource: its text — one part or the
+//! several a multipart answer carries — is paged by `selector` within the same
+//! byte budget and answers `next_selector` for the rest. It never writes a result
+//! and never returns an `id`, however large the resource is.
 //!
 //! Every one of them runs on the streaming request path, inside the caller's
 //! relative deadline and stop latch, so a handshake, a pagination walk, a describe
@@ -77,7 +82,7 @@ use sigil_protocol::rpc::mcp::{
   McpResourceResult, McpResourcesParams, McpResourcesResult, McpResult, McpServersParams,
   McpSummary, McpToolParams,
 };
-use sigil_protocol::rpc::result::{FactPart, FactPartKind};
+use sigil_protocol::rpc::result::{FactPart, FactPartKind, Facts};
 use sigil_protocol::rpc::shared::{DEFAULT_RESULT_BYTES, REASON_INVALID_PARAMS};
 
 pub use self::config::McpServer;
@@ -168,7 +173,7 @@ pub struct IdleStop {
   pub idle_ms: u64,
 }
 
-/// One content block of an answer, as the stored body and the facts see it.
+/// One content block of an answer, as the facts and any stored body see it.
 ///
 /// `bytes` is the payload the block carried: text bytes for a text block, decoded
 /// bytes for a base64 payload, and the serialized JSON for structured content. A
@@ -189,11 +194,27 @@ pub struct CallAnswer {
   pub blocks: Vec<Block>,
 }
 
-/// One resource's answer: the typed value and the blocks to stream.
+/// One resource's answer: the typed value, the parts it held, and what the page
+/// covered.
 #[derive(Debug)]
 pub struct ResourceAnswer {
   pub result: McpResourceResult,
   pub blocks: Vec<Block>,
+  pub page: ResourcePage,
+}
+
+/// What one resource page covered, for the answer's facts.
+///
+/// A resource answer is never stored, so these numbers describe the page rather
+/// than a result file: `bytes_seen` is the text the server sent across every
+/// text part, `bytes_kept` is the page carried inline, and `complete` says the
+/// page served the whole of it.
+#[derive(Debug, Clone, Copy)]
+pub struct ResourcePage {
+  pub bytes_seen: u64,
+  pub bytes_kept: u64,
+  pub total_lines: u64,
+  pub complete: bool,
 }
 
 /// Answer one `mcp.start`.
@@ -340,6 +361,12 @@ pub fn resources(
 }
 
 /// Answer one `mcp.resource`: one URI of one server.
+///
+/// The answer is one page of the text and never a stored result: `max_bytes` is
+/// the page budget, text it left unread comes back as `next_selector`, and the
+/// response carries no `id` however large the resource is. A multipart answer is
+/// paged as the one document its text parts spell, so its page can cross a part
+/// boundary; the facts still name every part with the bytes the server sent.
 pub fn resource(
   task: StreamTask,
   registry: Arc<Registry>,
@@ -348,14 +375,34 @@ pub fn resource(
 ) -> BoxFuture<'static, Terminal> {
   Box::pin(answer(
     task,
-    move |params: McpResourceParams, agent| async move {
+    move |params: McpResourceParams, _agent| async move {
       let workspace = registry.mcp(&params.workspace)?;
       let server = select_one(&workspace, &params.server)?;
+      let budget = response_budget(&streams, params.max_bytes)?;
       let answer = runtime
-        .resource(&workspace, server, &params.uri, params.selector.as_deref())
+        .resource(
+          &workspace,
+          server,
+          &params.uri,
+          params.selector.as_deref(),
+          usize::try_from(budget).unwrap_or(usize::MAX),
+        )
         .await?;
-      let value = encode_value(answer.result)?;
-      bounded(&streams, agent, params.max_bytes, value, &answer.blocks)
+      Ok(McpResult {
+        value: encode_value(answer.result)?,
+        id: None,
+        // Nothing of a resource is stored, so every part is named but none is
+        // marked as living in a result file. The page numbers say how much of
+        // the resource's text this page served and whether any is left.
+        facts: Facts {
+          bytes_seen: answer.page.bytes_seen,
+          bytes_kept: answer.page.bytes_kept,
+          total_lines: answer.page.total_lines,
+          source_complete: answer.page.complete,
+          parts: facts_of(&answer.blocks, false),
+          ..Facts::default()
+        },
+      })
     },
   ))
 }
@@ -386,6 +433,39 @@ pub fn call(
   ))
 }
 
+/// The caller's byte budget, inside the node's retention rules.
+///
+/// The node owns the retention rules, so the caller's budget has to sit inside
+/// them: the same refusal `shell.run` gives, not a silent clamp, because a budget
+/// the node cannot honour is a broken request. A call spends it as its stored
+/// result's inline budget; a resource spends it as one page's budget and stores
+/// nothing.
+fn response_budget(
+  streams: &Arc<StreamStore>,
+  max_bytes: Option<u64>,
+) -> Result<u64, ProtocolError> {
+  match max_bytes {
+    None => Ok(DEFAULT_RESULT_BYTES),
+    Some(value) if crate::stream::writer::valid_budget(value, streams.limits()) => Ok(value),
+    Some(value) => Err(
+      ProtocolError::new(
+        ErrorCode::BadFrame,
+        format!(
+          "max_bytes {value} is outside the retention rules ({}..{})",
+          4 * vfs_core::fold::FOLD_WIDTH,
+          streams.limits().retain
+        ),
+      )
+      .with_data(serde_json::json!({
+          "reason": REASON_INVALID_PARAMS,
+          "field": "max_bytes",
+          "max_bytes": streams.limits().retain,
+          "min_bytes": 4 * vfs_core::fold::FOLD_WIDTH,
+      })),
+    ),
+  }
+}
+
 /// Keep an answer inside the caller's inline budget.
 ///
 /// The blocks that carry text are folded into one node-owned result, exactly like a
@@ -400,31 +480,7 @@ fn bounded(
   value: serde_json::Value,
   blocks: &[Block],
 ) -> Result<McpResult, ProtocolError> {
-  // The node owns the retention rules, so the caller's budget has to sit inside
-  // them: the same refusal `shell.run` gives, not a silent clamp, because a
-  // budget the node cannot store is a broken request.
-  let budget = match max_bytes {
-    None => DEFAULT_RESULT_BYTES,
-    Some(value) if crate::stream::writer::valid_budget(value, streams.limits()) => value,
-    Some(value) => {
-      return Err(
-        ProtocolError::new(
-          ErrorCode::BadFrame,
-          format!(
-            "max_bytes {value} is outside the retention rules ({}..{})",
-            4 * crate::stream::fold::FOLD_WIDTH,
-            streams.limits().retain
-          ),
-        )
-        .with_data(serde_json::json!({
-            "reason": REASON_INVALID_PARAMS,
-            "field": "max_bytes",
-            "max_bytes": streams.limits().retain,
-            "min_bytes": 4 * crate::stream::fold::FOLD_WIDTH,
-        })),
-      );
-    }
-  };
+  let budget = response_budget(streams, max_bytes)?;
   let stream = Stream::foreground(Arc::clone(streams), agent, budget);
   let mut truncated = false;
   'blocks: for block in blocks {

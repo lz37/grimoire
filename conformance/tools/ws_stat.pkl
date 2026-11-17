@@ -9,7 +9,7 @@ tool = new Tool.Tool {
 
   parameters {
     ["target"] = Tool.workspaceTarget
-    ["selector"] = Tool.selector
+    ["selector"] = Tool.itemSelector("Item ranges over merged LSP/MCP services; raw is rejected.")
   }
 }
 

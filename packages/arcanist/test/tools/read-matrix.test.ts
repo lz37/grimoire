@@ -108,7 +108,10 @@ const rows: readonly Row[] = [
   {
     action: 'node.list',
     capability: READ_CAPABILITIES['node.list'],
-    schema: selectorProperty(READ_CAPABILITIES['node.list']),
+    schema: selectorPropertyForActions([
+      READ_CAPABILITIES['node.list'],
+      READ_CAPABILITIES['node.info'],
+    ]),
     toolSchema: nodeTool.parameters,
     context: (source) => makeContext({ anchor: scope, node: { ...base().node, list: source } }),
     call: (ctx, selector) => nodeTool.execute({ selector }, ctx),
@@ -116,7 +119,10 @@ const rows: readonly Row[] = [
   {
     action: 'workspace.list',
     capability: READ_CAPABILITIES['workspace.list'],
-    schema: selectorProperty(READ_CAPABILITIES['workspace.list']),
+    schema: selectorPropertyForActions([
+      READ_CAPABILITIES['workspace.list'],
+      READ_CAPABILITIES['workspace.status'],
+    ]),
     toolSchema: workspaceTool.parameters,
     context: (source) =>
       makeContext({ anchor: scope, workspace: { ...base().workspace, list: source } }),
@@ -135,6 +141,7 @@ const rows: readonly Row[] = [
     capability: READ_CAPABILITIES['mcp.list'],
     schema: selectorPropertyForActions([
       READ_CAPABILITIES['mcp.list'],
+      READ_CAPABILITIES['mcp.tool_describe'],
       READ_CAPABILITIES['mcp.resources'],
       READ_CAPABILITIES['mcp.resource.text'],
     ]),
@@ -147,6 +154,7 @@ const rows: readonly Row[] = [
     capability: READ_CAPABILITIES['mcp.resources'],
     schema: selectorPropertyForActions([
       READ_CAPABILITIES['mcp.list'],
+      READ_CAPABILITIES['mcp.tool_describe'],
       READ_CAPABILITIES['mcp.resources'],
       READ_CAPABILITIES['mcp.resource.text'],
     ]),
@@ -159,6 +167,7 @@ const rows: readonly Row[] = [
     capability: READ_CAPABILITIES['mcp.resource.text'],
     schema: selectorPropertyForActions([
       READ_CAPABILITIES['mcp.list'],
+      READ_CAPABILITIES['mcp.tool_describe'],
       READ_CAPABILITIES['mcp.resources'],
       READ_CAPABILITIES['mcp.resource.text'],
     ]),

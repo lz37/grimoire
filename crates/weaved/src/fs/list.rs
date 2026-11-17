@@ -21,9 +21,9 @@ use serde_json::json;
 use sigil_protocol::error::ProtocolError;
 use sigil_protocol::rpc::fs::{FsListEntry, FsListParams, FsListResult, ListEntryKind};
 use sigil_protocol::rpc::shared::MAX_LIST_ENTRIES;
+use vfs_core::{FS_LIST, SliceItems, read_items};
 
 use super::path;
-use crate::selection::{FS_LIST, SliceItems, read_items};
 
 /// `fs.list`: the immediate entries of one directory.
 pub fn list(params: &FsListParams) -> Result<FsListResult, ProtocolError> {
@@ -81,7 +81,7 @@ pub fn list(params: &FsListParams) -> Result<FsListResult, ProtocolError> {
     FS_LIST,
     MAX_LIST_ENTRIES as usize,
   )
-  .map_err(|error| error.protocol(FS_LIST.action))?;
+  .map_err(|error| error.protocol(&FS_LIST.action))?;
   Ok(FsListResult {
     path: display,
     truncated: page.truncated,

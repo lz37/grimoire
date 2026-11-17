@@ -23,15 +23,16 @@
   },
   "scripts": {
     "gen:contracts": "pkl-gen-typescript ../../conformance/tools/shared/Tool.pkl -o src/contracts/generated",
-    "prebuild": "pnpm gen:contracts",
+    "prebuild": "pnpm --filter vfs-core-wasm run build && pnpm gen:contracts",
     "build": "tsc -p tsconfig.build.json && node scripts/build.ts",
     "typecheck": "pnpm build && tsc -p tsconfig.json",
     "pretest": "pnpm build",
     "test": "vitest run",
-    "precheck": "pnpm gen:contracts",
+    "precheck": "pnpm --filter vfs-core-wasm run build && pnpm gen:contracts",
     "check": "tsc -p tsconfig.json"
   },
   "dependencies": {
-    "sigil": "workspace:*"
+    "sigil": "workspace:*",
+    "vfs-core-wasm": "workspace:*"
   }
 }

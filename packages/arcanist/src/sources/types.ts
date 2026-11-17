@@ -63,7 +63,14 @@ export type NodeFilter = (node: string) => boolean
 /** Node registry. */
 export interface NodeSource {
   list(selector?: readonly string[], filter?: NodeFilter): Promise<Produced>
-  info(node: string): Promise<Produced>
+  /**
+   * One node. An absent selector answers the whole document for legacy callers;
+   * a selector array — even an empty one — pages the description text only, with
+   * identity complete.
+   */
+  info(node: string, selector?: readonly string[]): Promise<Produced>
+  /** The dsh host's own global virtual node: identity and status, no files. */
+  global(selector?: readonly string[]): Promise<Produced>
 }
 
 /** Node/RPC and workspace-row predicates for one permission-filtered listing. */
@@ -78,7 +85,11 @@ export interface WorkspaceSource {
   open(node: string, path: string, name?: string, enforceUniqueName?: boolean): Promise<Produced>
   close(node: string, name: string, coordinateOpen?: boolean): Promise<Produced>
   reload(node: string, name: string): Promise<Produced>
-  status(node: string, name: string): Promise<Produced>
+  /**
+   * One workspace. An absent selector answers the legacy split `mcp`/`lsp` name
+   * lists; a selector array pages the merged service rows, identity complete.
+   */
+  status(node: string, name: string, selector?: readonly string[]): Promise<Produced>
 }
 
 /** Files on a node. */
@@ -94,7 +105,16 @@ export interface FsSource {
 /** MCP servers and tools. */
 export interface McpSource {
   list(scope: Scope | undefined, server?: string, selector?: readonly string[]): Promise<Produced>
-  describe(scope: Scope, server: string, tool: string): Promise<Produced>
+  /**
+   * One tool. An absent selector answers the whole rendered document; a selector
+   * array pages it as real lines, schema body included.
+   */
+  describe(
+    scope: Scope,
+    server: string,
+    tool: string,
+    selector?: readonly string[],
+  ): Promise<Produced>
   resources(scope: Scope, server: string, selector?: readonly string[]): Promise<Produced>
   call(
     scope: Scope,

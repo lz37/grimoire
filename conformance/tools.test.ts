@@ -96,7 +96,7 @@ const EXPECTED_TOOLS: Record<string, ExpectedTool> = {
   glob: ['fs.glob', NODE_WORKSPACE_TARGETS, 'item', true, false],
   grep: ['fs.grep', NODE_WORKSPACE_TARGETS, 'item', true, false],
   job_kill: ['job.kill', NODE_WORKSPACE_TARGETS, null, false, false],
-  job_ls: ['job.list', null, 'logical', true, false],
+  job_ls: ['job.list', null, 'item', true, false],
   lsp_capabilities: ['lsp.capabilities', WORKSPACE_TARGET, null, false, false],
   lsp_code_actions: ['lsp.code_actions', WORKSPACE_TARGET, 'logical', true, false],
   lsp_definition: ['lsp.definition', WORKSPACE_TARGET, 'logical', true, false],
@@ -119,7 +119,7 @@ const EXPECTED_TOOLS: Record<string, ExpectedTool> = {
   mcp_tool_call: ['mcp.tool_call', ALL_TARGETS, null, false, true],
   mcp_tool_describe: ['mcp.tool_describe', ALL_TARGETS, 'logical', true, false],
   node_info: ['node.info', GLOBAL_NODE_TARGETS, 'logical', true, false],
-  node_ls: ['node.list', null, 'logical', true, false],
+  node_ls: ['node.list', null, 'item', true, false],
   read: ['fs.read', ALL_TARGETS, 'image', true, false],
   result_ls: ['result.list', ALL_TARGETS, 'item', true, false],
   result_read: ['result.read', ALL_TARGETS, 'logical', true, false],
@@ -131,7 +131,7 @@ const EXPECTED_TOOLS: Record<string, ExpectedTool> = {
   ws_close: ['workspace.close', WORKSPACE_TARGET, null, false, false],
   ws_ls: ['workspace.list', NODE_TARGET, 'item', true, false],
   ws_open: ['workspace.open', NODE_TARGET, null, false, false],
-  ws_stat: ['workspace.status', WORKSPACE_TARGET, 'logical', true, false],
+  ws_stat: ['workspace.status', WORKSPACE_TARGET, 'item', true, false],
 }
 
 const EXPECTED_TARGET_KINDS: Record<string, readonly TargetKind[]> = {

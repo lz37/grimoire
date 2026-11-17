@@ -132,7 +132,7 @@ describe('mcp source', () => {
     })
   })
 
-  it('bounds a resource read the same way', async () => {
+  it('refuses a static resource answer that was stored as a result', async () => {
     const summary = {
       result: 'body\n',
       bytes: 4,
@@ -142,35 +142,72 @@ describe('mcp source', () => {
     const { port } = makeRpc(() => ({ value: summary, id: '4-2k', facts: mcpFacts }))
     const source = mcpSource(port)
 
-    const read = await source.resource(scope, 'files', 'file:///tmp/a.txt', undefined, 8192)
-
-    expect(read.value).toBe(summary)
-    expect(read.text).toContain('read with result { node: "dev", id: "4-2k"')
+    await expect(
+      source.resource(scope, 'files', 'file:///tmp/a.txt', undefined, 8192),
+    ).rejects.toMatchObject({ code: 'bad_frame', data: { reason: 'static_result', id: '4-2k' } })
   })
 
   it('renders a text resource continuation from the node selector', async () => {
+    const value = {
+      server: 'files',
+      contents: [
+        { uri: 'file:///tmp/a.txt', text: '1:a' },
+        { uri: 'file:///tmp/other.txt', text: '' },
+      ],
+      first_line: 1,
+      last_line: 1,
+      total_lines: 301,
+      truncated: true,
+      next_selector: ['2-301'],
+    }
     const { port } = makeRpc(() => ({
-      value: {
-        server: 'files',
-        contents: [{ uri: 'file:///tmp/a.txt', text: '1:a' }],
-        first_line: 1,
-        last_line: 1,
-        total_lines: 301,
-        truncated: true,
-        next_selector: ['2-301'],
-      },
+      value,
       facts: mcpFacts,
     }))
     const source = mcpSource(port)
-    const read = await source.resource(scope, 'files', 'file:///tmp/a.txt')
+    const read = await source.resource(scope, 'files', 'memo://requested')
 
+    // The node already paged the text; the host adds no second page and no id.
+    expect(read.value).toBe(value)
     expect(read.text).toContain('1:a')
+    expect(read.text).not.toContain('1:a\n\nnext:')
     expect(read.text).toContain(
-      'next: mcp { action: "resource", server: "files", uri: "file:///tmp/a.txt", selector: ["2-301"] }',
+      'next: mcp { action: "resource", node: "dev", workspace: "proj", server: "files", uri: "memo://requested", selector: ["2-301"] }',
     )
   })
 
-  it('projects the describe sdk text instead of stringified JSON', async () => {
+  it('does not call an out-of-range page an empty resource', async () => {
+    const value = {
+      server: 'files',
+      contents: [],
+      first_line: 1,
+      last_line: 0,
+      total_lines: 301,
+      truncated: false,
+    }
+    const { port } = makeRpc(() => ({ value, facts: mcpFacts }))
+    const source = mcpSource(port)
+
+    const read = await source.resource(scope, 'files', 'file:///tmp/a.txt', ['400-400'])
+
+    expect(read.value).toBe(value)
+    expect(read.text).toBe('(empty page)')
+  })
+
+  it('keeps the legacy whole describe document when no selector is passed', async () => {
+    const tool = { name: 'read_file' }
+    const sdk = '## read_file\n\ntype Files_ReadFileArgs = Record<string, unknown>;\n'
+    const { port } = makeRpc(() => ({ tool, sdk }))
+    const source = mcpSource(port)
+
+    // The grouped `mcp { action: "describe" }` projection: unnumbered, whole.
+    const described = await source.describe(scope, 'files', 'read_file')
+
+    expect(described.value).toStrictEqual({ tool, sdk })
+    expect(described.text).toBe(sdk)
+  })
+
+  it('pages the static describe sdk text instead of returning it whole', async () => {
     const sdk = '## read_file\n\ntype Files_ReadFileArgs = Record<string, unknown>;\n'
     const { port, request } = makeRpc(() => ({
       tool: { name: 'read_file' },
@@ -178,14 +215,47 @@ describe('mcp source', () => {
     }))
     const source = mcpSource(port)
 
-    const described = await source.describe(scope, 'files', 'read_file')
+    const described = await source.describe(scope, 'files', 'read_file', ['3-3'])
 
-    expect(described.text).toBe(sdk)
+    expect(described.text).toBe('3:type Files_ReadFileArgs = Record<string, unknown>;')
+    expect(described.value).toStrictEqual({
+      server: 'files',
+      tool: 'read_file',
+      first_line: 3,
+      last_line: 3,
+      total_lines: 3,
+      truncated: false,
+    })
     expect(request).toHaveBeenCalledWith('dev', 'mcp.describe', {
       workspace: 'proj',
       server: 'files',
       tool: 'read_file',
     })
+
+    const empty = await source.describe(scope, 'files', 'read_file', ['4-4'])
+    expect(empty.value).toMatchObject({ total_lines: 3, last_line: 0 })
+    expect(empty.text).toBe('(empty page)')
+  })
+
+  it('continues a long describe page under the same tool call', async () => {
+    const sdk = Array.from({ length: 2001 }, (_, index) => `line ${index + 1}`).join('\n')
+    const { port } = makeRpc(() => ({ tool: { name: 'read_file' }, sdk }))
+    const source = mcpSource(port)
+
+    const first = await source.describe(scope, 'files', 'read_file', [])
+
+    expect(first.value).toMatchObject({
+      total_lines: 2001,
+      truncated: true,
+      next_selector: ['folded:2001-2001'],
+    })
+    expect(first.text).toContain(
+      'next: mcp { action: "describe", node: "dev", workspace: "proj", server: "files", tool: "read_file", selector: ["folded:2001-2001"] }',
+    )
+
+    const continuation = await source.describe(scope, 'files', 'read_file', ['folded:2001-2001'])
+    expect(continuation.text).toBe('2001:line 2001')
+    expect(continuation.value).toMatchObject({ total_lines: 2001, truncated: false })
   })
 
   it('requires a workspace', async () => {

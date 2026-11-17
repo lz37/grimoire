@@ -12,6 +12,8 @@ import {
 
 import { CoreError } from '#arcanist/domain/errors'
 import { textProduced } from '#arcanist/render/text'
+import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
+import { readLines } from '#arcanist/selection/lines'
 
 import type {
   Facts,
@@ -53,7 +55,7 @@ function factsNotes(facts: Facts, id: string, node: string): string[] {
   return notes
 }
 
-/** One bounded answer: the upstream value when it fit, the summary when it did not. */
+/** One bounded dynamic answer: the upstream value when it fit, the summary when it did not. */
 function bounded(result: McpResult, node: string, render: (value: unknown) => string): Produced {
   if (result.id === undefined) {
     return textProduced(result.value as Json, render(result.value))
@@ -76,6 +78,23 @@ function bounded(result: McpResult, node: string, render: (value: unknown) => st
   notes.push(...factsNotes(result.facts, id, node))
   const tail = summary.result.endsWith('\n') ? summary.result.slice(0, -1) : summary.result
   return textProduced(summary, [tail, ...notes].filter((part) => part.length > 0).join('\n'))
+}
+
+/**
+ * One static answer: rendered from the value, never through a stored result.
+ *
+ * A resource's text is paged by the node itself, so an `id` would mean a static
+ * body was replaced by a pointer the caller can only open with `result`. That is
+ * a wire-contract violation here, and refusing it is the only honest answer.
+ */
+function staticAnswer(result: McpResult, render: (value: unknown) => string): Produced {
+  if (result.id !== undefined) {
+    throw new CoreError('bad_frame', 'a static MCP answer must not be stored as a result', {
+      reason: 'static_result',
+      id: result.id,
+    })
+  }
+  return textProduced(result.value as Json, render(result.value))
 }
 
 function nextLine(
@@ -126,25 +145,35 @@ function renderResources(result: McpResourcesResult): string {
   )
 }
 
-function renderResource(value: unknown): string {
+/**
+ * One resource page, plus the same read continued.
+ *
+ * The node already paged the text and chose the unread ranges, so the host only
+ * renders what crossed and repeats the call with the selector the node offered.
+ */
+function renderResource(value: unknown, node: string, workspace: string, uri: string): string {
   const resource = recordOf(value)
-  if (Array.isArray(resource?.contents)) {
-    const text =
-      resource.contents
-        .map((part) => {
-          const block = recordOf(part)
-          return typeof block?.text === 'string' ? block.text : JSON.stringify(part)
-        })
-        .join('\n') || '(empty resource)'
-    const next = resource.next_selector
-    const server = typeof resource.server === 'string' ? resource.server : '?'
-    const first = recordOf(resource.contents[0])
-    const uri = typeof first?.uri === 'string' ? first.uri : '?'
-    return Array.isArray(next)
-      ? `${text}\nnext: mcp { action: "resource", server: ${JSON.stringify(server)}, uri: ${JSON.stringify(uri)}, selector: ${JSON.stringify(next)} }`
-      : text
+  if (!Array.isArray(resource?.contents)) {
+    return JSON.stringify(value, null, 2)
   }
-  return JSON.stringify(value, null, 2)
+  const body = resource.contents
+    .map((part) => {
+      const block = recordOf(part)
+      return typeof block?.text === 'string' ? block.text : JSON.stringify(part)
+    })
+    .filter((part) => typeof part === 'string' && part.length > 0)
+    .join('\n')
+  const total = resource.total_lines
+  const text =
+    body.length > 0
+      ? body
+      : typeof total === 'number' && total > 0
+        ? '(empty page)'
+        : '(empty resource)'
+  const next = resource.next_selector
+  if (!Array.isArray(next)) return text
+  const server = typeof resource.server === 'string' ? resource.server : '?'
+  return `${text}\nnext: mcp { action: "resource", node: ${JSON.stringify(node)}, workspace: ${JSON.stringify(workspace)}, server: ${JSON.stringify(server)}, uri: ${JSON.stringify(uri)}, selector: ${JSON.stringify(next)} }`
 }
 
 function renderContent(result: unknown): string {
@@ -161,14 +190,22 @@ function renderContent(result: unknown): string {
     .join('\n')
 }
 
-function workspaceOf(scope: Scope | undefined): Scope {
-  if (scope?.workspace === undefined) {
+/** A scope whose workspace the call already resolved; MCP never runs outside one. */
+type WorkspaceScope = Scope & { readonly workspace: string }
+
+function workspaceOf(scope: Scope | undefined): WorkspaceScope {
+  const workspace = scope?.workspace
+  if (scope === undefined || workspace === undefined) {
     throw new CoreError(
       'target_required',
       'MCP needs a workspace; pass node/workspace or set anchor',
     )
   }
-  return scope
+  return {
+    node: scope.node,
+    workspace,
+    ...(scope.root === undefined ? {} : { root: scope.root }),
+  }
 }
 
 /** MCP servers and tools over one workspace. */
@@ -184,14 +221,44 @@ export function mcpSource(rpc: RpcPort): McpSource {
       return textProduced(result, renderCatalog(result))
     },
 
-    async describe(scope, server, tool) {
+    async describe(scope, server, tool, selector) {
       const current = workspaceOf(scope)
       const result = await rpc.request<McpDescribeResult>(current.node, METHOD_MCP_DESCRIBE, {
         workspace: current.workspace,
         server,
         tool,
       })
-      return textProduced(result as unknown as Json, result.sdk)
+      // An absent selector is the legacy whole document; a selector array is the
+      // paged form, even when empty, so a flat call that omitted the selector
+      // still gets the target's default first page and its continuation.
+      if (selector === undefined) {
+        return textProduced(result as unknown as Json, result.sdk)
+      }
+      // The rendered SDK text carries both the argument type and the raw schema
+      // block, so it is the whole static body: page it here and keep no copy.
+      const page = readLines(result.sdk, selector, READ_CAPABILITIES['mcp.tool_describe'])
+      const text =
+        page.totalLines === 0
+          ? '(no description)'
+          : page.text.length === 0
+            ? '(empty page)'
+            : page.text
+      const rendered =
+        page.nextSelector === undefined
+          ? text
+          : `${text}\nnext: mcp { action: "describe", node: ${JSON.stringify(current.node)}, workspace: ${JSON.stringify(current.workspace)}, server: ${JSON.stringify(server)}, tool: ${JSON.stringify(tool)}, selector: ${JSON.stringify(page.nextSelector)} }`
+      return textProduced(
+        {
+          server,
+          tool,
+          first_line: page.firstLine,
+          last_line: page.lastLine,
+          total_lines: page.totalLines,
+          truncated: page.truncated,
+          ...(page.nextSelector === undefined ? {} : { next_selector: [...page.nextSelector] }),
+        },
+        rendered,
+      )
     },
 
     async resources(scope, server, selector) {
@@ -225,7 +292,9 @@ export function mcpSource(rpc: RpcPort): McpSource {
         ...(selector === undefined ? {} : { selector }),
         max_bytes: maxBytes ?? DEFAULT_RESULT_BYTES,
       })
-      return bounded(result, current.node, renderResource)
+      return staticAnswer(result, (value) =>
+        renderResource(value, current.node, current.workspace, uri),
+      )
     },
 
     async control(scope, op, server) {

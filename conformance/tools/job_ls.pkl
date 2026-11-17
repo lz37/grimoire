@@ -13,7 +13,7 @@ tool = new Tool.Tool {
         "Targets to query; omit to list all visible targets. An explicitly empty list is invalid",
         Tool.targetParameter("Target: node:<node> or ws:<workspace>", Tool.nodeTargetKinds),
       )
-    ["selector"] = Tool.selector
+    ["selector"] = Tool.itemSelector("Item ranges over jobs; raw is rejected.")
   }
 }
 

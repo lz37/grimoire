@@ -208,9 +208,10 @@ pub struct McpResourceParams {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub selector: Option<Vec<String>>,
-  /// Inline budget of the whole answer (`X`). Absent means
-  /// [`DEFAULT_RESULT_BYTES`]. An answer that crosses it is stored on the node,
-  /// under the `id` the result carries, and `value` becomes its summary.
+  /// Byte budget of the text page (`X`). Absent means
+  /// [`DEFAULT_RESULT_BYTES`]. It bounds one page, never the answer as a whole:
+  /// text left unread comes back as `next_selector`, and a resource is never
+  /// stored as a result.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub max_bytes: Option<u64>,
@@ -218,8 +219,13 @@ pub struct McpResourceParams {
 
 /// One part of a resource's contents.
 ///
-/// Text is passed through as the server sent it. A binary part is never returned
-/// as base64: `text` carries one placeholder line,
+/// A resource answer has one text page, not one per part: the text of every text
+/// part is the one document and the page can cross a part boundary. The page is
+/// carried by the first text part, whose own `uri` and `mimeType` stay attached;
+/// every other text part keeps its identity with an empty `text`, and every part
+/// is still named in `facts.parts` with the payload size the server sent.
+///
+/// A binary part is never returned as base64: `text` carries one placeholder line,
 /// `[Binary content: <mime>, <n> base64 chars]`, so a caller can
 /// tell what it did not get and how large it was without decoding a payload this
 /// protocol does not carry.
@@ -231,6 +237,8 @@ pub struct McpResourceContents {
   #[serde(rename = "mimeType", default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub mime_type: Option<String>,
+  /// This part's page text: the whole page for the first text part, empty for a
+  /// later text part of the same page, and the binary placeholder for a blob.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub text: Option<String>,
@@ -238,8 +246,9 @@ pub struct McpResourceContents {
 
 /// `mcp.resource` result: one server's contents for one URI.
 ///
-/// This is the `value` shape of a [`McpResult`]: the node builds it, and a fitting
-/// answer returns it unchanged.
+/// This is the `value` shape of a [`McpResult`]: the node builds it, and the
+/// answer always carries it. Text is paged by `selector` and `next_selector`; a
+/// resource is never replaced by a stored result.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct McpResourceResult {
   pub server: String,
@@ -266,17 +275,18 @@ pub struct McpResourceResult {
 
 /// What one `mcp.call` or `mcp.resource` answers.
 ///
-/// `value` is the upstream's own answer, unchanged, when it fit the caller's inline
-/// budget: the recorded `CallToolResult` for a call, and a [`McpResourceResult`] for
-/// a resource. An answer that crossed that budget is stored on the node instead:
-/// `id` addresses it, `facts.parts` says which blocks it holds, and `value` becomes
-/// the [`McpSummary`] because the upstream object itself is no longer inline.
+/// `value` is the upstream's own answer: the recorded `CallToolResult` for a call,
+/// and a [`McpResourceResult`] for a resource. Only a call is dynamic execution: an
+/// answer that crossed the caller's inline budget is stored on the node, `id`
+/// addresses it, `facts.parts` says which blocks it holds, and `value` becomes the
+/// [`McpSummary`] because the upstream object itself is no longer inline. A
+/// resource is static: its text is paged directly and `id` is never present.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct McpResult {
-  /// The upstream's own answer, or its [`McpSummary`] once it was stored.
+  /// The upstream's own answer, or its [`McpSummary`] once a call was stored.
   #[ts(type = "unknown")]
   pub value: serde_json::Value,
-  /// The stored result, present only when the answer crossed `max_bytes`.
+  /// The stored call result; a resource never carries one.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub id: Option<String>,

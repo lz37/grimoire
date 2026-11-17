@@ -2,7 +2,7 @@
 
 Four tools: `read`, `write`, `edit`, and `delete`. Every one runs on the node the call resolves: nothing falls back to the dsh host, and there is no local file layer.
 
-`read` answers a file window or a directory listing, decided by the node. An image is a `read` with `mode: "img"`; there is no separate image tool and no image suffix on a path.
+`read` answers a file window or a directory listing, decided by the node. An image is a `read` with `mode: "img"` or exactly one image selector token; there is no separate image tool and no image suffix on a path.
 
 ## Paths
 
@@ -26,31 +26,34 @@ The core checks the shape only. The node canonicalizes the path and decides the 
 { "node": "dev", "workspace": "proj", "path": "src/a.ts", "selector": ["1-200"] }
 ```
 
-| Field       | Notes                                                                                           |
-| ----------- | ----------------------------------------------------------------------------------------------- |
-| `selector`  | Line ranges for text (default `["1-300"]`), item ranges for a directory (default `["1-2000"]`). |
-| `mode`      | `text` (default) or `img`. `img` is valid only for a file and rejects `selector`.               |
-| `max_bytes` | Page budget. Default 256 KiB; a page never cuts inside a real line.                             |
+| Field       | Notes                                                                                                                          |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `selector`  | Logical/folded line ranges for text (default `["folded:1-2000"]`), item ranges for a directory (default `["1-2000"]`).         |
+| `mode`      | `text` (default) or `img`. `img` is valid only for a file; one image selector token can also select it.                        |
+| `max_bytes` | Page budget. Default 256 KiB; logical pages keep whole lines, while folded ranges and oversized units may end inside one line. |
 
-The selector is a list of tokens; `raw` is accepted only for text:
+The text selector is a list of tokens; `raw` is accepted only for text:
 
-| Token | Meaning                             |
-| ----- | ----------------------------------- |
-| `A-B` | lines A through B, inclusive        |
-| `A-`  | line A to the end of the file       |
-| `-N`  | the last N lines                    |
-| `A+C` | C lines starting at A               |
-| `A`   | exactly line A                      |
-| `raw` | suppress the `N:` prefix; `↳` stays |
+| Token             | Meaning                                                       |
+| ----------------- | ------------------------------------------------------------- |
+| `A-B`             | logical lines A through B, inclusive                          |
+| `A-`              | logical line A to the end of the file                         |
+| `-N`              | the last N logical lines                                      |
+| `A+C`             | C logical lines starting at A                                 |
+| `A`               | exactly logical line A                                        |
+| `folded:` + range | the same five shapes over 240-grapheme folded segments        |
+| `raw`             | suppress the `N:` prefix; `↳` stays; incompatible with folded |
 
-Several tokens form the union, sorted and merged: `["1-20", "100-120"]`. A long
-line is folded at 240 graphemes; its continuation lines start with `↳` and share
-the first line's number. A directory's unit is one entry; `raw` is rejected there
-and in every other item listing. Because the node decides whether a path is a
-file or a directory by `stat`, a directory's `raw` rejection happens at the node,
-after that one stat; a file's `raw` is accepted and the page is unchanged. An
-empty page keeps `first_line = 1` and `last_line = 0`; the next call copies
-`next_selector` unchanged instead of guessing an offset.
+Logical tokens form one union, sorted and merged: `["1-20", "100-120"]`; folded
+tokens form a separate union. Do not mix the two coordinate systems. A long line
+is folded at 240 graphemes; continuation segments after the first start with `↳`
+and carry no number. `first_line`, `last_line`, and `total_lines` remain logical
+line addresses even for a folded page. A directory's unit is one entry; `raw` is
+rejected there and in every other item listing. Because the node decides whether
+a path is a file or a directory by `stat`, a directory's `raw` rejection happens
+at the node, after that one stat; a file's `raw` is accepted and the page is
+unchanged. An empty page keeps `first_line = 1` and `last_line = 0`; the next
+call copies `next_selector` unchanged instead of guessing an offset.
 
 The node stats the path once before reading and once after:
 
@@ -60,22 +63,23 @@ The node stats the path once before reading and once after:
   {
     "text": "1:export const a = 1\n2:…",
     "first_line": 1,
-    "last_line": 200,
-    "total_lines": 412,
-    "next_selector": ["201-412"],
-    "truncated": false,
+    "last_line": 2000,
+    "total_lines": 2001,
+    "next_selector": ["folded:2001-2001"],
+    "truncated": true,
     "version": "…",
     "resolved_as": "text"
   }
   ```
 
   `text` is the page as the model reads it: `N:` prefixes unless the selector had
-  `raw`, and `↳` on continuations. `first_line`, `last_line`, and `total_lines`
-  are real lines, not segments. A page that hits `max_bytes` sets `truncated` and
-  returns `next_selector` for the ranges it did not serve; a page whose first line
-  alone exceeds the budget returns that line's prefix with `truncated: true` and
-  no in-line continuation. Reading no more than a few hundred lines keeps a page
-  comfortably inside the budget.
+  `raw`, and `↳` on folded continuations after a line's first segment.
+  `first_line`, `last_line`, and `total_lines` are logical lines, not folded
+  segments. A page that hits `max_bytes` or leaves requested ranges unread sets
+  `truncated` and returns `next_selector` for the ranges it did not serve. An
+  oversized first selected unit may be byte-clipped; it never receives an inline
+  continuation marker. The omitted selector asks for at most 2000 folded units,
+  and the byte budget may shorten that page further.
 
 - **A directory** answers entries:
 
@@ -189,7 +193,10 @@ The guard is checked on disk immediately before the rename, so a change that lan
 { "node": "dev", "workspace": "proj", "path": "assets/logo.png", "mode": "img" }
 ```
 
-`mode: "img"` selects an image read of one file. A path without it is always text, even when the extension or the bytes look like an image; a path with it never falls back to a text window on its own.
+`mode: "img"` selects an image read of one file. Without that mode or an image selector token, a path is always text, even when the extension or the bytes look like an image; an image read never falls back to a text window on its own. Exactly one image selector token selects the same mode: `img` reads the original attachment, `img:rect=X,Y,W,H` crops it, and `img:scale=R` scales it. An image token cannot be combined with another image token, a text range, or `raw`; explicit `mode: "text"` cannot smuggle one into a text read.
+
+- Rect coordinates and dimensions are unsigned decimal pixels with positive width/height; scale is a positive finite decimal. A rect must lie wholly inside the displayed image and is never clamped. EXIF orientation is applied before either transform, so coordinates are display pixels. A transform returns PNG and never modifies the source file; GIF, animated PNG, and animated WebP transforms are refused rather than silently taking one frame.
+- The image read records the source file's version, so a following write or edit keeps the same observation precondition whether the attachment was original, cropped, or scaled.
 
 - Served types are PNG, JPEG, WebP, and GIF. When the file has an extension it decides; a file with no extension is identified by its magic bytes. An extension and content that disagree are refused.
 - The file is capped at 8 MiB, and the deployment may cap it lower: the tighter of its per-image and per-message limits decides. A larger file is refused before the bytes reach the attachment store.

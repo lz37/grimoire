@@ -1,6 +1,6 @@
+use vfs_core::fold::{CONTINUATION, fold_line};
+
 use super::*;
-use crate::fold::fold_line;
-use crate::stream::fold::CONTINUATION;
 use crate::test_support::temp_dir;
 
 fn tokens(selector: &[&str]) -> Vec<String> {
@@ -30,16 +30,93 @@ fn a_page_numbers_every_selected_line() {
 }
 
 #[test]
-fn an_omitted_selector_is_the_default_page() {
+fn an_omitted_selector_opens_on_folded_lines() {
   let mut content = String::new();
   for index in 1..=400 {
     content.push_str(&format!("line {index}\n"));
   }
   let outcome = read_file(&write("read-default", content.as_bytes()), &[], 0).expect("read");
   assert_eq!(outcome.total_lines, 400);
-  assert_eq!(outcome.last_line, 300);
+  // 400 one-segment lines fit the frozen folded:1-2000 window whole.
+  assert_eq!(outcome.last_line, 400);
+  assert!(!outcome.truncated);
+  assert_eq!(outcome.next_selector, None);
   assert!(outcome.text.starts_with("1:line 1\n2:line 2\n"));
-  assert!(outcome.text.ends_with("300:line 300"));
+  assert!(outcome.text.ends_with("400:line 400"));
+}
+
+#[test]
+fn an_omitted_selector_cuts_at_the_two_thousandth_folded_line() {
+  let mut content = String::new();
+  for index in 1..=2_001 {
+    content.push_str(&format!("{index}\n"));
+  }
+  let outcome = read_file(&write("read-folded-default", content.as_bytes()), &[], 0).expect("read");
+  assert_eq!(outcome.total_lines, 2_001);
+  assert_eq!(outcome.last_line, 2_000);
+  assert!(outcome.truncated);
+  assert_eq!(outcome.next_selector, Some(tokens(&["folded:2001-2001"])));
+}
+
+#[test]
+fn a_folded_range_cuts_inside_one_logical_line() {
+  let long = format!("{}\n", "x".repeat(250));
+  let outcome = page("read-folded-cut", long.as_bytes(), &["folded:2-2"], 0);
+  assert_eq!(outcome.text, format!("↳{}", "x".repeat(10)));
+  assert_eq!(outcome.first_line, 1);
+  assert_eq!(outcome.last_line, 1);
+  assert_eq!(outcome.total_lines, 1);
+  assert!(!outcome.truncated);
+}
+
+#[test]
+fn a_folded_total_counts_a_giant_line_whole() {
+  // One line of 2 001 folded segments plus a second line. The total is counted
+  // while the file is scanned, so the tail is addressable and a unit deep
+  // inside the giant line can still be served.
+  let width = vfs_core::fold::FOLD_WIDTH;
+  let mut content = "z".repeat(width * 2_001);
+  content.push_str("\nlast\n");
+  let path = write("read-folded-giant", content.as_bytes());
+
+  let tail = read_file(&path, &tokens(&["folded:-1"]), 0).expect("tail");
+  assert_eq!(tail.total_lines, 2);
+  assert_eq!(tail.text, "2:last");
+  assert_eq!(tail.last_line, 2);
+
+  let deep = read_file(&path, &tokens(&["folded:2001-2001"]), 0).expect("deep");
+  assert_eq!(deep.text, format!("↳{}", "z".repeat(width)));
+  assert_eq!(deep.first_line, 1);
+  assert_eq!(deep.last_line, 1);
+  assert!(!deep.truncated);
+
+  let default = read_file(&path, &[], 0).expect("default");
+  assert_eq!(default.first_line, 1);
+  assert!(default.truncated, "the page still stops at its byte budget");
+  assert!(
+    default
+      .next_selector
+      .as_deref()
+      .is_some_and(|next| next[0].starts_with("folded:")),
+    "{:?}",
+    default.next_selector
+  );
+}
+
+#[test]
+fn mixed_coordinates_and_raw_folded_are_typed_refusals() {
+  let path = write("read-mixed", b"a\nb\n");
+  let mixed = read_file(&path, &tokens(&["1-2", "folded:1-1"]), 0).expect_err("mixed");
+  assert_eq!(mixed.code.as_str(), "bad_frame");
+  let data = mixed.data.expect("data");
+  assert_eq!(data["reason"], "selector_unsupported");
+  assert_eq!(data["kind"], "mixed_units");
+  assert_eq!(data["action"], "read.text");
+
+  let raw_folded = read_file(&path, &tokens(&["raw", "folded:1-1"]), 0).expect_err("raw folded");
+  let data = raw_folded.data.expect("data");
+  assert_eq!(data["reason"], "selector_unsupported");
+  assert_eq!(data["kind"], "raw_folded");
 }
 
 #[test]

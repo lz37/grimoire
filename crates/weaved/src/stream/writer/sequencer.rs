@@ -19,7 +19,8 @@
 
 use std::collections::VecDeque;
 
-use crate::fold::{FOLD_WIDTH, Folder, Segment};
+use vfs_core::fold::{FOLD_WIDTH, Folder, Segment};
+
 use crate::stream::store::Channel;
 
 /// One folded continuation of a real line.

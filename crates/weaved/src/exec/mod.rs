@@ -44,14 +44,12 @@ use sigil_protocol::rpc::workspace::{
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
+use vfs_core::{JOB_LIST, RESULT_LIST, RESULT_READ, Selector, WORKSPACE_LIST, select_items};
 
 use crate::config::EnvironmentConfig;
 use crate::job::JobManager;
 use crate::notices::{Notices, Ready};
 use crate::observe::Watch;
-use crate::selection::{
-  JOB_LIST, RESULT_LIST, RESULT_READ, Selector, WORKSPACE_LIST, select_items,
-};
 use crate::session::Surface;
 use crate::shell::{self, Shells};
 use crate::stream::read;

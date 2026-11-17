@@ -1,4 +1,3 @@
-pub(crate) use crate::fold;
 pub mod janitor;
 pub mod read;
 pub mod store;

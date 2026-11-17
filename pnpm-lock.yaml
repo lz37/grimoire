@@ -217,6 +217,9 @@ importers:
       sigil:
         specifier: workspace:*
         version: link:../sigil
+      vfs-core-wasm:
+        specifier: workspace:*
+        version: link:../vfs-core-wasm
 
   packages/dsh-grimoire:
     dependencies:
@@ -273,6 +276,8 @@ importers:
       '@types/ws':
         specifier: ^8.5.12
         version: 8.18.2
+
+  packages/vfs-core-wasm: {}
 
 packages:
 

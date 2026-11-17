@@ -27,7 +27,7 @@ describe('selector tool contracts', () => {
     const results = source()
     const ctx = makeContext({
       anchor: { node: 'dev', workspace: 'proj' },
-      node: { list: node, info: source() },
+      node: { list: node, info: source(), global: source() },
       workspace: {
         list: workspace,
         open: source(),
@@ -110,6 +110,31 @@ describe('selector tool contracts', () => {
     await expect(
       jobTool.execute({ action: 'kill', id: '1-1', selector: ['1-2'] }, ctx),
     ).rejects.toMatchObject({ data: { reason: 'selector_unsupported' } })
+  })
+
+  it('replays node and workspace continuations through the grouped tools', async () => {
+    const info = source()
+    const status = source()
+    const ctx = makeContext({
+      anchor: { node: 'dev', workspace: 'proj' },
+      node: { list: source(), info, global: source() },
+      workspace: {
+        list: source(),
+        open: source(),
+        close: source(),
+        reload: source(),
+        status,
+      },
+    })
+
+    await nodeTool.execute({ name: 'dev', selector: ['301-301'] }, ctx)
+    await workspaceTool.execute(
+      { action: 'status', node: 'dev', name: 'proj', selector: ['301-301'] },
+      ctx,
+    )
+
+    expect(info).toHaveBeenCalledWith('dev', ['301-301'])
+    expect(status).toHaveBeenCalledWith('dev', 'proj', ['301-301'])
   })
 
   it('describes raw support per action in every reading tool', () => {

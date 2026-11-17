@@ -172,7 +172,7 @@ where
 
 // ---- plans ---------------------------------------------------------------
 
-use crate::selection::{SEARCH_GLOB, SEARCH_GREP, Selector, SliceItems, read_items};
+use vfs_core::{SEARCH_GLOB, SEARCH_GREP, Selector, SliceItems, read_items};
 
 /// Everything `search.glob` decided before touching the tree.
 #[derive(Debug)]
@@ -208,7 +208,7 @@ fn plan_glob(
   let limit = limit_of(params.max_results, method)?;
   let selector = params.selector.clone().unwrap_or_default();
   Selector::parse(selector.iter().map(String::as_str), SEARCH_GLOB)
-    .map_err(|error| error.protocol(SEARCH_GLOB.action))?;
+    .map_err(|error| error.protocol(&SEARCH_GLOB.action))?;
   let pattern = Pattern::compile(&params.pattern, method, "pattern", false)?;
   let root = resolve_root(&params.path)?;
   if !root.is_dir() {
@@ -240,7 +240,7 @@ fn plan_grep(
   let limit = limit_of(params.max_results, method)?;
   let selector = params.selector.clone().unwrap_or_default();
   Selector::parse(selector.iter().map(String::as_str), SEARCH_GREP)
-    .map_err(|error| error.protocol(SEARCH_GREP.action))?;
+    .map_err(|error| error.protocol(&SEARCH_GREP.action))?;
   let regex = compile_regex(&params.pattern, params.ignore_case.unwrap_or(false), method)?;
   let include = params
     .include
@@ -439,7 +439,7 @@ fn walk_glob(plan: &GlobPlan, stop: &StopSignal) -> Result<SearchGlobResult, Pro
     SEARCH_GLOB,
     SEARCH_GLOB.default_items as usize,
   )
-  .map_err(|error| error.protocol(SEARCH_GLOB.action))?;
+  .map_err(|error| error.protocol(&SEARCH_GLOB.action))?;
   Ok(SearchGlobResult {
     path: path::display(&plan.root),
     matches: page.items.into_iter().cloned().collect(),
@@ -508,7 +508,7 @@ fn walk_grep(plan: &GrepPlan, stop: &StopSignal) -> Result<SearchGrepResult, Pro
     SEARCH_GREP,
     SEARCH_GREP.default_items as usize,
   )
-  .map_err(|error| error.protocol(SEARCH_GREP.action))?;
+  .map_err(|error| error.protocol(&SEARCH_GREP.action))?;
   Ok(SearchGrepResult {
     path: path::display(&plan.root),
     matches: page.items.into_iter().cloned().collect(),

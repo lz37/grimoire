@@ -2,7 +2,7 @@ import { workspaceFilter } from '#arcanist/operations/access'
 import { optionalString, optionalStrings, requiredString } from '#arcanist/operations/args'
 import { operationScope } from '#arcanist/operations/scope'
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
-import { assertNoSelector, assertSelector } from '#arcanist/selection/schema'
+import { assertSelector } from '#arcanist/selection/schema'
 
 import type { Operation } from '#arcanist/tools/pipeline'
 import type { OperationTable } from '#arcanist/tools/registry'
@@ -32,11 +32,15 @@ export const workspaceClose: Operation = async (_args, ctx) => {
 }
 
 export const workspaceStatus: Operation = async (args, ctx) => {
-  assertNoSelector('workspace.status', optionalStrings(args, 'selector'))
+  const selector = optionalStrings(args, 'selector')
+  assertSelector(READ_CAPABILITIES['workspace.status'], selector)
   const scope = operationScope(ctx)
   if (scope.workspace === undefined) throw new Error('workspace target resolved without a name')
-  // P8 adds the combined, selector-pageable service view.
-  return ctx.workspace.status(scope.node, scope.workspace)
+  // The node's `workspace.status` request is unchanged; the merged service page
+  // and its continuation are this side's projection of that one answer. `[]`
+  // asks for the default first page, while a legacy caller passing no selector
+  // at all keeps the whole split projection.
+  return ctx.workspace.status(scope.node, scope.workspace, selector ?? [])
 }
 
 export const workspaceOperations: OperationTable = {

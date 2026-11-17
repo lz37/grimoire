@@ -398,7 +398,7 @@ impl NodeBackend {
     };
     let selector = params.selector.unwrap_or_default();
     if let Err(error) = Selector::parse(selector.iter().map(String::as_str), RESULT_READ) {
-      return Terminal::Err(error.protocol(RESULT_READ.action));
+      return Terminal::Err(error.protocol(&RESULT_READ.action));
     }
     let max_bytes =
       usize::try_from(params.max_bytes.unwrap_or(RESULT_PAGE_BYTES)).unwrap_or(usize::MAX);

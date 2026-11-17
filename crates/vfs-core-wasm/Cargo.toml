@@ -1,0 +1,20 @@
+[package]
+name = "vfs-core-wasm"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "wasm-bindgen JSON adapter over vfs-core for the TypeScript host"
+
+[lib]
+# `cdylib` is the wasm-bindgen artifact; `rlib` lets the JSON surface be unit
+# tested on the host, where the same functions are ordinary Rust.
+name = "vfs_core_wasm"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sigil-protocol = { path = "../sigil-protocol" }
+vfs-core = { path = "../vfs-core" }
+wasm-bindgen.workspace = true

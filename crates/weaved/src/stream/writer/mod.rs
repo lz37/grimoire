@@ -51,14 +51,14 @@ use std::sync::{Arc, Mutex};
 use sigil_protocol::rpc::result::Facts;
 #[cfg(test)]
 use sigil_protocol::rpc::result::IncompleteReason;
+#[cfg(test)]
+use vfs_core::fold::{CONTINUATION, FOLD_WIDTH};
 
 use self::retention::Retention;
 use self::sequencer::{Fold, Folders, Line, LineSequencer};
 use self::sink::ResultSink;
 pub use self::tail::Tail;
 use self::tail::TailWindow;
-#[cfg(test)]
-use crate::fold::{CONTINUATION, FOLD_WIDTH};
 #[cfg(test)]
 use crate::stream::now_s;
 #[cfg(test)]

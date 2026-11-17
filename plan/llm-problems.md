@@ -223,3 +223,25 @@ dsh selector:
 4. **P2 才考虑拆分**：把 `mcp.list` / `mcp.describe` / `mcp.call` 拆成独立工具，或给 `mcp` 做 action 级 `oneOf` schema。成本高，先不要做。
 
 之前 §5 的“单次样本不足以改”结论现在不再成立：已经跨 run 复发，且根因是确定的信息丢失。先修 P0，再用同一真实模型任务回放。
+
+## 8. 2026-11-17T00-22-25-203Z：P5 后的真实模型 run
+
+本次 `pnpm e2e:full` 全部验收检查通过，`dsh.stderr.log` 为空。实际 MCP list 续读为 `selector: ["33-34"]`，resource 为 `selector: ["301-301"]`，均一次成功。
+
+### 8.1 anchor 后先用了绝对路径，下一步自行恢复
+
+事件流第 4 步在已设置 `anchor { node: "full-node", workspace: "proj" }` 后调用：
+
+```json
+{ "tool": "read", "args": { "path": "/tmp/.../node/root/notes.txt" } }
+```
+
+节点侧前置形状检查返回 `path_invalid`，`data.reason` 为 `absolute_in_workspace`。模型第 5 步改为 `path: "notes.txt"`，读取成功。后续 write/edit/read 都继续使用相对路径。
+
+这是任务提示中的绝对路径与已设置 workspace 的相对路径规则发生冲突后的一次误调用；错误投影明确，模型立即恢复。单次样本不足以支持改工具或 selector 契约；若后续 run 复发，应先修 full 提示，让它在 anchor 后明确要求相对路径。
+
+### 8.2 不归为 P5 回归的事实
+
+- 本 run 没有 selector 语法错误、MCP URI/server 误用或 continuation 重放失败。
+- P5 新增的 grouped resource continuation 由非真实模型 s5 场景逐步重放验证；真实模型 full 场景仍按任务使用显式 `["301-301"]`。
+- 上述绝对路径错误发生在任何 P5 分页/图片逻辑之前，且同一步的错误码和恢复路径符合既有寻址契约。

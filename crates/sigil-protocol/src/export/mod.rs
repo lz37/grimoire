@@ -30,9 +30,10 @@ use crate::node::{MAX_DESCRIPTION_SUMMARY_BYTES, NODE_NAME_REGEX, NodeMeta, Node
 use crate::nonce::{AuthSignature, Nonce};
 use crate::rpc::fs::{
   DeleteFailure, DeletedEntry, DeletedKind, EntryKind, FsDeleteParams, FsDeleteResult,
-  FsEditParams, FsEditResult, FsImageParams, FsImageResult, FsListEntry, FsListParams,
-  FsListResult, FsReadParams, FsReadResult, FsStatParams, FsStatResult, FsWriteParams,
-  FsWriteResult, ImageMediaType, ListEntryKind, Precondition, ReadResolution, WriteOperation,
+  FsEditParams, FsEditResult, FsImageParams, FsImageResult, FsImageTransform, FsListEntry,
+  FsListParams, FsListResult, FsReadParams, FsReadResult, FsStatParams, FsStatResult,
+  FsWriteParams, FsWriteResult, ImageMediaType, ListEntryKind, Precondition, ReadResolution,
+  WriteOperation,
 };
 use crate::rpc::job::{
   JobGetParams, JobInfo, JobKillOutcome, JobKillParams, JobKillResult, JobListResult, JobStatus,
@@ -58,7 +59,8 @@ use crate::rpc::search::{
   SearchPathMatch,
 };
 use crate::rpc::shared::{
-  CONTINUATION_MARK, DEFAULT_RESULT_BYTES, DETAIL_EMPTY, DETAIL_IMAGE_TOO_LARGE,
+  CONTINUATION_MARK, DEFAULT_RESULT_BYTES, DETAIL_EMPTY, DETAIL_IMAGE_DECODE_FAILED,
+  DETAIL_IMAGE_TOO_LARGE, DETAIL_IMAGE_TRANSFORM_INVALID, DETAIL_IMAGE_TRANSFORM_UNSUPPORTED,
   DETAIL_IMAGE_TYPE_MISMATCH, DETAIL_NOT_A_REGULAR_FILE, DETAIL_NOT_ABSOLUTE, DETAIL_NOT_AN_IMAGE,
   DETAIL_NUL, DETAIL_UNSUPPORTED_IMAGE_TYPE, IMAGE_CHUNK_BYTES, MAX_DELETE_ENTRIES,
   MAX_IMAGE_BYTES, MAX_LIST_ENTRIES, MAX_RETAINED_JOBS, MAX_SEARCH_RESULTS, REASON_FILE_CHANGED,
@@ -224,6 +226,15 @@ const CONSTANTS_AFTER_METHODS: &[Constant] = &[
   text("DETAIL_NOT_AN_IMAGE", DETAIL_NOT_AN_IMAGE),
   text("DETAIL_IMAGE_TYPE_MISMATCH", DETAIL_IMAGE_TYPE_MISMATCH),
   text("DETAIL_IMAGE_TOO_LARGE", DETAIL_IMAGE_TOO_LARGE),
+  text(
+    "DETAIL_IMAGE_TRANSFORM_INVALID",
+    DETAIL_IMAGE_TRANSFORM_INVALID,
+  ),
+  text(
+    "DETAIL_IMAGE_TRANSFORM_UNSUPPORTED",
+    DETAIL_IMAGE_TRANSFORM_UNSUPPORTED,
+  ),
+  text("DETAIL_IMAGE_DECODE_FAILED", DETAIL_IMAGE_DECODE_FAILED),
   text("REASON_FILE_CHANGED", REASON_FILE_CHANGED),
   text("REASON_JOB_UNKNOWN", REASON_JOB_UNKNOWN),
   text("REASON_JOB_CAPACITY", REASON_JOB_CAPACITY),
@@ -495,6 +506,41 @@ fn push_precondition(out: &mut String, cfg: &Config) {
   ));
 }
 
+/// Variant docs for `FsImageTransform`, for the same reason
+/// [`precondition_variant_doc`] exists: `ts-rs` keeps container and field docs,
+/// and these are the variant-level contract lines.
+fn image_transform_variant_doc(discriminator: &str) -> Option<&'static str> {
+  match discriminator {
+    "rect" => Some("Crop exactly `width`x`height` display pixels starting at `x`,`y`."),
+    "scale" => Some("Resize the whole image by `scale`, keeping the aspect ratio."),
+    _ => None,
+  }
+}
+
+/// `FsImageTransform` is internally tagged like `Precondition`, so its variants
+/// get the same treatment: one published name per variant, and a union rebuilt
+/// from those names.
+fn push_image_transform(out: &mut String, cfg: &Config) {
+  let variants = tagged_variants::<FsImageTransform>(cfg, "FsImageTransform", "kind");
+  let mut aliases = Vec::with_capacity(variants.len());
+  for variant in &variants {
+    push_doc(out, image_transform_variant_doc(&variant.discriminator));
+    out.push_str(&format!(
+      "export type {} = {};\n\n",
+      variant.alias,
+      escape_comment_terminators(&variant.body)
+    ));
+    aliases.push(variant.alias.clone());
+  }
+  if let Some(docs) = FsImageTransform::docs() {
+    out.push_str(&escape_comment_terminators(&docs));
+  }
+  out.push_str(&format!(
+    "export type FsImageTransform = {};\n\n",
+    aliases.join(" | ")
+  ));
+}
+
 /// Every type the module exports, in emitted order.
 fn push_declarations(out: &mut String, cfg: &Config) {
   // Encoded keys, nonces and signatures are strings on the wire.
@@ -556,6 +602,7 @@ fn push_declarations(out: &mut String, cfg: &Config) {
   push_type::<ResultReleaseParams>(out, cfg);
   push_type::<ResultReleaseResult>(out, cfg);
   push_type::<FsImageParams>(out, cfg);
+  push_image_transform(out, cfg);
   push_type::<FsImageResult>(out, cfg);
   push_type::<WorkspaceService>(out, cfg);
   push_type::<WorkspaceInfo>(out, cfg);

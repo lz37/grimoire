@@ -14,6 +14,7 @@ import { MemoryObservationStore } from '#arcanist/ports/types'
 import { imageProduced } from '#arcanist/render/image'
 import { textProduced } from '#arcanist/render/text'
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
+import { imageTransform } from '#arcanist/selection/core'
 import { readItems } from '#arcanist/selection/items'
 import { assertSelector } from '#arcanist/selection/schema'
 
@@ -151,12 +152,18 @@ export function fsSource(
             'this deployment cannot read images: no image port is mounted',
           )
         }
+        // An image read carries one image token: `img` streams the file as it
+        // is, `img:rect=...`/`img:scale=...` names the one transform the node
+        // applies before streaming. A selector that would mix it with a text
+        // window is refused here, so nothing on this side decides pixels.
+        const transform = imageTransform(window.selector)
+        const callOptions = call === undefined ? {} : { signal: call.signal, agent: call.agentId }
         const stored =
-          call === undefined
+          call === undefined && transform === undefined
             ? await image.read(scope, path)
             : await image.read(scope, path, {
-                signal: call.signal,
-                agent: call.agentId,
+                ...callOptions,
+                ...(transform === undefined ? {} : { transform }),
               })
         if (stored.version !== undefined) {
           observations.record(scope, path, stored.version)

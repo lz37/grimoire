@@ -69,6 +69,14 @@ export interface ImagePortDeps {
  * is not the file, and a stream of micro-fragments would escape the
  * per-fragment memory bound the chunk size exists to give.
  *
+ * A requested transform changes only what the stream carries. The node decodes
+ * the source, applies the one rect or scale, and re-encodes PNG, so the answer's
+ * media type is the output's and need not match the extension that declared the
+ * source; without a transform the answer must still name the declared type. Both
+ * cases are assembled and stored the same way, the source file's `version` stays
+ * the observation token a later write is compared against, and this side never
+ * decodes, resizes, or re-encodes anything itself.
+ *
  * The image is bounded before it is read and again before it is saved: the
  * effective limit is `min(MAX_IMAGE_BYTES, maxImageBytes, maxMessageImageBytes)`,
  * so a file this deployment could never attach into one message is refused while
@@ -79,7 +87,9 @@ export interface ImagePortDeps {
  * media type. Each is a `path_invalid` carrying a stable `data.reason`
  * (`attachments_unavailable`, `image_type_not_accepted`) and a message naming the
  * repair: this deployment will not read that path as an image, so the node is not
- * asked for bytes. A path with an unsupported extension, or an image above the
+ * asked for bytes. A transformed read is checked against the PNG the node will
+ * produce rather than the extension it read, because that is what the store would
+ * receive. A path with an unsupported extension, or an image above the
  * deployment's byte limit, stays `path_invalid`. A failure the node itself
  * reports is re-raised with its own code and structured `data` intact, so
  * `data.reason` and `data.detail` reach the caller. Nothing here can read this
@@ -107,7 +117,12 @@ export function imagePort(deps: ImagePortDeps): ImagePort {
           `cannot read "${path}" as an image: no attachment service is mounted in this deployment`,
         )
       }
-      if (declared !== undefined) assertDeploymentAccepts(store, declared, path)
+      const { transform } = options
+      // The pre-flight policy check names the type the store will actually
+      // receive: a raw read keeps the file's declared type, and a transform is
+      // always answered as PNG because the node re-encodes it.
+      const acceptedType = transform === undefined ? declared : 'image/png'
+      if (acceptedType !== undefined) assertDeploymentAccepts(store, acceptedType, path)
 
       // The bytes an image may carry are bounded by the protocol ceiling and by
       // the deployment's own policy. The message limit decides whether the stored
@@ -115,6 +130,7 @@ export function imagePort(deps: ImagePortDeps): ImagePort {
       const limit = effectiveImageLimit(store)
       const params: FsImageParams = {
         path,
+        ...(transform === undefined ? {} : { transform }),
         ...(scope.workspace === undefined ? {} : { workspace: scope.workspace }),
       }
       const stream = new ImageStream(limit)
@@ -135,13 +151,20 @@ export function imagePort(deps: ImagePortDeps): ImagePort {
           data: error.data,
         })
       }
-      const read = imageResult(answer, stream, declared, scope.node, limit)
+      const read = imageResult(answer, stream, declared, scope.node, limit, transform)
       if (declared === undefined) assertDeploymentAccepts(store, read.mediaType, read.path)
 
       const saved = await store
         .saveImage({ data: read.data, mediaType: read.mediaType, name: basename(read.path) })
         .catch((error: unknown) =>
-          saveFailure(error, read.path, declared, extension, read.mediaType),
+          saveFailure(
+            error,
+            read.path,
+            declared,
+            extension,
+            read.mediaType,
+            transform !== undefined,
+          ),
         )
       const image: ImageAttachment = {
         attachmentId: saved.attachmentId,
@@ -154,7 +177,7 @@ export function imagePort(deps: ImagePortDeps): ImagePort {
           ? {}
           : { originalDimensions: { ...saved.originalDimensions } }),
       }
-      return { path: read.path, image }
+      return { path: read.path, image, version: read.version }
     },
   }
 }

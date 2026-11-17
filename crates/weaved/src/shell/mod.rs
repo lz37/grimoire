@@ -79,7 +79,7 @@ fn result_budget(requested: Option<u64>, streams: &StreamStore) -> Result<u64, P
         ErrorCode::BadFrame,
         format!(
           "max_bytes {value} is outside the retention rules ({}..{})",
-          4 * crate::stream::fold::FOLD_WIDTH,
+          4 * vfs_core::fold::FOLD_WIDTH,
           streams.limits().retain
         ),
       )
@@ -87,7 +87,7 @@ fn result_budget(requested: Option<u64>, streams: &StreamStore) -> Result<u64, P
           "reason": REASON_INVALID_PARAMS,
           "field": "max_bytes",
           "max_bytes": streams.limits().retain,
-          "min_bytes": 4 * crate::stream::fold::FOLD_WIDTH,
+          "min_bytes": 4 * vfs_core::fold::FOLD_WIDTH,
       })),
     ),
   }

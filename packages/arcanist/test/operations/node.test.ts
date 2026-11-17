@@ -4,24 +4,38 @@ import { nodeInfo, nodeList } from '#arcanist/operations/node'
 
 import { makeContext } from '../support/context.js'
 
-import type { Target } from '#arcanist/domain/target'
+import type { ResolvedTarget } from '#arcanist/domain/target'
+import type { NodeSource } from '#arcanist/sources/types'
 import type { OperationContext } from '#arcanist/tools/pipeline'
 import type { Produced } from '#arcanist/tools/produced'
 
 const listed: Produced = { value: { nodes: [{ name: 'dev' }], total: 1 }, text: 'dev (online)' }
 const described: Produced = { value: { name: 'dev', online: true }, text: '{"name":"dev"}' }
+const globalDescribed: Produced = {
+  value: { name: 'global', online: true },
+  text: '(no description)',
+}
 
-const nodeTarget: Target = { kind: 'node', node: 'dev' }
-const globalTarget: Target = { kind: 'global' }
+const nodeTarget: ResolvedTarget = { kind: 'node', node: 'dev' }
+const globalTarget: ResolvedTarget = { kind: 'global' }
+const workspaceTarget: ResolvedTarget = { kind: 'workspace', node: 'dev', workspace: 'proj' }
+
+function nodeContext(target: ResolvedTarget, node: Partial<NodeSource>): OperationContext {
+  const base = makeContext({
+    node: {
+      list: vi.fn(async () => listed),
+      info: vi.fn(async () => described),
+      global: vi.fn(async () => globalDescribed),
+      ...node,
+    },
+  })
+  return { ...base, target }
+}
 
 describe('node.list', () => {
   it('hands the page to the registry and returns its own value and text', async () => {
     const list = vi.fn(async () => listed)
-    const info = vi.fn(async () => described)
-    const ctx: OperationContext = {
-      ...makeContext({ node: { list, info } }),
-      target: globalTarget,
-    }
+    const ctx = nodeContext(globalTarget, { list })
 
     const produced = await nodeList({ selector: ['2-3'] }, ctx)
 
@@ -31,11 +45,7 @@ describe('node.list', () => {
 
   it('lists from the start when the call carries no selector', async () => {
     const list = vi.fn(async () => listed)
-    const info = vi.fn(async () => described)
-    const ctx: OperationContext = {
-      ...makeContext({ node: { list, info } }),
-      target: globalTarget,
-    }
+    const ctx = nodeContext(globalTarget, { list })
 
     await nodeList({}, ctx)
 
@@ -44,11 +54,7 @@ describe('node.list', () => {
 
   it('refuses raw with the item selector error and never reaches the registry', async () => {
     const list = vi.fn(async () => listed)
-    const info = vi.fn(async () => described)
-    const ctx: OperationContext = {
-      ...makeContext({ node: { list, info } }),
-      target: globalTarget,
-    }
+    const ctx = nodeContext(globalTarget, { list })
 
     await expect(nodeList({ selector: ['raw'] }, ctx)).rejects.toMatchObject({
       code: 'bad_frame',
@@ -59,44 +65,63 @@ describe('node.list', () => {
 })
 
 describe('node.info', () => {
-  it('describes the node the target names and returns the node value', async () => {
-    const list = vi.fn(async () => listed)
+  it('describes the node the target names and forwards the selector', async () => {
     const info = vi.fn(async () => described)
-    const ctx: OperationContext = {
-      ...makeContext({ node: { list, info } }),
-      target: nodeTarget,
-    }
+    const ctx = nodeContext(nodeTarget, { info })
 
-    const produced = await nodeInfo({}, ctx)
+    const produced = await nodeInfo({ selector: ['101-200'] }, ctx)
 
     expect(produced).toBe(described)
-    expect(info.mock.calls).toEqual([['dev']])
+    expect(info.mock.calls).toEqual([['dev', ['101-200']]])
   })
 
-  it('refuses the global target instead of asking for a node called global', async () => {
-    const list = vi.fn(async () => listed)
+  it('asks for the default first page when the selector is omitted', async () => {
     const info = vi.fn(async () => described)
-    const ctx: OperationContext = {
-      ...makeContext({ node: { list, info } }),
-      target: globalTarget,
-    }
+    const ctx = nodeContext(nodeTarget, { info })
 
-    await expect(nodeInfo({}, ctx)).rejects.toMatchObject({ code: 'node_required' })
+    await nodeInfo({}, ctx)
+
+    // `[]`, not `undefined`: the flat tool never asks for the legacy whole
+    // document, so an omitted selector still starts at the default page.
+    expect(info.mock.calls).toEqual([['dev', []]])
+  })
+
+  it('accepts raw on the description text', async () => {
+    const info = vi.fn(async () => described)
+    const ctx = nodeContext(nodeTarget, { info })
+
+    await nodeInfo({ selector: ['raw'] }, ctx)
+
+    expect(info.mock.calls).toEqual([['dev', ['raw']]])
+  })
+
+  it('rejects an unparseable selector before the registry is asked', async () => {
+    const info = vi.fn(async () => described)
+    const ctx = nodeContext(nodeTarget, { info })
+
+    await expect(nodeInfo({ selector: ['5-1-2'] }, ctx)).rejects.toMatchObject({
+      code: 'bad_frame',
+    })
     expect(info).not.toHaveBeenCalled()
   })
 
-  it('refuses a selector because the node info reply has no page to continue', async () => {
-    const list = vi.fn(async () => listed)
+  it('answers the global target from the host, not from a node called global', async () => {
     const info = vi.fn(async () => described)
-    const ctx: OperationContext = {
-      ...makeContext({ node: { list, info } }),
-      target: nodeTarget,
-    }
+    const global = vi.fn(async () => globalDescribed)
+    const ctx = nodeContext(globalTarget, { info, global })
 
-    await expect(nodeInfo({ selector: ['1-5'] }, ctx)).rejects.toMatchObject({
-      code: 'bad_frame',
-      data: { reason: 'selector_unsupported', action: 'node.info', accepted: [] },
-    })
+    const produced = await nodeInfo({}, ctx)
+
+    expect(produced).toBe(globalDescribed)
+    expect(global.mock.calls).toEqual([[[]]])
+    expect(info).not.toHaveBeenCalled()
+  })
+
+  it('refuses a workspace target: node_info addresses the host or one node', async () => {
+    const info = vi.fn(async () => described)
+    const ctx = nodeContext(workspaceTarget, { info })
+
+    await expect(nodeInfo({}, ctx)).rejects.toMatchObject({ code: 'node_required' })
     expect(info).not.toHaveBeenCalled()
   })
 })

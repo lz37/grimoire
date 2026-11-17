@@ -26,6 +26,11 @@ pub trait ItemSource {
   /// Number of items the source currently holds.
   fn len(&self) -> u64;
 
+  /// Whether the source currently holds no items.
+  fn is_empty(&self) -> bool {
+    self.len() == 0
+  }
+
   /// Whether the source stopped at its own scan limit.
   fn source_truncated(&self) -> bool;
 
@@ -46,6 +51,65 @@ pub struct ItemPage<'a, T> {
   pub next_selector: Option<Vec<String>>,
 }
 
+/// The spans one item selector serves, and what it leaves behind.
+///
+/// This is the whole range plan: the native item reader and the WASM adapter
+/// both consume it, so neither can invent its own clamp, merge or continuation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ItemPlan {
+  /// The spans this page serves, in source order and already clamped.
+  pub spans: Vec<Span>,
+  /// Number of items in the whole logical source.
+  pub total: u64,
+  /// The selector for what this plan did not include.
+  pub next_selector: Option<Vec<String>>,
+}
+
+impl ItemPlan {
+  /// Whether the page this plan describes left anything unread.
+  ///
+  /// A source that stopped early is reported as truncated without inventing a
+  /// continuation: there is nothing further the selector could name.
+  #[must_use]
+  pub fn truncated(&self, source_truncated: bool) -> bool {
+    source_truncated || self.next_selector.is_some()
+  }
+}
+
+/// Plan one item page: which spans are served and what continues.
+///
+/// A range is evaluated against the source's current item count. The budget
+/// cuts a range at an item boundary; the continuation starts at the first
+/// unserved item.
+#[must_use]
+pub fn plan_items(selector: &Selector, total: u64, item_budget: usize) -> ItemPlan {
+  let ranges = selector.normalize(total);
+  let mut remaining = item_budget.max(1);
+  let mut served = Vec::new();
+  for span in ranges {
+    if remaining == 0 {
+      break;
+    }
+    let take = span.len().min(remaining as u64);
+    if take == 0 {
+      continue;
+    }
+    let end = span.start.saturating_add(take).saturating_sub(1);
+    let part = Span {
+      start: span.start,
+      end,
+    };
+    served.push(part);
+    remaining = remaining.saturating_sub(take as usize);
+  }
+  let next_selector = selector.next_selector(total, 1, &served);
+  ItemPlan {
+    spans: served,
+    total,
+    next_selector,
+  }
+}
+
 /// Apply one selector to an item source with an item budget.
 ///
 /// A range is evaluated against the source's current item count. The budget
@@ -64,36 +128,17 @@ pub fn read_items<'a, S: ItemSource>(
   item_budget: usize,
 ) -> Result<ItemPage<'a, S::Item>, SelectorError> {
   let selector = Selector::parse(tokens.iter().map(String::as_str), capability)?;
-  let total = source.len();
-  let ranges = selector.normalize(total);
-  let mut remaining = item_budget.max(1);
-  let mut served = Vec::new();
+  let plan = plan_items(&selector, source.len(), item_budget);
   let mut items = Vec::new();
-
-  for span in ranges {
-    if remaining == 0 {
-      break;
-    }
-    let take = span.len().min(remaining as u64);
-    if take == 0 {
-      continue;
-    }
-    let end = span.start.saturating_add(take).saturating_sub(1);
-    let part = Span {
-      start: span.start,
-      end,
-    };
-    source.visit(part, &mut |item| items.push(item));
-    served.push(part);
-    remaining = remaining.saturating_sub(take as usize);
+  for span in &plan.spans {
+    source.visit(*span, &mut |item| items.push(item));
   }
-
-  let next_selector = selector.next_selector(total, 1, &served);
+  let truncated = plan.truncated(source.source_truncated());
   Ok(ItemPage {
     items,
-    total,
-    truncated: source.source_truncated() || next_selector.is_some(),
-    next_selector,
+    total: plan.total,
+    truncated,
+    next_selector: plan.next_selector,
   })
 }
 
@@ -112,8 +157,9 @@ pub fn select_items<T: Clone>(
     items: &items,
     source_truncated: false,
   };
+  let action = capability.action.clone();
   let page = read_items(&source, tokens, capability, item_budget)
-    .map_err(|error| error.protocol(capability.action))?;
+    .map_err(|error| error.protocol(&action))?;
   Ok(SelectedItems {
     items: page.items.into_iter().cloned().collect(),
     total: page.total as u32,
@@ -153,8 +199,8 @@ impl<T> ItemSource for SliceItems<'_, T> {
 
 #[cfg(test)]
 mod tests {
-  use super::{SliceItems, read_items};
-  use crate::selection::{FS_LIST, SelectorError};
+  use super::{ItemSource, SliceItems, plan_items, read_items};
+  use crate::{FS_LIST, RESULT_LIST, Selector, SelectorError, Span};
 
   fn page<'a>(items: &'a [&'a str], tokens: &[&str], budget: usize) -> (Vec<String>, u64, bool) {
     let source = SliceItems {
@@ -216,6 +262,32 @@ mod tests {
   }
 
   #[test]
+  fn the_plan_and_the_reader_agree_on_the_same_window() {
+    let items: Vec<String> = (1..=9).map(|value| value.to_string()).collect();
+    let source = SliceItems {
+      items: &items,
+      source_truncated: false,
+    };
+    let tokens = vec!["2-6".to_string(), "8-9".to_string()];
+    let selector = Selector::parse(tokens.iter().map(String::as_str), FS_LIST).expect("valid");
+    let plan = plan_items(&selector, source.len(), 3);
+    let page = read_items(&source, &tokens, FS_LIST, 3).expect("valid");
+
+    assert_eq!(plan.spans, vec![Span { start: 2, end: 4 }]);
+    assert_eq!(plan.next_selector, page.next_selector);
+    assert_eq!(
+      page
+        .items
+        .iter()
+        .map(|item| (*item).clone())
+        .collect::<Vec<_>>(),
+      vec!["2".to_string(), "3".to_string(), "4".to_string()]
+    );
+    assert_eq!(plan.total, page.total);
+    assert_eq!(plan.truncated(false), page.truncated);
+  }
+
+  #[test]
   fn source_truncation_is_reported_without_inventing_a_continuation() {
     let items = ["a", "b"];
     let source = SliceItems {
@@ -260,7 +332,7 @@ mod tests {
       items: &items,
       source_truncated: false,
     };
-    let page = read_items(&source, &[], crate::selection::RESULT_LIST, 300).expect("default");
+    let page = read_items(&source, &[], RESULT_LIST, 300).expect("default");
     assert_eq!(page.items.len(), 300);
     assert!(page.truncated);
     assert_eq!(page.next_selector, Some(vec!["301-301".to_string()]));
@@ -277,9 +349,26 @@ mod tests {
     assert!(!page.truncated);
     assert_eq!(page.next_selector, None);
     assert_eq!(
-      crate::selection::Span { start: 10, end: 20 }.len(),
+      Span { start: 10, end: 20 }.len(),
       11,
       "spans count inclusively"
     );
+  }
+
+  #[test]
+  fn a_plan_without_a_budget_cut_still_merges_and_clamps() {
+    let selector = Selector::parse(["4-5", "1-2"], FS_LIST).expect("valid");
+    let plan = plan_items(&selector, 5, usize::MAX);
+    assert_eq!(
+      plan.spans,
+      vec![Span { start: 1, end: 2 }, Span { start: 4, end: 5 }]
+    );
+    assert_eq!(plan.next_selector, None);
+    assert!(!plan.truncated(false));
+
+    let beyond = Selector::parse(["100-200"], FS_LIST).expect("valid");
+    let plan = plan_items(&beyond, 40, usize::MAX);
+    assert!(plan.spans.is_empty());
+    assert!(!plan.truncated(false));
   }
 }

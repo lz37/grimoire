@@ -464,12 +464,49 @@ pub struct FsDeleteResult {
 
 /// `fs.image` parameters. `path` follows the `fs.*` rule: a target-native absolute
 /// path when `workspace` is absent, and a path relative to that workspace otherwise.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+///
+/// `transform` is absent for a raw read: the bytes and media type are streamed
+/// exactly as the file holds them, with no decode. When it is present the node
+/// decodes the file, applies the EXIF orientation, runs the one named transform,
+/// and streams PNG bytes instead; the source file is never written.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct FsImageParams {
   pub path: String,
+  /// The crop or scale to apply, if any.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub transform: Option<FsImageTransform>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub workspace: Option<String>,
+}
+
+/// The one pixel operation `fs.image` may apply to an image it read.
+///
+/// A request names a rect or a scale, never a string to be parsed later, so a
+/// value that cannot be honoured is rejected as a typed parameter instead of
+/// being reinterpreted by whichever layer sees it next.
+///
+/// A `rect` is expressed in the pixels of the image **as displayed**: the node
+/// applies any EXIF orientation before interpreting it. `x` and `y` are
+/// zero-based, `width` and `height` must be greater than zero, and the rectangle
+/// must lie entirely inside the image — nothing is clamped.
+///
+/// A `scale` keeps the aspect ratio; `scale` must be finite and greater than
+/// zero, each side is multiplied and rounded independently, and each rounded
+/// side is at least one pixel.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FsImageTransform {
+  /// Crop exactly `width`x`height` display pixels starting at `x`,`y`.
+  Rect {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+  },
+  /// Resize the whole image by `scale`, keeping the aspect ratio.
+  Scale { scale: f64 },
 }
 
 /// The four image types `fs.image` serves, as media-type strings.
@@ -502,16 +539,30 @@ impl ImageMediaType {
 
 /// `fs.image` result, sent after exactly `chunks` `image` events.
 ///
-/// `bytes` is the file's size and `chunks` its length divided by
-/// [`IMAGE_CHUNK_BYTES`], rounded up, so a caller can tell that it reassembled the
-/// whole file. `version` is the opaque observation token of the bytes that were
-/// streamed: a file that changed between the two reads of it is refused instead.
+/// `bytes` is the size of what was streamed and `chunks` its length divided by
+/// [`IMAGE_CHUNK_BYTES`], rounded up, so a caller can tell that it reassembled
+/// the whole stream. Without a transform those bytes are the file's own, and
+/// `width`/`height` are absent because the node never decoded it. With a
+/// transform they are the encoded PNG, `media_type` is `image/png`, and
+/// `width`/`height` describe the pixels those bytes really hold.
+///
+/// `version` is the opaque observation token of the **source file**: a
+/// transform is a view of that file, not a second file, so a later write is
+/// still compared against the read that produced this answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct FsImageResult {
   pub path: String,
   pub media_type: ImageMediaType,
   pub bytes: u64,
   pub chunks: u64,
+  /// Pixel width of the transformed image; absent for a raw read.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub width: Option<u32>,
+  /// Pixel height of the transformed image; absent for a raw read.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub height: Option<u32>,
   pub version: String,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]

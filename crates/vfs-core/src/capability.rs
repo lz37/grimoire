@@ -1,4 +1,5 @@
-//! What a reading action is allowed to select.
+/// What a reading action is allowed to select.
+use std::borrow::Cow;
 
 /// The unit a range counts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -7,13 +8,19 @@ pub enum CapabilityUnit {
   RealLine,
   /// One structured item in a list.
   Item,
+  /// A rendered document: logical lines and their folded lines.
+  Logical,
 }
 
 /// The selector rules one reading action declares.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+///
+/// The action name is a [`Cow`] because the native node declares its
+/// capabilities as constants while the WASM adapter receives the action name
+/// from the host's JSON, and both must produce the same error projection.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Capability {
   /// Stable action name used in errors and descriptions.
-  pub action: &'static str,
+  pub action: Cow<'static, str>,
   /// What one range unit means.
   pub unit: CapabilityUnit,
   /// Whether `raw` is meaningful for this source.
@@ -25,7 +32,7 @@ pub struct Capability {
 }
 
 impl Capability {
-  /// One capability declaration.
+  /// One capability declaration with a name known at compile time.
   #[must_use]
   pub const fn new(
     action: &'static str,
@@ -35,7 +42,25 @@ impl Capability {
     default_items: u64,
   ) -> Self {
     Self {
-      action,
+      action: Cow::Borrowed(action),
+      unit,
+      raw,
+      multiple_ranges,
+      default_items,
+    }
+  }
+
+  /// One capability declaration whose action name arrives at runtime.
+  #[must_use]
+  pub fn owned(
+    action: String,
+    unit: CapabilityUnit,
+    raw: bool,
+    multiple_ranges: bool,
+    default_items: u64,
+  ) -> Self {
+    Self {
+      action: Cow::Owned(action),
       unit,
       raw,
       multiple_ranges,
@@ -52,8 +77,19 @@ const fn items(action: &'static str, default_items: u64) -> Capability {
   Capability::new(action, CapabilityUnit::Item, false, true, default_items)
 }
 
-/// `read` on a text file.
-pub const FS_READ: Capability = line("read.text", 300);
+const fn logical(action: &'static str, default_items: u64) -> Capability {
+  Capability::new(action, CapabilityUnit::Logical, true, true, default_items)
+}
+
+/// `read` on a text file: logical lines, folded lines, and `raw`.
+///
+/// The frozen `read` contract opens on `folded:1-2000`; an unprefixed range
+/// counts source-file lines.
+pub const FS_READ: Capability = logical("read.text", 2000);
+/// `node.info` describing one node or the global host.
+pub const NODE_INFO: Capability = logical("node.info", 2000);
+/// `mcp.tool_describe` rendering one tool's document.
+pub const MCP_TOOL_DESCRIBE: Capability = logical("mcp.tool_describe", 2000);
 /// `read` on a directory.
 pub const FS_LIST: Capability = items("read.directory", 2000);
 /// `result` reading one stored result.

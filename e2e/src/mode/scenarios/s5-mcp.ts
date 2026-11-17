@@ -31,6 +31,10 @@ export const s5Mcp: Scenario = {
     { tool: 'mcp', args: { action: 'resource', server: 'e2e', uri: 'memo://text' } },
     {
       tool: 'mcp',
+      args: { action: 'resource', server: 'e2e', uri: 'memo://text', selector: ['301-301'] },
+    },
+    {
+      tool: 'mcp',
       args: { action: 'resource', server: 'e2e', uri: 'memo://text', selector: ['2-3'] },
     },
     { tool: 'mcp', args: { action: 'resource', server: 'e2e', uri: 'memo://third' } },
@@ -53,6 +57,7 @@ export const s5Mcp: Scenario = {
       bulk,
       page,
       text,
+      continued,
       ranged,
       third,
       blob,
@@ -124,8 +129,15 @@ export const s5Mcp: Scenario = {
       `a -50 page of the stored answer is its last lines: ${page.result.slice(0, 400)}`,
     ])
     checks.push([
-      text.result.includes('memo line 300') && text.result.includes('next: mcp'),
-      `mcp text resource carries a 300-line page and a continuation: ${text.result.slice(-300)}`,
+      text.result.includes('memo line 300') &&
+        text.result.includes(
+          `next: mcp { action: "resource", node: ${JSON.stringify(NODES.a.alias)}, workspace: "root", server: "e2e", uri: "memo://text", selector: ["301-301"] }`,
+        ),
+      `mcp text resource carries a callable grouped continuation: ${text.result.slice(-400)}`,
+    ])
+    checks.push([
+      continued.result === '301:memo line 301',
+      `the emitted resource continuation replays through grouped mcp: ${JSON.stringify(continued.result)}`,
     ])
     checks.push([
       ranged.result === '2:memo line 002\n3:memo line 003',

@@ -24,7 +24,7 @@ export function makeContext(overrides: Partial<ToolContext> = {}): ToolContext {
       bind: async (node, path) => ({ node, name: 'ws', path, status: 'stopped' }),
       unbind: async () => {},
     },
-    node: { list: unused, info: unused },
+    node: { list: unused, info: unused, global: unused },
     workspace: {
       list: unused,
       open: unused,

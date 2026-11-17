@@ -139,6 +139,7 @@ describe('image port', () => {
         width: 2,
         height: 2,
       },
+      version: 'v1',
     })
     expect(calls).toEqual([
       { method: 'fs.image', params: { path: 'pic.png', workspace: 'proj' }, deadlineMs: 60_000 },
@@ -147,6 +148,123 @@ describe('image port', () => {
     expect(saved[0]?.mediaType).toBe('image/png')
     expect(saved[0]?.name).toBe('pic.png')
     expect(Buffer.from(saved[0]?.data ?? []).equals(PNG)).toBe(true)
+  })
+
+  it('sends one transform and saves the final PNG the node streamed', async () => {
+    const output = Buffer.concat([PNG, Buffer.from([0x00])])
+    const { rpc, calls } = scriptedRpc((id) => fragments(id, output), {
+      path: '/home/zero/pic.jpg',
+      media_type: 'image/png',
+      bytes: output.length,
+      chunks: 1,
+      width: 1,
+      height: 1,
+      version: 'v2',
+    })
+    const { store, saved } = fakeStore()
+
+    const read = await build({ rpc, store }).read(scope, 'pic.jpg', {
+      transform: { kind: 'rect', x: 1, y: 1, width: 1, height: 1 },
+    })
+
+    expect(calls).toEqual([
+      {
+        method: 'fs.image',
+        params: {
+          path: 'pic.jpg',
+          transform: { kind: 'rect', x: 1, y: 1, width: 1, height: 1 },
+          workspace: 'proj',
+        },
+        deadlineMs: 60_000,
+      },
+    ])
+    expect(read.image.mediaType).toBe('image/png')
+    expect(read.image.bytes).toBe(output.length)
+    expect(read.version).toBe('v2')
+    expect(saved).toHaveLength(1)
+    expect(saved[0]?.mediaType).toBe('image/png')
+    expect(saved[0]?.name).toBe('pic.jpg')
+    expect(Buffer.from(saved[0]?.data ?? []).equals(output)).toBe(true)
+  })
+
+  it('accepts a transformed answer that carries no pixel dimensions', async () => {
+    const { rpc, calls } = scriptedRpc(
+      (id) => fragments(id, PNG),
+      metadata('/p.png', PNG.length, 1),
+    )
+    const { store, saved } = fakeStore()
+
+    const read = await build({ rpc, store }).read(scope, 'pic.png', {
+      transform: { kind: 'scale', scale: 1 },
+    })
+
+    expect(calls[0]?.params).toEqual({
+      path: 'pic.png',
+      transform: { kind: 'scale', scale: 1 },
+      workspace: 'proj',
+    })
+    expect(saved[0]?.mediaType).toBe('image/png')
+    expect(read.image.mediaType).toBe('image/png')
+  })
+
+  it('refuses a transformed answer that is not PNG', async () => {
+    const { rpc } = scriptedRpc(
+      (id) => fragments(id, PNG),
+      metadata('/home/zero/pic.jpg', PNG.length, 1, 'image/jpeg'),
+    )
+    const { store, saved } = fakeStore()
+
+    await expect(
+      build({ rpc, store }).read(scope, 'pic.jpg', { transform: { kind: 'scale', scale: 0.5 } }),
+    ).rejects.toMatchObject({
+      code: 'upstream_error',
+      message: expect.stringContaining('always image/png'),
+    })
+    expect(saved).toEqual([])
+  })
+
+  it('checks the deployment policy against the PNG a transform produces', async () => {
+    const { rpc, calls } = scriptedRpc(
+      (id) => fragments(id, PNG),
+      metadata('/home/zero/pic.jpg', PNG.length, 1, 'image/jpeg'),
+    )
+    const { store } = fakeStore({ mediaTypes: ['image/jpeg'] })
+
+    await expect(
+      build({ rpc, store }).read(scope, 'pic.jpg', { transform: { kind: 'scale', scale: 0.5 } }),
+    ).rejects.toMatchObject({
+      code: 'path_invalid',
+      message: expect.stringContaining('image/png'),
+      data: { reason: 'image_type_not_accepted' },
+    })
+    expect(calls).toEqual([])
+  })
+
+  it('still validates the frame contract when a transform was asked', async () => {
+    const { rpc } = scriptedRpc(
+      (id) => [
+        { type: 'event', id, stream: 'image', seq: 0, data: PNG.toString('base64') },
+        { type: 'event', id, stream: 'image', seq: 2, data: PNG.toString('base64') },
+      ],
+      {
+        path: '/p.png',
+        media_type: 'image/png',
+        bytes: PNG.length * 2,
+        chunks: 2,
+        width: 2,
+        height: 2,
+        version: 'v1',
+      },
+    )
+    const { store, saved } = fakeStore()
+
+    await expect(
+      build({ rpc, store }).read(scope, 'pic.png', { transform: { kind: 'scale', scale: 0.5 } }),
+    ).rejects.toMatchObject({
+      code: 'bad_frame',
+      message: expect.stringContaining('where 1 was expected'),
+    })
+    expect(saved).toEqual([])
   })
 
   it('reassembles multi-fragment streams in arrival order', async () => {

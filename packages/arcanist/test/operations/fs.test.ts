@@ -25,19 +25,60 @@ function context(target: ResolvedTarget, fs: Partial<FsSource>): OperationContex
 }
 
 describe('flat filesystem operations', () => {
-  it('maps text and whole-image selectors to the existing read window', async () => {
+  it('maps text and image selectors to the read window', async () => {
     const read = vi.fn(async () => ok)
     const ctx = context({ kind: 'workspace', node: 'dev', workspace: 'proj' }, { read })
 
     await expect(fsRead({ path: 'src/a.ts', selector: ['1-20', 'raw'] }, ctx)).resolves.toBe(ok)
     await fsRead({ path: 'pic.png', selector: ['img'] }, ctx)
+    await fsRead({ path: 'pic.png', selector: ['img:rect=10,20,30,40'] }, ctx)
+    await fsRead({ path: 'pic.jpg', selector: ['img:scale=0.5'] }, ctx)
 
     const scope = { node: 'dev', workspace: 'proj', root: '/roots/dev/proj' }
     expect(read).toHaveBeenNthCalledWith(1, scope, 'src/a.ts', {
       selector: ['1-20', 'raw'],
       mode: 'text',
     })
-    expect(read).toHaveBeenNthCalledWith(2, scope, 'pic.png', { mode: 'img' })
+    expect(read).toHaveBeenNthCalledWith(2, scope, 'pic.png', {
+      selector: ['img'],
+      mode: 'img',
+    })
+    expect(read).toHaveBeenNthCalledWith(3, scope, 'pic.png', {
+      selector: ['img:rect=10,20,30,40'],
+      mode: 'img',
+    })
+    expect(read).toHaveBeenNthCalledWith(4, scope, 'pic.jpg', {
+      selector: ['img:scale=0.5'],
+      mode: 'img',
+    })
+  })
+
+  it('refuses a mixed or malformed image selector before the source is asked', async () => {
+    const read = vi.fn(async () => ok)
+    const ctx = context({ kind: 'workspace', node: 'dev', workspace: 'proj' }, { read })
+
+    await expect(fsRead({ path: 'pic.png', selector: ['img', 'raw'] }, ctx)).rejects.toMatchObject({
+      code: 'bad_frame',
+      data: { reason: 'selector_unsupported', kind: 'img_combined', action: 'read.img' },
+    })
+    await expect(
+      fsRead({ path: 'pic.png', selector: ['img:rect=1,2,3'] }, ctx),
+    ).rejects.toMatchObject({
+      code: 'bad_frame',
+      data: {
+        reason: 'invalid_selector',
+        field: 'selector',
+        token: 'img:rect=1,2,3',
+        action: 'read.img',
+      },
+    })
+    await expect(fsRead({ path: 'pic.png', selector: ['img:scale=0'] }, ctx)).rejects.toMatchObject(
+      {
+        code: 'bad_frame',
+        data: { reason: 'invalid_selector', token: 'img:scale=0' },
+      },
+    )
+    expect(read).not.toHaveBeenCalled()
   })
 
   it('preserves write, edit and delete arguments', async () => {

@@ -214,6 +214,15 @@ impl Fixture {
     self
   }
 
+  /// Answer `resources/read` for `uri` with every one of these content parts, in
+  /// response order, as a server that answers a resource in several parts does.
+  pub fn reading_parts(mut self, uri: &str, contents: &[Value]) -> Self {
+    self
+      .reads
+      .insert(uri.to_string(), Value::Array(contents.to_vec()));
+    self
+  }
+
   /// One page of this many resources per `resources/list` answer.
   pub fn paged_resources(mut self, size: usize) -> Self {
     self.resource_page_size = Some(size);
@@ -633,6 +642,9 @@ async fn answer(fixture: &Fixture, handle: &Handle, writer: &Writer, line: &str)
     "resources/read" => {
       let uri = message["params"]["uri"].as_str().unwrap_or_default();
       match fixture.reads.get(uri) {
+        Some(Value::Array(contents)) => {
+          respond(writer, id, json!({ "contents": contents })).await;
+        }
         Some(content) => respond(writer, id, json!({ "contents": [content] })).await,
         None => respond_error(writer, id, -32002, format!("no resource {uri}")).await,
       }

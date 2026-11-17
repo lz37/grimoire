@@ -282,6 +282,59 @@ describe('fs image reads', () => {
     })
   })
 
+  it('passes the selector transform to the image port', async () => {
+    const { port } = makeRpc(() => ({}))
+    const read = vi.fn(async () => ({
+      path: '/roots/dev/proj/pic.jpg',
+      image: {
+        attachmentId: 'att_3',
+        mediaType: 'image/png',
+        bytes: 120,
+        width: 3,
+        height: 4,
+      },
+    }))
+    const source = fsSource(port, { read })
+
+    await source.read(scope, 'pic.jpg', { mode: 'img', selector: ['img:rect=1,2,3,4'] })
+    await source.read(scope, 'pic.jpg', { mode: 'img', selector: ['img:scale=0.5'] })
+
+    expect(read).toHaveBeenNthCalledWith(1, scope, 'pic.jpg', {
+      transform: { kind: 'rect', x: 1, y: 2, width: 3, height: 4 },
+    })
+    expect(read).toHaveBeenNthCalledWith(2, scope, 'pic.jpg', {
+      transform: { kind: 'scale', scale: 0.5 },
+    })
+  })
+
+  it('refuses a selector that mixes img with a text window before the port is asked', async () => {
+    const { port } = makeRpc(() => ({}))
+    const read = vi.fn(async () => ({
+      path: '/roots/dev/proj/pic.png',
+      image: { attachmentId: 'att_4', mediaType: 'image/png', bytes: 8, width: 1, height: 1 },
+    }))
+    const source = fsSource(port, { read })
+
+    await expect(
+      source.read(scope, 'pic.png', { mode: 'img', selector: ['img', 'raw'] }),
+    ).rejects.toMatchObject({
+      code: 'bad_frame',
+      data: { reason: 'selector_unsupported', kind: 'img_combined', action: 'read.img' },
+    })
+    await expect(
+      source.read(scope, 'pic.png', { mode: 'img', selector: ['img:scale=0'] }),
+    ).rejects.toMatchObject({
+      data: { reason: 'invalid_selector', token: 'img:scale=0' },
+    })
+    await expect(
+      source.read(scope, 'pic.png', { mode: 'img', selector: ['1-2'] }),
+    ).rejects.toMatchObject({
+      code: 'bad_frame',
+      data: { reason: 'selector_unsupported', kind: 'img_combined', action: 'read.img' },
+    })
+    expect(read).not.toHaveBeenCalled()
+  })
+
   it('names the downscale factor when the store normalized the image', async () => {
     const { port } = makeRpc(() => ({}))
     const source = fsSource(port, {

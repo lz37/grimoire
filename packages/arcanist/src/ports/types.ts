@@ -1,3 +1,5 @@
+import type { FsImageTransform } from 'sigil'
+
 import type { ImageAttachment } from '#arcanist/domain/image'
 import type { Bindings, NodeName, Scope } from '#arcanist/domain/scope'
 
@@ -30,12 +32,29 @@ export interface StoredImage {
   readonly version?: string
 }
 
+/**
+ * The one pixel operation a node applies before it streams an image.
+ *
+ * This is the wire's own union rather than a second declaration: the host sends
+ * it unchanged as `FsImageParams.transform`, so a local copy could drift from
+ * the frames it serializes. A `rect` is zero-based display pixels with a
+ * positive width and height; a `scale` is finite and above zero. Without one,
+ * an image read is the file's own bytes — no decode, no re-encode.
+ */
+export type ImageTransform = FsImageTransform
+
 /** What one image read may carry beyond its scope and path. */
 export interface ImageReadOptions {
   /** Caller cancellation; a host that owns the call binds its own signal. */
   readonly signal?: AbortSignal
   /** Audit label: the Agent whose call issued the image read. */
   readonly agent?: string
+  /**
+   * The crop or scale the node applies before streaming; absent reads the file
+   * as it is. The node answers a transform as PNG, so the attachment store sees
+   * the bytes that were actually sent, never a second file on disk.
+   */
+  readonly transform?: ImageTransform
 }
 
 /**

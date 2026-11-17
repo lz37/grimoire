@@ -14,11 +14,11 @@ use sigil_protocol::error::{ErrorCode, ProtocolError};
 use sigil_protocol::rpc::mcp::{
   McpDescribeResult, McpResourceResult, McpServerResources, McpServerTools, McpToolSummary,
 };
+use vfs_core::{MCP_LIST, MCP_RESOURCES, Selector, select_items};
 
 use super::content::{call_blocks, content_of, encode_failure, encoded, select_resource_text};
 use super::process::{Active, Instance, Slot};
 use super::{Absent, McpRuntime};
-use crate::selection::{MCP_LIST, MCP_RESOURCES, Selector, select_items};
 use crate::workspace::mcp::catalog::ResourceSnapshot;
 use crate::workspace::mcp::config::McpServer;
 use crate::workspace::mcp::tap::Tap;
@@ -516,7 +516,10 @@ impl McpRuntime {
 
   /// Read one resource of one running server.
   ///
-  /// Text comes back as the server sent it. A binary part is projected as one
+  /// Text comes back as one page of what the server sent, paged by the caller's
+  /// `max_bytes` budget with a `next_selector` for the rest. A multipart answer
+  /// is paged as one document built from its text parts in response order, so a
+  /// page can cross a part boundary. A binary part is projected as one
   /// placeholder line naming its type and size, never its base64 bytes: this
   /// protocol carries text, and a payload it cannot carry must not pretend to.
   pub async fn resource(
@@ -525,6 +528,7 @@ impl McpRuntime {
     config: &McpServer,
     uri: &str,
     selector: Option<&[String]>,
+    max_bytes: usize,
   ) -> Result<ResourceAnswer, ProtocolError> {
     let active = self.enter(workspace, config)?;
     let instance = active.instance();
@@ -553,8 +557,12 @@ impl McpRuntime {
       truncated: false,
       next_selector: None,
     };
-    select_resource_text(&mut result, &blocks, selector)?;
-    Ok(ResourceAnswer { result, blocks })
+    let page = select_resource_text(&mut result, &blocks, selector, max_bytes)?;
+    Ok(ResourceAnswer {
+      result,
+      blocks,
+      page,
+    })
   }
 }
 

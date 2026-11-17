@@ -109,6 +109,7 @@ export type {
   GlobalStorePort,
   ImagePort,
   ImageReadOptions,
+  ImageTransform,
   Metrics,
   NodeInfo,
   NodeRegistryPort,

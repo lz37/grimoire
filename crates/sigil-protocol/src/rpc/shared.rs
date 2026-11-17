@@ -74,8 +74,20 @@ pub const DETAIL_UNSUPPORTED_IMAGE_TYPE: &str = "unsupported_image_type";
 pub const DETAIL_NOT_AN_IMAGE: &str = "not_an_image";
 /// `data.detail` for a file whose extension and content name different types.
 pub const DETAIL_IMAGE_TYPE_MISMATCH: &str = "image_type_mismatch";
-/// `data.detail` for an image larger than [`MAX_IMAGE_BYTES`].
+/// `data.detail` for an image larger than [`MAX_IMAGE_BYTES`], one whose decoded
+/// size or pixel count exceeds the node's decode ceilings, or a transformed
+/// image that would exceed the output pixel or encoded-byte ceilings.
 pub const DETAIL_IMAGE_TOO_LARGE: &str = "image_too_large";
+/// `data.detail` for a transform the image cannot satisfy: a rect outside the
+/// displayed pixels, a zero-sized rect, or a scale that is not a finite number
+/// greater than zero.
+pub const DETAIL_IMAGE_TRANSFORM_INVALID: &str = "image_transform_invalid";
+/// `data.detail` for an image that has no single still frame to transform: GIF,
+/// APNG, or an animated WebP.
+pub const DETAIL_IMAGE_TRANSFORM_UNSUPPORTED: &str = "image_transform_unsupported";
+/// `data.detail` for bytes that are not the image their media type claims, or
+/// are too corrupt for the decoder to reconstruct.
+pub const DETAIL_IMAGE_DECODE_FAILED: &str = "image_decode_failed";
 /// `data.reason` for a file that changed between the two reads of it.
 pub const REASON_FILE_CHANGED: &str = "file_changed";
 /// `data.reason` for a job id the node does not hold, including one from before a
