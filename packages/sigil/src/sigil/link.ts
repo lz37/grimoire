@@ -86,6 +86,14 @@ export interface SigilLinkOptions {
   readonly onAttach: (nodeId: string, link: SigilLink) => SigilLink | undefined
   /** Called after an offline alias is admitted under a different node identity. */
   readonly onIdentityReplaced: (replacement: NodeReplacement) => void
+  /**
+   * Called once per admitted node, after `welcome` was sent and any link this
+   * one replaced is closed.
+   *
+   * It is the only signal a host gets that a node is addressable again, so work
+   * parked on an offline node resumes here rather than by polling the registry.
+   */
+  readonly onAdmitted?: (link: SigilLink) => void
   /** Called after the admitted node goes offline, to retract the live link. */
   readonly onDetach: (nodeId: string, link: SigilLink) => void
   /**
@@ -438,6 +446,9 @@ export class SigilLink {
     // dropped, so the node never has a moment with no usable connection.
     replaced?.replaced()
     this.#options.log.info(`sigil: node ${identity.name} (${identity.node_id}) is online`)
+    // Last: `welcome` is on the wire and any superseded link is gone, so a
+    // listener may address this node immediately.
+    this.#options.onAdmitted?.(this)
   }
 
   #onResponse(frame: NodeFrame): void {

@@ -217,7 +217,7 @@ fn navigation_shapes_are_field_triples_with_no_address() {
 fn resource_shapes_carry_pages_templates_and_text_only() {
   assert_eq!(
     to_json(McpResourcesParams {
-      workspace: "proj".to_string(),
+      workspace: Some("proj".to_string()),
       servers: None,
       selector: None,
     }),
@@ -225,7 +225,7 @@ fn resource_shapes_carry_pages_templates_and_text_only() {
   );
   assert_eq!(
     to_json(McpResourcesParams {
-      workspace: "proj".to_string(),
+      workspace: Some("proj".to_string()),
       servers: Some(vec!["docs".to_string()]),
       selector: Some(vec!["2-2".to_string()]),
     }),
@@ -252,7 +252,7 @@ fn resource_shapes_carry_pages_templates_and_text_only() {
   );
   assert_eq!(
     to_json(McpResourceParams {
-      workspace: "proj".to_string(),
+      workspace: Some("proj".to_string()),
       server: "docs".to_string(),
       uri: "file:///a".to_string(),
       selector: None,

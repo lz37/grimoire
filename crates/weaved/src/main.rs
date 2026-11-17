@@ -237,6 +237,8 @@ mod tests {
       shells: crate::config::ShellConfig::default(),
       mcp: crate::config::McpConfig::default(),
       streams: crate::config::StreamsConfig::default(),
+      source: std::path::PathBuf::new(),
+      node_mcp: Vec::new(),
     }
   }
 

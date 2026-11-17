@@ -433,3 +433,76 @@ describe('host plane', () => {
     }
   })
 })
+
+describe('Agent disposal over live nodes', () => {
+  it('releases the disposed Agent on every connected node with one finite wait', async () => {
+    const { host, agent, keys } = await serve()
+    const node = connect(host, { keys })
+    await node.welcome
+
+    host.disposeAgent(agent.id)
+
+    await vi.waitFor(() => {
+      expect(node.requests.some((request) => request.method === 'workspace.release')).toBe(true)
+    })
+    const release = node.requests.find((request) => request.method === 'workspace.release')
+    expect(release?.params).toEqual({ agent: agent.id, timeout_ms: 30_000 })
+    // The Agent label travels on the frame too, so the node's audit and its
+    // lease identity name the same holder.
+    expect(release?.agent).toBe(agent.id)
+    expect(release?.deadline_ms).toBe(60_000)
+  })
+
+  it('logs a node that refuses the release and keeps disposing', async () => {
+    const keys = keypair()
+    const host = await startPlugin({
+      trusted: [{ name: 'alpha', key: keys.publicKey }],
+    })
+    hosts.push(host)
+    const agent = host.createAgent('agent-1')
+    let node: FakeNode
+    node = connectFakeNode({
+      url: host.url,
+      keys,
+      answer: (request) => {
+        if (request.method !== 'workspace.release') {
+          node.send({ type: 'response', id: request.id, ok: true, result: {} })
+          return
+        }
+        node.send({
+          type: 'response',
+          id: request.id,
+          ok: false,
+          error: { code: 'upstream_error', message: 'release refused' },
+        })
+      },
+    })
+    nodes.push(node)
+    await node.welcome
+
+    // Disposal has already committed in dsh: a node failure is a log line, not
+    // an exception past the Agent's owner.
+    expect(() => host.disposeAgent(agent.id)).not.toThrow()
+    await vi.waitFor(() => {
+      expect(
+        host.logs.some(
+          (line) => line.level === 'warn' && line.message.includes('workspace release for agent'),
+        ),
+      ).toBe(true)
+    })
+    expect(host.logs.some((line) => line.message.includes('release refused'))).toBe(true)
+  })
+
+  it('sends no release when only the plugin unloads', async () => {
+    const { host, keys } = await serve()
+    const node = connect(host, { keys })
+    await node.welcome
+
+    // A plugin reload keeps its Agents alive, so their leases must survive too:
+    // unload closes the links without releasing anything.
+    await host.close()
+    hosts.splice(hosts.indexOf(host), 1)
+
+    expect(node.requests.filter((request) => request.method === 'workspace.release')).toEqual([])
+  })
+})

@@ -239,7 +239,7 @@ async fn searches_walk_a_real_tree_for_both_roots_and_budgets() {
       &mut socket,
       "c1",
       METHOD_WORKSPACE_CLOSE,
-      serde_json::json!({ "name": name }),
+      serde_json::json!({ "name": name, "timeout_ms": 5_000 }),
     )
     .await
     .expect("close must succeed");

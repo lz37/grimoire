@@ -35,7 +35,7 @@ use crate::rpc::lsp::{
 };
 use crate::rpc::mcp::{
   McpCallParams, McpDescribeResult, McpLifecycleResult, McpListParams, McpListResult,
-  McpServerState, McpServerTools, McpServersParams, McpToolParams, McpToolSummary,
+  McpReloadParams, McpServerState, McpServerTools, McpServersParams, McpToolParams, McpToolSummary,
 };
 use crate::rpc::result::{
   FactPart, FactPartKind, Facts, IncompleteReason, ResultInfo, ResultListResult, ResultReadParams,
@@ -49,8 +49,9 @@ use crate::rpc::shell::{
   ShellKind, ShellRunParams, ShellRunResult, ShellStartParams, ShellStartResult, ShellTail,
 };
 use crate::rpc::workspace::{
-  WorkspaceInfo, WorkspaceListResult, WorkspaceNameParams, WorkspaceOpenParams, WorkspaceService,
-  WorkspaceStatus,
+  WorkspaceCloseParams, WorkspaceInfo, WorkspaceLifecycle, WorkspaceListResult,
+  WorkspaceNameParams, WorkspaceOpenParams, WorkspaceReleaseItem, WorkspaceReleaseOutcome,
+  WorkspaceReleaseParams, WorkspaceReleaseResult, WorkspaceService, WorkspaceStatus,
 };
 use crate::test_fixtures::public_key;
 use crate::version::{
@@ -116,6 +117,8 @@ fn workspace_info() -> WorkspaceInfo {
     name: "proj".to_string(),
     path: "/home/dev/proj".to_string(),
     status: WorkspaceStatus::Degraded,
+    lifecycle: WorkspaceLifecycle::Open,
+    holder_count: 1,
     lsp: vec![WorkspaceService {
       server: "rust-analyzer".to_string(),
       status: WorkspaceStatus::Running,
@@ -185,6 +188,8 @@ const DEDICATED_TEST_DECLARATIONS: &[&str] = &[
   "ShellKind",
   "EnvironmentStatus",
   "WorkspaceStatus",
+  "WorkspaceLifecycle",
+  "WorkspaceReleaseOutcome",
   "JobStatus",
   "JobKillOutcome",
   "IncompleteReason",

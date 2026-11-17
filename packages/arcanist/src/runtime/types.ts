@@ -84,4 +84,6 @@ export interface Arcanist {
   readonly contextFor: ContextFor
   /** Drop workspace listings that came from one replaced node identity. */
   forgetNodeId(nodeId: string): void
+  /** Drop one workspace a confirmed release removed, without touching a sibling. */
+  forgetWorkspace(nodeId: string, name: string): void
 }

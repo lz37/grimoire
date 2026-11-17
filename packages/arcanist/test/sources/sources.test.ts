@@ -166,6 +166,8 @@ describe('workspace source', () => {
     name: 'proj',
     path: '/home/dev/proj',
     status: 'stopped',
+    lifecycle: 'open',
+    holderCount: 1,
   }
 
   const bindings: BindingPort = {
@@ -173,7 +175,12 @@ describe('workspace source', () => {
     root: () => '/home/dev/proj',
     list: async () => [summary],
     bind: async () => summary,
-    unbind: vi.fn(async () => {}),
+    unbind: vi.fn(async (_node, name) => ({
+      ...summary,
+      name,
+      lifecycle: 'closing',
+      holderCount: 0,
+    })),
   }
 
   it('lists, opens, closes, reloads, and reports status', async () => {
@@ -181,6 +188,8 @@ describe('workspace source', () => {
       name: 'proj',
       path: '/home/dev/proj',
       status: 'stopped',
+      lifecycle: 'open',
+      holder_count: 2,
       mcp: [{ server: 'full', status: 'stopped' }],
       lsp: [{ server: 'tsgo', status: 'running' }],
     }
@@ -196,7 +205,9 @@ describe('workspace source', () => {
     await expect(source.open('dev', '/home/dev/proj')).resolves.toMatchObject({
       value: { name: 'proj' },
     })
-    await expect(source.close('dev', 'proj')).resolves.toMatchObject({ value: { closed: true } })
+    await expect(source.close('dev', 'proj', { timeoutMs: 1000 })).resolves.toMatchObject({
+      value: { closed: true, lifecycle: 'closing', holder_count: 0 },
+    })
     await expect(source.reload('dev', 'proj')).resolves.toMatchObject({
       value: { node: 'dev', status: 'running', mcp: ['full'], lsp: ['tsgo'] },
     })
@@ -207,11 +218,13 @@ describe('workspace source', () => {
       name: 'proj',
       path: '/home/dev/proj',
       status: 'stopped',
+      lifecycle: 'open',
+      holder_count: 2,
       mcp: ['full'],
       lsp: ['tsgo'],
     })
     expect(status.text).toBe(
-      'node=dev workspace=proj path=/home/dev/proj (stopped) mcp [full] lsp [tsgo]',
+      'node=dev workspace=proj path=/home/dev/proj (stopped) lifecycle=open holders=2 mcp [full] lsp [tsgo]',
     )
   })
 
@@ -220,6 +233,8 @@ describe('workspace source', () => {
       name: 'proj',
       path: '/home/dev/proj',
       status: 'degraded',
+      lifecycle: 'closing',
+      holder_count: 0,
       environment: { direnv: true, status: 'resolved' },
       lsp: [
         { server: 'zeta', status: 'running' },
@@ -244,6 +259,8 @@ describe('workspace source', () => {
       name: 'proj',
       path: '/home/dev/proj',
       status: 'degraded',
+      lifecycle: 'closing',
+      holder_count: 0,
       environment: { direnv: true, status: 'resolved' },
       services: [
         { kind: 'lsp', server: 'alpha', status: 'degraded' },
@@ -272,6 +289,8 @@ describe('workspace source', () => {
       name: 'proj',
       path: '/home/dev/proj',
       status: 'running',
+      lifecycle: 'open',
+      holder_count: 1,
       lsp: [],
       mcp: services,
     }
@@ -305,7 +324,15 @@ describe('workspace source', () => {
   })
 
   it('keeps identity complete when a workspace has no services', async () => {
-    const wire = { name: 'proj', path: '/home/dev/proj', status: 'stopped', lsp: [], mcp: [] }
+    const wire = {
+      name: 'proj',
+      path: '/home/dev/proj',
+      status: 'stopped',
+      lifecycle: 'open',
+      holder_count: 1,
+      lsp: [],
+      mcp: [],
+    }
     const source = workspaceSource({ request: vi.fn(async () => wire) } as unknown as RpcPort, {
       ...bindings,
       list: async () => [],
@@ -318,11 +345,15 @@ describe('workspace source', () => {
       name: 'proj',
       path: '/home/dev/proj',
       status: 'stopped',
+      lifecycle: 'open',
+      holder_count: 1,
       services: [],
       total: 0,
       truncated: false,
     })
-    expect(status.text).toBe('node=dev workspace=proj path=/home/dev/proj (stopped)\n(no services)')
+    expect(status.text).toBe(
+      'node=dev workspace=proj path=/home/dev/proj (stopped) lifecycle=open holders=1\n(no services)',
+    )
   })
 
   it('continues after the default workspace window', async () => {

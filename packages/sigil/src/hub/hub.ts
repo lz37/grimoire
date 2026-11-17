@@ -54,6 +54,9 @@ export type NoticeListener = (link: SigilLink, notice: NodeNotice) => void
 /** A listener the hub calls when any accepted socket is gone. */
 export type LinkClosedListener = (link: SigilLink) => void
 
+/** A listener the hub calls once per admitted node link. */
+export type NodeAdmittedListener = (link: SigilLink) => void
+
 /**
  * One owned WebSocket endpoint and its admitted links.
  *
@@ -80,6 +83,7 @@ export class SigilHub {
   readonly #identityListeners = new Set<IdentityReplacedListener>()
   readonly #noticeListeners = new Set<NoticeListener>()
   readonly #closedListeners = new Set<LinkClosedListener>()
+  readonly #admittedListeners = new Set<NodeAdmittedListener>()
   #closed = false
 
   constructor(options: SigilHubOptions) {
@@ -163,6 +167,18 @@ export class SigilHub {
     return () => this.#closedListeners.delete(listener)
   }
 
+  /**
+   * Observe every admitted node link.
+   *
+   * One call per admission, so a node that reconnects is reported again: this
+   * is the reconnect edge a host resumes parked work on. The link is addressable
+   * when the listener runs.
+   */
+  onAdmitted(listener: NodeAdmittedListener): () => void {
+    this.#admittedListeners.add(listener)
+    return () => this.#admittedListeners.delete(listener)
+  }
+
   /** Close every accepted link and stop accepting upgrades. Idempotent. */
   async close(): Promise<void> {
     if (this.#closed) return
@@ -188,6 +204,7 @@ export class SigilHub {
       log: this.#options.log,
       now: this.#options.now,
       onAttach: (nodeId, attached) => this.#links.attach(nodeId, attached),
+      onAdmitted: (admitted) => this.#emitAdmitted(admitted),
       onIdentityReplaced: (replacement) => {
         this.#emitIdentityReplaced(replacement)
       },
@@ -237,6 +254,17 @@ export class SigilHub {
         listener(link)
       } catch (error) {
         this.#options.log.warn(`sigil: close listener failed: ${describeError(error)}`)
+      }
+    }
+  }
+
+  /** Deliver an admission without letting one host listener break the others. */
+  #emitAdmitted(link: SigilLink): void {
+    for (const listener of this.#admittedListeners) {
+      try {
+        listener(link)
+      } catch (error) {
+        this.#options.log.warn(`sigil: admission listener failed: ${describeError(error)}`)
       }
     }
   }

@@ -4,21 +4,21 @@ use super::*;
 fn mcp_selection_distinguishes_every_server_from_none() {
   assert_eq!(
     to_json(McpServersParams {
-      workspace: "proj".to_string(),
+      workspace: Some("proj".to_string()),
       servers: None,
     }),
     json!({ "workspace": "proj" })
   );
   assert_eq!(
     to_json(McpServersParams {
-      workspace: "proj".to_string(),
+      workspace: Some("proj".to_string()),
       servers: Some(Vec::new()),
     }),
     json!({ "workspace": "proj", "servers": [] })
   );
   assert_eq!(
     to_json(McpServersParams {
-      workspace: "proj".to_string(),
+      workspace: Some("proj".to_string()),
       servers: Some(vec!["git".to_string(), "codegraph".to_string()]),
     }),
     json!({ "workspace": "proj", "servers": ["git", "codegraph"] })
@@ -35,7 +35,7 @@ fn mcp_selection_distinguishes_every_server_from_none() {
 fn mcp_lifecycle_reports_each_server_state_and_keeps_partial_success() {
   assert_eq!(
     to_json(McpLifecycleResult {
-      workspace: "proj".to_string(),
+      workspace: Some("proj".to_string()),
       servers: vec![
         McpServerState {
           server: "git".to_string(),
@@ -64,7 +64,7 @@ fn mcp_lifecycle_reports_each_server_state_and_keeps_partial_success() {
   // A stop that leaves nothing running is a successful result, not an error.
   assert_eq!(
     to_json(McpLifecycleResult {
-      workspace: "proj".to_string(),
+      workspace: Some("proj".to_string()),
       servers: Vec::new(),
     }),
     json!({ "workspace": "proj", "servers": [] })
@@ -97,7 +97,7 @@ fn mcp_list_projects_native_tools_into_discovery_summaries() {
   // An empty successful enumeration is a valid catalog.
   assert_eq!(
     to_json(McpListResult {
-      workspace: "proj".to_string(),
+      workspace: Some("proj".to_string()),
       servers: vec![McpServerTools {
         server: "git".to_string(),
         tools: Vec::new(),
@@ -122,7 +122,7 @@ fn mcp_list_projects_native_tools_into_discovery_summaries() {
 fn mcp_describe_and_call_name_one_tool_and_default_to_no_arguments() {
   assert_eq!(
     to_json(McpToolParams {
-      workspace: "proj".to_string(),
+      workspace: Some("proj".to_string()),
       server: "git".to_string(),
       tool: "status".to_string(),
     }),
@@ -145,7 +145,7 @@ fn mcp_describe_and_call_name_one_tool_and_default_to_no_arguments() {
   arguments.insert("path".to_string(), json!("src"));
   arguments.insert("short".to_string(), json!(true));
   let supplied = McpCallParams {
-    workspace: "proj".to_string(),
+    workspace: Some("proj".to_string()),
     server: "git".to_string(),
     tool: "status".to_string(),
     arguments,
@@ -248,7 +248,7 @@ fn mcp_budgets_default_to_absent_and_cross_as_one_number() {
 
   assert_eq!(
     to_json(McpResourceParams {
-      workspace: "proj".to_string(),
+      workspace: Some("proj".to_string()),
       server: "docs".to_string(),
       uri: "file:///srv/a.md".to_string(),
       selector: Some(vec!["2-3".to_string()]),
@@ -266,4 +266,129 @@ fn mcp_budgets_default_to_absent_and_cross_as_one_number() {
     serde_json::from_str(r#"{"workspace":"proj","server":"docs","uri":"file:///srv/a.md"}"#)
       .expect("max_bytes is optional");
   assert_eq!(omitted.max_bytes, None);
+}
+
+#[test]
+fn a_reload_wait_budget_crosses_as_its_own_field() {
+  // The transport deadline carries headroom past the caller's wait, so the
+  // budget is its own number: a node that read only `deadline_ms` would wait
+  // longer than the caller asked for.
+  assert_eq!(
+    to_json(McpReloadParams {
+      workspace: Some("proj".to_string()),
+      servers: Some(vec!["git".to_string()]),
+      timeout_ms: Some(30_000),
+    }),
+    json!({ "workspace": "proj", "servers": ["git"], "timeout_ms": 30_000 })
+  );
+  let reload: McpReloadParams =
+    serde_json::from_str(r#"{"timeout_ms":250}"#).expect("a budget without a scope");
+  assert_eq!(reload.timeout_ms, Some(250));
+  assert_eq!(reload.workspace, None);
+}
+
+#[test]
+fn an_omitted_workspace_selects_the_node_resident_scope() {
+  // Every request that used to require a workspace now accepts its absence as
+  // "the node-resident servers", and serialises it as no field at all.
+  for params in [
+    to_json(McpServersParams {
+      workspace: None,
+      servers: None,
+    }),
+    to_json(McpListParams {
+      workspace: None,
+      servers: None,
+      selector: None,
+    }),
+    to_json(McpToolParams {
+      workspace: None,
+      server: "git".to_string(),
+      tool: "status".to_string(),
+    }),
+    to_json(McpCallParams {
+      workspace: None,
+      server: "git".to_string(),
+      tool: "status".to_string(),
+      arguments: serde_json::Map::new(),
+      max_bytes: None,
+    }),
+    to_json(McpResourcesParams {
+      workspace: None,
+      servers: None,
+      selector: None,
+    }),
+    to_json(McpResourceParams {
+      workspace: None,
+      server: "docs".to_string(),
+      uri: "file:///srv/a.md".to_string(),
+      selector: None,
+      max_bytes: None,
+    }),
+    to_json(McpReloadParams {
+      workspace: None,
+      servers: None,
+      timeout_ms: None,
+    }),
+  ] {
+    assert!(
+      params.get("workspace").is_none(),
+      "an absent workspace is omitted, never null: {params}"
+    );
+  }
+
+  // Every one of them parses without a workspace field.
+  let servers: McpServersParams = serde_json::from_str("{}").expect("no workspace");
+  assert_eq!(servers.workspace, None);
+  let list: McpListParams = serde_json::from_str(r#"{"selector":["1-2"]}"#).expect("no workspace");
+  assert_eq!(list.workspace, None);
+  let tool: McpToolParams =
+    serde_json::from_str(r#"{"server":"git","tool":"status"}"#).expect("no workspace");
+  assert_eq!(tool.workspace, None);
+  let call: McpCallParams =
+    serde_json::from_str(r#"{"server":"git","tool":"status"}"#).expect("no workspace");
+  assert_eq!(call.workspace, None);
+  let resources: McpResourcesParams = serde_json::from_str("{}").expect("no workspace");
+  assert_eq!(resources.workspace, None);
+  let resource: McpResourceParams =
+    serde_json::from_str(r#"{"server":"docs","uri":"file:///srv/a.md"}"#).expect("no workspace");
+  assert_eq!(resource.workspace, None);
+  let reload: McpReloadParams = serde_json::from_str("{}").expect("no workspace");
+  assert_eq!(reload.workspace, None);
+  assert_eq!(
+    reload.timeout_ms, None,
+    "an absent wait budget spends the request deadline"
+  );
+
+  // A node answer omits the workspace field and stays readable by an older
+  // consumer that looks for it.
+  assert_eq!(
+    to_json(McpListResult {
+      workspace: None,
+      servers: Vec::new(),
+    }),
+    json!({ "servers": [] })
+  );
+  assert_eq!(
+    to_json(McpLifecycleResult {
+      workspace: None,
+      servers: Vec::new(),
+    }),
+    json!({ "servers": [] })
+  );
+  assert_eq!(
+    to_json(McpResourcesResult {
+      workspace: None,
+      servers: Vec::new(),
+    }),
+    json!({ "servers": [] })
+  );
+  // A workspace answer keeps the field it always had.
+  assert_eq!(
+    to_json(McpListResult {
+      workspace: Some("proj".to_string()),
+      servers: Vec::new(),
+    }),
+    json!({ "workspace": "proj", "servers": [] })
+  );
 }

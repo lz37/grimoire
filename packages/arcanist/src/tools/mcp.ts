@@ -7,6 +7,7 @@ import {
 } from '#arcanist/selection/schema'
 import { optionalScope, requiredScope } from '#arcanist/tools/scope'
 
+import type { Scope } from '#arcanist/domain/scope'
 import type { ReadCapability } from '#arcanist/selection/capabilities'
 import type { Produced } from '#arcanist/tools/produced'
 import type { ToolContext, ToolSpec } from '#arcanist/tools/spec'
@@ -57,6 +58,16 @@ function requiredField(args: McpArgs, field: McpField): string {
   return value
 }
 
+function groupedWorkspace(scope: Scope | undefined): Scope {
+  if (scope === undefined || scope.workspace === undefined) {
+    throw new CoreError(
+      'target_required',
+      'MCP needs a workspace; pass node/workspace or set anchor',
+    )
+  }
+  return scope
+}
+
 function defineAction(spec: ActionSpec): ActionHandler {
   return Object.assign(
     async (args: McpArgs, ctx: ToolContext): Promise<Produced> => {
@@ -92,7 +103,12 @@ const MCP_ACTIONS = {
           field: 'selector',
         })
       }
-      return ctx.mcp.list(optionalScope(args, ctx), args.server, args.selector)
+      const scope = optionalScope(args, ctx)
+      return ctx.mcp.list(
+        scope === undefined ? undefined : groupedWorkspace(scope),
+        args.server,
+        args.selector,
+      )
     },
   }),
   describe: defineAction({
@@ -100,7 +116,7 @@ const MCP_ACTIONS = {
     required: ['server', 'tool'],
     run: (args, ctx) =>
       ctx.mcp.describe(
-        requiredScope(args, ctx),
+        groupedWorkspace(requiredScope(args, ctx)),
         requiredField(args, 'server'),
         requiredField(args, 'tool'),
         args.selector,
@@ -110,14 +126,18 @@ const MCP_ACTIONS = {
     read: READ_CAPABILITIES['mcp.resources'],
     required: ['server'],
     run: (args, ctx) =>
-      ctx.mcp.resources(requiredScope(args, ctx), requiredField(args, 'server'), args.selector),
+      ctx.mcp.resources(
+        groupedWorkspace(requiredScope(args, ctx)),
+        requiredField(args, 'server'),
+        args.selector,
+      ),
   }),
   resource: defineAction({
     read: READ_CAPABILITIES['mcp.resource.text'],
     required: ['server', 'uri'],
     run: (args, ctx) =>
       ctx.mcp.resource(
-        requiredScope(args, ctx),
+        groupedWorkspace(requiredScope(args, ctx)),
         requiredField(args, 'server'),
         requiredField(args, 'uri'),
         args.selector,
@@ -128,21 +148,26 @@ const MCP_ACTIONS = {
     required: ['server', 'tool'],
     run: (args, ctx) =>
       ctx.mcp.call(
-        requiredScope(args, ctx),
+        groupedWorkspace(requiredScope(args, ctx)),
         requiredField(args, 'server'),
         requiredField(args, 'tool'),
         args.arguments ?? {},
         args.max_bytes,
+        'grouped',
+        { signal: ctx.signal },
       ),
   }),
   start: defineAction({
-    run: (args, ctx) => ctx.mcp.control(requiredScope(args, ctx), 'start', args.server),
+    run: (args, ctx) =>
+      ctx.mcp.control(groupedWorkspace(requiredScope(args, ctx)), 'start', args.server),
   }),
   stop: defineAction({
-    run: (args, ctx) => ctx.mcp.control(requiredScope(args, ctx), 'stop', args.server),
+    run: (args, ctx) =>
+      ctx.mcp.control(groupedWorkspace(requiredScope(args, ctx)), 'stop', args.server),
   }),
   restart: defineAction({
-    run: (args, ctx) => ctx.mcp.control(requiredScope(args, ctx), 'restart', args.server),
+    run: (args, ctx) =>
+      ctx.mcp.control(groupedWorkspace(requiredScope(args, ctx)), 'restart', args.server),
   }),
 } satisfies Record<McpAction, ActionHandler>
 

@@ -182,8 +182,8 @@ function workspacePort(
   if (record === undefined && push === undefined) return inner
   return {
     ...inner,
-    async open(node, path, name, enforceUniqueName) {
-      const outcome = await inner.open(node, path, name, enforceUniqueName)
+    async open(node, path, name, options) {
+      const outcome = await inner.open(node, path, name, options)
       const opened = recordOf(outcome.value)
       const workspace = typeof opened?.name === 'string' ? opened.name : undefined
       if (workspace === undefined) return outcome
@@ -271,5 +271,6 @@ export function createArcanist(ports: RuntimePorts, options: ArcanistOptions = {
     observations,
     contextFor,
     forgetNodeId: (nodeId) => catalog.clearNodeId(nodeId),
+    forgetWorkspace: (nodeId, name) => catalog.removeByIdentity(nodeId, name),
   }
 }

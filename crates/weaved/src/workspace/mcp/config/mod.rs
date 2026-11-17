@@ -3,15 +3,17 @@
 //!
 //! `.mcp.json` is the one file this module reads; no other spelling is
 //! consulted, so an unread file cannot change what a workspace lists.
-//! MCP configuration has no per-entry switch: an entry that is present but not
-//! started is still worth naming, and `stopped` says so.
+//! An entry that is present is listed even when it never starts: `stopped` says
+//! so, and `enabled: false` says it must not start at all.
 //!
 //! An entry is a program and its argument vector, never a shell line: `command`
-//! is required and non-empty, `args` is a list of strings, and `env` maps names to
-//! string values. `env` values may carry `${NAME}` placeholders, which are resolved
-//! from the node's own environment when that server is started — not when the
-//! workspace is opened, so a variable that appears after the open still works, and
-//! a missing one fails exactly one server's start instead of the whole workspace.
+//! is required and non-empty, `args` is a list of strings, `env` maps names to
+//! string values, and `cwd` is the directory the child runs in — relative to the
+//! workspace root, or an absolute path. `env` values may carry `${NAME}`
+//! placeholders, which are resolved from the node's own environment when that
+//! server is started — not when the workspace is opened, so a variable that
+//! appears after the open still works, and a missing one fails exactly one
+//! server's start instead of the whole workspace.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -21,7 +23,7 @@ use sigil_protocol::error::{ErrorCode, ProtocolError};
 use sigil_protocol::node::{NODE_NAME_REGEX, validate_node_name};
 use sigil_protocol::rpc::workspace::WorkspaceService;
 
-use crate::workspace::{ConfigFile, invalid, servers};
+use crate::workspace::{ConfigFile, invalid, servers, unreadable};
 
 /// The one file a workspace's MCP configuration lives in.
 const MCP_CONFIG_FILE: &str = ".mcp.json";
@@ -38,12 +40,18 @@ pub const REASON_MCP_ENV_MISSING: &str = "mcp_env_missing";
 pub struct McpServer {
   /// Configured name, the selector `mcp.*` uses.
   pub name: String,
+  /// Whether this entry may run. Absent means enabled; a disabled entry stays
+  /// listed and is reconciled by closing it, never by starting it.
+  pub enabled: bool,
   /// Program to run, as the configuration spells it.
   pub command: String,
   /// Arguments, passed as one vector and never through a shell.
   pub args: Vec<String>,
   /// Environment additions, with `${NAME}` placeholders still unexpanded.
   pub env: BTreeMap<String, String>,
+  /// Working directory relative to the workspace root, or an absolute one.
+  /// Absent means the workspace root, as before.
+  pub cwd: Option<String>,
 }
 
 impl McpServer {
@@ -51,6 +59,14 @@ impl McpServer {
   /// `stopped`. A live status is layered on by whoever owns that lifecycle.
   pub fn service(&self) -> WorkspaceService {
     crate::workspace::stopped_service(&self.name)
+  }
+
+  /// The directory this server is started in, below `root`.
+  pub fn directory(&self, root: &Path) -> std::path::PathBuf {
+    match &self.cwd {
+      Some(cwd) => root.join(cwd),
+      None => root.to_path_buf(),
+    }
   }
 
   /// The same entry with every `${NAME}` in an `env` value resolved by `lookup`.
@@ -67,9 +83,11 @@ impl McpServer {
     }
     Ok(Self {
       name: self.name.clone(),
+      enabled: self.enabled,
       command: self.command.clone(),
       args: self.args.clone(),
       env: resolved,
+      cwd: self.cwd.clone(),
     })
   }
 }
@@ -95,6 +113,54 @@ pub(crate) fn discover(root: &Path) -> Result<Vec<McpServer>, ProtocolError> {
   // promise if that ever stops being true: the wire order is configuration order.
   found.sort_by(|left, right| left.name.cmp(&right.name));
   Ok(found)
+}
+
+/// The node-resident servers one already-parsed `[mcp.servers]` table declares.
+///
+/// This is the same entry parser a workspace's `.mcp.json` goes through: a node
+/// entry is a TOML table converted to the JSON shape the parser owns, so both
+/// scopes have one schema, one name rule and one set of errors.
+pub(crate) fn node_servers(
+  file: &Path,
+  table: &toml::Table,
+) -> Result<Vec<McpServer>, ProtocolError> {
+  let mut found = Vec::with_capacity(table.len());
+  for (name, entry) in table {
+    let json = serde_json::to_value(entry).map_err(|error| {
+      invalid(
+        file,
+        format!("MCP server `{name}` cannot be read from the config: {error}"),
+      )
+    })?;
+    found.push(parse(file, name, &json)?);
+  }
+  found.sort_by(|left, right| left.name.cmp(&right.name));
+  Ok(found)
+}
+
+/// The node-resident servers a `weaved.toml` declares under `[mcp.servers]`.
+///
+/// Only that table is read: a reload of the node's MCP configuration does not
+/// re-validate the rest of the document, and a missing table is an empty list
+/// rather than an error.
+pub(crate) fn discover_node(file: &Path) -> Result<Vec<McpServer>, ProtocolError> {
+  let text = std::fs::read_to_string(file).map_err(|error| unreadable(file, &error))?;
+  let document: toml::Value = toml::from_str(&text).map_err(|error| {
+    invalid(
+      file,
+      format!("cannot parse the node config: {}", error.message()),
+    )
+  })?;
+  let Some(servers) = document.get("mcp").and_then(|mcp| mcp.get("servers")) else {
+    return Ok(Vec::new());
+  };
+  let Some(table) = servers.as_table() else {
+    return Err(invalid(
+      file,
+      "`mcp.servers` must be a table of server entries".to_string(),
+    ));
+  };
+  node_servers(file, table)
 }
 
 /// One `mcpServers` entry, or why it cannot be a stdio server.
@@ -123,6 +189,16 @@ fn parse(file: &Path, name: &str, entry: &serde_json::Value) -> Result<McpServer
       file,
       format!("MCP server `{name}` must be an object"),
     ));
+  };
+  let enabled = match entry.get("enabled") {
+    Some(serde_json::Value::Bool(enabled)) => *enabled,
+    None => true,
+    Some(other) => {
+      return Err(invalid(
+        file,
+        format!("MCP server `{name}` has an enabled that is not a boolean: {other}"),
+      ));
+    }
   };
   let command = match entry.get("command") {
     Some(serde_json::Value::String(command)) if !command.trim().is_empty() => command.clone(),
@@ -184,11 +260,30 @@ fn parse(file: &Path, name: &str, entry: &serde_json::Value) -> Result<McpServer
     }
   }
 
+  let cwd = match entry.get("cwd") {
+    Some(serde_json::Value::String(cwd)) if !cwd.trim().is_empty() => Some(cwd.clone()),
+    Some(serde_json::Value::String(_)) => {
+      return Err(invalid(
+        file,
+        format!("MCP server `{name}` declares an empty cwd"),
+      ));
+    }
+    Some(other) => {
+      return Err(invalid(
+        file,
+        format!("MCP server `{name}` has a cwd that is not a string: {other}"),
+      ));
+    }
+    None => None,
+  };
+
   Ok(McpServer {
     name: name.to_string(),
+    enabled,
     command,
     args,
     env,
+    cwd,
   })
 }
 

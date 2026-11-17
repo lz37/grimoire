@@ -43,6 +43,14 @@ fn wire_enums_declare_exactly_the_values_serde_emits() {
   literals("EnvironmentStatus", decl, &EnvironmentStatus::ALL);
   let decl = declaration(&module, "WorkspaceStatus");
   literals("WorkspaceStatus", decl, &WorkspaceStatus::ALL);
+  let decl = declaration(&module, "WorkspaceLifecycle");
+  literals("WorkspaceLifecycle", decl, &WorkspaceLifecycle::ALL);
+  let decl = declaration(&module, "WorkspaceReleaseOutcome");
+  literals(
+    "WorkspaceReleaseOutcome",
+    decl,
+    &WorkspaceReleaseOutcome::ALL,
+  );
   let decl = declaration(&module, "JobStatus");
   literals("JobStatus", decl, &JobStatus::ALL);
   let decl = declaration(&module, "JobKillOutcome");

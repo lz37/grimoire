@@ -51,16 +51,18 @@ classes! {
         FsStat, FsList, FsRead, FsWrite, FsEdit, FsDelete,
         JobList, JobGet, JobKill,
         ResultRead, ResultList, ResultRelease,
-        WorkspaceOpen, WorkspaceClose, WorkspaceReload, WorkspaceStatus, WorkspaceList
+        WorkspaceOpen, WorkspaceReload, WorkspaceStatus, WorkspaceList
     }
     stream {
         FsImage,
+        WorkspaceClose, WorkspaceRelease,
         ShellRun, ShellStart,
         SearchGlob, SearchGrep,
         LspDiagnostics, LspDefinition, LspReferences, LspHover,
         LspImplementation, LspTypeDefinition, LspSymbols, LspCodeActions,
         LspRename, LspRenameFile, LspRequest, LspStatus, LspCapabilities, LspReload,
-        McpStart, McpStop, McpRestart, McpList, McpDescribe, McpCall, McpResources, McpResource
+        McpStart, McpStop, McpRestart, McpList, McpDescribe, McpCall, McpResources, McpResource,
+        McpReload
     }
 }
 

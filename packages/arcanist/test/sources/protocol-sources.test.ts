@@ -1,12 +1,15 @@
+import { SigilError } from 'sigil'
 import { describe, expect, it, vi } from 'vitest'
 
+import { CoreError } from '#arcanist/domain/errors'
+import { parseTarget } from '#arcanist/domain/target'
 import { fsSource } from '#arcanist/sources/fs'
 import { jobSource } from '#arcanist/sources/job'
 import { lspSource } from '#arcanist/sources/lsp'
 import { mcpSource } from '#arcanist/sources/mcp'
 import { DEFAULT_SHELL_TIMEOUT_MS, shellSource } from '#arcanist/sources/shell'
 
-import type { RpcPort } from '#arcanist/ports/types'
+import type { HostMcpPort, RpcPort } from '#arcanist/ports/types'
 
 const scope = { node: 'dev', workspace: 'proj', root: '/roots/dev/proj' }
 
@@ -74,6 +77,285 @@ describe('mcp source', () => {
       arguments: { path: '/tmp/a' },
       max_bytes: 51200,
     })
+  })
+
+  it('routes every operation to a node target without a workspace', async () => {
+    const { port, request } = makeRpc((_node, method) => {
+      if (method === 'mcp.list') {
+        return { servers: [{ server: 'files', tools: [{ name: 'read_file' }] }] }
+      }
+      if (method === 'mcp.describe') {
+        return { tool: { name: 'read_file' }, sdk: '## read_file\n\ntype Args = {};\n' }
+      }
+      if (method === 'mcp.resources') {
+        return {
+          servers: [{ server: 'files', resources: [{ uri: 'memo://a' }], templates: [] }],
+        }
+      }
+      if (method === 'mcp.resource') {
+        return {
+          value: {
+            server: 'files',
+            contents: [{ uri: 'memo://a', text: '1:a' }],
+            first_line: 1,
+            last_line: 1,
+            total_lines: 1,
+            truncated: false,
+          },
+          facts: mcpFacts,
+        }
+      }
+      if (method === 'mcp.reload') {
+        return { servers: [{ server: 'files', status: 'running' }] }
+      }
+      return {
+        value: { content: [{ type: 'text', text: 'ok' }], isError: false },
+        facts: mcpFacts,
+      }
+    })
+    const source = mcpSource(port)
+    const node = { node: 'dev' }
+
+    await source.list(node, 'files')
+    await source.describe(node, 'files', 'read_file', ['1-1'])
+    await source.resources(node, 'files')
+    await source.resource(node, 'files', 'memo://a')
+    await source.call(node, 'files', 'read_file', {}, undefined, 'flat', { deadlineMs: 25 })
+    await source.reload(node, 'files', 50)
+
+    expect(request.mock.calls.map(([, method]) => method)).toEqual([
+      'mcp.list',
+      'mcp.describe',
+      'mcp.resources',
+      'mcp.resource',
+      'mcp.call',
+      'mcp.reload',
+    ])
+    for (const [, , params] of request.mock.calls) {
+      expect(params).not.toHaveProperty('workspace')
+    }
+    expect(request).toHaveBeenNthCalledWith(
+      5,
+      'dev',
+      'mcp.call',
+      {
+        server: 'files',
+        tool: 'read_file',
+        arguments: {},
+        max_bytes: 51200,
+      },
+      { deadlineMs: 25 },
+    )
+    expect(request).toHaveBeenNthCalledWith(
+      6,
+      'dev',
+      'mcp.reload',
+      { servers: ['files'], timeout_ms: 50 },
+      { deadlineMs: 5_050 },
+    )
+  })
+
+  it('uses flat tools and explicit targets for node list continuations', async () => {
+    const { port } = makeRpc((_node, method) =>
+      method === 'mcp.list'
+        ? {
+            servers: [
+              { server: 'files', tools: [{ name: 'read_file' }], next_selector: ['33-64'] },
+            ],
+          }
+        : {
+            servers: [
+              {
+                server: 'files',
+                resources: [{ uri: 'memo://a' }],
+                templates: [],
+                next_selector: ['2-3'],
+              },
+            ],
+          },
+    )
+    const source = mcpSource(port)
+
+    const list = await source.list(scope, 'files', undefined, 'flat')
+    expect(list.text).toContain(
+      'next: mcp_ls { target: "ws:proj", server: "files", selector: ["33-64"] }',
+    )
+    const resources = await source.resources(scope, 'files', undefined, 'flat')
+    expect(resources.text).toContain(
+      'next: mcp_res_ls { target: "ws:proj", server: "files", selector: ["2-3"] }',
+    )
+  })
+
+  it('uses node targets in flat continuations for node-resident servers', async () => {
+    const { port } = makeRpc((_node, method) =>
+      method === 'mcp.list'
+        ? {
+            servers: [
+              { server: 'files', tools: [{ name: 'read_file' }], next_selector: ['33-64'] },
+            ],
+          }
+        : {
+            value: {
+              server: 'files',
+              contents: [{ uri: 'memo://a', text: '1:a' }],
+              first_line: 1,
+              last_line: 1,
+              total_lines: 2,
+              truncated: true,
+              next_selector: ['2-2'],
+            },
+            facts: mcpFacts,
+          },
+    )
+    const source = mcpSource(port)
+    const node = { node: 'dev' }
+
+    const list = await source.list(node, 'files', undefined, 'flat')
+    expect(list.text).toContain(
+      'next: mcp_ls { target: "node:dev", server: "files", selector: ["33-64"] }',
+    )
+    const resource = await source.resource(node, 'files', 'memo://a', undefined, undefined, 'flat')
+    expect(resource.text).toContain(
+      'next: mcp_res { target: "node:dev", server: "files", uri: "memo://a", selector: ["2-2"] }',
+    )
+  })
+
+  it('uses request deadlines for flat calls and reload waits', async () => {
+    const { port, request } = makeRpc((_node, method) =>
+      method === 'mcp.call'
+        ? { value: { content: [{ type: 'text', text: 'ok' }] }, facts: mcpFacts }
+        : { workspace: 'proj', servers: [{ server: 'files', status: 'running' }] },
+    )
+    const source = mcpSource(port)
+    const controller = new AbortController()
+
+    await source.call(scope, 'files', 'ping', {}, undefined, 'flat', {
+      deadlineMs: 5,
+      signal: controller.signal,
+    })
+    expect(request).toHaveBeenCalledWith(
+      'dev',
+      'mcp.call',
+      {
+        workspace: 'proj',
+        server: 'files',
+        tool: 'ping',
+        arguments: {},
+        max_bytes: 51200,
+      },
+      { deadlineMs: 5, signal: controller.signal },
+    )
+
+    const reloaded = await source.reload(scope, 'files', 2500)
+    expect(reloaded.text).toBe('files: running')
+    // The wait budget is its own field; the transport deadline is larger so the
+    // node's structured timeout can still answer within it.
+    expect(request).toHaveBeenCalledWith(
+      'dev',
+      'mcp.reload',
+      { workspace: 'proj', servers: ['files'], timeout_ms: 2500 },
+      { deadlineMs: 7_500 },
+    )
+  })
+
+  it('keeps a reload deadline inside the largest timer a link can hold', async () => {
+    const { port, request } = makeRpc(() => ({ servers: [] }))
+    const source = mcpSource(port)
+
+    // A budget at the timer's own bound must not add headroom past it: an
+    // overflowing delay fires at once instead of waiting.
+    await source.reload({ node: 'dev' }, undefined, 2_147_483_647)
+    expect(request).toHaveBeenCalledWith(
+      'dev',
+      'mcp.reload',
+      { timeout_ms: 2_147_483_647 },
+      { deadlineMs: 2_147_483_647 },
+    )
+
+    // An ordinary budget keeps its reserve.
+    await source.reload({ node: 'dev' }, 'files', 25)
+    expect(request).toHaveBeenLastCalledWith(
+      'dev',
+      'mcp.reload',
+      { servers: ['files'], timeout_ms: 25 },
+      { deadlineMs: 5_025 },
+    )
+  })
+
+  it('gives the node-resident reload timeout a complete flat node target', async () => {
+    const message =
+      'dev: the MCP reload of the node-resident MCP servers is still running after 25 ms; it continues, so observe it with mcp.list'
+    const wire = {
+      reason: 'mcp_reload_in_progress',
+      target: 'node',
+      scope: 'node',
+      timeout: 25,
+      server: 'files',
+    }
+    // The transport raises the wire failure; a core-side caller may raise the
+    // same body itself. Both reach the model with one parsed target.
+    for (const thrown of [
+      new SigilError('timeout', message, { data: wire }),
+      new CoreError('timeout', message, wire),
+    ]) {
+      const source = mcpSource(
+        makeRpc(() => {
+          throw thrown
+        }).port,
+      )
+      const failure: unknown = await source
+        .reload({ node: 'dev' }, 'files', 25)
+        .catch((error: unknown) => error)
+
+      expect(failure).toBeInstanceOf(CoreError)
+      expect(failure).toMatchObject({ code: 'timeout', message })
+      expect(failure).toMatchObject({ data: { ...wire, target: 'node:dev' } })
+      // The rewritten field is exactly what the shared target parser accepts.
+      const data = (failure as CoreError).data as { readonly target: string }
+      expect(parseTarget(data.target)).toEqual({ kind: 'node', node: 'dev' })
+    }
+  })
+
+  it('leaves a workspace timeout and every other failure untouched', async () => {
+    const workspaceTimeout = new SigilError(
+      'timeout',
+      'the MCP reload of workspace "proj" is still running after 25 ms',
+      {
+        data: {
+          reason: 'mcp_reload_in_progress',
+          target: 'ws:proj',
+          workspace: 'proj',
+          timeout: 25,
+        },
+      },
+    )
+    const unrelated = new SigilError('mcp_unavailable', 'no MCP runtime is mounted', {
+      data: { reason: 'invalid_params' },
+    })
+    const otherReason = new CoreError('timeout', 'slow', {
+      reason: 'lsp_reload_in_progress',
+      target: 'node',
+    })
+    const defect = new RangeError('boom')
+    const cases: readonly {
+      readonly target: typeof scope | { readonly node: string }
+      readonly thrown: unknown
+    }[] = [
+      { target: scope, thrown: workspaceTimeout },
+      { target: { node: 'dev' }, thrown: unrelated },
+      { target: { node: 'dev' }, thrown: otherReason },
+      { target: { node: 'dev' }, thrown: defect },
+    ]
+
+    for (const { target, thrown } of cases) {
+      const source = mcpSource(
+        makeRpc(() => {
+          throw thrown
+        }).port,
+      )
+      // Identity, not just shape: an untouched failure is the very object thrown.
+      await expect(source.reload(target, 'files', 25)).rejects.toBe(thrown)
+    }
   })
 
   it('keeps a fitting answer as the upstream value and its own body', async () => {
@@ -178,6 +460,17 @@ describe('mcp source', () => {
     expect(read.text).toContain(
       'next: mcp { action: "resource", node: "dev", workspace: "proj", server: "files", uri: "memo://requested", selector: ["2-301"] }',
     )
+    const flat = await source.resource(
+      scope,
+      'files',
+      'memo://requested',
+      undefined,
+      undefined,
+      'flat',
+    )
+    expect(flat.text).toContain(
+      'next: mcp_res { target: "ws:proj", server: "files", uri: "memo://requested", selector: ["2-301"] }',
+    )
   })
 
   it('does not call an out-of-range page an empty resource', async () => {
@@ -256,15 +549,19 @@ describe('mcp source', () => {
     expect(first.text).toContain(
       'next: mcp { action: "describe", node: "dev", workspace: "proj", server: "files", tool: "read_file", selector: ["folded:2001-2001"] }',
     )
+    const flat = await source.describe(scope, 'files', 'read_file', [], 'flat')
+    expect(flat.text).toContain(
+      'next: mcp_tool_describe { target: "ws:proj", server: "files", tool: "read_file", selector: ["folded:2001-2001"] }',
+    )
 
     const continuation = await source.describe(scope, 'files', 'read_file', ['folded:2001-2001'])
     expect(continuation.text).toBe('2001:line 2001')
     expect(continuation.value).toMatchObject({ total_lines: 2001, truncated: false })
   })
 
-  it('requires a workspace', async () => {
+  it('requires a resolved target', async () => {
     const source = mcpSource({ request: vi.fn() })
-    await expect(source.list({ node: 'dev' })).rejects.toMatchObject({ code: 'target_required' })
+    await expect(source.list(undefined)).rejects.toMatchObject({ code: 'target_required' })
   })
 })
 
@@ -273,6 +570,17 @@ const unusedRpc = (): RpcPort =>
   makeRpc(() => {
     throw new Error('a node must never answer a global MCP call')
   }).port
+
+function hostPort(list: HostMcpPort['list'], call: HostMcpPort['call']): HostMcpPort {
+  return {
+    list,
+    call,
+    resources: vi.fn(),
+    resource: vi.fn(),
+    describe: vi.fn(),
+    reload: vi.fn(),
+  }
+}
 
 describe('host MCP plane', () => {
   it('lists the host catalog through the same renderer a node page uses', async () => {
@@ -287,12 +595,12 @@ describe('host MCP plane', () => {
     ]
     const list = vi.fn(async () => rows)
     const call = vi.fn()
-    const source = mcpSource(unusedRpc(), { list, call })
+    const source = mcpSource(unusedRpc(), hostPort(list, call))
 
     const outcome = await source.hostList('files', ['1-32'])
 
     expect(outcome.text).toBe(
-      'files: tools [read_file]\nnext: mcp { action: "list", server: "files", selector: ["33-64"] }',
+      'files: tools [read_file]\nnext: mcp_ls { target: "global", server: "files", selector: ["33-64"] }',
     )
     expect(outcome.value).toStrictEqual({ servers: rows })
     expect(list.mock.calls).toEqual([['files', ['1-32']]])
@@ -302,7 +610,7 @@ describe('host MCP plane', () => {
   it('forwards the budget and signal and renders a fitting host answer', async () => {
     const upstream = { content: [{ type: 'text', text: 'ok' }], isError: false }
     const call = vi.fn(async () => ({ value: upstream, facts: mcpFacts }))
-    const source = mcpSource(unusedRpc(), { list: vi.fn(), call })
+    const source = mcpSource(unusedRpc(), hostPort(vi.fn(), call))
     const controller = new AbortController()
 
     const outcome = await source.hostCall(
@@ -327,7 +635,7 @@ describe('host MCP plane', () => {
   it('keeps a tool-level isError answer a successful host call', async () => {
     const upstream = { content: [{ type: 'text', text: 'bad arguments' }], isError: true }
     const call = vi.fn(async () => ({ value: upstream, facts: mcpFacts }))
-    const source = mcpSource(unusedRpc(), { list: vi.fn(), call })
+    const source = mcpSource(unusedRpc(), hostPort(vi.fn(), call))
 
     const outcome = await source.hostCall(
       'files',
@@ -352,7 +660,7 @@ describe('host MCP plane', () => {
     }
     const facts = { ...mcpFacts, bytes_seen: 70_000, bytes_kept: 70_000, total_lines: 1_200 }
     const call = vi.fn(async () => ({ value: summary, id: '9-1k', facts }))
-    const source = mcpSource(unusedRpc(), { list: vi.fn(), call })
+    const source = mcpSource(unusedRpc(), hostPort(vi.fn(), call))
 
     const outcome = await source.hostCall(
       'files',
@@ -384,11 +692,43 @@ describe('host MCP plane', () => {
     })
   })
 
-  it('has no static resource operation that could turn into a result', async () => {
-    const source = mcpSource(unusedRpc(), { list: vi.fn(), call: vi.fn() })
+  it('pages global static resources with flat global continuations and no result id', async () => {
+    const port: HostMcpPort = {
+      ...hostPort(vi.fn(), vi.fn()),
+      resources: async () => [
+        {
+          server: 'files',
+          resources: [{ uri: 'memo://a' }],
+          templates: [],
+          total: 2,
+          truncated: true,
+          next_selector: ['2-2'],
+        },
+      ],
+      resource: async () => ({
+        value: {
+          server: 'files',
+          contents: [{ uri: 'memo://a', text: '1:a' }],
+          first_line: 1,
+          last_line: 1,
+          total_lines: 2,
+          truncated: true,
+          next_selector: ['2-2'],
+        },
+        facts: mcpFacts,
+      }),
+    }
+    const source = mcpSource(unusedRpc(), port)
 
-    expect('hostResource' in source).toBe(false)
-    expect('hostResources' in source).toBe(false)
+    const listed = await source.hostResources('files', undefined, 'flat')
+    expect(listed.text).toContain(
+      'next: mcp_res_ls { target: "global", server: "files", selector: ["2-2"] }',
+    )
+    const read = await source.hostResource('files', 'memo://a', undefined, undefined, 'flat')
+    expect(read.text).not.toContain('result_read')
+    expect(read.text).toContain(
+      'next: mcp_res { target: "global", server: "files", uri: "memo://a", selector: ["2-2"] }',
+    )
   })
 })
 

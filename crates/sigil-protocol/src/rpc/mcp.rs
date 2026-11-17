@@ -7,21 +7,54 @@ use super::shared::DEFAULT_RESULT_BYTES;
 use super::workspace::WorkspaceStatus;
 use crate::error::ProtocolError;
 
-/// Parameters of `mcp.start`, `mcp.stop`, `mcp.restart` and `mcp.list`: one
-/// workspace and which of its configured MCP servers are selected.
+/// Parameters of `mcp.start`, `mcp.stop`, `mcp.restart` and `mcp.list`: which
+/// configured MCP servers are selected, and which scope holds them.
 ///
-/// `servers` absent means every server the workspace configures; an empty array
+/// `servers` absent means every server the scope configures; an empty array
 /// means none, which is a successful call that changes nothing. The two are
 /// different requests, so the field distinguishes "all" from "none" instead of
 /// collapsing both into an empty list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct McpServersParams {
-  /// Workspace whose MCP servers are selected.
-  pub workspace: String,
+  /// Workspace whose MCP servers are selected. Absent selects the node-resident
+  /// servers, which the node started with itself and never reclaims.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub workspace: Option<String>,
   /// Servers to act on, by their configured names; absent selects every one.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub servers: Option<Vec<String>>,
+}
+
+/// Parameters of `mcp.reload`: one workspace and which of its servers are
+/// reconciled against the configuration on disk.
+///
+/// `servers` absent reconciles every server the previous and the re-read
+/// configuration name; an empty array reconciles none. Expiry answers `timeout`
+/// with `data.reason: "mcp_reload_in_progress"` while the accepted reconcile
+/// continues.
+///
+/// `timeout_ms` is the caller's wait budget, separate from the request's
+/// `deadline_ms` on purpose: the transport deadline carries headroom past the
+/// budget so the structured `timeout` answer still crosses the link, while the
+/// node spends exactly the budget the caller asked for. Absent falls back to
+/// `deadline_ms`, which is the whole budget for a caller that sends no field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct McpReloadParams {
+  /// Workspace whose `.mcp.json` is re-read. Absent re-reads the node's own
+  /// `[mcp.servers]` table instead, for the node-resident scope.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub workspace: Option<String>,
+  /// Servers to reconcile, by their configured names; absent selects every one.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub servers: Option<Vec<String>>,
+  /// Caller's wait budget in milliseconds; absent spends `deadline_ms` instead.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub timeout_ms: Option<u64>,
 }
 
 /// One MCP server's state after `mcp.start`, `mcp.stop` or `mcp.restart`.
@@ -41,10 +74,13 @@ pub struct McpServerState {
 }
 
 /// `mcp.start`, `mcp.stop` and `mcp.restart` result: one state per selected
-/// server, in the order the workspace configures them.
+/// server, in the order the scope configures them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct McpLifecycleResult {
-  pub workspace: String,
+  /// The workspace answered for; absent means the node-resident scope.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub workspace: Option<String>,
   pub servers: Vec<McpServerState>,
 }
 
@@ -73,10 +109,13 @@ pub struct McpServerTools {
   pub next_selector: Option<Vec<String>>,
 }
 
-/// Parameters of `mcp.list`: one workspace, optional server selection, and a tool window.
+/// Parameters of `mcp.list`: one scope, optional server selection, and a tool window.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct McpListParams {
-  pub workspace: String,
+  /// Workspace whose servers are listed; absent lists the node-resident scope.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub workspace: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub servers: Option<Vec<String>>,
@@ -89,15 +128,21 @@ pub struct McpListParams {
 /// `mcp.list` result: one selected page per server that is running.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct McpListResult {
-  pub workspace: String,
+  /// The workspace answered for; absent means the node-resident scope.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub workspace: Option<String>,
   pub servers: Vec<McpServerTools>,
 }
 
 /// Parameters of `mcp.describe`: the one tool whose full description is wanted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct McpToolParams {
-  /// Workspace whose MCP server holds the tool.
-  pub workspace: String,
+  /// Workspace whose MCP server holds the tool; absent selects the
+  /// node-resident scope.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub workspace: Option<String>,
   /// Configured server name.
   pub server: String,
   /// Tool name as the server's catalog spells it.
@@ -124,8 +169,11 @@ pub struct McpDescribeResult {
 /// successful call — it is the upstream's answer, not a transport failure.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct McpCallParams {
-  /// Workspace whose MCP server holds the tool.
-  pub workspace: String,
+  /// Workspace whose MCP server holds the tool; absent selects the
+  /// node-resident scope.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub workspace: Option<String>,
   /// Configured server name.
   pub server: String,
   /// Tool name as the server's catalog spells it.
@@ -147,8 +195,11 @@ pub struct McpCallParams {
 /// never exposes its pagination tokens.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct McpResourcesParams {
-  /// Workspace whose MCP servers are asked.
-  pub workspace: String,
+  /// Workspace whose MCP servers are asked; absent selects the node-resident
+  /// scope.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub workspace: Option<String>,
   /// Servers to ask, by their configured names; absent selects every one.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
@@ -191,15 +242,21 @@ pub struct McpServerResources {
 /// `mcp.resources` result: one page per selected server that is running.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct McpResourcesResult {
-  pub workspace: String,
+  /// The workspace answered for; absent means the node-resident scope.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub workspace: Option<String>,
   pub servers: Vec<McpServerResources>,
 }
 
 /// Parameters of `mcp.resource`: one resource URI of one server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct McpResourceParams {
-  /// Workspace whose MCP server holds the resource.
-  pub workspace: String,
+  /// Workspace whose MCP server holds the resource; absent selects the
+  /// node-resident scope.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub workspace: Option<String>,
   /// Configured server name.
   pub server: String,
   /// The resource URI exactly as the server listed it, or as a template expands it.

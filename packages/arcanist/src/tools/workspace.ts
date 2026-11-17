@@ -1,10 +1,13 @@
 import { CoreError } from '#arcanist/domain/errors'
+import { openWorkspaceWithMcp } from '#arcanist/operations/workspace'
+import { HOST_WORKSPACE_CLOSE_TIMEOUT_MS } from '#arcanist/runtime/bindings'
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
 import {
   assertNoSelector,
   assertSelector,
   selectorPropertyForActions,
 } from '#arcanist/selection/schema'
+import { agentIdentity } from '#arcanist/tools/spec'
 
 import type { ToolSpec } from '#arcanist/tools/spec'
 
@@ -60,13 +63,21 @@ export const workspaceTool: ToolSpec<WorkspaceArgs> = {
       if (args.path === undefined) {
         throw new CoreError('path_invalid', 'open needs a real path')
       }
-      return ctx.workspace.open(node, args.path, args.name)
+      return openWorkspaceWithMcp(ctx, node, args.path, args.name)
     }
 
     if (args.name === undefined) {
       throw new CoreError('ws_unknown', `${action} needs a workspace name`)
     }
-    if (action === 'close') return ctx.workspace.close(node, args.name)
+    if (action === 'close') {
+      // The grouped tool exposes no timeout, so the host grants its own finite
+      // graceful wait; the flat tool's caller supplies theirs.
+      const agent = agentIdentity(ctx.agentId)
+      return ctx.workspace.close(node, args.name, {
+        timeoutMs: HOST_WORKSPACE_CLOSE_TIMEOUT_MS,
+        ...(agent === undefined ? {} : { agent }),
+      })
+    }
     if (action === 'reload') return ctx.workspace.reload(node, args.name)
     return ctx.workspace.status(node, args.name, args.selector)
   },

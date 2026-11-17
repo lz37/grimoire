@@ -18,7 +18,12 @@ describe('mcp tool', () => {
         call: vi.fn(),
         resource: vi.fn(),
         control: vi.fn(),
+        reload: vi.fn(),
         hostList: vi.fn(),
+        hostResources: vi.fn(),
+        hostResource: vi.fn(),
+        hostDescribe: vi.fn(),
+        hostReload: vi.fn(),
         hostCall: vi.fn(),
       },
     })
@@ -42,7 +47,12 @@ describe('mcp tool', () => {
         call,
         resource: vi.fn(),
         control: vi.fn(),
+        reload: vi.fn(),
         hostList: vi.fn(),
+        hostResources: vi.fn(),
+        hostResource: vi.fn(),
+        hostDescribe: vi.fn(),
+        hostReload: vi.fn(),
         hostCall: vi.fn(),
       },
     })
@@ -58,6 +68,8 @@ describe('mcp tool', () => {
       'read_file',
       { path: '/tmp/a' },
       undefined,
+      'grouped',
+      { signal: ctx.signal },
     )
   })
 
@@ -73,7 +85,12 @@ describe('mcp tool', () => {
         call,
         resource,
         control: vi.fn(),
+        reload: vi.fn(),
         hostList: vi.fn(),
+        hostResources: vi.fn(),
+        hostResource: vi.fn(),
+        hostDescribe: vi.fn(),
+        hostReload: vi.fn(),
         hostCall: vi.fn(),
       },
     })
@@ -93,6 +110,8 @@ describe('mcp tool', () => {
       'read_file',
       {},
       4096,
+      'grouped',
+      { signal: ctx.signal },
     )
     expect(resource).toHaveBeenCalledWith(
       { node: 'dev', workspace: 'proj', root: '/roots/dev/proj' },
@@ -139,7 +158,12 @@ describe('mcp tool', () => {
         call: vi.fn(),
         resource,
         control: vi.fn(),
+        reload: vi.fn(),
         hostList: vi.fn(),
+        hostResources: vi.fn(),
+        hostResource: vi.fn(),
+        hostDescribe: vi.fn(),
+        hostReload: vi.fn(),
         hostCall: vi.fn(),
       },
     })

@@ -34,6 +34,10 @@ const reply = (request: Request): WeavedToSigil => {
   if (request.method === 'workspace.open') {
     return ok(request, { name: 'proj', path: ROOT, status: 'stopped', lsp: [], mcp: [] })
   }
+  // An open starts the workspace's configured MCP servers; this node has none.
+  if (request.method === 'mcp.start') {
+    return ok(request, { workspace: 'proj', servers: [] })
+  }
   if (request.method === 'fs.read') {
     return ok(request, {
       path: `${ROOT}/${readPath}`,

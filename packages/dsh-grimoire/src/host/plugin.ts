@@ -18,6 +18,7 @@ import {
 import { GRIMOIRE_HOST, setGrimoireHost } from '#dsh-grimoire/contract'
 import { buildPorts } from '#dsh-grimoire/host/ports'
 import { DEFAULT_PRESET_CONFIG, grimoirePreset } from '#dsh-grimoire/host/preset'
+import { createAgentWorkspaceReleaser } from '#dsh-grimoire/host/release'
 import { createLspAdvice } from '#dsh-grimoire/lsp-hints/runtime'
 import { createHostMcpPort, createHostMcpRuntime } from '#dsh-grimoire/mcp/index'
 import { asJobFinished, deliverJobFinished } from '#dsh-grimoire/notices/job-finished'
@@ -36,6 +37,7 @@ import type { SigilLink, HeartbeatBudget, NodeNotice } from 'sigil'
 
 import type { GrimoireHost } from '#dsh-grimoire/contract'
 import type { PresetConfig } from '#dsh-grimoire/host/preset'
+import type { AgentWorkspaceReleaser } from '#dsh-grimoire/host/release'
 import type { LspAdvice } from '#dsh-grimoire/lsp-hints/runtime'
 import type { McpServerConfig } from '#dsh-grimoire/mcp/config'
 import type { HostMcpRuntime } from '#dsh-grimoire/mcp/runtime'
@@ -234,18 +236,26 @@ export function apply(ctx: Context, config?: Config): void {
   })
   const log = ctx.logger(name)
   const plane = openHostPlane(ctx, log, config)
+  /**
+   * The process-wide node endpoint.
+   *
+   * It owns the WebSocket server, the accepted set, and the `node_id -> link`
+   * index. The host owns the route, the registry projection, and every Agent
+   * concern; the hub knows none of those.
+   */
+  const hub = new SigilHub({ trusted, heartbeat, now: () => new Date(), log })
 
   const host: Host = {
     ctx,
     log,
+    hub,
     /**
-     * The process-wide node endpoint.
+     * The Agent-lease fan-out.
      *
-     * It owns the WebSocket server, the accepted set, and the `node_id -> link`
-     * index. The host owns the route, the registry projection, and every Agent
-     * concern; the hub knows none of those.
+     * It addresses every connected node, so it is built from the hub and lives
+     * exactly as long as this plugin instance's links do.
      */
-    hub: new SigilHub({ trusted, heartbeat, now: () => new Date(), log }),
+    releases: createAgentWorkspaceReleaser({ hub, log: (message) => log.warn(message) }),
     toolErrors,
     /**
      * The Agent target-policy index.
@@ -293,6 +303,8 @@ interface Host {
   readonly ctx: Context
   readonly log: Logger
   readonly hub: SigilHub
+  /** Releases a disposed Agent's leases on every connected node. */
+  readonly releases: AgentWorkspaceReleaser
   readonly toolErrors: SigilToolErrorBoundary
   /** The Agent target-policy index the core's ports read. */
   readonly access: DurableAgentAccessStore
@@ -654,7 +666,7 @@ interface ArcanistParts {
  * @returns the runtime and the two objects whose lifetimes its listeners own.
  */
 function installArcanist(host: Host): ArcanistParts {
-  const { ctx, hub, log, access, disposeHooks, compactHooks } = host
+  const { ctx, hub, log, access, releases, disposeHooks, compactHooks } = host
   const { formatOnWrite, configHints } = host
 
   /**
@@ -729,8 +741,13 @@ function installArcanist(host: Host): ArcanistParts {
       // borrowing a node's.
       ...(host.results === undefined ? {} : { hostResults: host.results }),
       hostMcp: host.mcp,
+      releases,
     }),
   )
+  const releaseMirror = (nodeId: string, name: string): void => {
+    arcanist.forgetWorkspace(nodeId, name)
+  }
+  releases.onReleased(releaseMirror)
   return { arcanist, lspAdvice, contextPush }
 }
 
@@ -863,16 +880,29 @@ function installNodeReplacement(host: Host, parts: ArcanistParts): void {
  * mounts the route on dsh's web server and closes the hub when its fiber is
  * disposed, so a reload cannot leave a half-served node behind.
  */
-function installSigilRoute({ ctx, hub }: Host): void {
+function installSigilRoute({ ctx, hub, releases }: Host): void {
   ctx.effect(() => {
     const route: WebUpgradeRoute = {
       path: SIGIL_WS_PATH,
       handler: (request, socket, head) => hub.handleUpgrade(request, socket, head),
     }
     const disposeRoute = ctx.webServer.registerUpgrade(route)
+    // A lease release parked on an offline node is resumed by the reconnect
+    // that makes it addressable again, so nothing polls the registry.
+    const stopAdmissions = hub.onAdmitted((link) => {
+      const nodeId = link.nodeId
+      if (nodeId !== undefined) releases.nodeOnline(nodeId)
+    })
     return async () => {
       disposeRoute()
-      await hub.close()
+      stopAdmissions()
+      // Nothing can be delivered once the hub is closed, so a retry is stopped
+      // before it is started: `shutdown` drops the entries still waiting for a
+      // node and releases their `workspace.open` waiters, while attempts already
+      // on the wire are failed by the close below and settle here. Plugin unload
+      // never releases a lease of its own: a reload's Agents stay alive.
+      releases.shutdown()
+      await Promise.all([hub.close(), releases.settle()])
     }
   })
 }
@@ -948,6 +978,11 @@ function installAgentPlane(host: Host, arcanist: Arcanist): void {
     // A probe that outlived the agent must not deliver into a later agent that
     // reuses the same id.
     for (const listener of disposeHooks) listener(String(agent.id))
+    // The leases this Agent acquired end with it: every connected node drops
+    // what that identity still holds, including the graceful close of a
+    // workspace nobody else holds. A node that fails is logged inside the
+    // fan-out, never thrown here — dsh's disposal has already committed.
+    void host.releases.release(String(agent.id))
   })
 
   ctx.effect(() => {

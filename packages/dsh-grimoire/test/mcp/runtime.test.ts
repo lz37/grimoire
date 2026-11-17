@@ -1,3 +1,4 @@
+import { ResourceTemplate } from '@modelcontextprotocol/server'
 import { describe, expect, it } from 'vitest'
 import { z } from 'zod'
 
@@ -287,6 +288,69 @@ describe('createHostMcpRuntime', () => {
       })
     } finally {
       await shutdown(runtime, [alpha, beta])
+    }
+  })
+
+  it('never retries a failed server on access', async () => {
+    let attempts = 0
+    const transport: McpTransportFactory = () => {
+      attempts += 1
+      throw new Error('down')
+    }
+    const runtime = await createHostMcpRuntime(
+      { alpha: { command: 'alpha' } },
+      { transport, environment: {} },
+    )
+    try {
+      await expect(runtime.listTools('alpha')).rejects.toMatchObject({
+        code: 'mcp_unavailable',
+        data: { reason: 'mcp_start_failed', server: 'alpha' },
+      })
+      await expect(runtime.listTools('alpha')).rejects.toMatchObject({
+        code: 'mcp_unavailable',
+      })
+      await expect(runtime.describeTool('alpha', 'echo')).rejects.toMatchObject({
+        code: 'mcp_unavailable',
+      })
+      await expect(runtime.readResource('alpha', 'doc:///x')).rejects.toMatchObject({
+        code: 'mcp_unavailable',
+      })
+      // A read is not a hidden reload: one attempt happened, at startup.
+      expect(attempts).toBe(1)
+    } finally {
+      await shutdown(runtime, [])
+    }
+  })
+
+  it('enumerates every resource and reads one exactly, without paging it', async () => {
+    const alpha = await linkServer('alpha', (server: McpServer) => {
+      registerEcho(server)
+      server.registerResource('doc', 'doc:///one', { mimeType: 'text/plain' }, () => ({
+        contents: [{ uri: 'doc:///one', mimeType: 'text/plain', text: 'one\ntwo' }],
+      }))
+      server.registerResource(
+        'templated',
+        new ResourceTemplate('file:///{path}', { list: undefined }),
+        { mimeType: 'text/plain' },
+        (uri) => ({ contents: [{ uri: uri.href, text: 'templated' }] }),
+      )
+    })
+    const runtime = await createHostMcpRuntime(
+      { alpha: { command: 'alpha' } },
+      { transport: factoryOf([alpha]) },
+    )
+    try {
+      const listing = await runtime.listResources('alpha')
+      expect(listing.resources).toHaveLength(1)
+      expect(listing.resources[0]).toMatchObject({ uri: 'doc:///one', name: 'doc' })
+      expect(listing.templates[0]).toMatchObject({ uriTemplate: 'file:///{path}' })
+      // The upstream answer is complete and unpaged: the runtime decides no page.
+      const answer = await runtime.readResource('alpha', 'doc:///one')
+      expect(answer).toMatchObject({
+        contents: [{ uri: 'doc:///one', mimeType: 'text/plain', text: 'one\ntwo' }],
+      })
+    } finally {
+      await shutdown(runtime, [alpha])
     }
   })
 })

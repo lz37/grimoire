@@ -27,30 +27,84 @@
 //! * **A name is not a boundary.** A workspace-relative path is joined to the
 //!   root and then resolved by the same `fs` code as an absolute one, with the
 //!   semantics symlinks already had.
+//!
+//! A selective reload adds a fourth: **the registry holds what was reconciled.**
+//! `mcp_reload` parses the whole file, but installs only the servers it names, so
+//! an entry it did not touch still differs from the file and the reload that names
+//! it later can see the change instead of answering `unchanged`.
+//!
+//! # Leases and graceful close
+//!
+//! The node is the lease authority. `workspace.open` records the calling
+//! `Request.agent` as a distinct holder of the one registration for that
+//! canonical root: the same agent's repeat is idempotent, a second agent becomes
+//! another holder, and a name or root that maps somewhere else keeps its
+//! `ws_name_taken` / `ws_path_taken` refusal. The agent identity is the request
+//! label alone — never an alias, a path or a session.
+//!
+//! `workspace.close` needs no other holder. Admission and the `Open → Closing`
+//! transition happen in one write-lock section, so a refused close changed
+//! nothing and an accepted one admits no new work from that instant. Operations
+//! admitted before it keep running and are drained by [`Activity`]; only then
+//! are the language servers and MCP servers ended gracefully, and only a cleanup
+//! that confirmed every service removes the binding. A caller's `timeout_ms`
+//! bounds its own wait: expiry answers `ws_close_in_progress` while the cleanup
+//! continues, a failure answers `workspace_close_failed`, and both leave the
+//! record `Closing` and retryable. `workspace.release` drops a disposed agent's
+//! leases through the same path and admits the close of a workspace left with no
+//! holders in the same lock section.
 
+pub mod close;
 pub mod environment;
 pub mod lsp;
 pub mod mcp;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use sigil_protocol::error::{ErrorCode, ProtocolError};
+use sigil_protocol::frame::Request;
 use sigil_protocol::node::{NODE_NAME_REGEX, validate_node_name};
+use sigil_protocol::rpc::methods::Method;
 use sigil_protocol::rpc::shared::{DETAIL_NUL, REASON_INVALID_PARAMS};
 use sigil_protocol::rpc::workspace::{
-  WorkspaceInfo, WorkspaceListResult, WorkspaceNameParams, WorkspaceOpenParams, WorkspaceService,
-  WorkspaceStatus,
+  WorkspaceInfo, WorkspaceLifecycle, WorkspaceListResult, WorkspaceNameParams, WorkspaceOpenParams,
+  WorkspaceService, WorkspaceStatus,
 };
+use tokio::sync::watch;
 
+pub use self::close::{CloseJob, close, release};
 pub use self::environment::Environment;
 pub use self::lsp::{LspRuntime, LspServer};
-pub use self::mcp::{IdleStop, McpRuntime, McpServer, McpWorkspace};
+pub use self::mcp::{
+  IdleStop, McpCloseReport, McpRuntime, McpScope, McpServer, McpWorkspace, NODE_SCOPE_NAME,
+};
 use crate::config::EnvironmentConfig;
 use crate::fs::path;
+
+/// The agent identity a request that carries no `Request.agent` holds.
+///
+/// The host normally labels every request with its agent id. A caller that does
+/// not is still one distinct holder rather than every anonymous caller sharing
+/// no lease at all: "absent" is a node-defined alias, and two such callers count
+/// as the same agent exactly as two requests from one labelled agent do.
+pub const ANONYMOUS_AGENT: &str = "anonymous";
+
+/// `data.reason` for a close refused because another agent holds a lease.
+pub const REASON_WS_IN_USE: &str = "ws_in_use";
+
+/// `data.reason` for work on a workspace that is already closing.
+pub const REASON_WS_CLOSING: &str = "ws_closing";
+
+/// `data.reason` for a close whose caller wait expired while it continues.
+pub const REASON_WS_CLOSE_IN_PROGRESS: &str = "ws_close_in_progress";
+
+/// `data.reason` for a close whose service cleanup did not confirm.
+pub const REASON_WORKSPACE_CLOSE_FAILED: &str = "workspace_close_failed";
 
 /// `data.reason` for a configuration file whose shape this node cannot list.
 pub const REASON_CONFIG_INVALID: &str = "config_invalid";
@@ -86,6 +140,176 @@ pub struct Registration {
   pub info: WorkspaceInfo,
 }
 
+/// One admitted graceful close, as the request that starts or joins it sees it.
+///
+/// `start` is true exactly once per attempt: the caller that must spawn the
+/// cleanup worker. Every later caller (a retry, a release, a second close from
+/// another link) gets the same job with `start == false` and waits on it.
+#[derive(Debug, Clone)]
+pub struct CloseAdmission {
+  /// Workspace name; the binding that will stop resolving on success.
+  pub name: String,
+  /// Registration being ended; exactly this one is removed, never a newer one.
+  pub registration: u64,
+  /// Wire record at admission: service list, `lifecycle: closing`, 0 holders.
+  pub info: WorkspaceInfo,
+  /// The MCP servers of this registration, captured before any await.
+  pub mcp: McpWorkspace,
+  /// In-flight operations the cleanup drains before stopping services.
+  pub activity: Arc<Activity>,
+  /// Shared outcome every caller waits on.
+  pub job: Arc<CloseJob>,
+  /// Whether this caller owns spawning the cleanup worker.
+  pub start: bool,
+}
+
+/// One workspace a lease release touched.
+#[derive(Debug, Clone)]
+pub struct ReleaseItem {
+  pub name: String,
+  /// Leases still held after the release; 0 once the workspace is closing.
+  pub holder_count: u32,
+  /// The close the release admitted because no holder remained.
+  pub admission: Option<CloseAdmission>,
+}
+
+/// Whether a workspace accepts work or is closing, and who holds it.
+///
+/// A close has two states only: a removed binding is `unknown` to the registry,
+/// not a stored `closed` record. The transition is pure so the admission rule
+/// has one definition and tests can drive it without a registry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceState {
+  /// Accepting work; every distinct agent that opened it holds one lease.
+  Open { holders: BTreeSet<String> },
+  /// Admitted for graceful close: no new lease and no new workspace-scoped
+  /// operation is accepted, and the binding stays until cleanup confirms.
+  Closing { owner: String },
+}
+
+/// Why [`begin_close`] refused a transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseError {
+  /// Another agent still holds a lease.
+  InUse {
+    /// Holders other than the caller; what `ws_in_use` reports.
+    other_holders: usize,
+    /// Every holder, including the caller's own lease.
+    holders: usize,
+  },
+}
+
+impl WorkspaceState {
+  /// Whether `agent` currently holds a lease.
+  fn holds(&self, agent: &str) -> bool {
+    matches!(self, Self::Open { holders } if holders.contains(agent))
+  }
+
+  /// Whether this agent admitted the close that is now running.
+  fn owned_by(&self, agent: &str) -> bool {
+    matches!(self, Self::Closing { owner } if owner == agent)
+  }
+}
+
+/// Admit a graceful close of `state` for `caller`.
+///
+/// A caller that already holds the only lease (or no lease at all) may retry:
+/// entering `Closing` again is not a refusal, because the cleanup it asks for is
+/// the one that is already running or the one it has to resume after a failure.
+/// Another holder is the one refusal: neither the caller's own close nor a
+/// different agent's may take a lease away, and the binding, the state and the
+/// processes are all left untouched.
+pub fn begin_close(state: &mut WorkspaceState, caller: &str) -> Result<(), CloseError> {
+  match state {
+    WorkspaceState::Open { holders } => {
+      let other_holders = holders.iter().filter(|holder| *holder != caller).count();
+      if other_holders > 0 {
+        return Err(CloseError::InUse {
+          other_holders,
+          holders: holders.len(),
+        });
+      }
+      *state = WorkspaceState::Closing {
+        owner: caller.to_string(),
+      };
+    }
+    // Joining or resuming a close is the same request, not a second authority.
+    WorkspaceState::Closing { .. } => {}
+  }
+  Ok(())
+}
+
+/// Counting and waking for the workspace-scoped work admitted against one
+/// registration.
+///
+/// A guard is entered under the registry's read lock, which is the same lock a
+/// close takes to write `Closing`: either the guard exists before admission and
+/// is drained, or admission happened first and the guard is refused. The count
+/// is a `watch` channel so a close can wait for zero without a lost wakeup.
+#[derive(Debug)]
+pub struct Activity {
+  in_flight: AtomicUsize,
+  changed: watch::Sender<usize>,
+}
+
+impl Default for Activity {
+  fn default() -> Self {
+    Self {
+      in_flight: AtomicUsize::new(0),
+      changed: watch::channel(0).0,
+    }
+  }
+}
+
+impl Activity {
+  fn enter(self: &Arc<Self>) -> WorkGuard {
+    let running = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+    self.changed.send_replace(running);
+    WorkGuard {
+      activity: Arc::clone(self),
+    }
+  }
+
+  fn leave(&self) {
+    let running = self.in_flight.fetch_sub(1, Ordering::AcqRel) - 1;
+    self.changed.send_replace(running);
+  }
+
+  /// Resolve once every admitted operation finished.
+  ///
+  /// A close waits on this without a budget: an operation that has already
+  /// started is not cancelled by a close, and a caller's timeout bounds its own
+  /// answer only.
+  pub async fn drained(&self) {
+    let mut changed = self.changed.subscribe();
+    loop {
+      if *changed.borrow_and_update() == 0 {
+        return;
+      }
+      if changed.changed().await.is_err() {
+        // No sender left means no guard can be alive either.
+        return;
+      }
+    }
+  }
+}
+
+/// One admitted workspace-scoped operation.
+///
+/// Held across the whole request, including the blocking and streaming parts,
+/// so a close drains what is really running rather than what has not timed out
+/// yet. Dropping it is the only way the count falls.
+#[derive(Debug)]
+pub struct WorkGuard {
+  activity: Arc<Activity>,
+}
+
+impl Drop for WorkGuard {
+  fn drop(&mut self) {
+    self.activity.leave();
+  }
+}
+
 /// Every workspace this process knows, keyed by name.
 ///
 /// The map is the whole state: nothing here is written to disk, and the lock is
@@ -93,8 +317,40 @@ pub struct Registration {
 #[derive(Debug, Default)]
 pub struct Registry {
   workspaces: RwLock<BTreeMap<String, Workspace>>,
+  /// One accepted graceful close per workspace registration, while it is
+  /// running. The registration is part of the key: a name reopened after the
+  /// previous generation's binding was removed must not join that generation's
+  /// cleanup, which would leave its own `Closing` record with no worker.
+  closers: Mutex<BTreeMap<(String, u64), Arc<CloseJob>>>,
+  /// The node-resident MCP scope: configured once, re-read only by an explicit
+  /// node reload. It is not a workspace and never participates in one.
+  node: RwLock<NodeMcp>,
   next_registration: AtomicU64,
-  environment: std::sync::Arc<EnvironmentConfig>,
+  environment: Arc<EnvironmentConfig>,
+}
+
+/// The node-resident MCP configuration: the servers `weaved.toml` declares and
+/// the file they are re-read from.
+#[derive(Debug, Default)]
+struct NodeMcp {
+  /// The config file the table came from, when the node was configured from a
+  /// file. Absent means there is nothing to re-read.
+  source: Option<PathBuf>,
+  /// The directory relative `cwd` resolves against: the config file's own.
+  root: PathBuf,
+  servers: Vec<McpServer>,
+}
+
+/// The wire-independent descriptor of the node-resident MCP scope.
+fn descriptor(node: &NodeMcp) -> McpWorkspace {
+  McpWorkspace {
+    scope: McpScope::Node,
+    name: NODE_SCOPE_NAME.to_string(),
+    registration: 0,
+    root: node.root.clone(),
+    servers: node.servers.clone(),
+    environment: Environment::skipped(),
+  }
 }
 
 /// One registered workspace. `path` is the canonical root used for uniqueness
@@ -111,6 +367,10 @@ struct Workspace {
   mcp: Vec<McpServer>,
   /// Environment every child started here inherits.
   environment: Environment,
+  /// Whether this registration accepts work, and who holds it.
+  state: WorkspaceState,
+  /// In-flight operations admitted against this registration.
+  activity: Arc<Activity>,
 }
 
 impl Workspace {
@@ -119,10 +379,16 @@ impl Workspace {
   /// language server has been started since. The owner of that lifecycle layers
   /// the live statuses over this answer.
   fn info(&self, name: &str) -> WorkspaceInfo {
+    let (lifecycle, holder_count) = match &self.state {
+      WorkspaceState::Open { holders } => (WorkspaceLifecycle::Open, holders.len() as u32),
+      WorkspaceState::Closing { .. } => (WorkspaceLifecycle::Closing, 0),
+    };
     WorkspaceInfo {
       name: name.to_string(),
       path: self.display.clone(),
       status: WorkspaceStatus::Stopped,
+      lifecycle,
+      holder_count,
       lsp: self.lsp.iter().map(LspServer::service).collect(),
       mcp: self.mcp.iter().map(McpServer::service).collect(),
       environment: Some(sigil_protocol::rpc::workspace::WorkspaceEnvironment {
@@ -131,6 +397,80 @@ impl Workspace {
       }),
     }
   }
+
+  /// The MCP selection of this registration, as `Registry::mcp` reports it.
+  fn mcp_workspace(&self, name: &str) -> McpWorkspace {
+    McpWorkspace {
+      scope: McpScope::Workspace,
+      name: name.to_string(),
+      registration: self.registration,
+      root: self.path.clone(),
+      servers: self.mcp.clone(),
+      environment: self.environment.clone(),
+    }
+  }
+}
+
+/// A parsed MCP configuration that has not been installed yet.
+///
+/// `mcp_reload` is selective: it reconciles the servers its caller names, and a
+/// name it did not name keeps running the process it already has. Installing the
+/// whole re-read table would erase that difference — the later reload of an
+/// unselected server would compare the file against its own new entry, answer
+/// `unchanged`, and never replace the process that still runs the old one. The
+/// pair below keeps the file's view apart from the registry's applied view until
+/// the selection is known to be one this target can serve.
+#[derive(Debug)]
+pub struct McpReload {
+  /// The workspace the parse belongs to; `None` is the node-resident table, which
+  /// has no name, no root and no generations.
+  name: Option<String>,
+  /// What the registry held when the file was read.
+  previous: McpWorkspace,
+  /// What the file declares now, before any selection is applied to it.
+  current: McpWorkspace,
+}
+
+impl McpReload {
+  /// The configuration the registry held when the file was read.
+  pub fn previous(&self) -> &McpWorkspace {
+    &self.previous
+  }
+
+  /// The configuration the file declares now, selected or not.
+  pub fn current(&self) -> &McpWorkspace {
+    &self.current
+  }
+}
+
+/// Install the entries `selected` names, keeping every other applied entry.
+///
+/// The file's order is the configuration's order, so a name it declares takes its
+/// declared slot — the declared entry when this reload selected it, the applied
+/// one otherwise. A name only the applied configuration has is a pending removal
+/// or disable: it stays until a reload that names it drops it.
+fn merge_servers(
+  applied: &[McpServer],
+  declared: &[McpServer],
+  selected: Option<&[String]>,
+) -> Vec<McpServer> {
+  let in_scope = |name: &str| {
+    selected.is_none_or(|selected| selected.iter().any(|entry| entry.as_str() == name))
+  };
+  let mut merged: Vec<McpServer> = Vec::with_capacity(applied.len().max(declared.len()));
+  for server in declared {
+    if in_scope(&server.name) {
+      merged.push(server.clone());
+    } else if let Some(held) = applied.iter().find(|held| held.name == server.name) {
+      merged.push(held.clone());
+    }
+  }
+  for server in applied {
+    if !in_scope(&server.name) && !declared.iter().any(|declared| declared.name == server.name) {
+      merged.push(server.clone());
+    }
+  }
+  merged
 }
 
 impl Registry {
@@ -140,34 +480,66 @@ impl Registry {
     Self::with_environment(EnvironmentConfig::default())
   }
 
-  /// An empty registry whose opens resolve direnv with `environment`.
+  /// An empty registry whose opens resolve direnv with `environment`, and no
+  /// node-resident MCP servers. Tests use it; production always supplies the
+  /// node's own MCP table through [`Registry::with_node_mcp`].
+  #[cfg(test)]
   pub fn with_environment(environment: EnvironmentConfig) -> Self {
+    Self::with_node_mcp(environment, None, Vec::new())
+  }
+
+  /// A registry with the node-resident MCP servers `weaved.toml` declares.
+  ///
+  /// `source` is the config file they were read from: its directory is the root
+  /// a relative `cwd` resolves against, and it is what `mcp.reload` re-reads.
+  pub fn with_node_mcp(
+    environment: EnvironmentConfig,
+    source: Option<PathBuf>,
+    servers: Vec<McpServer>,
+  ) -> Self {
+    let root = source
+      .as_deref()
+      .and_then(Path::parent)
+      .map(Path::to_path_buf)
+      .unwrap_or_default();
     Self {
       workspaces: RwLock::new(BTreeMap::new()),
+      closers: Mutex::new(BTreeMap::new()),
+      node: RwLock::new(NodeMcp {
+        source,
+        root,
+        servers,
+      }),
       next_registration: AtomicU64::new(0),
-      environment: std::sync::Arc::new(environment),
+      environment: Arc::new(environment),
     }
   }
 
-  /// Register `params.path` under `params.name` (or its basename).
+  /// Register `params.path` under `params.name` (or its basename) as the
+  /// anonymous agent. Tests that exercise leases use [`Registry::open_for`].
   ///
   /// The configuration files are read before anything is registered, so a
-  /// workspace with an unusable configuration never becomes visible. An
-  /// already registered name or canonical root is refused rather than
-  /// replaced: a silent re-point would make every other agent's cached name
-  /// describe a different directory.
+  /// workspace with an unusable configuration never becomes visible. A second
+  /// name for a registered root, or a second root for a registered name, is
+  /// refused rather than replaced: a silent re-point would make every other
+  /// agent's cached name describe a different directory.
   #[cfg(test)]
   pub fn open(&self, params: &WorkspaceOpenParams) -> Result<WorkspaceInfo, ProtocolError> {
-    self.open_with_deadline(params, None)
+    self.open_for(ANONYMOUS_AGENT, params, None)
   }
 
-  /// Register with an optional caller deadline. The direnv budget is clamped
-  /// below it, so a blocking open cannot register after its caller has already
-  /// answered `timeout`.
-  pub fn open_with_deadline(
+  /// Register a workspace, or acquire this agent's lease on it.
+  ///
+  /// A name that is already registered for the same canonical root is a lease,
+  /// not a registration attempt: the same agent's repeat is idempotent and a
+  /// second agent becomes another holder of the one registration. A name bound
+  /// to a different root, or a root bound to a different name, keeps the
+  /// existing `ws_name_taken` / `ws_path_taken` refusals.
+  pub fn open_for(
     &self,
+    agent: &str,
     params: &WorkspaceOpenParams,
-    request_deadline: Option<std::time::Duration>,
+    request_deadline: Option<Duration>,
   ) -> Result<WorkspaceInfo, ProtocolError> {
     let canonical = canonical_root(&params.path)?;
     let display = path::display(&canonical);
@@ -180,8 +552,22 @@ impl Registry {
 
     // A conflict is answered before the configuration is read: the caller has
     // to rename or reuse the workspace either way, and a broken `.lsp.json` in
-    // a duplicate directory is not the interesting failure.
-    conflict(&self.read(), &name, &canonical)?;
+    // a duplicate directory is not the interesting failure. A lease on the
+    // same root needs no configuration read either.
+    {
+      let guard = self.read();
+      if let Some(existing) = guard.get(&name)
+        && same_root(&existing.path, &canonical)
+      {
+        let is_closing = matches!(existing.state, WorkspaceState::Closing { .. });
+        drop(guard);
+        if is_closing {
+          return Err(closing(&name));
+        }
+        return self.lease(&name, agent);
+      }
+      conflict(&guard, &name, &canonical)?;
+    }
 
     let services = Services::discover(&canonical)?;
     let environment = Environment::activate(
@@ -193,6 +579,11 @@ impl Registry {
     )?;
 
     let mut guard = self.write();
+    if let Some(existing) = guard.get_mut(&name)
+      && same_root(&existing.path, &canonical)
+    {
+      return lease(existing, &name, agent);
+    }
     conflict(&guard, &name, &canonical)?;
     let workspace = Workspace {
       path: canonical,
@@ -201,25 +592,205 @@ impl Registry {
       lsp: services.lsp,
       mcp: services.mcp,
       environment,
+      state: WorkspaceState::Open {
+        holders: BTreeSet::from([agent.to_string()]),
+      },
+      activity: Arc::new(Activity::default()),
     };
     let info = workspace.info(&name);
     guard.insert(name, workspace);
     Ok(info)
   }
 
-  /// Forget `params.name`. Its files stay reachable by absolute path; only the
-  /// name stops resolving.
+  /// Take this agent's lease on a registered workspace.
   ///
-  /// The answer carries the identity of the registration that stopped, so the
-  /// services it started can be ended without ending a newer registration's.
-  pub fn close(&self, params: &WorkspaceNameParams) -> Result<Registration, ProtocolError> {
+  /// Repeating it is idempotent. A workspace that is closing refuses the lease:
+  /// a name that is going away must not gain a holder that would outlive it.
+  pub fn lease(&self, name: &str, agent: &str) -> Result<WorkspaceInfo, ProtocolError> {
     let mut guard = self.write();
-    let Some(workspace) = guard.remove(&params.name) else {
-      return Err(unknown(&params.name, &guard));
+    if !guard.contains_key(name) {
+      return Err(unknown(name, &guard));
+    }
+    let workspace = guard.get_mut(name).expect("checked above");
+    lease(workspace, name, agent)
+  }
+
+  /// Admit one workspace-scoped operation, or refuse it while closing.
+  ///
+  /// `Ok(None)` means the name is not registered: the caller's own lookup then
+  /// produces the `ws_unknown` answer every workspace method already gives.
+  pub fn begin_work(&self, name: &str) -> Result<Option<WorkGuard>, ProtocolError> {
+    let guard = self.read();
+    let Some(workspace) = guard.get(name) else {
+      return Ok(None);
     };
+    match workspace.state {
+      WorkspaceState::Open { .. } => Ok(Some(workspace.activity.enter())),
+      WorkspaceState::Closing { .. } => Err(closing(name)),
+    }
+  }
+
+  /// Admit a graceful close of one workspace for `caller`.
+  ///
+  /// Admission is one write-lock section: either the lease check fails and
+  /// nothing was touched, or the state is `Closing` before any caller can admit
+  /// new work. A caller retrying a closing workspace joins or resumes the
+  /// cleanup instead of being told it is already closing.
+  pub fn begin_close(&self, name: &str, caller: &str) -> Result<CloseAdmission, ProtocolError> {
+    let mut closers = self.closers();
+    let mut guard = self.write();
+    if !guard.contains_key(name) {
+      return Err(unknown(name, &guard));
+    }
+    let workspace = guard.get_mut(name).expect("checked above");
+    match begin_close(&mut workspace.state, caller) {
+      Ok(()) => {}
+      Err(CloseError::InUse {
+        other_holders,
+        holders,
+      }) => return Err(in_use(name, other_holders, holders)),
+    }
+    Ok(self.admission(workspace, name, &mut closers))
+  }
+
+  /// Remove a closing registration after its cleanup confirmed completely.
+  ///
+  /// Only a `Closing` record of exactly `registration` is removed, so a worker
+  /// that outlived its generation cannot delete a newer one.
+  pub fn finish_close(&self, name: &str, registration: u64) -> bool {
+    let mut guard = self.write();
+    let removable = guard.get(name).is_some_and(|workspace| {
+      workspace.registration == registration
+        && matches!(workspace.state, WorkspaceState::Closing { .. })
+    });
+    if removable {
+      guard.remove(name);
+    }
+    removable
+  }
+
+  /// Drop one agent's lease from every workspace that still holds it.
+  ///
+  /// A workspace left with no holder is admitted for graceful close right here,
+  /// in the same lock section that removed the last lease, so no window exists
+  /// in which an open workspace has no holders. The returned admissions are the
+  /// cleanups the caller must start; `None` means other holders remain and the
+  /// workspace stays open.
+  ///
+  /// A workspace this agent already put into `Closing` is included as well: a
+  /// retried release then joins a cleanup that is still running or resumes one
+  /// that failed, so the retry state never depends on a second hook.
+  pub fn release_agent(&self, agent: &str) -> Vec<ReleaseItem> {
+    let names: Vec<String> = {
+      let guard = self.read();
+      guard
+        .iter()
+        .filter(|(_, workspace)| workspace.state.holds(agent) || workspace.state.owned_by(agent))
+        .map(|(name, _)| name.clone())
+        .collect()
+    };
+    let mut released = Vec::new();
+    for name in names {
+      if let Some(item) = self.release_one(&name, agent) {
+        released.push(item);
+      }
+    }
+    released
+  }
+
+  fn release_one(&self, name: &str, agent: &str) -> Option<ReleaseItem> {
+    let mut closers = self.closers();
+    let mut guard = self.write();
+    let workspace = guard.get_mut(name)?;
+    if workspace.state.owned_by(agent) {
+      // The lease is already gone; this is a retry of the close the first
+      // release admitted. Joining or resuming it is the same graceful path.
+      let admission = self.admission(workspace, name, &mut closers);
+      return Some(ReleaseItem {
+        name: name.to_string(),
+        holder_count: 0,
+        admission: Some(admission),
+      });
+    }
+    let WorkspaceState::Open { holders } = &mut workspace.state else {
+      return None;
+    };
+    if !holders.remove(agent) {
+      return None;
+    }
+    if !holders.is_empty() {
+      return Some(ReleaseItem {
+        name: name.to_string(),
+        holder_count: holders.len() as u32,
+        admission: None,
+      });
+    }
+    // The last lease is gone: an open workspace with no holders would be
+    // stranded, so the same lock section admits the close that ends it.
+    workspace.state = WorkspaceState::Closing {
+      owner: agent.to_string(),
+    };
+    let admission = self.admission(workspace, name, &mut closers);
+    Some(ReleaseItem {
+      name: name.to_string(),
+      holder_count: 0,
+      admission: Some(admission),
+    })
+  }
+
+  /// Stop tracking one accepted close once its worker settled it.
+  pub(crate) fn release_close_job(&self, name: &str, registration: u64, job: &Arc<CloseJob>) {
+    let mut closers = self.closers();
+    let key = (name.to_string(), registration);
+    if closers
+      .get(&key)
+      .is_some_and(|current| Arc::ptr_eq(current, job))
+    {
+      closers.remove(&key);
+    }
+  }
+
+  /// Build the admission record for a workspace this lock section put into
+  /// `Closing`, reusing the cleanup that is already running for this
+  /// registration when there is one.
+  fn admission(
+    &self,
+    workspace: &Workspace,
+    name: &str,
+    closers: &mut BTreeMap<(String, u64), Arc<CloseJob>>,
+  ) -> CloseAdmission {
+    let key = (name.to_string(), workspace.registration);
+    let (job, start) = match closers.get(&key) {
+      Some(running) if running.is_pending() => (Arc::clone(running), false),
+      _ => {
+        // A finished job leaves its report behind for anyone who already holds
+        // it, but a new attempt after a failure is a new worker.
+        let job = Arc::new(CloseJob::new());
+        closers.insert(key, Arc::clone(&job));
+        (job, true)
+      }
+    };
+    CloseAdmission {
+      name: name.to_string(),
+      registration: workspace.registration,
+      info: workspace.info(name),
+      mcp: workspace.mcp_workspace(name),
+      activity: Arc::clone(&workspace.activity),
+      job,
+      start,
+    }
+  }
+
+  /// Forget `params.name` immediately, for tests that drive the runtimes by
+  /// hand. Production closes go through [`Registry::begin_close`] so the
+  /// services are drained and ended first.
+  #[cfg(test)]
+  pub fn close(&self, params: &WorkspaceNameParams) -> Result<Registration, ProtocolError> {
+    let admission = self.begin_close(&params.name, ANONYMOUS_AGENT)?;
+    self.finish_close(&params.name, admission.registration);
     Ok(Registration {
-      info: workspace.info(&params.name),
-      id: workspace.registration,
+      info: admission.info,
+      id: admission.registration,
     })
   }
 
@@ -263,6 +834,11 @@ impl Registry {
       // is the same directory.
       return Err(unknown(&params.name, &guard));
     }
+    // A reload is new business: the services it replaces are the ones a close
+    // has already promised to end.
+    if matches!(workspace.state, WorkspaceState::Closing { .. }) {
+      return Err(closing(&params.name));
+    }
     workspace.lsp = services.lsp;
     workspace.mcp = services.mcp;
     workspace.environment = environment;
@@ -302,8 +878,84 @@ impl Registry {
     if workspace.path != root {
       return Err(unknown(name, &guard));
     }
+    if matches!(workspace.state, WorkspaceState::Closing { .. }) {
+      return Err(closing(name));
+    }
     workspace.lsp.clone_from(&servers);
     Ok(servers)
+  }
+
+  /// Parse `.mcp.json` for `name` without touching the registry.
+  ///
+  /// The pair a selective reload diffs: the configuration the registry holds and
+  /// the one the file declares now. Nothing is installed until
+  /// [`Registry::commit_mcp_reload`], because only the caller knows which servers
+  /// it asked for — and installing an unselected entry would make its change look
+  /// already reconciled, so the reload that later names that server would answer
+  /// `unchanged` and leave its old process running.
+  ///
+  /// A broken file changes nothing and fails with the family's own error.
+  pub fn prepare_mcp_reload(&self, name: &str) -> Result<McpReload, ProtocolError> {
+    let (root, previous) = {
+      let guard = self.read();
+      let workspace = guard.get(name).ok_or_else(|| unknown(name, &guard))?;
+      // A reload is new business: the services it would reconcile are the ones a
+      // close has already promised to end.
+      if matches!(workspace.state, WorkspaceState::Closing { .. }) {
+        return Err(closing(name));
+      }
+      (workspace.path.clone(), workspace.mcp_workspace(name))
+    };
+    let servers = mcp::discover(&root)?;
+    Ok(McpReload {
+      name: Some(name.to_string()),
+      current: McpWorkspace {
+        servers,
+        ..previous.clone()
+      },
+      previous,
+    })
+  }
+
+  /// Install a prepared MCP reload for the servers `selected` names.
+  ///
+  /// `None` selects every server the file declares, which is what an all-servers
+  /// reload means. `Some(names)` installs exactly those entries and leaves every
+  /// other name at what the registry already holds, so the change an unselected
+  /// server carries stays detectable by the reload that eventually names it. A
+  /// selected name the file no longer declares leaves the record, because the
+  /// reconcile that closes it already holds the previous entry.
+  ///
+  /// The registration the parse read is revalidated here: a workspace closed or
+  /// reopened between the read and this commit installs nothing.
+  pub fn commit_mcp_reload(
+    &self,
+    reload: &McpReload,
+    selected: Option<&[String]>,
+  ) -> Result<(), ProtocolError> {
+    let Some(name) = reload.name.as_deref() else {
+      // The node-resident table has no root and no generations: it is the same
+      // scope for the process's whole life, so the merge is the whole answer.
+      let mut node = self.node_write();
+      node.servers = merge_servers(&node.servers, &reload.current.servers, selected);
+      return Ok(());
+    };
+    let mut guard = self.write();
+    let Some(workspace) = guard.get_mut(name) else {
+      return Err(unknown(name, &guard));
+    };
+    if workspace.path != reload.previous.root
+      || workspace.registration != reload.previous.registration
+    {
+      // Closed or reopened while the configuration was being read; that parse
+      // does not describe the new registration, whose own open read the file.
+      return Err(stale_registration(name));
+    }
+    if matches!(workspace.state, WorkspaceState::Closing { .. }) {
+      return Err(closing(name));
+    }
+    workspace.mcp = merge_servers(&workspace.mcp, &reload.current.servers, selected);
+    Ok(())
   }
 
   /// One workspace as it is right now.
@@ -356,12 +1008,43 @@ impl Registry {
   pub fn mcp(&self, name: &str) -> Result<McpWorkspace, ProtocolError> {
     let guard = self.read();
     let workspace = guard.get(name).ok_or_else(|| unknown(name, &guard))?;
-    Ok(McpWorkspace {
-      name: name.to_string(),
-      registration: workspace.registration,
-      root: workspace.path.clone(),
-      servers: workspace.mcp.clone(),
-      environment: workspace.environment.clone(),
+    Ok(workspace.mcp_workspace(name))
+  }
+
+  /// The node-resident MCP scope: the servers `weaved.toml` declares.
+  ///
+  /// It has no registration, is never ended by a workspace close, and is never
+  /// reclaimed for idleness. An empty list is a node with no resident servers,
+  /// not a failure.
+  pub fn node_mcp(&self) -> McpWorkspace {
+    descriptor(&self.node_read())
+  }
+
+  /// Parse the node's `[mcp.servers]` table without touching the registry.
+  ///
+  /// A node with no config file has no table to re-read: the empty scope is both
+  /// what the registry holds and what the file declares, so a commit of it is a
+  /// no-op.
+  pub fn prepare_node_mcp_reload(&self) -> Result<McpReload, ProtocolError> {
+    let (source, previous) = {
+      let node = self.node_read();
+      (node.source.clone(), descriptor(&node))
+    };
+    let Some(source) = source else {
+      return Ok(McpReload {
+        name: None,
+        current: previous.clone(),
+        previous,
+      });
+    };
+    let servers = crate::config::Config::node_mcp_from_file(&source)?;
+    Ok(McpReload {
+      name: None,
+      current: McpWorkspace {
+        servers,
+        ..previous.clone()
+      },
+      previous,
     })
   }
 
@@ -432,6 +1115,27 @@ impl Registry {
     self
       .workspaces
       .write()
+      .unwrap_or_else(|poison| poison.into_inner())
+  }
+
+  fn node_read(&self) -> RwLockReadGuard<'_, NodeMcp> {
+    self
+      .node
+      .read()
+      .unwrap_or_else(|poison| poison.into_inner())
+  }
+
+  fn node_write(&self) -> RwLockWriteGuard<'_, NodeMcp> {
+    self
+      .node
+      .write()
+      .unwrap_or_else(|poison| poison.into_inner())
+  }
+
+  fn closers(&self) -> MutexGuard<'_, BTreeMap<(String, u64), Arc<CloseJob>>> {
+    self
+      .closers
+      .lock()
       .unwrap_or_else(|poison| poison.into_inner())
   }
 }
@@ -543,6 +1247,82 @@ fn conflict(
 /// component equality under the target's own comparison rule.
 fn same_root(left: &Path, right: &Path) -> bool {
   path::contains(left, right) && path::contains(right, left)
+}
+
+/// Add one agent's lease to a registration, or refuse because it is closing.
+fn lease(
+  workspace: &mut Workspace,
+  name: &str,
+  agent: &str,
+) -> Result<WorkspaceInfo, ProtocolError> {
+  match &mut workspace.state {
+    WorkspaceState::Open { holders } => {
+      holders.insert(agent.to_string());
+      Ok(workspace.info(name))
+    }
+    WorkspaceState::Closing { .. } => Err(closing(name)),
+  }
+}
+
+/// `precondition_failed` for a workspace another agent still leases.
+///
+/// `holder_count` in `data` counts the *other* holders, so a caller's own lease
+/// never appears in a refusal about it; `holders` carries the total for logs.
+fn in_use(name: &str, other_holders: usize, holders: usize) -> ProtocolError {
+  ProtocolError::new(
+    ErrorCode::PreconditionFailed,
+    format!(
+      "workspace {name:?} is held by {other_holders} other agent(s); close is refused until they release"
+    ),
+  )
+  .with_data(json!({
+      "reason": REASON_WS_IN_USE,
+      "workspace": name,
+      "holder_count": other_holders,
+      "holders": holders,
+  }))
+}
+
+/// `precondition_failed` for work aimed at a workspace that is already closing.
+fn closing(name: &str) -> ProtocolError {
+  ProtocolError::new(
+    ErrorCode::PreconditionFailed,
+    format!("workspace {name:?} is closing and accepts no new work"),
+  )
+  .with_data(json!({
+      "reason": REASON_WS_CLOSING,
+      "workspace": name,
+      "lifecycle": WorkspaceLifecycle::Closing.as_str(),
+  }))
+}
+
+/// The agent identity one request carries.
+///
+/// `Request.agent` is the only identity a lease uses: a workspace alias, a path
+/// or a session label never stands in for it. A request without one is the
+/// node's anonymous holder, shared by every unlabelled caller exactly as one
+/// labelled agent is shared by its own requests.
+pub fn caller_agent(request: &Request) -> &str {
+  request.agent.as_deref().unwrap_or(ANONYMOUS_AGENT)
+}
+
+/// The workspace one request is scoped to, when the method takes work on it.
+///
+/// This is the admission point every `fs.*`, `search.*`, `shell.*`, `lsp.*` and
+/// `mcp.*` request goes through: while the workspace is closing, none of them
+/// starts. `workspace.open` is the lease itself, and `workspace.status`,
+/// `workspace.list`, `workspace.close` and `workspace.release` must keep
+/// answering during a close. A reload is work: its `name` is the scope.
+pub fn scoped(request: &Request) -> Option<&str> {
+  match Method::parse(&request.method)? {
+    Method::WorkspaceOpen
+    | Method::WorkspaceClose
+    | Method::WorkspaceStatus
+    | Method::WorkspaceList
+    | Method::WorkspaceRelease => None,
+    Method::WorkspaceReload => request.params.get("name").and_then(Value::as_str),
+    _ => request.params.get("workspace").and_then(Value::as_str),
+  }
 }
 
 /// Names the caller could use instead, derived from the directory it asked for.
@@ -682,6 +1462,26 @@ fn unknown(name: &str, workspaces: &BTreeMap<String, Workspace>) -> ProtocolErro
       "reason": REASON_UNKNOWN_WORKSPACE,
       "name": name,
       "known": workspaces.keys().collect::<Vec<_>>(),
+  }))
+}
+
+/// `ws_unknown` for an MCP configuration parsed against a registration the
+/// registry no longer holds.
+///
+/// A close and reopen between the file read and the commit makes that parse
+/// describe a workspace that no longer exists: the reopened registration read the
+/// file itself, so installing the older view would give it a configuration it
+/// never read.
+fn stale_registration(name: &str) -> ProtocolError {
+  ProtocolError::new(
+    ErrorCode::WsUnknown,
+    format!(
+      "workspace {name:?} was closed or reopened before its MCP configuration was reconciled"
+    ),
+  )
+  .with_data(json!({
+      "reason": mcp::REASON_STALE_REGISTRATION,
+      "workspace": name,
   }))
 }
 

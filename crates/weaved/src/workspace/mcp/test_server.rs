@@ -14,7 +14,7 @@
 //! this crate's own bookkeeping.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -455,6 +455,78 @@ pub(crate) fn project_with(label: &str, entries: Value) -> (Arc<Registry>, McpWo
     .expect("open the project");
   let workspace = registry.mcp(&info.name).expect("mcp workspace");
   (registry, workspace)
+}
+
+/// A node-resident scope whose `[mcp.servers]` table lives in a real
+/// `weaved.toml`, so a node reload re-reads the same file a production node
+/// would.
+pub(crate) fn node_project(label: &str, commands: &[&str]) -> (Arc<Registry>, McpWorkspace) {
+  let dir = temp_dir(label);
+  let path = dir.join("weaved.toml");
+  write_node_servers(&path, commands);
+  let servers = crate::config::Config::node_mcp_from_file(&path).expect("node server table");
+  let registry = Arc::new(Registry::with_node_mcp(
+    crate::config::EnvironmentConfig::default(),
+    Some(path),
+    servers,
+  ));
+  let scope = registry.node_mcp();
+  (registry, scope)
+}
+
+/// Rewrite a node config's `[mcp.servers]` table with one server per command.
+pub(crate) fn write_node_servers(path: &Path, commands: &[&str]) {
+  let entries: serde_json::Map<String, Value> = commands
+    .iter()
+    .map(|command| (command.to_string(), json!({ "command": command })))
+    .collect();
+  write_node_entries(path, Value::Object(entries));
+}
+
+/// Rewrite a node config's `[mcp.servers]` table with exactly these entries.
+///
+/// The JSON entry shape is the workspace entry shape, so a test writes the same
+/// declaration a `.mcp.json` would hold and the node parser reads it from TOML.
+pub(crate) fn write_node_entries(path: &Path, entries: Value) {
+  let entries = entries.as_object().expect("an entry table");
+  let mut text = String::new();
+  for (name, entry) in entries {
+    text.push_str(&format!("[mcp.servers.{name}]\n"));
+    text.push_str(&format!(
+      "command = {}\n",
+      serde_json::to_string(entry.get("command").expect("command")).expect("JSON string")
+    ));
+    if let Some(enabled) = entry.get("enabled").and_then(Value::as_bool) {
+      text.push_str(&format!("enabled = {enabled}\n"));
+    }
+    if let Some(args) = entry.get("args").and_then(Value::as_array) {
+      let args: Vec<String> = args
+        .iter()
+        .map(|arg| serde_json::to_string(arg).expect("JSON string"))
+        .collect();
+      text.push_str(&format!("args = [{}]\n", args.join(", ")));
+    }
+    if let Some(env) = entry.get("env").and_then(Value::as_object) {
+      let env: Vec<String> = env
+        .iter()
+        .map(|(key, value)| {
+          format!(
+            "{key} = {}",
+            serde_json::to_string(value).expect("JSON string")
+          )
+        })
+        .collect();
+      text.push_str(&format!("env = {{ {} }}\n", env.join(", ")));
+    }
+    if let Some(cwd) = entry.get("cwd").and_then(Value::as_str) {
+      text.push_str(&format!(
+        "cwd = {}\n",
+        serde_json::to_string(cwd).expect("JSON string")
+      ));
+    }
+    text.push('\n');
+  }
+  std::fs::write(path, text).expect("write node config");
 }
 
 /// Poll `condition` until it holds, so a test never asserts on a race it created.

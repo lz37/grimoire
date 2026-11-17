@@ -67,7 +67,7 @@ Global MCP execution instead uses a dedicated host result directory, by default 
 
 On either provider, reopening after its owner's restart seals files left open by the previous process as incomplete; closed files remain subject to the same idle TTL, absolute lifetime and quota rules.
 
-Global MCP servers are declared only in the trusted `dsh-grimoire` plugin `mcp` map. Each entry is a stdio command with optional `args`, `env`, and `cwd`; `${VAR}` in an environment value expands from the host environment. The model-writable global file domain is not a configuration source, and no host `.mcp.json` or remote transport is introduced.
+Global MCP servers are declared only in the trusted `dsh-grimoire` plugin `mcp` map. Each entry is a stdio command with optional `args`, `env`, and `cwd`; `${VAR}` in an environment value expands from the host environment. They start with the plugin, stay resident without an idle TTL, and `mcp_reload` reconciles the current trusted map. The model-writable global file domain is not a configuration source, and no host `.mcp.json` or remote transport is introduced.
 
 ## Selectors
 

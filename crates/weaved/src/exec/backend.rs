@@ -14,11 +14,33 @@ pub trait Backend: Send + Sync {
   /// has read, which is what an `Observed` precondition is compared against.
   fn execute(&self, request: &Request, watch: &Watch) -> Terminal;
 
+  /// Admit one request against the workspace its parameters name.
+  ///
+  /// `Ok(None)` means the request is not workspace-scoped (or names no
+  /// registered workspace, whose own lookup answers `ws_unknown`). An error is
+  /// the admission refusal, answered before the request runs: a workspace that
+  /// is closing accepts no new work. The returned guard is held for the whole
+  /// request, which is what a graceful close drains.
+  fn admit(&self, request: &Request) -> Result<Option<crate::workspace::WorkGuard>, ProtocolError> {
+    let _ = request;
+    Ok(None)
+  }
+
   /// Long-running methods that stream `event` frames and control their own
   /// cleanup. `None` means [`Backend::execute`] owns the request.
   fn stream(&self, task: StreamTask) -> Option<BoxFuture<'static, Terminal>> {
     let _ = task;
     None
+  }
+
+  /// Start whatever this node keeps running for its own lifetime.
+  ///
+  /// Node-resident MCP servers start here, before any workspace exists and
+  /// independently of every link. A server that does not start is recorded in
+  /// the runtime — its failure is what `mcp.list`/`mcp.reload` report — and never
+  /// stops the node or the other servers.
+  fn start_resident(&self) -> BoxFuture<'static, ()> {
+    Box::pin(async {})
   }
 
   /// End every MCP server that has gone `idle` without an operation, and report
@@ -143,6 +165,14 @@ pub struct NodeBackend {
   pub(super) notices: Arc<Notices>,
 }
 
+/// The node-resident MCP servers a backend starts with itself.
+#[derive(Debug, Default)]
+pub(crate) struct NodeMcpConfig {
+  /// The config file the table came from, so a reload re-reads the right file.
+  pub(crate) source: Option<std::path::PathBuf>,
+  pub(crate) servers: Vec<crate::workspace::McpServer>,
+}
+
 /// What one landed mutation settles to, once its bytes and its servers agree.
 pub(super) struct Settled {
   /// The bytes the file holds now: what was written, or the formatter's result.
@@ -156,8 +186,8 @@ pub(super) struct Settled {
 }
 
 impl NodeBackend {
-  /// A backend for tests: no direnv, no shell outside a workspace, and a result
-  /// directory of its own.
+  /// A backend for tests: no direnv, no shell outside a workspace, no
+  /// node-resident MCP servers, and a result directory of its own.
   #[cfg(test)]
   pub fn new(shells: Arc<Shells>) -> Self {
     let streams = crate::stream::open_store(
@@ -165,7 +195,34 @@ impl NodeBackend {
       result_core::Limits::default(),
     )
     .expect("a result directory");
-    Self::with_config(shells, EnvironmentConfig::default(), false, streams)
+    Self::with_config(
+      shells,
+      EnvironmentConfig::default(),
+      false,
+      streams,
+      NodeMcpConfig::default(),
+    )
+  }
+
+  /// A backend for tests whose node-resident MCP scope is configured directly.
+  #[cfg(test)]
+  pub fn with_node_mcp(
+    shells: Arc<Shells>,
+    source: Option<std::path::PathBuf>,
+    servers: Vec<crate::workspace::McpServer>,
+  ) -> Self {
+    let streams = crate::stream::open_store(
+      crate::test_support::temp_dir("backend-node-streams"),
+      result_core::Limits::default(),
+    )
+    .expect("a result directory");
+    Self::with_config(
+      shells,
+      EnvironmentConfig::default(),
+      false,
+      streams,
+      NodeMcpConfig { source, servers },
+    )
   }
 
   pub(super) fn with_config(
@@ -173,13 +230,18 @@ impl NodeBackend {
     environment: EnvironmentConfig,
     global_shell: bool,
     streams: Arc<StreamStore>,
+    node_mcp: NodeMcpConfig,
   ) -> Self {
     let notices = Notices::new();
     Self {
       streams,
       shells,
       jobs: Arc::new(JobManager::new()),
-      workspaces: Arc::new(Registry::with_environment(environment)),
+      workspaces: Arc::new(Registry::with_node_mcp(
+        environment,
+        node_mcp.source,
+        node_mcp.servers,
+      )),
       lsp: Arc::new(LspRuntime::with_notices(Arc::clone(&notices))),
       mcp: Arc::new(McpRuntime::with_notices(Arc::clone(&notices))),
       global_shell,
@@ -188,14 +250,20 @@ impl NodeBackend {
   }
 
   /// The backend a config resolves to: its shells, its environment, its shell
-  /// scope, and the result store the serving path opened.
+  /// scope, its node-resident MCP servers, and the result store the serving path
+  /// opened.
   pub fn from_config(config: &crate::config::Config, streams: Arc<StreamStore>) -> Self {
     let shells = Arc::new(Shells::resolve(&config.shells));
+    let source = (!config.source.as_os_str().is_empty()).then(|| config.source.clone());
     Self::with_config(
       shells,
       config.environment.clone(),
       config.global_shell,
       streams,
+      NodeMcpConfig {
+        source,
+        servers: config.node_mcp.clone(),
+      },
     )
   }
 

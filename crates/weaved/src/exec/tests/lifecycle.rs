@@ -235,3 +235,94 @@ async fn aborting_latches_every_in_flight_signal() {
     "a lost link answers nothing"
   );
 }
+
+/// A backend that admits real workspace work and then parks inside its blocking
+/// body until the test releases it, so a deadline can expire while it still runs.
+struct Parked {
+  registry: Arc<crate::workspace::Registry>,
+  started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+  gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl Backend for Parked {
+  fn admit(
+    &self,
+    _request: &Request,
+  ) -> Result<Option<crate::workspace::WorkGuard>, sigil_protocol::error::ProtocolError> {
+    self.registry.begin_work("proj")
+  }
+
+  fn execute(&self, _request: &Request, _watch: &Watch) -> Terminal {
+    if let Some(started) = self.started.lock().expect("started").take() {
+      let _ = started.send(());
+    }
+    let (released, changed) = &*self.gate;
+    let mut released = released.lock().expect("gate");
+    while !*released {
+      released = changed.wait(released).expect("the gate parks");
+    }
+    Terminal::Ok(serde_json::json!({}))
+  }
+}
+
+/// A caller's deadline ends its own wait, not the blocking work behind it: the
+/// thread keeps running, so it keeps the workspace admission a close drains. A
+/// guard released when the `JoinHandle` is dropped would let the close finish and
+/// stop a service under an operation that is still executing.
+#[tokio::test]
+async fn a_timed_out_blocking_request_still_holds_its_admission() {
+  let root = temp_dir("exec-blocking-admission");
+  let registry = Arc::new(crate::workspace::Registry::new());
+  registry
+    .open(&sigil_protocol::rpc::workspace::WorkspaceOpenParams {
+      path: root.to_string_lossy().into_owned(),
+      name: Some("proj".to_string()),
+      direnv: None,
+      timeout_ms: None,
+    })
+    .expect("open");
+
+  let (started, began) = tokio::sync::oneshot::channel();
+  let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+  let backend = Arc::new(Parked {
+    registry: Arc::clone(&registry),
+    started: Mutex::new(Some(started)),
+    gate: Arc::clone(&gate),
+  });
+  let (out, mut answers) = mpsc::channel(8);
+  let mut dispatcher = Dispatcher::new(out, backend, crate::observe::Watch::new());
+  dispatcher.spawn(request("a", METHOD_NODE_PING, serde_json::json!({}), 20));
+  timeout(Duration::from_secs(5), began)
+    .await
+    .expect("the blocking body must start")
+    .expect("the body signalled");
+
+  let frame = timeout(Duration::from_secs(5), answers.recv())
+    .await
+    .expect("an answer")
+    .expect("a frame");
+  let Response::Err { error, .. } = response(frame) else {
+    panic!("a blocking request past its deadline answers timeout");
+  };
+  assert_eq!(error.code.as_str(), "timeout");
+
+  // The body is still running, so the admission it carries is still held.
+  let admission = registry
+    .begin_close("proj", crate::workspace::ANONYMOUS_AGENT)
+    .expect("the only holder admits its close");
+  assert!(
+    timeout(Duration::from_millis(200), admission.activity.drained())
+      .await
+      .is_err(),
+    "a close must wait for blocking work whose caller gave up"
+  );
+
+  {
+    let (released, changed) = &*gate;
+    *released.lock().expect("gate") = true;
+    changed.notify_all();
+  }
+  timeout(Duration::from_secs(5), admission.activity.drained())
+    .await
+    .expect("the admitted work releases the close once it ends");
+}

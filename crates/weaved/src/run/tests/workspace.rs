@@ -215,7 +215,7 @@ async fn workspaces_are_opened_listed_reloaded_and_closed_over_the_wire() {
       &mut socket,
       "c1",
       METHOD_WORKSPACE_CLOSE,
-      serde_json::json!({ "name": name }),
+      serde_json::json!({ "name": name, "timeout_ms": 5_000 }),
     )
     .await
     .expect("close must succeed");

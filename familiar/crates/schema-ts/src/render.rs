@@ -56,7 +56,7 @@ pub(crate) fn escape_doc(value: &str) -> String {
 
 pub(crate) fn mcp_call(tool: &ToolSchema<'_>, args_name: &str) -> String {
   format!(
-    "mcp({{\n  action: \"call\",\n  server: {},\n  tool: {},\n  arguments: {args_name},\n}});",
+    "mcp_tool_call({{\n  server: {},\n  tool: {},\n  arguments: {args_name},\n  timeout: 30000,\n}});",
     serde_json::to_string(tool.server).unwrap_or_else(|_| "\"\"".to_string()),
     serde_json::to_string(tool.name).unwrap_or_else(|_| "\"\"".to_string()),
   )
@@ -124,11 +124,39 @@ pub(crate) fn mcp_describe(tool: &ToolSchema<'_>, rendered: &RenderedTool) -> St
 
 pub(crate) fn code_mode_sdk(tools: &[ToolSchema<'_>]) -> String {
   let assigned = assigned_names(tools);
+  let mut remaining = crate::MAX_RENDER_BYTES;
+  let mut rendered = Vec::with_capacity(tools.len());
+  for (tool, name) in tools.iter().zip(assigned) {
+    let tool = crate::render_tool_named_within(tool, name, remaining);
+    remaining = remaining.saturating_sub(tool.args_type.len());
+    rendered.push(tool);
+  }
+  assemble_sdk(tools, &rendered)
+}
+
+/// Render the SDK declaration, refusing a tool whose type exhausts the budget.
+///
+/// The budget is the request's, not the tool's: each declaration spends what the
+/// earlier ones left, and the first one that runs past it refuses the request.
+pub(crate) fn try_code_mode_sdk(
+  tools: &[ToolSchema<'_>],
+) -> Result<String, crate::RenderBudgetExceeded> {
+  let assigned = assigned_names(tools);
+  let mut remaining = crate::MAX_RENDER_BYTES;
+  let mut rendered = Vec::with_capacity(tools.len());
+  for (tool, name) in tools.iter().zip(assigned) {
+    let tool = crate::try_render_tool_named_within(tool, name, remaining)?;
+    remaining = remaining.saturating_sub(tool.args_type.len());
+    rendered.push(tool);
+  }
+  Ok(assemble_sdk(tools, &rendered))
+}
+
+fn assemble_sdk(tools: &[ToolSchema<'_>], rendered: &[RenderedTool]) -> String {
   let mut type_declarations = String::new();
   let mut members = String::new();
 
-  for (index, tool) in tools.iter().enumerate() {
-    let rendered = crate::render_tool_named(tool, assigned[index].clone());
+  for (tool, rendered) in tools.iter().zip(rendered) {
     type_declarations.push_str(&rendered.args_type);
     type_declarations.push('\n');
     if let Some(description) = tool.description

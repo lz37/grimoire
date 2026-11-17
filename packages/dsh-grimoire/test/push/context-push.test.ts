@@ -97,6 +97,10 @@ class VirtualNode {
     if (method === 'workspace.open') {
       return { name: WS, path: ROOT, status: 'stopped', lsp: [], mcp: [] }
     }
+    // An open starts the workspace's configured MCP servers; this node has none.
+    if (method === 'mcp.start') {
+      return { workspace: WS, servers: [] }
+    }
     if (this.failing.has(method)) {
       throw new SigilError('upstream_error', `${method} is broken on this node`)
     }
@@ -639,6 +643,7 @@ describe('open', () => {
 
     expect(opened.isError).toBe(false)
     expect(pushBlock(opened)).toBe('')
-    expect(node.calls.map((call) => call.method)).toEqual(['workspace.open'])
+    // The open is followed by the startup pass for the workspace's MCP servers.
+    expect(node.calls.map((call) => call.method)).toEqual(['workspace.open', 'mcp.start'])
   })
 })

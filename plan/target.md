@@ -283,19 +283,18 @@ pub fn begin_close(state: &mut WorkspaceState, caller: AgentId) -> Result<(), Cl
 
 **明确不采用**：动态 Chain of Responsibility、Template Method 工具基类、AbstractFactory 工具族、Visitor 渲染树、通用事件总线代替显式状态。只有出现本文未覆盖的真实变化点才能新增模式，且必须先修订本节。
 
-## 5. schema-ts：weaved native、dsh WASM、CLI 与前端复用
+## 5. schema-ts：weaved native 与 dsh/前端 WASM 复用
 
 ### 5.1 核心和适配器
 
 双编译的目的很明确：**weaved 节点端 native，dsh 端 WASM，两端调用同一套 schema→TS 逻辑，不维护重复实现。** 前端复用是同一 dsh 包的附带收益，不是另起一套渲染器或图像处理路径。
 
-保留 `familiar/crates/schema-ts` 的 borrowed native API 和现有 golden；增加 owned Serde DTO 与单一 JSON entry point。核心继续只依赖 `serde_json`，不引入 fs、Tokio、weaved 或浏览器 API。
+保留 `familiar/crates/schema-ts` 的 borrowed native API 和现有 golden；增加 owned Serde DTO 与单一 JSON entry point。核心只依赖 `serde`/`serde_json`，不引入 fs、Tokio、weaved 或浏览器 API，也不提供二进制入口。
 
 新增薄适配器：
 
-- `familiar/crates/schema-ts-cli`：native stdin/stdout，一次请求一次响应，供构建与 parity test；weaved 不通过子进程调用它；
-- `familiar/crates/schema-ts-wasm`：`cdylib`，只把 JSON string 转交同一核心并返回 JSON string；
-- `packages/schema-ts`：异步加载 `--target web` 生成的 ESM/WASM，导出 `renderTool`、`renderMcpDescribe`、`renderCodeModeSdk`。
+- `familiar/crates/schema-ts-wasm`：`cdylib`/`rlib`，只把 JSON string 转交同一核心并返回 JSON string；
+- `packages/schema-ts`：异步加载 `--target web` 生成的 ESM/WASM，导出 `renderTool`、`renderMcpDescribe`、`renderCodeModeSdk`。parity test 直接对照 native crate 与 WASM 库，不经过子进程。
 
 请求使用 versioned operation envelope，错误使用稳定 code；schema 本身不支持的结构仍按现有行为降级为 `unknown + degraded`，不把降级变成传输错误。保留 inputSchema 缺省 `{}`、outputSchema 当前不参与渲染、tool 数组顺序和现有 `{tool,sdk}` wire 结果。
 
@@ -490,7 +489,7 @@ native/WASM 对同一语料必须逐字节一致，包括跨块 emoji、CRLF、�
 - `mcp_tool_describe` 与 `mcp_tool_call` 只操作 MCP server **暴露的工具**；`mcp_reload` 只操作 MCP server 配置和生命周期。旧 `mcp_describe` / `mcp_call` 名称与 adapter 不保留 alias。
 - **删除 `ws_reload`**：它就是 LSP/MCP 配置重载的重复组合入口。模型分别调用 `lsp_reload` 与 `mcp_reload`，不保留 `workspace.reload` adapter、旧 action 或兼容转发；内部同名 RPC 在没有其他消费者后同样删除。
 - `lsp_reload` 重读 LSP 配置并 reconcile 选中 server；`mcp_reload` 重读对应目标 MCP 配置并 reconcile added/changed/removed/disabled server，down→start、running→restart。`server` 省略时作用于该目标全部已配置 server。
-- 同一 target/server 的 reload 使用 single-flight；并发调用等待同一个已接受 operation，不得把同一 server 重叠 restart 两次。
+- 同一 target/server 的 reload 使用 single-flight；读取到相同配置的并发调用等待同一个已接受 operation，不得把同一 server 重叠 restart 两次。在途期间读到不同新配置时，必须接受一个接续执行的 follow-up；不得先记账为新配置已应用，却只等待并完成旧配置的 job。
 - `mcp_reload.timeout` 为必填毫秒，`lsp_reload.timeout` 保持必填秒。**两者都是调用方等待预算，不是实际 reload 的取消令牌**：到期返回稳定 `timeout` 错误，`data.reason` 分别为 `mcp_reload_in_progress` / `lsp_reload_in_progress`，携带 target、可选 server 和 timeout；已接受的配置重载、进程停止与启动继续完成。
 - 超时后模型用 `ws_stat` / `lsp_stat` / `mcp_ls` 观察结果；不能把 timeout 当成 reload 未发生，也不能自动再发一次造成重叠 restart。
 - `mcp_tool_call.timeout` 与 lifecycle reload 不同：它是必填毫秒并取消上游 MCP call，不能只取消宿主等待而留下无归属工作。
@@ -501,9 +500,9 @@ native/WASM 对同一语料必须逐字节一致，包括跨块 emoji、CRLF、�
 ### 12.2 `ws_close`：Agent lease、优雅退出与失败
 
 - `ws_open` 为调用 Agent 获取该 workspace 的 lease；对同一 node/path 的重复 open 幂等获取自己的 lease，不替换其他 Agent 的持有。名字或路径冲突仍按现有错误拒绝。
-- Agent dispose 释放自己的 lease；workspace 的显式关闭仍只由 `ws_close` 发起。除 lease 外，runtime 还跟踪在途操作，close 不得把仍在执行的 RPC 当作已退出。
+- Agent dispose 释放自己的 lease；同 ID Agent 重建必须等待前一 incarnation 的 release，旧 dispose 不得删除替代 Agent 的持有。节点暂时离线或请求暂时失败时，宿主保留待 release 工作并在重连后重试，不得静默遗留 lease 与进程。workspace 的显式关闭仍只由 `ws_close` 发起。除 lease 外，runtime 还跟踪在途操作，close 不得把仍在执行的 RPC 当作已退出。
 - 调用方提交 `ws_close { target, timeout }`，timeout 为必填毫秒。若存在**其他 Agent 的 lease**，在改变 binding、状态或进程之前返回 `precondition_failed`，`data.reason = "ws_in_use"`，并携带 `holder_count`；不提供 force 参数，不偷取或强清其他 Agent 的 lease。
-- 无其他 holder 后，状态机从 `open` 进入 `closing`：停止接受新 lease 和新业务操作，等待已在途操作退出，然后对 LSP 发送 `shutdown`/`exit`、对 MCP 执行优雅 close。`ws_stat` 在此期间可读并显示 `closing`；binding 只有清理完成后才删除。
+- 无其他 holder 后，状态机从 `open` 进入 `closing`：停止接受新 lease 和新业务操作，等待已在途操作退出，然后对 LSP 发送 `shutdown`/`exit`、对 MCP 执行优雅 close。`ws_stat` 在此期间可读并显示 `closing`；binding 只有清理完成后才删除。close single-flight 以 workspace registration 为边界，同名旧 registration 的收尾不得让新 registration 的 close 加入旧 job 后无人清理。
 - 在 timeout 内全部退出才返回成功。到期返回 `timeout`，`data.reason = "ws_close_in_progress"`，携带 target/timeout；不得返回“已关闭”。剩余进程在优雅期限后强制终止并继续清理，模型用 `ws_stat` 观察，最终删除后按现有规则为 `ws_unknown`。
 - close 已进入 `closing` 后的基础设施失败返回 `upstream_error`，`data.reason = "workspace_close_failed"`，保留可重试的关闭状态和失败明细；不得删除 binding 后遗留进程。
 
@@ -628,7 +627,7 @@ Prompts、remote transport、MRTR、subscriptions、completion、annotations 仍
 | Registry        | 41 operations 一一对应，无旧 alias；其他 dsh/plugin 工具不受影响                                                                         |
 | Design patterns | 只有 Composition Root 组装；固定 Pipeline；Strategy 为函数；native/WASM 走 Ports & Adapters；生命周期用集中 State Machine                |
 | Target          | 三种形式、默认替换/清空、权限先于存在性、子 Agent 子集与冷恢复                                                                           |
-| schema-ts       | 同一 Rust core 的 native CLI/WASM 输出一致；浏览器资产加载实测；global/node describe 无 TS 第二 renderer                                 |
+| schema-ts       | 同一 Rust core 的 native/WASM 库输出一致；浏览器资产加载实测；global/node describe 无 TS 第二 renderer                                   |
 | VFS/result      | 同一 Rust core 编译 native/WASM；fold/item/real-line/raw/next、JSONL/facts/retention/TTL 一致；旧双实现源码已删除                        |
 | Image           | crop/scale 像素 golden、PNG 输出、EXIF、动画拒绝、尺寸/分配上限、原始 img 不变                                                           |
 | LSP             | 15 个 ws-only 工具、timeout、reload 超时继续后台执行并报错、四级写后诊断、delete 无假诊断                                                |

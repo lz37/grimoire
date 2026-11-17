@@ -1,11 +1,25 @@
+import { describeError, isSigilError } from 'sigil'
+
 import { workspaceFilter } from '#arcanist/operations/access'
-import { optionalString, optionalStrings, requiredString } from '#arcanist/operations/args'
+import {
+  optionalString,
+  optionalStrings,
+  requiredNumber,
+  requiredString,
+} from '#arcanist/operations/args'
 import { operationScope } from '#arcanist/operations/scope'
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
 import { assertSelector } from '#arcanist/selection/schema'
+import { McpStartup } from '#arcanist/tools/advisory'
+import { agentIdentity } from '#arcanist/tools/spec'
 
+import type { McpLifecycleResult, McpServerState, ProtocolError } from 'sigil'
+
+import type { Json } from '#arcanist/domain/errors'
 import type { Operation } from '#arcanist/tools/pipeline'
+import type { Produced } from '#arcanist/tools/produced'
 import type { OperationTable } from '#arcanist/tools/registry'
+import type { ToolContext } from '#arcanist/tools/spec'
 
 export const workspaceList: Operation = async (args, ctx) => {
   const selector = optionalStrings(args, 'selector')
@@ -14,21 +28,101 @@ export const workspaceList: Operation = async (args, ctx) => {
   return ctx.workspace.list(node, selector, workspaceFilter(ctx))
 }
 
-export const workspaceOpen: Operation = async (args, ctx) => {
-  const scope = operationScope(ctx)
-  return ctx.workspace.open(
-    scope.node,
+/** One opened summary as a record, the shape the open projection produces. */
+type OpenSummary = { readonly [key: string]: Json }
+
+/** The configured MCP server names an open summary declared, in its order. */
+function declaredMcpServers(summary: OpenSummary): string[] {
+  const declared = summary['mcp']
+  if (!Array.isArray(declared)) return []
+  return declared.filter((server): server is string => typeof server === 'string')
+}
+
+/**
+ * What to report for the configured servers when the start request itself failed.
+ *
+ * Nothing per server was observed: the call never answered, so no row may claim
+ * a running state. `degraded` is the same status the node reports for a server
+ * whose start failed, and the error is the request's own code and message —
+ * a transport failure or the deadline it hit — never a synthesized one.
+ */
+function unreportedStartup(servers: readonly string[], error: unknown): McpServerState[] {
+  const failure: ProtocolError = isSigilError(error)
+    ? {
+        code: error.code,
+        message: error.message,
+        ...(error.data === undefined ? {} : { data: error.data }),
+      }
+    : { code: 'mcp_unavailable', message: describeError(error) }
+  return servers.map((server) => ({ server, status: 'degraded', error: failure }))
+}
+
+/** The open, unchanged apart from one startup advisory for its configured servers. */
+function withStartupAdvisory(opened: Produced, servers: readonly McpServerState[]): Produced {
+  return { ...opened, advisories: [...(opened.advisories ?? []), new McpStartup(servers)] }
+}
+
+export async function openWorkspaceWithMcp(
+  ctx: ToolContext,
+  node: string,
+  path: string,
+  name?: string,
+  enforceUniqueName?: boolean,
+) {
+  // One Agent holds one lease per workspace: the identity the call already has
+  // travels with the open, so a later close and a disposal release agree.
+  const agent = agentIdentity(ctx.agentId)
+  const opened = await ctx.workspace.open(node, path, name, {
+    ...(enforceUniqueName === undefined ? {} : { enforceUniqueName }),
+    ...(agent === undefined ? {} : { agent }),
+  })
+  const summary = opened.value
+  if (typeof summary !== 'object' || summary === null || Array.isArray(summary)) {
+    throw new Error('workspace open returned no summary')
+  }
+  const workspaceName = summary['name']
+  if (typeof workspaceName !== 'string')
+    throw new Error('workspace open returned no workspace name')
+  let started: Produced
+  try {
+    started = await ctx.mcp.control({ node, workspace: workspaceName }, 'start')
+  } catch (error) {
+    // The node already holds the alias and this Agent's lease, so a start
+    // request that never answered cannot turn a successful open into a failure.
+    // Silence would leave the caller holding a lease with no word about the
+    // servers it asked to start, so the advisory reports the request's failure
+    // against every configured server instead. A workspace with nothing
+    // configured stays silent.
+    const configured = declaredMcpServers(summary)
+    if (configured.length === 0) return opened
+    return withStartupAdvisory(opened, unreportedStartup(configured, error))
+  }
+  const lifecycle = started.value as unknown as McpLifecycleResult
+  if (!Array.isArray(lifecycle.servers)) throw new Error('MCP start returned no server statuses')
+  if (lifecycle.servers.length === 0) return opened
+  return withStartupAdvisory(opened, lifecycle.servers)
+}
+
+export const workspaceOpen: Operation = async (args, ctx) =>
+  openWorkspaceWithMcp(
+    ctx,
+    operationScope(ctx).node,
     requiredString(args, 'path'),
     optionalString(args, 'name'),
     true,
   )
-}
 
-export const workspaceClose: Operation = async (_args, ctx) => {
+export const workspaceClose: Operation = async (args, ctx) => {
   const scope = operationScope(ctx)
   if (scope.workspace === undefined) throw new Error('workspace target resolved without a name')
-  // P8 adds the lease hold and graceful timeout; the current port owns unbind.
-  return ctx.workspace.close(scope.node, scope.workspace, true)
+  // The flat contract makes `timeout` required: it is the caller's own wait
+  // budget, and the node's refusal or timeout answer is returned unchanged.
+  const agent = agentIdentity(ctx.agentId)
+  return ctx.workspace.close(scope.node, scope.workspace, {
+    timeoutMs: requiredNumber(args, 'timeout'),
+    coordinateOpen: true,
+    ...(agent === undefined ? {} : { agent }),
+  })
 }
 
 export const workspaceStatus: Operation = async (args, ctx) => {

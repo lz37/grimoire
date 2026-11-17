@@ -17,8 +17,17 @@ const bindings: BindingPort = {
   nodesFor: () => ['dev'],
   root: (node, workspace) => `/real/${node}/${workspace}`,
   list: async () => [],
-  bind: async (node, path) => ({ node, name: 'proj', path, status: 'stopped' }),
-  unbind: async () => {},
+  bind: async (node, path) => ({
+    node,
+    name: 'proj',
+    path,
+    status: 'stopped',
+    lifecycle: 'open',
+    holderCount: 1,
+  }),
+  unbind: async () => {
+    throw new Error('unused')
+  },
 }
 
 const nodeResolvedTarget: ResolvedTarget = { kind: 'node', node: 'dev' }

@@ -164,6 +164,70 @@ async fn a_failed_start_is_degraded_and_leaves_its_sibling_running() {
   );
 }
 
+/// One handshake that never answers spends its own operation only: the servers
+/// configured after it are attempted too, and their answers keep the selection
+/// order.
+#[tokio::test]
+async fn a_hung_handshake_does_not_hold_up_the_servers_after_it() {
+  let harness = Harness::new();
+  let hung = harness.server(
+    "hung",
+    // Longer than this test waits: the attempt is released by the registration
+    // ending, not by its own answer.
+    Fixture::default().slow_initialize(Duration::from_secs(30)),
+  );
+  let ready = harness.server("ready", Fixture::default());
+  let (_registry, workspace) = project("mcp-concurrent-start", &["hung", "ready"]);
+  assert_eq!(
+    workspace
+      .servers
+      .iter()
+      .map(|server| server.name.as_str())
+      .collect::<Vec<_>>(),
+    vec!["hung", "ready"],
+    "the configured order puts the hung server first"
+  );
+
+  let runtime = Arc::clone(&harness.runtime);
+  let starting = {
+    let runtime = Arc::clone(&runtime);
+    let workspace = workspace.clone();
+    tokio::spawn(async move {
+      let selected: Vec<_> = workspace.servers.iter().collect();
+      runtime.start(&workspace, &selected).await
+    })
+  };
+
+  // Both attempts are initiated: the first handshake arrives and stays
+  // unanswered, and the second server is running regardless.
+  eventually("the first handshake to arrive", || hung.initializes() == 1).await;
+  eventually("the later server to be running", || {
+    runtime.status(&workspace.name, workspace.registration, "ready") == WorkspaceStatus::Running
+  })
+  .await;
+  assert_eq!(ready.initializes(), 1);
+  assert!(
+    !starting.is_finished(),
+    "the later server answered before the earlier attempt was released"
+  );
+
+  // Ending the registration cancels the hung handshake: a start in flight for a
+  // generation that is gone answers `ws_unknown`, in selection order.
+  let report = runtime
+    .begin_close(&workspace)
+    .join()
+    .await
+    .expect("the close reports");
+  assert!(report.complete);
+  let error = starting
+    .await
+    .expect("the start task")
+    .expect_err("a start whose first server never answered is not a success");
+  assert_eq!(error.code.as_str(), "ws_unknown");
+  assert_eq!(error.reason(), Some(REASON_STALE_REGISTRATION));
+  eventually("the started server to end", || ready.open() == 0).await;
+}
+
 #[tokio::test]
 async fn a_missing_environment_variable_fails_only_the_server_that_needs_it() {
   let harness = Harness::new();

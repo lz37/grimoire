@@ -5,7 +5,23 @@ import { CoreError } from '#arcanist/domain/errors'
 import type { WorkspaceInfo } from 'sigil'
 
 import type { WorkspaceLocation } from '#arcanist/domain/target'
-import type { NodeRegistryPort, RpcPort, WorkspaceSummary } from '#arcanist/ports/types'
+import type {
+  NodeRegistryPort,
+  RpcPort,
+  WorkspaceCloseOptions,
+  WorkspaceOpenOptions,
+  WorkspaceSummary,
+} from '#arcanist/ports/types'
+
+/**
+ * The one optional field a lease request adds for a real Agent.
+ *
+ * An absent Agent is native `anonymous`, which is a shared holder: a call
+ * outside any Agent must not invent a name of its own for it.
+ */
+function agentOption(agent: string | undefined): { readonly agent?: string } {
+  return agent === undefined ? {} : { agent }
+}
 
 /** One workspace root as the mirror remembers it. */
 export interface WorkspaceCatalogEntry {
@@ -84,6 +100,21 @@ export class WorkspaceCatalog {
     if (record === undefined) return
     record.workspaces.delete(name)
     if (record.workspaces.size === 0) this.#nodes.delete(node)
+  }
+
+  /**
+   * Forget one workspace reported by exactly one node identity.
+   *
+   * A release answers with an identity, not an alias: the node may have been
+   * renamed or replaced while the request was in flight, and an alias match
+   * would let the old answer delete the new machine's entry.
+   */
+  removeByIdentity(nodeId: string, name: string): void {
+    for (const [node, record] of this.#nodes) {
+      if (record.nodeId !== nodeId) continue
+      record.workspaces.delete(name)
+      if (record.workspaces.size === 0) this.#nodes.delete(node)
+    }
   }
 
   /** Drop everything a node reported, without recording a new listing. */
@@ -168,6 +199,23 @@ export class NodeChains {
   }
 }
 
+/**
+ * Graceful budget the host grants a close it starts on the caller's behalf.
+ *
+ * The grouped tool exposes no close timeout, and a conflict rollback must not
+ * wait forever: both use this one finite wait.
+ */
+export const HOST_WORKSPACE_CLOSE_TIMEOUT_MS = 30_000
+
+/**
+ * Extra transport budget one close request gets beyond its native wait.
+ *
+ * `timeout_ms` is a *wait* budget: the node answers `timeout` while its cleanup
+ * continues. The request deadline must outlive it, or the transport's own
+ * expiry would mask the node's answer and look like a failed close.
+ */
+export const WORKSPACE_CLOSE_DEADLINE_HEADROOM_MS = 5_000
+
 /** One workspace row, mapped onto the model-facing summary. */
 export function summaryOf(node: string, info: WorkspaceInfo): WorkspaceSummary {
   return {
@@ -175,6 +223,10 @@ export function summaryOf(node: string, info: WorkspaceInfo): WorkspaceSummary {
     name: info.name,
     path: info.path,
     status: String(info.status),
+    // Older payloads predate the lease fields; the wire default is the honest
+    // reading, not a missing identity.
+    lifecycle: String(info.lifecycle ?? 'open'),
+    holderCount: info.holder_count ?? 0,
     mcp: info.mcp.map((service) => service.server),
     lsp: info.lsp.map((service) => service.server),
   }
@@ -256,8 +308,10 @@ export class Bindings {
     node: string,
     path: string,
     name?: string,
-    enforceUniqueName = false,
+    options: WorkspaceOpenOptions = {},
   ): Promise<WorkspaceSummary> {
+    const { enforceUniqueName = false, agent } = options
+    const lease = agentOption(agent)
     const open = () =>
       this.#chains.serialize(node, async () => {
         if (enforceUniqueName && name !== undefined) {
@@ -271,10 +325,15 @@ export class Bindings {
             })
           }
         }
-        const info = await this.#rpc.request<WorkspaceInfo>(node, METHOD_WORKSPACE_OPEN, {
-          path,
-          ...(name === undefined ? {} : { name }),
-        })
+        const info = await this.#rpc.request<WorkspaceInfo>(
+          node,
+          METHOD_WORKSPACE_OPEN,
+          {
+            path,
+            ...(name === undefined ? {} : { name }),
+          },
+          lease,
+        )
         if (!enforceUniqueName) return summaryOf(node, info)
         const location = this.#catalog.locate(info.name)
         const conflict =
@@ -282,9 +341,15 @@ export class Bindings {
         if (!conflict) return summaryOf(node, info)
 
         // The node derives an omitted name from its canonical root. Only its
-        // answer reveals that name, so a cross-node collision is rolled back here.
+        // answer reveals that name, so a cross-node collision is rolled back
+        // here — under the same lease identity that just acquired it.
         try {
-          await this.#rpc.request(node, METHOD_WORKSPACE_CLOSE, { name: info.name })
+          await this.#rpc.request(
+            node,
+            METHOD_WORKSPACE_CLOSE,
+            { name: info.name, timeout_ms: HOST_WORKSPACE_CLOSE_TIMEOUT_MS },
+            this.#closeOptions(agent, HOST_WORKSPACE_CLOSE_TIMEOUT_MS),
+          )
         } catch {
           throw new CoreError(
             'upstream_error',
@@ -299,13 +364,36 @@ export class Bindings {
     return enforceUniqueName ? this.#chains.serializeOpen(open) : open()
   }
 
-  async unbind(node: string, name: string, coordinateOpen = false): Promise<void> {
+  async unbind(
+    node: string,
+    name: string,
+    options: WorkspaceCloseOptions,
+  ): Promise<WorkspaceSummary> {
     const close = () =>
-      this.#chains.serialize(node, () =>
-        this.#rpc.request<unknown>(node, METHOD_WORKSPACE_CLOSE, { name }),
-      )
+      this.#chains.serialize(node, async () => {
+        const info = await this.#rpc.request<WorkspaceInfo>(
+          node,
+          METHOD_WORKSPACE_CLOSE,
+          { name, timeout_ms: options.timeoutMs },
+          this.#closeOptions(options.agent, options.timeoutMs),
+        )
+        return summaryOf(node, info)
+      })
     // Flat opens may reuse a name only after its old close has updated the
     // mirror. Grouped opens keep their legacy per-node ordering.
-    await (coordinateOpen ? this.#chains.serializeOpen(close) : close())
+    return options.coordinateOpen === true ? this.#chains.serializeOpen(close) : close()
+  }
+
+  /** The transport facts every close carries, agent label included. */
+  #closeOptions(
+    agent: string | undefined,
+    timeoutMs: number,
+  ): { readonly deadlineMs: number; readonly agent?: string } {
+    return {
+      // The native budget only bounds the wait; the answer still has to cross
+      // the socket, so the request deadline outlives it.
+      deadlineMs: timeoutMs + WORKSPACE_CLOSE_DEADLINE_HEADROOM_MS,
+      ...agentOption(agent),
+    }
   }
 }

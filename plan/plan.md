@@ -1885,10 +1885,10 @@ declare const tools: {
 - 模型工具改为 `mcp_tool_call` / `mcp_tool_describe`，分别执行和描述 MCP server 暴露的工具；`mcp_reload` 等只管理 server。旧模型名与 adapter 不保留 alias。
 - 删除 `ws_reload`。`lsp_reload` 与 `mcp_reload` 分别重读并 reconcile LSP/MCP 配置；不保留 `workspace.reload` 模型 adapter 或转发 shim，内部 RPC 在无其他消费者后删除。
 - `mcp_reload.timeout` 是必填毫秒，`lsp_reload.timeout` 保持必填秒。它们是调用方等待预算：到期分别返回 `timeout` + `data.reason = "mcp_reload_in_progress" / "lsp_reload_in_progress"`，已接受的实际 reload 继续，不重叠重启；模型通过 `ws_stat` / `lsp_stat` / `mcp_ls` 观察后续状态。
-- 同一 target/server 的 reload single-flight，并发等待同一 operation。`mcp_tool_call.timeout` 则仍会取消上游工具调用，不与 lifecycle 等待混淆。
-- `ws_open` 为调用 Agent 获取 lease；同一 node/path 的重复 open 幂等获取自己的 lease，Agent dispose 释放自己的 lease。`ws_close.timeout` 为必填毫秒。
+- 同一 target/server 的 reload single-flight：相同配置的并发调用等待同一 operation；在途期间读到不同新配置时接受接续 follow-up，既不重叠 restart，也不把未执行的新配置记为已应用。`mcp_tool_call.timeout` 则仍会取消上游工具调用，不与 lifecycle 等待混淆。
+- `ws_open` 为调用 Agent 获取 lease；同一 node/path 的重复 open 幂等获取自己的 lease，Agent dispose 释放自己的 lease。同 ID 重建等待前一 incarnation 的 release；暂时离线或请求失败保留待 release 工作并在重连后重试，旧 dispose 不得误删替代 Agent 的持有。`ws_close.timeout` 为必填毫秒。
 - `ws_close` 发现其他 Agent lease 时，在改变 binding、状态或进程之前返回 `precondition_failed` + `data.reason = "ws_in_use"` 与 `holder_count`；没有 force 参数，也不强清其他 Agent。
-- 无其他 holder 后进入 `closing`，拒绝新 lease/业务操作，等待在途操作，优雅停止 LSP/MCP，清理完成后才删除 binding。timeout 到期返回 `timeout` + `data.reason = "ws_close_in_progress"`，不得假报成功；剩余进程在优雅期限后强制终止并继续清理，`ws_stat` 可观察，最终删除后为 `ws_unknown`。
+- 无其他 holder 后进入 `closing`，拒绝新 lease/业务操作，等待在途操作，优雅停止 LSP/MCP，清理完成后才删除 binding。close single-flight 按 registration 隔离，同名旧 registration 的收尾不得吞掉新 registration 的清理。timeout 到期返回 `timeout` + `data.reason = "ws_close_in_progress"`，不得假报成功；剩余进程在优雅期限后强制终止并继续清理，`ws_stat` 可观察，最终删除后为 `ws_unknown`。
 - closing 后的基础设施失败返回 `upstream_error` + `data.reason = "workspace_close_failed"`，保留可重试状态，不删除 binding 后遗留进程。
 
 验收：两个新 MCP 工具名注册且旧名消失；没有 `ws_reload`；两种 reload 超时后实际状态仍推进且模型收到结构化 timeout；两个 Agent 持有同一 ws 时 close 为 `ws_in_use` 且服务不受影响，释放其他 lease 后可优雅关闭，超时和失败不制造假关闭。

@@ -18,24 +18,54 @@ function workspaceInfo(node: string, name = 'repo'): WorkspaceInfo {
     name,
     path: `/srv/${node}/${name}`,
     status: 'running',
+    lifecycle: 'open',
+    holder_count: 1,
     lsp: [],
     mcp: [],
     environment: { direnv: false, status: 'skipped' },
   }
 }
 
+interface SentRequest {
+  readonly node: string
+  readonly method: string
+  readonly params: unknown
+  readonly options: {
+    readonly agent?: string
+    readonly deadlineMs?: number
+    readonly signal?: AbortSignal
+  }
+}
+
+/** The answer a successful close gives: the registration that stopped admitting. */
+function closedInfo(node: string, name = 'repo'): WorkspaceInfo {
+  return { ...workspaceInfo(node, name), lifecycle: 'closing', holder_count: 0 }
+}
+
 function openBinding(
   catalog: WorkspaceCatalog,
   chains: NodeChains,
   open: (node: string) => WorkspaceInfo | Promise<WorkspaceInfo>,
-  close: (node: string) => unknown = () => ({}),
+  close: (node: string) => WorkspaceInfo | Promise<WorkspaceInfo> = (node) => closedInfo(node),
+  agentId = 'agent',
 ) {
-  const requests: Array<{ node: string; method: string; params: unknown }> = []
+  const requests: SentRequest[] = []
   const inner: RpcPort = {
-    request: vi.fn(async (node: string, method: string, params: unknown) => {
-      requests.push({ node, method, params })
-      return method === METHOD_WORKSPACE_OPEN ? await open(node) : await close(node)
-    }) as unknown as RpcPort['request'],
+    request: vi.fn(
+      async (
+        node: string,
+        method: string,
+        params: unknown,
+        options?: {
+          readonly agent?: string
+          readonly deadlineMs?: number
+          readonly signal?: AbortSignal
+        },
+      ) => {
+        requests.push({ node, method, params, options: options ?? {} })
+        return method === METHOD_WORKSPACE_OPEN ? await open(node) : await close(node)
+      },
+    ) as unknown as RpcPort['request'],
   }
   const registry: NodeRegistryPort = {
     list: async () => [],
@@ -43,7 +73,7 @@ function openBinding(
     nodeId: (node) => `id-${node}`,
   }
   const call: CallContext = {
-    agentId: 'agent',
+    agentId,
     signal: new AbortController().signal,
     deadlineMs: 1000,
     log: () => {},
@@ -133,7 +163,9 @@ describe('Bindings.bind global names', () => {
     catalog.upsert('alpha', 'id-alpha', ws('repo'))
     const { bindings, requests } = openBinding(catalog, new NodeChains(), workspaceInfo)
 
-    await expect(bindings.bind('beta', '/srv/beta/repo', 'repo', true)).rejects.toMatchObject({
+    await expect(
+      bindings.bind('beta', '/srv/beta/repo', 'repo', { enforceUniqueName: true }),
+    ).rejects.toMatchObject({
       code: 'ws_name_taken',
       data: { name: 'repo' },
     })
@@ -161,15 +193,18 @@ describe('Bindings.bind global names', () => {
       })
     })
 
-    await expect(bindings.bind('dev', '/srv/repo', 'repo', true)).rejects.toMatchObject({
+    await expect(
+      bindings.bind('dev', '/srv/repo', 'repo', { enforceUniqueName: true }),
+    ).rejects.toMatchObject({
       code: 'ws_path_taken',
       data: { reason: 'same_path', existing: 'repo' },
     })
-    expect(requests).toEqual([
+    expect(requests).toMatchObject([
       {
         node: 'dev',
         method: METHOD_WORKSPACE_OPEN,
         params: { path: '/srv/repo', name: 'repo' },
+        options: { agent: 'agent' },
       },
     ])
   })
@@ -181,17 +216,25 @@ describe('Bindings.bind global names', () => {
       workspaceInfo(node),
     )
 
-    await expect(bindings.bind('beta', '/srv/beta/repo', undefined, true)).rejects.toMatchObject({
+    await expect(
+      bindings.bind('beta', '/srv/beta/repo', undefined, { enforceUniqueName: true }),
+    ).rejects.toMatchObject({
       code: 'ws_name_taken',
       data: { name: 'repo' },
     })
-    expect(requests).toEqual([
+    expect(requests).toMatchObject([
       {
         node: 'beta',
         method: METHOD_WORKSPACE_OPEN,
         params: { path: '/srv/beta/repo' },
+        options: { agent: 'agent' },
       },
-      { node: 'beta', method: METHOD_WORKSPACE_CLOSE, params: { name: 'repo' } },
+      {
+        node: 'beta',
+        method: METHOD_WORKSPACE_CLOSE,
+        params: { name: 'repo', timeout_ms: 30_000 },
+        options: { agent: 'agent', deadlineMs: 35_000 },
+      },
     ])
     expect(catalog.locate('repo')).toEqual({
       kind: 'unique',
@@ -213,8 +256,12 @@ describe('Bindings.bind global names', () => {
     const first = openBinding(catalog, chains, open)
     const second = openBinding(catalog, chains, open)
 
-    const firstCall = first.bindings.bind('alpha', '/srv/alpha/repo', 'repo', true)
-    const secondCall = second.bindings.bind('beta', '/srv/beta/repo', 'repo', true)
+    const firstCall = first.bindings.bind('alpha', '/srv/alpha/repo', 'repo', {
+      enforceUniqueName: true,
+    })
+    const secondCall = second.bindings.bind('beta', '/srv/beta/repo', 'repo', {
+      enforceUniqueName: true,
+    })
     await vi.waitFor(() => {
       expect(first.requests).toHaveLength(1)
     })
@@ -238,18 +285,28 @@ describe('Bindings.bind global names', () => {
       async (node) => workspaceInfo(node),
       async () => {
         await gate.promise
-        return {}
+        return closedInfo('alpha')
       },
     )
     const second = openBinding(catalog, chains, async (node) => workspaceInfo(node))
 
-    const closeCall = first.bindings.unbind('alpha', 'repo', true)
+    const closeCall = first.bindings.unbind('alpha', 'repo', {
+      timeoutMs: 1000,
+      coordinateOpen: true,
+    })
     await vi.waitFor(() => {
-      expect(first.requests).toEqual([
-        { node: 'alpha', method: METHOD_WORKSPACE_CLOSE, params: { name: 'repo' } },
+      expect(first.requests).toMatchObject([
+        {
+          node: 'alpha',
+          method: METHOD_WORKSPACE_CLOSE,
+          params: { name: 'repo', timeout_ms: 1000 },
+          options: { agent: 'agent', deadlineMs: 6000 },
+        },
       ])
     })
-    const openCall = second.bindings.bind('beta', '/srv/beta/repo', 'repo', true)
+    const openCall = second.bindings.bind('beta', '/srv/beta/repo', 'repo', {
+      enforceUniqueName: true,
+    })
     expect(second.requests).toEqual([])
 
     gate.resolve()
@@ -260,5 +317,103 @@ describe('Bindings.bind global names', () => {
       node: 'beta',
       path: '/srv/beta/repo',
     })
+  })
+})
+
+describe('workspace lease identity', () => {
+  it('files each open and close under its own call Agent', async () => {
+    const catalog = new WorkspaceCatalog()
+    const chains = new NodeChains()
+    const first = openBinding(catalog, chains, workspaceInfo, closedInfo, 'agent-a')
+    const second = openBinding(catalog, chains, workspaceInfo, closedInfo, 'agent-b')
+
+    await first.bindings.bind('alpha', '/srv/alpha/repo', 'repo')
+    await second.bindings.bind('beta', '/srv/beta/repo', 'repo')
+    await first.bindings.unbind('alpha', 'repo', { timeoutMs: 30 })
+
+    // Distinct Agents hold distinct leases: one Agent's close never names the
+    // other, and both requests carry the identity the call already had.
+    expect(first.requests.map((request) => request.options.agent)).toEqual(['agent-a', 'agent-a'])
+    expect(second.requests.map((request) => request.options.agent)).toEqual(['agent-b'])
+  })
+
+  it('sends no agent for a call outside any Agent, leaving the shared holder', async () => {
+    const catalog = new WorkspaceCatalog()
+    const { bindings, requests } = openBinding(
+      catalog,
+      new NodeChains(),
+      workspaceInfo,
+      closedInfo,
+      'unknown',
+    )
+
+    await bindings.bind('dev', '/srv/dev/repo', 'repo')
+    await bindings.unbind('dev', 'repo', { timeoutMs: 500 })
+
+    // Absent, not a literal: the node's shared `anonymous` holder is what an
+    // agentless call must use, and `unknown` is a host sentinel, not an Agent.
+    expect(requests).toHaveLength(2)
+    for (const request of requests) expect(request.options.agent).toBeUndefined()
+  })
+
+  it('forwards the caller close budget as a native wait and outlives it', async () => {
+    const catalog = new WorkspaceCatalog()
+    catalog.replace('dev', 'id-dev', [ws('repo')])
+    const { bindings, requests } = openBinding(catalog, new NodeChains(), workspaceInfo, closedInfo)
+
+    await bindings.unbind('dev', 'repo', { timeoutMs: 250 })
+
+    expect(requests).toMatchObject([
+      {
+        node: 'dev',
+        method: METHOD_WORKSPACE_CLOSE,
+        params: { name: 'repo', timeout_ms: 250 },
+        options: { agent: 'agent', deadlineMs: 5250 },
+      },
+    ])
+    // The caller's own cancellation travels with the close: the node stops
+    // waiting (its cleanup continues) when the call is cancelled.
+    expect(requests[0]?.options.signal).toBeInstanceOf(AbortSignal)
+  })
+
+  it('keeps the workspace mirrored while the node refuses or times out', async () => {
+    const failures: Array<{ code: string; reason: string }> = [
+      { code: 'precondition_failed', reason: 'ws_in_use' },
+      { code: 'timeout', reason: 'ws_close_in_progress' },
+      { code: 'upstream_error', reason: 'workspace_close_failed' },
+    ]
+    for (const failure of failures) {
+      const catalog = new WorkspaceCatalog()
+      catalog.replace('dev', 'id-dev', [ws('repo')])
+      const refused = openBinding(catalog, new NodeChains(), workspaceInfo, () => {
+        throw new SigilError(failure.code as never, 'close did not settle', {
+          data: { reason: failure.reason },
+        })
+      })
+
+      await expect(
+        refused.bindings.unbind('dev', 'repo', { timeoutMs: 1000 }),
+      ).rejects.toMatchObject({ code: failure.code, data: { reason: failure.reason } })
+      // The registration is still the node's answer until a close confirms:
+      // a closing or refused workspace stays visible and retryable.
+      expect(catalog.locate('repo')).toEqual({
+        kind: 'unique',
+        node: 'dev',
+        path: '/srv/repo',
+      })
+    }
+  })
+
+  it('drops the mirrored binding only after a confirmed close', async () => {
+    const catalog = new WorkspaceCatalog()
+    catalog.replace('dev', 'id-dev', [ws('repo')])
+    const { bindings } = openBinding(catalog, new NodeChains(), workspaceInfo, closedInfo)
+
+    await expect(bindings.unbind('dev', 'repo', { timeoutMs: 1000 })).resolves.toMatchObject({
+      node: 'dev',
+      lifecycle: 'closing',
+      holderCount: 0,
+    })
+    expect(catalog.locate('repo')).toEqual({ kind: 'unknown' })
   })
 })

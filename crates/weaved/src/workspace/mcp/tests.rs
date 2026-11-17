@@ -3,8 +3,8 @@ use sigil_protocol::error::ErrorCode;
 use sigil_protocol::frame::Request;
 use sigil_protocol::rpc::mcp::{McpResourceResult, McpResourcesResult, McpResult, McpSummary};
 use sigil_protocol::rpc::methods::{
-  METHOD_MCP_CALL, METHOD_MCP_DESCRIBE, METHOD_MCP_LIST, METHOD_MCP_RESOURCE, METHOD_MCP_RESOURCES,
-  METHOD_MCP_RESTART, METHOD_MCP_START, METHOD_MCP_STOP,
+  METHOD_MCP_CALL, METHOD_MCP_DESCRIBE, METHOD_MCP_LIST, METHOD_MCP_RELOAD, METHOD_MCP_RESOURCE,
+  METHOD_MCP_RESOURCES, METHOD_MCP_RESTART, METHOD_MCP_START, METHOD_MCP_STOP,
 };
 use sigil_protocol::rpc::result::FactPartKind;
 use sigil_protocol::rpc::shared::REASON_SELECTOR_UNSUPPORTED;
@@ -15,6 +15,18 @@ use super::*;
 use crate::exec::StopSignal;
 use crate::test_support::request;
 use crate::workspace::mcp::test_server::{Fixture, Harness, eventually, project};
+
+/// Re-read and install the node-resident table, exactly as an all-servers reload
+/// does, and answer the scope it installed.
+fn reload_node(registry: &Registry) -> McpWorkspace {
+  let staged = registry
+    .prepare_node_mcp_reload()
+    .expect("re-read the node table");
+  registry
+    .commit_mcp_reload(&staged, None)
+    .expect("install the re-read table");
+  staged.current().clone()
+}
 
 /// One streaming request, plus the latch that withdraws it.
 fn task(request: Request) -> (StreamTask, StopSignal) {
@@ -1071,7 +1083,10 @@ async fn every_mcp_method_is_answered_on_the_streaming_path() {
   };
   let lifecycle: McpLifecycleResult =
     serde_json::from_value(value).expect("lifecycle result shape");
-  assert_eq!(lifecycle.workspace, workspace.name);
+  assert_eq!(
+    lifecycle.workspace.as_deref(),
+    Some(workspace.name.as_str())
+  );
   assert_eq!(lifecycle.servers[0].status, WorkspaceStatus::Running);
 
   let (stream, _stop) = task(request(
@@ -1134,6 +1149,26 @@ async fn every_mcp_method_is_answered_on_the_streaming_path() {
   assert!(
     !answer.facts.parts[0].stored,
     "a fitting answer stores nothing; its value is the whole answer"
+  );
+
+  // An unchanged configuration reconciles to the state it already has: the
+  // method answers every selected server without replacing a running process.
+  let (stream, _stop) = task(request(
+    "q1",
+    METHOD_MCP_RELOAD,
+    json!({ "workspace": workspace.name, "servers": ["alpha"] }),
+    5_000,
+  ));
+  let Terminal::Ok(value) = reload(stream, Arc::clone(&registry), Arc::clone(&runtime)).await
+  else {
+    panic!("reload must succeed");
+  };
+  let reloaded: McpLifecycleResult = serde_json::from_value(value).expect("lifecycle result shape");
+  assert_eq!(reloaded.servers[0].server, "alpha");
+  assert_eq!(
+    reloaded.servers[0].status,
+    WorkspaceStatus::Running,
+    "an unchanged server is reported untouched, not restarted"
   );
 
   let (stream, _stop) = task(request(
@@ -1560,4 +1595,565 @@ fn a_selection_of_no_servers_changes_nothing_and_an_unknown_name_is_broken() {
 
   let error = select_one(&workspace, "nope").expect_err("unknown name");
   assert_eq!(error.code.as_str(), "bad_frame");
+}
+
+/// A small caller budget is an answer, not a cancel: the reconcile it accepted
+/// still runs and the server comes up afterwards.
+#[tokio::test]
+async fn a_reload_budget_that_expires_reports_the_reason_and_the_work_continues() {
+  let harness = Harness::new();
+  let handle = harness.server(
+    "slow",
+    Fixture::default().slow_initialize(Duration::from_millis(400)),
+  );
+  let (registry, workspace) = project("mcp-reload-timeout", &[]);
+  std::fs::write(
+    workspace.root.join(".mcp.json"),
+    json!({ "mcpServers": { "slow": { "command": "slow" } } }).to_string(),
+  )
+  .expect("write mcp config");
+
+  let (stream, _stop) = task(request(
+    "r1",
+    METHOD_MCP_RELOAD,
+    json!({ "workspace": workspace.name, "timeout_ms": 30 }),
+    5_000,
+  ));
+  let terminal = reload(stream, Arc::clone(&registry), Arc::clone(&harness.runtime)).await;
+  let Terminal::Err(error) = terminal else {
+    panic!("a short caller budget must time out");
+  };
+  assert_eq!(error.code.as_str(), "timeout");
+  assert_eq!(error.reason(), Some(REASON_MCP_RELOAD_IN_PROGRESS));
+  let data = error.data.expect("structured data");
+  assert_eq!(data["workspace"], workspace.name);
+  assert_eq!(
+    data["target"],
+    format!("ws:{}", workspace.name),
+    "the flat target names the workspace scope"
+  );
+  assert_eq!(
+    data["timeout"], 30,
+    "the wait budget is the caller's own number, not the transport deadline"
+  );
+  assert!(
+    data.get("timeout_ms").is_none(),
+    "one timeout field, named like the host plane's: {data}"
+  );
+  assert!(
+    data.get("server").is_none() && data.get("servers").is_none(),
+    "an unselected reload names no server: {data}"
+  );
+
+  eventually("the accepted reload starts the server", || {
+    harness
+      .runtime
+      .status(&workspace.name, workspace.registration, "slow")
+      == WorkspaceStatus::Running
+  })
+  .await;
+  assert_eq!(
+    handle.initializes(),
+    1,
+    "the accepted start was not cancelled"
+  );
+}
+
+/// Ordinary start latency under a caller that can wait is a successful answer,
+/// never a spurious `reload_in_progress`.
+#[tokio::test]
+async fn a_reload_with_a_waiting_caller_answers_each_server_state() {
+  let harness = Harness::new();
+  let slow = harness.server(
+    "slow",
+    Fixture::default().slow_initialize(Duration::from_millis(150)),
+  );
+  let quick = harness.server("quick", Fixture::default());
+  let (registry, workspace) = project("mcp-reload-waited", &[]);
+  std::fs::write(
+    workspace.root.join(".mcp.json"),
+    json!({ "mcpServers": { "slow": { "command": "slow" } } }).to_string(),
+  )
+  .expect("write mcp config");
+
+  // Start the configured server by reconciling it in, then add a second one.
+  let (stream, _stop) = task(request(
+    "r1",
+    METHOD_MCP_RELOAD,
+    json!({ "workspace": workspace.name }),
+    5_000,
+  ));
+  let Terminal::Ok(value) =
+    reload(stream, Arc::clone(&registry), Arc::clone(&harness.runtime)).await
+  else {
+    panic!("the first reconcile must succeed");
+  };
+  let first: McpLifecycleResult = serde_json::from_value(value).expect("lifecycle shape");
+  assert_eq!(first.servers[0].server, "slow");
+  assert_eq!(first.servers[0].status, WorkspaceStatus::Running);
+  assert_eq!(slow.initializes(), 1);
+
+  std::fs::write(
+    workspace.root.join(".mcp.json"),
+    json!({ "mcpServers": {
+        "slow": { "command": "slow" },
+        "quick": { "command": "quick" },
+    } })
+    .to_string(),
+  )
+  .expect("write mcp config");
+
+  let (stream, _stop) = task(request(
+    "r2",
+    METHOD_MCP_RELOAD,
+    json!({ "workspace": workspace.name }),
+    5_000,
+  ));
+  let Terminal::Ok(value) =
+    reload(stream, Arc::clone(&registry), Arc::clone(&harness.runtime)).await
+  else {
+    panic!("the second reconcile must succeed");
+  };
+  let second: McpLifecycleResult = serde_json::from_value(value).expect("lifecycle shape");
+  assert_eq!(
+    second
+      .servers
+      .iter()
+      .map(|state| (state.server.as_str(), state.status))
+      .collect::<Vec<_>>(),
+    [
+      ("quick", WorkspaceStatus::Running),
+      ("slow", WorkspaceStatus::Running),
+    ],
+    "the answer is in configured (name-ordered) order, and an unchanged server stays up while a new one starts"
+  );
+  assert_eq!(
+    slow.initializes(),
+    1,
+    "the unchanged server was not replaced"
+  );
+  assert_eq!(quick.initializes(), 1);
+}
+
+#[tokio::test]
+async fn a_node_scope_starts_and_answers_without_any_workspace() {
+  let harness = Harness::new();
+  let handle = harness.server("alpha", Fixture::tools(&["echo"]));
+  let (registry, node) =
+    crate::workspace::mcp::test_server::node_project("mcp-node-start", &["alpha"]);
+  assert!(
+    registry.list().workspaces.is_empty(),
+    "the node scope is configured without opening anything"
+  );
+  assert_eq!(node.scope, McpScope::Node);
+  assert_eq!(node.registration, 0);
+
+  // `mcp.start` with no workspace selects the node-resident scope.
+  let (stream, _stop) = task(request("s1", METHOD_MCP_START, json!({}), 5_000));
+  let Terminal::Ok(value) =
+    start(stream, Arc::clone(&registry), Arc::clone(&harness.runtime)).await
+  else {
+    panic!("a node start must succeed");
+  };
+  let lifecycle: McpLifecycleResult = serde_json::from_value(value).expect("lifecycle shape");
+  assert_eq!(
+    lifecycle.workspace, None,
+    "a node answer names no workspace"
+  );
+  assert_eq!(lifecycle.servers[0].server, "alpha");
+  assert_eq!(lifecycle.servers[0].status, WorkspaceStatus::Running);
+  assert_eq!(handle.open(), 1);
+
+  // `mcp.list` with no workspace enumerates it through the same runtime.
+  let (stream, _stop) = task(request("l1", METHOD_MCP_LIST, json!({}), 5_000));
+  let Terminal::Ok(value) = list(stream, Arc::clone(&registry), Arc::clone(&harness.runtime)).await
+  else {
+    panic!("a node list must succeed");
+  };
+  let listed: McpListResult = serde_json::from_value(value).expect("list shape");
+  assert_eq!(listed.workspace, None);
+  assert_eq!(listed.servers[0].server, "alpha");
+  assert_eq!(listed.servers[0].tools[0].name, "echo");
+
+  // And a call with no workspace runs the tool.
+  let (stream, _stop) = task(request(
+    "c1",
+    METHOD_MCP_CALL,
+    json!({ "server": "alpha", "tool": "echo", "arguments": {} }),
+    5_000,
+  ));
+  let Terminal::Ok(_) = super::call(
+    stream,
+    Arc::clone(&registry),
+    Arc::clone(&harness.runtime),
+    Arc::clone(&harness.streams),
+  )
+  .await
+  else {
+    panic!("a node call must succeed");
+  };
+  assert_eq!(handle.calls(), 1);
+}
+
+#[tokio::test]
+async fn node_servers_are_never_reclaimed() {
+  let harness = Harness::new();
+  let handle = harness.server("alpha", Fixture::tools(&["echo"]));
+  let (registry, node) =
+    crate::workspace::mcp::test_server::node_project("mcp-node-ttl", &["alpha"]);
+  let servers: Vec<&McpServer> = node.servers.iter().collect();
+  harness
+    .runtime
+    .start(&node, &servers)
+    .await
+    .expect("a node server starts");
+  assert_eq!(handle.open(), 1);
+
+  // Past any idle threshold the workspace scope would use, the node scope is
+  // still running and produces no `mcp_idle_stopped`.
+  tokio::time::sleep(Duration::from_millis(10)).await;
+  let stopped = harness.runtime.reclaim(Duration::from_millis(1)).await;
+  assert!(stopped.is_empty(), "the node scope has no idle policy");
+  assert_eq!(handle.open(), 1);
+  assert!(harness.runtime.list(&node, &servers, None).await.is_ok());
+  assert!(
+    registry.list().workspaces.is_empty(),
+    "reclamation never needed a workspace"
+  );
+}
+
+#[tokio::test]
+async fn closing_a_workspace_leaves_the_node_scope_running() {
+  let harness = Harness::new();
+  let node_handle = harness.server("resident", Fixture::tools(&["echo"]));
+  let workspace_handle = harness.server("member", Fixture::default());
+
+  let dir = crate::test_support::temp_dir("mcp-node-and-workspace");
+  std::fs::write(
+    dir.join(".mcp.json"),
+    json!({ "mcpServers": { "member": { "command": "member" } } }).to_string(),
+  )
+  .expect("write workspace mcp config");
+  let node_path = dir.join("weaved.toml");
+  crate::workspace::mcp::test_server::write_node_servers(&node_path, &["resident"]);
+  let node_servers =
+    crate::config::Config::node_mcp_from_file(&node_path).expect("node server table");
+  let registry = Arc::new(Registry::with_node_mcp(
+    crate::config::EnvironmentConfig::default(),
+    Some(node_path),
+    node_servers,
+  ));
+  let info = registry
+    .open(&crate::workspace::WorkspaceOpenParams {
+      path: dir.to_string_lossy().into_owned(),
+      name: Some("proj".to_string()),
+      direnv: None,
+      timeout_ms: None,
+    })
+    .expect("open the project");
+  assert_eq!(
+    info
+      .mcp
+      .iter()
+      .map(|service| service.server.as_str())
+      .collect::<Vec<_>>(),
+    ["member"],
+    "the workspace record lists only its own servers, never the node's"
+  );
+  let workspace = registry.mcp(&info.name).expect("workspace scope");
+  let node = registry.node_mcp();
+
+  harness
+    .runtime
+    .start(&node, &node.servers.iter().collect::<Vec<_>>())
+    .await
+    .expect("node starts");
+  harness
+    .runtime
+    .start(&workspace, &workspace.servers.iter().collect::<Vec<_>>())
+    .await
+    .expect("workspace starts");
+  assert_eq!(node_handle.open(), 1);
+  assert_eq!(workspace_handle.open(), 1);
+
+  let report = harness
+    .runtime
+    .begin_close(&workspace)
+    .join()
+    .await
+    .expect("the workspace close settles");
+  assert!(report.complete);
+  assert_eq!(workspace_handle.open(), 0, "the workspace server ended");
+  assert_eq!(node_handle.open(), 1, "the node server is untouched");
+  assert_eq!(
+    harness
+      .runtime
+      .status(&node.name, node.registration, "resident"),
+    WorkspaceStatus::Stopped,
+    "the workspace-name status lookup does not see the node scope"
+  );
+  assert!(
+    harness
+      .runtime
+      .list(&node, &node.servers.iter().collect::<Vec<_>>(), None)
+      .await
+      .is_ok(),
+    "the node scope still answers after the workspace closed"
+  );
+}
+
+/// A caller that withdraws while the configuration is being read must not leave
+/// a committed table with no accepted reconcile: commit and acceptance are one
+/// blocking transaction.
+#[tokio::test]
+async fn a_withdrawn_reload_still_accepts_and_runs_its_reconcile() {
+  let harness = Harness::new();
+  let alpha = harness.server("alpha", Fixture::default());
+  let (registry, workspace) = project("mcp-reload-withdrawn", &[]);
+  std::fs::write(
+    workspace.root.join(".mcp.json"),
+    json!({ "mcpServers": { "alpha": { "command": "alpha" } } }).to_string(),
+  )
+  .expect("write mcp config");
+  let params = McpReloadParams {
+    workspace: Some("proj".to_string()),
+    servers: None,
+    timeout_ms: None,
+  };
+
+  {
+    let mut accepting = std::pin::pin!(accept(&params, registry.clone(), harness.runtime.clone()));
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    // One poll hands the transaction to the blocking pool; from there the caller's
+    // own future can disappear without taking it along.
+    let _submitted = accepting.as_mut().poll(&mut context);
+  }
+  // The caller leaves; the transaction still commits and accepts.
+
+  eventually("the withdrawn reload's start begins", || {
+    alpha.initializes() == 1
+  })
+  .await;
+  eventually("the withdrawn reload's process runs", || alpha.open() == 1).await;
+  assert_eq!(
+    registry.mcp("proj").expect("mcp").servers[0].name,
+    "alpha",
+    "the configuration the withdrawn reload read is the one applied"
+  );
+}
+
+#[tokio::test]
+async fn a_node_reload_adds_changes_removes_and_disables_servers() {
+  let harness = Harness::new();
+  let alpha = harness.server("alpha", Fixture::default());
+  let beta = harness.server("beta", Fixture::default());
+  let (registry, node) =
+    crate::workspace::mcp::test_server::node_project("mcp-node-reload", &["alpha"]);
+  let path = registry.node_mcp().root.join("weaved.toml");
+  let _ = &node;
+
+  // Start the configured server, which is the state a reload compares against.
+  harness
+    .runtime
+    .start(&node, &node.servers.iter().collect::<Vec<_>>())
+    .await
+    .expect("node starts");
+  assert_eq!(alpha.open(), 1);
+
+  // Added: a name the previous table did not declare starts.
+  crate::workspace::mcp::test_server::write_node_servers(&path, &["alpha", "beta"]);
+  let previous = registry.node_mcp();
+  let current = reload_node(&registry);
+  let jobs = harness
+    .runtime
+    .accept_reload(Arc::clone(&registry), &previous, &current, None)
+    .expect("the reconcile is accepted");
+  // A second caller joins the same accepted jobs instead of starting twice.
+  let joined = harness
+    .runtime
+    .accept_reload(Arc::clone(&registry), &previous, &current, None)
+    .expect("the second caller joins");
+  assert!(
+    jobs
+      .iter()
+      .zip(&joined)
+      .all(|(first, second)| Arc::ptr_eq(first, second)),
+    "one accepted reload per scope and server"
+  );
+  for job in jobs {
+    job.wait(Duration::from_secs(5)).await.expect("settles");
+  }
+  assert_eq!(
+    alpha.initializes(),
+    1,
+    "an unchanged server is not restarted"
+  );
+  assert_eq!(beta.open(), 1);
+
+  // Changed: the same name with a different entry restarts.
+  crate::workspace::mcp::test_server::write_node_entries(
+    &path,
+    json!({
+        "alpha": { "command": "alpha", "env": { "ONLY_NODE": "1" } },
+        "beta": { "command": "beta" },
+    }),
+  );
+  let previous = registry.node_mcp();
+  let current = reload_node(&registry);
+  let jobs = harness
+    .runtime
+    .accept_reload(Arc::clone(&registry), &previous, &current, None)
+    .expect("the change is accepted");
+  let states: Vec<_> = {
+    let mut states = Vec::new();
+    for job in jobs {
+      states.push(job.wait(Duration::from_secs(5)).await.expect("settles"));
+    }
+    states
+  };
+  assert_eq!(states[0].server, "alpha");
+  assert_eq!(states[0].status, WorkspaceStatus::Running);
+  assert_eq!(alpha.initializes(), 2, "a changed entry restarted");
+  assert_eq!(beta.initializes(), 1, "beta was unchanged");
+
+  // Removed and disabled: both end gracefully and report stopped.
+  crate::workspace::mcp::test_server::write_node_entries(
+    &path,
+    json!({ "alpha": { "command": "alpha", "enabled": false } }),
+  );
+  let previous = registry.node_mcp();
+  let current = reload_node(&registry);
+  let jobs = harness
+    .runtime
+    .accept_reload(Arc::clone(&registry), &previous, &current, None)
+    .expect("the removals are accepted");
+  for job in jobs {
+    let state = job.wait(Duration::from_secs(5)).await.expect("settles");
+    assert_eq!(state.status, WorkspaceStatus::Stopped, "{}", state.server);
+  }
+  assert_eq!(alpha.open(), 0, "the disabled entry ended");
+  assert_eq!(beta.open(), 0, "the removed entry ended");
+}
+
+#[tokio::test]
+async fn a_node_reload_reports_an_invalid_table_without_touching_running_servers() {
+  let harness = Harness::new();
+  let alpha = harness.server("alpha", Fixture::default());
+  let (registry, node) =
+    crate::workspace::mcp::test_server::node_project("mcp-node-invalid", &["alpha"]);
+  let path = registry.node_mcp().root.join("weaved.toml");
+  harness
+    .runtime
+    .start(&node, &node.servers.iter().collect::<Vec<_>>())
+    .await
+    .expect("node starts");
+  assert_eq!(alpha.open(), 1);
+
+  std::fs::write(&path, "[mcp.servers.alpha]\ncommand = \"\"\n").expect("write broken node config");
+  let error = registry
+    .prepare_node_mcp_reload()
+    .expect_err("an empty command is not a server");
+  assert_eq!(error.code.as_str(), "upstream_error");
+  assert_eq!(
+    error.reason(),
+    Some(crate::workspace::REASON_CONFIG_INVALID),
+    "the family's own configuration error"
+  );
+  assert!(
+    error.message.contains("alpha"),
+    "the refusal names the entry: {}",
+    error.message
+  );
+  assert!(registry.node_mcp().servers[0].command == "alpha");
+  assert_eq!(alpha.open(), 1, "nothing was stopped by a failed re-read");
+}
+
+#[tokio::test]
+async fn a_node_reload_timeout_names_the_node_scope_and_the_work_continues() {
+  let harness = Harness::new();
+  let slow = harness.server(
+    "slow",
+    Fixture::default().slow_initialize(Duration::from_millis(250)),
+  );
+  let (registry, _node) =
+    crate::workspace::mcp::test_server::node_project("mcp-node-reload-timeout", &[]);
+  let path = registry.node_mcp().root.join("weaved.toml");
+  // A new server appears only now, so the reload has something to start.
+  crate::workspace::mcp::test_server::write_node_servers(&path, &["slow"]);
+
+  let (stream, _stop) = task(request("r1", METHOD_MCP_RELOAD, json!({}), 20));
+  let Terminal::Err(error) =
+    reload(stream, Arc::clone(&registry), Arc::clone(&harness.runtime)).await
+  else {
+    panic!("a slow node reload must time out for its caller");
+  };
+  assert_eq!(error.code.as_str(), "timeout");
+  let data = error.data.expect("structured data");
+  assert_eq!(data["reason"], "mcp_reload_in_progress");
+  assert_eq!(
+    data["target"], "node",
+    "the node scope has no name to spell"
+  );
+  assert_eq!(
+    data["timeout"], 20,
+    "a caller that sends no budget spends the request deadline"
+  );
+  assert_eq!(data["scope"], "node");
+  assert!(
+    data.get("workspace").is_none(),
+    "a node answer names no workspace: {data}"
+  );
+  assert!(
+    data.get("timeout_ms").is_none(),
+    "one timeout field, named like the host plane's: {data}"
+  );
+
+  // The accepted reconcile continues and the server does come up.
+  eventually("the accepted node reload finishes", || slow.open() == 1).await;
+}
+
+/// The timeout payload is one shape on both planes: the reason, the flat
+/// target, the caller's budget, and the selection when it names servers.
+#[test]
+fn a_reload_timeout_names_its_target_and_selection() {
+  let workspace = reload_in_progress(
+    &McpReloadParams {
+      workspace: Some("proj".to_string()),
+      servers: Some(vec!["alpha".to_string()]),
+      timeout_ms: Some(250),
+    },
+    Duration::from_millis(250),
+  );
+  assert_eq!(workspace.code.as_str(), "timeout");
+  assert_eq!(
+    workspace.data.expect("structured data"),
+    json!({
+        "reason": REASON_MCP_RELOAD_IN_PROGRESS,
+        "target": "ws:proj",
+        "timeout": 250,
+        "workspace": "proj",
+        "server": "alpha",
+    })
+  );
+
+  // A multi-server selection keeps the list: one `server` field cannot name it.
+  let node = reload_in_progress(
+    &McpReloadParams {
+      workspace: None,
+      servers: Some(vec!["alpha".to_string(), "beta".to_string()]),
+      timeout_ms: None,
+    },
+    Duration::from_millis(40),
+  );
+  assert_eq!(node.code.as_str(), "timeout");
+  assert_eq!(
+    node.data.expect("structured data"),
+    json!({
+        "reason": REASON_MCP_RELOAD_IN_PROGRESS,
+        "target": "node",
+        "timeout": 40,
+        "scope": "node",
+        "servers": ["alpha", "beta"],
+    })
+  );
 }

@@ -32,7 +32,7 @@
 //! hands them to the identity loader, which moves them into the state directory
 //! once and only prints a warning on that first run.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sigil_protocol::frame::MAX_DESCRIPTION_BYTES;
@@ -40,7 +40,7 @@ use sigil_protocol::keys::{PrivateKey, PublicKey};
 use sigil_protocol::node::{NodeNameError, validate_node_name};
 use sigil_protocol::rpc::shell::ShellKind;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
   /// Identity fields: read as a compatibility input and never required.
@@ -82,10 +82,19 @@ pub struct Config {
   /// written before shells existed keeps working unchanged.
   #[serde(default, skip_serializing_if = "ShellConfig::is_empty")]
   pub shells: ShellConfig,
-  /// `[mcp]`: how long the node may leave an MCP server unused before ending
-  /// it. Omitted means `idle_ms = 0`, which never reclaims anything.
+  /// `[mcp]`: workspace idle reclamation and the node-resident servers.
   #[serde(default, skip_serializing_if = "McpConfig::is_empty")]
   pub mcp: McpConfig,
+  /// The file this config was read from. It is not part of the file's shape:
+  /// `source` is what makes a relative node MCP `cwd` resolve against the
+  /// config's own directory, and what `[mcp.servers]` is re-read from. Empty
+  /// for a config a test built in memory.
+  #[serde(skip)]
+  pub source: PathBuf,
+  /// The node-resident MCP servers `[mcp.servers]` declares, resolved by
+  /// [`Config::load`]. They belong to the node, not to any workspace.
+  #[serde(skip)]
+  pub node_mcp: Vec<crate::workspace::McpServer>,
   /// `[streams]`: where results are stored, how much of one is kept, and when
   /// they are reclaimed. Omitted entirely means every default below, which is
   /// what makes a config written before results existed keep working.
@@ -217,37 +226,67 @@ fn default_environment_timeout() -> u64 {
 /// The longest direnv budget a node may declare or an open may request.
 pub const MAX_ENVIRONMENT_TIMEOUT_MS: u64 = 300_000;
 
-/// Lifecycle policy for the MCP servers workspaces start.
+/// MCP policy: workspace idle reclamation, and the node-resident servers.
 ///
 /// ```toml
 /// [mcp]
-/// idle_ms = 900000    # 15 minutes; 0 (the default) never reclaims
+/// idle_ms = 900000    # 15 minutes (the default); 0 never reclaims
+///
+/// [mcp.servers.git]           # a trusted node-resident stdio server
+/// command = "uvx"
+/// args = ["mcp-server-git", "--repository", "."]
+/// cwd = "repos/proj"          # relative to this file's directory
+/// env = { GIT_AUTHOR_NAME = "${GIT_AUTHOR_NAME}" }
+/// enabled = true
 /// ```
 ///
-/// Reclamation is opt-in because an MCP server is started deliberately: ending
-/// one is a permission the operator grants, not a default. `mcp.start` starts a
-/// reclaimed server again, and a call that lands after the reclaim answers
-/// `mcp_unavailable` with `data.reason: "idle_stopped"`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Reclamation applies only to workspace servers. A node-resident server starts
+/// with the node, lives as long as it, and is never reclaimed; `mcp.reload`
+/// without a workspace re-reads `[mcp.servers]` and reconciles it.
+///
+/// A `[mcp.servers.<name>]` entry is the same declaration a workspace's
+/// `.mcp.json` holds — `command`, `args`, `env`, `cwd`, optional `enabled` — and
+/// is parsed by the same code, so there is one schema and one set of errors.
+/// `cwd` is relative to the directory of *this* file, or absolute.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpConfig {
-  #[serde(default, skip_serializing_if = "is_disabled")]
+  #[serde(default = "default_idle_ms", skip_serializing_if = "is_default_idle")]
   pub idle_ms: u64,
+  /// `[mcp.servers.<name>]`: node-resident servers, keyed by configured name.
+  /// The entries stay as declared so the same parser validates them at load and
+  /// at every reload.
+  #[serde(default, skip_serializing_if = "toml::Table::is_empty")]
+  pub servers: toml::Table,
 }
 
 impl McpConfig {
+  pub const DEFAULT_IDLE_MS: u64 = 900_000;
   /// Longest threshold the node accepts, in milliseconds. A typo must not park
   /// reclamation a year out.
   pub const MAX_IDLE_MS: u64 = 86_400_000;
 
-  /// True when nothing is configured, so the table can be left out of the file.
+  /// True for the default, so the table can be left out of the file.
   pub fn is_empty(&self) -> bool {
-    self.idle_ms == 0
+    self.idle_ms == Self::DEFAULT_IDLE_MS && self.servers.is_empty()
   }
 }
 
-fn is_disabled(idle_ms: &u64) -> bool {
-  *idle_ms == 0
+impl Default for McpConfig {
+  fn default() -> Self {
+    Self {
+      idle_ms: Self::DEFAULT_IDLE_MS,
+      servers: toml::Table::new(),
+    }
+  }
+}
+
+fn default_idle_ms() -> u64 {
+  McpConfig::DEFAULT_IDLE_MS
+}
+
+fn is_default_idle(idle_ms: &u64) -> bool {
+  *idle_ms == McpConfig::DEFAULT_IDLE_MS
 }
 
 /// The identity fields a config may still carry from before the state-directory
@@ -336,6 +375,8 @@ pub enum ConfigError {
   BadDirenvTimeout(u64),
   #[error("invalid mcp.idle_ms {0}: expected 0 (off) or 1..=86400000 milliseconds")]
   BadMcpIdle(u64),
+  #[error("invalid node MCP configuration: {0}")]
+  BadNodeMcp(String),
   #[error("invalid node name: {0}")]
   Name(#[from] NodeNameError),
 }
@@ -346,12 +387,39 @@ impl Config {
       path: display(path),
       source,
     })?;
-    let config: Config = toml::from_str(&text).map_err(|source| ConfigError::Parse {
+    let mut config: Config = toml::from_str(&text).map_err(|source| ConfigError::Parse {
       path: display(path),
       reason: source.message().to_string(),
     })?;
+    config.source = path.to_path_buf();
+    // The node-resident servers are parsed here so the real path appears in the
+    // error, and so the backend has them before it starts anything.
+    config.node_mcp = config
+      .node_mcp_servers(path)
+      .map_err(|error| ConfigError::BadNodeMcp(error.message.clone()))?;
     config.validate()?;
     Ok(config)
+  }
+
+  /// The node-resident MCP servers `[mcp.servers]` declares in this config.
+  ///
+  /// The entries go through the workspace entry parser, so one schema describes
+  /// both scopes and one set of errors names the offending field.
+  pub fn node_mcp_servers(
+    &self,
+    file: &Path,
+  ) -> Result<Vec<crate::workspace::McpServer>, sigil_protocol::error::ProtocolError> {
+    crate::workspace::mcp::config::node_servers(file, &self.mcp.servers)
+  }
+
+  /// Re-read only `[mcp.servers]` from `file`, for a node MCP reload.
+  ///
+  /// The rest of the document is not re-validated: a reload of the MCP table is
+  /// not a restart, and the running node's other facts cannot change under it.
+  pub fn node_mcp_from_file(
+    file: &Path,
+  ) -> Result<Vec<crate::workspace::McpServer>, sigil_protocol::error::ProtocolError> {
+    crate::workspace::mcp::config::discover_node(file)
   }
 
   /// Reject values the wire contract cannot carry, before any connection.
@@ -372,6 +440,11 @@ impl Config {
     }
     validate_environment(&self.environment)?;
     validate_mcp(&self.mcp)?;
+    // A hand-built config never passed through `load`, so validation still
+    // resolves the node table: an unusable entry is a config error here too.
+    self
+      .node_mcp_servers(Path::new("<config>"))
+      .map_err(|error| ConfigError::BadNodeMcp(error.message.clone()))?;
     // A relative shell path would be resolved against the daemon's working
     // directory, which is not something the operator can reason about.
     for (shell, path) in self.shells.paths() {

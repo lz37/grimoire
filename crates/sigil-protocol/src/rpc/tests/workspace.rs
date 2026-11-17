@@ -38,10 +38,46 @@ fn workspace_payloads_report_services_and_states() {
     }),
     json!({ "name": "proj" })
   );
+  assert_eq!(
+    to_json(WorkspaceCloseParams {
+      name: "proj".to_string(),
+      timeout_ms: 30_000,
+    }),
+    json!({ "name": "proj", "timeout_ms": 30000 })
+  );
+  assert_eq!(
+    to_json(WorkspaceReleaseParams {
+      agent: None,
+      timeout_ms: 5_000,
+    }),
+    json!({ "timeout_ms": 5000 }),
+    "an absent agent releases the calling agent"
+  );
+  assert_eq!(
+    to_json(WorkspaceReleaseResult {
+      agent: "agent-7f3".to_string(),
+      workspaces: vec![WorkspaceReleaseItem {
+        name: "proj".to_string(),
+        outcome: WorkspaceReleaseOutcome::Released,
+        holder_count: 2,
+        reason: None,
+      }],
+    }),
+    json!({
+        "agent": "agent-7f3",
+        "workspaces": [{
+            "name": "proj",
+            "outcome": "released",
+            "holder_count": 2,
+        }],
+    })
+  );
   let info = WorkspaceInfo {
     name: "proj".to_string(),
     path: "/home/dev/proj".to_string(),
     status: WorkspaceStatus::Degraded,
+    lifecycle: WorkspaceLifecycle::Closing,
+    holder_count: 0,
     lsp: vec![WorkspaceService {
       server: "rust-analyzer".to_string(),
       status: WorkspaceStatus::Running,
@@ -61,6 +97,8 @@ fn workspace_payloads_report_services_and_states() {
         "name": "proj",
         "path": "/home/dev/proj",
         "status": "degraded",
+        "lifecycle": "closing",
+        "holder_count": 0,
         "lsp": [{ "server": "rust-analyzer", "status": "running" }],
         "mcp": [{ "server": "codegraph", "status": "stopped" }],
         "environment": { "direnv": false, "status": "skipped" },
@@ -78,6 +116,8 @@ fn workspace_payloads_report_services_and_states() {
             "name": "proj",
             "path": "/home/dev/proj",
             "status": "degraded",
+            "lifecycle": "closing",
+            "holder_count": 0,
             "lsp": [{ "server": "rust-analyzer", "status": "running" }],
             "mcp": [{ "server": "codegraph", "status": "stopped" }],
             "environment": { "direnv": false, "status": "skipped" },
@@ -251,4 +291,12 @@ fn workspace_is_optional_when_parsing() {
   assert_eq!(params.workspace.as_deref(), Some("proj"));
   let list: WorkspaceListResult = serde_json::from_str(r#"{"workspaces":[]}"#).expect("parses");
   assert!(list.workspaces.is_empty());
+  // A workspace record written before the lease fields existed still parses:
+  // both default to an open workspace with no holders.
+  let info: WorkspaceInfo = serde_json::from_str(
+    r#"{"name":"proj","path":"/home/dev/proj","status":"stopped","lsp":[],"mcp":[]}"#,
+  )
+  .expect("parses");
+  assert_eq!(info.lifecycle, WorkspaceLifecycle::Open);
+  assert_eq!(info.holder_count, 0);
 }

@@ -12,12 +12,14 @@ import type { BindingPort, RpcPort, WorkspaceSummary } from '#arcanist/ports/typ
 import type { ItemPage } from '#arcanist/selection/items'
 import type { WorkspaceSource } from '#arcanist/sources/types'
 
-function summaryValue(workspace: WorkspaceSummary): Json {
+function summaryValue(workspace: WorkspaceSummary): Record<string, Json> {
   return {
     node: workspace.node,
     name: workspace.name,
     path: workspace.path,
     status: workspace.status,
+    lifecycle: workspace.lifecycle,
+    holder_count: workspace.holderCount,
     ...(workspace.mcp === undefined ? {} : { mcp: [...workspace.mcp] }),
     ...(workspace.lsp === undefined ? {} : { lsp: [...workspace.lsp] }),
   }
@@ -29,7 +31,8 @@ function summaryValue(workspace: WorkspaceSummary): Json {
  * The configured MCP and language servers are part of the answer, not decoration:
  * `open` is where a model learns that this workspace has anything to offer at
  * all, and `mcp`/`lsp` both need the alias before they can be asked. A workspace
- * with neither keeps the shorter line.
+ * with neither keeps the shorter line. The lease state travels with every line:
+ * a closing workspace is still visible so its late cleanup can be retried.
  */
 function render(workspace: WorkspaceSummary): string {
   const services = [
@@ -41,7 +44,7 @@ function render(workspace: WorkspaceSummary): string {
       : `lsp [${workspace.lsp.join(', ')}]`,
   ].filter((part) => part !== undefined)
   const suffix = services.length === 0 ? '' : ` ${services.join(' ')}`
-  return `node=${workspace.node} workspace=${workspace.name} path=${workspace.path} (${workspace.status})${suffix}`
+  return `node=${workspace.node} workspace=${workspace.name} path=${workspace.path} (${workspace.status}) lifecycle=${workspace.lifecycle} holders=${workspace.holderCount}${suffix}`
 }
 
 /** One row of the combined service list `ws_stat` pages. */
@@ -52,10 +55,13 @@ interface WorkspaceServiceRow {
 }
 
 /**
- * Identity, path, overall status and environment: never part of the page.
+ * Identity, path, overall status, lease state and environment: never part of
+ * the page.
  *
  * The environment keeps both halves the node reported, so a paged service list
- * still tells the caller whether direnv actually ran.
+ * still tells the caller whether direnv actually ran. The lease state is here
+ * for the same reason: a closing workspace can still be listed and retried
+ * without the page moving under its `next_selector`.
  */
 function identityOf(node: string, info: WorkspaceInfo): Record<string, Json> {
   return {
@@ -63,6 +69,8 @@ function identityOf(node: string, info: WorkspaceInfo): Record<string, Json> {
     name: info.name,
     path: info.path,
     status: info.status,
+    lifecycle: info.lifecycle ?? 'open',
+    holder_count: info.holder_count ?? 0,
     ...(info.environment === undefined
       ? {}
       : {
@@ -108,7 +116,8 @@ function renderStatus(
 ): string {
   const environment =
     info.environment === undefined ? '' : ` environment=direnv:${info.environment.status}`
-  const head = `node=${node} workspace=${info.name} path=${info.path} (${info.status})${environment}`
+  const lease = ` lifecycle=${info.lifecycle ?? 'open'} holders=${info.holder_count ?? 0}`
+  const head = `node=${node} workspace=${info.name} path=${info.path} (${info.status})${lease}${environment}`
   const body =
     page.total === 0
       ? '(no services)'
@@ -144,13 +153,18 @@ export function workspaceSource(rpc: RpcPort, bindings: BindingPort): WorkspaceS
         notes,
       )
     },
-    async open(node, path, name, enforceUniqueName) {
-      const workspace = await bindings.bind(node, path, name, enforceUniqueName)
+    async open(node, path, name, options = {}) {
+      const workspace = await bindings.bind(node, path, name, options)
       return textProduced(summaryValue(workspace), render(workspace))
     },
-    async close(node, name, coordinateOpen) {
-      await bindings.unbind(node, name, coordinateOpen)
-      return textProduced({ node, name, closed: true }, `closed ${node}/${name}`)
+    async close(node, name, options) {
+      // The node's answer is the receipt: a successful close reports the
+      // registration it stopped admitting (`lifecycle: closing`, no holders).
+      const workspace = await bindings.unbind(node, name, options)
+      return textProduced(
+        { ...summaryValue(workspace), closed: true },
+        `closed ${node}/${name} (lifecycle=${workspace.lifecycle})`,
+      )
     },
     async reload(node, name) {
       const raw = await rpc.request<WorkspaceInfo>(node, METHOD_WORKSPACE_RELOAD, { name })

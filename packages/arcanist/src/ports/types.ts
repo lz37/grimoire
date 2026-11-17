@@ -1,11 +1,13 @@
 import type {
   FsImageTransform,
   McpResult,
+  McpServerResources,
   McpServerTools,
   ResultListResult,
   ResultReadResult,
 } from 'sigil'
 
+import type { Json } from '#arcanist/domain/errors'
 import type { ImageAttachment } from '#arcanist/domain/image'
 import type { Bindings, NodeName, Scope } from '#arcanist/domain/scope'
 
@@ -115,6 +117,21 @@ export interface HostMcpCallOptions {
   readonly signal?: AbortSignal
 }
 
+/** One host tool description rendered by the shared schema-ts core. */
+export interface HostMcpToolDescription {
+  readonly server: string
+  readonly tool: Json
+  readonly sdk: string
+}
+
+/** One accepted host reload's final server state. */
+export interface HostMcpReloadOutcome {
+  readonly server: string
+  readonly action: 'started' | 'restarted'
+  readonly status: 'running' | 'failed' | 'closed'
+  readonly error?: { readonly code: string; readonly message: string; readonly data?: Json }
+}
+
 /**
  * The host plane's own MCP servers, when this deployment mounted them.
  *
@@ -134,6 +151,18 @@ export interface HostMcpPort {
    * `next_selector`, exactly as the node reports them.
    */
   list(server?: string, selector?: readonly string[]): Promise<readonly McpServerTools[]>
+  resources(server: string, selector?: readonly string[]): Promise<readonly McpServerResources[]>
+  resource(
+    server: string,
+    uri: string,
+    selector?: readonly string[],
+    maxBytes?: number,
+  ): Promise<McpResult>
+  describe(server: string, tool: string): Promise<HostMcpToolDescription>
+  reload(
+    server: string | undefined,
+    options: { readonly timeout: number },
+  ): Promise<readonly HostMcpReloadOutcome[]>
   /**
    * Run one tool.
    *
@@ -151,6 +180,35 @@ export interface HostMcpPort {
   ): Promise<McpResult>
 }
 
+/** What a workspace open may carry beyond the address it binds. */
+export interface WorkspaceOpenOptions {
+  /** Refuse a name some other node already remembers, before the node is asked. */
+  readonly enforceUniqueName?: boolean
+  /**
+   * Agent acquiring the lease. Omitted means the node's shared `anonymous`
+   * holder, which is what a call outside any Agent must leave absent.
+   */
+  readonly agent?: string
+}
+
+/**
+ * What a workspace close may carry beyond the name it closes.
+ *
+ * The budget bounds only this caller's wait: the node answers `timeout` while
+ * the cleanup continues, and a later close joins that cleanup.
+ */
+export interface WorkspaceCloseOptions {
+  /** Caller wait budget in milliseconds. Never cancels the cleanup. */
+  readonly timeoutMs: number
+  /**
+   * Join the host-wide open/close ordering, so a reused name is bound only
+   * after this close settled in the mirror.
+   */
+  readonly coordinateOpen?: boolean
+  /** Agent whose lease is closed; omitted means the shared `anonymous` holder. */
+  readonly agent?: string
+}
+
 /** Workspace alias operations on top of pure resolution. */
 export interface BindingPort extends Bindings {
   list(
@@ -161,9 +219,10 @@ export interface BindingPort extends Bindings {
     node: NodeName,
     path: string,
     name?: string,
-    enforceUniqueName?: boolean,
+    options?: WorkspaceOpenOptions,
   ): Promise<WorkspaceSummary>
-  unbind(node: NodeName, name: string, coordinateOpen?: boolean): Promise<void>
+  /** Close one lease and answer the registration the node stopped admitting. */
+  unbind(node: NodeName, name: string, options: WorkspaceCloseOptions): Promise<WorkspaceSummary>
 }
 
 /** One workspace alias as the model sees it. */
@@ -172,6 +231,10 @@ export interface WorkspaceSummary {
   readonly name: string
   readonly path: string
   readonly status: string
+  /** Whether the node still admits work or is closing its registration. */
+  readonly lifecycle: string
+  /** Agents currently holding a lease; zero once the registration is closing. */
+  readonly holderCount: number
   readonly mcp?: readonly string[]
   readonly lsp?: readonly string[]
 }

@@ -171,6 +171,21 @@ fn an_entry_that_cannot_be_a_stdio_server_is_not_usable() {
       r#"{"mcpServers":{"s":{"command":"s","env":{"A":1}}}}"#,
       "non-string env value",
     ),
+    (
+      "enabled-type",
+      r#"{"mcpServers":{"s":{"command":"s","enabled":"yes"}}}"#,
+      "not a boolean",
+    ),
+    (
+      "cwd-type",
+      r#"{"mcpServers":{"s":{"command":"s","cwd":7}}}"#,
+      "cwd that is not a string",
+    ),
+    (
+      "cwd-empty",
+      r#"{"mcpServers":{"s":{"command":"s","cwd":"  "}}}"#,
+      "empty cwd",
+    ),
   ] {
     let error = discovered(body).expect_err(label);
     assert_eq!(
@@ -183,6 +198,37 @@ fn an_entry_that_cannot_be_a_stdio_server_is_not_usable() {
       error.message
     );
   }
+}
+
+#[test]
+fn an_entry_is_enabled_and_rooted_unless_it_says_otherwise() {
+  let found = discovered(r#"{"mcpServers":{"s":{"command":"s"}}}"#).expect("usable configuration");
+  assert!(
+    found[0].enabled,
+    "an entry is enabled unless it says otherwise"
+  );
+  assert_eq!(found[0].cwd, None, "an entry runs in the workspace root");
+  assert_eq!(
+    found[0].directory(std::path::Path::new("/work/proj")),
+    std::path::PathBuf::from("/work/proj")
+  );
+}
+
+#[test]
+fn a_disabled_entry_stays_listed_and_a_cwd_is_kept() {
+  let found =
+    discovered(r#"{"mcpServers":{"s":{"command":"s","enabled":false,"cwd":"tools/server"}}}"#)
+      .expect("usable configuration");
+  assert!(!found[0].enabled, "the switch is part of the entry");
+  assert_eq!(found[0].cwd.as_deref(), Some("tools/server"));
+  assert_eq!(
+    found[0].directory(std::path::Path::new("/work/proj")),
+    std::path::PathBuf::from("/work/proj/tools/server")
+  );
+
+  let expanded = found[0].expanded(&lookup(&[])).expect("nothing to expand");
+  assert!(!expanded.enabled, "expansion keeps the switch");
+  assert_eq!(expanded.cwd.as_deref(), Some("tools/server"));
 }
 
 #[test]

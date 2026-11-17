@@ -18,7 +18,13 @@ async fn a_close_ends_the_registration_it_was_about() {
     })
     .expect("close");
   assert_eq!(closed.id, workspace.registration);
-  harness.runtime.closed(&workspace.name, closed.id);
+  let report = harness
+    .runtime
+    .begin_close(&workspace)
+    .join()
+    .await
+    .expect("the close reports");
+  assert!(report.complete);
 
   eventually("the closed registration to end its server", || {
     handle.open() == 0
@@ -42,7 +48,7 @@ async fn a_stale_close_leaves_a_newer_registration_running() {
     .start(&workspace, &[&workspace.servers[0]])
     .await
     .expect("start the first generation");
-  let closed = registry
+  registry
     .close(&WorkspaceNameParams {
       name: workspace.name.clone(),
     })
@@ -68,7 +74,13 @@ async fn a_stale_close_leaves_a_newer_registration_running() {
 
   // The close of the first generation reaches the runtime only now, after the
   // same name was reopened and restarted.
-  harness.runtime.closed(&workspace.name, closed.id);
+  let report = harness
+    .runtime
+    .begin_close(&workspace)
+    .join()
+    .await
+    .expect("the stale close reports");
+  assert!(report.complete);
   assert_eq!(
     harness
       .runtime
@@ -142,12 +154,17 @@ async fn a_start_in_flight_when_the_workspace_closes_is_abandoned() {
   };
   eventually("the handshake to begin", || handle.initializes() == 1).await;
 
-  let closed = registry
+  registry
     .close(&WorkspaceNameParams {
       name: workspace.name.clone(),
     })
     .expect("close");
-  runtime.closed(&workspace.name, closed.id);
+  let report = runtime
+    .begin_close(&workspace)
+    .join()
+    .await
+    .expect("the close reports");
+  assert!(report.complete);
 
   let error = starting
     .await

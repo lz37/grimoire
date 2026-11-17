@@ -2,25 +2,48 @@ use std::collections::BTreeSet;
 
 use serde_json::Value;
 
+use crate::MAX_DEPTH;
 use crate::render::{escape_doc, quote_property};
-
-const MAX_DEPTH: usize = 20;
 
 pub(crate) struct Context<'a> {
   root: &'a Value,
   degraded: BTreeSet<String>,
+  budget: usize,
+  spent: usize,
 }
 
 impl<'a> Context<'a> {
-  pub(crate) fn new(root: &'a Value) -> Self {
+  /// One context with an explicit byte budget; a SDK render hands each tool
+  /// whatever the earlier tools left of the request's budget.
+  pub(crate) fn with_budget(root: &'a Value, budget: usize) -> Self {
     Self {
       root,
       degraded: BTreeSet::new(),
+      budget,
+      spent: 0,
     }
   }
 
   pub(crate) fn degraded(self) -> Vec<String> {
     self.degraded.into_iter().collect()
+  }
+
+  /// `true` once this render produced more type text than
+  /// [`crate::MAX_RENDER_BYTES`] allows.
+  ///
+  /// Callers stop expanding at that point: an exhausted context answers every
+  /// further conversion with `unknown`, so a tree of shared `$ref`s cannot spend
+  /// exponential work before the envelope notices the size.
+  pub(crate) fn exhausted(&self) -> bool {
+    self.spent > self.budget
+  }
+
+  fn spent(&self) -> usize {
+    self.spent
+  }
+
+  fn charge(&mut self, bytes: usize) {
+    self.spent = self.spent.saturating_add(bytes);
   }
 
   fn degrade(&mut self, reason: &str) {
@@ -38,6 +61,30 @@ pub(crate) fn type_of(
 }
 
 fn convert(
+  schema: &Value,
+  context: &mut Context<'_>,
+  depth: usize,
+  seen: &mut BTreeSet<String>,
+  indent: &str,
+) -> String {
+  if context.exhausted() {
+    return OVER_BUDGET.to_string();
+  }
+  let before = context.spent();
+  let rendered = convert_schema(schema, context, depth, seen, indent);
+  let children = context.spent().saturating_sub(before);
+  context.charge(rendered.len().saturating_sub(children));
+  if context.exhausted() {
+    return OVER_BUDGET.to_string();
+  }
+  rendered
+}
+
+/// What an exhausted render answers; the envelope refuses it with the output
+/// budget error instead of surfacing the placeholder.
+const OVER_BUDGET: &str = "unknown";
+
+fn convert_schema(
   schema: &Value,
   context: &mut Context<'_>,
   depth: usize,

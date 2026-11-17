@@ -1,3 +1,5 @@
+import type { McpServerState } from 'sigil'
+
 import type { FailureCode, Json } from '#arcanist/domain/errors'
 
 /**
@@ -87,6 +89,44 @@ export class LspConfig implements Advisory {
         groups: [...block.groups],
         servers: [...block.servers],
         text: block.text,
+      })),
+    }
+  }
+}
+
+/** Every configured MCP server's outcome from one workspace-open start pass. */
+export class McpStartup implements Advisory {
+  readonly kind = 'mcp_startup'
+  readonly order = 20
+  readonly #servers: readonly McpServerState[]
+
+  constructor(servers: readonly McpServerState[]) {
+    this.#servers = servers
+  }
+
+  render(): string {
+    return this.#servers
+      .map(
+        (row) =>
+          `${row.server}: ${row.status}${row.error === undefined ? '' : ` — ${row.error.message}`}`,
+      )
+      .join('\n')
+  }
+
+  fields(): Json {
+    return {
+      mcp_server_statuses: this.#servers.map((row) => ({
+        server: row.server,
+        status: row.status,
+        ...(row.error === undefined
+          ? {}
+          : {
+              error: {
+                code: row.error.code,
+                message: row.error.message,
+                ...(row.error.data === undefined ? {} : { data: row.error.data as Json }),
+              },
+            }),
       })),
     }
   }

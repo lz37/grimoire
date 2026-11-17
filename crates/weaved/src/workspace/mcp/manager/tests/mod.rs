@@ -9,9 +9,11 @@ use crate::workspace::mcp::test_server::{
 
 mod calls;
 mod catalog;
+mod close;
 mod idle;
 mod process;
 mod registration;
+mod reload;
 mod status;
 
 fn state(server: &str, status: WorkspaceStatus) -> McpServerState {

@@ -274,19 +274,26 @@ async fn a_finished_job_settles_with_its_exit_and_pushes_one_notice() {
       );
       notified.push((id, status, notify.data["exit_code"].as_i64()));
     }
-    let started_ids: Vec<String> = started.iter().map(|(_, id, _)| id.clone()).collect();
+    let mut notified_ids: Vec<String> = notified.iter().map(|(id, _, _)| id.clone()).collect();
+    notified_ids.sort();
+    let mut started_ids: Vec<String> = started.iter().map(|(_, id, _)| id.clone()).collect();
+    started_ids.sort();
     assert_eq!(
-      notified
-        .iter()
-        .map(|(id, _, _)| id.clone())
-        .collect::<Vec<_>>(),
-      started_ids,
-      "each job is announced under its own id, in settle order"
+      notified_ids, started_ids,
+      "each job is announced exactly once under its own id"
     );
-    assert_eq!(notified[0].1, "completed");
-    assert_eq!(notified[0].2, Some(0));
-    assert_eq!(notified[1].1, "failed");
-    assert_eq!(notified[1].2, Some(3));
+    let completed = notified
+      .iter()
+      .find(|(id, _, _)| id.as_str() == started[0].1)
+      .expect("the completed job's notice");
+    assert_eq!(completed.1, "completed");
+    assert_eq!(completed.2, Some(0));
+    let failed = notified
+      .iter()
+      .find(|(id, _, _)| id.as_str() == started[1].1)
+      .expect("the failed job's notice");
+    assert_eq!(failed.1, "failed");
+    assert_eq!(failed.2, Some(3));
 
     for (label, result_id, expected) in started {
       let mut record: Option<JobInfo> = None;

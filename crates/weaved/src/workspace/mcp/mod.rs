@@ -1,13 +1,20 @@
-//! The workspace's MCP servers: what a project configures, what is running, and
-//! the `mcp.*` family answered against it.
+//! MCP servers and the `mcp.*` family, over the two scopes weaved owns.
+//!
+//! A workspace scope is what a project's `.mcp.json` configures: it starts with
+//! the workspace and ends with its registration. The node scope is what
+//! `weaved.toml` declares under `[mcp.servers]`: it starts with the node, has no
+//! registration, is never idle-reclaimed, and is ended only by the node itself.
+//! Both scopes are the same runtime and the same entry schema; a request with no
+//! `workspace` selects the node scope, and one that names a workspace selects
+//! that registration.
 //!
 //! The pieces:
 //!
-//! * [`config`] reads `.mcp.json` into typed stdio entries and
-//!   refuses anything that cannot be one. Open, reload and listing still start
-//!   nothing.
-//! * [`manager`] owns the process-wide instances — one per (workspace
-//!   registration, server) — the lifecycle transitions, the catalog and the calls.
+//! * [`config`] reads `.mcp.json` and a node's `[mcp.servers]` table into the
+//!   same typed stdio entries and refuses anything that cannot be one. Open,
+//!   reload and listing still start nothing.
+//! * [`manager`] owns the process-wide instances — one per (scope, registration,
+//!   server) — the lifecycle transitions, the catalog and the calls.
 //! * [`catalog`] is one running server's enumerated tools and the generation that
 //!   `tools/list_changed` invalidates.
 //! * [`client`] is the SDK client half: it starts the child, completes
@@ -34,6 +41,12 @@
 //! * `mcp.call` runs one tool and answers the upstream's own `CallToolResult`. It
 //!   needs no catalog and never starts a server. A tool-level `isError` result stays
 //!   a successful call.
+//! * `mcp.reload` re-reads `.mcp.json` and reconciles only the servers the
+//!   comparison names: an added name starts from an empty slot, a changed one is
+//!   stopped and started, a removed or disabled one is closed gracefully, and an
+//!   unchanged one is left exactly as it is. Its caller's timeout is a wait, not a
+//!   cancel: expiry answers `timeout` with `mcp_reload_in_progress` and the
+//!   accepted reconcile continues.
 //!
 //! `mcp.call` keeps one answer inside the caller's `max_bytes` (default
 //! [`DEFAULT_RESULT_BYTES`]): the text blocks are folded into one node-owned
@@ -61,7 +74,7 @@
 
 mod catalog;
 mod client;
-mod config;
+pub(crate) mod config;
 mod manager;
 mod tap;
 
@@ -70,7 +83,7 @@ mod test_server;
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
 use serde::Serialize;
@@ -78,16 +91,19 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use sigil_protocol::error::{ErrorCode, ProtocolError};
 use sigil_protocol::rpc::mcp::{
-  McpCallParams, McpLifecycleResult, McpListParams, McpListResult, McpResourceParams,
-  McpResourceResult, McpResourcesParams, McpResourcesResult, McpResult, McpServersParams,
-  McpSummary, McpToolParams,
+  McpCallParams, McpLifecycleResult, McpListParams, McpListResult, McpReloadParams,
+  McpResourceParams, McpResourceResult, McpResourcesParams, McpResourcesResult, McpResult,
+  McpServersParams, McpSummary, McpToolParams,
 };
 use sigil_protocol::rpc::result::{FactPart, FactPartKind, Facts};
-use sigil_protocol::rpc::shared::{DEFAULT_RESULT_BYTES, REASON_INVALID_PARAMS};
+use sigil_protocol::rpc::shared::{
+  DEFAULT_RESULT_BYTES, REASON_INVALID_PARAMS, REASON_TASK_FAILED,
+};
 
 pub use self::config::McpServer;
 pub(crate) use self::config::discover;
-pub use self::manager::McpRuntime;
+use self::manager::ReloadJob;
+pub use self::manager::{McpCloseReport, McpRuntime, REASON_MCP_RELOAD_IN_PROGRESS};
 use crate::exec::{StreamTask, Terminal, cancelled, deadline_error, decode, encode};
 use crate::stream::{Channel, EndReason, GROUP_BYTES, Stream, StreamStore, Verdict};
 use crate::workspace::Registry;
@@ -141,14 +157,51 @@ pub const REASON_MCP_FRAME_UNAVAILABLE: &str = "mcp_frame_unavailable";
 /// replaced by a reload or a close.
 pub const REASON_STALE_REGISTRATION: &str = "stale_registration";
 
-/// One workspace's MCP servers, as the registry knows them right now.
+/// The name the node-resident scope answers as in messages and notices.
+pub const NODE_SCOPE_NAME: &str = "node";
+
+/// Which owner a set of MCP servers belongs to.
+///
+/// The two scopes share the whole runtime — one implementation of start, stop,
+/// reload, listing and calling — and differ only in lifetime: a workspace scope
+/// ends with its registration and is reclaimed when idle, while the node scope
+/// starts with the node, has no registration and is never reclaimed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpScope {
+  /// Node-resident servers from the node's own configuration.
+  Node,
+  /// One workspace registration's servers.
+  Workspace,
+}
+
+impl McpScope {
+  /// The wire spelling of this scope in an error's structured data.
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::Node => "node",
+      Self::Workspace => "workspace",
+    }
+  }
+}
+
+/// The label a node scope files its notices under.
+///
+/// No workspace name can take this spelling (`NODE_NAME_REGEX` requires a
+/// leading alphanumeric), so a node server's catalog notice never merges with a
+/// workspace's, even one named `node`.
+pub const NODE_NOTICE_LABEL: &str = ":node";
+
+/// One scope's MCP servers, as the registry knows them right now.
 ///
 /// `registration` is the identity of this generation. A close and a reopen of the
 /// same name produce a different value, so a stop, a close or a reload ends exactly
-/// the servers it was about and never a newer registration's.
+/// the servers it was about and never a newer registration's. A node scope has no
+/// generations: its registration is always zero.
 #[derive(Debug, Clone)]
 pub struct McpWorkspace {
-  /// Registered workspace name.
+  /// Which owner this scope belongs to.
+  pub scope: McpScope,
+  /// Registered workspace name, or `node` for the node-resident scope.
   pub name: String,
   /// Identity of this registration, distinct from a later one under the name.
   pub registration: u64,
@@ -158,6 +211,53 @@ pub struct McpWorkspace {
   pub servers: Vec<McpServer>,
   /// Environment every child of this generation is started with.
   pub environment: crate::workspace::Environment,
+}
+
+impl McpWorkspace {
+  /// Whether this is the node-resident scope.
+  pub fn is_node(&self) -> bool {
+    self.scope == McpScope::Node
+  }
+
+  /// The label a notice about one of these servers files under.
+  pub fn notice_label(&self) -> &str {
+    match self.scope {
+      McpScope::Node => NODE_NOTICE_LABEL,
+      McpScope::Workspace => &self.name,
+    }
+  }
+
+  /// How a message names this scope.
+  pub fn described(&self) -> String {
+    match self.scope {
+      McpScope::Node => "the node-resident MCP servers".to_string(),
+      McpScope::Workspace => format!("workspace {:?}", self.name),
+    }
+  }
+
+  /// One error's `data`, naming this scope and the given fields.
+  ///
+  /// A workspace scope keeps exactly the payload it always had (`workspace`
+  /// and the caller's fields). A node scope has no workspace name to report, so
+  /// it says `scope: "node"` instead.
+  pub fn error_data(&self, fields: &[(&str, serde_json::Value)]) -> serde_json::Value {
+    let mut data = serde_json::Map::new();
+    match self.scope {
+      McpScope::Workspace => {
+        data.insert("workspace".to_string(), serde_json::json!(self.name));
+      }
+      McpScope::Node => {
+        data.insert(
+          "scope".to_string(),
+          serde_json::json!(McpScope::Node.as_str()),
+        );
+      }
+    }
+    for (key, value) in fields {
+      data.insert((*key).to_string(), value.clone());
+    }
+    serde_json::Value::Object(data)
+  }
 }
 
 /// One server the idle ticker ended.
@@ -225,7 +325,7 @@ pub fn start(
   Box::pin(answer(
     task,
     move |params: McpServersParams, _agent| async move {
-      let workspace = registry.mcp(&params.workspace)?;
+      let workspace = target(&registry, params.workspace.as_deref())?;
       let selected = select(&workspace, params.servers.as_deref())?;
       let servers = runtime.start(&workspace, &selected).await?;
       Ok(McpLifecycleResult {
@@ -245,7 +345,7 @@ pub fn stop(
   Box::pin(answer(
     task,
     move |params: McpServersParams, _agent| async move {
-      let workspace = registry.mcp(&params.workspace)?;
+      let workspace = target(&registry, params.workspace.as_deref())?;
       let selected = select(&workspace, params.servers.as_deref())?;
       let servers = runtime.stop(&workspace, &selected).await?;
       Ok(McpLifecycleResult {
@@ -265,7 +365,7 @@ pub fn restart(
   Box::pin(answer(
     task,
     move |params: McpServersParams, _agent| async move {
-      let workspace = registry.mcp(&params.workspace)?;
+      let workspace = target(&registry, params.workspace.as_deref())?;
       let selected = select(&workspace, params.servers.as_deref())?;
       let servers = runtime.restart(&workspace, &selected).await?;
       Ok(McpLifecycleResult {
@@ -274,6 +374,198 @@ pub fn restart(
       })
     },
   ))
+}
+
+/// Answer one `mcp.reload`.
+///
+/// The accepted reconcile outlives this task: the caller's budget ends its wait
+/// and answers `mcp_reload_in_progress`, while every selected server is still
+/// being reconciled. The budget is the request's `timeout_ms` when it carries one
+/// and its `deadline_ms` otherwise: a caller may give the transport more time than
+/// its own wait, so this answer can still cross the link. The budget starts at
+/// entry, so the configuration read spends it rather than granting a second, fresh
+/// wait afterwards. Nothing here cancels accepted work, and a caller that
+/// withdraws only loses its own answer.
+pub fn reload(
+  task: StreamTask,
+  registry: Arc<Registry>,
+  runtime: Arc<McpRuntime>,
+) -> BoxFuture<'static, Terminal> {
+  Box::pin(async move {
+    let StreamTask {
+      request,
+      out: _out,
+      stop,
+      ..
+    } = task;
+    // The budget starts at entry, so the configuration read spends it rather
+    // than granting a second, fresh wait afterwards.
+    let started = Instant::now();
+    let params: McpReloadParams = match decode(&request) {
+      Ok(params) => params,
+      Err(error) => return Terminal::Err(error),
+    };
+    // The wait is the caller's own budget when it sent one: the transport
+    // deadline that carried this request is deliberately larger, so answering
+    // `timeout` is this side's job rather than the link's.
+    let budget = Duration::from_millis(params.timeout_ms.unwrap_or(request.deadline_ms).max(1));
+    if stop.is_stopped() {
+      return Terminal::Err(cancelled("cancelled"));
+    }
+    // Acceptance is detached rather than cancelled at the deadline: a slow
+    // registry read may finish after this caller left, and the reconcile it
+    // accepts still belongs to the workspace.
+    let accepting = tokio::spawn({
+      let params = params.clone();
+      let registry = Arc::clone(&registry);
+      let runtime = Arc::clone(&runtime);
+      async move { accept(&params, registry, runtime).await }
+    });
+    tokio::pin!(accepting);
+    let jobs = tokio::select! {
+        biased;
+        () = stop.stopped() => return Terminal::Err(cancelled("cancelled")),
+        outcome = &mut accepting => match outcome {
+            Ok(Ok(jobs)) => jobs,
+            Ok(Err(error)) => return Terminal::Err(error),
+            Err(error) => return Terminal::Err(task_failed(error)),
+        },
+        () = tokio::time::sleep(budget.saturating_sub(started.elapsed())) => {
+            return Terminal::Err(reload_in_progress(&params, budget));
+        }
+    };
+    // Every server of one call shares the one deadline, and each job is itself
+    // shared: a concurrent caller joins it instead of restarting the server.
+    let waiting = tokio::spawn(async move {
+      let mut servers = Vec::with_capacity(jobs.len());
+      for job in jobs {
+        let left = budget.saturating_sub(started.elapsed());
+        match job.wait(left).await {
+          Some(state) => servers.push(state),
+          None => return None,
+        }
+      }
+      Some(servers)
+    });
+    tokio::pin!(waiting);
+    tokio::select! {
+        biased;
+        () = stop.stopped() => Terminal::Err(cancelled("cancelled")),
+        outcome = &mut waiting => match outcome {
+            Ok(Some(servers)) => encode(Ok::<_, ProtocolError>(McpLifecycleResult {
+                workspace: params.workspace.clone(),
+                servers,
+            })),
+            Ok(None) => Terminal::Err(reload_in_progress(&params, budget)),
+            Err(error) => Terminal::Err(task_failed(error)),
+        },
+    }
+  })
+}
+
+/// Re-read the configuration and accept one reconcile per selected server.
+///
+/// The whole file is parsed and the caller's selection is validated before
+/// anything is installed, so a broken `.mcp.json` and a name this target does not
+/// configure both leave the registry exactly as it was. That ordering is what
+/// keeps a selective reload honest: committing the parsed table first would make
+/// an entry this call did not reconcile look already current, so the reload that
+/// later names that server would answer `unchanged` while its old process kept
+/// running. The commit revalidates the registration the parse read, so a close or
+/// reopen that lands in between is still `stale_registration`.
+///
+/// Commit and acceptance are one blocking transaction, for the same reason a
+/// close starts its worker in the admission's synchronous section: a caller that
+/// is withdrawn while this thread reads the file must never leave a committed
+/// configuration with no accepted reconcile. Acceptance spawns the reconcile
+/// tasks, so the blocking thread re-enters the runtime handle it was called from.
+async fn accept(
+  params: &McpReloadParams,
+  registry: Arc<Registry>,
+  runtime: Arc<McpRuntime>,
+) -> Result<Vec<Arc<ReloadJob>>, ProtocolError> {
+  let workspace = params.workspace.clone();
+  let requested = params.servers.clone();
+  let spawner = tokio::runtime::Handle::current();
+  tokio::task::spawn_blocking(move || {
+    let staged = match workspace {
+      Some(name) => registry.prepare_mcp_reload(&name)?,
+      // The node-resident table is re-read from the config file. It has no
+      // generations, so there is no registration to revalidate.
+      None => registry.prepare_node_mcp_reload()?,
+    };
+    runtime.check_reload(staged.previous(), staged.current(), requested.as_deref())?;
+    registry.commit_mcp_reload(&staged, requested.as_deref())?;
+    let _entered = spawner.enter();
+    runtime.accept_reload(
+      Arc::clone(&registry),
+      staged.previous(),
+      staged.current(),
+      requested.as_deref(),
+    )
+  })
+  .await
+  .map_err(task_failed)?
+}
+
+/// `timeout` for a caller whose wait expired while the reconcile continues.
+///
+/// The payload is the shape the host plane's own reload timeout answers with —
+/// `reason`, `target`, `timeout` and the `server` a named reload selected — so a
+/// model reads one timeout on either plane. `target` is the flat spelling the
+/// core addresses targets by: `ws:<workspace>` for a workspace scope, and the
+/// node scope's own name for the node-resident one, which has no workspace name
+/// to spell. The family's older scope fields stay: every other refusal of this
+/// family carries them, and diagnostics built on them must keep working.
+fn reload_in_progress(params: &McpReloadParams, budget: Duration) -> ProtocolError {
+  let timeout = budget.as_millis() as u64;
+  let target = reload_target(params);
+  let mut data = json!({
+      "reason": REASON_MCP_RELOAD_IN_PROGRESS,
+      "target": target,
+      "timeout": timeout,
+  });
+  match &params.workspace {
+    Some(name) => data["workspace"] = json!(name),
+    None => data["scope"] = json!(NODE_SCOPE_NAME),
+  }
+  // One named server keeps the family's `server` spelling, which a host-plane
+  // reload always answers with; a multi-server selection keeps the list, which
+  // a single `server` cannot express.
+  match params.servers.as_deref() {
+    None | Some([]) => {}
+    Some([only]) => data["server"] = json!(only),
+    Some(names) => data["servers"] = json!(names),
+  }
+  let described = match &params.workspace {
+    Some(name) => format!("workspace {name:?}"),
+    None => "the node-resident MCP servers".to_string(),
+  };
+  ProtocolError::new(
+    ErrorCode::Timeout,
+    format!(
+      "the MCP reload of {described} is still running after {timeout} ms; it continues, so observe it with mcp.list"
+    ),
+  )
+  .with_data(data)
+}
+
+/// The flat target spelling of one reload: `ws:<workspace>`, or the node scope's
+/// own name for the node-resident servers, whose node name this process does not
+/// know.
+fn reload_target(params: &McpReloadParams) -> String {
+  match &params.workspace {
+    Some(name) => format!("ws:{name}"),
+    None => NODE_SCOPE_NAME.to_string(),
+  }
+}
+
+fn task_failed(error: tokio::task::JoinError) -> ProtocolError {
+  ProtocolError::new(
+    ErrorCode::UpstreamError,
+    format!("the MCP reload task failed: {error}"),
+  )
+  .with_data(json!({ "reason": REASON_TASK_FAILED }))
 }
 
 /// Answer one `mcp.list`.
@@ -285,7 +577,7 @@ pub fn list(
   Box::pin(answer(
     task,
     move |params: McpListParams, _agent| async move {
-      let workspace = registry.mcp(&params.workspace)?;
+      let workspace = target(&registry, params.workspace.as_deref())?;
       let selected = select(&workspace, params.servers.as_deref())?;
       if params.selector.is_some() && selected.len() != 1 {
         return Err(selector_needs_one_server("mcp.list"));
@@ -310,7 +602,7 @@ pub fn describe(
   Box::pin(answer(
     task,
     move |params: McpToolParams, _agent| async move {
-      let workspace = registry.mcp(&params.workspace)?;
+      let workspace = target(&registry, params.workspace.as_deref())?;
       let server = select_one(&workspace, &params.server)?;
       runtime.describe(&workspace, server, &params.tool).await
     },
@@ -343,7 +635,7 @@ pub fn resources(
   Box::pin(answer(
     task,
     move |params: McpResourcesParams, _agent| async move {
-      let workspace = registry.mcp(&params.workspace)?;
+      let workspace = target(&registry, params.workspace.as_deref())?;
       let selected = select(&workspace, params.servers.as_deref())?;
       if params.selector.is_some() && selected.len() != 1 {
         return Err(selector_needs_one_server("mcp.resources"));
@@ -375,7 +667,7 @@ pub fn resource(
   Box::pin(answer(
     task,
     move |params: McpResourceParams, _agent| async move {
-      let workspace = registry.mcp(&params.workspace)?;
+      let workspace = target(&registry, params.workspace.as_deref())?;
       let server = select_one(&workspace, &params.server)?;
       let budget = response_budget(&streams, params.max_bytes)?;
       let answer = runtime
@@ -416,7 +708,7 @@ pub fn call(
   Box::pin(answer(
     task,
     move |params: McpCallParams, agent| async move {
-      let workspace = registry.mcp(&params.workspace)?;
+      let workspace = target(&registry, params.workspace.as_deref())?;
       let server = select_one(&workspace, &params.server)?;
       let answer = runtime
         .call(&workspace, server, &params.tool, params.arguments)
@@ -598,6 +890,18 @@ where
   }
 }
 
+/// The MCP scope one request names.
+///
+/// An absent workspace selects the node-resident runtime: the servers the node
+/// started with itself. A present one keeps selecting that workspace, exactly as
+/// before.
+fn target(registry: &Registry, workspace: Option<&str>) -> Result<McpWorkspace, ProtocolError> {
+  match workspace {
+    Some(name) => registry.mcp(name),
+    None => Ok(registry.node_mcp()),
+  }
+}
+
 /// The configured servers one request selects, in configuration order.
 ///
 /// Absent selects every server the workspace configures; an empty list selects
@@ -645,22 +949,26 @@ fn unknown_servers(workspace: &McpWorkspace, names: &[&str]) -> ProtocolError {
   ProtocolError::new(
     ErrorCode::BadFrame,
     format!(
-      "workspace {:?} configures no MCP server named {}",
-      workspace.name,
+      "{} configures no MCP server named {}",
+      workspace.described(),
       names.join(", ")
     ),
   )
-  .with_data(json!({
-      "reason": REASON_INVALID_PARAMS,
-      "field": "servers",
-      "workspace": workspace.name,
-      "unknown": names,
-      "known": workspace
-          .servers
-          .iter()
-          .map(|server| server.name.as_str())
-          .collect::<Vec<_>>(),
-  }))
+  .with_data(workspace.error_data(&[
+    ("reason", json!(REASON_INVALID_PARAMS)),
+    ("field", json!("servers")),
+    ("unknown", json!(names)),
+    (
+      "known",
+      json!(
+              workspace
+                  .servers
+                  .iter()
+                  .map(|server| server.name.as_str())
+                  .collect::<Vec<_>>()
+          ),
+    ),
+  ]))
 }
 
 #[cfg(test)]

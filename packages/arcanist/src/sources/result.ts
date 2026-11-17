@@ -40,7 +40,7 @@ function placeTarget(place: ResultPlace): string {
 }
 
 /** The tool family and address a continuation must use on this caller's surface. */
-function continuationAddress(place: ResultPlace, surface: ToolSurface) {
+export function continuationAddress(place: ResultPlace, surface: ToolSurface) {
   const flat = surface === 'flat' || isHostPlace(place)
   const address = flat
     ? `target: ${JSON.stringify(placeTarget(place))}`

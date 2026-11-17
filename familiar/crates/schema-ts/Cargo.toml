@@ -7,4 +7,5 @@ license.workspace = true
 description = "Deterministic JSON Schema to TypeScript rendering for MCP tools"
 
 [dependencies]
+serde.workspace = true
 serde_json.workspace = true

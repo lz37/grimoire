@@ -101,28 +101,20 @@ impl Backend for NodeBackend {
           Ok(result)
         }))
       }
+      // An open is a lease acquisition, so the caller's agent is part of the
+      // request, not of the workspace alias: the same agent's repeat is
+      // idempotent and a second agent becomes another holder.
       InlineMethod::WorkspaceOpen => encode(
         decode::<WorkspaceOpenParams>(request)
           .and_then(|params| {
-            self
-              .workspaces
-              .open_with_deadline(&params, Some(Duration::from_millis(request.deadline_ms)))
+            self.workspaces.open_for(
+              crate::workspace::caller_agent(request),
+              &params,
+              Some(Duration::from_millis(request.deadline_ms)),
+            )
           })
           .map(|info| self.decorate(info)),
       ),
-      // A closed or reloaded workspace loses the servers the old
-      // configuration started; the next matching operation starts one again.
-      InlineMethod::WorkspaceClose => {
-        encode(decode::<WorkspaceNameParams>(request).and_then(|params| {
-          let closed = self.workspaces.close(&params)?;
-          self.lsp.stop_workspace(&params.name);
-          // Only the registration that was closed ends its MCP servers; a
-          // close that arrives after the name was reopened leaves the new
-          // one's processes alone.
-          self.mcp.closed(&params.name, closed.id);
-          Ok(closed.info)
-        }))
-      }
       InlineMethod::WorkspaceReload => {
         encode(decode::<WorkspaceNameParams>(request).and_then(|params| {
           let reloaded = self
@@ -332,9 +324,41 @@ impl Backend for NodeBackend {
         Arc::clone(&self.mcp),
         Arc::clone(&self.streams),
       )),
+      // A reload's timeout bounds the caller's wait only; the accepted
+      // reconcile continues and is observed through `workspace.status`.
+      StreamMethod::McpReload => Some(mcp::reload(
+        task,
+        Arc::clone(&self.workspaces),
+        Arc::clone(&self.mcp),
+      )),
+      // A close drains in-flight work and ends services gracefully, so it is a
+      // stream method: it owns its own budget, and the cleanup outlives the
+      // caller while the record stays `closing`.
+      StreamMethod::WorkspaceClose => Some(workspace::close(
+        task,
+        Arc::clone(&self.workspaces),
+        Arc::clone(&self.lsp),
+        Arc::clone(&self.mcp),
+      )),
+      // Releasing a disposed agent's leases uses the same graceful path; a
+      // workspace left with no holder is admitted for close before the caller
+      // can be cancelled.
+      StreamMethod::WorkspaceRelease => Some(workspace::release(
+        task,
+        Arc::clone(&self.workspaces),
+        Arc::clone(&self.lsp),
+        Arc::clone(&self.mcp),
+      )),
       // The image bytes are the events, so this request owns its stream, its
       // stop latch and its deadline.
       StreamMethod::FsImage => Some(fs::image::image(task, Arc::clone(&self.workspaces))),
+    }
+  }
+
+  fn admit(&self, request: &Request) -> Result<Option<crate::workspace::WorkGuard>, ProtocolError> {
+    match crate::workspace::scoped(request) {
+      Some(name) => self.workspaces.begin_work(name),
+      None => Ok(None),
     }
   }
 
@@ -346,6 +370,39 @@ impl Backend for NodeBackend {
         .map(|capability| (*capability).to_string())
         .collect(),
     }
+  }
+
+  fn start_resident(&self) -> BoxFuture<'static, ()> {
+    let mcp = Arc::clone(&self.mcp);
+    let scope = self.workspaces.node_mcp();
+    Box::pin(async move {
+      // A disabled entry is listed but never launched, exactly like a workspace
+      // entry; an empty table starts nothing.
+      let selected: Vec<&workspace::McpServer> = scope
+        .servers
+        .iter()
+        .filter(|server| server.enabled)
+        .collect();
+      if selected.is_empty() {
+        return;
+      }
+      match mcp.start(&scope, &selected).await {
+        Ok(states) => {
+          for state in states {
+            if let Some(error) = state.error {
+              eprintln!(
+                "weaved: node MCP server {} did not start: {}",
+                state.server, error.message
+              );
+            }
+          }
+        }
+        Err(error) => eprintln!(
+          "weaved: node-resident MCP servers did not start: {}",
+          error.message
+        ),
+      }
+    })
   }
 
   fn reclaim_idle(&self, idle: Duration) -> BoxFuture<'static, Vec<IdleStop>> {

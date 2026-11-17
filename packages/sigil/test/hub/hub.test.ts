@@ -171,6 +171,38 @@ describe('SigilHub', () => {
     }
   })
 
+  it('reports every admitted link, including a reconnect', async () => {
+    const keys = keypair()
+    const served = await serve({ keys })
+    const admitted: string[] = []
+    const stop = served.hub.onAdmitted((link) => admitted.push(String(link.nodeId)))
+    try {
+      const first = connect(served, keys, { nodeId: 'node-1', name: 'alpha' })
+      await first.welcome
+      await waitFor(() => admitted.length === 1)
+      expect(admitted).toEqual(['node-1'])
+      // The listener runs once the link is addressable, so a host may use it to
+      // resume work parked on the node that just came back.
+      await expect(served.hub.request('alpha', METHOD_NODE_PING, {})).resolves.toEqual({})
+
+      first.close()
+      await waitFor(() => served.hub.registry.findByName('alpha')?.status === 'offline')
+      const second = connect(served, keys, { nodeId: 'node-1', name: 'alpha' })
+      await second.welcome
+      await waitFor(() => admitted.length === 2)
+      expect(admitted).toEqual(['node-1', 'node-1'])
+
+      stop()
+      second.close()
+      await waitFor(() => served.hub.registry.findByName('alpha')?.status === 'offline')
+      const third = connect(served, keys, { nodeId: 'node-1', name: 'alpha' })
+      await third.welcome
+      expect(admitted).toHaveLength(2)
+    } finally {
+      await served.close()
+    }
+  })
+
   it('closes every accepted link once and is idempotent', async () => {
     const keys = keypair()
     const served = await serve({ keys })

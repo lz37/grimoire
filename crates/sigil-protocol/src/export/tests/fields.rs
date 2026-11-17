@@ -97,7 +97,7 @@ fn json_passthrough_fields_stay_untyped() {
     serde_json::json!({ "any": ["shape", 1, null] })
   );
   let call = McpCallParams {
-    workspace: "proj".to_string(),
+    workspace: Some("proj".to_string()),
     server: "git".to_string(),
     tool: "status".to_string(),
     arguments: serde_json::Map::new(),
@@ -118,6 +118,25 @@ fn json_passthrough_fields_stay_untyped() {
 }
 
 #[test]
+fn every_reload_parameter_is_emitted_optional() {
+  let module = protocol_ts();
+  let decl = declaration(&module, "McpReloadParams");
+  assert_eq!(field_type(decl, "timeout_ms"), "number");
+  assert_eq!(field_type(decl, "servers"), "Array<string>");
+  // Absent is a request with no field at all, so every one of them is optional:
+  // a node-resident reload omits `workspace`, and an unselected reload omits
+  // `servers`.
+  let fields = declared_fields(decl);
+  assert_eq!(fields.len(), 3, "the reload parameters are three: {decl}");
+  for (field, optional) in &fields {
+    assert!(
+      *optional,
+      "{field} is emitted required, but a reload may omit it: {decl}"
+    );
+  }
+}
+
+#[test]
 fn large_integers_are_typescript_numbers() {
   let module = protocol_ts();
   assert!(
@@ -129,6 +148,7 @@ fn large_integers_are_typescript_numbers() {
     ("FsStatResult", "size"),
     ("JobInfo", "started_at"),
     ("LspDiagnosticsResult", "version"),
+    ("McpReloadParams", "timeout_ms"),
   ] {
     assert_eq!(
       field_type(declaration(&module, object), field),

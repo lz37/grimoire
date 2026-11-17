@@ -84,6 +84,28 @@ describe('WorkspaceCatalog', () => {
     ])
   })
 
+  it('removeByIdentity drops only the reported node identity, never an alias', () => {
+    const catalog = new WorkspaceCatalog()
+    catalog.replace('alpha', 'node-a', [ws('proj'), ws('sandbox')])
+    // The same identity can still be mirrored under an alias it no longer uses;
+    // a late release answers for the identity, so both aliases lose the name.
+    catalog.replace('old-alpha', 'node-a', [ws('proj')])
+    catalog.replace('beta', 'node-b', [ws('proj')])
+
+    catalog.removeByIdentity('node-missing', 'proj')
+    expect(catalog.list()).toHaveLength(4)
+
+    catalog.removeByIdentity('node-a', 'proj')
+
+    expect(catalog.list()).toEqual([
+      { node: 'alpha', nodeId: 'node-a', name: 'sandbox', path: '/srv/sandbox' },
+      { node: 'beta', nodeId: 'node-b', name: 'proj', path: '/srv/proj' },
+    ])
+
+    catalog.removeByIdentity('node-b', 'proj')
+    expect(catalog.list('beta')).toEqual([])
+  })
+
   it('clearNode forgets one node and leaves the others intact', () => {
     const catalog = new WorkspaceCatalog()
     catalog.replace('alpha', 'node-a', [ws('proj')])

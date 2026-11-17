@@ -1,12 +1,13 @@
-//! The process-wide MCP server instances, and the six operations `mcp.*` has on
+//! The process-wide MCP server instances, and the operations `mcp.*` has on
 //! them.
 //!
-//! One runtime for the whole process, one entry per workspace *registration*, and
-//! one slot per configured server name:
+//! One runtime for the whole process, one entry per *scope* (the node's resident
+//! servers, or one workspace registration), and one slot per configured server
+//! name:
 //!
-//! * **Nothing starts by itself.** Opening a workspace reads configuration and
-//!   names servers; only `mcp.start` and `mcp.restart` run a program, and only
-//!   `mcp.stop` ends one. `mcp.list`, `mcp.describe` and `mcp.call` never start
+//! * **Reads never start a process.** Node startup, workspace open, `mcp.start`,
+//!   `mcp.restart` and a reconcile that adds or changes an entry run a program;
+//!   `mcp.list`, `mcp.describe`, `mcp.call` and `mcp.resource(s)` never start
 //!   anything, so a typo in a tool name cannot become a process.
 //! * **A catalog belongs to one process.** It is created with the instance and
 //!   dropped with it, so a restarted or replaced server cannot answer from the
@@ -19,17 +20,27 @@
 //!   ended.** A close or a reload records the generation it ended; a start that
 //!   read the workspace before that can no longer create an entry, and a handshake
 //!   still in flight is abandoned rather than installed. Nothing a late request
-//!   does can bring back a process that no name addresses.
+//!   does can bring back a process that no name addresses. The node scope has no
+//!   generations: it never appears in that record and no workspace close can end
+//!   it.
 //!
 //! Every operation runs inside the caller's request, so the request's relative
 //! deadline and its cancel latch bound a handshake, a pagination walk, a describe
 //! and a call alike; a cancelled call is dropped, and the SDK sends
 //! `notifications/cancelled` for it without this module composing a frame.
 //!
+//! Two operations outlive their caller instead. `mcp.reload` runs one accepted
+//! reconcile chain per workspace and server — a caller asking for the newest
+//! decision joins its job, and a newer configuration is chained behind it — and
+//! a workspace close runs one accepted graceful cleanup per registration: the
+//! caller's budget bounds only its own wait, and both finish whatever the caller
+//! does.
+//!
 //! The pieces: `process` holds one server's process and the state a slot
 //! remembers, `lifecycle` the transitions, `query` the read and call operations,
-//! and `content` the projection of upstream answers. This file owns the registry
-//! those operations look a server up through.
+//! `content` the projection of upstream answers, `reload` the configuration
+//! reconcile, and `close` the graceful end of a registration. This file owns the
+//! registry those operations look a server up through.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -48,13 +59,15 @@ use super::catalog::{Catalog, Resources};
 use super::client::{self, Started};
 use super::config::McpServer;
 use super::tap::Tap;
-use super::{McpWorkspace, REASON_STALE_REGISTRATION};
+use super::{McpScope, McpWorkspace, REASON_STALE_REGISTRATION};
 use crate::notices::{NoticeContext, Notices};
 
+mod close;
 mod content;
 mod lifecycle;
 mod process;
 mod query;
+mod reload;
 
 // The names the tests in `tests` read through `use super::*`. Before the split
 // they were plain imports of this file; each part now imports what it needs from
@@ -62,6 +75,9 @@ mod query;
 #[cfg(test)]
 pub(super) use serde_json::{Map, Value};
 
+pub use self::close::McpCloseReport;
+pub use self::reload::REASON_MCP_RELOAD_IN_PROGRESS;
+pub(crate) use self::reload::ReloadJob;
 #[cfg(test)]
 pub(super) use super::{
   IdleStop, REASON_MCP_FRAME_UNAVAILABLE, REASON_MCP_IDLE_STOPPED, REASON_MCP_NOT_LISTED,
@@ -101,23 +117,58 @@ pub struct McpRuntime {
   connect: Connect,
   /// Where a catalog invalidation's notice goes.
   notices: Arc<crate::notices::Notices>,
+  /// One accepted reload chain per (scope, registration, server). A caller that
+  /// asks for the newest accepted decision joins that job; a newer configuration
+  /// is appended behind it.
+  reloads: Mutex<BTreeMap<(ScopeKey, u64, String), Arc<reload::ReloadQueue>>>,
+  /// One accepted close per (scope, registration).
+  closes: Mutex<BTreeMap<(ScopeKey, u64), Arc<close::CloseJob>>>,
+}
+
+/// The identity of one MCP scope inside the runtime.
+///
+/// The node scope and a workspace scope are distinct even when the strings
+/// behind them collide: a workspace may be named `node`, and its registration
+/// must never be able to take over the node's resident servers.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ScopeKey {
+  Node,
+  Workspace(String),
+}
+
+impl McpWorkspace {
+  /// The runtime key this scope's servers are held under.
+  pub(crate) fn scope_key(&self) -> ScopeKey {
+    match self.scope {
+      McpScope::Node => ScopeKey::Node,
+      McpScope::Workspace => ScopeKey::Workspace(self.name.clone()),
+    }
+  }
+}
+
+impl ScopeKey {
+  /// The key a workspace name is held under.
+  fn workspace(name: &str) -> Self {
+    Self::Workspace(name.to_string())
+  }
 }
 
 /// The runtime's registry: live entries, and the highest generation it was told to
-/// end for each name.
+/// end for each scope.
 #[derive(Default)]
 struct Book {
-  entries: BTreeMap<String, Arc<WorkspaceMcp>>,
+  entries: BTreeMap<ScopeKey, Arc<WorkspaceMcp>>,
   /// Registration ids the runtime was told to end. Ids are monotonic per process,
-  /// so everything at or below this one is dead for that name.
-  ended: BTreeMap<String, u64>,
+  /// so everything at or below this one is dead for that scope. The node scope is
+  /// never ended, so it never appears here.
+  ended: BTreeMap<ScopeKey, u64>,
 }
 
 impl std::fmt::Debug for McpRuntime {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     let book = self.lock();
     f.debug_struct("McpRuntime")
-      .field("workspaces", &book.entries.keys().collect::<Vec<_>>())
+      .field("scopes", &book.entries.keys().collect::<Vec<_>>())
       .field("ended", &book.ended)
       .finish()
   }
@@ -160,6 +211,8 @@ impl McpRuntime {
       env,
       connect,
       notices,
+      reloads: Mutex::new(BTreeMap::new()),
+      closes: Mutex::new(BTreeMap::new()),
     }
   }
 
@@ -189,7 +242,11 @@ impl McpRuntime {
   /// connected is `running`; one that failed to start or exited on its own is
   /// `degraded`.
   pub fn status(&self, workspace: &str, registration: u64, server: &str) -> WorkspaceStatus {
-    let entry = self.lock().entries.get(workspace).cloned();
+    let entry = self
+      .lock()
+      .entries
+      .get(&ScopeKey::workspace(workspace))
+      .cloned();
     match entry {
       Some(entry) if entry.registration == registration => entry.status(server),
       _ => WorkspaceStatus::Stopped,
@@ -207,15 +264,16 @@ impl McpRuntime {
     &self,
     workspace: &McpWorkspace,
   ) -> Result<(Arc<WorkspaceMcp>, Option<Arc<WorkspaceMcp>>), ProtocolError> {
+    let key = workspace.scope_key();
     let mut book = self.lock();
     if book
       .ended
-      .get(&workspace.name)
+      .get(&key)
       .is_some_and(|ended| *ended >= workspace.registration)
     {
       return Err(stale_registration(workspace));
     }
-    if let Some(entry) = book.entries.get(&workspace.name) {
+    if let Some(entry) = book.entries.get(&key) {
       if entry.registration == workspace.registration {
         return Ok((Arc::clone(entry), None));
       }
@@ -225,23 +283,22 @@ impl McpRuntime {
       }
     }
     let fresh = Arc::new(WorkspaceMcp::new(workspace, Arc::clone(&self.notices)));
-    let previous = book
-      .entries
-      .insert(workspace.name.clone(), Arc::clone(&fresh));
+    let previous = book.entries.insert(key, Arc::clone(&fresh));
     Ok((fresh, previous))
   }
 
   /// The entry for this registration, when it is the current one.
   fn current(&self, workspace: &McpWorkspace) -> Result<Option<Arc<WorkspaceMcp>>, ProtocolError> {
+    let key = workspace.scope_key();
     let book = self.lock();
     if book
       .ended
-      .get(&workspace.name)
+      .get(&key)
       .is_some_and(|ended| *ended >= workspace.registration)
     {
       return Err(stale_registration(workspace));
     }
-    match book.entries.get(&workspace.name).cloned() {
+    match book.entries.get(&key).cloned() {
       Some(entry) if entry.registration == workspace.registration => Ok(Some(entry)),
       Some(entry) if entry.registration > workspace.registration => {
         Err(stale_registration(workspace))
@@ -306,7 +363,10 @@ enum Absent {
 
 /// One workspace registration's slots, keyed by configured server name.
 struct WorkspaceMcp {
+  scope: McpScope,
   name: String,
+  /// The label a notice about one of these servers files under.
+  notice: String,
   root: PathBuf,
   registration: u64,
   environment: crate::workspace::Environment,
@@ -327,7 +387,9 @@ struct WorkspaceState {
 impl WorkspaceMcp {
   fn new(workspace: &McpWorkspace, notices: Arc<Notices>) -> Self {
     Self {
+      scope: workspace.scope,
       name: workspace.name.clone(),
+      notice: workspace.notice_label().to_string(),
       root: workspace.root.clone(),
       registration: workspace.registration,
       environment: workspace.environment.clone(),
@@ -399,6 +461,23 @@ impl WorkspaceMcp {
       Some(slot) => slot.status(),
       None => WorkspaceStatus::Stopped,
     }
+  }
+
+  /// The reason this server's last start failed, when it did.
+  fn failure(&self, server: &str) -> Option<ProtocolError> {
+    self
+      .slots()
+      .slots
+      .get(server)
+      .and_then(|slot| slot.failure())
+  }
+
+  /// Stop one server by name, without a configuration entry to describe it.
+  ///
+  /// A reload that removed an entry has no new configuration for the name, and a
+  /// name is all a stop needs: the slot is what holds the process.
+  async fn stop_named(&self, server: &str) -> McpServerState {
+    self.slot(server).stop(server).await
   }
 }
 

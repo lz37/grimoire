@@ -35,8 +35,8 @@ export async function mcpList(args: ValidatedArgs, ctx: OperationContext): Promi
       field: 'selector',
     })
   }
-  if (ctx.target?.kind === 'global') return ctx.mcp.hostList(server, selector)
-  return ctx.mcp.list(operationScope(ctx), server, selector)
+  if (ctx.target?.kind === 'global') return ctx.mcp.hostList(server, selector, 'flat')
+  return ctx.mcp.list(operationScope(ctx), server, selector, 'flat')
 }
 
 /** List the resources one MCP server exposes. */
@@ -44,7 +44,8 @@ export async function mcpResources(args: ValidatedArgs, ctx: OperationContext): 
   const server = requiredString(args, 'server')
   const selector = optionalStrings(args, 'selector')
   assertSelector(READ_CAPABILITIES['mcp.resources'], selector)
-  return ctx.mcp.resources(operationScope(ctx), server, selector)
+  if (ctx.target?.kind === 'global') return ctx.mcp.hostResources(server, selector, 'flat')
+  return ctx.mcp.resources(operationScope(ctx), server, selector, 'flat')
 }
 
 /**
@@ -58,7 +59,10 @@ export async function mcpResource(args: ValidatedArgs, ctx: OperationContext): P
   const uri = requiredString(args, 'uri')
   const selector = optionalStrings(args, 'selector')
   assertSelector(READ_CAPABILITIES['mcp.resource.text'], selector)
-  return ctx.mcp.resource(operationScope(ctx), server, uri, selector)
+  if (ctx.target?.kind === 'global') {
+    return ctx.mcp.hostResource(server, uri, selector, undefined, 'flat')
+  }
+  return ctx.mcp.resource(operationScope(ctx), server, uri, selector, undefined, 'flat')
 }
 
 /**
@@ -77,7 +81,9 @@ export async function mcpToolDescribe(
   assertSelector(READ_CAPABILITIES['mcp.tool_describe'], selector)
   // `[]` asks for the default first page so an omitted selector still pages;
   // a legacy caller that passes no selector keeps the whole document.
-  return ctx.mcp.describe(operationScope(ctx), server, tool, selector ?? [])
+  const page = selector ?? []
+  if (ctx.target?.kind === 'global') return ctx.mcp.hostDescribe(server, tool, page, 'flat')
+  return ctx.mcp.describe(operationScope(ctx), server, tool, page, 'flat')
 }
 
 /**
@@ -88,9 +94,9 @@ export async function mcpToolDescribe(
  *
  * A `global` target runs on the host plane and carries the contract's required
  * millisecond `timeout` plus the caller's signal, so the host cancels the
- * upstream request itself. The node and workspace paths keep their existing
- * RPC shape: today's port carries no per-call budget there, so those calls run
- * under the request deadline until the node-side budget lands.
+ * upstream request itself. Node and workspace targets carry the same budget as
+ * the Sigil request deadline and caller signal; the node maps expiry or request
+ * withdrawal to the MCP cancellation notification and timeout result.
  */
 export async function mcpToolCall(args: ValidatedArgs, ctx: OperationContext): Promise<Produced> {
   const server = requiredString(args, 'server')
@@ -110,22 +116,24 @@ export async function mcpToolCall(args: ValidatedArgs, ctx: OperationContext): P
       'flat',
     )
   }
-  return ctx.mcp.call(operationScope(ctx), server, tool, callArgs, undefined, 'flat')
+  return ctx.mcp.call(operationScope(ctx), server, tool, callArgs, undefined, 'flat', {
+    deadlineMs: timeout,
+    signal: ctx.signal,
+  })
 }
 
 /**
  * Reload one MCP server, or every configured server when none is named.
  *
- * The node replaces the selected servers' processes from the configuration it
- * already holds: a stopped server is started and a running one is restarted, so
- * the lifecycle half of a reload is real. Re-reading and reconciling the
- * configuration is not an RPC the node has, and the contract's required
- * `timeout` is a caller-wait budget with accepted work continuing past it; the
- * lifecycle port has neither, and nothing here invents them.
+ * The node reconciles its trusted configuration; the host reconciles the fixed
+ * trusted plugin map. On both planes `timeout` bounds only this caller's wait:
+ * accepted reload work continues and a later call joins the same server job.
  */
 export async function mcpReload(args: ValidatedArgs, ctx: OperationContext): Promise<Produced> {
   const server = optionalString(args, 'server')
-  return ctx.mcp.control(operationScope(ctx), 'restart', server)
+  const timeout = requiredNumber(args, 'timeout')
+  if (ctx.target?.kind === 'global') return ctx.mcp.hostReload(server, timeout)
+  return ctx.mcp.reload(operationScope(ctx), server, timeout)
 }
 
 export const mcpOperations: OperationTable = {

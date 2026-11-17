@@ -205,7 +205,16 @@ describe('one call over a real link', () => {
       execFor(agent),
     )
     expect(workspaces.value.workspaces).toEqual([
-      { node: 'alpha', name: 'proj', path: '/home/zero/proj', status: 'running', mcp: [], lsp: [] },
+      {
+        node: 'alpha',
+        name: 'proj',
+        path: '/home/zero/proj',
+        status: 'running',
+        lifecycle: 'open',
+        holder_count: 0,
+        mcp: [],
+        lsp: [],
+      },
     ])
 
     await tool(host, agent, 'anchor').execute({ node: 'alpha', workspace: 'proj' }, execFor(agent))
@@ -255,6 +264,9 @@ describe('cross-deployment discovery', () => {
           workspace: 'proj',
           servers: [{ server: 'docs', tools: [{ name: 'search' }, { name: 'fetch' }] }],
         })
+      }
+      if (request.method === 'mcp.call') {
+        return ok(request, { value: { content: [{ type: 'text', text: 'searched' }] } })
       }
       if (request.method === 'workspace.status') {
         return ok(request, {
@@ -312,8 +324,6 @@ describe('cross-deployment discovery', () => {
     serveTwo(host)
     await waitFor(() => host.logs.some((line) => line.message.includes('is online')))
 
-    // A node without a workspace is the shape the sources decide for themselves:
-    // the anchor places the call, and the missing workspace is `target_required`.
     await tool(host, agent, 'anchor').execute({ node: 'alpha' }, execFor(agent))
     await expect(
       call(

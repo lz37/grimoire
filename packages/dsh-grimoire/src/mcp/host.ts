@@ -1,29 +1,52 @@
-import { CoreError, READ_CAPABILITIES, readItems } from 'arcanist'
-import { DEFAULT_RESULT_BYTES } from 'sigil'
+import { readFile } from 'node:fs/promises'
+import { fileURLToPath } from 'node:url'
 
-import type { HostMcpCallOptions, HostMcpPort, Json } from 'arcanist'
+import { CoreError, READ_CAPABILITIES, readItems } from 'arcanist'
+import { loadSchemaTs, SchemaTsError } from 'schema-ts'
+import { DEFAULT_RESULT_BYTES } from 'sigil'
+import vfsCore from 'vfs-core-wasm'
+
+import { REASON_MCP_RELOAD_IN_PROGRESS } from '#dsh-grimoire/mcp/runtime'
+
+import type { FailureCode, HostMcpCallOptions, Json } from 'arcanist'
+import type { SchemaTs } from 'schema-ts'
 import type {
   FactPart,
   FactPartKind,
   Facts,
+  McpResourceContents,
+  McpResourceResult,
   McpResult,
+  McpServerResources,
   McpServerTools,
   McpSummary,
   McpToolSummary,
 } from 'sigil'
 
-import type { HostMcpRuntime, McpTool } from '#dsh-grimoire/mcp/runtime'
+import type {
+  HostMcpRuntime,
+  McpReloadOptions,
+  McpReloadOutcome,
+  McpTool,
+} from '#dsh-grimoire/mcp/runtime'
 import type { HostResultProvider } from '#dsh-grimoire/result/index'
 
 /**
  * The host plane's MCP adapter.
  *
- * The deployment's configured stdio servers answer `mcp_ls` and
- * `mcp_tool_call` on the `global` target through this port: the catalog is the
- * runtime's fresh `tools/list` walk, paged by the shared selector core, and a
- * call's answer is bounded by the host's own result provider with exactly the
- * projection the node uses — text blocks folded into one body, one block-boundary
- * newline, non-text blocks named in `facts.parts` and never inlined.
+ * The deployment's configured stdio servers answer all six flat MCP operations on
+ * the `global` target through this port. `mcp_ls` and `mcp_tool_describe` are the
+ * runtime's fresh catalog walk, paged by the shared item core; `mcp_res_ls` pages
+ * the complete resource enumeration the runtime already walked; `mcp_res` pages a
+ * resource's text through the shared line core and is therefore always static,
+ * never a stored result; `mcp_reload` reconciles the trusted map's lifecycle; and
+ * `mcp_tool_call`'s answer is bounded by the host's own result provider with
+ * exactly the projection the node uses — text blocks folded into one body, one
+ * block-boundary newline, non-text blocks named in `facts.parts` and never
+ * inlined.
+ *
+ * Describe returns the exact catalog entry plus the schema-shaped input the shared
+ * schema renderer takes; this adapter computes no TypeScript of its own.
  *
  * The runtime is started once per plugin instance; a per-call adapter awaits the
  * same promise, so one broken configuration fails every call with its own error
@@ -54,20 +77,94 @@ export interface HostMcpAdapterOptions {
   readonly runtime: HostMcpRuntime | Promise<HostMcpRuntime>
   /** The host result provider an oversized answer is stored in. */
   readonly results?: HostResultProvider
-  /** Inline budget of one answer; defaults to the protocol's 50 KiB. */
+  /**
+   * Inline budget of one answer, and the default byte budget of one resource
+   * page; defaults to the protocol's 50 KiB.
+   */
   readonly inlineBytes?: number
 }
 
 /** The port this adapter answers; assignable to the core's neutral one. */
 export interface HostMcpAdapter {
   list(server?: string, selector?: readonly string[]): Promise<readonly McpServerTools[]>
+  /**
+   * One server's resource page, paged by the shared item core.
+   *
+   * The runtime walked every upstream page, so this answer is one page of that
+   * snapshot with the core's own `next_selector`; templates ride along only in
+   * the batch that holds item 1, exactly as the node lists them.
+   */
+  resources(server: string, selector?: readonly string[]): Promise<readonly McpServerResources[]>
+  /**
+   * One resource's text page.
+   *
+   * Static: the answer is `McpResult` with no `id`, and its text is paged by the
+   * shared line core with a real continuation. Nothing here ever produces a
+   * stored result a caller could only open with `result`.
+   */
+  resource(
+    server: string,
+    uri: string,
+    selector?: readonly string[],
+    maxBytes?: number,
+  ): Promise<McpResult>
+  /**
+   * One tool's exact catalog entry, plus the schema-shaped input a renderer needs.
+   *
+   * `tool` is the upstream object unchanged. `schema` is the same entry's
+   * server/name/description/`input_schema`/`output_schema`, which is what the
+   * shared schema renderer takes: this adapter deliberately computes no
+   * TypeScript of its own.
+   */
+  describe(server: string, tool: string): Promise<HostMcpToolDescription>
   call(
     server: string,
     tool: string,
     args: Readonly<Record<string, unknown>>,
     options: HostMcpCallOptions,
   ): Promise<McpResult>
+  /**
+   * Reconcile the trusted map for one server or every server.
+   *
+   * `timeout` bounds only this caller's wait; the accepted work continues and a
+   * later caller joins it. Expiry is the runtime's `timeout` failure with
+   * `data.reason = mcp_reload_in_progress` and, since this port is the `global`
+   * target, `data.target = "global"`.
+   */
+  reload(
+    server: string | undefined,
+    options: HostMcpReloadOptions,
+  ): Promise<readonly McpReloadOutcome[]>
 }
+
+/** The schema-shaped half of one tool description. */
+export interface HostMcpToolSchema {
+  /** Configured server name, which qualifies the rendered type. */
+  readonly server: string
+  /** Tool name as the catalog spells it. */
+  readonly name: string
+  /** The server's own description, when it wrote one. */
+  readonly description?: string
+  /** The tool's `inputSchema`; `{}` when the server omitted it. */
+  readonly input_schema: Json
+  /** The tool's `outputSchema`, when present. */
+  readonly output_schema?: Json
+}
+
+/** One tool as `mcp_tool_describe` needs it on the `global` target. */
+export interface HostMcpToolDescription {
+  /** Configured server name. */
+  readonly server: string
+  /** The exact catalog entry, untouched. */
+  readonly tool: Json
+  /** The same entry as the shared schema renderer's input. */
+  readonly schema: HostMcpToolSchema
+  /** The document rendered by the shared Rust schema-ts core. */
+  readonly sdk: string
+}
+
+/** How one host `mcp_reload` caller is bounded. */
+export type HostMcpReloadOptions = McpReloadOptions
 
 /** The one encoder body text crosses as bytes; stateless, so one is enough. */
 const UTF8 = new TextEncoder()
@@ -236,6 +333,296 @@ function summaryOf(tool: McpTool): McpToolSummary {
   }
 }
 
+/** The one vfs-core entry point this adapter calls: the shared text page reader. */
+const { read_lines: readTextPage } = vfsCore
+
+/** One text page as the vfs-core WASM binding publishes it. */
+interface CoreTextPage {
+  readonly text: string
+  readonly pageStart: number
+  readonly lastLine: number
+  readonly totalLines: number
+  readonly nextSelector?: readonly string[]
+  readonly truncated: boolean
+}
+
+/** One resource text page, projected into the node's own page envelope. */
+interface ResourceTextPage {
+  readonly text: string
+  readonly firstLine: number
+  readonly lastLine: number
+  readonly totalLines: number
+  readonly nextSelector?: readonly string[]
+  readonly truncated: boolean
+}
+
+/** The failure object the core answers instead of a page. */
+interface CoreFailurePayload {
+  readonly code?: unknown
+  readonly message?: unknown
+  readonly data?: unknown
+}
+
+/**
+ * One core failure as the typed error the rest of this plane throws.
+ *
+ * The core's rejection is the JSON of the native `SelectorError::protocol`
+ * shape, so a token the node would refuse is refused here with the same code,
+ * message and data rather than as a bare string.
+ */
+function coreFailure(thrown: unknown): CoreError {
+  const payload = thrown instanceof Error ? thrown.message : thrown
+  if (typeof payload !== 'string') {
+    return new CoreError('bad_frame', `vfs core failed: ${String(payload)}`)
+  }
+  let parsed: CoreFailurePayload
+  try {
+    parsed = JSON.parse(payload) as CoreFailurePayload
+  } catch {
+    return new CoreError('bad_frame', payload)
+  }
+  const code = typeof parsed.code === 'string' ? parsed.code : 'bad_frame'
+  const message = typeof parsed.message === 'string' ? parsed.message : payload
+  return parsed.data === undefined
+    ? new CoreError(code as FailureCode, message)
+    : new CoreError(code as FailureCode, message, parsed.data as Json)
+}
+
+/**
+ * Page one resource's text through the shared core.
+ *
+ * The core owns the token grammar, line counting, folding, the byte budget and
+ * the continuation; this function only names the `mcp.resource.text` capability
+ * and restores the node's own `first_line` projection for an empty source.
+ *
+ * @param text - the whole text of the answer's text parts, in response order.
+ * @param selector - the caller's tokens; absent names the default window.
+ * @param maxBytes - the page's byte budget.
+ * @returns the core's page, projected like the node's.
+ */
+function pageResourceText(
+  text: string,
+  selector: readonly string[] | undefined,
+  maxBytes: number,
+): ResourceTextPage {
+  let page: CoreTextPage
+  try {
+    page = JSON.parse(
+      readTextPage(
+        JSON.stringify({
+          text,
+          tokens: selector ?? [],
+          capability: READ_CAPABILITIES['mcp.resource.text'],
+          maxBytes,
+        }),
+      ),
+    ) as CoreTextPage
+  } catch (thrown) {
+    throw coreFailure(thrown)
+  }
+  return {
+    text: page.text,
+    firstLine: Math.max(1, page.pageStart),
+    lastLine: page.lastLine,
+    totalLines: page.totalLines,
+    ...(page.nextSelector === undefined ? {} : { nextSelector: page.nextSelector }),
+    truncated: page.truncated,
+  }
+}
+
+/** One `resources/read` part: its wire shape, its fact row, and its text. */
+interface ResourcePart {
+  /** The protocol shape this part answers with, before the page is written into it. */
+  readonly contents: McpResourceContents
+  /** The fact row; `index` and `stored` are filled in by the answer. */
+  readonly fact: Omit<FactPart, 'index' | 'stored'>
+  /** The text this part still contributes to the one pageable document. */
+  readonly text?: string
+}
+
+/**
+ * One `resources/read` part, projected the way the node projects it.
+ *
+ * A text part keeps its text for the page fold. A blob becomes one placeholder
+ * line naming its media type and base64 spelling, never the payload itself; its
+ * fact counts the decoded bytes. A part with neither is not addressable and is
+ * skipped rather than described.
+ *
+ * @param value - one element of the answer's `contents` array.
+ * @returns the projected part, or `undefined` when it carries no resource.
+ */
+function resourcePartOf(value: unknown): ResourcePart | undefined {
+  const contents = recordOf(value)
+  if (contents === undefined) return undefined
+  const uri = contents['uri']
+  if (typeof uri !== 'string') return undefined
+  const declaredMime = contents['mimeType']
+  const mime = typeof declaredMime === 'string' ? declaredMime : undefined
+  const wireMime = mime === undefined ? {} : { mimeType: mime }
+  const factMime = mime === undefined ? {} : { mime }
+  const text = contents['text']
+  if (typeof text === 'string') {
+    return {
+      contents: { uri, ...wireMime, text },
+      fact: { kind: 'text', ...factMime, bytes: UTF8.encode(text).byteLength },
+      text,
+    }
+  }
+  const blob = contents['blob']
+  if (typeof blob !== 'string') return undefined
+  // The node's own placeholder: the media type it can name, and the size of the
+  // spelling it did not carry, so a caller knows what it did not get.
+  const media = mime ?? 'application/octet-stream'
+  return {
+    contents: {
+      uri,
+      ...wireMime,
+      text: `[Binary content: ${media}, ${Array.from(blob).length} base64 chars]`,
+    },
+    fact: { kind: 'resource', ...factMime, bytes: decodedBytes(blob) },
+  }
+}
+
+/**
+ * One resource answer as a static, paged `McpResult`.
+ *
+ * A multipart answer has one text page, not one per part: the text parts are the
+ * one document in response order, so a page can cross a part boundary and the
+ * page is carried by the first text part. Every part is still named in
+ * `facts.parts` with the payload size the server sent. No `id` is ever present:
+ * a resource is paged, never stored.
+ *
+ * @param answer - the upstream `ReadResourceResult`, JSON-normalized.
+ * @param server - the addressed server, which the DTO names.
+ * @param selector - the caller's line tokens; absent names the default window.
+ * @param maxBytes - the page's byte budget.
+ * @returns the wire's `McpResult` for a static resource page.
+ */
+function pagedResource(
+  answer: Json,
+  server: string,
+  selector: readonly string[] | undefined,
+  maxBytes: number,
+): McpResult {
+  const envelope = recordOf(answer)
+  const declared = envelope?.['contents']
+  const parts: ResourcePart[] = []
+  if (Array.isArray(declared)) {
+    for (const item of declared) {
+      const part = resourcePartOf(item)
+      if (part !== undefined) parts.push(part)
+    }
+  }
+  const factsOf = (
+    bytesSeen: number,
+    bytesKept: number,
+    totalLines: number,
+    complete: boolean,
+  ): Facts => ({
+    bytes_seen: bytesSeen,
+    bytes_kept: bytesKept,
+    total_lines: totalLines,
+    head_dropped: false,
+    partial_first_line: false,
+    source_complete: complete,
+    parts: parts.map((part, index) => ({ ...part.fact, index, stored: false })),
+  })
+  const textParts = parts.flatMap((part, index) =>
+    part.fact.kind === 'text' && part.text !== undefined ? [index] : [],
+  )
+  if (textParts.length === 0) {
+    // A selector has nothing to select, and pretending an empty page means "the
+    // selector was honored" would be a lie the caller cannot detect.
+    if (selector !== undefined) {
+      throw new CoreError('bad_frame', 'mcp_res selector needs a text resource', {
+        reason: 'selector_unsupported',
+        field: 'selector',
+        action: 'mcp.resource.text',
+        accepted: [],
+      })
+    }
+    const value: McpResourceResult = {
+      server,
+      contents: parts.map((part) => part.contents),
+      truncated: false,
+    }
+    return { value, facts: factsOf(0, 0, 0, true) }
+  }
+  // One document: a separator only continues a line the previous part left
+  // open, and an empty part contributes no line, so the fold never invents one.
+  let bytesSeen = 0
+  let document = ''
+  for (const index of textParts) {
+    const text = parts[index].text ?? ''
+    if (document.length > 0 && !document.endsWith('\n') && text.length > 0) document += '\n'
+    bytesSeen += UTF8.encode(text).byteLength
+    document += text
+  }
+  const page = pageResourceText(document, selector, maxBytes)
+  const carrier = textParts[0]
+  const textSet = new Set(textParts)
+  const value: McpResourceResult = {
+    server,
+    contents: parts.map((part, index): McpResourceContents => {
+      if (index === carrier) return { ...part.contents, text: page.text }
+      if (textSet.has(index)) return { ...part.contents, text: '' }
+      return part.contents
+    }),
+    first_line: page.firstLine,
+    last_line: page.lastLine,
+    total_lines: page.totalLines,
+    truncated: page.truncated,
+    ...(page.nextSelector === undefined ? {} : { next_selector: [...page.nextSelector] }),
+  }
+  return {
+    value,
+    facts: factsOf(bytesSeen, UTF8.encode(page.text).byteLength, page.totalLines, !page.truncated),
+  }
+}
+
+/**
+ * One tool's schema-shaped half, without rendering anything.
+ *
+ * The fields are the shared renderer's input: the server that qualifies the
+ * type, the tool's own name and description, and its raw schemas. A missing
+ * `inputSchema` becomes `{}` exactly as the node's renderer reads it.
+ *
+ * @param server - configured server name.
+ * @param tool - the exact catalog entry.
+ * @returns the renderer's input shape.
+ */
+function toolSchemaOf(server: string, tool: McpTool): HostMcpToolSchema {
+  const row = recordOf(tool) ?? {}
+  const name = row['name']
+  const description = row['description']
+  // The runtime already normalized this catalog entry to lossless JSON, so the
+  // schemas are safe to hand to the shared renderer without re-parsing them.
+  const inputSchema = (row['inputSchema'] ?? {}) as Json
+  const outputSchema = row['outputSchema'] === undefined ? undefined : (row['outputSchema'] as Json)
+  return {
+    server,
+    name: typeof name === 'string' ? name : '',
+    ...(typeof description === 'string' ? { description } : {}),
+    input_schema: inputSchema,
+    ...(outputSchema === undefined ? {} : { output_schema: outputSchema }),
+  }
+}
+
+/**
+ * The host plane is the `global` target, so its reload timeout says so.
+ *
+ * The runtime names the reason and the budget; the target is this adapter's own
+ * knowledge and is added here rather than leaked into the neutral runtime.
+ */
+function withGlobalTarget(error: unknown): unknown {
+  if (!(error instanceof CoreError)) return error
+  const data = recordOf(error.data)
+  if (data === undefined || data['reason'] !== REASON_MCP_RELOAD_IN_PROGRESS) return error
+  // The runtime's own `data` is already wire JSON; this adds the target it runs as.
+  const timedOut = { ...data, target: 'global' } as Json
+  return new CoreError(error.code, error.message, timedOut)
+}
+
 /**
  * Build the host plane's port from the runtime this deployment started.
  *
@@ -246,6 +633,14 @@ export function createHostMcpPort(options: HostMcpAdapterOptions): HostMcpAdapte
   const started = Promise.resolve(options.runtime)
   const inlineBytes = options.inlineBytes ?? DEFAULT_RESULT_BYTES
   const results = options.results
+  let sharedRenderer: Promise<SchemaTs> | undefined
+  function schemaRenderer(): Promise<SchemaTs> {
+    sharedRenderer ??= (async () => {
+      const wasm = await readFile(fileURLToPath(import.meta.resolve('schema-ts/wasm')))
+      return loadSchemaTs({ wasm })
+    })()
+    return sharedRenderer
+  }
 
   /**
    * File one answer under the caller's own result store, or hand it back whole.
@@ -293,7 +688,7 @@ export function createHostMcpPort(options: HostMcpAdapterOptions): HostMcpAdapte
     }
   }
 
-  const port = {
+  const port: HostMcpAdapter = {
     async list(server?: string, selector?: readonly string[]): Promise<readonly McpServerTools[]> {
       const runtime = await started
       const names = server === undefined ? runtime.listServers().map((row) => row.name) : [server]
@@ -312,6 +707,74 @@ export function createHostMcpPort(options: HostMcpAdapterOptions): HostMcpAdapte
         })
       }
       return rows
+    },
+
+    async resources(
+      server: string,
+      selector?: readonly string[],
+    ): Promise<readonly McpServerResources[]> {
+      const runtime = await started
+      const listing = await runtime.listResources(server)
+      // The item numbers are carried alongside the rows so the first-batch rule
+      // is the core's own selection, not a second reading of the tokens.
+      const numbered = listing.resources.map((resource, index) => ({ index: index + 1, resource }))
+      const page = readItems(numbered, selector, READ_CAPABILITIES['mcp.resources'])
+      const firstBatch = selector === undefined || page.items.some((row) => row.index === 1)
+      return [
+        {
+          server,
+          resources: page.items.map((row) => row.resource),
+          // Templates are listed once, with the batch that holds item 1; a
+          // continuation lists resources only, exactly as the node does.
+          templates: firstBatch ? [...listing.templates] : [],
+          total: page.total,
+          truncated: page.truncated,
+          ...(page.nextSelector === undefined ? {} : { next_selector: [...page.nextSelector] }),
+        },
+      ]
+    },
+
+    async resource(
+      server: string,
+      uri: string,
+      selector?: readonly string[],
+      maxBytes?: number,
+    ): Promise<McpResult> {
+      const runtime = await started
+      const answer = await runtime.readResource(server, uri)
+      // Static: the runtime hands back the server's own answer and this page is
+      // the shared line core's decision, so the result carries no `id` at all.
+      return pagedResource(answer, server, selector, maxBytes ?? inlineBytes)
+    },
+
+    async describe(server: string, tool: string): Promise<HostMcpToolDescription> {
+      const runtime = await started
+      const entry = await runtime.describeTool(server, tool)
+      const schema = toolSchemaOf(server, entry)
+      try {
+        const renderer = await schemaRenderer()
+        const sdk = renderer.renderMcpDescribe({
+          server: schema.server,
+          name: schema.name,
+          ...(schema.description === undefined ? {} : { description: schema.description }),
+          inputSchema: schema.input_schema,
+          ...(schema.output_schema === undefined ? {} : { outputSchema: schema.output_schema }),
+        })
+        return { server, tool: entry, schema, sdk }
+      } catch (thrown) {
+        const detail = thrown instanceof Error ? thrown.message : String(thrown)
+        const schemaError = thrown instanceof SchemaTsError ? thrown.code : 'wasm_unavailable'
+        throw new CoreError(
+          'upstream_error',
+          `schema-ts could not describe ${server}/${tool}: ${detail}`,
+          {
+            reason: 'schema_render_failed',
+            server,
+            tool,
+            schema_error: schemaError,
+          },
+        )
+      }
     },
 
     async call(
@@ -343,6 +806,18 @@ export function createHostMcpPort(options: HostMcpAdapterOptions): HostMcpAdapte
       })
       return bounded(results, agent, answer)
     },
-  } satisfies HostMcpPort
+
+    async reload(
+      server: string | undefined,
+      options: HostMcpReloadOptions,
+    ): Promise<readonly McpReloadOutcome[]> {
+      const runtime = await started
+      try {
+        return await runtime.reload(server, options)
+      } catch (error) {
+        throw withGlobalTarget(error)
+      }
+    },
+  }
   return port
 }

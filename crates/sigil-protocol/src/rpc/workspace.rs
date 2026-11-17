@@ -67,6 +67,34 @@ pub struct WorkspaceEnvironment {
   pub status: EnvironmentStatus,
 }
 
+/// Lifecycle of one registered workspace: whether it accepts work or is closing.
+///
+/// `open` is the ordinary state. `closing` is entered the moment a graceful
+/// close is admitted: new leases and new workspace-scoped operations are
+/// refused, `workspace.status` keeps answering, and the binding is removed only
+/// when every service ended. A failed or timed-out close stays `closing` and is
+/// retryable; a workspace that stopped resolving is `unknown`, not `closed`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceLifecycle {
+  #[default]
+  Open,
+  Closing,
+}
+
+impl WorkspaceLifecycle {
+  /// Every lifecycle, in emitted order.
+  pub const ALL: [Self; 2] = [Self::Open, Self::Closing];
+
+  /// The wire spelling, which is also the generated TypeScript literal.
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::Open => "open",
+      Self::Closing => "closing",
+    }
+  }
+}
+
 /// One workspace as the node reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct WorkspaceInfo {
@@ -75,6 +103,17 @@ pub struct WorkspaceInfo {
   /// Canonical target-native root directory of the workspace.
   pub path: String,
   pub status: WorkspaceStatus,
+  /// Whether the workspace accepts work or is closing. An answer to
+  /// `workspace.close` describes the registration that stopped resolving, so it
+  /// reports `closing` even when the cleanup succeeded.
+  #[serde(default)]
+  pub lifecycle: WorkspaceLifecycle,
+  /// Number of agents currently holding a lease. `open` counts every holder;
+  /// `closing` is 0 because admission released them. The `ws_in_use` refusal
+  /// counts the *other* holders instead, so one agent's own close never sees
+  /// itself.
+  #[serde(default)]
+  pub holder_count: u32,
   /// Language servers configured for the workspace.
   pub lsp: Vec<WorkspaceService>,
   /// MCP servers configured for the workspace.
@@ -107,8 +146,89 @@ pub struct WorkspaceOpenParams {
   pub timeout_ms: Option<u64>,
 }
 
-/// Parameters of `workspace.close`, `workspace.reload` and
-/// `workspace.status`: the workspace `name` alone.
+/// Parameters of `workspace.close`: the workspace name and the caller's wait
+/// budget.
+///
+/// `timeout_ms` bounds only how long this caller waits. A close that outlives
+/// it answers `timeout` while the cleanup continues; a later close of the same
+/// workspace joins that cleanup instead of starting a second one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WorkspaceCloseParams {
+  pub name: String,
+  /// Caller wait budget in milliseconds. Never cancels the cleanup.
+  pub timeout_ms: u64,
+}
+
+/// Parameters of `workspace.release`: every workspace lease one agent holds.
+///
+/// This is the node-internal hook a host calls after disposing an agent. It is
+/// not model-facing and grants no workspace access of its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WorkspaceReleaseParams {
+  /// Agent whose leases are released. Absent releases the calling agent, the
+  /// same identity `workspace.open` recorded from `Request.agent`.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub agent: Option<String>,
+  /// Caller wait budget in milliseconds for any cleanup the release starts.
+  /// Never cancels that cleanup.
+  pub timeout_ms: u64,
+}
+
+/// What one released lease did to one workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceReleaseOutcome {
+  /// The lease was dropped and other holders remain: the workspace stays open.
+  Released,
+  /// The last lease was dropped and the workspace closed completely.
+  Closed,
+  /// The last lease was dropped; the graceful close is still running.
+  Closing,
+  /// The last lease was dropped but cleanup failed; the workspace stays
+  /// `closing` and a later close or release retries it.
+  Failed,
+}
+
+impl WorkspaceReleaseOutcome {
+  pub const ALL: [Self; 4] = [Self::Released, Self::Closed, Self::Closing, Self::Failed];
+
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::Released => "released",
+      Self::Closed => "closed",
+      Self::Closing => "closing",
+      Self::Failed => "failed",
+    }
+  }
+}
+
+/// One workspace a release touched, in name order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WorkspaceReleaseItem {
+  /// Workspace whose lease was dropped.
+  pub name: String,
+  pub outcome: WorkspaceReleaseOutcome,
+  /// Leases still held after the release: other agents for `released`, zero
+  /// once the workspace is closing.
+  pub holder_count: u32,
+  /// Why cleanup failed, when `outcome` is `failed`.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub reason: Option<String>,
+}
+
+/// `workspace.release` result: every lease the agent held on this node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WorkspaceReleaseResult {
+  /// The agent identity whose leases were released.
+  pub agent: String,
+  /// One entry per workspace that held a lease for it, in name order.
+  pub workspaces: Vec<WorkspaceReleaseItem>,
+}
+
+/// Parameters of `workspace.reload` and `workspace.status`: the workspace
+/// `name` alone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct WorkspaceNameParams {
   pub name: String,

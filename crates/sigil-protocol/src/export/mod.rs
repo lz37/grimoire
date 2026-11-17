@@ -51,7 +51,7 @@ use crate::rpc::lsp::{
 };
 use crate::rpc::mcp::{
   McpCallParams, McpDescribeResult, McpLifecycleResult, McpListParams, McpListResult,
-  McpResourceContents, McpResourceParams, McpResourceResult, McpResourcesParams,
+  McpReloadParams, McpResourceContents, McpResourceParams, McpResourceResult, McpResourcesParams,
   McpResourcesResult, McpResult, McpServerResources, McpServerState, McpServerTools,
   McpServersParams, McpSummary, McpToolParams, McpToolSummary,
 };
@@ -76,8 +76,10 @@ use crate::rpc::shell::{
   ShellKind, ShellRunParams, ShellRunResult, ShellStartParams, ShellStartResult, ShellTail,
 };
 use crate::rpc::workspace::{
-  EnvironmentStatus, WorkspaceEnvironment, WorkspaceInfo, WorkspaceListResult, WorkspaceNameParams,
-  WorkspaceOpenParams, WorkspaceService, WorkspaceStatus,
+  EnvironmentStatus, WorkspaceCloseParams, WorkspaceEnvironment, WorkspaceInfo, WorkspaceLifecycle,
+  WorkspaceListResult, WorkspaceNameParams, WorkspaceOpenParams, WorkspaceReleaseItem,
+  WorkspaceReleaseOutcome, WorkspaceReleaseParams, WorkspaceReleaseResult, WorkspaceService,
+  WorkspaceStatus,
 };
 use crate::version::{
   CLOSE_BAD_FRAME, CLOSE_NAME_CONFLICT, CLOSE_OVERLOADED, CLOSE_REPLACED, CLOSE_SHUTDOWN,
@@ -614,6 +616,10 @@ fn push_declarations(out: &mut String, cfg: &Config) {
   push_type::<WorkspaceInfo>(out, cfg);
   push_type::<WorkspaceOpenParams>(out, cfg);
   push_type::<WorkspaceNameParams>(out, cfg);
+  push_type::<WorkspaceCloseParams>(out, cfg);
+  push_type::<WorkspaceReleaseParams>(out, cfg);
+  push_type::<WorkspaceReleaseItem>(out, cfg);
+  push_type::<WorkspaceReleaseResult>(out, cfg);
   push_type::<WorkspaceListResult>(out, cfg);
   push_type::<SearchGlobParams>(out, cfg);
   push_type::<SearchPathMatch>(out, cfg);
@@ -668,6 +674,7 @@ fn push_declarations(out: &mut String, cfg: &Config) {
   push_type::<McpServerTools>(out, cfg);
   push_type::<McpListParams>(out, cfg);
   push_type::<McpListResult>(out, cfg);
+  push_type::<McpReloadParams>(out, cfg);
   push_type::<McpToolParams>(out, cfg);
   push_type::<McpDescribeResult>(out, cfg);
   push_type::<McpCallParams>(out, cfg);
@@ -695,6 +702,8 @@ fn push_declarations(out: &mut String, cfg: &Config) {
   push_type::<ShellKind>(out, cfg);
   push_type::<EnvironmentStatus>(out, cfg);
   push_type::<WorkspaceStatus>(out, cfg);
+  push_type::<WorkspaceLifecycle>(out, cfg);
+  push_type::<WorkspaceReleaseOutcome>(out, cfg);
   push_type::<JobStatus>(out, cfg);
   push_type::<JobKillOutcome>(out, cfg);
   push_type::<IncompleteReason>(out, cfg);

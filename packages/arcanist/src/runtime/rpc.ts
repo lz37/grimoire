@@ -9,6 +9,7 @@ import {
 } from 'sigil'
 
 import { deadlineFor } from '#arcanist/runtime/deadlines'
+import { ANONYMOUS_AGENT_ID } from '#arcanist/tools/spec'
 
 import type { WorkspaceInfo } from 'sigil'
 
@@ -71,12 +72,17 @@ export class MirroringRpc implements RpcPort {
       readonly mirror?: boolean
     } = {},
   ): Promise<Result> {
+    // A call outside any Agent has no label to send: an absent `agent` is what
+    // the node reads as its shared `anonymous` holder, and the one thing this
+    // side must not do is invent a name that would become a holder of its own.
+    const agent =
+      options.agent ?? (this.#call.agentId === ANONYMOUS_AGENT_ID ? undefined : this.#call.agentId)
     let result: Result
     try {
       result = await this.#inner.request<Result>(node, method, params, {
         deadlineMs: deadlineFor(method, this.#deadlines, options.deadlineMs),
         signal: options.signal ?? this.#call.signal,
-        agent: options.agent ?? this.#call.agentId,
+        ...(agent === undefined ? {} : { agent }),
         ...(options.onEvent === undefined ? {} : { onEvent: options.onEvent }),
       })
     } catch (error) {

@@ -83,7 +83,7 @@ export const s5Mcp: Scenario = {
     ])
     checks.push([
       describe.result.includes('type E2e_Tool39Args') &&
-        describe.result.includes('mcp({') &&
+        describe.result.includes('mcp_tool_call({') &&
         describe.result.includes('```json') &&
         describe.result.includes('"properties"'),
       `mcp describe renders the SDK and raw schema: ${describe.result.slice(0, 300)}`,

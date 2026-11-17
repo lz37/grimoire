@@ -160,10 +160,11 @@ pub(crate) async fn connect(
 ) -> Result<Started, ProtocolError> {
   let program = Path::new(&server.command).to_path_buf();
   let args = server.args.clone();
+  let directory = server.directory(root);
   let mut command = CommandWrap::with_new(&program, |process| {
     process
       .args(&args)
-      .current_dir(root)
+      .current_dir(&directory)
       .stdin(Stdio::piped())
       .stdout(Stdio::piped())
       // A server that logs generously must not fill a pipe nobody drains.

@@ -8,13 +8,17 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::future::join_all;
 use serde_json::json;
 use sigil_protocol::error::{ErrorCode, ProtocolError};
 use sigil_protocol::rpc::mcp::McpServerState;
 use sigil_protocol::rpc::workspace::WorkspaceStatus;
 
 use super::process::{Instance, Slot, supervise, wait_closed};
-use super::{CLOSE_TIMEOUT, Connect, Lifecycle, McpRuntime, McpWorkspace, WorkspaceMcp, state};
+use super::{
+  CLOSE_TIMEOUT, Connect, Lifecycle, McpRuntime, McpScope, McpWorkspace, ScopeKey, WorkspaceMcp,
+  state,
+};
 use crate::notices::NoticeContext;
 use crate::workspace::mcp::catalog::{Catalog, Resources};
 use crate::workspace::mcp::config::McpServer;
@@ -44,7 +48,7 @@ impl McpRuntime {
     for config in selected {
       let slot = self.slot_for(workspace, &config.name)?;
       states.push(match slot {
-        Some(slot) => slot.stop(config).await,
+        Some(slot) => slot.stop(&config.name).await,
         // Nothing of this registration is running, which is the state the
         // caller asked for.
         None => state(&config.name, WorkspaceStatus::Stopped, None),
@@ -79,13 +83,26 @@ impl McpRuntime {
     if let Some(stale) = stale {
       stale.close_all().await;
     }
+    // Every selected server is attempted at once. A handshake that never
+    // answers spends its own budget, not the deadline of the servers that were
+    // configured after it; `Slot::transition` still serializes the transitions
+    // of one name, so this installs at most one process per server.
+    let env = &*self.env;
+    let connect = &self.connect;
+    let attempts = selected.iter().map(|config| {
+      let entry = Arc::clone(&entry);
+      async move {
+        match which {
+          Lifecycle::Start => entry.start(config, env, connect).await,
+          Lifecycle::Restart => entry.restart(config, env, connect).await,
+        }
+      }
+    });
+    // `join_all` keeps the configured order, so the answers are the caller's
+    // selection order and the first failure is still the earliest one.
     let mut states = Vec::with_capacity(selected.len());
-    for config in selected {
-      let state = match which {
-        Lifecycle::Start => entry.start(config, &*self.env, &self.connect).await?,
-        Lifecycle::Restart => entry.restart(config, &*self.env, &self.connect).await?,
-      };
-      states.push(state);
+    for outcome in join_all(attempts).await {
+      states.push(outcome?);
     }
     Ok(states)
   }
@@ -109,38 +126,13 @@ impl McpRuntime {
     let entries: Vec<Arc<WorkspaceMcp>> = self.lock().entries.values().cloned().collect();
     let mut stopped = Vec::new();
     for entry in entries {
+      // The node scope is resident: it has no idle policy at all.
+      if entry.scope == McpScope::Node {
+        continue;
+      }
       stopped.extend(entry.reclaim(idle, now).await);
     }
     stopped
-  }
-
-  /// `workspace.close`: the registration that left the registry ends its servers.
-  ///
-  /// A close that arrives after the same name was reopened ends nothing of the
-  /// newer registration, because the name is not the identity; and the closed
-  /// generation stays closed, so a start that was already under way cannot
-  /// resurrect a process no name addresses.
-  pub fn closed(&self, workspace: &str, registration: u64) {
-    let entry = {
-      let mut book = self.lock();
-      let ended = book
-        .ended
-        .entry(workspace.to_string())
-        .or_insert(registration);
-      *ended = (*ended).max(registration);
-      let matching = book
-        .entries
-        .get(workspace)
-        .is_some_and(|entry| entry.registration == registration);
-      if matching {
-        book.entries.remove(workspace)
-      } else {
-        None
-      }
-    };
-    if let Some(entry) = entry {
-      entry.cancel_all();
-    }
   }
 
   /// `workspace.reload`: the servers of every older registration end.
@@ -151,16 +143,17 @@ impl McpRuntime {
   pub fn reloaded(&self, workspace: &str, registration: u64) {
     // Ids are monotonic, so every id below the new one is dead for this name.
     let ended = registration.saturating_sub(1);
+    let key = ScopeKey::workspace(workspace);
     let entry = {
       let mut book = self.lock();
-      let recorded = book.ended.entry(workspace.to_string()).or_insert(ended);
+      let recorded = book.ended.entry(key.clone()).or_insert(ended);
       *recorded = (*recorded).max(ended);
       let stale = book
         .entries
-        .get(workspace)
+        .get(&key)
         .is_some_and(|entry| entry.registration < registration);
       if stale {
-        book.entries.remove(workspace)
+        book.entries.remove(&key)
       } else {
         None
       }
@@ -176,7 +169,7 @@ impl WorkspaceMcp {
   ///
   /// A duplicate start is answered from the running process rather than by
   /// starting a second one: the caller asked for the state, not for a process.
-  async fn start(
+  pub(super) async fn start(
     &self,
     config: &McpServer,
     env: &(dyn Fn(&str) -> Option<String> + Send + Sync),
@@ -186,6 +179,18 @@ impl WorkspaceMcp {
     let _transition = slot.transition.lock().await;
     if !self.live() {
       return Err(stale_registration_of(self));
+    }
+    // A disabled entry is a server the configuration says must not run. An
+    // explicit start is the request to reach that state, so whatever the slot
+    // remembered ends here and the answer is `stopped`.
+    if !config.enabled {
+      let previous = slot.take();
+      slot.clear();
+      let error = match previous {
+        Some(previous) => previous.close().await,
+        None => None,
+      };
+      return Ok(state(&config.name, WorkspaceStatus::Stopped, error));
     }
     if let Some(running) = slot.running() {
       // A duplicate start is a use: the caller asked for this server to be
@@ -207,7 +212,7 @@ impl WorkspaceMcp {
   }
 
   /// Replace one server's process with a fresh one, whatever state it is in.
-  async fn restart(
+  pub(super) async fn restart(
     &self,
     config: &McpServer,
     env: &(dyn Fn(&str) -> Option<String> + Send + Sync),
@@ -217,6 +222,15 @@ impl WorkspaceMcp {
     let _transition = slot.transition.lock().await;
     if !self.live() {
       return Err(stale_registration_of(self));
+    }
+    if !config.enabled {
+      let previous = slot.take();
+      slot.clear();
+      let error = match previous {
+        Some(previous) => previous.close().await,
+        None => None,
+      };
+      return Ok(state(&config.name, WorkspaceStatus::Stopped, error));
     }
     if let Some(previous) = slot.take() {
       // A replacement that starts answers the requested state; a lingering
@@ -249,7 +263,7 @@ impl WorkspaceMcp {
     let catalog = Arc::new(Catalog::default());
     let resources = Arc::new(Resources::default());
     let tap = Arc::new(Tap::new());
-    let notice = NoticeContext::new(&self.name, &config.name, Arc::clone(&self.notices));
+    let notice = NoticeContext::new(&self.notice, &config.name, Arc::clone(&self.notices));
     let mut closing = self.closing();
     let started = tokio::select! {
         biased;
@@ -322,7 +336,7 @@ impl WorkspaceMcp {
   }
 
   /// Take every instance out and close them one by one.
-  async fn close_all(&self) {
+  pub(super) async fn close_all(&self) {
     for instance in self.end() {
       instance.close().await;
     }

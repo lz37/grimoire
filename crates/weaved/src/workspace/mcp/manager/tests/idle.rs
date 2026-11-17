@@ -224,3 +224,56 @@ async fn using_a_server_restarts_its_idle_window() {
   assert_eq!(stopped.len(), 1);
   assert_eq!(stopped[0].idle_ms, 61_000);
 }
+
+/// A reload that changes nothing is still a caller asking for that server, so a
+/// successful reload restarts the workspace's idle window.
+#[tokio::test]
+async fn an_unchanged_reload_restarts_the_idle_window() {
+  let harness = Harness::new();
+  harness.server("alpha", Fixture::default());
+  let (registry, workspace) = project("mcp-idle-reload", &["alpha"]);
+  let server = &workspace.servers[0];
+  harness
+    .runtime
+    .start(&workspace, &[server])
+    .await
+    .expect("start");
+
+  tokio::time::pause();
+  tokio::time::advance(Duration::from_secs(50)).await;
+
+  // The file declares the same entry, so the reconcile changes nothing; the
+  // selected server was still asked for by the reload.
+  let staged = registry.prepare_mcp_reload("proj").expect("prepare");
+  assert_eq!(staged.previous().servers, staged.current().servers);
+  registry.commit_mcp_reload(&staged, None).expect("commit");
+  let current = staged.current().clone();
+  let jobs = harness
+    .runtime
+    .accept_reload(registry.clone(), &workspace, &current, None)
+    .expect("accept");
+  assert_eq!(jobs.len(), 1);
+  assert_eq!(
+    jobs[0]
+      .wait(Duration::from_secs(5))
+      .await
+      .expect("the unchanged reconcile settles")
+      .status,
+    WorkspaceStatus::Running
+  );
+
+  tokio::time::advance(Duration::from_secs(50)).await;
+  assert!(
+    harness
+      .runtime
+      .reclaim(Duration::from_secs(60))
+      .await
+      .is_empty(),
+    "50 s of the window, counted from the unchanged reload"
+  );
+
+  tokio::time::advance(Duration::from_secs(11)).await;
+  let stopped = harness.runtime.reclaim(Duration::from_secs(60)).await;
+  assert_eq!(stopped.len(), 1);
+  assert_eq!(stopped[0].idle_ms, 61_000);
+}

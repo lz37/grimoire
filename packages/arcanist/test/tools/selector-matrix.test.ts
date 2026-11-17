@@ -29,6 +29,8 @@ const summaries: WorkspaceSummary[] = ['a', 'b', 'c', 'd', 'e'].map((name) => ({
   name,
   path: `/srv/${name}`,
   status: 'running',
+  lifecycle: 'open',
+  holderCount: 1,
 }))
 
 const bindings: BindingPort = {
@@ -36,7 +38,9 @@ const bindings: BindingPort = {
   root: () => '/srv',
   list: async () => summaries,
   bind: async () => summaries[0],
-  unbind: async () => {},
+  unbind: async () => {
+    throw new Error('unused')
+  },
 }
 
 function store(files = 5): GlobalStorePort {

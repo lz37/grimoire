@@ -36,8 +36,17 @@ const bindings = {
   nodesFor: (workspace: string) => (workspace === 'proj' ? ['dev'] : []),
   root: (node: string, workspace: string) => `/roots/${node}/${workspace}`,
   list: async () => [],
-  bind: async (node: string, path: string) => ({ node, name: 'ws', path, status: 'stopped' }),
-  unbind: async () => {},
+  bind: async (node: string, path: string) => ({
+    node,
+    name: 'ws',
+    path,
+    status: 'stopped',
+    lifecycle: 'open',
+    holderCount: 1,
+  }),
+  unbind: async () => {
+    throw new Error('unused')
+  },
 }
 
 function context(

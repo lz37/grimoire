@@ -102,17 +102,47 @@ async fn run(
   let id = request.id.clone();
   let deadline = Duration::from_millis(request.deadline_ms);
 
-  let terminal = match backend.stream(StreamTask {
+  // Admission is the one place a workspace that is closing refuses new work.
+  // The guard then travels with the work itself — the streaming future or the
+  // blocking thread — so a close drains what is really running, not just what
+  // this caller is still waiting for.
+  let admitted = match backend.admit(&request) {
+    Ok(admitted) => admitted,
+    Err(error) => {
+      if lock(&slots).remove(&id).is_some() {
+        let _ = out
+          .send(WeavedToSigil::Response(Response::err(id, error)))
+          .await;
+      }
+      return;
+    }
+  };
+
+  let streaming = backend.stream(StreamTask {
     request: request.clone(),
     out: out.clone(),
     stop: stop.clone(),
     watch: Arc::clone(&watch),
-  }) {
+  });
+  let terminal = match streaming {
     // A streaming backend owns its events, its deadline and its cleanup: the
     // dispatcher only asks whether this task still owns the slot.
-    Some(streaming) => streaming.await,
+    Some(streaming) => {
+      let terminal = streaming.await;
+      // The stream ended, so the operation it streamed is over.
+      drop(admitted);
+      terminal
+    }
     None => {
-      let work = tokio::task::spawn_blocking(move || backend.execute(&request, &watch));
+      // The blocking body carries the admission: a timeout or a cancel drops
+      // this handle, not the work, and the thread keeps running. Releasing the
+      // guard here instead would let a close drain to zero and stop a service
+      // under an operation that is still executing.
+      let work = tokio::task::spawn_blocking(move || {
+        // Released when this thread ends, never when the handle is dropped.
+        let _admitted = admitted;
+        backend.execute(&request, &watch)
+      });
       tokio::select! {
           biased;
           // The loop already answered `cancelled`; this task only stops.

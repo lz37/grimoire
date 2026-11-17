@@ -185,6 +185,13 @@ function serveNode(
         holder.node?.send(missing(request))
         return
       }
+      // Opening a workspace starts its configured MCP servers before it answers.
+      // These nodes configure none, so startup is a successful empty answer and
+      // no `mcp_startup` advisory joins the LSP advice under test.
+      if (request.method === 'mcp.start') {
+        holder.node?.send(ok(request, { workspace: 'proj', servers: [] }))
+        return
+      }
       const frame = reply(request)
       if (frame !== undefined) holder.node?.send(frame)
     },

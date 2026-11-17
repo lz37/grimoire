@@ -80,6 +80,8 @@ pub fn init(options: &InitOptions) -> Result<InitReport, InitError> {
     shells: crate::config::ShellConfig::default(),
     mcp: crate::config::McpConfig::default(),
     streams: crate::config::StreamsConfig::default(),
+    source: std::path::PathBuf::new(),
+    node_mcp: Vec::new(),
   };
   let skeleton = skeleton(&config, &state_dir)?;
 

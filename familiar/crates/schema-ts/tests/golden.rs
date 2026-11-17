@@ -73,8 +73,9 @@ fn describes_one_tool_with_type_call_and_raw_schema() {
   assert!(document.contains("## read_file"));
   assert!(document.contains("Read a file from the workspace."));
   assert!(document.contains("type E2e_ReadFileArgs = {"));
-  assert!(document.contains("mcp({"));
+  assert!(document.contains("mcp_tool_call({"));
   assert!(document.contains("arguments: E2e_ReadFileArgs"));
+  assert!(document.contains("timeout: 30000"));
   assert!(document.contains("```json"));
 }
 
@@ -501,4 +502,149 @@ fn describe_fences_expand_for_backticks_in_jsdoc() {
   });
   let document = render_mcp_describe(&tool(&schema));
   assert!(document.contains("````ts\n"));
+}
+
+/// A `$defs` ladder where every level holds `siblings` `$ref`s to the next one.
+///
+/// Rendering it visits `siblings.pow(levels)` nodes. Before the render budget
+/// was enforced during normalization, this test could neither finish nor return:
+/// the tree expanded until the process died.
+fn shared_ref_ladder(levels: usize, siblings: usize) -> serde_json::Value {
+  let mut definitions = serde_json::Map::new();
+  for level in 0..levels {
+    let next = format!("#/$defs/L{}", level + 1);
+    let mut properties = serde_json::Map::new();
+    for index in 0..siblings {
+      properties.insert(format!("p{index}"), json!({ "$ref": next }));
+    }
+    definitions.insert(
+      format!("L{level}"),
+      json!({
+        "type": "object",
+        "properties": properties,
+        "additionalProperties": false
+      }),
+    );
+  }
+  definitions.insert(format!("L{levels}"), json!({ "type": "string" }));
+  json!({ "$defs": definitions, "$ref": "#/$defs/L0" })
+}
+
+#[test]
+fn shared_ref_expansion_stops_at_the_render_budget() {
+  let schema = shared_ref_ladder(9, 64);
+  assert!(
+    schema.to_string().len() < familiar_schema_ts::MAX_INPUT_BYTES,
+    "the adversarial schema still fits the input budget"
+  );
+
+  // The borrowed API stays total: the tool degrades exactly like any other
+  // construct this renderer cannot express.
+  let rendered = render_named(&schema, "t");
+  assert_eq!(rendered.args_type, "type S_TArgs = unknown;");
+  assert_eq!(
+    rendered.degraded,
+    vec!["render_budget_exceeded".to_string()]
+  );
+  assert!(rendered.raw_schema.contains("$defs"));
+
+  // Both document faces are bounded too, so a describe/SDK call cannot hang.
+  let described = render_mcp_describe(&render_named_tool(&schema));
+  assert!(
+    described.contains("```ts\ntype S_TArgs = unknown;\n```"),
+    "describe reports the bounded type"
+  );
+  let sdk = render_code_mode_sdk(&[render_named_tool(&schema)]);
+  assert_eq!(
+    sdk,
+    "type S_TArgs = unknown;\n\ndeclare const tools: {\n  t(input: S_TArgs): Promise<unknown>;\n};\n"
+  );
+
+  // Every envelope operation refuses it promptly with the stable output error.
+  let requests = [
+    json!({
+      "version": 1,
+      "op": "renderTool",
+      "tool": { "server": "s", "name": "t", "inputSchema": schema }
+    }),
+    json!({
+      "version": 1,
+      "op": "renderMcpDescribe",
+      "tool": { "server": "s", "name": "t", "inputSchema": schema }
+    }),
+    json!({
+      "version": 1,
+      "op": "renderCodeModeSdk",
+      "tools": [{ "server": "s", "name": "t", "inputSchema": schema }]
+    }),
+  ];
+  for request in requests {
+    let input = request.to_string();
+    let response: serde_json::Value =
+      serde_json::from_str(&familiar_schema_ts::render_json(&input)).expect("an envelope");
+    assert_eq!(response["ok"], serde_json::Value::Bool(false));
+    assert_eq!(response["error"]["code"], "budget_exceeded");
+    assert_eq!(response["error"]["field"], "output");
+  }
+}
+
+fn render_named_tool(schema: &serde_json::Value) -> ToolSchema<'_> {
+  ToolSchema {
+    server: "s",
+    name: "t",
+    description: None,
+    input_schema: schema,
+    output_schema: None,
+  }
+}
+
+#[test]
+fn sdk_budget_is_shared_across_tools() {
+  let properties = (0..40)
+    .map(|index| {
+      (
+        format!("p{index}"),
+        json!({ "type": "string", "description": "x".repeat(60) }),
+      )
+    })
+    .collect::<serde_json::Map<_, _>>();
+  let tool_of = |index: usize| {
+    json!({
+      "server": "s",
+      "name": format!("big{index}"),
+      "inputSchema": {
+        "$defs": {
+          "Big": { "type": "object", "properties": properties, "additionalProperties": false }
+        },
+        "anyOf": vec![json!({ "$ref": "#/$defs/Big" }); 500]
+      }
+    })
+  };
+
+  // Each tool alone fits the request budget, so no single render is refused.
+  for index in 0..4 {
+    let request = json!({ "version": 1, "op": "renderTool", "tool": tool_of(index) });
+    let response: serde_json::Value =
+      serde_json::from_str(&familiar_schema_ts::render_json(&request.to_string()))
+        .expect("an envelope");
+    assert_eq!(response["ok"], serde_json::Value::Bool(true));
+    assert!(
+      response["rendered"]["argsType"]
+        .as_str()
+        .expect("a type")
+        .len()
+        > 1_000_000,
+      "the fixture is large enough to matter"
+    );
+  }
+
+  // Four of them exceed it together, and the refusal names the output budget.
+  let tools = (0..4).map(tool_of).collect::<Vec<_>>();
+  let request = json!({ "version": 1, "op": "renderCodeModeSdk", "tools": tools });
+  let response: serde_json::Value =
+    serde_json::from_str(&familiar_schema_ts::render_json(&request.to_string()))
+      .expect("an envelope");
+  assert_eq!(response["ok"], serde_json::Value::Bool(false));
+  assert_eq!(response["error"]["code"], "budget_exceeded");
+  assert_eq!(response["error"]["field"], "output");
 }

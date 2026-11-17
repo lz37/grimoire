@@ -99,9 +99,30 @@ describe('permission-filtered source pagination', () => {
 
   it('filters node RPCs and workspace rows before item pagination', async () => {
     const rows: readonly WorkspaceSummary[] = [
-      { node: 'dev', name: 'repo', path: '/dev/repo', status: 'stopped' },
-      { node: 'other', name: 'repo', path: '/other/repo', status: 'stopped' },
-      { node: 'other', name: 'secret', path: '/other/secret', status: 'stopped' },
+      {
+        node: 'dev',
+        name: 'repo',
+        path: '/dev/repo',
+        status: 'stopped',
+        lifecycle: 'open',
+        holderCount: 1,
+      },
+      {
+        node: 'other',
+        name: 'repo',
+        path: '/other/repo',
+        status: 'stopped',
+        lifecycle: 'open',
+        holderCount: 1,
+      },
+      {
+        node: 'other',
+        name: 'secret',
+        path: '/other/secret',
+        status: 'stopped',
+        lifecycle: 'open',
+        holderCount: 1,
+      },
     ]
     const list = vi.fn(async (_node?: string, _permitNode?: (node: string) => boolean) => rows)
     const bindings: BindingPort = {

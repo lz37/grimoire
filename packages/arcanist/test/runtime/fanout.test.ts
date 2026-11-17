@@ -5,8 +5,8 @@ import { lspPort, mcpPort } from '#arcanist/runtime/fanout'
 import type { BindingPort, RpcPort, WorkspaceSummary } from '#arcanist/ports/types'
 
 const WORKSPACES: WorkspaceSummary[] = [
-  { node: 'alpha', name: 'one', path: '/one', status: 'open' },
-  { node: 'beta', name: 'two', path: '/two', status: 'open' },
+  { node: 'alpha', name: 'one', path: '/one', status: 'open', lifecycle: 'open', holderCount: 1 },
+  { node: 'beta', name: 'two', path: '/two', status: 'open', lifecycle: 'open', holderCount: 1 },
 ]
 
 function bindings(): BindingPort {
@@ -17,7 +17,9 @@ function bindings(): BindingPort {
     bind: async () => {
       throw new Error('unused')
     },
-    unbind: async () => {},
+    unbind: async () => {
+      throw new Error('unused')
+    },
   }
 }
 
@@ -84,6 +86,60 @@ describe('MCP fan-out', () => {
     expect(outcome.value).toMatchObject({ servers: [{ server: 'e2e', total: 40 }] })
   })
 
+  it('keeps flat continuation spelling for a paginated scoped catalog', async () => {
+    const source = mcpPort(
+      rpc(() => ({
+        servers: [
+          {
+            server: 'e2e',
+            tools: [{ name: 'tool-1' }],
+            total: 40,
+            truncated: true,
+            next_selector: ['33-64'],
+          },
+        ],
+      })),
+      bindings(),
+    )
+    const workspace = await source.list(
+      { node: 'alpha', workspace: 'one', root: '/one' },
+      'e2e',
+      undefined,
+      'flat',
+    )
+    expect(workspace.text).toContain(
+      'next: mcp_ls { target: "ws:one", server: "e2e", selector: ["33-64"] }',
+    )
+    expect(workspace.text).not.toContain('action: "list"')
+
+    const node = await source.list({ node: 'beta', root: '/two' }, 'e2e', undefined, 'flat')
+    expect(node.text).toContain(
+      'next: mcp_ls { target: "node:beta", server: "e2e", selector: ["33-64"] }',
+    )
+  })
+
+  it('keeps grouped continuation spelling on the default surface', async () => {
+    const source = mcpPort(
+      rpc(() => ({
+        servers: [
+          {
+            server: 'e2e',
+            tools: [{ name: 'tool-1' }],
+            total: 40,
+            truncated: true,
+            next_selector: ['33-64'],
+          },
+        ],
+      })),
+      bindings(),
+    )
+    const outcome = await source.list({ node: 'alpha', workspace: 'one', root: '/one' }, 'e2e')
+    expect(outcome.text).toContain(
+      'next: mcp { action: "list", node: "alpha", workspace: "one", server: "e2e", selector: ["33-64"] }',
+    )
+    expect(outcome.text).not.toContain('mcp_ls')
+  })
+
   it('keeps the host plane out of the scope-less fan-out', async () => {
     const hostList = vi.fn(async () => [])
     const calls: string[] = []
@@ -94,7 +150,14 @@ describe('MCP fan-out', () => {
       }),
       bindings(),
       { maxWorkspaces: 1, concurrency: 1 },
-      { list: hostList, call: vi.fn() },
+      {
+        list: hostList,
+        call: vi.fn(),
+        resources: vi.fn(),
+        resource: vi.fn(),
+        describe: vi.fn(),
+        reload: vi.fn(),
+      },
     )
 
     await source.hostList('files', ['1-32'])

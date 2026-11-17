@@ -110,7 +110,10 @@ async fn an_idle_reclaim_sends_one_notify_frame() {
   });
 
   let mut config = config_for(address);
-  config.mcp = crate::config::McpConfig { idle_ms: 60_000 };
+  config.mcp = crate::config::McpConfig {
+    idle_ms: 60_000,
+    ..crate::config::McpConfig::default()
+  };
   let end = drive_within(&config, backend, Duration::from_secs(300)).await;
   assert!(!end.reconnects(), "a replaced link is terminal");
   server.await.expect("server task");

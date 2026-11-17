@@ -14,13 +14,12 @@ use serde_json::json;
 use sigil_protocol::error::{ErrorCode, ProtocolError};
 use sigil_protocol::rpc::mcp::McpServerState;
 use sigil_protocol::rpc::workspace::WorkspaceStatus;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 use super::{Absent, CLOSE_TIMEOUT, state};
 use crate::workspace::mcp::REASON_MCP_STOP_INCOMPLETE;
 use crate::workspace::mcp::catalog::{Catalog, Resources};
 use crate::workspace::mcp::client::{self, Started, ToolClient};
-use crate::workspace::mcp::config::McpServer;
 use crate::workspace::mcp::tap::Tap;
 
 /// One operation's claim on a running server.
@@ -41,13 +40,21 @@ impl Active {
 
 impl Drop for Active {
   fn drop(&mut self) {
-    // Same order the claim took them (slot, then the instance's clock), so a
-    // concurrent claim and a concurrent drop cannot deadlock on each other.
+    // The slot count is updated before the instance clock is touched, so a
+    // concurrent claim either sees this operation or this drop, and neither lock
+    // is held while the other is taken.
     let mut state = self.slot.lock();
     state.in_flight = state.in_flight.saturating_sub(1);
+    let idle = state.in_flight == 0;
+    drop(state);
     // The server was used until this instant, whatever the operation's
     // duration: the idle window starts when the last use ends.
     self.instance.touch();
+    if idle {
+      // A graceful close waits on this count; a stored permit covers a drain
+      // that is about to check the same number.
+      self.slot.drained.notify_one();
+    }
   }
 }
 
@@ -71,6 +78,9 @@ pub(super) struct Slot {
   /// Serializes start, stop and restart for this one name. Held across the
   /// handshake, so two concurrent starts cannot leave two processes behind.
   pub(super) transition: tokio::sync::Mutex<()>,
+  /// Signalled when the in-flight count reaches zero, so a graceful close can
+  /// wait for the operations a caller is still expecting.
+  drained: Notify,
   state: Mutex<SlotState>,
 }
 
@@ -80,6 +90,10 @@ pub(super) struct SlotState {
   /// Operations running through the current instance. A server with one is
   /// never reclaimed: its caller is still waiting for an answer.
   in_flight: usize,
+  /// Latched by a graceful close: no later operation may claim this slot, so a
+  /// request that read the workspace before the close cannot start work the
+  /// drain already passed.
+  closed: bool,
 }
 
 #[derive(Default)]
@@ -170,6 +184,94 @@ impl Slot {
     }
   }
 
+  /// The reason this slot's last start failed, if it did.
+  ///
+  /// A failure is retained rather than answered once: a reload that reports an
+  /// unchanged server keeps the reason the workspace's projection shows as
+  /// `degraded`.
+  pub(super) fn failure(&self) -> Option<ProtocolError> {
+    match &self.lock().state {
+      State::Failed { error, .. } => Some(error.clone()),
+      _ => None,
+    }
+  }
+
+  /// Wait until the operations in flight on this slot have ended.
+  ///
+  /// `deadline` bounds the wait: a call a caller is still expecting is drained,
+  /// but a call that never ends cannot hold the close forever. The permit stored
+  /// by [`Active`]'s drop covers the drop that lands between the check and the
+  /// wait, so a drain never sleeps through a completion it could have seen.
+  pub(super) async fn drain(&self, deadline: tokio::time::Instant) {
+    loop {
+      {
+        let state = self.lock();
+        if state.in_flight == 0 {
+          return;
+        }
+      }
+      let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+      if left.is_zero() {
+        return;
+      }
+      tokio::select! {
+          () = tokio::time::sleep(left) => return,
+          () = self.drained.notified() => {}
+      }
+    }
+  }
+
+  /// Refuse every later operation on this slot.
+  ///
+  /// The check and a claim share the slot lock, so an operation either claims
+  /// before the close latches this and is drained, or arrives after and is
+  /// refused instead of running under a process the close is ending.
+  pub(super) fn close_admission(&self) {
+    self.lock().closed = true;
+  }
+
+  /// End this slot's process as part of a graceful close.
+  ///
+  /// The instance is taken before anything awaits, so a concurrent close finds
+  /// nothing to end. A process this close ended reports `stopped`; a cleanup that
+  /// did not confirm reports `degraded` with the reason and leaves that reason in
+  /// the slot, so a retry can see it. A slot that was already failed reports its
+  /// retained reason without pretending a process ended.
+  pub(super) async fn close_gracefully(&self, server: &str) -> (McpServerState, bool) {
+    let previous = self.take();
+    match previous {
+      Some(instance) => {
+        // A connection that already ended has no cleanup left to confirm; the
+        // close still reaps whatever the process left behind, but it is not a
+        // failure to report.
+        let alive = instance.is_alive();
+        match instance.close().await {
+          None => {
+            self.clear();
+            (state(server, WorkspaceStatus::Stopped, None), true)
+          }
+          Some(_) if !alive => {
+            self.clear();
+            (state(server, WorkspaceStatus::Stopped, None), true)
+          }
+          Some(error) => {
+            self.fail(error.clone());
+            (state(server, WorkspaceStatus::Degraded, Some(error)), false)
+          }
+        }
+      }
+      None => {
+        let failure = self.failure();
+        let status = if failure.is_some() {
+          WorkspaceStatus::Degraded
+        } else {
+          WorkspaceStatus::Stopped
+        };
+        (state(server, status, failure), true)
+      }
+    }
+  }
+
   /// Begin one operation on this slot's running instance.
   ///
   /// Returning `None` means the server is not running; the caller reports the
@@ -179,6 +281,9 @@ impl Slot {
   /// claim finds nothing.
   pub(super) fn enter(slot: &Arc<Slot>) -> Option<Active> {
     let mut state = slot.lock();
+    if state.closed {
+      return None;
+    }
     let instance = match &state.state {
       State::Running { instance } if instance.is_alive() => Arc::clone(instance),
       _ => return None,
@@ -233,7 +338,7 @@ impl Slot {
   /// `Empty` afterwards, so the next answer is the plain `stopped` of a server
   /// nobody started and not the idle mark or the failure of the process that was
   /// stopped.
-  pub(super) async fn stop(&self, config: &McpServer) -> McpServerState {
+  pub(super) async fn stop(&self, server: &str) -> McpServerState {
     let _transition = self.transition.lock().await;
     let previous = self.take();
     self.clear();
@@ -241,7 +346,7 @@ impl Slot {
       Some(instance) => instance.close().await,
       None => None,
     };
-    state(&config.name, WorkspaceStatus::Stopped, error)
+    state(server, WorkspaceStatus::Stopped, error)
   }
 }
 

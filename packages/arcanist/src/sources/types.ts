@@ -1,6 +1,11 @@
 import type { Scope } from '#arcanist/domain/scope'
 import type { Window } from '#arcanist/domain/window'
-import type { HostMcpCallOptions, ResultReadInput } from '#arcanist/ports/types'
+import type {
+  HostMcpCallOptions,
+  ResultReadInput,
+  WorkspaceCloseOptions,
+  WorkspaceOpenOptions,
+} from '#arcanist/ports/types'
 import type { Produced } from '#arcanist/tools/produced'
 
 /** One literal edit. */
@@ -112,8 +117,13 @@ export interface WorkspaceFilter {
 /** Workspace aliases and lifecycle. */
 export interface WorkspaceSource {
   list(node?: string, selector?: readonly string[], filter?: WorkspaceFilter): Promise<Produced>
-  open(node: string, path: string, name?: string, enforceUniqueName?: boolean): Promise<Produced>
-  close(node: string, name: string, coordinateOpen?: boolean): Promise<Produced>
+  open(node: string, path: string, name?: string, options?: WorkspaceOpenOptions): Promise<Produced>
+  /**
+   * Stop admitting work and end the registration. The answer is the native
+   * close: a successful cleanup reports `lifecycle: closing` with no holders,
+   * while a timeout or refusal is the node's own error, unchanged.
+   */
+  close(node: string, name: string, options: WorkspaceCloseOptions): Promise<Produced>
   reload(node: string, name: string): Promise<Produced>
   /**
    * One workspace. An absent selector answers the legacy split `mcp`/`lsp` name
@@ -132,9 +142,19 @@ export interface FsSource {
   grep(scope: Scope, path: string, pattern: string, options: GrepOpts): Promise<Produced>
 }
 
-/** MCP servers and tools. */
+/** MCP servers and tools at global, node, or workspace targets. */
+export interface McpNodeCallOptions {
+  readonly deadlineMs?: number
+  readonly signal?: AbortSignal
+}
+
 export interface McpSource {
-  list(scope: Scope | undefined, server?: string, selector?: readonly string[]): Promise<Produced>
+  list(
+    scope: Scope | undefined,
+    server?: string,
+    selector?: readonly string[],
+    surface?: ToolSurface,
+  ): Promise<Produced>
   /**
    * One tool. An absent selector answers the whole rendered document; a selector
    * array pages it as real lines, schema body included.
@@ -144,8 +164,14 @@ export interface McpSource {
     server: string,
     tool: string,
     selector?: readonly string[],
+    surface?: ToolSurface,
   ): Promise<Produced>
-  resources(scope: Scope, server: string, selector?: readonly string[]): Promise<Produced>
+  resources(
+    scope: Scope,
+    server: string,
+    selector?: readonly string[],
+    surface?: ToolSurface,
+  ): Promise<Produced>
   call(
     scope: Scope,
     server: string,
@@ -153,6 +179,7 @@ export interface McpSource {
     args: unknown,
     maxBytes?: number,
     surface?: ToolSurface,
+    options?: McpNodeCallOptions,
   ): Promise<Produced>
   resource(
     scope: Scope,
@@ -160,8 +187,10 @@ export interface McpSource {
     uri: string,
     selector?: readonly string[],
     maxBytes?: number,
+    surface?: ToolSurface,
   ): Promise<Produced>
   control(scope: Scope, op: 'start' | 'stop' | 'restart', server?: string): Promise<Produced>
+  reload(scope: Scope, server: string | undefined, timeout: number): Promise<Produced>
   /**
    * The host plane's catalog for a `global` target.
    *
@@ -169,7 +198,26 @@ export interface McpSource {
    * refuses `mcp_unavailable` instead of addressing a node. Rendering is the
    * same catalog renderer the node plane uses, so both planes page identically.
    */
-  hostList(server?: string, selector?: readonly string[]): Promise<Produced>
+  hostList(server?: string, selector?: readonly string[], surface?: ToolSurface): Promise<Produced>
+  hostResources(
+    server: string,
+    selector?: readonly string[],
+    surface?: ToolSurface,
+  ): Promise<Produced>
+  hostResource(
+    server: string,
+    uri: string,
+    selector?: readonly string[],
+    maxBytes?: number,
+    surface?: ToolSurface,
+  ): Promise<Produced>
+  hostDescribe(
+    server: string,
+    tool: string,
+    selector?: readonly string[],
+    surface?: ToolSurface,
+  ): Promise<Produced>
+  hostReload(server: string | undefined, timeout: number): Promise<Produced>
   /**
    * One tool on the host plane for a `global` target.
    *

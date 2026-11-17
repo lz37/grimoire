@@ -14,10 +14,10 @@ use sigil_protocol::rpc::fs::{
 use sigil_protocol::rpc::job::{JobInfo, JobKillOutcome, JobKillResult, JobListResult, JobStatus};
 use sigil_protocol::rpc::methods::{
   METHOD_FS_EDIT, METHOD_FS_IMAGE, METHOD_FS_READ, METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_JOB_GET,
-  METHOD_JOB_KILL, METHOD_JOB_LIST, METHOD_NODE_PING, METHOD_RESULT_LIST, METHOD_RESULT_READ,
-  METHOD_RESULT_RELEASE, METHOD_SEARCH_GLOB, METHOD_SEARCH_GREP, METHOD_SHELL_RUN,
-  METHOD_SHELL_START, METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN,
-  METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS,
+  METHOD_JOB_KILL, METHOD_JOB_LIST, METHOD_MCP_LIST, METHOD_MCP_RELOAD, METHOD_NODE_PING,
+  METHOD_RESULT_LIST, METHOD_RESULT_READ, METHOD_RESULT_RELEASE, METHOD_SEARCH_GLOB,
+  METHOD_SEARCH_GREP, METHOD_SHELL_RUN, METHOD_SHELL_START, METHOD_WORKSPACE_CLOSE,
+  METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS,
 };
 use sigil_protocol::rpc::result::{
   IncompleteReason, ResultListResult, ResultReadResult, ResultReleaseResult,
@@ -46,6 +46,7 @@ mod fs;
 mod hello;
 mod jobs;
 mod link;
+mod node_mcp;
 mod reclaim;
 mod requests;
 mod search;
@@ -72,6 +73,8 @@ fn matching_config() -> Config {
     shells: crate::config::ShellConfig::default(),
     mcp: crate::config::McpConfig::default(),
     streams: crate::config::StreamsConfig::default(),
+    source: std::path::PathBuf::new(),
+    node_mcp: Vec::new(),
   }
 }
 

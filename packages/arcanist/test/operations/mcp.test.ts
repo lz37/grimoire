@@ -46,6 +46,7 @@ describe('mcpList', () => {
       { node: 'dev', workspace: 'proj', root: '/roots/dev/proj' },
       'files',
       ['1-32'],
+      'flat',
     )
   })
 
@@ -59,6 +60,7 @@ describe('mcpList', () => {
       { node: 'dev', workspace: undefined, root: undefined },
       undefined,
       undefined,
+      'flat',
     )
   })
 
@@ -91,7 +93,7 @@ describe('mcpList', () => {
 
     await mcpList({ server: 'files', selector: ['1-32'] }, ctx)
 
-    expect(hostList).toHaveBeenCalledWith('files', ['1-32'])
+    expect(hostList).toHaveBeenCalledWith('files', ['1-32'], 'flat')
     expect(list).not.toHaveBeenCalled()
   })
 
@@ -102,7 +104,7 @@ describe('mcpList', () => {
 
     await mcpList({}, ctx)
 
-    expect(hostList).toHaveBeenCalledWith(undefined, undefined)
+    expect(hostList).toHaveBeenCalledWith(undefined, undefined, 'flat')
     expect(list).not.toHaveBeenCalled()
   })
 
@@ -128,6 +130,7 @@ describe('mcpList', () => {
       { node: 'dev', workspace: undefined, root: undefined },
       undefined,
       undefined,
+      'flat',
     )
     expect(hostList).not.toHaveBeenCalled()
   })
@@ -144,6 +147,7 @@ describe('mcpResources', () => {
       { node: 'dev', workspace: undefined, root: undefined },
       'files',
       ['33-64'],
+      'flat',
     )
   })
 
@@ -155,6 +159,16 @@ describe('mcpResources', () => {
       code: 'bad_frame',
       data: { reason: 'selector_unsupported', kind: 'raw' },
     })
+    expect(resources).not.toHaveBeenCalled()
+  })
+  it('routes a global resource list only to the host plane', async () => {
+    const resources = vi.fn(ok)
+    const hostResources = vi.fn(ok)
+    const ctx = context(host, { mcp: mcpWith({ resources, hostResources }) })
+
+    await mcpResources({ server: 'files', selector: ['33-64'] }, ctx)
+
+    expect(hostResources).toHaveBeenCalledWith('files', ['33-64'], 'flat')
     expect(resources).not.toHaveBeenCalled()
   })
 })
@@ -171,8 +185,10 @@ describe('mcpResource', () => {
       'files',
       'file:///tmp/a',
       ['100-200'],
+      undefined,
+      'flat',
     )
-    expect(resource.mock.calls[0]).toHaveLength(4)
+    expect(resource.mock.calls[0]).toHaveLength(6)
   })
 
   it('accepts raw because a resource read is real lines', async () => {
@@ -186,7 +202,20 @@ describe('mcpResource', () => {
       'files',
       'file:///tmp/a',
       ['raw'],
+      undefined,
+      'flat',
     )
+  })
+
+  it('routes a global resource read only to the host plane', async () => {
+    const resource = vi.fn(ok)
+    const hostResource = vi.fn(ok)
+    const ctx = context(host, { mcp: mcpWith({ resource, hostResource }) })
+
+    await mcpResource({ server: 'files', uri: 'memo://a', selector: ['2-2'] }, ctx)
+
+    expect(hostResource).toHaveBeenCalledWith('files', 'memo://a', ['2-2'], undefined, 'flat')
+    expect(resource).not.toHaveBeenCalled()
   })
 })
 
@@ -205,6 +234,7 @@ describe('mcpToolDescribe', () => {
       'files',
       'read_file',
       [],
+      'flat',
     )
   })
 
@@ -219,6 +249,7 @@ describe('mcpToolDescribe', () => {
       'files',
       'read_file',
       ['1-40'],
+      'flat',
     )
   })
 
@@ -233,7 +264,19 @@ describe('mcpToolDescribe', () => {
       'files',
       'read_file',
       ['raw'],
+      'flat',
     )
+  })
+
+  it('routes a global describe only to the host schema-ts renderer', async () => {
+    const describeTool = vi.fn(ok)
+    const hostDescribe = vi.fn(ok)
+    const ctx = context(host, { mcp: mcpWith({ describe: describeTool, hostDescribe }) })
+
+    await mcpToolDescribe({ server: 'files', tool: 'read_file', selector: ['1-40'] }, ctx)
+
+    expect(hostDescribe).toHaveBeenCalledWith('files', 'read_file', ['1-40'], 'flat')
+    expect(describeTool).not.toHaveBeenCalled()
   })
 })
 
@@ -256,6 +299,7 @@ describe('mcpToolCall', () => {
       args,
       undefined,
       'flat',
+      { deadlineMs: 5000, signal: ctx.signal },
     )
     expect(received).toBe(args)
   })
@@ -273,10 +317,11 @@ describe('mcpToolCall', () => {
       {},
       undefined,
       'flat',
+      { deadlineMs: 5000, signal: ctx.signal },
     )
   })
 
-  it('keeps the required timeout out of the forwarded call and selects flat continuations', async () => {
+  it('forwards the required timeout as the node request deadline and selects flat continuations', async () => {
     const call = vi.fn(ok)
     const ctx = context(dev, { mcp: mcpWith({ call }) })
 
@@ -289,6 +334,7 @@ describe('mcpToolCall', () => {
       {},
       undefined,
       'flat',
+      { deadlineMs: 5, signal: ctx.signal },
     ])
   })
 
@@ -333,7 +379,7 @@ describe('mcpToolCall', () => {
     )
   })
 
-  it('keeps a workspace target on the node plane with no budget', async () => {
+  it('keeps a workspace target on the node plane with the required budget', async () => {
     const call = vi.fn(ok)
     const hostCall = vi.fn(ok)
     const ctx = context(project, {
@@ -350,6 +396,7 @@ describe('mcpToolCall', () => {
       {},
       undefined,
       'flat',
+      { deadlineMs: 2500, signal: ctx.signal },
     )
     expect(hostCall).not.toHaveBeenCalled()
   })
@@ -366,31 +413,47 @@ describe('mcpToolCall', () => {
 })
 
 describe('mcpReload', () => {
-  it('restarts the named server from the resolved target', async () => {
+  it('reloads the named workspace server with the caller wait budget', async () => {
     const control = vi.fn(ok)
-    const ctx = context(project, { bindings: bindingsHolding('dev'), mcp: mcpWith({ control }) })
+    const reload = vi.fn(ok)
+    const ctx = context(project, {
+      bindings: bindingsHolding('dev'),
+      mcp: mcpWith({ control, reload }),
+    })
 
     await mcpReload({ server: 'files', timeout: 5000 }, ctx)
 
-    expect(control).toHaveBeenCalledWith(
+    expect(reload).toHaveBeenCalledWith(
       { node: 'dev', workspace: 'proj', root: '/roots/dev/proj' },
-      'restart',
       'files',
+      5000,
     )
+    expect(control).not.toHaveBeenCalled()
   })
 
   it('acts on every configured server when none is named', async () => {
-    const control = vi.fn(ok)
-    const ctx = context(dev, { mcp: mcpWith({ control }) })
+    const reload = vi.fn(ok)
+    const ctx = context(dev, { mcp: mcpWith({ reload }) })
 
     await mcpReload({ timeout: 5000 }, ctx)
 
-    expect(control).toHaveBeenCalledWith(
+    expect(reload).toHaveBeenCalledWith(
       { node: 'dev', workspace: undefined, root: undefined },
-      'restart',
       undefined,
+      5000,
     )
-    expect(control.mock.calls[0]).toHaveLength(3)
+    expect(reload.mock.calls[0]).toHaveLength(3)
+  })
+
+  it('routes a global reload only to the host single-flight runtime', async () => {
+    const reload = vi.fn(ok)
+    const hostReload = vi.fn(ok)
+    const ctx = context(host, { mcp: mcpWith({ reload, hostReload }) })
+
+    await mcpReload({ server: 'files', timeout: 2500 }, ctx)
+
+    expect(hostReload).toHaveBeenCalledWith('files', 2500)
+    expect(reload).not.toHaveBeenCalled()
   })
 })
 
@@ -417,7 +480,12 @@ function mcpWith(overrides: Partial<ToolContext['mcp']>): ToolContext['mcp'] {
     call: vi.fn(ok),
     resource: vi.fn(ok),
     control: vi.fn(ok),
+    reload: vi.fn(ok),
     hostList: vi.fn(ok),
+    hostResources: vi.fn(ok),
+    hostResource: vi.fn(ok),
+    hostDescribe: vi.fn(ok),
+    hostReload: vi.fn(ok),
     hostCall: vi.fn(ok),
     ...overrides,
   }

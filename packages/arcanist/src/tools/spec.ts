@@ -26,6 +26,17 @@ import type { JsonSchemaObject } from '#arcanist/tools/schema'
  */
 export const ANONYMOUS_AGENT_ID = 'unknown'
 
+/**
+ * The Agent identity a lease request may name.
+ *
+ * A call outside any Agent has no identity to hold a lease with, so the wire
+ * field stays absent and the node uses its shared `anonymous` holder. Any other
+ * id is the real holder of this call's lease.
+ */
+export function agentIdentity(agentId: string): string | undefined {
+  return agentId === ANONYMOUS_AGENT_ID ? undefined : agentId
+}
+
 export interface CallContext {
   readonly agentId: string
   readonly signal: AbortSignal

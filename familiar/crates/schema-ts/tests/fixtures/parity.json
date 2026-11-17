@@ -1,0 +1,395 @@
+{
+  "cases": [
+    {
+      "name": "render-tool-read-file",
+      "request": {
+        "version": 1,
+        "op": "renderTool",
+        "tool": {
+          "server": "e2e",
+          "name": "read_file",
+          "description": "Read a file from the workspace.",
+          "inputSchema": {
+            "type": "object",
+            "description": "Read a file from the workspace.",
+            "properties": {
+              "path": {
+                "type": "string",
+                "description": "Absolute or workspace-relative path."
+              },
+              "mode": { "type": "string", "enum": ["text", "base64"] },
+              "count": { "type": "integer" },
+              "cursor": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+              "match": { "oneOf": [{ "const": "all" }, { "const": "any" }] },
+              "options": { "$ref": "#/$defs/Options" }
+            },
+            "required": ["path"],
+            "additionalProperties": false,
+            "$defs": {
+              "Options": {
+                "type": "object",
+                "properties": { "encoding": { "type": "string" } },
+                "additionalProperties": false
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "describe-read-file",
+      "request": {
+        "version": 1,
+        "op": "renderMcpDescribe",
+        "tool": {
+          "server": "e2e",
+          "name": "read_file",
+          "description": "Read a file from the workspace.",
+          "inputSchema": {
+            "type": "object",
+            "description": "Read a file from the workspace.",
+            "properties": {
+              "path": {
+                "type": "string",
+                "description": "Absolute or workspace-relative path."
+              },
+              "mode": { "type": "string", "enum": ["text", "base64"] },
+              "count": { "type": "integer" },
+              "cursor": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+              "match": { "oneOf": [{ "const": "all" }, { "const": "any" }] },
+              "options": { "$ref": "#/$defs/Options" }
+            },
+            "required": ["path"],
+            "additionalProperties": false,
+            "$defs": {
+              "Options": {
+                "type": "object",
+                "properties": { "encoding": { "type": "string" } },
+                "additionalProperties": false
+              }
+            }
+          },
+          "outputSchema": {
+            "type": "object",
+            "properties": { "content": { "type": "string" } }
+          }
+        }
+      }
+    },
+    {
+      "name": "render-tool-missing-input-schema",
+      "request": {
+        "version": 1,
+        "op": "renderTool",
+        "tool": { "server": "e2e", "name": "echo", "description": "Echo the input." }
+      }
+    },
+    {
+      "name": "render-tool-null-input-schema",
+      "request": {
+        "version": 1,
+        "op": "renderTool",
+        "tool": { "server": "e2e", "name": "echo", "inputSchema": null }
+      }
+    },
+    {
+      "name": "render-tool-degraded-keyword",
+      "request": {
+        "version": 1,
+        "op": "renderTool",
+        "tool": {
+          "server": "e2e",
+          "name": "pattern",
+          "inputSchema": {
+            "type": "object",
+            "patternProperties": { "^x": { "type": "string" } }
+          }
+        }
+      }
+    },
+    {
+      "name": "render-tool-degraded-type-array",
+      "request": {
+        "version": 1,
+        "op": "renderTool",
+        "tool": {
+          "server": "e2e",
+          "name": "mixed",
+          "inputSchema": { "type": ["string", "object"] }
+        }
+      }
+    },
+    {
+      "name": "render-tool-tuples",
+      "request": {
+        "version": 1,
+        "op": "renderTool",
+        "tool": {
+          "server": "e2e",
+          "name": "tuples",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "closed": {
+                "type": "array",
+                "prefixItems": [{ "type": "string" }, { "type": "number" }],
+                "items": false
+              },
+              "open": {
+                "type": "array",
+                "prefixItems": [{ "type": "string" }],
+                "items": { "type": "boolean" }
+              },
+              "draft": {
+                "type": "array",
+                "items": [{ "type": "string" }, { "type": "number" }]
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      }
+    },
+    {
+      "name": "sdk-ordering-and-names",
+      "request": {
+        "version": 1,
+        "op": "renderCodeModeSdk",
+        "tools": [
+          { "server": "s", "name": "a_b", "inputSchema": { "type": "object" } },
+          { "server": "s", "name": "a-b", "inputSchema": { "type": "object" } },
+          { "server": "s", "name": "123" },
+          { "server": "s", "name": "日本" },
+          {
+            "server": "s",
+            "name": "read_file",
+            "description": "Read.",
+            "inputSchema": {
+              "type": "object",
+              "properties": { "path": { "type": "string" } },
+              "required": ["path"],
+              "additionalProperties": false
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "sdk-empty",
+      "request": { "version": 1, "op": "renderCodeModeSdk", "tools": [] }
+    },
+    {
+      "name": "error-unsupported-version",
+      "request": {
+        "version": 2,
+        "op": "renderTool",
+        "tool": { "server": "s", "name": "t" }
+      }
+    },
+    {
+      "name": "error-missing-version",
+      "request": { "op": "renderTool", "tool": { "server": "s", "name": "t" } }
+    },
+    {
+      "name": "error-missing-op",
+      "request": { "version": 1, "tool": { "server": "s", "name": "t" } }
+    },
+    {
+      "name": "error-unknown-operation",
+      "request": { "version": 1, "op": "renderNothing" }
+    },
+    {
+      "name": "error-missing-tool",
+      "request": { "version": 1, "op": "renderTool" }
+    },
+    {
+      "name": "error-missing-tools",
+      "request": { "version": 1, "op": "renderCodeModeSdk" }
+    },
+    {
+      "name": "error-invalid-request",
+      "request": {
+        "version": 1,
+        "op": "renderTool",
+        "tool": { "server": 42, "name": "t" }
+      }
+    },
+    {
+      "name": "render-tool-ref-bomb",
+      "request": {
+        "version": 1,
+        "op": "renderTool",
+        "tool": {
+          "server": "s",
+          "name": "t",
+          "inputSchema": {
+            "$defs": {
+              "L0": {
+                "anyOf": [
+                  { "$ref": "#/$defs/L1" },
+                  { "$ref": "#/$defs/L1" },
+                  { "$ref": "#/$defs/L1" },
+                  { "$ref": "#/$defs/L1" },
+                  { "$ref": "#/$defs/L1" },
+                  { "$ref": "#/$defs/L1" },
+                  { "$ref": "#/$defs/L1" },
+                  { "$ref": "#/$defs/L1" },
+                  { "$ref": "#/$defs/L1" },
+                  { "$ref": "#/$defs/L1" },
+                  { "$ref": "#/$defs/L1" },
+                  { "$ref": "#/$defs/L1" },
+                  { "$ref": "#/$defs/L1" },
+                  { "$ref": "#/$defs/L1" },
+                  { "$ref": "#/$defs/L1" },
+                  { "$ref": "#/$defs/L1" }
+                ]
+              },
+              "L1": {
+                "anyOf": [
+                  { "$ref": "#/$defs/L2" },
+                  { "$ref": "#/$defs/L2" },
+                  { "$ref": "#/$defs/L2" },
+                  { "$ref": "#/$defs/L2" },
+                  { "$ref": "#/$defs/L2" },
+                  { "$ref": "#/$defs/L2" },
+                  { "$ref": "#/$defs/L2" },
+                  { "$ref": "#/$defs/L2" },
+                  { "$ref": "#/$defs/L2" },
+                  { "$ref": "#/$defs/L2" },
+                  { "$ref": "#/$defs/L2" },
+                  { "$ref": "#/$defs/L2" },
+                  { "$ref": "#/$defs/L2" },
+                  { "$ref": "#/$defs/L2" },
+                  { "$ref": "#/$defs/L2" },
+                  { "$ref": "#/$defs/L2" }
+                ]
+              },
+              "L2": {
+                "anyOf": [
+                  { "$ref": "#/$defs/L3" },
+                  { "$ref": "#/$defs/L3" },
+                  { "$ref": "#/$defs/L3" },
+                  { "$ref": "#/$defs/L3" },
+                  { "$ref": "#/$defs/L3" },
+                  { "$ref": "#/$defs/L3" },
+                  { "$ref": "#/$defs/L3" },
+                  { "$ref": "#/$defs/L3" },
+                  { "$ref": "#/$defs/L3" },
+                  { "$ref": "#/$defs/L3" },
+                  { "$ref": "#/$defs/L3" },
+                  { "$ref": "#/$defs/L3" },
+                  { "$ref": "#/$defs/L3" },
+                  { "$ref": "#/$defs/L3" },
+                  { "$ref": "#/$defs/L3" },
+                  { "$ref": "#/$defs/L3" }
+                ]
+              },
+              "L3": {
+                "anyOf": [
+                  { "$ref": "#/$defs/L4" },
+                  { "$ref": "#/$defs/L4" },
+                  { "$ref": "#/$defs/L4" },
+                  { "$ref": "#/$defs/L4" },
+                  { "$ref": "#/$defs/L4" },
+                  { "$ref": "#/$defs/L4" },
+                  { "$ref": "#/$defs/L4" },
+                  { "$ref": "#/$defs/L4" },
+                  { "$ref": "#/$defs/L4" },
+                  { "$ref": "#/$defs/L4" },
+                  { "$ref": "#/$defs/L4" },
+                  { "$ref": "#/$defs/L4" },
+                  { "$ref": "#/$defs/L4" },
+                  { "$ref": "#/$defs/L4" },
+                  { "$ref": "#/$defs/L4" },
+                  { "$ref": "#/$defs/L4" }
+                ]
+              },
+              "L4": {
+                "anyOf": [
+                  { "$ref": "#/$defs/L5" },
+                  { "$ref": "#/$defs/L5" },
+                  { "$ref": "#/$defs/L5" },
+                  { "$ref": "#/$defs/L5" },
+                  { "$ref": "#/$defs/L5" },
+                  { "$ref": "#/$defs/L5" },
+                  { "$ref": "#/$defs/L5" },
+                  { "$ref": "#/$defs/L5" },
+                  { "$ref": "#/$defs/L5" },
+                  { "$ref": "#/$defs/L5" },
+                  { "$ref": "#/$defs/L5" },
+                  { "$ref": "#/$defs/L5" },
+                  { "$ref": "#/$defs/L5" },
+                  { "$ref": "#/$defs/L5" },
+                  { "$ref": "#/$defs/L5" },
+                  { "$ref": "#/$defs/L5" }
+                ]
+              },
+              "L5": {
+                "anyOf": [
+                  { "$ref": "#/$defs/L6" },
+                  { "$ref": "#/$defs/L6" },
+                  { "$ref": "#/$defs/L6" },
+                  { "$ref": "#/$defs/L6" },
+                  { "$ref": "#/$defs/L6" },
+                  { "$ref": "#/$defs/L6" },
+                  { "$ref": "#/$defs/L6" },
+                  { "$ref": "#/$defs/L6" },
+                  { "$ref": "#/$defs/L6" },
+                  { "$ref": "#/$defs/L6" },
+                  { "$ref": "#/$defs/L6" },
+                  { "$ref": "#/$defs/L6" },
+                  { "$ref": "#/$defs/L6" },
+                  { "$ref": "#/$defs/L6" },
+                  { "$ref": "#/$defs/L6" },
+                  { "$ref": "#/$defs/L6" }
+                ]
+              },
+              "L6": {
+                "anyOf": [
+                  { "$ref": "#/$defs/L7" },
+                  { "$ref": "#/$defs/L7" },
+                  { "$ref": "#/$defs/L7" },
+                  { "$ref": "#/$defs/L7" },
+                  { "$ref": "#/$defs/L7" },
+                  { "$ref": "#/$defs/L7" },
+                  { "$ref": "#/$defs/L7" },
+                  { "$ref": "#/$defs/L7" },
+                  { "$ref": "#/$defs/L7" },
+                  { "$ref": "#/$defs/L7" },
+                  { "$ref": "#/$defs/L7" },
+                  { "$ref": "#/$defs/L7" },
+                  { "$ref": "#/$defs/L7" },
+                  { "$ref": "#/$defs/L7" },
+                  { "$ref": "#/$defs/L7" },
+                  { "$ref": "#/$defs/L7" }
+                ]
+              },
+              "L7": {
+                "anyOf": [
+                  { "$ref": "#/$defs/L8" },
+                  { "$ref": "#/$defs/L8" },
+                  { "$ref": "#/$defs/L8" },
+                  { "$ref": "#/$defs/L8" },
+                  { "$ref": "#/$defs/L8" },
+                  { "$ref": "#/$defs/L8" },
+                  { "$ref": "#/$defs/L8" },
+                  { "$ref": "#/$defs/L8" },
+                  { "$ref": "#/$defs/L8" },
+                  { "$ref": "#/$defs/L8" },
+                  { "$ref": "#/$defs/L8" },
+                  { "$ref": "#/$defs/L8" },
+                  { "$ref": "#/$defs/L8" },
+                  { "$ref": "#/$defs/L8" },
+                  { "$ref": "#/$defs/L8" },
+                  { "$ref": "#/$defs/L8" }
+                ]
+              },
+              "L8": { "type": "string" }
+            },
+            "$ref": "#/$defs/L0"
+          }
+        }
+      }
+    }
+  ]
+}

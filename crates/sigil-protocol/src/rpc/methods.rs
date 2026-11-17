@@ -98,6 +98,7 @@ methods! {
     METHOD_WORKSPACE_RELOAD => WorkspaceReload => "workspace.reload" => "Re-read a workspace's service configuration.",
     METHOD_WORKSPACE_STATUS => WorkspaceStatus => "workspace.status" => "Read one workspace's live state.",
     METHOD_WORKSPACE_LIST => WorkspaceList => "workspace.list" => "List one node's workspaces.",
+    METHOD_WORKSPACE_RELEASE => WorkspaceRelease => "workspace.release" => "Release every workspace lease one disposed agent still holds.",
     METHOD_SEARCH_GLOB => SearchGlob => "search.glob" => "List paths matching a glob under one root.",
     METHOD_SEARCH_GREP => SearchGrep => "search.grep" => "Search file contents under one root.",
     METHOD_LSP_DIAGNOSTICS => LspDiagnostics => "lsp.diagnostics" => "Read language-server diagnostics for one document.",
@@ -122,4 +123,5 @@ methods! {
     METHOD_MCP_CALL => McpCall => "mcp.call" => "Call one tool of one running MCP server.",
     METHOD_MCP_RESOURCES => McpResources => "mcp.resources" => "List the resources and templates of the selected MCP servers.",
     METHOD_MCP_RESOURCE => McpResource => "mcp.resource" => "Read one resource from one running MCP server.",
+    METHOD_MCP_RELOAD => McpReload => "mcp.reload" => "Re-read MCP configuration and reconcile the selected servers.",
 }

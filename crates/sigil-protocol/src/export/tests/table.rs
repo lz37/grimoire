@@ -544,6 +544,41 @@ pub(super) fn samples() -> Vec<Sample> {
       },
     ),
     sample(
+      "WorkspaceCloseParams",
+      WorkspaceCloseParams {
+        name: "proj".to_string(),
+        timeout_ms: 30_000,
+      },
+    ),
+    sample(
+      "WorkspaceReleaseParams",
+      WorkspaceReleaseParams {
+        agent: Some("agent-7f3".to_string()),
+        timeout_ms: 30_000,
+      },
+    ),
+    sample(
+      "WorkspaceReleaseItem",
+      WorkspaceReleaseItem {
+        name: "proj".to_string(),
+        outcome: WorkspaceReleaseOutcome::Closing,
+        holder_count: 0,
+        reason: None,
+      },
+    ),
+    sample(
+      "WorkspaceReleaseResult",
+      WorkspaceReleaseResult {
+        agent: "agent-7f3".to_string(),
+        workspaces: vec![WorkspaceReleaseItem {
+          name: "proj".to_string(),
+          outcome: WorkspaceReleaseOutcome::Released,
+          holder_count: 1,
+          reason: None,
+        }],
+      },
+    ),
+    sample(
       "WorkspaceListResult",
       WorkspaceListResult {
         workspaces: vec![workspace_info()],
@@ -674,7 +709,7 @@ pub(super) fn samples() -> Vec<Sample> {
     sample(
       "McpServersParams",
       McpServersParams {
-        workspace: "proj".to_string(),
+        workspace: Some("proj".to_string()),
         servers: Some(vec!["git".to_string()]),
       },
     ),
@@ -692,7 +727,7 @@ pub(super) fn samples() -> Vec<Sample> {
     sample(
       "McpLifecycleResult",
       McpLifecycleResult {
-        workspace: "proj".to_string(),
+        workspace: Some("proj".to_string()),
         servers: vec![McpServerState {
           server: "git".to_string(),
           status: WorkspaceStatus::Running,
@@ -703,9 +738,17 @@ pub(super) fn samples() -> Vec<Sample> {
     sample(
       "McpListParams",
       McpListParams {
-        workspace: "proj".to_string(),
+        workspace: Some("proj".to_string()),
         servers: Some(vec!["git".to_string()]),
         selector: Some(vec!["1-32".to_string()]),
+      },
+    ),
+    sample(
+      "McpReloadParams",
+      McpReloadParams {
+        workspace: Some("proj".to_string()),
+        servers: Some(vec!["git".to_string()]),
+        timeout_ms: Some(30_000),
       },
     ),
     sample(
@@ -731,7 +774,7 @@ pub(super) fn samples() -> Vec<Sample> {
     sample(
       "McpListResult",
       McpListResult {
-        workspace: "proj".to_string(),
+        workspace: Some("proj".to_string()),
         servers: vec![McpServerTools {
           server: "git".to_string(),
           tools: Vec::new(),
@@ -744,7 +787,7 @@ pub(super) fn samples() -> Vec<Sample> {
     sample(
       "McpToolParams",
       McpToolParams {
-        workspace: "proj".to_string(),
+        workspace: Some("proj".to_string()),
         server: "git".to_string(),
         tool: "status".to_string(),
       },
@@ -762,7 +805,7 @@ pub(super) fn samples() -> Vec<Sample> {
     sample(
       "McpCallParams",
       McpCallParams {
-        workspace: "proj".to_string(),
+        workspace: Some("proj".to_string()),
         server: "git".to_string(),
         tool: "status".to_string(),
         arguments: serde_json::Map::from_iter([("short".to_string(), serde_json::json!(true))]),
@@ -1201,7 +1244,7 @@ pub(super) fn samples() -> Vec<Sample> {
     sample(
       "McpResourcesParams",
       McpResourcesParams {
-        workspace: "proj".to_string(),
+        workspace: Some("proj".to_string()),
         servers: Some(vec!["docs".to_string()]),
         selector: Some(vec!["1-32".to_string()]),
       },
@@ -1228,7 +1271,7 @@ pub(super) fn samples() -> Vec<Sample> {
     sample(
       "McpResourcesResult",
       McpResourcesResult {
-        workspace: "proj".to_string(),
+        workspace: Some("proj".to_string()),
         servers: vec![McpServerResources {
           server: "docs".to_string(),
           resources: Vec::new(),
@@ -1243,7 +1286,7 @@ pub(super) fn samples() -> Vec<Sample> {
     sample(
       "McpResourceParams",
       McpResourceParams {
-        workspace: "proj".to_string(),
+        workspace: Some("proj".to_string()),
         server: "docs".to_string(),
         uri: "file:///srv/docs/README.md".to_string(),
         selector: Some(vec!["1-10".to_string()]),

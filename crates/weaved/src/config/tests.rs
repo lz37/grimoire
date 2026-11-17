@@ -30,6 +30,8 @@ fn sample() -> Config {
     shells: ShellConfig::default(),
     mcp: McpConfig::default(),
     streams: StreamsConfig::default(),
+    source: std::path::PathBuf::new(),
+    node_mcp: Vec::new(),
   }
 }
 
@@ -202,28 +204,36 @@ fn a_relative_shell_path_is_a_config_error() {
 }
 
 #[test]
-fn mcp_idle_reclamation_is_opt_in_and_bounded() {
+fn mcp_idle_reclamation_defaults_to_fifteen_minutes_and_is_bounded() {
   let mut config = sample();
+  assert_eq!(config.mcp.idle_ms, McpConfig::DEFAULT_IDLE_MS);
   assert!(
     !config.to_toml().expect("encodes").contains("[mcp]"),
-    "reclamation is off unless the operator asks for it"
+    "the default table is omitted"
   );
 
-  config.mcp = McpConfig { idle_ms: 900_000 };
+  config.mcp = McpConfig {
+    idle_ms: 0,
+    ..McpConfig::default()
+  };
   let text = config.to_toml().expect("encodes");
   assert!(text.contains("[mcp]"));
-  assert!(text.contains("idle_ms = 900000"));
+  assert!(text.contains("idle_ms = 0"));
   assert_eq!(toml::from_str::<Config>(&text).expect("decodes"), config);
-  config.validate().expect("15 minutes is a legal threshold");
+  config
+    .validate()
+    .expect("zero explicitly disables reclamation");
 
   // A day is the longest threshold a node accepts.
   config.mcp = McpConfig {
     idle_ms: McpConfig::MAX_IDLE_MS,
+    ..McpConfig::default()
   };
   config.validate().expect("a day is still legal");
 
   config.mcp = McpConfig {
     idle_ms: McpConfig::MAX_IDLE_MS + 1,
+    ..McpConfig::default()
   };
   let error = config
     .validate()
@@ -287,7 +297,11 @@ fn a_config_without_identity_fields_loads() {
       "{field} must not appear in a keyless config: {encoded}"
     );
   }
-  assert_eq!(toml::from_str::<Config>(&encoded).expect("decodes"), config);
+  // `source` records where the config was read from; it is not part of the
+  // file's shape, so it is carried over rather than compared.
+  let mut decoded: Config = toml::from_str(&encoded).expect("decodes");
+  decoded.source = config.source.clone();
+  assert_eq!(decoded, config);
 }
 
 #[test]
@@ -305,7 +319,9 @@ fn a_legacy_config_keeps_its_identity_fields_readable() {
   assert!(text.contains("node_id = "));
   assert!(text.contains("public_key = "));
   assert!(text.contains("private_key = "));
-  assert_eq!(Config::load(&write_sample(&text)).expect("loads"), config);
+  let mut loaded = Config::load(&write_sample(&text)).expect("loads");
+  loaded.source = config.source.clone();
+  assert_eq!(loaded, config);
 }
 
 #[test]
@@ -381,4 +397,149 @@ fn debug_output_never_contains_the_private_key() {
   let debug = format!("{:?}", sample());
   assert!(debug.contains("redacted"));
   assert!(!debug.contains("9d61b19d"));
+}
+
+/// A node MCP entry is the same declaration a `.mcp.json` holds: one schema, one
+/// parser, one set of rules, and a `cwd` rooted at the config file that declares
+/// it.
+#[test]
+fn node_mcp_servers_use_the_workspace_entry_rules() {
+  let dir = test_support::temp_dir("config-node-mcp");
+  let path = dir.join("weaved.toml");
+  std::fs::write(
+    &path,
+    concat!(
+      "name = \"win-box\"\n",
+      "sigil = \"wss://dsh.example.com/sigil\"\n",
+      "\n[mcp]\n",
+      "idle_ms = 60000\n",
+      "\n[mcp.servers.git]\n",
+      "command = \"uvx\"\n",
+      "args = [\"mcp-server-git\", \"--repository\", \".\"]\n",
+      "cwd = \"repos/proj\"\n",
+      "env = { GIT_AUTHOR_NAME = \"${GIT_AUTHOR_NAME}\" }\n",
+      "\n[mcp.servers.off]\n",
+      "command = \"never-run\"\n",
+      "enabled = false\n",
+    ),
+  )
+  .expect("writes");
+
+  let config = Config::load(&path).expect("loads");
+  assert_eq!(
+    config.mcp.idle_ms, 60_000,
+    "idle_ms still applies to workspaces"
+  );
+  let names: Vec<&str> = config
+    .node_mcp
+    .iter()
+    .map(|server| server.name.as_str())
+    .collect();
+  assert_eq!(names, ["git", "off"], "name order, like a workspace");
+  let git = &config.node_mcp[0];
+  assert_eq!(git.command, "uvx");
+  assert_eq!(git.args, ["mcp-server-git", "--repository", "."]);
+  assert_eq!(
+    git.env["GIT_AUTHOR_NAME"], "${GIT_AUTHOR_NAME}",
+    "expansion stays a start-time concern, exactly as in a workspace"
+  );
+  assert!(git.enabled);
+  // A relative `cwd` resolves against the config file's own directory.
+  let root = config.source.parent().expect("the config's directory");
+  assert_eq!(git.directory(root), dir.join("repos/proj"));
+  assert!(
+    !config.node_mcp[1].enabled,
+    "a disabled entry is listed, not run"
+  );
+}
+
+#[test]
+fn a_node_entry_outside_the_workspace_schema_is_a_config_error() {
+  for (label, entry) in [
+    ("empty command", "[mcp.servers.git]\ncommand = \"\"\n"),
+    ("no command", "[mcp.servers.git]\nargs = []\n"),
+    (
+      "non-string argument",
+      "[mcp.servers.git]\ncommand = \"git\"\nargs = [1]\n",
+    ),
+    (
+      "unusable name",
+      "[mcp.servers.\"Git Server\"]\ncommand = \"git\"\n",
+    ),
+  ] {
+    let dir = test_support::temp_dir("config-node-mcp-invalid");
+    let path = dir.join("weaved.toml");
+    std::fs::write(
+      &path,
+      format!("name = \"win-box\"\nsigil = \"wss://dsh.example.com/sigil\"\n\n{entry}"),
+    )
+    .expect("writes");
+    let error = Config::load(&path).expect_err(label);
+    assert!(
+      matches!(error, ConfigError::BadNodeMcp(_)),
+      "{label} must be a node MCP config error: {error:?}"
+    );
+    let message = error.to_string();
+    assert!(
+      message.contains("git") || message.contains("Git Server"),
+      "{label} names the entry: {message}"
+    );
+  }
+}
+
+#[test]
+fn a_node_table_round_trips_and_reloads_from_its_file() {
+  let mut config = sample();
+  config.mcp.servers =
+    toml::from_str("[git]\ncommand = \"uvx\"\nargs = [\"mcp-server-git\"]\ncwd = \"/srv/repo\"\n")
+      .expect("an entry table");
+
+  let text = config.to_toml().expect("encodes");
+  assert!(text.contains("[mcp.servers.git]"), "{text}");
+  let path = write_sample(&text);
+  let loaded = Config::load(&path).expect("loads back");
+  assert_eq!(
+    loaded.node_mcp,
+    Config::load(&path).expect("loads again").node_mcp
+  );
+  assert_eq!(loaded.node_mcp[0].command, "uvx");
+  assert_eq!(
+    loaded.node_mcp[0].cwd.as_deref(),
+    Some("/srv/repo"),
+    "an absolute cwd stays absolute"
+  );
+
+  // `mcp.reload` without a workspace re-reads exactly this table.
+  assert_eq!(
+    Config::node_mcp_from_file(&path).expect("re-reads"),
+    loaded.node_mcp
+  );
+}
+
+#[test]
+fn a_node_table_that_cannot_be_read_is_a_reload_error() {
+  let dir = test_support::temp_dir("config-node-mcp-reload");
+  let missing = dir.join("absent.toml");
+  let error = Config::node_mcp_from_file(&missing).expect_err("a missing file");
+  assert_eq!(
+    error.reason(),
+    Some(crate::workspace::REASON_CONFIG_UNREADABLE)
+  );
+
+  let broken = dir.join("broken.toml");
+  std::fs::write(&broken, "[mcp.servers.git\ncommand = \"git\"\n").expect("writes");
+  let error = Config::node_mcp_from_file(&broken).expect_err("broken TOML");
+  assert_eq!(
+    error.reason(),
+    Some(crate::workspace::REASON_CONFIG_INVALID)
+  );
+
+  // A file without the table is a node with no resident servers, not a failure.
+  let empty = dir.join("empty.toml");
+  std::fs::write(&empty, "name = \"win-box\"\n").expect("writes");
+  assert!(
+    Config::node_mcp_from_file(&empty)
+      .expect("no table")
+      .is_empty()
+  );
 }

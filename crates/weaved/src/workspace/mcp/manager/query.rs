@@ -26,7 +26,8 @@ use crate::workspace::mcp::{
   CallAnswer, McpWorkspace, REASON_MCP_CALL_FAILED, REASON_MCP_CATALOG_CHANGED,
   REASON_MCP_FRAME_UNAVAILABLE, REASON_MCP_IDLE_STOPPED, REASON_MCP_LIST_FAILED,
   REASON_MCP_NOT_LISTED, REASON_MCP_RESOURCE_FAILED, REASON_MCP_RESOURCES_FAILED,
-  REASON_MCP_STOPPED, REASON_MCP_UNKNOWN_TOOL, REASON_MCP_UNSUPPORTED, ResourceAnswer, client,
+  REASON_MCP_START_FAILED, REASON_MCP_STOPPED, REASON_MCP_UNKNOWN_TOOL, REASON_MCP_UNSUPPORTED,
+  ResourceAnswer, client,
 };
 
 /// How many times one enumeration may restart because the upstream kept
@@ -196,7 +197,10 @@ impl McpRuntime {
     match self.slot_for(workspace, &config.name)? {
       Some(slot) => {
         let absent = slot.absent();
-        Slot::enter(&slot).ok_or_else(|| stopped(workspace, config, absent))
+        match Slot::enter(&slot) {
+          Some(active) => Ok(active),
+          None => Err(refusal(workspace, config, absent, slot.failure())),
+        }
       }
       None => Err(stopped(workspace, config, Absent::Stopped)),
     }
@@ -348,35 +352,67 @@ impl Drop for Withdrawn {
   }
 }
 
+/// The refusal for one server that is not running.
+///
+/// A workspace scope has its own status surface — the workspace record reports
+/// `degraded` — so its refusal stays exactly what it always was. The node scope
+/// has no workspace to carry that, so the retained start failure travels with
+/// the refusal and is what `mcp.list` reports for it.
+fn refusal(
+  workspace: &McpWorkspace,
+  config: &McpServer,
+  absent: Absent,
+  failure: Option<ProtocolError>,
+) -> ProtocolError {
+  match (workspace.is_node(), failure) {
+    (true, Some(failure)) => ProtocolError::new(
+      ErrorCode::McpUnavailable,
+      format!(
+        "MCP server {} did not start: {}",
+        config.name, failure.message
+      ),
+    )
+    .with_data(workspace.error_data(&[
+      ("reason", json!(REASON_MCP_START_FAILED)),
+      ("server", json!(config.name)),
+      (
+        "error",
+        serde_json::to_value(&failure).unwrap_or(Value::Null),
+      ),
+    ])),
+    _ => stopped(workspace, config, absent),
+  }
+}
+
 fn stopped(workspace: &McpWorkspace, config: &McpServer, absent: Absent) -> ProtocolError {
   match absent {
         Absent::Stopped => ProtocolError::new(
             ErrorCode::McpUnavailable,
             format!(
-                "MCP server {} is not running in workspace {:?}; mcp.list, mcp.describe and mcp.call never start one",
-                config.name, workspace.name
+                "MCP server {} is not running in {}; mcp.list, mcp.describe and mcp.call never start one",
+                config.name,
+                workspace.described()
             ),
         )
-        .with_data(json!({
-            "reason": REASON_MCP_STOPPED,
-            "workspace": workspace.name,
-            "server": config.name,
-        })),
+        .with_data(workspace.error_data(&[
+            ("reason", json!(REASON_MCP_STOPPED)),
+            ("server", json!(config.name)),
+        ])),
         // The server the caller addressed is the right one; it is only gone
         // because the node reclaimed it, and saying so is what tells the caller to
         // start it again instead of looking for a configuration mistake.
         Absent::IdleStopped => ProtocolError::new(
             ErrorCode::McpUnavailable,
             format!(
-                "MCP server {} in workspace {:?} was stopped after being idle for longer than the node's [mcp] idle_ms; run mcp.start to start it again",
-                config.name, workspace.name
+                "MCP server {} in {} was stopped after being idle for longer than the node's [mcp] idle_ms; run mcp.start to start it again",
+                config.name,
+                workspace.described()
             ),
         )
-        .with_data(json!({
-            "reason": REASON_MCP_IDLE_STOPPED,
-            "workspace": workspace.name,
-            "server": config.name,
-        })),
+        .with_data(workspace.error_data(&[
+            ("reason", json!(REASON_MCP_IDLE_STOPPED)),
+            ("server", json!(config.name)),
+        ])),
     }
 }
 
@@ -384,30 +420,30 @@ fn not_listed(workspace: &McpWorkspace, config: &McpServer) -> ProtocolError {
   ProtocolError::new(
     ErrorCode::McpUnavailable,
     format!(
-      "MCP server {} in workspace {:?} has no current tool catalog; call mcp.list first",
-      config.name, workspace.name
+      "MCP server {} in {} has no current tool catalog; call mcp.list first",
+      config.name,
+      workspace.described()
     ),
   )
-  .with_data(json!({
-      "reason": REASON_MCP_NOT_LISTED,
-      "workspace": workspace.name,
-      "server": config.name,
-  }))
+  .with_data(workspace.error_data(&[
+    ("reason", json!(REASON_MCP_NOT_LISTED)),
+    ("server", json!(config.name)),
+  ]))
 }
 
 fn resources_not_listed(workspace: &McpWorkspace, config: &McpServer) -> ProtocolError {
   ProtocolError::new(
     ErrorCode::McpUnavailable,
     format!(
-      "MCP server {} in workspace {:?} has no current resource catalog; call mcp.resources first",
-      config.name, workspace.name
+      "MCP server {} in {} has no current resource catalog; call mcp.resources first",
+      config.name,
+      workspace.described()
     ),
   )
-  .with_data(json!({
-      "reason": REASON_MCP_NOT_LISTED,
-      "workspace": workspace.name,
-      "server": config.name,
-  }))
+  .with_data(workspace.error_data(&[
+    ("reason", json!(REASON_MCP_NOT_LISTED)),
+    ("server", json!(config.name)),
+  ]))
 }
 
 fn catalog_changed(server: &str) -> ProtocolError {
@@ -436,17 +472,17 @@ fn unknown_tool(
   ProtocolError::new(
     ErrorCode::PathInvalid,
     format!(
-      "MCP server {} in workspace {:?} lists no tool named {name:?}",
-      config.name, workspace.name
+      "MCP server {} in {} lists no tool named {name:?}",
+      config.name,
+      workspace.described()
     ),
   )
-  .with_data(json!({
-      "reason": REASON_MCP_UNKNOWN_TOOL,
-      "workspace": workspace.name,
-      "server": config.name,
-      "tool": name,
-      "known": known,
-  }))
+  .with_data(workspace.error_data(&[
+    ("reason", json!(REASON_MCP_UNKNOWN_TOOL)),
+    ("server", json!(config.name)),
+    ("tool", json!(name)),
+    ("known", json!(known)),
+  ]))
 }
 
 fn unsupported(
@@ -458,17 +494,17 @@ fn unsupported(
   ProtocolError::new(
     ErrorCode::UpstreamError,
     format!(
-      "MCP server {} in workspace {:?} answered {name} with an unsupported {kind} result",
-      config.name, workspace.name
+      "MCP server {} in {} answered {name} with an unsupported {kind} result",
+      config.name,
+      workspace.described()
     ),
   )
-  .with_data(json!({
-      "reason": REASON_MCP_UNSUPPORTED,
-      "workspace": workspace.name,
-      "server": config.name,
-      "tool": name,
-      "kind": kind,
-  }))
+  .with_data(workspace.error_data(&[
+    ("reason", json!(REASON_MCP_UNSUPPORTED)),
+    ("server", json!(config.name)),
+    ("tool", json!(name)),
+    ("kind", json!(kind)),
+  ]))
 }
 
 /// The server answered, but the frame the native shape would come from is gone.
@@ -677,21 +713,49 @@ fn capability_unsupported(workspace: &McpWorkspace, config: &McpServer) -> Proto
   ProtocolError::new(
     ErrorCode::McpUnsupported,
     format!(
-      "MCP server {} in workspace {:?} does not declare the resources capability",
-      config.name, workspace.name
+      "MCP server {} in {} does not declare the resources capability",
+      config.name,
+      workspace.described()
     ),
   )
-  .with_data(json!({
-      "reason": REASON_MCP_UNSUPPORTED,
-      "server": config.name,
-      "workspace": workspace.name,
-      "capability": "resources",
-  }))
+  .with_data(workspace.error_data(&[
+    ("reason", json!(REASON_MCP_UNSUPPORTED)),
+    ("server", json!(config.name)),
+    ("capability", json!("resources")),
+  ]))
 }
 
 #[cfg(test)]
 mod tests {
+  use std::collections::BTreeMap;
+  use std::path::PathBuf;
+
   use serde_json::json;
+
+  use crate::workspace::Environment;
+  use crate::workspace::mcp::{McpScope, McpServer, McpWorkspace};
+
+  fn node_scope() -> McpWorkspace {
+    McpWorkspace {
+      scope: McpScope::Node,
+      name: "node".to_string(),
+      registration: 0,
+      root: PathBuf::from("/"),
+      servers: Vec::new(),
+      environment: Environment::default(),
+    }
+  }
+
+  fn server() -> McpServer {
+    McpServer {
+      name: "alpha".to_string(),
+      enabled: true,
+      command: "alpha".to_string(),
+      args: Vec::new(),
+      env: BTreeMap::new(),
+      cwd: None,
+    }
+  }
 
   #[test]
   fn missing_input_schema_renders_unknown_without_mutating_the_tool() {
@@ -700,5 +764,28 @@ mod tests {
     assert!(sdk.contains("type Alpha_EchoArgs = unknown;"));
     assert!(sdk.contains("```json"));
     assert!(tool.get("inputSchema").is_none());
+  }
+
+  #[test]
+  fn node_scope_catalog_errors_name_the_scope_and_never_a_workspace() {
+    let workspace = node_scope();
+    let server = server();
+    for error in [
+      super::unknown_tool(&workspace, &server, "missing", &[json!({ "name": "echo" })]),
+      super::unsupported(&workspace, &server, "echo", "content"),
+      super::capability_unsupported(&workspace, &server),
+    ] {
+      let data = error.data.expect("structured data");
+      assert_eq!(data["scope"], "node", "{data}");
+      assert!(
+        data.get("workspace").is_none(),
+        "a node failure names no workspace: {data}"
+      );
+      assert!(
+        !error.message.contains("workspace \"node\""),
+        "the message must not invent a workspace: {}",
+        error.message
+      );
+    }
   }
 }

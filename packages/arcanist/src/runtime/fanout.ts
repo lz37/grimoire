@@ -99,8 +99,8 @@ export function mcpPort(
   const inner = mcpSource(rpc, host)
   return {
     ...inner,
-    async list(scope, server, selector) {
-      if (scope !== undefined) return inner.list(scope, server, selector)
+    async list(scope, server, selector, surface) {
+      if (scope !== undefined) return inner.list(scope, server, selector, surface)
       if (selector !== undefined) {
         throw new CoreError(
           'target_required',

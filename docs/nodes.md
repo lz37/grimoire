@@ -67,6 +67,11 @@ global_shell = true
 [mcp]
 idle_ms = 900000
 
+[mcp.servers.git]
+command = "uvx"
+args = ["mcp-server-git"]
+cwd = "repos/proj"
+
 [environment]
 direnv = true
 direnv_bin = "/usr/bin/direnv"
@@ -81,7 +86,8 @@ sh = "/bin/sh"
 - `global_shell` is the execution policy for `shell`: when it is `false` (the default), `workdir` must lie inside an open workspace. A node that allows global shells sets it to `true`.
 - `[shells]` declares the families this node can run and their absolute paths. A family that is missing or not executable is advertised as unavailable rather than replaced.
 - `[environment]` controls direnv for the node: whether it runs when a workspace opens, which binary to use, and its budget.
-- `[mcp] idle_ms` is how long an unused MCP server may stay running before the node reclaims it; `0` never reclaims.
+- `[mcp] idle_ms` applies only to workspace `.mcp.json` servers: it is how long an unused server may stay running before the node reclaims it, defaults to `900000`, and `0` never reclaims.
+- `[mcp.servers.<name>]` declares optional node-resident stdio MCP servers. `command` is required and non-empty; `args`, `env`, `cwd`, and `enabled` are optional (`enabled` defaults to `true`). Environment values expand `${VAR}` at start; a relative `cwd` resolves from the `weaved.toml` directory. Node servers start with weaved, have no idle TTL, and are reconciled by node-targeted `mcp_reload`.
 - Node configuration has no confinement or per-workspace policy section, and a workspace's `.weaved.toml` is not read. The node does not wrap child processes.
 
 ## Identity and state

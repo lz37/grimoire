@@ -1,5 +1,5 @@
 import { imagePort } from 'arcanist'
-import { METHOD_FS_EDIT, METHOD_FS_WRITE, SigilError } from 'sigil'
+import { METHOD_FS_EDIT, METHOD_FS_WRITE, METHOD_WORKSPACE_OPEN, SigilError } from 'sigil'
 
 import { dshImageStore } from '#dsh-grimoire/host/attachments'
 import {
@@ -23,6 +23,8 @@ import type {
   RuntimePorts,
 } from 'arcanist'
 import type { NodeMeta, SigilHub } from 'sigil'
+
+import type { AgentWorkspaceReleaser } from '#dsh-grimoire/host/release'
 
 /**
  * Options a dsh deployment adds to the core ports.
@@ -50,6 +52,14 @@ export interface HostPortOptions {
    * rather than addressing a node the caller never named.
    */
   readonly hostMcp?: HostMcpPort
+  /**
+   * The Agent-lease fan-out the `workspace.open` gate consults.
+   *
+   * A disposed Agent's id can be reused before its release reaches the node,
+   * and the node keys a lease by that string alone. The gate holds the open
+   * behind the pending release so the two cannot cross in either order.
+   */
+  readonly releases: AgentWorkspaceReleaser
 }
 
 /** A record view of a JSON value, for the fields a projection reads. */
@@ -164,6 +174,12 @@ function globalPort(ctx: Context): GlobalStorePort {
 export function buildPorts(ctx: Context, hub: SigilHub, options: HostPortOptions): RuntimePorts {
   const rpc: RpcPort = {
     async request(node, method, params, requestOptions) {
+      // An open labelled with an Agent acquires that Agent's holder. It must not
+      // overtake a release the same id still owes this node, or the release
+      // would drop the lease the open is about to record.
+      if (method === METHOD_WORKSPACE_OPEN && requestOptions?.agent !== undefined) {
+        await options.releases.beforeOpen(requestOptions.agent, node, requestOptions.signal)
+      }
       return hub.request(node, method, wireParams(method, params, options.formatOnWrite), {
         ...(requestOptions?.deadlineMs === undefined
           ? {}

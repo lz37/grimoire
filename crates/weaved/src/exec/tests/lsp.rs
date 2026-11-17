@@ -423,15 +423,17 @@ async fn a_close_and_a_reload_stop_the_server_and_a_new_use_starts_another() {
   );
 
   // A close stops it too, and the name is gone.
-  let Terminal::Ok(_) = backend.execute(
-    &request(
+  let Terminal::Ok(_) = streamed(
+    &backend,
+    request(
       "c1",
       METHOD_WORKSPACE_CLOSE,
-      serde_json::json!({ "name": info.name }),
+      serde_json::json!({ "name": info.name, "timeout_ms": 10_000 }),
       10_000,
     ),
-    &crate::observe::Watch::default(),
-  ) else {
+  )
+  .await
+  else {
     panic!("close must succeed");
   };
   assert_eq!(

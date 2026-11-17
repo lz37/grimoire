@@ -85,6 +85,10 @@ pub async fn run(
       Err(error) => return Err(RunError::Streams(error)),
     };
   let backend: Arc<dyn Backend> = Arc::new(NodeBackend::from_config(config, Arc::clone(&streams)));
+  // Node-resident MCP servers start with the node, before any link or
+  // workspace. The attempt is detached: a slow or failing handshake must not
+  // delay the connection or the servers that do start.
+  tokio::spawn(backend.start_resident());
   let _janitor = crate::stream::janitor::arm(Arc::clone(&streams));
   let surface = backend.surface();
   eprintln!(

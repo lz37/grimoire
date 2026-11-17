@@ -1,0 +1,72 @@
+{
+  "cases": [
+    {
+      "name": "render-tool-read-file",
+      "response": "{\"version\":1,\"ok\":true,\"rendered\":{\"argsName\":\"E2e_ReadFileArgs\",\"argsType\":\"type E2e_ReadFileArgs = {\\n  count?: number;\\n  cursor?: string | null;\\n  match?: \\\"all\\\" | \\\"any\\\";\\n  mode?: \\\"text\\\" | \\\"base64\\\";\\n  options?: {\\n    encoding?: string;\\n  };\\n  /** Absolute or workspace-relative path. */\\n  path: string;\\n};\",\"mcpCall\":\"mcp_tool_call({\\n  server: \\\"e2e\\\",\\n  tool: \\\"read_file\\\",\\n  arguments: E2e_ReadFileArgs,\\n  timeout: 30000,\\n});\",\"codeModeMember\":\"read_file\",\"degraded\":[],\"rawSchema\":\"```json\\n{\\n  \\\"$defs\\\": {\\n    \\\"Options\\\": {\\n      \\\"additionalProperties\\\": false,\\n      \\\"properties\\\": {\\n        \\\"encoding\\\": {\\n          \\\"type\\\": \\\"string\\\"\\n        }\\n      },\\n      \\\"type\\\": \\\"object\\\"\\n    }\\n  },\\n  \\\"additionalProperties\\\": false,\\n  \\\"description\\\": \\\"Read a file from the workspace.\\\",\\n  \\\"properties\\\": {\\n    \\\"count\\\": {\\n      \\\"type\\\": \\\"integer\\\"\\n    },\\n    \\\"cursor\\\": {\\n      \\\"anyOf\\\": [\\n        {\\n          \\\"type\\\": \\\"string\\\"\\n        },\\n        {\\n          \\\"type\\\": \\\"null\\\"\\n        }\\n      ]\\n    },\\n    \\\"match\\\": {\\n      \\\"oneOf\\\": [\\n        {\\n          \\\"const\\\": \\\"all\\\"\\n        },\\n        {\\n          \\\"const\\\": \\\"any\\\"\\n        }\\n      ]\\n    },\\n    \\\"mode\\\": {\\n      \\\"enum\\\": [\\n        \\\"text\\\",\\n        \\\"base64\\\"\\n      ],\\n      \\\"type\\\": \\\"string\\\"\\n    },\\n    \\\"options\\\": {\\n      \\\"$ref\\\": \\\"#/$defs/Options\\\"\\n    },\\n    \\\"path\\\": {\\n      \\\"description\\\": \\\"Absolute or workspace-relative path.\\\",\\n      \\\"type\\\": \\\"string\\\"\\n    }\\n  },\\n  \\\"required\\\": [\\n    \\\"path\\\"\\n  ],\\n  \\\"type\\\": \\\"object\\\"\\n}\\n```\"}}"
+    },
+    {
+      "name": "describe-read-file",
+      "response": "{\"version\":1,\"ok\":true,\"text\":\"## read_file\\n\\nRead a file from the workspace.\\n\\n```ts\\ntype E2e_ReadFileArgs = {\\n  count?: number;\\n  cursor?: string | null;\\n  match?: \\\"all\\\" | \\\"any\\\";\\n  mode?: \\\"text\\\" | \\\"base64\\\";\\n  options?: {\\n    encoding?: string;\\n  };\\n  /** Absolute or workspace-relative path. */\\n  path: string;\\n};\\n```\\n\\n```ts\\nmcp_tool_call({\\n  server: \\\"e2e\\\",\\n  tool: \\\"read_file\\\",\\n  arguments: E2e_ReadFileArgs,\\n  timeout: 30000,\\n});\\n```\\n\\n```json\\n{\\n  \\\"$defs\\\": {\\n    \\\"Options\\\": {\\n      \\\"additionalProperties\\\": false,\\n      \\\"properties\\\": {\\n        \\\"encoding\\\": {\\n          \\\"type\\\": \\\"string\\\"\\n        }\\n      },\\n      \\\"type\\\": \\\"object\\\"\\n    }\\n  },\\n  \\\"additionalProperties\\\": false,\\n  \\\"description\\\": \\\"Read a file from the workspace.\\\",\\n  \\\"properties\\\": {\\n    \\\"count\\\": {\\n      \\\"type\\\": \\\"integer\\\"\\n    },\\n    \\\"cursor\\\": {\\n      \\\"anyOf\\\": [\\n        {\\n          \\\"type\\\": \\\"string\\\"\\n        },\\n        {\\n          \\\"type\\\": \\\"null\\\"\\n        }\\n      ]\\n    },\\n    \\\"match\\\": {\\n      \\\"oneOf\\\": [\\n        {\\n          \\\"const\\\": \\\"all\\\"\\n        },\\n        {\\n          \\\"const\\\": \\\"any\\\"\\n        }\\n      ]\\n    },\\n    \\\"mode\\\": {\\n      \\\"enum\\\": [\\n        \\\"text\\\",\\n        \\\"base64\\\"\\n      ],\\n      \\\"type\\\": \\\"string\\\"\\n    },\\n    \\\"options\\\": {\\n      \\\"$ref\\\": \\\"#/$defs/Options\\\"\\n    },\\n    \\\"path\\\": {\\n      \\\"description\\\": \\\"Absolute or workspace-relative path.\\\",\\n      \\\"type\\\": \\\"string\\\"\\n    }\\n  },\\n  \\\"required\\\": [\\n    \\\"path\\\"\\n  ],\\n  \\\"type\\\": \\\"object\\\"\\n}\\n```\\n\"}"
+    },
+    {
+      "name": "render-tool-missing-input-schema",
+      "response": "{\"version\":1,\"ok\":true,\"rendered\":{\"argsName\":\"E2e_EchoArgs\",\"argsType\":\"type E2e_EchoArgs = unknown;\",\"mcpCall\":\"mcp_tool_call({\\n  server: \\\"e2e\\\",\\n  tool: \\\"echo\\\",\\n  arguments: E2e_EchoArgs,\\n  timeout: 30000,\\n});\",\"codeModeMember\":\"echo\",\"degraded\":[],\"rawSchema\":\"```json\\n{}\\n```\"}}"
+    },
+    {
+      "name": "render-tool-null-input-schema",
+      "response": "{\"version\":1,\"ok\":true,\"rendered\":{\"argsName\":\"E2e_EchoArgs\",\"argsType\":\"type E2e_EchoArgs = unknown;\",\"mcpCall\":\"mcp_tool_call({\\n  server: \\\"e2e\\\",\\n  tool: \\\"echo\\\",\\n  arguments: E2e_EchoArgs,\\n  timeout: 30000,\\n});\",\"codeModeMember\":\"echo\",\"degraded\":[],\"rawSchema\":\"```json\\n{}\\n```\"}}"
+    },
+    {
+      "name": "render-tool-degraded-keyword",
+      "response": "{\"version\":1,\"ok\":true,\"rendered\":{\"argsName\":\"E2e_PatternArgs\",\"argsType\":\"type E2e_PatternArgs = unknown;\",\"mcpCall\":\"mcp_tool_call({\\n  server: \\\"e2e\\\",\\n  tool: \\\"pattern\\\",\\n  arguments: E2e_PatternArgs,\\n  timeout: 30000,\\n});\",\"codeModeMember\":\"pattern\",\"degraded\":[\"unsupported_keyword\"],\"rawSchema\":\"```json\\n{\\n  \\\"patternProperties\\\": {\\n    \\\"^x\\\": {\\n      \\\"type\\\": \\\"string\\\"\\n    }\\n  },\\n  \\\"type\\\": \\\"object\\\"\\n}\\n```\"}}"
+    },
+    {
+      "name": "render-tool-degraded-type-array",
+      "response": "{\"version\":1,\"ok\":true,\"rendered\":{\"argsName\":\"E2e_MixedArgs\",\"argsType\":\"type E2e_MixedArgs = unknown;\",\"mcpCall\":\"mcp_tool_call({\\n  server: \\\"e2e\\\",\\n  tool: \\\"mixed\\\",\\n  arguments: E2e_MixedArgs,\\n  timeout: 30000,\\n});\",\"codeModeMember\":\"mixed\",\"degraded\":[\"unsupported_type_array_member\"],\"rawSchema\":\"```json\\n{\\n  \\\"type\\\": [\\n    \\\"string\\\",\\n    \\\"object\\\"\\n  ]\\n}\\n```\"}}"
+    },
+    {
+      "name": "render-tool-tuples",
+      "response": "{\"version\":1,\"ok\":true,\"rendered\":{\"argsName\":\"E2e_TuplesArgs\",\"argsType\":\"type E2e_TuplesArgs = {\\n  closed?: [string, number];\\n  draft?: [string, number, ...unknown[]];\\n  open?: [string, ...boolean[]];\\n};\",\"mcpCall\":\"mcp_tool_call({\\n  server: \\\"e2e\\\",\\n  tool: \\\"tuples\\\",\\n  arguments: E2e_TuplesArgs,\\n  timeout: 30000,\\n});\",\"codeModeMember\":\"tuples\",\"degraded\":[],\"rawSchema\":\"```json\\n{\\n  \\\"additionalProperties\\\": false,\\n  \\\"properties\\\": {\\n    \\\"closed\\\": {\\n      \\\"items\\\": false,\\n      \\\"prefixItems\\\": [\\n        {\\n          \\\"type\\\": \\\"string\\\"\\n        },\\n        {\\n          \\\"type\\\": \\\"number\\\"\\n        }\\n      ],\\n      \\\"type\\\": \\\"array\\\"\\n    },\\n    \\\"draft\\\": {\\n      \\\"items\\\": [\\n        {\\n          \\\"type\\\": \\\"string\\\"\\n        },\\n        {\\n          \\\"type\\\": \\\"number\\\"\\n        }\\n      ],\\n      \\\"type\\\": \\\"array\\\"\\n    },\\n    \\\"open\\\": {\\n      \\\"items\\\": {\\n        \\\"type\\\": \\\"boolean\\\"\\n      },\\n      \\\"prefixItems\\\": [\\n        {\\n          \\\"type\\\": \\\"string\\\"\\n        }\\n      ],\\n      \\\"type\\\": \\\"array\\\"\\n    }\\n  },\\n  \\\"type\\\": \\\"object\\\"\\n}\\n```\"}}"
+    },
+    {
+      "name": "sdk-ordering-and-names",
+      "response": "{\"version\":1,\"ok\":true,\"text\":\"type S_ABArgs_2 = Record<string, unknown>;\\ntype S_ABArgs = Record<string, unknown>;\\ntype S_T123Args = unknown;\\ntype S_TArgs = unknown;\\ntype S_ReadFileArgs = {\\n  path: string;\\n};\\n\\ndeclare const tools: {\\n  a_b(input: S_ABArgs_2): Promise<unknown>;\\n  \\\"a-b\\\"(input: S_ABArgs): Promise<unknown>;\\n  \\\"123\\\"(input: S_T123Args): Promise<unknown>;\\n  \\\"日本\\\"(input: S_TArgs): Promise<unknown>;\\n  /** Read. */\\n  read_file(input: S_ReadFileArgs): Promise<unknown>;\\n};\\n\"}"
+    },
+    {
+      "name": "sdk-empty",
+      "response": "{\"version\":1,\"ok\":true,\"text\":\"declare const tools: {};\\n\"}"
+    },
+    {
+      "name": "error-unsupported-version",
+      "response": "{\"version\":1,\"ok\":false,\"error\":{\"code\":\"unsupported_version\",\"message\":\"unsupported envelope version 2; this build speaks version 1\"}}"
+    },
+    {
+      "name": "error-missing-version",
+      "response": "{\"version\":1,\"ok\":false,\"error\":{\"code\":\"invalid_request\",\"message\":\"request.version is required\"}}"
+    },
+    {
+      "name": "error-missing-op",
+      "response": "{\"version\":1,\"ok\":false,\"error\":{\"code\":\"invalid_request\",\"message\":\"request.op is required\"}}"
+    },
+    {
+      "name": "error-unknown-operation",
+      "response": "{\"version\":1,\"ok\":false,\"error\":{\"code\":\"unknown_operation\",\"message\":\"unknown operation \\\"renderNothing\\\"; expected renderTool, renderMcpDescribe or renderCodeModeSdk\"}}"
+    },
+    {
+      "name": "error-missing-tool",
+      "response": "{\"version\":1,\"ok\":false,\"error\":{\"code\":\"missing_tool\",\"message\":\"renderTool requires a tool object\"}}"
+    },
+    {
+      "name": "error-missing-tools",
+      "response": "{\"version\":1,\"ok\":false,\"error\":{\"code\":\"missing_tools\",\"message\":\"renderCodeModeSdk requires a tools array\"}}"
+    },
+    {
+      "name": "error-invalid-request",
+      "response": "{\"version\":1,\"ok\":false,\"error\":{\"code\":\"invalid_request\",\"message\":\"request does not match the operation envelope: invalid type: integer `42`, expected a string\"}}"
+    },
+    {
+      "name": "render-tool-ref-bomb",
+      "response": "{\"version\":1,\"ok\":false,\"error\":{\"code\":\"budget_exceeded\",\"message\":\"rendered type exceeds the output budget of 4194304 bytes\",\"field\":\"output\"}}"
+    }
+  ]
+}
