@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
 use sigil_protocol::frame::NOTIFY_JOB_FINISHED;
-use sigil_protocol::rpc::job::JobStatus;
+use sigil_protocol::rpc::job::JobInfo;
 
 /// Longest a notice waits after the last event that named it.
 pub const COALESCE: Duration = Duration::from_secs(1);
@@ -152,28 +152,27 @@ impl Notices {
 
   /// Queue the one notice a finished job produces.
   ///
-  /// `agent` is the label the start named, `id` is the job's result, and the
-  /// numbers are what the closed file holds. Nothing is merged: two jobs that
-  /// finish together produce two notices.
-  pub fn post_job_finished(
-    &self,
-    agent: Option<&str>,
-    id: &str,
-    status: JobStatus,
-    exit_code: Option<i32>,
-    bytes: u64,
-    lines: u64,
-  ) {
+  /// `agent` is the label the start named, `record` is the job's own coherent
+  /// record (its id, status, exit code and caller description), and the numbers
+  /// are what the closed file holds. Nothing is merged: two jobs that finish
+  /// together produce two notices.
+  pub fn post_job_finished(&self, agent: Option<&str>, record: &JobInfo, bytes: u64, lines: u64) {
     let mut data = Map::new();
     if let Some(agent) = agent {
       data.insert("agent".to_string(), Value::String(agent.to_string()));
     }
-    data.insert("id".to_string(), Value::String(id.to_string()));
+    if let Some(description) = &record.description {
+      data.insert(
+        "description".to_string(),
+        Value::String(description.clone()),
+      );
+    }
+    data.insert("id".to_string(), Value::String(record.id.clone()));
     data.insert(
       "status".to_string(),
-      Value::String(status.as_str().to_string()),
+      Value::String(record.status.as_str().to_string()),
     );
-    if let Some(exit_code) = exit_code {
+    if let Some(exit_code) = record.exit_code {
       data.insert("exit_code".to_string(), Value::from(exit_code));
     }
     data.insert("bytes".to_string(), Value::from(bytes));

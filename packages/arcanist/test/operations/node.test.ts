@@ -24,6 +24,7 @@ function nodeContext(target: ResolvedTarget, node: Partial<NodeSource>): Operati
   const base = makeContext({
     node: {
       list: vi.fn(async () => listed),
+      names: vi.fn(async () => ['dev']),
       info: vi.fn(async () => described),
       global: vi.fn(async () => globalDescribed),
       ...node,

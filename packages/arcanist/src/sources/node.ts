@@ -71,6 +71,12 @@ const NO_GLOBAL_DESCRIPTION = ''
 /** Node listings and info over the registry projection. */
 export function nodeSource(registry: NodeRegistryPort): NodeSource {
   return {
+    async names(filter) {
+      const nodes = await registry.list()
+      const visible = filter === undefined ? nodes : nodes.filter((info) => filter(info.name))
+      return visible.map((info) => info.name)
+    },
+
     async list(selector, filter) {
       const nodes = await registry.list()
       const visible = filter === undefined ? nodes : nodes.filter((info) => filter(info.name))

@@ -132,7 +132,13 @@ export const BUILT_IN_TOOL_POLICY = {
   web_fetch: { mode: 'inherit' },
   todo: { mode: 'inherit' },
   goal: { mode: 'inherit' },
-  subagent: { mode: 'inherit' },
+  /**
+   * Replaced: Grimoire's wrapper starts the same `spawn` provider, but the child
+   * gets an explicit closed target policy derived from its parent, and this host
+   * owns the one completion message. The built-in delegating with the parent's
+   * ambient surface is exactly the fallback the remote surface removes.
+   */
+  subagent: { mode: 'replace' },
   fork: { mode: 'inherit' },
   ask_user: { mode: 'inherit' },
   present: { mode: 'inherit' },

@@ -110,6 +110,7 @@ fn an_omitted_shell_is_absent_from_the_wire_and_decodes_as_none() {
     command: "pnpm dev".to_string(),
     workdir: "/home/dev/proj".to_string(),
     workspace: None,
+    description: None,
     max_bytes: None,
   };
   assert_eq!(

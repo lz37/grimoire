@@ -18,12 +18,20 @@ function atPath(args: ValidatedArgs, path: readonly string[]): Json | undefined 
   return value
 }
 
-/** The primary call target; permission rules nested under subagent are not it. */
+/**
+ * The primary call target; array-item targets are not it.
+ *
+ * A declaration whose path descends through `[]` names one target per item — a
+ * job reference, or a permission rule — never the call's single target. Such
+ * contracts resolve no target here and let their operation authorize each item.
+ * Subagent keeps its top-level `default_target`, which is a real call default.
+ */
 function primaryTarget(contract: ToolContract): TargetKinds | undefined {
+  const direct = contract.targetKinds.filter((declaration) => !declaration.path.includes('[]'))
   return (
-    contract.targetKinds.find(
+    direct.find(
       (declaration) => declaration.path.length === 1 && declaration.path[0] === 'target',
-    ) ?? contract.targetKinds[0]
+    ) ?? direct[0]
   )
 }
 

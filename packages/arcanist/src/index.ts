@@ -157,5 +157,12 @@ export type {
   ResultSource,
   ShellInput,
   ShellSource,
+  WaitInput,
+  WaitJobRef,
+  WaitJobRow,
+  WaitMode,
+  WaitResult,
+  WaitSource,
+  WaitSubagentRow,
   WorkspaceSource,
 } from '#arcanist/sources/types'

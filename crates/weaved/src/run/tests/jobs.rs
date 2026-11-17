@@ -360,3 +360,175 @@ async fn a_finished_job_settles_with_its_exit_and_pushes_one_notice() {
   assert!(!end.reconnects());
   server.await.expect("server task");
 }
+
+/// `job.wait` answers for the mode it was asked for without ever ending a job,
+/// and a `description` given at `shell.start` rides on the record, the listing
+/// and the finished notice.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_job_wait_reports_records_pending_and_the_start_description() {
+  let (listener, address) = bind().await;
+  let node_id = node_id();
+  let workdir = temp_dir("job-wait").to_string_lossy().into_owned();
+  let description = "nightly build";
+
+  let server = tokio::spawn(async move {
+    let mut socket = handshake(&listener, &node_id).await;
+
+    send(
+      &mut socket,
+      SigilToWeaved::Request(request(
+        "st",
+        METHOD_SHELL_START,
+        serde_json::json!({
+            "shell": "bash",
+            "command": "sleep 30",
+            "workdir": workdir,
+            "description": description,
+        }),
+        5_000,
+      )),
+    )
+    .await;
+    let started: ShellStartResult = match next_response(&mut socket).await {
+      Response::Ok { result, .. } => serde_json::from_value(result).expect("shape"),
+      Response::Err { error, .. } => panic!("shell.start failed: {error:?}"),
+    };
+
+    // A zero budget is a poll: the job has not settled, and the answer says so
+    // with a record rather than a `timeout` error.
+    let polled: JobWaitResult = decoded_call(
+      &mut socket,
+      "w0",
+      METHOD_JOB_WAIT,
+      serde_json::json!({ "ids": [started.id], "mode": "all", "timeout_ms": 0 }),
+    )
+    .await
+    .expect("job.wait");
+    assert!(polled.timed_out);
+    assert_eq!(polled.pending, vec![started.id.clone()]);
+    assert_eq!(polled.jobs.len(), 1);
+    assert_eq!(polled.jobs[0].id, started.id);
+    assert_eq!(polled.jobs[0].status, JobStatus::Running);
+    assert_eq!(polled.jobs[0].description.as_deref(), Some(description));
+
+    // The same description is on the listing, so a caller that never waited
+    // sees it too.
+    let listed: JobListResult =
+      decoded_call(&mut socket, "jl", METHOD_JOB_LIST, serde_json::json!({}))
+        .await
+        .expect("job.list");
+    assert_eq!(listed.jobs.len(), 1);
+    assert_eq!(listed.jobs[0].description.as_deref(), Some(description));
+
+    // An expired wait answers what the job is doing and names it pending.
+    let waited: JobWaitResult = decoded_call(
+      &mut socket,
+      "w1",
+      METHOD_JOB_WAIT,
+      serde_json::json!({ "ids": [started.id], "timeout_ms": 50 }),
+    )
+    .await
+    .expect("job.wait");
+    assert!(waited.timed_out);
+    assert_eq!(waited.pending, vec![started.id.clone()]);
+    assert_eq!(waited.jobs[0].status, JobStatus::Running);
+
+    // Both waits left the job alone: killing it now is still the first request.
+    send(
+      &mut socket,
+      SigilToWeaved::Request(request(
+        "k",
+        METHOD_JOB_KILL,
+        serde_json::json!({ "id": started.id, "reason": "test done" }),
+        5_000,
+      )),
+    )
+    .await;
+    let (response, mut notices) = next_response_with_notices(&mut socket).await;
+    let killed: JobKillResult = match response {
+      Response::Ok { result, .. } => serde_json::from_value(result).expect("shape"),
+      Response::Err { error, .. } => panic!("job.kill failed: {error:?}"),
+    };
+    assert_eq!(killed.outcome, JobKillOutcome::CancellationRequested);
+
+    // The finished notice carries the description it was started with.
+    while notices.is_empty() {
+      let frame = tokio::time::timeout(Duration::from_secs(10), next_frame(&mut socket))
+        .await
+        .expect("a settled job must be announced");
+      let WeavedToSigil::Notify(notify) = frame else {
+        panic!("only notices are due now, got {frame:?}");
+      };
+      notices.push(notify);
+    }
+    let notice = notices.pop().expect("the finished job's notice");
+    assert_eq!(notice.kind, sigil_protocol::frame::NOTIFY_JOB_FINISHED);
+    assert_eq!(notice.data["id"], serde_json::json!(started.id));
+    assert_eq!(notice.data["status"], serde_json::json!("killed"));
+    assert_eq!(notice.data["description"], serde_json::json!(description));
+
+    // A settled job satisfies `all` at once.
+    let settled: JobWaitResult = decoded_call(
+      &mut socket,
+      "w2",
+      METHOD_JOB_WAIT,
+      serde_json::json!({ "ids": [started.id], "mode": "all", "timeout_ms": 5_000 }),
+    )
+    .await
+    .expect("job.wait");
+    assert!(!settled.timed_out);
+    assert!(settled.pending.is_empty());
+    assert_eq!(settled.jobs[0].status, JobStatus::Killed);
+
+    // Every id is resolved before anything waits: a bad one answers `gone`,
+    // even under `any` with a terminal job first.
+    send(
+      &mut socket,
+      SigilToWeaved::Request(request(
+        "w3",
+        METHOD_JOB_WAIT,
+        serde_json::json!({
+            "ids": [started.id, "9-zz"],
+            "mode": "any",
+            "timeout_ms": 5_000,
+        }),
+        5_000,
+      )),
+    )
+    .await;
+    let (response, _) = next_response_with_notices(&mut socket).await;
+    let Response::Err { error, .. } = response else {
+      panic!("an unknown id must fail the whole wait");
+    };
+    assert_eq!(error.code.as_str(), "gone");
+    assert_eq!(error.reason(), Some(REASON_JOB_UNKNOWN));
+
+    // A wait on nothing is not a wait: the request names at least one id.
+    let empty: Response = call(
+      &mut socket,
+      "w4",
+      METHOD_JOB_WAIT,
+      serde_json::json!({ "ids": [], "timeout_ms": 5_000 }),
+    )
+    .await;
+    let Response::Err { error, .. } = empty else {
+      panic!("a wait with no ids must be refused");
+    };
+    assert_eq!(error.code.as_str(), "bad_frame");
+    assert_eq!(
+      error.data.as_ref().and_then(|data| data["reason"].as_str()),
+      Some("invalid_params")
+    );
+    assert_eq!(
+      error.data.as_ref().and_then(|data| data["field"].as_str()),
+      Some("ids")
+    );
+
+    close(&mut socket).await;
+  });
+
+  let end = drive(&config_for(address)).await;
+  assert!(!end.reconnects());
+  server.await.expect("server task");
+}

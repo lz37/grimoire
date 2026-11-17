@@ -56,7 +56,7 @@ classes! {
     stream {
         FsImage,
         WorkspaceClose, WorkspaceRelease,
-        ShellRun, ShellStart,
+        ShellRun, ShellStart, JobWait,
         SearchGlob, SearchGrep,
         LspDiagnostics, LspDefinition, LspReferences, LspHover,
         LspImplementation, LspTypeDefinition, LspSymbols, LspCodeActions,

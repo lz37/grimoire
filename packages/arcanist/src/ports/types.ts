@@ -9,7 +9,8 @@ import type {
 
 import type { Json } from '#arcanist/domain/errors'
 import type { ImageAttachment } from '#arcanist/domain/image'
-import type { Bindings, NodeName, Scope } from '#arcanist/domain/scope'
+import type { Bindings, NodeName, Scope, WorkspaceName } from '#arcanist/domain/scope'
+import type { WorkspaceLocation } from '#arcanist/domain/target'
 
 /** One RPC call; sources never know how the link is implemented. */
 export interface RpcPort {
@@ -211,6 +212,14 @@ export interface WorkspaceCloseOptions {
 
 /** Workspace alias operations on top of pure resolution. */
 export interface BindingPort extends Bindings {
+  /**
+   * Where one workspace alias currently lives, synchronously.
+   *
+   * Target authorization needs this before any existence check: a workspace
+   * target's node decides which rule applies. It is the mirror's answer, not a
+   * liveness probe.
+   */
+  locate(workspace: WorkspaceName): WorkspaceLocation
   list(
     node?: NodeName,
     permitNode?: (node: string) => boolean,

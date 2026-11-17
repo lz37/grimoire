@@ -117,6 +117,7 @@ fn the_stop_threshold_is_reported_once_and_recorded() {
     .reserve(
       ShellKind::Bash,
       "cmd".to_string(),
+      None,
       Arc::clone(&streams),
       None,
       1024,
@@ -246,6 +247,7 @@ fn the_table_evicts_the_oldest_settled_job_and_refuses_when_all_are_live() {
     .reserve(
       ShellKind::Bash,
       "overflow".to_string(),
+      None,
       Arc::clone(&streams),
       None,
       64 * 1024,
@@ -260,6 +262,7 @@ fn the_table_evicts_the_oldest_settled_job_and_refuses_when_all_are_live() {
     .reserve(
       ShellKind::Bash,
       "next".to_string(),
+      None,
       Arc::clone(&streams),
       None,
       64 * 1024,
@@ -280,6 +283,7 @@ fn a_slot_is_held_before_the_process_exists() {
     .reserve(
       ShellKind::Bash,
       "cmd".to_string(),
+      None,
       Arc::clone(&streams),
       None,
       64 * 1024,
@@ -313,6 +317,7 @@ fn a_reservation_that_is_never_committed_drops_its_file_and_restores_the_record(
       .reserve(
         ShellKind::Bash,
         "abandoned".to_string(),
+        None,
         Arc::clone(&streams),
         None,
         64 * 1024,
@@ -371,4 +376,197 @@ fn eviction_is_the_oldest_settled_record() {
   );
   drop(jobs);
   assert_eq!(first.status(), JobStatus::Running);
+}
+
+// ---- job.wait -------------------------------------------------------
+
+/// One admitted record with nothing behind it: the wait tests watch the table,
+/// not a process.
+fn admitted(manager: &JobManager, streams: &Arc<StreamStore>, label: &str) -> Arc<Job> {
+  manager
+    .admit(ShellKind::Bash, label.to_string(), Arc::clone(streams))
+    .expect("admitted")
+}
+
+fn ids_of(jobs: &[&Arc<Job>]) -> Vec<String> {
+  jobs.iter().map(|job| job.id().to_string()).collect()
+}
+
+/// Settle `job` after `delay`, off the test's own task.
+fn settle_later(job: Arc<Job>, delay: Duration) {
+  tokio::spawn(async move {
+    tokio::time::sleep(delay).await;
+    job.settle(JobStatus::Completed, None);
+  });
+}
+
+#[tokio::test]
+async fn wait_all_answers_only_once_every_job_is_terminal() {
+  let streams = store("job-wait-all");
+  let manager = JobManager::new();
+  let first = admitted(&manager, &streams, "first");
+  let second = admitted(&manager, &streams, "second");
+  let ids = ids_of(&[&first, &second]);
+  settle_later(Arc::clone(&first), Duration::from_millis(10));
+  settle_later(Arc::clone(&second), Duration::from_millis(40));
+
+  let result = manager
+    .wait(&ids, JobWaitMode::All, Duration::from_secs(5))
+    .await
+    .expect("wait");
+  assert!(!result.timed_out);
+  assert!(result.pending.is_empty(), "both jobs settled");
+  assert_eq!(
+    result
+      .jobs
+      .iter()
+      .map(|job| job.id.clone())
+      .collect::<Vec<_>>(),
+    ids,
+    "records keep request order"
+  );
+  assert!(
+    result
+      .jobs
+      .iter()
+      .all(|job| job.status == JobStatus::Completed),
+    "every record is terminal: {:?}",
+    result.jobs
+  );
+}
+
+#[tokio::test]
+async fn wait_any_answers_on_the_first_terminal_and_names_the_rest_pending() {
+  let streams = store("job-wait-any");
+  let manager = JobManager::new();
+  let first = admitted(&manager, &streams, "first");
+  let second = admitted(&manager, &streams, "second");
+  let ids = ids_of(&[&first, &second]);
+  settle_later(Arc::clone(&first), Duration::from_millis(10));
+
+  let result = manager
+    .wait(&ids, JobWaitMode::Any, Duration::from_secs(5))
+    .await
+    .expect("wait");
+  assert!(!result.timed_out, "the first job settled in time");
+  assert_eq!(result.jobs[0].status, JobStatus::Completed);
+  assert_eq!(result.jobs[1].status, JobStatus::Running);
+  assert_eq!(
+    result.pending,
+    vec![second.id().to_string()],
+    "`any` reports what it did not wait for"
+  );
+}
+
+#[tokio::test]
+async fn wait_rejects_an_unknown_id_before_any_job_can_settle() {
+  let streams = store("job-wait-unknown");
+  let manager = JobManager::new();
+  let known = admitted(&manager, &streams, "known");
+  // The known job is already terminal, so a wait that checked ids as it went
+  // would answer `ok` under `any` without ever noticing the bad one.
+  known.settle(JobStatus::Completed, None);
+  let ids = vec![known.id().to_string(), "9-zz".to_string()];
+  let started = std::time::Instant::now();
+  let error = manager
+    .wait(&ids, JobWaitMode::Any, Duration::from_secs(5))
+    .await
+    .expect_err("an unknown id fails the whole call");
+  assert_eq!(error.code.as_str(), "gone");
+  assert_eq!(error.reason(), Some(REASON_JOB_UNKNOWN));
+  assert!(
+    started.elapsed() < Duration::from_secs(1),
+    "the ids are resolved before anything waits"
+  );
+}
+
+#[tokio::test]
+async fn an_expired_budget_answers_the_records_and_leaves_the_jobs_running() {
+  let streams = store("job-wait-timeout");
+  let manager = JobManager::new();
+  let job = admitted(&manager, &streams, "slow");
+  let ids = ids_of(&[&job]);
+
+  let result = manager
+    .wait(&ids, JobWaitMode::All, Duration::from_millis(30))
+    .await
+    .expect("a budget is not an error");
+  assert!(result.timed_out);
+  assert_eq!(result.pending, ids);
+  assert_eq!(result.jobs[0].status, JobStatus::Running);
+
+  // A wait never ends what it watched: the record is untouched, and a kill
+  // after the wait is still the first request for it.
+  let killed = manager.kill(&kill_params(&job, None)).expect("kill");
+  assert_eq!(killed.outcome, JobKillOutcome::CancellationRequested);
+}
+
+#[tokio::test]
+async fn a_withdrawn_wait_answers_cancelled_and_leaves_the_jobs_running() {
+  use sigil_protocol::rpc::methods::METHOD_JOB_WAIT;
+  use tokio::sync::mpsc;
+
+  use crate::exec::{StopSignal, StreamTask, Terminal};
+  use crate::test_support::request;
+
+  let streams = store("job-wait-cancel");
+  let manager = Arc::new(JobManager::new());
+  let job = admitted(&manager, &streams, "slow");
+  let ids = ids_of(&[&job]);
+  let (out, _frames) = mpsc::channel(4);
+  let stop = StopSignal::new();
+  let task = StreamTask {
+    request: request(
+      "w1",
+      METHOD_JOB_WAIT,
+      serde_json::json!({ "ids": ids, "mode": "all", "timeout_ms": 30_000 }),
+      5_000,
+    ),
+    out,
+    stop: stop.clone(),
+    watch: crate::observe::Watch::new(),
+  };
+  let waiter = tokio::spawn(wait_request(task, Arc::clone(&manager)));
+  tokio::time::sleep(Duration::from_millis(20)).await;
+  stop.stop();
+  let terminal = tokio::time::timeout(Duration::from_secs(2), waiter)
+    .await
+    .expect("a withdrawn wait answers")
+    .expect("the task did not panic");
+  let Terminal::Err(error) = terminal else {
+    panic!("a cancelled wait must fail, got {terminal:?}");
+  };
+  assert_eq!(error.code.as_str(), "cancelled");
+  assert_eq!(job.status(), JobStatus::Running, "nothing was stopped");
+  assert_eq!(manager.list().len(), 1, "and nothing was evicted");
+}
+
+#[test]
+fn a_record_carries_the_description_the_start_gave() {
+  let streams = store("job-description");
+  let manager = JobManager::new();
+  let described = manager
+    .reserve(
+      ShellKind::Bash,
+      "pnpm dev".to_string(),
+      Some("dev server".to_string()),
+      Arc::clone(&streams),
+      None,
+      64 * 1024,
+    )
+    .expect("a free slot")
+    .commit();
+  let plain = admitted(&manager, &streams, "plain");
+
+  assert_eq!(
+    described.snapshot().description.as_deref(),
+    Some("dev server")
+  );
+  let listed = manager.list();
+  assert_eq!(listed[0].description.as_deref(), Some("dev server"));
+  assert_eq!(
+    listed[1].description, None,
+    "an absent description stays absent"
+  );
+  assert_eq!(plain.snapshot().description, None);
 }

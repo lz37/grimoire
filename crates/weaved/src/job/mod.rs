@@ -1,5 +1,5 @@
-//! Background jobs: `shell.start` registers one, `job.list` and `job.kill` observe
-//! and stop it.
+//! Background jobs: `shell.start` registers one, `job.list`, `job.get` and
+//! `job.wait` observe it, and `job.kill` stops it.
 //!
 //! Five rules shape this module:
 //!
@@ -37,14 +37,19 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use futures_util::future::BoxFuture;
 use serde_json::json;
 use sigil_protocol::error::{ErrorCode, ProtocolError};
-use sigil_protocol::rpc::job::{JobInfo, JobKillOutcome, JobKillParams, JobKillResult, JobStatus};
+use sigil_protocol::rpc::job::{
+  JobInfo, JobKillOutcome, JobKillParams, JobKillResult, JobStatus, JobWaitMode, JobWaitParams,
+  JobWaitResult,
+};
 use sigil_protocol::rpc::result::Facts;
 use sigil_protocol::rpc::shared::{MAX_RETAINED_JOBS, REASON_JOB_CAPACITY, REASON_JOB_UNKNOWN};
 use sigil_protocol::rpc::shell::ShellKind;
 use tokio::sync::watch;
 
+use crate::exec::{StreamTask, Terminal, cancelled, decode, encode};
 use crate::shell::Tree;
 use crate::stream::{Channel, EndReason, Stream, StreamStore, Verdict};
 use crate::sync::lock;
@@ -63,6 +68,11 @@ const REASON_STREAM_UNAVAILABLE: &str = "streams_unavailable";
 #[derive(Debug)]
 pub(crate) struct JobManager {
   inner: Mutex<Jobs>,
+  /// Bumped once per settlement, so `job.wait` can sleep on one channel instead
+  /// of polling every record it watches. It is a version, not an event: a wait
+  /// that subscribes after a settlement still sees the bump as pending, so no
+  /// wakeup is lost between checking the table and sleeping.
+  settled: watch::Sender<u64>,
 }
 
 /// Jobs by id plus admission order, so eviction and listing are deterministic.
@@ -82,6 +92,9 @@ pub(crate) struct Job {
   id: String,
   kind: ShellKind,
   label: String,
+  /// The caller's one-line label from `shell.start`, if it gave one. `label`
+  /// stays the raw command: this is an addition, never a rewrite of it.
+  description: Option<String>,
   /// The agent the start named. It only prefixes the file; it is never part of
   /// the name a caller copies.
   agent: Option<String>,
@@ -90,6 +103,8 @@ pub(crate) struct Job {
   state: Mutex<State>,
   /// Latches once the job settles, so a waiter cannot miss the transition.
   settled: watch::Sender<bool>,
+  /// The registry's settlement version channel; every settlement bumps it.
+  progress: watch::Sender<u64>,
 }
 
 /// A slot taken before the process exists.
@@ -105,6 +120,7 @@ pub(crate) struct Reservation<'a> {
   id: String,
   kind: ShellKind,
   label: String,
+  description: Option<String>,
   agent: Option<String>,
   stream: Option<Arc<Stream>>,
   /// Position and record of the settled job this reservation displaced.
@@ -147,6 +163,7 @@ impl JobManager {
   pub(crate) fn new() -> Self {
     Self {
       inner: Mutex::new(Jobs::default()),
+      settled: watch::channel(0).0,
     }
   }
 
@@ -161,6 +178,7 @@ impl JobManager {
     &self,
     kind: ShellKind,
     label: String,
+    description: Option<String>,
     streams: Arc<StreamStore>,
     agent: Option<String>,
     max_bytes: u64,
@@ -206,6 +224,7 @@ impl JobManager {
       id: handle.id,
       kind,
       label,
+      description,
       agent,
       stream: Some(stream),
       displaced,
@@ -223,7 +242,7 @@ impl JobManager {
   ) -> Result<Arc<Job>, ProtocolError> {
     Ok(
       self
-        .reserve(kind, label, streams, None, 64 * 1024)?
+        .reserve(kind, label, None, streams, None, 64 * 1024)?
         .commit(),
     )
   }
@@ -276,6 +295,121 @@ impl JobManager {
     job.wait_settled(budget).await;
     job.snapshot()
   }
+
+  /// Wait for the requested jobs to settle, without stopping or changing them.
+  ///
+  /// Every id is resolved before anything sleeps, so one id this process never
+  /// held answers `gone` for the whole call instead of hiding behind an earlier
+  /// job's settlement. The mode decides the stop condition: `all` waits until
+  /// every requested job is terminal, `any` until the first one is.
+  ///
+  /// The budget bounds this call only. When it expires, the answer is the records
+  /// at that moment plus the ids that are still pending — never an error, and
+  /// never a kill: a wait that ends is not a job that ends.
+  pub(crate) async fn wait(
+    &self,
+    ids: &[String],
+    mode: JobWaitMode,
+    budget: Duration,
+  ) -> Result<JobWaitResult, ProtocolError> {
+    let mut jobs = Vec::with_capacity(ids.len());
+    for id in ids {
+      jobs.push(self.get(id)?);
+    }
+    // Subscribed before the first check: any settlement after this point bumps
+    // the version, and one that already happened is visible in the statuses the
+    // loop reads.
+    let mut progress = self.settled.subscribe();
+    let deadline = tokio::time::Instant::now() + budget;
+    let satisfied = loop {
+      if reached(&jobs, mode) {
+        break true;
+      }
+      let now = tokio::time::Instant::now();
+      if now >= deadline {
+        break false;
+      }
+      // `changed` resolves on the next settlement of any job; the counter is a
+      // version, so a settlement between the check above and this await still
+      // wakes it instead of being missed. A closed channel means no record can
+      // change any more, which ends the wait with what is there.
+      match tokio::time::timeout(deadline - now, progress.changed()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) | Err(_) => break false,
+      }
+    };
+    Ok(answer(&jobs, satisfied))
+  }
+}
+
+/// Whether a wait's stop condition already holds.
+fn reached(jobs: &[Arc<Job>], mode: JobWaitMode) -> bool {
+  match mode {
+    JobWaitMode::All => jobs.iter().all(|job| job.status().is_terminal()),
+    JobWaitMode::Any => jobs.iter().any(|job| job.status().is_terminal()),
+  }
+}
+
+/// One record per requested id in request order, plus what is still pending.
+fn answer(jobs: &[Arc<Job>], satisfied: bool) -> JobWaitResult {
+  let snapshots: Vec<JobInfo> = jobs.iter().map(|job| job.snapshot()).collect();
+  let pending = snapshots
+    .iter()
+    .filter(|job| !job.status.is_terminal())
+    .map(|job| job.id.clone())
+    .collect();
+  JobWaitResult {
+    timed_out: !satisfied,
+    jobs: snapshots,
+    pending,
+  }
+}
+
+/// `job.wait` as the dispatcher's streaming half.
+///
+/// The request streams no events: it answers once, but it owns its budget and
+/// its stop latch, because the work is a sleep rather than a table read. A
+/// caller that withdraws answers `cancelled` and leaves every job running; an
+/// expired budget answers records instead of `timeout`, so the caller always
+/// learns what the jobs are doing.
+pub(crate) fn wait_request(
+  task: StreamTask,
+  jobs: Arc<JobManager>,
+) -> BoxFuture<'static, Terminal> {
+  Box::pin(async move {
+    let StreamTask {
+      request,
+      out: _out,
+      stop,
+      ..
+    } = task;
+    let params: JobWaitParams = match decode(&request) {
+      Ok(params) => params,
+      Err(error) => return Terminal::Err(error),
+    };
+    if params.ids.is_empty() {
+      return Terminal::Err(crate::fs::invalid_param(
+        "job.wait",
+        "ids",
+        "at least one job id is required",
+      ));
+    }
+    // A cancel that landed before the wait began must not start one: the
+    // dispatcher has already answered, and nothing here may touch the jobs.
+    if stop.is_stopped() {
+      return Terminal::Err(cancelled("cancelled"));
+    }
+    // The request's own deadline is the outer bound: a wait may never outlive
+    // the transport budget that carries its answer, so the shorter of the two
+    // is the one that decides.
+    let budget = Duration::from_millis(params.timeout_ms)
+      .min(Duration::from_millis(request.deadline_ms.max(1)));
+    tokio::select! {
+      biased;
+      () = stop.stopped() => Terminal::Err(cancelled("cancelled")),
+      result = jobs.wait(&params.ids, params.mode, budget) => encode(result),
+    }
+  })
 }
 
 impl Reservation<'_> {
@@ -296,8 +430,10 @@ impl Reservation<'_> {
       id.clone(),
       self.kind,
       std::mem::take(&mut self.label),
+      self.description.take(),
       self.agent.take(),
       stream,
+      self.manager.settled.clone(),
     ));
     jobs.by_id.insert(id.clone(), Arc::clone(&job));
     jobs.order.push_back(id);
@@ -357,13 +493,16 @@ impl Job {
     id: String,
     kind: ShellKind,
     label: String,
+    description: Option<String>,
     agent: Option<String>,
     stream: Arc<Stream>,
+    progress: watch::Sender<u64>,
   ) -> Self {
     Self {
       id,
       kind,
       label,
+      description,
       agent,
       stream,
       state: Mutex::new(State {
@@ -379,6 +518,7 @@ impl Job {
         tree: Tree::default(),
       }),
       settled: watch::channel(false).0,
+      progress,
     }
   }
 
@@ -482,6 +622,7 @@ impl Job {
       id: self.id.clone(),
       kind: self.kind,
       label: self.label.clone(),
+      description: self.description.clone(),
       status: state.status,
       detail: state.detail.clone(),
       started_at: state.started_at,
@@ -556,6 +697,10 @@ impl Job {
     state.finished_at = Some(now_ms());
     drop(state);
     self.settled.send_replace(true);
+    // One wakeup for every wait on this node. `send_modify` always changes the
+    // value, so it always notifies, and the version is stored: a wait that
+    // subscribed earlier observes it even if it checks the table afterwards.
+    self.progress.send_modify(|epoch| *epoch += 1);
   }
 
   /// Record the exit code the supervisor observed, before the job settles.

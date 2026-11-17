@@ -476,6 +476,7 @@ async fn a_refused_start_never_runs_the_command() {
       .reserve(
         ShellKind::Bash,
         "occupied".to_string(),
+        None,
         Arc::clone(&streams),
         None,
         64 * 1024,
@@ -522,6 +523,7 @@ async fn a_kill_before_the_group_is_attached_still_reaches_it() {
     .reserve(
       ShellKind::Bash,
       command.clone(),
+      None,
       Arc::clone(&streams),
       None,
       64 * 1024,

@@ -172,6 +172,7 @@ describe('workspace source', () => {
 
   const bindings: BindingPort = {
     nodesFor: () => ['dev'],
+    locate: () => ({ kind: 'unique', node: 'dev', path: '/home/dev/proj' }),
     root: () => '/home/dev/proj',
     list: async () => [summary],
     bind: async () => summary,

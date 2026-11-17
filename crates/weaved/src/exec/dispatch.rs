@@ -276,6 +276,10 @@ impl Backend for NodeBackend {
         Arc::clone(&self.notices),
         self.global_shell,
       )),
+      // A wait sleeps on the job table's own settlement version and answers once
+      // the requested mode is satisfied or the budget expires. It needs the stop
+      // latch to answer `cancelled`, and it never ends a job it watched.
+      StreamMethod::JobWait => Some(crate::job::wait_request(task, Arc::clone(&self.jobs))),
       // The `mcp.*` family talks to a child process and can wait for a
       // handshake, a pagination walk or a tool: every one of them needs the
       // stop latch and the relative deadline, and a dropped call is what makes

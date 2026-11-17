@@ -6,6 +6,7 @@ import { nodeOperations } from '#arcanist/operations/node'
 import { resultOperations } from '#arcanist/operations/result'
 import { setDefaultTarget } from '#arcanist/operations/scope'
 import { shellOperations } from '#arcanist/operations/shell'
+import { waitOperations } from '#arcanist/operations/wait'
 import { workspaceOperations } from '#arcanist/operations/workspace'
 import { defineOperations } from '#arcanist/tools/registry'
 
@@ -19,5 +20,6 @@ export const OPERATIONS = defineOperations([
   ...Object.entries(resultOperations),
   ['default_target.set', setDefaultTarget],
   ...Object.entries(shellOperations),
+  ...Object.entries(waitOperations),
   ...Object.entries(workspaceOperations),
 ])

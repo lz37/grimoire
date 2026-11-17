@@ -8,6 +8,7 @@ fn shell_start_has_no_command_budget_and_answers_with_the_job() {
       command: "pnpm dev".to_string(),
       workdir: "/home/dev/proj".to_string(),
       workspace: None,
+      description: None,
       max_bytes: None,
     }),
     json!({
@@ -22,6 +23,7 @@ fn shell_start_has_no_command_budget_and_answers_with_the_job() {
       command: "Get-ChildItem".to_string(),
       workdir: "src".to_string(),
       workspace: Some("proj".to_string()),
+      description: Some("dev server".to_string()),
       max_bytes: None,
     }),
     json!({
@@ -29,6 +31,7 @@ fn shell_start_has_no_command_budget_and_answers_with_the_job() {
         "command": "Get-ChildItem",
         "workdir": "src",
         "workspace": "proj",
+        "description": "dev server",
     })
   );
   assert_eq!(
@@ -86,6 +89,7 @@ fn job_info_omits_what_a_live_job_does_not_have() {
     id: "3-1k".to_string(),
     kind: ShellKind::Bash,
     label: "pnpm dev".to_string(),
+    description: None,
     status: JobStatus::Running,
     detail: None,
     started_at: 1_761_800_000_000,
@@ -378,5 +382,76 @@ fn fs_image_names_its_four_media_types() {
   assert_eq!(
     serde_json::from_str::<FsImageResult>(&text).expect("parses"),
     result
+  );
+}
+
+#[test]
+fn job_wait_takes_its_defaults_and_answers_with_records_and_pending_ids() {
+  assert_eq!(
+    JobWaitMode::ALL
+      .iter()
+      .map(|mode| mode.as_str())
+      .collect::<Vec<_>>(),
+    ["all", "any"]
+  );
+  for mode in JobWaitMode::ALL {
+    assert_eq!(to_json(mode), json!(mode.as_str()));
+  }
+  // Absent mode is `all`: a caller that names nothing waits for everything.
+  let defaulted: JobWaitParams =
+    serde_json::from_str(r#"{"ids":["3-1k","3-2m"],"timeout_ms":30000}"#).expect("parses");
+  assert_eq!(defaulted.mode, JobWaitMode::All);
+  assert_eq!(
+    to_json(defaulted),
+    json!({
+        "ids": ["3-1k", "3-2m"],
+        "mode": "all",
+        "timeout_ms": 30_000,
+    })
+  );
+  assert_eq!(
+    to_json(JobWaitParams {
+      ids: vec!["3-1k".to_string()],
+      mode: JobWaitMode::Any,
+      timeout_ms: 0,
+    }),
+    json!({ "ids": ["3-1k"], "mode": "any", "timeout_ms": 0 })
+  );
+
+  // A timed-out answer still carries one record per requested id, plus what
+  // was pending: the caller never has to re-derive either from `job.list`.
+  let live = JobInfo {
+    id: "3-2m".to_string(),
+    kind: ShellKind::Bash,
+    label: "pnpm dev".to_string(),
+    description: Some("dev server".to_string()),
+    status: JobStatus::Running,
+    detail: None,
+    started_at: 1_761_800_000_000,
+    finished_at: None,
+    bytes: 0,
+    lines: 0,
+    exit_code: None,
+  };
+  assert_eq!(
+    to_json(JobWaitResult {
+      jobs: vec![live.clone()],
+      pending: vec!["3-2m".to_string()],
+      timed_out: true,
+    }),
+    json!({
+        "jobs": [{
+            "id": "3-2m",
+            "kind": "bash",
+            "label": "pnpm dev",
+            "description": "dev server",
+            "status": "running",
+            "started_at": 1_761_800_000_000i64,
+            "bytes": 0,
+            "lines": 0,
+        }],
+        "pending": ["3-2m"],
+        "timed_out": true,
+    })
   );
 }

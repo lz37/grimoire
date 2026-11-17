@@ -117,6 +117,12 @@ pub struct ShellStartParams {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub workspace: Option<String>,
+  /// One-line caller label for the job, kept on its record and shown by every
+  /// `job.*` observation. The label stays the raw command: this is the
+  /// human-readable name the caller chose, not a replacement for it.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub description: Option<String>,
   /// Inline budget of the whole result (`X`). A background result always has a
   /// file, so this only bounds the part a reader is handed inline.
   #[serde(default, skip_serializing_if = "Option::is_none")]

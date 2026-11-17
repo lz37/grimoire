@@ -252,6 +252,7 @@ export function createArcanist(ports: RuntimePorts, options: ArcanistOptions = {
       results: resultSource(rpc, call.agentId, ports.hostResults),
       shell: shellSource(rpc),
       job: jobSource(rpc),
+      wait: ports.wait,
       metrics: ports.metrics,
     }
     return {
@@ -272,5 +273,6 @@ export function createArcanist(ports: RuntimePorts, options: ArcanistOptions = {
     contextFor,
     forgetNodeId: (nodeId) => catalog.clearNodeId(nodeId),
     forgetWorkspace: (nodeId, name) => catalog.removeByIdentity(nodeId, name),
+    locateWorkspace: (name) => catalog.locate(name),
   }
 }

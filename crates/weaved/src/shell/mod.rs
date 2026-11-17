@@ -322,6 +322,7 @@ async fn background(
   let reservation = match jobs.reserve(
     shell,
     params.command,
+    params.description,
     Arc::clone(streams),
     request.agent.clone(),
     max_bytes,
@@ -597,9 +598,7 @@ async fn supervise(mut child: ChildGuard, job: Arc<Job>, mut pumps: Pumps, notic
   if job.closed() {
     notices.post_job_finished(
       job.agent_label(),
-      &record.id,
-      record.status,
-      exit_code,
+      &record,
       facts.bytes_kept,
       facts.total_lines,
     );

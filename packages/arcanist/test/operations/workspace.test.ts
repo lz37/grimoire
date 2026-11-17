@@ -21,6 +21,10 @@ function context(target: ResolvedTarget, workspace: Partial<WorkspaceSource>): O
   const base = makeContext({
     bindings: {
       nodesFor: (name) => (name === 'proj' ? ['dev'] : []),
+      locate: (name) =>
+        name === 'proj'
+          ? { kind: 'unique', node: 'dev', path: '/roots/dev/proj' }
+          : { kind: 'unknown' },
       root: (node, name) => `/roots/${node}/${name}`,
       list: vi.fn(),
       bind: vi.fn(),

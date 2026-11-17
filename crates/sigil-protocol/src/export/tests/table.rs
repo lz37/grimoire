@@ -393,6 +393,7 @@ pub(super) fn samples() -> Vec<Sample> {
         command: "pnpm dev".to_string(),
         workdir: "/home/dev/proj".to_string(),
         workspace: Some("proj".to_string()),
+        description: Some("dev server".to_string()),
         max_bytes: None,
       },
     ),
@@ -425,6 +426,22 @@ pub(super) fn samples() -> Vec<Sample> {
       JobKillParams {
         id: "3-1k".to_string(),
         reason: Some("user asked".to_string()),
+      },
+    ),
+    sample(
+      "JobWaitParams",
+      JobWaitParams {
+        ids: vec!["3-1k".to_string(), "3-2m".to_string()],
+        mode: JobWaitMode::Any,
+        timeout_ms: 30_000,
+      },
+    ),
+    sample(
+      "JobWaitResult",
+      JobWaitResult {
+        jobs: vec![job(JobStatus::Completed), job(JobStatus::Running)],
+        pending: vec!["3-2m".to_string()],
+        timed_out: true,
       },
     ),
     sample(

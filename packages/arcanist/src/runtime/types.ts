@@ -1,5 +1,6 @@
 import type { AgentAccessStore } from '#arcanist/domain/access'
 import type { AnchorStore } from '#arcanist/domain/anchor'
+import type { WorkspaceLocation } from '#arcanist/domain/target'
 import type { ObservationStore } from '#arcanist/ports/types'
 import type {
   Clock,
@@ -13,6 +14,7 @@ import type {
 } from '#arcanist/ports/types'
 import type { AdviceProvider } from '#arcanist/runtime/advice'
 import type { FanoutOptions } from '#arcanist/runtime/fanout'
+import type { WaitSource } from '#arcanist/sources/types'
 import type { ContractStages } from '#arcanist/tools/pipeline'
 import type { CallContext, ToolContext } from '#arcanist/tools/spec'
 
@@ -54,6 +56,15 @@ export interface RuntimePorts {
   readonly hostMcp?: HostMcpPort
   /** Image bytes plus the deployment's attachment store. */
   readonly image: ImagePort
+  /**
+   * Waiting for jobs and subagents.
+   *
+   * The host adapter implements this port: it resolves nothing itself — the
+   * core already authorized every reference — but groups the references per
+   * node, merges node waits with its subagent ledger, and reports what was
+   * pending when a budget or interruption ended the wait.
+   */
+  readonly wait: WaitSource
   /** Time source for deterministic tests. */
   readonly clock: Clock
   /** Tool timing. */
@@ -86,4 +97,6 @@ export interface Arcanist {
   forgetNodeId(nodeId: string): void
   /** Drop one workspace a confirmed release removed, without touching a sibling. */
   forgetWorkspace(nodeId: string, name: string): void
+  /** Where one workspace name lives in the host mirror, for pre-start policy checks. */
+  locateWorkspace(name: string): WorkspaceLocation
 }

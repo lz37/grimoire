@@ -32,6 +32,7 @@ fn job_result_and_image_methods_and_limits_are_frozen() {
   assert_eq!(METHOD_JOB_LIST, "job.list");
   assert_eq!(METHOD_JOB_GET, "job.get");
   assert_eq!(METHOD_JOB_KILL, "job.kill");
+  assert_eq!(METHOD_JOB_WAIT, "job.wait");
   assert_eq!(METHOD_RESULT_READ, "result.read");
   assert_eq!(METHOD_RESULT_LIST, "result.list");
   assert_eq!(METHOD_RESULT_RELEASE, "result.release");

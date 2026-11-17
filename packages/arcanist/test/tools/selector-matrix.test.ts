@@ -35,6 +35,7 @@ const summaries: WorkspaceSummary[] = ['a', 'b', 'c', 'd', 'e'].map((name) => ({
 
 const bindings: BindingPort = {
   nodesFor: () => ['dev'],
+  locate: () => ({ kind: 'unique', node: 'dev', path: '/srv' }),
   root: () => '/srv',
   list: async () => summaries,
   bind: async () => summaries[0],

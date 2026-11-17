@@ -22,8 +22,8 @@ afterEach(async () => {
   for (const node of nodes.splice(0)) node.close()
 })
 
-/** Every name `createTools` declares, in registration order. */
-const SURFACE = createTools().map((spec) => spec.name)
+/** Every name the installed surface declares, in registration order. */
+const SURFACE = [...createTools().map((spec) => spec.name), 'subagent']
 
 function execFor(agent: FakeAgent): ToolRunContext {
   return {

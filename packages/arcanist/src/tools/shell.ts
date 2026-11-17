@@ -8,6 +8,7 @@ interface ShellArgs {
   readonly workspace?: string
   readonly workdir: string
   readonly command: string
+  readonly description?: string
   readonly shell?: string
   readonly run_in_background?: boolean
   readonly timeout?: number
@@ -25,6 +26,10 @@ export const shellTool: ToolSpec<ShellArgs> = {
       workspace: { type: 'string' },
       workdir: { type: 'string' },
       command: { type: 'string' },
+      description: {
+        type: 'string',
+        description: 'Short human-readable command summary for tool cards and job listings',
+      },
       shell: { type: 'string' },
       run_in_background: { type: 'boolean' },
       timeout: {
@@ -41,6 +46,7 @@ export const shellTool: ToolSpec<ShellArgs> = {
     return ctx.shell.run(scope, {
       workdir: args.workdir,
       command: args.command,
+      description: args.description,
       shell: args.shell,
       runInBackground: args.run_in_background ?? false,
       timeoutMs: args.timeout,

@@ -81,6 +81,11 @@ export interface ShellInput {
   readonly workdir: string
   readonly command: string
   readonly shell?: string
+  /**
+   * Short human-readable command summary. It is job metadata, so only a
+   * background start carries it; a foreground run has no job to describe.
+   */
+  readonly description?: string
   readonly runInBackground?: boolean
   readonly timeoutMs?: number
   readonly maxBytes?: number
@@ -98,6 +103,14 @@ export type NodeFilter = (node: string) => boolean
 /** Node registry. */
 export interface NodeSource {
   list(selector?: readonly string[], filter?: NodeFilter): Promise<Produced>
+  /**
+   * Every registry name this call may address, in registry order.
+   *
+   * Enumeration is not a page: a fan-out that omits targets needs all names,
+   * so this never truncates and never renders. The predicate is the same one
+   * `list` takes.
+   */
+  names(filter?: NodeFilter): Promise<readonly string[]>
   /**
    * One node. An absent selector answers the whole document for legacy callers;
    * a selector array — even an empty one — pages the description text only, with
@@ -293,4 +306,67 @@ export interface ShellSource {
 export interface JobSource {
   list(scope: Scope, selector?: readonly string[]): Promise<Produced>
   kill(input: JobKillInput): Promise<Produced>
+}
+
+/** `all` waits for every reference; `any` returns on the first terminal one. */
+export type WaitMode = 'all' | 'any'
+
+/** One background job a wait addresses, already resolved to its node. */
+export interface WaitJobRef {
+  readonly node: string
+  readonly id: string
+}
+
+/** One job row in a settled wait: only state, never the job's output. */
+export interface WaitJobRow {
+  readonly node: string
+  readonly id: string
+  readonly status: string
+}
+
+/** One subagent row in a settled wait: only state, never its final text. */
+export interface WaitSubagentRow {
+  readonly id: string
+  readonly status: string
+  readonly stopReason?: string
+}
+
+/**
+ * What one wait settled on.
+ *
+ * `outcome` is the interruption reason: `ready` means the requested mode was
+ * satisfied, `timeout` means the caller's budget expired, `cancelled` means the
+ * wait itself was abandoned, and `message` means an incoming message or advisory
+ * interrupted it. `pendingJobs` and `pendingSubagents` name what was not
+ * terminal at that answer; the work itself is never stopped by a wait.
+ */
+export interface WaitResult {
+  readonly jobs: readonly WaitJobRow[]
+  readonly subagents: readonly WaitSubagentRow[]
+  readonly pendingJobs: readonly WaitJobRef[]
+  readonly pendingSubagents: readonly string[]
+  readonly outcome: 'ready' | 'timeout' | 'cancelled' | 'message'
+}
+
+/** One wait request after its references were resolved and authorized. */
+export interface WaitInput {
+  /** Agent whose message stream an interruption is observed on. */
+  readonly agentId: string
+  readonly jobs: readonly WaitJobRef[]
+  readonly subagents: readonly string[]
+  readonly mode: WaitMode
+  readonly timeoutMs: number
+  readonly signal: AbortSignal
+}
+
+/**
+ * Waiting for jobs and subagents.
+ *
+ * The deployment's host adapter owns the wait: it groups the references by
+ * node, merges the node answers with its subagent ledger, and reports what was
+ * pending when the wait ended. The core only resolves and authorizes the
+ * references, so no node RPC or dsh type appears here.
+ */
+export interface WaitSource {
+  settle(input: WaitInput): Promise<WaitResult>
 }

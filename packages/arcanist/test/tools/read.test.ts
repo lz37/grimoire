@@ -88,6 +88,10 @@ describe('read tool', () => {
       anchor: { workspace: 'proj' },
       bindings: {
         nodesFor: (workspace) => (workspace === 'proj' ? ['dev'] : []),
+        locate: (workspace) =>
+          workspace === 'proj'
+            ? { kind: 'unique', node: 'dev', path: '/roots/dev/proj' }
+            : { kind: 'unknown' },
         root: (node, workspace) => `/roots/${node}/${workspace}`,
         list: vi.fn(),
         bind: vi.fn(),

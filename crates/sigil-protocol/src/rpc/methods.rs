@@ -89,6 +89,7 @@ methods! {
     METHOD_JOB_LIST => JobList => "job.list" => "List one node's jobs.",
     METHOD_JOB_GET => JobGet => "job.get" => "Read one job's state.",
     METHOD_JOB_KILL => JobKill => "job.kill" => "Stop one job.",
+    METHOD_JOB_WAIT => JobWait => "job.wait" => "Wait for jobs to settle, without stopping them.",
     METHOD_RESULT_READ => ResultRead => "result.read" => "Read a page of one stored result.",
     METHOD_RESULT_LIST => ResultList => "result.list" => "List one node's stored results.",
     METHOD_RESULT_RELEASE => ResultRelease => "result.release" => "Release one stored result.",

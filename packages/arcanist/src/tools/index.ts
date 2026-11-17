@@ -11,6 +11,7 @@ import { nodeTool } from '#arcanist/tools/node'
 import { readTool } from '#arcanist/tools/read'
 import { resultTool } from '#arcanist/tools/result'
 import { shellTool } from '#arcanist/tools/shell'
+import { waitTool } from '#arcanist/tools/wait'
 import { workspaceTool } from '#arcanist/tools/workspace'
 import { writeTool } from '#arcanist/tools/write'
 
@@ -34,5 +35,6 @@ export function createTools(): readonly ToolSpec[] {
     globTool,
     grepTool,
     jobTool,
+    waitTool,
   ]
 }

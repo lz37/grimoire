@@ -4,16 +4,17 @@ One tool: `shell`. Every call runs on the node the call resolves, in a fresh she
 
 ## Arguments
 
-| Field               | Notes                                                                                     |
-| ------------------- | ----------------------------------------------------------------------------------------- |
-| `node`              | Node alias. Falls back to the anchor.                                                     |
-| `workspace`         | Workspace alias. Falls back to the anchor.                                                |
-| `workdir`           | Required. Relative when `workspace` is set, absolute otherwise.                           |
-| `command`           | Required. The command line passed to that shell.                                          |
-| `shell`             | `bash`, `sh`, `zsh`, `fish`, `pwsh`, or `cmd`. Omitted, the node resolves it from its OS. |
-| `run_in_background` | `true` starts a job and returns immediately (`docs/jobs.md`).                             |
-| `timeout`           | Foreground command budget in milliseconds. Default 120000.                                |
-| `max_bytes`         | Inline budget. Past it the output becomes a stored result with an id. Default 51200.      |
+| Field               | Notes                                                                                         |
+| ------------------- | --------------------------------------------------------------------------------------------- |
+| `node`              | Node alias. Falls back to the anchor.                                                         |
+| `workspace`         | Workspace alias. Falls back to the anchor.                                                    |
+| `workdir`           | Required. Relative when `workspace` is set, absolute otherwise.                               |
+| `command`           | Required. The command line passed to that shell.                                              |
+| `shell`             | `bash`, `sh`, `zsh`, `fish`, `pwsh`, or `cmd`. Omitted, the node resolves it from its OS.     |
+| `run_in_background` | `true` starts a job and returns immediately (`docs/jobs.md`).                                 |
+| `description`       | Optional short summary for tool cards and background job listings; never part of the command. |
+| `timeout`           | Foreground command budget in milliseconds. Default 120000.                                    |
+| `max_bytes`         | Inline budget. Past it the output becomes a stored result with an id. Default 51200.          |
 
 `workdir` follows the same two path forms as files:
 
@@ -94,7 +95,7 @@ A result past `max_bytes` is read with the same selector a file read takes:
 { "resolved_as": "bash", "id": "7-1", "workdir": "/home/dev/proj/src" }
 ```
 
-A background call returns an id and no output. `result` reads it, `job { action: "list" }` rediscovers it, and `job { action: "kill" }` stops it (`docs/jobs.md`). `timeout` belongs to foreground calls only.
+A background call returns an id and no output. `result` reads it, `job { action: "list" }` rediscovers it, and `job { action: "kill" }` stops it (`docs/jobs.md`). `timeout` belongs to foreground calls only. When a background call supplies `description`, the job row and its finished notice carry that summary as metadata; it never changes the command or its environment.
 
 ## Deadlines
 

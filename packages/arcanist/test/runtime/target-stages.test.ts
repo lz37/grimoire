@@ -215,4 +215,34 @@ describe('production target stages', () => {
       data: { reason: 'workspace_unknown' },
     })
   })
+
+  it('leaves array-item targets to the operation instead of inventing a call target', async () => {
+    const store = new MemoryAgentAccessStore()
+    store.registerRoot('child')
+    const stages = createTargetStages(catalogWithRepo())
+    const seen: unknown[] = []
+    const capture: Operation = async (_args, ctx) => {
+      seen.push(ctx.target)
+      return { value: { ok: true } }
+    }
+
+    // No default target exists, so a declaration treated as the call target
+    // would fail resolution before either operation could authorize its items.
+    await executeContract(
+      contract('wait'),
+      capture,
+      { jobs: [{ id: 'j1', target: 'node:dev' }] },
+      contextFor(store),
+      stages,
+    )
+    await executeContract(
+      contract('job_ls'),
+      capture,
+      { targets: ['ws:repo'] },
+      contextFor(store),
+      stages,
+    )
+
+    expect(seen).toEqual([undefined, undefined])
+  })
 })

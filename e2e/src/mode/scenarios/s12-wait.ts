@@ -1,0 +1,130 @@
+import { NODES, ROOT_A } from '../config.ts'
+
+import type { Check, Scenario } from '../scenario.ts'
+
+export const s12Wait: Scenario = {
+  id: 's12-wait',
+  task: 'wait for jobs and read job metadata',
+  nodes: ['a'],
+  steps: [
+    { tool: 'anchor', args: { node: NODES.a.alias } },
+    {
+      tool: 'shell',
+      args: {
+        workdir: ROOT_A,
+        command: "printf 'waited\\n'",
+        description: 'wait demo',
+        run_in_background: true,
+      },
+    },
+    // The short job finishes while the scripted model is still deciding; the
+    // wait must observe the terminal record rather than a stale running row.
+    {
+      delay_ms: 500,
+      tool: 'wait',
+      args: {
+        jobs: [{ target: `node:${NODES.a.alias}`, id: '$JOB_ID' }],
+        mode: 'all',
+        timeout: 5000,
+      },
+    },
+    { tool: 'job', args: { action: 'list' } },
+    {
+      tool: 'shell',
+      args: {
+        workdir: ROOT_A,
+        command: 'sleep 30',
+        description: 'long wait demo',
+        run_in_background: true,
+      },
+    },
+    { tool: 'job', args: { action: 'list' } },
+    {
+      tool: 'wait',
+      args: {
+        jobs: [{ target: `node:${NODES.a.alias}`, id: '$JOB_ID' }],
+        mode: 'all',
+        timeout: 200,
+      },
+    },
+    { tool: 'job', args: { action: 'kill', id: '$JOB_ID' } },
+    {
+      tool: 'shell',
+      args: {
+        workdir: ROOT_A,
+        command: "sleep 0.3; printf 'notice\\n'",
+        description: 'notice wait demo',
+        run_in_background: true,
+      },
+    },
+    {
+      tool: 'wait',
+      args: {
+        jobs: [{ target: `node:${NODES.a.alias}`, id: '$JOB_ID' }],
+        mode: 'all',
+        timeout: 5000,
+      },
+    },
+    { delay_ms: 500, tool: 'job', args: { action: 'list' } },
+    { text: 'wait complete' },
+  ],
+  check({ rows }) {
+    const [
+      ,
+      firstJob,
+      firstWait,
+      list,
+      secondJob,
+      listSecond,
+      secondWait,
+      kill,
+      noticeJob,
+      noticeWait,
+      listNotice,
+    ] = rows
+    const checks: Check[] = []
+    checks.push([
+      firstJob.result.includes('started'),
+      `the first background job started: ${firstJob.result}`,
+    ])
+    checks.push([
+      firstWait.result.includes('[ready]') && firstWait.result.includes('(completed)'),
+      `wait returns once the short job is terminal: ${firstWait.result.slice(0, 400)}`,
+    ])
+    checks.push([
+      list.result.includes('wait demo'),
+      `job list renders the first job's description: ${list.result.slice(0, 500)}`,
+    ])
+    checks.push([
+      secondJob.result.includes('started'),
+      `the long background job started: ${secondJob.result}`,
+    ])
+    checks.push([
+      listSecond.result.includes('long wait demo'),
+      `job list renders the second job's description: ${listSecond.result.slice(0, 500)}`,
+    ])
+    checks.push([
+      secondWait.result.includes('[timeout]') && secondWait.result.includes('pending jobs:'),
+      `a short wait returns pending without stopping the job: ${secondWait.result.slice(0, 500)}`,
+    ])
+    checks.push([
+      kill.result.startsWith('killed'),
+      `the pending job is still killable after the wait: ${kill.result}`,
+    ])
+    checks.push([
+      noticeJob.result.includes('started'),
+      `the notice job started: ${noticeJob.result}`,
+    ])
+    checks.push([
+      noticeWait.result.includes('[message]') && noticeWait.result.includes('pending jobs:'),
+      `a completion advisory ends the wait with the job pending: ${noticeWait.result.slice(0, 500)}`,
+    ])
+    checks.push([
+      listNotice.result.includes('notice wait demo') &&
+        listNotice.result.includes('(completed)') &&
+        !listNotice.result.includes('(running)'),
+      `the interrupted job still completed after the wait: ${listNotice.result.slice(0, 500)}`,
+    ])
+    return checks
+  },
+}

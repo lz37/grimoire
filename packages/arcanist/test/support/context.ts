@@ -19,6 +19,7 @@ export function makeContext(overrides: Partial<ToolContext> = {}): ToolContext {
     anchors: new MemoryAnchorStore(),
     bindings: {
       nodesFor: () => [],
+      locate: () => ({ kind: 'unknown' }),
       root: (node, workspace) => `/roots/${node}/${workspace}`,
       list: async () => [],
       bind: async (node, path) => ({
@@ -38,7 +39,7 @@ export function makeContext(overrides: Partial<ToolContext> = {}): ToolContext {
         holderCount: 0,
       }),
     },
-    node: { list: unused, info: unused, global: unused },
+    node: { list: unused, names: async () => [], info: unused, global: unused },
     workspace: {
       list: unused,
       open: unused,
@@ -80,6 +81,15 @@ export function makeContext(overrides: Partial<ToolContext> = {}): ToolContext {
     results: { list: unused, read: unused },
     shell: { run: unused },
     job: { list: unused, kill: unused },
+    wait: {
+      settle: async () => ({
+        jobs: [],
+        subagents: [],
+        pendingJobs: [],
+        pendingSubagents: [],
+        outcome: 'ready',
+      }),
+    },
     metrics: { observe: () => {} },
     ...overrides,
   }

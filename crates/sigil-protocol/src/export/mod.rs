@@ -37,6 +37,7 @@ use crate::rpc::fs::{
 };
 use crate::rpc::job::{
   JobGetParams, JobInfo, JobKillOutcome, JobKillParams, JobKillResult, JobListResult, JobStatus,
+  JobWaitMode, JobWaitParams, JobWaitResult,
 };
 use crate::rpc::lsp::{
   FormatStatus, LspAppliedAction, LspCapabilitiesParams, LspCapabilitiesResult, LspCodeAction,
@@ -603,6 +604,8 @@ fn push_declarations(out: &mut String, cfg: &Config) {
   push_type::<JobGetParams>(out, cfg);
   push_type::<JobKillParams>(out, cfg);
   push_type::<JobKillResult>(out, cfg);
+  push_type::<JobWaitParams>(out, cfg);
+  push_type::<JobWaitResult>(out, cfg);
   push_type::<ResultReadParams>(out, cfg);
   push_type::<ResultReadResult>(out, cfg);
   push_type::<ResultInfo>(out, cfg);
@@ -706,6 +709,7 @@ fn push_declarations(out: &mut String, cfg: &Config) {
   push_type::<WorkspaceReleaseOutcome>(out, cfg);
   push_type::<JobStatus>(out, cfg);
   push_type::<JobKillOutcome>(out, cfg);
+  push_type::<JobWaitMode>(out, cfg);
   push_type::<IncompleteReason>(out, cfg);
   push_type::<FactPartKind>(out, cfg);
   push_type::<ImageMediaType>(out, cfg);

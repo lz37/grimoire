@@ -10,6 +10,7 @@ import { s8Errors } from './scenarios/s8-errors.ts'
 import { s9ProtocolVersion } from './scenarios/s9-protocol-version.ts'
 import { s10Image } from './scenarios/s10-image.ts'
 import { s11Stream } from './scenarios/s11-stream.ts'
+import { s12Wait } from './scenarios/s12-wait.ts'
 
 import type { Scenario } from './scenario.ts'
 
@@ -27,4 +28,5 @@ export const SCENARIOS: readonly Scenario[] = [
   s8Errors,
   s9ProtocolVersion,
   s10Image,
+  s12Wait,
 ]

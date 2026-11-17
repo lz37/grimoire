@@ -55,6 +55,8 @@ fn wire_enums_declare_exactly_the_values_serde_emits() {
   literals("JobStatus", decl, &JobStatus::ALL);
   let decl = declaration(&module, "JobKillOutcome");
   literals("JobKillOutcome", decl, &JobKillOutcome::ALL);
+  let decl = declaration(&module, "JobWaitMode");
+  literals("JobWaitMode", decl, &JobWaitMode::ALL);
   let decl = declaration(&module, "IncompleteReason");
   literals("IncompleteReason", decl, &IncompleteReason::ALL);
   let decl = declaration(&module, "FactPartKind");

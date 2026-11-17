@@ -94,6 +94,7 @@ PASS s11-stream (5 checks)
 PASS s8-errors (6 checks)
 PASS s9-protocol-version (4 checks)
 PASS s10-image (4 checks)
+PASS s12-wait (11 checks)
 ```
 
 `s0-standard` boots a no-plugin `standard` profile and proves the native local

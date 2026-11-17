@@ -21,6 +21,7 @@ import type {
   PushPort,
   RpcPort,
   RuntimePorts,
+  WaitSource,
 } from 'arcanist'
 import type { NodeMeta, SigilHub } from 'sigil'
 
@@ -60,6 +61,13 @@ export interface HostPortOptions {
    * behind the pending release so the two cannot cross in either order.
    */
   readonly releases: AgentWorkspaceReleaser
+  /**
+   * Waiting for background jobs and subagents.
+   *
+   * The host owns the per-node `job.wait` fan-out and the subagent ledger, so
+   * the core never learns a node method or a dsh type.
+   */
+  readonly wait: WaitSource
 }
 
 /** A record view of a JSON value, for the fields a projection reads. */
@@ -206,6 +214,7 @@ export function buildPorts(ctx: Context, hub: SigilHub, options: HostPortOptions
       },
     },
     clock: { now: Date.now },
+    wait: options.wait,
     metrics: {
       observe: (tool, milliseconds, agentId) =>
         ctx.logger('grimoire.metrics').debug(`${tool} ${milliseconds}ms ${agentId}`),

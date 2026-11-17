@@ -127,6 +127,7 @@ describe('permission-filtered source pagination', () => {
     const list = vi.fn(async (_node?: string, _permitNode?: (node: string) => boolean) => rows)
     const bindings: BindingPort = {
       nodesFor: () => [],
+      locate: () => ({ kind: 'unknown' }),
       root: () => '',
       list,
       bind: vi.fn(),

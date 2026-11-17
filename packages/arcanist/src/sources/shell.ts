@@ -62,6 +62,9 @@ export function shellSource(rpc: RpcPort): ShellSource {
           max_bytes: maxBytes,
           ...(scope.workspace === undefined ? {} : { workspace: scope.workspace }),
           ...(input.shell === undefined ? {} : { shell: input.shell }),
+          // A description is job metadata; only the start form has a job to
+          // attach it to, so a foreground run never sends it.
+          ...(input.description === undefined ? {} : { description: input.description }),
         })
         // The id is the job's result: `job` lists it, `result` pages it, and
         // `job_finished` announces it. There is nothing else to copy.

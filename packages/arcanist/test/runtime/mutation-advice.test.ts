@@ -48,6 +48,15 @@ const image: ImagePort = {
 
 const clock: Clock = { now: () => 0 }
 const metrics: Metrics = { observe: () => {} }
+const wait: RuntimePorts['wait'] = {
+  settle: async () => ({
+    jobs: [],
+    subagents: [],
+    pendingJobs: [],
+    pendingSubagents: [],
+    outcome: 'ready',
+  }),
+}
 
 /** One core, with a transport that answers the method a test drives. */
 function arcanistAnswering(answers: Readonly<Record<string, unknown>>): {
@@ -72,6 +81,7 @@ function arcanistAnswering(answers: Readonly<Record<string, unknown>>): {
     clock,
     metrics,
     advice,
+    wait,
   }
   const arcanist = createArcanist(ports)
   return {
@@ -282,6 +292,7 @@ describe('mutation advice offers', () => {
       image,
       clock,
       metrics,
+      wait,
     }
     const ctx = createArcanist(ports).contextFor({
       agentId: 'agent-1',

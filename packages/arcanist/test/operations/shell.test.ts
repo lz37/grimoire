@@ -14,6 +14,10 @@ const ran: Produced = { value: { id: 'r1' }, text: '[exit 0]\nok' }
 
 const bindings: BindingPort = {
   nodesFor: () => ['dev'],
+  locate: (workspace) =>
+    workspace === 'proj'
+      ? { kind: 'unique', node: 'dev', path: '/real/dev/proj' }
+      : { kind: 'unknown' },
   root: (node, workspace) => `/real/${node}/${workspace}`,
   list: async () => [],
   bind: async (node, path) => ({
@@ -94,7 +98,7 @@ describe('shell.run', () => {
     ])
   })
 
-  it('does not claim to store the description the contract carries', async () => {
+  it('forwards the description as background job metadata', async () => {
     const run = vi.fn<ShellSource['run']>(async () => ran)
     const ctx: OperationContext = {
       ...makeContext({ shell: { run } }),
@@ -106,13 +110,20 @@ describe('shell.run', () => {
       ctx,
     )
 
-    const input = run.mock.calls[0]?.[1]
-    expect(Object.keys(input ?? {})).toEqual([
-      'workdir',
-      'command',
-      'shell',
-      'runInBackground',
-      'timeoutMs',
+    // The operation forwards the summary with the request; the shell source
+    // sends it only on a background start, where a job exists to carry it.
+    expect(run.mock.calls).toEqual([
+      [
+        { node: 'dev' },
+        {
+          workdir: '/srv/app',
+          command: 'ls',
+          shell: undefined,
+          runInBackground: false,
+          timeoutMs: 1000,
+          description: 'list files',
+        },
+      ],
     ])
   })
 

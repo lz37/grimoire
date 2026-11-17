@@ -44,6 +44,18 @@ function portsOf(hub: SigilHub, releases: AgentWorkspaceReleaser) {
     access: {} as AgentAccessStore,
     formatOnWrite: false,
     releases,
+    // The lease gate never asks this test to wait for anything.
+    wait: {
+      async settle() {
+        return {
+          jobs: [],
+          subagents: [],
+          pendingJobs: [],
+          pendingSubagents: [],
+          outcome: 'ready' as const,
+        }
+      },
+    },
   })
 }
 

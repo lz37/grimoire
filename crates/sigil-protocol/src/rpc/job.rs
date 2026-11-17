@@ -51,7 +51,9 @@ impl JobStatus {
 /// `id` is the job's result: the same name `shell.start` answered with, the same
 /// name `result.read` pages, and the same name `job_finished` carries. `kind` is
 /// the shell that runs the command and `label` is the command text as the caller
-/// gave it: the node does not rewrite either. `started_at` and `finished_at` are
+/// gave it: the node does not rewrite either. `description` is the caller's own
+/// one-line label from `shell.start`, carried through so a job row can be read
+/// without repeating the command. `started_at` and `finished_at` are
 /// Unix epoch milliseconds. `detail` is human-readable text that describes how a
 /// failed or killed job ended, and is never machine-parsed. `bytes` and `lines`
 /// are the stored result's size and last line number, so a caller can decide to
@@ -61,6 +63,10 @@ pub struct JobInfo {
   pub id: String,
   pub kind: ShellKind,
   pub label: String,
+  /// The caller's one-line description from `shell.start`, when it gave one.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub description: Option<String>,
   pub status: JobStatus,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
@@ -146,4 +152,61 @@ impl JobKillOutcome {
 pub struct JobKillResult {
   pub outcome: JobKillOutcome,
   pub job: JobInfo,
+}
+
+/// When `job.wait` may answer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum JobWaitMode {
+  /// Answer once every requested job is terminal.
+  #[default]
+  All,
+  /// Answer once the first requested job is terminal.
+  Any,
+}
+
+impl JobWaitMode {
+  /// Every mode, in emitted order.
+  pub const ALL: [Self; 2] = [Self::All, Self::Any];
+
+  /// The wire spelling, which is also the generated TypeScript literal.
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::All => "all",
+      Self::Any => "any",
+    }
+  }
+}
+
+/// `job.wait` parameters: which jobs to observe, and how long to wait.
+///
+/// `ids` is read in full before anything waits, so one unknown id answers `gone`
+/// for the whole call instead of hiding behind an earlier job's settlement.
+/// `timeout_ms` bounds this call only: an expired budget answers the current
+/// records, and the jobs keep running.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct JobWaitParams {
+  pub ids: Vec<String>,
+  /// Absent means `all`.
+  #[serde(default)]
+  pub mode: JobWaitMode,
+  pub timeout_ms: u64,
+}
+
+/// `job.wait` result: the records at the answer, and what is still pending.
+///
+/// `jobs` holds one snapshot per requested id in request order, whether or not
+/// it settled: a wait that timed out still answers with what the jobs are doing.
+/// `pending` names the requested ids that were not terminal at that moment, so a
+/// caller can wait again. `timed_out` is true only when the budget expired before
+/// the requested mode was satisfied; it is never an error, and nothing was
+/// cancelled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct JobWaitResult {
+  /// One snapshot per requested id, in request order.
+  pub jobs: Vec<JobInfo>,
+  /// Requested ids not terminal at the answer.
+  pub pending: Vec<String>,
+  /// True when the caller's budget expired before all/any was satisfied.
+  pub timed_out: bool,
 }

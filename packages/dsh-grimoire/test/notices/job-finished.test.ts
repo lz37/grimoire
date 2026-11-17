@@ -15,7 +15,7 @@ import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { NodeNotice } from 'sigil'
 import type { FakeNode } from 'sigil/testing'
 
-import type { JobFinished } from '#dsh-grimoire/notices/job-finished'
+import type { DeliverableAgent, JobFinished } from '#dsh-grimoire/notices/job-finished'
 
 import type { PluginHost } from '../support/plugin.js'
 
@@ -49,6 +49,11 @@ function finished(agent: string | undefined, id: string, lines = 24): Record<str
 
 /** The job one test payload stands for. */
 const JOB: JobFinished = { id: '3-1k', status: 'completed', exitCode: 0, bytes: 288, lines: 24 }
+
+/** One notice audience member; the unit cases never open either message door. */
+function audience(id: string, status: 'idle' | 'running' = 'idle'): DeliverableAgent {
+  return { id, status, followup: () => {}, inject: () => {} }
+}
 
 /** The text of one injected message. */
 function textOf(message: UserMessage | undefined): string {
@@ -132,12 +137,12 @@ describe('choosing the audience', () => {
   it('delivers once, to the Agent the payload names', () => {
     const received: Array<{ id: string; text: string }> = []
     const outcome = deliverJobFinished({
-      agents: [{ id: 'agent-1' }, { id: 'agent-2' }],
+      agents: [audience('agent-1'), audience('agent-2')],
       agent: 'agent-2',
       node: 'alpha',
       job: JOB,
-      inject: (agentId, text) => {
-        received.push({ id: agentId, text })
+      deliver: (target, text) => {
+        received.push({ id: target.id, text })
         return true
       },
     })
@@ -147,11 +152,11 @@ describe('choosing the audience', () => {
 
   it('reports a drop instead of broadcasting', () => {
     const received: string[] = []
-    const inject = (agentId: string): boolean => {
-      received.push(agentId)
+    const deliver = (target: DeliverableAgent): boolean => {
+      received.push(target.id)
       return true
     }
-    const base = { agents: [{ id: 'agent-1' }], node: 'alpha', job: JOB, inject }
+    const base = { agents: [audience('agent-1')], node: 'alpha', job: JOB, deliver }
     expect(deliverJobFinished({ ...base, agent: undefined })).toEqual({
       delivered: false,
       reason: 'agent_missing',
@@ -160,14 +165,14 @@ describe('choosing the audience', () => {
       delivered: false,
       reason: 'agent_unknown',
     })
-    // The failing injector still records the attempt: "undelivered" means the
+    // The failing deliverer still records the attempt: "undelivered" means the
     // address was right and the Agent disappeared in between, not that nobody
     // was tried.
-    const failing = (agentId: string): boolean => {
-      received.push(agentId)
+    const failing = (target: DeliverableAgent): boolean => {
+      received.push(target.id)
       return false
     }
-    expect(deliverJobFinished({ ...base, agent: 'agent-1', inject: failing })).toEqual({
+    expect(deliverJobFinished({ ...base, agent: 'agent-1', deliver: failing })).toEqual({
       delivered: false,
       reason: 'undelivered',
     })
@@ -190,13 +195,13 @@ describe('a notice over a live link', () => {
     node.send(notice(NOTIFY_JOB_FINISHED, finished('agent-1', '3-1k')))
     node.send(notice(NOTIFY_JOB_FINISHED, finished('agent-2', '4-2k', 7)))
 
-    await waitFor(() => first.injected.length === 1 && second.injected.length === 1)
+    await waitFor(() => first.wakes.length === 1 && second.wakes.length === 1)
     // Nothing else arrives afterwards: one job is one frame, one frame one message.
-    expect(first.injected).toHaveLength(1)
-    expect(second.injected).toHaveLength(1)
+    expect(first.wakes).toHaveLength(1)
+    expect(second.wakes).toHaveLength(1)
 
-    const firstText = textOf(first.injected[0])
-    const secondText = textOf(second.injected[0])
+    const firstText = textOf(first.wakes[0])
+    const secondText = textOf(second.wakes[0])
     // The node is the authenticated link's name, never the node's self-report
     // and never a field inside the payload.
     expect(firstText).toContain('result { node: "alpha", id: "3-1k", selector: ["-200"] }')
@@ -206,11 +211,11 @@ describe('a notice over a live link', () => {
     expect(secondText).toContain('result { node: "alpha", id: "4-2k", selector: ["-200"] }')
     expect(secondText).not.toContain('3-1k')
 
-    // Injected, not followed up: both Agents are idle and stay idle, reading the
-    // message at their next step.
-    expect(first.injected[0]).toMatchObject({ role: 'user', source: { kind: 'user' } })
-    expect(first.wakes).toHaveLength(0)
-    expect(second.wakes).toHaveLength(0)
+    // Both Agents are idle, so the notice wakes each one with its own follow-up
+    // turn; neither stays asleep with an unread message.
+    expect(first.wakes[0]).toMatchObject({ role: 'user', source: { kind: 'user' } })
+    expect(first.injected).toHaveLength(0)
+    expect(second.injected).toHaveLength(0)
   })
 
   it('drops a notice that names no Agent, and says why', async () => {
@@ -228,9 +233,9 @@ describe('a notice over a live link', () => {
     // rather than queued behind it.
     node.send(notice(NOTIFY_JOB_FINISHED, finished('agent-1', '4-2k')))
 
-    await waitFor(() => agent.injected.length === 1)
-    expect(agent.injected).toHaveLength(1)
-    expect(textOf(agent.injected[0])).toContain('4-2k')
+    await waitFor(() => agent.wakes.length === 1)
+    expect(agent.wakes).toHaveLength(1)
+    expect(textOf(agent.wakes[0])).toContain('4-2k')
     expect(host.logs.some((line) => line.message.includes('agent_missing'))).toBe(true)
   })
 
@@ -247,9 +252,9 @@ describe('a notice over a live link', () => {
     node.send(notice(NOTIFY_JOB_FINISHED, finished('agent-9', '3-1k')))
     node.send(notice(NOTIFY_JOB_FINISHED, finished('agent-1', '4-2k')))
 
-    await waitFor(() => agent.injected.length === 1)
-    expect(agent.injected).toHaveLength(1)
-    expect(textOf(agent.injected[0])).toContain('4-2k')
+    await waitFor(() => agent.wakes.length === 1)
+    expect(agent.wakes).toHaveLength(1)
+    expect(textOf(agent.wakes[0])).toContain('4-2k')
     expect(host.logs.some((line) => line.message.includes('agent_unknown'))).toBe(true)
   })
 })

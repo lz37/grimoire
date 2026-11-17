@@ -1,4 +1,5 @@
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { CallContext, ToolContext } from 'arcanist'
 
 import type { SigilToolErrorBoundary } from '#dsh-grimoire/tools/harness'
@@ -65,6 +66,13 @@ export function onGrimoireHost(listener: (host: GrimoireHost) => void): () => vo
 export interface GrimoireHost {
   /** Build one call's complete arcanist context. */
   contextFor(call: CallContext): ToolContext
+  /**
+   * The `subagent` replacement every mode Agent scope registers.
+   *
+   * It is one process-wide definition: the call's own `exec.agent` is the
+   * parent, so the mode plane needs no per-Agent closure.
+   */
+  readonly subagentTool: ToolDefinition
   /** The process-wide dsh failure boundary. */
   readonly errorBoundary: SigilToolErrorBoundary
   /** Record that one Agent was installed by the mode plane. */

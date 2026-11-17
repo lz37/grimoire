@@ -34,6 +34,10 @@ const scope = { node: 'dev', workspace: 'proj', root: '/roots/dev/proj' }
 /** One binding table that holds `proj` on `dev`, so a ws target resolves by name. */
 const bindings = {
   nodesFor: (workspace: string) => (workspace === 'proj' ? ['dev'] : []),
+  locate: (workspace: string) =>
+    workspace === 'proj'
+      ? ({ kind: 'unique', node: 'dev', path: '/roots/dev/proj' } as const)
+      : ({ kind: 'unknown' } as const),
   root: (node: string, workspace: string) => `/roots/${node}/${workspace}`,
   list: async () => [],
   bind: async (node: string, path: string) => ({

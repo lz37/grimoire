@@ -37,11 +37,14 @@
 //!
 //! The background-jobs slice adds `shell.start` plus the `job.*` family. `shell.start`
 //! registers one command as a job and answers immediately with its id; `job.list`,
-//! `job.get`, `job.output` and `job.kill` observe and stop it later. A job belongs to
-//! the node, not to the link that started it: it keeps running when the link drops and
-//! is still listed by the next link, while a restarted weaved answers `gone` because
-//! the job ids died with the process. The command's output is one ordered sequence
-//! across both pipes, so `job.output` resumes with the `next_seq` it last returned.
+//! `job.get`, `job.output` and `job.kill` observe and stop it later. `job.wait` is the
+//! one observation that sleeps: it answers when the requested mode is satisfied, when
+//! the caller's budget expires, or when the caller withdraws, and it never stops a job.
+//! A job belongs to the node, not to the link that started it: it keeps running when the
+//! link drops and is still listed by the next link, while a restarted weaved answers
+//! `gone` because the job ids died with the process. The command's output is one ordered
+//! sequence across both pipes, so `job.output` resumes with the `next_seq` it last
+//! returned.
 //!
 //! `fs.image` streams one image's bytes as standard padded base64 `event` frames and
 //! then answers with the metadata: path, media type, byte count, chunk count and the

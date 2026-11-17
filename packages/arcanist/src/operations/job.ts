@@ -1,24 +1,279 @@
+import { describeError, isSigilError } from 'sigil'
+
+import { CoreError } from '#arcanist/domain/errors'
+import { authorizeTarget, evaluateTarget } from '#arcanist/domain/permissions'
+import { selectTarget } from '#arcanist/domain/target'
+import { operationAccess } from '#arcanist/operations/access'
 import { optionalStrings, requiredString } from '#arcanist/operations/args'
 import { operationScope } from '#arcanist/operations/scope'
+import { textProduced } from '#arcanist/render/text'
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
+import { readItems } from '#arcanist/selection/items'
 import { assertSelector } from '#arcanist/selection/schema'
+import { jobDescription, renderJobRow } from '#arcanist/sources/job'
 
-import type { Operation } from '#arcanist/tools/pipeline'
+import type { JobInfo } from 'sigil'
+
+import type { Json } from '#arcanist/domain/errors'
+import type { Permissions } from '#arcanist/domain/permissions'
+import type { Scope } from '#arcanist/domain/scope'
+import type { Operation, OperationContext } from '#arcanist/tools/pipeline'
 import type { OperationTable } from '#arcanist/tools/registry'
 
+/** One target a job listing will query, after resolution and authorization. */
+interface JobTargetPlan {
+  /** The caller-facing spelling, `node:<node>` or `ws:<workspace>`. */
+  readonly target: string
+  /** The node whose jobs this target reads. */
+  readonly node: string
+  /** The scope the job port receives. */
+  readonly scope: Scope
+}
+
+/** One target the node could not answer for, kept visible instead of dropped. */
+interface JobTargetFailure {
+  readonly target: string
+  readonly code: string
+  readonly message: string
+}
+
+/** One aggregated job row: the job plus the target it was read under. */
+interface JobListRow {
+  readonly target: string
+  readonly node: string
+  readonly job: JobInfo
+}
+
 /**
- * `job.list`: background jobs on one target.
+ * Collapse several spellings of one node into one query.
  *
- * The contract accepts several targets and an omitted list meaning "every
- * visible target"; the current job port lists one scope. Those multi-target
- * semantics belong to the target routing stage that resolves `targets` into the
- * call's target, so the operation lists exactly the one scope it was handed.
+ * Two targets that resolve to the same node would otherwise list the same jobs
+ * twice. The lexicographically first spelling represents the node, and the
+ * final order is by that spelling, so the answer does not depend on the order
+ * the caller wrote.
+ */
+function dedupeTargets(plans: readonly JobTargetPlan[]): JobTargetPlan[] {
+  const byNode = new Map<string, JobTargetPlan>()
+  for (const plan of plans) {
+    const current = byNode.get(plan.node)
+    if (current === undefined || plan.target < current.target) byNode.set(plan.node, plan)
+  }
+  return [...byNode.values()].toSorted((left, right) =>
+    left.target < right.target ? -1 : left.target > right.target ? 1 : 0,
+  )
+}
+
+/** The explicit targets, authorized before any node is asked anything. */
+function explicitTargets(targets: readonly string[], ctx: OperationContext): JobTargetPlan[] {
+  const { permissions } = operationAccess(ctx)
+  const plans = targets.map((raw) => {
+    const target = selectTarget(raw, undefined, ['node', 'workspace'])
+    const resolved = authorizeTarget(permissions, target, ctx.bindings)
+    if (resolved.kind === 'workspace') {
+      return {
+        target: `ws:${resolved.workspace}`,
+        node: resolved.node,
+        scope: {
+          node: resolved.node,
+          workspace: resolved.workspace,
+          root: ctx.bindings.root(resolved.node, resolved.workspace),
+        },
+      }
+    }
+    if (resolved.kind === 'global') {
+      throw new CoreError('target_invalid', 'global is not a job target', {
+        reason: 'kind_not_allowed',
+        kind: 'global',
+        allowed: ['node', 'workspace'],
+      })
+    }
+    return { target: `node:${resolved.node}`, node: resolved.node, scope: { node: resolved.node } }
+  })
+  return dedupeTargets(plans)
+}
+
+/** The nodes one allowed workspace rule names, when that rule authorizes it there. */
+function workspaceNodes(
+  permissions: Permissions,
+  workspace: string,
+  ctx: OperationContext,
+): JobTargetPlan[] {
+  const plans: JobTargetPlan[] = []
+  for (const node of ctx.bindings.nodesFor(workspace)) {
+    if (evaluateTarget(permissions, { kind: 'workspace', workspace }, node) !== 'allow') continue
+    plans.push({
+      target: `ws:${workspace}`,
+      node,
+      scope: { node, workspace, root: ctx.bindings.root(node, workspace) },
+    })
+  }
+  return plans
+}
+
+/**
+ * Every permission-visible target.
+ *
+ * A node target is visible when the node rule allows it. A workspace target is
+ * visible when a workspace rule allows it and the mirror knows which node holds
+ * that alias; an alias no node currently reports has no jobs to list. Both sets
+ * collapse to the nodes they address, so each node is queried once.
+ */
+async function visibleTargets(ctx: OperationContext): Promise<JobTargetPlan[]> {
+  const { permissions } = operationAccess(ctx)
+  const nodes = await ctx.node.names(
+    (node) => evaluateTarget(permissions, { kind: 'node', node }, node) === 'allow',
+  )
+  const plans = nodes.map((node) => ({ target: `node:${node}`, node, scope: { node } }))
+  for (const rule of permissions.allow ?? []) {
+    if (rule.kind !== 'workspace') continue
+    plans.push(...workspaceNodes(permissions, rule.workspace, ctx))
+  }
+  return dedupeTargets(plans)
+}
+
+/**
+ * Whether one port value carries job rows.
+ *
+ * The job port projects the node's own answer into JSON, so this is the point
+ * that trusts its required identity fields; a malformed answer is an error, not
+ * an empty listing, because silently dropping it would hide every job behind a
+ * broken projection.
+ */
+function isJobRows(value: unknown): value is readonly JobInfo[] {
+  return (
+    Array.isArray(value) &&
+    value.every(
+      (row) =>
+        typeof row === 'object' &&
+        row !== null &&
+        !Array.isArray(row) &&
+        typeof row['id'] === 'string' &&
+        typeof row['kind'] === 'string' &&
+        typeof row['label'] === 'string' &&
+        typeof row['status'] === 'string' &&
+        typeof row['started_at'] === 'number' &&
+        typeof row['bytes'] === 'number' &&
+        typeof row['lines'] === 'number',
+    )
+  )
+}
+
+/** The jobs a target answered with, read from the port's own value. */
+function jobsOf(value: Json): readonly JobInfo[] {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new Error('job.list returned no value record')
+  }
+  const jobs = value['jobs']
+  if (!isJobRows(jobs)) throw new Error('job.list returned malformed job rows')
+  return jobs
+}
+
+/** One failed target as a stable row, never a dropped answer. */
+function failureOf(target: string, error: unknown): JobTargetFailure {
+  if (isSigilError(error)) return { target, code: error.code, message: error.message }
+  return { target, code: 'upstream_error', message: describeError(error) }
+}
+
+/** One aggregated row as a JSON value, with the target the caller names. */
+function rowValue(row: JobListRow): Json {
+  const job = row.job
+  const description = jobDescription(job)
+  return {
+    target: row.target,
+    node: row.node,
+    id: job.id,
+    kind: job.kind,
+    label: job.label,
+    status: job.status,
+    ...(job.detail === undefined ? {} : { detail: job.detail }),
+    ...(description === undefined ? {} : { description }),
+    started_at: job.started_at,
+    ...(job.finished_at === undefined ? {} : { finished_at: job.finished_at }),
+    bytes: job.bytes,
+    lines: job.lines,
+    ...(job.exit_code === undefined ? {} : { exit_code: job.exit_code }),
+  }
+}
+
+/** One target's answer: its rows, or the failure that kept it from answering. */
+type JobAnswer =
+  | { readonly plan: JobTargetPlan; readonly jobs: readonly JobInfo[] }
+  | { readonly plan: JobTargetPlan; readonly failure: JobTargetFailure }
+
+/**
+ * `job.list`: background jobs across one or more targets.
+ *
+ * An omitted `targets` lists every permission-visible target; an explicit list
+ * is exactly the targets it names, and an explicitly empty list is refused. Each
+ * target is resolved and authorized before any node is asked, aliases that name
+ * the same node are queried once, and the selector is applied to the merged
+ * rows — so page boundaries are stable across targets. A target that cannot
+ * answer stays visible as a failure row rather than disappearing.
  */
 export const jobList: Operation = async (args, ctx) => {
-  const scope = operationScope(ctx)
   const selector = optionalStrings(args, 'selector')
   assertSelector(READ_CAPABILITIES['job.list'], selector)
-  return ctx.job.list(scope, selector)
+  const targets = optionalStrings(args, 'targets')
+  if (targets !== undefined && targets.length === 0) {
+    throw new CoreError('bad_frame', 'job_ls does not accept an empty targets list', {
+      reason: 'invalid_params',
+      field: 'targets',
+    })
+  }
+  const plans = targets === undefined ? await visibleTargets(ctx) : explicitTargets(targets, ctx)
+
+  // Every target is queried once and answers on its own: one node's failure
+  // cannot hide another node's rows, and `Promise.all` keeps the plan order.
+  const answers: JobAnswer[] = await Promise.all(
+    plans.map(async (plan): Promise<JobAnswer> => {
+      try {
+        const produced = await ctx.job.list(plan.scope)
+        return { plan, jobs: jobsOf(produced.value) }
+      } catch (error) {
+        return { plan, failure: failureOf(plan.target, error) }
+      }
+    }),
+  )
+
+  const rows: JobListRow[] = []
+  const failures: JobTargetFailure[] = []
+  for (const answer of answers) {
+    if ('failure' in answer) {
+      failures.push(answer.failure)
+      continue
+    }
+    for (const job of answer.jobs) {
+      rows.push({ target: answer.plan.target, node: answer.plan.node, job })
+    }
+  }
+
+  const page = readItems(rows, selector, READ_CAPABILITIES['job.list'])
+  const lines = page.items.map((row) => renderJobRow(row.target, row.job))
+  for (const failure of failures) {
+    lines.push(`${failure.target} (failed) — ${failure.code}: ${failure.message}`)
+  }
+  const body = lines.length === 0 ? '(no jobs)' : lines.join('\n')
+  const next =
+    page.nextSelector === undefined
+      ? undefined
+      : targets === undefined
+        ? `job_ls { selector: ${JSON.stringify(page.nextSelector)} }`
+        : `job_ls { targets: ${JSON.stringify(targets)}, selector: ${JSON.stringify(page.nextSelector)} }`
+  const text = next === undefined ? body : `${body}\nnext: ${next}`
+  return textProduced(
+    {
+      jobs: page.items.map(rowValue),
+      total: page.total,
+      truncated: page.truncated,
+      failures: failures.map((failure) => ({
+        target: failure.target,
+        code: failure.code,
+        message: failure.message,
+      })),
+      ...(page.nextSelector === undefined ? {} : { next_selector: [...page.nextSelector] }),
+    },
+    text,
+  )
 }
 
 /**

@@ -44,13 +44,14 @@ const implementedKeys = [
   'result.list',
   'result.read',
   'shell.run',
+  'wait.settle',
   'workspace.close',
   'workspace.list',
   'workspace.open',
   'workspace.status',
 ]
 
-const laterKeys = ['subagent.start', 'wait.settle']
+const laterKeys = ['subagent.start']
 
 const stages: ContractStages = {
   resolveTarget: () => ({ kind: 'node', node: 'dev' }),
@@ -59,7 +60,7 @@ const stages: ContractStages = {
 }
 
 describe('P3 operation composition', () => {
-  it('binds exactly the 39 existing implementations and names the 2 later adapters', () => {
+  it('binds exactly the 40 existing implementations and names the later adapter', () => {
     expect(Object.keys(OPERATIONS).toSorted()).toEqual(implementedKeys)
     expect(
       CONTRACTS.filter((contract) => !(contract.adapter in OPERATIONS))

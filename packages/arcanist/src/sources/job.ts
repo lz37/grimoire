@@ -7,11 +7,32 @@ import type { JobInfo, JobKillResult, JobListResult } from 'sigil'
 import type { RpcPort } from '#arcanist/ports/types'
 import type { JobSource } from '#arcanist/sources/types'
 
+/**
+ * A job row as this host reads it.
+ *
+ * `description` is the caller's own command summary; it is optional on the wire
+ * because a job started before the field existed has none.
+ */
+type DescribedJob = JobInfo & { readonly description?: string }
+
+/** The job's short summary when the node reported one. */
+export function jobDescription(job: JobInfo): string | undefined {
+  const description = (job as DescribedJob).description
+  return typeof description === 'string' ? description : undefined
+}
+
 /** One job as one line: the id first, because that is what gets copied. */
 function renderJob(job: JobInfo): string {
+  const description = jobDescription(job)
   const detail = job.detail === undefined ? '' : ` — ${job.detail}`
   const exit = job.exit_code === undefined ? '' : `, exit ${job.exit_code}`
-  return `${job.id} (${job.status}) ${job.kind}: ${job.label}${detail} — ${job.bytes} B, ${job.lines} lines${exit}`
+  const summary = description === undefined ? job.label : `${job.label} — ${description}`
+  return `${job.id} (${job.status}) ${job.kind}: ${summary}${detail} — ${job.bytes} B, ${job.lines} lines${exit}`
+}
+
+/** One job row in a multi-target listing, with the target it was read under. */
+export function renderJobRow(target: string, job: JobInfo): string {
+  return `${target} ${renderJob(job)}`
 }
 
 /**

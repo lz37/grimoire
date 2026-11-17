@@ -804,12 +804,43 @@ describe('shell source', () => {
     // `job_finished` notice.
     expect(bg.value).toMatchObject({ id: '3-1k', resolved_as: 'bash' })
 
+    // A description is job metadata: the background start carries it, while a
+    // foreground run has no job to attach it to and its wire params stay as
+    // they were.
+    await source.run(scope, {
+      workdir: 'src',
+      command: 'sleep 2',
+      runInBackground: true,
+      description: 'wait a moment',
+    })
+    expect(request).toHaveBeenCalledWith('dev', 'shell.start', {
+      command: 'sleep 2',
+      workdir: 'src',
+      max_bytes: 50 * 1024,
+      workspace: 'proj',
+      description: 'wait a moment',
+    })
+
     // `shell.run` has no "no budget" state on the wire: the node kills the
     // command at its own timeout, so an omitted tool budget still crosses as one.
     expect(request).toHaveBeenNthCalledWith(1, 'dev', 'shell.run', {
       command: 'true',
       workdir: 'src',
       timeout_ms: DEFAULT_SHELL_TIMEOUT_MS,
+      max_bytes: 50 * 1024,
+      workspace: 'proj',
+    })
+
+    await source.run(scope, {
+      workdir: 'src',
+      command: 'true',
+      timeoutMs: 5,
+      description: 'ignored by a foreground run',
+    })
+    expect(request).toHaveBeenLastCalledWith('dev', 'shell.run', {
+      command: 'true',
+      workdir: 'src',
+      timeout_ms: 5,
       max_bytes: 50 * 1024,
       workspace: 'proj',
     })

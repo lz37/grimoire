@@ -1,8 +1,22 @@
 import { NOTIFY_JOB_FINISHED } from 'sigil'
 
+import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { JobStatus, NodeNotice } from 'sigil'
 
 import type { NoticeAgent } from '#dsh-grimoire/notices/agent'
+
+/**
+ * One notice audience member with both message doors.
+ *
+ * A job notice is the first kind whose wake policy is the host's: a running
+ * Agent receives context without a second turn, while an idle one is woken so
+ * the message is read at all.
+ */
+export interface DeliverableAgent extends NoticeAgent {
+  readonly status: 'idle' | 'running'
+  followup(message: UserMessage): void
+  inject(message: UserMessage): void
+}
 
 /** Label every injected job-finished message starts with. */
 export const JOB_FINISHED_LABEL = '[job finished]'
@@ -117,7 +131,7 @@ export type JobFinishedOutcome =
 /** Everything one delivery needs. */
 export interface JobFinishedDelivery {
   /** Every live Agent this plugin may address right now. */
-  readonly agents: readonly NoticeAgent[]
+  readonly agents: readonly DeliverableAgent[]
   /** The Agent the notice names, when the payload named one. */
   readonly agent: string | undefined
   /** Registry name of the node that finished the job, from its link. */
@@ -125,12 +139,12 @@ export interface JobFinishedDelivery {
   /** The job, as the notice described it. */
   readonly job: JobFinished
   /**
-   * Deliver one labelled user-source message to one Agent.
+   * Deliver one labelled message to one Agent.
    *
-   * The caller owns message construction and the "Agent already gone" case, and
-   * answers whether it reached anybody.
+   * The caller owns message construction, the busy/idle wake policy, and the
+   * "Agent already gone" case, and answers whether it reached anybody.
    */
-  readonly inject: (agentId: string, text: string) => boolean
+  readonly deliver: (agent: DeliverableAgent, text: string) => boolean
 }
 
 /**
@@ -143,9 +157,9 @@ export interface JobFinishedDelivery {
  *
  * Two rules shape the delivery:
  *
- * - **the notice is injected, never followed up.** The Agent may be idle, and
- *   waking it would be this plugin inventing work; the message waits for the next
- *   step, exactly like the notice it stands for;
+ * - **the caller's wake policy is the policy.** An idle Agent is woken with a
+ *   follow-up so it can read the notice; a running Agent receives it without
+ *   starting a second turn;
  * - **one job is one message.** The node emits one notice per job and never
  *   merges two, so the frame itself is the once-only mark.
  *
@@ -157,16 +171,15 @@ export interface JobFinishedDelivery {
  * notice that names no Agent, names one this plugin does not serve, or loses the
  * race against that Agent's disposal delivers nothing and says why, so the caller
  * can log the drop instead of guessing.
- * @param delivery - the audience, the notice, and the injector.
+ * @param delivery - the audience, the notice, and the deliverer.
  * @returns which Agent received it, or why nobody did.
  */
 export function deliverJobFinished(delivery: JobFinishedDelivery): JobFinishedOutcome {
   const agent = delivery.agent
   if (agent === undefined) return { delivered: false, reason: 'agent_missing' }
-  if (!delivery.agents.some((candidate) => candidate.id === agent)) {
-    return { delivered: false, reason: 'agent_unknown' }
-  }
-  if (!delivery.inject(agent, jobFinishedText(delivery.node, delivery.job))) {
+  const target = delivery.agents.find((candidate) => candidate.id === agent)
+  if (target === undefined) return { delivered: false, reason: 'agent_unknown' }
+  if (!delivery.deliver(target, jobFinishedText(delivery.node, delivery.job))) {
     return { delivered: false, reason: 'undelivered' }
   }
   return { delivered: true, agent }

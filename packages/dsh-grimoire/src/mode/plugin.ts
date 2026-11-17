@@ -51,13 +51,18 @@ export function apply(ctx: Context, config: ModeConfig = {}): void {
 function applyWithHost(ctx: Context, config: ModeConfig, host: GrimoireHost): void {
   const log = ctx.logger(name)
 
-  const definitions = createTools().map((spec) =>
-    toDshTool(
-      spec,
-      (call) => host.contextFor(call),
-      (message) => log.debug(message),
+  const definitions = [
+    ...createTools().map((spec) =>
+      toDshTool(
+        spec,
+        (call) => host.contextFor(call),
+        (message) => log.debug(message),
+      ),
     ),
-  )
+    // The built-in `subagent` is masked by the policy table; this is the one
+    // definition that takes its name in every mode Agent scope.
+    host.subagentTool,
+  ]
 
   const installer = new RemoteToolInstaller({
     log,

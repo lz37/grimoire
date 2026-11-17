@@ -532,6 +532,17 @@ describe('open', () => {
           }
     const arcanist = createArcanist({
       access: new MemoryAgentAccessStore(),
+      wait: {
+        async settle() {
+          return {
+            jobs: [],
+            subagents: [],
+            pendingJobs: [],
+            pendingSubagents: [],
+            outcome: 'ready' as const,
+          }
+        },
+      },
       rpc: {
         request: (nodeName, method, params, requestOptions) =>
           node.link.request(method, params, {

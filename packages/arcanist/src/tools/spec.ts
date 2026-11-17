@@ -14,6 +14,7 @@ import type {
   NodeSource,
   ResultSource,
   ShellSource,
+  WaitSource,
   WorkspaceSource,
 } from '#arcanist/sources/types'
 import type { Produced } from '#arcanist/tools/produced'
@@ -57,6 +58,7 @@ export interface Runtime {
   readonly results: ResultSource
   readonly shell: ShellSource
   readonly job: JobSource
+  readonly wait: WaitSource
   readonly metrics: Metrics
 }
 

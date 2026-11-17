@@ -21,6 +21,7 @@ use crate::rpc::fs::{
 };
 use crate::rpc::job::{
   JobGetParams, JobInfo, JobKillOutcome, JobKillParams, JobKillResult, JobListResult, JobStatus,
+  JobWaitMode, JobWaitParams, JobWaitResult,
 };
 use crate::rpc::lsp::{
   FormatStatus, LspAppliedAction, LspCapabilitiesParams, LspCapabilitiesResult, LspCodeAction,
@@ -139,6 +140,7 @@ fn job(status: JobStatus) -> JobInfo {
     id: "3-1k".to_string(),
     kind: ShellKind::Bash,
     label: "pnpm dev".to_string(),
+    description: None,
     status,
     detail: None,
     started_at: 1_761_800_000_000,
@@ -192,6 +194,7 @@ const DEDICATED_TEST_DECLARATIONS: &[&str] = &[
   "WorkspaceReleaseOutcome",
   "JobStatus",
   "JobKillOutcome",
+  "JobWaitMode",
   "IncompleteReason",
   "FactPartKind",
   "ImageMediaType",

@@ -12,6 +12,7 @@ const WORKSPACES: WorkspaceSummary[] = [
 function bindings(): BindingPort {
   return {
     nodesFor: () => [],
+    locate: () => ({ kind: 'unknown' }),
     root: () => '',
     list: async () => WORKSPACES,
     bind: async () => {

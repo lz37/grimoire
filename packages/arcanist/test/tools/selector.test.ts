@@ -27,7 +27,7 @@ describe('selector tool contracts', () => {
     const results = source()
     const ctx = makeContext({
       anchor: { node: 'dev', workspace: 'proj' },
-      node: { list: node, info: source(), global: source() },
+      node: { list: node, names: async () => [], info: source(), global: source() },
       workspace: {
         list: workspace,
         open: source(),
@@ -117,7 +117,7 @@ describe('selector tool contracts', () => {
     const status = source()
     const ctx = makeContext({
       anchor: { node: 'dev', workspace: 'proj' },
-      node: { list: source(), info, global: source() },
+      node: { list: source(), names: async () => [], info, global: source() },
       workspace: {
         list: source(),
         open: source(),
