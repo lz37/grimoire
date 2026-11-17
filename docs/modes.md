@@ -61,23 +61,19 @@ must also set `preset.enabled: false`.
 
 ## Where results live
 
-A tool result that is too large to inline is **not** kept by the host. The node
-writes it to its own `streams` directory (one append-only JSONL per result) and
-answers with an id; `result { node, id, selector }` pages it. The host keeps no
-bytes, no index, and no page token — the preset plane only forwards the call and, when
-the output is cut, renders the `Next:` line the node computed.
+A node/ws tool result that is too large to inline is written by the selected node to its own `streams` directory (one append-only JSONL per result) and answered with an id; `result_read { target, id, selector }` pages it. The dsh host keeps no copy or index of those node results.
 
-That split is why a result survives a host restart but not a node restart, and why
-the janitor (idle TTL, absolute lifetime, quota) runs on the node.
+Global MCP execution instead uses a dedicated host result directory, by default `grimoire/results` under dsh home with mode 0700. A trusted plugin setting may move that directory; model calls and global files cannot. The host provider runs the same Rust `result-core` through WASM, so ids, ownership, JSONL bytes, pages, retention and continuation are identical to the node provider. Global files never become results.
+
+On either provider, reopening after its owner's restart seals files left open by the previous process as incomplete; closed files remain subject to the same idle TTL, absolute lifetime and quota rules.
+
+Global MCP servers are declared only in the trusted `dsh-grimoire` plugin `mcp` map. Each entry is a stdio command with optional `args`, `env`, and `cwd`; `${VAR}` in an environment value expands from the host environment. The model-writable global file domain is not a configuration source, and no host `.mcp.json` or remote transport is introduced.
 
 ## Selectors
 
 Every reading action takes one shared `selector`; the mode plane forwards it
 unchanged. Remote file, result, MCP and shell-result reads parse and page on the
-node. Host-local collections — `node`, `workspace`, `global`, LSP answers and
-`grep` count rows — use the arcanist selection driver in `packages/arcanist`.
-The dsh-grimoire mode plane never parses a selector, computes a page, or rewrites
-a continuation.
+node. Host-local collections and global results use the shared Rust cores through their native or WASM providers. The dsh-grimoire mode plane never parses a selector, computes a page, or rewrites a continuation.
 
 ## Retired surface
 

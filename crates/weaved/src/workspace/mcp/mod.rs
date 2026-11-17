@@ -89,8 +89,7 @@ pub use self::config::McpServer;
 pub(crate) use self::config::discover;
 pub use self::manager::McpRuntime;
 use crate::exec::{StreamTask, Terminal, cancelled, deadline_error, decode, encode};
-use crate::stream::store::{Channel, EndReason, StreamStore};
-use crate::stream::writer::{GROUP_BYTES, Stream, Verdict};
+use crate::stream::{Channel, EndReason, GROUP_BYTES, Stream, StreamStore, Verdict};
 use crate::workspace::Registry;
 
 /// `data.reason` for an operation that needs a running server and has none.
@@ -446,7 +445,7 @@ fn response_budget(
 ) -> Result<u64, ProtocolError> {
   match max_bytes {
     None => Ok(DEFAULT_RESULT_BYTES),
-    Some(value) if crate::stream::writer::valid_budget(value, streams.limits()) => Ok(value),
+    Some(value) if crate::stream::valid_budget(value, streams.limits()) => Ok(value),
     Some(value) => Err(
       ProtocolError::new(
         ErrorCode::BadFrame,

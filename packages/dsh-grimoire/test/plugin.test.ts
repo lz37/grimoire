@@ -1,3 +1,8 @@
+import { existsSync } from 'node:fs'
+import { mkdtemp, rm, stat } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
 import { HEARTBEAT_PING_INTERVAL_MS, HEARTBEAT_PONG_TIMEOUT_MS, SIGIL_WS_PATH } from 'sigil'
 import { connectFakeNode, keypair, recordingLogger, waitFor } from 'sigil/testing'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -53,12 +58,18 @@ async function serve(
     readonly heartbeat?: Config['heartbeat']
     readonly name?: string
     readonly keys?: KeyMaterial
+    /** Host-plane MCP servers this deployment configures. */
+    readonly mcp?: Config['mcp']
+    /** Host result directory; `false` keeps the plugin's own default. */
+    readonly results?: Config['results'] | false
   } = {},
 ): Promise<{ host: PluginHost; agent: FakeAgent; keys: KeyMaterial }> {
   const keys = options.keys ?? keypair()
   const host = await startPlugin({
     trusted: [{ name: options.name ?? 'alpha', key: keys.publicKey }],
     heartbeat: options.heartbeat,
+    ...(options.mcp === undefined ? {} : { mcp: options.mcp }),
+    ...(options.results === undefined ? {} : { results: options.results }),
   })
   hosts.push(host)
   return { host, agent: host.createAgent('agent-1'), keys }
@@ -311,5 +322,114 @@ describe('plugin over a real socket', () => {
     expect(second.requests.map((request) => request.method)).toEqual(['workspace.list'])
     expect(first.requests).toHaveLength(0)
     expect(SIGIL_WS_PATH).toBe('/sigil')
+  })
+})
+
+/**
+ * The host plane as this plugin mounts it: trusted MCP configuration, the host's
+ * own result directory, and the `global` target of the MCP tools.
+ *
+ * Nothing here reaches a node. A `global` call either answers from the servers
+ * this process started or refuses with the reason it cannot — never by borrowing
+ * a node the caller did not name.
+ */
+describe('host plane', () => {
+  it('keeps the configured MCP map and result directory through the schema', () => {
+    const config = Config({
+      mcp: { alpha: { command: 'npx', args: ['-y', 'server'], env: { TOKEN: 'v' } } },
+      results: { path: '/var/tmp/grimoire-results' },
+    })
+    expect(config.mcp).toEqual({
+      alpha: { command: 'npx', args: ['-y', 'server'], env: { TOKEN: 'v' } },
+    })
+    expect(config.results).toEqual({ path: '/var/tmp/grimoire-results' })
+    // A profile that spells neither section keeps no host servers and lets the
+    // plugin resolve its own result directory.
+    expect(Config({}).mcp).toEqual({})
+    expect(Config({}).results).toEqual({})
+  })
+
+  it('keeps a remote url intact for the runtime to refuse', () => {
+    // The schema is not the refusal: an entry carrying `url` survives validation
+    // so the MCP reader answers `mcp_unsupported` instead of a missing command.
+    const config = Config({ mcp: { remote: { url: 'https://example.test/mcp' } } })
+    expect(config.mcp['remote']).toMatchObject({ url: 'https://example.test/mcp' })
+  })
+
+  it('starts the MCP servers this configuration names', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'grimoire-mcp-'))
+    const marker = join(root, 'started')
+    try {
+      // A real child process, so what the plugin proves is that it handed this
+      // configuration to its own runtime: the script's side effect is the
+      // observable. It speaks no MCP, so its handshake fails and the runtime
+      // retains that failure — the plugin still loads and unloads.
+      const { host } = await serve({
+        mcp: {
+          spawned: {
+            command: process.execPath,
+            args: ['-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'started')`],
+          },
+        },
+      })
+      await vi.waitFor(() => expect(existsSync(marker)).toBe(true))
+      await host.close()
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps a refused MCP configuration out of the rest of the plugin', async () => {
+    // A row the loader would hand over untyped: the schema keeps `url` intact
+    // and the runtime's own reader is what refuses it.
+    const mcp = { remote: { url: 'https://example.test/mcp' } } as unknown as Config['mcp']
+    const { host } = await serve({ mcp })
+
+    // The runtime never started; its refusal is handled where it happens and
+    // logged once, so a broken MCP row fails MCP calls and nothing else.
+    await vi.waitFor(() =>
+      expect(
+        host.logs.some(
+          (line) =>
+            line.level === 'warn' && line.message.includes('host MCP runtime did not start'),
+        ),
+      ).toBe(true),
+    )
+    // Disposal awaits that same promise: a startup that lost its owner leaves no
+    // rejection, timer or handle behind.
+    await host.close()
+  })
+
+  it('opens the default result directory under the harness home', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'grimoire-dsh-home-'))
+    const previous = process.env['DSH_HOME']
+    process.env['DSH_HOME'] = home
+    try {
+      const { host } = await serve({ results: false })
+      try {
+        // `grimoire/results` under the Harness home, not the global files
+        // domain and not a node path.
+        const info = await stat(join(home, 'grimoire', 'results'))
+        expect(info.isDirectory()).toBe(true)
+        expect(info.mode & 0o777).toBe(0o700)
+      } finally {
+        await host.close()
+      }
+    } finally {
+      if (previous === undefined) delete process.env['DSH_HOME']
+      else process.env['DSH_HOME'] = previous
+      await rm(home, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps host results in the directory the configuration names', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'grimoire-results-'))
+    try {
+      const { host } = await serve({ results: { path: join(root, 'results') } })
+      expect((await stat(join(root, 'results'))).isDirectory()).toBe(true)
+      await host.close()
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
   })
 })

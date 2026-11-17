@@ -47,6 +47,8 @@ export function makeContext(overrides: Partial<ToolContext> = {}): ToolContext {
       call: unused,
       resource: unused,
       control: unused,
+      hostList: unused,
+      hostCall: unused,
     },
     lsp: { list: unused, query: unused },
     global: {

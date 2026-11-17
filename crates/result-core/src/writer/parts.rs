@@ -15,7 +15,9 @@ use super::sequencer::{Fold, Folders, LineSequencer};
 use super::sink::ResultSink;
 use super::tail::TailWindow;
 use super::{Parts, Stream};
-use crate::stream::store::{Channel, EndReason, Handle, StreamStore};
+use crate::port::Storage;
+use crate::record::{Channel, EndReason};
+use crate::store::{Handle, Store};
 
 impl Parts {
   pub(super) fn new(retention: Retention) -> Self {
@@ -32,8 +34,8 @@ impl Parts {
   }
 
   /// The state of a result whose file already exists.
-  pub(super) fn attached(
-    store: &StreamStore,
+  pub(super) fn attached<S: Storage>(
+    store: &Store<S>,
     handle: Handle,
     retention: Retention,
   ) -> io::Result<Self> {
@@ -48,7 +50,7 @@ impl Parts {
   /// The guards are the state half of the old single guard: a closed or poisoned
   /// result absorbs nothing, and the verdict half stays in [`Stream::write`],
   /// which is the only caller that returns one.
-  pub(super) fn write(&mut self, stream: &Stream, channel: Channel, bytes: &[u8]) {
+  pub(super) fn write<S: Storage>(&mut self, stream: &Stream<S>, channel: Channel, bytes: &[u8]) {
     if self.end.is_some() || self.sink.poisoned() || self.refused {
       return;
     }
@@ -66,7 +68,7 @@ impl Parts {
   /// "close the previous line, write it, count the segment, render it, take the
   /// decision" and a chunk's thresholds never see a segment the earlier ones have
   /// not absorbed.
-  fn feed(&mut self, stream: &Stream, channel: Channel, bytes: &[u8]) {
+  fn feed<S: Storage>(&mut self, stream: &Stream<S>, channel: Channel, bytes: &[u8]) {
     let mut folds = std::mem::take(&mut self.folds);
     self.folders.fold(channel, bytes, &mut folds);
     for fold in folds.drain(..) {
@@ -78,13 +80,13 @@ impl Parts {
     // for the command to print another line.
     if bytes.last() == Some(&b'\n') {
       self.sequencer.close(channel, &mut self.lines);
-      self.append();
+      self.append(stream);
     }
     // The chunk's own inline decision, then its compaction: a spill that failed
     // here already poisoned the sink, and the old code skipped the compaction in
     // that case.
     if let Some(error) = self.inline_spill(stream) {
-      self.sink.fail(&error);
+      self.sink.fail(stream.store().as_ref(), &error);
       return;
     }
     self.maintain(stream);
@@ -96,11 +98,11 @@ impl Parts {
   /// closed and written *before* this segment is counted, so the buffer the inline
   /// decision reads already holds it. The group push itself has no side effects,
   /// which is why counting and rendering may come first.
-  fn segment(&mut self, stream: &Stream, fold: Fold) {
+  fn segment<S: Storage>(&mut self, stream: &Stream<S>, fold: Fold) {
     let channel = fold.channel;
     if !fold.continuation {
       self.sequencer.close(channel, &mut self.lines);
-      self.append();
+      self.append(stream);
     }
     self.folders.account(&fold);
     self.tail.push(&fold);
@@ -108,7 +110,7 @@ impl Parts {
     // A segment's inline decision: a failure poisons the sink and the chunk keeps
     // being consumed, exactly as the old per-segment check did.
     if let Some(error) = self.inline_spill(stream) {
-      self.sink.fail(&error);
+      self.sink.fail(stream.store().as_ref(), &error);
     }
   }
 
@@ -116,12 +118,12 @@ impl Parts {
   /// here on. One place compares, and the failure is handed back rather than
   /// applied because the callers differ in what follows it: a segment carries on,
   /// a chunk returns.
-  fn inline_spill(&mut self, stream: &Stream) -> Option<io::Error> {
+  fn inline_spill<S: Storage>(&mut self, stream: &Stream<S>) -> Option<io::Error> {
     if self.sink.memory_only()
       && stream
         .retention()
         .crossed_inline(self.folders.seen(), self.sink.buffered_len())
-      && let Err(error) = self.sink.spill(stream.store(), stream.agent())
+      && let Err(error) = self.sink.spill(stream.store().as_ref(), stream.agent())
     {
       // A spill that cannot write leaves the sink poisoned rather than pretending
       // the buffer is still the whole result.
@@ -135,28 +137,31 @@ impl Parts {
   /// A failed write poisons the sink and the loop keeps going: the lines after it
   /// land in the buffer, which is what the old `write_group`/`drain_queue` pair
   /// did once the file was gone.
-  fn append(&mut self) {
+  fn append<S: Storage>(&mut self, stream: &Stream<S>) {
     for line in self.lines.drain(..) {
-      if let Err(error) = self.sink.append(line) {
-        self.sink.fail(&error);
+      let ts = stream.store().now_s();
+      if let Err(error) = self.sink.append(line, ts) {
+        self.sink.fail(stream.store().as_ref(), &error);
       }
     }
   }
 
   /// One compaction attempt: maintenance, so a failure is reported and every byte
   /// the file already has stays there.
-  fn maintain(&mut self, stream: &Stream) {
+  fn maintain<S: Storage>(&mut self, stream: &Stream<S>) {
     if let Err(error) = self
       .sink
-      .compact(stream.store(), stream.retention(), self.end)
+      .compact(stream.store().as_ref(), stream.retention(), self.end)
     {
-      eprintln!("weaved: stream compaction failed: {error}");
+      stream
+        .store()
+        .warn(&format!("stream compaction failed: {error}"));
     }
   }
 
   /// Finish one channel's folder: its last (unterminated) line still folds out,
   /// and its segments take the same steps a chunk's segments take.
-  fn finish_channel(&mut self, stream: &Stream, channel: Channel) {
+  fn finish_channel<S: Storage>(&mut self, stream: &Stream<S>, channel: Channel) {
     let mut folds = std::mem::take(&mut self.folds);
     self.folders.finish(channel, &mut folds);
     for fold in folds.drain(..) {
@@ -170,9 +175,9 @@ impl Parts {
   /// These lines are written and nothing else: the old `close_stream` took no
   /// inline decision and no compaction, and the buffer they render into is not
   /// re-measured until the next chunk decides it.
-  fn close_stream(&mut self) {
+  fn close_stream<S: Storage>(&mut self, stream: &Stream<S>) {
     self.sequencer.close_all(&mut self.lines);
-    self.append();
+    self.append(stream);
   }
 
   /// Idempotent close: each channel's empty chunk and folder flush, then the last
@@ -181,13 +186,13 @@ impl Parts {
   /// An empty chunk is still a chunk: the old `feed(channel, &[])` took one inline
   /// decision and one compaction per channel before that channel's folder flush,
   /// and the lines `close_stream` writes take neither.
-  pub(super) fn finish(&mut self, stream: &Stream, reason: EndReason) -> Facts {
+  pub(super) fn finish<S: Storage>(&mut self, stream: &Stream<S>, reason: EndReason) -> Facts {
     if self.end.is_none() {
       for channel in Channel::ALL {
         self.feed(stream, channel, &[]);
         self.finish_channel(stream, channel);
       }
-      self.close_stream();
+      self.close_stream(stream);
       let reason = if self.lost() > 0 && reason == EndReason::SourceEnd {
         EndReason::Decode
       } else {
@@ -196,9 +201,9 @@ impl Parts {
       // The last group may have pushed the file past `Yp`: a closed result is
       // still compacted, so a reader never pays for a head nobody can use.
       self.maintain(stream);
-      match self.sink.close(reason) {
+      match self.sink.close(reason, stream.store().now_s()) {
         Ok(()) => self.end = Some(reason),
-        Err(error) => self.sink.fail(&error),
+        Err(error) => self.sink.fail(stream.store().as_ref(), &error),
       }
     }
     self.facts(self.end.unwrap_or(reason))

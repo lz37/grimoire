@@ -8,7 +8,7 @@ import { mcpSource } from '#arcanist/sources/mcp'
 import type { WorkspaceInfo } from 'sigil'
 
 import type { Json } from '#arcanist/domain/errors'
-import type { BindingPort, RpcPort } from '#arcanist/ports/types'
+import type { BindingPort, HostMcpPort, RpcPort } from '#arcanist/ports/types'
 import type { LspSource, McpSource } from '#arcanist/sources/types'
 
 /** Default workspace and concurrency budgets for one fan-out. */
@@ -94,8 +94,9 @@ export function mcpPort(
   rpc: RpcPort,
   bindings: BindingPort,
   options: FanoutOptions = DEFAULT_FANOUT,
+  host?: HostMcpPort,
 ): McpSource {
-  const inner = mcpSource(rpc)
+  const inner = mcpSource(rpc, host)
   return {
     ...inner,
     async list(scope, server, selector) {

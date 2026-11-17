@@ -9,7 +9,7 @@
 use vfs_core::fold::CONTINUATION;
 
 use super::sequencer::Fold;
-use crate::stream::store::Channel;
+use crate::record::Channel;
 
 /// One channel's rendered tail: the suffix of that channel's part of the virtual
 /// file, with folded continuations marked.
@@ -23,19 +23,19 @@ pub struct Tail {
 impl Tail {
   /// Bytes the three channels hold, for the shared-budget assertion.
   #[cfg(test)]
-  pub(super) fn total(&self) -> usize {
+  pub(crate) fn total(&self) -> usize {
     self.stdout.len() + self.stderr.len() + self.body.len()
   }
 }
 
 /// The per-channel slots and the one cap they share.
-pub(super) struct TailWindow {
+pub(crate) struct TailWindow {
   slots: [String; Channel::ALL.len()],
   cap: usize,
 }
 
 impl TailWindow {
-  pub(super) fn new(cap: usize) -> Self {
+  pub(crate) fn new(cap: usize) -> Self {
     Self {
       slots: Default::default(),
       cap,
@@ -48,7 +48,7 @@ impl TailWindow {
   /// The tail is the rendered view's suffix: a real line follows the previous one
   /// after a newline, and a continuation follows its own line behind the marker,
   /// exactly as a read shows them, without the line number.
-  pub(super) fn push(&mut self, fold: &Fold) {
+  pub(crate) fn push(&mut self, fold: &Fold) {
     let slot = &mut self.slots[fold.channel.index()];
     if fold.continuation {
       slot.push('\n');
@@ -63,7 +63,7 @@ impl TailWindow {
   }
 
   /// Keep the slots within their one shared budget.
-  pub(super) fn trim(&mut self) {
+  pub(crate) fn trim(&mut self) {
     let cap = self.cap;
     for channel in Channel::ALL {
       trim_from_the_front(self.slot(channel), cap);
@@ -91,7 +91,7 @@ impl TailWindow {
   }
 
   /// The one place slots become the named shape a caller reads.
-  pub(super) fn view(&self) -> Tail {
+  pub(crate) fn view(&self) -> Tail {
     Tail {
       stdout: self.slots[Channel::Stdout.index()].clone(),
       stderr: self.slots[Channel::Stderr.index()].clone(),
@@ -100,7 +100,7 @@ impl TailWindow {
   }
 
   /// Bytes the slots hold together.
-  pub(super) fn total(&self) -> usize {
+  pub(crate) fn total(&self) -> usize {
     self.slots.iter().map(String::len).sum()
   }
 

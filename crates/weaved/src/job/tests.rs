@@ -1,14 +1,16 @@
+use result_core::Limits;
+
 use super::*;
-use crate::stream::store::Limits;
+use crate::stream::{NativeStream, open_store};
 use crate::test_support::{page, temp_dir};
 
 fn store(label: &str) -> Arc<StreamStore> {
-  StreamStore::open(temp_dir(label), Limits::default()).expect("open store")
+  open_store(temp_dir(label), Limits::default()).expect("open store")
 }
 
 /// A store with thresholds small enough that one test can cross them.
 fn narrow_store(label: &str) -> Arc<StreamStore> {
-  StreamStore::open(
+  open_store(
     temp_dir(label),
     Limits {
       retain: 1024,

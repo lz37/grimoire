@@ -18,6 +18,8 @@ describe('mcp tool', () => {
         call: vi.fn(),
         resource: vi.fn(),
         control: vi.fn(),
+        hostList: vi.fn(),
+        hostCall: vi.fn(),
       },
     })
 
@@ -40,6 +42,8 @@ describe('mcp tool', () => {
         call,
         resource: vi.fn(),
         control: vi.fn(),
+        hostList: vi.fn(),
+        hostCall: vi.fn(),
       },
     })
 
@@ -69,6 +73,8 @@ describe('mcp tool', () => {
         call,
         resource,
         control: vi.fn(),
+        hostList: vi.fn(),
+        hostCall: vi.fn(),
       },
     })
 
@@ -133,6 +139,8 @@ describe('mcp tool', () => {
         call: vi.fn(),
         resource,
         control: vi.fn(),
+        hostList: vi.fn(),
+        hostCall: vi.fn(),
       },
     })
 

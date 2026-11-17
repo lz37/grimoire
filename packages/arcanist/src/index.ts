@@ -1,4 +1,9 @@
 export { CoreError } from '#arcanist/domain/errors'
+export { readItems } from '#arcanist/selection/items'
+export { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
+
+export type { ItemPage } from '#arcanist/selection/items'
+export type { ReadCapability } from '#arcanist/selection/capabilities'
 
 export type { FailureCode, Json } from '#arcanist/domain/errors'
 export type {
@@ -111,6 +116,9 @@ export type {
   Clock,
   GlobalEntry,
   GlobalStorePort,
+  HostMcpCallOptions,
+  HostMcpPort,
+  HostResultPort,
   ImagePort,
   ImageReadOptions,
   ImageTransform,
@@ -119,6 +127,7 @@ export type {
   NodeRegistryPort,
   ObservationStore,
   Precondition,
+  ResultReadInput,
   RpcPort,
   StoredImage,
   WorkspaceSummary,
@@ -136,6 +145,7 @@ export type {
   FsSource,
   GlobalSource,
   GrepOpts,
+  HostResultPlace,
   JobKillInput,
   JobSource,
   LspInput,
@@ -143,7 +153,7 @@ export type {
   LspSource,
   McpSource,
   NodeSource,
-  ResultReadInput,
+  ResultPlace,
   ResultSource,
   ShellInput,
   ShellSource,

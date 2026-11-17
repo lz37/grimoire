@@ -106,7 +106,7 @@ A foreground `shell` past its inline budget, or a background job, is a **stored 
 Target declaration metadata (plan §§27–29, runtime consumption not implemented): each tool declaration carries mutually exclusive `resultable` and `next_selectable`, an `execution` mode with an optional `execution_parameter`, `interruptible` execution, and structured `advisories`. Each advisory fixes its kind, sync/async delivery, always/conditional occurrence, trigger and condition, carried data, and idle wake-up behavior. These fields sit outside `parameters`; they are not call arguments, and the Pkl declarations are authoritative.
 
 - `shell` answers `{ tail, id?, facts }`. The id appears only when the output crossed `max_bytes` (default 50 KiB); a background job always has one.
-- `result_read { "target": "node:dev", "id": "7-1", "selector": ["-200"] }` reads a page. The selector is the same grammar a file read takes: `"100-200"`, `"100-"`, `"-100"`, `"100+20"`, several ranges at once, and `"raw"` to suppress `N:` numbering. The target contract adds `target:"global"` for host MCP execution results (plan §28, not implemented); global files never enter result listings.
+- `result_read { "target": "node:dev", "id": "7-1", "selector": ["-200"] }` reads a page. The selector is the same grammar a file read takes: `"100-200"`, `"100-"`, `"-100"`, `"100+20"`, several ranges at once, and `"raw"` to suppress `N:` numbering. `target:"global"` reads host MCP execution results from the dedicated host provider; global files never enter result listings.
 - `result_ls { "target": "node:dev" }` lists `{ results: [{ id, bytes, lines, created_s, last_read_s }] }`; the list is an item window, default 300, and returns `next_selector` when more remain. The global target lists only host execution results.
 - Line numbers are one monotonic sequence over the merged stream: any channel's newline ends a real line, and `↳` marks the continuation of a folded long line. There is no channel parameter and no page token.
 - `facts` reports `total_lines`, `head_dropped`, `partial_first_line`, `source_complete`, `incomplete_reason`, and, for a command, `exit_code`, `signal`, `duration_ms`.
@@ -115,11 +115,11 @@ Target declaration metadata (plan §§27–29, runtime consumption not implement
 
 ## Big MCP responses
 
-Target contract (plan §§27–28; the global host result provider is not implemented):
+Provider contract (plan §§27–28; the host dynamic-result backend is implemented, while the flat tool surface mounts in P10 and global static-resource routing lands in P8):
 
-- `mcp_call` is dynamic execution and takes `max_bytes` (default 50 KiB). A response that fits keeps the tool's structured value untouched. A larger one becomes a stored result on the selected provider: a node for node/ws targets, or the host for global. The answer carries the tail, an `id`, `facts.parts` (one entry per content block: index, kind, mime, bytes, stored) and a summary value `{ result, bytes, complete, parts }`; read the body with `result_read { target, id, selector }`.
-- Blocks that are not text (image, audio, a binary resource) never enter the stored body; they are listed in `facts.parts` and reach the model as their own content blocks.
-- `mcp_res` is a static, re-readable resource on every target. Its text is paged directly with `selector` and `next_selector`; it never creates a stored-result id, even when large. This supersedes the earlier resource-to-result overflow rule.
+- `mcp_tool_call` is dynamic execution with a 50 KiB inline budget. A response that fits keeps the tool's structured value untouched. A larger one becomes a stored result on the selected provider: a node for node/ws targets, or the host for global. The answer carries the tail, an `id`, `facts.parts` (one entry per content block: index, kind, mime, bytes, stored) and a summary value `{ result, bytes, complete, parts }`; read the body with `result_read { target, id, selector }`.
+- Blocks that are not text (image, audio, a binary resource) never enter the stored body; they are listed in `facts.parts` and projected separately from the text body.
+- `mcp_res` is a static, re-readable resource on every target. Its text is paged directly with `selector` and `next_selector`; it never creates a stored-result id, even when large.
 
 ## Errors
 

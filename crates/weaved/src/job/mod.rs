@@ -46,8 +46,7 @@ use sigil_protocol::rpc::shell::ShellKind;
 use tokio::sync::watch;
 
 use crate::shell::Tree;
-use crate::stream::store::{Channel, EndReason, StreamStore};
-use crate::stream::writer::{Stream, Verdict};
+use crate::stream::{Channel, EndReason, Stream, StreamStore, Verdict};
 use crate::sync::lock;
 
 /// How long a killed job's process group has to honour SIGTERM.
@@ -172,7 +171,7 @@ impl JobManager {
     let stream = match Stream::attach(Arc::clone(&streams), handle.clone(), max_bytes) {
       Ok(stream) => stream,
       Err(error) => {
-        let _ = std::fs::remove_file(&handle.path);
+        let _ = streams.remove(&handle.key);
         return Err(stream_error(&error));
       }
     };
@@ -183,7 +182,7 @@ impl JobManager {
         // The slot is refused before anything is spawned, so the result file
         // created above has no owner and must not survive the answer.
         drop(stream);
-        let _ = std::fs::remove_file(&handle.path);
+        let _ = streams.remove(&handle.key);
         return Err(
           ProtocolError::new(
             ErrorCode::Overloaded,
@@ -314,11 +313,13 @@ impl Drop for Reservation<'_> {
     }
     // A start that never happened leaves no result behind: the file was created
     // at reservation time, and nobody will ever read it.
-    if let Some(stream) = self.stream.take()
-      && let Some(path) = stream.path()
-    {
+    if let Some(stream) = self.stream.take() {
+      let store = Arc::clone(stream.store());
+      let key = stream.key();
       drop(stream);
-      let _ = std::fs::remove_file(path);
+      if let Some(key) = key {
+        let _ = store.remove(&key);
+      }
     }
     let mut jobs = lock(&self.manager.inner);
     jobs.reserved.remove(&self.id);

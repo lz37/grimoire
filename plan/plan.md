@@ -539,7 +539,7 @@ shell  → { resolved_as, tail: { stdout, stderr }, id?, facts }
 - 真实 dsh + weaved E2E：12 个场景通过（standard 基线、文件循环、anchor、文件页/目录、global、MCP 40 tools/3 resources 含 selector 翻页、LSP、shell/job、错误码、协议版本、图片、stored result）；真实模型全量 E2E 见 §20，含 `mcp list → next_selector → list → describe → resource`。
 - 未实现：Windows Job Object、PTC、macOS/Android/iOS 特定工作；macOS Seatbelt 随沙盒删除。本轮不做，见 §15.1。
 - 目标未实现：统一 `wait`、`job.wait` RPC、全量/多 target `job_ls`、`job_finished` 空闲唤醒与完成 advisory 去重，见 §26；当前代码仍是 `job { action: list | kill }` + 仅注入通知。
-- 目标未实现：global host result provider、`result_read` / `result_ls` 的 global target、共享 `result-core` 的 native/WASM 双构建，见 §27–§28；当前不把 global MCP 执行结果写入宿主 result。
+- 已实现（§27–§28）：共享 `result-core` native/WASM、宿主 result provider、`result_read` / `result_ls` 的 global target 与 global MCP call 后端；当前 grouped 工具面保持不变，41 工具原子切换见 P10。
 - 目标未实现：Pkl `execution` / `advisories` 的运行时消费与 drift gate，见 §29；当前 `job_finished` 仍不唤醒空闲 Agent，统一 wait/subagent 完成投递仍按 §26 待实现。
 - 2026-11-10 归并：原 `plan/pending.md` 的实现差异已并入 §5.1 / §7.2 / §8.1 / §10.1 / §13 / §16.3 / §19，未完成项进了 §15.1；该文件随后删除。
 
@@ -1574,7 +1574,7 @@ mcp.resource            { workspace, server, uri, selector? }
 - 文件仅有的上限来自存储层：单文件 body 64 KiB；一次 skill 删除最多 32 个 key。它们是文件/存储限制，不是 result 上限。
 - `updatedAt` / version 是存储元数据；不是 fs 的读后写 version，也不参与 LSP。
 - §24.1 的 global `mcp_tool_call` 是动态执行，推翻本节早期“global 没有执行输出”的前提。其超预算输出进入**宿主侧 result provider**，由 `result_read` / `result_ls` 的 `target:"global"` 访问；global 文件仍永不出现在 result 列表里。
-- 能力：`global` 文件可写、无 LSP、无 result；global MCP 静态读取只有 next，动态 call 有 host result。宿主 result 的实现与共享核心见 §27–§28，尚未实现。
+- 能力：`global` 文件可写、无 LSP、无 result；global MCP 静态读取只有 next，动态 call 有 host result。宿主 result 的实现与共享核心见 §27–§28。
 
 ---
 
@@ -1841,6 +1841,7 @@ declare const tools: {
 - **workspace MCP**：`workspace open` 成功后自动启动该 ws 配置的全部 MCP server，不再默认停在 `stopped`；`workspace close` 按 §24.4 的 lease、优雅退出和 timeout 契约结束该 ws 的 MCP server。
 - `workspace open` 仍是同步调用：启动该 ws 配置的全部 server，并等待每个启动尝试结束。只要 `.mcp.json` 声明了 server，就同步产生一次 `mcp_startup` advisory，携带逐 server 的 running/error 结果；无配置 server 时不产生。单个 server 启动失败写入 advisory，不回滚已经打开的 workspace；LSP 仍按原规则懒启动。
 - **node/global MCP**：分别随 node/host 的生命周期启动并常驻，不参与 `workspace open`，也没有 idle TTL。
+- global server 的唯一配置源是 dsh-grimoire 插件的受信任 `mcp` 配置映射；v0 每项只支持 stdio 的 `command` / `args` / `env` / `cwd`，并沿用 workspace 配置对 `env` 值的 `${VAR}` 展开。不得从模型可写的 global files 读取配置，不为宿主再发明 `.mcp.json`，也不开放 remote transport。
 - **TTL 只用于 workspace MCP**：`[mcp] idle_ms` 默认 `900000`（15 分钟），`0` 可禁用回收；node/global MCP 永不因 idle 被回收。
 - 对一个 workspace server 的 list、describe、call、resources、resource、reload 都刷新它的 idle deadline。有操作在途时不得回收；该次操作结束后重新计算 idle 窗口。
 - TTL 到期后节点结束 server 并发送现有 `mcp_idle_stopped`。之后的普通访问返回 `mcp_unavailable` + `idle_stopped`，**不隐式重启**；恢复入口是 `mcp_reload`。
@@ -2138,7 +2139,7 @@ permissions {
 
 - 核心通过同步存储抽象执行 append、原子 rewrite、snapshot read、remove 等操作；文件字节格式与操作计划由核心决定，适配器只落实 I/O 并回报失败。时钟、epoch、计数器与 sweep 触发也从平台注入。
 - **native adapter**：保留在 weaved，使用节点专用 result 目录与 `std::fs`；节点输出字节仍只留节点。
-- **WASM adapter**：由 dsh 宿主提供宿主专用 result 目录和同步文件操作；global 执行结果留宿主，不经过 global files storage domain，不映射成任意宿主目录。
+- **WASM adapter**：由 dsh 宿主提供宿主专用 result 目录和同步文件操作；默认目录是 dsh home 下的 `grimoire/results`（0700，受信任插件配置可覆盖）；global 执行结果留宿主，不经过 global files storage domain，不映射成任意宿主目录。
 - global result 复用同一 Agent 隔离、id 校验、selector、TTL 和清理规则；`result_read` / `result_ls` 的 target 只决定选择节点 provider 还是宿主 provider。
 - `packages/result-core-wasm` 不实现 fold、selector、压缩或清理策略。大段 body 以 typed bytes 穿越 WASM 边界，JSON/serde 只用于小型元数据，不让 TS 再解析 JSONL 或复制整套核心逻辑。
 - global MCP server 仍在宿主执行；不得为了复用节点 result 而把 global call 暗中转发到某个 node。

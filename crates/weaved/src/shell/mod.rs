@@ -61,8 +61,7 @@ use crate::exec::{StopSignal, StreamTask, Terminal, cancelled, deadline_error, d
 use crate::fs;
 use crate::job::{Job, JobManager};
 use crate::notices::Notices;
-use crate::stream::store::{Channel, EndReason, StreamStore};
-use crate::stream::writer::{Stream, Tail, Verdict, valid_budget};
+use crate::stream::{Channel, EndReason, Stream, StreamStore, Tail, Verdict, valid_budget};
 use crate::workspace::{Environment, Registry};
 
 /// The inline budget a request asked for, or the refusal it earns.

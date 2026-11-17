@@ -14,6 +14,7 @@ import { CoreError } from '#arcanist/domain/errors'
 import { textProduced } from '#arcanist/render/text'
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
 import { readLines } from '#arcanist/selection/lines'
+import { resultReadContinuation } from '#arcanist/sources/result'
 
 import type {
   Facts,
@@ -21,13 +22,14 @@ import type {
   McpListResult,
   McpResourcesResult,
   McpResult,
+  McpServerTools,
   McpSummary,
 } from 'sigil'
 
 import type { Json } from '#arcanist/domain/errors'
 import type { Scope } from '#arcanist/domain/scope'
-import type { RpcPort } from '#arcanist/ports/types'
-import type { McpSource } from '#arcanist/sources/types'
+import type { HostMcpPort, RpcPort } from '#arcanist/ports/types'
+import type { McpSource, ResultPlace, ToolSurface } from '#arcanist/sources/types'
 import type { Produced } from '#arcanist/tools/produced'
 
 function recordOf(value: unknown): Record<string, unknown> | undefined {
@@ -37,7 +39,7 @@ function recordOf(value: unknown): Record<string, unknown> | undefined {
 }
 
 /** The read hint and the honesty notes a stored answer carries. */
-function factsNotes(facts: Facts, id: string, node: string): string[] {
+function factsNotes(facts: Facts, place: ResultPlace, id: string, surface: ToolSurface): string[] {
   const notes: string[] = []
   if (facts.head_dropped) {
     notes.push('the head was dropped to stay within the retention budget')
@@ -50,13 +52,18 @@ function factsNotes(facts: Facts, id: string, node: string): string[] {
   }
   const selector = facts.total_lines > 200 ? '-200' : `1-${Math.max(facts.total_lines, 1)}`
   notes.push(
-    `${facts.total_lines} lines stored; read with result { node: "${node}", id: "${id}", selector: ["${selector}"] }`,
+    `${facts.total_lines} lines stored; read with ${resultReadContinuation(place, surface, id, [selector])}`,
   )
   return notes
 }
 
 /** One bounded dynamic answer: the upstream value when it fit, the summary when it did not. */
-function bounded(result: McpResult, node: string, render: (value: unknown) => string): Produced {
+function bounded(
+  result: McpResult,
+  place: ResultPlace,
+  render: (value: unknown) => string,
+  surface: ToolSurface,
+): Produced {
   if (result.id === undefined) {
     return textProduced(result.value as Json, render(result.value))
   }
@@ -75,7 +82,7 @@ function bounded(result: McpResult, node: string, render: (value: unknown) => st
       .join(', ')
     notes.push(`${skipped.length} block(s) not stored: ${described}`)
   }
-  notes.push(...factsNotes(result.facts, id, node))
+  notes.push(...factsNotes(result.facts, place, id, surface))
   const tail = summary.result.endsWith('\n') ? summary.result.slice(0, -1) : summary.result
   return textProduced(summary, [tail, ...notes].filter((part) => part.length > 0).join('\n'))
 }
@@ -107,9 +114,9 @@ function nextLine(
     : `\nnext: mcp { action: "${action}", server: ${JSON.stringify(server)}, selector: ${JSON.stringify(selector)} }`
 }
 
-function renderCatalog(result: McpListResult): string {
+function renderCatalog(servers: readonly McpServerTools[]): string {
   return (
-    result.servers
+    servers
       .map((row) => {
         const tools = row.tools.map((tool) => tool.name).join(', ')
         return `${row.server}: tools [${tools || 'none'}]${nextLine('list', row.server, row.next_selector)}`
@@ -193,6 +200,22 @@ function renderContent(result: unknown): string {
 /** A scope whose workspace the call already resolved; MCP never runs outside one. */
 type WorkspaceScope = Scope & { readonly workspace: string }
 
+/**
+ * The deployment's host MCP provider, or the refusal a global call owes.
+ *
+ * Nothing here falls back: a deployment that mounted no host plane has no
+ * catalog and no tool to call, so it answers `mcp_unavailable` rather than
+ * addressing a node the caller never named.
+ */
+function hostOf(host: HostMcpPort | undefined): HostMcpPort {
+  if (host === undefined) {
+    throw new CoreError('mcp_unavailable', 'no host MCP runtime is mounted', {
+      reason: 'mcp_unavailable',
+    })
+  }
+  return host
+}
+
 function workspaceOf(scope: Scope | undefined): WorkspaceScope {
   const workspace = scope?.workspace
   if (scope === undefined || workspace === undefined) {
@@ -208,8 +231,8 @@ function workspaceOf(scope: Scope | undefined): WorkspaceScope {
   }
 }
 
-/** MCP servers and tools over one workspace. */
-export function mcpSource(rpc: RpcPort): McpSource {
+/** MCP servers and tools over one workspace, plus the host plane when mounted. */
+export function mcpSource(rpc: RpcPort, host?: HostMcpPort): McpSource {
   return {
     async list(scope, server, selector) {
       const current = workspaceOf(scope)
@@ -218,7 +241,7 @@ export function mcpSource(rpc: RpcPort): McpSource {
         ...(server === undefined ? {} : { servers: [server] }),
         ...(selector === undefined ? {} : { selector }),
       })
-      return textProduced(result, renderCatalog(result))
+      return textProduced(result, renderCatalog(result.servers))
     },
 
     async describe(scope, server, tool, selector) {
@@ -271,7 +294,7 @@ export function mcpSource(rpc: RpcPort): McpSource {
       return textProduced(result as unknown as Json, renderResources(result))
     },
 
-    async call(scope, server, tool, args, maxBytes) {
+    async call(scope, server, tool, args, maxBytes, surface = 'grouped') {
       const current = workspaceOf(scope)
       const result = await rpc.request<McpResult>(current.node, METHOD_MCP_CALL, {
         workspace: current.workspace,
@@ -280,7 +303,7 @@ export function mcpSource(rpc: RpcPort): McpSource {
         arguments: args,
         max_bytes: maxBytes ?? DEFAULT_RESULT_BYTES,
       })
-      return bounded(result, current.node, renderContent)
+      return bounded(result, scope, renderContent, surface)
     },
 
     async resource(scope, server, uri, selector, maxBytes) {
@@ -306,6 +329,20 @@ export function mcpSource(rpc: RpcPort): McpSource {
         ...(server === undefined ? {} : { servers: [server] }),
       })
       return textProduced(result as Json, `${op} ${server ?? 'all servers'}`)
+    },
+
+    async hostList(server, selector) {
+      const servers = await hostOf(host).list(server, selector)
+      // The rows are the wire's own DTOs and the renderer is the one the node
+      // plane uses, so a global page reads exactly like a node page.
+      return textProduced({ servers: [...servers] }, renderCatalog(servers))
+    },
+
+    async hostCall(server, tool, args, options, surface = 'grouped') {
+      const result = await hostOf(host).call(server, tool, args, options)
+      // A host overflow is the same envelope: the tail, its block facts and a
+      // result continuation owned by the host provider.
+      return bounded(result, { kind: 'global' }, renderContent, surface)
     },
   }
 }

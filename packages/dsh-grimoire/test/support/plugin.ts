@@ -1,4 +1,7 @@
+import { mkdtemp, rm } from 'node:fs/promises'
 import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 import { Context } from '@deepseek-ai/cordis'
 import { SIGIL_WS_PATH } from 'sigil'
@@ -227,6 +230,16 @@ export interface PluginHostOptions {
   readonly services?: Readonly<Record<string, unknown>>
   /** Optional overrides for the preset declaration the plugin ships. */
   readonly preset?: Partial<Config['preset']>
+  /** Host-plane MCP servers, exactly as trusted plugin configuration spells them. */
+  readonly mcp?: Config['mcp']
+  /**
+   * Host result directory.
+   *
+   * Absent keeps a per-host temporary directory, so a test never writes into the
+   * machine's real Harness home. `false` omits the section entirely, which is
+   * what a test proving the plugin's own default path needs.
+   */
+  readonly results?: Config['results'] | false
 }
 
 /** Start the plugin against the stand-in registry and a real HTTP server. */
@@ -365,6 +378,10 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
   // `Config` supplies the heartbeat defaults the loader would have applied.
   // Arcanist's LSP hints are opt-in here: they make detection requests after an
   // open or mutation, so a test that is not about them keeps its wire quiet.
+  // The host result directory is this run's own unless the test pinned one:
+  // a suite must never write into the machine's real Harness home.
+  const ownedResults =
+    options.results === undefined ? await mkdtemp(join(tmpdir(), 'grimoire-results-')) : undefined
   apply(
     ctx,
     Config({
@@ -372,6 +389,10 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
       heartbeat: options.heartbeat,
       lsp: { configHints: false, ...options.lsp },
       ...(options.preset === undefined ? {} : { preset: options.preset }),
+      ...(options.mcp === undefined ? {} : { mcp: options.mcp }),
+      ...(options.results === false
+        ? {}
+        : { results: ownedResults === undefined ? options.results : { path: ownedResults } }),
     }),
   )
   applyMode(ctx, { preset: options.modePreset ?? '*' })
@@ -421,6 +442,7 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
         closed.resolve()
       })
       await closed.promise
+      if (ownedResults !== undefined) await rm(ownedResults, { recursive: true, force: true })
     },
   }
 }

@@ -52,8 +52,7 @@ use crate::notices::{Notices, Ready};
 use crate::observe::Watch;
 use crate::session::Surface;
 use crate::shell::{self, Shells};
-use crate::stream::read;
-use crate::stream::store::StreamStore;
+use crate::stream::StreamStore;
 use crate::workspace::{self, IdleStop, LspRuntime, McpRuntime, Registry, lsp, mcp};
 use crate::{fs, search};
 

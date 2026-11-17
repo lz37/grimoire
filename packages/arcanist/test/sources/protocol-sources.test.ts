@@ -121,7 +121,11 @@ describe('mcp source', () => {
     expect(call.text).toContain('tail line')
     expect(call.text).toContain('1 block(s) not stored: image image/png (16 B)')
     expect(call.text).toContain(
-      '1200 lines stored; read with result { node: "dev", id: "3-1k", selector: ["-200"] }',
+      '1200 lines stored; read with result { node: "dev", workspace: "proj", id: "3-1k", selector: ["-200"] }',
+    )
+    const flat = await source.call(scope, 'files', 'read_file', {}, undefined, 'flat')
+    expect(flat.text).toContain(
+      '1200 lines stored; read with result_read { target: "ws:proj", id: "3-1k", selector: ["-200"] }',
     )
     expect(request).toHaveBeenCalledWith('dev', 'mcp.call', {
       workspace: 'proj',
@@ -261,6 +265,130 @@ describe('mcp source', () => {
   it('requires a workspace', async () => {
     const source = mcpSource({ request: vi.fn() })
     await expect(source.list({ node: 'dev' })).rejects.toMatchObject({ code: 'target_required' })
+  })
+})
+
+/** A node link that fails if a global MCP call ever reaches a node. */
+const unusedRpc = (): RpcPort =>
+  makeRpc(() => {
+    throw new Error('a node must never answer a global MCP call')
+  }).port
+
+describe('host MCP plane', () => {
+  it('lists the host catalog through the same renderer a node page uses', async () => {
+    const rows = [
+      {
+        server: 'files',
+        tools: [{ name: 'read_file' }],
+        total: 40,
+        truncated: true,
+        next_selector: ['33-64'],
+      },
+    ]
+    const list = vi.fn(async () => rows)
+    const call = vi.fn()
+    const source = mcpSource(unusedRpc(), { list, call })
+
+    const outcome = await source.hostList('files', ['1-32'])
+
+    expect(outcome.text).toBe(
+      'files: tools [read_file]\nnext: mcp { action: "list", server: "files", selector: ["33-64"] }',
+    )
+    expect(outcome.value).toStrictEqual({ servers: rows })
+    expect(list.mock.calls).toEqual([['files', ['1-32']]])
+    expect(call).not.toHaveBeenCalled()
+  })
+
+  it('forwards the budget and signal and renders a fitting host answer', async () => {
+    const upstream = { content: [{ type: 'text', text: 'ok' }], isError: false }
+    const call = vi.fn(async () => ({ value: upstream, facts: mcpFacts }))
+    const source = mcpSource(unusedRpc(), { list: vi.fn(), call })
+    const controller = new AbortController()
+
+    const outcome = await source.hostCall(
+      'files',
+      'read_file',
+      { path: '/tmp/a' },
+      { timeout: 1500, signal: controller.signal, agent: 'agent' },
+    )
+
+    expect(outcome.value).toBe(upstream)
+    expect(outcome.text).toBe('ok')
+    expect(call.mock.calls).toEqual([
+      [
+        'files',
+        'read_file',
+        { path: '/tmp/a' },
+        { timeout: 1500, signal: controller.signal, agent: 'agent' },
+      ],
+    ])
+  })
+
+  it('keeps a tool-level isError answer a successful host call', async () => {
+    const upstream = { content: [{ type: 'text', text: 'bad arguments' }], isError: true }
+    const call = vi.fn(async () => ({ value: upstream, facts: mcpFacts }))
+    const source = mcpSource(unusedRpc(), { list: vi.fn(), call })
+
+    const outcome = await source.hostCall(
+      'files',
+      'read_file',
+      {},
+      { timeout: 100, agent: 'agent' },
+    )
+
+    expect(outcome.value).toBe(upstream)
+    expect(outcome.text).toBe('bad arguments')
+  })
+
+  it('renders a host overflow as the node summary and a global continuation', async () => {
+    const summary = {
+      result: 'tail line\n',
+      bytes: 70_000,
+      complete: true,
+      parts: [
+        { index: 0, kind: 'text', bytes: 69_984, stored: true },
+        { index: 1, kind: 'image', mime: 'image/png', bytes: 16, stored: false },
+      ],
+    }
+    const facts = { ...mcpFacts, bytes_seen: 70_000, bytes_kept: 70_000, total_lines: 1_200 }
+    const call = vi.fn(async () => ({ value: summary, id: '9-1k', facts }))
+    const source = mcpSource(unusedRpc(), { list: vi.fn(), call })
+
+    const outcome = await source.hostCall(
+      'files',
+      'read_file',
+      {},
+      { timeout: 500, agent: 'agent' },
+    )
+
+    expect(outcome.value).toBe(summary)
+    expect(outcome.text).toContain('tail line')
+    expect(outcome.text).toContain('1 block(s) not stored: image image/png (16 B)')
+    expect(outcome.text).toContain(
+      '1200 lines stored; read with result_read { target: "global", id: "9-1k", selector: ["-200"] }',
+    )
+  })
+
+  it('refuses a global list and call when no host runtime is mounted', async () => {
+    const source = mcpSource(unusedRpc())
+
+    await expect(source.hostList('files')).rejects.toMatchObject({
+      code: 'mcp_unavailable',
+      data: { reason: 'mcp_unavailable' },
+    })
+    await expect(
+      source.hostCall('files', 'ping', {}, { timeout: 100, agent: 'agent' }),
+    ).rejects.toMatchObject({
+      code: 'mcp_unavailable',
+      data: { reason: 'mcp_unavailable' },
+    })
+  })
+
+  it('has no static resource operation that could turn into a result', async () => {
+    const source = mcpSource(unusedRpc(), { list: vi.fn(), call: vi.fn() })
+
+    expect('hostResource' in source).toBe(false)
+    expect('hostResources' in source).toBe(false)
   })
 })
 

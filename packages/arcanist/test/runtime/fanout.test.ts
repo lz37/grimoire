@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import { lspPort, mcpPort } from '#arcanist/runtime/fanout'
 
@@ -82,6 +82,28 @@ describe('MCP fan-out', () => {
     ])
     expect(calls).toEqual([{ workspace: 'one', servers: ['e2e'], selector: ['33-64'] }])
     expect(outcome.value).toMatchObject({ servers: [{ server: 'e2e', total: 40 }] })
+  })
+
+  it('keeps the host plane out of the scope-less fan-out', async () => {
+    const hostList = vi.fn(async () => [])
+    const calls: string[] = []
+    const source = mcpPort(
+      rpc((node, method) => {
+        calls.push(`${node}:${method}`)
+        return { servers: [] }
+      }),
+      bindings(),
+      { maxWorkspaces: 1, concurrency: 1 },
+      { list: hostList, call: vi.fn() },
+    )
+
+    await source.hostList('files', ['1-32'])
+    expect(hostList.mock.calls).toEqual([['files', ['1-32']]])
+    expect(calls).toEqual([])
+
+    await source.list(undefined)
+    expect(calls).toEqual(['alpha:mcp.list'])
+    expect(hostList.mock.calls).toHaveLength(1)
   })
 
   it('keeps a failed workspace as one error row', async () => {

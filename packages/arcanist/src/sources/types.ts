@@ -1,5 +1,6 @@
 import type { Scope } from '#arcanist/domain/scope'
 import type { Window } from '#arcanist/domain/window'
+import type { HostMcpCallOptions, ResultReadInput } from '#arcanist/ports/types'
 import type { Produced } from '#arcanist/tools/produced'
 
 /** One literal edit. */
@@ -86,12 +87,6 @@ export interface JobKillInput {
   readonly id: string
 }
 
-/** What one stored-result read may carry beyond its scope and id. */
-export interface ResultReadInput {
-  readonly selector?: readonly string[]
-  readonly maxBytes?: number
-}
-
 /** A target permission predicate applied before listing and pagination. */
 export type NodeFilter = (node: string) => boolean
 
@@ -157,6 +152,7 @@ export interface McpSource {
     tool: string,
     args: unknown,
     maxBytes?: number,
+    surface?: ToolSurface,
   ): Promise<Produced>
   resource(
     scope: Scope,
@@ -166,10 +162,33 @@ export interface McpSource {
     maxBytes?: number,
   ): Promise<Produced>
   control(scope: Scope, op: 'start' | 'stop' | 'restart', server?: string): Promise<Produced>
+  /**
+   * The host plane's catalog for a `global` target.
+   *
+   * The deployment's host MCP provider answers; a deployment without one
+   * refuses `mcp_unavailable` instead of addressing a node. Rendering is the
+   * same catalog renderer the node plane uses, so both planes page identically.
+   */
+  hostList(server?: string, selector?: readonly string[]): Promise<Produced>
+  /**
+   * One tool on the host plane for a `global` target.
+   *
+   * The required contract `timeout` and the caller's signal travel with the
+   * call and cancel the upstream request; an oversized answer is the same
+   * stored-result envelope the node returns. A deployment without a host
+   * provider refuses `mcp_unavailable`, and nothing falls back to a node.
+   */
+  hostCall(
+    server: string,
+    tool: string,
+    args: Readonly<Record<string, unknown>>,
+    options: HostMcpCallOptions,
+    surface?: ToolSurface,
+  ): Promise<Produced>
 }
 
 /** Which public tool spelling a continuation must name. */
-export type LspSurface = 'grouped' | 'flat'
+export type ToolSurface = 'grouped' | 'flat'
 
 /** Language servers. */
 export interface LspSource {
@@ -177,9 +196,9 @@ export interface LspSource {
     scope: Scope | undefined,
     selector?: readonly string[],
     deadlineMs?: number,
-    surface?: LspSurface,
+    surface?: ToolSurface,
   ): Promise<Produced>
-  query(scope: Scope, op: LspOp, input: LspInput, surface?: LspSurface): Promise<Produced>
+  query(scope: Scope, op: LspOp, input: LspInput, surface?: ToolSurface): Promise<Produced>
 }
 
 /** The dsh-side global layer. */
@@ -191,10 +210,30 @@ export interface GlobalSource {
   delete(file: string): Promise<Produced>
 }
 
-/** Stored results on a node: the ones `shell` and `job` produced. */
+/** The host's own result store: no node and no workspace holds these bytes. */
+export interface HostResultPlace {
+  readonly kind: 'global'
+}
+
+/**
+ * Where one stored-result call reads from.
+ *
+ * A node or workspace scope keeps the node's own provider; the host place
+ * selects the deployment's host provider. The target the call already resolved
+ * to is the only input — a result never moves between the two stores, and one
+ * store is never used as a fallback for the other.
+ */
+export type ResultPlace = Scope | HostResultPlace
+
+/** Stored results: the ones `shell`, a job or a global call produced. */
 export interface ResultSource {
-  list(scope: Scope, selector?: readonly string[]): Promise<Produced>
-  read(scope: Scope, id: string, input: ResultReadInput): Promise<Produced>
+  list(place: ResultPlace, selector?: readonly string[], surface?: ToolSurface): Promise<Produced>
+  read(
+    place: ResultPlace,
+    id: string,
+    input: ResultReadInput,
+    surface?: ToolSurface,
+  ): Promise<Produced>
 }
 
 /** Remote shell. */

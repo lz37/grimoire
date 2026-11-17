@@ -1,4 +1,10 @@
-import type { FsImageTransform } from 'sigil'
+import type {
+  FsImageTransform,
+  McpResult,
+  McpServerTools,
+  ResultListResult,
+  ResultReadResult,
+} from 'sigil'
 
 import type { ImageAttachment } from '#arcanist/domain/image'
 import type { Bindings, NodeName, Scope } from '#arcanist/domain/scope'
@@ -69,6 +75,80 @@ export interface ImageReadOptions {
  */
 export interface ImagePort {
   read(scope: Scope, path: string, options?: ImageReadOptions): Promise<StoredImage>
+}
+
+/** What one stored-result read may carry beyond its provider and id. */
+export interface ResultReadInput {
+  readonly selector?: readonly string[]
+  readonly maxBytes?: number
+}
+
+/**
+ * The host's own stored execution results, when this deployment has them.
+ *
+ * One provider per process holds the results a global call produced. The port is
+ * deliberately neutral: it receives the calling Agent's own id — ownership is
+ * never inferred from a target or from global storage — and the same selector
+ * and page budget a node read takes, and it answers the wire's own DTOs. The
+ * provider owns the bytes, the numbering, the selector grammar, retention and
+ * expiry; nothing here parses a range, decodes a record or reads a file.
+ */
+export interface HostResultPort {
+  list(agentId: string, selector?: readonly string[]): Promise<ResultListResult>
+  read(agentId: string, id: string, input: ResultReadInput): Promise<ResultReadResult>
+}
+
+/**
+ * How one host MCP call is bounded.
+ *
+ * `timeout` is the contract's required millisecond budget and `signal` is the
+ * caller's own cancellation: both cancel the upstream request itself, never only
+ * the host's wait. A host that owns an MCP runtime therefore never leaves
+ * unowned work behind when the caller stops waiting.
+ */
+export interface HostMcpCallOptions {
+  /** The calling Agent, which also owns any result stored by this call. */
+  readonly agent: string
+  /** Required cancellation budget in milliseconds, at least 1. */
+  readonly timeout: number
+  /** Caller cancellation, when the call has one. */
+  readonly signal?: AbortSignal
+}
+
+/**
+ * The host plane's own MCP servers, when this deployment mounted them.
+ *
+ * Neutral on purpose: it names a server (and the item window a `mcp_ls` pages)
+ * or a server/tool/argument triple with its budget, and answers the wire's own
+ * DTOs. The provider owns the stdio runtime, the catalog it enumerates and the
+ * host result an oversized call stored; nothing here speaks an SDK type, parses
+ * a selector, or reads a result file. Absent means the deployment has no host
+ * MCP plane at all, so a `global` MCP call refuses rather than addressing a node.
+ */
+export interface HostMcpPort {
+  /**
+   * One page of tool summaries per selected server.
+   *
+   * `server` narrows to one configured server; the selector pages its tool
+   * summaries, and each row carries its own `total`, `truncated`, and
+   * `next_selector`, exactly as the node reports them.
+   */
+  list(server?: string, selector?: readonly string[]): Promise<readonly McpServerTools[]>
+  /**
+   * Run one tool.
+   *
+   * The upstream's own answer is returned untouched: a tool-level `isError`
+   * result is a successful call, not a transport failure. An answer that
+   * crossed the host's inline budget arrives as the same `McpResult` envelope
+   * a node produces — an `id` plus its `McpSummary` — so both planes render and
+   * continue identically.
+   */
+  call(
+    server: string,
+    tool: string,
+    args: Readonly<Record<string, unknown>>,
+    options: HostMcpCallOptions,
+  ): Promise<McpResult>
 }
 
 /** Workspace alias operations on top of pure resolution. */

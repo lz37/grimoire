@@ -1,0 +1,500 @@
+{
+  "version": 1,
+  "clock": 1762761600000,
+  "limits": {
+    "retain": 3000,
+    "compactAt": 6000,
+    "discard": 200000,
+    "idleTtlMs": 60000,
+    "maxLifetimeMs": 600000,
+    "quota": 100000,
+    "sweepIntervalMs": 1000
+  },
+  "cases": [
+    {
+      "name": "emoji-across-chunks",
+      "agent": "emoji",
+      "stream": {
+        "kind": "create",
+        "maxBytes": 1200
+      },
+      "ops": [
+        {
+          "op": "write",
+          "channel": "stdout",
+          "text": "héllo "
+        },
+        {
+          "op": "write",
+          "channel": "stdout",
+          "hex": "f0 9f"
+        },
+        {
+          "op": "write",
+          "channel": "stdout",
+          "hex": "98 80"
+        },
+        {
+          "op": "write",
+          "channel": "stdout",
+          "text": " family 👨‍👩‍"
+        },
+        {
+          "op": "write",
+          "channel": "stdout",
+          "text": "👧‍👦 done"
+        },
+        {
+          "op": "write",
+          "channel": "stderr",
+          "text": "warn\n"
+        },
+        {
+          "op": "finish",
+          "reason": "source-end"
+        },
+        {
+          "op": "tail"
+        },
+        {
+          "op": "state"
+        },
+        {
+          "op": "id"
+        },
+        {
+          "op": "page",
+          "selector": ["1-"]
+        },
+        {
+          "op": "storePage",
+          "id": "1-1",
+          "selector": ["1-"]
+        }
+      ]
+    },
+    {
+      "name": "crlf-and-blank-lines",
+      "stream": {
+        "kind": "create",
+        "maxBytes": 1200
+      },
+      "ops": [
+        {
+          "op": "write",
+          "channel": "stdout",
+          "text": "a\r\nb\r\n"
+        },
+        {
+          "op": "write",
+          "channel": "stdout",
+          "text": "\r\n"
+        },
+        {
+          "op": "write",
+          "channel": "stdout",
+          "text": "c"
+        },
+        {
+          "op": "finish",
+          "reason": "source-end"
+        },
+        {
+          "op": "tail"
+        },
+        {
+          "op": "page",
+          "selector": ["1-"]
+        },
+        {
+          "op": "page",
+          "selector": ["2-3", "raw"]
+        },
+        {
+          "op": "state"
+        }
+      ]
+    },
+    {
+      "name": "invalid-utf8",
+      "stream": {
+        "kind": "create",
+        "maxBytes": 1200
+      },
+      "ops": [
+        {
+          "op": "write",
+          "channel": "stdout",
+          "hex": "ff fe 41 0a"
+        },
+        {
+          "op": "write",
+          "channel": "stdout",
+          "hex": "e4 b8"
+        },
+        {
+          "op": "write",
+          "channel": "stdout",
+          "hex": "ad 0a"
+        },
+        {
+          "op": "write",
+          "channel": "stdout",
+          "hex": "80 80 0a"
+        },
+        {
+          "op": "write",
+          "channel": "stderr",
+          "text": "tail\n"
+        },
+        {
+          "op": "finish",
+          "reason": "source-end"
+        },
+        {
+          "op": "tail"
+        },
+        {
+          "op": "page",
+          "selector": ["1-"]
+        },
+        {
+          "op": "state"
+        }
+      ]
+    },
+    {
+      "name": "single-over-budget-line",
+      "stream": {
+        "kind": "create",
+        "maxBytes": 1200
+      },
+      "ops": [
+        {
+          "op": "write",
+          "channel": "stdout",
+          "text": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        {
+          "op": "write",
+          "channel": "stdout",
+          "text": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
+        },
+        {
+          "op": "finish",
+          "reason": "source-end"
+        },
+        {
+          "op": "page",
+          "selector": ["1-"]
+        },
+        {
+          "op": "page",
+          "selector": ["1-"],
+          "maxBytes": 300
+        },
+        {
+          "op": "tail"
+        },
+        {
+          "op": "state"
+        }
+      ]
+    },
+    {
+      "name": "head-drop-compaction",
+      "stream": {
+        "kind": "create",
+        "maxBytes": 1200
+      },
+      "ops": [
+        {
+          "op": "write",
+          "channel": "stdout",
+          "text": "row xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n",
+          "times": 40
+        },
+        {
+          "op": "write",
+          "channel": "stdout",
+          "text": "row xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n",
+          "times": 40
+        },
+        {
+          "op": "write",
+          "channel": "stdout",
+          "text": "row xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n",
+          "times": 30
+        },
+        {
+          "op": "finish",
+          "reason": "source-end"
+        },
+        {
+          "op": "page",
+          "selector": ["1-"]
+        },
+        {
+          "op": "tail"
+        },
+        {
+          "op": "state"
+        },
+        {
+          "op": "id"
+        },
+        {
+          "op": "list"
+        }
+      ]
+    },
+    {
+      "name": "closed-incomplete",
+      "stream": {
+        "kind": "create",
+        "maxBytes": 1200
+      },
+      "ops": [
+        {
+          "op": "write",
+          "channel": "stdout",
+          "text": "partial\n"
+        },
+        {
+          "op": "finish",
+          "reason": "ceiling"
+        },
+        {
+          "op": "finish",
+          "reason": "disconnect"
+        },
+        {
+          "op": "page",
+          "selector": ["1-"]
+        },
+        {
+          "op": "state"
+        }
+      ]
+    },
+    {
+      "name": "selector-continuation",
+      "stream": {
+        "kind": "create",
+        "maxBytes": 1200
+      },
+      "ops": [
+        {
+          "op": "write",
+          "channel": "stdout",
+          "text": "x\n",
+          "times": 60
+        },
+        {
+          "op": "finish",
+          "reason": "source-end"
+        },
+        {
+          "op": "page",
+          "selector": ["1-"],
+          "maxBytes": 25
+        },
+        {
+          "op": "page",
+          "follow": true,
+          "maxBytes": 25
+        },
+        {
+          "op": "page",
+          "follow": true,
+          "maxBytes": 25
+        },
+        {
+          "op": "page",
+          "follow": true,
+          "maxBytes": 25
+        },
+        {
+          "op": "state"
+        }
+      ]
+    },
+    {
+      "name": "checkpoint-seek",
+      "stream": {
+        "kind": "create",
+        "maxBytes": 1200
+      },
+      "limits": {
+        "compactAt": 200000,
+        "discard": 400000
+      },
+      "dumpFiles": false,
+      "ops": [
+        {
+          "op": "write",
+          "channel": "stdout",
+          "text": "x\n",
+          "times": 1100
+        },
+        {
+          "op": "finish",
+          "reason": "source-end"
+        },
+        {
+          "op": "page",
+          "selector": ["1030-"]
+        },
+        {
+          "op": "page",
+          "selector": ["1-2"]
+        },
+        {
+          "op": "state"
+        }
+      ]
+    },
+    {
+      "name": "restart-seal",
+      "stream": {
+        "kind": "create",
+        "maxBytes": 1200
+      },
+      "ops": [
+        {
+          "op": "write",
+          "channel": "stdout",
+          "text": "orphan\n"
+        },
+        {
+          "op": "reopen"
+        },
+        {
+          "op": "storePage",
+          "id": "1-1",
+          "selector": ["1-"]
+        },
+        {
+          "op": "advance",
+          "ms": 60001
+        },
+        {
+          "op": "sweep"
+        },
+        {
+          "op": "resolve",
+          "id": "1-1",
+          "expectError": true
+        },
+        {
+          "op": "storePage",
+          "id": "1-1",
+          "selector": ["1-"],
+          "expectError": true
+        },
+        {
+          "op": "list"
+        }
+      ]
+    },
+    {
+      "name": "missing-result",
+      "stream": {
+        "kind": "create",
+        "maxBytes": 1200
+      },
+      "ops": [
+        {
+          "op": "resolve",
+          "id": "9-9",
+          "expectError": true
+        },
+        {
+          "op": "resolve",
+          "id": "not-an-id",
+          "expectError": true
+        },
+        {
+          "op": "storePage",
+          "id": "9-9",
+          "expectError": true
+        },
+        {
+          "op": "list"
+        },
+        {
+          "op": "sweep"
+        }
+      ]
+    },
+    {
+      "name": "in-memory-result",
+      "stream": {
+        "kind": "foreground",
+        "maxBytes": 1200
+      },
+      "ops": [
+        {
+          "op": "write",
+          "channel": "stdout",
+          "text": "kept in memory\n"
+        },
+        {
+          "op": "state"
+        },
+        {
+          "op": "id"
+        },
+        {
+          "op": "page",
+          "selector": ["1-"],
+          "expectError": true
+        },
+        {
+          "op": "finish",
+          "reason": "source-end"
+        },
+        {
+          "op": "tail"
+        },
+        {
+          "op": "list"
+        }
+      ]
+    },
+    {
+      "name": "ceiling-verdict",
+      "stream": {
+        "kind": "create",
+        "maxBytes": 1200
+      },
+      "limits": {
+        "discard": 20000
+      },
+      "ops": [
+        {
+          "op": "write",
+          "channel": "stdout",
+          "text": "xxxxxxxx\n",
+          "times": 3000
+        },
+        {
+          "op": "write",
+          "channel": "stdout",
+          "text": "late\n"
+        },
+        {
+          "op": "state"
+        },
+        {
+          "op": "finish",
+          "reason": "source-end"
+        },
+        {
+          "op": "page",
+          "selector": ["1-"]
+        }
+      ]
+    }
+  ]
+}

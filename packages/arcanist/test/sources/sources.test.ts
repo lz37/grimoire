@@ -6,9 +6,12 @@ import { nodeSource } from '#arcanist/sources/node'
 import { resultSource } from '#arcanist/sources/result'
 import { workspaceSource } from '#arcanist/sources/workspace'
 
+import type { ResultListResult, ResultReadResult } from 'sigil'
+
 import type {
   BindingPort,
   GlobalStorePort,
+  HostResultPort,
   NodeInfo,
   NodeRegistryPort,
   RpcPort,
@@ -475,56 +478,132 @@ describe('lsp source', () => {
 })
 
 describe('result source', () => {
-  it('lists and reads stored results through the node', async () => {
+  const listResult: ResultListResult = {
+    results: [
+      {
+        id: '3-1k',
+        bytes: 10,
+        lines: 2,
+        created_s: 1,
+        last_read_s: 2,
+        closed: true,
+      },
+    ],
+    total: 1,
+    truncated: true,
+    next_selector: ['2-1'],
+  }
+  const readResult: ResultReadResult = {
+    text: '1:ok',
+    first_line: 1,
+    last_line: 1,
+    total_lines: 2,
+    truncated: false,
+    closed: true,
+    next_selector: ['2-2'],
+    facts: {
+      bytes_seen: 10,
+      bytes_kept: 10,
+      total_lines: 2,
+      head_dropped: false,
+      partial_first_line: false,
+      source_complete: true,
+    },
+  }
+
+  it('lists and reads through the node with continuations for each tool surface', async () => {
     const requests: { node: string; method: string; params: unknown }[] = []
     const rpc: RpcPort = {
       async request<T>(node: string, method: string, params: unknown): Promise<T> {
         requests.push({ node, method, params })
-        if (method === 'result.list') {
-          return {
-            results: [
-              {
-                id: '3-1k',
-                bytes: 10,
-                lines: 2,
-                created_s: 1,
-                last_read_s: 2,
-                closed: true,
-              },
-            ],
-          } as T
-        }
-        return {
-          text: '1:ok',
-          first_line: 1,
-          last_line: 1,
-          total_lines: 2,
-          truncated: false,
-          next_selector: ['2-2'],
-          facts: {
-            bytes_seen: 10,
-            bytes_kept: 10,
-            total_lines: 2,
-            head_dropped: false,
-            partial_first_line: false,
-            source_complete: true,
-          },
-        } as T
+        return (method === 'result.list' ? listResult : readResult) as T
       },
     }
-    const source = resultSource(rpc)
+    const hostList = vi.fn<HostResultPort['list']>(async () => listResult)
+    const hostRead = vi.fn<HostResultPort['read']>(async () => readResult)
+    const source = resultSource(rpc, 'agent', { list: hostList, read: hostRead })
 
-    await expect(source.list({ node: 'dev' })).resolves.toMatchObject({
-      value: { results: [{ id: '3-1k' }] },
-    })
+    const listed = await source.list({ node: 'dev' })
+    expect(listed.value).toMatchObject({ results: [{ id: '3-1k' }] })
+    expect(listed.text).toContain('next: result { node: "dev", selector: ["2-1"] }')
 
     const page = await source.read({ node: 'dev' }, '3-1k', { selector: ['1-1'] })
     expect(page.text).toContain('1:ok')
     expect(page.text).toContain('next: result { node: "dev", id: "3-1k", selector: ["2-2"] }')
-    expect(requests[1]).toEqual({
-      node: 'dev',
-      method: 'result.read',
-      params: { id: '3-1k', selector: ['1-1'] },
+
+    const flatListed = await source.list({ node: 'dev' }, undefined, 'flat')
+    expect(flatListed.text).toContain('next: result_ls { target: "node:dev", selector: ["2-1"] }')
+    const flatPage = await source.read({ node: 'dev' }, '3-1k', {}, 'flat')
+    expect(flatPage.text).toContain(
+      'next: result_read { target: "node:dev", id: "3-1k", selector: ["2-2"] }',
+    )
+
+    expect(requests).toEqual([
+      { node: 'dev', method: 'result.list', params: {} },
+      { node: 'dev', method: 'result.read', params: { id: '3-1k', selector: ['1-1'] } },
+      { node: 'dev', method: 'result.list', params: {} },
+      { node: 'dev', method: 'result.read', params: { id: '3-1k' } },
+    ])
+    expect(hostList).not.toHaveBeenCalled()
+    expect(hostRead).not.toHaveBeenCalled()
+  })
+
+  it('hands a workspace continuation back as separate fields or ws:<name>', async () => {
+    const rpc: RpcPort = {
+      async request<T>(): Promise<T> {
+        return readResult as T
+      },
+    }
+    const source = resultSource(rpc, 'agent')
+
+    const page = await source.read({ node: 'dev', workspace: 'proj' }, '3-1k', {})
+
+    expect(page.text).toContain(
+      'next: result { node: "dev", workspace: "proj", id: "3-1k", selector: ["2-2"] }',
+    )
+    const flatPage = await source.read({ node: 'dev', workspace: 'proj' }, '3-1k', {}, 'flat')
+    expect(flatPage.text).toContain(
+      'next: result_read { target: "ws:proj", id: "3-1k", selector: ["2-2"] }',
+    )
+  })
+
+  it('reads the host store for the global place with the calling agent id', async () => {
+    const rpc: RpcPort = {
+      async request<T>(): Promise<T> {
+        throw new Error('the node provider must not answer a global result call')
+      },
+    }
+    const hostList = vi.fn<HostResultPort['list']>(async () => listResult)
+    const hostRead = vi.fn<HostResultPort['read']>(async () => readResult)
+    const source = resultSource(rpc, 'agent-7', { list: hostList, read: hostRead })
+
+    const listed = await source.list({ kind: 'global' }, ['-100'])
+    expect(listed.value).toMatchObject({ results: [{ id: '3-1k' }] })
+    expect(listed.text).toContain('next: result_ls { target: "global", selector: ["2-1"] }')
+    expect(hostList.mock.calls).toEqual([['agent-7', ['-100']]])
+
+    const page = await source.read({ kind: 'global' }, '3-1k', { selector: ['1-1'] })
+    expect(page.text).toContain(
+      'next: result_read { target: "global", id: "3-1k", selector: ["2-2"] }',
+    )
+    expect(hostRead.mock.calls).toEqual([['agent-7', '3-1k', { selector: ['1-1'] }]])
+  })
+
+  it('refuses the global place when no host provider is mounted', async () => {
+    const rpc: RpcPort = {
+      async request<T>(): Promise<T> {
+        throw new Error('the node provider must not answer a global result call')
+      },
+    }
+    const source = resultSource(rpc, 'agent')
+
+    await expect(source.list({ kind: 'global' })).rejects.toMatchObject({
+      code: 'gone',
+      data: { reason: 'result_unavailable' },
+    })
+    await expect(source.read({ kind: 'global' }, '3-1k', {})).rejects.toMatchObject({
+      code: 'gone',
+      data: { reason: 'result_unavailable' },
     })
   })
 })

@@ -1,0 +1,358 @@
+/**
+ * The host result plane over the shared Rust core and a real directory.
+ *
+ * These tests prove the seam rather than the rules: a body under its budget stays in
+ * memory and gets no id, a body past it becomes a result the wire DTOs can list and
+ * page, the selector and the byte budget are the core's (`raw`, ranges, `next`), an
+ * id that is unknown, cross-agent or malformed answers the node's own codes, the
+ * injected clock drives the idle sweep, a restart seals what the previous process
+ * left open, and a dispose deletes nothing.
+ */
+import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import { afterEach, describe, expect, it } from 'vitest'
+
+import { createHostResultProvider } from '#dsh-grimoire/result/provider'
+
+import type { ResultLimitOverrides } from 'result-core-wasm'
+
+import type { HostResultProvider } from '#dsh-grimoire/result/provider'
+
+/** Every directory a test created, so each one is removed afterwards. */
+const temporary: string[] = []
+
+/** Every provider a test opened, so each one is released even after a failure. */
+const providers: HostResultProvider[] = []
+
+/** A fresh parent directory; the result root is its child, as a deployment has it. */
+function fresh(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'grimoire-results-'))
+  temporary.push(dir)
+  return dir
+}
+
+/**
+ * Limits small enough to exercise a spill, a seal and a sweep in milliseconds.
+ *
+ * `retain < compactAt < discard` and `quota >= 8 × retain` are the core's ordering;
+ * `1_024` bytes is a usable inline budget between two folded segments and `retain`.
+ */
+const LIMITS: ResultLimitOverrides = {
+  retain: 4_096,
+  compactAt: 8_192,
+  discard: 16_384,
+  idleTtlMs: 1_000,
+  maxLifetimeMs: 3_600_000,
+  quota: 32_768,
+  sweepIntervalMs: 250,
+}
+
+/** One provider over one root, with an injected clock and a collected warning log. */
+function open(
+  root: string,
+  clock: { ms: number },
+  limits: ResultLimitOverrides = LIMITS,
+): { provider: HostResultProvider; warnings: string[] } {
+  const warnings: string[] = []
+  const provider = createHostResultProvider({
+    path: root,
+    log: { warn: (message) => warnings.push(message) },
+    nowMs: () => clock.ms,
+    limits,
+  })
+  providers.push(provider)
+  return { provider, warnings }
+}
+
+/** UTF-8 bytes, the way a producer hands a chunk over. */
+function utf8(text: string): Uint8Array {
+  return new TextEncoder().encode(text)
+}
+
+/** Store one body that surely crosses its inline budget, and answer its id. */
+function spill(provider: HostResultProvider, agentId: string, bytes = 2_000): string {
+  const stream = provider.foreground(agentId, 1_024)
+  stream.write(utf8('y'.repeat(bytes)))
+  return stored(stream.finish().id)
+}
+
+/** One id a test needs as a string, with the presence check the compiler wants. */
+function stored(id: string | undefined): string {
+  if (id === undefined) throw new Error('expected a stored result')
+  return id
+}
+
+afterEach(() => {
+  for (const provider of providers.splice(0)) provider.close()
+  for (const dir of temporary.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
+
+describe('a foreground body', () => {
+  it('keeps a body under its budget in memory, with no id and no file', async () => {
+    const root = join(fresh(), 'results')
+    const clock = { ms: Date.now() }
+    const { provider } = open(root, clock)
+
+    const stream = provider.foreground('agent-a', 1_024)
+    stream.write(utf8('hello '))
+    stream.write(utf8('world\n'))
+    const done = stream.finish()
+
+    expect(done.id).toBeUndefined()
+    expect(done.tail.body).toBe('hello world')
+    expect(done.tail.stdout).toBe('')
+    expect(done.tail.stderr).toBe('')
+    expect(done.facts.source_complete).toBe(true)
+    expect(done.facts.incomplete_reason).toBeUndefined()
+    expect(done.facts.head_dropped).toBe(false)
+    // The folded bytes of the one line, without its separator.
+    expect(done.facts.bytes_seen).toBe('hello world'.length)
+    expect(done.facts.total_lines).toBe(1)
+    expect(await provider.list('agent-a')).toEqual({ results: [], total: 0, truncated: false })
+    // Nothing was stored: the namespace holds only the epoch record.
+    expect(readdirSync(root)).toEqual(['epoch'])
+    // Finishing released the handle, so this is the no-op a `finally` runs.
+    expect(() => stream.release()).not.toThrow()
+  })
+
+  it('spills past its budget into a result the listing and the read agree on', async () => {
+    const root = join(fresh(), 'results')
+    const clock = { ms: Date.now() }
+    const { provider } = open(root, clock)
+
+    const lines = Array.from({ length: 40 }, (_, index) => `line ${index} ${'x'.repeat(40)}`)
+    const stream = provider.foreground('agent-a', 1_024)
+    stream.write(utf8(`${lines.join('\n')}\n`))
+    const done = stream.finish()
+    const id = stored(done.id)
+
+    expect(done.facts.source_complete).toBe(true)
+    expect(done.facts.bytes_seen).toBeGreaterThan(1_024)
+    expect(done.tail.body.endsWith(lines[39] ?? '')).toBe(true)
+
+    const listed = await provider.list('agent-a')
+    expect(listed.results.map((row) => row.id)).toEqual([id])
+    expect(listed.total).toBe(1)
+    expect(listed.truncated).toBe(false)
+    expect(listed.next_selector).toBeUndefined()
+    const row = listed.results[0]
+    expect(row?.closed).toBe(true)
+    expect(row?.lines).toBe(40)
+    expect(row?.bytes).toBeGreaterThan(1_024)
+    expect(row?.created_s).toBe(Math.trunc(clock.ms / 1000))
+
+    const page = await provider.read('agent-a', id, {})
+    expect(page.first_line).toBe(1)
+    expect(page.last_line).toBe(40)
+    expect(page.total_lines).toBe(40)
+    expect(page.truncated).toBe(false)
+    expect(page.next_selector).toBeUndefined()
+    expect(page.closed).toBe(true)
+    expect(page.text.startsWith('1:line 0 ')).toBe(true)
+    expect(page.text).toContain('40:line 39 ')
+    expect(page.facts.source_complete).toBe(true)
+    expect(page.facts.incomplete_reason).toBeUndefined()
+
+    // A read slides the result's idle clock, through the same injected clock.
+    const touched = (await provider.list('agent-a')).results[0]
+    expect(touched?.last_read_s).toBe(Math.trunc(clock.ms / 1000))
+  })
+
+  it('takes its ranges and its page budget from the core, not from a host parser', async () => {
+    const root = join(fresh(), 'results')
+    const clock = { ms: Date.now() }
+    const { provider } = open(root, clock)
+
+    const lines = Array.from({ length: 40 }, (_, index) => `line ${index} ${'x'.repeat(40)}`)
+    const stream = provider.foreground('agent-a', 1_024)
+    stream.write(utf8(`${lines.join('\n')}\n`))
+    const storedId = stored(stream.finish().id)
+
+    const window = await provider.read('agent-a', storedId, { selector: ['2-3'] })
+    // `first_line` is the first record the file holds, not the first selected
+    // record; the numbered text is what identifies this window as lines 2–3.
+    expect(window.first_line).toBe(1)
+    expect(window.last_line).toBe(3)
+    expect(window.text).toContain('2:line 1 ')
+    expect(window.text).toContain('3:line 2 ')
+    expect(window.text).not.toContain('1:line 0 ')
+    expect(window.next_selector).toBeUndefined()
+
+    // A budget that fits line 1 and not line 2 stops there and names the rest.
+    const budgeted = await provider.read('agent-a', storedId, { maxBytes: 60 })
+    expect(budgeted.truncated).toBe(true)
+    expect(budgeted.last_line).toBe(1)
+    expect(budgeted.text).toContain('1:line 0 ')
+    expect(budgeted.text).not.toContain('2:line 1 ')
+    expect(budgeted.next_selector).toEqual(['2-40'])
+  })
+
+  it('renders folded lines and suppresses the numbers under raw', async () => {
+    const root = join(fresh(), 'results')
+    const clock = { ms: Date.now() }
+    const { provider } = open(root, clock)
+
+    const stream = provider.foreground('agent-a', 1_024)
+    stream.write(utf8('z'.repeat(1_200)))
+    const id = stored(stream.finish().id)
+
+    const folded = await provider.read('agent-a', id, {})
+    expect(folded.text.startsWith('1:zzz')).toBe(true)
+    expect(folded.text).toContain('\n↳')
+    expect(folded.total_lines).toBe(1)
+
+    const raw = await provider.read('agent-a', id, { selector: ['raw'] })
+    expect(raw.text.startsWith('zzz')).toBe(true)
+    expect(raw.text.startsWith('1:')).toBe(false)
+    expect(raw.text).toContain('\n↳')
+  })
+
+  it('pages the listing with the spans the core planned, and names what is unread', async () => {
+    const root = join(fresh(), 'results')
+    const clock = { ms: Date.now() }
+    const { provider } = open(root, clock)
+
+    // One more result than the action's default window of 300.
+    for (let index = 0; index < 301; index += 1) spill(provider, 'agent-a', 1_100)
+
+    const all = await provider.list('agent-a')
+    expect(all.results).toHaveLength(300)
+    expect(all.total).toBe(301)
+    expect(all.truncated).toBe(true)
+    expect(all.next_selector).toEqual(['301-301'])
+
+    const window = await provider.list('agent-a', ['2-3'])
+    expect(window.results).toHaveLength(2)
+    expect(window.total).toBe(301)
+    expect(window.truncated).toBe(false)
+    expect(window.next_selector).toBeUndefined()
+  })
+})
+
+describe('an id the agent does not hold', () => {
+  it('answers gone/result_unavailable for cross-agent, unknown and expired ids', async () => {
+    const root = join(fresh(), 'results')
+    const clock = { ms: Date.now() }
+    const { provider } = open(root, clock)
+    const id = spill(provider, 'agent-a')
+
+    await expect(provider.read('agent-b', id, {})).rejects.toMatchObject({
+      code: 'gone',
+      data: { reason: 'result_unavailable', id },
+    })
+    await expect(provider.read('agent-a', 'zz-1', {})).rejects.toMatchObject({
+      code: 'gone',
+      data: { reason: 'result_unavailable', id: 'zz-1' },
+    })
+    // Another agent's listing never shows it, and says the same thing for `total`.
+    expect(await provider.list('agent-b')).toEqual({ results: [], total: 0, truncated: false })
+  })
+
+  it('refuses an id that is not a result id before it can name a path', async () => {
+    const root = join(fresh(), 'results')
+    const clock = { ms: Date.now() }
+    const { provider } = open(root, clock)
+    spill(provider, 'agent-a')
+
+    await expect(provider.read('agent-a', '../escape', {})).rejects.toMatchObject({
+      code: 'bad_frame',
+    })
+    expect(existsSync(join(root, '..', 'escape'))).toBe(false)
+  })
+})
+
+describe('the lifecycle the plugin owns', () => {
+  it('sweeps an idle result and keeps one a read touched', async () => {
+    const root = join(fresh(), 'results')
+    const clock = { ms: Date.now() }
+    const { provider } = open(root, clock)
+
+    const kept = spill(provider, 'agent-a')
+    const idle = spill(provider, 'agent-a')
+
+    // `idleTtlMs` after the last write, then a read slides only `kept`.
+    clock.ms += LIMITS.idleTtlMs ?? 1_000
+    await provider.read('agent-a', kept, {})
+    clock.ms += 500
+
+    const report = provider.sweep()
+    expect(report?.removed).toBe(1)
+    expect(report?.freed).toBeGreaterThan(0)
+    expect(report?.failed).toBe(0)
+
+    expect((await provider.list('agent-a')).results.map((row) => row.id)).toEqual([kept])
+    await expect(provider.read('agent-a', idle, {})).rejects.toMatchObject({ code: 'gone' })
+  })
+
+  it('keeps the namespace under its quota', async () => {
+    const root = join(fresh(), 'results')
+    const clock = { ms: Date.now() }
+    const { provider } = open(root, clock, {
+      ...LIMITS,
+      idleTtlMs: 60_000,
+      maxLifetimeMs: 600_000,
+    })
+
+    const ids: string[] = []
+    for (let index = 0; index < 8; index += 1) ids.push(spill(provider, 'agent-a', 5_000))
+
+    expect(provider.sweep()?.removed).toBeGreaterThan(0)
+    const listed = (await provider.list('agent-a')).results.map((row) => row.id)
+    expect(listed.length).toBeLessThan(ids.length)
+    expect(listed).toContain(ids[ids.length - 1])
+    expect(listed).not.toContain(ids[0])
+  })
+
+  it('seals what a previous process left open with node-shutdown', async () => {
+    const root = join(fresh(), 'results')
+    const clock = { ms: Date.now() }
+    const first = open(root, clock)
+
+    const stream = first.provider.foreground('agent-a', 1_024)
+    stream.write(utf8('z'.repeat(2_000)))
+    const pending = (await first.provider.list('agent-a')).results[0]
+    if (pending === undefined) throw new Error('expected a spilled result')
+    expect(pending.closed).toBe(false)
+
+    // A released stream leaves its file open; a crash leaves exactly the same file.
+    stream.release()
+    first.provider.close()
+
+    const second = open(root, clock)
+    const sealed = await second.provider.list('agent-a')
+    expect(sealed.results.map((row) => row.id)).toEqual([pending.id])
+    expect(sealed.results[0]?.closed).toBe(true)
+
+    const page = await second.provider.read('agent-a', pending.id, {})
+    expect(page.closed).toBe(true)
+    expect(page.facts.source_complete).toBe(false)
+    expect(page.facts.incomplete_reason).toBe('node-shutdown')
+  })
+
+  it('closes without deleting a result, and refuses work after it', async () => {
+    const root = join(fresh(), 'results')
+    const clock = { ms: Date.now() }
+    const { provider } = open(root, clock)
+    spill(provider, 'agent-a')
+    const live = provider.foreground('agent-a', 1_024)
+    live.write(utf8('y'.repeat(2_000)))
+
+    provider.close()
+    // A dispose is not a sweep: the epoch record, the closed result and the open
+    // one are all still here.
+    const names = readdirSync(root)
+    expect(names).toContain('epoch')
+    expect(names).toHaveLength(3)
+    // Sweeping and closing again are the plugin's shutdown path, not failures.
+    expect(provider.sweep()).toBeUndefined()
+    expect(() => provider.close()).not.toThrow()
+    // A stream whose store was released reports it, and releasing it stays silent.
+    expect(() => live.finish()).toThrow(/closed/)
+    expect(() => live.release()).not.toThrow()
+    await expect(provider.list('agent-a')).rejects.toMatchObject({ code: 'bad_frame' })
+    await expect(provider.read('agent-a', '1-1', {})).rejects.toMatchObject({ code: 'bad_frame' })
+    expect(() => provider.foreground('agent-a', 1_024)).toThrow(/closed/)
+  })
+})

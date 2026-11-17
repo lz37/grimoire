@@ -142,13 +142,13 @@ impl StreamsConfig {
   ///
   /// `compact_at` defaults to twice the retention budget rather than to a fixed
   /// number, so narrowing `max_bytes` narrows the rewrite threshold with it.
-  pub fn limits(&self) -> crate::stream::store::Limits {
-    use crate::stream::store::{
-      DEFAULT_COMPACT_BYTES, DEFAULT_DISCARD_BYTES, DEFAULT_IDLE_TTL, DEFAULT_MAX_LIFETIME,
-      DEFAULT_QUOTA_BYTES, DEFAULT_RETAIN_BYTES, DEFAULT_SWEEP_INTERVAL,
+  pub fn limits(&self) -> result_core::Limits {
+    use result_core::{
+      DEFAULT_COMPACT_BYTES, DEFAULT_DISCARD_BYTES, DEFAULT_IDLE_TTL_MS, DEFAULT_MAX_LIFETIME_MS,
+      DEFAULT_QUOTA_BYTES, DEFAULT_RETAIN_BYTES, DEFAULT_SWEEP_INTERVAL_MS, Limits,
     };
     let retain = self.max_bytes.unwrap_or(DEFAULT_RETAIN_BYTES);
-    crate::stream::store::Limits {
+    Limits {
       retain,
       compact_at: self.compact_at.unwrap_or_else(|| {
         if self.max_bytes.is_some() {
@@ -158,16 +158,10 @@ impl StreamsConfig {
         }
       }),
       discard: self.discard_bytes.unwrap_or(DEFAULT_DISCARD_BYTES),
-      idle_ttl: self
-        .idle_ttl_ms
-        .map_or(DEFAULT_IDLE_TTL, std::time::Duration::from_millis),
-      max_lifetime: self
-        .max_lifetime_ms
-        .map_or(DEFAULT_MAX_LIFETIME, std::time::Duration::from_millis),
+      idle_ttl_ms: self.idle_ttl_ms.unwrap_or(DEFAULT_IDLE_TTL_MS),
+      max_lifetime_ms: self.max_lifetime_ms.unwrap_or(DEFAULT_MAX_LIFETIME_MS),
       quota: self.quota_bytes.unwrap_or(DEFAULT_QUOTA_BYTES),
-      sweep_interval: self
-        .sweep_interval_ms
-        .map_or(DEFAULT_SWEEP_INTERVAL, std::time::Duration::from_millis),
+      sweep_interval_ms: self.sweep_interval_ms.unwrap_or(DEFAULT_SWEEP_INTERVAL_MS),
     }
   }
 

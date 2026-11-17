@@ -476,7 +476,7 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 1. **纯抽取**：固定现有 JSONL、fold、selection、stream、facts、retention、TTL 和 next golden，把确定性核心移入 `crates/result-core`，weaved 改调 native；
 2. **同步存储抽象**：append、rewrite、snapshot、remove 由核心发计划，平台只做 I/O；时钟、epoch、计数器注入；
 3. **WASM provider**：`crates/result-core-wasm` + `packages/result-core-wasm`，宿主提供专用 result 目录和同步存储适配；大 body 用 typed bytes，小 metadata 才走 JSON；
-4. **global MCP 动态结果**：global call 在宿主执行，超预算写宿主 result；不能转发到 node，也不能进入 global files domain；
+4. **global MCP 动态结果**：global call 在宿主执行，超预算写宿主 result；server 只来自 dsh-grimoire 受信任插件配置中的 stdio `mcp` 映射，不从 global files 读配置，也不转发到 node；result 默认使用 dsh home 下独立的 `grimoire/results` 目录（权限 0700，可由受信任配置覆盖），不能进入 global files domain；
 5. **静态收束**：删除 MCP resource 超预算转 result 的旧路径和文案；
 6. **删除重复**：TS 不保留 fold/selector/JSONL/retention/janitor 第二实现。
 

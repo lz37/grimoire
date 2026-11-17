@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use result_core::Limits;
 use rmcp::transport::async_rw::AsyncRwTransport;
 use serde_json::{Value, json};
 use sigil_protocol::error::{ErrorCode, ProtocolError};
@@ -33,7 +34,7 @@ use super::manager::{Connect, Env};
 use super::tap::Tap;
 use super::{McpRuntime, McpWorkspace, REASON_MCP_START_FAILED};
 use crate::notices::NoticeContext;
-use crate::stream::store::{Limits, StreamStore};
+use crate::stream::{StreamStore, open_store};
 use crate::test_support::temp_dir;
 use crate::workspace::Registry;
 
@@ -395,8 +396,8 @@ impl Harness {
   pub fn new() -> Self {
     let fixtures = Arc::new(Fixtures::new());
     let runtime = Arc::new(fixtures.runtime());
-    let streams = StreamStore::open(temp_dir("mcp-harness-streams"), Limits::default())
-      .expect("a result directory");
+    let streams =
+      open_store(temp_dir("mcp-harness-streams"), Limits::default()).expect("a result directory");
     Self {
       fixtures,
       runtime,

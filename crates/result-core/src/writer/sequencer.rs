@@ -1,11 +1,12 @@
 //! Folding and line sequencing: bytes into segments, segments into numbered lines.
 //!
-//! Nothing here touches a file, a buffer or a clock. `Folders` splits each channel's
-//! bytes into the segments a result is stored as and owns the folded-byte counters,
-//! so the inline budget and the stop threshold are both stated in terms of what it
-//! emitted. `LineSequencer` decides which number a real line takes and in what order
-//! the lines of two channels reach the file: the order it hands them back in is the
-//! order their records belong in, so no caller sorts or renumbers.
+//! Nothing here touches storage, a buffer or a clock. `Folders` splits each
+//! channel's bytes into the segments a result is stored as and owns the
+//! folded-byte counters, so the inline budget and the stop threshold are both
+//! stated in terms of what it emitted. `LineSequencer` decides which number a real
+//! line takes and in what order the lines of two channels reach the file: the
+//! order it hands them back in is the order their records belong in, so no caller
+//! sorts or renumbers.
 //!
 //! A number is decided only when a line is complete, which is what keeps the file a
 //! monotonic run of whole lines: while one channel is inside a line, another
@@ -21,16 +22,16 @@ use std::collections::VecDeque;
 
 use vfs_core::fold::{FOLD_WIDTH, Folder, Segment};
 
-use crate::stream::store::Channel;
+use crate::record::Channel;
 
 /// One folded continuation of a real line.
-pub(super) struct Fold {
+pub(crate) struct Fold {
   /// The source that produced it.
-  pub(super) channel: Channel,
+  pub(crate) channel: Channel,
   /// Follows its line behind the marker instead of starting a display line.
-  pub(super) continuation: bool,
+  pub(crate) continuation: bool,
   /// Exactly what the folder emitted.
-  pub(super) text: String,
+  pub(crate) text: String,
 }
 
 impl Fold {
@@ -45,7 +46,7 @@ impl Fold {
 /// Folding is a byte-level step: it knows segments, not lines, and no other unit
 /// counts folded bytes. The counters move only through [`Folders::account`], which
 /// the caller runs per segment, in the order the folder emitted them.
-pub(super) struct Folders {
+pub(crate) struct Folders {
   folders: [Folder; Channel::ALL.len()],
   /// Folded bytes the producers wrote.
   seen: u64,
@@ -54,7 +55,7 @@ pub(super) struct Folders {
 }
 
 impl Folders {
-  pub(super) fn new() -> Self {
+  pub(crate) fn new() -> Self {
     Self {
       folders: [
         Folder::new(FOLD_WIDTH),
@@ -71,7 +72,7 @@ impl Folders {
   /// The emitted segments are collected, not counted: the caller accounts each one
   /// at the point that segment's inline decision belongs, which is what keeps a
   /// chunk's per-segment thresholds identical to folding them one at a time.
-  pub(super) fn fold(&mut self, channel: Channel, bytes: &[u8], out: &mut Vec<Fold>) {
+  pub(crate) fn fold(&mut self, channel: Channel, bytes: &[u8], out: &mut Vec<Fold>) {
     let index = channel.index();
     let mut folder = std::mem::replace(&mut self.folders[index], Folder::new(FOLD_WIDTH));
     folder.push(bytes, &mut |kind, text| {
@@ -86,7 +87,7 @@ impl Folders {
   }
 
   /// End of one channel: its last (unterminated) line still folds out.
-  pub(super) fn finish(&mut self, channel: Channel, out: &mut Vec<Fold>) {
+  pub(crate) fn finish(&mut self, channel: Channel, out: &mut Vec<Fold>) {
     let index = channel.index();
     let mut folder = std::mem::replace(&mut self.folders[index], Folder::new(FOLD_WIDTH));
     folder.finish(&mut |kind, text| {
@@ -101,28 +102,28 @@ impl Folders {
   }
 
   /// Count one segment's folded bytes.
-  pub(super) fn account(&mut self, fold: &Fold) {
+  pub(crate) fn account(&mut self, fold: &Fold) {
     self.seen += fold.text.len() as u64;
   }
 
-  pub(super) fn seen(&self) -> u64 {
+  pub(crate) fn seen(&self) -> u64 {
     self.seen
   }
 
-  pub(super) fn lost(&self) -> u64 {
+  pub(crate) fn lost(&self) -> u64 {
     self.lost
   }
 }
 
 /// One complete real line: its number is assigned here and never revised.
-pub(super) struct Line {
-  pub(super) number: u64,
-  pub(super) channel: Channel,
-  pub(super) segments: Vec<Fold>,
+pub(crate) struct Line {
+  pub(crate) number: u64,
+  pub(crate) channel: Channel,
+  pub(crate) segments: Vec<Fold>,
 }
 
 /// The groups that have not taken a number yet, and the numbers themselves.
-pub(super) struct LineSequencer {
+pub(crate) struct LineSequencer {
   /// Segments of each channel's still-open real line.
   groups: [Vec<Fold>; Channel::ALL.len()],
   /// The channel whose real line is open, if one is.
@@ -137,7 +138,7 @@ pub(super) struct LineSequencer {
 }
 
 impl LineSequencer {
-  pub(super) fn new() -> Self {
+  pub(crate) fn new() -> Self {
     Self {
       groups: Default::default(),
       open: None,
@@ -153,7 +154,7 @@ impl LineSequencer {
   /// Closing the previous line of this channel is the caller's step, so the order
   /// of "close, write, count, render" stays the caller's to fix: the number a line
   /// takes is still decided at write time and never revised.
-  pub(super) fn push(&mut self, fold: Fold) {
+  pub(crate) fn push(&mut self, fold: Fold) {
     let channel = fold.channel;
     // The number of a line is decided only when it is written, so an open line
     // can simply hold the slot: another channel's finished lines wait for it.
@@ -165,7 +166,7 @@ impl LineSequencer {
 
   /// Close one channel's real line: it takes a number now, or waits for the open
   /// line of another channel to end.
-  pub(super) fn close(&mut self, channel: Channel, out: &mut Vec<Line>) {
+  pub(crate) fn close(&mut self, channel: Channel, out: &mut Vec<Line>) {
     let index = channel.index();
     if self.groups[index].is_empty() {
       return;
@@ -182,7 +183,7 @@ impl LineSequencer {
   }
 
   /// End of source: every channel closes, then everything that waited behind it.
-  pub(super) fn close_all(&mut self, out: &mut Vec<Line>) {
+  pub(crate) fn close_all(&mut self, out: &mut Vec<Line>) {
     for channel in Channel::ALL {
       self.close(channel, out);
     }
@@ -191,14 +192,14 @@ impl LineSequencer {
   }
 
   /// The highest number handed out; 0 when the result has no line yet.
-  pub(super) fn last_line(&self) -> u64 {
+  pub(crate) fn last_line(&self) -> u64 {
     self.last
   }
 
   /// Bytes the segments no line has claimed are holding, so a test can watch the
   /// memory high-water mark of the pipeline.
   #[cfg(test)]
-  pub(super) fn memory_bytes(&self) -> usize {
+  pub(crate) fn memory_bytes(&self) -> usize {
     let open: usize = self
       .groups
       .iter()

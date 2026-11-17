@@ -36,7 +36,7 @@ use vfs_core::fold::{FoldedEvent, FoldedStream, Segment};
 use vfs_core::{Coordinate, FS_READ, LineError, LinePage, LineSource, Selector, Span, read_lines};
 
 use super::{not_a_file, not_utf8, path};
-use crate::stream::read::DEFAULT_PAGE_BYTES;
+use crate::stream::DEFAULT_PAGE_BYTES;
 
 /// Read size. Large enough to amortize syscalls, small enough that neither pass
 /// ever holds a whole file.

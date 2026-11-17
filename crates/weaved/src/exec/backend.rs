@@ -160,9 +160,9 @@ impl NodeBackend {
   /// directory of its own.
   #[cfg(test)]
   pub fn new(shells: Arc<Shells>) -> Self {
-    let streams = StreamStore::open(
+    let streams = crate::stream::open_store(
       crate::test_support::temp_dir("backend-streams"),
-      crate::stream::store::Limits::default(),
+      result_core::Limits::default(),
     )
     .expect("a result directory");
     Self::with_config(shells, EnvironmentConfig::default(), false, streams)
@@ -382,9 +382,9 @@ impl NodeBackend {
 impl NodeBackend {
   /// `result.read`: one page of one stored result.
   ///
-  /// The page is rendered by the node ([`crate::stream::read`]), so the caller
-  /// never parses a selector, never slices bytes and never learns where the file
-  /// is. A read also slides the result's idle clock: the results someone keeps
+  /// The page is rendered by the result core ([`result_core::Page`]), so the
+  /// caller never parses a selector, never slices bytes and never learns where the
+  /// file is. A read also slides the result's idle clock: the results someone keeps
   /// reading are the ones that survive the janitor.
   pub(super) fn result_read(&self, request: &Request) -> Terminal {
     let params: ResultReadParams = match decode(request) {
@@ -392,8 +392,8 @@ impl NodeBackend {
       Err(error) => return Terminal::Err(error),
     };
     let agent = request.agent.as_deref();
-    let path = match self.streams.resolve(agent, &params.id) {
-      Ok(path) => path,
+    let key = match self.streams.resolve(agent, &params.id) {
+      Ok(key) => key,
       Err(_) => return Terminal::Err(result_unavailable(&params.id)),
     };
     let selector = params.selector.unwrap_or_default();
@@ -402,9 +402,9 @@ impl NodeBackend {
     }
     let max_bytes =
       usize::try_from(params.max_bytes.unwrap_or(RESULT_PAGE_BYTES)).unwrap_or(usize::MAX);
-    match read::page(&self.streams, &path, &selector, max_bytes) {
+    match self.streams.page(&key, &selector, max_bytes) {
       Ok(page) => {
-        self.streams.touch(&path);
+        self.streams.touch(&key);
         Terminal::Ok(serde_json::json!(ResultReadResult {
           facts: page.facts(),
           text: page.text,
@@ -439,11 +439,7 @@ impl NodeBackend {
         bytes: file.bytes,
         lines: file.lines,
         created_s: file.created_s,
-        last_read_s: file
-          .modified
-          .duration_since(std::time::UNIX_EPOCH)
-          .map(|elapsed| elapsed.as_secs() as i64)
-          .unwrap_or(0),
+        last_read_s: file.modified_ms / 1000,
         closed: file.closed,
       })
       .collect();
@@ -470,10 +466,10 @@ impl NodeBackend {
       Err(error) => return Terminal::Err(error),
     };
     let agent = request.agent.as_deref();
-    let Ok(path) = self.streams.resolve(agent, &params.id) else {
+    let Ok(key) = self.streams.resolve(agent, &params.id) else {
       return Terminal::Ok(serde_json::json!(ResultReleaseResult { released: false }));
     };
-    match self.streams.remove(&path) {
+    match self.streams.remove(&key) {
       Ok(_) => encode(Ok(ResultReleaseResult { released: true })),
       Err(error) => Terminal::Err(
         ProtocolError::new(

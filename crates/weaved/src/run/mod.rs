@@ -39,7 +39,6 @@ use crate::reconnect::{
   LinkEnd, Reconnector, Retry, is_permanent_connect_error, is_terminal_close,
 };
 use crate::session::{Action, Phase, Session};
-use crate::stream::store::StreamStore;
 use crate::workspace::IdleStop;
 
 /// Terminal frames buffered between request tasks and the socket.
@@ -80,10 +79,11 @@ pub async fn run(
 
   // The result store belongs to the process, not to a link: a job keeps writing
   // while no sigil is connected, and the janitor keeps sweeping.
-  let streams = match StreamStore::open(config.streams.dir(state_dir), config.streams.limits()) {
-    Ok(streams) => streams,
-    Err(error) => return Err(RunError::Streams(error)),
-  };
+  let streams =
+    match crate::stream::open_store(config.streams.dir(state_dir), config.streams.limits()) {
+      Ok(streams) => streams,
+      Err(error) => return Err(RunError::Streams(error)),
+    };
   let backend: Arc<dyn Backend> = Arc::new(NodeBackend::from_config(config, Arc::clone(&streams)));
   let _janitor = crate::stream::janitor::arm(Arc::clone(&streams));
   let surface = backend.surface();

@@ -1,3 +1,6 @@
+import { resolve } from 'node:path'
+
+import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import z from '@deepseek-ai/schemastery'
 import { createArcanist } from 'arcanist'
@@ -16,9 +19,11 @@ import { GRIMOIRE_HOST, setGrimoireHost } from '#dsh-grimoire/contract'
 import { buildPorts } from '#dsh-grimoire/host/ports'
 import { DEFAULT_PRESET_CONFIG, grimoirePreset } from '#dsh-grimoire/host/preset'
 import { createLspAdvice } from '#dsh-grimoire/lsp-hints/runtime'
+import { createHostMcpPort, createHostMcpRuntime } from '#dsh-grimoire/mcp/index'
 import { asJobFinished, deliverJobFinished } from '#dsh-grimoire/notices/job-finished'
 import { asMcpIdleStop, deliverMcpIdleStopped } from '#dsh-grimoire/notices/mcp-idle'
 import { ContextPush } from '#dsh-grimoire/push/context-push'
+import { createHostResultProvider } from '#dsh-grimoire/result/index'
 import { attachAgentAccessStorage, DurableAgentAccessStore } from '#dsh-grimoire/storage/agents'
 import { ensureStorageDomains, storageGlobalStore } from '#dsh-grimoire/storage/global'
 import { SigilToolErrorBoundary } from '#dsh-grimoire/tools/harness'
@@ -26,12 +31,15 @@ import { SigilToolErrorBoundary } from '#dsh-grimoire/tools/harness'
 import type { Context, Logger } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
-import type { Arcanist, PushPort } from 'arcanist'
+import type { Arcanist, HostMcpPort, PushPort } from 'arcanist'
 import type { SigilLink, HeartbeatBudget, NodeNotice } from 'sigil'
 
 import type { GrimoireHost } from '#dsh-grimoire/contract'
 import type { PresetConfig } from '#dsh-grimoire/host/preset'
 import type { LspAdvice } from '#dsh-grimoire/lsp-hints/runtime'
+import type { McpServerConfig } from '#dsh-grimoire/mcp/config'
+import type { HostMcpRuntime } from '#dsh-grimoire/mcp/runtime'
+import type { HostResultProvider } from '#dsh-grimoire/result/index'
 import type { AgentAccessStorage } from '#dsh-grimoire/storage/agents'
 import type { OpenedStorageDomains } from '#dsh-grimoire/storage/global'
 
@@ -93,6 +101,18 @@ export interface LspConfig {
   readonly configHints: boolean
 }
 
+/** Where the host plane keeps the results its own calls produced. */
+export interface ResultsConfig {
+  /**
+   * Directory this deployment stores host results in.
+   *
+   * Absent uses `grimoire/results` under the DeepSeek Harness home. A relative
+   * value resolves against the process working directory. It is trusted plugin
+   * configuration: no model call and no global file can move it.
+   */
+  readonly path?: string
+}
+
 /** Plugin configuration. */
 export interface Config {
   /** Public keys allowed to complete the handshake. */
@@ -103,6 +123,16 @@ export interface Config {
   readonly lsp: LspConfig
   /** The grimoire preset this plugin declares to the composition. */
   readonly preset: PresetConfig
+  /**
+   * Host-plane MCP servers, keyed by the selector a `global` `mcp_ls` uses.
+   *
+   * Every entry is a program and its argument vector — never a shell line and
+   * never a remote `url`. A global MCP call runs here, in this process, and its
+   * oversized answer is stored by this host rather than on a node.
+   */
+  readonly mcp: McpServerConfig
+  /** Host-plane execution results. */
+  readonly results: ResultsConfig
 }
 
 /** Runtime configuration schema for the sigil plugin. */
@@ -146,6 +176,27 @@ export const Config: z<any, Config> = z.object({
       groups: z.boolean().default(DEFAULT_PRESET_CONFIG.groups),
     })
     .default({}),
+  // The host plane's stdio servers. The schema only keeps the shape: every
+  // field is validated by the runtime's own MCP reader, which names the entry
+  // and the field at fault, and which is also what refuses a remote `url`. An
+  // unknown key is preserved rather than dropped for exactly that reason.
+  mcp: z
+    .dict(
+      z.object({
+        command: z.string(),
+        args: z.array(z.string()),
+        env: z.dict(z.string()),
+        cwd: z.string(),
+      }),
+    )
+    .default({}),
+  // One directory, not a storage row: host results are this deployment's own
+  // execution state, never a global file a model can write.
+  results: z
+    .object({
+      path: z.string(),
+    })
+    .default({}),
 })
 
 /**
@@ -182,6 +233,7 @@ export function apply(ctx: Context, config?: Config): void {
     toolErrors.clearAll()
   })
   const log = ctx.logger(name)
+  const plane = openHostPlane(ctx, log, config)
 
   const host: Host = {
     ctx,
@@ -214,10 +266,14 @@ export function apply(ctx: Context, config?: Config): void {
     compactHooks: new Set<(agentId: string) => void>(),
     formatOnWrite: config?.lsp.formatOnWrite ?? false,
     configHints: config?.lsp.configHints ?? true,
+    results: plane.results,
+    mcp: plane.mcp,
+    mcpStarted: plane.mcpStarted,
   }
   const presetConfig = config?.preset ?? DEFAULT_PRESET_CONFIG
 
   openStorageDomains(host)
+  installHostPlane(host)
   const deliverNotice = createNotices(host)
   const { arcanist, lspAdvice, contextPush } = installArcanist(host)
   installHostSurface(host, arcanist)
@@ -247,6 +303,145 @@ interface Host {
   readonly compactHooks: Set<(agentId: string) => void>
   readonly formatOnWrite: boolean
   readonly configHints: boolean
+  /** The host plane's MCP port, mounted for the life of this instance. */
+  readonly mcp: HostMcpPort
+  /** The host plane's stored results, absent when its directory could not open. */
+  readonly results: HostResultProvider | undefined
+  /**
+   * The MCP runtime, once it started.
+   *
+   * A configuration defect rejects here instead of on every call, and disposal
+   * awaits the same promise, so a reload cannot race a startup it cannot see.
+   */
+  readonly mcpStarted: Promise<HostMcpRuntime>
+}
+
+/** What the host plane contributes to one plugin instance. */
+interface HostPlane {
+  readonly results: HostResultProvider | undefined
+  readonly mcp: HostMcpPort
+  readonly mcpStarted: Promise<HostMcpRuntime>
+}
+
+/**
+ * Open the host plane: stored results, and the MCP servers this deployment runs.
+ *
+ * Both are this process's own state, not a node's and not the model-editable
+ * global layer: results live in one dedicated directory and MCP servers come
+ * from trusted plugin configuration. Neither joins a workspace's lifetime, so
+ * neither has an idle TTL.
+ *
+ * A result directory that cannot be opened is logged and left unmounted rather
+ * than failing the plugin: every node tool keeps working, and a `global` MCP call
+ * that would need somewhere to store its answer refuses instead of losing it.
+ *
+ * @param ctx - context owning the logger.
+ * @param log - the plugin's logger.
+ * @param config - validated config; both sections are absent in a profile that
+ *   spells neither.
+ * @returns the port and the runtime promise this instance owns.
+ */
+function openHostPlane(ctx: Context, log: Logger, config: Config | undefined): HostPlane {
+  const results = openHostResults(ctx, log, config?.results.path)
+  // Started once, and never awaited here: `apply` stays synchronous, a call
+  // awaits the same promise, and the rejection is handled so a deployment with
+  // a broken MCP row fails its MCP calls rather than the process.
+  const mcpStarted = createHostMcpRuntime(config?.mcp ?? {})
+  void mcpStarted.catch((error: unknown) => {
+    log.warn(`grimoire: host MCP runtime did not start: ${describeError(error)}`)
+  })
+  return {
+    results,
+    mcp: createHostMcpPort({
+      runtime: mcpStarted,
+      ...(results === undefined ? {} : { results }),
+    }),
+    mcpStarted,
+  }
+}
+
+/**
+ * Open the directory host results live in.
+ *
+ * The default root is `grimoire/results` under the DeepSeek Harness home — a
+ * directory of this plugin's own, distinct from the global files domain, which
+ * a model may write. `results.path` is trusted plugin configuration and moves it
+ * for the whole deployment.
+ *
+ * @param ctx - context owning the logger.
+ * @param log - the plugin's logger.
+ * @param configured - the configured directory, when the profile named one.
+ * @returns the provider, or `undefined` when the directory is unusable.
+ */
+function openHostResults(
+  ctx: Context,
+  log: Logger,
+  configured: string | undefined,
+): HostResultProvider | undefined {
+  const path =
+    configured === undefined || configured.length === 0
+      ? dshHomePath('grimoire', 'results')
+      : resolve(configured)
+  try {
+    return createHostResultProvider({ path, log: ctx.logger('grimoire.results') })
+  } catch (error) {
+    log.warn(
+      `grimoire: host results are unavailable at ${path}: ${describeError(error)}; ` +
+        'global MCP calls that overflow their inline budget will refuse',
+    )
+    return undefined
+  }
+}
+
+/**
+ * Keep the host plane's own resources alive for exactly this plugin instance.
+ *
+ * One interval expires stored results; disposal clears it, takes one last sweep,
+ * closes the provider, and only then closes the MCP runtime it may still be
+ * starting. A reload therefore leaves no timer, no open stream and no child
+ * process behind, and a startup that loses its owner closes itself.
+ *
+ * @param host - the plugin's shared state.
+ */
+function installHostPlane(host: Host): void {
+  const { ctx, log, results, mcpStarted } = host
+  /** One sweep, with the failure kept out of the caller's way. */
+  const sweep = (): void => {
+    try {
+      results?.sweep()
+    } catch (error) {
+      log.warn(`grimoire: host result sweep failed: ${describeError(error)}`)
+    }
+  }
+  ctx.effect(() => {
+    const timer = results === undefined ? undefined : setInterval(sweep, results.sweepIntervalMs)
+    // A sweep interval describes retained bytes, not work anyone waits for, so
+    // it must never be the reason the process stays alive.
+    timer?.unref()
+    return async () => {
+      clearInterval(timer)
+      // One last sweep before the provider's handles go: a reload is not an
+      // expiry event, and it must not leave a file nobody expires.
+      sweep()
+      if (results !== undefined) {
+        try {
+          results.close()
+        } catch (error) {
+          log.warn(`grimoire: host results did not close cleanly: ${describeError(error)}`)
+        }
+      }
+      // The wait is the point: a startup still in flight would otherwise outlive
+      // its owner, and `close()` on a runtime that never came up is not a thing
+      // to call. A rejected startup has nothing to close.
+      const runtime = await mcpStarted.catch(() => undefined)
+      if (runtime === undefined) return
+      try {
+        await runtime.close()
+      } catch (error) {
+        log.warn(`grimoire: host MCP runtime did not close cleanly: ${describeError(error)}`)
+      }
+    }
+  })
 }
 
 /**
@@ -529,6 +724,11 @@ function installArcanist(host: Host): ArcanistParts {
       formatOnWrite,
       advice: lspAdvice.provider,
       push,
+      // The host plane's own two providers. Both are absent only when this
+      // deployment has none, and each refuses its own `global` target instead of
+      // borrowing a node's.
+      ...(host.results === undefined ? {} : { hostResults: host.results }),
+      hostMcp: host.mcp,
     }),
   )
   return { arcanist, lspAdvice, contextPush }

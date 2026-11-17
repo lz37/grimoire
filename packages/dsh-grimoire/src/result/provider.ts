@@ -1,0 +1,445 @@
+/**
+ * The host's own stored execution results, over the shared Rust `result-core`.
+ *
+ * A host call (an MCP tool, or any later host-side execution) that produces more
+ * than its inline budget has to be readable afterwards, exactly as a node's
+ * `shell.run` result is. This provider is that store: it opens one namespace
+ * directory, hands the core a synchronous storage adapter, and answers the two
+ * questions the rest of the host asks — the wire's listing and page DTOs for
+ * `result_ls`/`result_read`, and a body-only stream for a producer that is still
+ * running.
+ *
+ * Nothing here decides what a result is. Ids, folding, the tail, `Y`/`Yp`/`D`,
+ * paging with `next_selector`, the idle/absolute lifetime and the quota are the
+ * core's, compiled once and called from the node and from here. What is left is the
+ * host's own half: which directory the namespace is, which clock it injects, when
+ * the sweep runs, and how a core failure becomes the typed error the adapter
+ * already raises.
+ *
+ * The provider is deliberately synchronous. A caller that owns the bytes (an MCP
+ * runtime appending to a stream, a plugin lifecycle sweeping) cannot await between a
+ * write and its verdict, and the core's port is synchronous by contract; the only
+ * promise in this module is the one `HostResultPort` requires.
+ */
+import { CoreError } from 'arcanist'
+import {
+  ResultCoreError,
+  openStore,
+  storeEpoch,
+  storeList,
+  storePage,
+  storeRelease,
+  storeSweep,
+  streamFinish,
+  streamForeground,
+  streamId,
+  streamRelease,
+  streamTail,
+  streamWrite,
+} from 'result-core-wasm'
+
+import { createResultFileBridge } from '#dsh-grimoire/result/bridge'
+import { selectResultItems } from '#dsh-grimoire/result/selection'
+
+import type { Logger } from '@deepseek-ai/cordis'
+import type { FailureCode, HostResultPort, ResultReadInput } from 'arcanist'
+import type {
+  ResultFacts,
+  ResultLimitOverrides,
+  ResultPage,
+  ResultTail,
+  SweepReport,
+} from 'result-core-wasm'
+import type { Facts, ResultInfo, ResultListResult, ResultReadResult } from 'sigil'
+
+import type { ResultFileBridge } from '#dsh-grimoire/result/bridge'
+
+/**
+ * Bytes one core write carries: the writer's own group size.
+ *
+ * `result-core` mirrors it from its readers (`GROUP_BYTES` in the writer), and the
+ * WASM surface exports no constant for it, so the one number is restated here. It
+ * bounds what a single write can fold and — because the stop threshold is decided
+ * once per write — how far past `D` a producer's memory can run before it is told to
+ * cancel.
+ */
+const GROUP_BYTES = 8192
+
+/** What one finished body-only stream reports. */
+export interface ForegroundResult {
+  /** The model-visible id, present only once the result has a file. */
+  readonly id?: string
+  /** What the core decided happened to this result. */
+  readonly facts: Facts
+  /** The rendered suffix of every channel. */
+  readonly tail: ResultTail
+}
+
+/**
+ * The body-only stream a host producer writes into.
+ *
+ * A producer hands over exactly the bytes it read; the core folds, numbers and
+ * stores them. The stream is not a result yet: a producer that stays under
+ * `maxBytes` never produces a file and never gets an id.
+ */
+export interface ForegroundResultStream {
+  /** Append one chunk of body bytes; ignored once the stop threshold was crossed. */
+  write(bytes: Uint8Array): void
+  /** Close the result and report what the core decided; idempotent. */
+  finish(): ForegroundResult
+  /** Drop the stream handle; safe after `finish`, and never throws. */
+  release(): void
+}
+
+export interface HostResultProviderOptions {
+  /** The dedicated result directory; created `0700` when absent. */
+  readonly path: string
+  /** Where a failure the caller cannot see is reported. */
+  readonly log: Pick<Logger, 'warn'>
+  /** Milliseconds since the Unix epoch; defaults to the wall clock. */
+  readonly nowMs?: () => number
+  /** Shallow overrides of the core's own limits. */
+  readonly limits?: ResultLimitOverrides
+}
+
+/**
+ * The host result plane this deployment mounts.
+ *
+ * `list` and `read` are the arcanist port, field for field; `foreground`, `sweep`
+ * and `close` are the lifecycle the plugin owns. A deployment without this
+ * provider refuses a `global` result read instead of reading a node's store, which
+ * is why the port stays optional in `RuntimePorts`.
+ */
+export interface HostResultProvider extends HostResultPort {
+  /** Start one body-only result for one Agent. */
+  foreground(agentId: string, maxBytes: number): ForegroundResultStream
+  /**
+   * Run one core sweep: idle and absolute lifetime first, then the quota.
+   *
+   * `undefined` means the sweep could not run; the failure is in the log. The
+   * provider swallows it on purpose — a plugin lifecycle timer calling this must
+   * never take the host down.
+   */
+  sweep(): SweepReport | undefined
+  /** Release every stream and file handle. Deletes nothing; idempotent. */
+  close(): void
+  /** How often the host should call {@link HostResultProvider.sweep}. */
+  readonly sweepIntervalMs: number
+}
+
+/**
+ * Project the core's facts onto the wire's.
+ *
+ * The two shapes are the same fields under the same `snake_case` names, so nothing
+ * is renamed or recomputed. The one difference is the bridge's `parts`, typed as a
+ * readonly array; the wire DTO spells it mutable, and copying the entries keeps both
+ * vocabularies honest without inventing a field.
+ */
+function wireFacts(facts: ResultFacts): Facts {
+  return {
+    bytes_seen: facts.bytes_seen,
+    bytes_kept: facts.bytes_kept,
+    total_lines: facts.total_lines,
+    head_dropped: facts.head_dropped,
+    partial_first_line: facts.partial_first_line,
+    source_complete: facts.source_complete,
+    ...(facts.incomplete_reason === undefined
+      ? {}
+      : { incomplete_reason: facts.incomplete_reason }),
+    ...(facts.exit_code === undefined ? {} : { exit_code: facts.exit_code }),
+    ...(facts.signal === undefined ? {} : { signal: facts.signal }),
+    ...(facts.duration_ms === undefined ? {} : { duration_ms: facts.duration_ms }),
+    ...(facts.parts === undefined ? {} : { parts: facts.parts.map((part) => ({ ...part })) }),
+  }
+}
+
+/**
+ * The host's typed failure for one core failure.
+ *
+ * The core raises the native protocol projection, so its code, message and payload
+ * are already the wire's; raising them again as `CoreError` is what lets the adapter
+ * route on `code` and hand `data` back unchanged. The cast keeps one string in
+ * flight instead of a second table of code names that could drift.
+ */
+function asCoreError(thrown: unknown): CoreError {
+  if (thrown instanceof ResultCoreError) {
+    return new CoreError(thrown.code as FailureCode, thrown.message, thrown.data)
+  }
+  if (thrown instanceof CoreError) return thrown
+  return new CoreError('upstream_error', thrown instanceof Error ? thrown.message : String(thrown))
+}
+
+/** Run one core call, raising the host's typed failure instead of the bridge's. */
+function core<T>(call: () => T): T {
+  try {
+    return call()
+  } catch (thrown) {
+    throw asCoreError(thrown)
+  }
+}
+
+/**
+ * One open store and the streams created from it.
+ *
+ * The class exists for the lifecycle, not for the data: `close` has to be one
+ * synchronous step that stops accepting work, releases every stream the core still
+ * holds and drops every file handle, and `sweep` has to be safe in a timer. Both are
+ * properties of the store, so both live here rather than in the plugin.
+ */
+class Results implements HostResultProvider {
+  readonly #store: number
+  readonly #files: ResultFileBridge
+  readonly #log: Pick<Logger, 'warn'>
+  readonly #streams = new Set<ForegroundBody>()
+  readonly sweepIntervalMs: number
+  #closed = false
+
+  constructor(
+    store: number,
+    sweepIntervalMs: number,
+    files: ResultFileBridge,
+    log: Pick<Logger, 'warn'>,
+  ) {
+    this.#store = store
+    this.sweepIntervalMs = sweepIntervalMs
+    this.#files = files
+    this.#log = log
+  }
+
+  /** Whether the store was released; a stream asks before it reports. */
+  get closed(): boolean {
+    return this.#closed
+  }
+
+  /** The store handle, or the failure a call after `close` raises. */
+  #live(what: string): number {
+    if (this.#closed) {
+      throw new CoreError('bad_frame', `cannot ${what}: the host result store is closed`)
+    }
+    return this.#store
+  }
+
+  /** Report a failure the caller cannot see: a stream or store that would not close. */
+  warn(message: string): void {
+    this.#log.warn(message)
+  }
+
+  /** Stop tracking one stream; called by its own release. */
+  forget(stream: ForegroundBody): void {
+    this.#streams.delete(stream)
+  }
+
+  async list(agentId: string, selector?: readonly string[]): Promise<ResultListResult> {
+    const store = this.#live('list results')
+    const rows = core(() => storeList(store, agentId).results)
+    const infos: ResultInfo[] = rows.map((row) => ({
+      id: row.id,
+      bytes: row.bytes,
+      lines: row.lines,
+      created_s: row.createdS,
+      // The wire counts seconds and the node divides the file's own mtime; the
+      // truncation matches an integer division on a positive millisecond count.
+      last_read_s: Math.trunc(row.modifiedMs / 1000),
+      closed: row.closed,
+    }))
+    const page = selectResultItems(infos, selector)
+    return {
+      results: [...page.items],
+      total: page.total,
+      truncated: page.truncated,
+      ...(page.nextSelector === undefined ? {} : { next_selector: [...page.nextSelector] }),
+    }
+  }
+
+  async read(agentId: string, id: string, input: ResultReadInput): Promise<ResultReadResult> {
+    const store = this.#live('read a result')
+    let page: ResultPage
+    try {
+      // The node's defaults: no selector is `[]` and no budget is `0`, which the
+      // core turns into its own page budget. Neither is decided here.
+      page = storePage(store, agentId, id, input.selector ?? [], input.maxBytes ?? 0)
+    } catch (thrown) {
+      const failure = asCoreError(thrown)
+      // The core resolves the id inside the page call and answers `gone` for a
+      // result it does not hold; the node names the reason and the id, and an id
+      // that names no *result* (rather than a malformed one) is exactly that case.
+      throw failure.code === 'gone' && failure.data === undefined
+        ? new CoreError('gone', failure.message, { reason: 'result_unavailable', id })
+        : failure
+    }
+    return {
+      text: page.text,
+      first_line: page.firstLine,
+      last_line: page.lastLine,
+      total_lines: page.totalLines,
+      ...(page.nextSelector === null ? {} : { next_selector: page.nextSelector }),
+      truncated: page.truncated,
+      closed: page.closed,
+      facts: wireFacts(page.facts),
+    }
+  }
+
+  foreground(agentId: string, maxBytes: number): ForegroundResultStream {
+    const store = this.#live('start a result')
+    const stream = new ForegroundBody(
+      this,
+      core(() => streamForeground(store, agentId, maxBytes)),
+    )
+    this.#streams.add(stream)
+    return stream
+  }
+
+  sweep(): SweepReport | undefined {
+    if (this.#closed) return undefined
+    try {
+      return storeSweep(this.#store)
+    } catch (thrown) {
+      const failure = asCoreError(thrown)
+      this.#log.warn(`result store: sweep failed: ${failure.message}`)
+      return undefined
+    }
+  }
+
+  close(): void {
+    if (this.#closed) return
+    this.#closed = true
+    try {
+      // The core drops every stream and closes every host handle it still holds.
+      // This deletes nothing: only a sweep or a caller's own release removes a file.
+      storeRelease(this.#store)
+    } catch (thrown) {
+      this.#log.warn(`result store: release failed: ${asCoreError(thrown).message}`)
+    } finally {
+      for (const stream of this.#streams) stream.abandon()
+      this.#streams.clear()
+      this.#files.close()
+    }
+  }
+}
+
+/**
+ * One foreground result's body channel.
+ *
+ * The wrapper adds three things the core's raw stream handle cannot carry across
+ * `u32` handles: the group boundary a write is split at, the one ceiling verdict
+ * remembered for the close reason, and a lifecycle that finishes exactly once and
+ * releases its handle even when the close failed.
+ */
+class ForegroundBody implements ForegroundResultStream {
+  readonly #results: Results
+  readonly #handle: number
+  #ceiling = false
+  #finished: ForegroundResult | undefined
+  #released = false
+
+  constructor(results: Results, handle: number) {
+    this.#results = results
+    this.#handle = handle
+  }
+
+  write(bytes: Uint8Array): void {
+    if (this.#finished !== undefined || this.#released) {
+      throw new CoreError('bad_frame', 'the result stream is already closed')
+    }
+    // The crossing chunk was absorbed and the core reported `ceiling` once; every
+    // later byte is refused by the core anyway, so the producer's remaining output
+    // is dropped without a call per chunk.
+    if (this.#ceiling) return
+    for (let offset = 0; offset < bytes.length; offset += GROUP_BYTES) {
+      const end = Math.min(offset + GROUP_BYTES, bytes.length)
+      const { verdict } = core(() => streamWrite(this.#handle, 'body', bytes.subarray(offset, end)))
+      if (verdict === 'ceiling') {
+        this.#ceiling = true
+        return
+      }
+    }
+  }
+
+  finish(): ForegroundResult {
+    if (this.#finished !== undefined) return this.#finished
+    this.#assertLive()
+    const handle = this.#handle
+    // The reason is decided by whether the producer crossed its stop threshold,
+    // not by the caller: a producer that ran into the ceiling produced a result the
+    // node cancelled, and the file has to say so.
+    const facts = core(() => streamFinish(handle, this.#ceiling ? 'ceiling' : 'source-end'))
+    // The tail is read after the close: the last unterminated line only folds out
+    // when the core finishes the stream.
+    const tail = core(() => streamTail(handle))
+    const id = core(() => streamId(handle)).id
+    const finished: ForegroundResult = {
+      ...(id === null ? {} : { id }),
+      facts: wireFacts(facts),
+      tail,
+    }
+    this.#finished = finished
+    this.#drop()
+    return finished
+  }
+
+  release(): void {
+    this.#drop()
+  }
+
+  /** Mark a stream the store's own release already dropped. */
+  abandon(): void {
+    this.#released = true
+    this.#results.forget(this)
+  }
+
+  /** Refuse work on a stream that was released or lost its store. */
+  #assertLive(): void {
+    if (!this.#released) return
+    throw new CoreError(
+      'bad_frame',
+      this.#results.closed
+        ? 'the host result store is closed'
+        : 'the result stream was released without finish',
+    )
+  }
+
+  /** Drop the core stream handle once; cleanup never throws at the caller. */
+  #drop(): void {
+    if (this.#released) return
+    this.#released = true
+    this.#results.forget(this)
+    try {
+      streamRelease(this.#handle)
+    } catch (thrown) {
+      this.#results.warn(`result stream: release failed: ${asCoreError(thrown).message}`)
+    }
+  }
+}
+
+/**
+ * Open the host result plane.
+ *
+ * The namespace is opened once, eagerly: the store reads the epoch, bumps it and
+ * seals every result a previous process left open (with `node-shutdown`), which is
+ * the one moment nothing can still be writing them. A root that cannot be prepared
+ * fails here, during plugin setup, rather than on the first read.
+ *
+ * @param options - the namespace directory, the log, the clock and the limits.
+ * @returns the provider the plugin mounts as `RuntimePorts.hostResults`.
+ * @throws CoreError when the directory or the store cannot be opened.
+ */
+export function createHostResultProvider(options: HostResultProviderOptions): HostResultProvider {
+  const files = createResultFileBridge({
+    root: options.path,
+    nowMs: options.nowMs ?? Date.now,
+    warn: (message) => options.log.warn(message),
+  })
+  try {
+    const store = core(() =>
+      openStore(options.limits === undefined ? undefined : { limits: options.limits }, files),
+    )
+    const opened = core(() => storeEpoch(store))
+    return new Results(store, opened.limits.sweepIntervalMs, files, options.log)
+  } catch (thrown) {
+    // Nothing was registered, but the bridge may still hold the handles the failed
+    // open created; releasing them here is what keeps a refused startup from
+    // leaking descriptors.
+    files.close()
+    throw thrown
+  }
+}

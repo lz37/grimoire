@@ -1,48 +1,58 @@
+use std::sync::Arc;
+
+use sigil_protocol::rpc::result::{Facts, IncompleteReason};
+use vfs_core::fold::{CONTINUATION, FOLD_WIDTH};
+
 use super::*;
-use crate::stream::store::Limits;
-use crate::test_support::temp_dir;
+use crate::limits::Limits;
+use crate::record::{Channel, EndReason, Record};
+use crate::test_support::{Harness, MemStorage};
+use crate::{Verdict, lock, valid_budget};
 
-fn store(label: &str, limits: Limits) -> Arc<StreamStore> {
-  StreamStore::open(temp_dir(label), limits).expect("open store")
+fn narrow() -> Harness {
+  // A store whose retention rules a test can actually cross: a 2 KiB budget is
+  // legal here (it is above the fold floor and below `retain`), and 12 KiB of
+  // output passes `compact_at`.
+  Harness::open(Limits {
+    retain: 4096,
+    compact_at: 8192,
+    discard: 16384,
+    ..Limits::default()
+  })
 }
 
-/// A store whose retention rules a test can actually cross: a 2 KiB budget is
-/// legal here (it is above the fold floor and below `retain`), and 12 KiB of
-/// output passes `compact_at`.
-fn narrow(label: &str) -> Arc<StreamStore> {
-  store(
-    label,
-    Limits {
-      retain: 4096,
-      compact_at: 8192,
-      discard: 16384,
-      ..Limits::default()
-    },
-  )
-}
-
-fn page(stream: &Stream, selector: &[&str], max_bytes: usize) -> read::Page {
+fn page(
+  harness: &Harness,
+  stream: &Stream<MemStorage>,
+  selector: &[&str],
+  max_bytes: usize,
+) -> crate::Page {
   let tokens: Vec<String> = selector.iter().map(|token| token.to_string()).collect();
-  stream.page(&tokens, max_bytes).expect("page")
+  let key = stream.key().expect("a written result");
+  harness.store.page(&key, &tokens, max_bytes).expect("page")
 }
 
-/// Every record of one file, in order.
-fn records(path: &std::path::Path) -> Vec<Record> {
-  std::fs::read_to_string(path)
-    .expect("read")
-    .lines()
-    .filter_map(parse_record)
-    .collect()
+fn text(harness: &Harness, stream: &Stream<MemStorage>) -> String {
+  harness
+    .storage
+    .text(&stream.key().expect("a written result"))
+}
+
+fn records(harness: &Harness, stream: &Stream<MemStorage>) -> Vec<Record> {
+  harness
+    .storage
+    .records(&stream.key().expect("a written result"))
 }
 
 #[test]
 fn a_result_inside_its_budget_never_becomes_a_file() {
-  let store = store("writer-small", Limits::default());
+  let harness = Harness::open(Limits::default());
+  let store = Arc::clone(&harness.store);
   let stream = Stream::foreground(Arc::clone(&store), None, 4096);
   stream.write(Channel::Stdout, b"one\ntwo\n");
   stream.write(Channel::Stderr, b"warn\n");
   assert_eq!(stream.id(), None, "no id before the file exists");
-  assert_eq!(stream.path(), None);
+  assert_eq!(stream.key(), None);
   let facts = stream.finish(EndReason::SourceEnd);
   assert!(facts.source_complete, "a small result is complete");
   assert_eq!(facts.incomplete_reason, None);
@@ -56,7 +66,8 @@ fn a_result_inside_its_budget_never_becomes_a_file() {
 
 #[test]
 fn crossing_the_budget_creates_one_file_and_an_id() {
-  let store = store("writer-spill", Limits::default());
+  let harness = Harness::open(Limits::default());
+  let store = Arc::clone(&harness.store);
   let budget = 1024;
   let stream = Stream::foreground(Arc::clone(&store), None, budget);
   // 200-byte lines: they fit one folded segment each, and the sixth crosses
@@ -66,26 +77,27 @@ fn crossing_the_budget_creates_one_file_and_an_id() {
     stream.write(Channel::Stdout, format!("{line}\n").as_bytes());
   }
   let id = stream.id().expect("the file exists past the budget");
-  let path = stream.path().expect("path");
+  let key = stream.key().expect("key");
   assert_eq!(store.list(None).expect("list").len(), 1);
   let facts = stream.finish(EndReason::SourceEnd);
   assert_eq!(facts.bytes_seen, 8 * 200, "the line ends are separators");
   assert!(!facts.head_dropped);
-  let file = std::fs::read_to_string(&path).expect("read");
+  let file = harness.storage.text(&key);
   assert!(file.starts_with("{\"k\":\"meta\""), "{file}");
   assert!(
     file.trim_end().ends_with("\"reason\":\"source-end\"}"),
     "{file}"
   );
   let expected = [line.as_str(); 8].join("\n");
-  assert_eq!(page(&stream, &["1-10", "raw"], 0).text, expected);
-  assert_eq!(page(&stream, &["1-10"], 0).total_lines, 8);
-  assert_eq!(store.resolve(None, &id).expect("resolves"), path);
+  assert_eq!(page(&harness, &stream, &["1-10", "raw"], 0).text, expected);
+  assert_eq!(page(&harness, &stream, &["1-10"], 0).total_lines, 8);
+  assert_eq!(store.resolve(None, &id).expect("resolves"), key);
 }
 
 #[test]
 fn interleaved_channels_share_one_monotonic_line_sequence() {
-  let store = store("writer-interleave", Limits::default());
+  let harness = Harness::open(Limits::default());
+  let store = Arc::clone(&harness.store);
   let stream = Stream::create(Arc::clone(&store), None, 4096).expect("create");
   stream.write(Channel::Stdout, b"a\nb");
   stream.write(Channel::Stderr, b"c\nd\n");
@@ -93,7 +105,7 @@ fn interleaved_channels_share_one_monotonic_line_sequence() {
   stream.finish(EndReason::SourceEnd);
   // Each channel folds its own bytes; the merged order is the order the real
   // lines finished in, and every one of them took the next number.
-  let numbers: Vec<u64> = records(&stream.path().expect("path"))
+  let numbers: Vec<u64> = records(&harness, &stream)
     .iter()
     .filter_map(|record| match record {
       Record::R { l, .. } => Some(*l),
@@ -103,20 +115,24 @@ fn interleaved_channels_share_one_monotonic_line_sequence() {
   assert_eq!(numbers, vec![1, 2, 3, 4], "monotonic, gap-free");
   // `a` is written when stdout's next line completes it, so the two complete
   // stderr lines wait behind it and take the numbers that follow.
-  assert_eq!(page(&stream, &["1-10", "raw"], 0).text, "a\nc\nd\nbe");
-  assert_eq!(page(&stream, &["1-10"], 0).total_lines, 4);
+  assert_eq!(
+    page(&harness, &stream, &["1-10", "raw"], 0).text,
+    "a\nc\nd\nbe"
+  );
+  assert_eq!(page(&harness, &stream, &["1-10"], 0).total_lines, 4);
 }
 
 #[test]
 fn a_cut_never_lands_between_the_segments_of_one_line() {
-  let store = store("writer-group", Limits::default());
+  let harness = Harness::open(Limits::default());
+  let store = Arc::clone(&harness.store);
   let stream = Stream::create(Arc::clone(&store), None, 4096).expect("create");
   // 1200 characters is five folded segments of one real line.
   let long = "y".repeat(1200);
   stream.write(Channel::Stdout, format!("{long}\n").as_bytes());
   stream.write(Channel::Stderr, b"other\n");
   stream.finish(EndReason::SourceEnd);
-  let all = records(&stream.path().expect("path"));
+  let all = records(&harness, &stream);
   let mut runs: Vec<u64> = Vec::new();
   let mut last: Option<u64> = None;
   for record in &all {
@@ -128,7 +144,7 @@ fn a_cut_never_lands_between_the_segments_of_one_line() {
     }
   }
   assert_eq!(runs, vec![1, 2], "each real line is one contiguous run");
-  let rendered = page(&stream, &["1-1"], 0).text;
+  let rendered = page(&harness, &stream, &["1-1"], 0).text;
   assert!(
     rendered.lines().count() >= 5,
     "a 1200-byte line is at least five display lines: {rendered:?}"
@@ -146,7 +162,8 @@ fn a_cut_never_lands_between_the_segments_of_one_line() {
 
 #[test]
 fn yes_like_output_stops_at_the_ceiling_and_says_so() {
-  let store = narrow("writer-ceiling");
+  let harness = narrow();
+  let store = Arc::clone(&harness.store);
   let stream = Stream::create(Arc::clone(&store), None, 1024).expect("create");
   let chunk = vec![b'y'; 512];
   let mut reported = 0;
@@ -162,14 +179,15 @@ fn yes_like_output_stops_at_the_ceiling_and_says_so() {
   assert!(!facts.source_complete);
   assert_eq!(facts.incomplete_reason, Some(IncompleteReason::Ceiling));
   assert_eq!(
-    store.end_reason(&stream.path().expect("path")),
+    store.end_reason(&stream.key().expect("path")),
     Some(EndReason::Ceiling)
   );
 }
 
 #[test]
 fn the_memory_high_water_stays_near_the_inline_budget() {
-  let store = store("writer-high-water", Limits::default());
+  let harness = Harness::open(Limits::default());
+  let store = Arc::clone(&harness.store);
   let inline = 8 * 1024;
   let stream = Stream::foreground(Arc::clone(&store), None, inline as u64);
   let mut high_water = 0;
@@ -202,7 +220,8 @@ fn the_memory_high_water_stays_near_the_inline_budget() {
 /// `total_lines` counts it once.
 #[test]
 fn a_long_real_line_stays_one_group_even_with_another_channel_writing() {
-  let store = store("writer-long-line", Limits::default());
+  let harness = Harness::open(Limits::default());
+  let store = Arc::clone(&harness.store);
   let stream = Stream::create(Arc::clone(&store), None, 2048).expect("create");
   for _ in 0..24 {
     // 12 KiB, written in 512-byte pieces, so the line spans many chunks.
@@ -211,8 +230,7 @@ fn a_long_real_line_stays_one_group_even_with_another_channel_writing() {
   }
   stream.write(Channel::Stdout, b"\n");
   stream.finish(EndReason::SourceEnd);
-  let path = stream.path().expect("path");
-  let all = records(&path);
+  let all = records(&harness, &stream);
   let mut runs: Vec<u64> = Vec::new();
   let mut last: Option<u64> = None;
   for record in &all {
@@ -241,7 +259,7 @@ fn a_long_real_line_stays_one_group_even_with_another_channel_writing() {
     long + 24,
     "nothing else was written"
   );
-  let first = page(&stream, &["1-1"], 0);
+  let first = page(&harness, &stream, &["1-1"], 0);
   assert_eq!(first.first_line, 1);
   assert!(first.text.starts_with("1:aaa"));
   assert_eq!(stream.size().1, 25, "the long line plus every tick");
@@ -250,18 +268,19 @@ fn a_long_real_line_stays_one_group_even_with_another_channel_writing() {
 /// A page returns only the lines its selector names, including the last one.
 #[test]
 fn a_page_returns_only_the_selected_line() {
-  let store = store("writer-page-range", Limits::default());
+  let harness = Harness::open(Limits::default());
+  let store = Arc::clone(&harness.store);
   let stream = Stream::create(Arc::clone(&store), None, 2048).expect("create");
   stream.write(Channel::Stdout, b"one\ntwo\n");
   stream.finish(EndReason::SourceEnd);
-  let first = page(&stream, &["1-1"], 0);
+  let first = page(&harness, &stream, &["1-1"], 0);
   assert_eq!(first.total_lines, 2);
   assert_eq!(first.text, "1:one");
   assert_eq!(first.last_line, 1);
   assert!(!first.text.contains("two"), "line 2 was not selected");
   // A page that stopped inside its first line still names the whole lines that
   // follow it, and only those.
-  let truncated = page(&stream, &["1-2"], 1);
+  let truncated = page(&harness, &stream, &["1-2"], 1);
   assert!(truncated.truncated);
   assert_eq!(truncated.next_selector, Some(vec!["2-2".to_string()]));
 }
@@ -278,7 +297,8 @@ fn a_budget_outside_the_rules_falls_back_to_the_node_default() {
   assert!(!valid_budget(240, &limits), "below the fold floor");
   assert!(!valid_budget(limits.retain, &limits), "not below retention");
   assert!(valid_budget(2048, &limits));
-  let store = store("writer-budget", Limits::default());
+  let harness = Harness::open(Limits::default());
+  let store = Arc::clone(&harness.store);
   let stream = Stream::foreground(Arc::clone(&store), None, 1 << 30);
   assert!(
     stream.retention.inline() < limits.retain as usize,
@@ -298,7 +318,8 @@ fn a_budget_outside_the_rules_falls_back_to_the_node_default() {
 /// One budget for the whole result: both tails together stay inside it.
 #[test]
 fn both_channels_share_one_tail_budget() {
-  let store = store("writer-shared-tail", Limits::default());
+  let harness = Harness::open(Limits::default());
+  let store = Arc::clone(&harness.store);
   let budget = 2048usize;
   let stream = Stream::foreground(Arc::clone(&store), None, budget as u64);
   for index in 0..32 {
@@ -321,7 +342,8 @@ fn both_channels_share_one_tail_budget() {
 /// Once the stop threshold is reported, nothing more is absorbed.
 #[test]
 fn a_write_after_the_ceiling_is_ignored() {
-  let store = narrow("writer-post-ceiling");
+  let harness = narrow();
+  let store = Arc::clone(&harness.store);
   let stream = Stream::create(Arc::clone(&store), None, 2048).expect("create");
   let chunk = vec![b'q'; 1024];
   let mut reported = false;
@@ -338,7 +360,8 @@ fn a_write_after_the_ceiling_is_ignored() {
 /// may announce a completeness the file does not have.
 #[test]
 fn a_failed_close_leaves_the_result_open() {
-  let store = store("writer-failed-close", Limits::default());
+  let harness = Harness::open(Limits::default());
+  let store = Arc::clone(&harness.store);
   let stream = Stream::create(Arc::clone(&store), None, 2048).expect("create");
   stream.write(Channel::Stdout, b"one\n");
   stream.poison();
@@ -347,15 +370,40 @@ fn a_failed_close_leaves_the_result_open() {
   assert!(!facts.source_complete);
   assert_eq!(facts.incomplete_reason, Some(IncompleteReason::Disconnect));
   assert_eq!(
-    store.end_reason(&stream.path().expect("path")),
+    store.end_reason(&stream.key().expect("path")),
     None,
     "the file is still open"
   );
 }
 
+/// A storage append that fails poisons the result, is reported through the
+/// injected diagnostics, and never lets the close announce completeness.
+#[test]
+fn a_storage_write_failure_poisons_the_result_and_is_reported() {
+  let harness = Harness::open(Limits::default());
+  let store = Arc::clone(&harness.store);
+  let stream = Stream::create(Arc::clone(&store), None, 2048).expect("create");
+  stream.write(Channel::Stdout, b"one\n");
+  harness.storage.deny_write(true);
+  stream.write(Channel::Stdout, b"two\n");
+  let facts = stream.finish(EndReason::SourceEnd);
+  assert!(!stream.closed(), "a poisoned result is never closed");
+  assert!(!facts.source_complete);
+  assert_eq!(facts.incomplete_reason, Some(IncompleteReason::Disconnect));
+  assert!(
+    harness
+      .warnings()
+      .iter()
+      .any(|warning| warning.contains("stream write failed")),
+    "the failed append reported a diagnostic: {:?}",
+    harness.warnings()
+  );
+}
+
 #[test]
 fn a_single_line_past_the_retention_budget_keeps_its_tail_as_partial() {
-  let store = narrow("writer-partial");
+  let harness = narrow();
+  let store = Arc::clone(&harness.store);
   let stream = Stream::create(Arc::clone(&store), None, 2048).expect("create");
   // One real line, written in pieces because it never ends: 12 KiB, well past
   // the 4 KiB retention budget.
@@ -364,8 +412,7 @@ fn a_single_line_past_the_retention_budget_keeps_its_tail_as_partial() {
   }
   stream.write(Channel::Stdout, b"\n");
   stream.finish(EndReason::SourceEnd);
-  let path = stream.path().expect("path");
-  let all = records(&path);
+  let all = records(&harness, &stream);
   assert_eq!(all[0].kind(), "meta", "the meta record always survives");
   let first = all
     .iter()
@@ -375,7 +422,7 @@ fn a_single_line_past_the_retention_budget_keeps_its_tail_as_partial() {
     })
     .expect("one kept segment");
   assert!(first, "the first kept segment is marked partial");
-  let page = page(&stream, &["1-1"], 0);
+  let page = page(&harness, &stream, &["1-1"], 0);
   assert!(
     page.partial_first_line,
     "the page says its first line is cut"
@@ -385,22 +432,23 @@ fn a_single_line_past_the_retention_budget_keeps_its_tail_as_partial() {
 
 #[test]
 fn a_compaction_keeps_meta_and_invalidates_the_checkpoints() {
-  let store = narrow("writer-compact");
+  let harness = narrow();
+  let store = Arc::clone(&harness.store);
   let stream = Stream::create(Arc::clone(&store), None, 2048).expect("create");
   // 1200 lines is past the 1024-line checkpoint and past `compact_at`.
   for index in 0..1200 {
     stream.write(Channel::Stdout, format!("line {index:04}\n").as_bytes());
   }
-  let path = stream.path().expect("path");
+  let key = stream.key().expect("path");
   // A read leaves a checkpoint set behind, which the rewrite must invalidate.
-  let _before = page(&stream, &["1-5"], 0);
-  let generation = store.generation(&path);
+  let _before = page(&harness, &stream, &["1-5"], 0);
+  let generation = store.generation(&key);
   stream.finish(EndReason::SourceEnd);
   assert!(
-    store.generation(&path) > generation,
+    store.generation(&key) > generation,
     "the file was rewritten"
   );
-  let after = page(&stream, &["1-5"], 0);
+  let after = page(&harness, &stream, &["1-5"], 0);
   assert!(after.head_dropped, "the head was dropped");
   assert!(
     after.first_line > 1,
@@ -408,7 +456,7 @@ fn a_compaction_keeps_meta_and_invalidates_the_checkpoints() {
     after.first_line
   );
   assert_eq!(after.total_lines, 1200, "the numbering never resets");
-  let all = records(&path);
+  let all = records(&harness, &stream);
   assert_eq!(all[0].kind(), "meta", "the rewrite keeps the meta record");
   assert_eq!(all.last().map(Record::kind), Some("end"));
   // The first kept record is the first segment of a whole line: a rewrite never
@@ -499,15 +547,16 @@ fn file_of(lines: &[String]) -> String {
 /// checked first: with it pinned, the length is an exact statement about bytes.
 #[test]
 fn a_buffered_result_is_one_exact_sequence_of_records() {
-  let store = store("writer-golden-buffered", Limits::default());
+  let harness = Harness::open(Limits::default());
+  let store = Arc::clone(&harness.store);
   let stream = Stream::foreground(Arc::clone(&store), None, 4096);
   stream.write(Channel::Stdout, b"one\ntwo\n");
   stream.write(Channel::Stderr, b"warn\n");
   assert_eq!(stream.id(), None, "no file, so no id");
-  assert_eq!(stream.path(), None);
+  assert_eq!(stream.key(), None);
   let facts = stream.finish(EndReason::SourceEnd);
   assert_eq!(
-    now_s().to_string().len(),
+    store.now_s().to_string().len(),
     STAMP.len(),
     "the golden's stamp width"
   );
@@ -542,7 +591,8 @@ fn a_buffered_result_is_one_exact_sequence_of_records() {
 /// same records, with the `meta` record in front and the `end` record behind.
 #[test]
 fn a_spilled_result_is_exact_jsonl_from_meta_to_end() {
-  let store = store("writer-golden-spill", Limits::default());
+  let harness = Harness::open(Limits::default());
+  let store = Arc::clone(&harness.store);
   // 961 is the narrowest legal budget, and six 100-byte lines render to 1032
   // bytes of records, so the sixth line is the one that spills.
   let stream = Stream::foreground(Arc::clone(&store), None, 961);
@@ -551,8 +601,7 @@ fn a_spilled_result_is_exact_jsonl_from_meta_to_end() {
     stream.write(Channel::Stdout, format!("{body}\n").as_bytes());
   }
   let facts = stream.finish(EndReason::SourceEnd);
-  let path = stream.path().expect("the sixth line spilled the result");
-  let text = std::fs::read_to_string(&path).expect("read");
+  let text = text(&harness, &stream);
   let golden = file_of(&[
     meta_record(),
     segment_record(1, false, "stdout", &body),
@@ -581,13 +630,14 @@ fn a_spilled_result_is_exact_jsonl_from_meta_to_end() {
 /// the open line's last segment keeps the byte it was holding.
 #[test]
 fn cross_channel_lines_are_numbered_in_the_order_they_complete() {
-  let store = store("writer-golden-order", Limits::default());
+  let harness = Harness::open(Limits::default());
+  let store = Arc::clone(&harness.store);
   let stream = Stream::create(Arc::clone(&store), None, 4096).expect("create");
   stream.write(Channel::Stdout, b"a\nb");
   stream.write(Channel::Stderr, b"c\nd\n");
   stream.write(Channel::Stdout, b"e\n");
   stream.finish(EndReason::SourceEnd);
-  let text = std::fs::read_to_string(stream.path().expect("path")).expect("read");
+  let text = text(&harness, &stream);
   // `a` takes 1 when `b` starts; the two finished stderr lines then take 2 and
   // 3; `b` is still holding its last byte, so it joins `e` as one segment of
   // line 4 rather than opening a line of its own.
@@ -600,22 +650,26 @@ fn cross_channel_lines_are_numbered_in_the_order_they_complete() {
     end_record("source-end"),
   ]);
   assert_eq!(stamped(&text), golden);
-  assert_eq!(page(&stream, &["1-10", "raw"], 0).text, "a\nc\nd\nbe");
-  assert_eq!(page(&stream, &["1-10"], 0).total_lines, 4);
+  assert_eq!(
+    page(&harness, &stream, &["1-10", "raw"], 0).text,
+    "a\nc\nd\nbe"
+  );
+  assert_eq!(page(&harness, &stream, &["1-10"], 0).total_lines, 4);
 }
 
 /// Folding does not number anything: every continuation of one real line carries
 /// that line's `l` and differs only in `f`.
 #[test]
 fn a_folded_line_keeps_one_number_for_every_continuation() {
-  let store = store("writer-golden-fold", Limits::default());
+  let harness = Harness::open(Limits::default());
+  let store = Arc::clone(&harness.store);
   let stream = Stream::create(Arc::clone(&store), None, 4096).expect("create");
   let long = "y".repeat(500);
   stream.write(Channel::Stdout, long.as_bytes());
   stream.write(Channel::Stderr, b"z\n");
   stream.write(Channel::Stdout, b"\n");
   stream.finish(EndReason::SourceEnd);
-  let text = std::fs::read_to_string(stream.path().expect("path")).expect("read");
+  let text = text(&harness, &stream);
   let full = "y".repeat(FOLD_WIDTH);
   let rest = "y".repeat(500 - 2 * FOLD_WIDTH);
   let golden = file_of(&[
@@ -627,7 +681,7 @@ fn a_folded_line_keeps_one_number_for_every_continuation() {
     end_record("source-end"),
   ]);
   assert_eq!(stamped(&text), golden);
-  let shown = page(&stream, &["1-2"], 0);
+  let shown = page(&harness, &stream, &["1-2"], 0);
   assert_eq!(shown.first_line, 1);
   assert_eq!(shown.last_line, 2, "the 500-byte line is one number");
   assert_eq!(shown.total_lines, 2);
@@ -637,14 +691,14 @@ fn a_folded_line_keeps_one_number_for_every_continuation() {
 /// leave the exact whole-line tail 1104..=1200, with the `meta` record in front.
 #[test]
 fn a_compaction_drops_whole_lines_and_keeps_an_exact_tail() {
-  let store = narrow("writer-golden-retention");
+  let harness = narrow();
+  let store = Arc::clone(&harness.store);
   let stream = Stream::create(Arc::clone(&store), None, 2048).expect("create");
   for index in 0..1200 {
     stream.write(Channel::Stdout, format!("line {index:04}\n").as_bytes());
   }
   let facts = stream.finish(EndReason::SourceEnd);
-  let path = stream.path().expect("path");
-  let text = std::fs::read_to_string(&path).expect("read");
+  let text = text(&harness, &stream);
   let mut expected = vec![meta_record()];
   for line in 1104..=1200 {
     expected.push(segment_record(
@@ -661,7 +715,7 @@ fn a_compaction_drops_whole_lines_and_keeps_an_exact_tail() {
   assert_eq!(facts.bytes_seen, 10_800);
   assert_eq!(facts.bytes_kept as usize, text.len());
   assert_eq!(facts.total_lines, 1200, "the numbering never resets");
-  let page = page(&stream, &["1104-1108"], 0);
+  let page = page(&harness, &stream, &["1104-1108"], 0);
   assert_eq!(page.first_line, 1104);
   assert_eq!(page.total_lines, 1200);
   assert!(page.head_dropped);
@@ -672,7 +726,8 @@ fn a_compaction_drops_whole_lines_and_keeps_an_exact_tail() {
 /// whole: its tail is kept and its first kept segment says it is the remainder.
 #[test]
 fn one_line_past_the_retention_budget_keeps_an_exact_partial_tail() {
-  let store = narrow("writer-golden-partial");
+  let harness = narrow();
+  let store = Arc::clone(&harness.store);
   let stream = Stream::create(Arc::clone(&store), None, 2048).expect("create");
   let chunk = vec![b'z'; 512];
   for _ in 0..24 {
@@ -680,8 +735,7 @@ fn one_line_past_the_retention_budget_keeps_an_exact_partial_tail() {
   }
   stream.write(Channel::Stdout, b"\n");
   let facts = stream.finish(EndReason::SourceEnd);
-  let path = stream.path().expect("path");
-  let text = std::fs::read_to_string(&path).expect("read");
+  let text = text(&harness, &stream);
   let full = "z".repeat(FOLD_WIDTH);
   let rest = "z".repeat(12_288 - 51 * FOLD_WIDTH);
   let mut expected = vec![meta_record(), partial_record(1, "stdout", &full)];
@@ -696,7 +750,7 @@ fn one_line_past_the_retention_budget_keeps_an_exact_partial_tail() {
   assert_eq!(facts.bytes_seen, 12_288);
   assert_eq!(facts.total_lines, 1, "one real line, one number");
   assert_eq!(facts.bytes_kept as usize, text.len());
-  let page = page(&stream, &["1-1"], 0);
+  let page = page(&harness, &stream, &["1-1"], 0);
   assert!(page.partial_first_line);
   assert_eq!(page.first_line, 1);
   assert!(!page.head_dropped);
@@ -707,7 +761,8 @@ fn one_line_past_the_retention_budget_keeps_an_exact_partial_tail() {
 /// file says why.
 #[test]
 fn the_ceiling_is_reported_once_and_the_file_says_why() {
-  let store = narrow("writer-golden-ceiling");
+  let harness = narrow();
+  let store = Arc::clone(&harness.store);
   let stream = Stream::create(Arc::clone(&store), None, 2048).expect("create");
   let chunk = vec![b'y'; 512];
   for _ in 0..32 {
@@ -733,8 +788,7 @@ fn the_ceiling_is_reported_once_and_the_file_says_why() {
     "nothing after the ceiling is absorbed"
   );
   let facts = stream.finish(EndReason::Ceiling);
-  let path = stream.path().expect("path");
-  let text = std::fs::read_to_string(&path).expect("read");
+  let text = text(&harness, &stream);
   let full = "y".repeat(FOLD_WIDTH);
   let rest = "y".repeat(16_896 - 70 * FOLD_WIDTH);
   let mut expected = vec![meta_record(), partial_record(1, "stdout", &full)];
@@ -752,7 +806,8 @@ fn the_ceiling_is_reported_once_and_the_file_says_why() {
   assert!(facts.partial_first_line);
   assert!(!facts.head_dropped);
 
-  let store = narrow("writer-golden-finish-ceiling");
+  let harness = narrow();
+  let store = Arc::clone(&harness.store);
   let stream = Stream::create(Arc::clone(&store), None, 2048).expect("create");
   for _ in 0..32 {
     assert_eq!(stream.write(Channel::Stdout, &chunk), Verdict::Continue);
@@ -762,4 +817,40 @@ fn the_ceiling_is_reported_once_and_the_file_says_why() {
   assert!(stream.closed());
   assert!(stream.seen() > store.limits().discard);
   assert_eq!(stream.write(Channel::Stdout, &chunk), Verdict::Continue);
+}
+
+/// Bytes that arrive split across chunks still form one grapheme, one real line,
+/// and one faithful copy — and an undecodable byte makes the result say so.
+///
+/// This is the boundary the storage port introduces: the core sees exactly the
+/// chunks the platform handed it, so a multi-byte character may straddle two
+/// writes, `\r\n` may straddle two writes, and a broken sequence must be counted
+/// rather than absorbed.
+#[test]
+fn cross_chunk_text_survives_the_storage_boundary() {
+  let harness = Harness::open(Limits::default());
+  let store = Arc::clone(&harness.store);
+  let stream = Stream::create(Arc::clone(&store), None, 4096).expect("create");
+  let emoji = "😀".as_bytes();
+  // The four bytes of one emoji split across two chunks.
+  stream.write(Channel::Stdout, &emoji[..2]);
+  stream.write(Channel::Stdout, &emoji[2..]);
+  stream.write(Channel::Stdout, b"\r");
+  stream.write(Channel::Stdout, b"\n");
+  // One invalid byte, then a complete line.
+  stream.write(Channel::Stdout, &[0xff]);
+  stream.write(Channel::Stdout, "fin\n".as_bytes());
+  let facts = stream.finish(EndReason::SourceEnd);
+  let raw = page(&harness, &stream, &["1-10", "raw"], 0);
+  assert_eq!(
+    raw.text, "😀\nfin",
+    "CRLF loses the `\\r`, the emoji is whole"
+  );
+  assert_eq!(raw.total_lines, 2);
+  assert_eq!(
+    facts.incomplete_reason,
+    Some(IncompleteReason::Decode),
+    "an undecodable byte is reported, not silently absorbed"
+  );
+  assert!(!facts.source_complete);
 }

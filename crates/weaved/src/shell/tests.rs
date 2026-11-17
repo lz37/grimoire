@@ -1,15 +1,16 @@
+use result_core::Limits;
 use sigil_protocol::frame::{Request, WeavedToSigil};
 use sigil_protocol::rpc::job::{JobKillOutcome, JobKillParams};
 use tokio::sync::mpsc;
 
 use super::*;
 use crate::job::KILL_GRACE;
-use crate::stream::store::Limits;
+use crate::stream::{NativeStream, open_store};
 use crate::test_support::{alive, page, temp_dir};
 
 /// A result directory of this test's own: every stream is created inside it.
 fn streams() -> Arc<StreamStore> {
-  StreamStore::open(temp_dir("shell-streams"), Limits::default()).expect("open store")
+  open_store(temp_dir("shell-streams"), Limits::default()).expect("open store")
 }
 
 fn notices() -> Arc<Notices> {

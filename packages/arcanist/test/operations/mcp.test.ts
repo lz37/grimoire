@@ -84,12 +84,52 @@ describe('mcpList', () => {
     expect(list).not.toHaveBeenCalled()
   })
 
-  it('refuses a global target instead of inventing a node', async () => {
+  it('routes a global target to the host plane and never to a node', async () => {
     const list = vi.fn(ok)
-    const ctx = context(host, { mcp: mcpWith({ list }) })
+    const hostList = vi.fn(ok)
+    const ctx = context(host, { mcp: mcpWith({ list, hostList }) })
 
-    await expect(mcpList({}, ctx)).rejects.toMatchObject({ code: 'node_required' })
+    await mcpList({ server: 'files', selector: ['1-32'] }, ctx)
+
+    expect(hostList).toHaveBeenCalledWith('files', ['1-32'])
     expect(list).not.toHaveBeenCalled()
+  })
+
+  it('lists every host server when a global call names none', async () => {
+    const list = vi.fn(ok)
+    const hostList = vi.fn(ok)
+    const ctx = context(host, { mcp: mcpWith({ list, hostList }) })
+
+    await mcpList({}, ctx)
+
+    expect(hostList).toHaveBeenCalledWith(undefined, undefined)
+    expect(list).not.toHaveBeenCalled()
+  })
+
+  it('needs a server before a global selector can page host tools', async () => {
+    const hostList = vi.fn(ok)
+    const ctx = context(host, { mcp: mcpWith({ hostList }) })
+
+    await expect(mcpList({ selector: ['1-32'] }, ctx)).rejects.toMatchObject({
+      code: 'bad_frame',
+      data: { reason: 'target_required', field: 'selector' },
+    })
+    expect(hostList).not.toHaveBeenCalled()
+  })
+
+  it('keeps a node target on the node plane', async () => {
+    const list = vi.fn(ok)
+    const hostList = vi.fn(ok)
+    const ctx = context(dev, { mcp: mcpWith({ list, hostList }) })
+
+    await mcpList({}, ctx)
+
+    expect(list).toHaveBeenCalledWith(
+      { node: 'dev', workspace: undefined, root: undefined },
+      undefined,
+      undefined,
+    )
+    expect(hostList).not.toHaveBeenCalled()
   })
 })
 
@@ -214,6 +254,8 @@ describe('mcpToolCall', () => {
       'files',
       'read_file',
       args,
+      undefined,
+      'flat',
     )
     expect(received).toBe(args)
   })
@@ -229,16 +271,97 @@ describe('mcpToolCall', () => {
       'files',
       'ping',
       {},
+      undefined,
+      'flat',
     )
   })
 
-  it('keeps the required timeout out of the forwarded call', async () => {
+  it('keeps the required timeout out of the forwarded call and selects flat continuations', async () => {
     const call = vi.fn(ok)
     const ctx = context(dev, { mcp: mcpWith({ call }) })
 
     await mcpToolCall({ server: 'files', tool: 'ping', timeout: 5 }, ctx)
 
-    expect(call.mock.calls[0]).toHaveLength(4)
+    expect(call.mock.calls[0]).toEqual([
+      { node: 'dev', workspace: undefined, root: undefined },
+      'files',
+      'ping',
+      {},
+      undefined,
+      'flat',
+    ])
+  })
+
+  it('forwards the millisecond budget and the caller signal to the host plane', async () => {
+    const call = vi.fn(ok)
+    const hostCall = vi.fn(ok)
+    const ctx = context(host, { mcp: mcpWith({ call, hostCall }) })
+    const args = { path: '/tmp/a', options: { lines: [1, 2] } }
+
+    await mcpToolCall({ server: 'files', tool: 'read_file', arguments: args, timeout: 2500 }, ctx)
+
+    expect(hostCall).toHaveBeenCalledWith(
+      'files',
+      'read_file',
+      args,
+      {
+        timeout: 2500,
+        signal: ctx.signal,
+        agent: ctx.agentId,
+      },
+      'flat',
+    )
+    expect(call).not.toHaveBeenCalled()
+  })
+
+  it('calls the host with an empty object when the tool takes no arguments', async () => {
+    const hostCall = vi.fn(ok)
+    const ctx = context(host, { mcp: mcpWith({ hostCall }) })
+
+    await mcpToolCall({ server: 'files', tool: 'ping', timeout: 1000 }, ctx)
+
+    expect(hostCall).toHaveBeenCalledWith(
+      'files',
+      'ping',
+      {},
+      {
+        timeout: 1000,
+        signal: ctx.signal,
+        agent: ctx.agentId,
+      },
+      'flat',
+    )
+  })
+
+  it('keeps a workspace target on the node plane with no budget', async () => {
+    const call = vi.fn(ok)
+    const hostCall = vi.fn(ok)
+    const ctx = context(project, {
+      bindings: bindingsHolding('dev'),
+      mcp: mcpWith({ call, hostCall }),
+    })
+
+    await mcpToolCall({ server: 'files', tool: 'ping', timeout: 2500 }, ctx)
+
+    expect(call).toHaveBeenCalledWith(
+      { node: 'dev', workspace: 'proj', root: '/roots/dev/proj' },
+      'files',
+      'ping',
+      {},
+      undefined,
+      'flat',
+    )
+    expect(hostCall).not.toHaveBeenCalled()
+  })
+
+  it('refuses to call without the contract timeout', async () => {
+    const hostCall = vi.fn(ok)
+    const ctx = context(host, { mcp: mcpWith({ hostCall }) })
+
+    await expect(mcpToolCall({ server: 'files', tool: 'ping' }, ctx)).rejects.toThrow(
+      'validated argument timeout is not a number',
+    )
+    expect(hostCall).not.toHaveBeenCalled()
   })
 })
 
@@ -294,6 +417,8 @@ function mcpWith(overrides: Partial<ToolContext['mcp']>): ToolContext['mcp'] {
     call: vi.fn(ok),
     resource: vi.fn(ok),
     control: vi.fn(ok),
+    hostList: vi.fn(ok),
+    hostCall: vi.fn(ok),
     ...overrides,
   }
 }

@@ -1,5 +1,5 @@
 //! The rules one result is written under, derived once from the caller's request
-//! and the node's limits.
+//! and the namespace's limits.
 //!
 //! Every threshold the writer compares against is computed here: the inline budget
 //! (`X`), the retention budget (`Y`), the size that triggers a rewrite (`Yp`) and
@@ -9,13 +9,13 @@
 use sigil_protocol::rpc::shared::DEFAULT_RESULT_BYTES;
 use vfs_core::fold::FOLD_WIDTH;
 
-use crate::stream::store::Limits;
+use crate::limits::Limits;
 
 /// The rules one result is written under, derived once from the caller's request
-/// and the node's limits.
+/// and the namespace's limits.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Retention {
-  /// Inline budget (`X`): below this a foreground result never touches disk.
+pub(crate) struct Retention {
+  /// Inline budget (`X`): below this a foreground result never touches storage.
   inline: usize,
   /// Folded bytes the file keeps (`Y`).
   retain: u64,
@@ -27,7 +27,7 @@ pub(super) struct Retention {
 
 impl Retention {
   /// The one place a caller's `max_bytes` becomes a rule.
-  pub(super) fn for_request(requested: u64, limits: &Limits) -> Self {
+  pub(crate) fn for_request(requested: u64, limits: &Limits) -> Self {
     let inline = if usable(requested, limits) {
       usize::try_from(requested).unwrap_or(usize::MAX)
     } else {
@@ -45,12 +45,12 @@ impl Retention {
   }
 
   /// The inline budget this result actually enforces.
-  pub(super) fn inline(&self) -> usize {
+  pub(crate) fn inline(&self) -> usize {
     self.inline
   }
 
   /// Folded bytes the file keeps, which is what `Y` bounds.
-  pub(super) fn retain(&self) -> u64 {
+  pub(crate) fn retain(&self) -> u64 {
     self.retain
   }
 
@@ -58,24 +58,24 @@ impl Retention {
   /// here on. The buffer length is checked too, because a chunk of one-byte lines
   /// renders to several times its size in records and the budget must still bound
   /// what is held.
-  pub(super) fn crossed_inline(&self, seen: u64, buffered: usize) -> bool {
+  pub(crate) fn crossed_inline(&self, seen: u64, buffered: usize) -> bool {
     seen > self.inline as u64 || buffered > self.inline
   }
 
   /// The stop threshold: the producer is cancelled, and reported once.
-  pub(super) fn crossed_ceiling(&self, seen: u64) -> bool {
+  pub(crate) fn crossed_ceiling(&self, seen: u64) -> bool {
     seen > self.discard
   }
 
   /// The file outgrew `Yp`: one rewrite is due.
-  pub(super) fn compact_due(&self, written: u64) -> bool {
+  pub(crate) fn compact_due(&self, written: u64) -> bool {
     written > self.compact_at
   }
 }
 
 /// Whether a caller-supplied inline budget is usable; the one implementation
 /// behind `valid_budget`.
-pub(super) fn usable(requested: u64, limits: &Limits) -> bool {
+pub(crate) fn usable(requested: u64, limits: &Limits) -> bool {
   let floor = (4 * FOLD_WIDTH) as u64;
   requested > floor && requested < limits.retain
 }

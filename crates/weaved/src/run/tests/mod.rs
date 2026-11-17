@@ -197,9 +197,8 @@ fn request(id: &str, method: &str, params: serde_json::Value, deadline_ms: u64) 
 /// directory of its own.
 fn backend_for(config: &Config) -> NodeBackend {
   let state = crate::test_support::temp_dir("run-state");
-  let streams =
-    crate::stream::store::StreamStore::open(config.streams.dir(&state), config.streams.limits())
-      .expect("a result directory");
+  let streams = crate::stream::open_store(config.streams.dir(&state), config.streams.limits())
+    .expect("a result directory");
   NodeBackend::from_config(config, streams)
 }
 

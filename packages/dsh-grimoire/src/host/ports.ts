@@ -14,6 +14,8 @@ import type {
   AdviceProvider,
   AgentAccessStore,
   GlobalStorePort,
+  HostMcpPort,
+  HostResultPort,
   NodeInfo,
   NodeRegistryPort,
   PushPort,
@@ -34,6 +36,20 @@ export interface HostPortOptions {
   readonly advice?: AdviceProvider
   /** `workspace open` context push. */
   readonly push?: PushPort
+  /**
+   * The host's own stored execution results, when this host opened a provider.
+   *
+   * Absent means `result_read` / `result_ls` on `global` refuse rather than
+   * reading a node or a global file.
+   */
+  readonly hostResults?: HostResultPort
+  /**
+   * The host plane's own MCP servers, when this deployment configured them.
+   *
+   * Absent means `mcp_ls` / `mcp_tool_call` on `global` answer `mcp_unavailable`
+   * rather than addressing a node the caller never named.
+   */
+  readonly hostMcp?: HostMcpPort
 }
 
 /** A record view of a JSON value, for the fields a projection reads. */
@@ -180,5 +196,7 @@ export function buildPorts(ctx: Context, hub: SigilHub, options: HostPortOptions
     },
     ...(options.advice === undefined ? {} : { advice: options.advice }),
     ...(options.push === undefined ? {} : { push: options.push }),
+    ...(options.hostResults === undefined ? {} : { hostResults: options.hostResults }),
+    ...(options.hostMcp === undefined ? {} : { hostMcp: options.hostMcp }),
   }
 }

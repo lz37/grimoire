@@ -4,6 +4,8 @@ import type { ObservationStore } from '#arcanist/ports/types'
 import type {
   Clock,
   GlobalStorePort,
+  HostMcpPort,
+  HostResultPort,
   ImagePort,
   Metrics,
   NodeRegistryPort,
@@ -34,6 +36,22 @@ export interface RuntimePorts {
   readonly registry: NodeRegistryPort
   /** Global-layer storage. */
   readonly global: GlobalStorePort
+  /**
+   * Host-owned execution results, when this deployment mounted a provider.
+   *
+   * Absent means the `global` target of `result_read` / `result_ls` refuses
+   * rather than reading a node or a global file: the two stores never stand in
+   * for each other.
+   */
+  readonly hostResults?: HostResultPort
+  /**
+   * The host plane's own MCP servers, when this deployment mounted them.
+   *
+   * Absent means a `global` `mcp_ls` / `mcp_tool_call` refuses `mcp_unavailable`
+   * rather than addressing a node: the host plane and the node plane never stand
+   * in for each other.
+   */
+  readonly hostMcp?: HostMcpPort
   /** Image bytes plus the deployment's attachment store. */
   readonly image: ImagePort
   /** Time source for deterministic tests. */

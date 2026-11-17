@@ -6,7 +6,7 @@
 //! the rest of the node relies on:
 //!
 //! * **Memory first.** A result whose folded output stays within its inline
-//!   budget (`X`) never touches the disk and never gets an id: the buffer *is* the
+//!   budget (`X`) never touches storage and never gets an id: the buffer *is* the
 //!   result. The first folded byte past `X` creates the file, writes the buffer to
 //!   it, and from then on only a tail of at most `X` stays in memory.
 //! * **A background job always has a file.** Its result must be readable after the
@@ -35,8 +35,8 @@
 //! Four units meet here and none of them absorbs the others: `retention` turns the
 //! request into thresholds, `sequencer` folds bytes and numbers real lines, `tail`
 //! keeps the rendered suffix a caller reads, and `sink` holds the bytes and is the
-//! only writer of a file. `Parts` drives them in one fixed order — fold, sequence,
-//! render, spill, compact — and owns the lock and the lifecycle.
+//! only holder of a write handle. `Parts` drives them in one fixed order — fold,
+//! sequence, render, spill, compact — and owns the lock and the lifecycle.
 
 mod parts;
 mod retention;
@@ -45,28 +45,21 @@ mod sink;
 mod tail;
 
 use std::io;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use sigil_protocol::rpc::result::Facts;
-#[cfg(test)]
-use sigil_protocol::rpc::result::IncompleteReason;
-#[cfg(test)]
-use vfs_core::fold::{CONTINUATION, FOLD_WIDTH};
 
 use self::retention::Retention;
 use self::sequencer::{Fold, Folders, Line, LineSequencer};
 use self::sink::ResultSink;
 pub use self::tail::Tail;
 use self::tail::TailWindow;
-#[cfg(test)]
-use crate::stream::now_s;
-#[cfg(test)]
-use crate::stream::read;
-use crate::stream::store::{Channel, EndReason, Handle, Limits, StreamStore};
-#[cfg(test)]
-use crate::stream::store::{Record, parse_record};
-use crate::sync::lock;
+use crate::key::Key;
+use crate::limits::Limits;
+use crate::port::Storage;
+use crate::record::{Channel, EndReason};
+use crate::store::{Handle, Store};
+use crate::{lock, read};
 
 /// Bytes one chunk may carry, mirrored from the readers.
 ///
@@ -95,9 +88,9 @@ pub fn valid_budget(requested: u64, limits: &Limits) -> bool {
 }
 
 /// One result, as its producers write it and a reader sees it.
-pub struct Stream {
+pub struct Stream<S> {
   parts: Mutex<Parts>,
-  store: Arc<StreamStore>,
+  store: Arc<Store<S>>,
   agent: Option<String>,
   retention: Retention,
 }
@@ -126,7 +119,7 @@ struct Parts {
   lines: Vec<Line>,
 }
 
-impl std::fmt::Debug for Stream {
+impl<S> std::fmt::Debug for Stream<S> {
   fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     let parts = lock(&self.parts);
     formatter
@@ -141,9 +134,9 @@ impl std::fmt::Debug for Stream {
   }
 }
 
-impl Stream {
+impl<S: Storage> Stream<S> {
   /// A foreground result: buffered in memory until it crosses the budget.
-  pub fn foreground(store: Arc<StreamStore>, agent: Option<String>, max_bytes: u64) -> Arc<Self> {
+  pub fn foreground(store: Arc<Store<S>>, agent: Option<String>, max_bytes: u64) -> Arc<Self> {
     let retention = Retention::for_request(max_bytes, store.limits());
     Arc::new(Self {
       parts: Mutex::new(Parts::new(retention)),
@@ -154,10 +147,10 @@ impl Stream {
   }
 
   /// A background result: the file exists before the first byte does.
-  pub fn attach(store: Arc<StreamStore>, handle: Handle, max_bytes: u64) -> io::Result<Arc<Self>> {
+  pub fn attach(store: Arc<Store<S>>, handle: Handle, max_bytes: u64) -> io::Result<Arc<Self>> {
     let retention = Retention::for_request(max_bytes, store.limits());
     let agent = handle.agent.clone();
-    let parts = Parts::attached(&store, handle, retention)?;
+    let parts = Parts::attached(store.as_ref(), handle, retention)?;
     Ok(Arc::new(Self {
       parts: Mutex::new(parts),
       store,
@@ -168,9 +161,8 @@ impl Stream {
 
   /// Allocate a result and start it spilled, which is what a background job and
   /// any result that must be addressable before it ends both need.
-  #[cfg(test)]
   pub fn create(
-    store: Arc<StreamStore>,
+    store: Arc<Store<S>>,
     agent: Option<String>,
     max_bytes: u64,
   ) -> io::Result<Arc<Self>> {
@@ -186,17 +178,17 @@ impl Stream {
       .map(|handle| handle.id.clone())
   }
 
-  /// The file behind this result, once it has one.
-  pub fn path(&self) -> Option<PathBuf> {
+  /// The key behind this result, once it has a file.
+  pub fn key(&self) -> Option<Key> {
     lock(&self.parts)
       .sink
       .handle()
-      .map(|handle| handle.path.clone())
+      .map(|handle| handle.key.clone())
   }
 
   /// The store a spill allocates from and a compaction rewrites into.
-  fn store(&self) -> &StreamStore {
-    self.store.as_ref()
+  pub fn store(&self) -> &Arc<Store<S>> {
+    &self.store
   }
 
   /// The agent whose prefix a new file carries.
@@ -283,13 +275,12 @@ impl Stream {
   }
 
   /// One page of this result, addressed by the selector a file read uses.
-  #[cfg(test)]
   pub fn page(&self, selector: &[String], max_bytes: usize) -> io::Result<read::Page> {
-    let path = self
-      .path()
+    let key = self
+      .key()
       .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "this result has no file"))?;
-    let page = read::page(&self.store, &path, selector, max_bytes)?;
-    self.store.touch(&path);
+    let page = read::page(self.store.as_ref(), &key, selector, max_bytes)?;
+    self.store.touch(&key);
     Ok(page)
   }
 }

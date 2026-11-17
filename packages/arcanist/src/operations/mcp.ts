@@ -3,6 +3,7 @@ import {
   optionalObject,
   optionalString,
   optionalStrings,
+  requiredNumber,
   requiredString,
 } from '#arcanist/operations/args'
 import { operationScope } from '#arcanist/operations/scope'
@@ -14,11 +15,15 @@ import type { Produced } from '#arcanist/tools/produced'
 import type { OperationTable } from '#arcanist/tools/registry'
 
 /**
- * List the tool summaries one node or workspace exposes.
+ * List the tool summaries one target exposes.
  *
  * `selector` pages tool summaries, so it names exactly one server; the node
  * enforces the same rule, and answering it here keeps the failure a local
  * `bad_frame` instead of a round trip.
+ *
+ * A `global` target runs on the host plane, which the deployment either mounted
+ * or did not: an absent host runtime is `mcp_unavailable`, never a node call.
+ * Node and workspace targets keep their existing RPC path and wire parameters.
  */
 export async function mcpList(args: ValidatedArgs, ctx: OperationContext): Promise<Produced> {
   const server = optionalString(args, 'server')
@@ -30,6 +35,7 @@ export async function mcpList(args: ValidatedArgs, ctx: OperationContext): Promi
       field: 'selector',
     })
   }
+  if (ctx.target?.kind === 'global') return ctx.mcp.hostList(server, selector)
   return ctx.mcp.list(operationScope(ctx), server, selector)
 }
 
@@ -78,16 +84,33 @@ export async function mcpToolDescribe(
  * Call one tool a server exposes.
  *
  * `arguments` is the upstream tool's own JSON object, passed through unchanged:
- * the node validates it against the tool's schema, not this layer. The contract
- * also requires `timeout`, a cancel budget for the upstream call; the current
- * port carries no per-call budget, so this call runs under the request deadline
- * and nothing here races it or leaves an unowned request behind.
+ * the node validates it against the tool's schema, not this layer.
+ *
+ * A `global` target runs on the host plane and carries the contract's required
+ * millisecond `timeout` plus the caller's signal, so the host cancels the
+ * upstream request itself. The node and workspace paths keep their existing
+ * RPC shape: today's port carries no per-call budget there, so those calls run
+ * under the request deadline until the node-side budget lands.
  */
 export async function mcpToolCall(args: ValidatedArgs, ctx: OperationContext): Promise<Produced> {
   const server = requiredString(args, 'server')
   const tool = requiredString(args, 'tool')
   const callArgs = optionalObject(args, 'arguments') ?? {}
-  return ctx.mcp.call(operationScope(ctx), server, tool, callArgs)
+  const timeout = requiredNumber(args, 'timeout')
+  if (ctx.target?.kind === 'global') {
+    return ctx.mcp.hostCall(
+      server,
+      tool,
+      callArgs,
+      {
+        timeout,
+        signal: ctx.signal,
+        agent: ctx.agentId,
+      },
+      'flat',
+    )
+  }
+  return ctx.mcp.call(operationScope(ctx), server, tool, callArgs, undefined, 'flat')
 }
 
 /**

@@ -24,7 +24,7 @@ import { readItems } from '#arcanist/selection/items'
 import type { Json } from '#arcanist/domain/errors'
 import type { Scope } from '#arcanist/domain/scope'
 import type { RpcPort } from '#arcanist/ports/types'
-import type { LspInput, LspOp, LspSource, LspSurface } from '#arcanist/sources/types'
+import type { LspInput, LspOp, LspSource, ToolSurface } from '#arcanist/sources/types'
 import type { Produced } from '#arcanist/tools/produced'
 
 /**
@@ -119,7 +119,7 @@ function renderProgress(value: unknown): string {
   return parts.length === 0 ? head : `${head}: ${parts.join(' ')}`
 }
 
-function renderDiagnostics(result: unknown, surface: LspSurface): string {
+function renderDiagnostics(result: unknown, surface: ToolSurface): string {
   const servers = arrayOf(recordOf(result)?.servers)
   return (
     servers
@@ -150,7 +150,7 @@ function renderDiagnostics(result: unknown, surface: LspSurface): string {
 function renderLocations(
   result: unknown,
   op: 'definition' | 'implementation' | 'type_definition' | 'references',
-  surface: LspSurface,
+  surface: ToolSurface,
 ): string {
   const servers = arrayOf(recordOf(result)?.servers)
   return (
@@ -221,7 +221,7 @@ function renderOperations(value: unknown): string {
  * logical/folded grammar. Item-mode answers omit `page` and keep their
  * structured server rows.
  */
-function renderPage(result: unknown, op: LspOp, surface: LspSurface): string | undefined {
+function renderPage(result: unknown, op: LspOp, surface: ToolSurface): string | undefined {
   const page = recordOf(recordOf(result)?.page)
   if (page === undefined) return undefined
   const text = textOf(page.text) ?? ''
@@ -335,7 +335,7 @@ function renderReload(result: unknown): string {
 /**
  * Render one native answer; the value always stays the wire's own result.
  */
-function renderResult(result: unknown, op: LspOp, surface: LspSurface): string {
+function renderResult(result: unknown, op: LspOp, surface: ToolSurface): string {
   switch (op) {
     case 'diagnostics':
       return renderPage(result, op, surface) ?? renderDiagnostics(result, surface)
@@ -480,7 +480,7 @@ export function lspSource(rpc: RpcPort): LspSource {
       scope: Scope | undefined,
       selector,
       deadlineMs,
-      surface: LspSurface = 'grouped',
+      surface: ToolSurface = 'grouped',
     ): Promise<Produced> {
       if (scope?.workspace === undefined) {
         throw new CoreError(
@@ -523,7 +523,7 @@ export function lspSource(rpc: RpcPort): LspSource {
       scope,
       op: LspOp,
       input: LspInput,
-      surface: LspSurface = 'grouped',
+      surface: ToolSurface = 'grouped',
     ): Promise<Produced> {
       if (scope.workspace === undefined) {
         throw new CoreError('target_required', 'LSP needs a workspace')

@@ -1,14 +1,12 @@
 //! Helpers shared by unit tests.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use result_core::Page;
 use sigil_protocol::frame::{Request, Response, WeavedToSigil};
 
-use crate::stream::read;
-use crate::stream::store::{Limits, StreamStore};
-use crate::stream::writer::Stream;
+use crate::stream::Stream;
 
 /// A unique, empty directory under the system temp dir. Left behind on purpose:
 /// tests run in parallel and never reuse a directory.
@@ -24,15 +22,8 @@ pub fn temp_dir(label: &str) -> PathBuf {
   path
 }
 
-/// A stream store of this test's own, with the directory it writes into.
-pub fn store(label: &str) -> (Arc<StreamStore>, PathBuf) {
-  let dir = temp_dir(label);
-  let store = StreamStore::open(dir.clone(), Limits::default()).expect("open store");
-  (store, dir)
-}
-
 /// One page of a written result, as `result.read` would answer it.
-pub fn page(stream: &Stream, selector: &[&str]) -> read::Page {
+pub fn page(stream: &Stream, selector: &[&str]) -> Page {
   let tokens: Vec<String> = selector.iter().map(|token| token.to_string()).collect();
   stream
     .page(&tokens, 0)
