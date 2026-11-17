@@ -12,7 +12,7 @@ export type {
 export { createTools } from '#arcanist/tools/index'
 export { ANONYMOUS_AGENT_ID } from '#arcanist/tools/spec'
 export type { CallContext, ToolContext, ToolSpec } from '#arcanist/tools/spec'
-export { adviceFor, LspConfig } from '#arcanist/tools/advisory'
+export { adviceFor, LspConfig, LspDiagnostics } from '#arcanist/tools/advisory'
 export type { ContentPart, ToolOutcome } from '#arcanist/tools/outcome'
 export type {
   Advisory,
@@ -20,9 +20,13 @@ export type {
   LspConfigBlock,
   LspConfigData,
   LspConfigMode,
+  LspDiagnostic,
+  LspDiagnosticLevel,
+  LspDiagnosticsData,
 } from '#arcanist/tools/advisory'
 export { ADVICE_DEADLINE_MS } from '#arcanist/runtime/advice'
 export type {
+  AdviceDocumentSync,
   AdviceInput,
   AdviceOffer,
   AdviceProvider,

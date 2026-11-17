@@ -33,6 +33,7 @@ mod manager;
 mod position;
 mod process;
 mod server;
+mod workspace_edit;
 
 #[cfg(test)]
 mod test_server;
@@ -49,7 +50,10 @@ pub use self::manager::{
   FormatSource, LspRuntime, REASON_LSP_EXITED, REASON_LSP_NAVIGATION_FAILED,
   REASON_LSP_NAVIGATION_TIMEOUT, REASON_LSP_NOT_TRACKING, REASON_LSP_SESSION_EXITED,
   REASON_LSP_SESSION_FAILED, REASON_LSP_SESSION_STOPPED, definition, diagnostics, hover,
-  references,
+  implementation, references, type_definition,
+};
+pub(crate) use self::manager::{
+  capabilities, code_actions, reload, rename, rename_file, request, status, symbols,
 };
 use crate::fs::path;
 

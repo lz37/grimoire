@@ -55,7 +55,8 @@ use sigil_protocol::error::{ErrorCode, ProtocolError};
 use tokio::runtime::{Builder as RuntimeBuilder, Handle};
 use tokio::sync::Notify;
 
-use self::exchange::{FormatCall, NavigationCall};
+pub(crate) use self::exchange::Direct;
+use self::exchange::{DirectCall, FormatCall, NavigationCall};
 use super::config::LspServer;
 use super::docs::Docs;
 use super::frame::Guarded;
@@ -125,12 +126,182 @@ impl lsp::request::Request for Hover {
   const METHOD: &'static str = "textDocument/hover";
 }
 
+/// This client's `textDocument/implementation`, raw for the same reason.
+enum Implementation {}
+impl lsp::request::Request for Implementation {
+  type Params = Value;
+  type Result = Value;
+  const METHOD: &'static str = "textDocument/implementation";
+}
+
+/// This client's `textDocument/typeDefinition`.
+enum TypeDefinition {}
+impl lsp::request::Request for TypeDefinition {
+  type Params = Value;
+  type Result = Value;
+  const METHOD: &'static str = "textDocument/typeDefinition";
+}
+
+/// This client's `textDocument/documentSymbol`.
+enum DocumentSymbol {}
+impl lsp::request::Request for DocumentSymbol {
+  type Params = Value;
+  type Result = Value;
+  const METHOD: &'static str = "textDocument/documentSymbol";
+}
+
+/// This client's `workspace/symbol`.
+enum WorkspaceSymbol {}
+impl lsp::request::Request for WorkspaceSymbol {
+  type Params = Value;
+  type Result = Value;
+  const METHOD: &'static str = "workspace/symbol";
+}
+
+/// This client's `textDocument/codeAction`.
+enum CodeAction {}
+impl lsp::request::Request for CodeAction {
+  type Params = Value;
+  type Result = Value;
+  const METHOD: &'static str = "textDocument/codeAction";
+}
+
+/// This client's `textDocument/rename`.
+enum RenameRequest {}
+impl lsp::request::Request for RenameRequest {
+  type Params = Value;
+  type Result = Value;
+  const METHOD: &'static str = "textDocument/rename";
+}
+
+/// This client's `workspace/willRenameFiles`.
+enum WillRenameFiles {}
+impl lsp::request::Request for WillRenameFiles {
+  type Params = Value;
+  type Result = Value;
+  const METHOD: &'static str = "workspace/willRenameFiles";
+}
+
+/// This client's `workspace/executeCommand`.
+enum ExecuteCommand {}
+impl lsp::request::Request for ExecuteCommand {
+  type Params = Value;
+  type Result = Value;
+  const METHOD: &'static str = "workspace/executeCommand";
+}
+
+/// The one method name that never reaches a server.
+///
+/// A raw request is asked with this marker, so the request travels through the
+/// same request/response matching as every other call, and [`RawLane`] rewrites
+/// the method out of the frame it framed. Nothing else in this crate can name a
+/// method at run time: the transport matches answers by a request type's
+/// `METHOD`, so a name chosen by the caller needs exactly one seam, and this is
+/// it.
+pub(crate) const RAW_METHOD: &str = "$/weaved/raw";
+
+/// The marker whose frames [`RawLane`] rewrites into the caller's method.
+enum RawMethod {}
+impl lsp::request::Request for RawMethod {
+  type Params = Value;
+  type Result = Value;
+  const METHOD: &'static str = RAW_METHOD;
+}
+
 /// Which navigation a caller is asking one server for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Navigation {
   Definition,
   References,
   Hover,
+  Implementation,
+  TypeDefinition,
+}
+
+/// The `$/progress` windows one server has open.
+///
+/// A window starts with `begin`, may be updated by `report` and ends with `end`;
+/// only open windows are reported, because "what is this server doing now" is the
+/// question `lsp.stat` answers. The map is keyed by the token's JSON spelling, so a
+/// string token and a numeric token never collide, and iteration is ordered by that
+/// key, which makes one status answer deterministic.
+#[derive(Debug, Default)]
+pub(crate) struct Progress {
+  windows: Mutex<std::collections::BTreeMap<String, sigil_protocol::rpc::lsp::LspProgress>>,
+}
+
+impl Progress {
+  fn new() -> Self {
+    Self::default()
+  }
+
+  /// Record one `$/progress` payload as sent.
+  ///
+  /// A `report` for a token this node never saw `begin` keeps the report: a server
+  /// that begins a window before the notification arrives still has work in
+  /// progress, and dropping the update would report it as doing nothing.
+  fn record(&self, params: &Value) {
+    use sigil_protocol::rpc::lsp::{LspProgress, LspProgressKind};
+
+    let Some(token) = params.get("token").filter(|token| !token.is_null()) else {
+      return;
+    };
+    let Some(value) = params.get("value") else {
+      return;
+    };
+    let kind = match value.get("kind").and_then(Value::as_str) {
+      Some("begin") => LspProgressKind::Begin,
+      Some("report") => LspProgressKind::Report,
+      Some("end") => LspProgressKind::End,
+      _ => return,
+    };
+    let key = token.to_string();
+    let mut windows = self
+      .windows
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if kind == LspProgressKind::End {
+      windows.remove(&key);
+      return;
+    }
+    let entry = windows.entry(key).or_insert_with(|| LspProgress {
+      token: token.clone(),
+      kind,
+      title: None,
+      message: None,
+      percentage: None,
+    });
+    entry.kind = kind;
+    if let Some(title) = value.get("title").and_then(Value::as_str) {
+      entry.title = Some(title.to_string());
+    }
+    if let Some(message) = value.get("message").and_then(Value::as_str) {
+      entry.message = Some(message.to_string());
+    }
+    if let Some(percentage) = value.get("percentage").and_then(Value::as_u64) {
+      entry.percentage = u32::try_from(percentage).ok();
+    }
+  }
+
+  /// Every window still open, in token order.
+  fn snapshot(&self) -> Vec<sigil_protocol::rpc::lsp::LspProgress> {
+    self
+      .windows
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+      .values()
+      .cloned()
+      .collect()
+  }
+}
+
+/// What one server's session looks like right now, for `lsp.stat`.
+#[derive(Debug, Clone)]
+pub(crate) struct ServerState {
+  /// The handshake finished, so the server has capabilities.
+  pub initialized: bool,
+  /// Progress windows it has not ended.
+  pub indexing: Vec<sigil_protocol::rpc::lsp::LspProgress>,
 }
 
 /// The polite stop.
@@ -194,6 +365,14 @@ impl lsp::notification::Notification for Exit {
   const METHOD: &'static str = "exit";
 }
 
+/// `$/progress`, whose payload stays raw: `token` is a string or a number and the
+/// `value` is a `begin`/`report`/`end` window this client records for `lsp.stat`.
+enum WorkDoneProgress {}
+impl lsp::notification::Notification for WorkDoneProgress {
+  type Params = Value;
+  const METHOD: &'static str = "$/progress";
+}
+
 /// What one formatting round trip came to.
 ///
 /// `Unsupported` is not a failure: it is a server that did not advertise
@@ -219,6 +398,8 @@ pub(crate) struct Server {
   /// The child, when this server is a real process rather than a test peer.
   process: Option<Arc<process::Process>>,
   docs: Arc<Docs>,
+  /// The `$/progress` windows this server opened and has not ended.
+  progress: Arc<Progress>,
   /// Cleared when the session ends, so a status read needs no lock on the wire.
   alive: Arc<AtomicBool>,
   /// Ends the main loop without waiting for the child to speak again.
@@ -255,6 +436,283 @@ type Ends = (
   Box<dyn AsyncRead + Send + Unpin>,
   Box<dyn AsyncWrite + Send + Unpin>,
 );
+
+/// The one seam that lets a caller name an LSP method at run time.
+///
+/// The transport matches every answer to the request type that asked, and a
+/// request type carries its method as a compile-time constant, so a method chosen
+/// by a caller cannot be sent through it directly. This writer sits between the
+/// transport and the pipe: it frames the bytes the transport produced, finds the
+/// one message whose method is [`RAW_METHOD`], and rewrites that message into the
+/// method and parameters the caller asked for. Everything else — the length header
+/// included — is passed through unchanged, and a buffer that stops looking like
+/// framed messages is passed through whole from then on.
+///
+/// Rewriting happens here rather than in the transport because the id the
+/// transport assigned must survive: the answer to the rewritten request is
+/// matched by that id, which is what makes a raw call an ordinary call in every
+/// other respect.
+pub(crate) struct RawLane<W> {
+  inner: W,
+  /// Bytes the transport wrote that have not been framed yet.
+  pending: Vec<u8>,
+  /// Rewritten frames waiting for the real writer.
+  ready: Vec<u8>,
+  /// How much of `ready` the real writer already took.
+  sent: usize,
+  /// Set once the buffered bytes stopped being frames: pass everything through.
+  opaque: bool,
+}
+
+/// What the buffered bytes are, as far as framing them goes.
+enum Frame {
+  /// The header block is not complete yet.
+  NeedMore,
+  /// No `Content-Length` this writer can honor: stop framing, pass through.
+  Opaque,
+  /// One complete message.
+  Complete { body_start: usize, body_len: usize },
+}
+
+impl<W> RawLane<W> {
+  pub(crate) fn new(inner: W) -> Self {
+    Self {
+      inner,
+      pending: Vec::new(),
+      ready: Vec::new(),
+      sent: 0,
+      opaque: false,
+    }
+  }
+
+  /// Turn every complete message in `pending` into ready bytes.
+  fn rewrite(&mut self) {
+    if self.opaque {
+      self.ready.extend_from_slice(&self.pending);
+      self.pending.clear();
+      return;
+    }
+    loop {
+      let (body_start, body_len) = match frame(&self.pending) {
+        Frame::NeedMore => return,
+        Frame::Opaque => {
+          self.opaque = true;
+          self.ready.extend_from_slice(&self.pending);
+          self.pending.clear();
+          return;
+        }
+        Frame::Complete {
+          body_start,
+          body_len,
+        } => (body_start, body_len),
+      };
+      if self.pending.len() < body_start + body_len {
+        return;
+      }
+      let body = &self.pending[body_start..body_start + body_len];
+      match rewrite_body(body) {
+        Some(rewritten) => {
+          self
+            .ready
+            .extend_from_slice(format!("Content-Length: {}\r\n\r\n", rewritten.len()).as_bytes());
+          self.ready.extend_from_slice(&rewritten);
+        }
+        // The message is not this writer's business: its own bytes, header and
+        // all, are what the server must see.
+        None => self
+          .ready
+          .extend_from_slice(&self.pending[..body_start + body_len]),
+      }
+      self.pending.drain(..body_start + body_len);
+    }
+  }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for RawLane<W> {
+  fn poll_write(
+    mut self: std::pin::Pin<&mut Self>,
+    _cx: &mut std::task::Context<'_>,
+    buf: &[u8],
+  ) -> std::task::Poll<io::Result<usize>> {
+    self.pending.extend_from_slice(buf);
+    std::task::Poll::Ready(Ok(buf.len()))
+  }
+
+  fn poll_flush(
+    mut self: std::pin::Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+  ) -> std::task::Poll<io::Result<()>> {
+    self.rewrite();
+    let this = self.get_mut();
+    while this.sent < this.ready.len() {
+      match std::pin::Pin::new(&mut this.inner).poll_write(cx, &this.ready[this.sent..]) {
+        std::task::Poll::Ready(Ok(0)) => {
+          return std::task::Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
+        }
+        std::task::Poll::Ready(Ok(taken)) => this.sent += taken,
+        std::task::Poll::Ready(Err(error)) => return std::task::Poll::Ready(Err(error)),
+        std::task::Poll::Pending => return std::task::Poll::Pending,
+      }
+    }
+    this.ready.clear();
+    this.sent = 0;
+    std::pin::Pin::new(&mut this.inner).poll_flush(cx)
+  }
+
+  fn poll_close(
+    mut self: std::pin::Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+  ) -> std::task::Poll<io::Result<()>> {
+    match self.as_mut().poll_flush(cx) {
+      std::task::Poll::Ready(Ok(())) => {}
+      other => return other,
+    }
+    std::pin::Pin::new(&mut self.get_mut().inner).poll_close(cx)
+  }
+}
+
+/// One message's body offset and length in `buffer`, or what stopped the framing.
+fn frame(buffer: &[u8]) -> Frame {
+  let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") else {
+    return Frame::NeedMore;
+  };
+  let Ok(header) = std::str::from_utf8(&buffer[..end]) else {
+    return Frame::Opaque;
+  };
+  let mut length = None;
+  for line in header.split("\r\n") {
+    let Some((name, value)) = line.split_once(": ") else {
+      return Frame::Opaque;
+    };
+    if name.eq_ignore_ascii_case("Content-Length") {
+      let Ok(parsed) = value.trim().parse::<usize>() else {
+        return Frame::Opaque;
+      };
+      length = Some(parsed);
+    }
+  }
+  match length {
+    Some(body_len) => Frame::Complete {
+      body_start: end + 4,
+      body_len,
+    },
+    None => Frame::Opaque,
+  }
+}
+
+/// A framed request whose method is [`RAW_METHOD`], rewritten into the caller's
+/// own method and parameters. `None` is every other message.
+fn rewrite_body(body: &[u8]) -> Option<Vec<u8>> {
+  let message: Value = serde_json::from_slice(body).ok()?;
+  if message.get("method").and_then(Value::as_str) != Some(RAW_METHOD) {
+    return None;
+  }
+  let params = message.get("params")?;
+  let method = params.get("method")?.as_str()?.to_string();
+  let mut rewritten = serde_json::Map::new();
+  rewritten.insert(
+    "jsonrpc".to_string(),
+    message
+      .get("jsonrpc")
+      .cloned()
+      .unwrap_or_else(|| Value::String("2.0".to_string())),
+  );
+  if let Some(id) = message.get("id") {
+    rewritten.insert("id".to_string(), id.clone());
+  }
+  rewritten.insert("method".to_string(), Value::String(method));
+  match params.get("params") {
+    // A method whose parameters are omitted is sent without the member, which is
+    // what a request with no parameters looks like on the wire. An explicit `null`
+    // is not that: the caller named the parameters, and they are the JSON value
+    // `null`, so it is sent as `params: null` rather than dropped — a server that
+    // takes no parameters and one handed `null` are allowed to answer differently.
+    None => {}
+    Some(payload) => {
+      rewritten.insert("params".to_string(), payload.clone());
+    }
+  }
+  serde_json::to_vec(&Value::Object(rewritten)).ok()
+}
+
+#[cfg(test)]
+mod payload_tests {
+  use futures_util::AsyncWriteExt;
+  use serde_json::{Value, json};
+
+  use super::exchange::Call;
+  use super::{DirectCall, RAW_METHOD, RawLane};
+
+  /// The message a server sees for one raw call, after [`RawLane`] framed and
+  /// rewrote it.
+  ///
+  /// `inner` is the envelope's own parameters — the object the transport writes
+  /// under [`RAW_METHOD`] — so every assertion below is about the bytes this real
+  /// lane sends, not about a second copy of its rewrite rule.
+  async fn rewritten(inner: Value) -> Value {
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": RAW_METHOD,
+        "params": inner,
+    })
+    .to_string();
+    let framed = format!("Content-Length: {}\r\n\r\n{body}", body.len());
+    let mut out: Vec<u8> = Vec::new();
+    {
+      let mut lane = RawLane::new(&mut out);
+      lane
+        .write_all(framed.as_bytes())
+        .await
+        .expect("the lane takes the frame");
+      lane.flush().await.expect("the lane rewrites the frame");
+    }
+    let split = out
+      .windows(4)
+      .position(|window| window == b"\r\n\r\n")
+      .expect("the lane frames its answer");
+    serde_json::from_slice(&out[split + 4..]).expect("the rewritten body is one message")
+  }
+
+  /// The envelope a raw call with `params` builds, which is the one the transport
+  /// hands to [`RawLane`].
+  fn envelope(params: Value) -> Value {
+    DirectCall {
+      method: super::Direct::Raw,
+      wire: "workspace/symbol".to_string(),
+      uri: None,
+      params,
+      timeout: std::time::Duration::from_secs(1),
+      server: "rust-analyzer",
+    }
+    .params()
+  }
+
+  /// An explicit `null` payload is the caller's parameters as they stand, so the
+  /// server receives `params: null` — not a request with no `params` member, which
+  /// is a different question.
+  #[tokio::test]
+  async fn an_explicit_null_payload_reaches_the_server_as_null_params() {
+    let message = rewritten(envelope(Value::Null)).await;
+    assert_eq!(message["method"], json!("workspace/symbol"));
+    assert_eq!(
+      message.get("params"),
+      Some(&Value::Null),
+      "a caller's null is sent, not dropped: {message}"
+    );
+  }
+
+  /// A missing payload is the one case that leaves the member out.
+  #[tokio::test]
+  async fn an_absent_payload_leaves_the_frame_without_params() {
+    let message = rewritten(json!({ "method": "workspace/symbol" })).await;
+    assert_eq!(message["method"], json!("workspace/symbol"));
+    assert!(
+      message.get("params").is_none(),
+      "absent stays absent: {message}"
+    );
+  }
+}
 
 impl Pipes {
   /// Open the session's ends, in the session's runtime.
@@ -351,7 +809,15 @@ impl Server {
     let gate = Arc::new(Gate::new());
     let alive = Arc::new(AtomicBool::new(true));
     let stop = Arc::new(Notify::new());
-    let (main_loop, socket) = client_loop(name, &root_uri, &folder, config, Arc::clone(&docs));
+    let progress = Arc::new(Progress::new());
+    let (main_loop, socket) = client_loop(
+      name,
+      &root_uri,
+      &folder,
+      config,
+      Arc::clone(&docs),
+      Arc::clone(&progress),
+    );
 
     let (finished, ended) = mpsc::channel();
     let (started, handle) = mpsc::channel();
@@ -396,6 +862,7 @@ impl Server {
       gate,
       process,
       docs,
+      progress,
       alive,
       stop,
       thread: Mutex::new(Some(thread)),
@@ -456,6 +923,76 @@ impl Server {
         uri,
         position,
         extra,
+        timeout,
+        server: &self.name,
+      },
+      timeout,
+    )
+  }
+
+  /// What this session is doing right now, without waiting for it.
+  pub fn state(&self) -> ServerState {
+    ServerState {
+      initialized: self.ready(),
+      indexing: self.progress.snapshot(),
+    }
+  }
+
+  /// The `initialize` answer this server gave, waiting for the handshake to finish
+  /// inside `deadline`.
+  ///
+  /// `None` is a session that ended or did not finish its handshake in time; the
+  /// caller reports `initialized: false` rather than inventing capabilities.
+  pub fn capabilities(&self, deadline: Instant) -> Option<Value> {
+    match self.gate.settle(deadline) {
+      Some(Some(capabilities)) => Some(capabilities),
+      _ => None,
+    }
+  }
+
+  /// Ask this server one method this crate names itself, on a document it holds.
+  ///
+  /// `uri` is `None` for a workspace-wide request (`workspace/symbol`), which is
+  /// the one call that addresses no document and must not be gated on a sync.
+  pub fn direct(
+    &self,
+    method: Direct,
+    uri: Option<String>,
+    params: Value,
+    timeout: Duration,
+  ) -> Result<Value, ProtocolError> {
+    self.exchange(
+      DirectCall {
+        method,
+        wire: method.wire().to_string(),
+        uri,
+        params,
+        timeout,
+        server: &self.name,
+      },
+      timeout,
+    )
+  }
+
+  /// Ask this server one method the *caller* named, with the caller's own
+  /// parameters.
+  ///
+  /// The request travels as [`RAW_METHOD`] and [`RawLane`] rewrites it before it
+  /// reaches the server, so an extension method this crate has never heard of is
+  /// an ordinary request with an ordinary answer and an ordinary error.
+  pub fn raw(
+    &self,
+    wire: &str,
+    uri: Option<String>,
+    params: Value,
+    timeout: Duration,
+  ) -> Result<Value, ProtocolError> {
+    self.exchange(
+      DirectCall {
+        method: Direct::Raw,
+        wire: wire.to_string(),
+        uri,
+        params,
         timeout,
         server: &self.name,
       },
@@ -587,6 +1124,7 @@ fn client_loop(
   folder: &str,
   config: &LspServer,
   docs: Arc<Docs>,
+  progress: Arc<Progress>,
 ) -> (MainLoop<Router<Client>>, ServerSocket) {
   let client = Client {
     name: name.to_string(),
@@ -594,10 +1132,18 @@ fn client_loop(
     folder: folder.to_string(),
     settings: config.settings.clone(),
     docs,
+    progress,
   };
   let mut router = Router::new(client);
   router.notification::<PublishDiagnostics>(|client, params| {
     client.publish(&params);
+    ControlFlow::Continue(())
+  });
+  // A server's own progress windows are what `lsp.stat` reports as indexing:
+  // they are read here, at the far end of the wire, because this client is the
+  // only thing that sees them.
+  router.notification::<WorkDoneProgress>(|client, params| {
+    client.progress(&params);
     ControlFlow::Continue(())
   });
   // Everything a server may ask is answered: a client that ignored a request would
@@ -704,7 +1250,10 @@ impl Session {
     };
     let handshaking = tokio::spawn(handshake.run());
     let reason = {
-      let running = main_loop.run(Guarded::new(BufReader::new(reader)), BufWriter::new(writer));
+      let running = main_loop.run(
+        Guarded::new(BufReader::new(reader)),
+        BufWriter::new(RawLane::new(writer)),
+      );
       tokio::pin!(running);
       let stopping = self.stop.notified();
       tokio::pin!(stopping);
@@ -991,9 +1540,15 @@ struct Client {
   folder: String,
   settings: Option<Value>,
   docs: Arc<Docs>,
+  progress: Arc<Progress>,
 }
 
 impl Client {
+  /// Record one `$/progress` window update.
+  fn progress(&self, params: &Value) {
+    self.progress.record(params);
+  }
+
   /// Record one published snapshot, per document version.
   ///
   /// `version` is read as a `u64` from the raw payload, so a version above
@@ -1183,6 +1738,11 @@ fn navigation_error(server: &str, navigation: Navigation, error: &ResponseError)
       "code": error.code,
   }))
 }
+
+/// `data.reason` for a request a server answered with an error object.
+pub(crate) const REASON_LSP_REQUEST_FAILED: &str = "lsp_request_failed";
+/// `data.reason` for a request a server did not answer inside its budget.
+pub(crate) const REASON_LSP_REQUEST_TIMEOUT: &str = "lsp_request_timeout";
 
 /// `lsp_unavailable` for a server that was never handed this document.
 fn not_tracking(server: &str, uri: &str) -> ProtocolError {

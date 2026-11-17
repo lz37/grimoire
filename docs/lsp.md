@@ -14,7 +14,9 @@ The `lsp` tool talks to language servers running on the selected node, inside on
 
 `lsp` needs a workspace, from the call or the anchor; without one it is `target_required`. `path` follows the file rules: relative when `workspace` is set, absolute otherwise. `server` is optional and narrows the call to one configured server.
 
-Every action accepts the shared `selector` as an item range: servers for `list`, diagnostics for `diagnostics`, and locations/contents for navigation. The default is 300 items, `raw` is rejected, and a page that leaves items unread carries `next_selector`; a selector on a workspace-wide `list` needs one resolved workspace. The rendered answer also prints the next call.
+Every action accepts the shared `selector` as an item range by default: servers for `list`, diagnostics for `diagnostics`, and locations/contents for navigation. The default is 300 items, `raw` is rejected, and a page that leaves items unread carries `next_selector`; a selector on a workspace-wide `list` needs one resolved workspace. The rendered answer also prints the next call.
+
+`diagnostics`, `definition`, and `hover` also accept `selector_profile: "logical"`. The selector then reads the rendered `page` as logical lines, with `folded:` ranges for display segments and `raw` to suppress line numbers; an omitted selector means `folded:1-2000`. `list` and `references` reject the logical profile with `selector_unsupported`. Omitting `selector_profile`, or setting it to `item`, preserves the item contract. Continuation hints name the surface that produced them: grouped `lsp` calls keep the grouped spelling (including `selector_profile` for logical pages), while flat operations name their own tool. A selected logical page has no 256 KiB line or page truncation: its only byte ceiling is 16 MiB raw, exceeded as `bad_frame` with reason `output_too_large` rather than a clipped page.
 
 `line` and `column` are **1-based and counted in characters**, not bytes and not UTF-16 code units. The node converts the pair to the position LSP speaks by reading the document, so a line with non-ASCII text before the column still addresses the character you meant.
 
@@ -159,7 +161,7 @@ Edits are applied in the LSP's own coordinates — zero-based lines and UTF-16 c
 
 ## Writes and diagnostics
 
-A successful write or edit of a matching file queues the new full text for every matching server and returns one `lsp` receipt per server, all naming the same version. Diagnostics that arrive quickly can be read with `lsp diagnostics`; failing writes neither start nor update a server, and a language-server failure never turns a successful file mutation into a file error.
+A successful write or edit of a matching file queues the new full text for every matching server and returns one `lsp` receipt per server, all naming the same version. The diagnostics request keeps that mutation's own workspace and workspace-relative path, so opening a nested workspace cannot re-attribute it. When that exact version publishes diagnostics, the mutation result also carries one `LSP DIAGNOSTICS` advisory per server, preserving error, warning, information, and hint entries; an empty publication adds no advisory. Diagnostics can always be read again with `lsp diagnostics`. Advice that fails or times out never turns the successful mutation into an error, and `delete` never emits file diagnostics. A failed write neither starts nor updates a server; no language-server failure turns a successful file mutation into a file error.
 
 ## Common errors
 

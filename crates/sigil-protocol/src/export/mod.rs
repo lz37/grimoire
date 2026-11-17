@@ -39,9 +39,15 @@ use crate::rpc::job::{
   JobGetParams, JobInfo, JobKillOutcome, JobKillParams, JobKillResult, JobListResult, JobStatus,
 };
 use crate::rpc::lsp::{
-  FormatStatus, LspDiagnosticsParams, LspDiagnosticsResult, LspFormat, LspHoverResult,
-  LspHoverServer, LspLocation, LspLocationsResult, LspLocationsServer, LspPoint, LspPositionParams,
-  LspRange, LspServerDiagnostics, LspSync,
+  FormatStatus, LspAppliedAction, LspCapabilitiesParams, LspCapabilitiesResult, LspCodeAction,
+  LspCodeActionsParams, LspCodeActionsResult, LspCodeActionsServer, LspDiagnosticsParams,
+  LspDiagnosticsResult, LspFileEdits, LspFileOperation, LspFileOperationKind, LspFormat,
+  LspHoverResult, LspHoverServer, LspLocation, LspLocationsResult, LspLocationsServer, LspPoint,
+  LspPositionParams, LspProgress, LspProgressKind, LspRange, LspReloadParams, LspReloadResult,
+  LspReloadServer, LspRenameFileParams, LspRenameFileResult, LspRenameParams, LspRenameResult,
+  LspRequestParams, LspRequestResult, LspSelectorPage, LspServerCapabilities, LspServerDiagnostics,
+  LspServerStatus, LspStatusParams, LspStatusResult, LspSymbol, LspSymbolsParams, LspSymbolsResult,
+  LspSymbolsServer, LspSync, LspTextEdit, SelectorProfile,
 };
 use crate::rpc::mcp::{
   McpCallParams, McpDescribeResult, McpLifecycleResult, McpListParams, McpListResult,
@@ -618,6 +624,7 @@ fn push_declarations(out: &mut String, cfg: &Config) {
   push_type::<LspDiagnosticsParams>(out, cfg);
   push_type::<LspServerDiagnostics>(out, cfg);
   push_type::<LspDiagnosticsResult>(out, cfg);
+  push_type::<LspSelectorPage>(out, cfg);
   push_type::<LspPositionParams>(out, cfg);
   push_type::<LspPoint>(out, cfg);
   push_type::<LspRange>(out, cfg);
@@ -626,6 +633,34 @@ fn push_declarations(out: &mut String, cfg: &Config) {
   push_type::<LspLocationsResult>(out, cfg);
   push_type::<LspHoverServer>(out, cfg);
   push_type::<LspHoverResult>(out, cfg);
+  push_type::<LspSymbolsParams>(out, cfg);
+  push_type::<LspSymbol>(out, cfg);
+  push_type::<LspSymbolsServer>(out, cfg);
+  push_type::<LspSymbolsResult>(out, cfg);
+  push_type::<LspTextEdit>(out, cfg);
+  push_type::<LspFileEdits>(out, cfg);
+  push_type::<LspFileOperation>(out, cfg);
+  push_type::<LspCodeActionsParams>(out, cfg);
+  push_type::<LspCodeAction>(out, cfg);
+  push_type::<LspCodeActionsServer>(out, cfg);
+  push_type::<LspAppliedAction>(out, cfg);
+  push_type::<LspCodeActionsResult>(out, cfg);
+  push_type::<LspRenameParams>(out, cfg);
+  push_type::<LspRenameResult>(out, cfg);
+  push_type::<LspRenameFileParams>(out, cfg);
+  push_type::<LspRenameFileResult>(out, cfg);
+  push_type::<LspRequestParams>(out, cfg);
+  push_type::<LspRequestResult>(out, cfg);
+  push_type::<LspProgress>(out, cfg);
+  push_type::<LspStatusParams>(out, cfg);
+  push_type::<LspServerStatus>(out, cfg);
+  push_type::<LspStatusResult>(out, cfg);
+  push_type::<LspCapabilitiesParams>(out, cfg);
+  push_type::<LspServerCapabilities>(out, cfg);
+  push_type::<LspCapabilitiesResult>(out, cfg);
+  push_type::<LspReloadParams>(out, cfg);
+  push_type::<LspReloadServer>(out, cfg);
+  push_type::<LspReloadResult>(out, cfg);
   push_type::<McpServersParams>(out, cfg);
   push_type::<McpServerState>(out, cfg);
   push_type::<McpLifecycleResult>(out, cfg);
@@ -654,6 +689,9 @@ fn push_declarations(out: &mut String, cfg: &Config) {
   push_type::<WriteOperation>(out, cfg);
   push_type::<DeletedKind>(out, cfg);
   push_type::<FormatStatus>(out, cfg);
+  push_type::<SelectorProfile>(out, cfg);
+  push_type::<LspProgressKind>(out, cfg);
+  push_type::<LspFileOperationKind>(out, cfg);
   push_type::<ShellKind>(out, cfg);
   push_type::<EnvironmentStatus>(out, cfg);
   push_type::<WorkspaceStatus>(out, cfg);

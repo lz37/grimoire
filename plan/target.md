@@ -448,8 +448,9 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 所有 15 个工具：
 
 - 只接受 workspace target；
-- timeout 按 Pkl 必填并传递，LSP 查询使用 5–300 秒；
-- selector 按各自 profile 由 vfs-core 处理；
+- timeout 按 Pkl 必填并传递,LSP 查询使用 5-300 秒;
+- selector 按各自 profile 由 vfs-core 处理;
+- `lsp_diagnostics` / `lsp_definition` / `lsp_hover` / `lsp_implementation` / `lsp_code_actions` 的 frozen `logical` profile 与 P10 前 grouped `lsp` 的 item/300 共存:flat RPC 显式携带 profile,缺省保持 legacy item;logical 返回独立文本页并支持 folded/raw/默认窗口,不得改写 Pkl 或旧 grouped 结果;
 - global/node target 在发 RPC 前拒绝。
 
 ### 10.2 `lsp-diagnostics` advisory
@@ -590,7 +591,7 @@ Prompts、remote transport、MRTR、subscriptions、completion、annotations 仍
 
 文件：weaved LSP、Sigil methods/types、Arcanist LSP operations、dsh diagnostics provider。
 
-门禁：15 个 workspace-only 工具；所有 timeout 必填；`lsp_reload` 超时继续实际 reload 并返回 `timeout/lsp_reload_in_progress`；同一 mutation version 的四级诊断；空诊断无 advisory；edit/write 成功不被 advice 失败改写；delete 无伪诊断。
+门禁：15 个 workspace-only 工具；所有 timeout 必填；`lsp_reload` 超时继续实际 reload 并返回 `timeout/lsp_reload_in_progress`；同一 mutation version 的四级诊断；空诊断无 advisory；edit/write 成功不被 advice 失败改写；delete 无伪诊断。5 个 logical flat 与 grouped item/300 的共存、folded/raw/默认窗口及 legacy 结果不变均有行为测试。
 
 ### P7：result-core native 抽取与 global WASM provider
 
@@ -683,3 +684,12 @@ Prompts、remote transport、MRTR、subscriptions、completion、annotations 仍
 - grouped `node`、`workspace`、`mcp` 的显式 selector 现在真正传到 source；静态 `next` 调用包含 action、node/workspace 和 MCP server/tool/uri 等完整参数。非空文档的越界页统一显示 `(empty page)`，不再误报空 node/workspace/tool/resource。MCP multipart resource 按所有 text parts 的原始顺序组成一个文档分页，`max_bytes` 始终约束页面，后续 text part 以空 text 表示本页无贡献，binary part 保留摘要；host 续读始终使用调用方请求的 URI，不产生 result id，`source_complete` 与 bytes/lines facts 按实际上游读取和截断计算。
 - `node_ls`/`job_ls` 改为 item selector profile，`ws_stat` 改为 item selector profile，与各自 source 的真实分页语义一致。本阶段没有接入 P6 的 LSP 完整工具面、P7 的 result-core、P8/P9 生命周期或 P10 的 41 工具原子切换；公开文档只同步现有 grouped 工具的 selector/resource/image 行为，不提前宣称 41 工具面已经切换。
 - 验证：`cargo fmt --check`、严格 `cargo clippy`、`cargo test --workspace` 通过，共 883 个 Rust 测试（15 suites）；`pnpm check`、`pnpm test` 通过，共契约 5、Sigil 122、Arcanist 330、dsh-grimoire 230 个测试；`pnpm e2e` 12/12 场景通过（artifact `mode/2026-11-17T00-22-01-363Z`），`pnpm e2e:full` 真实模型全量验收通过（artifact `full/2026-11-17T00-22-25-203Z`），实际 MCP list 续读使用 `['33-34']`、resource 使用 `['301-301']`，s5 新增 grouped next 的 301 续读重放。
+
+## 20. P6 落地记录（2026-11-17）
+
+- weaved 已有 15 个 flat LSP 操作及直接/raw 调用；raw 在 caller 侧统一包装 `{method, params}`，由共享 transport lane 还原真实方法。code-action selector 在打开或同步文档前校验，非法 item/raw 不产生 server side effect。
+- 协议新增 `selector_profile`，默认/显式 `item` 保持 grouped item/300 结果不变；diagnostics、definition、implementation、hover、code actions 支持 logical/folded/raw/默认 2000 窗口，grouped 当前公开的 diagnostics、definition、hover 也使用同一能力表校验与转发，item-only 动作用 `selector_unsupported` 拒绝 logical。
+- write/edit 按 mutation 自带 server/version receipt 收集同一版本的 error/warning/information/hint；offer 的绝对路径以裸路径回传，由节点归属最深 open root，不与 workspace 组成非法请求。空诊断无 advisory，delete 无伪诊断，advice 失败不改写成功 mutation。
+- 复审补齐 native 写入边界：workspace edit 在解析阶段 confine 所有 URI，有序 `documentChanges` 优先于 `changes`；一个 mutation slot 内逐步执行 confine/版本门禁、prepare→commit 和失败回滚，后续 step 能看到前序 create/rename 的结果，前序 step 也不能把 symlink 变成后续写入的逃逸通道。`rename_file` 询问所有可启动 server、确定性合并编辑并在同一 slot 最终移动；disabled code action 无任何副作用；当前 step 不可回滚的部分删除会如实报告 `applied: true` 与 `partial`；同一文档的重复 edit 只豁免上一次真实写入所接受的原版本，no-op 或其他旧版本不会绕过 stale 检查。reload 在 close/reopen 时重新校验注册并 fence start/stop，accept 也受调用方绝对 deadline 限制，超时后的已接受工作继续运行。
+- logical page 不再经过 result 的 256 KiB 截断，选中页只受 16 MiB raw 硬上限，超限显式返回 `bad_frame/output_too_large`；raw request 保留显式 JSON `null` 与 absent 的区别。host 复审修正 mutation 的 node/workspace 归属诊断请求、nested workspace 归因、flat/grouped continuation 各自工具面与 logical profile，并保留 POSIX 文件名里的反斜杠。
+- 验证：`cargo fmt --check`、严格 `cargo clippy`、`cargo test --workspace` 全绿，共 960 个 Rust 测试（15 suites）；`pnpm check`、`pnpm test` 全绿，共契约 5、Sigil 122、Arcanist 371、dsh-grimoire 246 个测试；`pnpm e2e` 12/12 场景通过（artifact `mode/2026-11-17T03-22-09-404Z`，s1 write/edit 四级诊断各 14 项检查通过），`pnpm e2e:full` 真实模型 21/21 通过（artifact `full/2026-11-17T03-23-08-642Z`）。

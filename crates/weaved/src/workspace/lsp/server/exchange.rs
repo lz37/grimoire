@@ -20,9 +20,10 @@ use sigil_protocol::error::{ErrorCode, ProtocolError};
 use tokio::time::timeout;
 
 use super::{
-  Definition, FormatAnswer, Formatting, HANDOVER, Hover, Navigation, REASON_LSP_EXITED, References,
-  Server, format_error, format_timeout, navigation_error, navigation_timeout, not_tracking,
-  unavailable,
+  CodeAction, Definition, DocumentSymbol, ExecuteCommand, FormatAnswer, Formatting, HANDOVER,
+  Hover, Implementation, Navigation, RAW_METHOD, REASON_LSP_EXITED, RawMethod, References,
+  RenameRequest, Server, TypeDefinition, WillRenameFiles, WorkspaceSymbol, format_error,
+  format_timeout, navigation_error, navigation_timeout, not_tracking, unavailable,
 };
 
 /// How one request's four possible outcomes become this call's answer.
@@ -40,8 +41,10 @@ pub(super) trait Call {
   /// so `exchange` never learns what "formatting" means.
   fn admit(&self, capabilities: &Value) -> Admission<Self::Answer>;
 
-  /// The document this call is about; `exchange` owns the "was it opened" check.
-  fn uri(&self) -> &str;
+  /// The document this call is about; `None` is a request that addresses no
+  /// document, which `exchange` then sends without the "was it opened" check
+  /// (`workspace/symbol` is the one such request today).
+  fn uri(&self) -> Option<&str>;
 
   fn params(&self) -> Value;
 
@@ -120,7 +123,9 @@ impl Server {
         Admission::Send => {}
       },
     }
-    if !self.gate.opened(call.uri()) {
+    if let Some(uri) = call.uri()
+      && !self.gate.opened(uri)
+    {
       return Err(call.not_opened());
     }
     // The request's window is what is left of `deadline`: the time `settle` and
@@ -174,7 +179,7 @@ struct NavRow {
   send: Dispatch,
 }
 
-static NAVIGATION: [NavRow; 3] = [
+static NAVIGATION: [NavRow; 5] = [
   NavRow {
     wire: <Definition as lsp::request::Request>::METHOD,
     extra: false,
@@ -199,6 +204,22 @@ static NAVIGATION: [NavRow; 3] = [
       Box::pin(async move { socket.request::<Hover>(params).await })
     },
   },
+  NavRow {
+    wire: <Implementation as lsp::request::Request>::METHOD,
+    extra: false,
+    send: |socket, params| {
+      let socket = socket.clone();
+      Box::pin(async move { socket.request::<Implementation>(params).await })
+    },
+  },
+  NavRow {
+    wire: <TypeDefinition as lsp::request::Request>::METHOD,
+    extra: false,
+    send: |socket, params| {
+      let socket = socket.clone();
+      Box::pin(async move { socket.request::<TypeDefinition>(params).await })
+    },
+  },
 ];
 
 // `Navigation::row` indexes the table by the enum's discriminant, so the declaration
@@ -207,6 +228,8 @@ const _: () = {
   assert!(Navigation::Definition as usize == 0);
   assert!(Navigation::References as usize == 1);
   assert!(Navigation::Hover as usize == 2);
+  assert!(Navigation::Implementation as usize == 3);
+  assert!(Navigation::TypeDefinition as usize == 4);
 };
 
 impl Navigation {
@@ -243,8 +266,8 @@ impl Call for NavigationCall<'_> {
     Admission::Send
   }
 
-  fn uri(&self) -> &str {
-    self.uri
+  fn uri(&self) -> Option<&str> {
+    Some(self.uri)
   }
 
   fn params(&self) -> Value {
@@ -318,8 +341,8 @@ impl Call for FormatCall<'_> {
     }
   }
 
-  fn uri(&self) -> &str {
-    &self.uri
+  fn uri(&self) -> Option<&str> {
+    Some(&self.uri)
   }
 
   fn params(&self) -> Value {
@@ -375,4 +398,224 @@ fn supports_formatting(capabilities: &Value) -> bool {
     capabilities.get("documentFormattingProvider"),
     Some(Value::Bool(true)) | Some(Value::Object(_))
   )
+}
+
+/// One request whose method this crate names itself, or the caller's own method.
+///
+/// The rows are a table for the same reason the navigation rows are: sending one
+/// request is one line, and a second `match` over request kinds would be a second
+/// place to keep the wire spellings right. [`Direct::Raw`] is the one row whose
+/// wire spelling is not a constant — [`RawCall`] carries the caller's name for
+/// errors, and [`RawLane`] puts it into the frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Direct {
+  Implementation,
+  TypeDefinition,
+  DocumentSymbol,
+  WorkspaceSymbol,
+  CodeAction,
+  Rename,
+  WillRenameFiles,
+  ExecuteCommand,
+  Raw,
+}
+
+type DirectDispatch = fn(&ServerSocket, Value) -> BoxFuture<'static, Result<Value, LspError>>;
+
+struct DirectRow {
+  wire: &'static str,
+  send: DirectDispatch,
+}
+
+static DIRECT: [DirectRow; 9] = [
+  DirectRow {
+    wire: <Implementation as lsp::request::Request>::METHOD,
+    send: |socket, params| {
+      let socket = socket.clone();
+      Box::pin(async move { socket.request::<Implementation>(params).await })
+    },
+  },
+  DirectRow {
+    wire: <TypeDefinition as lsp::request::Request>::METHOD,
+    send: |socket, params| {
+      let socket = socket.clone();
+      Box::pin(async move { socket.request::<TypeDefinition>(params).await })
+    },
+  },
+  DirectRow {
+    wire: <DocumentSymbol as lsp::request::Request>::METHOD,
+    send: |socket, params| {
+      let socket = socket.clone();
+      Box::pin(async move { socket.request::<DocumentSymbol>(params).await })
+    },
+  },
+  DirectRow {
+    wire: <WorkspaceSymbol as lsp::request::Request>::METHOD,
+    send: |socket, params| {
+      let socket = socket.clone();
+      Box::pin(async move { socket.request::<WorkspaceSymbol>(params).await })
+    },
+  },
+  DirectRow {
+    wire: <CodeAction as lsp::request::Request>::METHOD,
+    send: |socket, params| {
+      let socket = socket.clone();
+      Box::pin(async move { socket.request::<CodeAction>(params).await })
+    },
+  },
+  DirectRow {
+    wire: <RenameRequest as lsp::request::Request>::METHOD,
+    send: |socket, params| {
+      let socket = socket.clone();
+      Box::pin(async move { socket.request::<RenameRequest>(params).await })
+    },
+  },
+  DirectRow {
+    wire: <WillRenameFiles as lsp::request::Request>::METHOD,
+    send: |socket, params| {
+      let socket = socket.clone();
+      Box::pin(async move { socket.request::<WillRenameFiles>(params).await })
+    },
+  },
+  DirectRow {
+    wire: <ExecuteCommand as lsp::request::Request>::METHOD,
+    send: |socket, params| {
+      let socket = socket.clone();
+      Box::pin(async move { socket.request::<ExecuteCommand>(params).await })
+    },
+  },
+  DirectRow {
+    wire: RAW_METHOD,
+    send: |socket, params| {
+      let socket = socket.clone();
+      Box::pin(async move { socket.request::<RawMethod>(params).await })
+    },
+  },
+];
+
+// The same invariant the navigation table keeps: `Direct::row` indexes by
+// discriminant, so the declaration order and the table order must agree.
+const _: () = {
+  assert!(Direct::Implementation as usize == 0);
+  assert!(Direct::TypeDefinition as usize == 1);
+  assert!(Direct::DocumentSymbol as usize == 2);
+  assert!(Direct::WorkspaceSymbol as usize == 3);
+  assert!(Direct::CodeAction as usize == 4);
+  assert!(Direct::Rename as usize == 5);
+  assert!(Direct::WillRenameFiles as usize == 6);
+  assert!(Direct::ExecuteCommand as usize == 7);
+  assert!(Direct::Raw as usize == 8);
+};
+
+impl Direct {
+  fn row(self) -> &'static DirectRow {
+    &DIRECT[self as usize]
+  }
+
+  /// The method this row sends, for a caller that keeps the name it asked for.
+  pub(super) fn wire(self) -> &'static str {
+    self.row().wire
+  }
+}
+
+/// The [`Call`] for every request that is not a navigation or a formatting pass.
+pub(super) struct DirectCall<'a> {
+  pub(super) method: Direct,
+  /// The method name reported in errors: the row's own, or the caller's for a raw
+  /// request.
+  pub(super) wire: String,
+  /// The document this request is about, or `None` for a workspace-wide one.
+  pub(super) uri: Option<String>,
+  pub(super) params: Value,
+  pub(super) timeout: Duration,
+  pub(super) server: &'a str,
+}
+
+impl Call for DirectCall<'_> {
+  type Wire = Value;
+  type Answer = Value;
+
+  /// No capability gate: a server that does not implement a method answers with
+  /// its own error, and reporting that as this server's entry is more honest than
+  /// this client pretending to know what every extension advertises.
+  fn admit(&self, _capabilities: &Value) -> Admission<Value> {
+    Admission::Send
+  }
+
+  fn uri(&self) -> Option<&str> {
+    self.uri.as_deref()
+  }
+
+  /// The parameters this request puts on the wire.
+  ///
+  /// A raw request is the one call whose method name is decided at run time, so it
+  /// travels as [`RAW_METHOD`] with the name and the caller's own parameters in one
+  /// envelope; [`RawLane`] turns that envelope into the frame the server sees. Every
+  /// other call sends its parameters as they are. A raw payload of `null` is the
+  /// caller's parameters as they stand: the lane keeps it as `params: null`, while a
+  /// caller that gave no payload has had parameters built for it before reaching
+  /// this point.
+  fn params(&self) -> Value {
+    match self.method {
+      Direct::Raw => json!({ "method": self.wire, "params": self.params }),
+      _ => self.params.clone(),
+    }
+  }
+
+  fn send(
+    &self,
+    socket: &ServerSocket,
+    params: Value,
+  ) -> BoxFuture<'static, Result<Value, LspError>> {
+    (self.method.row().send)(socket, params)
+  }
+
+  fn precheck(&self, timeout: Duration) -> Option<ProtocolError> {
+    timeout.is_zero().then(|| self.timed_out())
+  }
+
+  fn answered(&self, wire: Value) -> Result<Value, ProtocolError> {
+    Ok(wire)
+  }
+
+  fn refused(&self, error: &ResponseError) -> ProtocolError {
+    ProtocolError::new(
+      ErrorCode::UpstreamError,
+      format!(
+        "language server {} refused {}: {}",
+        self.server, self.wire, error.message
+      ),
+    )
+    .with_data(json!({
+        "reason": super::REASON_LSP_REQUEST_FAILED,
+        "server": self.server,
+        "method": self.wire,
+        "code": error.code,
+    }))
+  }
+
+  fn timed_out(&self) -> ProtocolError {
+    ProtocolError::new(
+      ErrorCode::Timeout,
+      format!(
+        "language server {} did not answer {} within {} ms",
+        self.server,
+        self.wire,
+        self.timeout.as_millis()
+      ),
+    )
+    .with_data(json!({
+        "reason": super::REASON_LSP_REQUEST_TIMEOUT,
+        "server": self.server,
+        "method": self.wire,
+        "timeout_ms": self.timeout.as_millis() as u64,
+    }))
+  }
+
+  fn not_opened(&self) -> ProtocolError {
+    match &self.uri {
+      Some(uri) => not_tracking(self.server, uri),
+      None => unavailable(self.server, REASON_LSP_EXITED),
+    }
+  }
 }

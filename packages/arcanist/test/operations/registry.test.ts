@@ -18,11 +18,21 @@ const implementedKeys = [
   'fs.write',
   'job.kill',
   'job.list',
+  'lsp.capabilities',
+  'lsp.code_actions',
   'lsp.definition',
   'lsp.diagnostics',
   'lsp.hover',
+  'lsp.implementation',
   'lsp.list',
   'lsp.references',
+  'lsp.reload',
+  'lsp.rename',
+  'lsp.rename_file',
+  'lsp.request',
+  'lsp.status',
+  'lsp.symbols',
+  'lsp.type_definition',
   'mcp.list',
   'mcp.reload',
   'mcp.resource',
@@ -40,20 +50,7 @@ const implementedKeys = [
   'workspace.status',
 ]
 
-const laterKeys = [
-  'lsp.capabilities',
-  'lsp.code_actions',
-  'lsp.implementation',
-  'lsp.reload',
-  'lsp.rename',
-  'lsp.rename_file',
-  'lsp.request',
-  'lsp.status',
-  'lsp.symbols',
-  'lsp.type_definition',
-  'subagent.start',
-  'wait.settle',
-]
+const laterKeys = ['subagent.start', 'wait.settle']
 
 const stages: ContractStages = {
   resolveTarget: () => ({ kind: 'node', node: 'dev' }),
@@ -62,7 +59,7 @@ const stages: ContractStages = {
 }
 
 describe('P3 operation composition', () => {
-  it('binds exactly the 29 existing implementations and names the 12 later adapters', () => {
+  it('binds exactly the 39 existing implementations and names the 2 later adapters', () => {
     expect(Object.keys(OPERATIONS).toSorted()).toEqual(implementedKeys)
     expect(
       CONTRACTS.filter((contract) => !(contract.adapter in OPERATIONS))

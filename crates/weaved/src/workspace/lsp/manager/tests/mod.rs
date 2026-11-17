@@ -8,9 +8,12 @@ use crate::workspace::lsp::REASON_STALE_LSP_VERSION;
 use crate::workspace::lsp::format::REASON_LSP_FORMAT_FAILED;
 use crate::workspace::lsp::test_server::{Hands, Peer};
 
+mod flat;
 mod format;
 mod lifecycle;
 mod query;
+mod reload;
+mod selector;
 mod streaming;
 mod versions;
 
@@ -58,6 +61,28 @@ fn project(label: &str) -> (PathBuf, PathBuf) {
   let file = root.join("src").join("main.rs");
   std::fs::write(&file, "fn main() {}\n").expect("write");
   (root, file)
+}
+
+/// Write `text` to the workspace's `src/main.rs`, and return the canonical path and
+/// the display a result names for it.
+fn document(root: &Path, text: &str) -> (PathBuf, String) {
+  let file = root.join("src").join("main.rs");
+  std::fs::write(&file, text).expect("write the document");
+  let canonical = std::fs::canonicalize(&file).expect("canonical document");
+  let display = path::display(&canonical);
+  (canonical, display)
+}
+
+/// One `changes` object, because a JSON object key cannot be an expression.
+fn changes(uri: &str, edits: serde_json::Value) -> serde_json::Value {
+  let mut map = serde_json::Map::new();
+  map.insert(uri.to_string(), edits);
+  serde_json::Value::Object(map)
+}
+
+/// One whole `WorkspaceEdit` around those changes, which is what a server answers.
+fn edit(changes: serde_json::Value) -> serde_json::Value {
+  serde_json::json!({ "changes": changes })
 }
 
 /// Install a controlled peer as one server's process.
@@ -135,19 +160,24 @@ fn diagnostics_task(
   }
 }
 
+/// The `.lsp.json` that names one server this node cannot start.
+///
+/// Attached peers never run this program, and a test that does want a start
+/// attempt gets the failure this path guarantees — identically on a machine where
+/// rust-analyzer is installed.
+fn config_json() -> String {
+  json!({ "servers": { SERVER: {
+          "command": "/nonexistent/rust-analyzer",
+          "fileTypes": [".rs"],
+      } } })
+  .to_string()
+}
+
 /// A registered workspace whose configured server is a controlled peer, so the
 /// streaming entry can be driven end to end through the registry.
 fn served(label: &str) -> (PathBuf, Arc<LspRuntime>, Arc<Registry>, Peer) {
   let (root, _file) = project(label);
-  std::fs::write(
-    root.join(".lsp.json"),
-    json!({ "servers": { SERVER: {
-            "command": "/nonexistent/rust-analyzer",
-            "fileTypes": [".rs"],
-        } } })
-    .to_string(),
-  )
-  .expect("write the workspace configuration");
+  std::fs::write(root.join(".lsp.json"), config_json()).expect("write the workspace configuration");
   let registry = Registry::new();
   registry
     .open(&sigil_protocol::rpc::workspace::WorkspaceOpenParams {
@@ -166,12 +196,37 @@ fn served(label: &str) -> (PathBuf, Arc<LspRuntime>, Arc<Registry>, Peer) {
   (root, services, Arc::new(registry), peer)
 }
 
-/// One navigation request as the dispatcher hands it to the streaming half.
+/// Make `path` a FIFO, so reading it blocks until the test opens the other end.
+fn fifo(path: &Path) {
+  let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+    .expect("a temporary path has no NUL");
+  // SAFETY: `mkfifo` reads only the NUL-terminated path this call owns.
+  let created = unsafe { libc::mkfifo(name.as_ptr(), 0o644) };
+  assert_eq!(
+    created,
+    0,
+    "create the fifo: {}",
+    std::io::Error::last_os_error()
+  );
+}
+
+/// One request as the dispatcher hands it to the streaming half.
 fn navigation_task(
   id: &str,
   method: &str,
   params: serde_json::Value,
   deadline_ms: u64,
+) -> StreamTask {
+  stoppable_task(id, method, params, deadline_ms, StopSignal::new())
+}
+
+/// One request whose stop latch the test keeps, so it can withdraw the call.
+fn stoppable_task(
+  id: &str,
+  method: &str,
+  params: serde_json::Value,
+  deadline_ms: u64,
+  stop: StopSignal,
 ) -> StreamTask {
   let (out, _events) = tokio::sync::mpsc::channel(8);
   StreamTask {
@@ -184,7 +239,7 @@ fn navigation_task(
       deadline_ms,
     },
     out,
-    stop: crate::exec::StopSignal::new(),
+    stop,
     watch: crate::observe::Watch::new(),
   }
 }

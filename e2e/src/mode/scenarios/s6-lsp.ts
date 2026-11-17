@@ -40,6 +40,12 @@ export const s6Lsp: Scenario = {
       `diagnostics carry UTF-8 text and a 1-based line: ${diagnostics.result}`,
     ])
     checks.push([
+      ['warning 警告', 'information 信息', 'hint 提示'].every((message) =>
+        diagnostics.result.includes(message),
+      ),
+      `diagnostics preserve warning, information, and hint severities: ${diagnostics.result}`,
+    ])
+    checks.push([
       definition.result.includes('src/lib.rs:1:5'),
       `definition converts the answer back to character columns: ${definition.result}`,
     ])

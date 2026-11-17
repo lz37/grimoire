@@ -58,6 +58,8 @@ classes! {
         ShellRun, ShellStart,
         SearchGlob, SearchGrep,
         LspDiagnostics, LspDefinition, LspReferences, LspHover,
+        LspImplementation, LspTypeDefinition, LspSymbols, LspCodeActions,
+        LspRename, LspRenameFile, LspRequest, LspStatus, LspCapabilities, LspReload,
         McpStart, McpStop, McpRestart, McpList, McpDescribe, McpCall, McpResources, McpResource
     }
 }

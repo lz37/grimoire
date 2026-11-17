@@ -1,7 +1,8 @@
+import { LspDiagnosticsAdvice } from '#dsh-grimoire/lsp-hints/diagnostics'
 import { LspConfigAdvice } from '#dsh-grimoire/lsp-hints/lsp-hints'
 
 import type { Logger } from '@deepseek-ai/cordis'
-import type { AdviceProvider } from 'arcanist'
+import type { AdviceInput, AdviceProvider, Advisory } from 'arcanist'
 
 import type { RemoteLink } from '#dsh-grimoire/tools/link'
 
@@ -40,34 +41,62 @@ export interface LspAdvice {
 }
 
 /**
- * Build the process-wide advice — LSP configuration advice, assembled.
+ * Build the process-wide advice — LSP configuration and diagnostics, assembled.
  *
  * One instance serves the whole plugin process, because the facts it tracks —
  * which agent was already told which group for which node identity and
- * workspace — are process-wide, exactly like the connections they describe.
+ * workspace, and which diagnostic snapshot already rode a result — are
+ * process-wide, exactly like the connections they describe.
+ *
+ * The two families answer the same offer independently: the diagnostics advice
+ * reads the mutation's own version receipts and the configuration advice reads
+ * the workspace's declared servers and root markers. They run together because
+ * neither is a prerequisite of the other, each is total (its own failures are
+ * silence), and the advisory `order` — not arrival — decides where each sits in
+ * the result. Diagnostics therefore precede a configuration suggestion that
+ * happens to accompany them.
  *
  * The inputs are deliberately narrow: one link lookup by identity, two cleanup
- * registrations, and the log. No Context, no Agent and no scheduler is involved,
- * so a deployment with `lsp.configHints: false` mounts one inert provider and
- * makes no request at all.
- *
- * The provider is safe to call for every successful call that offers a fact: an
- * instance built with `enabled: false` makes no request, and a probe that fails,
- * times out, or finds nothing answers an empty list without consuming anything it
- * could have advised later.
+ * registrations, and the log. No Context, no Agent and no scheduler is involved.
+ * `enabled: false` keeps its documented meaning — it turns off detection of
+ * configuration examples — and is not a switch over diagnostics, because the
+ * contract declares those on their own condition: a workspace mutation whose
+ * own result already named the servers and the version.
  * @param options - the switch, the log, the identity lookup, and the two cleanups.
  * @returns the provider to mount and the node-forget door.
  */
 export function createLspAdvice(options: LspAdviceOptions): LspAdvice {
-  const advice = new LspConfigAdvice({
+  const config = new LspConfigAdvice({
     enabled: options.enabled,
     link: options.link,
     log: options.log,
   })
-  options.onAgentDisposed((agentId) => advice.forgetAgent(agentId))
-  options.onAgentCompacted((agentId) => advice.compacted(agentId))
+  const diagnostics = new LspDiagnosticsAdvice({ link: options.link, log: options.log })
+  options.onAgentDisposed((agentId) => {
+    config.forgetAgent(agentId)
+    diagnostics.forgetAgent(agentId)
+  })
+  options.onAgentCompacted((agentId) => config.compacted(agentId))
   return {
-    provider: advice,
-    forgetNode: (nodeId) => advice.forgetNode(nodeId),
+    /**
+     * Both families answer every offer, in parallel; one may return nothing.
+     *
+     * Each provider already answers an empty list for a failure of its own, so
+     * this join adds no policy — it only fixes the order the two lists reach the
+     * result, which is the order the advisory `order` values then sort.
+     */
+    provider: {
+      async collect(input: AdviceInput): Promise<readonly Advisory[]> {
+        const [diagnosed, hinted] = await Promise.all([
+          diagnostics.collect(input),
+          config.collect(input),
+        ])
+        return [...diagnosed, ...hinted]
+      },
+    },
+    forgetNode: (nodeId) => {
+      config.forgetNode(nodeId)
+      diagnostics.forgetNode(nodeId)
+    },
   }
 }

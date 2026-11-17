@@ -23,8 +23,15 @@ use crate::rpc::job::{
   JobGetParams, JobInfo, JobKillOutcome, JobKillParams, JobKillResult, JobListResult, JobStatus,
 };
 use crate::rpc::lsp::{
-  FormatStatus, LspDiagnosticsParams, LspDiagnosticsResult, LspFormat, LspServerDiagnostics,
-  LspSync,
+  FormatStatus, LspAppliedAction, LspCapabilitiesParams, LspCapabilitiesResult, LspCodeAction,
+  LspCodeActionsParams, LspCodeActionsResult, LspCodeActionsServer, LspDiagnosticsParams,
+  LspDiagnosticsResult, LspFileEdits, LspFileOperation, LspFileOperationKind, LspFormat,
+  LspHoverResult, LspHoverServer, LspLocation, LspLocationsResult, LspLocationsServer, LspPoint,
+  LspPositionParams, LspProgress, LspProgressKind, LspRange, LspReloadParams, LspReloadResult,
+  LspReloadServer, LspRenameFileParams, LspRenameFileResult, LspRenameParams, LspRenameResult,
+  LspRequestParams, LspRequestResult, LspSelectorPage, LspServerCapabilities, LspServerDiagnostics,
+  LspServerStatus, LspStatusParams, LspStatusResult, LspSymbol, LspSymbolsParams, LspSymbolsResult,
+  LspSymbolsServer, LspSync, LspTextEdit, SelectorProfile,
 };
 use crate::rpc::mcp::{
   McpCallParams, McpDescribeResult, McpLifecycleResult, McpListParams, McpListResult,
@@ -172,6 +179,9 @@ const DEDICATED_TEST_DECLARATIONS: &[&str] = &[
   "WriteOperation",
   "DeletedKind",
   "FormatStatus",
+  "SelectorProfile",
+  "LspProgressKind",
+  "LspFileOperationKind",
   "ShellKind",
   "EnvironmentStatus",
   "WorkspaceStatus",

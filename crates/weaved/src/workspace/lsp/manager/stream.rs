@@ -1,0 +1,524 @@
+//! The streaming side of the flat LSP operations.
+//!
+//! Every one of them is answered by a task that needs the two controls only a
+//! stream receives: the request's relative `deadline_ms`, which bounds the whole
+//! call, and the `stop` latch, which ends it when the caller withdraws. What the
+//! method then does is [`super::queries`]' business; what stays here is decoding,
+//! the budget every blocking wait is given, and the one place each answer is
+//! encoded.
+//!
+//! `lsp.reload` is the exception that proves the rule: its `timeout` bounds the
+//! caller's wait, never the reload it accepted, so it gets its own wait and its own
+//! `lsp_reload_in_progress` answer. That wait is measured from the call's entry, so
+//! the configuration acceptance it needs spends the same budget instead of buying a
+//! second one.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use futures_util::future::BoxFuture;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use sigil_protocol::error::{ErrorCode, ProtocolError};
+use sigil_protocol::rpc::lsp::{
+  LspCapabilitiesParams, LspCodeActionsParams, LspReloadParams, LspReloadResult,
+  LspRenameFileParams, LspRenameParams, LspRequestParams, LspStatusParams, LspSymbolsParams,
+};
+
+use super::queries::REASON_LSP_NO_SERVER;
+use super::reload::{Accepted, REASON_LSP_RELOAD_IN_PROGRESS, ReloadJob};
+use super::{LspRuntime, REASON_LSP_UNCONFIGURED, target, task_failed};
+use crate::exec::{StreamTask, Terminal, cancelled, deadline_error, decode, encode};
+use crate::workspace::Registry;
+
+/// One request: decode it, bound it by the caller's budget, answer it.
+fn bounded<P, F>(task: StreamTask, work: F) -> BoxFuture<'static, Terminal>
+where
+  P: DeserializeOwned + Send + 'static,
+  F: FnOnce(P, Duration) -> BoxFuture<'static, Result<Value, ProtocolError>> + Send + 'static,
+{
+  Box::pin(async move {
+    let StreamTask {
+      request,
+      out: _out,
+      stop,
+      ..
+    } = task;
+    let params: P = match decode(&request) {
+      Ok(params) => params,
+      Err(error) => return Terminal::Err(error),
+    };
+    if stop.is_stopped() {
+      return Terminal::Err(cancelled("cancelled"));
+    }
+    let budget = Duration::from_millis(request.deadline_ms.max(1));
+    tokio::select! {
+        biased;
+        () = stop.stopped() => Terminal::Err(cancelled("cancelled")),
+        () = tokio::time::sleep(budget) => Terminal::Err(deadline_error(budget)),
+        outcome = work(params, budget) => match outcome {
+            Ok(value) => encode(Ok::<_, ProtocolError>(value)),
+            Err(error) => Terminal::Err(error),
+        },
+    }
+  })
+}
+
+/// One `lsp.status` request.
+pub fn status(
+  task: StreamTask,
+  registry: Arc<Registry>,
+  services: Arc<LspRuntime>,
+) -> BoxFuture<'static, Terminal> {
+  bounded::<LspStatusParams, _>(task, move |params, _budget| {
+    Box::pin(async move {
+      let servers = configured(&registry, &params.workspace).await?;
+      super::encode_navigation(services.status(&params.workspace, &servers))
+    })
+  })
+}
+
+/// One `lsp.capabilities` request.
+///
+/// The call starts the selected servers, so its answer describes what they really
+/// advertised: a server that cannot start is reported `initialized: false` instead
+/// of failing the whole call.
+pub fn capabilities(
+  task: StreamTask,
+  registry: Arc<Registry>,
+  services: Arc<LspRuntime>,
+) -> BoxFuture<'static, Terminal> {
+  bounded::<LspCapabilitiesParams, _>(task, move |params, budget| {
+    Box::pin(async move {
+      let servers = configured(&registry, &params.workspace).await?;
+      let (root, access) = roots(&registry, &params.workspace).await?;
+      let selected = match &params.path {
+        Some(path) => {
+          let document = resolve(&registry, &params.workspace, path).await?;
+          servers
+            .into_iter()
+            .filter(|config| config.handles(&document))
+            .collect()
+        }
+        None => servers,
+      };
+      let result = services.capabilities(
+        &params.workspace,
+        &root,
+        &selected,
+        &access,
+        Instant::now() + budget,
+      );
+      super::encode_navigation(result)
+    })
+  })
+}
+
+/// One `lsp.symbols` request.
+pub fn symbols(
+  task: StreamTask,
+  registry: Arc<Registry>,
+  services: Arc<LspRuntime>,
+) -> BoxFuture<'static, Terminal> {
+  bounded::<LspSymbolsParams, _>(task, move |params, budget| {
+    Box::pin(async move {
+      let servers = configured(&registry, &params.workspace).await?;
+      let (root, access) = roots(&registry, &params.workspace).await?;
+      let document = if params.path == "*" {
+        None
+      } else {
+        Some(resolve(&registry, &params.workspace, &params.path).await?)
+      };
+      let result = services
+        .symbols(
+          &params.workspace,
+          &root,
+          &servers,
+          &access,
+          &params,
+          document.as_deref(),
+          budget,
+        )
+        .await?;
+      super::encode_navigation(result)
+    })
+  })
+}
+
+/// One `lsp.code_actions` request.
+pub fn code_actions(
+  task: StreamTask,
+  registry: Arc<Registry>,
+  services: Arc<LspRuntime>,
+) -> BoxFuture<'static, Terminal> {
+  let watch = Arc::clone(&task.watch);
+  bounded::<LspCodeActionsParams, _>(task, move |params, budget| {
+    let watch = Arc::clone(&watch);
+    Box::pin(async move {
+      let servers = configured(&registry, &params.workspace).await?;
+      let (root, access) = roots(&registry, &params.workspace).await?;
+      let document = resolve(&registry, &params.workspace, &params.path).await?;
+      let result = services
+        .code_actions(
+          &params.workspace,
+          &root,
+          &servers,
+          &access,
+          &params,
+          &document,
+          watch,
+          budget,
+        )
+        .await?;
+      super::encode_navigation(result)
+    })
+  })
+}
+
+/// One `lsp.rename` request.
+pub fn rename(
+  task: StreamTask,
+  registry: Arc<Registry>,
+  services: Arc<LspRuntime>,
+) -> BoxFuture<'static, Terminal> {
+  let watch = Arc::clone(&task.watch);
+  bounded::<LspRenameParams, _>(task, move |params, budget| {
+    let watch = Arc::clone(&watch);
+    Box::pin(async move {
+      let servers = configured(&registry, &params.workspace).await?;
+      let (root, access) = roots(&registry, &params.workspace).await?;
+      let document = resolve(&registry, &params.workspace, &params.path).await?;
+      let result = services
+        .rename(
+          &params.workspace,
+          &root,
+          &servers,
+          &access,
+          &params,
+          &document,
+          watch,
+          budget,
+        )
+        .await?;
+      super::encode_navigation(result)
+    })
+  })
+}
+
+/// One `lsp.rename_file` request.
+pub fn rename_file(
+  task: StreamTask,
+  registry: Arc<Registry>,
+  services: Arc<LspRuntime>,
+) -> BoxFuture<'static, Terminal> {
+  let watch = Arc::clone(&task.watch);
+  bounded::<LspRenameFileParams, _>(task, move |params, budget| {
+    let watch = Arc::clone(&watch);
+    Box::pin(async move {
+      let servers = configured(&registry, &params.workspace).await?;
+      let (root, access) = roots(&registry, &params.workspace).await?;
+      let from = resolve(&registry, &params.workspace, &params.path).await?;
+      let to = resolve_destination(&registry, &params.workspace, &params.new_name).await?;
+      let result = services
+        .rename_file(
+          &params.workspace,
+          &root,
+          &servers,
+          &access,
+          &params,
+          &from,
+          &to,
+          watch,
+          budget,
+        )
+        .await?;
+      super::encode_navigation(result)
+    })
+  })
+}
+
+/// One `lsp.request` request.
+pub fn request(
+  task: StreamTask,
+  registry: Arc<Registry>,
+  services: Arc<LspRuntime>,
+) -> BoxFuture<'static, Terminal> {
+  bounded::<LspRequestParams, _>(task, move |params, budget| {
+    Box::pin(async move {
+      let servers = configured(&registry, &params.workspace).await?;
+      let (root, access) = roots(&registry, &params.workspace).await?;
+      let document = match &params.path {
+        Some(path) => Some(resolve(&registry, &params.workspace, path).await?),
+        None => None,
+      };
+      let position = params
+        .line
+        .map(|line| (line, params.column, params.symbol.clone()));
+      let result = services
+        .request(
+          &params.workspace,
+          &root,
+          &servers,
+          &access,
+          &params,
+          document.as_deref(),
+          position,
+          budget,
+        )
+        .await?;
+      super::encode_navigation(result)
+    })
+  })
+}
+
+/// One `lsp.reload` request.
+///
+/// The accepted reload outlives this task: the caller's budget ends its wait and
+/// answers `lsp_reload_in_progress`, while every selected server is still being
+/// reconciled. The budget starts at entry, so a slow configuration accept spends
+/// it rather than granting a second, fresh wait afterwards.
+pub fn reload(
+  task: StreamTask,
+  registry: Arc<Registry>,
+  services: Arc<LspRuntime>,
+) -> BoxFuture<'static, Terminal> {
+  Box::pin(async move {
+    let StreamTask {
+      request,
+      out: _out,
+      stop,
+      ..
+    } = task;
+    // One absolute budget for the whole call: the accept below runs inside it, and
+    // the wait only sees what is left. Nothing here cancels accepted work.
+    let budget = Duration::from_millis(request.deadline_ms.max(1));
+    let deadline = Instant::now() + budget;
+    let params: LspReloadParams = match decode(&request) {
+      Ok(params) => params,
+      Err(error) => return Terminal::Err(error),
+    };
+    if stop.is_stopped() {
+      return Terminal::Err(cancelled("cancelled"));
+    }
+    // Acceptance is detached rather than cancelled at the deadline: a slow
+    // registry read may finish after this caller left, and the reload it accepts
+    // still belongs to the workspace.
+    let accepting = tokio::task::spawn({
+      let params = params.clone();
+      async move { accept(&params, Arc::clone(&registry), Arc::clone(&services)).await }
+    });
+    tokio::pin!(accepting);
+    let jobs = tokio::select! {
+        biased;
+        () = stop.stopped() => return Terminal::Err(cancelled("cancelled")),
+        outcome = &mut accepting => match outcome {
+            Ok(Ok(jobs)) => jobs,
+            Ok(Err(error)) => return Terminal::Err(error),
+            Err(error) => return Terminal::Err(task_failed(error)),
+        },
+        () = tokio::time::sleep(deadline.saturating_duration_since(Instant::now())) => {
+            return Terminal::Err(reload_in_progress(&params, budget));
+        }
+    };
+    let waiting = tokio::task::spawn_blocking(move || {
+      let mut rows = Vec::with_capacity(jobs.len());
+      for job in jobs {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match job.wait(left) {
+          Some(row) => rows.push(row),
+          None => return None,
+        }
+      }
+      Some(rows)
+    });
+    tokio::pin!(waiting);
+    tokio::select! {
+        biased;
+        () = stop.stopped() => Terminal::Err(cancelled("cancelled")),
+        outcome = &mut waiting => match outcome {
+            Ok(Some(servers)) => encode(Ok::<_, ProtocolError>(LspReloadResult {
+                workspace: params.workspace.clone(),
+                servers,
+            })),
+            Ok(None) => Terminal::Err(reload_in_progress(&params, budget)),
+            Err(error) => Terminal::Err(task_failed(error)),
+        },
+    }
+  })
+}
+
+/// Re-read the configuration and accept one reload per selected server.
+///
+/// The configuration, the root and the environment are read here, on the caller's
+/// budget, and travel with each job: what the reload applies is exactly what the
+/// acceptance saw, and the job re-reads no file of its own. The registration the
+/// read belongs to is captured first and carried too, so a close that lands while
+/// the accept runs leaves the job with an identity the workspace no longer has.
+async fn accept(
+  params: &LspReloadParams,
+  registry: Arc<Registry>,
+  services: Arc<LspRuntime>,
+) -> Result<Vec<Arc<ReloadJob>>, ProtocolError> {
+  let workspace = params.workspace.clone();
+  let identity = registry.identity(&workspace);
+  let (servers, root, access) = {
+    let registry = Arc::clone(&registry);
+    let workspace = workspace.clone();
+    tokio::task::spawn_blocking(move || {
+      let servers = registry.reload_lsp(&workspace)?;
+      let root = registry.root(&workspace)?;
+      let access = registry.environment(&workspace)?;
+      Ok::<_, ProtocolError>((servers, root, access))
+    })
+    .await
+    .map_err(task_failed)??
+  };
+  let configured: Vec<String> = servers.iter().map(|config| config.name.clone()).collect();
+  let running = services.running(&workspace);
+  let selected: Vec<String> = match params.server.as_deref() {
+    Some("*") | None => {
+      let mut names = configured;
+      for name in running {
+        if !names.contains(&name) {
+          names.push(name);
+        }
+      }
+      names
+    }
+    Some(name) => {
+      if !configured.iter().any(|configured| configured == name)
+        && !running.iter().any(|running| running == name)
+      {
+        return Err(
+          ProtocolError::new(
+            ErrorCode::LspUnavailable,
+            format!("workspace {workspace:?} configures no language server named {name}"),
+          )
+          .with_data(serde_json::json!({
+              "reason": REASON_LSP_UNCONFIGURED,
+              "server": name,
+              "workspace": workspace,
+              "configured": configured,
+          })),
+        );
+      }
+      vec![name.to_string()]
+    }
+  };
+  if selected.is_empty() {
+    return Err(
+      ProtocolError::new(
+        ErrorCode::LspUnavailable,
+        format!("workspace {workspace:?} configures no language server to reload"),
+      )
+      .with_data(serde_json::json!({
+          "reason": REASON_LSP_NO_SERVER,
+          "workspace": workspace,
+      })),
+    );
+  }
+  // One lifetime for the whole acceptance: every server of this call is bound to
+  // the same registration, and so is a second caller that joins any of the jobs.
+  let lease = services.lease(&workspace);
+  Ok(
+    selected
+      .into_iter()
+      .map(|name| {
+        let config = servers.iter().find(|config| config.name == name).cloned();
+        services.begin_reload(
+          Arc::clone(&registry),
+          &name,
+          Accepted {
+            workspace: workspace.clone(),
+            identity,
+            root: root.clone(),
+            access: access.clone(),
+            config,
+            lease: Arc::clone(&lease),
+          },
+        )
+      })
+      .collect(),
+  )
+}
+
+/// `timeout` for a caller whose wait expired while the reload continues.
+fn reload_in_progress(params: &LspReloadParams, budget: Duration) -> ProtocolError {
+  ProtocolError::new(
+    ErrorCode::Timeout,
+    format!(
+      "the reload of {:?} is still running after {} ms; it continues, so observe it with lsp.stat",
+      params.server.as_deref().unwrap_or("*"),
+      budget.as_millis()
+    ),
+  )
+  .with_data(serde_json::json!({
+      "reason": REASON_LSP_RELOAD_IN_PROGRESS,
+      "workspace": params.workspace,
+      "server": params.server,
+      "timeout_ms": budget.as_millis() as u64,
+  }))
+}
+
+/// The workspace's configured servers, read off the blocking pool.
+async fn configured(
+  registry: &Arc<Registry>,
+  workspace: &str,
+) -> Result<Vec<super::LspServer>, ProtocolError> {
+  let registry = Arc::clone(registry);
+  let workspace = workspace.to_string();
+  tokio::task::spawn_blocking(move || registry.lsp_servers(&workspace))
+    .await
+    .map_err(task_failed)?
+}
+
+/// One workspace's root and environment, read off the blocking pool.
+async fn roots(
+  registry: &Arc<Registry>,
+  workspace: &str,
+) -> Result<(std::path::PathBuf, crate::workspace::Environment), ProtocolError> {
+  let registry = Arc::clone(registry);
+  let workspace = workspace.to_string();
+  tokio::task::spawn_blocking(move || {
+    let root = registry.root(&workspace)?;
+    let environment = registry.environment(&workspace)?;
+    Ok((root, environment))
+  })
+  .await
+  .map_err(task_failed)?
+}
+
+/// The target-native path one workspace-relative path names.
+async fn resolve(
+  registry: &Arc<Registry>,
+  workspace: &str,
+  raw: &str,
+) -> Result<std::path::PathBuf, ProtocolError> {
+  let registry = Arc::clone(registry);
+  let workspace = workspace.to_string();
+  let raw = raw.to_string();
+  tokio::task::spawn_blocking(move || {
+    target(Some(&workspace), &raw, &registry).map(|(_, path)| path)
+  })
+  .await
+  .map_err(task_failed)?
+}
+
+/// The target-native path one move's destination names.
+///
+/// A move creates its destination, so the path is resolved against the parent
+/// directory that has to exist instead of the file that does not yet.
+async fn resolve_destination(
+  registry: &Arc<Registry>,
+  workspace: &str,
+  raw: &str,
+) -> Result<std::path::PathBuf, ProtocolError> {
+  let registry = Arc::clone(registry);
+  let workspace = workspace.to_string();
+  let raw = raw.to_string();
+  tokio::task::spawn_blocking(move || {
+    super::destination(&workspace, &raw, &registry).map(|(_, path)| path)
+  })
+  .await
+  .map_err(task_failed)?
+}

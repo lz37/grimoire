@@ -114,6 +114,31 @@ pub const LSP_DEFINITION: Capability = items("lsp.definition", 300);
 pub const LSP_REFERENCES: Capability = items("lsp.references", 300);
 /// The server answers to `lsp.hover`.
 pub const LSP_HOVER: Capability = items("lsp.hover", 300);
+/// One server's `lsp.implementation` locations.
+pub const LSP_IMPLEMENTATION: Capability = items("lsp.implementation", 300);
+/// One server's `lsp.type_definition` locations.
+pub const LSP_TYPE_DEFINITION: Capability = items("lsp.type_definition", 300);
+/// One server's `lsp.symbols` entries.
+pub const LSP_SYMBOLS: Capability = items("lsp.symbols", 300);
+/// One server's `lsp.code_actions` entries.
+pub const LSP_CODE_ACTIONS: Capability = items("lsp.code_actions", 300);
+
+/// `lsp.diagnostics` read as a rendered document.
+///
+/// The same server result is rendered as text and selected by logical lines: an
+/// absent selector opens on `folded:1-2000`, an unprefixed range counts the
+/// document's own lines, `folded:` counts them after the display fold, and `raw`
+/// drops the `N:` line numbers. The item capability above stays the legacy
+/// surface, so one action can serve both without either changing the other.
+pub const LSP_DIAGNOSTICS_LOGICAL: Capability = logical("lsp.diagnostics", 2000);
+/// `lsp.definition` read as a rendered document.
+pub const LSP_DEFINITION_LOGICAL: Capability = logical("lsp.definition", 2000);
+/// `lsp.hover` read as a rendered document.
+pub const LSP_HOVER_LOGICAL: Capability = logical("lsp.hover", 2000);
+/// `lsp.implementation` read as a rendered document.
+pub const LSP_IMPLEMENTATION_LOGICAL: Capability = logical("lsp.implementation", 2000);
+/// `lsp.code_actions` read as a rendered document.
+pub const LSP_CODE_ACTIONS_LOGICAL: Capability = logical("lsp.code_actions", 2000);
 /// `glob` match items.
 pub const SEARCH_GLOB: Capability = items("glob", 1000);
 /// `grep` content match items.

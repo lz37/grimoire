@@ -276,6 +276,36 @@ impl Registry {
     })
   }
 
+  /// Re-read only the LSP configuration of one workspace.
+  ///
+  /// `lsp_reload` reconciles language servers, not MCP ones, so this reads
+  /// `.lsp.json` alone and replaces the workspace's LSP list. The registration
+  /// identity is untouched: an LSP reload is not a new generation of the workspace,
+  /// and a runtime entry started by it must stay attributable to the same
+  /// registration the MCP side is keyed by. The caller owns stopping and starting
+  /// the processes.
+  pub fn reload_lsp(&self, name: &str) -> Result<Vec<LspServer>, ProtocolError> {
+    let root = {
+      let guard = self.read();
+      guard
+        .get(name)
+        .map(|workspace| workspace.path.clone())
+        .ok_or_else(|| unknown(name, &guard))?
+    };
+    // The new list is parsed in full before the registry is touched, so a reload
+    // that fails leaves the previous list exactly as it was.
+    let servers = lsp::discover(&root)?;
+    let mut guard = self.write();
+    let Some(workspace) = guard.get_mut(name) else {
+      return Err(unknown(name, &guard));
+    };
+    if workspace.path != root {
+      return Err(unknown(name, &guard));
+    }
+    workspace.lsp.clone_from(&servers);
+    Ok(servers)
+  }
+
   /// One workspace as it is right now.
   pub fn status(&self, params: &WorkspaceNameParams) -> Result<WorkspaceInfo, ProtocolError> {
     let guard = self.read();

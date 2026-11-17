@@ -43,10 +43,12 @@ use sigil_protocol::rpc::lsp::{
   LspHoverServer, LspLocation, LspLocationsResult, LspLocationsServer, LspPositionParams, LspRange,
   LspServerDiagnostics, LspSync,
 };
-use sigil_protocol::rpc::shared::{DETAIL_NOT_UTF8, REASON_TASK_FAILED};
+use sigil_protocol::rpc::shared::{DETAIL_NOT_UTF8, REASON_INVALID_PARAMS, REASON_TASK_FAILED};
 use sigil_protocol::rpc::workspace::WorkspaceStatus;
 use vfs_core::{
-  LSP_DEFINITION, LSP_DIAGNOSTICS, LSP_HOVER, LSP_REFERENCES, SelectedItems, select_items,
+  LSP_DEFINITION, LSP_DEFINITION_LOGICAL, LSP_DIAGNOSTICS, LSP_DIAGNOSTICS_LOGICAL, LSP_HOVER,
+  LSP_HOVER_LOGICAL, LSP_IMPLEMENTATION, LSP_IMPLEMENTATION_LOGICAL, LSP_REFERENCES,
+  LSP_TYPE_DEFINITION, SelectedItems, select_items,
 };
 
 use super::config::LspServer;
@@ -60,6 +62,15 @@ use crate::fs::mutate::Exclusive;
 use crate::fs::path;
 use crate::notices::{NoticeContext, Notices};
 use crate::workspace::{Environment, REASON_UNKNOWN_WORKSPACE, Registry};
+
+mod page;
+mod queries;
+mod reload;
+mod stream;
+
+pub(crate) use self::stream::{
+  capabilities, code_actions, reload, rename, rename_file, request, status, symbols,
+};
 
 /// How long a query waits for a publish when it names no `wait_ms`.
 pub const DEFAULT_WAIT_MS: u64 = 1_000;
@@ -144,11 +155,32 @@ pub struct FormatSource<'a> {
 }
 
 /// Every workspace's language-server services, keyed by workspace name.
+///
+/// Two mutexes describe one workspace's runtime: the entry map, and the lifetime
+/// of the registration the entry belongs to. A close or a workspace reload takes
+/// the lifetime first and the entry second, and a start that belongs to an
+/// accepted reload reads them in the same order, so the lifetime always says
+/// whether the entry a caller is about to start is still the one it was accepted
+/// against.
 pub struct LspRuntime {
   workspaces: Mutex<BTreeMap<String, Arc<WorkspaceLsp>>>,
   /// Where a session's end-of-life notice goes.
   notices: Arc<Notices>,
+  /// The reloads this process has accepted, one per workspace and server.
+  reloads: Mutex<BTreeMap<(String, String), Arc<reload::ReloadJob>>>,
+  /// The lifetime of each workspace's current registration. A close and a
+  /// workspace reload replace it, which is how accepted work learns that the
+  /// registration it describes is gone.
+  leases: Mutex<BTreeMap<String, Arc<Lease>>>,
 }
+
+/// The lifetime of one workspace registration's runtime state.
+///
+/// It is only ever held by name: whoever wants to start something revalidates it
+/// against the map under the same lock, and a close that replaced it makes the
+/// token useless. A server started by an accepted reload must never resurrect a
+/// registration that is gone, and this token is what says "gone".
+pub(crate) struct Lease;
 
 impl Default for LspRuntime {
   fn default() -> Self {
@@ -175,7 +207,100 @@ impl LspRuntime {
     Self {
       workspaces: Mutex::new(BTreeMap::new()),
       notices,
+      reloads: Mutex::new(BTreeMap::new()),
+      leases: Mutex::new(BTreeMap::new()),
     }
+  }
+
+  /// The live service of one workspace, if this process has ever started anything
+  /// for it.
+  fn live(&self, name: &str) -> Option<Arc<WorkspaceLsp>> {
+    self.lock().get(name).map(Arc::clone)
+  }
+
+  /// The lifetime of the workspace's current registration, created on first use.
+  ///
+  /// A close and a workspace reload replace it. Work that was accepted against
+  /// the previous one revalidates it before it touches the runtime, which is what
+  /// keeps an accepted reload from starting a server in a workspace that is gone.
+  fn lease(&self, workspace: &str) -> Arc<Lease> {
+    let mut leases = self.leases();
+    Arc::clone(
+      leases
+        .entry(workspace.to_string())
+        .or_insert_with(|| Arc::new(Lease)),
+    )
+  }
+
+  /// Whether `lease` is still the lifetime of the workspace's registration.
+  fn leased(&self, workspace: &str, lease: &Arc<Lease>) -> bool {
+    self
+      .leases()
+      .get(workspace)
+      .is_some_and(|current| Arc::ptr_eq(current, lease))
+  }
+
+  /// Stop one configured server, but only while `lease` still describes the
+  /// workspace.
+  ///
+  /// The entry is read under the lifetime lock, so the process this ends belongs
+  /// to the registration the caller was accepted against — never to a newer
+  /// registration that reused the name. `false` means the lease was replaced and
+  /// nothing was touched.
+  ///
+  /// The configuration stays in the registry: this is what a reload does before it
+  /// starts the entry again. The workspace's other servers are untouched.
+  fn fenced_stop(&self, workspace: &str, lease: &Arc<Lease>, server: &str) -> bool {
+    let service = {
+      let leases = self.leases();
+      if !leases
+        .get(workspace)
+        .is_some_and(|current| Arc::ptr_eq(current, lease))
+      {
+        return false;
+      }
+      self.live(workspace)
+    };
+    if let Some(service) = service {
+      service.stop_server(server);
+    }
+    true
+  }
+
+  /// Start one configured entry, but only while `lease` still describes the
+  /// workspace.
+  ///
+  /// Creating the entry happens under the lifetime lock, so a close cannot
+  /// interleave between "the lease is current" and "the workspace has an entry":
+  /// a closed workspace is never given one again. A close that lands while the
+  /// process is starting is answered by ending that process again, so stale
+  /// accepted work leaves neither an entry nor a process behind.
+  fn fenced_start(
+    &self,
+    workspace: &str,
+    root: &Path,
+    access: &Environment,
+    lease: &Arc<Lease>,
+    config: &LspServer,
+  ) -> Result<WorkspaceStatus, ProtocolError> {
+    let service = {
+      let leases = self.leases();
+      if !leases
+        .get(workspace)
+        .is_some_and(|current| Arc::ptr_eq(current, lease))
+      {
+        return Ok(WorkspaceStatus::Stopped);
+      }
+      self.workspace(workspace, root, access)
+    };
+    let started = service.ensure(config);
+    if !self.leased(workspace, lease) {
+      // The workspace closed or was reloaded while this process was starting: it
+      // is not that registration's server, so it does not outlive the race.
+      service.stop_server(&config.name);
+      return Ok(WorkspaceStatus::Stopped);
+    }
+    started.map(|_| WorkspaceStatus::Running)
   }
 
   /// Queue `text`, which is already on disk at `path`, for every server that
@@ -335,10 +460,19 @@ impl LspRuntime {
 
   /// Stop every server of this workspace.
   ///
-  /// Called by a close and by a reload that took effect: the configuration a
-  /// running process was started from no longer describes the workspace. The next
+  /// Called by a close and by a workspace reload: the configuration a running
+  /// process was started from no longer describes the workspace. The next
   /// matching operation starts fresh processes lazily.
+  ///
+  /// The lifetime goes first: an accepted reload that is still running holds the
+  /// old one, and revalidating it tells that job to finish without starting
+  /// anything — a closed workspace is never brought back to life by work it
+  /// accepted before it closed.
   pub fn stop_workspace(&self, workspace: &str) {
+    {
+      let mut leases = self.leases();
+      leases.remove(workspace);
+    }
     if let Some(service) = self.take(workspace) {
       service.stop();
     }
@@ -517,6 +651,18 @@ impl LspRuntime {
       .lock()
       .unwrap_or_else(|poisoned| poisoned.into_inner())
   }
+
+  /// The workspace lifetimes.
+  ///
+  /// Taken before [`LspRuntime::lock`], never after: a close invalidates the
+  /// lifetime and then ends the entry, and a fenced start reads the entry while
+  /// it holds the lifetime.
+  fn leases(&self) -> MutexGuard<'_, BTreeMap<String, Arc<Lease>>> {
+    self
+      .leases
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+  }
 }
 
 impl Drop for LspRuntime {
@@ -636,6 +782,109 @@ impl WorkspaceLsp {
           })),
         )
       }
+    }
+  }
+
+  /// Start one configured entry and make sure it holds `uri`.
+  ///
+  /// This is what a document-addressed call that is not a navigation needs: it
+  /// starts the server the way a write would, reads the bytes on disk, and queues
+  /// one version for it, so the request describes the file the model can read.
+  /// `None` means the entry could not be started; the caller reports that entry's
+  /// failure rather than the call's.
+  fn open(
+    &self,
+    config: &LspServer,
+    path: &Path,
+    display: &str,
+    uri: &str,
+  ) -> Result<Option<(Arc<Server>, u64)>, ProtocolError> {
+    let server = match self.ensure(config) {
+      Ok(server) => server,
+      Err(_) => return Ok(None),
+    };
+    // The version this query waits for has to describe the bytes on disk, and no
+    // write may slip between the read and the queue.
+    let ordered = crate::fs::mutate::exclusive();
+    let text = read_text(path, display)?;
+    let version = self.docs.begin(uri, display);
+    let language_id = config.language_id(path);
+    server.enqueue(uri.to_string(), text, version, language_id);
+    drop(ordered);
+    Ok(Some((server, version)))
+  }
+
+  /// One row per configured entry: its lifecycle and what it is doing.
+  fn states(&self, configs: &[LspServer]) -> Vec<sigil_protocol::rpc::lsp::LspServerStatus> {
+    let servers = self.lock();
+    configs
+      .iter()
+      .map(|config| {
+        let slot = servers.get(&config.name);
+        let status = match slot {
+          Some(slot) => match &slot.server {
+            Some(server) if server.is_alive() => WorkspaceStatus::Running,
+            Some(_) => WorkspaceStatus::Degraded,
+            None if slot.failure.is_some() => WorkspaceStatus::Degraded,
+            None => WorkspaceStatus::Stopped,
+          },
+          None => WorkspaceStatus::Stopped,
+        };
+        let state = slot
+          .and_then(|slot| slot.server.as_ref())
+          .map(|server| server.state())
+          .unwrap_or(super::server::ServerState {
+            initialized: false,
+            indexing: Vec::new(),
+          });
+        sigil_protocol::rpc::lsp::LspServerStatus {
+          server: config.name.clone(),
+          status,
+          initialized: state.initialized,
+          indexing: state.indexing,
+        }
+      })
+      .collect()
+  }
+
+  /// Start every configured entry and collect the capabilities each answered with.
+  fn capabilities(
+    &self,
+    configs: &[LspServer],
+    deadline: Instant,
+  ) -> Vec<(String, Option<serde_json::Value>)> {
+    configs
+      .iter()
+      .map(|config| {
+        let capabilities = match self.ensure(config) {
+          Ok(server) => server.capabilities(deadline),
+          Err(_) => None,
+        };
+        (config.name.clone(), capabilities)
+      })
+      .collect()
+  }
+
+  /// The servers this workspace has a live session for, in name order.
+  fn running(&self) -> Vec<String> {
+    let servers = self.lock();
+    servers
+      .iter()
+      .filter(|(_, slot)| slot.server.as_ref().is_some_and(|server| server.is_alive()))
+      .map(|(name, _)| name.clone())
+      .collect()
+  }
+
+  /// Stop one server's process and forget why it failed, keeping its slot.
+  fn stop_server(&self, server: &str) {
+    let slot = {
+      let mut servers = self.lock();
+      servers.remove(server)
+    };
+    if let Some(slot) = slot
+      && let Some(server) = slot.server
+    {
+      server.shutdown();
     }
   }
 
@@ -906,13 +1155,43 @@ async fn query(
       wait,
     )
     .await?;
+  let selector = params.selector.as_deref().unwrap_or_default();
+  let display = path::display(&path);
+  if page::logical(params.selector_profile) {
+    // The rendered document is the page, so no row is paged by item and none of
+    // them carries a continuation of its own.
+    let rows: Vec<LspServerDiagnostics> = answer
+      .servers
+      .into_iter()
+      .map(|answer| LspServerDiagnostics {
+        server: answer.server,
+        total: page::count(answer.diagnostics.len()),
+        diagnostics: answer.diagnostics,
+        truncated: false,
+        next_selector: None,
+        error: answer.error,
+      })
+      .collect();
+    let rendered = page::page(
+      &page::diagnostics_document(&rows),
+      selector,
+      LSP_DIAGNOSTICS_LOGICAL,
+    )?;
+    return Ok(LspDiagnosticsResult {
+      workspace,
+      path: display,
+      version: answer.version,
+      servers: Vec::new(),
+      page: Some(rendered),
+    });
+  }
   let servers = answer
     .servers
     .into_iter()
     .map(|answer| {
       let page: SelectedItems<serde_json::Value> = select_items(
         answer.diagnostics,
-        params.selector.as_deref().unwrap_or_default(),
+        selector,
         LSP_DIAGNOSTICS,
         LSP_DIAGNOSTICS.default_items as usize,
       )?;
@@ -928,9 +1207,10 @@ async fn query(
     .collect::<Result<Vec<_>, ProtocolError>>()?;
   Ok(LspDiagnosticsResult {
     workspace,
-    path: path::display(&path),
+    path: display,
     version: answer.version,
     servers,
+    page: None,
   })
 }
 
@@ -952,6 +1232,34 @@ pub fn references(
   Box::pin(navigation(task, registry, services, Navigation::References))
 }
 
+/// One `lsp.implementation` request.
+pub fn implementation(
+  task: StreamTask,
+  registry: Arc<Registry>,
+  services: Arc<LspRuntime>,
+) -> futures_util::future::BoxFuture<'static, Terminal> {
+  Box::pin(navigation(
+    task,
+    registry,
+    services,
+    Navigation::Implementation,
+  ))
+}
+
+/// One `lsp.type_definition` request.
+pub fn type_definition(
+  task: StreamTask,
+  registry: Arc<Registry>,
+  services: Arc<LspRuntime>,
+) -> futures_util::future::BoxFuture<'static, Terminal> {
+  Box::pin(navigation(
+    task,
+    registry,
+    services,
+    Navigation::TypeDefinition,
+  ))
+}
+
 /// One `lsp.hover` request.
 pub fn hover(
   task: StreamTask,
@@ -965,7 +1273,7 @@ pub fn hover(
 ///
 /// It lives on the streaming side for the same reason `lsp.diagnostics` does — the
 /// relative deadline and the stop latch — and answers without events.
-async fn navigation(
+pub async fn navigation(
   task: StreamTask,
   registry: Arc<Registry>,
   services: Arc<LspRuntime>,
@@ -1010,16 +1318,22 @@ async fn asked(
   let environment = registry.environment(&workspace)?;
   // No server configured for the file is the same `lsp_unavailable` a query
   // answers; servers that are merely not running are a silent empty answer.
-  let servers = configured(registry, &workspace, &path, None)?;
+  let servers = configured(registry, &workspace, &path, params.server.as_deref())?;
   let uri = file_uri(&path)?;
-  // The caller counts characters; the server counts UTF-16 code units. The
-  // document is the only thing that knows how the two differ.
-  let position = super::position::to_utf16(&path, params.line, params.column)?;
+  // The caller counts characters and may name the token by symbol; the server
+  // counts UTF-16 code units at a position. The document is the only thing that
+  // knows how both differ.
+  let column =
+    super::position::resolve_column(&path, params.line, params.column, params.symbol.as_deref())?;
+  let position = super::position::to_utf16(&path, params.line, column)?;
   let extra = match which {
     Navigation::References => serde_json::json!({
         "context": { "includeDeclaration": params.include_declaration.unwrap_or(true) },
     }),
-    Navigation::Definition | Navigation::Hover => serde_json::json!({}),
+    Navigation::Definition
+    | Navigation::Hover
+    | Navigation::Implementation
+    | Navigation::TypeDefinition => serde_json::json!({}),
   };
   let answers = services
     .navigation(
@@ -1036,41 +1350,79 @@ async fn asked(
     .await?;
   let display = path::display(&path);
   let mut files = super::position::Files::new();
+  let selector = params.selector.as_deref().unwrap_or_default();
+  let logical = page::logical(params.selector_profile);
   let value = match which {
-    Navigation::Definition | Navigation::References => {
-      let capability = match which {
-        Navigation::Definition => LSP_DEFINITION,
-        _ => LSP_REFERENCES,
+    Navigation::Definition
+    | Navigation::References
+    | Navigation::Implementation
+    | Navigation::TypeDefinition => {
+      // The item capability and the rendered one, if this method has a rendered
+      // form at all: a navigation the item tools own refuses the profile rather
+      // than reading the caller's lines as items.
+      let (item, rendered) = match which {
+        Navigation::Definition => (LSP_DEFINITION, Some(LSP_DEFINITION_LOGICAL)),
+        Navigation::References => (LSP_REFERENCES, None),
+        Navigation::Implementation => (LSP_IMPLEMENTATION, Some(LSP_IMPLEMENTATION_LOGICAL)),
+        Navigation::TypeDefinition => (LSP_TYPE_DEFINITION, None),
+        Navigation::Hover => unreachable!("hover is not a location answer"),
       };
-      let budget = capability.default_items as usize;
-      let selector = params.selector.as_deref().unwrap_or_default();
-      let servers = answers
-        .iter()
-        .map(|answer| {
-          let all = answer
-            .value
-            .as_ref()
-            .map(|value| locations(&mut files, value))
-            .unwrap_or_default();
-          let page = select_items(all, selector, capability.clone(), budget)?;
-          Ok(LspLocationsServer {
+      let rendered = match (logical, rendered) {
+        (false, _) => None,
+        (true, Some(capability)) => Some(capability),
+        (true, None) => return Err(page::refuse_logical(&item.action)),
+      };
+      let mut rows: Vec<LspLocationsServer> = Vec::with_capacity(answers.len());
+      for answer in &answers {
+        let all = answer
+          .value
+          .as_ref()
+          .map(|value| locations(&mut files, value))
+          .unwrap_or_default();
+        rows.push(match &rendered {
+          // Nothing is paged by item in this profile: the rendered document is
+          // the page, and a row only carries what it renders.
+          Some(_) => LspLocationsServer {
             server: answer.server.clone(),
-            locations: page.items,
-            total: page.total,
-            truncated: page.truncated,
-            next_selector: page.next_selector,
+            total: page::count(all.len()),
+            locations: all,
+            truncated: false,
+            next_selector: None,
             error: answer.error.clone(),
-          })
-        })
-        .collect::<Result<Vec<_>, ProtocolError>>()?;
-      encode_navigation(LspLocationsResult {
-        workspace,
-        path: display,
-        servers,
-      })?
+          },
+          None => {
+            let page = select_items(all, selector, item.clone(), item.default_items as usize)?;
+            LspLocationsServer {
+              server: answer.server.clone(),
+              locations: page.items,
+              total: page.total,
+              truncated: page.truncated,
+              next_selector: page.next_selector,
+              error: answer.error.clone(),
+            }
+          }
+        });
+      }
+      match rendered {
+        Some(capability) => {
+          let rendered = page::page(&page::locations_document(&rows), selector, capability)?;
+          encode_navigation(LspLocationsResult {
+            workspace,
+            path: display,
+            servers: Vec::new(),
+            page: Some(rendered),
+          })?
+        }
+        None => encode_navigation(LspLocationsResult {
+          workspace,
+          path: display,
+          servers: rows,
+          page: None,
+        })?,
+      }
     }
     Navigation::Hover => {
-      let all = answers
+      let rows: Vec<LspHoverServer> = answers
         .iter()
         .map(|answer| match (&answer.value, &answer.error) {
           (Some(value), _) => {
@@ -1090,20 +1442,35 @@ async fn asked(
           },
         })
         .collect();
-      let page = select_items(
-        all,
-        params.selector.as_deref().unwrap_or_default(),
-        LSP_HOVER,
-        LSP_HOVER.default_items as usize,
-      )?;
-      encode_navigation(LspHoverResult {
-        workspace,
-        path: display,
-        servers: page.items,
-        total: page.total,
-        truncated: page.truncated,
-        next_selector: page.next_selector,
-      })?
+      if logical {
+        // The row counts describe the empty `servers` page; the page's own
+        // `truncated` and `next_selector` are the continuation a caller reads.
+        let rendered = page::page(
+          &page::hover_document(&rows, &display),
+          selector,
+          LSP_HOVER_LOGICAL,
+        )?;
+        encode_navigation(LspHoverResult {
+          workspace,
+          path: display,
+          servers: Vec::new(),
+          total: 0,
+          truncated: false,
+          next_selector: None,
+          page: Some(rendered),
+        })?
+      } else {
+        let page = select_items(rows, selector, LSP_HOVER, LSP_HOVER.default_items as usize)?;
+        encode_navigation(LspHoverResult {
+          workspace,
+          path: display,
+          servers: page.items,
+          total: page.total,
+          truncated: page.truncated,
+          next_selector: page.next_selector,
+          page: None,
+        })?
+      }
     }
   };
   Ok(value)
@@ -1244,6 +1611,39 @@ fn target(
       .ok_or_else(|| unassociated(raw, registry))?,
   };
   Ok((workspace, canonical))
+}
+
+/// The workspace and the target-native path a move's destination names.
+///
+/// Unlike [`target`], the destination need not exist yet: it is what the move is
+/// about to create. The parent directory must exist, so that is what is
+/// canonicalized, and the file name is appended to it. The answer therefore names
+/// the file the move will produce, not a path beside the directory it lands in.
+fn destination(
+  workspace: &str,
+  raw: &str,
+  registry: &Registry,
+) -> Result<(String, PathBuf), ProtocolError> {
+  let joined = registry.resolve(workspace, raw)?;
+  let (parent, name) = match (joined.parent(), joined.file_name()) {
+    (Some(parent), Some(name)) => (parent, name),
+    _ => {
+      return Err(
+        ProtocolError::new(
+          ErrorCode::BadFrame,
+          format!("{raw} names no file a move can create"),
+        )
+        .with_data(serde_json::json!({
+            "reason": REASON_INVALID_PARAMS,
+            "field": "new_name",
+            "path": path::display(&joined),
+        })),
+      );
+    }
+  };
+  let parent =
+    std::fs::canonicalize(parent).map_err(|error| path::from_io(raw, "resolve", &error))?;
+  Ok((workspace.to_string(), parent.join(name)))
 }
 
 /// The servers that may answer for `path` in `workspace`, in declared order.

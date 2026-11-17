@@ -1,5 +1,5 @@
 import { CoreError } from '#arcanist/domain/errors'
-import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
+import { FLAT_LSP_CAPABILITIES, READ_CAPABILITIES } from '#arcanist/selection/capabilities'
 import { assertSelector, selectorPropertyForActions } from '#arcanist/selection/schema'
 import { optionalScope, requiredScope } from '#arcanist/tools/scope'
 
@@ -15,6 +15,7 @@ interface LspArgs {
   readonly column?: number
   readonly include_declaration?: boolean
   readonly selector?: readonly string[]
+  readonly selector_profile?: 'item' | 'logical'
 }
 
 /** `lsp` lists servers, runs diagnostics, or navigates. */
@@ -43,11 +44,17 @@ export const lspTool: ToolSpec<LspArgs> = {
         READ_CAPABILITIES['lsp.references'],
         READ_CAPABILITIES['lsp.hover'],
       ]),
+      selector_profile: {
+        type: 'string',
+        enum: ['item', 'logical'],
+        description:
+          'Defaults to item. logical is accepted by diagnostics, definition, and hover; their selector then counts logical/folded lines and supports raw.',
+      },
     },
   },
   async execute(args, ctx) {
     const action = args.action ?? 'list'
-    const capability =
+    const item =
       action === 'list'
         ? READ_CAPABILITIES['lsp.list']
         : action === 'diagnostics'
@@ -57,7 +64,25 @@ export const lspTool: ToolSpec<LspArgs> = {
             : action === 'references'
               ? READ_CAPABILITIES['lsp.references']
               : READ_CAPABILITIES['lsp.hover']
-    assertSelector(capability, args.selector)
+    const logical =
+      action === 'diagnostics' || action === 'definition' || action === 'hover'
+        ? FLAT_LSP_CAPABILITIES[`lsp.${action}`]
+        : undefined
+    if (args.selector_profile === 'logical') {
+      if (logical === undefined) {
+        throw new CoreError('bad_frame', `${action} accepts the item selector profile only`, {
+          reason: 'selector_unsupported',
+          field: 'selector_profile',
+          kind: 'selector_profile',
+          profile: 'logical',
+          action: `lsp.${action}`,
+          accepted: ['item'],
+        })
+      }
+      assertSelector(logical, args.selector)
+    } else {
+      assertSelector(item, args.selector)
+    }
     if (action === 'list') return ctx.lsp.list(optionalScope(args, ctx), args.selector)
 
     const scope = requiredScope(args, ctx)
@@ -75,6 +100,7 @@ export const lspTool: ToolSpec<LspArgs> = {
       column: args.column,
       includeDeclaration: args.include_declaration,
       selector: args.selector,
+      selectorProfile: args.selector_profile,
     })
   },
 }

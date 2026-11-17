@@ -92,6 +92,133 @@ export class LspConfig implements Advisory {
   }
 }
 
+/** The LSP severity names one diagnostic can carry. */
+export type LspDiagnosticLevel = 'error' | 'warning' | 'information' | 'hint'
+
+/** One diagnostic, as the mutated version's language server published it. */
+export interface LspDiagnostic {
+  /** LSP severity number, exactly as the server published it (absent means 1). */
+  readonly severity: number
+  /** The same severity named: `1` error, `2` warning, `3` information, `4` hint. */
+  readonly level: LspDiagnosticLevel
+  /** The server's own LSP range, in its 0-based line/character coordinates. */
+  readonly range: Json
+  /** The diagnostic text. */
+  readonly message: string
+  /** The server's code, when it published one: a string or a number. */
+  readonly code?: string | number
+  /** The producing analyzer, when the server names one. */
+  readonly source?: string
+}
+
+/** The structured half of one `lsp-diagnostics` advisory. */
+export interface LspDiagnosticsData {
+  /** The document the mutation wrote, as the node reported it. */
+  readonly path: string
+  /** Document version these diagnostics describe, from the mutation's receipt. */
+  readonly version: number
+  /** Language server that published them. */
+  readonly server: string
+  /** Every non-empty diagnostic of this version, in the server's order. */
+  readonly diagnostics: readonly LspDiagnostic[]
+}
+
+/** Narrow one LSP position to its two numbers. */
+function positionOf(value: unknown): [number, number] | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
+  const shape = value as { readonly [key: string]: unknown }
+  const line = shape['line']
+  const character = shape['character']
+  if (typeof line !== 'number' || typeof character !== 'number') return undefined
+  return [line, character]
+}
+
+/** The two ends of one LSP range, or `undefined` for a shape this build never saw. */
+function rangeEnds(range: Json): { from: [number, number]; to: [number, number] } | undefined {
+  if (typeof range !== 'object' || range === null || Array.isArray(range)) return undefined
+  const shape = range as { readonly [key: string]: Json }
+  const from = positionOf(shape['start'])
+  const to = positionOf(shape['end'])
+  if (from === undefined || to === undefined) return undefined
+  return { from, to }
+}
+
+/**
+ * The range as the model reads lines: one-based, and the same pair the file
+ * tools take. The server's coordinates are zero-based; printing them unchanged
+ * would point one line above the diagnostic.
+ */
+function renderRange(range: Json): string {
+  const ends = rangeEnds(range)
+  if (ends === undefined) return '?'
+  const [startLine, startCharacter] = ends.from
+  const [endLine, endCharacter] = ends.to
+  return `${startLine + 1}:${startCharacter + 1}-${endLine + 1}:${endCharacter + 1}`
+}
+
+/**
+ * The diagnostics a mutation's exact version already published.
+ *
+ * One advisory per server, because one server's answer is one snapshot of one
+ * version: a second server that saw the same bytes is a second, independently
+ * produced list. The sentence is the model's reading of it and the fields are
+ * the same fact as data — path, version, server and every diagnostic with its
+ * range, severity, code, source and message — so a caller never parses prose to
+ * act on it. Nothing here ever fails the mutation that produced it: the advisory
+ * exists only because the write or edit already succeeded.
+ */
+export class LspDiagnostics implements Advisory {
+  readonly kind = 'lsp-diagnostics'
+  // Diagnostics describe the file as it now stands, so they come before the
+  // configuration suggestion that is about a file the workspace has not written.
+  readonly order = 5
+  readonly #data: LspDiagnosticsData
+
+  /**
+   * @param data - the document, the version it was diagnosed at, and the list.
+   */
+  constructor(data: LspDiagnosticsData) {
+    this.#data = data
+  }
+
+  render(): string {
+    const { path, version, server, diagnostics } = this.#data
+    const lines: string[] = [
+      'LSP DIAGNOSTICS — AFTER MUTATION',
+      '',
+      `path=${path} server=${server} version=${version}`,
+      `${diagnostics.length} diagnostic${diagnostics.length === 1 ? '' : 's'} for this version, in the server's order:`,
+      '',
+    ]
+    for (const diagnostic of diagnostics) {
+      // The convention LSP clients print: `severity source[code]: message`, with
+      // whichever of the two the server omitted left out rather than faked.
+      const source = diagnostic.source === undefined ? '' : ` ${diagnostic.source}`
+      const code = diagnostic.code === undefined ? '' : `[${String(diagnostic.code)}]`
+      lines.push(
+        `  ${renderRange(diagnostic.range)} ${diagnostic.level}${source}${code}: ${diagnostic.message}`,
+      )
+    }
+    return lines.join('\n')
+  }
+
+  fields(): Json {
+    return {
+      path: this.#data.path,
+      version: this.#data.version,
+      server: this.#data.server,
+      diagnostics: this.#data.diagnostics.map((diagnostic) => ({
+        range: diagnostic.range,
+        severity: diagnostic.severity,
+        level: diagnostic.level,
+        message: diagnostic.message,
+        ...(diagnostic.code === undefined ? {} : { code: diagnostic.code }),
+        ...(diagnostic.source === undefined ? {} : { source: diagnostic.source }),
+      })),
+    }
+  }
+}
+
 /**
  * The retry an ambiguous edit earns.
  *

@@ -6,6 +6,21 @@ export type AdviceTool = 'workspace' | 'write' | 'edit'
 /** Why one call is offering advice. */
 export type AdviceTrigger = 'open' | 'mutation' | 'missing-server'
 
+/**
+ * One document version a mutation queued for a language server.
+ *
+ * The node's own answer names the servers it handed the new document to and the
+ * exact version each will see, so an advice provider asks about the version this
+ * mutation created instead of reading the file again or letting a later write
+ * move the document under it.
+ */
+export interface AdviceDocumentSync {
+  /** Language server the version was queued for, as the workspace names it. */
+  readonly server: string
+  /** Document version that server will see; monotonic per path. */
+  readonly version: number
+}
+
 /** One fact a successful call offers to the deployment's advice provider. */
 export interface AdviceOffer {
   /** The tool that succeeded. */
@@ -18,7 +33,21 @@ export interface AdviceOffer {
   readonly workspace: string
   /** The file the call changed, when a trigger names one. */
   readonly path?: string
+  /**
+   * The same file relative to `workspace`, for RPCs that require a bound path.
+   * Keeping this beside the absolute display path prevents diagnostics from
+   * being re-attributed to a different nested workspace.
+   */
+  readonly workspacePath?: string
   readonly trigger: AdviceTrigger
+  /**
+   * Versions this mutation queued for language servers, when it queued any.
+   *
+   * Absent when the node matched no workspace server for the document, which is
+   * the same answer as "nothing to diagnose": a mutation outside a workspace
+   * never carries one.
+   */
+  readonly lsp?: readonly AdviceDocumentSync[]
 }
 
 /** One collection request: the offer plus the call's own facts. */

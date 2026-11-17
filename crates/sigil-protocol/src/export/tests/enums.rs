@@ -31,6 +31,12 @@ fn wire_enums_declare_exactly_the_values_serde_emits() {
   literals("DeletedKind", decl, &DeletedKind::ALL);
   let decl = declaration(&module, "FormatStatus");
   literals("FormatStatus", decl, &FormatStatus::ALL);
+  let decl = declaration(&module, "SelectorProfile");
+  literals("SelectorProfile", decl, &SelectorProfile::ALL);
+  let decl = declaration(&module, "LspProgressKind");
+  literals("LspProgressKind", decl, &LspProgressKind::ALL);
+  let decl = declaration(&module, "LspFileOperationKind");
+  literals("LspFileOperationKind", decl, &LspFileOperationKind::ALL);
   let decl = declaration(&module, "ShellKind");
   literals("ShellKind", decl, &ShellKind::ALL);
   let decl = declaration(&module, "EnvironmentStatus");

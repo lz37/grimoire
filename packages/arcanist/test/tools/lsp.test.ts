@@ -46,7 +46,63 @@ describe('lsp tool', () => {
         column: 5,
         includeDeclaration: undefined,
         selector: undefined,
+        selectorProfile: undefined,
       },
     )
+  })
+
+  it('forwards logical raw reads without changing the item default', async () => {
+    const query = vi.fn(async () => ({ value: {}, text: 'ok' }))
+    const ctx = makeContext({
+      anchor: { node: 'dev', workspace: 'proj' },
+      lsp: { list: vi.fn(), query },
+    })
+
+    await lspTool.execute(
+      {
+        action: 'hover',
+        path: 'src/a.ts',
+        line: 10,
+        column: 5,
+        selector: ['raw'],
+        selector_profile: 'logical',
+      },
+      ctx,
+    )
+
+    expect(query).toHaveBeenCalledWith(expect.anything(), 'hover', {
+      server: undefined,
+      path: 'src/a.ts',
+      line: 10,
+      column: 5,
+      includeDeclaration: undefined,
+      selector: ['raw'],
+      selectorProfile: 'logical',
+    })
+  })
+
+  it('refuses a logical profile on an item-only action before any request', async () => {
+    const query = vi.fn()
+    const ctx = makeContext({
+      anchor: { node: 'dev', workspace: 'proj' },
+      lsp: { list: vi.fn(), query },
+    })
+
+    await expect(
+      lspTool.execute(
+        {
+          action: 'references',
+          path: 'src/a.ts',
+          line: 10,
+          column: 5,
+          selector_profile: 'logical',
+        },
+        ctx,
+      ),
+    ).rejects.toMatchObject({
+      code: 'bad_frame',
+      data: { reason: 'selector_unsupported', field: 'selector_profile' },
+    })
+    expect(query).not.toHaveBeenCalled()
   })
 })

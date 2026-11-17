@@ -119,23 +119,29 @@ fn navigation_shapes_are_field_triples_with_no_address() {
       workspace: "proj".to_string(),
       path: "src/a.rs".to_string(),
       line: 3,
-      column: 5,
+      column: Some(5),
+      symbol: None,
+      server: None,
       include_declaration: None,
       selector: None,
+      selector_profile: None,
     }),
     json!({ "workspace": "proj", "path": "src/a.rs", "line": 3, "column": 5 })
   );
-  assert_eq!(
-    to_json(LspPositionParams {
-      workspace: "proj".to_string(),
-      path: "src/a.rs".to_string(),
-      line: 3,
-      column: 5,
-      include_declaration: Some(false),
-      selector: Some(vec!["1-5".to_string()]),
-    })["include_declaration"],
-    json!(false)
-  );
+  let profiled = to_json(LspPositionParams {
+    workspace: "proj".to_string(),
+    path: "src/a.rs".to_string(),
+    line: 3,
+    column: Some(5),
+    symbol: Some("main".to_string()),
+    server: Some("rust-analyzer".to_string()),
+    include_declaration: Some(false),
+    selector: Some(vec!["1-5".to_string()]),
+    selector_profile: Some(SelectorProfile::Logical),
+  });
+  assert_eq!(profiled["include_declaration"], json!(false));
+  // The profile is the one key that says which grammar `selector` is written in.
+  assert_eq!(profiled["selector_profile"], json!("logical"));
   assert_eq!(
     to_json(LspLocation {
       path: "/home/dev/proj/src/lib.rs".to_string(),
@@ -165,6 +171,7 @@ fn navigation_shapes_are_field_triples_with_no_address() {
         error: Some(ProtocolError::new(ErrorCode::LspUnavailable, "exited")),
       },
     ],
+    page: None,
   });
   // An empty answer and a failed server are different rows, never collapsed.
   assert_eq!(locations["servers"][0]["locations"], json!([]));
@@ -174,6 +181,8 @@ fn navigation_shapes_are_field_triples_with_no_address() {
     json!("lsp_unavailable")
   );
   assert!(!locations.to_string().contains("res://"));
+  // An item answer carries no rendered page: the rows are the page.
+  assert!(locations.get("page").is_none(), "{locations}");
 
   assert_eq!(
     to_json(LspHoverResult {
@@ -191,6 +200,7 @@ fn navigation_shapes_are_field_triples_with_no_address() {
       total: 1,
       truncated: false,
       next_selector: None,
+      page: None,
     })["servers"][0],
     json!({
         "server": "rust-analyzer",

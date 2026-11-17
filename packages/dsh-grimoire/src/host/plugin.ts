@@ -85,6 +85,10 @@ export interface LspConfig {
    * advisory. It is independent of {@link formatOnWrite}, and weaved has no
    * equivalent option — the advice is a dsh-side reading of the bundled example
    * table, never a node behavior.
+   *
+   * It is also not the switch over `lsp-diagnostics`: those describe the version
+   * a mutation already queued for a configured server, carry no detection of
+   * their own, and are declared by the tool contract on their own condition.
    */
   readonly configHints: boolean
 }

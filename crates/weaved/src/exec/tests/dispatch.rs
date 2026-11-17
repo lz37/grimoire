@@ -21,10 +21,12 @@ async fn ping_succeeds_and_unknown_methods_are_upstream_errors() {
   assert_eq!(error.reason(), Some(REASON_METHOD_UNKNOWN));
 
   // The streaming entry refuses an unregistered method itself instead of
-  // falling through to `execute`.
+  // falling through to `execute`. `lsp.fold_range` is deliberately not in the
+  // method registry: every `lsp.*` name the node does implement would decode its
+  // parameters here instead of being refused.
   let streamed = backend
     .stream(StreamTask {
-      request: request("3", "lsp.rename", serde_json::json!({}), 5_000),
+      request: request("3", "lsp.fold_range", serde_json::json!({}), 5_000),
       out: mpsc::channel(4).0,
       stop: StopSignal::new(),
       watch: crate::observe::Watch::new(),

@@ -219,6 +219,7 @@ fn diagnostics_params_bind_a_workspace_or_an_absolute_path() {
       version: None,
       wait_ms: None,
       selector: None,
+      selector_profile: None,
     }),
     json!({ "path": "/home/dev/proj/src/a.rs" })
   );
@@ -230,6 +231,7 @@ fn diagnostics_params_bind_a_workspace_or_an_absolute_path() {
       version: Some(3),
       wait_ms: Some(2_000),
       selector: Some(vec!["1-5".to_string()]),
+      selector_profile: Some(SelectorProfile::Logical),
     }),
     json!({
         "path": "src/a.rs",
@@ -238,6 +240,7 @@ fn diagnostics_params_bind_a_workspace_or_an_absolute_path() {
         "version": 3,
         "wait_ms": 2_000,
         "selector": ["1-5"],
+        "selector_profile": "logical",
     })
   );
   // Naming a server and a version narrows the wait to that pair; either may
@@ -251,6 +254,7 @@ fn diagnostics_params_bind_a_workspace_or_an_absolute_path() {
       version: Some(3),
       wait_ms: None,
       selector: None,
+      selector_profile: None,
     }),
     json!({ "path": "/home/dev/proj/src/a.rs", "version": 3 })
   );
@@ -302,6 +306,7 @@ fn diagnostics_result_answers_per_server_and_keeps_partial_success() {
         )),
       },
     ],
+    page: None,
   };
   assert_eq!(
     to_json(result.clone()),
@@ -350,4 +355,86 @@ fn diagnostics_result_answers_per_server_and_keeps_partial_success() {
     json!({ "futureField": { "kept": true } })
   );
   assert_eq!(unknown_field.servers[0].error, None);
+}
+
+#[test]
+fn a_logical_profile_answers_one_text_page_and_no_rows() {
+  // The rendered document is the answer: `servers` stays an empty list so a
+  // caller cannot read a second, unpaged copy of what the page already holds.
+  let result = LspDiagnosticsResult {
+    workspace: "proj".to_string(),
+    path: "/home/dev/proj/src/a.rs".to_string(),
+    version: 3,
+    servers: Vec::new(),
+    page: Some(LspSelectorPage {
+      text: "1:== rust-analyzer (1 diagnostics)\n2:1:9 error E0308 mismatched types".to_string(),
+      first_line: 1,
+      last_line: 2,
+      total_lines: 2,
+      truncated: false,
+      next_selector: Some(vec!["folded:3-".to_string()]),
+    }),
+  };
+  assert_eq!(
+    to_json(result.clone()),
+    json!({
+        "workspace": "proj",
+        "path": "/home/dev/proj/src/a.rs",
+        "version": 3,
+        "servers": [],
+        "page": {
+            "text": "1:== rust-analyzer (1 diagnostics)\n2:1:9 error E0308 mismatched types",
+            "first_line": 1,
+            "last_line": 2,
+            "total_lines": 2,
+            "truncated": false,
+            "next_selector": ["folded:3-"],
+        },
+    })
+  );
+  // The page survives a round trip, continuation included.
+  let text = serde_json::to_string(&result).expect("serialises");
+  assert_eq!(
+    serde_json::from_str::<LspDiagnosticsResult>(&text).expect("parses"),
+    result
+  );
+}
+
+#[test]
+fn a_raw_request_payload_tells_absent_from_explicit_null() {
+  // Absent: the node builds the method's parameters from `path`, `line` and
+  // `query`, so nothing about them is on the wire.
+  let absent: LspRequestParams =
+    serde_json::from_str(r#"{"workspace":"proj","method":"workspace/symbol","query":"x"}"#)
+      .expect("parses");
+  assert_eq!(absent.payload, None);
+  assert_eq!(
+    to_json(&absent),
+    json!({ "workspace": "proj", "method": "workspace/symbol", "query": "x" }),
+    "an absent payload stays absent on the way out"
+  );
+
+  // Explicit `null`: the caller named the parameters, and they are `null`, which
+  // reaches the server as `params: null`.
+  let null: LspRequestParams =
+    serde_json::from_str(r#"{"workspace":"proj","method":"workspace/symbol","payload":null}"#)
+      .expect("parses");
+  assert_eq!(null.payload, Some(serde_json::Value::Null));
+  assert_eq!(
+    to_json(&null)["payload"],
+    json!(null),
+    "an explicit null is a payload, not a missing one"
+  );
+
+  // Any other JSON value is that value, and the difference survives a round trip.
+  let object: LspRequestParams = serde_json::from_str(
+    r#"{"workspace":"proj","method":"workspace/symbol","payload":{"query":"x"}}"#,
+  )
+  .expect("parses");
+  assert_eq!(object.payload, Some(json!({ "query": "x" })));
+  let text = serde_json::to_string(&null).expect("serialises");
+  assert_eq!(
+    serde_json::from_str::<LspRequestParams>(&text).expect("parses"),
+    null
+  );
 }

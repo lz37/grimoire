@@ -8,13 +8,18 @@ import {
   requiredString,
 } from '#arcanist/operations/args'
 import { operationScope } from '#arcanist/operations/scope'
-import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
+import { FLAT_LSP_CAPABILITIES } from '#arcanist/selection/capabilities'
 import { assertSelector } from '#arcanist/selection/schema'
 
+import type { Scope } from '#arcanist/domain/scope'
 import type { ReadCapability } from '#arcanist/selection/capabilities'
-import type { LspInput } from '#arcanist/sources/types'
-import type { Operation, ValidatedArgs } from '#arcanist/tools/pipeline'
+import type { LspInput, LspOp } from '#arcanist/sources/types'
+import type { Operation, OperationContext, ValidatedArgs } from '#arcanist/tools/pipeline'
 import type { OperationTable } from '#arcanist/tools/registry'
+
+/** The Pkl timeout bounds, in seconds: a flat LSP call always carries one. */
+const MIN_TIMEOUT_SECONDS = 5
+const MAX_TIMEOUT_SECONDS = 300
 
 /**
  * The call's selector, after the action's rules accepted it.
@@ -32,84 +37,301 @@ function selectorOf(
   return selector
 }
 
+/**
+ * The one workspace a flat LSP tool may address.
+ *
+ * Target authorization already refused global/node spellings for these
+ * contracts; this keeps a direct call from reaching the source without a
+ * workspace, so no request is ever sent for one.
+ */
+function lspScope(ctx: OperationContext): Scope {
+  const scope = operationScope(ctx)
+  if (scope.workspace === undefined) {
+    throw new CoreError(
+      'target_required',
+      'LSP needs a workspace; pass ws:<name> or set a default workspace target',
+    )
+  }
+  return scope
+}
+
+/** Run one operation with continuations spelled as its own flat tool family. */
+function flatQuery(ctx: OperationContext, op: LspOp, input: LspInput) {
+  return ctx.lsp.query(lspScope(ctx), op, input, 'flat')
+}
+
+/**
+ * The call's required timeout as an RPC deadline.
+ *
+ * The pipeline enforces the same 5–300 bound from the contract; a direct call
+ * is checked here so a missing or unbounded budget cannot silently become the
+ * default request deadline. The wire takes milliseconds.
+ */
+function deadlineMsOf(args: ValidatedArgs): number {
+  const seconds = requiredNumber(args, 'timeout')
+  if (
+    !Number.isInteger(seconds) ||
+    seconds < MIN_TIMEOUT_SECONDS ||
+    seconds > MAX_TIMEOUT_SECONDS
+  ) {
+    throw new CoreError(
+      'bad_frame',
+      `timeout must be a whole number of seconds between ${MIN_TIMEOUT_SECONDS} and ${MAX_TIMEOUT_SECONDS}`,
+      { reason: 'invalid_arguments', field: 'timeout' },
+    )
+  }
+  return seconds * 1000
+}
+
+/**
+ * A position in the `line` + (`column` | `symbol`) form these actions share.
+ *
+ * A symbol travels to the node unresolved: it reads the line and selects the
+ * `#N` occurrence itself, so the host never has to invent a column.
+ */
+function positionOf(
+  args: ValidatedArgs,
+  action: string,
+): { readonly line: number; readonly column?: number; readonly symbol?: string } {
+  const line = requiredNumber(args, 'line')
+  const column = optionalNumber(args, 'column')
+  const symbol = optionalString(args, 'symbol')
+  if (column === undefined && symbol === undefined) {
+    throw new CoreError('path_invalid', `${action} needs line and column or symbol`)
+  }
+  return {
+    line,
+    ...(column === undefined ? {} : { column }),
+    ...(symbol === undefined ? {} : { symbol }),
+  }
+}
+
 /** `lsp.list`: the language servers configured for the target workspace. */
 export const lspList: Operation = async (args, ctx) => {
-  const selector = selectorOf(args, READ_CAPABILITIES['lsp.list'])
-  return ctx.lsp.list(operationScope(ctx), selector)
+  const selector = selectorOf(args, FLAT_LSP_CAPABILITIES['lsp.list'])
+  return ctx.lsp.list(lspScope(ctx), selector, deadlineMsOf(args), 'flat')
+}
+
+/** `lsp.status`: lifecycle and indexing state for every configured server. */
+export const lspStatus: Operation = async (args, ctx) => {
+  const input: LspInput = { deadlineMs: deadlineMsOf(args) }
+  return flatQuery(ctx, 'status', input)
+}
+
+/** `lsp.capabilities`: the `initialize` answer of every matching server. */
+export const lspCapabilities: Operation = async (args, ctx) => {
+  const path = optionalString(args, 'path')
+  const input: LspInput = {
+    ...(path === undefined ? {} : { path }),
+    deadlineMs: deadlineMsOf(args),
+  }
+  return flatQuery(ctx, 'capabilities', input)
 }
 
 /** `lsp.diagnostics`: one file's diagnostics from the servers that serve it. */
 export const lspDiagnostics: Operation = async (args, ctx) => {
-  const selector = selectorOf(args, READ_CAPABILITIES['lsp.diagnostics'])
-  const scope = operationScope(ctx)
+  const selector = selectorOf(args, FLAT_LSP_CAPABILITIES['lsp.diagnostics'])
   const input: LspInput = {
     path: requiredString(args, 'path'),
     ...(selector === undefined ? {} : { selector }),
+    selectorProfile: 'logical',
+    deadlineMs: deadlineMsOf(args),
   }
-  return ctx.lsp.query(scope, 'diagnostics', input)
+  return flatQuery(ctx, 'diagnostics', input)
+}
+
+/** One navigation action that takes `line` plus `column` or `symbol`. */
+function navigation(action: 'definition' | 'implementation' | 'type_definition'): Operation {
+  return async (args, ctx) => {
+    const selector = selectorOf(args, FLAT_LSP_CAPABILITIES[`lsp.${action}`])
+    // Only `lsp_type_definition` declares `server`; the other two contracts do not.
+    const server = action === 'type_definition' ? optionalString(args, 'server') : undefined
+    const input: LspInput = {
+      path: requiredString(args, 'path'),
+      ...positionOf(args, action),
+      ...(server === undefined ? {} : { server }),
+      ...(selector === undefined ? {} : { selector }),
+      ...(action === 'type_definition' ? {} : ({ selectorProfile: 'logical' } as const)),
+      deadlineMs: deadlineMsOf(args),
+    }
+    return flatQuery(ctx, action, input)
+  }
 }
 
 /**
  * `lsp.definition`: the declarations at one position.
  *
- * The contract also offers `symbol` in place of `column`, but the current port
- * navigates by position only: this operation refuses that form with the code
- * the grouped tool used for a missing column instead of pretending a symbol
- * lookup ran.
+ * The contract offers `symbol` in place of `column`; that form crosses to the
+ * node's resolver unchanged.
  */
-export const lspDefinition: Operation = async (args, ctx) => {
-  const selector = selectorOf(args, READ_CAPABILITIES['lsp.definition'])
-  const scope = operationScope(ctx)
-  const path = requiredString(args, 'path')
-  const line = requiredNumber(args, 'line')
-  const column = optionalNumber(args, 'column')
-  if (column === undefined) {
-    throw new CoreError('path_invalid', 'definition needs line and column')
-  }
-  const input: LspInput = {
-    path,
-    line,
-    column,
-    ...(selector === undefined ? {} : { selector }),
-  }
-  return ctx.lsp.query(scope, 'definition', input)
-}
+export const lspDefinition = navigation('definition')
 
-/** `lsp.references`: every reference to the symbol at one position. */
+/** `lsp.implementation`: the implementations at one position. */
+export const lspImplementation = navigation('implementation')
+
+/** `lsp.type_definition`: the type declarations at one position. */
+export const lspTypeDefinition = navigation('type_definition')
+
+/**
+ * `lsp.references`: every reference to the symbol at one position.
+ *
+ * The contract's required pair is line and column; a symbol form is still
+ * accepted by the native resolver and forwarded when a caller has one.
+ */
 export const lspReferences: Operation = async (args, ctx) => {
-  const selector = selectorOf(args, READ_CAPABILITIES['lsp.references'])
-  const scope = operationScope(ctx)
+  const selector = selectorOf(args, FLAT_LSP_CAPABILITIES['lsp.references'])
   const server = optionalString(args, 'server')
   const includeDeclaration = optionalBoolean(args, 'include_declaration')
   const input: LspInput = {
     path: requiredString(args, 'path'),
-    line: requiredNumber(args, 'line'),
-    column: requiredNumber(args, 'column'),
+    ...positionOf(args, 'references'),
     ...(server === undefined ? {} : { server }),
     ...(includeDeclaration === undefined ? {} : { includeDeclaration }),
     ...(selector === undefined ? {} : { selector }),
+    deadlineMs: deadlineMsOf(args),
   }
-  return ctx.lsp.query(scope, 'references', input)
+  return flatQuery(ctx, 'references', input)
 }
 
 /** `lsp.hover`: the hover documentation at one position. */
 export const lspHover: Operation = async (args, ctx) => {
-  const selector = selectorOf(args, READ_CAPABILITIES['lsp.hover'])
-  const scope = operationScope(ctx)
+  const selector = selectorOf(args, FLAT_LSP_CAPABILITIES['lsp.hover'])
   const input: LspInput = {
     path: requiredString(args, 'path'),
     line: requiredNumber(args, 'line'),
     column: requiredNumber(args, 'column'),
     ...(selector === undefined ? {} : { selector }),
+    selectorProfile: 'logical',
+    deadlineMs: deadlineMsOf(args),
   }
-  return ctx.lsp.query(scope, 'hover', input)
+  return flatQuery(ctx, 'hover', input)
 }
 
-/** The P3 LSP adapters, keyed by the contract adapter names that select them. */
+/** `lsp.symbols`: document symbols, or a workspace search with path `*`. */
+export const lspSymbols: Operation = async (args, ctx) => {
+  const selector = selectorOf(args, FLAT_LSP_CAPABILITIES['lsp.symbols'])
+  const server = optionalString(args, 'server')
+  const query = optionalString(args, 'query')
+  const input: LspInput = {
+    path: requiredString(args, 'path'),
+    ...(server === undefined ? {} : { server }),
+    ...(query === undefined ? {} : { query }),
+    ...(selector === undefined ? {} : { selector }),
+    deadlineMs: deadlineMsOf(args),
+  }
+  return flatQuery(ctx, 'symbols', input)
+}
+
+/** `lsp.code_actions`: the actions at one position, optionally applying one. */
+export const lspCodeActions: Operation = async (args, ctx) => {
+  const selector = selectorOf(args, FLAT_LSP_CAPABILITIES['lsp.code_actions'])
+  const query = optionalString(args, 'query')
+  const apply = optionalBoolean(args, 'apply')
+  const input: LspInput = {
+    path: requiredString(args, 'path'),
+    ...positionOf(args, 'code_actions'),
+    ...(query === undefined ? {} : { query }),
+    ...(apply === undefined ? {} : { apply }),
+    ...(selector === undefined ? {} : { selector }),
+    selectorProfile: 'logical',
+    deadlineMs: deadlineMsOf(args),
+  }
+  return flatQuery(ctx, 'code_actions', input)
+}
+
+/** `lsp.rename`: one workspace edit, applied or previewed. */
+export const lspRename: Operation = async (args, ctx) => {
+  const apply = optionalBoolean(args, 'apply')
+  const input: LspInput = {
+    path: requiredString(args, 'path'),
+    ...positionOf(args, 'rename'),
+    newName: requiredString(args, 'new_name'),
+    ...(apply === undefined ? {} : { apply }),
+    deadlineMs: deadlineMsOf(args),
+  }
+  return flatQuery(ctx, 'rename', input)
+}
+
+/** `lsp.rename_file`: move one file and rewrite its importers. */
+export const lspRenameFile: Operation = async (args, ctx) => {
+  const apply = optionalBoolean(args, 'apply')
+  const input: LspInput = {
+    path: requiredString(args, 'path'),
+    newName: requiredString(args, 'new_name'),
+    ...(apply === undefined ? {} : { apply }),
+    deadlineMs: deadlineMsOf(args),
+  }
+  return flatQuery(ctx, 'rename_file', input)
+}
+
+/** Parse the contract's JSON payload string; a malformed body never reaches a node. */
+function payloadOf(raw: string): unknown {
+  try {
+    return JSON.parse(raw) as unknown
+  } catch {
+    throw new CoreError('bad_frame', 'payload must be valid JSON', {
+      reason: 'invalid_arguments',
+      field: 'payload',
+    })
+  }
+}
+
+/**
+ * `lsp.request`: one raw LSP method.
+ *
+ * A JSON `payload` is parsed here and sent as the method's parameters. Without
+ * one the node builds them from `path`/`line`/`column`/`symbol`; this layer only
+ * forwards those fields and never fabricates a result.
+ */
+export const lspRequest: Operation = async (args, ctx) => {
+  const payload = optionalString(args, 'payload')
+  const path = optionalString(args, 'path')
+  const line = optionalNumber(args, 'line')
+  const column = optionalNumber(args, 'column')
+  const symbol = optionalString(args, 'symbol')
+  const input: LspInput = {
+    method: requiredString(args, 'query'),
+    ...(payload === undefined ? {} : { payload: payloadOf(payload) }),
+    ...(path === undefined ? {} : { path }),
+    ...(line === undefined ? {} : { line }),
+    ...(column === undefined ? {} : { column }),
+    ...(symbol === undefined ? {} : { symbol }),
+    deadlineMs: deadlineMsOf(args),
+  }
+  return flatQuery(ctx, 'request', input)
+}
+
+/**
+ * `lsp.reload`: reconcile one server, or every server with `*`/omitted.
+ *
+ * The required timeout is the caller's wait budget, not a cancellation token:
+ * an expiry (and a concurrent `lsp_reload_in_progress`) surfaces as the node's
+ * own error, so a timed-out call is never rendered as a completed reload.
+ */
+export const lspReload: Operation = async (args, ctx) => {
+  const server = optionalString(args, 'server')
+  const input: LspInput = {
+    ...(server === undefined ? {} : { server }),
+    deadlineMs: deadlineMsOf(args),
+  }
+  return flatQuery(ctx, 'reload', input)
+}
+
+/** The flat LSP adapters, keyed by the contract adapter names that select them. */
 export const lspOperations: OperationTable = {
   'lsp.list': lspList,
+  'lsp.status': lspStatus,
+  'lsp.capabilities': lspCapabilities,
   'lsp.diagnostics': lspDiagnostics,
   'lsp.definition': lspDefinition,
+  'lsp.implementation': lspImplementation,
+  'lsp.type_definition': lspTypeDefinition,
   'lsp.references': lspReferences,
   'lsp.hover': lspHover,
+  'lsp.symbols': lspSymbols,
+  'lsp.code_actions': lspCodeActions,
+  'lsp.rename': lspRename,
+  'lsp.rename_file': lspRenameFile,
+  'lsp.request': lspRequest,
+  'lsp.reload': lspReload,
 }

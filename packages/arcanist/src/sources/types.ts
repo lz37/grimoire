@@ -15,17 +15,52 @@ export interface GrepOpts {
   readonly selector?: readonly string[]
 }
 
-/** One LSP operation. */
-export type LspOp = 'diagnostics' | 'definition' | 'references' | 'hover'
+/** One LSP operation: the flat tool surface's native query families. */
+export type LspOp =
+  | 'diagnostics'
+  | 'definition'
+  | 'implementation'
+  | 'type_definition'
+  | 'references'
+  | 'hover'
+  | 'symbols'
+  | 'code_actions'
+  | 'rename'
+  | 'rename_file'
+  | 'request'
+  | 'status'
+  | 'capabilities'
+  | 'reload'
 
-/** One LSP position and optional declaration toggle. */
+/**
+ * One LSP request.
+ *
+ * The wire families share one input record because the operation layer selects
+ * the method: a position query reads `line` with `column` or `symbol`, a symbol
+ * listing reads `path` and `query`, a rename reads `newName`, and a raw request
+ * reads `method` plus an optional parsed `payload`. `deadlineMs` is the call's
+ * bounded budget; every flat tool's required `timeout` seconds becomes it.
+ */
 export interface LspInput {
   readonly server?: string
-  readonly path: string
+  readonly path?: string
   readonly line?: number
   readonly column?: number
+  readonly symbol?: string
   readonly includeDeclaration?: boolean
+  readonly query?: string
+  readonly apply?: boolean
+  readonly newName?: string
+  readonly method?: string
+  readonly payload?: unknown
   readonly selector?: readonly string[]
+  /**
+   * The page the node should produce. Only diagnostics, definition,
+   * implementation, hover and code actions accept `logical`; the node refuses
+   * it elsewhere, so the operation layer never sends it to the item actions.
+   */
+  readonly selectorProfile?: 'item' | 'logical'
+  readonly deadlineMs?: number
 }
 
 /**
@@ -133,10 +168,18 @@ export interface McpSource {
   control(scope: Scope, op: 'start' | 'stop' | 'restart', server?: string): Promise<Produced>
 }
 
+/** Which public tool spelling a continuation must name. */
+export type LspSurface = 'grouped' | 'flat'
+
 /** Language servers. */
 export interface LspSource {
-  list(scope: Scope | undefined, selector?: readonly string[]): Promise<Produced>
-  query(scope: Scope, op: LspOp, input: LspInput): Promise<Produced>
+  list(
+    scope: Scope | undefined,
+    selector?: readonly string[],
+    deadlineMs?: number,
+    surface?: LspSurface,
+  ): Promise<Produced>
+  query(scope: Scope, op: LspOp, input: LspInput, surface?: LspSurface): Promise<Produced>
 }
 
 /** The dsh-side global layer. */

@@ -1,8 +1,10 @@
-import { ADVICE_DEADLINE_MS, LspConfig, createTools } from 'arcanist'
+import { ADVICE_DEADLINE_MS, LspConfig, LspDiagnostics, createTools } from 'arcanist'
 import { describe, expect, it, vi } from 'vitest'
 
 import { toDshTool } from '#dsh-grimoire/adapter/tool'
+import { LspDiagnosticsAdvice } from '#dsh-grimoire/lsp-hints/diagnostics'
 
+import type { Logger } from '@deepseek-ai/cordis'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type {
   AdviceInput,
@@ -17,6 +19,7 @@ import type {
 } from 'arcanist'
 
 import type { ContextFor } from '#dsh-grimoire/adapter/tool'
+import type { RemoteLink } from '#dsh-grimoire/tools/link'
 
 const ROOT = '/home/zero/proj'
 const RESULT_PATH = `${ROOT}/main.rs`
@@ -102,8 +105,26 @@ function mutationOffer(): AdviceSeam['offers'][number] {
     nodeId: 'n1',
     workspace: 'proj',
     path: RESULT_PATH,
+    workspacePath: 'main.rs',
     trigger: 'mutation',
+    // The node's own receipt: this document was queued for `ts` at version 7.
+    lsp: [{ server: 'ts', version: 7 }],
   }
+}
+
+/** The logger every advice provider in this file is built with. */
+const log = {
+  debug: () => undefined,
+  info: () => undefined,
+  warn: () => undefined,
+  error: () => undefined,
+} as unknown as Logger
+
+/** A link that refuses every request, which is how a gone node answers. */
+const goneLink: RemoteLink = {
+  async request() {
+    throw new Error('node is gone')
+  },
 }
 
 const writeArgs = { path: 'main.rs', content: 'fn main() {}\n' }
@@ -278,5 +299,115 @@ describe('advice at the result exit', () => {
     expect(outcome.value).toEqual({ path: RESULT_PATH })
     expect(outcome.content).toEqual([])
     expect(outcome.advisories).toEqual([])
+  })
+
+  it('places the mutation diagnostics ahead of the configuration suggestion', async () => {
+    // The provider hands them back in the other order on purpose: the advisory's
+    // own order decides where it sits, never the order it was collected in.
+    const provider: AdviceProvider = {
+      async collect() {
+        return [
+          new LspConfig({ text: 'LSP CONFIG EXAMPLE', data }),
+          new LspDiagnostics({
+            path: RESULT_PATH,
+            version: 7,
+            server: 'ts',
+            diagnostics: [
+              {
+                severity: 1,
+                level: 'error',
+                range: { start: { line: 0, character: 0 }, end: { line: 0, character: 4 } },
+                message: 'cannot find name',
+              },
+            ],
+          }),
+        ]
+      },
+    }
+    const contextFor: ContextFor = () =>
+      writeContext(
+        { value: { path: RESULT_PATH }, text: 'wrote it' },
+        { provider, offers: [mutationOffer()] },
+      )
+
+    const tool = toDshTool(spec('write'), contextFor, () => {})
+    const outcome = (await tool.execute(writeArgs, exec)) as {
+      value: unknown
+      content: readonly { readonly type: string; readonly text?: string }[]
+      advisories: readonly { readonly kind: string }[]
+    }
+
+    expect(outcome.value).toEqual({ path: RESULT_PATH })
+    expect(outcome.advisories.map((advisory) => advisory.kind)).toEqual([
+      'lsp-diagnostics',
+      'lsp-config',
+    ])
+    // The sentence order follows the same decision as the structured order.
+    expect(outcome.content.map((part) => part.text)).toEqual([
+      'wrote it',
+      expect.stringContaining('LSP DIAGNOSTICS'),
+      'LSP CONFIG EXAMPLE',
+    ])
+  })
+
+  it('keeps the write successful when the diagnostics advice cannot reach the node', async () => {
+    const provider = new LspDiagnosticsAdvice({ link: () => goneLink, log })
+    const value = { path: RESULT_PATH, version: 'v1', workspace: 'proj' }
+    const contextFor: ContextFor = () =>
+      writeContext({ value, text: `wrote ${RESULT_PATH}` }, { provider, offers: [mutationOffer()] })
+
+    const tool = toDshTool(spec('write'), contextFor, () => {})
+    const outcome = (await tool.execute(writeArgs, exec)) as {
+      value: unknown
+      content: unknown
+      advisories: unknown
+      isError: boolean
+    }
+
+    expect(outcome.value).toEqual(value)
+    expect(outcome.content).toEqual([{ type: 'text', text: `wrote ${RESULT_PATH}` }])
+    expect(outcome.advisories).toEqual([])
+    expect(outcome.isError).toBe(false)
+  })
+
+  it('never asks for diagnostics on delete', async () => {
+    const calls: AdviceInput[] = []
+    const provider: AdviceProvider = {
+      async collect(input: AdviceInput) {
+        calls.push(input)
+        return [
+          new LspDiagnostics({
+            path: RESULT_PATH,
+            version: 7,
+            server: 'ts',
+            diagnostics: [
+              {
+                severity: 1,
+                level: 'error',
+                range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+                message: 'never delivered',
+              },
+            ],
+          }),
+        ]
+      },
+    }
+    const contextFor: ContextFor = () =>
+      writeContext(
+        { value: { path: RESULT_PATH, count: 1 }, text: `deleted 1 entries under ${RESULT_PATH}` },
+        { provider, offers: [mutationOffer()] },
+      )
+
+    const tool = toDshTool(spec('delete'), contextFor, () => {})
+    const outcome = (await tool.execute({ path: 'main.rs' }, exec)) as {
+      advisories: unknown
+      isError: boolean
+    }
+
+    // A removed document has no version to diagnose, so no advisory family is
+    // declared for `delete` and the provider is never consulted.
+    expect(calls).toHaveLength(0)
+    expect(outcome.advisories).toEqual([])
+    expect(outcome.isError).toBe(false)
   })
 })

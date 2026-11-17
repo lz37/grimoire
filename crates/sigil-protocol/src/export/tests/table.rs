@@ -627,6 +627,7 @@ pub(super) fn samples() -> Vec<Sample> {
         version: Some(2),
         wait_ms: Some(2_000),
         selector: Some(vec!["1-10".to_string()]),
+        selector_profile: None,
       },
     ),
     sample(
@@ -667,6 +668,7 @@ pub(super) fn samples() -> Vec<Sample> {
             )),
           },
         ],
+        page: None,
       },
     ),
     sample(
@@ -773,9 +775,12 @@ pub(super) fn samples() -> Vec<Sample> {
         workspace: "proj".to_string(),
         path: "src/a.rs".to_string(),
         line: 12,
-        column: 7,
+        column: Some(7),
+        symbol: Some("main#2".to_string()),
+        server: Some("rust-analyzer".to_string()),
         include_declaration: Some(false),
         selector: Some(vec!["1-20".to_string()]),
+        selector_profile: None,
       },
     ),
     sample(
@@ -834,6 +839,18 @@ pub(super) fn samples() -> Vec<Sample> {
           next_selector: None,
           error: None,
         }],
+        page: None,
+      },
+    ),
+    sample(
+      "LspSelectorPage",
+      LspSelectorPage {
+        text: "1:rust-analyzer: no diagnostics".to_string(),
+        first_line: 1,
+        last_line: 1,
+        total_lines: 1,
+        truncated: false,
+        next_selector: None,
       },
     ),
     sample(
@@ -868,6 +885,317 @@ pub(super) fn samples() -> Vec<Sample> {
         total: 1,
         truncated: false,
         next_selector: None,
+        page: None,
+      },
+    ),
+    sample(
+      "LspSymbolsParams",
+      LspSymbolsParams {
+        workspace: "proj".to_string(),
+        path: "*".to_string(),
+        server: Some("rust-analyzer".to_string()),
+        query: Some("main".to_string()),
+        selector: Some(vec!["1-20".to_string()]),
+      },
+    ),
+    sample(
+      "LspSymbol",
+      LspSymbol {
+        name: "main".to_string(),
+        kind: 12,
+        container: Some("mod app".to_string()),
+        path: "/home/dev/proj/src/main.rs".to_string(),
+        line: 1,
+        column: 4,
+      },
+    ),
+    sample(
+      "LspSymbolsServer",
+      LspSymbolsServer {
+        server: "rust-analyzer".to_string(),
+        symbols: vec![LspSymbol {
+          name: "main".to_string(),
+          kind: 12,
+          container: None,
+          path: "/home/dev/proj/src/main.rs".to_string(),
+          line: 1,
+          column: 4,
+        }],
+        total: 1,
+        truncated: false,
+        next_selector: None,
+        error: None,
+      },
+    ),
+    sample(
+      "LspSymbolsResult",
+      LspSymbolsResult {
+        workspace: "proj".to_string(),
+        path: "*".to_string(),
+        servers: vec![LspSymbolsServer {
+          server: "rust-analyzer".to_string(),
+          symbols: Vec::new(),
+          total: 0,
+          truncated: false,
+          next_selector: None,
+          error: None,
+        }],
+      },
+    ),
+    sample(
+      "LspTextEdit",
+      LspTextEdit {
+        start: LspPoint {
+          line: 12,
+          column: 7,
+        },
+        end: LspPoint {
+          line: 12,
+          column: 11,
+        },
+        new_text: "run".to_string(),
+      },
+    ),
+    sample(
+      "LspFileEdits",
+      LspFileEdits {
+        path: "/home/dev/proj/src/main.rs".to_string(),
+        edits: vec![LspTextEdit {
+          start: LspPoint {
+            line: 12,
+            column: 7,
+          },
+          end: LspPoint {
+            line: 12,
+            column: 11,
+          },
+          new_text: "run".to_string(),
+        }],
+      },
+    ),
+    sample(
+      "LspFileOperation",
+      LspFileOperation {
+        kind: LspFileOperationKind::Rename,
+        path: "/home/dev/proj/src/a.rs".to_string(),
+        to: Some("/home/dev/proj/src/b.rs".to_string()),
+        ignore: true,
+      },
+    ),
+    sample(
+      "LspCodeActionsParams",
+      LspCodeActionsParams {
+        workspace: "proj".to_string(),
+        path: "src/a.rs".to_string(),
+        line: 12,
+        column: Some(7),
+        symbol: None,
+        query: Some("import".to_string()),
+        apply: Some(true),
+        selector: Some(vec!["1-20".to_string()]),
+        selector_profile: None,
+      },
+    ),
+    sample(
+      "LspCodeAction",
+      LspCodeAction {
+        title: "Import `std::fmt`".to_string(),
+        kind: Some("quickfix".to_string()),
+        has_edit: true,
+        command: Some("rust-analyzer.applySourceChange".to_string()),
+        disabled: Some("already imported".to_string()),
+      },
+    ),
+    sample(
+      "LspCodeActionsServer",
+      LspCodeActionsServer {
+        server: "rust-analyzer".to_string(),
+        actions: vec![LspCodeAction {
+          title: "Import `std::fmt`".to_string(),
+          kind: None,
+          has_edit: false,
+          command: None,
+          disabled: None,
+        }],
+        total: 1,
+        truncated: false,
+        next_selector: None,
+        error: None,
+      },
+    ),
+    sample(
+      "LspAppliedAction",
+      LspAppliedAction {
+        server: "rust-analyzer".to_string(),
+        title: "Import `std::fmt`".to_string(),
+        applied: true,
+        edits: Vec::new(),
+        operations: Vec::new(),
+        command: Some("rust-analyzer.applySourceChange".to_string()),
+        error: None,
+      },
+    ),
+    sample(
+      "LspCodeActionsResult",
+      LspCodeActionsResult {
+        workspace: "proj".to_string(),
+        path: "/home/dev/proj/src/a.rs".to_string(),
+        servers: vec![LspCodeActionsServer {
+          server: "rust-analyzer".to_string(),
+          actions: Vec::new(),
+          total: 0,
+          truncated: false,
+          next_selector: None,
+          error: None,
+        }],
+        applied: None,
+        page: None,
+      },
+    ),
+    sample(
+      "LspRenameParams",
+      LspRenameParams {
+        workspace: "proj".to_string(),
+        path: "src/a.rs".to_string(),
+        line: 12,
+        column: Some(7),
+        symbol: Some("main".to_string()),
+        new_name: "run".to_string(),
+        apply: Some(false),
+      },
+    ),
+    sample(
+      "LspRenameResult",
+      LspRenameResult {
+        workspace: "proj".to_string(),
+        path: "/home/dev/proj/src/a.rs".to_string(),
+        new_name: "run".to_string(),
+        apply: false,
+        edits: Vec::new(),
+        operations: Vec::new(),
+        applied: false,
+        error: None,
+      },
+    ),
+    sample(
+      "LspRenameFileParams",
+      LspRenameFileParams {
+        workspace: "proj".to_string(),
+        path: "src/a.rs".to_string(),
+        new_name: "src/b.rs".to_string(),
+        apply: Some(true),
+      },
+    ),
+    sample(
+      "LspRenameFileResult",
+      LspRenameFileResult {
+        workspace: "proj".to_string(),
+        from: "/home/dev/proj/src/a.rs".to_string(),
+        to: "/home/dev/proj/src/b.rs".to_string(),
+        apply: true,
+        edits: Vec::new(),
+        operations: Vec::new(),
+        moved: true,
+        error: None,
+      },
+    ),
+    sample(
+      "LspRequestParams",
+      LspRequestParams {
+        workspace: "proj".to_string(),
+        method: "rust-analyzer/analyzerStatus".to_string(),
+        payload: Some(serde_json::json!({ "textDocument": { "uri": "file:///a.rs" } })),
+        path: Some("src/a.rs".to_string()),
+        line: Some(12),
+        column: Some(7),
+        symbol: None,
+        server: Some("rust-analyzer".to_string()),
+        query: Some("main".to_string()),
+      },
+    ),
+    sample(
+      "LspRequestResult",
+      LspRequestResult {
+        workspace: "proj".to_string(),
+        server: "rust-analyzer".to_string(),
+        method: "rust-analyzer/analyzerStatus".to_string(),
+        result: serde_json::json!({ "crates": [] }),
+      },
+    ),
+    sample(
+      "LspProgress",
+      LspProgress {
+        token: serde_json::json!("rustAnalyzer/Indexing"),
+        kind: LspProgressKind::Report,
+        title: Some("Indexing".to_string()),
+        message: Some("128/256".to_string()),
+        percentage: Some(50),
+      },
+    ),
+    sample(
+      "LspStatusParams",
+      LspStatusParams {
+        workspace: "proj".to_string(),
+      },
+    ),
+    sample(
+      "LspServerStatus",
+      LspServerStatus {
+        server: "rust-analyzer".to_string(),
+        status: WorkspaceStatus::Running,
+        initialized: true,
+        indexing: Vec::new(),
+      },
+    ),
+    sample(
+      "LspStatusResult",
+      LspStatusResult {
+        workspace: "proj".to_string(),
+        servers: Vec::new(),
+      },
+    ),
+    sample(
+      "LspCapabilitiesParams",
+      LspCapabilitiesParams {
+        workspace: "proj".to_string(),
+        path: Some("src/a.rs".to_string()),
+      },
+    ),
+    sample(
+      "LspServerCapabilities",
+      LspServerCapabilities {
+        server: "rust-analyzer".to_string(),
+        initialized: true,
+        capabilities: serde_json::json!({ "textDocumentSync": 1 }),
+      },
+    ),
+    sample(
+      "LspCapabilitiesResult",
+      LspCapabilitiesResult {
+        workspace: "proj".to_string(),
+        servers: Vec::new(),
+      },
+    ),
+    sample(
+      "LspReloadParams",
+      LspReloadParams {
+        workspace: "proj".to_string(),
+        server: Some("*".to_string()),
+      },
+    ),
+    sample(
+      "LspReloadServer",
+      LspReloadServer {
+        server: "rust-analyzer".to_string(),
+        status: WorkspaceStatus::Running,
+        error: None,
+      },
+    ),
+    sample(
+      "LspReloadResult",
+      LspReloadResult {
+        workspace: "proj".to_string(),
+        servers: Vec::new(),
       },
     ),
     sample(

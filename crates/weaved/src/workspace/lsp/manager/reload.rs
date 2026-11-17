@@ -1,0 +1,262 @@
+//! `lsp.reload`: one accepted reconcile per workspace and server.
+//!
+//! A reload re-reads `.lsp.json`, stops the selected entries and starts them again
+//! from the configuration that is now on disk. Three properties make it safe to
+//! expose to a model:
+//!
+//! * **One accepted operation per key.** A second caller for the same workspace and
+//!   server joins the reload that is already running instead of stopping the
+//!   server it is starting; the map in [`LspRuntime`] is the whole bookkeeping, and
+//!   an entry disappears when its reload finishes.
+//! * **The caller's budget is a wait, not a cancel.** The work runs on its own
+//!   thread and finishes whatever the caller does. Expiry is answered as `timeout`
+//!   with `lsp_reload_in_progress`, and the model observes the result through
+//!   `lsp_stat` afterwards — the accepted restart is never lost to a slow caller.
+//! * **Never a resurrected registration.** The work is bound to the registration it
+//!   was accepted against, and every step revalidates it. A workspace closed,
+//!   reopened or reloaded while the job was queued replaces that registration, and
+//!   the job then finishes `stopped` without creating an entry or a process: a
+//!   closed workspace is never started again by work it accepted before it closed.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+use sigil_protocol::error::{ErrorCode, ProtocolError};
+use sigil_protocol::rpc::lsp::LspReloadServer;
+use sigil_protocol::rpc::workspace::WorkspaceStatus;
+
+use super::{Lease, LspRuntime, REASON_LSP_UNCONFIGURED};
+use crate::workspace::lsp::LspServer;
+use crate::workspace::{Environment, Registry};
+
+/// `data.reason` for a reload whose caller wait expired while it continues.
+pub const REASON_LSP_RELOAD_IN_PROGRESS: &str = "lsp_reload_in_progress";
+
+/// Everything one accepted reload was accepted against.
+///
+/// The configuration is the snapshot the caller's accept read, so the job never
+/// re-reads a file the acceptance already described. The identity and the lease
+/// are the registration that snapshot belongs to: a close, a reopen or a workspace
+/// reload replaces both, and a job that finds either gone must not start anything.
+pub(crate) struct Accepted {
+  /// Workspace the reload was accepted for.
+  pub workspace: String,
+  /// Registry identity of the registration it was accepted against.
+  pub identity: Option<u64>,
+  /// Root and environment of that registration.
+  pub root: PathBuf,
+  pub access: Environment,
+  /// The entry the new configuration gives this server, or `None` when the
+  /// configuration no longer lists it and the process is only stopped.
+  pub config: Option<LspServer>,
+  /// The runtime lifetime of the registration above.
+  pub lease: Arc<Lease>,
+}
+
+impl Accepted {
+  /// Whether this job still describes the workspace's registration.
+  ///
+  /// The registry identity covers a close and a reopen under the same name; the
+  /// runtime lease covers the entry a close or a workspace reload ended. A job
+  /// needs both, because either one changing means the configuration it holds is
+  /// not the workspace's any more.
+  fn current(&self, registry: &Registry, runtime: &LspRuntime) -> bool {
+    self
+      .identity
+      .is_some_and(|identity| registry.identity(&self.workspace) == Some(identity))
+      && runtime.leased(&self.workspace, &self.lease)
+  }
+}
+
+/// One accepted reload of one server, awaited by every caller that asked for it.
+pub(crate) struct ReloadJob {
+  outcome: Mutex<Option<LspReloadServer>>,
+  finished: Condvar,
+}
+
+impl ReloadJob {
+  fn new() -> Self {
+    Self {
+      outcome: Mutex::new(None),
+      finished: Condvar::new(),
+    }
+  }
+
+  /// Publish the outcome and wake every waiter.
+  fn finish(&self, outcome: LspReloadServer) {
+    let mut slot = self
+      .outcome
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *slot = Some(outcome);
+    drop(slot);
+    self.finished.notify_all();
+  }
+
+  /// Wait for the accepted reload, at most `budget`.
+  ///
+  /// `None` means the reload is still running: the caller is answered `timeout`
+  /// while the work continues, which is exactly what the contract says a caller's
+  /// budget bounds.
+  pub(crate) fn wait(&self, budget: Duration) -> Option<LspReloadServer> {
+    let deadline = Instant::now() + budget;
+    let mut slot = self
+      .outcome
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
+    loop {
+      if let Some(outcome) = slot.as_ref() {
+        return Some(outcome.clone());
+      }
+      let left = deadline.saturating_duration_since(Instant::now());
+      if left.is_zero() {
+        return None;
+      }
+      slot = self
+        .finished
+        .wait_timeout(slot, left)
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .0;
+    }
+  }
+}
+
+impl LspRuntime {
+  /// Join the reload already running for this key, or accept a new one.
+  ///
+  /// The returned job is shared: two callers that ask for the same workspace and
+  /// server wait on the same operation, so the server is stopped and started once.
+  /// Whatever the caller accepted travels with the job, which is how work that
+  /// outlives the caller still knows what it was accepted against.
+  pub(crate) fn begin_reload(
+    self: &Arc<Self>,
+    registry: Arc<Registry>,
+    server: &str,
+    accepted: Accepted,
+  ) -> Arc<ReloadJob> {
+    let key = (accepted.workspace.clone(), server.to_string());
+    let mut jobs = self
+      .reloads
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(job) = jobs.get(&key) {
+      return Arc::clone(job);
+    }
+    let job = Arc::new(ReloadJob::new());
+    jobs.insert(key.clone(), Arc::clone(&job));
+    drop(jobs);
+
+    let runtime = Arc::clone(self);
+    let worker = Arc::clone(&job);
+    let server_key = server.to_string();
+    // The worker owns the key it removes: the entry it deletes is its own, and a
+    // later caller that arrived meanwhile joined this same job instead of
+    // inserting another one.
+    let worker_key = key.clone();
+    let spawned = std::thread::Builder::new()
+      .name(format!("lsp-reload-{server}"))
+      .spawn(move || {
+        let outcome = runtime.reload_one(&registry, &server_key, &accepted);
+        let mut jobs = runtime
+          .reloads
+          .lock()
+          .unwrap_or_else(|poisoned| poisoned.into_inner());
+        jobs.remove(&worker_key);
+        drop(jobs);
+        worker.finish(outcome);
+      });
+    if let Err(error) = spawned {
+      // A thread that cannot start is this reload's outcome; the entry must not
+      // stay behind, or every later caller would join a job nobody is running.
+      let mut jobs = self
+        .reloads
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+      jobs.remove(&key);
+      drop(jobs);
+      job.finish(failed(
+        server,
+        ProtocolError::new(
+          ErrorCode::UpstreamError,
+          format!("cannot start a reload thread: {error}"),
+        ),
+      ));
+    }
+    job
+  }
+
+  /// Bring one server to the state the accepted configuration describes.
+  ///
+  /// A server the new configuration no longer lists, or one it disables, is
+  /// stopped and reported `stopped`. Otherwise the old process is ended and a
+  /// fresh one is started from the new entry: `down -> start`, `running ->
+  /// restart`.
+  ///
+  /// Every step revalidates the accepted registration. A workspace that closed,
+  /// reopened or reloaded in the meantime answers `stopped` without touching the
+  /// runtime, and a process this job had already begun to start is ended again
+  /// rather than left behind: stale accepted work never recreates runtime state.
+  fn reload_one(&self, registry: &Registry, server: &str, accepted: &Accepted) -> LspReloadServer {
+    let outcome = (|| -> Result<WorkspaceStatus, ProtocolError> {
+      if !accepted.current(registry, self) {
+        return Ok(WorkspaceStatus::Stopped);
+      }
+      // The process this workspace runs for that name belongs to the previous
+      // configuration, so it ends before the new one is started — and only the
+      // process of the registration this job was accepted against ends.
+      if !self.fenced_stop(&accepted.workspace, &accepted.lease, server) {
+        return Ok(WorkspaceStatus::Stopped);
+      }
+      let Some(config) = &accepted.config else {
+        return Ok(WorkspaceStatus::Stopped);
+      };
+      if !config.is_startable() {
+        return Err(
+          ProtocolError::new(
+            ErrorCode::LspUnavailable,
+            format!("language server {server} has no command this node can run"),
+          )
+          .with_data(json!({
+              "reason": REASON_LSP_UNCONFIGURED,
+              "server": server,
+              "workspace": accepted.workspace,
+          })),
+        );
+      }
+      self.fenced_start(
+        &accepted.workspace,
+        &accepted.root,
+        &accepted.access,
+        &accepted.lease,
+        config,
+      )
+    })();
+    reload_server(server, outcome)
+  }
+}
+
+/// One server's wire row: the state it was brought to, or why it was not.
+///
+/// A reload that ends in an error still names the server and a status, because the
+/// caller has to see which entry failed while the others may have succeeded.
+fn reload_server(server: &str, outcome: Result<WorkspaceStatus, ProtocolError>) -> LspReloadServer {
+  match outcome {
+    Ok(status) => LspReloadServer {
+      server: server.to_string(),
+      status,
+      error: None,
+    },
+    Err(error) => failed(server, error),
+  }
+}
+
+/// One failed reload's wire entry.
+fn failed(server: &str, error: ProtocolError) -> LspReloadServer {
+  LspReloadServer {
+    server: server.to_string(),
+    status: WorkspaceStatus::Degraded,
+    error: Some(error),
+  }
+}

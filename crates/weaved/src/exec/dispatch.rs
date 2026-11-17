@@ -217,6 +217,62 @@ impl Backend for NodeBackend {
         Arc::clone(&self.workspaces),
         Arc::clone(&self.lsp),
       )),
+      // Implementation and type definition are navigations: the servers that
+      // already hold the document answer, and one that does not is not started.
+      StreamMethod::LspImplementation => Some(lsp::implementation(
+        task,
+        Arc::clone(&self.workspaces),
+        Arc::clone(&self.lsp),
+      )),
+      StreamMethod::LspTypeDefinition => Some(lsp::type_definition(
+        task,
+        Arc::clone(&self.workspaces),
+        Arc::clone(&self.lsp),
+      )),
+      // Symbols, code actions, renames, raw requests, status and capabilities all
+      // start the entry they need and need the caller's deadline and stop latch.
+      StreamMethod::LspSymbols => Some(lsp::symbols(
+        task,
+        Arc::clone(&self.workspaces),
+        Arc::clone(&self.lsp),
+      )),
+      StreamMethod::LspCodeActions => Some(lsp::code_actions(
+        task,
+        Arc::clone(&self.workspaces),
+        Arc::clone(&self.lsp),
+      )),
+      StreamMethod::LspRename => Some(lsp::rename(
+        task,
+        Arc::clone(&self.workspaces),
+        Arc::clone(&self.lsp),
+      )),
+      StreamMethod::LspRenameFile => Some(lsp::rename_file(
+        task,
+        Arc::clone(&self.workspaces),
+        Arc::clone(&self.lsp),
+      )),
+      StreamMethod::LspRequest => Some(lsp::request(
+        task,
+        Arc::clone(&self.workspaces),
+        Arc::clone(&self.lsp),
+      )),
+      StreamMethod::LspStatus => Some(lsp::status(
+        task,
+        Arc::clone(&self.workspaces),
+        Arc::clone(&self.lsp),
+      )),
+      StreamMethod::LspCapabilities => Some(lsp::capabilities(
+        task,
+        Arc::clone(&self.workspaces),
+        Arc::clone(&self.lsp),
+      )),
+      // A reload's timeout bounds the caller's wait only; the accepted restart
+      // continues and is observed through `lsp.status`.
+      StreamMethod::LspReload => Some(lsp::reload(
+        task,
+        Arc::clone(&self.workspaces),
+        Arc::clone(&self.lsp),
+      )),
       // A background job is spawned and registered inside this short future;
       // its output is not part of this request, so no events are sent.
       StreamMethod::ShellStart => Some(shell::start_job(

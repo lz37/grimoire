@@ -123,6 +123,117 @@ fn read_line(path: &Path, line: u32) -> Result<String, ProtocolError> {
   Ok(text.trim_end_matches(['\n', '\r']).to_string())
 }
 
+/// The 1-based character column a caller named by column or by symbol.
+///
+/// `column` wins when both are given: it is the exact position the caller already
+/// resolved. A `symbol` is a literal substring of that line with an optional `#N`
+/// suffix selecting the Nth occurrence — the form a model can produce without
+/// counting characters — and a substring that does not occur is this call's error,
+/// never a guess at a nearby position.
+pub(crate) fn resolve_column(
+  path: &Path,
+  line: u32,
+  column: Option<u32>,
+  symbol: Option<&str>,
+) -> Result<u32, ProtocolError> {
+  if let Some(column) = column {
+    if column == 0 {
+      return Err(invalid_field(path, "column", "must be at least 1"));
+    }
+    return Ok(column);
+  }
+  let Some(symbol) = symbol.filter(|symbol| !symbol.is_empty()) else {
+    return Err(invalid_field(
+      path,
+      "column",
+      "one of column or symbol is required",
+    ));
+  };
+  if line == 0 {
+    return Err(invalid_field(path, "line", "must be at least 1"));
+  }
+  let display = path::display(path);
+  let text = read_line(path, line)?;
+  let (needle, wanted) = occurrence(symbol);
+  let mut seen = 0u32;
+  for (offset, _) in text.match_indices(needle) {
+    seen += 1;
+    if seen == wanted {
+      // One-based, counted in characters: the same unit the wire names.
+      let column = text[..offset].chars().count() as u32 + 1;
+      return Ok(column);
+    }
+  }
+  Err(
+    ProtocolError::new(
+      ErrorCode::BadFrame,
+      format!("{needle:?} does not occur on line {line} of {display}"),
+    )
+    .with_data(json!({
+        "reason": REASON_SYMBOL_NOT_FOUND,
+        "field": "symbol",
+        "path": display,
+        "line": line,
+        "symbol": needle,
+        "occurrence": wanted,
+        "occurrences": seen,
+    })),
+  )
+}
+
+/// `data.reason` for a symbol this node could not find on the named line.
+pub(crate) const REASON_SYMBOL_NOT_FOUND: &str = "symbol_not_found";
+
+/// How many characters the identifier at one position is, at least one.
+///
+/// A code action asks about a *range*, and the only honest range a caller who
+/// named a position has is the token there. The run is the one an editor would
+/// select: letters, digits, `_`, `$` and the `::` that names a qualified path. A
+/// position on whitespace is one character, which is what an editor's cursor also
+/// means.
+pub(crate) fn word_length(path: &Path, line: u32, column: u32) -> Result<u32, ProtocolError> {
+  if column == 0 {
+    return Err(invalid_field(path, "column", "must be at least 1"));
+  }
+  let text = read_line(path, line)?;
+  let chars: Vec<char> = text
+    .chars()
+    .skip(column.saturating_sub(1) as usize)
+    .collect();
+  let mut length = 0usize;
+  let mut index = 0usize;
+  while index < chars.len() {
+    let character = chars[index];
+    if character.is_alphanumeric() || matches!(character, '_' | '$') {
+      index += 1;
+      length += 1;
+      continue;
+    }
+    // `::` names part of a qualified path; a single `:` ends the token.
+    if character == ':' && length > 0 && chars.get(index + 1) == Some(&':') {
+      index += 2;
+      length += 2;
+      continue;
+    }
+    break;
+  }
+  Ok(u32::try_from(length.max(1)).unwrap_or(u32::MAX))
+}
+
+/// The substring and which occurrence a `symbol` argument names.
+///
+/// `foo#2` is the second `foo`; a `#` that does not end in a positive number is
+/// part of the symbol, because a language may well contain one in a name.
+fn occurrence(symbol: &str) -> (&str, u32) {
+  match symbol.rsplit_once('#') {
+    Some((needle, nth)) if !needle.is_empty() => match nth.parse::<u32>() {
+      Ok(nth) if nth >= 1 => (needle, nth),
+      _ => (symbol, 1),
+    },
+    _ => (symbol, 1),
+  }
+}
+
 /// The target lines one answer already read, under a shared byte budget.
 ///
 /// Keyed by path rather than by `(path, line)` on purpose: a `references` answer

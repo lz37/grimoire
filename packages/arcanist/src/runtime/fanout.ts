@@ -162,8 +162,8 @@ export function lspPort(
   const inner = lspSource(rpc)
   return {
     ...inner,
-    async list(scope, selector) {
-      if (scope !== undefined) return inner.list(scope, selector)
+    async list(scope, selector, deadlineMs, surface) {
+      if (scope !== undefined) return inner.list(scope, selector, deadlineMs, surface)
       if (selector !== undefined) {
         throw new CoreError(
           'target_required',

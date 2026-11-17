@@ -1,6 +1,7 @@
 import { describeError } from 'sigil'
 
 import { MemoryAnchorStore } from '#arcanist/domain/anchor'
+import { isAbsolutePath } from '#arcanist/domain/path'
 import { MemoryObservationStore } from '#arcanist/ports/types'
 import { Bindings, NodeChains, WorkspaceCatalog } from '#arcanist/runtime/bindings'
 import { DEFAULT_FANOUT, lspPort, mcpPort } from '#arcanist/runtime/fanout'
@@ -16,9 +17,10 @@ import { workspaceSource } from '#arcanist/sources/workspace'
 import { ANONYMOUS_AGENT_ID } from '#arcanist/tools/spec'
 
 import type { Json } from '#arcanist/domain/errors'
+import type { Scope } from '#arcanist/domain/scope'
 import type { ObservationStore } from '#arcanist/ports/types'
 import type { RpcPort } from '#arcanist/ports/types'
-import type { AdviceOffer } from '#arcanist/runtime/advice'
+import type { AdviceDocumentSync, AdviceOffer } from '#arcanist/runtime/advice'
 import type { Arcanist, ArcanistOptions, ContextFor, RuntimePorts } from '#arcanist/runtime/types'
 import type { FsSource, WorkspaceSource } from '#arcanist/sources/types'
 import type { CallContext } from '#arcanist/tools/spec'
@@ -34,6 +36,47 @@ function recordOf(value: unknown): Record<string, unknown> | undefined {
 function resultPathOf(value: Json): string | undefined {
   const path = recordOf(value)?.['path']
   return typeof path === 'string' ? path : undefined
+}
+
+/** One file below a workspace root, with the node's own path spelling preserved. */
+function workspaceRelativePath(root: string, candidate: string): string | undefined {
+  if (root.length === 0) return undefined
+  const windows = /^[A-Za-z]:[\\/]/u.test(root) || root.startsWith('\\\\')
+  const prefixes = windows
+    ? root.endsWith('/') || root.endsWith('\\')
+      ? [root]
+      : [`${root}/`, `${root}\\`]
+    : [root.endsWith('/') ? root : `${root}/`]
+  const prefix = prefixes.find((item) => candidate.startsWith(item))
+  if (prefix === undefined || candidate.length === prefix.length) return undefined
+  return candidate.slice(prefix.length)
+}
+
+/**
+ * The document versions one mutation queued for language servers.
+ *
+ * The node's own answer is the receipt: it already named every server it handed
+ * the new document to, and the version each will see. That answer is the only
+ * honest source for "this mutation's diagnostics" — a fresh read observes
+ * whatever the file is now, and asking a server for its latest version mixes a
+ * later write into this one's advice. A result without receipts yields no field
+ * at all, which is the same answer as "no server matched this document".
+ * @param value - the mutation's own result body.
+ * @returns the receipts to carry, or nothing when the node named none.
+ */
+function documentSyncsOf(value: Json): { lsp?: readonly AdviceDocumentSync[] } {
+  const receipts = recordOf(value)?.['lsp']
+  if (!Array.isArray(receipts)) return {}
+  const syncs: AdviceDocumentSync[] = []
+  for (const receipt of receipts) {
+    const record = recordOf(receipt)
+    const server = record?.['server']
+    const version = record?.['version']
+    if (typeof server !== 'string' || server.length === 0) continue
+    if (typeof version !== 'number' || !Number.isSafeInteger(version) || version < 0) continue
+    syncs.push({ server, version })
+  }
+  return syncs.length === 0 ? {} : { lsp: syncs }
 }
 
 /**
@@ -62,6 +105,7 @@ type AdviceRecorder = (offer: AdviceOffer) => void
  */
 function fsPort(
   rpc: RpcPort,
+  bindings: Bindings,
   ports: RuntimePorts,
   observations: ObservationStore,
   call: CallContext,
@@ -77,28 +121,42 @@ function fsPort(
    * absolute path is advice about the same workspace a workspace-bound write
    * would be; the scope is the fallback for a node that omits the field.
    */
-  const report = (
-    tool: 'write' | 'edit',
-    node: string,
-    scoped: string | undefined,
-    value: Json,
-  ): void => {
+  const report = (tool: 'write' | 'edit', scope: Scope, requestPath: string, value: Json): void => {
     const path = resultPathOf(value)
     const named = recordOf(value)?.['workspace']
-    const workspace = typeof named === 'string' && named.length > 0 ? named : scoped
+    const workspace = typeof named === 'string' && named.length > 0 ? named : scope.workspace
     if (path === undefined || workspace === undefined) return
-    advise({ tool, node, nodeId: nodeIdentity(ports, node), workspace, path, trigger: 'mutation' })
+    // A workspace-relative mutation already has the exact path spelling the
+    // node accepted. An absolute-path mutation needs the root of the workspace
+    // the node actually named, never a fresh deepest-root attribution.
+    const root = scope.workspace === workspace ? scope.root : undefined
+    const workspacePath =
+      scope.workspace === workspace && !isAbsolutePath(requestPath)
+        ? requestPath
+        : workspaceRelativePath(root ?? bindings.root(scope.node, workspace), path)
+    advise({
+      tool,
+      node: scope.node,
+      nodeId: nodeIdentity(ports, scope.node),
+      workspace,
+      path,
+      ...(workspacePath === undefined ? {} : { workspacePath }),
+      trigger: 'mutation',
+      // The mutation's own receipts travel with the fact: they are the version
+      // the node queued, so advice about this write is never about a later one.
+      ...documentSyncsOf(value),
+    })
   }
   return {
     ...inner,
     async write(scope, path, content) {
       const outcome = await inner.write(scope, path, content)
-      report('write', scope.node, scope.workspace, outcome.value)
+      report('write', scope, path, outcome.value)
       return outcome
     },
     async edit(scope, path, op) {
       const outcome = await inner.edit(scope, path, op)
-      report('edit', scope.node, scope.workspace, outcome.value)
+      report('edit', scope, path, outcome.value)
       return outcome
     },
   }
@@ -187,7 +245,7 @@ export function createArcanist(ports: RuntimePorts, options: ArcanistOptions = {
       bindings,
       node: nodeSource(ports.registry),
       workspace: workspacePort(rpc, bindings, ports, call, record),
-      fs: fsPort(rpc, ports, observations, call, record),
+      fs: fsPort(rpc, bindings, ports, observations, call, record),
       mcp: mcpPort(rpc, bindings, fanout),
       lsp: lspPort(rpc, bindings, fanout),
       global: globalSource(ports.global),
