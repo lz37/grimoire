@@ -55,7 +55,7 @@ export function jobSource(rpc: RpcPort): JobSource {
       const notes =
         result.next_selector === undefined
           ? text
-          : `${text}\nnext: job { node: "${scope.node}", action: "list", selector: ${JSON.stringify(result.next_selector)} }`
+          : `${text}\nnext: job_ls { targets: ${JSON.stringify([`node:${scope.node}`])}, selector: ${JSON.stringify(result.next_selector)} }`
       return textProduced(result, notes)
     },
 

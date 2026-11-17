@@ -35,8 +35,8 @@ export async function mcpList(args: ValidatedArgs, ctx: OperationContext): Promi
       field: 'selector',
     })
   }
-  if (ctx.target?.kind === 'global') return ctx.mcp.hostList(server, selector, 'flat')
-  return ctx.mcp.list(operationScope(ctx), server, selector, 'flat')
+  if (ctx.target?.kind === 'global') return ctx.mcp.hostList(server, selector)
+  return ctx.mcp.list(operationScope(ctx), server, selector)
 }
 
 /** List the resources one MCP server exposes. */
@@ -44,8 +44,8 @@ export async function mcpResources(args: ValidatedArgs, ctx: OperationContext): 
   const server = requiredString(args, 'server')
   const selector = optionalStrings(args, 'selector')
   assertSelector(READ_CAPABILITIES['mcp.resources'], selector)
-  if (ctx.target?.kind === 'global') return ctx.mcp.hostResources(server, selector, 'flat')
-  return ctx.mcp.resources(operationScope(ctx), server, selector, 'flat')
+  if (ctx.target?.kind === 'global') return ctx.mcp.hostResources(server, selector)
+  return ctx.mcp.resources(operationScope(ctx), server, selector)
 }
 
 /**
@@ -60,9 +60,9 @@ export async function mcpResource(args: ValidatedArgs, ctx: OperationContext): P
   const selector = optionalStrings(args, 'selector')
   assertSelector(READ_CAPABILITIES['mcp.resource.text'], selector)
   if (ctx.target?.kind === 'global') {
-    return ctx.mcp.hostResource(server, uri, selector, undefined, 'flat')
+    return ctx.mcp.hostResource(server, uri, selector, undefined)
   }
-  return ctx.mcp.resource(operationScope(ctx), server, uri, selector, undefined, 'flat')
+  return ctx.mcp.resource(operationScope(ctx), server, uri, selector, undefined)
 }
 
 /**
@@ -82,8 +82,8 @@ export async function mcpToolDescribe(
   // `[]` asks for the default first page so an omitted selector still pages;
   // a legacy caller that passes no selector keeps the whole document.
   const page = selector ?? []
-  if (ctx.target?.kind === 'global') return ctx.mcp.hostDescribe(server, tool, page, 'flat')
-  return ctx.mcp.describe(operationScope(ctx), server, tool, page, 'flat')
+  if (ctx.target?.kind === 'global') return ctx.mcp.hostDescribe(server, tool, page)
+  return ctx.mcp.describe(operationScope(ctx), server, tool, page)
 }
 
 /**
@@ -104,19 +104,13 @@ export async function mcpToolCall(args: ValidatedArgs, ctx: OperationContext): P
   const callArgs = optionalObject(args, 'arguments') ?? {}
   const timeout = requiredNumber(args, 'timeout')
   if (ctx.target?.kind === 'global') {
-    return ctx.mcp.hostCall(
-      server,
-      tool,
-      callArgs,
-      {
-        timeout,
-        signal: ctx.signal,
-        agent: ctx.agentId,
-      },
-      'flat',
-    )
+    return ctx.mcp.hostCall(server, tool, callArgs, {
+      timeout,
+      signal: ctx.signal,
+      agent: ctx.agentId,
+    })
   }
-  return ctx.mcp.call(operationScope(ctx), server, tool, callArgs, undefined, 'flat', {
+  return ctx.mcp.call(operationScope(ctx), server, tool, callArgs, undefined, {
     deadlineMs: timeout,
     signal: ctx.signal,
   })

@@ -24,26 +24,16 @@ function codeOf(fn: () => unknown): string | undefined {
 }
 
 describe('resolveScope', () => {
-  it('uses explicit fields before the anchor', () => {
-    expect(
-      resolveScope({ node: 'x', workspace: 'w' }, { node: 'y', workspace: 'z' }, bindings),
-    ).toEqual({
+  it('uses explicit fields', () => {
+    expect(resolveScope({ node: 'x', workspace: 'w' }, bindings)).toEqual({
       node: 'x',
       workspace: 'w',
       root: '/roots/x/w',
     })
   })
 
-  it('falls back to the anchor', () => {
-    expect(resolveScope({}, { node: 'dev', workspace: 'proj' }, bindings)).toEqual({
-      node: 'dev',
-      workspace: 'proj',
-      root: '/roots/dev/proj',
-    })
-  })
-
   it('resolves a workspace-only call to the unique node', () => {
-    expect(resolveScope({ workspace: 'proj' }, {}, bindings)).toEqual({
+    expect(resolveScope({ workspace: 'proj' }, bindings)).toEqual({
       node: 'dev',
       workspace: 'proj',
       root: '/roots/dev/proj',
@@ -51,19 +41,19 @@ describe('resolveScope', () => {
   })
 
   it('reports ws_ambiguous when several nodes hold the workspace', () => {
-    expect(codeOf(() => resolveScope({ workspace: 'dup' }, {}, bindings))).toBe('ws_ambiguous')
+    expect(codeOf(() => resolveScope({ workspace: 'dup' }, bindings))).toBe('ws_ambiguous')
   })
 
   it('reports ws_unknown when no node holds the workspace', () => {
-    expect(codeOf(() => resolveScope({ workspace: 'missing' }, {}, bindings))).toBe('ws_unknown')
+    expect(codeOf(() => resolveScope({ workspace: 'missing' }, bindings))).toBe('ws_unknown')
   })
 
   it('requires a node when neither side names one', () => {
-    expect(codeOf(() => resolveScope({}, {}, bindings))).toBe('node_required')
+    expect(codeOf(() => resolveScope({}, bindings))).toBe('node_required')
   })
 
   it('keeps root undefined for a node-only call', () => {
-    expect(resolveScope({ node: 'dev' }, {}, bindings)).toEqual({
+    expect(resolveScope({ node: 'dev' }, bindings)).toEqual({
       node: 'dev',
       workspace: undefined,
       root: undefined,

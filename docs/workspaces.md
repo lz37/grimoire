@@ -6,26 +6,24 @@ A workspace is an **alias** for one real directory on one node:
 (node, name) ──binding──▶ real absolute path
 ```
 
-The alias is what later calls pass as `workspace`. The real path is data: it is returned by `open`, `list`, and `status`, and is never used as an alias.
+The alias is what later calls pass as `ws:<name>` in `target`. The real path is data: it is returned by `ws_open`, `ws_ls`, and `ws_stat`, and is never used as an alias.
 
-A workspace is not a filesystem boundary. With `node` alone, an absolute `path` reaches the same bytes without any workspace. What a workspace adds is a shorter path form, a home for `.lsp.json` and `.mcp.json`, and the `open` context push.
+A workspace is not a filesystem boundary. With `target: "node:<node>"`, an absolute `path` reaches the same bytes without any workspace. What a workspace adds is a shorter path form, a home for `.lsp.json` and `.mcp.json`, and the `ws_open` context push.
 
-## The `workspace` tool
+## The four workspace tools
 
-| `action` | Needs                      | Does                                                     |
-| -------- | -------------------------- | -------------------------------------------------------- |
-| `list`   | nothing (default)          | List workspaces, on one node or on every connected node. |
-| `open`   | `node` (or anchor), `path` | Bind an absolute directory to an alias.                  |
-| `close`  | `node` (or anchor), `name` | Unbind the alias and stop its services.                  |
-| `reload` | `node` (or anchor), `name` | Re-read `.lsp.json` and `.mcp.json`.                     |
-| `status` | `node` (or anchor), `name` | Ask the node for the live lifecycle state.               |
+| Tool       | Target                        | Arguments       | Does                                                     |
+| ---------- | ----------------------------- | --------------- | -------------------------------------------------------- |
+| `ws_ls`    | optional `node:` filter       | `selector?`     | List permitted workspace aliases.                        |
+| `ws_open`  | `node:<node>`                 | `path`, `name?` | Bind an absolute directory to an alias; acquire a lease. |
+| `ws_close` | `ws:<workspace>` (or default) | `timeout`       | Close when no other Agent holds it.                      |
+| `ws_stat`  | `ws:<workspace>` (or default) | `selector?`     | Ask the node for the live lifecycle and services.        |
 
-`path` is only read by `open`; the other actions never take a path.
-
-### list
+### ws_ls
 
 ```json
-{ "action": "list", "node": "dev" }
+{ "target": "node:dev" }
+{ "selector": ["1-10"] }
 ```
 
 ```json
@@ -35,43 +33,22 @@ A workspace is not a filesystem boundary. With `node` alone, an absolute `path` 
       "node": "dev",
       "name": "proj",
       "path": "/home/dev/proj",
-      "services": { "mcp": ["files"], "lsp": ["pyright"] }
+      "status": "running",
+      "lifecycle": "open",
+      "holder_count": 1,
+      "mcp": ["files"],
+      "lsp": ["pyright"]
     }
   ]
 }
 ```
 
-Omitting `node` lists every connected node's workspaces. Listing reports the bindings this session holds; `status` is the call that asks the node for its live state. `list` accepts an item `selector`, default 300; a page with more carries `next_selector`. Open, close, and reload reject a selector.
+Omitting `target` lists every permitted workspace on every connected node; it does not fall back to the default node. A `node:<node>` target filters one node. Listing reports the bindings this session holds; `ws_stat` is the call that asks the node for its live state. `ws_ls` accepts an item `selector`, default 300; a page with more carries `next_selector`.
 
-`status` also accepts an item selector over one combined `services` list, whose rows carry `kind` (`lsp` or `mcp`), `server`, and live `status`. Omitting the selector keeps the legacy whole list; passing `[]` selects the default 300-item page. Workspace identity, path, overall status, and environment remain complete; unread services carry `next_selector` and a fully populated `next: workspace { action: "status", ... }` call. The host applies the page after the existing `workspace.status` RPC, whose wire shape does not change.
-
-### open
+### ws_open
 
 ```json
-{ "action": "open", "node": "dev", "path": "/home/dev/proj" }
-```
-
-```json
-{
-  "node": "dev",
-  "name": "proj",
-  "path": "/home/dev/proj",
-  "services": { "mcp": ["files"], "lsp": ["pyright"] }
-}
-```
-
-- `path` must be an absolute path the node can resolve. A root that does not exist fails the call atomically: nothing is registered.
-- `name` is optional. Without it the node derives one from the directory's basename. A basename that is not a valid name is refused (with `data.derived: true` and suggestions) rather than mangled into one.
-- Reusing a name for a different path on that node is `ws_name_taken` (with suggested alternatives in `error.data`); registering a path already open under another name is `ws_path_taken`. Repeating the same open for one Agent is idempotent and keeps one lease; another Agent may share that workspace by opening the same node/path. Flat `ws_open` also enforces the host-wide unique workspace catalog.
-- Names use lowercase letters, digits, `.`, `_`, `-`.
-- Opening reads the workspace's `.lsp.json` and `.mcp.json`, starts every configured MCP server, and waits for every start attempt. With at least one configured server, the result always includes one synchronous `mcp_startup` advisory carrying each server's running/error outcome; a startup failure, including a start request that fails or hits its deadline, does not roll back the open. Language servers still start lazily.
-- A node with direnv enabled resolves the workspace environment during `open` and gives the exported variables to later shell, LSP, and MCP children. A failed resolution fails the open and registers nothing.
-- File access never registers a workspace implicitly. `read`, `write`, `edit`, `delete`, `glob`, and `grep` work on absolute paths without one.
-
-### status
-
-```json
-{ "action": "status", "node": "dev", "name": "proj" }
+{ "target": "node:dev", "path": "/home/dev/proj" }
 ```
 
 ```json
@@ -80,41 +57,73 @@ Omitting `node` lists every connected node's workspaces. Listing reports the bin
   "name": "proj",
   "path": "/home/dev/proj",
   "status": "running",
-  "lsp": [{ "server": "pyright", "status": "running" }],
-  "mcp": [{ "server": "files", "status": "running" }]
+  "lifecycle": "open",
+  "holder_count": 1,
+  "mcp": ["files"],
+  "lsp": ["pyright"]
 }
 ```
 
-`status` is the node's live answer, not the catalog the plugin holds. Use it after `open` or `reload` when the exact lifecycle matters. The workspace `status` is `stopped`, `running`, or `degraded`; each service carries its own status so one failed server does not hide the others.
+- `target` names a node; `global` and `ws:` are not valid here.
+- `path` must be an absolute path the node can resolve. A root that does not exist fails the call atomically: nothing is registered.
+- `name` is optional. Without it the node derives one from the directory's basename. A basename that is not a valid name is refused (with `data.derived: true` and suggestions) rather than mangled into one.
+- Reusing a name for a different path on that node is `ws_name_taken` (with suggested alternatives in `error.data`); registering a path already open under another name is `ws_path_taken`. The host-wide workspace catalog keeps one alias per workspace; repeating the same open for one Agent is idempotent and keeps one lease. Another Agent may share that workspace by opening the same node/path.
+- Names use lowercase letters, digits, `.`, `_`, `-`.
+- Opening reads the workspace's `.lsp.json` and `.mcp.json`, starts every configured MCP server, and waits for every start attempt. With at least one configured server, the result always includes one synchronous `mcp_startup` advisory carrying each server's running/error outcome; a startup failure, including a start request that fails or hits its deadline, does not roll back the open. Language servers still start lazily.
+- A node with direnv enabled resolves the workspace environment during `ws_open` and gives the exported variables to later shell, LSP, and MCP children. A failed resolution fails the open and registers nothing.
+- File access never registers a workspace implicitly. `read`, `write`, `edit`, `delete`, `glob`, and `grep` work on absolute paths without one.
 
-### reload
-
-Re-reads exactly two files at the workspace root: `.lsp.json` and `.mcp.json`. The undotted `lsp.json` and `mcp.json` are never read, even when the dotted file is absent, so a workspace that only has the visible one behaves as if it had no configuration.
-
-A grouped reload that parses stops the old language servers and MCP servers; the next matching operation starts language servers lazily. Flat `mcp_reload` separately re-reads and reconciles MCP configuration, starts configured servers, and leaves the old configuration and processes untouched when parsing fails. A selective reload applies only the entries it names; changes to other entries remain pending for their own reload. If a server's configuration changes again while its reload is in flight, the differing newer configuration is queued behind that attempt instead of being recorded as applied without running.
-
-### close
+### ws_stat
 
 ```json
-{ "action": "close", "node": "dev", "name": "proj" }
+{ "target": "ws:proj" }
 ```
 
-Opening acquires a lease for the calling Agent, and Agent disposal releases it. The host keeps a disposal release pending across a temporary disconnect or request failure and retries it when the node reconnects; recreating the same Agent ID waits for the previous incarnation's release, so a delayed disposal cannot remove the replacement's leases. Close first checks other Agents' leases: if any remain it returns `precondition_failed` with `data.reason: "ws_in_use"` and `holder_count`, without changing the binding, lifecycle, or processes. With no other holder it enters `closing`, rejects new work, drains in-flight operations, stops language servers and MCP servers, and removes the binding only after cleanup succeeds. The grouped close uses a 30-second host wait; flat `ws_close` requires its millisecond `timeout`. A timeout returns `data.reason: "ws_close_in_progress"` while accepted cleanup continues, and `status` exposes `lifecycle` plus `holder_count`. Files are untouched. Opening the same root after cleanup recreates the workspace.
+```json
+{
+  "node": "dev",
+  "name": "proj",
+  "path": "/home/dev/proj",
+  "status": "running",
+  "lifecycle": "open",
+  "holder_count": 1,
+  "environment": { "direnv": true, "status": "resolved" },
+  "services": [{ "kind": "lsp", "server": "pyright", "status": "running" }],
+  "total": 1,
+  "truncated": false
+}
+```
+
+`ws_stat` is the node's live answer, not the catalog the plugin holds. Use it after `ws_open` or a reload when the exact lifecycle matters. The workspace `status` is `stopped`, `running`, or `degraded`; `lifecycle` is `open` or `closing`; `holder_count` is the number of Agents holding a lease. The `services` page merges LSP and MCP rows, sorted by kind and server, each carrying `kind`, `server`, and live `status`. Identity, path, overall status, environment, and lease state stay complete; unread services carry `next_selector`.
+
+### ws_close
+
+```json
+{ "target": "ws:proj", "timeout": 30000 }
+```
+
+`timeout` is the required graceful-shutdown budget in milliseconds.
+
+- Opening acquires a lease for the calling Agent, and Agent disposal releases it. The host keeps a disposal release pending across a temporary disconnect or request failure and retries it when the node reconnects; recreating the same Agent ID waits for the previous incarnation's release, so a delayed disposal cannot remove the replacement's leases.
+- Close first checks other Agents' leases: if any remain it returns `precondition_failed` with `data.reason: "ws_in_use"` and `holder_count`, without changing the binding, lifecycle, or processes. There is no force argument.
+- With no other holder it enters `closing`, rejects new work, drains in-flight operations, stops language servers and MCP servers, and removes the binding only after cleanup succeeds. `ws_stat` remains readable during cleanup and reports `closing`.
+- A timeout returns `timeout` with `data.reason: "ws_close_in_progress"` while accepted cleanup continues; it never reports the workspace closed. Observe with `ws_stat`; once the binding is removed the alias answers `workspace_unknown`.
+- Files are untouched. Opening the same root after cleanup recreates the workspace.
 
 ## Services
 
-A workspace owns two configuration files, each read only at `open` and `reload`:
+A workspace owns two configuration files, each read only at `ws_open` and by its own reload tool:
 
-| File        | Declares                          | Started by                                                                                                 |
-| ----------- | --------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `.lsp.json` | Language servers (`servers` map). | A matching `write`/`edit`, or `lsp diagnostics`.                                                           |
-| `.mcp.json` | MCP servers (`mcpServers` map).   | `ws_open`/`workspace open`; after idle reclaim or failure, flat `mcp_reload` or grouped `start`/`restart`. |
+| File        | Declares                          | Started by                                                                   |
+| ----------- | --------------------------------- | ---------------------------------------------------------------------------- |
+| `.lsp.json` | Language servers (`servers` map). | A matching `write`/`edit`, or `lsp_diagnostics`; reloaded with `lsp_reload`. |
+| `.mcp.json` | MCP servers (`mcpServers` map).   | `ws_open`; after idle reclaim or failure, `mcp_reload`.                      |
 
-Both are documented where their tools are: `docs/lsp.md` and the MCP section below. Neither file has a fallback name, a second search location, or a built-in entry list.
+Both are documented where their tools are: `docs/lsp.md` and the MCP section below. Neither file has a fallback name, a second search location, or a built-in entry list. There is no workspace reload tool: configuration reload is `lsp_reload` for language servers and `mcp_reload` for MCP servers, each with its own target and timeout.
 
-## The `open` context push
+## The open context push
 
-A successful `open` may append one prose block: the rules and skill index that apply to the workspace, read at open time. It is part of the result, not a separate message and not a system message.
+A successful `ws_open` may append one prose block: the rules and skill index that apply to the workspace, read at open time. It is part of the result, not a separate message and not a system message.
 
 Entries are fields, not addresses:
 
@@ -140,6 +149,8 @@ Failures never fail the open. A node that drops offline during the push, a rule 
 
 ## MCP servers
 
+The six MCP tools are `mcp_ls`, `mcp_tool_describe`, `mcp_tool_call`, `mcp_res_ls`, `mcp_res`, and `mcp_reload`. All six accept `global`, `node:<node>`, or `ws:<workspace>`; a `global` call runs on the host plane, node and workspace calls run on weaved.
+
 A workspace's `.mcp.json` declares a `mcpServers` map. Each entry is:
 
 ```json
@@ -155,27 +166,12 @@ A workspace's `.mcp.json` declares a `mcpServers` map. Each entry is:
 - Servers are started directly, never through a shell. The child's working directory is the workspace root unless the entry names `cwd`: a relative `cwd` resolves under the workspace root, an absolute one is used as given, and an empty `cwd` is refused.
 - Server names use the same alphabet as node names.
 
-### Lifecycle
-
-```json
-{ "action": "start", "workspace": "proj" }
-{ "action": "restart", "workspace": "proj", "server": "files" }
-```
-
-`server` is optional: omit it to act on every configured server, or name one to act on that one. `start` on a healthy server is idempotent; `restart` always replaces the instance. Results carry one row per selected server:
-
-```json
-{ "workspace": "proj", "servers": [{ "server": "files", "status": "running" }] }
-```
-
-A server that fails carries `error` next to the servers that succeeded.
+Node-resident servers are declared in `weaved.toml` and start with the node; host servers are declared in the trusted `dsh-grimoire` plugin map and start with the plugin. Neither is read from a workspace file, and neither has an idle TTL.
 
 ### Listing and calling
 
-`mcp` needs a workspace, from the call or the anchor. Without one it is `target_required`.
-
 ```json
-{ "workspace": "proj" }
+{ "target": "ws:proj", "server": "files" }
 ```
 
 ```json
@@ -192,58 +188,75 @@ A server that fails carries `error` next to the servers that succeeded.
 }
 ```
 
-- `action: "list"` returns tool summaries only, at most 32 per server, with `truncated`, `total`, and `next_selector` when tools remain. The selector is an item range over tools, rejects `raw`, and needs exactly one `server`.
-- The default list covers every running server and never expands resources. Use `action: "resources"` with one `server` for the resource catalog; its selector is the same item range (default 32, `raw` rejected) and a page that leaves resources unread carries `next_selector`. A server that did not declare the resources capability reports `mcp_unsupported` instead of an empty list. The resource catalog is a node-side snapshot: the node pages through the upstream list once, and a later `list_changed` clears it.
-- `action: "describe"` with `server` and `tool` returns the tool's model-facing SDK text: a generated TypeScript type, an `mcp_tool_call({ ... })` fragment with its required millisecond `timeout`, and the raw `inputSchema` in a JSON fence. It accepts a logical/folded selector over that text: omitting it keeps the legacy whole document, while `[]` selects `folded:1-2000`. A partial page carries `next_selector` and a complete `next: mcp { action: "describe", ... }` call. The wire envelope also carries the original tool object, but the model only receives the SDK text. Large schemas are never inlined into a listing.
+- `mcp_ls` returns tool summaries only, at most 32 per server, with `truncated`, `total`, and `next_selector` when tools remain. The selector is an item range over tools, rejects `raw`, and needs exactly one `server`; a selector without `server` is `bad_frame`.
+- Omitting `server` lists every server on the target; the default list never expands resources. Use `mcp_res_ls` with one `server` for the resource catalog; its selector is the same item range (default 32, `raw` rejected) and a page that leaves resources unread carries `next_selector`. A server that did not declare the resources capability reports `mcp_unsupported` instead of an empty list. The resource catalog is a provider-side snapshot: the node or host pages through the upstream list once, and a later `list_changed` clears it.
+
+```json
+{ "target": "ws:proj", "server": "files", "tool": "read_file" }
+```
+
+`mcp_tool_describe` returns the tool's model-facing SDK text: a generated TypeScript type, an `mcp_tool_call({ ... })` fragment with its required millisecond `timeout`, and the raw `inputSchema` in a JSON fence. Its selector is a logical page over that text: omitting it asks for `folded:1-2000`, and a partial page carries `next_selector`. The wire envelope also carries the original tool object, but the model only receives the SDK text. Large schemas are never inlined into a listing. Global descriptions are rendered by the same schema code compiled to WASM, so the same catalog produces the same text on either plane.
 
 ```json
 {
-  "action": "call",
-  "workspace": "proj",
+  "target": "ws:proj",
   "server": "files",
   "tool": "read_file",
-  "arguments": { "path": "README.md" }
+  "arguments": { "path": "README.md" },
+  "timeout": 30000
 }
 ```
 
-`arguments` is the tool's own argument object; omitting it means `{}`. The result is the server's native `CallToolResult`, including `content`, optional `structuredContent`, `isError`, and `_meta`. `isError: true` is the upstream tool's answer, not a transport failure.
+`arguments` is the tool's own argument object; omitting it means `{}`. `timeout` is required and is the request budget in milliseconds; the node cancels the MCP call at it. The result is the server's native `CallToolResult`, including `content`, optional `structuredContent`, `isError`, and `_meta`. `isError: true` is the upstream tool's answer, not a transport failure.
 
 ```json
-{ "action": "resource", "workspace": "proj", "server": "files", "uri": "file:///notes.md" }
+{ "target": "ws:proj", "server": "files", "uri": "file:///notes.md" }
 ```
 
-Resource reads answer `{ "server": ..., "contents": [{ "uri", "mimeType?", "text?" }] }`, plus `first_line`, `last_line`, `total_lines`, `truncated`, and `next_selector` for text. The text selector is a real-line range and accepts `raw`; omit it for the first 300 lines. All text parts form one document in response order. The first text part carries the current page with its own URI/MIME; a later text part with empty `text` contributed no lines to that page, not an invented blank line. A binary part is never returned as base64: its placeholder is `[Binary content: <mime>, <n> base64 chars]`. Templates are listed, never expanded.
+`mcp_res` answers `{ "server": ..., "contents": [{ "uri", "mimeType?", "text?" }] }`, plus `first_line`, `last_line`, `total_lines`, `truncated`, and `next_selector` for text. The text selector is a real-line range and accepts `raw`; omit it for the first 300 lines. All text parts form one document in response order. The first text part carries the current page with its own URI/MIME; a later text part with empty `text` contributed no lines to that page, not an invented blank line. A binary part is never returned as base64: its placeholder is `[Binary content: <mime>, <n> base64 chars]`. Templates are listed, never expanded.
 
-`max_bytes` bounds the returned text page even when the resource has multiple parts. Unread text carries `next_selector`, and the rendered `next: mcp { action: "resource", ... }` reuses the original request URI. Resource reads never create a stored result or return an `id`; only dynamic `action: "call"` answers use the stored-result path.
+Unread text carries `next_selector`, and the continuation reuses the original request URI. Resource reads never create a stored result or return an `id`; only a dynamic `mcp_tool_call` answer can cross the 50 KiB budget and become a stored result on the selected provider.
 
-`ws_open` and grouped `workspace open` perform the initial start for configured workspace servers. Ordinary `mcp` operations never implicitly restart a stopped or idle-reclaimed server; they answer `mcp_unavailable`, and flat `mcp_reload` or the grouped lifecycle actions are the recovery entrypoints. Node/global servers are configured separately and stay resident. Prompts and MCP tasks are not exposed.
+`ws_open` performs the initial start for configured workspace servers. Ordinary MCP calls never implicitly restart a stopped or idle-reclaimed server; they answer `mcp_unavailable`, and `mcp_reload` is the recovery entrypoint. Prompts, MCP tasks, remote transport, and sampling are not exposed.
+
+### mcp_reload
+
+```json
+{ "target": "ws:proj", "server": "files", "timeout": 30000 }
+{ "target": "node:dev", "timeout": 30000 }
+```
+
+`mcp_reload` re-reads the target's MCP configuration and reconciles changed, added, removed, and disabled entries: a stopped server starts, a running server restarts. `server` is optional; omitting it acts on every configured server of that target. The required `timeout` is the caller's wait budget in milliseconds, not a cancellation token: an accepted reload continues after expiry, which answers `timeout` with `data.reason: "mcp_reload_in_progress"`.
+
+Reload is single-flight per target and server. A concurrent call that reads the same configuration waits for the accepted attempt instead of starting a second restart. A differing newer configuration read while an attempt is in flight is accepted as a follow-up; it is never recorded as applied while only the older attempt runs. After a timeout, observe with `mcp_ls` or `ws_stat` rather than sending another reload.
 
 ### Idle reclaim
 
 `[mcp] idle_ms` defaults to `900000` (15 minutes); `0` disables reclaim. A node stops workspace servers nobody used for that long. Listing, describing, calling, reading resources, and reloading all count as use; a server with a call in flight is never reclaimed, and its idle window restarts when that call answers. Node/global MCP servers have no idle TTL.
 
-After a reclaim, listing or calling that server answers `mcp_unavailable` with `data.reason: "idle_stopped"` until flat `mcp_reload` or a grouped start/restart starts it again. The node also sends one unsolicited notification, `mcp_idle_stopped`, carrying `{ workspace, server, idle_ms }`. The plugin delivers it once as a labelled message to every live Agent; it never restarts the server on the model's behalf.
+After a reclaim, listing or calling that server answers `mcp_unavailable` with `data.reason: "idle_stopped"` until `mcp_reload` starts it again. The node also sends one unsolicited notification, `mcp_idle_stopped`, carrying `{ workspace, server, idle_ms }`. The plugin delivers it once as a labelled message to every live Agent; it never restarts the server on the model's behalf.
 
 ## Ordering
 
-Calls that change one node's workspace catalog (`open`, `close`, `reload`) are serialized per node, so two of them never race. `list` and `status` are ordinary reads.
+Calls that change one node's workspace catalog (`ws_open`, `ws_close`) are serialized per node, so two of them never race. `ws_ls` and `ws_stat` are ordinary reads. MCP and LSP reloads are single-flight per target and server.
 
 ## Errors
 
-| Code                                  | Meaning                                                                 |
-| ------------------------------------- | ----------------------------------------------------------------------- |
-| `node_required`                       | `open`/`close`/`reload`/`status` named no node and the anchor has none. |
-| `node_offline`                        | The node is known but not connected.                                    |
-| `ws_unknown`                          | No node holds that workspace alias.                                     |
-| `ws_ambiguous`                        | The workspace exists on several nodes; also pass `node`.                |
-| `ws_name_taken` / `ws_path_taken`     | `open` reused a name, or the path is already open under another name.   |
-| `target_required`                     | An MCP or LSP call resolved no workspace.                               |
-| `mcp_unavailable` / `mcp_unsupported` | The server is not running, or cannot answer that capability.            |
-| `upstream_error`                      | The node rejected the configuration; `data.reason` names it.            |
+| Code                                  | Meaning                                                                                     |
+| ------------------------------------- | ------------------------------------------------------------------------------------------- |
+| `target_invalid`                      | Malformed target, a kind the tool does not accept, or an unknown/ambiguous workspace alias. |
+| `target_denied`                       | The target is outside this Agent's permissions.                                             |
+| `ws_name_taken` / `ws_path_taken`     | `ws_open` reused a name, or the path is already open under another name.                    |
+| `precondition_failed`                 | `ws_close` found another Agent's lease: `data.reason: "ws_in_use"`.                         |
+| `timeout`                             | The close or reload budget expired; `data.reason` says which work continues.                |
+| `target_required`                     | An MCP or LSP call resolved no usable target or workspace.                                  |
+| `mcp_unavailable` / `mcp_unsupported` | The server is not running, or cannot answer that capability.                                |
+| `upstream_error`                      | The node rejected the configuration; `data.reason` names it.                                |
 
 ## Limits
 
-- One alias per `(node, name)`; one canonical path per node. There are no workspace globs and no wildcards in `name`.
-- `open` takes an absolute path; every other action takes a name.
-- `close` and `reload` name exactly one workspace.
+- One alias in the host-wide workspace catalog; one canonical path per node. There are no workspace globs and no wildcards in `name`.
+- `ws_open` takes an absolute path; the other tools take an alias or a node filter.
+- `ws_close` names exactly one workspace and requires its millisecond `timeout`.
 - A workspace-relative path never escapes its root: a parent segment or an absolute path is refused with `path_invalid`.
+- There is no `ws_reload`; `lsp_reload` and `mcp_reload` are the two configuration reloads.

@@ -10,7 +10,10 @@ tool = new Tool.Tool {
   parameters {
     ["target"] = Tool.target
     ["id"] = Tool.string("Result id returned by `shell`, a job, or `mcp_tool_call`")
-    ["selector"] = Tool.selector
+    ["selector"] =
+      Tool.realLineSelector(
+        "Real-line ranges over the stored result, e.g. \"100-200\", \"-100\", or \"raw\"; omit for the default first window.",
+      )
   }
 
   required {

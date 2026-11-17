@@ -34,7 +34,7 @@ import type {
 import type { Json } from '#arcanist/domain/errors'
 import type { Scope } from '#arcanist/domain/scope'
 import type { HostMcpPort, RpcPort } from '#arcanist/ports/types'
-import type { McpSource, ResultPlace, ToolSurface } from '#arcanist/sources/types'
+import type { McpSource, ResultPlace } from '#arcanist/sources/types'
 import type { Produced } from '#arcanist/tools/produced'
 
 function recordOf(value: unknown): Record<string, unknown> | undefined {
@@ -44,7 +44,7 @@ function recordOf(value: unknown): Record<string, unknown> | undefined {
 }
 
 /** The read hint and the honesty notes a stored answer carries. */
-function factsNotes(facts: Facts, place: ResultPlace, id: string, surface: ToolSurface): string[] {
+function factsNotes(facts: Facts, place: ResultPlace, id: string): string[] {
   const notes: string[] = []
   if (facts.head_dropped) {
     notes.push('the head was dropped to stay within the retention budget')
@@ -57,7 +57,7 @@ function factsNotes(facts: Facts, place: ResultPlace, id: string, surface: ToolS
   }
   const selector = facts.total_lines > 200 ? '-200' : `1-${Math.max(facts.total_lines, 1)}`
   notes.push(
-    `${facts.total_lines} lines stored; read with ${resultReadContinuation(place, surface, id, [selector])}`,
+    `${facts.total_lines} lines stored; read with ${resultReadContinuation(place, id, [selector])}`,
   )
   return notes
 }
@@ -67,7 +67,6 @@ function bounded(
   result: McpResult,
   place: ResultPlace,
   render: (value: unknown) => string,
-  surface: ToolSurface,
 ): Produced {
   if (result.id === undefined) {
     return textProduced(result.value as Json, render(result.value))
@@ -87,7 +86,7 @@ function bounded(
       .join(', ')
     notes.push(`${skipped.length} block(s) not stored: ${described}`)
   }
-  notes.push(...factsNotes(result.facts, place, id, surface))
+  notes.push(...factsNotes(result.facts, place, id))
   const tail = summary.result.endsWith('\n') ? summary.result.slice(0, -1) : summary.result
   return textProduced(summary, [tail, ...notes].filter((part) => part.length > 0).join('\n'))
 }
@@ -109,18 +108,13 @@ function staticAnswer(result: McpResult, render: (value: unknown) => string): Pr
   return textProduced(result.value as Json, render(result.value))
 }
 
-/** One MCP continuation using the tool spelling this caller actually mounted. */
+/** One MCP continuation naming the public tool and its `target` address. */
 function mcpContinuation(
-  flatTool: 'mcp_ls' | 'mcp_res_ls' | 'mcp_tool_describe' | 'mcp_res',
-  action: 'list' | 'resources' | 'describe' | 'resource',
+  tool: 'mcp_ls' | 'mcp_res_ls' | 'mcp_tool_describe' | 'mcp_res',
   place: ResultPlace,
-  surface: ToolSurface,
   fields: string,
 ): string {
-  const { flat, address } = continuationAddress(place, surface)
-  return flat
-    ? `${flatTool} { ${address}, ${fields} }`
-    : `mcp { action: "${action}", ${address}, ${fields} }`
+  return `${tool} { ${continuationAddress(place)}, ${fields} }`
 }
 
 function nextLine(
@@ -128,11 +122,10 @@ function nextLine(
   place: ResultPlace,
   server: string,
   selector: readonly string[] | undefined,
-  surface: ToolSurface,
 ): string {
   if (selector === undefined) return ''
   const fields = `server: ${JSON.stringify(server)}, selector: ${JSON.stringify(selector)}`
-  return `\nnext: ${mcpContinuation(action === 'list' ? 'mcp_ls' : 'mcp_res_ls', action, place, surface, fields)}`
+  return `\nnext: ${mcpContinuation(action === 'list' ? 'mcp_ls' : 'mcp_res_ls', place, fields)}`
 }
 
 /** Page one schema-ts document identically on the node and host planes. */
@@ -143,7 +136,6 @@ function renderDescribe(
   sdk: string,
   selector: readonly string[] | undefined,
   place: ResultPlace,
-  surface: ToolSurface,
 ): Produced {
   // An absent selector is the legacy whole document; [] is the default page.
   if (selector === undefined) return textProduced({ tool: rawTool, sdk } as Json, sdk)
@@ -153,7 +145,7 @@ function renderDescribe(
   let rendered = text
   if (page.nextSelector !== undefined) {
     const fields = `server: ${JSON.stringify(server)}, tool: ${JSON.stringify(tool)}, selector: ${JSON.stringify(page.nextSelector)}`
-    rendered = `${text}\nnext: ${mcpContinuation('mcp_tool_describe', 'describe', place, surface, fields)}`
+    rendered = `${text}\nnext: ${mcpContinuation('mcp_tool_describe', place, fields)}`
   }
   return textProduced(
     {
@@ -169,26 +161,18 @@ function renderDescribe(
   )
 }
 
-function renderCatalog(
-  servers: readonly McpServerTools[],
-  place: ResultPlace,
-  surface: ToolSurface,
-): string {
+function renderCatalog(servers: readonly McpServerTools[], place: ResultPlace): string {
   return (
     servers
       .map((row) => {
         const tools = row.tools.map((tool) => tool.name).join(', ')
-        return `${row.server}: tools [${tools || 'none'}]${nextLine('list', place, row.server, row.next_selector, surface)}`
+        return `${row.server}: tools [${tools || 'none'}]${nextLine('list', place, row.server, row.next_selector)}`
       })
       .join('\n') || '(no MCP servers)'
   )
 }
 
-function renderResources(
-  result: Pick<McpResourcesResult, 'servers'>,
-  place: ResultPlace,
-  surface: ToolSurface,
-): string {
+function renderResources(result: Pick<McpResourcesResult, 'servers'>, place: ResultPlace): string {
   return (
     result.servers
       .map((row) => {
@@ -209,7 +193,7 @@ function renderResources(
               : JSON.stringify(template)
           })
           .join(', ')
-        return `${row.server}: resources [${resources || 'none'}] templates [${templates || 'none'}]${nextLine('resources', place, row.server, row.next_selector, surface)}`
+        return `${row.server}: resources [${resources || 'none'}] templates [${templates || 'none'}]${nextLine('resources', place, row.server, row.next_selector)}`
       })
       .join('\n') || '(no resources)'
   )
@@ -221,12 +205,7 @@ function renderResources(
  * The node already paged the text and chose the unread ranges, so the host only
  * renders what crossed and repeats the call with the selector the node offered.
  */
-function renderResource(
-  value: unknown,
-  place: ResultPlace,
-  uri: string,
-  surface: ToolSurface,
-): string {
+function renderResource(value: unknown, place: ResultPlace, uri: string): string {
   const resource = recordOf(value)
   if (!Array.isArray(resource?.contents)) {
     return JSON.stringify(value, null, 2)
@@ -249,7 +228,7 @@ function renderResource(
   if (!Array.isArray(next)) return text
   const server = typeof resource.server === 'string' ? resource.server : '?'
   const fields = `server: ${JSON.stringify(server)}, uri: ${JSON.stringify(uri)}, selector: ${JSON.stringify(next)}`
-  return `${text}\nnext: ${mcpContinuation('mcp_res', 'resource', place, surface, fields)}`
+  return `${text}\nnext: ${mcpContinuation('mcp_res', place, fields)}`
 }
 
 function renderContent(result: unknown): string {
@@ -286,8 +265,8 @@ function hostOf(host: HostMcpPort | undefined): HostMcpPort {
  * A resolved node target, optionally narrowed to one workspace.
  *
  * Node-only calls address the servers resident for that node; workspace calls
- * address the workspace's own servers. The grouped list fan-out handles an
- * absent scope before it reaches this source.
+ * address the workspace's own servers. The list fan-out handles an absent
+ * scope before it reaches this source.
  */
 function targetOf(scope: Scope | undefined): Scope {
   if (scope === undefined) {
@@ -357,37 +336,37 @@ const MCP_RELOAD_DEADLINE_HEADROOM_MS = 5_000
 /** MCP servers and tools over one node or workspace, plus the host plane when mounted. */
 export function mcpSource(rpc: RpcPort, host?: HostMcpPort): McpSource {
   return {
-    async list(scope, server, selector, surface = 'grouped') {
+    async list(scope, server, selector) {
       const current = targetOf(scope)
       const result = await rpc.request<McpListResult>(current.node, METHOD_MCP_LIST, {
         ...scopeParams(current),
         ...(server === undefined ? {} : { servers: [server] }),
         ...(selector === undefined ? {} : { selector }),
       })
-      return textProduced(result, renderCatalog(result.servers, current, surface))
+      return textProduced(result, renderCatalog(result.servers, current))
     },
 
-    async describe(scope, server, tool, selector, surface = 'grouped') {
+    async describe(scope, server, tool, selector) {
       const current = targetOf(scope)
       const result = await rpc.request<McpDescribeResult>(current.node, METHOD_MCP_DESCRIBE, {
         ...scopeParams(current),
         server,
         tool,
       })
-      return renderDescribe(result.tool, server, tool, result.sdk, selector, current, surface)
+      return renderDescribe(result.tool, server, tool, result.sdk, selector, current)
     },
 
-    async resources(scope, server, selector, surface = 'grouped') {
+    async resources(scope, server, selector) {
       const current = targetOf(scope)
       const result = await rpc.request<McpResourcesResult>(current.node, METHOD_MCP_RESOURCES, {
         ...scopeParams(current),
         servers: [server],
         ...(selector === undefined ? {} : { selector }),
       })
-      return textProduced(result as unknown as Json, renderResources(result, current, surface))
+      return textProduced(result as unknown as Json, renderResources(result, current))
     },
 
-    async call(scope, server, tool, args, maxBytes, surface = 'grouped', options) {
+    async call(scope, server, tool, args, maxBytes, options) {
       const current = targetOf(scope)
       const params = {
         ...scopeParams(current),
@@ -400,10 +379,10 @@ export function mcpSource(rpc: RpcPort, host?: HostMcpPort): McpSource {
         options === undefined
           ? await rpc.request<McpResult>(current.node, METHOD_MCP_CALL, params)
           : await rpc.request<McpResult>(current.node, METHOD_MCP_CALL, params, options)
-      return bounded(result, current, renderContent, surface)
+      return bounded(result, current, renderContent)
     },
 
-    async resource(scope, server, uri, selector, maxBytes, surface = 'grouped') {
+    async resource(scope, server, uri, selector, maxBytes) {
       const current = targetOf(scope)
       const result = await rpc.request<McpResult>(current.node, METHOD_MCP_RESOURCE, {
         ...scopeParams(current),
@@ -412,7 +391,7 @@ export function mcpSource(rpc: RpcPort, host?: HostMcpPort): McpSource {
         ...(selector === undefined ? {} : { selector }),
         max_bytes: maxBytes ?? DEFAULT_RESULT_BYTES,
       })
-      return staticAnswer(result, (value) => renderResource(value, current, uri, surface))
+      return staticAnswer(result, (value) => renderResource(value, current, uri))
     },
 
     async control(scope, op, server) {
@@ -457,43 +436,29 @@ export function mcpSource(rpc: RpcPort, host?: HostMcpPort): McpSource {
       return textProduced(result as unknown as Json, text)
     },
 
-    async hostList(server, selector, surface = 'grouped') {
+    async hostList(server, selector) {
       const servers = await hostOf(host).list(server, selector)
       // The rows are the wire's own DTOs and the renderer is the one the node
       // plane uses, so a global page reads exactly like a node page.
-      return textProduced(
-        { servers: [...servers] },
-        renderCatalog(servers, { kind: 'global' }, surface),
-      )
+      return textProduced({ servers: [...servers] }, renderCatalog(servers, { kind: 'global' }))
     },
 
-    async hostResources(server, selector, surface = 'grouped') {
+    async hostResources(server, selector) {
       const servers = await hostOf(host).resources(server, selector)
       const result: Pick<McpResourcesResult, 'servers'> = { servers: [...servers] }
-      return textProduced(
-        result as unknown as Json,
-        renderResources(result, { kind: 'global' }, surface),
-      )
+      return textProduced(result as unknown as Json, renderResources(result, { kind: 'global' }))
     },
 
-    async hostResource(server, uri, selector, maxBytes, surface = 'grouped') {
+    async hostResource(server, uri, selector, maxBytes) {
       const result = await hostOf(host).resource(server, uri, selector, maxBytes)
-      return staticAnswer(result, (value) =>
-        renderResource(value, { kind: 'global' }, uri, surface),
-      )
+      return staticAnswer(result, (value) => renderResource(value, { kind: 'global' }, uri))
     },
 
-    async hostDescribe(server, tool, selector, surface = 'grouped') {
+    async hostDescribe(server, tool, selector) {
       const described = await hostOf(host).describe(server, tool)
-      return renderDescribe(
-        described.tool,
-        server,
-        tool,
-        described.sdk,
-        selector,
-        { kind: 'global' },
-        surface,
-      )
+      return renderDescribe(described.tool, server, tool, described.sdk, selector, {
+        kind: 'global',
+      })
     },
 
     async hostReload(server, timeout) {
@@ -508,11 +473,11 @@ export function mcpSource(rpc: RpcPort, host?: HostMcpPort): McpSource {
       return textProduced({ servers: [...outcomes] } as unknown as Json, text)
     },
 
-    async hostCall(server, tool, args, options, surface = 'grouped') {
+    async hostCall(server, tool, args, options) {
       const result = await hostOf(host).call(server, tool, args, options)
       // A host overflow is the same envelope: the tail, its block facts and a
       // result continuation owned by the host provider.
-      return bounded(result, { kind: 'global' }, renderContent, surface)
+      return bounded(result, { kind: 'global' }, renderContent)
     },
   }
 }

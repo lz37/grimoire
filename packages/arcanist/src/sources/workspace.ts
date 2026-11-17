@@ -125,7 +125,7 @@ function renderStatus(
         '(empty page)'
   const text = `${head}\n${body}`
   if (page.nextSelector === undefined) return text
-  return `${text}\nnext: workspace { action: "status", node: ${JSON.stringify(node)}, name: ${JSON.stringify(info.name)}, selector: ${JSON.stringify(page.nextSelector)} }`
+  return `${text}\nnext: ws_stat { target: ${JSON.stringify(`ws:${info.name}`)}, selector: ${JSON.stringify(page.nextSelector)} }`
 }
 
 /** Workspace aliases and lifecycle over the binding port plus workspace RPCs. */
@@ -142,7 +142,7 @@ export function workspaceSource(rpc: RpcPort, bindings: BindingPort): WorkspaceS
       const notes =
         page.nextSelector === undefined
           ? text
-          : `${text}\nnext: workspace { selector: ${JSON.stringify(page.nextSelector)} }`
+          : `${text}\nnext: ws_ls { selector: ${JSON.stringify(page.nextSelector)} }`
       return textProduced(
         {
           workspaces: page.items.map(summaryValue),

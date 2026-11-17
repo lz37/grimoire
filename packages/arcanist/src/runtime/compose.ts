@@ -1,7 +1,8 @@
 import { describeError } from 'sigil'
 
-import { MemoryAnchorStore } from '#arcanist/domain/anchor'
+import { CONTRACTS } from '#arcanist/contracts/catalog'
 import { isAbsolutePath } from '#arcanist/domain/path'
+import { OPERATIONS } from '#arcanist/operations/index'
 import { MemoryObservationStore } from '#arcanist/ports/types'
 import { Bindings, NodeChains, WorkspaceCatalog } from '#arcanist/runtime/bindings'
 import { DEFAULT_FANOUT, lspPort, mcpPort } from '#arcanist/runtime/fanout'
@@ -14,6 +15,7 @@ import { nodeSource } from '#arcanist/sources/node'
 import { resultSource } from '#arcanist/sources/result'
 import { shellSource } from '#arcanist/sources/shell'
 import { workspaceSource } from '#arcanist/sources/workspace'
+import { createContractTools } from '#arcanist/tools/registry'
 import { ANONYMOUS_AGENT_ID } from '#arcanist/tools/spec'
 
 import type { Json } from '#arcanist/domain/errors'
@@ -213,15 +215,19 @@ function workspacePort(
 /**
  * Build the runtime every Arcanist tool runs on.
  *
- * One instance per process owns the anchor table, the read observations, and
+ * One instance per process owns access, the read observations, and
  * the workspace mirror; only the RPC face and the alias table are per call,
  * because only they carry a signal and an Agent label.
  */
 export function createArcanist(ports: RuntimePorts, options: ArcanistOptions = {}): Arcanist {
-  const anchors = new MemoryAnchorStore()
   const observations = new MemoryObservationStore()
   const catalog = new WorkspaceCatalog()
   const targetStages = createTargetStages(catalog)
+  const toolSpecs = createContractTools(
+    CONTRACTS.filter((contract) => contract.adapter !== 'subagent.start'),
+    targetStages,
+    OPERATIONS,
+  )
   const chains = new NodeChains()
   const fanout = options.fanout ?? DEFAULT_FANOUT
   const identity = (node: string): string => nodeIdentity(ports, node)
@@ -241,7 +247,6 @@ export function createArcanist(ports: RuntimePorts, options: ArcanistOptions = {
             offers.push(offer)
           }
     const runtime = {
-      anchors,
       bindings,
       node: nodeSource(ports.registry),
       workspace: workspacePort(rpc, bindings, ports, call, record),
@@ -258,7 +263,6 @@ export function createArcanist(ports: RuntimePorts, options: ArcanistOptions = {
     return {
       ...call,
       ...runtime,
-      anchor: anchors.get(call.agentId),
       access: ports.access.get(call.agentId),
       setDefaultTarget: (target) => ports.access.setDefaultTarget(call.agentId, target),
       ...(provider === undefined ? {} : { advice: { provider, offers } }),
@@ -266,10 +270,10 @@ export function createArcanist(ports: RuntimePorts, options: ArcanistOptions = {
   }
 
   return {
-    anchors,
     access: ports.access,
     targetStages,
     observations,
+    toolSpecs,
     contextFor,
     forgetNodeId: (nodeId) => catalog.clearNodeId(nodeId),
     forgetWorkspace: (nodeId, name) => catalog.removeByIdentity(nodeId, name),

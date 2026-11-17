@@ -23,8 +23,13 @@ function renderStatus(facts: Facts): string {
   return facts.signal ?? `exit ${facts.exit_code ?? '?'}`
 }
 
+/** The public `target` spelling for one resolved scope. */
+function targetOf(scope: { readonly node: string; readonly workspace?: string }): string {
+  return scope.workspace === undefined ? `node:${scope.node}` : `ws:${scope.workspace}`
+}
+
 /** The honest half of an answer: what the tail is not showing. */
-function renderFacts(facts: Facts, id: string | undefined, node: string): string {
+function renderFacts(facts: Facts, id: string | undefined, target: string): string {
   const notes: string[] = []
   if (facts.head_dropped) {
     notes.push('the head was dropped to stay within the retention budget')
@@ -38,16 +43,16 @@ function renderFacts(facts: Facts, id: string | undefined, node: string): string
   if (id !== undefined) {
     const selector = facts.total_lines > 200 ? '-200' : `1-${Math.max(facts.total_lines, 1)}`
     notes.push(
-      `${facts.total_lines} lines stored; read with result { node: "${node}", id: "${id}", selector: ["${selector}"] }`,
+      `${facts.total_lines} lines stored; read with result_read { target: ${JSON.stringify(target)}, id: ${JSON.stringify(id)}, selector: ["${selector}"] }`,
     )
   }
   return notes.length === 0 ? '' : `\n${notes.join('\n')}`
 }
 
-function render(result: ShellRunResult, node: string): string {
+function render(result: ShellRunResult, target: string): string {
   const body = [result.tail.stdout, result.tail.stderr].filter((part) => part.length > 0).join('\n')
   const head = `[${renderStatus(result.facts)}]`
-  return `${head}${body.length > 0 ? `\n${body}` : ''}${renderFacts(result.facts, result.id, node)}`
+  return `${head}${body.length > 0 ? `\n${body}` : ''}${renderFacts(result.facts, result.id, target)}`
 }
 
 /** Remote shell over `shell.run` / `shell.start`. */
@@ -70,7 +75,7 @@ export function shellSource(rpc: RpcPort): ShellSource {
         // `job_finished` announces it. There is nothing else to copy.
         return textProduced(
           started,
-          `started ${started.id} (${started.resolved_as})\nread with result { node: "${scope.node}", id: "${started.id}", selector: ["-200"] }`,
+          `started ${started.id} (${started.resolved_as})\nread with result_read { target: ${JSON.stringify(targetOf(scope))}, id: ${JSON.stringify(started.id)}, selector: ["-200"] }`,
         )
       }
 
@@ -86,7 +91,7 @@ export function shellSource(rpc: RpcPort): ShellSource {
         ...(scope.workspace === undefined ? {} : { workspace: scope.workspace }),
         ...(input.shell === undefined ? {} : { shell: input.shell }),
       })
-      return textProduced(result, render(result, scope.node))
+      return textProduced(result, render(result, targetOf(scope)))
     },
   }
 }

@@ -35,14 +35,14 @@ function registryOf(nodes: readonly NodeInfo[]): NodeRegistryPort {
 }
 
 describe('node source', () => {
-  it('lists nodes and answers the legacy whole document when no selector is given', async () => {
+  it('lists nodes and answers the whole document when no selector is given', async () => {
     const registry = registryOf([{ name: 'dev', online: true, machine: 'desk' }])
     const source = nodeSource(registry)
 
     const list = await source.list()
     expect(list.text).toBe('dev (online) — desk')
 
-    // No selector is the grouped `node { name }` projection: the whole record,
+    // No selector means the whole node record:
     // pretty-printed, with no page coordinates and no continuation.
     const info = await source.info('dev')
     expect(info.value).toStrictEqual({ name: 'dev', online: true, machine: 'desk' })
@@ -107,7 +107,9 @@ describe('node source', () => {
     // The description is the paged body, not a second copy of metadata.
     expect(first.value).not.toHaveProperty('description')
     expect(first.text).not.toContain('line 2001')
-    expect(first.text).toContain('next: node { name: "dev", selector: ["folded:2001-2001"] }')
+    expect(first.text).toContain(
+      'next: node_info { target: "node:dev", selector: ["folded:2001-2001"] }',
+    )
 
     const continuation = await source.info('dev', ['folded:2001-2001'])
     expect(continuation.text).toBe('2001:line 2001')
@@ -156,7 +158,7 @@ describe('node source', () => {
       truncated: true,
       next_selector: ['301-301'],
     })
-    expect(outcome.text).toContain('next: node { selector: ["301-301"] }')
+    expect(outcome.text).toContain('next: node_ls { selector: ["301-301"] }')
   })
 })
 
@@ -213,7 +215,7 @@ describe('workspace source', () => {
       value: { node: 'dev', status: 'running', mcp: ['full'], lsp: ['tsgo'] },
     })
     const status = await source.status('dev', 'proj')
-    // No selector is the legacy grouped projection: the split name lists.
+    // No selector means the whole workspace record, including the split name lists.
     expect(status.value).toStrictEqual({
       node: 'dev',
       name: 'proj',
@@ -308,9 +310,7 @@ describe('workspace source', () => {
       truncated: true,
       next_selector: ['301-301'],
     })
-    expect(page.text).toContain(
-      'next: workspace { action: "status", node: "dev", name: "proj", selector: ["301-301"] }',
-    )
+    expect(page.text).toContain('next: ws_stat { target: "ws:proj", selector: ["301-301"] }')
 
     const continuation = await source.status('dev', 'proj', ['301-301'])
     expect(continuation.value).toMatchObject({
@@ -494,18 +494,14 @@ describe('lsp source', () => {
     const scope = { node: 'dev', workspace: 'proj', root: '/srv' }
 
     const diagnostics = await source.query(scope, 'diagnostics', { path: 'a.ts' })
-    expect(diagnostics.text).toContain(
-      'next: lsp { action: "diagnostics", server: "ra", selector: ["2-2"] }',
-    )
+    expect(diagnostics.text).toContain('next: lsp_diagnostics { server: "ra", selector: ["2-2"] }')
 
     const definition = await source.query(scope, 'definition', {
       path: 'a.ts',
       line: 1,
       column: 1,
     })
-    expect(definition.text).toContain(
-      'next: lsp { action: "definition", server: "ra", selector: ["2-2"] }',
-    )
+    expect(definition.text).toContain('next: lsp_definition { server: "ra", selector: ["2-2"] }')
   })
 })
 
@@ -543,7 +539,7 @@ describe('result source', () => {
     },
   }
 
-  it('lists and reads through the node with continuations for each tool surface', async () => {
+  it('lists and reads through the node with target continuations', async () => {
     const requests: { node: string; method: string; params: unknown }[] = []
     const rpc: RpcPort = {
       async request<T>(node: string, method: string, params: unknown): Promise<T> {
@@ -557,30 +553,23 @@ describe('result source', () => {
 
     const listed = await source.list({ node: 'dev' })
     expect(listed.value).toMatchObject({ results: [{ id: '3-1k' }] })
-    expect(listed.text).toContain('next: result { node: "dev", selector: ["2-1"] }')
+    expect(listed.text).toContain('next: result_ls { target: "node:dev", selector: ["2-1"] }')
 
     const page = await source.read({ node: 'dev' }, '3-1k', { selector: ['1-1'] })
     expect(page.text).toContain('1:ok')
-    expect(page.text).toContain('next: result { node: "dev", id: "3-1k", selector: ["2-2"] }')
-
-    const flatListed = await source.list({ node: 'dev' }, undefined, 'flat')
-    expect(flatListed.text).toContain('next: result_ls { target: "node:dev", selector: ["2-1"] }')
-    const flatPage = await source.read({ node: 'dev' }, '3-1k', {}, 'flat')
-    expect(flatPage.text).toContain(
+    expect(page.text).toContain(
       'next: result_read { target: "node:dev", id: "3-1k", selector: ["2-2"] }',
     )
 
     expect(requests).toEqual([
       { node: 'dev', method: 'result.list', params: {} },
       { node: 'dev', method: 'result.read', params: { id: '3-1k', selector: ['1-1'] } },
-      { node: 'dev', method: 'result.list', params: {} },
-      { node: 'dev', method: 'result.read', params: { id: '3-1k' } },
     ])
     expect(hostList).not.toHaveBeenCalled()
     expect(hostRead).not.toHaveBeenCalled()
   })
 
-  it('hands a workspace continuation back as separate fields or ws:<name>', async () => {
+  it('hands a workspace continuation back as ws:<name>', async () => {
     const rpc: RpcPort = {
       async request<T>(): Promise<T> {
         return readResult as T
@@ -591,10 +580,6 @@ describe('result source', () => {
     const page = await source.read({ node: 'dev', workspace: 'proj' }, '3-1k', {})
 
     expect(page.text).toContain(
-      'next: result { node: "dev", workspace: "proj", id: "3-1k", selector: ["2-2"] }',
-    )
-    const flatPage = await source.read({ node: 'dev', workspace: 'proj' }, '3-1k', {}, 'flat')
-    expect(flatPage.text).toContain(
       'next: result_read { target: "ws:proj", id: "3-1k", selector: ["2-2"] }',
     )
   })

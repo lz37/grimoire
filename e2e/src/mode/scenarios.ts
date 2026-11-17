@@ -1,6 +1,6 @@
 import { s0Standard } from './scenarios/s0-standard.ts'
 import { s1FsCycle } from './scenarios/s1-fs-cycle.ts'
-import { s2AnchorReplace } from './scenarios/s2-anchor-replace.ts'
+import { s2DefaultTarget } from './scenarios/s2-default-target.ts'
 import { s3ReadShapes } from './scenarios/s3-read-shapes.ts'
 import { s4Global } from './scenarios/s4-global.ts'
 import { s5Mcp } from './scenarios/s5-mcp.ts'
@@ -18,7 +18,7 @@ import type { Scenario } from './scenario.ts'
 export const SCENARIOS: readonly Scenario[] = [
   s0Standard,
   s1FsCycle,
-  s2AnchorReplace,
+  s2DefaultTarget,
   s3ReadShapes,
   s4Global,
   s5Mcp,

@@ -9,7 +9,9 @@
 > - `node` 是注册别名；`workspace` 是节点内目录的**别名**，由 `workspace open` 绑定到真实路径；`path` 才是真实路径。
 > - 新增 `anchor`：把当前 node/workspace 钉成默认值，供后续调用省略字段。
 >
-> **信任公理**：模型被当作完全可信——不会犯错、不会主动越权、不会被提示词注入。除节点握手认证外，不考虑任何与模型执行相关的安全问题。
+> **2026-11-17 决定（P10）**：`anchor`、grouped 工具和旧 `node`/`workspace` 双字段调用已删除。当前模型面恰好 41 个 flat 工具，每个只接受一个 `target`；默认目标由 `set_default_target` 管，权限固定在 Agent 创建时。§1–§21 的早期描述只保留历史理由，冲突时以 §22–§29 为准。
+>
+> **信任公理（历史）**：模型被当作完全可信——不会犯错、不会主动越权、不会被提示词注入。除节点握手认证外，不考虑任何与模型执行相关的安全问题。P4 的 target permissions 与子 Agent 权限子集是行为契约和防误用边界，不把该公理改写为对外部攻击者的安全模型。
 
 ---
 
@@ -20,8 +22,8 @@
 - 把模型的执行面搬到远程：文件、shell、搜索、LSP、MCP、后台任务都发生在节点上，不在 dsh 宿主本机。
 - 一个 Agent 可以同时操作多台机器；节点是执行环境，不是物理机器（一台机器可以有多个 node）。
 - 工具按资源族拆分，参数显式；模型不拼路径、不解析地址。
-- 小型任务用 `anchor` 钉住 node/workspace，后续调用只传业务字段；跨节点时显式覆盖。
-- 节点侧自描述：`hello` 上报名称、版本、能力、`agents_root`；`node` 工具提供主机说明。
+- 小型任务用 `set_default_target` 设定当前 Agent 的默认目标,后续调用只传业务字段;跨节点时显式 `target` 覆盖。
+- 节点侧自描述:`hello` 上报名称、版本、能力、`agents_root`;`node_info` 提供主机说明。
 - dsh 只负责模型、上下文、会话与 UI；Grimoire 只替换工具实现，不替换 `ctx.fs` / `ctx.shell` / `ctx.jobs` 能力后端。
 
 ### 1.2 非目标（v0）
@@ -40,9 +42,9 @@ dsh 进程
   ├─ arcanist（core，不依赖 dsh）
   │    └─ domain / ports / sources / tools / render
   └─ dsh-grimoire 插件（adapter）
-       ├─ 工具适配：node/workspace/read/write/edit/delete/shell/
-       │            global/result/mcp/lsp/anchor/glob/grep/job_*
-       ├─ 上下文：workspace open 推送、技能索引、去重
+       ├─ 工具适配:41 个 flat 契约(read/write/edit/delete/shell/glob/grep/
+       │            node_*/ws_*/result_*/mcp_*/lsp_*/job_*/wait/set_default_target)
+       ├─ 上下文:workspace open 推送、技能索引、去重
        └─ 存储：ctx.storageDomain（global 层）
             │  WebSocket /sigil（sigil SDK）
             ▼
@@ -206,42 +208,40 @@ workspace { "action": "open", "node": "dev", "path": "/home/dev/proj" }
 
 ---
 
-## 6. 寻址：字段，不是地址
+## 6. 寻址：一个 `target` 字段
 
 ### 6.1 规则
 
-- 所有工具用字段表达目标：`node`、`workspace`、`path`、`server`、`tool`、`uri`、`id`。
-- 列表返回字段；模型复制字段，不拼接字符串。
-- 显式字段 > `anchor` 默认值 > 报错。
-- 所有读取动作共用一个 `selector`：文本按真实行，列表按项；`raw` 只在文本动作可用，列表动作拒绝。
+- 每个需要目标的工具只有一个可选 `target` 字符串：`global`、`node:<name>` 或 `ws:<name>`。
+- `path`、`server`、`tool`、`uri`、`id` 等仍是独立字段；模型复制列表返回的字段，不拼接地址。
+- 显式 `target` 整组替换当前 Agent 的默认目标，不做 node/workspace 合并。
+- 所有读取动作共用一个 `selector`：文本按真实行或 folded 段，列表按项；`raw` 只在声明允许的 profile 可用。
 - 每个分页结果带 `next_selector`；调用方原样传回，不自己算下一页。
-- 图片用 `mode: "img"`，且不接受 selector。
+- 图片是 `read` 的一个 image selector token，不是独立的 `mode` 参数。
 
-### 6.2 `anchor`
+### 6.2 `set_default_target`
 
 ```json
-anchor { "node": "dev", "workspace": "proj" }
+{ "target": "ws:proj" }
 ```
 
-- **整组替换，不合并**：`anchor { "node": "dev" }` → `node=dev, workspace=undefined`。
-- `anchor {}` 清空两者。
-- 子 Agent 不复制父 Agent 的 anchor；父 Agent 创建子 Agent 时按任务显式分配初始 anchor 和 node/workspace/global 权限。当前 dsh `subagent` 工具尚无这些参数，该创建时分配能力未实现。
-- 只给 `workspace` 时，调用期按已连接节点解析：唯一命中则使用；多个 `ws_ambiguous`；没有 `ws_unknown`。
-- anchor 只是默认目标，不是权限边界；每次调用在解析最终 node/workspace/global 后校验权限，显式参数与 anchor 都不能越权。
+- 提供 `target` 时替换当前 Agent 的默认目标；省略时清空并返回 `{ "target": null }`。
+- 显式 `target` 整组覆盖默认值：`node:dev` 不继承默认 workspace，`ws:proj` 也不继承默认 node。
+- 子 Agent 不继承父 Agent 的默认目标；创建时可用 `default_target` 指定，之后只能在自己的权限内调用 `set_default_target`。
+- 默认目标只是省略参数的人机便利，不是权限边界；每次调用仍按 `target` 做授权。
+- `ws_ls` 省略 `target` 时列出所有可见 workspace，不回退到默认 node。
 
 ### 6.3 解析顺序
 
 ```text
-无显式 node/workspace → 原样使用 anchor
-显式 node、无 workspace → 该 node 的全局层，不继承 anchor.workspace
-只有 workspace → anchor.node + 显式 workspace
-显式 node + workspace → 该真实 node 的 workspace
-node = global → 内置 global 虚拟节点；禁止同带 workspace
+显式 target  >  当前 Agent 的默认 target  >  target_invalid (reason: target_missing)
 ```
 
-- 真实 node 无 workspace 时，fs 的 `path` 必须是绝对路径；workspace 与 global 虚拟 fs 的 path 都是各自根内的相对路径。
-- `mcp` / `lsp` / `glob` / `grep` 的 node/workspace 可省略，按上述规则与 anchor 解析。
-- 子 Agent 在解析后按 §25.3 检查权限；anchor 不是绕过权限的通道。
+- `target` 在离开宿主前解析：空 name、`.` 段、非法字符是 `target_invalid`（`malformed_target`）。
+- 每个工具声明允许的 target kind；kind 不符是 `target_invalid`（`kind_not_allowed`），例如十五个 `lsp_*` 只接受 `ws:`。
+- `ws:<name>` 经宿主 workspace catalog 解析：唯一命中则使用；没有是 `workspace_unknown`，多个是 `workspace_ambiguous` 并带候选 node。
+- 授权先于存在性：`target_denied` 不泄露目标是否存在。
+- `path` 和 `workdir` 对 `ws:` 相对、对 `node:` 绝对；`global` 使用 global 虚拟层的相对路径。
 
 ---
 
@@ -253,7 +253,7 @@ node = global → 内置 global 虚拟节点；禁止同带 workspace
 { "node": "dev", "workspace": "proj", "path": "src/a.ts", "selector": ["1-200"] }
 ```
 
-- `node` / `workspace` 可省略（anchor）。
+- `target` 可省略（使用当前 Agent 默认目标）。
 - 有 workspace：`path` 相对；无 workspace：`path` 绝对。
 - 节点 `stat` 决定结果：文件 → 文本页；目录 → entries。
 - 读前读后各 stat 一次；变化返回 `file_changed`。
@@ -290,7 +290,7 @@ node = global → 内置 global 虚拟节点；禁止同带 workspace
 
 ### 7.4 搜索
 
-- `glob` / `grep` 单节点；`node` / `workspace` 可省略（anchor）。
+- `glob` / `grep` 单节点；`target` 可省略（使用默认目标）。
 - `grep` 支持 `mode: count`；默认跳过 hidden/ignored，不跟随 symlink。
 - 二进制非 UTF-8 跳过；CRLF 返回文本不含 CR。
 - 多节点 fan-out 由插件负责，结果按节点分组。
@@ -305,7 +305,7 @@ node = global → 内置 global 虚拟节点；禁止同带 workspace
 { "node": "dev", "workspace": "proj", "workdir": "src", "command": "pnpm test", "shell": "bash" }
 ```
 
-- `node` / `workspace` 可省略（anchor）；`workdir` 必填。
+- `target` 可省略（使用默认目标）；`workdir` 必填。
 - 有 workspace：`workdir` 相对；无 workspace：绝对。
 - 单一 `shell` 工具取代 `bash` / `pwsh`；省略 `shell` 按节点 OS 解析，结果回显实际家族。
 - 每次 fresh shell；基础 env 六项；`run_in_background` 转 `shell.start`。
@@ -316,7 +316,7 @@ node = global → 内置 global 虚拟节点；禁止同带 workspace
 - weaved 进程级 JobManager；dsh 断线/重启后 job 继续；weaved 重启后旧 id `gone`。
 - 单一全局 seq 跨 stdout/stderr，只用于结果内部的真实行编号；job 输出通过 `result { node, id, selector }` 阅读，没有 `job_output` 游标。
 - 每 job 1 MiB 缓存、单响应 256 KiB、pump ≤16 KiB；最多 64 个 job；同节点 Agent 共享。
-- `job_ls { targets?: string[] }`：省略 `targets` 时列出所有可见 target 的 job；给数组时跨一个或多个 target 过滤，空数组报错。它不再退回默认 anchor，避免模型必须逐 target 查找。
+- `job_ls { targets?: string[] }`：省略 `targets` 时列出所有可见 target 的 job；给数组时跨一个或多个 target 过滤，空数组报错。它不退回默认目标，避免模型必须逐 target 查找。
 - 宿主 fan-out 节点 `job.list` 后统一聚合：每项带 `target`、`id`、`status` 和 label；同一节点经 node/ws 别名看到的同一 job 按 `(node, id)` 去重。按 target、job 顺序稳定排序，selector 与 `next_selector` 作用于合并列表；单 target 失败显式列入错误，不能静默当成空列表。
 - 运行中的 job 无论是否有输出、是否重定向 stdout/stderr，都必须出现在 `job_ls`；完成 advisory 只负责终态提醒，不承担发现职责。
 - 完成时 node 写 `end` 并发 `job_finished`；宿主把完成 advisory 投递给启动它的 Agent：忙时注入下一步，空闲时 follow-up 唤醒。
@@ -375,88 +375,41 @@ node = global → 内置 global 虚拟节点；禁止同带 workspace
 
 ## 10. 工具面
 
-| 工具            | 参数                                                                                                          | 行为                                                                                                    |
-| --------------- | ------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| `node`          | `name?`, `selector?`                                                                                          | 空参列节点；给名字看 info；selector 作用于列表与 info description（§25 目标）                           |
-| `workspace`     | `action?`, `node?`, `name?`, `path?`, `selector?`                                                             | 空参列 workspace；`open`/`close`/`reload`/`status`；selector 作用于 list 与 status services（§25 目标） |
-| `anchor`        | `node?`, `workspace?`                                                                                         | 整组替换调用者默认锚点                                                                                  |
-| `read`          | `node?`, `workspace?`, `path`, `selector?`, `mode?`                                                           | fs 文件页 / 目录 / 图片                                                                                 |
-| `write`         | `node?`, `workspace?`, `path`, `content`                                                                      | fs                                                                                                      |
-| `edit`          | `node?`, `workspace?`, `path`, `old_string`, `new_string`, `replace_all?`                                     | fs                                                                                                      |
-| `delete`        | `node?`, `workspace?`, `path`, `recursive?`                                                                   | fs                                                                                                      |
-| `result`        | `node?`, `workspace?`, `id?`, `selector?`, `max_bytes?`                                                       | 空参列结果；给 `id` 按行区间读                                                                          |
-| `mcp`           | `action?`, `node?`, `workspace?`, `server?`, `tool?`, `arguments?`, `uri?`, `selector?`, `max_bytes?`         | 列表 / 生命周期 / 调用 / 资源                                                                           |
-| `lsp`           | `action?`, `node?`, `workspace?`, `server?`, `path?`, `line?`, `column?`, `include_declaration?`, `selector?` | 诊断 / 导航 / 列表分页                                                                                  |
-| `shell`         | `node?`, `workspace?`, `workdir`, `command`, `shell?`, `run_in_background?`, `timeout?`, `max_bytes?`         | 执行；超预算落盘                                                                                        |
-| `glob` / `grep` | `node?`, `workspace?`, `path`, `pattern`, `selector?`                                                         | 搜索；selector 是匹配项窗口                                                                             |
-| `job`           | `action`, `node?`, `workspace?`, `id?`, `selector?`                                                           | 列后台任务 / 终止一个；selector 只作用于 list                                                           |
-| `wait`          | `jobs?`, `subagents?`, `mode?`, `timeout?`                                                                    | 等待多个 job / subagent；`all` / `any`；任意消息或 advisory 到达即打断（§26）                           |
-| `subagent`      | `description`, `prompt`, `anchor`, `permissions`                                                              | 创建带独立 anchor 与目标权限的子 Agent；不含 `cwd`                                                      |
+当前模型面由 `conformance/tools/*.pkl` 固定为恰好 41 个 flat 工具；每个工具的参数、target kind、selector profile、timeout 和 advisory 以 Pkl 为准，人类可读表与逐工具说明见 `docs/index.md`。分组如下：
 
-### 10.0 系统提示：跨工具流程
+| 组               | 工具                                                                                                                                                                                                                                                       |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 节点与 workspace | `node_ls`、`node_info`、`ws_open`、`ws_close`、`ws_ls`、`ws_stat`                                                                                                                                                                                          |
+| 默认目标         | `set_default_target`                                                                                                                                                                                                                                       |
+| 文件与搜索       | `read`、`write`、`edit`、`delete`、`glob`、`grep`                                                                                                                                                                                                          |
+| 执行             | `shell`、`job_ls`、`job_kill`、`wait`、`subagent`                                                                                                                                                                                                          |
+| 结果             | `result_ls`、`result_read`                                                                                                                                                                                                                                 |
+| MCP              | `mcp_ls`、`mcp_tool_describe`、`mcp_tool_call`、`mcp_res_ls`、`mcp_res`、`mcp_reload`                                                                                                                                                                      |
+| LSP              | `lsp_ls`、`lsp_stat`、`lsp_capabilities`、`lsp_diagnostics`、`lsp_definition`、`lsp_implementation`、`lsp_type_definition`、`lsp_references`、`lsp_hover`、`lsp_symbols`、`lsp_code_actions`、`lsp_rename`、`lsp_rename_file`、`lsp_request`、`lsp_reload` |
 
-跨工具、无法从单个 schema 推出的规则放在一个 system section（`ctx.systemPrompt.section({ name: 'grimoire-workflow', order: 100, text })`），约 1–2 KB：
-
-```text
-1. workspace open {node, path} 返回 name；之后所有工具的 workspace 用这个 name。
-2. anchor {node?, workspace?} 整组替换调用者默认值；只给调用字段 node 时，本次不继承 anchor.workspace。
-3. workspace 与 node=global 的 path 相对各自根；真实 node 无 workspace 时 path 必须绝对。
-4. 先 list 再调用：
-   mcp 空参列 server，给 server 展开 tools，再 mcp action=call。
-   lsp 空参列 server，再 action=diagnostics|definition|references|hover。
-   任何分页结果都带 next_selector；原样传回，不要自己算下一页。
-5. 列表返回字段；把字段原样传给下一个工具，不要拼字符串。
-6. 常见错误：node_required → 设 anchor 或传 node；ws_ambiguous → 同时传 node；ws_unknown → workspace open 或 list。
-```
-
-工具 description 只写局部事实与联动：
-
-- `anchor`：整组替换，不是合并；影响所有 `node?` / `workspace?` 字段。
-- `workspace`：`open` 返回的 `name` 就是其他工具的 workspace 值；`path` 是真实路径。
-- `read`：有 workspace 时 `path` 相对，否则绝对；`mode: "img"` 只对文件。
-- `mcp`：空参列 server；`server` 展开 tools；`action: "call"` 需要 `tool` + `arguments`。
-- `lsp`：空参列 server；导航需要 `line` / `column`。
-- `global*`：不需要 node/workspace，dsh 本地存储。
-
-不再注册 `docs` 工具；错误 message 直接给出下一步。
+跨工具流程由 `grimoire-workflow` system section 承载：先 `node_ls`/`ws_open`/`set_default_target`，再按 target 调用；列表返回字段并原样复制；任何 `next_selector` 原样传回；MCP 与 LSP 都先列 server，再按各自工具调用。
 
 ### 10.1 发现与调用
 
-- `mcp` 默认 `action:"list"` 返回每个 server 的 tool summary（`name`/`description?`），每批 32 条并返回 `next_selector`。
-- `mcp {action:"describe", …, server, tool}` 返回唯一完整 `Tool` 对象。
-- `mcp {action:"resources", …, server, selector?}` 读节点缓存的完整 resource 快照；模板只在第一批。
-- `mcp {action:"resource", …, server, uri, selector?}` 读一个资源；文本资源使用行 selector/raw，非文本保持 attachment/result 规则。
-- `mcp {action:"call", …, tool, arguments}` 调用。
-- `mcp_reload` 是唯一 MCP 生命周期工具：down → start，running → restart；`workspace open` 自动启动与 TTL 回收见 §24.1。
-- `lsp` 空参列 server；`diagnostics` 需要 `path`；`definition`/`references`/`hover` 需要 `line`/`column`。
-- 所有结果返回字段；模型复制字段。
-- `mcp.resources` 不在 wire 上暴露上游分页：节点拉完上游所有页并缓存，按资源 selector 分批；`resources/list_changed` 清空快照，续读旧 selector 报 `mcp_not_listed`。
-- `lsp` 的 server 行来自 `workspace.status` 的 `{server, status}`，没有单独的 `lsp.list`；跨 workspace fan-out 在 `packages/arcanist/src/runtime/fanout.ts`，默认上限 32 个 workspace。
-- 跨部署 fan-out 只枚举镜像里的 live workspace；离线节点不贡献任何行（而不是贡献超时行）。
-- LSP 导航超时结束该 LSP 会话，与格式化失败同一规则。
+- `mcp_ls` 列 server/tool summary；`mcp_tool_describe` 返回唯一完整 Tool；`mcp_res_ls`/`mcp_res` 读写资源；`mcp_tool_call` 执行；`mcp_reload` reconcile 配置。
+- 十五个 `lsp_*` 工具全部 workspace-only，`timeout` 以秒计且必填；`lsp_reload` 是唯一 LSP 生命周期工具。
+- 不注册 `docs` 工具；错误 message 直接给出下一步。
+- 所有静态资源读取只用字段 + selector 续读，不把静态资源转成 stored result。
 
 ### 10.2 结果形状
 
-```json
-read   → { text, first_line, last_line, total_lines, next_selector?, truncated, version, resolved_as }
-       | { entries[], ... } | { attachment, version }
-write  → { path, version, ... }
-delete → { path, deleted[], count, failed[] }
-mcp    → { servers[] } | { tools[], resources[] } | server 结果
-lsp    → { servers[] } | { diagnostics[] } | { locations[] } | hover
-global → { files[] } | 文本页
-result → { results[] } | { text, first_line, last_line, total_lines, next_selector?, truncated, closed }
-shell  → { resolved_as, tail: { stdout, stderr }, id?, facts }
-```
+结果形状以当前 operation 投影为准，文档逐工具列出；通用规则是：
 
-`selector` 是字符串数组：`A-B`、`A-`、`-N`、`A+C`、单行、多段并集，以及 `raw`
-（抑制 `N:` 前缀，`↳` 保留）。所有读动作共用这一套语法：文本动作按真实行计，列表动作按项计；`raw` 只允许文本动作，列表动作拒绝。每条分页结果带 `next_selector`，调用方原样传回。
+- 分页读取带 `text`/`entries` 或列表字段，以及 `next_selector?`、`truncated`、`total`。
+- 文件读取带 `version`；写/编辑带新 `version` 与 `before`/`after`。
+- 超预算执行与 MCP 动态调用返回 stored result id，由 `result_read`/`result_ls` 读取。
+- 失败统一为 `error.code` + `message` + `data`；目标与权限错误在离开宿主前判定。
 
 ### 10.3 预算
 
-- `mcp` 列表每 server 默认 32 个 tool，可用 selector 翻页；`truncated` + `total` + `next_selector`。
-- `lsp` 每个动作默认 300 项，可用 selector 翻页；只返回 server + status + capabilities 或该动作的行。
-- 大 schema 只在显式请求单个 tool 时返回。
+- 每个 selector profile 的默认页由 Pkl/`READ_CAPABILITIES` 固定：列表 300 或 64/32，logical 2000 folded units，real-line 300，image 单 token。
+- MCP schema 只在 `mcp_tool_describe` 显式请求时返回。
+- 超出预算的动态结果进入 stored result；静态读取只返回 `next_selector`，不转 result。
 
 ---
 
@@ -498,7 +451,7 @@ shell  → { resolved_as, tail: { stdout, stderr }, id?, facts }
 | sigil          | `node_unknown`                                      | 节点不存在                                                                                                                                   |
 | sigil          | `node_offline`                                      | 已知节点当前未连接                                                                                                                           |
 | sigil          | `node_degraded`                                     | 已连接但能力不完整                                                                                                                           |
-| sigil          | `node_required`                                     | 调用缺少 node，且 anchor 没有                                                                                                                |
+| sigil          | `target_required`                                   | 调用缺少 target，且当前 Agent 没有默认目标                                                                                                   |
 | sigil          | `unauthorized`                                      | 公钥不在 trusted，或签名不通过                                                                                                               |
 | sigil          | `name_conflict`                                     | 不同 `node_id` 占用在线别名                                                                                                                  |
 | sigil          | `ws_unknown`                                        | workspace 别名不存在                                                                                                                         |
@@ -533,14 +486,12 @@ shell  → { resolved_as, tail: { stdout, stderr }, id?, facts }
 
 - Rust：`cargo fmt`、严格 clippy、`cargo test` 通过；测试计数见测试输出。
 - Node：`pnpm check`、`pnpm test` 通过；测试计数见各包 `pnpm test` 输出。
-- 已实现：字段化 §10 工具面、`anchor`（整组替换/子 Agent 继承/跨 Agent 设置）、`node`/`workspace` 列表与生命周期、`read`（文件/目录/图片）、`write`/`edit`/`delete`、`global*`、`result`、`mcp`（列表/调用/资源/生命周期/跨 workspace fan-out）、`lsp`（列表/诊断/定义/引用/hover）、`shell`/`job_*`、`glob`/`grep`、`grimoire-workflow` system section。
+- 已实现：P10 平铺 41 工具面（`node_ls`/`node_info`、`ws_*`、`set_default_target`、`read`/`write`/`edit`/`delete`、`glob`/`grep`、`shell`、`job_ls`/`job_kill`、`result_ls`/`result_read`、六个 `mcp_*`、十五个 `lsp_*`、`wait`、`subagent`），每个目标工具只接受一个 `target`；默认目标整组替换；权限与子 Agent 权限子集；`grimoire-workflow` system section。
 - 已实现（Rust §17）：`fs.list`、`machine`、LSP UTF-16 navigation、MCP resources/templates、`lsp_exited`/`mcp_catalog_changed`、协议 `"3"`。
-- 已移除：沙盒、保护面、审批、grants、`res://` 工具面与旧 `docs` 工具；`docs/` 保留给人。
-- 真实 dsh + weaved E2E：12 个场景通过（standard 基线、文件循环、anchor、文件页/目录、global、MCP 40 tools/3 resources 含 selector 翻页、LSP、shell/job、错误码、协议版本、图片、stored result）；真实模型全量 E2E 见 §20，含 `mcp list → next_selector → list → describe → resource`。
-- 未实现：Windows Job Object、PTC、macOS/Android/iOS 特定工作；macOS Seatbelt 随沙盒删除。本轮不做，见 §15.1。
-- 目标未实现：统一 `wait`、`job.wait` RPC、全量/多 target `job_ls`、`job_finished` 空闲唤醒与完成 advisory 去重，见 §26；当前代码仍是 `job { action: list | kill }` + 仅注入通知。
-- 已实现（§27–§28）：共享 `result-core` native/WASM、宿主 result provider、`result_read` / `result_ls` 的 global target 与 global MCP call 后端；当前 grouped 工具面保持不变，41 工具原子切换见 P10。
-- 目标未实现：Pkl `execution` / `advisories` 的运行时消费与 drift gate，见 §29；当前 `job_finished` 仍不唤醒空闲 Agent，统一 wait/subagent 完成投递仍按 §26 待实现。
+- 已移除：沙盒、保护面、审批、grants、`res://` 工具面、旧 `docs` 工具、grouped `node`/`workspace`/`anchor`/`global`/`result`/`mcp`/`lsp`/`job` 注册及其 action 分支；`docs/` 保留给人。
+- 真实 dsh + weaved E2E：13 个场景 134 项检查通过（standard 基线、默认目标、文件循环、页/目录、global、MCP、LSP、shell/job、错误码、协议版本、图片、stored result、wait）；真实模型全量 E2E 21/21 通过，证据见 `plan/llm-problems.md` §10。
+- 未实现：Windows Job Object、PTC、MCP prompts、每 Agent 并发配额、`WATCH_TTL` 节点配置、macOS/Android/iOS 特定工作；macOS Seatbelt 随沙盒删除。
+- 已实现（§27–§29）：共享 `result-core` native/WASM、宿主 result provider、global result/MCP 后端；Pkl `execution`/`advisories` 的运行时消费、单一 wait 账本、空闲唤醒和完成 advisory 去重。
 - 2026-11-10 归并：原 `plan/pending.md` 的实现差异已并入 §5.1 / §7.2 / §8.1 / §10.1 / §13 / §16.3 / §19，未完成项进了 §15.1；该文件随后删除。
 
 ---
@@ -549,17 +500,14 @@ shell  → { resolved_as, tail: { stdout, stderr }, id?, facts }
 
 ### 15.1 未决
 
-| 项                            | 状态                                                                             |
-| ----------------------------- | -------------------------------------------------------------------------------- |
-| MCP prompts                   | 后续候选，见 §24.2；resources 已实现                                             |
-| LSP navigation                | 契约见 `docs/lsp.md`；不做 rename/code actions                                   |
-| 资源变更通知                  | `mcp_catalog_changed` / `lsp_exited` 已发；没有通用 resource changed kind        |
-| PTC 路线 A/B                  | 未选                                                                             |
-| 每 Agent 并发配额             | 未决                                                                             |
-| Windows Job Object            | 未修正                                                                           |
-| anchor 是否跨 compaction 保留 | 已定：保留（工具状态，不是上下文）；`compaction/end` 只清 push 与 lsp-hints 状态 |
-| observe TTL 是常量            | `WATCH_TTL = 10 min`，未做成节点配置                                             |
-| 大结果/建议通道               | 已落地（2026-11-10，见 §20）；后续结构收敛见 §21                                 |
+| 项                 | 状态                                                                      |
+| ------------------ | ------------------------------------------------------------------------- |
+| MCP prompts        | 后续候选，见 §24.2；resources 已实现                                      |
+| 资源变更通知       | `mcp_catalog_changed` / `lsp_exited` 已发；没有通用 resource changed kind |
+| PTC 路线 A/B       | 未选                                                                      |
+| 每 Agent 并发配额  | 未决                                                                      |
+| Windows Job Object | 未修正                                                                    |
+| observe TTL 是常量 | `WATCH_TTL = 10 min`，未做成节点配置                                      |
 
 ### 15.2 已否决
 
@@ -579,6 +527,8 @@ shell  → { resolved_as, tail: { stdout, stderr }, id?, facts }
 ---
 
 ## 16. TypeScript 结构：arcanist + adapter
+
+> 历史设计（2026-11-10）。本节保留包边界与领域划分的理由，但其中的 `anchor` 工具、grouped pseudocode 和 `resolveScope(args, anchor, …)` 签名已被 P10 平铺面取代；当前契约以 §22–§29 与 `packages/arcanist/src/tools/registry.ts` 为准。
 
 目标：**领域逻辑放一个不依赖 dsh 的 `arcanist` 包；dsh 侧只做接入与转换。**
 
@@ -1182,15 +1132,15 @@ mcp.resource            { workspace, server, uri, selector? }
 
 ## 18. 术语
 
-| 术语      | 含义                                         |
-| --------- | -------------------------------------------- |
-| node      | 一个 weaved 执行环境；一台机器可有多个 node  |
-| workspace | 节点内目录的别名，绑定到真实绝对路径         |
-| path      | 真实路径；有 workspace 时相对，否则绝对      |
-| anchor    | 当前 Agent 的默认 node/workspace；整组替换   |
-| sigil     | 独立 SDK：帧、认证、注册表                   |
-| weaved    | 节点侧二进制；fs/shell/job/workspace/LSP/MCP |
-| tier      | 技能的三层：global / node / ws               |
+| 术语           | 含义                                                                           |
+| -------------- | ------------------------------------------------------------------------------ |
+| node           | 一个 weaved 执行环境；一台机器可有多个 node                                    |
+| workspace      | 节点内目录的别名，绑定到真实绝对路径                                           |
+| path           | 真实路径；有 workspace 时相对，否则绝对                                        |
+| default target | 当前 Agent 的 `global`、`node:<name>` 或 `ws:<name>`；显式 `target` 整组替换它 |
+| sigil          | 独立 SDK：帧、认证、注册表                                                     |
+| weaved         | 节点侧二进制；fs/shell/job/workspace/LSP/MCP                                   |
+| tier           | 技能的三层：global / node / ws                                                 |
 
 ## 19. Mode 迁移落地状态（2026-11-09）
 
@@ -1202,7 +1152,7 @@ mcp.resource            { workspace, server, uri, selector? }
 - `standard` preset 没有 mode 行，保持 dsh 默认本地工具；`grimoire` preset 由 host 插件通过 `agentPresets` 内置声明（`src/host/preset.ts`，`ctx.inject` 等服务出现再注册），`e2e/fixtures/preset-grimoire.yml` 只剩 host 行与 `default` 覆盖。
 - 注册是 eager 的：有 registry 的部署即使没人选 grimoire 也会多挂一份组合，`preset.enabled: false` 是退路。registry 是 first-wins，插件先问 roster 再注册，已在册就不注册；若插件先注册，则 composition 自己的行会以重复失败，所以自声明 preset 的 profile 必须关掉内置声明。卸载会返回注销链，reload 不会与下一实例抢同一 id。
 - 旧的 `adapter/runtime.ts`、dsh 侧 image/result/push 实现、`res://` path/selector 模块已删除。
-- 静态 E2E 使用 `e2e/src/bin/mode.ts`；headless 是单模式 profile（`preset: "*"`）。它实际运行 `s0-standard` 加十个字段场景；`s-mode-*` 是 Web preset 矩阵的目标定义，不是 headless 场景，preset 隔离由真实 Web session 覆盖。
+- 静态 E2E 使用 `e2e/src/bin/mode.ts`；headless 是单模式 profile（`preset: "*"`）。它实际运行 `s0-standard` 加十二个字段场景；`s-mode-*` 是 Web preset 矩阵的目标定义，不是 headless 场景，preset 隔离由真实 Web session 覆盖。
 - 每个切片的门禁顺序是：reviewer 审核 → 静态 E2E → 提交，结论写进 commit body 的 `Gate:` 行；依赖边界由 `oxlint.config.ts` 的 `no-restricted-imports` 保证，不靠 review 记忆。
 - 运行时的失败模式（host 未加载、工具安装失败、preset 缺失、插件 reload、`/sigil` 被占用）见 `docs/modes.md`。
 - 2026-11-09 M6 真实模型验收：commit `9f04cd6`，dsh `0.2.1-rc.2`，weaved `0.0.0`，Litellm `deepseek-v4.1-flash`；E1/E2/E6/E7 为 headless 真实模型，E3/E4/E5 为真实 Web 进程/session 检查，E8 清理通过。证据与范围说明见 `docs/mode-acceptance.md`。
@@ -1241,6 +1191,8 @@ mcp.resource            { workspace, server, uri, selector? }
 - GlobalStore：`planWrite`/`planRemove` 纯策略 + `refuseWrite` 唯一错误投影 + 两个 applier；串行化仍归 Domain，单调版本与 exact seed 语义固定。（`198425e`）
 - 共享语料：`fixtures/selector-cases.json` 改名为 `conformance/selector-cases.json`，Rust 仍由 `include_str!` 读取，内容与顺序不变。（`7b33454`）
 - TS 侧直接静态导入：`selection.test.ts` 使用 `with { type: 'json' }` 导入同一语料，不再有 `readFileSync`/`JSON.parse`；不引入 macro、依赖或 Vitest 插件，只在 noEmit tsconfig 开启 `resolveJsonModule`。（`d95897c`）
+- P10 平铺面收口（2026-11-17）：旧 `anchor` 存储、`tools/scope`、grouped 注册与 grouped 分支从生产源码和测试中删除；唯一 selector 规则表合并为 `READ_CAPABILITIES`，flat LSP 的 logical/item profile 不再有第二张表；`conformance/architecture.test.ts` 保留被删文件清单作为源码面 drift 门禁。41 个工具的注册名由 Pkl/`CONTRACTS` 与 runtime 测试共同固定。
+- P10 验收：无 LLM 套件 13 个场景 134 项通过；真实 dsh + weaved + Litellm `deepseek-v4.1-flash` 全量 21/21 通过，20 次工具调用零 error。证据见 `plan/llm-problems.md` §10 与 `docs/mode-acceptance.md`。
 - 本轮执行契约 `plan/target.md` 与临时待办 `plan/todos.md` 在 §21 落地后删除；后续状态以本节为准。
 
 ---

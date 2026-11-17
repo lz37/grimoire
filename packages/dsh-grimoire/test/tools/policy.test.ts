@@ -21,10 +21,14 @@ function builtin(name: string): ToolDefinition {
 
 const EXCLUDED = ['working_directory', 'str_replace_editor', 'bash', 'pwsh', 'read_image'] as const
 // Names the remote surface registers over an inherited dsh tool.
-const REPLACED = ['read', 'write', 'edit', 'glob', 'grep', 'lsp'] as const
-// The host job tools are masked because the node owns jobs; the remote surface
-// registers one `job` tool instead of reusing their names.
-const REPLACED_WITHOUT_REGISTRATION = ['job_output', 'job_list', 'job_kill'] as const
+const REPLACED = ['read', 'write', 'edit', 'glob', 'grep'] as const
+// A `replace` row the flat surface covers with names of its own (`lsp_ls`,
+// `lsp_hover`, …): the inherited grouped name is still masked, and no tool of
+// that name is registered.
+const REPLACED_BY_RENAME = ['lsp'] as const
+// The host job family is masked because the node owns jobs. `job_kill` is
+// re-provided under its own flat name; the other two have no replacement.
+const REPLACED_WITHOUT_REGISTRATION = ['job_output', 'job_list'] as const
 const DISABLED = ['workflow', 'skill'] as const
 
 /**
@@ -83,7 +87,7 @@ describe('built-in tool policy', () => {
   })
 
   it('masks replace, disabled, and excluded names but never run_code', () => {
-    for (const name of [...REPLACED, ...DISABLED, ...EXCLUDED]) {
+    for (const name of [...REPLACED, ...REPLACED_BY_RENAME, ...DISABLED, ...EXCLUDED]) {
       expect(MASKED_TOOL_NAMES).toContain(name)
     }
     expect(MASKED_TOOL_NAMES).not.toContain('run_code')
@@ -96,7 +100,7 @@ describe('mask lifetime', () => {
   it('keeps excluded and disabled masks across unload while releasing replace masks', async () => {
     const host = await startPlugin({
       trusted: [],
-      tools: [...REPLACED, ...EXCLUDED, ...DISABLED].map(builtin),
+      tools: [...REPLACED, ...REPLACED_BY_RENAME, ...EXCLUDED, ...DISABLED].map(builtin),
     })
     hosts.push(host)
     // A deployment where PTC is visible by default: the installer opts it out.
@@ -105,6 +109,9 @@ describe('mask lifetime', () => {
     const agent = host.createAgent('agent-1')
     const installed = host.registry.visible(agent.id)
     for (const name of REPLACED) expect(installed.has(name)).toBe(true)
+    for (const name of REPLACED_BY_RENAME) {
+      expect(installed.has(name), `${name} is replaced by lsp_* and stays masked`).toBe(false)
+    }
     for (const name of REPLACED_WITHOUT_REGISTRATION) {
       expect(installed.has(name), `${name} should stay masked`).toBe(false)
     }
@@ -113,7 +120,7 @@ describe('mask lifetime', () => {
     }
     expect(installed.has('run_code')).toBe(false)
     expect(host.registry.own(agent.id)).toEqual(
-      expect.arrayContaining([...REPLACED, 'read', 'shell']),
+      expect.arrayContaining([...REPLACED, 'job_kill', 'lsp_ls', 'shell']),
     )
     // Images travel through `read ...:img`; no separate replacement exists.
     expect(host.registry.own(agent.id)).not.toContain('read_image')
@@ -130,8 +137,13 @@ describe('mask lifetime', () => {
     const afterUnload = host.registry.visible(agent.id)
     expect(host.registry.own(agent.id)).toHaveLength(0)
     for (const name of REPLACED) expect(afterUnload.has(name)).toBe(true)
+    // A rename has no registration to pair with the row, so its inherited name
+    // stays masked with the disabled group until the Agent itself is disposed.
+    for (const name of REPLACED_BY_RENAME) {
+      expect(afterUnload.has(name), `${name} stays masked until disposal`).toBe(false)
+    }
     for (const name of REPLACED_WITHOUT_REGISTRATION) {
-      expect(installed.has(name), `${name} should stay masked`).toBe(false)
+      expect(afterUnload.has(name), `${name} should stay masked`).toBe(false)
     }
     for (const name of [...EXCLUDED, ...DISABLED]) {
       expect(afterUnload.has(name), `${name} should stay masked`).toBe(false)
@@ -141,7 +153,7 @@ describe('mask lifetime', () => {
   it('releases every mask when the agent itself is disposed', async () => {
     const host = await startPlugin({
       trusted: [],
-      tools: [...REPLACED, ...EXCLUDED, ...DISABLED].map(builtin),
+      tools: [...REPLACED, ...REPLACED_BY_RENAME, ...EXCLUDED, ...DISABLED].map(builtin),
     })
     hosts.push(host)
     const agent = host.createAgent('agent-1')
@@ -149,7 +161,7 @@ describe('mask lifetime', () => {
 
     host.disposeAgent('agent-1')
     const afterDisposal = host.registry.visible(agent.id)
-    for (const name of [...REPLACED, ...EXCLUDED, ...DISABLED]) {
+    for (const name of [...REPLACED, ...REPLACED_BY_RENAME, ...EXCLUDED, ...DISABLED]) {
       expect(afterDisposal.has(name), `${name} should be unmasked`).toBe(true)
     }
     await host.close()

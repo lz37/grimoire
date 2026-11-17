@@ -162,12 +162,7 @@ export interface McpNodeCallOptions {
 }
 
 export interface McpSource {
-  list(
-    scope: Scope | undefined,
-    server?: string,
-    selector?: readonly string[],
-    surface?: ToolSurface,
-  ): Promise<Produced>
+  list(scope: Scope | undefined, server?: string, selector?: readonly string[]): Promise<Produced>
   /**
    * One tool. An absent selector answers the whole rendered document; a selector
    * array pages it as real lines, schema body included.
@@ -177,21 +172,14 @@ export interface McpSource {
     server: string,
     tool: string,
     selector?: readonly string[],
-    surface?: ToolSurface,
   ): Promise<Produced>
-  resources(
-    scope: Scope,
-    server: string,
-    selector?: readonly string[],
-    surface?: ToolSurface,
-  ): Promise<Produced>
+  resources(scope: Scope, server: string, selector?: readonly string[]): Promise<Produced>
   call(
     scope: Scope,
     server: string,
     tool: string,
     args: unknown,
     maxBytes?: number,
-    surface?: ToolSurface,
     options?: McpNodeCallOptions,
   ): Promise<Produced>
   resource(
@@ -200,7 +188,6 @@ export interface McpSource {
     uri: string,
     selector?: readonly string[],
     maxBytes?: number,
-    surface?: ToolSurface,
   ): Promise<Produced>
   control(scope: Scope, op: 'start' | 'stop' | 'restart', server?: string): Promise<Produced>
   reload(scope: Scope, server: string | undefined, timeout: number): Promise<Produced>
@@ -211,25 +198,15 @@ export interface McpSource {
    * refuses `mcp_unavailable` instead of addressing a node. Rendering is the
    * same catalog renderer the node plane uses, so both planes page identically.
    */
-  hostList(server?: string, selector?: readonly string[], surface?: ToolSurface): Promise<Produced>
-  hostResources(
-    server: string,
-    selector?: readonly string[],
-    surface?: ToolSurface,
-  ): Promise<Produced>
+  hostList(server?: string, selector?: readonly string[]): Promise<Produced>
+  hostResources(server: string, selector?: readonly string[]): Promise<Produced>
   hostResource(
     server: string,
     uri: string,
     selector?: readonly string[],
     maxBytes?: number,
-    surface?: ToolSurface,
   ): Promise<Produced>
-  hostDescribe(
-    server: string,
-    tool: string,
-    selector?: readonly string[],
-    surface?: ToolSurface,
-  ): Promise<Produced>
+  hostDescribe(server: string, tool: string, selector?: readonly string[]): Promise<Produced>
   hostReload(server: string | undefined, timeout: number): Promise<Produced>
   /**
    * One tool on the host plane for a `global` target.
@@ -244,12 +221,8 @@ export interface McpSource {
     tool: string,
     args: Readonly<Record<string, unknown>>,
     options: HostMcpCallOptions,
-    surface?: ToolSurface,
   ): Promise<Produced>
 }
-
-/** Which public tool spelling a continuation must name. */
-export type ToolSurface = 'grouped' | 'flat'
 
 /** Language servers. */
 export interface LspSource {
@@ -257,14 +230,14 @@ export interface LspSource {
     scope: Scope | undefined,
     selector?: readonly string[],
     deadlineMs?: number,
-    surface?: ToolSurface,
   ): Promise<Produced>
-  query(scope: Scope, op: LspOp, input: LspInput, surface?: ToolSurface): Promise<Produced>
+  query(scope: Scope, op: LspOp, input: LspInput): Promise<Produced>
 }
 
 /** The dsh-side global layer. */
 export interface GlobalSource {
-  list(selector?: readonly string[]): Promise<Produced>
+  /** List one virtual directory; `.` or an absent prefix lists the root. */
+  list(prefix?: string, selector?: readonly string[]): Promise<Produced>
   read(file: string, selector?: readonly string[]): Promise<Produced>
   write(file: string, body: string): Promise<Produced>
   edit(file: string, op: EditOp): Promise<Produced>
@@ -288,13 +261,8 @@ export type ResultPlace = Scope | HostResultPlace
 
 /** Stored results: the ones `shell`, a job or a global call produced. */
 export interface ResultSource {
-  list(place: ResultPlace, selector?: readonly string[], surface?: ToolSurface): Promise<Produced>
-  read(
-    place: ResultPlace,
-    id: string,
-    input: ResultReadInput,
-    surface?: ToolSurface,
-  ): Promise<Produced>
+  list(place: ResultPlace, selector?: readonly string[]): Promise<Produced>
+  read(place: ResultPlace, id: string, input: ResultReadInput): Promise<Produced>
 }
 
 /** Remote shell. */

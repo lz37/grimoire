@@ -7,17 +7,18 @@ export const s11Stream: Scenario = {
   task: 'stored stream result',
   nodes: ['a'],
   steps: [
-    { tool: 'anchor', args: { node: NODES.a.alias } },
+    { tool: 'set_default_target', args: { target: `node:${NODES.a.alias}` } },
     {
       tool: 'shell',
       args: {
         workdir: ROOT_A,
         command: "seq 1 20000; head -c 600 /dev/zero | tr '\\0' x; printf '\\n'",
         shell: 'bash',
+        timeout: 30000,
       },
     },
-    { tool: 'result', args: { id: '$JOB_ID', selector: ['-4'] } },
-    { tool: 'result', args: { id: '$JOB_ID', selector: ['1-3'] } },
+    { tool: 'result_read', args: { id: '$JOB_ID', selector: ['-4'] } },
+    { tool: 'result_read', args: { id: '$JOB_ID', selector: ['1-3'] } },
     { text: 'stream complete' },
   ],
   check({ rows }) {

@@ -46,7 +46,6 @@ describe('mcpList', () => {
       { node: 'dev', workspace: 'proj', root: '/roots/dev/proj' },
       'files',
       ['1-32'],
-      'flat',
     )
   })
 
@@ -60,7 +59,6 @@ describe('mcpList', () => {
       { node: 'dev', workspace: undefined, root: undefined },
       undefined,
       undefined,
-      'flat',
     )
   })
 
@@ -93,7 +91,7 @@ describe('mcpList', () => {
 
     await mcpList({ server: 'files', selector: ['1-32'] }, ctx)
 
-    expect(hostList).toHaveBeenCalledWith('files', ['1-32'], 'flat')
+    expect(hostList).toHaveBeenCalledWith('files', ['1-32'])
     expect(list).not.toHaveBeenCalled()
   })
 
@@ -104,7 +102,7 @@ describe('mcpList', () => {
 
     await mcpList({}, ctx)
 
-    expect(hostList).toHaveBeenCalledWith(undefined, undefined, 'flat')
+    expect(hostList).toHaveBeenCalledWith(undefined, undefined)
     expect(list).not.toHaveBeenCalled()
   })
 
@@ -130,7 +128,6 @@ describe('mcpList', () => {
       { node: 'dev', workspace: undefined, root: undefined },
       undefined,
       undefined,
-      'flat',
     )
     expect(hostList).not.toHaveBeenCalled()
   })
@@ -147,7 +144,6 @@ describe('mcpResources', () => {
       { node: 'dev', workspace: undefined, root: undefined },
       'files',
       ['33-64'],
-      'flat',
     )
   })
 
@@ -168,7 +164,7 @@ describe('mcpResources', () => {
 
     await mcpResources({ server: 'files', selector: ['33-64'] }, ctx)
 
-    expect(hostResources).toHaveBeenCalledWith('files', ['33-64'], 'flat')
+    expect(hostResources).toHaveBeenCalledWith('files', ['33-64'])
     expect(resources).not.toHaveBeenCalled()
   })
 })
@@ -186,9 +182,8 @@ describe('mcpResource', () => {
       'file:///tmp/a',
       ['100-200'],
       undefined,
-      'flat',
     )
-    expect(resource.mock.calls[0]).toHaveLength(6)
+    expect(resource.mock.calls[0]).toHaveLength(5)
   })
 
   it('accepts raw because a resource read is real lines', async () => {
@@ -203,7 +198,6 @@ describe('mcpResource', () => {
       'file:///tmp/a',
       ['raw'],
       undefined,
-      'flat',
     )
   })
 
@@ -214,7 +208,7 @@ describe('mcpResource', () => {
 
     await mcpResource({ server: 'files', uri: 'memo://a', selector: ['2-2'] }, ctx)
 
-    expect(hostResource).toHaveBeenCalledWith('files', 'memo://a', ['2-2'], undefined, 'flat')
+    expect(hostResource).toHaveBeenCalledWith('files', 'memo://a', ['2-2'], undefined)
     expect(resource).not.toHaveBeenCalled()
   })
 })
@@ -234,7 +228,6 @@ describe('mcpToolDescribe', () => {
       'files',
       'read_file',
       [],
-      'flat',
     )
   })
 
@@ -249,7 +242,6 @@ describe('mcpToolDescribe', () => {
       'files',
       'read_file',
       ['1-40'],
-      'flat',
     )
   })
 
@@ -264,7 +256,6 @@ describe('mcpToolDescribe', () => {
       'files',
       'read_file',
       ['raw'],
-      'flat',
     )
   })
 
@@ -275,7 +266,7 @@ describe('mcpToolDescribe', () => {
 
     await mcpToolDescribe({ server: 'files', tool: 'read_file', selector: ['1-40'] }, ctx)
 
-    expect(hostDescribe).toHaveBeenCalledWith('files', 'read_file', ['1-40'], 'flat')
+    expect(hostDescribe).toHaveBeenCalledWith('files', 'read_file', ['1-40'])
     expect(describeTool).not.toHaveBeenCalled()
   })
 })
@@ -298,7 +289,6 @@ describe('mcpToolCall', () => {
       'read_file',
       args,
       undefined,
-      'flat',
       { deadlineMs: 5000, signal: ctx.signal },
     )
     expect(received).toBe(args)
@@ -316,12 +306,11 @@ describe('mcpToolCall', () => {
       'ping',
       {},
       undefined,
-      'flat',
       { deadlineMs: 5000, signal: ctx.signal },
     )
   })
 
-  it('forwards the required timeout as the node request deadline and selects flat continuations', async () => {
+  it('forwards the required timeout as the node request deadline', async () => {
     const call = vi.fn(ok)
     const ctx = context(dev, { mcp: mcpWith({ call }) })
 
@@ -333,7 +322,6 @@ describe('mcpToolCall', () => {
       'ping',
       {},
       undefined,
-      'flat',
       { deadlineMs: 5, signal: ctx.signal },
     ])
   })
@@ -346,17 +334,11 @@ describe('mcpToolCall', () => {
 
     await mcpToolCall({ server: 'files', tool: 'read_file', arguments: args, timeout: 2500 }, ctx)
 
-    expect(hostCall).toHaveBeenCalledWith(
-      'files',
-      'read_file',
-      args,
-      {
-        timeout: 2500,
-        signal: ctx.signal,
-        agent: ctx.agentId,
-      },
-      'flat',
-    )
+    expect(hostCall).toHaveBeenCalledWith('files', 'read_file', args, {
+      timeout: 2500,
+      signal: ctx.signal,
+      agent: ctx.agentId,
+    })
     expect(call).not.toHaveBeenCalled()
   })
 
@@ -375,7 +357,6 @@ describe('mcpToolCall', () => {
         signal: ctx.signal,
         agent: ctx.agentId,
       },
-      'flat',
     )
   })
 
@@ -395,7 +376,6 @@ describe('mcpToolCall', () => {
       'ping',
       {},
       undefined,
-      'flat',
       { deadlineMs: 2500, signal: ctx.signal },
     )
     expect(hostCall).not.toHaveBeenCalled()

@@ -9,9 +9,7 @@ import {
   waitRequestOf,
 } from '#arcanist/operations/wait'
 import { renderWait, waitProduced } from '#arcanist/sources/wait'
-import { createTools } from '#arcanist/tools/index'
 import { createContractTools } from '#arcanist/tools/registry'
-import { waitTool } from '#arcanist/tools/wait'
 
 import { makeContext } from '../support/context.js'
 
@@ -239,14 +237,12 @@ describe('wait rendering', () => {
 })
 
 describe('wait tool surface', () => {
-  it('is registered on the current createTools surface', () => {
-    expect(createTools().map((tool) => tool.name)).toContain('wait')
-  })
-
   it('declares the contract bounds and both modes', () => {
-    const timeout = waitTool.parameters.properties['timeout']
+    const waitContract = CONTRACTS.find((contract) => contract.adapter === 'wait.settle')
+    if (waitContract === undefined) throw new Error('missing wait contract')
+    const timeout = waitContract.parameters.properties['timeout']
     expect(timeout).toMatchObject({ type: 'integer', minimum: 1, maximum: MAX_WAIT_TIMEOUT_MS })
-    expect(waitTool.parameters.properties['mode']).toMatchObject({
+    expect(waitContract.parameters.properties['mode']).toMatchObject({
       type: 'string',
       enum: ['all', 'any'],
     })
@@ -314,12 +310,21 @@ describe('wait tool surface', () => {
   })
 
   it('executes through the same settle path as the flat operation', async () => {
+    const waitContract = CONTRACTS.find((contract) => contract.adapter === 'wait.settle')
+    if (waitContract === undefined) throw new Error('missing wait contract')
+    const stages: ContractStages = {
+      resolveTarget: () => undefined,
+      authorizeTarget: () => undefined,
+    }
+    const tool = createContractTools([waitContract], stages, {
+      'wait.settle': OPERATIONS['wait.settle'],
+    })[0]
     const settle = vi.fn<WaitSource['settle']>(async () =>
       result({ jobs: [{ node: 'dev', id: 'j1', status: 'completed' }] }),
     )
     const ctx = makeContext({ wait: { settle } })
 
-    const produced = await waitTool.execute({ jobs: [{ target: 'node:dev', id: 'j1' }] }, ctx)
+    const produced = await tool.execute({ jobs: [{ target: 'node:dev', id: 'j1' }] }, ctx)
 
     expect(settle.mock.calls).toHaveLength(1)
     expect(produced.text).toContain('job dev/j1 (completed)')

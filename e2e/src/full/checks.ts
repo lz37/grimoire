@@ -4,16 +4,16 @@ import type { DshEvent } from '../harness/events.ts'
 import type { Check } from '../mode/scenario.ts'
 
 const REQUIRED = [
-  'node',
-  'workspace',
-  'anchor',
+  'node_ls',
+  'ws_open',
+  'set_default_target',
   'read',
   'write',
   'edit',
   'glob',
   'grep',
   'shell',
-  'mcp',
+  'mcp_ls',
 ] as const
 
 /** Every tool name the turn called, in order. */
@@ -37,32 +37,39 @@ export function fullChecks(code: number, events: readonly DshEvent[]): Check[] {
     typeof value === 'object' && value !== null && !Array.isArray(value)
       ? (value as Record<string, unknown>)
       : {}
-  const mcp = rows.filter((row) => row.tool === 'mcp').map((row) => input(row.input))
-  const mcpList = mcp.filter((entry) => (entry.action ?? 'list') === 'list')
-  const mcpDescribe = mcp.filter((entry) => entry.action === 'describe')
-  const mcpResource = mcp.filter((entry) => entry.action === 'resource')
-  const resultRead = rows.filter((row) => row.tool === 'result').map((row) => input(row.input))
-  const shell = rows.filter((row) => row.tool === 'shell').map((row) => input(row.input))
+  const inputsOf = (tool: string): Record<string, unknown>[] =>
+    rows.filter((row) => row.tool === tool).map((row) => input(row.input))
+  const mcpList = inputsOf('mcp_ls')
+  const mcpDescribe = inputsOf('mcp_tool_describe')
+  const mcpResource = inputsOf('mcp_res')
+  const resultRead = inputsOf('result_read')
+  const shell = inputsOf('shell')
+  const globalWrites = inputsOf('write').filter((entry) => entry.target === 'global')
+  const globalReads = inputsOf('read').filter((entry) => entry.target === 'global')
   return [
     [code === 0, `dsh exited ${code}`],
-    [called.has('node'), `node was called: ${names.join(', ')}`],
-    [called.has('workspace'), 'workspace was called'],
-    [called.has('anchor'), 'anchor was called'],
+    [called.has('node_ls'), `node_ls was called: ${names.join(', ')}`],
+    [called.has('ws_open'), 'ws_open was called'],
+    [called.has('set_default_target'), 'set_default_target was called'],
     [called.has('read'), 'read was called'],
     [called.has('write'), 'write was called'],
     [called.has('edit'), 'edit was called'],
     [called.has('glob'), 'glob was called'],
     [called.has('grep'), 'grep was called'],
     [called.has('shell'), 'shell was called'],
-    [called.has('result'), 'result was called (job output)'],
-    [called.has('job'), 'job was called (list or kill)'],
-    [called.has('global'), 'global was called'],
-    [called.has('mcp'), 'mcp was called (list, continue, describe, resource)'],
+    [called.has('result_read'), 'result_read was called (job output)'],
+    [called.has('job_ls'), 'job_ls was called'],
+    [called.has('job_kill'), 'job_kill was called'],
+    [
+      globalWrites.length > 0 && globalReads.some((entry) => entry.path === 'AGENTS.md'),
+      `the global file was written and read back: ${JSON.stringify(globalWrites)}`,
+    ],
+    [called.has('mcp_ls'), 'mcp_ls was called'],
     [
       mcpList.length >= 2 && mcpList.some((entry) => Array.isArray(entry.selector)),
-      `mcp list was continued with a selector: ${JSON.stringify(mcpList)}`,
+      `mcp_ls was continued with a selector: ${JSON.stringify(mcpList)}`,
     ],
-    [mcpDescribe.length >= 1, 'mcp describe was called'],
+    [mcpDescribe.length >= 1, 'mcp_tool_describe was called'],
     [
       mcpResource.some(
         (entry) =>
@@ -70,7 +77,7 @@ export function fullChecks(code: number, events: readonly DshEvent[]): Check[] {
           Array.isArray(entry.selector) &&
           entry.selector.includes('301-301'),
       ),
-      `mcp resource used the requested text window: ${JSON.stringify(mcpResource)}`,
+      `mcp_res used the requested text window: ${JSON.stringify(mcpResource)}`,
     ],
     [
       shell.some(
@@ -80,7 +87,7 @@ export function fullChecks(code: number, events: readonly DshEvent[]): Check[] {
     ],
     [
       resultRead.some((entry) => Array.isArray(entry.selector) && entry.selector.includes('-20')),
-      `result read the stored tail: ${JSON.stringify(resultRead)}`,
+      `result_read read the stored tail: ${JSON.stringify(resultRead)}`,
     ],
     [REQUIRED.every((name) => called.has(name)), 'every required tool was reached'],
   ]

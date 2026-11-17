@@ -1,25 +1,24 @@
 # Search
 
-Two tools: `glob` lists paths, `grep` searches contents. Both walk **one root on one node**. There is no multi-node search: to search three machines, make three calls.
+Two tools: `glob` lists paths, `grep` searches contents. Both walk **one root on one node or one workspace**. There is no multi-node search and no global search: to search three machines, make three calls.
 
 Use `glob` when you want names, `grep` when you want text.
 
 ## Common fields
 
-| Field       | Notes                                                                    |
-| ----------- | ------------------------------------------------------------------------ |
-| `node`      | Node alias. Falls back to the anchor.                                    |
-| `workspace` | Workspace alias. Falls back to the anchor.                               |
-| `path`      | Required. The root to walk. Relative with a workspace, absolute without. |
-| `pattern`   | Required. A glob for `glob`; a Rust regular expression for `grep`.       |
-| `selector`  | Item ranges over matches. Default `["1-1000"]`; `raw` is rejected.       |
+| Field      | Notes                                                                       |
+| ---------- | --------------------------------------------------------------------------- |
+| `target`   | `node:<node>` or `ws:<workspace>`. Omit to use this Agent's default target. |
+| `path`     | Required. The root to walk: relative for `ws:`, absolute for `node:`.       |
+| `pattern`  | Required. A glob for `glob`; a Rust regular expression for `grep`.          |
+| `selector` | Item ranges over matches. Default `["1-1000"]`; `raw` is rejected.          |
 
-`path` follows the file path rules (`docs/files.md`): relative and inside the workspace root when one is set, absolute otherwise. The root must exist. A wildcard in `path` is a literal path character, and a path that contains one is usually just not found.
+`path` follows the file path rules (`docs/files.md`): relative and inside the workspace root for a `ws:` target, absolute for a `node:` target. The root must exist. A wildcard in `path` is a literal path character, and a path that contains one is usually just not found. The `global` target is not accepted, because the global layer is not a filesystem to walk.
 
 ## glob
 
 ```json
-{ "node": "dev", "workspace": "proj", "path": ".", "pattern": "src/**/*.ts" }
+{ "target": "ws:proj", "path": ".", "pattern": "src/**/*.ts" }
 ```
 
 ```json
@@ -41,7 +40,7 @@ Use `glob` when you want names, `grep` when you want text.
 ## grep
 
 ```json
-{ "node": "dev", "workspace": "proj", "path": "src", "pattern": "TODO" }
+{ "target": "ws:proj", "path": "src", "pattern": "TODO" }
 ```
 
 ```json
@@ -74,18 +73,18 @@ Use `glob` when you want names, `grep` when you want text.
 
 ## Common errors
 
-| Code                            | Meaning                                                                                              |
-| ------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| `node_required`                 | No node in the call and none in the anchor.                                                          |
-| `node_unknown` / `node_offline` | Unknown alias, or known but not connected.                                                           |
-| `ws_unknown` / `ws_ambiguous`   | The workspace alias is unknown, or exists on several nodes.                                          |
-| `path_invalid`                  | The root shape is wrong, or the root does not exist.                                                 |
-| `bad_frame`                     | The pattern is malformed: an absolute, NUL-bearing, or `..` glob, or an empty or uncompilable regex. |
-| `timeout` / `cancelled`         | The call's deadline elapsed, or it was cancelled.                                                    |
+| Code                    | Meaning                                                                                                      |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `target_invalid`        | Malformed target, a target kind this tool does not accept (including `global`), or no target and no default. |
+| `target_denied`         | The target is outside this Agent's permissions.                                                              |
+| `path_invalid`          | The root shape is wrong, or the root does not exist.                                                         |
+| `bad_frame`             | The pattern is malformed: an absolute, NUL-bearing, or `..` glob, or an empty or uncompilable regex.         |
+| `timeout` / `cancelled` | The call's deadline elapsed, or it was cancelled.                                                            |
 
 ## Limits
 
-- One root per call on one node.
+- One root per call on one node or workspace.
 - One pattern per call.
 - At most 1000 matches returned.
 - Ignore rules and hidden-entry rules apply; there is no flag to include them.
+- No node-wide or cross-node search, and no global search.

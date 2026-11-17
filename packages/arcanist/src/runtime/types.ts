@@ -1,5 +1,4 @@
 import type { AgentAccessStore } from '#arcanist/domain/access'
-import type { AnchorStore } from '#arcanist/domain/anchor'
 import type { WorkspaceLocation } from '#arcanist/domain/target'
 import type { ObservationStore } from '#arcanist/ports/types'
 import type {
@@ -16,7 +15,7 @@ import type { AdviceProvider } from '#arcanist/runtime/advice'
 import type { FanoutOptions } from '#arcanist/runtime/fanout'
 import type { WaitSource } from '#arcanist/sources/types'
 import type { ContractStages } from '#arcanist/tools/pipeline'
-import type { CallContext, ToolContext } from '#arcanist/tools/spec'
+import type { CallContext, ToolContext, ToolSpec } from '#arcanist/tools/spec'
 
 /** Optional context push applied to one successful workspace open. */
 export interface PushPort {
@@ -86,12 +85,13 @@ export interface ArcanistOptions {
 /** Build one call's complete tool context from the call's own facts. */
 export type ContextFor = (call: CallContext) => ToolContext
 
-/** The process-wide core: anchors, observations, and the per-call factory. */
+/** The process-wide core: access, observations, and the per-call factory. */
 export interface Arcanist {
-  readonly anchors: AnchorStore
   readonly access: AgentAccessStore
   readonly targetStages: ContractStages
   readonly observations: ObservationStore
+  /** The 40 arcanist-owned contract tools; the host adds the subagent wrapper. */
+  readonly toolSpecs: readonly ToolSpec[]
   readonly contextFor: ContextFor
   /** Drop workspace listings that came from one replaced node identity. */
   forgetNodeId(nodeId: string): void

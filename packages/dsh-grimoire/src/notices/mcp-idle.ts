@@ -60,11 +60,10 @@ export function mcpIdleStoppedText(node: string, stop: McpIdleStop): string {
   return (
     `${MCP_IDLE_STOPPED_LABEL} node ${node} stopped MCP server "${stop.server}" in workspace ` +
     `"${stop.workspace}" after ${stop.idleMs} ms without a request. Its tools answer ` +
-    `\`mcp_unavailable\` with reason \`idle_stopped\` until it is started again: call the ` +
-    `\`mcp\` tool with \`{action: "start", node: "${node}", workspace: "${stop.workspace}", ` +
-    `server: "${stop.server}"}\`. If that workspace is no longer open, list it with the ` +
-    `\`workspace\` tool using \`{node: "${node}", name: "${stop.workspace}"}\` and reopen it ` +
-    `by its path.`
+    `\`mcp_unavailable\` with reason \`idle_stopped\` until it is started again: call ` +
+    `\`mcp_reload { target: ${JSON.stringify(`ws:${stop.workspace}`)}, server: ${JSON.stringify(stop.server)}, timeout: 30000 }\`. ` +
+    `If that workspace is no longer open, find it with \`ws_ls\` and reopen it with ` +
+    `\`ws_open { target: ${JSON.stringify(`node:${node}`)}, path: "..." }\`.`
   )
 }
 

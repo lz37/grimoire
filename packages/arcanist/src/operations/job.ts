@@ -280,7 +280,7 @@ export const jobList: Operation = async (args, ctx) => {
  * `job.kill`: stop one background job.
  *
  * Job ids live on the node, not in a workspace, so only the resolved node name
- * travels — the same input the grouped tool built. The stored result survives the
+ * travels — the same input the flat `job_kill` contract names. The stored result survives the
  * kill and is read with `result_read`.
  */
 export const jobKill: Operation = async (args, ctx) => {

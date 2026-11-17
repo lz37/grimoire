@@ -71,13 +71,13 @@ const task = (root: string): string =>
     'Work on the node called ' +
       NODE.alias +
       '. Do these steps in order and use the tools, not your imagination:',
-    `1. List the nodes, then open the workspace at ${root} named ${WORKSPACE}, then anchor to that node and workspace.`,
-    `2. read ${root}/notes.txt, then write a new file ${root}/cycle.txt with "alpha\\n", then edit it to "beta", then read it back.`,
+    `1. List the nodes with node_ls, open the workspace at ${root} named ${WORKSPACE} with ws_open using target "node:${NODE.alias}", then set the default target to "ws:${WORKSPACE}".`,
+    '2. With that default target: read notes.txt, write a new file cycle.txt with "alpha\\n", edit it to "beta", then read it back.',
     '3. Use glob for "*.txt" and grep for "beta" under the workspace.',
-    '4. Run `printf "fg-ok\\n"` in the workspace with shell, then start `seq 1 5000` in the background.',
-    '5. Read the background job with result using selector ["-20"], then list the jobs and kill it.',
-    '6. Write a global file named AGENTS.md with the text "# full e2e", then read it back.',
-    '7. Use mcp: list the workspace server, copy the default page\'s next_selector into a second list, describe the last tool, and read resource memo://full with selector ["301-301"].',
+    '4. Run `printf "fg-ok\\n"` in the workspace with shell and timeout 30000, then start `seq 1 5000` in the background with timeout 30000.',
+    '5. Read the background job with result_read using the id the start returned and selector ["-20"], then list the jobs with job_ls and kill it with job_kill.',
+    '6. Write the global file AGENTS.md with write using target "global" and path "AGENTS.md", then read it back with read and the same target.',
+    '7. MCP: call mcp_ls for server "full", copy the default page\'s next_selector into a second mcp_ls, describe the last tool with mcp_tool_describe, and read resource memo://full with mcp_res and selector ["301-301"].',
     'When every step succeeded, reply with the single line ALL-COMPLETE.',
   ].join('\n')
 

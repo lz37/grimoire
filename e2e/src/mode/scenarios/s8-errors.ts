@@ -8,42 +8,50 @@ export const s8Errors: Scenario = {
   nodes: ['a', 'b'],
   steps: [
     { tool: 'read', args: { path: 'hello.txt' } },
-    { tool: 'workspace', args: { action: 'open', node: NODES.a.alias, path: ROOT_A } },
-    { tool: 'workspace', args: { action: 'open', node: NODES.b.alias, path: ROOT_B } },
-    { tool: 'anchor', args: { workspace: 'root' } },
+    { tool: 'ws_open', args: { target: `node:${NODES.a.alias}`, path: ROOT_A, name: 'root' } },
+    { tool: 'ws_open', args: { target: `node:${NODES.b.alias}`, path: ROOT_B, name: 'root' } },
+    { tool: 'set_default_target', args: { target: 'ws:root' } },
     { tool: 'read', args: { path: 'hello.txt' } },
-    { tool: 'anchor', args: { workspace: 'nope-field' } },
+    { tool: 'set_default_target', args: { target: 'ws:nope-field' } },
     { tool: 'read', args: { path: 'hello.txt' } },
-    { tool: 'anchor', args: { node: NODES.a.alias } },
-    { tool: 'mcp', args: { action: 'call', server: 'e2e', tool: 'echo', arguments: {} } },
+    { tool: 'set_default_target', args: {} },
+    { tool: 'mcp_tool_call', args: { server: 'e2e', tool: 'echo', arguments: {}, timeout: 10000 } },
     { text: 'errors complete' },
   ],
   check({ rows }) {
-    const [noNode, openA, openB, , ambiguous, , unknown, , noWorkspace] = rows
+    const [noTarget, openA, conflict, , pinned, unknown, stillPinned, clear, noWorkspace] = rows
     const checks: Check[] = []
     checks.push([
-      noNode.status !== 'completed' && noNode.result.includes('node_required'),
-      `read without node or anchor → node_required: ${noNode.result.slice(0, 200)}`,
+      noTarget.result.includes('target_invalid') && noTarget.result.includes('target_missing'),
+      `read without a target or default → target_missing: ${noTarget.result.slice(0, 200)}`,
     ])
     checks.push([
-      openA.result.includes(`node=${NODES.a.alias} workspace=root`) &&
-        openB.result.includes(`node=${NODES.b.alias} workspace=root`),
-      `the same alias is open on two nodes: ${openA.result.slice(0, 120)} | ${openB.result.slice(0, 120)}`,
+      openA.result.includes(`node=${NODES.a.alias} workspace=root`),
+      `ws_open binds the alias on its node: ${openA.result.slice(0, 200)}`,
     ])
     checks.push([
-      ambiguous.status !== 'completed' &&
-        ambiguous.result.includes('ws_ambiguous') &&
-        ambiguous.result.includes(NODES.a.alias) &&
-        ambiguous.result.includes(NODES.b.alias),
-      `workspace-only call on a shared alias → ws_ambiguous naming both nodes: ${ambiguous.result.slice(0, 300)}`,
+      conflict.result.includes('ws_name_taken') && conflict.result.includes('root'),
+      `the same alias on a second node is refused, not silently merged: ${conflict.result.slice(0, 300)}`,
     ])
     checks.push([
-      unknown.status !== 'completed' && unknown.result.includes('ws_unknown'),
-      `unknown workspace → ws_unknown: ${unknown.result.slice(0, 200)}`,
+      pinned.status === 'completed' && pinned.result.includes('hello from node a'),
+      `an explicit default workspace resolves the read: ${pinned.result.slice(0, 200)}`,
     ])
     checks.push([
-      noWorkspace.status !== 'completed' && noWorkspace.result.includes('target_required'),
-      `mcp without a workspace → target_required: ${noWorkspace.result.slice(0, 200)}`,
+      unknown.result.includes('target_invalid') && unknown.result.includes('workspace_unknown'),
+      `an unknown workspace default → workspace_unknown: ${unknown.result.slice(0, 200)}`,
+    ])
+    checks.push([
+      stillPinned.status === 'completed' && stillPinned.result.includes('hello from node a'),
+      `a refused replacement leaves the old default in place: ${stillPinned.result.slice(0, 200)}`,
+    ])
+    checks.push([
+      clear.result.includes('default target cleared'),
+      `set_default_target with no target clears it: ${clear.result}`,
+    ])
+    checks.push([
+      noWorkspace.result.includes('target_missing') && !noWorkspace.result.includes('mcp_'),
+      `a target-requiring MCP call with no default is refused before any node call: ${noWorkspace.result.slice(0, 200)}`,
     ])
     return checks
   },

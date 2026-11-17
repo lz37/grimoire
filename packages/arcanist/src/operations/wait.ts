@@ -88,8 +88,7 @@ function timeoutOf(value: unknown): number {
 }
 
 /**
- * Read and validate the wait fields both the flat contract and the grouped
- * tool carry.
+ * Read and validate the wait fields the flat contract carries.
  *
  * At least one job or subagent is required: a wait for nothing would block for
  * a budget and answer with no reference, which is not a wait at all. Defaults

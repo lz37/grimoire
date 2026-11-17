@@ -139,7 +139,7 @@ export function renderHint(input: {
   }
   lines.push(
     '',
-    `After writing it, reload that workspace with the \`workspace\` tool: \`{action: "reload", node: "${node}", name: "${workspace}"}\` — nothing is started now, and servers start lazily on the next matching write, edit or lsp diagnostics.`,
+    `After writing it, reload that workspace with \`lsp_reload\`: \`{target: ${JSON.stringify(`ws:${workspace}`)}, server: "*", timeout: 30}\` — nothing is started now, and servers start lazily on the next matching write, edit or LSP call.`,
   )
   return lines.join('\n')
 }

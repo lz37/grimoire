@@ -1,6 +1,6 @@
 # Nodes
 
-A node is one machine running `weaved` and connected to this dsh. Its alias is the `node` value every other tool accepts; its `node_id` is identity metadata only and is never passed as an address.
+A node is one machine running `weaved` and connected to this dsh. Its alias is the value inside `target: "node:<node>"`; its `node_id` is identity metadata only and is never passed as an address.
 
 ## Listing and info
 
@@ -9,18 +9,20 @@ A node is one machine running `weaved` and connected to this dsh. Its alias is t
 ```
 
 ```json
-{ "name": "dev" }
+{ "target": "node:dev" }
 ```
 
-`node` with no arguments lists `{ "nodes": [...] }`; with `name` it answers one row plus the fields only an explicit lookup carries. Listing is a registry read: it contacts no node and works while every node is offline. The listing selector is an item range, default 300; a page with more carries `next_selector`.
+`node_ls` takes no target and lists `{ "nodes": [...] }`; `node_info` with `target: "node:dev"` answers one row plus the fields only an explicit lookup carries. `node_info { "target": "global" }` describes the global virtual layer instead. Omitting `target` in `node_info` uses this Agent's default target, which must be `global` or a `node:` target; a workspace default is `target_invalid` (`kind_not_allowed`).
 
-`node { name }` accepts a logical/folded selector over the description text. Omitting it keeps the legacy whole description; passing `[]` selects the default `folded:1-2000` page. Identity and metadata remain complete, and a partial description carries `next_selector` and a fully populated `next: node { name, selector }` call. Selection happens over the host registry's retained full text, so offline info pages the same way and no node RPC is reintroduced.
+Listing is a registry read: it contacts no node and works while every node is offline. The listing selector is an item range, default 300; a page with more carries `next_selector`.
+
+`node_info` accepts a logical/folded selector over the description text. Omitting it asks for the default `folded:1-2000` page; `raw` suppresses line numbers. Identity and metadata remain complete, and a partial description carries `next_selector`. Selection happens over the host registry's retained full text, so offline info pages the same way and no node RPC is reintroduced. The `global` target answers from what the host really has: with no description the page is empty rather than invented prose.
 
 A row has these fields:
 
 | Field                 | Meaning                                                                                        |
 | --------------------- | ---------------------------------------------------------------------------------------------- |
-| `name`                | The alias to pass as `node`. Lowercase letters, digits, `.`, `_`, `-`.                         |
+| `name`                | The alias to pass inside `target` as `node:<name>`. Lowercase letters, digits, `.`, `_`, `-`.  |
 | `node_id`             | Stable identity. Metadata only.                                                                |
 | `status`              | `online`, `offline`, or `degraded` (connected, but a capability is missing).                   |
 | `os` / `arch`         | What the node reported at handshake.                                                           |
@@ -30,7 +32,7 @@ A row has these fields:
 | `last_seen`           | When the last frame from this node arrived (ISO 8601).                                         |
 | `description_summary` | First non-empty line of the node's description, trimmed and cut at 256 bytes. Empty when none. |
 
-`node { "name": "dev" }` returns that row plus:
+`node_info { "target": "node:dev" }` returns that row plus:
 
 | Field         | Meaning                                                                  |
 | ------------- | ------------------------------------------------------------------------ |
@@ -50,6 +52,7 @@ It is node-provided notes, not instructions, policy, or authorization. It never 
 - `status: "online"` in a listing is a registry fact, not proof that a node is still reachable. If a call fails with `node_offline`, list again: a renamed or re-keyed node appears under its new identity.
 - Pick a shell family from the `shells` map rather than guessing. Naming a family the node does not serve fails with `shell_unavailable`, and the error lists the families it does serve.
 - `machine` groups nodes; it never addresses one. A devcontainer per service on one host is several nodes sharing one `machine`.
+- `set_default_target { "target": "node:dev" }` pins a default for this Agent; it is never inherited by a subagent.
 
 ## Configuration
 
@@ -87,7 +90,7 @@ sh = "/bin/sh"
 - `[shells]` declares the families this node can run and their absolute paths. A family that is missing or not executable is advertised as unavailable rather than replaced.
 - `[environment]` controls direnv for the node: whether it runs when a workspace opens, which binary to use, and its budget.
 - `[mcp] idle_ms` applies only to workspace `.mcp.json` servers: it is how long an unused server may stay running before the node reclaims it, defaults to `900000`, and `0` never reclaims.
-- `[mcp.servers.<name>]` declares optional node-resident stdio MCP servers. `command` is required and non-empty; `args`, `env`, `cwd`, and `enabled` are optional (`enabled` defaults to `true`). Environment values expand `${VAR}` at start; a relative `cwd` resolves from the `weaved.toml` directory. Node servers start with weaved, have no idle TTL, and are reconciled by node-targeted `mcp_reload`.
+- `[mcp.servers.<name>]` declares optional node-resident stdio MCP servers. `command` is required and non-empty; `args`, `env`, `cwd`, and `enabled` are optional (`enabled` defaults to `true`). Environment values expand `${VAR}` at start; a relative `cwd` resolves from the `weaved.toml` directory. Node servers start with weaved, have no idle TTL, and are reconciled by `mcp_reload` with a `node:` target.
 - Node configuration has no confinement or per-workspace policy section, and a workspace's `.weaved.toml` is not read. The node does not wrap child processes.
 
 ## Identity and state
@@ -116,28 +119,31 @@ A node has two filesystem roots, and weaved writes only one of them:
 
 A devcontainer is a provisioning layer, not a weaved backend: weaved is installed inside the container.
 
-- `workspace open` never builds or starts a container. `devcontainer up` is a human or external-CLI action.
+- `ws_open` never builds or starts a container. `devcontainer up` is a human or external-CLI action.
 - A stopped container is an offline node; a deleted container is a node that no longer exists.
 - Put the config and state directory on a persistent volume when the identity must be stable. An `emptyDir` state directory means a new key pair on every restart, which sigil sees as a new node; the old name may stay claimed until its dropped connection closes.
 - One devcontainer is one node. Several devcontainers on one host are several nodes grouped by `machine`.
 
 ## Platform boundaries
 
-- **Windows**: `job.kill` group ownership is not fully corrected, and real Windows acceptance is outstanding. `shell` and file calls work.
+- **Windows**: `job_kill` group ownership is not fully corrected, and real Windows acceptance is outstanding. `shell` and file calls work.
 - **macOS**: no confinement layer remains; the platform-specific implementation was removed with the rest.
 - **Android / iOS**: `agents_root` is platform-defined. Without a writable filesystem the node tier does not exist, and callers see no `agents_root` rather than an error.
 
 ## Errors
 
-| Code               | Meaning                                                |
-| ------------------ | ------------------------------------------------------ |
-| `node_unknown`     | The alias is not registered.                           |
-| `node_offline`     | The alias is known but no connection is live.          |
-| `node_degraded`    | Connected, but a capability the call needs is missing. |
-| `version_mismatch` | The node speaks an incompatible protocol version.      |
+| Code               | Meaning                                                        |
+| ------------------ | -------------------------------------------------------------- |
+| `target_invalid`   | Malformed target, wrong kind, or no target and no default.     |
+| `target_denied`    | The node or global target is outside this Agent's permissions. |
+| `node_unknown`     | The alias is not registered.                                   |
+| `node_offline`     | The alias is known but no connection is live.                  |
+| `node_degraded`    | Connected, but a capability the call needs is missing.         |
+| `version_mismatch` | The node speaks an incompatible protocol version.              |
 
 ## Limits
 
-- `node` takes one exact name; there are no name globs and no name patterns.
-- A listing never carries the full description; only `node { name }` does.
+- `node_info` takes one exact name; there are no name globs and no name patterns.
+- A listing never carries the full description; only `node_info` does.
 - A description is at most 4096 bytes and must not contain NUL.
+- `node_ls` has no target; `node_info` accepts only `global` or `node:<name>`.

@@ -99,12 +99,12 @@ export function mcpPort(
   const inner = mcpSource(rpc, host)
   return {
     ...inner,
-    async list(scope, server, selector, surface) {
-      if (scope !== undefined) return inner.list(scope, server, selector, surface)
+    async list(scope, server, selector) {
+      if (scope !== undefined) return inner.list(scope, server, selector)
       if (selector !== undefined) {
         throw new CoreError(
           'target_required',
-          'mcp { action: "list" } with selector needs one workspace; pass node/workspace or set anchor',
+          'mcp_ls with a selector needs one target; pass target or set a default target',
         )
       }
       const { targets, total } = await fanoutTargets(bindings, options)
@@ -163,12 +163,12 @@ export function lspPort(
   const inner = lspSource(rpc)
   return {
     ...inner,
-    async list(scope, selector, deadlineMs, surface) {
-      if (scope !== undefined) return inner.list(scope, selector, deadlineMs, surface)
+    async list(scope, selector, deadlineMs) {
+      if (scope !== undefined) return inner.list(scope, selector, deadlineMs)
       if (selector !== undefined) {
         throw new CoreError(
           'target_required',
-          'lsp { action: "list" } with selector needs one workspace; pass node/workspace or set anchor',
+          'lsp_ls with a selector needs one target; pass target or set a default target',
         )
       }
       const { targets, total } = await fanoutTargets(bindings, options)

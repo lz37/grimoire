@@ -48,13 +48,13 @@ function infoValue(identity: Record<string, Json>, page: LinePage): Json {
   }
 }
 
-/** The page body, plus the public grouped call continued when text did not fit. */
+/** The page body, plus the public flat call continued when text did not fit. */
 function renderPage(page: LinePage, name: string): string {
   const text =
     page.totalLines === 0 ? '(no description)' : page.text.length === 0 ? '(empty page)' : page.text
   if (page.nextSelector === undefined) return text
   const selector = JSON.stringify(page.nextSelector)
-  return `${text}\nnext: node { name: ${JSON.stringify(name)}, selector: ${selector} }`
+  return `${text}\nnext: node_info { target: ${JSON.stringify(`node:${name}`)}, selector: ${selector} }`
 }
 
 /**
@@ -85,7 +85,7 @@ export function nodeSource(registry: NodeRegistryPort): NodeSource {
       const notes =
         page.nextSelector === undefined
           ? text
-          : `${text}\nnext: node { selector: ${JSON.stringify(page.nextSelector)} }`
+          : `${text}\nnext: node_ls { selector: ${JSON.stringify(page.nextSelector)} }`
       return textProduced(
         {
           nodes: page.items.map(fullNodeValue),

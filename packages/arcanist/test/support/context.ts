@@ -1,5 +1,3 @@
-import { MemoryAnchorStore } from '#arcanist/domain/anchor'
-
 import type { Produced } from '#arcanist/tools/produced'
 import type { ToolContext } from '#arcanist/tools/spec'
 
@@ -13,10 +11,8 @@ export function makeContext(overrides: Partial<ToolContext> = {}): ToolContext {
     agentId: 'agent',
     signal: new AbortController().signal,
     log: () => {},
-    anchor: {},
     access: { permissions: { deny: [] } },
     setDefaultTarget: async () => {},
-    anchors: new MemoryAnchorStore(),
     bindings: {
       nodesFor: () => [],
       locate: () => ({ kind: 'unknown' }),

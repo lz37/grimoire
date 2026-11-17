@@ -120,7 +120,7 @@ describe('mcp source', () => {
     await source.describe(node, 'files', 'read_file', ['1-1'])
     await source.resources(node, 'files')
     await source.resource(node, 'files', 'memo://a')
-    await source.call(node, 'files', 'read_file', {}, undefined, 'flat', { deadlineMs: 25 })
+    await source.call(node, 'files', 'read_file', {}, undefined, { deadlineMs: 25 })
     await source.reload(node, 'files', 50)
 
     expect(request.mock.calls.map(([, method]) => method)).toEqual([
@@ -155,7 +155,7 @@ describe('mcp source', () => {
     )
   })
 
-  it('uses flat tools and explicit targets for node list continuations', async () => {
+  it('uses explicit targets for node list continuations', async () => {
     const { port } = makeRpc((_node, method) =>
       method === 'mcp.list'
         ? {
@@ -176,17 +176,17 @@ describe('mcp source', () => {
     )
     const source = mcpSource(port)
 
-    const list = await source.list(scope, 'files', undefined, 'flat')
+    const list = await source.list(scope, 'files')
     expect(list.text).toContain(
       'next: mcp_ls { target: "ws:proj", server: "files", selector: ["33-64"] }',
     )
-    const resources = await source.resources(scope, 'files', undefined, 'flat')
+    const resources = await source.resources(scope, 'files')
     expect(resources.text).toContain(
       'next: mcp_res_ls { target: "ws:proj", server: "files", selector: ["2-3"] }',
     )
   })
 
-  it('uses node targets in flat continuations for node-resident servers', async () => {
+  it('uses node targets in continuations for node-resident servers', async () => {
     const { port } = makeRpc((_node, method) =>
       method === 'mcp.list'
         ? {
@@ -210,17 +210,17 @@ describe('mcp source', () => {
     const source = mcpSource(port)
     const node = { node: 'dev' }
 
-    const list = await source.list(node, 'files', undefined, 'flat')
+    const list = await source.list(node, 'files')
     expect(list.text).toContain(
       'next: mcp_ls { target: "node:dev", server: "files", selector: ["33-64"] }',
     )
-    const resource = await source.resource(node, 'files', 'memo://a', undefined, undefined, 'flat')
+    const resource = await source.resource(node, 'files', 'memo://a')
     expect(resource.text).toContain(
       'next: mcp_res { target: "node:dev", server: "files", uri: "memo://a", selector: ["2-2"] }',
     )
   })
 
-  it('uses request deadlines for flat calls and reload waits', async () => {
+  it('uses request deadlines for calls and reload waits', async () => {
     const { port, request } = makeRpc((_node, method) =>
       method === 'mcp.call'
         ? { value: { content: [{ type: 'text', text: 'ok' }] }, facts: mcpFacts }
@@ -229,7 +229,7 @@ describe('mcp source', () => {
     const source = mcpSource(port)
     const controller = new AbortController()
 
-    await source.call(scope, 'files', 'ping', {}, undefined, 'flat', {
+    await source.call(scope, 'files', 'ping', {}, undefined, {
       deadlineMs: 5,
       signal: controller.signal,
     })
@@ -403,10 +403,6 @@ describe('mcp source', () => {
     expect(call.text).toContain('tail line')
     expect(call.text).toContain('1 block(s) not stored: image image/png (16 B)')
     expect(call.text).toContain(
-      '1200 lines stored; read with result { node: "dev", workspace: "proj", id: "3-1k", selector: ["-200"] }',
-    )
-    const flat = await source.call(scope, 'files', 'read_file', {}, undefined, 'flat')
-    expect(flat.text).toContain(
       '1200 lines stored; read with result_read { target: "ws:proj", id: "3-1k", selector: ["-200"] }',
     )
     expect(request).toHaveBeenCalledWith('dev', 'mcp.call', {
@@ -458,17 +454,6 @@ describe('mcp source', () => {
     expect(read.text).toContain('1:a')
     expect(read.text).not.toContain('1:a\n\nnext:')
     expect(read.text).toContain(
-      'next: mcp { action: "resource", node: "dev", workspace: "proj", server: "files", uri: "memo://requested", selector: ["2-301"] }',
-    )
-    const flat = await source.resource(
-      scope,
-      'files',
-      'memo://requested',
-      undefined,
-      undefined,
-      'flat',
-    )
-    expect(flat.text).toContain(
       'next: mcp_res { target: "ws:proj", server: "files", uri: "memo://requested", selector: ["2-301"] }',
     )
   })
@@ -497,7 +482,7 @@ describe('mcp source', () => {
     const { port } = makeRpc(() => ({ tool, sdk }))
     const source = mcpSource(port)
 
-    // The grouped `mcp { action: "describe" }` projection: unnumbered, whole.
+    // No selector is the legacy whole document: unnumbered, unpaged.
     const described = await source.describe(scope, 'files', 'read_file')
 
     expect(described.value).toStrictEqual({ tool, sdk })
@@ -547,10 +532,6 @@ describe('mcp source', () => {
       next_selector: ['folded:2001-2001'],
     })
     expect(first.text).toContain(
-      'next: mcp { action: "describe", node: "dev", workspace: "proj", server: "files", tool: "read_file", selector: ["folded:2001-2001"] }',
-    )
-    const flat = await source.describe(scope, 'files', 'read_file', [], 'flat')
-    expect(flat.text).toContain(
       'next: mcp_tool_describe { target: "ws:proj", server: "files", tool: "read_file", selector: ["folded:2001-2001"] }',
     )
 
@@ -692,7 +673,7 @@ describe('host MCP plane', () => {
     })
   })
 
-  it('pages global static resources with flat global continuations and no result id', async () => {
+  it('pages global static resources with global continuations and no result id', async () => {
     const port: HostMcpPort = {
       ...hostPort(vi.fn(), vi.fn()),
       resources: async () => [
@@ -720,11 +701,11 @@ describe('host MCP plane', () => {
     }
     const source = mcpSource(unusedRpc(), port)
 
-    const listed = await source.hostResources('files', undefined, 'flat')
+    const listed = await source.hostResources('files')
     expect(listed.text).toContain(
       'next: mcp_res_ls { target: "global", server: "files", selector: ["2-2"] }',
     )
-    const read = await source.hostResource('files', 'memo://a', undefined, undefined, 'flat')
+    const read = await source.hostResource('files', 'memo://a')
     expect(read.text).not.toContain('result_read')
     expect(read.text).toContain(
       'next: mcp_res { target: "global", server: "files", uri: "memo://a", selector: ["2-2"] }',

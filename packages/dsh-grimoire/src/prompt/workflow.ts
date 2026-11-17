@@ -1,5 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis'
-import type { FailureCode } from 'arcanist'
+import type { ToolSpec } from 'arcanist'
 
 /**
  * Section name, unique within one prompt assembly.
@@ -17,51 +17,110 @@ export const WORKFLOW_SECTION_NAME = 'grimoire-workflow'
  */
 export const WORKFLOW_SECTION_ORDER = 100
 
+/** The adapter names whose public tool names the workflow text must use. */
+const ADAPTERS = {
+  open: 'workspace.open',
+  close: 'workspace.close',
+  wsList: 'workspace.list',
+  wsStatus: 'workspace.status',
+  defaultTarget: 'default_target.set',
+  read: 'fs.read',
+  write: 'fs.write',
+  edit: 'fs.edit',
+  delete: 'fs.delete',
+  mcpList: 'mcp.list',
+  mcpDescribe: 'mcp.tool_describe',
+  mcpCall: 'mcp.tool_call',
+  mcpResources: 'mcp.resources',
+  lspList: 'lsp.list',
+  lspDiagnostics: 'lsp.diagnostics',
+  resultList: 'result.list',
+  resultRead: 'result.read',
+  shell: 'shell.run',
+  jobList: 'job.list',
+  wait: 'wait.settle',
+  subagent: 'subagent.start',
+} as const
+
+type AdapterKey = keyof typeof ADAPTERS
+
 /**
- * The exact repair for each routing failure, registered by code.
+ * Argument names the workflow text spells out.
  *
- * The prose and the vocabulary are one thing: a code that gains a repair gets a
- * row here, and the sentence below is built from the rows, so a renamed or
- * removed code cannot leave the prompt teaching a name nothing raises.
+ * The names are still written as code spans below, but this table turns a
+ * contract rename into a startup refusal instead of a prompt that silently
+ * teaches an argument the tool no longer accepts.
  */
-const REPAIRS = {
-  node_required: 'set anchor or pass node',
-  ws_ambiguous: 'the same workspace name is open on several nodes, so pass node too',
-  ws_unknown: 'run workspace {action: "list"} or open it',
-} as const satisfies { readonly [K in FailureCode]?: string }
+const REQUIRED_ARGUMENTS: Partial<Record<AdapterKey, readonly string[]>> = {
+  open: ['target', 'path'],
+  close: ['target', 'timeout'],
+  defaultTarget: ['target'],
+  read: ['target', 'path'],
+  write: ['target', 'path'],
+  edit: ['target', 'path'],
+  delete: ['target', 'path'],
+  shell: ['target', 'workdir'],
+} as const
 
-/** Every registered repair, in registration order. */
-const REPAIR_LINE = Object.entries(REPAIRS)
-  .map(([code, fix]) => `${code} means ${fix}.`)
-  .join(' ')
+/** Resolve every public name from the one composed surface; never hardcode it. */
+function toolNames(specs: readonly ToolSpec[]): Readonly<Record<AdapterKey, string>> {
+  const byAdapter = new Map<string, ToolSpec>()
+  for (const spec of specs) {
+    const adapter = spec.contract?.adapter
+    if (adapter !== undefined) byAdapter.set(adapter, spec)
+  }
+  const missing = Object.values(ADAPTERS).filter((adapter) => !byAdapter.has(adapter))
+  if (missing.length > 0) {
+    throw new Error(
+      `the workflow prompt needs tools missing from this surface: ${missing.join(', ')}`,
+    )
+  }
+  for (const [key, arguments_] of Object.entries(REQUIRED_ARGUMENTS) as [
+    AdapterKey,
+    readonly string[],
+  ][]) {
+    const spec = byAdapter.get(ADAPTERS[key])
+    const properties = spec?.contract?.parameters.properties
+    for (const argument of arguments_) {
+      if (properties === undefined || !Object.hasOwn(properties, argument)) {
+        throw new Error(
+          `the workflow prompt teaches ${argument} for ${ADAPTERS[key]}, but that contract no longer declares it`,
+        )
+      }
+    }
+  }
+  return Object.fromEntries(
+    Object.entries(ADAPTERS).map(([key, adapter]) => [key, byAdapter.get(adapter)?.name]),
+  ) as Record<AdapterKey, string>
+}
 
 /**
- * The cross-tool workflow, in the order the model meets it.
+ * Build the cross-tool workflow from the names the current surface registered.
  *
- * Six rules, each one the answer to a mistake the tools cannot prevent: an
- * alias used before it exists, an anchor expected to merge, a relative path
- * without a workspace, a call made before the list that names its arguments, a
- * field rebuilt instead of copied, and the three routing failures that have an
- * exact repair.
+ * Every tool name comes from a `ToolSpec` adapter, so a renamed tool changes the
+ * system prompt with it. The rules themselves are not derived from prose: they
+ * describe the order the contract's tools are meant to be used in, and the
+ * routing failures whose repairs are known before a node is asked.
  *
- * Each tool's schema states its own arguments, and each description states the
- * local rule that cannot be inferred from them (`anchor` replaces rather than
- * merges, `read` is relative only inside a workspace). What no single schema can
- * say is the *order* the tools are meant to be used in: open a workspace before
- * naming it, list servers before calling one, copy a returned field instead of
- * rebuilding it. That is one short block, registered once for the whole plugin
- * rather than repeated in twenty descriptions.
+ * @param specs - every tool in the installed surface.
+ * @returns the model-facing workflow section.
+ * @throws when one required adapter is absent, so the prompt never teaches a name
+ *   the surface does not serve.
  */
-export const WORKFLOW_SECTION = `Grimoire tools address a node by field: a call names node and workspace, or inherits them from this agent's anchor.
+export function buildWorkflowSection(specs: readonly ToolSpec[]): string {
+  const name = toolNames(specs)
+  const code = (value: string): string => `\`${value}\``
+  return `Grimoire tools address one target: ${code('global')}, ${code('node:<node>')}, or ${code('ws:<workspace>')}. Omit it only when this agent has a default target.
 
-1. workspace {action: "open", node, path} answers with a name. Pass that name as workspace to every later call; path is the real directory on the node.
-2. anchor {node?, workspace?} replaces this agent's defaults as a whole: an omitted field is cleared, not kept. A field passed to a call always wins over the anchor.
-3. With a workspace, path is relative to its root. Without one, path must be absolute.
-4. Discover before calling. mcp with no arguments lists servers; add server to expand its tools; then action: "call" with tool and arguments. lsp with no arguments lists servers; then action: "diagnostics" with path, or definition/references/hover with path, line and column.
-5. Results carry fields. Pass a returned name, path or id into the next call unchanged; never rebuild one by cutting or joining strings.
-6. Repairs: ${REPAIR_LINE}
+1. ${code(name.open)} ${code('{target: "node:<node>", path}')} answers with a workspace name. Pass that name as ${code('target: "ws:<name>"')} to every later call; ${code('path')} is the real directory on the node. ${code(name.close)} needs the same workspace target and a millisecond ${code('timeout')}.
+2. ${code(name.defaultTarget)} ${code('{target?}')} replaces this agent's default target as a whole: an omitted ${code('target')} clears it. A ${code('target')} passed to a call always wins over the default. A subagent starts with no default and cannot widen its permissions.
+3. With ${code('target: "ws:<workspace>"')} or ${code('target: "global"')}, ${code('path')} and ${code('workdir')} are relative; with ${code('target: "node:<node>"')}, they are absolute.
+4. Discover before calling. ${code(name.mcpList)} lists MCP servers and tools; ${code(name.mcpDescribe)} returns one tool's schema and call shape; ${code(name.mcpCall)} runs it. ${code(name.lspList)} lists language servers; use the ${code('lsp_*')} tools for diagnostics, navigation, rename, and reload. ${code(name.jobList)} lists background jobs; ${code(name.resultRead)} reads their stored output.
+5. Results carry fields. Copy a returned ${code('target')}, ${code('id')}, ${code('path')}, ${code('server')}, ${code('tool')}, or ${code('selector')} into the next call unchanged; never rebuild one by cutting or joining strings.
+6. Repairs: ${code('node_required')} means set ${code(name.defaultTarget)} or pass a ${code('target')}; ${code('ws_ambiguous')} means pass ${code('target: "node:<node>"')} as well; ${code('ws_unknown')} means ${code(name.wsList)} or ${code(name.open)}. ${code('target_required')} means this tool acts only inside one workspace; ${code('target_invalid')} means the target shape or kind is wrong.
 
-The global layer (global with action list/read/write/edit/delete) is text-only dsh-side state: rules and guidance, never executables. Executable skills live on a node. result lists this agent's own snapshots; a large tool result is addressed by the id it was given.`
+The global layer uses ${code(name.read)}/${code(name.write)}/${code(name.edit)}/${code(name.delete)} with ${code('target: "global"')}; it is text-only dsh-side state, never executables, and ${code('shell')}/${code('job')}/${code('LSP')}/${code('glob')}/${code('grep')} are not global. Stored execution results use ${code(name.resultList)}/${code(name.resultRead)}. ${code(name.shell)} starts foreground or background work; ${code(name.wait)} waits for jobs and subagents; ${code(name.subagent)} starts a managed child whose completion arrives as a message.`
+}
 
 /** The slice of the prompt service this plugin uses. */
 interface PromptSectionService {
@@ -102,8 +161,22 @@ function sectionService(scope: Context): PromptSectionService | undefined {
  *   is disposed with this plugin.
  * @param log - one line when the service is present but refuses the section.
  *   A missing service is not a failure: this plugin works without a prompt.
+ * @param specs - the composed tool surface the prompt names.
  */
-export function registerWorkflowSection(ctx: Context, log: (message: string) => void): void {
+export function registerWorkflowSection(
+  ctx: Context,
+  log: (message: string) => void,
+  specs: readonly ToolSpec[],
+): void {
+  let text: string
+  try {
+    text = buildWorkflowSection(specs)
+  } catch (error) {
+    log(
+      `sigil: cannot build the ${WORKFLOW_SECTION_NAME} system section: ${error instanceof Error ? error.message : String(error)}`,
+    )
+    return
+  }
   ctx.inject(['systemPrompt'], (scope) => {
     const prompt = sectionService(scope)
     if (prompt === undefined) {
@@ -116,7 +189,7 @@ export function registerWorkflowSection(ctx: Context, log: (message: string) => 
       const dispose = prompt.section({
         name: WORKFLOW_SECTION_NAME,
         order: WORKFLOW_SECTION_ORDER,
-        text: WORKFLOW_SECTION,
+        text,
       })
       scope.effect(() => (typeof dispose === 'function' ? (dispose as () => void) : () => {}))
     } catch (error) {

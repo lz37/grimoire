@@ -6,15 +6,8 @@ export type { ItemPage } from '#arcanist/selection/items'
 export type { ReadCapability } from '#arcanist/selection/capabilities'
 
 export type { FailureCode, Json } from '#arcanist/domain/errors'
-export type {
-  Anchor,
-  Bindings,
-  NodeName,
-  Scope,
-  ScopeInput,
-  WorkspaceName,
-} from '#arcanist/domain/scope'
-export { createTools } from '#arcanist/tools/index'
+export type { Bindings, NodeName, Scope, ScopeInput, WorkspaceName } from '#arcanist/domain/scope'
+export { CONTRACTS } from '#arcanist/contracts/catalog'
 export { ANONYMOUS_AGENT_ID } from '#arcanist/tools/spec'
 export type { CallContext, ToolContext, ToolSpec } from '#arcanist/tools/spec'
 export { adviceFor, LspConfig, LspDiagnostics } from '#arcanist/tools/advisory'

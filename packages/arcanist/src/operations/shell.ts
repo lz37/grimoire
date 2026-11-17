@@ -15,7 +15,7 @@ import type { OperationTable } from '#arcanist/tools/registry'
  * `shell.run`: one command in a fresh shell on the resolved target.
  *
  * `workdir`, `command`, `shell`, `timeout` and `run_in_background` map onto the
- * current shell port unchanged, in the order the grouped tool built them: the
+ * current shell port unchanged, in the order the flat contract names: the
  * path shape is checked against the scope before the node ever sees it, and the
  * timeout is the caller's own budget with no default substituted.
  *

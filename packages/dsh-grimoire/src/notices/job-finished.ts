@@ -115,7 +115,7 @@ export function jobFinishedText(node: string, job: JobFinished): string {
   const settled = job.exitCode === undefined ? job.status : `exit ${job.exitCode}`
   return (
     `${JOB_FINISHED_LABEL} job ${job.id} finished (${settled}, ${job.lines} lines); read: ` +
-    `result { node: ${JSON.stringify(node)}, id: ${JSON.stringify(job.id)}, ` +
+    `result_read { target: ${JSON.stringify(`node:${node}`)}, id: ${JSON.stringify(job.id)}, ` +
     `selector: ${JSON.stringify(JOB_FINISHED_SELECTOR)} }`
   )
 }

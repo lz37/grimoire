@@ -1,7 +1,5 @@
 import type { ToolContract } from '#arcanist/contracts/types'
 import type { AgentAccess } from '#arcanist/domain/access'
-import type { AnchorStore } from '#arcanist/domain/anchor'
-import type { Anchor } from '#arcanist/domain/scope'
 import type { Target } from '#arcanist/domain/target'
 import type { BindingPort, Metrics } from '#arcanist/ports/types'
 import type { AdviceSeam } from '#arcanist/runtime/advice'
@@ -47,7 +45,6 @@ export interface CallContext {
 
 /** The port set the adapter builds once per plugin. */
 export interface Runtime {
-  readonly anchors: AnchorStore
   readonly bindings: BindingPort
   readonly node: NodeSource
   readonly workspace: WorkspaceSource
@@ -63,7 +60,7 @@ export interface Runtime {
 }
 
 /**
- * One call's resolved anchor plus the runtime ports.
+ * One call's runtime ports.
  *
  * `advice` is the call-scoped advice seam: the sources record what succeeded
  * there, and the adapter reads it once the tool returned. It is present only
@@ -71,7 +68,6 @@ export interface Runtime {
  * exactly the call it ran before the seam existed.
  */
 export interface ToolContext extends CallContext, Runtime {
-  readonly anchor: Anchor
   /** Undefined means a managed Agent has no policy record and must fail closed. */
   readonly access: AgentAccess | undefined
   /** Persist a whole replacement, or clear when the target is omitted. */

@@ -45,7 +45,7 @@ describe('lsp source', () => {
       truncated: true,
       next_selector: ['301-301'],
     })
-    expect(page.text).toContain('next: lsp { action: "list", selector: ["301-301"] }')
+    expect(page.text).toContain('next: lsp_ls { selector: ["301-301"] }')
     expect(calls[0]).toEqual({
       node: 'dev',
       method: 'workspace.status',
@@ -54,7 +54,7 @@ describe('lsp source', () => {
     })
   })
 
-  it('spells continuations for the calling surface, including grouped logical pages', async () => {
+  it('spells continuations with the public tool names', async () => {
     const servers = Array.from({ length: 301 }, (_, index) => ({ server: `s${index}` }))
     const references = {
       servers: [
@@ -76,23 +76,23 @@ describe('lsp source', () => {
     })
     const source = lspSource(port)
 
-    const list = await source.list(scope, undefined, 30_000, 'flat')
+    const list = await source.list(scope, undefined, 30_000)
     expect(list.text).toContain('next: lsp_ls { selector: ["301-301"] }')
 
-    const locations = await source.query(
-      scope,
-      'references',
-      { path: 'src/a.ts', line: 3, column: 1, deadlineMs: 30_000 },
-      'flat',
-    )
+    const locations = await source.query(scope, 'references', {
+      path: 'src/a.ts',
+      line: 3,
+      column: 1,
+      deadlineMs: 30_000,
+    })
     expect(locations.text).toContain('next: lsp_references { server: "ra", selector: ["2-2"] }')
 
-    const grouped = await source.query(scope, 'diagnostics', {
+    const page = await source.query(scope, 'diagnostics', {
       path: 'src/a.ts',
       selectorProfile: 'logical',
     })
-    expect(grouped.text).toBe(
-      '== ra\n3:5 error: bad\nnext: lsp { action: "diagnostics", selector: ["folded:3-"], selector_profile: "logical" }',
+    expect(page.text).toBe(
+      '== ra\n3:5 error: bad\nnext: lsp_diagnostics { selector: ["folded:3-"] }',
     )
   })
 
@@ -448,7 +448,7 @@ describe('lsp source', () => {
 
     expect(outcome.value).toEqual(result)
     expect(outcome.text).toBe(
-      'ra: /srv/a.ts:3:1\nnext: lsp { action: "definition", server: "ra", selector: ["2-2"] }',
+      'ra: /srv/a.ts:3:1\nnext: lsp_definition { server: "ra", selector: ["2-2"] }',
     )
     expect(calls[0]?.params).toEqual({
       workspace: 'proj',
@@ -657,64 +657,44 @@ describe('lsp source', () => {
     })
     const source = lspSource(port)
 
-    const diagnosticsOutcome = await source.query(
-      scope,
-      'diagnostics',
-      {
-        path: 'src/a.ts',
-        selector: ['folded:1-2'],
-        selectorProfile: 'logical',
-        deadlineMs: 20_000,
-      },
-      'flat',
-    )
+    const diagnosticsOutcome = await source.query(scope, 'diagnostics', {
+      path: 'src/a.ts',
+      selector: ['folded:1-2'],
+      selectorProfile: 'logical',
+      deadlineMs: 20_000,
+    })
     expect(diagnosticsOutcome.value).toEqual(diagnostics)
     expect(diagnosticsOutcome.text).toBe(
       '== ra\n3:5 error TS1: bad\nnext: lsp_diagnostics { selector: ["folded:3-"] }',
     )
 
-    const definitionOutcome = await source.query(
-      scope,
-      'definition',
-      {
-        path: 'src/a.ts',
-        line: 3,
-        column: 1,
-        selectorProfile: 'logical',
-        deadlineMs: 30_000,
-      },
-      'flat',
-    )
+    const definitionOutcome = await source.query(scope, 'definition', {
+      path: 'src/a.ts',
+      line: 3,
+      column: 1,
+      selectorProfile: 'logical',
+      deadlineMs: 30_000,
+    })
     expect(definitionOutcome.text).toBe(
       '== ra\n/srv/a.ts:3:1\nnext: lsp_definition { selector: ["folded:2001-"] }',
     )
 
-    const implementationOutcome = await source.query(
-      scope,
-      'implementation',
-      {
-        path: 'src/a.ts',
-        line: 9,
-        column: 2,
-        selectorProfile: 'logical',
-        deadlineMs: 30_000,
-      },
-      'flat',
-    )
+    const implementationOutcome = await source.query(scope, 'implementation', {
+      path: 'src/a.ts',
+      line: 9,
+      column: 2,
+      selectorProfile: 'logical',
+      deadlineMs: 30_000,
+    })
     expect(implementationOutcome.text).toBe('== ts\n/srv/a.ts:9:2')
 
-    const hoverOutcome = await source.query(
-      scope,
-      'hover',
-      {
-        path: 'src/a.ts',
-        line: 3,
-        column: 1,
-        selectorProfile: 'logical',
-        deadlineMs: 30_000,
-      },
-      'flat',
-    )
+    const hoverOutcome = await source.query(scope, 'hover', {
+      path: 'src/a.ts',
+      line: 3,
+      column: 1,
+      selectorProfile: 'logical',
+      deadlineMs: 30_000,
+    })
     expect(hoverOutcome.text).toBe('== ra\n**docs**')
 
     expect(calls.map((call) => call.params)).toEqual([

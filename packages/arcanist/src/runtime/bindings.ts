@@ -202,7 +202,7 @@ export class NodeChains {
 /**
  * Graceful budget the host grants a close it starts on the caller's behalf.
  *
- * The grouped tool exposes no close timeout, and a conflict rollback must not
+ * The flat surface exposes no close timeout, and a conflict rollback must not
  * wait forever: both use this one finite wait.
  */
 export const HOST_WORKSPACE_CLOSE_TIMEOUT_MS = 30_000

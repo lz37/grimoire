@@ -129,7 +129,7 @@ function handle(message: Message): void {
       if (params?.name === 'bulk') {
         const lines = Array.from(
           { length: 2_000 },
-          (_, index) => `bulk line ${String(index).padStart(4, '0')}`,
+          (_, index) => `bulk line ${String(index).padStart(4, '0')} padding payload for budget`,
         )
         reply({ content: [{ type: 'text', text: `${lines.join('\n')}\n` }] })
         return

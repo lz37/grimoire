@@ -1,61 +1,61 @@
 # Files
 
-Four tools: `read`, `write`, `edit`, and `delete`. Every one runs on the node the call resolves: nothing falls back to the dsh host, and there is no local file layer.
+Four tools: `read`, `write`, `edit`, and `delete`. Every one runs on the target the call resolves: a node, a workspace on a node, or the host's global storage layer. There is no fallback to the dsh host for a node or workspace call, and no local file layer.
 
-`read` answers a file window or a directory listing, decided by the node. An image is a `read` with `mode: "img"` or exactly one image selector token; there is no separate image tool and no image suffix on a path.
+`read` answers a file window or a directory listing, decided by the target provider. An image is a `read` whose selector carries exactly one image token; there is no separate image tool, no `mode` argument, and no image suffix on a path.
 
-## Paths
+## Targets and paths
+
+| Target           | `path` must be                                                                                           |
+| ---------------- | -------------------------------------------------------------------------------------------------------- |
+| `ws:<workspace>` | Relative to that workspace root.                                                                         |
+| `node:<node>`    | Absolute.                                                                                                |
+| `global`         | A path in the global virtual layer: `.` is the root, `AGENTS.md` and `skills/<name>/SKILL.md` are files. |
 
 ```json
-{ "node": "dev", "path": "/home/dev/proj/src/a.ts" }
-{ "node": "dev", "workspace": "proj", "path": "src/a.ts" }
+{ "target": "node:dev", "path": "/home/dev/proj/src/a.ts" }
+{ "target": "ws:proj", "path": "src/a.ts" }
+{ "target": "global", "path": "AGENTS.md" }
 ```
 
-| `workspace` | `path` must be | Refused before the call                                        |
-| ----------- | -------------- | -------------------------------------------------------------- |
-| set         | relative       | absolute → `path_invalid` (`absolute_in_workspace`)            |
-| set         | relative       | `..` segment → `path_invalid` (`traversal`)                    |
-| unset       | absolute       | relative → `path_invalid` (`not_absolute`)                     |
-| either      | non-empty      | empty → `path_invalid` (`empty`), NUL → `path_invalid` (`nul`) |
+| `target` | Refused before the call                                        |
+| -------- | -------------------------------------------------------------- |
+| `ws:`    | absolute path → `path_invalid` (`absolute_in_workspace`)       |
+| `ws:`    | `..` segment → `path_invalid` (`traversal`)                    |
+| `node:`  | relative path → `path_invalid` (`not_absolute`)                |
+| any      | empty → `path_invalid` (`empty`), NUL → `path_invalid` (`nul`) |
 
 The core checks the shape only. The node canonicalizes the path and decides the target filesystem's own rules: case sensitivity, drive letters, UNC paths, symlinks. An absolute path is recognized in POSIX form (`/`, `//`) and Windows form (`\\`, `C:\`).
 
 ## read
 
 ```json
-{ "node": "dev", "workspace": "proj", "path": "src/a.ts", "selector": ["1-200"] }
+{ "target": "ws:proj", "path": "src/a.ts", "selector": ["1-200"] }
 ```
 
-| Field       | Notes                                                                                                                          |
-| ----------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `selector`  | Logical/folded line ranges for text (default `["folded:1-2000"]`), item ranges for a directory (default `["1-2000"]`).         |
-| `mode`      | `text` (default) or `img`. `img` is valid only for a file; one image selector token can also select it.                        |
-| `max_bytes` | Page budget. Default 256 KiB; logical pages keep whole lines, while folded ranges and oversized units may end inside one line. |
+| Field      | Notes                                                                                                                                                     |
+| ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `target`   | `global`, `node:<node>`, or `ws:<workspace>`; omit to use this Agent's default target.                                                                    |
+| `path`     | Required. Follows the table above.                                                                                                                        |
+| `selector` | Logical ranges (`"100-200"`, `"-100"`, `"100+20"`), folded ranges (`"folded:1-2000"`), `"raw"`, or one image token. Omitting it asks for `folded:1-2000`. |
 
 The text selector is a list of tokens; `raw` is accepted only for text:
 
-| Token             | Meaning                                                       |
-| ----------------- | ------------------------------------------------------------- |
-| `A-B`             | logical lines A through B, inclusive                          |
-| `A-`              | logical line A to the end of the file                         |
-| `-N`              | the last N logical lines                                      |
-| `A+C`             | C logical lines starting at A                                 |
-| `A`               | exactly logical line A                                        |
-| `folded:` + range | the same five shapes over 240-grapheme folded segments        |
-| `raw`             | suppress the `N:` prefix; `↳` stays; incompatible with folded |
+| Token                | Meaning                                   |
+| -------------------- | ----------------------------------------- |
+| `"100-200"`          | Logical lines 100 through 200, inclusive. |
+| `"100-"`             | Logical line 100 to the end.              |
+| `"-100"`             | The last 100 logical lines.               |
+| `"100+20"`           | 20 logical lines starting at 100.         |
+| `"folded:1-2000"`    | Folded display segments 1 through 2000.   |
+| `"raw"`              | The selected text without `N:` prefixes.  |
+| `"img"`              | The whole image.                          |
+| `"img:rect=X,Y,W,H"` | A crop in display pixels.                 |
+| `"img:scale=R"`      | A scaled image, aspect ratio preserved.   |
 
-Logical tokens form one union, sorted and merged: `["1-20", "100-120"]`; folded
-tokens form a separate union. Do not mix the two coordinate systems. A long line
-is folded at 240 graphemes; continuation segments after the first start with `↳`
-and carry no number. `first_line`, `last_line`, and `total_lines` remain logical
-line addresses even for a folded page. A directory's unit is one entry; `raw` is
-rejected there and in every other item listing. Because the node decides whether
-a path is a file or a directory by `stat`, a directory's `raw` rejection happens
-at the node, after that one stat; a file's `raw` is accepted and the page is
-unchanged. An empty page keeps `first_line = 1` and `last_line = 0`; the next
-call copies `next_selector` unchanged instead of guessing an offset.
+Logical tokens form one union, sorted and merged: `["1-20", "100-120"]`; folded tokens form a separate union. Do not mix the two coordinate systems. A long line is folded at 240 graphemes; continuation segments after the first start with `↳` and carry no number. `first_line`, `last_line`, and `total_lines` remain logical line addresses even for a folded page. A directory's unit is one entry; `raw` is rejected there and in every other item listing. Because the provider decides whether a path is a file or a directory by `stat`, a directory's `raw` rejection happens at the provider, after that one stat; a file's `raw` is accepted and the page is unchanged. An empty page keeps `first_line = 1` and `last_line = 0`; the next call copies `next_selector` unchanged instead of guessing an offset.
 
-The node stats the path once before reading and once after:
+The provider stats the path once before reading and once after:
 
 - **A file** answers one page:
 
@@ -72,14 +72,7 @@ The node stats the path once before reading and once after:
   }
   ```
 
-  `text` is the page as the model reads it: `N:` prefixes unless the selector had
-  `raw`, and `↳` on folded continuations after a line's first segment.
-  `first_line`, `last_line`, and `total_lines` are logical lines, not folded
-  segments. A page that hits `max_bytes` or leaves requested ranges unread sets
-  `truncated` and returns `next_selector` for the ranges it did not serve. An
-  oversized first selected unit may be byte-clipped; it never receives an inline
-  continuation marker. The omitted selector asks for at most 2000 folded units,
-  and the byte budget may shorten that page further.
+  `text` is the page as the model reads it: `N:` prefixes unless the selector had `raw`, and `↳` on folded continuations after a line's first segment. `first_line`, `last_line`, and `total_lines` are logical lines, not folded segments. A page that hits the byte budget or leaves requested ranges unread sets `truncated` and returns `next_selector` for the ranges it did not serve. An oversized first selected unit may be byte-clipped; it never receives an inline continuation marker. The omitted selector asks for at most 2000 folded units, and the byte budget may shorten that page further.
 
 - **A directory** answers entries:
 
@@ -105,10 +98,10 @@ The node stats the path once before reading and once after:
 ## write
 
 ```json
-{ "node": "dev", "workspace": "proj", "path": "src/a.ts", "content": "export const a = 2\n" }
+{ "target": "ws:proj", "path": "src/a.ts", "content": "export const a = 2\n" }
 ```
 
-Creates or fully replaces the file. The content is written as UTF-8 bytes exactly as given: no line-ending conversion, no trailing-newline guessing. The node writes a temp file in the target's own directory, syncs it, rechecks the precondition, and renames it over the target, so a reader sees the old bytes or the new ones and never a partial file.
+Creates or fully replaces the file. The content is written as UTF-8 bytes exactly as given: no line-ending conversion, no trailing-newline guessing. On a node or workspace target the node writes a temp file in the target's own directory, syncs it, rechecks the precondition, and renames it over the target, so a reader sees the old bytes or the new ones and never a partial file.
 
 ```json
 {
@@ -136,8 +129,7 @@ Prefer `write` for whole files and `edit` for one change.
 
 ```json
 {
-  "node": "dev",
-  "workspace": "proj",
+  "target": "ws:proj",
   "path": "src/a.ts",
   "old_string": "a = 1",
   "new_string": "a = 2"
@@ -151,7 +143,7 @@ Prefer `write` for whole files and `edit` for one change.
 | `replace_all` | Replace every occurrence. Defaults to false.                             |
 
 - Zero occurrences is `edit_no_match`.
-- More than one occurrence without `replace_all` is `edit_ambiguous`, with the count in `error.data`.
+- More than one occurrence without `replace_all` is `edit_ambiguous`, with the count in `error.data` and a `retry` advisory carrying the match count.
 - The result carries `path`, `version`, `replacements`, `before`, `after`, and the same `lsp`/`format` fields as `write`. `before` and `after` are whole files, not the delta.
 
 ## Observations and staleness
@@ -169,7 +161,7 @@ The guard is checked on disk immediately before the rename, so a change that lan
 ## delete
 
 ```json
-{ "node": "dev", "workspace": "proj", "path": "src/old", "recursive": true }
+{ "target": "ws:proj", "path": "src/old", "recursive": true }
 ```
 
 ```json
@@ -190,41 +182,41 @@ The guard is checked on disk immediately before the rename, so a change that lan
 ## Images
 
 ```json
-{ "node": "dev", "workspace": "proj", "path": "assets/logo.png", "mode": "img" }
+{ "target": "ws:proj", "path": "assets/logo.png", "selector": ["img"] }
 ```
 
-`mode: "img"` selects an image read of one file. Without that mode or an image selector token, a path is always text, even when the extension or the bytes look like an image; an image read never falls back to a text window on its own. Exactly one image selector token selects the same mode: `img` reads the original attachment, `img:rect=X,Y,W,H` crops it, and `img:scale=R` scales it. An image token cannot be combined with another image token, a text range, or `raw`; explicit `mode: "text"` cannot smuggle one into a text read.
+Exactly one image selector token selects an image read. Without an image token a path is always text, even when the extension or the bytes look like an image; an image read never falls back to a text window on its own. `img` reads the original attachment, `img:rect=X,Y,W,H` crops it, and `img:scale=R` scales it. An image token cannot be combined with another image token, a text range, or `raw`.
 
 - Rect coordinates and dimensions are unsigned decimal pixels with positive width/height; scale is a positive finite decimal. A rect must lie wholly inside the displayed image and is never clamped. EXIF orientation is applied before either transform, so coordinates are display pixels. A transform returns PNG and never modifies the source file; GIF, animated PNG, and animated WebP transforms are refused rather than silently taking one frame.
 - The image read records the source file's version, so a following write or edit keeps the same observation precondition whether the attachment was original, cropped, or scaled.
-
 - Served types are PNG, JPEG, WebP, and GIF. When the file has an extension it decides; a file with no extension is identified by its magic bytes. An extension and content that disagree are refused.
 - The file is capped at 8 MiB, and the deployment may cap it lower: the tighter of its per-image and per-message limits decides. A larger file is refused before the bytes reach the attachment store.
 - The result is an attachment, never base64 in the text: it carries `mediaType`, `bytes`, `width?`, and `height?`, with the data held by the attachment store. The text beside it names the path, the media type, and the dimensions; when the store downscaled the image, it also names the original dimensions and the factor that maps coordinates measured on the attachment back onto the file.
 - A deployment with no attachment store refuses before the node is asked, as `path_invalid` with `data.reason: "attachments_unavailable"`; one whose image policy rejects the media type refuses the same way with `"image_type_not_accepted"`. Neither sends the file anywhere.
 - A refused image keeps `path_invalid` with `data.reason: "illegal_on_target"`; `data.detail` is one of `empty`, `unsupported_image_type`, `not_an_image`, `image_type_mismatch`, `image_too_large`, or `not_a_regular_file`. A file above the deployment's own limit reuses `illegal_on_target` with `image_too_large`, whether the node or the deployment decided it.
-- `mode: "img"` on a directory is refused for the same reason: the mode is only meaningful for a file.
+- An image token on a directory is refused for the same reason. The global target does not serve image reads.
 
 ## Formatting and language servers
 
-When the deployment enables format-on-write, a `write` or `edit` inside a workspace asks the node to format the new bytes in the same mutation. The result's `after` is the final content and its `format` field reports the pass. A formatter that fails never turns a successful mutation into a failed one: the written bytes stay on disk and the pass is reported as `failed`. Successful mutations also queue the new version for every matching language server and return `lsp` receipts. See `docs/lsp.md`.
+When the deployment enables format-on-write, a `write` or `edit` inside a workspace asks the node to format the new bytes in the same mutation. The result's `after` is the final content and its `format` field reports the pass. A formatter that fails never turns a successful mutation into a failed one: the written bytes stay on disk and the pass is reported as `failed`. Successful workspace mutations also queue the new version for every matching language server and return `lsp` receipts, plus a non-empty `lsp-diagnostics` advisory when that exact version publishes any. A `node:` or `global` mutation produces neither. See `docs/lsp.md`.
 
 ## Common errors
 
-| Code                               | Meaning                                                                              |
-| ---------------------------------- | ------------------------------------------------------------------------------------ |
-| `node_required`                    | No node in the call and none in the anchor.                                          |
-| `node_unknown` / `node_offline`    | Unknown alias, or known but not connected.                                           |
-| `ws_unknown` / `ws_ambiguous`      | The workspace alias is unknown, or exists on several nodes.                          |
-| `path_invalid`                     | Shape, traversal, `not_found`, `not_empty`, `too_many_entries`, `illegal_on_target`. |
-| `precondition_failed`              | `stale_version` or `already_exists`; nothing was written.                            |
-| `edit_no_match` / `edit_ambiguous` | Literal replacement found nothing, or several matches without `replace_all`.         |
-| `upstream_error`                   | The node failed, including `data.reason: "file_changed"` during a read.              |
-| `timeout` / `cancelled`            | The call's deadline elapsed, or it was cancelled.                                    |
+| Code                               | Meaning                                                                                    |
+| ---------------------------------- | ------------------------------------------------------------------------------------------ |
+| `target_invalid`                   | Malformed target, wrong kind, or no target and no default.                                 |
+| `target_denied`                    | The target is outside this Agent's permissions.                                            |
+| `path_invalid`                     | Shape, traversal, `not_found`, `not_empty`, `too_many_entries`, `illegal_on_target`.       |
+| `precondition_failed`              | `stale_version` or `already_exists`; nothing was written.                                  |
+| `edit_no_match` / `edit_ambiguous` | Literal replacement found nothing, or several matches without `replace_all`.               |
+| `bad_frame`                        | A selector mixes coordinate systems or combines image and text tokens.                     |
+| `upstream_error`                   | The node or global provider failed, including `data.reason: "file_changed"` during a read. |
+| `timeout` / `cancelled`            | The call's deadline elapsed, or it was cancelled.                                          |
 
 ## Limits
 
 - One file per call. There is no stat tool: `read` is how you learn a path's kind and size.
-- A read window is at most 2000 lines and 256 KiB of text; a directory listing is at most 2000 entries.
+- A read window is at most 2000 logical or folded lines and 256 KiB of text; a directory listing is at most 2000 entries.
 - `write` replaces the whole file; `edit` is a literal replacement, not a regex or a patch.
 - `delete` removes one entry, or one tree when `recursive` is true, capped at 10 000 entries.
+- Global files are text only; the global target has no image, shell, search, LSP, or job surface.

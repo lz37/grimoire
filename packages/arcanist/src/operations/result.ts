@@ -39,7 +39,7 @@ export const resultList: Operation = async (args, ctx) => {
   const place = resultPlace(ctx)
   const selector = optionalStrings(args, 'selector')
   assertSelector(READ_CAPABILITIES['result.list'], selector)
-  return ctx.results.list(place, selector, 'flat')
+  return ctx.results.list(place, selector)
 }
 
 /**
@@ -47,15 +47,13 @@ export const resultList: Operation = async (args, ctx) => {
  *
  * A logical selector (including `raw`) travels to the provider untouched — this
  * call never parses a range, it asks the provider to render the page. The
- * contract declares no budget of its own, so the flat call passes none; the
- * internal optional `maxBytes` stays available to the grouped consumer until it
- * is retired.
+ * contract declares no budget of its own, so the call passes none.
  */
 export const resultRead: Operation = async (args, ctx) => {
   const place = resultPlace(ctx)
   const selector = optionalStrings(args, 'selector')
   assertSelector(READ_CAPABILITIES['result.read'], selector)
-  return ctx.results.read(place, requiredString(args, 'id'), { selector }, 'flat')
+  return ctx.results.read(place, requiredString(args, 'id'), { selector })
 }
 
 /** The P3 result adapters, keyed by the contract adapter names that select them. */

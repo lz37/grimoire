@@ -4,10 +4,10 @@ Grimoire is a dsh **agent preset**, not a replacement for dsh's default tools.
 
 ## Presets
 
-| preset     | local tools                  | remote tools                           | `grimoire-workflow` |
-| ---------- | ---------------------------- | -------------------------------------- | ------------------- |
-| `standard` | dsh defaults                 | none                                   | no                  |
-| `grimoire` | masked by the mode installer | `node`/`workspace`/`anchor`/`read`/... | yes                 |
+| preset     | local tools                  | remote tools                                                                                       | `grimoire-workflow` |
+| ---------- | ---------------------------- | -------------------------------------------------------------------------------------------------- | ------------------- |
+| `standard` | dsh defaults                 | none                                                                                               | no                  |
+| `grimoire` | masked by the mode installer | 41 flat tools: `node_ls`, `ws_open`, `read`, `shell`, `mcp_tool_call`, `lsp_definition`, `wait`, … | yes                 |
 
 The declaration ships with the plugin: `dsh-grimoire` registers the `grimoire`
 preset through `agentPresets` as soon as the composition provides that service,
@@ -40,8 +40,19 @@ covers the Web composition.
 
 The mode entry is mounted only by the `grimoire` preset. It filters by
 `agent.session.header.agentPreset` on creation and backfill. A retained older
-preset generation is claimed without re-registering its existing `node` tool.
+preset generation is claimed without re-registering its existing remote surface.
 Standard Agents receive no Grimoire notices and keep their local read/shell.
+
+The mode plane registers every contract tool plus the `subagent` replacement. The
+`subagent` wrapper takes the built-in name because the policy table masks the
+built-in first; it accepts only `description`, `prompt`, `default_target`, and
+`permissions`, starts the same activation provider, and owns the single completion
+advisory. `send_message` and `interrupt_agent` keep the dsh implementation.
+
+The mask still excludes host execution and host-owned state: host `bash`/`pwsh`,
+`run_code` (PTC can execute with host ambient authority), `read_image`, the host
+editor, and host skill/workflow/schedule tools. MCP prompts, MCP tasks, sampling,
+and remote transport are not exposed.
 
 ## Failure modes
 
@@ -61,24 +72,49 @@ must also set `preset.enabled: false`.
 
 ## Where results live
 
-A node/ws tool result that is too large to inline is written by the selected node to its own `streams` directory (one append-only JSONL per result) and answered with an id; `result_read { target, id, selector }` pages it. The dsh host keeps no copy or index of those node results.
+A node or workspace `shell` result that is too large to inline, a background job,
+and an oversized `mcp_tool_call` are written by the selected node to its own
+`streams` directory (one append-only JSONL per result) and answered with an id;
+`result_read { target, id, selector }` pages it. The dsh host keeps no copy or index
+of those node results. A `global` `mcp_tool_call` instead uses a dedicated host
+result directory, by default `grimoire/results` under dsh home with mode 0700. A
+trusted plugin setting may move that directory; model calls and global files
+cannot. The host provider runs the same Rust `result-core` through WASM, so ids,
+ownership, JSONL bytes, pages, retention, and continuation are identical to the
+node provider. Global files never become results.
 
-Global MCP execution instead uses a dedicated host result directory, by default `grimoire/results` under dsh home with mode 0700. A trusted plugin setting may move that directory; model calls and global files cannot. The host provider runs the same Rust `result-core` through WASM, so ids, ownership, JSONL bytes, pages, retention and continuation are identical to the node provider. Global files never become results.
+On either provider, reopening after its owner's restart seals files left open by
+the previous process as incomplete; closed files remain subject to the same idle
+TTL, absolute lifetime, and quota rules.
 
-On either provider, reopening after its owner's restart seals files left open by the previous process as incomplete; closed files remain subject to the same idle TTL, absolute lifetime and quota rules.
-
-Global MCP servers are declared only in the trusted `dsh-grimoire` plugin `mcp` map. Each entry is a stdio command with optional `args`, `env`, and `cwd`; `${VAR}` in an environment value expands from the host environment. They start with the plugin, stay resident without an idle TTL, and `mcp_reload` reconciles the current trusted map. The model-writable global file domain is not a configuration source, and no host `.mcp.json` or remote transport is introduced.
+Global MCP servers are declared only in the trusted `dsh-grimoire` plugin `mcp`
+map. Each entry is a stdio command with optional `args`, `env`, and `cwd`; `${VAR}`
+in an environment value expands from the host environment. They start with the
+plugin, stay resident without an idle TTL, and `mcp_reload` with `target: "global"`
+reconciles the current trusted map. The model-writable global file domain is not a
+configuration source, and no host `.mcp.json` or remote transport is introduced.
 
 ## Selectors
 
-Every reading action takes one shared `selector`; the mode plane forwards it
-unchanged. Remote file, result, MCP and shell-result reads parse and page on the
-node. Host-local collections and global results use the shared Rust cores through their native or WASM providers. The dsh-grimoire mode plane never parses a selector, computes a page, or rewrites a continuation.
+Every paged reading tool takes one shared `selector`; the mode plane forwards it
+unchanged. Remote file, result, MCP, and shell-result reads parse and page on the
+node. Host-local collections, host MCP text, and global results use the shared
+Rust cores through their native or WASM providers. The dsh-grimoire mode plane
+never parses a selector, computes a page, or rewrites a continuation.
+
+Each declaration fixes a selector profile: `logical` for document-like text
+(including `read`, `node_info`, `mcp_tool_describe`, and the navigating
+`lsp_*` tools), `real-line` for `result_read` and `mcp_res`, `item` for
+listings, and `image` for file reads that may select an image. `raw` is legal
+only in the profiles that say so; item listings reject it.
 
 ## Retired surface
 
-The virtual `res://` tool surface is gone. Files are addressed by the fields
-`node`, `workspace`, and `path`; lists return fields and the model copies them.
-Protocol `"3"` matches exactly: a `"2"` peer is rejected at the handshake, so
-there is no old-peer selector path. The global storage label `grimoire:global`
-is diagnostic text, not a route.
+The virtual `res://` tool surface is gone, and so is the old model of one
+default-setting tool plus grouped listing/calling tools for nodes, workspaces,
+global files, results, MCP, LSP, and jobs. Every call names one `target` —
+`global`, `node:<node>`, or `ws:<workspace>` — and a `path` whose form follows
+that target.
+Lists return fields and the model copies them. Protocol `"3"` matches exactly: a
+`"2"` peer is rejected at the handshake, so there is no old-peer selector path.
+The global storage label `grimoire:global` is diagnostic text, not a route.

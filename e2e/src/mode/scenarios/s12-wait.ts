@@ -7,7 +7,7 @@ export const s12Wait: Scenario = {
   task: 'wait for jobs and read job metadata',
   nodes: ['a'],
   steps: [
-    { tool: 'anchor', args: { node: NODES.a.alias } },
+    { tool: 'set_default_target', args: { target: `node:${NODES.a.alias}` } },
     {
       tool: 'shell',
       args: {
@@ -15,6 +15,7 @@ export const s12Wait: Scenario = {
         command: "printf 'waited\\n'",
         description: 'wait demo',
         run_in_background: true,
+        timeout: 30000,
       },
     },
     // The short job finishes while the scripted model is still deciding; the
@@ -28,7 +29,7 @@ export const s12Wait: Scenario = {
         timeout: 5000,
       },
     },
-    { tool: 'job', args: { action: 'list' } },
+    { tool: 'job_ls', args: {} },
     {
       tool: 'shell',
       args: {
@@ -36,9 +37,10 @@ export const s12Wait: Scenario = {
         command: 'sleep 30',
         description: 'long wait demo',
         run_in_background: true,
+        timeout: 30000,
       },
     },
-    { tool: 'job', args: { action: 'list' } },
+    { tool: 'job_ls', args: {} },
     {
       tool: 'wait',
       args: {
@@ -47,7 +49,7 @@ export const s12Wait: Scenario = {
         timeout: 200,
       },
     },
-    { tool: 'job', args: { action: 'kill', id: '$JOB_ID' } },
+    { tool: 'job_kill', args: { id: '$JOB_ID' } },
     {
       tool: 'shell',
       args: {
@@ -55,6 +57,7 @@ export const s12Wait: Scenario = {
         command: "sleep 0.3; printf 'notice\\n'",
         description: 'notice wait demo',
         run_in_background: true,
+        timeout: 30000,
       },
     },
     {
@@ -65,7 +68,7 @@ export const s12Wait: Scenario = {
         timeout: 5000,
       },
     },
-    { delay_ms: 500, tool: 'job', args: { action: 'list' } },
+    { delay_ms: 500, tool: 'job_ls', args: {} },
     { text: 'wait complete' },
   ],
   check({ rows }) {

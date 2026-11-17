@@ -4,8 +4,7 @@
 
 ## 结论
 
-- 最新真实模型验收通过：`2026-11-12T18-19-59-166Z`，20/20 检查通过，dsh 正常退出，墙钟 46.54 秒；无 LLM 套件 12/12。
-- 前两次 run 都完成了全部业务步骤；最新 run 也能从工具错误中恢复，但最终回复不是单行 `ALL-COMPLETE`，见 §6.2。
+- 最新真实模型验收通过：`2026-11-17T14-35-27-678Z`，21/21 检查通过，dsh 正常退出，20 次工具调用全部成功，无 error 结果；无 LLM 套件 13 个场景 134 项通过。
 - 第一次 run 的唯一 FAIL 是 harness 假阴性，不是模型漏做续读。修正后回放原 artifact，21/21 通过。
 - 没有证据表明需要修改生产 selector 或 MCP 实现。剩余问题是少量错误调用、一次无事实依据的结果判断、最终回复格式，以及提示措辞可更确定。
 
@@ -245,3 +244,27 @@ dsh selector:
 - 本 run 没有 selector 语法错误、MCP URI/server 误用或 continuation 重放失败。
 - P5 新增的 grouped resource continuation 由非真实模型 s5 场景逐步重放验证；真实模型 full 场景仍按任务使用显式 `["301-301"]`。
 - 上述绝对路径错误发生在任何 P5 分页/图片逻辑之前，且同一步的错误码和恢复路径符合既有寻址契约。
+
+## 9. 2026-11-17T14-19-04-731Z：P10 平铺工具面真实模型 run
+
+`pnpm e2e:full` 在 41 工具平铺面、真实 dsh + 两个真实 weaved node 上全部检查通过，`dsh.stderr.log` 为空。模型实际到达 `node_ls`、`ws_open`、`set_default_target`、`read/write/edit`、`glob/grep`、`shell`、`result_read`、`job_ls`、`job_kill`、`mcp_ls`、`mcp_tool_describe`、`mcp_res`；global 文件 `AGENTS.md` 经 `target:"global"` 写入后读回一致，MCP list 用 `next_selector: ["33-34"]` 一次续读成功，resource 用 `["301-301"]` 一次成功，后台 job 的大输出经 `result_read` 读取尾部。
+
+本次没有新的模型或工具缺陷需要归入本文件。artifact：`e2e/.artifacts/full/2026-11-17T14-19-04-731Z`。真实模型只覆盖任务要求的工具子集；41 个注册名和 grouped 面消失由非真实模型 `s1-fs-cycle` 的 surface 检查证明。
+
+## 10. 2026-11-17T14-35-27-678Z：源码收口后的最终 run
+
+数据源：`e2e/.artifacts/full/2026-11-17T15-41-41-523Z/`。本次 21/21 检查通过，dsh 退出 0；无 LLM 套件 13 个场景、134 项检查通过。工具事件共 20 次调用，`tool_result.isError` 为 0；`dsh.stderr.log` 为空。
+
+调用顺序：
+
+```text
+node_ls, ws_open, set_default_target, read, write, edit, read, glob, grep,
+shell, shell, result_read, job_ls, job_kill, write, read, mcp_ls, mcp_ls,
+mcp_tool_describe, mcp_res
+```
+
+- 默认目标：`ws_open` 后立即 `set_default_target`，后续文件和 shell 调用省略 `target`，没有回退到本地层。
+- MCP：第一次 `mcp_ls` 拿默认页，第二次复制 `next_selector: ["33-34"]`；`mcp_res` 一次使用 `["301-301"]`。
+- 结果通道：后台 `seq 1 5000` 产生 stored result，`result_read` 用 `["-20"]` 读尾部，`job_ls`/`job_kill` 正常。
+- 全局层：`write`/`read` 使用 `target: "global"`，路径 `AGENTS.md`，没有混入 node 或 workspace。
+- 本次没有出现需要修改生产 description 的新模式；§7 的 grouped `mcp` 分析只保留为历史记录。

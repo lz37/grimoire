@@ -126,26 +126,56 @@ function tool(host: PluginHost, agent: FakeAgent, name: string): ToolDefinition 
   return found
 }
 
-/** Call `node`, with or without a name. */
+/** Call `node_ls`, the flat listing. */
 async function callNode(
   host: PluginHost,
   agent: FakeAgent,
-  name?: string,
 ): Promise<Canonical<{ readonly nodes: readonly NodeMeta[] } & NodeValue>> {
-  return (await tool(host, agent, 'node').execute(
-    name === undefined ? {} : { name },
-    execFor(agent),
-  )) as Canonical<{ readonly nodes: readonly NodeMeta[] } & NodeValue>
+  return (await tool(host, agent, 'node_ls').execute({}, execFor(agent))) as Canonical<
+    {
+      readonly nodes: readonly NodeMeta[]
+    } & NodeValue
+  >
 }
 
-/** List the workspaces of one node through the field tool. */
+/** Read one node's identity through `node_info`, addressed as a node target. */
+async function nodeInfo(
+  host: PluginHost,
+  agent: FakeAgent,
+  name: string,
+): Promise<Canonical<NodeValue>> {
+  return (await tool(host, agent, 'node_info').execute(
+    { target: `node:${name}` },
+    execFor(agent),
+  )) as Canonical<NodeValue>
+}
+
+/** What one failed flat call carries in `value`. */
+interface Failure {
+  readonly code: string
+  readonly message: string
+  readonly data?: Record<string, unknown>
+}
+
+/** Run one call that must fail and return its coded body. */
+async function failure(
+  definition: ToolDefinition,
+  args: object,
+  exec: ToolRunContext,
+): Promise<Failure> {
+  const outcome = (await definition.execute(args, exec)) as Canonical<Failure>
+  expect(outcome.isError).toBe(true)
+  return outcome.value
+}
+
+/** List the workspaces of one node through `ws_ls`. */
 async function listWorkspaces(
   host: PluginHost,
   agent: FakeAgent,
   node: string,
 ): Promise<Canonical<{ readonly workspaces: readonly unknown[] }>> {
-  return (await tool(host, agent, 'workspace').execute(
-    { action: 'list', node },
+  return (await tool(host, agent, 'ws_ls').execute(
+    { target: `node:${node}` },
     execFor(agent),
   )) as Canonical<{ readonly workspaces: readonly unknown[] }>
 }
@@ -155,7 +185,7 @@ async function listWorkspaces(
  * out, over a real socket.
  *
  * The cordis side is the shared test host, because the surface is now Agent
- * scoped: every tool resolves an Agent's anchor, so a test observes what one
+ * scoped: every tool resolves the Agent's default target, so a test observes what one
  * Agent can call. What stays plugin-level here is the configuration schema, the
  * trust list that must be refused before anything is served, the heartbeat the
  * node is told about, and the routing rules — an alias from configuration, the
@@ -255,11 +285,13 @@ describe('plugin over a real socket', () => {
     expect(rows).toHaveLength(1)
     expect(rows[0]).toMatchObject({ name: 'workstation', online: true })
 
-    const info = await callNode(host, agent, 'workstation')
+    const info = await nodeInfo(host, agent, 'workstation')
     expect(info.value).toMatchObject({ name: 'workstation', online: true })
 
     // The self-reported name is not an address: no record answers to it.
-    await expect(callNode(host, agent, 'alpha')).rejects.toMatchObject({ code: 'node_unknown' })
+    expect(
+      await failure(tool(host, agent, 'node_info'), { target: 'node:alpha' }, execFor(agent)),
+    ).toMatchObject({ code: 'node_unknown' })
   })
 
   it('advertises the configured heartbeat in welcome', async () => {
@@ -279,7 +311,7 @@ describe('plugin over a real socket', () => {
     await node.welcome
     await waitFor(() => host.logs.some((line) => line.message.includes('is online')))
 
-    const info = await callNode(host, agent, 'alpha')
+    const info = await nodeInfo(host, agent, 'alpha')
     expect(info.value).toMatchObject({
       nodeId: 'node-1',
       name: 'alpha',
@@ -289,7 +321,9 @@ describe('plugin over a real socket', () => {
     // A registry read answers from this process, so the node hears nothing.
     expect(node.requests).toHaveLength(0)
 
-    await expect(callNode(host, agent, 'ghost')).rejects.toMatchObject({ code: 'node_unknown' })
+    expect(
+      await failure(tool(host, agent, 'node_info'), { target: 'node:ghost' }, execFor(agent)),
+    ).toMatchObject({ code: 'node_unknown' })
   })
 
   it('keeps the record addressable and reports it offline once its socket is gone', async () => {
@@ -298,11 +332,11 @@ describe('plugin over a real socket', () => {
     await node.welcome
     await waitFor(() => host.logs.some((line) => line.message.includes('is online')))
 
-    expect((await callNode(host, agent, 'alpha')).value).toMatchObject({ online: true })
+    expect((await nodeInfo(host, agent, 'alpha')).value).toMatchObject({ online: true })
 
     node.close()
     await vi.waitFor(async () => {
-      const info = await callNode(host, agent, 'alpha')
+      const info = await nodeInfo(host, agent, 'alpha')
       expect(info.value).toMatchObject({ online: false, nodeId: 'node-1' })
     })
   })

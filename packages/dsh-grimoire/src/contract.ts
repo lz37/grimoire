@@ -1,6 +1,6 @@
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
-import type { CallContext, ToolContext } from 'arcanist'
+import type { CallContext, ToolContext, ToolSpec } from 'arcanist'
 
 import type { SigilToolErrorBoundary } from '#dsh-grimoire/tools/harness'
 
@@ -66,6 +66,8 @@ export function onGrimoireHost(listener: (host: GrimoireHost) => void): () => vo
 export interface GrimoireHost {
   /** Build one call's complete arcanist context. */
   contextFor(call: CallContext): ToolContext
+  /** The 40 arcanist contract tools; the mode plane adds the subagent wrapper. */
+  readonly toolSpecs: readonly ToolSpec[]
   /**
    * The `subagent` replacement every mode Agent scope registers.
    *

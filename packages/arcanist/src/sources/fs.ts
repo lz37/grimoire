@@ -79,26 +79,34 @@ function scopeParams(scope: Scope, path: string): { workspace?: string; path: st
   return { path, ...(scope.workspace === undefined ? {} : { workspace: scope.workspace }) }
 }
 
+/** The public `target` spelling for one resolved scope. */
+function targetOf(scope: Scope): string {
+  return scope.workspace === undefined ? `node:${scope.node}` : `ws:${scope.workspace}`
+}
+
 /**
  * The rendered page plus what the text cannot say: whether the budget cut it and
  * what to read next.
  *
- * The continuation names the path the caller used, so the hint is copy-pasteable,
- * and the selector the node offered, so `raw` and the unread ranges survive.
+ * The continuation names the target and path the caller used, so the hint is
+ * copy-pasteable, and the selector the node offered, so `raw` and the unread
+ * ranges survive.
  */
-function renderPage(page: ReadPage, path: string): string {
+function renderPage(page: ReadPage, path: string, target: string): string {
   const notes: string[] = []
   if (page.truncated) {
     notes.push('the page stopped at its byte budget')
   }
   if (page.next_selector !== undefined) {
     const selector = JSON.stringify(page.next_selector)
-    notes.push(`next: read { path: ${JSON.stringify(path)}, selector: ${selector} }`)
+    notes.push(
+      `next: read { target: ${JSON.stringify(target)}, path: ${JSON.stringify(path)}, selector: ${selector} }`,
+    )
   }
   return notes.length === 0 ? page.text : `${page.text}\n${notes.join('\n')}`
 }
 
-function renderEntries(result: ListResult, path: string): string {
+function renderEntries(result: ListResult, path: string, target: string): string {
   const text = result.entries
     .map(
       (entry) =>
@@ -106,7 +114,7 @@ function renderEntries(result: ListResult, path: string): string {
     )
     .join('\n')
   if (result.next_selector === undefined) return text
-  return `${text}\nnext: read { path: ${JSON.stringify(path)}, selector: ${JSON.stringify(result.next_selector)} }`
+  return `${text}\nnext: read { target: ${JSON.stringify(target)}, path: ${JSON.stringify(path)}, selector: ${JSON.stringify(result.next_selector)} }`
 }
 
 /**
@@ -182,7 +190,7 @@ export function fsSource(
           ...scopeParams(scope, path),
           ...(window.selector === undefined ? {} : { selector: window.selector }),
         })
-        return textProduced(list as unknown as Json, renderEntries(list, path))
+        return textProduced(list as unknown as Json, renderEntries(list, path, targetOf(scope)))
       }
 
       const page = await rpc.request<ReadPage>(scope.node, METHOD_FS_READ, {
@@ -191,7 +199,7 @@ export function fsSource(
         ...(window.maxBytes === undefined ? {} : { max_bytes: window.maxBytes }),
       })
       observations.record(scope, path, page.version)
-      return textProduced(page as unknown as Json, renderPage(page, path))
+      return textProduced(page as unknown as Json, renderPage(page, path, targetOf(scope)))
     },
 
     async write(scope, path, content) {
@@ -253,7 +261,7 @@ export function fsSource(
       const notes =
         result.next_selector === undefined
           ? text
-          : `${text}\nnext: glob { path: ${JSON.stringify(path)}, selector: ${JSON.stringify(result.next_selector)} }`
+          : `${text}\nnext: glob { target: ${JSON.stringify(targetOf(scope))}, path: ${JSON.stringify(path)}, pattern: ${JSON.stringify(pattern)}, selector: ${JSON.stringify(result.next_selector)} }`
       return textProduced(result as unknown as Json, notes)
     },
 
@@ -285,7 +293,7 @@ export function fsSource(
         const notes =
           page.nextSelector === undefined
             ? text
-            : `${text}\nnext: grep { path: ${JSON.stringify(path)}, mode: "count", selector: ${JSON.stringify(page.nextSelector)} }`
+            : `${text}\nnext: grep { target: ${JSON.stringify(targetOf(scope))}, path: ${JSON.stringify(path)}, pattern: ${JSON.stringify(pattern)}, mode: "count", selector: ${JSON.stringify(page.nextSelector)} }`
         return textProduced(
           {
             counts: page.items.map((row) => ({ path: row.path, count: row.count })),
@@ -302,7 +310,7 @@ export function fsSource(
       const notes =
         result.next_selector === undefined
           ? text || '(no matches)'
-          : `${text || '(no matches)'}\nnext: grep { path: ${JSON.stringify(path)}, selector: ${JSON.stringify(result.next_selector)} }`
+          : `${text || '(no matches)'}\nnext: grep { target: ${JSON.stringify(targetOf(scope))}, path: ${JSON.stringify(path)}, pattern: ${JSON.stringify(pattern)}, selector: ${JSON.stringify(result.next_selector)} }`
       return textProduced(result as unknown as Json, notes)
     },
   }

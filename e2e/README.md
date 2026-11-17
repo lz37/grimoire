@@ -77,30 +77,33 @@ gitignored.
 
 ## Baseline
 
-Measured on commit `aa5394d`'s suite shape, dsh `0.2.1-rc.2`, weaved `0.0.0`;
-the original single-file harness and this package print byte-identical `PASS`
-lines.
+Measured on the flat-surface cutover, dsh `0.2.1-rc.2`, weaved `0.0.0`.
 
 ```text
 PASS s0-standard (6 checks)
-PASS s1-fs-cycle (11 checks)
-PASS s2-anchor-replace (9 checks)
+PASS s1-fs-cycle (18 checks)
+PASS s2-default-target (9 checks)
 PASS s3-read-shapes (8 checks)
 PASS s4-global (11 checks)
-PASS s5-mcp (14 checks)
-PASS s6-lsp (9 checks)
-PASS s7-shell-job (7 checks)
+PASS s5-mcp (21 checks)
+PASS s6-lsp (20 checks)
+PASS s7-shell-job (8 checks)
 PASS s11-stream (5 checks)
-PASS s8-errors (6 checks)
+PASS s8-errors (9 checks)
 PASS s9-protocol-version (4 checks)
 PASS s10-image (4 checks)
 PASS s12-wait (11 checks)
 ```
 
 `s0-standard` boots a no-plugin `standard` profile and proves the native local
-`read` surface, the absence of `node`/`workspace`/`anchor`, and the absence of
-the `grimoire-workflow` prompt section. The remaining scenarios prove the
-field-tool path itself.
+`read` surface, the absence of the remote addressing tools, and the absence of
+the `grimoire-workflow` prompt section. The remaining scenarios prove the flat
+field-tool path itself: the mode plugin registers only the 41 contract tools
+(`ws_open`, `set_default_target`, `read`, `write`, `edit`, `delete`, `glob`,
+`grep`, `node_ls`/`node_info`, `ws_ls`/`ws_stat`/`ws_close`, the 15 `lsp_*`,
+the six `mcp_*`, `shell`, `result_ls`/`result_read`, `job_ls`/`job_kill`, `wait`,
+`subagent`), so the grouped `node`/`workspace`/`anchor`/`global`/`result`/
+`mcp`/`lsp`/`job` tools no longer exist and never appear in these runs.
 
 The mode suite uses a dedicated single-mode headless profile
 (`fixtures/presets.yml` mounts `dsh-grimoire/mode` with `preset: "*"`), because

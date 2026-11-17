@@ -108,6 +108,11 @@ function handle(message: Message): void {
             definitionProvider: true,
             referencesProvider: true,
             hoverProvider: true,
+            implementationProvider: true,
+            typeDefinitionProvider: true,
+            documentSymbolProvider: true,
+            codeActionProvider: true,
+            renameProvider: true,
           },
           serverInfo: { name: 'e2e-lsp', version: '1.0.0' },
         },
@@ -117,10 +122,27 @@ function handle(message: Message): void {
       write({ id, result: null })
       return
     case 'textDocument/definition':
+    case 'textDocument/implementation':
+    case 'textDocument/typeDefinition':
       write({ id, result: [{ uri: targetUri(documentUri), range: RANGE }] })
       return
     case 'textDocument/references':
       write({ id, result: [{ uri: targetUri(documentUri), range: RANGE }] })
+      return
+    case 'textDocument/documentSymbol':
+      write({
+        id,
+        result: [{ name: 'main', kind: 12, range: RANGE, selectionRange: RANGE }],
+      })
+      return
+    case 'textDocument/codeAction':
+      write({ id, result: [] })
+      return
+    case 'textDocument/rename':
+      write({
+        id,
+        result: { changes: { [documentUri]: [{ range: RANGE, newText: 'renamed' }] } },
+      })
       return
     case 'textDocument/hover':
       write({

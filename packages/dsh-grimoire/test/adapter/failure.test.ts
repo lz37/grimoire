@@ -26,22 +26,21 @@ function failing(error: unknown): ToolSpec {
   }
 }
 
-/** A context whose anchor names one node, as a shell call's does. */
-function context(node: string | undefined): ToolContext {
+/** A context with inert sources; failures are projected before any source runs. */
+function context(): ToolContext {
   return {
     agentId: 'agent-1',
     signal: exec.signal,
     log: () => {},
-    anchor: node === undefined ? {} : { node },
   } as unknown as ToolContext
 }
 
 /** Run one failing call through the real adapter and return what it threw. */
 async function failureOf(
   thrown: unknown,
-  options: { readonly anchor?: string; readonly args?: Record<string, string> } = {},
+  options: { readonly args?: Record<string, string> } = {},
 ): Promise<unknown> {
-  const contextFor: ContextFor = () => context(options.anchor)
+  const contextFor: ContextFor = () => context()
   const tool = toDshTool(failing(thrown), contextFor, () => {})
   return tool.execute(options.args ?? {}, exec).catch((error: unknown) => error)
 }
@@ -105,11 +104,15 @@ describe('a core failure crossing into dsh', () => {
   })
 
   it('adds no advice line for a code with no registered family', async () => {
-    const thrown = new CoreError('node_required', 'pass node or set anchor', { reason: 'anchor' })
+    const thrown = new CoreError('target_required', 'pass a target or set a default target', {
+      reason: 'target_missing',
+    })
 
     const failure = asFailure(await failureOf(thrown))
 
-    expect(failure.message).toBe('node_required: pass node or set anchor ({"reason":"anchor"})')
+    expect(failure.message).toBe(
+      'target_required: pass a target or set a default target ({"reason":"target_missing"})',
+    )
   })
 
   it('passes a failure it does not own through untouched', async () => {

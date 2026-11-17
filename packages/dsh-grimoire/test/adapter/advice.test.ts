@@ -1,4 +1,11 @@
-import { ADVICE_DEADLINE_MS, LspConfig, LspDiagnostics, createTools } from 'arcanist'
+import {
+  ADVICE_DEADLINE_MS,
+  CONTRACTS,
+  LspConfig,
+  LspDiagnostics,
+  OPERATIONS,
+  createContractTools,
+} from 'arcanist'
 import { describe, expect, it, vi } from 'vitest'
 
 import { toDshTool } from '#dsh-grimoire/adapter/tool'
@@ -11,9 +18,9 @@ import type {
   AdviceProvider,
   AdviceSeam,
   Advisory,
-  Json,
   LspConfigData,
   Produced,
+  ResolvedTarget,
   ToolContext,
   ToolSpec,
 } from 'arcanist'
@@ -44,34 +51,40 @@ const data: LspConfigData = {
   ],
 }
 
-/** One advisory of another family, for the ordering assertion. */
-class Note implements Advisory {
-  readonly kind: string
-  readonly order: number
+/** One advisory with the shape a declared family carries. */
+const diagnostics = new LspDiagnostics({
+  path: RESULT_PATH,
+  version: 7,
+  server: 'ts',
+  diagnostics: [],
+})
 
-  constructor(kind: string, order: number) {
-    this.kind = kind
-    this.order = order
-  }
+/** The one target every call in this file addresses. */
+const TARGET: ResolvedTarget = { kind: 'workspace', node: 'alpha', workspace: 'proj' }
 
-  render(): string {
-    return this.kind
-  }
-
-  fields(): Json {
-    return { kind: this.kind }
-  }
-}
+/**
+ * The real flat specs, composed from the catalog exactly as the plugin does.
+ *
+ * The stages are pinned rather than resolved: these tests are about an advisory
+ * riding one call's result, and the target the plugin would have resolved is
+ * already the one every offer names. Composition still runs the catalog's own
+ * adapter/required-name checks, so a drifted catalog fails here too.
+ */
+const SPECS = createContractTools(
+  CONTRACTS.filter((contract) => contract.adapter !== 'subagent.start'),
+  { resolveTarget: () => TARGET, authorizeTarget: () => TARGET },
+  OPERATIONS,
+)
 
 /** The real tools, by name. */
 function spec(name: string): ToolSpec {
-  const found = createTools().find((candidate) => candidate.name === name)
+  const found = SPECS.find((candidate) => candidate.name === name)
   if (found === undefined) throw new Error(`no ${name} tool`)
   return found
 }
 
 /**
- * A context the real `write` runs on: it reads the anchor, the binding table and
+ * A context the real `write` runs on: it reads the access policy, the binding table and
  * the filesystem source, and nothing else.
  */
 function writeContext(produced: Produced, advice?: AdviceSeam): ToolContext {
@@ -80,7 +93,6 @@ function writeContext(produced: Produced, advice?: AdviceSeam): ToolContext {
     agentId: 'agent-1',
     signal: new AbortController().signal,
     log: () => {},
-    anchor: { node: 'alpha', workspace: 'proj' },
     bindings: {
       nodesFor: () => ['alpha'],
       root: () => ROOT,
@@ -199,7 +211,10 @@ describe('advice at the result exit', () => {
   it('orders the advisories it appends by their own order', async () => {
     const provider: AdviceProvider = {
       async collect() {
-        return [new LspConfig({ text: 'LSP CONFIG EXAMPLE', data }), new Note('note', 1)]
+        // The contract carries only the families it declares, and their own
+        // order decides placement: config (10) is collected before diagnostics
+        // (5) here on purpose.
+        return [new LspConfig({ text: 'LSP CONFIG EXAMPLE', data }), diagnostics]
       },
     }
     const contextFor: ContextFor = () =>
@@ -210,7 +225,10 @@ describe('advice at the result exit', () => {
       advisories: readonly { readonly kind: string }[]
     }
 
-    expect(outcome.advisories.map((advisory) => advisory.kind)).toEqual(['note', 'lsp-config'])
+    expect(outcome.advisories.map((advisory) => advisory.kind)).toEqual([
+      'lsp-diagnostics',
+      'lsp-config',
+    ])
   })
 
   it('keeps the tool successful when the provider rejects', async () => {

@@ -42,7 +42,7 @@ describe('result.list', () => {
     const produced = await resultList({ selector: ['1-5'] }, ctx)
 
     expect(produced).toBe(listed)
-    expect(list.mock.calls).toEqual([[{ node: 'dev' }, ['1-5'], 'flat']])
+    expect(list.mock.calls).toEqual([[{ node: 'dev' }, ['1-5']]])
   })
 
   it('names the node a workspace target resolved to, without a second lookup', async () => {
@@ -50,7 +50,7 @@ describe('result.list', () => {
 
     await resultList({}, ctx)
 
-    expect(list.mock.calls).toEqual([[{ node: 'dev', workspace: 'proj' }, undefined, 'flat']])
+    expect(list.mock.calls).toEqual([[{ node: 'dev', workspace: 'proj' }, undefined]])
   })
 
   it('routes the global target to the host place, never to a node', async () => {
@@ -59,7 +59,7 @@ describe('result.list', () => {
     const produced = await resultList({ selector: ['-100'] }, ctx)
 
     expect(produced).toBe(listed)
-    expect(list.mock.calls).toEqual([[{ kind: 'global' }, ['-100'], 'flat']])
+    expect(list.mock.calls).toEqual([[{ kind: 'global' }, ['-100']]])
   })
 
   it('refuses a call whose target was never resolved', async () => {
@@ -107,7 +107,7 @@ describe('result.read', () => {
     const produced = await resultRead({ id: 'r1', selector: ['raw'] }, ctx)
 
     expect(produced).toBe(page)
-    expect(read.mock.calls).toEqual([[{ node: 'dev' }, 'r1', { selector: ['raw'] }, 'flat']])
+    expect(read.mock.calls).toEqual([[{ node: 'dev' }, 'r1', { selector: ['raw'] }]])
   })
 
   it('keeps the workspace place for a workspace target', async () => {
@@ -116,7 +116,7 @@ describe('result.read', () => {
     await resultRead({ id: 'r2' }, ctx)
 
     expect(read.mock.calls).toEqual([
-      [{ node: 'dev', workspace: 'proj' }, 'r2', { selector: undefined }, 'flat'],
+      [{ node: 'dev', workspace: 'proj' }, 'r2', { selector: undefined }],
     ])
   })
 
@@ -125,7 +125,7 @@ describe('result.read', () => {
 
     await resultRead({ id: 'r3', selector: ['1-2'] }, ctx)
 
-    expect(read.mock.calls).toEqual([[{ kind: 'global' }, 'r3', { selector: ['1-2'] }, 'flat']])
+    expect(read.mock.calls).toEqual([[{ kind: 'global' }, 'r3', { selector: ['1-2'] }]])
   })
 
   it('never forwards a page budget the contract does not declare', async () => {
@@ -133,7 +133,7 @@ describe('result.read', () => {
 
     await resultRead({ id: 'r4', selector: ['-20'], max_bytes: 4096 }, ctx)
 
-    expect(read.mock.calls).toEqual([[{ node: 'dev' }, 'r4', { selector: ['-20'] }, 'flat']])
+    expect(read.mock.calls).toEqual([[{ node: 'dev' }, 'r4', { selector: ['-20'] }]])
   })
 
   it('refuses a call whose target was never resolved', async () => {

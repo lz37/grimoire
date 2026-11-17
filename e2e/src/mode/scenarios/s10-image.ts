@@ -12,9 +12,9 @@ export const s10Image: Scenario = {
   task: 'image read',
   nodes: ['a'],
   steps: [
-    { tool: 'workspace', args: { action: 'open', node: NODES.a.alias, path: ROOT_A } },
-    { tool: 'anchor', args: { node: NODES.a.alias, workspace: 'root' } },
-    { tool: 'read', args: { path: 'pixel.png', mode: 'img' } },
+    { tool: 'ws_open', args: { target: `node:${NODES.a.alias}`, path: ROOT_A } },
+    { tool: 'set_default_target', args: { target: 'ws:root' } },
+    { tool: 'read', args: { path: 'pixel.png', selector: ['img'] } },
     { text: 'image read complete' },
   ],
   check({ rows, logDir }) {

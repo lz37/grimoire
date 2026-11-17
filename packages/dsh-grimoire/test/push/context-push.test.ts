@@ -1,6 +1,5 @@
 import {
   createArcanist,
-  createTools,
   gatherPush,
   MemoryAgentAccessStore,
   renderPush,
@@ -530,8 +529,10 @@ describe('open', () => {
               })
             },
           }
+    const access = new MemoryAgentAccessStore()
+    access.registerRoot(AGENT)
     const arcanist = createArcanist({
-      access: new MemoryAgentAccessStore(),
+      access,
       wait: {
         async settle() {
           return {
@@ -569,8 +570,8 @@ describe('open', () => {
       metrics: { observe: () => {} },
       ...(push === undefined ? {} : { push }),
     })
-    const spec = createTools().find((candidate) => candidate.name === 'workspace')
-    if (spec === undefined) throw new Error('the core declared no workspace tool')
+    const spec = arcanist.toolSpecs.find((candidate) => candidate.name === 'ws_open')
+    if (spec === undefined) throw new Error('the core declared no ws_open tool')
     return toDshTool(spec, arcanist.contextFor, () => {})
   }
 
@@ -595,10 +596,7 @@ describe('open', () => {
     node.failing.add('search.glob')
     const tool = workspaceTool(node, { push: new ContextPush() })
 
-    const opened = (await tool.execute(
-      { action: 'open', node: NODE, path: ROOT },
-      exec(),
-    )) as Opened
+    const opened = (await tool.execute({ target: `node:${NODE}`, path: ROOT }, exec())) as Opened
 
     expect(opened.isError).toBe(false)
     expect(opened.value).toMatchObject({ node: NODE, name: WS })
@@ -616,10 +614,7 @@ describe('open', () => {
     }
     const tool = workspaceTool(node, { push })
 
-    const opened = (await tool.execute(
-      { action: 'open', node: NODE, path: ROOT },
-      exec(),
-    )) as Opened
+    const opened = (await tool.execute({ target: `node:${NODE}`, path: ROOT }, exec())) as Opened
 
     expect(opened.isError).toBe(false)
     expect(opened.value).toMatchObject({ node: NODE, name: WS })
@@ -629,12 +624,9 @@ describe('open', () => {
   it('renders the block as prose beside the workspace summary', async () => {
     const node = new VirtualNode({ [`${ROOT}/AGENTS.md`]: 'rule one' })
     const tool = workspaceTool(node, { push: new ContextPush() })
-    const opened = (await tool.execute(
-      { action: 'open', node: NODE, path: ROOT },
-      exec(),
-    )) as Opened
+    const opened = (await tool.execute({ target: `node:${NODE}`, path: ROOT }, exec())) as Opened
 
-    const content = tool.output?.render({ action: 'open' }, opened as unknown as JsonValue) ?? []
+    const content = tool.output?.render({}, opened as unknown as JsonValue) ?? []
     const text = content.map((block) => (block.type === 'text' ? block.text : '')).join('\n')
     // The summary names the alias the model must reuse, and the block follows it
     // as prose rather than as an escaped JSON field.
@@ -644,17 +636,24 @@ describe('open', () => {
     expect(text).not.toContain('"action"')
   })
 
-  it('pushes nothing to a call that carries no agent', async () => {
+  it('refuses an open that carries no agent before the node hears it', async () => {
     const node = new VirtualNode({ [`${ROOT}/AGENTS.md`]: 'rule one' })
     const tool = workspaceTool(node, { push: new ContextPush() })
 
-    const opened = (await tool.execute({ action: 'open', node: NODE, path: ROOT }, {
+    // The flat contract decides every target from the caller's policy, and an
+    // anonymous call has no policy row: it fails closed instead of borrowing one.
+    const opened = (await tool.execute({ target: `node:${NODE}`, path: ROOT }, {
       signal: new AbortController().signal,
-    } as unknown as ToolRunContext)) as Opened
+    } as unknown as ToolRunContext)) as {
+      readonly value: Record<string, unknown>
+      readonly isError: boolean
+    }
 
-    expect(opened.isError).toBe(false)
-    expect(pushBlock(opened)).toBe('')
-    // The open is followed by the startup pass for the workspace's MCP servers.
-    expect(node.calls.map((call) => call.method)).toEqual(['workspace.open', 'mcp.start'])
+    expect(opened.isError).toBe(true)
+    expect(opened.value).toMatchObject({
+      code: 'target_denied',
+      data: { reason: 'agent_record_missing' },
+    })
+    expect(node.calls).toEqual([])
   })
 })

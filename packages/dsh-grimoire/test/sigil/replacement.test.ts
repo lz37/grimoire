@@ -8,7 +8,6 @@ import type { FakeNode, KeyMaterial } from 'sigil/testing'
 
 import type { PluginHost } from '../support/plugin.js'
 
-const EXEC = { signal: new AbortController().signal } as unknown as ToolRunContext
 const hosts: PluginHost[] = []
 const nodes: FakeNode[] = []
 
@@ -32,12 +31,17 @@ function connect(host: PluginHost, keys: KeyMaterial, nodeId: string): FakeNode 
 
 /** Wait until the registry reports the node offline, read through the model's tool. */
 async function waitOffline(host: PluginHost, agentId: string): Promise<void> {
-  const tool = host.tool(agentId, 'node')
+  const tool = host.tool(agentId, 'node_info')
   expect(tool).toBeDefined()
+  const exec = {
+    signal: new AbortController().signal,
+    agent: { id: agentId },
+  } as unknown as ToolRunContext
   await vi.waitFor(async () => {
-    const outcome = (await tool!.execute({ name: 'workstation' }, EXEC)) as Canonical<{
+    const outcome = (await tool!.execute({ target: 'node:workstation' }, exec)) as Canonical<{
       readonly online: boolean
     }>
+    expect(outcome.isError).toBe(false)
     expect(outcome.value.online).toBe(false)
   })
 }

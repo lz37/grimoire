@@ -21,9 +21,36 @@ function pathFor(args: Parameters<Operation>[0], ctx: Parameters<Operation>[1]) 
   return { scope, path }
 }
 
+/** The global virtual fs is relative to its own root; no node path rules apply. */
+function globalPath(args: Parameters<Operation>[0]): string {
+  const path = requiredString(args, 'path')
+  assertPathShape({ node: 'global', workspace: 'global' }, path)
+  return path
+}
+
+function isGlobalDirectory(path: string): boolean {
+  return path === '.' || path === './' || path.endsWith('/')
+}
+
 export const fsRead: Operation = async (args, ctx) => {
-  const { scope, path } = pathFor(args, ctx)
   const selector = optionalStrings(args, 'selector')
+  if (ctx.target?.kind === 'global') {
+    const path = globalPath(args)
+    if (isGlobalDirectory(path)) {
+      assertSelector(READ_CAPABILITIES['global.list'], selector)
+      return ctx.global.list(path, selector)
+    }
+    const image = parseImageSelector(selector)
+    if (image.image) {
+      throw new CoreError('path_invalid', 'the global layer is text only; images need a node', {
+        reason: 'illegal_on_target',
+        detail: 'image_on_global',
+      })
+    }
+    assertSelector(READ_CAPABILITIES['global.read'], selector)
+    return ctx.global.read(path, selector)
+  }
+  const { scope, path } = pathFor(args, ctx)
   // One selector, one switch: an image token selects an image read and, for
   // rect/scale, the transform the node applies; every other selector is the
   // text grammar. Both refusals — a mixed selector and a malformed image token —
@@ -37,22 +64,39 @@ export const fsRead: Operation = async (args, ctx) => {
 }
 
 export const fsWrite: Operation = async (args, ctx) => {
+  if (ctx.target?.kind === 'global') {
+    return ctx.global.write(globalPath(args), requiredString(args, 'content'))
+  }
   const { scope, path } = pathFor(args, ctx)
   return ctx.fs.write(scope, path, requiredString(args, 'content'))
 }
 
 export const fsEdit: Operation = async (args, ctx) => {
-  const { scope, path } = pathFor(args, ctx)
-  return ctx.fs.edit(scope, path, {
+  const op = {
     oldString: requiredString(args, 'old_string'),
     newString: requiredString(args, 'new_string'),
     replaceAll: optionalBoolean(args, 'replace_all') ?? false,
-  })
+  }
+  if (ctx.target?.kind === 'global') {
+    return ctx.global.edit(globalPath(args), op)
+  }
+  const { scope, path } = pathFor(args, ctx)
+  return ctx.fs.edit(scope, path, op)
 }
 
 export const fsDelete: Operation = async (args, ctx) => {
+  const recursive = optionalBoolean(args, 'recursive') ?? false
+  if (ctx.target?.kind === 'global') {
+    if (recursive) {
+      throw new CoreError('bad_frame', 'the global layer deletes one key, not a tree', {
+        reason: 'invalid_params',
+        field: 'recursive',
+      })
+    }
+    return ctx.global.delete(globalPath(args))
+  }
   const { scope, path } = pathFor(args, ctx)
-  return ctx.fs.delete(scope, path, optionalBoolean(args, 'recursive') ?? false)
+  return ctx.fs.delete(scope, path, recursive)
 }
 
 export const fsGlob: Operation = async (args, ctx) => {

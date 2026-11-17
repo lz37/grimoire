@@ -123,7 +123,7 @@ describe('the message one job becomes', () => {
     const text = jobFinishedText('alpha', JOB)
     expect(text.startsWith(`${JOB_FINISHED_LABEL} `)).toBe(true)
     expect(text).toContain('job 3-1k finished (exit 0, 24 lines)')
-    expect(text).toContain('result { node: "alpha", id: "3-1k", selector: ["-200"] }')
+    expect(text).toContain('result_read { target: "node:alpha", id: "3-1k", selector: ["-200"] }')
   })
 
   it('names the status when the command had no exit code', () => {
@@ -204,11 +204,15 @@ describe('a notice over a live link', () => {
     const secondText = textOf(second.wakes[0])
     // The node is the authenticated link's name, never the node's self-report
     // and never a field inside the payload.
-    expect(firstText).toContain('result { node: "alpha", id: "3-1k", selector: ["-200"] }')
+    expect(firstText).toContain(
+      'result_read { target: "node:alpha", id: "3-1k", selector: ["-200"] }',
+    )
     expect(firstText).not.toContain('spoofed')
     expect(firstText).not.toContain('self-reported')
     expect(firstText).not.toContain('4-2k')
-    expect(secondText).toContain('result { node: "alpha", id: "4-2k", selector: ["-200"] }')
+    expect(secondText).toContain(
+      'result_read { target: "node:alpha", id: "4-2k", selector: ["-200"] }',
+    )
     expect(secondText).not.toContain('3-1k')
 
     // Both Agents are idle, so the notice wakes each one with its own follow-up

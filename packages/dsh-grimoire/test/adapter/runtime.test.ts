@@ -1,4 +1,4 @@
-import { createTools } from 'arcanist'
+import { CONTRACTS, OPERATIONS, createContractTools } from 'arcanist'
 import { connectFakeNode, keypair, waitFor } from 'sigil/testing'
 import { afterEach, describe, expect, it } from 'vitest'
 
@@ -23,7 +23,62 @@ afterEach(async () => {
 })
 
 /** Every name the installed surface declares, in registration order. */
-const SURFACE = [...createTools().map((spec) => spec.name), 'subagent']
+const SURFACE = [
+  'delete',
+  'edit',
+  'glob',
+  'grep',
+  'job_kill',
+  'job_ls',
+  'lsp_capabilities',
+  'lsp_code_actions',
+  'lsp_definition',
+  'lsp_diagnostics',
+  'lsp_hover',
+  'lsp_implementation',
+  'lsp_ls',
+  'lsp_references',
+  'lsp_reload',
+  'lsp_rename',
+  'lsp_rename_file',
+  'lsp_request',
+  'lsp_stat',
+  'lsp_symbols',
+  'lsp_type_definition',
+  'mcp_ls',
+  'mcp_reload',
+  'mcp_res',
+  'mcp_res_ls',
+  'mcp_tool_call',
+  'mcp_tool_describe',
+  'node_info',
+  'node_ls',
+  'read',
+  'result_ls',
+  'result_read',
+  'set_default_target',
+  'shell',
+  'subagent',
+  'wait',
+  'write',
+  'ws_close',
+  'ws_ls',
+  'ws_open',
+  'ws_stat',
+]
+
+/**
+ * The catalog the mode plane installs, composed exactly as production does.
+ *
+ * The stages here are pass-through: this file checks the declarations and the
+ * host's registration, while every call that does run is one of the plugin's
+ * own tools, on the real arcanist runtime the plugin built.
+ */
+const SPECS = createContractTools(
+  CONTRACTS.filter((contract) => contract.adapter !== 'subagent.start'),
+  { resolveTarget: () => undefined, authorizeTarget: () => undefined },
+  OPERATIONS,
+)
 
 function execFor(agent: FakeAgent): ToolRunContext {
   return {
@@ -58,6 +113,30 @@ async function call<Value>(
   exec: ToolRunContext,
 ): Promise<Canonical<Value>> {
   return (await definition.execute(args, exec)) as Canonical<Value>
+}
+
+/** What every failed contract call carries in `value`. */
+interface Failure {
+  readonly code: string
+  readonly message: string
+  readonly data?: Record<string, unknown>
+}
+
+/**
+ * Run one call that must fail and return its coded body.
+ *
+ * A contract failure is a value, not a throw: the pipeline projects `CoreError`
+ * (and the node's coded answer) into `{ isError: true, value: { code, … } }`, so
+ * every refusal below is read from the outcome.
+ */
+async function failure(
+  definition: ToolDefinition,
+  args: object,
+  exec: ToolRunContext,
+): Promise<Failure> {
+  const outcome = await call<Failure>(definition, args, exec)
+  expect(outcome.isError).toBe(true)
+  return outcome.value
 }
 
 /** Start a plugin with one trusted alias and one Agent already installed. */
@@ -95,77 +174,115 @@ function ok(request: Request, result: unknown): WeavedToSigil {
  *
  * Four properties are load-bearing and none of them is visible from the core's
  * own tests: the parameter dialect survives dsh's compiler, the whole surface
- * lands in each Agent scope with nothing global, an Agent's anchor is inherited
- * from the Agent that created it and forgotten when it goes, and one call still
+ * lands in each Agent scope with nothing global, an Agent's default target is
+ * per-Agent and forgotten when it goes, and one call still
  * reaches a real link. The first three are checked against the plugin host; the
  * fourth connects a fake node over the real transport.
  */
 describe('parameter conversion', () => {
   it('carries a numeric bound as text instead of an unsupported keyword', () => {
-    const read = createTools().find((spec) => spec.name === 'read')
+    const hover = CONTRACTS.find((contract) => contract.name === 'lsp_hover')
+    expect(hover).toBeDefined()
+    const parameters = toDshParameters(hover!.parameters)
+    expect(parameters.target).toMatchObject({ type: 'string' })
+    expect(parameters.line).toMatchObject({ type: 'integer', required: true })
+    // dsh's value-schema DSL has no `minimum`; the bound must survive as prose.
+    expect(parameters.timeout).toMatchObject({
+      type: 'integer',
+      description: expect.stringContaining('between 5 and 300'),
+    })
+    expect(JSON.stringify(parameters)).not.toContain('minimum')
+  })
+
+  it('declares the flat read without the window fields the grouped tool had', () => {
+    const read = CONTRACTS.find((contract) => contract.name === 'read')
     expect(read).toBeDefined()
     const parameters = toDshParameters(read!.parameters)
     expect(parameters.path).toMatchObject({ type: 'string', required: true })
     expect(parameters.selector).toMatchObject({ type: 'array' })
-    // dsh's value-schema DSL has no `minimum`; the bound must survive as prose.
-    expect(parameters.max_bytes).toMatchObject({
-      type: 'integer',
-      description: expect.stringContaining('at least 1'),
-    })
-    expect(JSON.stringify(parameters)).not.toContain('minimum')
-    // The window fields are gone from the model surface, not merely unused.
+    expect(parameters.max_bytes).toBeUndefined()
     expect(parameters.offset).toBeUndefined()
     expect(parameters.limit).toBeUndefined()
+    expect(JSON.stringify(parameters)).not.toContain('minimum')
   })
 })
 
 describe('surface registration', () => {
-  it('registers exactly the field-based tools, per Agent and never globally', async () => {
+  it('registers exactly the flat contract tools, per Agent and never globally', async () => {
     const { host, agent } = await serve()
+    // The catalog and the installed literal surface are the same 41 names.
+    expect(SPECS.map((spec) => spec.name)).toEqual(SURFACE.filter((name) => name !== 'subagent'))
     expect([...host.registry.global.keys()]).toEqual([])
     expect(host.registry.own(agent.id)).toEqual([...SURFACE].sort())
-    expect(host.tool(agent.id, 'res')).toBeUndefined()
-    // Masking still covers the inherited local tools the surface replaces.
-    for (const name of ['read', 'write', 'edit', 'glob', 'grep', 'lsp']) {
+    // No grouped tool survives the switch: every one of these was a single
+    // model-facing name in the previous surface.
+    for (const name of ['node', 'workspace', 'anchor', 'lsp', 'mcp', 'result', 'global', 'job']) {
+      expect(host.tool(agent.id, name), `${name} must not be registered`).toBeUndefined()
+    }
+    // The flat names that shadow an inherited dsh built-in resolve to this scope.
+    for (const name of ['read', 'write', 'edit', 'glob', 'grep']) {
       expect(host.tool(agent.id, name)?.name).toBe(name)
     }
   })
 })
 
-describe('anchor lifetime', () => {
-  it('inherits the creator anchor, keeps it independent, and forgets it', async () => {
+describe('default target lifetime', () => {
+  const ABS = '/home/zero/proj/file.txt'
+
+  it('stores one default per agent, lets a call override it, and forgets it on disposal', async () => {
     const { host, agent } = await serve()
-    const anchor = tool(host, agent, 'anchor')
-    await anchor.execute({ node: 'alpha', workspace: 'proj' }, execFor(agent))
+    const setDefault = tool(host, agent, 'set_default_target')
 
-    const child = host.createAgent('agent-2', { owner: agent.id })
-    // The inherited scope is what turns a missing node into a routed request:
-    // without an anchor the call fails locally instead.
-    await expect(
-      tool(host, child, 'read').execute({ path: 'file.txt' }, execFor(child)),
-    ).rejects.toMatchObject({ code: 'node_unknown', message: expect.stringContaining('alpha') })
+    // No default and no explicit target: the call never reaches the registry.
+    expect(await failure(tool(host, agent, 'read'), { path: ABS }, execFor(agent))).toMatchObject({
+      code: 'target_invalid',
+      data: { reason: 'target_missing' },
+    })
 
-    // Moving the creator later does not move the delegate.
-    await anchor.execute({ node: 'beta' }, execFor(agent))
-    await expect(
-      tool(host, child, 'read').execute({ path: 'file.txt' }, execFor(child)),
-    ).rejects.toMatchObject({ code: 'node_unknown', message: expect.stringContaining('alpha') })
+    await setDefault.execute({ target: 'node:alpha' }, execFor(agent))
+    // The stored target is what an omitted one resolves to, and the registry's
+    // own answer names the alias, which proves the call was routed there.
+    expect(await failure(tool(host, agent, 'read'), { path: ABS }, execFor(agent))).toMatchObject({
+      code: 'node_unknown',
+      message: expect.stringContaining('alpha'),
+    })
 
-    const orphan = host.createAgent('agent-3')
-    await expect(
-      tool(host, orphan, 'read').execute({ path: 'file.txt' }, execFor(orphan)),
-    ).rejects.toMatchObject({ code: 'node_required' })
+    // A default belongs to one Agent: a sibling root inherits nothing, and
+    // moving the first Agent's default moves nobody else.
+    const sibling = host.createAgent('agent-2')
+    expect(
+      await failure(tool(host, sibling, 'read'), { path: ABS }, execFor(sibling)),
+    ).toMatchObject({ code: 'target_invalid', data: { reason: 'target_missing' } })
 
-    host.disposeAgent(child.id)
-    const reused = host.createAgent(child.id)
-    await expect(
-      tool(host, reused, 'read').execute({ path: 'file.txt' }, execFor(reused)),
-    ).rejects.toMatchObject({ code: 'node_required' })
+    await setDefault.execute({ target: 'node:beta' }, execFor(agent))
+    expect(
+      await failure(tool(host, sibling, 'read'), { path: ABS }, execFor(sibling)),
+    ).toMatchObject({ code: 'target_invalid', data: { reason: 'target_missing' } })
+
+    // A per-call target always wins over the stored default.
+    expect(
+      await failure(tool(host, agent, 'read'), { target: 'node:gamma', path: ABS }, execFor(agent)),
+    ).toMatchObject({ code: 'node_unknown', message: expect.stringContaining('gamma') })
+
+    // Omission clears the default rather than keeping the previous one.
+    await setDefault.execute({}, execFor(agent))
+    expect(await failure(tool(host, agent, 'read'), { path: ABS }, execFor(agent))).toMatchObject({
+      code: 'target_invalid',
+      data: { reason: 'target_missing' },
+    })
+
+    // Disposal forgets the Agent, so a later Agent under the same id starts bare.
+    await setDefault.execute({ target: 'node:alpha' }, execFor(agent))
+    host.disposeAgent(agent.id)
+    const reused = host.createAgent(agent.id)
+    expect(await failure(tool(host, reused, 'read'), { path: ABS }, execFor(reused))).toMatchObject(
+      { code: 'target_invalid', data: { reason: 'target_missing' } },
+    )
   })
 })
 
 describe('one call over a real link', () => {
-  it('lists a node, lists its workspaces, and reads a file through the anchor', async () => {
+  it('lists a node and a workspace, reports its services, and reads through a default target', async () => {
     const { host, agent } = await serve()
     serveNode(host, (request) => {
       if (request.method === 'workspace.list') {
@@ -173,6 +290,15 @@ describe('one call over a real link', () => {
           workspaces: [
             { name: 'proj', path: '/home/zero/proj', status: 'running', lsp: [], mcp: [] },
           ],
+        })
+      }
+      if (request.method === 'workspace.status') {
+        return ok(request, {
+          name: 'proj',
+          path: '/home/zero/proj',
+          status: 'running',
+          lsp: [{ server: 'rust-analyzer', status: 'running' }],
+          mcp: [],
         })
       }
       if (request.method === 'fs.stat') return ok(request, { path: 'file.txt', kind: 'file' })
@@ -193,15 +319,15 @@ describe('one call over a real link', () => {
     await waitFor(() => host.logs.some((line) => line.message.includes('is online')))
 
     const listed = await call<{ nodes: readonly Record<string, unknown>[] }>(
-      tool(host, agent, 'node'),
+      tool(host, agent, 'node_ls'),
       {},
       execFor(agent),
     )
     expect(listed.value.nodes[0]).toMatchObject({ name: 'alpha', online: true })
 
     const workspaces = await call<{ workspaces: readonly unknown[] }>(
-      tool(host, agent, 'workspace'),
-      { action: 'list', node: 'alpha' },
+      tool(host, agent, 'ws_ls'),
+      { target: 'node:alpha' },
       execFor(agent),
     )
     expect(workspaces.value.workspaces).toEqual([
@@ -217,7 +343,21 @@ describe('one call over a real link', () => {
       },
     ])
 
-    await tool(host, agent, 'anchor').execute({ node: 'alpha', workspace: 'proj' }, execFor(agent))
+    // The listing mirrored the alias, so a workspace target addresses it.
+    const status = await call<{
+      node: string
+      name: string
+      services: readonly Record<string, unknown>[]
+    }>(tool(host, agent, 'ws_stat'), { target: 'ws:proj' }, execFor(agent))
+    expect(status.value).toMatchObject({
+      node: 'alpha',
+      name: 'proj',
+      services: [{ kind: 'lsp', server: 'rust-analyzer', status: 'running' }],
+    })
+
+    // A stored default is what an omitted target resolves to, and a workspace
+    // default makes the path relative to that workspace's own root.
+    await tool(host, agent, 'set_default_target').execute({ target: 'ws:proj' }, execFor(agent))
     const read = await call(tool(host, agent, 'read'), { path: 'file.txt' }, execFor(agent))
     expect(read.content.map((part) => part.text).join('\n')).toBe('1:hello')
   })
@@ -246,9 +386,8 @@ describe('cross-deployment discovery', () => {
   /**
    * One node with two workspaces: `proj` answers, `other` fails.
    *
-   * The failing workspace is the point — a deployment listing must survive one
-   * broken workspace and report it as a row, because the model's next call is
-   * built from the rows that did answer.
+   * The flat contract addresses one target per call, so the failing workspace is
+   * the second case: what it must not do is take the healthy answer down with it.
    */
   function serveTwo(host: PluginHost): FakeNode {
     return serveNode(host, (request) => {
@@ -278,67 +417,85 @@ describe('cross-deployment discovery', () => {
     })
   }
 
-  it('fans mcp discovery out over every workspace and reports the broken one', async () => {
+  /** List the aliases first: a `ws:` target is authorized from the host mirror. */
+  async function mirror(host: PluginHost, agent: FakeAgent): Promise<void> {
+    await call(tool(host, agent, 'ws_ls'), { target: 'node:alpha' }, execFor(agent))
+  }
+
+  it('lists the MCP catalog of one workspace and leaves the broken one alone', async () => {
     const { host, agent } = await serve()
     serveTwo(host)
     await waitFor(() => host.logs.some((line) => line.message.includes('is online')))
+    await mirror(host, agent)
 
     const listed = await call<{
+      workspace: string
       servers: readonly Record<string, unknown>[]
-      errors: readonly Record<string, unknown>[]
-      total: number
-      truncated: boolean
-    }>(tool(host, agent, 'mcp'), {}, execFor(agent))
+    }>(tool(host, agent, 'mcp_ls'), { target: 'ws:proj' }, execFor(agent))
 
     expect(listed.isError).toBe(false)
-    expect(listed.value.total).toBe(2)
-    expect(listed.value.truncated).toBe(false)
-    expect(listed.value.servers).toEqual([
-      { node: 'alpha', workspace: 'proj', server: 'docs', tools: ['search', 'fetch'] },
-    ])
-    expect(listed.value.errors).toEqual([
-      { node: 'alpha', workspace: 'other', error: expect.stringContaining('cannot read') },
-    ])
+    expect(listed.value).toEqual({
+      workspace: 'proj',
+      servers: [{ server: 'docs', tools: [{ name: 'search' }, { name: 'fetch' }] }],
+    })
+
+    // The healthy call did not touch the broken workspace.
+    expect(
+      await failure(tool(host, agent, 'mcp_ls'), { target: 'ws:other' }, execFor(agent)),
+    ).toMatchObject({ code: 'upstream_error', message: expect.stringContaining('cannot read') })
   })
 
-  it('fans lsp discovery out over every workspace', async () => {
+  it('lists one workspace’s language servers', async () => {
+    const { host, agent } = await serve()
+    serveTwo(host)
+    await waitFor(() => host.logs.some((line) => line.message.includes('is online')))
+    await mirror(host, agent)
+
+    const listed = await call<{ servers: readonly Record<string, unknown>[] }>(
+      tool(host, agent, 'lsp_ls'),
+      { target: 'ws:proj', timeout: 5 },
+      execFor(agent),
+    )
+
+    expect(listed.isError).toBe(false)
+    expect(listed.value.servers).toEqual([{ server: 'rust-analyzer', status: 'running' }])
+  })
+
+  it('refuses an LSP call whose resolved target is not a workspace', async () => {
     const { host, agent } = await serve()
     serveTwo(host)
     await waitFor(() => host.logs.some((line) => line.message.includes('is online')))
 
-    const listed = await call<{
-      servers: readonly Record<string, unknown>[]
-      errors: readonly Record<string, unknown>[]
-    }>(tool(host, agent, 'lsp'), {}, execFor(agent))
-
-    expect(listed.isError).toBe(false)
-    expect(listed.value.servers).toEqual([
-      { node: 'alpha', workspace: 'proj', server: 'rust-analyzer', status: 'running' },
-    ])
-    expect(listed.value.errors).toHaveLength(1)
-    expect(listed.value.errors[0]).toMatchObject({ workspace: 'other' })
+    // A node-only default is a legal target generally, but LSP lives in a
+    // workspace; the catalog declaration refuses the kind before any request.
+    await tool(host, agent, 'set_default_target').execute({ target: 'node:alpha' }, execFor(agent))
+    expect(
+      await failure(tool(host, agent, 'lsp_ls'), { timeout: 5 }, execFor(agent)),
+    ).toMatchObject({
+      code: 'target_invalid',
+      data: { reason: 'kind_not_allowed', kind: 'node', allowed: ['workspace'] },
+    })
+    expect(
+      await failure(
+        tool(host, agent, 'lsp_hover'),
+        { path: 'x.rs', line: 1, column: 1, timeout: 5 },
+        execFor(agent),
+      ),
+    ).toMatchObject({
+      code: 'target_invalid',
+      data: { reason: 'kind_not_allowed', kind: 'node', allowed: ['workspace'] },
+    })
   })
 
-  it('keeps target_required for the calls that act inside one workspace', async () => {
+  it('refuses a per-call MCP listing that carries no target at all', async () => {
     const { host, agent } = await serve()
     serveTwo(host)
     await waitFor(() => host.logs.some((line) => line.message.includes('is online')))
 
-    await tool(host, agent, 'anchor').execute({ node: 'alpha' }, execFor(agent))
-    await expect(
-      call(
-        tool(host, agent, 'mcp'),
-        { action: 'call', server: 'docs', tool: 'search' },
-        execFor(agent),
-      ),
-    ).rejects.toMatchObject({ code: 'target_required' })
-    await expect(
-      call(
-        tool(host, agent, 'lsp'),
-        { action: 'hover', path: 'x.rs', line: 1, column: 1 },
-        execFor(agent),
-      ),
-    ).rejects.toMatchObject({ code: 'target_required' })
+    expect(await failure(tool(host, agent, 'mcp_ls'), {}, execFor(agent))).toMatchObject({
+      code: 'target_invalid',
+      data: { reason: 'target_missing' },
+    })
   })
 })
 
@@ -424,11 +581,11 @@ describe('one image read over a real link', () => {
     const { host, agent, saved } = await serveWithStore()
     serveImageNode(host, PNG)
     await waitFor(() => host.logs.some((line) => line.message.includes('is online')))
-    await tool(host, agent, 'anchor').execute({ node: 'alpha', workspace: 'proj' }, execFor(agent))
 
+    const args = { target: 'node:alpha', path: '/home/zero/pic.png', selector: ['img'] }
     const read = await call<{ path: string; image: Record<string, unknown> }>(
       tool(host, agent, 'read'),
-      { path: 'pic.png', mode: 'img' },
+      args,
       execFor(agent),
     )
 
@@ -449,10 +606,7 @@ describe('one image read over a real link', () => {
 
     // The projection is what the model reads: an envelope plus an image block,
     // never a text placeholder standing in for the picture.
-    const blocks = tool(host, agent, 'read').output?.render(
-      { path: 'pic.png', mode: 'img' },
-      read as unknown as JsonValue,
-    )
+    const blocks = tool(host, agent, 'read').output?.render(args, read as unknown as JsonValue)
     expect(blocks).toEqual([
       { type: 'text', text: expect.stringContaining('<path>/home/zero/pic.png</path>') },
       {
@@ -472,14 +626,14 @@ describe('one image read over a real link', () => {
     const { host, agent } = await serve()
     const node = serveImageNode(host, PNG)
     await waitFor(() => host.logs.some((line) => line.message.includes('is online')))
-    await tool(host, agent, 'anchor').execute({ node: 'alpha', workspace: 'proj' }, execFor(agent))
 
-    await expect(
-      tool(host, agent, 'read').execute({ path: 'pic.png', mode: 'img' }, execFor(agent)),
-    ).rejects.toMatchObject({
-      code: 'path_invalid',
-      data: { reason: 'attachments_unavailable' },
-    })
+    expect(
+      await failure(
+        tool(host, agent, 'read'),
+        { target: 'node:alpha', path: '/home/zero/pic.png', selector: ['img'] },
+        execFor(agent),
+      ),
+    ).toMatchObject({ code: 'path_invalid', data: { reason: 'attachments_unavailable' } })
     expect(node.requests.map((request) => request.method)).toEqual([])
   })
 })

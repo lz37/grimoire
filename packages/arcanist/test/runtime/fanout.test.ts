@@ -87,7 +87,7 @@ describe('MCP fan-out', () => {
     expect(outcome.value).toMatchObject({ servers: [{ server: 'e2e', total: 40 }] })
   })
 
-  it('keeps flat continuation spelling for a paginated scoped catalog', async () => {
+  it('keeps target continuation spelling for a paginated scoped catalog', async () => {
     const source = mcpPort(
       rpc(() => ({
         servers: [
@@ -102,43 +102,16 @@ describe('MCP fan-out', () => {
       })),
       bindings(),
     )
-    const workspace = await source.list(
-      { node: 'alpha', workspace: 'one', root: '/one' },
-      'e2e',
-      undefined,
-      'flat',
-    )
+    const workspace = await source.list({ node: 'alpha', workspace: 'one', root: '/one' }, 'e2e')
     expect(workspace.text).toContain(
       'next: mcp_ls { target: "ws:one", server: "e2e", selector: ["33-64"] }',
     )
     expect(workspace.text).not.toContain('action: "list"')
 
-    const node = await source.list({ node: 'beta', root: '/two' }, 'e2e', undefined, 'flat')
+    const node = await source.list({ node: 'beta', root: '/two' }, 'e2e')
     expect(node.text).toContain(
       'next: mcp_ls { target: "node:beta", server: "e2e", selector: ["33-64"] }',
     )
-  })
-
-  it('keeps grouped continuation spelling on the default surface', async () => {
-    const source = mcpPort(
-      rpc(() => ({
-        servers: [
-          {
-            server: 'e2e',
-            tools: [{ name: 'tool-1' }],
-            total: 40,
-            truncated: true,
-            next_selector: ['33-64'],
-          },
-        ],
-      })),
-      bindings(),
-    )
-    const outcome = await source.list({ node: 'alpha', workspace: 'one', root: '/one' }, 'e2e')
-    expect(outcome.text).toContain(
-      'next: mcp { action: "list", node: "alpha", workspace: "one", server: "e2e", selector: ["33-64"] }',
-    )
-    expect(outcome.text).not.toContain('mcp_ls')
   })
 
   it('keeps the host plane out of the scope-less fan-out', async () => {

@@ -211,12 +211,12 @@ export const Config: z<any, Config> = z.object({
  * Register the `/sigil` upgrade, build the one arcanist runtime, and install
  * its tool surface into every Agent scope.
  *
- * Nothing is registered globally: the field-based tools resolve an Agent's
- * anchor, so they only mean something inside an Agent, and a process with no
- * agents exposes no remote tool at all. The workflow section is the exception —
- * it is one prompt block for the whole plugin, not a tool.
+ * Nothing is registered globally: the field-based tools resolve a per-Agent
+ * access policy, so they only mean something inside an Agent, and a process
+ * with no agents exposes no remote tool at all. The workflow section is the
+ * exception — it is one prompt block for the whole plugin, not a tool.
  *
- * The runtime is process-wide because everything it holds is: the anchor table,
+ * The runtime is process-wide because everything it holds is: the access index,
  * the workspace mirror, the node chains, and the snapshot store describe the
  * links this process serves, not one conversation. Only the RPC face is per
  * call, because only it carries the call's signal.
@@ -683,9 +683,9 @@ function createNotices(host: Host): (link: SigilLink, notice: NodeNotice) => voi
    * the once-only mark, and its payload names the single Agent the job's result
    * belongs to. A running Agent receives the notice without a second turn; an
    * idle Agent is woken so it actually reads it. A drop is logged with its
-   * reason: losing the notice costs the Agent nothing — `job { action: "list" }`
-   * still reports the job and its id — but losing it silently would hide a link
-   * between the two halves that is no longer working.
+   * reason: losing the notice costs the Agent nothing — `job_ls` still reports
+   * the job and its id — but losing it silently would hide a link between the
+   * two halves that is no longer working.
    */
   const deliverFinishedJob = (link: SigilLink, notice: NodeNotice): void => {
     const finished = asJobFinished(notice)
@@ -837,6 +837,7 @@ function installHostSurface(host: Host, arcanist: Arcanist): void {
   const { ctx, toolErrors, modeAgents, agentCreated, agentDisposed } = host
   const hostSurface: GrimoireHost = {
     contextFor: arcanist.contextFor,
+    toolSpecs: arcanist.toolSpecs,
     subagentTool: host.subagentTool,
     errorBoundary: toolErrors,
     claimModeAgent: (agentId) => modeAgents.add(agentId),
@@ -993,13 +994,13 @@ function installSigilRoute({ ctx, hub, releases }: Host): void {
 /**
  * Install and remove one Agent's facts as its scope comes and goes.
  *
- * The model-facing surface is arcanist's, and it is Agent-scoped. One
- * process-wide runtime backs the field-based tools — `node`, `workspace`,
- * `anchor`, `read`, `write`, `edit`, `delete`, `global*`, `result`, `mcp`,
- * `lsp`, `shell`, `glob`, `grep`, and the three `job_*` tools — and every one of
- * them is registered into each Agent scope, so an agent that cannot be served
- * remotely keeps no read, write, edit, shell, or search rather than falling back
- * to this machine. Nothing is registered globally: a process with no agents has
+ * The model-facing surface is arcanist's 41 flat contract tools plus the host
+ * `subagent` wrapper — `read`, `write`, `edit`, `delete`, `glob`, `grep`,
+ * `node_ls`, `node_info`, `ws_*`, the `mcp_*` and `lsp_*` families, `result_*`,
+ * `shell`, `job_*`, `set_default_target`, `wait`, and `subagent` — and every one
+ * of them is registered into each Agent scope, so an agent that cannot be
+ * served remotely keeps no read, write, edit, shell, or search rather than
+ * falling back to this machine. Nothing is registered globally: a process with no agents has
  * an empty model surface, and masking the inherited local tools is the closed
  * state rather than a fallback. The tool descriptions live in the core; this
  * module only decides what they run against.
@@ -1007,32 +1008,21 @@ function installSigilRoute({ ctx, hub, releases }: Host): void {
 function installAgentPlane(host: Host, arcanist: Arcanist): void {
   const { ctx, access, agentCreated, agentDisposed, disposeHooks, compactHooks } = host
   /**
-   * Install one Agent, inheriting the anchor of whoever created it.
+   * Install one Agent's in-memory root policy.
    *
-   * A subagent is a delegated conversation, not a different operator: it starts
-   * on the node and workspace its creator was already using, because the first
-   * thing a delegate does is normally read what the creator was looking at. The
-   * copy is a whole-set replacement taken from the parent's current anchor, so a
-   * later `anchor` call on either side changes only that side — a delegate can
-   * work elsewhere without moving its creator, and vice versa.
+   * A managed subagent is not a root: its policy row is written before the
+   * child is published, and a resumed child remains managed. No default target
+   * is inherited from the creator; the flat surface reads only the per-Agent
+   * access row.
    */
   const attachAgent = (agent: Agent): void => {
-    // `Agent` carries no parent field: runtime ownership is the registry's
-    // question, and `isOwnedBy(child, candidate)` is the one relation that stays
-    // unambiguous when unrelated providers reuse an id. A root Agent owns
-    // nobody, so it inherits nobody's anchor.
-    const parent = ctx.agents
+    // A child owned by another live Agent is managed even before its durable
+    // record is read; its policy row is the authority. A resumed child has no
+    // live owner, but its durable `subagent` marker still keeps it managed.
+    const managed = ctx.agents
       .list()
-      .find((candidate) => candidate.id !== agent.id && ctx.agents.isOwnedBy(agent.id, candidate))
-    if (parent !== undefined) {
-      arcanist.anchors.replace(String(agent.id), arcanist.anchors.get(String(parent.id)))
-    } else if (agent.session.header.origin !== 'subagent') {
-      // Only a recognized top-level Session becomes an unrestricted root. The
-      // durable subagent marker outlives the runtime parent: a resumed child is
-      // a runtime root with no owner left, but it is still a managed Session,
-      // and its policy is the row the medium holds — registering it as a root
-      // would hand it everything. Its absence from the index denies the new
-      // contract pipeline while the legacy tools keep working until P9.
+      .some((candidate) => candidate.id !== agent.id && ctx.agents.isOwnedBy(agent.id, candidate))
+    if (!managed && agent.session.header.origin !== 'subagent') {
       access.registerRoot(String(agent.id))
     }
     agent.ctx.on('session/event', (_session, event) => {
@@ -1051,9 +1041,6 @@ function installAgentPlane(host: Host, arcanist: Arcanist): void {
 
   ctx.on('agent/disposed', ({ agent }) => {
     for (const listener of agentDisposed) listener(agent)
-    // The anchor belongs to the Agent: a later Agent created under the same id
-    // must not inherit a node and workspace it never chose.
-    arcanist.anchors.delete(String(agent.id))
     // Only a root's in-memory policy goes here. A managed row belongs to the
     // Session, not to this runtime Agent, and its one cleanup path is a failed
     // creation (P9); disposal must never delete durable access.

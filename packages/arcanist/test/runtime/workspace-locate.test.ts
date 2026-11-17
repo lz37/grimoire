@@ -172,7 +172,7 @@ describe('Bindings.bind global names', () => {
     expect(requests).toEqual([])
   })
 
-  it('keeps legacy grouped opens on node-local names until the P10 switch', async () => {
+  it('defaults an explicit open to node-local names unless uniqueness is asked for', async () => {
     const catalog = new WorkspaceCatalog()
     catalog.upsert('alpha', 'id-alpha', ws('repo'))
     const { bindings } = openBinding(catalog, new NodeChains(), (node) => workspaceInfo(node))

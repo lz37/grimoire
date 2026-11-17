@@ -69,7 +69,7 @@ afterEach(async () => {
   for (const host of hosts.splice(0)) await host.close()
 })
 
-/** One started plugin, one agent, and the `workspace` tool it resolves. */
+/** One started plugin, one agent, and the `ws_open` tool it resolves. */
 async function serve(): Promise<{
   host: PluginHost
   agent: ReturnType<PluginHost['createAgent']>
@@ -79,8 +79,8 @@ async function serve(): Promise<{
   const host = await startPlugin({ trusted: [{ name: 'alpha', key: keys.publicKey }] })
   hosts.push(host)
   const agent = host.createAgent('agent-1')
-  const tool = host.tool(agent.id, 'workspace')
-  if (tool === undefined) throw new Error('the agent scope has no workspace tool')
+  const tool = host.tool(agent.id, 'ws_open')
+  if (tool === undefined) throw new Error('the agent scope has no ws_open tool')
   const holder: { node?: FakeNode } = {}
   const node = connectFakeNode({
     url: host.url,
@@ -112,10 +112,7 @@ async function open(tool: ToolDefinition): Promise<string> {
     signal: new AbortController().signal,
     agent: { id: 'agent-1' },
   } as unknown as ToolRunContext
-  const outcome = (await tool.execute(
-    { action: 'open', node: 'alpha', path: ROOT },
-    exec,
-  )) as Canonical
+  const outcome = (await tool.execute({ target: 'node:alpha', path: ROOT }, exec)) as Canonical
   return outcome.content
     .slice(1)
     .map((part) => part.text)

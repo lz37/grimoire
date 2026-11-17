@@ -11,7 +11,7 @@
     "build": "pnpm -r build",
     "typecheck": "tsc -p conformance/tsconfig.json && pnpm -r typecheck",
     "test": "pnpm test:contracts && pnpm -r test",
-    "test:contracts": "node --test conformance/tools.test.ts",
+    "test:contracts": "node --test conformance/tools.test.ts conformance/architecture.test.ts",
     "lint": "oxlint",
     "lint:fix": "oxlint --fix . && oxlint --fix .",
     "e2e": "pnpm --filter e2e e2e:mode",

@@ -1,5 +1,3 @@
-import { createTools } from 'arcanist'
-
 import { toDshTool } from '#dsh-grimoire/adapter/tool'
 import { getGrimoireHost, onGrimoireHost } from '#dsh-grimoire/contract'
 import { MASKED_TOOL_NAMES } from '#dsh-grimoire/mode/policy'
@@ -52,7 +50,7 @@ function applyWithHost(ctx: Context, config: ModeConfig, host: GrimoireHost): vo
   const log = ctx.logger(name)
 
   const definitions = [
-    ...createTools().map((spec) =>
+    ...host.toolSpecs.map((spec) =>
       toDshTool(
         spec,
         (call) => host.contextFor(call),
@@ -99,7 +97,7 @@ function applyWithHost(ctx: Context, config: ModeConfig, host: GrimoireHost): vo
 
   const install = (agent: Agent): void => {
     if (!belongs(agent)) return
-    registerWorkflowSection(agent.ctx, (message) => log.warn(message))
+    registerWorkflowSection(agent.ctx, (message) => log.warn(message), host.toolSpecs)
     installer.install(target(agent))
     claim(agent)
   }

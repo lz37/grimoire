@@ -1,4 +1,33 @@
-# Grimoire mode real-model acceptance
+# Grimoire mode acceptance
+
+## Current flat surface (2026-11-17)
+
+- Tree: `e08250e` plus the pending P10 flat-surface change
+- dsh: 0.2.1-rc.2
+- weaved: 0.0.0
+- Provider: Litellm gateway, anthropic-messages, model deepseek-v4.1-flash, reasoningEffort max
+- Mode artifacts: `e2e/.artifacts/mode/2026-11-17T15-41-41-634Z`
+- Real-model artifacts: `e2e/.artifacts/full/2026-11-17T15-41-41-523Z`
+
+| Check              | Evidence                                                                    | Result |
+| ------------------ | --------------------------------------------------------------------------- | ------ |
+| Flat surface       | 41 registered contracts and no grouped registrations                        | PASS   |
+| Scripted E2E       | 13 mode scenarios, 134 checks                                               | PASS   |
+| Real model E2E     | 21 checks, dsh exited 0                                                     | PASS   |
+| Target/default     | `set_default_target` followed by implicit-target calls                      | PASS   |
+| Files/search/shell | `read`, `write`, `edit`, `glob`, `grep`, `shell`, job                       | PASS   |
+| MCP/LSP            | `mcp_ls` continuation, `mcp_tool_describe`, `mcp_res` window; LSP scenarios | PASS   |
+| Results/wait       | stored job output through `result_read`; `wait` scenarios                   | PASS   |
+
+The real-model run reached `node_ls`, `ws_open`, `set_default_target`, `read`,
+`write`, `edit`, `glob`, `grep`, `shell`, `result_read`, `job_ls`, `job_kill`,
+`mcp_ls`, `mcp_tool_describe`, and `mcp_res`, and its background job produced a
+large stored result. MCP discovery needed no implicit server start.
+
+## Historical grouped surface (2026-11-09, superseded)
+
+The run below predates the flat 41-tool switch; its `node`, `workspace`, and
+`anchor` tool names no longer exist.
 
 - Date: 2026-11-09
 - Commit: ec2eddb
@@ -7,7 +36,7 @@
 - Provider: Litellm gateway, anthropic-messages, model deepseek-v4.1-flash, reasoningEffort max
 - Isolated root: `/tmp/grimoire-mode-m6-20261109-191413`
 
-## Results
+### Results
 
 | ID                      | Evidence                                                                                                  | Result     |
 | ----------------------- | --------------------------------------------------------------------------------------------------------- | ---------- |

@@ -7,20 +7,25 @@ export const s7ShellJob: Scenario = {
   task: 'shell and jobs',
   nodes: ['a'],
   steps: [
-    { tool: 'anchor', args: { node: NODES.a.alias } },
-    { tool: 'shell', args: { workdir: ROOT_A, command: "printf 'fg-ok\\n'", shell: 'bash' } },
+    { tool: 'set_default_target', args: { target: `node:${NODES.a.alias}` } },
+    {
+      tool: 'shell',
+      args: { workdir: ROOT_A, command: "printf 'fg-ok\\n'", shell: 'bash', timeout: 30000 },
+    },
     {
       tool: 'shell',
       args: {
         workdir: ROOT_A,
         command: 'for i in 1 2 3; do echo bg-$i; sleep 0.2; done; sleep 30',
+        description: 'bg demo',
         run_in_background: true,
+        timeout: 30000,
       },
     },
-    { delay_ms: 1200, tool: 'result', args: { id: '$JOB_ID', selector: ['-200'] } },
-    { tool: 'job', args: { action: 'list' } },
-    { tool: 'job', args: { action: 'kill', id: '$JOB_ID' } },
-    { delay_ms: 300, tool: 'job', args: { action: 'list' } },
+    { delay_ms: 1200, tool: 'result_read', args: { id: '$JOB_ID', selector: ['-200'] } },
+    { tool: 'job_ls', args: {} },
+    { tool: 'job_kill', args: { id: '$JOB_ID' } },
+    { delay_ms: 300, tool: 'job_ls', args: {} },
     { text: 'shell complete' },
   ],
   check({ rows }) {
@@ -32,7 +37,11 @@ export const s7ShellJob: Scenario = {
     ])
     const jobId = /started (\S+)/u.exec(background.result)?.[1]
     checks.push([
-      jobId !== undefined && !jobId.includes(':') && background.result.includes('result { node:'),
+      jobId !== undefined &&
+        !jobId.includes(':') &&
+        background.result.includes(
+          `read with result_read { target: "node:${NODES.a.alias}", id: "${jobId}"`,
+        ),
       `background start returns a bare result id plus how to read it: ${background.result}`,
     ])
     checks.push([
@@ -41,11 +50,15 @@ export const s7ShellJob: Scenario = {
     ])
     checks.push([
       jobId !== undefined && list.result.includes(`${jobId} (running)`),
-      `job list names the job by the same handle: ${list.result.slice(0, 400)}`,
+      `job_ls names the job by the same handle: ${list.result.slice(0, 400)}`,
+    ])
+    checks.push([
+      list.result.includes('bg demo') && list.result.includes(`node:${NODES.a.alias}`),
+      `job_ls renders the background description and its target: ${list.result.slice(0, 400)}`,
     ])
     checks.push([
       jobId !== undefined && kill.result.startsWith(`killed ${jobId}`),
-      `job kill accepts the handle: ${kill.result}`,
+      `job_kill accepts the handle: ${kill.result}`,
     ])
     const after = listAfter.result
     checks.push([

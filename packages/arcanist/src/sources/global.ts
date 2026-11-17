@@ -21,18 +21,24 @@ function occurrences(haystack: string, needle: string): number {
 /** The dsh-side global layer over a key/value store port. */
 export function globalSource(store: GlobalStorePort): GlobalSource {
   return {
-    async list(selector) {
-      const rows = await store.list()
+    async list(prefix, selector) {
+      const all = await store.list()
+      const root = prefix === undefined || prefix === '' || prefix === '.'
+      const wanted = root ? '' : prefix.endsWith('/') ? prefix : `${prefix}/`
+      const rows = root ? all : all.filter((row) => row.file.startsWith(wanted))
       const page = readItems(rows, selector, READ_CAPABILITIES['global.list'])
-      const text = page.items.map((row) => `${row.file} (${row.bytes} B)`).join('\n')
+      const display = (file: string) => (root ? file : file.slice(wanted.length))
+      const text = page.items.map((row) => `${display(row.file)} (${row.bytes} B)`).join('\n')
+      const nextPath = root ? '.' : prefix
       const notes =
         page.nextSelector === undefined
           ? text || '(no global files)'
-          : `${text || '(no global files)'}\nnext: global { action: "list", selector: ${JSON.stringify(page.nextSelector)} }`
+          : `${text || '(no global files)'}\nnext: read { target: "global", path: ${JSON.stringify(nextPath)}, selector: ${JSON.stringify(page.nextSelector)} }`
       return textProduced(
         {
+          path: nextPath,
           files: page.items.map((row) => ({
-            file: row.file,
+            file: display(row.file),
             bytes: row.bytes,
             updatedAt: row.updatedAt,
           })),
@@ -49,7 +55,7 @@ export function globalSource(store: GlobalStorePort): GlobalSource {
       const notes =
         page.nextSelector === undefined
           ? page.text
-          : `${page.text}\nnext: global { action: "read", file: ${JSON.stringify(file)}, selector: ${JSON.stringify(page.nextSelector)} }`
+          : `${page.text}\nnext: read { target: "global", path: ${JSON.stringify(file)}, selector: ${JSON.stringify(page.nextSelector)} }`
       return textProduced(
         {
           file,

@@ -6,12 +6,6 @@ export type NodeName = string
 /** A workspace alias, unique within one node. */
 export type WorkspaceName = string
 
-/** The default node/workspace an agent pinned with `anchor`. */
-export interface Anchor {
-  readonly node?: NodeName
-  readonly workspace?: WorkspaceName
-}
-
 /** One resolved call target. `root` is the workspace's real path, when bound. */
 export interface Scope {
   readonly node: NodeName
@@ -36,22 +30,22 @@ export interface ScopeInput {
 /**
  * Resolve one call's node/workspace.
  *
- * Explicit fields first, then the agent's anchor.
+ * Explicit fields only; the default target is resolved by the contract pipeline
+ * before an operation reaches this helper.
  *
  * A workspace-only request is resolved against the connected nodes: one match
  * is used, several are `ws_ambiguous`, none is `ws_unknown`. A node-only
- * request has no root. Neither explicit nor anchored means `node_required`.
+ * request has no root. Neither field means `node_required`.
  *
  * The core never resolves paths against the filesystem. It only decides which
  * `(node, workspace)` pair a call means and, when a workspace is named, which
  * real root the binding table reports.
  */
-export function resolveScope(input: ScopeInput, anchor: Anchor, bindings: Bindings): Scope {
-  const node = input.node ?? anchor.node
-  const workspace = input.workspace ?? anchor.workspace
+export function resolveScope(input: ScopeInput, bindings: Bindings): Scope {
+  const { node, workspace } = input
 
   if (node === undefined && workspace === undefined) {
-    throw new CoreError('node_required', 'pass node or set anchor')
+    throw new CoreError('node_required', 'pass a target or set a default target')
   }
 
   if (node === undefined) {

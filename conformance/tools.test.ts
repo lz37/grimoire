@@ -122,7 +122,7 @@ const EXPECTED_TOOLS: Record<string, ExpectedTool> = {
   node_ls: ['node.list', null, 'item', true, false],
   read: ['fs.read', ALL_TARGETS, 'image', true, false],
   result_ls: ['result.list', ALL_TARGETS, 'item', true, false],
-  result_read: ['result.read', ALL_TARGETS, 'logical', true, false],
+  result_read: ['result.read', ALL_TARGETS, 'real-line', true, false],
   set_default_target: ['default_target.set', ALL_TARGETS, null, false, false],
   shell: ['shell.run', NODE_WORKSPACE_TARGETS, null, false, true],
   subagent: ['subagent.start', null, null, false, false],

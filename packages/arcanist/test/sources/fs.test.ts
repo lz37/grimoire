@@ -123,7 +123,7 @@ describe('fs source', () => {
     const outcome = await source.read(scope, 'src/a.ts', { selector: ['1-20'], mode: 'text' })
 
     expect(outcome.text).toBe(
-      '1:a\n2:b\nthe page stopped at its byte budget\nnext: read { path: "src/a.ts", selector: ["3-40"] }',
+      '1:a\n2:b\nthe page stopped at its byte budget\nnext: read { target: "ws:proj", path: "src/a.ts", selector: ["3-40"] }',
     )
   })
 

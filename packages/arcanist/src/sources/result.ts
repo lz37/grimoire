@@ -7,12 +7,7 @@ import { textProduced } from '#arcanist/render/text'
 import type { ResultListResult, ResultReadResult } from 'sigil'
 
 import type { HostResultPort, RpcPort } from '#arcanist/ports/types'
-import type {
-  HostResultPlace,
-  ResultPlace,
-  ResultSource,
-  ToolSurface,
-} from '#arcanist/sources/types'
+import type { HostResultPlace, ResultPlace, ResultSource } from '#arcanist/sources/types'
 import type { Produced } from '#arcanist/tools/produced'
 
 /** One stored result as one line: what it costs to read is the line count. */
@@ -39,38 +34,22 @@ function placeTarget(place: ResultPlace): string {
   return formatTarget({ kind: 'workspace', workspace: place.workspace })
 }
 
-/** The tool family and address a continuation must use on this caller's surface. */
-export function continuationAddress(place: ResultPlace, surface: ToolSurface) {
-  const flat = surface === 'flat' || isHostPlace(place)
-  const address = flat
-    ? `target: ${JSON.stringify(placeTarget(place))}`
-    : place.workspace === undefined
-      ? `node: ${JSON.stringify(place.node)}`
-      : `node: ${JSON.stringify(place.node)}, workspace: ${JSON.stringify(place.workspace)}`
-  return { flat, address }
+/** The `target: "..."` address a continuation hint hands back. */
+export function continuationAddress(place: ResultPlace): string {
+  return `target: ${JSON.stringify(placeTarget(place))}`
 }
 
-/**
- * One result-read continuation. Global results exist only on the flat surface;
- * grouped node/workspace calls keep separate `node` / `workspace` fields.
- */
+/** One `result_read` continuation for the same place. */
 export function resultReadContinuation(
   place: ResultPlace,
-  surface: ToolSurface,
   id: string,
   selector: readonly string[],
 ): string {
-  const { flat, address } = continuationAddress(place, surface)
-  return `${flat ? 'result_read' : 'result'} { ${address}, id: ${JSON.stringify(id)}, selector: ${JSON.stringify(selector)} }`
+  return `result_read { ${continuationAddress(place)}, id: ${JSON.stringify(id)}, selector: ${JSON.stringify(selector)} }`
 }
 
 /** The page plus the facts a caller needs to decide whether to read on. */
-function renderPage(
-  page: ResultReadResult,
-  place: ResultPlace,
-  id: string,
-  surface: ToolSurface,
-): string {
+function renderPage(page: ResultReadResult, place: ResultPlace, id: string): string {
   const notes: string[] = []
   if (page.truncated) {
     notes.push('the page stopped at its byte budget')
@@ -82,7 +61,7 @@ function renderPage(
     notes.push('the first line is only its tail')
   }
   if (page.next_selector !== undefined) {
-    notes.push(`next: ${resultReadContinuation(place, surface, id, page.next_selector)}`)
+    notes.push(`next: ${resultReadContinuation(place, id, page.next_selector)}`)
   }
   if (page.facts.incomplete_reason !== undefined) {
     notes.push(`incomplete (${page.facts.incomplete_reason})`)
@@ -112,7 +91,7 @@ export function resultSource(rpc: RpcPort, agentId: string, host?: HostResultPor
   }
 
   return {
-    async list(place, selector, surface = 'grouped') {
+    async list(place, selector) {
       const result = isHostPlace(place)
         ? await hostProvider().list(agentId, selector)
         : await rpc.request<ResultListResult>(
@@ -122,12 +101,11 @@ export function resultSource(rpc: RpcPort, agentId: string, host?: HostResultPor
           )
       const text = result.results.map(renderResult).join('\n') || '(no results)'
       if (result.next_selector === undefined) return textProduced(result, text)
-      const { flat, address } = continuationAddress(place, surface)
-      const continuation = `${flat ? 'result_ls' : 'result'} { ${address}, selector: ${JSON.stringify(result.next_selector)} }`
+      const continuation = `result_ls { ${continuationAddress(place)}, selector: ${JSON.stringify(result.next_selector)} }`
       return textProduced(result, `${text}\nnext: ${continuation}`)
     },
 
-    async read(place, id, input, surface = 'grouped'): Promise<Produced> {
+    async read(place, id, input): Promise<Produced> {
       const page = isHostPlace(place)
         ? await hostProvider().read(agentId, id, input)
         : await rpc.request<ResultReadResult>(place.node, METHOD_RESULT_READ, {
@@ -135,7 +113,7 @@ export function resultSource(rpc: RpcPort, agentId: string, host?: HostResultPor
             ...(input.selector === undefined ? {} : { selector: input.selector }),
             ...(input.maxBytes === undefined ? {} : { max_bytes: input.maxBytes }),
           })
-      return textProduced(page, renderPage(page, place, id, surface))
+      return textProduced(page, renderPage(page, place, id))
     },
   }
 }

@@ -24,7 +24,7 @@ import { readItems } from '#arcanist/selection/items'
 import type { Json } from '#arcanist/domain/errors'
 import type { Scope } from '#arcanist/domain/scope'
 import type { RpcPort } from '#arcanist/ports/types'
-import type { LspInput, LspOp, LspSource, ToolSurface } from '#arcanist/sources/types'
+import type { LspInput, LspOp, LspSource } from '#arcanist/sources/types'
 import type { Produced } from '#arcanist/tools/produced'
 
 /**
@@ -74,35 +74,11 @@ function countOf(value: unknown): number | undefined {
   return typeof value === 'number' ? value : undefined
 }
 
-/**
- * The continuation hint the legacy grouped tool already prints.
- *
- * Kept verbatim for the actions that tool still serves; the flat-only actions
- * print their own tool name below, because a grouped spelling would name an
- * action it does not have.
- */
-function nextNote(
-  action: 'diagnostics' | 'definition' | 'references',
-  server: string,
-  next: unknown,
-): string {
-  return Array.isArray(next)
-    ? `\nnext: lsp { action: "${action}", server: ${JSON.stringify(server)}, selector: ${JSON.stringify(next)} }`
-    : ''
-}
-
-/** The continuation hint for an action only the flat surface declares. */
+/** The continuation hint naming the public tool that reads on. */
 function flatNextNote(tool: string, server: string | undefined, next: unknown): string {
   if (!Array.isArray(next)) return ''
   const owner = server === undefined ? '' : `server: ${JSON.stringify(server)}, `
   return `\nnext: ${tool} { ${owner}selector: ${JSON.stringify(next)} }`
-}
-
-/** A grouped logical-page continuation; P10 has not exposed the flat tools yet. */
-function groupedPageNextNote(action: LspOp, next: unknown): string {
-  return Array.isArray(next)
-    ? `\nnext: lsp { action: "${action}", selector: ${JSON.stringify(next)}, selector_profile: "logical" }`
-    : ''
 }
 
 function renderProgress(value: unknown): string {
@@ -119,7 +95,7 @@ function renderProgress(value: unknown): string {
   return parts.length === 0 ? head : `${head}: ${parts.join(' ')}`
 }
 
-function renderDiagnostics(result: unknown, surface: ToolSurface): string {
+function renderDiagnostics(result: unknown): string {
   const servers = arrayOf(recordOf(result)?.servers)
   return (
     servers
@@ -137,10 +113,7 @@ function renderDiagnostics(result: unknown, surface: ToolSurface): string {
           const line = countOf(start?.line)
           return `${line === undefined ? '' : `${line + 1}: `}${message}`
         })
-        const note =
-          surface === 'flat'
-            ? flatNextNote('lsp_diagnostics', name, row?.next_selector)
-            : nextNote('diagnostics', name, row?.next_selector)
+        const note = flatNextNote('lsp_diagnostics', name, row?.next_selector)
         return `${name}: ${lines.join('; ') || 'ok'}${note}`
       })
       .join('\n') || '(no diagnostics)'
@@ -150,7 +123,6 @@ function renderDiagnostics(result: unknown, surface: ToolSurface): string {
 function renderLocations(
   result: unknown,
   op: 'definition' | 'implementation' | 'type_definition' | 'references',
-  surface: ToolSurface,
 ): string {
   const servers = arrayOf(recordOf(result)?.servers)
   return (
@@ -164,12 +136,7 @@ function renderLocations(
           const item = recordOf(location)
           return `${textOf(item?.path) ?? '?'}:${countOf(item?.line) ?? '?'}:${countOf(item?.column) ?? '?'}`
         })
-        const note =
-          surface === 'flat'
-            ? flatNextNote(`lsp_${op}`, name, row?.next_selector)
-            : op === 'definition' || op === 'references'
-              ? nextNote(op, name, row?.next_selector)
-              : flatNextNote(`lsp_${op}`, name, row?.next_selector)
+        const note = flatNextNote(`lsp_${op}`, name, row?.next_selector)
         return `${name}: ${locations.join(', ') || '(none)'}${note}`
       })
       .join('\n') || '(no locations)'
@@ -221,19 +188,16 @@ function renderOperations(value: unknown): string {
  * logical/folded grammar. Item-mode answers omit `page` and keep their
  * structured server rows.
  */
-function renderPage(result: unknown, op: LspOp, surface: ToolSurface): string | undefined {
+function renderPage(result: unknown, op: LspOp): string | undefined {
   const page = recordOf(recordOf(result)?.page)
   if (page === undefined) return undefined
   const text = textOf(page.text) ?? ''
-  const note =
-    surface === 'flat'
-      ? flatNextNote(`lsp_${op}`, undefined, page.next_selector)
-      : groupedPageNextNote(op, page.next_selector)
+  const note = flatNextNote(`lsp_${op}`, undefined, page.next_selector)
   return `${text || '(empty page)'}${note}`
 }
 
 function renderCodeActions(result: unknown): string {
-  const page = renderPage(result, 'code_actions', 'flat')
+  const page = renderPage(result, 'code_actions')
   const lines =
     page === undefined
       ? arrayOf(recordOf(result)?.servers).map((server) => {
@@ -335,17 +299,17 @@ function renderReload(result: unknown): string {
 /**
  * Render one native answer; the value always stays the wire's own result.
  */
-function renderResult(result: unknown, op: LspOp, surface: ToolSurface): string {
+function renderResult(result: unknown, op: LspOp): string {
   switch (op) {
     case 'diagnostics':
-      return renderPage(result, op, surface) ?? renderDiagnostics(result, surface)
+      return renderPage(result, op) ?? renderDiagnostics(result)
     case 'definition':
     case 'implementation':
     case 'type_definition':
     case 'references':
-      return renderPage(result, op, surface) ?? renderLocations(result, op, surface)
+      return renderPage(result, op) ?? renderLocations(result, op)
     case 'hover':
-      return renderPage(result, op, surface) ?? JSON.stringify(result, null, 2)
+      return renderPage(result, op) ?? JSON.stringify(result, null, 2)
     case 'symbols':
       return renderSymbols(result)
     case 'code_actions':
@@ -366,10 +330,10 @@ function renderResult(result: unknown, op: LspOp, surface: ToolSurface): string 
 }
 
 /**
- * The optional page discriminator, sent only by the five logical flat actions.
+ * The optional page discriminator, sent only by the five logical actions.
  *
  * Absent means the node's legacy item page; every item action omits it rather
- * than sending `"item"`, so the legacy and grouped paths keep their exact wire.
+ * than sending `"item"`, so the item path keeps its exact wire.
  */
 function profileParam(profile: LspInput['selectorProfile']): {
   readonly selector_profile?: 'item' | 'logical'
@@ -476,16 +440,11 @@ function paramsOf(op: LspOp, workspace: string, input: LspInput): Record<string,
 /** Language servers for one workspace. */
 export function lspSource(rpc: RpcPort): LspSource {
   return {
-    async list(
-      scope: Scope | undefined,
-      selector,
-      deadlineMs,
-      surface: ToolSurface = 'grouped',
-    ): Promise<Produced> {
+    async list(scope: Scope | undefined, selector, deadlineMs): Promise<Produced> {
       if (scope?.workspace === undefined) {
         throw new CoreError(
           'target_required',
-          'LSP needs a workspace; pass node/workspace or set anchor',
+          'LSP needs a workspace target; pass target: "ws:<workspace>" or set a default target',
         )
       }
       const params = { name: scope.workspace }
@@ -498,12 +457,7 @@ export function lspSource(rpc: RpcPort): LspSource {
       const rows = status.lsp ?? []
       const page = readItems(rows, selector, READ_CAPABILITIES['lsp.list'])
       const text = page.items.map((row) => `${row.server} (${row.status ?? 'unknown'})`).join('\n')
-      const continuation =
-        surface === 'flat'
-          ? flatNextNote('lsp_ls', undefined, page.nextSelector)
-          : Array.isArray(page.nextSelector)
-            ? `\nnext: lsp { action: "list", selector: ${JSON.stringify(page.nextSelector)} }`
-            : ''
+      const continuation = flatNextNote('lsp_ls', undefined, page.nextSelector)
       const notes = `${text || '(no language servers)'}${continuation}`
       return textProduced(
         {
@@ -519,12 +473,7 @@ export function lspSource(rpc: RpcPort): LspSource {
       )
     },
 
-    async query(
-      scope,
-      op: LspOp,
-      input: LspInput,
-      surface: ToolSurface = 'grouped',
-    ): Promise<Produced> {
+    async query(scope, op: LspOp, input: LspInput): Promise<Produced> {
       if (scope.workspace === undefined) {
         throw new CoreError('target_required', 'LSP needs a workspace')
       }
@@ -536,7 +485,7 @@ export function lspSource(rpc: RpcPort): LspSource {
           : await rpc.request<unknown>(scope.node, method, params, {
               deadlineMs: input.deadlineMs,
             })
-      return textProduced(result as Json, renderResult(result, op, surface))
+      return textProduced(result as Json, renderResult(result, op))
     },
   }
 }

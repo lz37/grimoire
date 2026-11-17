@@ -12,7 +12,7 @@ import type { AdviceInput, Advisory, CallContext, ToolContext, ToolSpec } from '
 
 import type { CanonicalOutcome } from '#dsh-grimoire/adapter/result'
 
-/** How the adapter builds the per-call context (anchor, bindings, sources). */
+/** How the adapter builds the per-call context (access, bindings, sources). */
 export type ContextFor = (call: CallContext) => ToolContext
 
 /** A logger the adapter supplies; dsh's execution context does not carry one. */

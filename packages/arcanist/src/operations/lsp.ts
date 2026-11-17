@@ -8,12 +8,12 @@ import {
   requiredString,
 } from '#arcanist/operations/args'
 import { operationScope } from '#arcanist/operations/scope'
-import { FLAT_LSP_CAPABILITIES } from '#arcanist/selection/capabilities'
+import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
 import { assertSelector } from '#arcanist/selection/schema'
 
 import type { Scope } from '#arcanist/domain/scope'
 import type { ReadCapability } from '#arcanist/selection/capabilities'
-import type { LspInput, LspOp } from '#arcanist/sources/types'
+import type { LspInput } from '#arcanist/sources/types'
 import type { Operation, OperationContext, ValidatedArgs } from '#arcanist/tools/pipeline'
 import type { OperationTable } from '#arcanist/tools/registry'
 
@@ -26,7 +26,7 @@ const MAX_TIMEOUT_SECONDS = 300
  *
  * The contract schema carries the selector property but not its coordinate
  * rules, so the operation is still the place that rejects `raw` on an item
- * action — the same check the grouped tool made before the source ran.
+ * action — the same check the source relies on.
  */
 function selectorOf(
   args: ValidatedArgs,
@@ -53,11 +53,6 @@ function lspScope(ctx: OperationContext): Scope {
     )
   }
   return scope
-}
-
-/** Run one operation with continuations spelled as its own flat tool family. */
-function flatQuery(ctx: OperationContext, op: LspOp, input: LspInput) {
-  return ctx.lsp.query(lspScope(ctx), op, input, 'flat')
 }
 
 /**
@@ -108,14 +103,14 @@ function positionOf(
 
 /** `lsp.list`: the language servers configured for the target workspace. */
 export const lspList: Operation = async (args, ctx) => {
-  const selector = selectorOf(args, FLAT_LSP_CAPABILITIES['lsp.list'])
-  return ctx.lsp.list(lspScope(ctx), selector, deadlineMsOf(args), 'flat')
+  const selector = selectorOf(args, READ_CAPABILITIES['lsp.list'])
+  return ctx.lsp.list(lspScope(ctx), selector, deadlineMsOf(args))
 }
 
 /** `lsp.status`: lifecycle and indexing state for every configured server. */
 export const lspStatus: Operation = async (args, ctx) => {
   const input: LspInput = { deadlineMs: deadlineMsOf(args) }
-  return flatQuery(ctx, 'status', input)
+  return ctx.lsp.query(lspScope(ctx), 'status', input)
 }
 
 /** `lsp.capabilities`: the `initialize` answer of every matching server. */
@@ -125,25 +120,25 @@ export const lspCapabilities: Operation = async (args, ctx) => {
     ...(path === undefined ? {} : { path }),
     deadlineMs: deadlineMsOf(args),
   }
-  return flatQuery(ctx, 'capabilities', input)
+  return ctx.lsp.query(lspScope(ctx), 'capabilities', input)
 }
 
 /** `lsp.diagnostics`: one file's diagnostics from the servers that serve it. */
 export const lspDiagnostics: Operation = async (args, ctx) => {
-  const selector = selectorOf(args, FLAT_LSP_CAPABILITIES['lsp.diagnostics'])
+  const selector = selectorOf(args, READ_CAPABILITIES['lsp.diagnostics'])
   const input: LspInput = {
     path: requiredString(args, 'path'),
     ...(selector === undefined ? {} : { selector }),
     selectorProfile: 'logical',
     deadlineMs: deadlineMsOf(args),
   }
-  return flatQuery(ctx, 'diagnostics', input)
+  return ctx.lsp.query(lspScope(ctx), 'diagnostics', input)
 }
 
 /** One navigation action that takes `line` plus `column` or `symbol`. */
 function navigation(action: 'definition' | 'implementation' | 'type_definition'): Operation {
   return async (args, ctx) => {
-    const selector = selectorOf(args, FLAT_LSP_CAPABILITIES[`lsp.${action}`])
+    const selector = selectorOf(args, READ_CAPABILITIES[`lsp.${action}`])
     // Only `lsp_type_definition` declares `server`; the other two contracts do not.
     const server = action === 'type_definition' ? optionalString(args, 'server') : undefined
     const input: LspInput = {
@@ -154,7 +149,7 @@ function navigation(action: 'definition' | 'implementation' | 'type_definition')
       ...(action === 'type_definition' ? {} : ({ selectorProfile: 'logical' } as const)),
       deadlineMs: deadlineMsOf(args),
     }
-    return flatQuery(ctx, action, input)
+    return ctx.lsp.query(lspScope(ctx), action, input)
   }
 }
 
@@ -179,7 +174,7 @@ export const lspTypeDefinition = navigation('type_definition')
  * accepted by the native resolver and forwarded when a caller has one.
  */
 export const lspReferences: Operation = async (args, ctx) => {
-  const selector = selectorOf(args, FLAT_LSP_CAPABILITIES['lsp.references'])
+  const selector = selectorOf(args, READ_CAPABILITIES['lsp.references'])
   const server = optionalString(args, 'server')
   const includeDeclaration = optionalBoolean(args, 'include_declaration')
   const input: LspInput = {
@@ -190,12 +185,12 @@ export const lspReferences: Operation = async (args, ctx) => {
     ...(selector === undefined ? {} : { selector }),
     deadlineMs: deadlineMsOf(args),
   }
-  return flatQuery(ctx, 'references', input)
+  return ctx.lsp.query(lspScope(ctx), 'references', input)
 }
 
 /** `lsp.hover`: the hover documentation at one position. */
 export const lspHover: Operation = async (args, ctx) => {
-  const selector = selectorOf(args, FLAT_LSP_CAPABILITIES['lsp.hover'])
+  const selector = selectorOf(args, READ_CAPABILITIES['lsp.hover'])
   const input: LspInput = {
     path: requiredString(args, 'path'),
     line: requiredNumber(args, 'line'),
@@ -204,12 +199,12 @@ export const lspHover: Operation = async (args, ctx) => {
     selectorProfile: 'logical',
     deadlineMs: deadlineMsOf(args),
   }
-  return flatQuery(ctx, 'hover', input)
+  return ctx.lsp.query(lspScope(ctx), 'hover', input)
 }
 
 /** `lsp.symbols`: document symbols, or a workspace search with path `*`. */
 export const lspSymbols: Operation = async (args, ctx) => {
-  const selector = selectorOf(args, FLAT_LSP_CAPABILITIES['lsp.symbols'])
+  const selector = selectorOf(args, READ_CAPABILITIES['lsp.symbols'])
   const server = optionalString(args, 'server')
   const query = optionalString(args, 'query')
   const input: LspInput = {
@@ -219,12 +214,12 @@ export const lspSymbols: Operation = async (args, ctx) => {
     ...(selector === undefined ? {} : { selector }),
     deadlineMs: deadlineMsOf(args),
   }
-  return flatQuery(ctx, 'symbols', input)
+  return ctx.lsp.query(lspScope(ctx), 'symbols', input)
 }
 
 /** `lsp.code_actions`: the actions at one position, optionally applying one. */
 export const lspCodeActions: Operation = async (args, ctx) => {
-  const selector = selectorOf(args, FLAT_LSP_CAPABILITIES['lsp.code_actions'])
+  const selector = selectorOf(args, READ_CAPABILITIES['lsp.code_actions'])
   const query = optionalString(args, 'query')
   const apply = optionalBoolean(args, 'apply')
   const input: LspInput = {
@@ -236,7 +231,7 @@ export const lspCodeActions: Operation = async (args, ctx) => {
     selectorProfile: 'logical',
     deadlineMs: deadlineMsOf(args),
   }
-  return flatQuery(ctx, 'code_actions', input)
+  return ctx.lsp.query(lspScope(ctx), 'code_actions', input)
 }
 
 /** `lsp.rename`: one workspace edit, applied or previewed. */
@@ -249,7 +244,7 @@ export const lspRename: Operation = async (args, ctx) => {
     ...(apply === undefined ? {} : { apply }),
     deadlineMs: deadlineMsOf(args),
   }
-  return flatQuery(ctx, 'rename', input)
+  return ctx.lsp.query(lspScope(ctx), 'rename', input)
 }
 
 /** `lsp.rename_file`: move one file and rewrite its importers. */
@@ -261,7 +256,7 @@ export const lspRenameFile: Operation = async (args, ctx) => {
     ...(apply === undefined ? {} : { apply }),
     deadlineMs: deadlineMsOf(args),
   }
-  return flatQuery(ctx, 'rename_file', input)
+  return ctx.lsp.query(lspScope(ctx), 'rename_file', input)
 }
 
 /** Parse the contract's JSON payload string; a malformed body never reaches a node. */
@@ -298,7 +293,7 @@ export const lspRequest: Operation = async (args, ctx) => {
     ...(symbol === undefined ? {} : { symbol }),
     deadlineMs: deadlineMsOf(args),
   }
-  return flatQuery(ctx, 'request', input)
+  return ctx.lsp.query(lspScope(ctx), 'request', input)
 }
 
 /**
@@ -314,7 +309,7 @@ export const lspReload: Operation = async (args, ctx) => {
     ...(server === undefined ? {} : { server }),
     deadlineMs: deadlineMsOf(args),
   }
-  return flatQuery(ctx, 'reload', input)
+  return ctx.lsp.query(lspScope(ctx), 'reload', input)
 }
 
 /** The flat LSP adapters, keyed by the contract adapter names that select them. */

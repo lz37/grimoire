@@ -1,42 +1,124 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
-import { valueOf } from '../../harness/events.ts'
+import { readNdjson } from '../../harness/events.ts'
 import { NODES, ROOT_A } from '../config.ts'
 
+import type { ProviderEntry } from '../../harness/events.ts'
 import type { Check, Scenario } from '../scenario.ts'
+
+/** The tool names a request body declares, tolerating either wire shape. */
+const namesOf = (body: Record<string, unknown>): string[] => {
+  const tools = Array.isArray(body.tools) ? body.tools : []
+  return tools.map((tool: unknown) => {
+    if (typeof tool !== 'object' || tool === null) return ''
+    const entry = tool as {
+      readonly function?: { readonly name?: unknown }
+      readonly name?: unknown
+    }
+    const name = entry.function?.name ?? entry.name
+    return typeof name === 'string' ? name : ''
+  })
+}
+
+const GROUPED = ['node', 'workspace', 'anchor', 'global', 'result', 'mcp', 'lsp', 'job']
+
+const FLAT = [
+  'node_ls',
+  'node_info',
+  'ws_open',
+  'ws_ls',
+  'ws_stat',
+  'ws_close',
+  'set_default_target',
+  'read',
+  'write',
+  'edit',
+  'delete',
+  'glob',
+  'grep',
+  'shell',
+  'result_ls',
+  'result_read',
+  'job_ls',
+  'job_kill',
+  'wait',
+  'subagent',
+  'lsp_ls',
+  'lsp_stat',
+  'lsp_capabilities',
+  'lsp_diagnostics',
+  'lsp_definition',
+  'lsp_implementation',
+  'lsp_type_definition',
+  'lsp_references',
+  'lsp_hover',
+  'lsp_symbols',
+  'lsp_code_actions',
+  'lsp_rename',
+  'lsp_rename_file',
+  'lsp_request',
+  'lsp_reload',
+  'mcp_ls',
+  'mcp_res_ls',
+  'mcp_res',
+  'mcp_tool_describe',
+  'mcp_tool_call',
+  'mcp_reload',
+]
 
 export const s1FsCycle: Scenario = {
   id: 's1-fs-cycle',
   task: 'file cycle',
   nodes: ['a'],
   steps: [
-    { tool: 'node', args: {} },
-    { tool: 'workspace', args: { action: 'open', node: NODES.a.alias, path: ROOT_A } },
-    { tool: 'anchor', args: { node: NODES.a.alias, workspace: 'root' } },
+    { tool: 'node_ls', args: {} },
+    { tool: 'ws_open', args: { target: `node:${NODES.a.alias}`, path: ROOT_A } },
+    { tool: 'set_default_target', args: { target: 'ws:root' } },
     { tool: 'read', args: { path: 'hello.txt' } },
     { tool: 'write', args: { path: 'cycle.rs', content: 'alpha\n' } },
     { tool: 'edit', args: { path: 'cycle.rs', old_string: 'alpha', new_string: 'beta' } },
     { tool: 'read', args: { path: 'cycle.rs' } },
+    { tool: 'glob', args: { path: '.', pattern: '*.rs' } },
+    { tool: 'grep', args: { path: '.', pattern: 'beta' } },
     { tool: 'delete', args: { path: 'cycle.rs' } },
     { tool: 'read', args: { path: 'cycle.rs' } },
     { text: 'fs cycle complete' },
   ],
-  check({ rows }) {
-    const [list, open, anchor, read1, write, edit, read2, del, read3] = rows
+  check({ rows, logDir }) {
+    const [list, open, set, read1, write, edit, read2, glob, grep, del, read3] = rows
     const checks: Check[] = []
+    const providerLog = path.join(logDir, 's1-fs-cycle-requests.ndjson')
+    const requests = readNdjson<ProviderEntry>(providerLog)
+    const first = requests.find((entry) => entry.kind === 'tool')
+    let names: string[] = []
+    if (first !== undefined) {
+      const bodyPath = path.join(logDir, `s1-fs-cycle-request-${String(first.index)}.json`)
+      if (fs.existsSync(bodyPath)) {
+        const body = JSON.parse(fs.readFileSync(bodyPath, 'utf8')) as Record<string, unknown>
+        names = namesOf(body)
+      }
+    }
     checks.push([
-      list.tool === 'node' && list.result.includes(`${NODES.a.alias} (online)`),
+      FLAT.length === 41 &&
+        FLAT.every((name) => names.filter((entry) => entry === name).length === 1),
+      `every flat contract tool is mounted exactly once: ${names.length} names advertised`,
+    ])
+    checks.push([
+      GROUPED.every((name) => !names.includes(name)),
+      `the grouped tool families are gone: ${names.join(', ')}`,
+    ])
+    checks.push([
+      list.tool === 'node_ls' && list.result.includes(`${NODES.a.alias} (online)`),
       `node list sees ${NODES.a.alias} online: ${list.result.slice(0, 200)}`,
     ])
     checks.push([
       open.result.includes(`node=${NODES.a.alias} workspace=root`) && open.result.includes(ROOT_A),
-      `workspace open returns the alias and its real path: ${open.result.slice(0, 200)}`,
+      `ws_open returns the alias and its real path: ${open.result.slice(0, 200)}`,
     ])
-    const pinned = valueOf(anchor)
     checks.push([
-      pinned?.node === NODES.a.alias && pinned?.workspace === 'root',
-      `anchor pinned node/workspace: ${anchor.result}`,
+      set.result.includes('default target: ws:root'),
+      `set_default_target pins the workspace: ${set.result}`,
     ])
     checks.push([read1.result.includes('hello from node a'), `read hello.txt: ${read1.result}`])
     checks.push([
@@ -59,9 +141,20 @@ export const s1FsCycle: Scenario = {
       `delete never emits file diagnostics: ${del.result}`,
     ])
     checks.push([read2.result.includes('1:beta'), `read after edit: ${read2.result}`])
-    checks.push([del.result.startsWith('deleted 1 entries'), `delete text: ${del.result}`])
     checks.push([
-      read3.status !== 'completed' && read3.result.includes('not_found'),
+      glob.result.includes('cycle.rs') && glob.result.includes('src/lib.rs'),
+      `glob names the written file and the fixture: ${glob.result.slice(0, 300)}`,
+    ])
+    checks.push([
+      grep.result.includes('cycle.rs:1') && grep.result.includes('beta'),
+      `grep finds the edited line: ${grep.result.slice(0, 300)}`,
+    ])
+    checks.push([
+      del.result.startsWith('deleted 1 entries') && del.result.includes('under'),
+      `delete text: ${del.result}`,
+    ])
+    checks.push([
+      /path_invalid|not_found/u.test(read3.result),
       `read after delete fails: ${read3.status} ${read3.result.slice(0, 200)}`,
     ])
     checks.push([

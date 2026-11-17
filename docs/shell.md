@@ -1,35 +1,35 @@
 # Shell
 
-One tool: `shell`. Every call runs on the node the call resolves, in a fresh shell. Nothing runs on the machine hosting dsh, and there is no local fallback when every node is offline.
+One tool: `shell`. Every call runs on the target the call resolves, in a fresh shell. Nothing runs on the machine hosting dsh, and there is no local fallback when every node is offline.
 
 ## Arguments
 
 | Field               | Notes                                                                                         |
 | ------------------- | --------------------------------------------------------------------------------------------- |
-| `node`              | Node alias. Falls back to the anchor.                                                         |
-| `workspace`         | Workspace alias. Falls back to the anchor.                                                    |
-| `workdir`           | Required. Relative when `workspace` is set, absolute otherwise.                               |
+| `target`            | `node:<node>` or `ws:<workspace>`. Omit to use this Agent's default target.                   |
+| `workdir`           | Required. Relative for a `ws:` target, absolute for a `node:` target.                         |
 | `command`           | Required. The command line passed to that shell.                                              |
+| `description`       | Optional short summary for tool cards and background job listings; never part of the command. |
 | `shell`             | `bash`, `sh`, `zsh`, `fish`, `pwsh`, or `cmd`. Omitted, the node resolves it from its OS.     |
 | `run_in_background` | `true` starts a job and returns immediately (`docs/jobs.md`).                                 |
-| `description`       | Optional short summary for tool cards and background job listings; never part of the command. |
-| `timeout`           | Foreground command budget in milliseconds. Default 120000.                                    |
-| `max_bytes`         | Inline budget. Past it the output becomes a stored result with an id. Default 51200.          |
+| `timeout`           | Required command budget in milliseconds for a foreground run.                                 |
 
-`workdir` follows the same two path forms as files:
+There is no `max_bytes` argument: the inline budget is fixed at 50 KiB on every call. Output past it becomes a stored result with an id.
+
+`workdir` follows the same path forms as files:
 
 ```json
-{ "node": "dev", "workdir": "/home/dev/proj", "command": "pnpm test" }
-{ "node": "dev", "workspace": "proj", "workdir": "src", "command": "pnpm test" }
+{ "target": "node:dev", "workdir": "/home/dev/proj", "command": "pnpm test", "timeout": 120000 }
+{ "target": "ws:proj", "workdir": "src", "command": "pnpm test", "timeout": 120000 }
 ```
 
-It must name an existing directory. When `workspace` is set, `workdir` is joined to that root and the joined path is resolved exactly like an absolute one. A relative `workdir` without a workspace is `path_invalid` (`not_absolute`).
+It must name an existing directory. When the target is a workspace, `workdir` is joined to that root and the joined path is resolved exactly like an absolute one. A relative `workdir` without a workspace is `path_invalid` (`not_absolute`).
 
 ## Choosing the shell
 
 Leave `shell` out unless the command needs a particular family. The node then chooses from its own OS: `windows` gives `pwsh`, every other OS gives `bash`. That is the node's decision, so a node that reports a different OS picks a different default without any change here.
 
-To choose deliberately, read the node row: `shells` reports each family with `available` and, when configured, the executable that would run. Naming a family the node does not serve fails with `shell_unavailable`, and the error lists the families it does serve.
+To choose deliberately, read the `node_info` row: `shells` reports each family with `available` and, when configured, the executable that would run. Naming a family the node does not serve fails with `shell_unavailable`, and the error lists the families it does serve.
 
 The families invoke their command as:
 
@@ -43,14 +43,15 @@ On a Windows node, `bash` means whatever POSIX environment the operator configur
 
 ## Where a command may run
 
-- A `workdir` inside an open workspace inherits that workspace's environment, including the variables direnv exported when it opened.
+- A workspace target selects that workspace explicitly; its `workdir` is relative and inherits the workspace's environment, including the variables direnv exported when it opened.
+- A node target uses an absolute `workdir`. When it lies inside an open workspace the node associates it with the deepest matching workspace for environment inheritance.
 - A `workdir` outside every open workspace is allowed only when the node sets `global_shell = true`. Otherwise the call fails with `shell_unavailable` and `data.reason: "global_shell_disabled"`, which is a node policy answer, not a mistake in the command.
-- The `workspace` field selects one workspace explicitly. Without it, the node uses the deepest open workspace containing the workdir.
+- The `global` target is not accepted: commands never run on the dsh host.
 
 ## Example
 
 ```json
-{ "node": "dev", "workspace": "proj", "workdir": "src", "command": "pnpm test" }
+{ "target": "ws:proj", "workdir": "src", "command": "pnpm test", "timeout": 120000 }
 ```
 
 ```json
@@ -72,19 +73,19 @@ On a Windows node, `bash` means whatever POSIX environment the operator configur
 
 ### Foreground result
 
-| Field                         | Meaning                                                                                       |
-| ----------------------------- | --------------------------------------------------------------------------------------------- |
-| `resolved_as`                 | The family that actually interpreted the command.                                             |
-| `tail.stdout` / `tail.stderr` | The folded suffix of each channel, one real line per line, `↳` marking a folded continuation. |
-| `id`                          | Present only when the output crossed `max_bytes`; the stored result to read with `result`.    |
-| `facts`                       | The honest half: what the tail is not showing, plus exit status and duration.                 |
+| Field                         | Meaning                                                                                                      |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `resolved_as`                 | The family that actually interpreted the command.                                                            |
+| `tail.stdout` / `tail.stderr` | The folded suffix of each channel, one real line per line, `↳` marking a folded continuation.                |
+| `id`                          | Present only when the output crossed the 50 KiB inline budget; the stored result to read with `result_read`. |
+| `facts`                       | The honest half: what the tail is not showing, plus exit status and duration.                                |
 
 `facts` carries `bytes_seen`, `bytes_kept`, `total_lines`, `head_dropped`, `partial_first_line`, `source_complete`, `incomplete_reason` (`ceiling`, `disconnect`, `decode`, `node-shutdown`), `exit_code`, `signal`, `duration_ms`.
 
-A result past `max_bytes` is read with the same selector a file read takes:
+A result past the budget is read with `result_read`:
 
 ```json
-{ "node": "dev", "id": "7-1", "selector": ["-200"] }
+{ "target": "ws:proj", "id": "7-1", "selector": ["-200"] }
 ```
 
 `resolved_as` also appears on a background acknowledgement.
@@ -95,11 +96,13 @@ A result past `max_bytes` is read with the same selector a file read takes:
 { "resolved_as": "bash", "id": "7-1", "workdir": "/home/dev/proj/src" }
 ```
 
-A background call returns an id and no output. `result` reads it, `job { action: "list" }` rediscovers it, and `job { action: "kill" }` stops it (`docs/jobs.md`). `timeout` belongs to foreground calls only. When a background call supplies `description`, the job row and its finished notice carry that summary as metadata; it never changes the command or its environment.
+A background call returns an id and no output. `result_read` reads it, `job_ls` rediscovers it, and `job_kill` stops it (`docs/jobs.md`). `timeout` is still required by the schema, but a background start is not sent a command budget: the job runs until it ends or is killed. When a background call supplies `description`, the job row and its `job_finished` advisory carry that summary as metadata; it never changes the command or its environment.
+
+The node sends one `job_finished` advisory when the job reaches a terminal state, carrying the id to read. `wait` can block for one or more jobs without polling.
 
 ## Deadlines
 
-- `timeout` bounds the command itself. When it elapses the node stops the whole process group and answers `timeout` with `data.reason: "command_timeout"`, `data.timeout_ms`, and the output produced so far.
+- `timeout` bounds a foreground command. When it elapses the node stops the whole process group and answers `timeout` with `data.reason: "command_timeout"`, `data.timeout_ms`, and the output produced so far.
 - The request's own transport deadline is separate and bounds an answer that never arrives. It is not a second command budget.
 - A cancel stops the command's process group and answers `cancelled`.
 
@@ -117,22 +120,22 @@ A command inherits the documented basics and nothing else, so a secret the node 
 - **Fresh shell per call.** No `cd` and no exported variable survives between calls. Encode state in the command or on disk.
 - **No session.** A background job is a job, not a resumable shell; it is addressed by its result id.
 - **No wrapper.** The node runs the command directly; no confinement layer sits between the shell and the machine. The node's `global_shell` policy decides whether a workdir outside every workspace is allowed at all.
-- **Output is a tail plus a result.** Up to `max_bytes` stays inline; past it the node stores the whole run and returns an id with the tail. `facts` says whether lines were dropped.
+- **Output is a tail plus a result.** Up to 50 KiB stays inline; past it the node stores the whole run and returns an id with the tail. `facts` says whether lines were dropped.
 
 ## Common errors
 
-| Code                            | Meaning                                                                                                                              |
-| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `node_required`                 | No node in the call and none in the anchor.                                                                                          |
-| `node_unknown` / `node_offline` | Unknown alias, or known but not connected.                                                                                           |
-| `ws_unknown` / `ws_ambiguous`   | The workspace alias is unknown, or exists on several nodes.                                                                          |
-| `path_invalid`                  | The workdir shape is wrong (`not_absolute`, `traversal`), it is missing (`not_found`), or it is not a directory (`not_a_directory`). |
-| `shell_unavailable`             | The requested family is not configured, or `global_shell` is off for workdir outside a workspace.                                    |
-| `timeout` / `cancelled`         | The command budget elapsed, the transport deadline elapsed, or the call was cancelled.                                               |
+| Code                    | Meaning                                                                                                                                                    |
+| ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `target_invalid`        | Malformed target, a target kind this tool does not accept (including `global`), or no target and no default.                                               |
+| `target_denied`         | The target is outside this Agent's permissions.                                                                                                            |
+| `path_invalid`          | The workdir shape is wrong (`not_absolute`, `traversal`), it is missing (`not_found`), it is not a directory (`not_a_directory`), or the command is empty. |
+| `shell_unavailable`     | The requested family is not configured, or `global_shell` is off for a workdir outside a workspace.                                                        |
+| `timeout` / `cancelled` | The command budget elapsed, the transport deadline elapsed, or the call was cancelled.                                                                     |
 
 ## Limits
 
 - One command per call.
-- `timeout` applies to foreground calls only.
+- `timeout` is required and applies to foreground calls only.
 - A background job returns an id, not a session.
-- No shell family is passed to `job` or `result`: the family is fixed on the job when it starts.
+- No shell family is passed to `job_kill` or `result_read`: the family is fixed on the job when it starts.
+- No global target and no host execution.
