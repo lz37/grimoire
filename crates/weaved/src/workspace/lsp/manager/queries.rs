@@ -366,7 +366,7 @@ impl LspRuntime {
         Some(edit) if !edit.is_null() => workspace_edit::parse(&name, root, edit)?,
         _ => Vec::new(),
       };
-      let preview = workspace_edit::preview(&steps);
+      let preview = workspace_edit::preview(&steps, root);
       let gate = Gate {
         uri: uri.clone(),
         version,
@@ -453,6 +453,9 @@ impl LspRuntime {
     budget: Duration,
   ) -> Result<LspRenameResult, ProtocolError> {
     let display = path::display(document);
+    // The answer names the document the way the same workspace accepts it back;
+    // the canonical path stays what the server was asked about.
+    let model = path::model(document, Some(root));
     let apply = params.apply.unwrap_or(true);
     let config = choose(servers, None, Some(document))?;
     let service = self.workspace(workspace, root, access);
@@ -482,11 +485,11 @@ impl LspRuntime {
     )
     .await?;
     let steps = workspace_edit::parse(&name, root, &value)?;
-    let preview = workspace_edit::preview(&steps);
+    let preview = workspace_edit::preview(&steps, root);
     if !apply {
       return Ok(LspRenameResult {
         workspace: workspace.to_string(),
-        path: display,
+        path: model,
         new_name: params.new_name.clone(),
         apply: false,
         edits: preview.edits,
@@ -520,7 +523,7 @@ impl LspRuntime {
     .await;
     Ok(LspRenameResult {
       workspace: workspace.to_string(),
-      path: display,
+      path: model,
       new_name: params.new_name.clone(),
       apply: true,
       edits: preview.edits,
@@ -544,8 +547,10 @@ impl LspRuntime {
     watch: Arc<Watch>,
     budget: Duration,
   ) -> Result<LspRenameFileResult, ProtocolError> {
-    let from_display = path::display(from);
-    let to_display = path::display(to);
+    // Both ends are named the way the same workspace accepts them back; the
+    // canonical paths are what the servers are asked about.
+    let from_model = path::model(from, Some(root));
+    let to_model = path::model(to, Some(root));
     let apply = params.apply.unwrap_or(true);
     // Both ends are this node's own paths, and both are confined before the first
     // server is asked, so a directory link that reaches outside the workspace is
@@ -597,12 +602,12 @@ impl LspRuntime {
       parts.push(workspace_edit::parse(&name, root, &value)?);
     }
     let steps = merge_steps(parts)?;
-    let preview = workspace_edit::preview(&steps);
+    let preview = workspace_edit::preview(&steps, root);
     if !apply {
       return Ok(LspRenameFileResult {
         workspace: workspace.to_string(),
-        from: from_display,
-        to: to_display,
+        from: from_model,
+        to: to_model,
         apply: false,
         edits: preview.edits,
         operations: preview.operations,
@@ -626,8 +631,8 @@ impl LspRuntime {
     .await;
     Ok(LspRenameFileResult {
       workspace: workspace.to_string(),
-      from: from_display,
-      to: to_display,
+      from: from_model,
+      to: to_model,
       apply: true,
       edits: preview.edits,
       operations: preview.operations,

@@ -294,6 +294,37 @@ describe('workspace source', () => {
     )
   })
 
+  it('reads the decorate projection with no view or selector', async () => {
+    const wire = {
+      name: 'proj',
+      path: '/home/dev/proj',
+      status: 'running',
+      lifecycle: 'open',
+      holder_count: 1,
+      lsp: [{ server: 'tsgo', status: 'stopped' }],
+      mcp: [{ server: 'full', status: 'running' }],
+    }
+    const request = vi.fn(async () => wire)
+    const source = workspaceSource({ request: request as unknown as RpcPort['request'] }, bindings)
+
+    const observed = await source.observe('dev', 'proj')
+
+    expect(request).toHaveBeenCalledExactlyOnceWith('dev', 'workspace.status', { name: 'proj' })
+    expect(observed.value).toStrictEqual({
+      node: 'dev',
+      name: 'proj',
+      path: '/home/dev/proj',
+      status: 'running',
+      lifecycle: 'open',
+      holder_count: 1,
+      mcp: ['full'],
+      lsp: ['tsgo'],
+    })
+    expect(observed.text).toBe(
+      'node=dev workspace=proj path=/home/dev/proj (running) lifecycle=open holders=1 mcp [full] lsp [tsgo]',
+    )
+  })
+
   it('copies a folded continuation and distinguishes the final slice from past EOF', async () => {
     const wire = {
       name: 'proj',

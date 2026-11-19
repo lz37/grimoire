@@ -168,15 +168,15 @@ export const s6Lsp: Scenario = {
       `lsp_code_actions reports the empty action set: ${codeActions.result.slice(0, 300)}`,
     ])
     checks.push([
-      rename.result.includes(
-        `rename ${path.join(ROOT_A, 'src/sample.rs')} -> renamed: preview (not applied)`,
-      ),
-      `lsp_rename previews the workspace edit: ${rename.result.slice(0, 300)}`,
+      rename.result.includes('rename src/sample.rs -> renamed: preview (not applied)'),
+      `lsp_rename previews the workspace edit in the workspace's spelling: ${rename.result.slice(0, 300)}`,
     ])
     checks.push([
-      renameFile.result.includes(
-        `move ${path.join(ROOT_A, 'src/sample.rs')} -> ${path.join(ROOT_A, 'src/moved.rs')}: preview (not moved)`,
-      ),
+      rename.result.includes('edits: src/sample.rs (1 edits)'),
+      `the preview's edit list names the same workspace-relative document: ${rename.result.slice(0, 400)}`,
+    ])
+    checks.push([
+      renameFile.result.includes('move src/sample.rs -> src/moved.rs: preview (not moved)'),
       `lsp_rename_file previews the move without touching the file: ${renameFile.result.slice(0, 300)}`,
     ])
     checks.push([

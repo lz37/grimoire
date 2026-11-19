@@ -96,6 +96,11 @@ class VirtualNode {
     if (method === 'workspace.open') {
       return { name: WS, path: ROOT, status: 'stopped', lsp: [], mcp: [] }
     }
+    // The open reads the decorate projection after its start pass; this
+    // workspace has no service to start.
+    if (method === 'workspace.status') {
+      return { name: WS, path: ROOT, status: 'stopped', lsp: [], mcp: [] }
+    }
     // An open starts the workspace's configured MCP servers; this node has none.
     if (method === 'mcp.start') {
       return { workspace: WS, servers: [] }

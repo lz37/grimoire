@@ -177,8 +177,8 @@ describe('advice eligibility', () => {
 
     expect(canonical.content).toEqual([
       { type: 'text', text: 'body' },
-      { type: 'text', text: 'retry text' },
-      { type: 'text', text: 'lsp-config text' },
+      { type: 'text', text: '\n\nretry text' },
+      { type: 'text', text: '\n\nlsp-config text' },
     ])
     expect(canonical.advisories.map((advisory) => advisory.kind)).toEqual(['retry', 'lsp-config'])
   })

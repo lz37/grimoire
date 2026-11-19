@@ -655,17 +655,22 @@ describe('LSP configuration advice', () => {
     const agent = host.createAgent('agent-1')
     const open = host.tool(agent.id, 'ws_open')
     if (open === undefined) throw new Error('the agent scope has no ws_open tool')
-    const node = serveNode(host, (request) =>
-      request.method === 'workspace.open' ? ok(request, descriptor()) : undefined,
-    )
+    const node = serveNode(host, (request) => {
+      if (request.method === 'workspace.open') return ok(request, descriptor())
+      // `ws_open` reads its own post-start status receipt, not advice.
+      if (request.method === 'workspace.status') return ok(request, descriptor())
+      return undefined
+    })
     await node.welcome
 
     const opened = await callResult(open, openArgs(), execFor(agent))
     expect(opened.advisories).toEqual([])
-    // `open` always pushes the workspace context, so its own reads are expected;
-    // what must not appear is an advice probe, which starts with a status read.
-    expect(node.requests.map((request) => request.method)).not.toContain('workspace.status')
-    expect(node.requests.map((request) => request.method)).not.toContain('fs.stat')
+    // `open` always pushes the workspace context and reads the post-start status
+    // receipt; what must not appear is a second status read (the advice probe) or
+    // a configuration probe.
+    const methods = node.requests.map((request) => request.method)
+    expect(methods.filter((method) => method === 'workspace.status')).toHaveLength(1)
+    expect(methods).not.toContain('fs.stat')
   })
 })
 

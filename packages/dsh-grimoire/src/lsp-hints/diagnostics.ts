@@ -7,7 +7,6 @@ import type {
   AdviceInput,
   AdviceProvider,
   Advisory,
-  Json,
   LspDiagnostic,
   LspDiagnosticLevel,
 } from 'arcanist'
@@ -86,10 +85,16 @@ function diagnosticOf(value: unknown): LspDiagnostic | undefined {
   }
 }
 
-/** The diagnostics one server's answer carries, or `undefined` for no usable answer. */
-function answerOf(raw: unknown, server: string, version: number): readonly unknown[] | undefined {
+interface Published {
+  readonly path: string
+  readonly diagnostics: readonly unknown[]
+}
+
+/** The named server's facts and their canonical document identity. */
+function answerOf(raw: unknown, server: string, version: number): Published | undefined {
   const record = recordOf(raw)
-  if (record === undefined) return undefined
+  const path = record?.['path']
+  if (record === undefined || typeof path !== 'string') return undefined
   // The result names the version every entry describes. A different one is a
   // server that already moved past this mutation, so its list belongs to another
   // write and must not ride this one's result.
@@ -103,20 +108,25 @@ function answerOf(raw: unknown, server: string, version: number): readonly unkno
     // honest advice is none: it was not running, refused the file, or failed.
     if (answer['error'] !== undefined) return undefined
     const diagnostics = answer['diagnostics']
-    return Array.isArray(diagnostics) ? diagnostics : undefined
+    return Array.isArray(diagnostics) ? { path, diagnostics } : undefined
   }
   return undefined
 }
 
 /** The dedupe key of one snapshot: agent, node identity, document, and content. */
-function snapshotKey(input: AdviceInput, receipt: AdviceDocumentSync, snapshot: Json): string {
+function snapshotKey(
+  input: AdviceInput,
+  receipt: AdviceDocumentSync,
+  document: string,
+  diagnostics: readonly LspDiagnostic[],
+): string {
   return [
     input.agentId,
     input.nodeId,
-    input.path ?? '',
+    document,
     receipt.server,
     String(receipt.version),
-    JSON.stringify(snapshot),
+    JSON.stringify(diagnostics),
   ].join('\u0000')
 }
 
@@ -191,25 +201,19 @@ export class LspDiagnosticsAdvice implements AdviceProvider {
       const published = await this.#ask(link, input, workspacePath, receipt, remaining)
       if (published === undefined) continue
       const diagnostics: LspDiagnostic[] = []
-      for (const item of published) {
+      for (const item of published.diagnostics) {
         const diagnostic = diagnosticOf(item)
         if (diagnostic !== undefined) diagnostics.push(diagnostic)
       }
       // An empty list is not advice: saying "no problems" on every successful
       // mutation would be noise, and the file itself is the evidence.
       if (diagnostics.length === 0) continue
-      const advisory = new LspDiagnostics({
-        path,
-        version: receipt.version,
-        server: receipt.server,
-        diagnostics,
-      })
-      // The dedupe keys on exactly the structured value the advisory carries, so
-      // what the caller sees and what was suppressed can never disagree.
-      const key = snapshotKey(input, receipt, advisory.fields())
+      const key = snapshotKey(input, receipt, published.path, diagnostics)
       if (this.#delivered.has(key)) continue
       this.#remember(key)
-      advisories.push(advisory)
+      advisories.push(
+        new LspDiagnostics({ path, version: receipt.version, server: receipt.server, diagnostics }),
+      )
     }
     return advisories
   }
@@ -231,7 +235,7 @@ export class LspDiagnosticsAdvice implements AdviceProvider {
     workspacePath: string,
     receipt: AdviceDocumentSync,
     remaining: number,
-  ): Promise<readonly unknown[] | undefined> {
+  ): Promise<Published | undefined> {
     let raw: unknown
     try {
       raw = await link.request(

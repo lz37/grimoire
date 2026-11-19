@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
 
 use sigil_protocol::frame::REASON_METHOD_UNKNOWN;
-use sigil_protocol::rpc::fs::{FsListResult, FsReadResult};
+use sigil_protocol::rpc::fs::{
+  FsDeleteResult, FsEditResult, FsListResult, FsReadResult, FsStatResult, FsWriteResult,
+};
 use sigil_protocol::rpc::methods::*;
 use sigil_protocol::rpc::workspace::{WorkspaceInfo, WorkspaceListResult};
 use tokio::time::timeout;

@@ -109,11 +109,12 @@ describe('fs source', () => {
     expect(outcome.text).toBe(`first\n${CONTINUATION_MARK}continued\nsecond`)
   })
 
-  it('names the continuation when the selector leaves lines unread', async () => {
+  it('uses the node-projected file path in the continuation', async () => {
     const { port } = makeRpc((_node, method) =>
       method === 'fs.stat'
         ? { kind: 'file' }
         : page({
+            path: 'src/a.ts',
             text: '1:a\n2:b',
             last_line: 2,
             total_lines: 40,
@@ -122,7 +123,7 @@ describe('fs source', () => {
           }),
     )
     const source = fsSource(port)
-    const outcome = await source.read(scope, 'src/a.ts', { selector: ['1-20'], mode: 'text' })
+    const outcome = await source.read(scope, './src/a.ts', { selector: ['1-20'], mode: 'text' })
 
     expect(outcome.text).toBe(
       '1:a\n2:b\nnext: read { target: "ws:proj", path: "src/a.ts", selector: ["3-40"] }',
@@ -175,14 +176,14 @@ describe('fs source', () => {
       }
     })
     const source = fsSource(port)
-    const outcome = await source.read(scope, '.', { mode: 'text' })
+    const outcome = await source.read(scope, './', { mode: 'text' })
 
     expect(outcome.text).toBe(
       `${table}\nnext: read { target: "ws:proj", path: ".", selector: ["folded:4-5"] }`,
     )
     expect(outcome.value).toMatchObject({ path: '.', total: 2 })
     expect(request).toHaveBeenLastCalledWith('dev', 'fs.list', {
-      path: '.',
+      path: './',
       workspace: 'proj',
     })
   })
@@ -242,7 +243,7 @@ describe('fs source', () => {
         },
       })).port,
     )
-    const first = await paged.glob(scope, '.', '*.ts')
+    const first = await paged.glob(scope, './', '*.ts')
     expect(first.text).toBe(
       '1:| Path | Kind |\nnext: glob { target: "ws:proj", path: ".", pattern: "*.ts", selector: ["folded:2-3"] }',
     )
@@ -290,7 +291,7 @@ describe('fs source', () => {
       },
     }))
     const source = fsSource(port)
-    const outcome = await source.grep(scope, '.', 'ok', {
+    const outcome = await source.grep(scope, './', 'ok', {
       mode: 'count',
       selector: ['2-2'],
     })
@@ -301,7 +302,7 @@ describe('fs source', () => {
     expect(outcome.value).toMatchObject({ total: 2 })
     // The node counts the complete set, so the selector goes straight to it.
     expect(request).toHaveBeenCalledWith('dev', 'search.grep', {
-      path: '.',
+      path: './',
       workspace: 'proj',
       pattern: 'ok',
       mode: 'count',

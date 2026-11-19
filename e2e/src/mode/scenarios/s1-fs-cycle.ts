@@ -83,13 +83,46 @@ export const s1FsCycle: Scenario = {
     { tool: 'read', args: { path: 'cycle.rs' } },
     { tool: 'glob', args: { path: '.', pattern: '*.rs' } },
     { tool: 'grep', args: { path: '.', pattern: 'beta' } },
+    // A search under a subdirectory answers every path relative to the workspace
+    // root, so the row copies straight back into `read`.
+    { tool: 'glob', args: { path: 'src', pattern: '*.rs' } },
+    { tool: 'read', args: { path: 'src/lib.rs' } },
+    { tool: 'grep', args: { path: 'src', pattern: 'fn ' } },
     { tool: 'delete', args: { path: 'cycle.rs' } },
     { tool: 'read', args: { path: 'cycle.rs' } },
+    // The same copy-back on a node target: no workspace, so the row and the
+    // argument it round-trips into are the target's own absolute spelling.
+    {
+      tool: 'glob',
+      args: { target: `node:${NODES.a.alias}`, path: ROOT_A, pattern: '*.rs' },
+    },
+    {
+      tool: 'read',
+      args: { target: `node:${NODES.a.alias}`, path: path.join(ROOT_A, 'src/lib.rs') },
+    },
     { text: 'fs cycle complete' },
   ],
   check({ rows, logDir }) {
-    const [list, open, set, stat, statNext, read1, write, edit, read2, glob, grep, del, read3] =
-      rows
+    const [
+      list,
+      open,
+      set,
+      stat,
+      statNext,
+      read1,
+      write,
+      edit,
+      read2,
+      glob,
+      grep,
+      globScoped,
+      readScoped,
+      grepScoped,
+      del,
+      read3,
+      nodeGlob,
+      nodeRead,
+    ] = rows
     const checks: Check[] = []
     const providerLog = path.join(logDir, 's1-fs-cycle-requests.ndjson')
     const requests = readNdjson<ProviderEntry>(providerLog)
@@ -137,10 +170,13 @@ export const s1FsCycle: Scenario = {
     ])
     checks.push([read1.result.includes('hello from node a'), `read hello.txt: ${read1.result}`])
     checks.push([
-      write.result.startsWith('wrote ') && write.result.includes('/cycle.rs'),
-      `write text: ${write.result}`,
+      write.result.startsWith('wrote cycle.rs\n\nLSP DIAGNOSTICS'),
+      `write names the workspace-relative path, advisory separated: ${write.result.slice(0, 300)}`,
     ])
-    checks.push([edit.result.includes('(1 replacements)'), `edit text: ${edit.result}`])
+    checks.push([
+      edit.result.startsWith('edited cycle.rs (1 replacements)\n\nLSP DIAGNOSTICS'),
+      `edit names the workspace-relative path, advisory separated: ${edit.result.slice(0, 300)}`,
+    ])
     const diagnosticMessages = ['未知标识符 café', 'warning 警告', 'information 信息', 'hint 提示']
     for (const [name, outcome] of [
       ['write', write],
@@ -166,12 +202,34 @@ export const s1FsCycle: Scenario = {
       `grep finds the edited line in a code block: ${grep.result.slice(0, 300)}`,
     ])
     checks.push([
-      del.result.startsWith('deleted 1 entries') && del.result.includes('under'),
-      `delete text: ${del.result}`,
+      globScoped.result ===
+        '1:| Path | Kind |\n2:| --- | --- |\n3:| src/lib.rs | file |\n4:| src/sample.rs | file |',
+      `a search under src answers workspace-root-relative paths: ${globScoped.result.slice(0, 300)}`,
+    ])
+    checks.push([
+      readScoped.result === '1:// 😀x',
+      `the glob row copies back into read verbatim: ${readScoped.result.slice(0, 200)}`,
+    ])
+    checks.push([
+      grepScoped.result === '1:    src/sample.rs:2: fn main() {}',
+      `grep under src names the same root-relative path: ${grepScoped.result.slice(0, 300)}`,
+    ])
+    checks.push([
+      del.result.startsWith('deleted 1 entries under cycle.rs'),
+      `delete names the workspace-relative path: ${del.result}`,
     ])
     checks.push([
       /path_invalid|not_found/u.test(read3.result),
       `read after delete fails: ${read3.status} ${read3.result.slice(0, 200)}`,
+    ])
+    checks.push([
+      nodeGlob.result ===
+        `1:| Path | Kind |\n2:| --- | --- |\n3:| ${path.join(ROOT_A, 'src/lib.rs')} | file |\n4:| ${path.join(ROOT_A, 'src/sample.rs')} | file |`,
+      `a node glob answers the target's absolute spelling: ${nodeGlob.result.slice(0, 400)}`,
+    ])
+    checks.push([
+      nodeRead.result === '1:// 😀x',
+      `the absolute row copies back into read on the node target: ${nodeRead.result.slice(0, 200)}`,
     ])
     checks.push([
       !fs.existsSync(path.join(ROOT_A, 'cycle.rs')),

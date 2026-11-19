@@ -266,6 +266,22 @@ describe('mutation diagnostics advice', () => {
     ).resolves.toHaveLength(1)
   })
 
+  it('dedupes by the node document, not its target-relative spelling', async () => {
+    const link = new ScriptedLink({
+      [METHOD_LSP_DIAGNOSTICS]: (params) => ({
+        ...answer(7, 'ts', [diagnostic(1, 'same diagnostic')]),
+        path: params['workspace'] === 'other' ? '/other/src/a.ts' : FILE,
+      }),
+    })
+    const advice = providerFor(link)
+    const relative = offer({ path: 'src/a.ts' })
+
+    const [first] = await advice.collect(relative)
+    expect(first?.fields()).toMatchObject({ path: 'src/a.ts' })
+    await expect(advice.collect(offer())).resolves.toEqual([])
+    await expect(advice.collect({ ...relative, workspace: 'other' })).resolves.toHaveLength(1)
+  })
+
   it('says nothing when the server already moved past the mutation', async () => {
     const link = new ScriptedLink({
       // The node answered for version 8: a later write owns that list.

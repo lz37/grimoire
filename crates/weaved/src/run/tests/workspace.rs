@@ -138,7 +138,10 @@ async fn workspaces_are_opened_listed_reloaded_and_closed_over_the_wire() {
       panic!("a workspace-relative read must succeed");
     };
     let read: FsReadResult = serde_json::from_value(result).expect("read shape");
-    assert_eq!(read.path, file_path);
+    assert_eq!(
+      read.path,
+      crate::fs::path::display(&std::path::Path::new("src").join("a.ts"))
+    );
     assert_eq!(read.workspace.as_deref(), Some(name.as_str()));
     assert_eq!(read.text.lines().count(), 2);
     assert_eq!(read.last_line, read.total_lines);
@@ -312,6 +315,7 @@ async fn workspace_relative_files_and_commands_are_routed_over_the_wire() {
     .into_owned();
   let written = std::path::Path::new(&outer_path).join("src").join("new.ts");
   let written_path = written.to_string_lossy().into_owned();
+  let new_model = crate::fs::path::display(&std::path::Path::new("src").join("new.ts"));
   let deep = std::path::Path::new(&inner_path)
     .join("deep.ts")
     .to_string_lossy()
@@ -355,12 +359,30 @@ async fn workspace_relative_files_and_commands_are_routed_over_the_wire() {
     };
     let write: FsWriteResult = serde_json::from_value(result).expect("write shape");
     assert_eq!(write.operation, WriteOperation::Created);
-    assert_eq!(write.path, written_path);
+    assert_eq!(
+      write.path, new_model,
+      "a workspace create answers the spelling the same call accepts back"
+    );
     assert_eq!(write.workspace.as_deref(), Some("outer"));
     assert_eq!(
       std::fs::read_to_string(&written_path).expect("created file"),
       "alpha\n"
     );
+
+    // The answer copies straight back into a read through the same workspace.
+    let Response::Ok { result, .. } = call(
+      &mut socket,
+      "r1",
+      METHOD_FS_READ,
+      serde_json::json!({ "path": write.path, "workspace": "outer" }),
+    )
+    .await
+    else {
+      panic!("the answered path must route back");
+    };
+    let read: FsReadResult = serde_json::from_value(result).expect("read shape");
+    assert_eq!(read.path, new_model);
+    assert_eq!(read.text, "1:alpha");
 
     // A replace through the same name rewrites the same file.
     let Response::Ok { result, .. } = call(
@@ -381,8 +403,31 @@ async fn workspace_relative_files_and_commands_are_routed_over_the_wire() {
     };
     let edit: FsEditResult = serde_json::from_value(result).expect("edit shape");
     assert_eq!(edit.replacements, 1);
+    assert_eq!(edit.path, new_model, "the edit names the same spelling");
     assert_eq!(edit.workspace.as_deref(), Some("outer"));
     assert_eq!(edit.after, "beta\n");
+
+    // A removal names the requested entry and everything it removed the same way.
+    let Response::Ok { result, .. } = call(
+      &mut socket,
+      "d1",
+      METHOD_FS_DELETE,
+      serde_json::json!({ "path": new_model, "workspace": "outer" }),
+    )
+    .await
+    else {
+      panic!("a workspace delete must succeed");
+    };
+    let deleted: FsDeleteResult = serde_json::from_value(result).expect("delete shape");
+    assert_eq!(deleted.path, new_model);
+    assert_eq!(deleted.count, 1);
+    assert_eq!(deleted.deleted.len(), 1);
+    assert_eq!(deleted.deleted[0].path, new_model);
+    assert!(deleted.failed.is_empty());
+    assert!(
+      !std::path::Path::new(&written_path).exists(),
+      "the entry is gone"
+    );
 
     // An absolute path is associated with the deepest root that holds it.
     let Response::Ok { result, .. } = call(
@@ -396,6 +441,26 @@ async fn workspace_relative_files_and_commands_are_routed_over_the_wire() {
       panic!("an absolute stat must still succeed");
     };
     let stat: FsStatResult = serde_json::from_value(result).expect("stat shape");
+    assert_eq!(stat.workspace.as_deref(), Some("inner"));
+    assert_eq!(
+      stat.path, deep,
+      "a bare node call keeps the target's absolute spelling even when it is associated"
+    );
+
+    // The same file named through the workspace answers the spelling that name
+    // accepts back.
+    let Response::Ok { result, .. } = call(
+      &mut socket,
+      "s1",
+      METHOD_FS_STAT,
+      serde_json::json!({ "path": "deep.ts", "workspace": "inner" }),
+    )
+    .await
+    else {
+      panic!("a workspace stat must succeed");
+    };
+    let stat: FsStatResult = serde_json::from_value(result).expect("stat shape");
+    assert_eq!(stat.path, "deep.ts");
     assert_eq!(stat.workspace.as_deref(), Some("inner"));
 
     // A sibling whose name merely starts with a registered root's name is

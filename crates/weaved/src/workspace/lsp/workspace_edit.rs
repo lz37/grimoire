@@ -486,16 +486,18 @@ fn resolved_prefix(path: &Path) -> std::io::Result<PathBuf> {
 ///
 /// A text edit is read against the file it names: the line is exact even when the
 /// file cannot be read, and only the column then falls back to the server's own
-/// UTF-16 offset, exactly as a navigation answer does.
-pub(crate) fn preview(steps: &[Step]) -> Preview {
+/// UTF-16 offset, exactly as a navigation answer does. Every path is the model
+/// path of that workspace: relative to its root, or the server's own absolute
+/// spelling when the path lies beside the root.
+pub(crate) fn preview(steps: &[Step], root: &Path) -> Preview {
   let mut files = Files::new();
   let mut preview = Preview::default();
   for step in steps {
     match step {
       Step::Edit { path, edits, .. } => {
-        let display = path::display(path);
+        let shown = path::model(path, Some(root));
         preview.edits.push(LspFileEdits {
-          path: display,
+          path: shown,
           edits: edits
             .iter()
             .map(|edit| LspTextEdit {
@@ -519,7 +521,7 @@ pub(crate) fn preview(steps: &[Step]) -> Preview {
         ignore_if_exists,
       } => preview.operations.push(LspFileOperation {
         kind: LspFileOperationKind::Create,
-        path: path::display(path),
+        path: path::model(path, Some(root)),
         to: None,
         ignore: *ignore_if_exists,
       }),
@@ -530,8 +532,8 @@ pub(crate) fn preview(steps: &[Step]) -> Preview {
         ..
       } => preview.operations.push(LspFileOperation {
         kind: LspFileOperationKind::Rename,
-        path: path::display(from),
-        to: Some(path::display(to)),
+        path: path::model(from, Some(root)),
+        to: Some(path::model(to, Some(root))),
         ignore: *ignore_if_missing,
       }),
       Step::Delete {
@@ -540,7 +542,7 @@ pub(crate) fn preview(steps: &[Step]) -> Preview {
         ..
       } => preview.operations.push(LspFileOperation {
         kind: LspFileOperationKind::Delete,
-        path: path::display(path),
+        path: path::model(path, Some(root)),
         to: None,
         ignore: *ignore_if_missing,
       }),

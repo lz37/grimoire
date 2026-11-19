@@ -50,12 +50,66 @@ describe('toCanonical', () => {
 
     expect(toCanonical(withAdvice).content).toEqual([
       { type: 'text', text: 'x' },
-      { type: 'text', text: 'more text' },
-      { type: 'text', text: 'stopped text' },
+      { type: 'text', text: '\n\nmore text' },
+      { type: 'text', text: '\n\nstopped text' },
     ])
     expect(toCanonical(withAdvice).advisories).toEqual([
       { kind: 'more', fields: { kind: 'more' } },
       { kind: 'stopped', fields: { kind: 'stopped' } },
     ])
+  })
+
+  it('separates every advisory block from a nonempty body and from each other', () => {
+    const outcome = {
+      ...project({ value: {}, text: 'body' }),
+      advisories: [advisory('first', 1), advisory('second', 2)],
+    }
+
+    expect(toCanonical(outcome).content).toEqual([
+      { type: 'text', text: 'body' },
+      { type: 'text', text: '\n\nfirst text' },
+      { type: 'text', text: '\n\nsecond text' },
+    ])
+  })
+
+  it('does not open with a blank line when there is no body', () => {
+    const outcome = {
+      ...project({ value: {} }),
+      advisories: [advisory('only', 1)],
+    }
+
+    expect(toCanonical(outcome).content).toEqual([{ type: 'text', text: 'only text' }])
+  })
+
+  it('does not add a leading blank line to an empty body', () => {
+    const outcome = {
+      ...project({ value: {}, text: '' }),
+      advisories: [advisory('only', 1)],
+    }
+
+    expect(toCanonical(outcome).content).toEqual([
+      { type: 'text', text: '' },
+      { type: 'text', text: 'only text' },
+    ])
+  })
+
+  it('keeps the attachment reference and order before a separated advisory', () => {
+    const attachment = { attachmentId: 'att_2', mediaType: 'image/png', bytes: 8 }
+    const outcome = {
+      ...project({
+        value: {},
+        text: 'envelope',
+        parts: [{ type: 'attachment', attachment }],
+      }),
+      advisories: [advisory('after', 1)],
+    }
+
+    const canonical = toCanonical(outcome)
+    const part = canonical.content[1]
+    expect(canonical.content).toHaveLength(3)
+    expect(part).toEqual({ type: 'attachment', attachment })
+    expect(part?.type === 'attachment' && part.attachment).toBe(attachment)
+    expect(canonical.content[2]).toEqual({ type: 'text', text: '\n\nafter text' })
+    expect(canonical.value).toBe(outcome.value)
   })
 })

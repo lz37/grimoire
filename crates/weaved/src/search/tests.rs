@@ -588,3 +588,111 @@ fn an_absolute_glob_names_something_beside_the_root() {
     assert!(!is_absolute_pattern(pattern), "{pattern}");
   }
 }
+
+#[cfg(unix)]
+#[test]
+fn a_linked_search_root_keeps_the_workspace_spelling_it_was_given() {
+  use sigil_protocol::rpc::workspace::WorkspaceOpenParams;
+
+  let root = std::fs::canonicalize(temp_dir("search-linked-root")).expect("canonical root");
+  let outside = std::fs::canonicalize(temp_dir("search-linked-target")).expect("canonical target");
+  write(outside.join("x.rs"), "fn x() {}\n");
+  write(outside.join("sub").join("y.rs"), "fn y() {}\n");
+  std::os::unix::fs::symlink(&outside, root.join("linkdir")).expect("link the target");
+
+  let registry = Registry::new();
+  let name = "proj".to_string();
+  registry
+    .open(&WorkspaceOpenParams {
+      path: path::display(&root),
+      name: Some(name.clone()),
+      direnv: None,
+      timeout_ms: None,
+    })
+    .expect("open the workspace");
+
+  // The caller names the link; routing accepts it, and the walk visits the
+  // canonical directory it resolves to.
+  let accepted = registry.resolve(&name, "linkdir").expect("the link routes");
+  let params = SearchGlobParams {
+    path: path::display(&accepted),
+    pattern: "*.rs".to_string(),
+    workspace: Some(name.clone()),
+    max_results: None,
+    selector: None,
+  };
+  let plan = plan_glob(&params, &Some(name.clone()), &registry).expect("plan");
+  assert_eq!(plan.root, outside);
+  let result = walk_glob(&plan, &StopSignal::new()).expect("walk");
+
+  // Both the root and every row keep the spelling the same workspace accepts
+  // back: the canonical suffix rebased on the accepted root.
+  assert_eq!(result.path, path::display(Path::new("linkdir")));
+  let mut rows: Vec<String> = result
+    .matches
+    .iter()
+    .map(|entry| entry.path.clone())
+    .collect();
+  rows.sort();
+  let mut copyable = vec![
+    path::display(&Path::new("linkdir").join("sub").join("y.rs")),
+    path::display(&Path::new("linkdir").join("x.rs")),
+  ];
+  copyable.sort();
+  assert_eq!(rows, copyable);
+  // Reading a reported row back through the same workspace reaches the file the
+  // walk actually visited.
+  let mut read_back: Vec<String> = rows
+    .iter()
+    .map(|row| {
+      path::display(
+        &std::fs::canonicalize(registry.resolve(&name, row).expect("the row routes back"))
+          .expect("canonical row"),
+      )
+    })
+    .collect();
+  read_back.sort();
+  let mut reached = vec![
+    path::display(&outside.join("sub").join("y.rs")),
+    path::display(&outside.join("x.rs")),
+  ];
+  reached.sort();
+  assert_eq!(read_back, reached);
+
+  // A grep row uses the same rebased spelling as the glob row.
+  let params = SearchGrepParams {
+    path: path::display(&registry.resolve(&name, "linkdir").expect("the link routes")),
+    pattern: "fn ".to_string(),
+    include: None,
+    workspace: Some(name.clone()),
+    mode: None,
+    ignore_case: None,
+    selector: None,
+  };
+  let plan = plan_grep(&params, &Some(name.clone()), &registry).expect("plan");
+  let result = walk_grep(&plan, &StopSignal::new()).expect("walk");
+  assert_eq!(result.path, path::display(Path::new("linkdir")));
+  let mut matched: Vec<String> = lines(&result)
+    .iter()
+    .map(|entry| entry.path.clone())
+    .collect();
+  matched.sort();
+  assert_eq!(matched, copyable);
+
+  // An ordinary subdirectory is unchanged: it is already inside the root.
+  std::fs::create_dir_all(root.join("src")).expect("create src");
+  write(root.join("src").join("y.rs"), "fn y() {}\n");
+  let accepted = registry
+    .resolve(&name, "src")
+    .expect("the subdirectory routes");
+  let params = SearchGlobParams {
+    path: path::display(&accepted),
+    pattern: "*.rs".to_string(),
+    workspace: Some(name.clone()),
+    max_results: None,
+    selector: None,
+  };
+  let plan = plan_glob(&params, &Some(name), &registry).expect("plan");
+  let result = walk_glob(&plan, &StopSignal::new()).expect("walk");
+  assert_eq!(result.path, "src");
+}

@@ -15,24 +15,41 @@ impl Backend for NodeBackend {
       InlineMethod::FsStat => encode(decode::<FsStatParams>(request).and_then(|mut params| {
         let explicit = params.workspace.clone();
         params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
+        let model_root = model_root(&self.workspaces, explicit.as_deref())?;
         let mut result = fs::stat(&params)?;
         result.workspace = associated(explicit, &self.workspaces, &result.path);
+        result.path = model_path(model_root.as_deref(), result.path);
+        result.path = replayable_path(
+          model_root.as_deref(),
+          std::path::Path::new(&params.path),
+          result.path,
+        );
         Ok(result)
       })),
       InlineMethod::FsList => encode(decode::<FsListParams>(request).and_then(|mut params| {
         let explicit = params.workspace.clone();
         params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
-        let root = explicit
-          .as_deref()
-          .map(|name| self.workspaces.root(name))
-          .transpose()?;
-        fs::list::list(&params, root.as_deref())
+        let root = model_root(&self.workspaces, explicit.as_deref())?;
+        let mut result = fs::list::list(&params, root.as_deref())?;
+        result.path = replayable_path(
+          root.as_deref(),
+          std::path::Path::new(&params.path),
+          result.path,
+        );
+        Ok(result)
       })),
       InlineMethod::FsRead => encode(decode::<FsReadParams>(request).and_then(|mut params| {
         let explicit = params.workspace.clone();
         params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
+        let model_root = model_root(&self.workspaces, explicit.as_deref())?;
         let mut result = fs::read(&params, watch)?;
         result.workspace = associated(explicit, &self.workspaces, &result.path);
+        result.path = model_path(model_root.as_deref(), result.path);
+        result.path = replayable_path(
+          model_root.as_deref(),
+          std::path::Path::new(&params.path),
+          result.path,
+        );
         Ok(result)
       })),
       // A write, its language-server sync and its formatter pass are one
@@ -43,6 +60,7 @@ impl Backend for NodeBackend {
       InlineMethod::FsWrite => encode(decode::<FsWriteParams>(request).and_then(|mut params| {
         let explicit = params.workspace.clone();
         params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
+        let model_root = model_root(&self.workspaces, explicit.as_deref())?;
         let wants_format = params.format == Some(true);
         let budget = Duration::from_millis(request.deadline_ms);
         let ordered = fs::mutate::exclusive();
@@ -64,11 +82,13 @@ impl Backend for NodeBackend {
         result.after = settled.text;
         result.lsp = settled.receipts;
         result.format = settled.format;
+        result.path = model_path(model_root.as_deref(), result.path);
         Ok(result)
       })),
       InlineMethod::FsEdit => encode(decode::<FsEditParams>(request).and_then(|mut params| {
         let explicit = params.workspace.clone();
         params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
+        let model_root = model_root(&self.workspaces, explicit.as_deref())?;
         let wants_format = params.format == Some(true);
         let budget = Duration::from_millis(request.deadline_ms);
         let ordered = fs::mutate::exclusive();
@@ -90,18 +110,29 @@ impl Backend for NodeBackend {
         result.after = settled.text;
         result.lsp = settled.receipts;
         result.format = settled.format;
+        result.path = model_path(model_root.as_deref(), result.path);
         Ok(result)
       })),
       InlineMethod::FsDelete => {
         encode(decode::<FsDeleteParams>(request).and_then(|mut params| {
           let explicit = params.workspace.clone();
           params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
+          let model_root = model_root(&self.workspaces, explicit.as_deref())?;
           // The tree is enumerated, refused or removed under the same
           // slot a write holds: no mutation of this process can see it
           // half gone, and none can recreate an entry mid-walk.
           let ordered = fs::mutate::exclusive();
           let mut result = fs::delete::delete_ordered(&params, &ordered)?;
           result.workspace = associated(explicit, &self.workspaces, &result.path);
+          result.path = model_path(model_root.as_deref(), result.path);
+          for entry in &mut result.deleted {
+            let path = std::mem::take(&mut entry.path);
+            entry.path = model_path(model_root.as_deref(), path);
+          }
+          for failure in &mut result.failed {
+            let path = std::mem::take(&mut failure.path);
+            failure.path = model_path(model_root.as_deref(), path);
+          }
           Ok(result)
         }))
       }

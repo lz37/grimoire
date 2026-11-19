@@ -69,6 +69,9 @@ export const s12Wait: Scenario = {
       },
     },
     { delay_ms: 500, tool: 'job_ls', args: {} },
+    // The list above already reported this record terminal, and a terminal
+    // record never becomes running again, so this kill sees `already-finished`.
+    { tool: 'job_kill', args: { id: '$JOB_ID' } },
     { text: 'wait complete' },
   ],
   check({ rows }) {
@@ -84,6 +87,7 @@ export const s12Wait: Scenario = {
       noticeJob,
       noticeWait,
       listNotice,
+      alreadyFinished,
     ] = rows
     const checks: Check[] = []
     checks.push([
@@ -110,8 +114,9 @@ export const s12Wait: Scenario = {
       secondWait.result.includes('[timeout]') && secondWait.result.includes('pending jobs:'),
       `a short wait returns pending without stopping the job: ${secondWait.result.slice(0, 500)}`,
     ])
+    const longId = /started (\S+)/u.exec(secondJob.result)?.[1]
     checks.push([
-      kill.result.startsWith('killed'),
+      longId !== undefined && kill.result.startsWith(`cancellation requested for ${longId}`),
       `the pending job is still killable after the wait: ${kill.result}`,
     ])
     checks.push([
@@ -129,6 +134,11 @@ export const s12Wait: Scenario = {
         listNotice.result.includes(`| ${noticeId} | completed |`) &&
         !listNotice.result.includes('| running |'),
       `the interrupted job still completed after the wait: ${listNotice.result.slice(0, 500)}`,
+    ])
+    checks.push([
+      noticeId !== undefined &&
+        alreadyFinished.result.includes(`${noticeId} had already finished; nothing was signalled`),
+      `a job that already settled reports no signal: ${alreadyFinished.result}`,
     ])
     return checks
   },

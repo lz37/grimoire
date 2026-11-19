@@ -86,9 +86,9 @@ fn document_changes_win_over_the_legacy_changes_beside_them() {
       }],
     }
   );
-  let preview = preview(&steps);
+  let preview = preview(&steps, &root);
   assert_eq!(preview.edits.len(), 1);
-  assert_eq!(preview.edits[0].path, path::display(&file));
+  assert_eq!(preview.edits[0].path, path::model(&file, Some(&root)));
   assert_eq!(preview.edits[0].edits[0].new_text, "two");
 }
 
@@ -178,7 +178,7 @@ fn file_operations_carry_the_servers_own_options() {
       },
     ]
   );
-  let preview = preview(&steps);
+  let preview = preview(&steps, &root);
   assert_eq!(preview.operations[0].kind, LspFileOperationKind::Create);
   assert!(preview.operations[0].ignore);
   assert!(preview.operations[0].to.is_none());
@@ -207,12 +207,12 @@ fn a_rename_step_names_both_ends_and_their_options() {
       ignore_if_missing: false,
     }]
   );
-  let preview = preview(&steps);
+  let preview = preview(&steps, &root);
   assert_eq!(preview.operations[0].kind, LspFileOperationKind::Rename);
-  assert_eq!(preview.operations[0].path, path::display(&file));
+  assert_eq!(preview.operations[0].path, path::model(&file, Some(&root)));
   assert_eq!(
     preview.operations[0].to.as_deref(),
-    Some(path::display(&file.with_file_name("b.rs")).as_str())
+    Some(path::model(&file.with_file_name("b.rs"), Some(&root)).as_str())
   );
 }
 
@@ -266,7 +266,7 @@ fn a_preview_counts_characters_and_writes_nothing() {
       }])),
   });
   let steps = parse("rust-analyzer", &root, &answer).expect("an edit");
-  let preview = preview(&steps);
+  let preview = preview(&steps, &root);
   assert_eq!(preview.edits.len(), 1);
   assert_eq!(
     preview.edits[0].edits[0].start,
@@ -305,7 +305,7 @@ fn edited_steps_of_both_spellings_are_the_same_edit() {
   )
   .expect("documentChanges");
   assert_eq!(by_changes, by_documents);
-  assert_eq!(preview(&by_changes), preview(&by_documents));
+  assert_eq!(preview(&by_changes, &root), preview(&by_documents, &root));
   assert_eq!(by_changes.len(), 1);
   assert!(matches!(&by_changes[0], Step::Edit { path, .. } if path == &file));
 }

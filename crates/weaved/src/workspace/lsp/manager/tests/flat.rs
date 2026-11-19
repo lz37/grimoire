@@ -1058,7 +1058,7 @@ async fn a_code_action_listing_reports_what_an_apply_would_do() {
 async fn applying_a_code_action_edits_the_file_and_runs_its_command() {
   let (root, services, registry, peer) = served("lsp-flat-actions-apply");
   let text = "fn main() {}\n";
-  let (canonical, display) = document(&root, text);
+  let (canonical, _display) = document(&root, text);
   let uri = file_uri(&canonical).expect("file uri");
   let driven = std::thread::spawn(move || {
     let mut peer = peer;
@@ -1144,7 +1144,11 @@ async fn applying_a_code_action_edits_the_file_and_runs_its_command() {
     Some("rust-analyzer.applySourceChange")
   );
   assert_eq!(applied.edits.len(), 1);
-  assert_eq!(applied.edits[0].path, display);
+  assert_eq!(
+    applied.edits[0].path,
+    path::display(&Path::new("src").join("main.rs")),
+    "the edit names the document the same workspace accepts back"
+  );
   assert_eq!(
     applied.edits[0].edits,
     vec![LspTextEdit {
@@ -1217,7 +1221,7 @@ async fn an_apply_that_matches_no_action_lists_the_titles() {
 async fn a_rename_preview_leaves_the_bytes_untouched() {
   let (root, services, registry, peer) = served("lsp-flat-rename-preview");
   let text = "fn main() {}\n";
-  let (canonical, display) = document(&root, text);
+  let (canonical, _display) = document(&root, text);
   let uri = file_uri(&canonical).expect("file uri");
   let (seen, request) = std::sync::mpsc::channel();
   let driven = std::thread::spawn(move || {
@@ -1275,9 +1279,25 @@ async fn a_rename_preview_leaves_the_bytes_untouched() {
   assert!(!answer.apply);
   assert!(!answer.applied, "a preview is never reported as applied");
   assert!(answer.error.is_none());
-  assert_eq!(answer.path, display);
+  assert_eq!(
+    answer.path,
+    path::display(&Path::new("src").join("main.rs"))
+  );
+  assert_eq!(
+    std::fs::canonicalize(
+      registry
+        .resolve("proj", &answer.path)
+        .expect("the answer routes back")
+    )
+    .expect("canonical document"),
+    canonical,
+    "the answer names the same document the same workspace accepts back"
+  );
   assert_eq!(answer.edits.len(), 1);
-  assert_eq!(answer.edits[0].path, display);
+  assert_eq!(
+    answer.edits[0].path,
+    path::display(&Path::new("src").join("main.rs"))
+  );
   assert_eq!(
     answer.edits[0].edits,
     vec![LspTextEdit {
@@ -1299,7 +1319,7 @@ async fn a_rename_preview_leaves_the_bytes_untouched() {
 async fn a_rename_applies_the_edit_and_queues_the_new_version() {
   let (root, services, registry, peer) = served("lsp-flat-rename-apply");
   let text = "fn main() {}\n";
-  let (canonical, display) = document(&root, text);
+  let (canonical, _display) = document(&root, text);
   let uri = file_uri(&canonical).expect("file uri");
   let driven = std::thread::spawn(move || {
     let mut peer = peer;
@@ -1362,7 +1382,10 @@ async fn a_rename_applies_the_edit_and_queues_the_new_version() {
   let answer: LspRenameResult = serde_json::from_value(value).expect("rename shape");
   assert!(answer.apply);
   assert!(answer.applied);
-  assert_eq!(answer.path, display);
+  assert_eq!(
+    answer.path,
+    path::display(&Path::new("src").join("main.rs"))
+  );
   assert!(answer.error.is_none());
   assert_eq!(answer.edits[0].edits[0].new_text, "start");
   drop(peer);
@@ -1375,11 +1398,10 @@ async fn a_rename_file_preview_names_the_move_and_leaves_the_file() {
   // The node resolves both ends through the canonical root, so the expectations
   // below are canonical too.
   let root = std::fs::canonicalize(&root).expect("canonical root");
-  let (from, from_display) = document(&root, "fn main() {}\n");
+  let (from, _from_display) = document(&root, "fn main() {}\n");
   let import = root.join("src").join("lib.rs");
   std::fs::write(&import, "mod main;\n").expect("write the importing file");
   let import = std::fs::canonicalize(&import).expect("canonical import");
-  let import_display = path::display(&import);
   let import_uri = file_uri(&import).expect("file uri");
   let (seen, request) = std::sync::mpsc::channel();
   let driven = std::thread::spawn(move || {
@@ -1437,16 +1459,39 @@ async fn a_rename_file_preview_names_the_move_and_leaves_the_file() {
   assert!(!answer.apply);
   assert!(!answer.moved, "a preview moves nothing");
   assert!(answer.error.is_none());
-  assert_eq!(answer.from, from_display);
+  assert_eq!(
+    answer.from,
+    path::display(&Path::new("src").join("main.rs")),
+    "the source is named the way the same workspace accepts it back"
+  );
+  assert_eq!(
+    std::fs::canonicalize(
+      registry
+        .resolve("proj", &answer.from)
+        .expect("the source routes back")
+    )
+    .expect("canonical document"),
+    from,
+    "the answer names the same document the same workspace accepts back"
+  );
   assert_eq!(
     answer.to,
-    path::display(&root.join("src").join("app.rs")),
+    path::display(&Path::new("src").join("app.rs")),
     "the destination is named even though it does not exist yet"
+  );
+  assert_eq!(
+    path::display(
+      &registry
+        .resolve("proj", &answer.to)
+        .expect("the destination routes back")
+    ),
+    path::display(&root.join("src").join("app.rs")),
+    "the destination is the path the move will create"
   );
   assert_eq!(
     answer.edits,
     vec![sigil_protocol::rpc::lsp::LspFileEdits {
-      path: import_display,
+      path: path::display(&Path::new("src").join("lib.rs")),
       edits: vec![LspTextEdit {
         start: sigil_protocol::rpc::lsp::LspPoint { line: 1, column: 5 },
         end: sigil_protocol::rpc::lsp::LspPoint { line: 1, column: 9 },
@@ -1470,13 +1515,12 @@ async fn a_rename_file_preview_names_the_move_and_leaves_the_file() {
 async fn a_rename_file_moves_the_file_and_rewrites_the_import() {
   let (root, services, registry, peer) = served("lsp-flat-rename-file-apply");
   let root = std::fs::canonicalize(&root).expect("canonical root");
-  let (from, from_display) = document(&root, "fn main() {}\n");
+  let (from, _from_display) = document(&root, "fn main() {}\n");
   let import = root.join("src").join("lib.rs");
   std::fs::write(&import, "mod main;\n").expect("write the importing file");
   let import = std::fs::canonicalize(&import).expect("canonical import");
   let import_uri = file_uri(&import).expect("file uri");
   let to = root.join("src").join("app.rs");
-  let to_display = path::display(&to);
   let driven = std::thread::spawn(move || {
     let mut peer = peer;
     peer.expect_initialize();
@@ -1534,8 +1578,11 @@ async fn a_rename_file_moves_the_file_and_rewrites_the_import() {
   let answer: LspRenameFileResult = serde_json::from_value(value).expect("rename file shape");
   assert!(answer.apply);
   assert!(answer.moved);
-  assert_eq!(answer.from, from_display);
-  assert_eq!(answer.to, to_display);
+  assert_eq!(
+    answer.from,
+    path::display(&Path::new("src").join("main.rs"))
+  );
+  assert_eq!(answer.to, path::display(&Path::new("src").join("app.rs")));
   assert!(answer.error.is_none());
   assert_eq!(answer.edits[0].edits[0].new_text, "app");
   assert!(matches!(
@@ -1571,7 +1618,7 @@ async fn a_workspace_edit_that_names_both_spellings_is_applied_once() {
   // the legacy `changes` map. Applying both would rewrite one rename twice.
   let (root, services, registry, peer) = served("lsp-flat-both-forms");
   let text = "fn main() {}\n";
-  let (canonical, display) = document(&root, text);
+  let (canonical, _display) = document(&root, text);
   let uri = file_uri(&canonical).expect("file uri");
   let driven = std::thread::spawn(move || {
     let mut peer = peer;
@@ -1640,7 +1687,10 @@ async fn a_workspace_edit_that_names_both_spellings_is_applied_once() {
   let answer: LspRenameResult = serde_json::from_value(value).expect("rename shape");
   assert!(answer.applied);
   assert!(answer.error.is_none());
-  assert_eq!(answer.path, display);
+  assert_eq!(
+    answer.path,
+    path::display(&Path::new("src").join("main.rs"))
+  );
   assert_eq!(answer.edits.len(), 1);
   assert_eq!(answer.edits[0].edits.len(), 1);
   services.stop_workspace("proj");
@@ -1652,7 +1702,7 @@ async fn a_rename_computed_against_a_superseded_version_writes_nothing() {
   // queued a newer one, so the edit describes replaced bytes.
   let (root, services, registry, peer) = served("lsp-flat-rename-stale");
   let text = "fn main() {}\n";
-  let (canonical, display) = document(&root, text);
+  let (canonical, _display) = document(&root, text);
   let uri = file_uri(&canonical).expect("file uri");
   let driven = std::thread::spawn(move || {
     let mut peer = peer;
@@ -1705,7 +1755,10 @@ async fn a_rename_computed_against_a_superseded_version_writes_nothing() {
   };
   let answer: LspRenameResult = serde_json::from_value(value).expect("rename shape");
   assert!(!answer.applied);
-  assert_eq!(answer.path, display);
+  assert_eq!(
+    answer.path,
+    path::display(&Path::new("src").join("main.rs"))
+  );
   let error = answer.error.expect("the refusal is reported");
   assert_eq!(error.code, ErrorCode::Gone);
   assert_eq!(
@@ -1892,7 +1945,7 @@ async fn a_rename_whose_later_step_fails_writes_nothing_at_all() {
   // the first step must not land behind an `applied: false`.
   let (root, services, registry, peer) = served("lsp-flat-rename-later");
   let text = "fn main() {}\n";
-  let (canonical, display) = document(&root, text);
+  let (canonical, _display) = document(&root, text);
   let uri = file_uri(&canonical).expect("file uri");
   let existing = root.join("src").join("lib.rs");
   std::fs::write(&existing, "mod main;\n").expect("write the existing file");
@@ -1956,7 +2009,10 @@ async fn a_rename_whose_later_step_fails_writes_nothing_at_all() {
   };
   let answer: LspRenameResult = serde_json::from_value(value).expect("rename shape");
   assert!(!answer.applied);
-  assert_eq!(answer.path, display);
+  assert_eq!(
+    answer.path,
+    path::display(&Path::new("src").join("main.rs"))
+  );
   let error = answer.error.expect("the refusal is reported");
   assert_eq!(error.reason(), Some(REASON_ALREADY_EXISTS));
   assert_eq!(answer.edits.len(), 1, "the edit is still described");
@@ -2047,14 +2103,12 @@ async fn every_server_that_handles_the_file_answers_a_move() {
   // One server answering `null` must not suppress the other's importer rewrite.
   let (root, services, registry, peer, other) = served_pair("lsp-flat-rename-file-pair");
   let root = std::fs::canonicalize(&root).expect("canonical root");
-  let (from, from_display) = document(&root, "fn main() {}\n");
+  let (from, _from_display) = document(&root, "fn main() {}\n");
   let import = root.join("src").join("lib.rs");
   std::fs::write(&import, "mod main;\n").expect("write the importing file");
   let import = std::fs::canonicalize(&import).expect("canonical import");
-  let import_display = path::display(&import);
   let import_uri = file_uri(&import).expect("file uri");
   let to = root.join("src").join("app.rs");
-  let to_display = path::display(&to);
   let silent = std::thread::spawn(move || {
     let mut peer = other;
     peer.expect_initialize();
@@ -2115,10 +2169,16 @@ async fn every_server_that_handles_the_file_answers_a_move() {
   let answer: LspRenameFileResult = serde_json::from_value(value).expect("rename file shape");
   assert!(answer.moved);
   assert!(answer.error.is_none());
-  assert_eq!(answer.from, from_display);
-  assert_eq!(answer.to, to_display);
+  assert_eq!(
+    answer.from,
+    path::display(&Path::new("src").join("main.rs"))
+  );
+  assert_eq!(answer.to, path::display(&Path::new("src").join("app.rs")));
   assert_eq!(answer.edits.len(), 1);
-  assert_eq!(answer.edits[0].path, import_display);
+  assert_eq!(
+    answer.edits[0].path,
+    path::display(&Path::new("src").join("lib.rs"))
+  );
   assert_eq!(answer.edits[0].edits[0].new_text, "app");
   services.stop_workspace("proj");
 }
@@ -2131,7 +2191,6 @@ async fn an_ordered_create_then_its_edit_is_applied_in_sequence() {
   let (root, services, registry, peer) = served("lsp-flat-create-then-edit");
   let _ = document(&root, "fn main() {}\n");
   let created = root.join("src").join("created.rs");
-  let created_display = path::display(&created);
   let created_uri = file_uri(&created).expect("file uri");
   let driven = std::thread::spawn(move || {
     let mut peer = peer;
@@ -2189,7 +2248,10 @@ async fn an_ordered_create_then_its_edit_is_applied_in_sequence() {
   assert!(answer.applied);
   assert!(answer.error.is_none());
   assert_eq!(answer.edits.len(), 1);
-  assert_eq!(answer.edits[0].path, created_display);
+  assert_eq!(
+    answer.edits[0].path,
+    path::display(&Path::new("src").join("created.rs"))
+  );
   assert_eq!(answer.operations.len(), 1);
   services.stop_workspace("proj");
 }
@@ -2205,7 +2267,6 @@ async fn an_ordered_move_then_its_edit_is_applied_in_sequence() {
   std::fs::write(&from, "mod main;\n").expect("write the moved file");
   let from_uri = file_uri(&from).expect("file uri");
   let to = root.join("src").join("app.rs");
-  let to_display = path::display(&to);
   let to_uri = file_uri(&to).expect("file uri");
   let driven = std::thread::spawn(move || {
     let mut peer = peer;
@@ -2265,7 +2326,10 @@ async fn an_ordered_move_then_its_edit_is_applied_in_sequence() {
   assert!(answer.applied);
   assert!(answer.error.is_none());
   assert_eq!(answer.edits.len(), 1);
-  assert_eq!(answer.edits[0].path, to_display);
+  assert_eq!(
+    answer.edits[0].path,
+    path::display(&Path::new("src").join("app.rs"))
+  );
   services.stop_workspace("proj");
 }
 
@@ -2476,7 +2540,7 @@ fn served_with_superseded_version(
   String,
 ) {
   let (root, services, registry, peer) = served(label);
-  let (canonical, display) = document(&root, "fn main() {}\n");
+  let (canonical, _display) = document(&root, "fn main() {}\n");
   services.synced(
     "proj",
     &root,
@@ -2486,7 +2550,8 @@ fn served_with_superseded_version(
     "fn main() {}\n",
     &crate::fs::mutate::exclusive(),
   );
-  (root, services, registry, peer, canonical, display)
+  let model = path::model(&canonical, Some(&root));
+  (root, services, registry, peer, canonical, model)
 }
 
 #[tokio::test]
@@ -2495,7 +2560,7 @@ async fn repeated_edits_naming_the_same_accepted_version_still_apply() {
   // same bytes. The node's own write between them must not turn the second into a
   // stale answer.
   let (root, services, registry, peer) = served("lsp-flat-same-version-twice");
-  let (canonical, display) = document(&root, "fn main() {}\n");
+  let (canonical, _display) = document(&root, "fn main() {}\n");
   let uri = file_uri(&canonical).expect("file uri");
   let driven = std::thread::spawn(move || {
     let mut peer = peer;
@@ -2558,7 +2623,10 @@ async fn repeated_edits_naming_the_same_accepted_version_still_apply() {
   let answer: LspRenameResult = serde_json::from_value(value).expect("rename shape");
   assert!(answer.applied);
   assert!(answer.error.is_none());
-  assert_eq!(answer.path, display);
+  assert_eq!(
+    answer.path,
+    path::display(&Path::new("src").join("main.rs"))
+  );
   assert_eq!(answer.edits.len(), 2, "one entry per server step");
   services.stop_workspace("proj");
 }
@@ -2567,7 +2635,7 @@ async fn repeated_edits_naming_the_same_accepted_version_still_apply() {
 async fn a_write_exempts_only_the_version_it_superseded() {
   // The first entry is accepted at version 2 and writes; version 1 was replaced
   // before the call ever started, so the second entry is stale and refused.
-  let (_root, services, registry, peer, canonical, display) =
+  let (_root, services, registry, peer, canonical, model) =
     served_with_superseded_version("lsp-flat-write-then-stale");
   let uri = file_uri(&canonical).expect("file uri");
   let driven = std::thread::spawn(move || {
@@ -2636,7 +2704,7 @@ async fn a_write_exempts_only_the_version_it_superseded() {
   };
   let answer: LspRenameResult = serde_json::from_value(value).expect("rename shape");
   assert!(!answer.applied);
-  assert_eq!(answer.path, display);
+  assert_eq!(answer.path, model);
   let error = answer.error.expect("the refusal is reported");
   assert_eq!(
     error.reason(),
@@ -2652,7 +2720,7 @@ async fn a_write_exempts_only_the_version_it_superseded() {
 async fn a_no_op_does_not_exempt_a_stale_version() {
   // A step that changed nothing recorded nothing, so it cannot excuse a later entry
   // computed against replaced bytes.
-  let (_root, services, registry, peer, canonical, display) =
+  let (_root, services, registry, peer, canonical, model) =
     served_with_superseded_version("lsp-flat-noop-then-stale");
   let uri = file_uri(&canonical).expect("file uri");
   let driven = std::thread::spawn(move || {
@@ -2721,7 +2789,7 @@ async fn a_no_op_does_not_exempt_a_stale_version() {
   };
   let answer: LspRenameResult = serde_json::from_value(value).expect("rename shape");
   assert!(!answer.applied);
-  assert_eq!(answer.path, display);
+  assert_eq!(answer.path, model);
   let error = answer.error.expect("the refusal is reported");
   assert_eq!(
     error.reason(),

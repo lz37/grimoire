@@ -1155,10 +1155,12 @@ async fn query(
     )
     .await?;
   let selector = params.selector.as_deref().unwrap_or_default();
-  // The document is named the way the same call accepts it back: relative to the
-  // root a named workspace is addressed by, or the target's own absolute spelling
-  // for a bare path. The canonical path stays what the answer was computed for.
-  let model = path::model(&path, params.workspace.as_deref().map(|_| root.as_path()));
+  // Pinned diagnostic facts identify the document; public reads name the copyable path.
+  let display = if params.version.is_some() {
+    path::display(&path)
+  } else {
+    path::model(&path, params.workspace.as_deref().map(|_| root.as_path()))
+  };
   // Every server keeps a section, and one that failed states its own error
   // there: the document is the answer, so no server's answer is dropped and
   // none is paged a second time.
@@ -1195,7 +1197,7 @@ async fn query(
   });
   Ok(LspDiagnosticsResult {
     workspace,
-    path: model,
+    path: display,
     version: answer.version,
     page,
     servers,

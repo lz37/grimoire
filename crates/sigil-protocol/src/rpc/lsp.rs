@@ -144,6 +144,7 @@ pub struct LspDiagnosticFacts {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct LspDiagnosticsResult {
   pub workspace: String,
+  /// The target's model path, or the canonical document identity for a pinned version.
   pub path: String,
   pub version: u64,
   pub page: ReadPage,
@@ -326,7 +327,8 @@ pub struct LspTextEdit {
 /// Every edit one file of a workspace edit names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct LspFileEdits {
-  /// Target-native absolute path.
+  /// The file's model path: relative to the workspace root, or the server's own
+  /// absolute spelling when the path lies beside that root.
   pub path: String,
   pub edits: Vec<LspTextEdit>,
 }

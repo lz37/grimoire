@@ -44,7 +44,8 @@ pub struct FsStatParams {
 /// precondition; it is never compared or parsed by sigil.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct FsStatResult {
-  /// Canonical target-native absolute path, as weaved resolved it.
+  /// The path the stat describes: target-native absolute for a node call,
+  /// relative to the workspace root when the call named a workspace.
   pub path: String,
   pub kind: EntryKind,
   /// Size in bytes. `0` for directories.
@@ -412,7 +413,8 @@ pub struct FsDeleteParams {
 /// One entry the node removed, as it saw it before removal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct DeletedEntry {
-  /// Canonical target-native absolute path of the removed entry.
+  /// The removed entry's model path: target-native absolute for a node call,
+  /// relative to the workspace root when the call named a workspace.
   pub path: String,
   pub kind: DeletedKind,
   /// Size in bytes for a regular file; absent for a directory or a symlink,
@@ -429,7 +431,8 @@ pub struct DeletedEntry {
 /// caller can retry exactly the paths named here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct DeleteFailure {
-  /// Canonical target-native absolute path that stayed in place.
+  /// The model path of the entry that stayed in place: target-native absolute
+  /// for a node call, relative to the workspace root when the call named one.
   pub path: String,
   /// Why it was not removed, in the node's own words.
   pub reason: String,
@@ -445,7 +448,8 @@ pub struct DeleteFailure {
 /// answering here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct FsDeleteResult {
-  /// Canonical target-native absolute path of the requested entry.
+  /// The requested entry's model path: target-native absolute for a node call,
+  /// relative to the workspace root when the call named a workspace.
   pub path: String,
   pub deleted: Vec<DeletedEntry>,
   /// Number of entries removed, equal to `deleted.len()`.

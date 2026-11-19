@@ -63,8 +63,14 @@ export const s5Mcp: Scenario = {
     ] = rows
     const checks: Check[] = []
     checks.push([
-      open.result.includes('mcp [e2e]') && open.result.includes('e2e: running'),
-      `ws_open starts and reports the configured MCP server: ${open.result.slice(0, 300)}`,
+      open.result.includes(`node=${NODES.a.alias} workspace=root`) &&
+        open.result.includes(`path=${ROOT_A} (running) lifecycle=open`) &&
+        open.result.includes('mcp [e2e]'),
+      `ws_open reports the observation taken after the start: ${open.result.slice(0, 300)}`,
+    ])
+    checks.push([
+      /\n\ne2e: running/u.test(open.result) && !open.result.includes(']e2e: running'),
+      `the MCP advisory is its own block, not glued to the body: ${JSON.stringify(open.result.slice(-200))}`,
     ])
     checks.push([
       list.result.includes('1:| Server | Tool | Description |') &&

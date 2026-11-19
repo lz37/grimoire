@@ -8,19 +8,19 @@ use sigil_protocol::frame::{Cancel, Challenge, Event, Heartbeat, Request, SigilT
 use sigil_protocol::keys::PrivateKey;
 use sigil_protocol::nonce::{NONCE_BYTES, Nonce};
 use sigil_protocol::rpc::fs::{
-  EntryKind, FsEditResult, FsImageResult, FsReadResult, FsStatResult, FsWriteResult,
-  ImageMediaType, ReadResolution, WriteOperation,
+  EntryKind, FsDeleteResult, FsEditResult, FsImageResult, FsReadResult, FsStatResult,
+  FsWriteResult, ImageMediaType, ReadResolution, WriteOperation,
 };
 use sigil_protocol::rpc::job::{
   JobInfo, JobKillOutcome, JobKillResult, JobListResult, JobStatus, JobWaitResult,
 };
 use sigil_protocol::rpc::methods::{
-  METHOD_FS_EDIT, METHOD_FS_IMAGE, METHOD_FS_READ, METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_JOB_GET,
-  METHOD_JOB_KILL, METHOD_JOB_LIST, METHOD_JOB_WAIT, METHOD_MCP_LIST, METHOD_MCP_RELOAD,
-  METHOD_NODE_PING, METHOD_RESULT_LIST, METHOD_RESULT_READ, METHOD_RESULT_RELEASE,
-  METHOD_SEARCH_GLOB, METHOD_SEARCH_GREP, METHOD_SHELL_RUN, METHOD_SHELL_START,
-  METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, METHOD_WORKSPACE_RELOAD,
-  METHOD_WORKSPACE_STATUS,
+  METHOD_FS_DELETE, METHOD_FS_EDIT, METHOD_FS_IMAGE, METHOD_FS_READ, METHOD_FS_STAT,
+  METHOD_FS_WRITE, METHOD_JOB_GET, METHOD_JOB_KILL, METHOD_JOB_LIST, METHOD_JOB_WAIT,
+  METHOD_MCP_LIST, METHOD_MCP_RELOAD, METHOD_NODE_PING, METHOD_RESULT_LIST, METHOD_RESULT_READ,
+  METHOD_RESULT_RELEASE, METHOD_SEARCH_GLOB, METHOD_SEARCH_GREP, METHOD_SHELL_RUN,
+  METHOD_SHELL_START, METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN,
+  METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS,
 };
 use sigil_protocol::rpc::result::{
   IncompleteReason, ResultListResult, ResultReadResult, ResultReleaseResult,

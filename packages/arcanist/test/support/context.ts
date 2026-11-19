@@ -41,6 +41,7 @@ export function makeContext(overrides: Partial<ToolContext> = {}): ToolContext {
       open: unused,
       close: unused,
       reload: unused,
+      observe: unused,
       status: unused,
     },
     fs: {

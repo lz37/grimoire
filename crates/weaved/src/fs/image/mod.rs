@@ -53,7 +53,8 @@ use sigil_protocol::rpc::shared::{
 };
 
 use crate::exec::{
-  StreamTask, Terminal, associated, cancelled, deadline_error, decode, encode, routed_path,
+  StreamTask, Terminal, associated, cancelled, deadline_error, decode, encode, model_path,
+  model_root, routed_path,
 };
 use crate::fs::path;
 use crate::observe::Watch;
@@ -376,6 +377,10 @@ async fn run(task: StreamTask, workspaces: Arc<Registry>) -> Terminal {
     Ok(path) => path,
     Err(error) => return Terminal::Err(error),
   };
+  let model_root = match model_root(&workspaces, explicit.as_deref()) {
+    Ok(root) => root,
+    Err(error) => return Terminal::Err(error),
+  };
   let owned = FsImageParams {
     path: resolved,
     transform: params.transform.clone(),
@@ -438,7 +443,7 @@ async fn run(task: StreamTask, workspaces: Arc<Registry>) -> Terminal {
   }
 
   encode(Ok(FsImageResult {
-    path: image.path,
+    path: model_path(model_root.as_deref(), image.path),
     media_type: image.media_type,
     bytes: image.bytes,
     chunks: seq,

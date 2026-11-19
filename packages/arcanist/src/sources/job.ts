@@ -40,9 +40,14 @@ export function jobSource(rpc: RpcPort): JobSource {
     async kill(input) {
       const result = await rpc.request<JobKillResult>(input.node, METHOD_JOB_KILL, { id: input.id })
       // The answer repeats the job it stopped, so the caller sees the state the
-      // call found rather than a second guess.
+      // call found rather than a second guess. The receipt says what this call
+      // did: a request to cancel is not an observation that the job was killed.
       const detail = result.job.detail === undefined ? '' : ` — ${result.job.detail}`
-      return textProduced(result, `killed ${input.id} (${result.outcome})${detail}`)
+      const receipt =
+        result.outcome === 'already-finished'
+          ? `${input.id} had already finished; nothing was signalled`
+          : `cancellation requested for ${input.id}`
+      return textProduced(result, `${receipt}${detail}`)
     },
   }
 }

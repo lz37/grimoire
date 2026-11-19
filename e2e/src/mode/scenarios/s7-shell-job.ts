@@ -59,8 +59,8 @@ export const s7ShellJob: Scenario = {
       `job_ls renders the background description and its target: ${list.result.slice(0, 400)}`,
     ])
     checks.push([
-      jobId !== undefined && kill.result.startsWith(`killed ${jobId}`),
-      `job_kill accepts the handle: ${kill.result}`,
+      jobId !== undefined && kill.result.startsWith(`cancellation requested for ${jobId}`),
+      `job_kill reports the request it made for a running job: ${kill.result}`,
     ])
     const after = listAfter.result
     checks.push([

@@ -175,3 +175,126 @@ fn fs_list_routes_a_workspace_relative_path_and_an_absolute_one() {
   };
   assert_eq!(error.reason(), Some("escapes_workspace"));
 }
+
+#[test]
+fn a_workspace_file_call_answers_the_spelling_it_accepts_back() {
+  let dir = temp_dir("exec-paths");
+  std::fs::create_dir_all(dir.join("src")).expect("create");
+  std::fs::write(dir.join("src").join("a.ts"), "one\n").expect("write");
+  let backend = NodeBackend::new(Arc::new(Shells::detect()));
+  let info = opened(&backend, &dir);
+  let written = crate::fs::path::display(&std::path::Path::new("src").join("b.ts"));
+
+  // A create under the workspace answers the path the same call accepts back.
+  let Terminal::Ok(value) = backend.execute(
+    &request(
+      "w1",
+      METHOD_FS_WRITE,
+      serde_json::json!({
+          "path": "src/b.ts",
+          "content": "new\n",
+          "workspace": info.name,
+      }),
+      5_000,
+    ),
+    &crate::observe::Watch::default(),
+  ) else {
+    panic!("a workspace create must succeed");
+  };
+  let write: FsWriteResult = serde_json::from_value(value).expect("write shape");
+  assert_eq!(write.path, written);
+  assert_eq!(write.workspace.as_deref(), Some(info.name.as_str()));
+
+  // The answer copies back into a read, an edit, a stat and a delete.
+  let Terminal::Ok(value) = backend.execute(
+    &request(
+      "r1",
+      METHOD_FS_READ,
+      serde_json::json!({ "path": write.path, "workspace": info.name }),
+      5_000,
+    ),
+    &crate::observe::Watch::default(),
+  ) else {
+    panic!("the answered path must route back into a read");
+  };
+  let read: FsReadResult = serde_json::from_value(value).expect("read shape");
+  assert_eq!(read.path, written);
+  assert_eq!(read.text, "1:new");
+
+  let Terminal::Ok(value) = backend.execute(
+    &request(
+      "e1",
+      METHOD_FS_EDIT,
+      serde_json::json!({
+          "path": read.path,
+          "old_string": "new",
+          "new_string": "two",
+          "replace_all": false,
+          "workspace": info.name,
+      }),
+      5_000,
+    ),
+    &crate::observe::Watch::default(),
+  ) else {
+    panic!("the answered path must route back into an edit");
+  };
+  let edit: FsEditResult = serde_json::from_value(value).expect("edit shape");
+  assert_eq!(edit.path, written);
+  assert_eq!(edit.after, "two\n");
+
+  let Terminal::Ok(value) = backend.execute(
+    &request(
+      "s1",
+      METHOD_FS_STAT,
+      serde_json::json!({ "path": "src/a.ts", "workspace": info.name }),
+      5_000,
+    ),
+    &crate::observe::Watch::default(),
+  ) else {
+    panic!("a workspace stat must succeed");
+  };
+  let stat: FsStatResult = serde_json::from_value(value).expect("stat shape");
+  assert_eq!(
+    stat.path,
+    crate::fs::path::display(&std::path::Path::new("src").join("a.ts"))
+  );
+  assert_eq!(stat.workspace.as_deref(), Some(info.name.as_str()));
+
+  let Terminal::Ok(value) = backend.execute(
+    &request(
+      "d1",
+      METHOD_FS_DELETE,
+      serde_json::json!({ "path": read.path, "workspace": info.name }),
+      5_000,
+    ),
+    &crate::observe::Watch::default(),
+  ) else {
+    panic!("a workspace delete must succeed");
+  };
+  let deleted: FsDeleteResult = serde_json::from_value(value).expect("delete shape");
+  assert_eq!(deleted.path, written);
+  assert_eq!(deleted.count, 1);
+  assert_eq!(deleted.deleted[0].path, written);
+  assert!(deleted.failed.is_empty());
+  assert!(deleted.deleted[0].bytes.is_some());
+
+  // A bare node call keeps the target's absolute spelling even when the path is
+  // associated with a registered root; association is not routing.
+  let absolute = crate::fs::path::display(
+    &std::fs::canonicalize(dir.join("src").join("a.ts")).expect("canonical file"),
+  );
+  let Terminal::Ok(value) = backend.execute(
+    &request(
+      "s2",
+      METHOD_FS_STAT,
+      serde_json::json!({ "path": absolute }),
+      5_000,
+    ),
+    &crate::observe::Watch::default(),
+  ) else {
+    panic!("an absolute stat must succeed");
+  };
+  let stat: FsStatResult = serde_json::from_value(value).expect("stat shape");
+  assert_eq!(stat.path, absolute);
+  assert_eq!(stat.workspace.as_deref(), Some(info.name.as_str()));
+}

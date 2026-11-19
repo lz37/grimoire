@@ -466,7 +466,10 @@ describe('job.list', () => {
 })
 
 describe('job.kill', () => {
-  const killed: Produced = { value: { outcome: 'cancellation-requested' }, text: 'killed j1' }
+  const killed: Produced = {
+    value: { outcome: 'cancellation-requested' },
+    text: 'cancellation requested for j1',
+  }
 
   it('kills by node and id, leaving the workspace out of the input', async () => {
     const kill = vi.fn<JobSource['kill']>(async () => killed)
@@ -493,6 +496,21 @@ describe('job.kill', () => {
     await jobKill({ id: 'j2' }, ctx)
 
     expect(kill.mock.calls).toEqual([[{ node: 'dev', id: 'j2' }]])
+  })
+
+  it('forwards an already finished outcome unchanged', async () => {
+    const finished: Produced = {
+      value: { outcome: 'already-finished', job: { id: 'j3' } },
+      text: 'j3 had already finished; nothing was signalled',
+    }
+    const kill = vi.fn<JobSource['kill']>(async () => finished)
+    const ctx: OperationContext = {
+      ...makeContext({ job: { list: vi.fn(), view: vi.fn(), kill } }),
+      target: nodeResolvedTarget,
+    }
+
+    await expect(jobKill({ id: 'j3' }, ctx)).resolves.toBe(finished)
+    expect(kill.mock.calls).toEqual([[{ node: 'dev', id: 'j3' }]])
   })
 
   it('refuses the global target: jobs live on a node', async () => {

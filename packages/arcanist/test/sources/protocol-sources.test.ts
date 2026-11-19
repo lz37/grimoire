@@ -1049,8 +1049,31 @@ describe('job source', () => {
     // The id is the job's result, so killing is addressed by it and the node
     // travels in the scope rather than inside the id.
     const killed = await source.kill({ node: 'dev', id: '3-1k' })
-    expect(killed.text).toBe('killed 3-1k (cancellation-requested)')
+    expect(killed.text).toBe('cancellation requested for 3-1k')
+    expect(killed.value).toMatchObject({ outcome: 'cancellation-requested', job: { id: '3-1k' } })
     expect(request).toHaveBeenLastCalledWith('dev', 'job.kill', { id: '3-1k' })
+  })
+
+  it('reports an already finished job without claiming it was signalled', async () => {
+    const finished = {
+      id: '3-2k',
+      kind: 'bash',
+      label: 'x',
+      status: 'completed',
+      started_at: 1,
+      finished_at: 2,
+      bytes: 64,
+      lines: 2,
+      detail: 'exit 0',
+    }
+    const { port, request } = makeRpc(() => ({ outcome: 'already-finished', job: finished }))
+    const source = jobSource(port)
+
+    const result = await source.kill({ node: 'dev', id: '3-2k' })
+
+    expect(result.text).toBe('3-2k had already finished; nothing was signalled — exit 0')
+    expect(result.value).toEqual({ outcome: 'already-finished', job: finished })
+    expect(request).toHaveBeenCalledExactlyOnceWith('dev', 'job.kill', { id: '3-2k' })
   })
 })
 

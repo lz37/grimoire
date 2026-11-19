@@ -10,12 +10,14 @@ import {
 import { operationScope } from '#arcanist/operations/scope'
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
 import { assertSelector } from '#arcanist/selection/schema'
+import { unobservedOpen } from '#arcanist/sources/workspace'
 import { McpStartup } from '#arcanist/tools/advisory'
 import { agentIdentity } from '#arcanist/tools/spec'
 
 import type { McpLifecycleResult, McpServerState, ProtocolError } from 'sigil'
 
 import type { Json } from '#arcanist/domain/errors'
+import type { Advisory } from '#arcanist/tools/advisory'
 import type { Operation } from '#arcanist/tools/pipeline'
 import type { Produced } from '#arcanist/tools/produced'
 import type { OperationTable } from '#arcanist/tools/registry'
@@ -57,9 +59,33 @@ function unreportedStartup(servers: readonly string[], error: unknown): McpServe
   return servers.map((server) => ({ server, status: 'degraded', error: failure }))
 }
 
-/** The open, unchanged apart from one startup advisory for its configured servers. */
-function withStartupAdvisory(opened: Produced, servers: readonly McpServerState[]): Produced {
-  return { ...opened, advisories: [...(opened.advisories ?? []), new McpStartup(servers)] }
+/**
+ * Ask the node to start every configured MCP server, once.
+ *
+ * A request that never answered cannot turn a successful open into a failure:
+ * the node already holds the alias and this Agent's lease. Silence would leave
+ * the caller holding a lease with no word about the servers it asked to start,
+ * so the request's own failure is reported against every configured server; a
+ * workspace with nothing configured stays silent.
+ */
+async function startMcpServers(
+  ctx: ToolContext,
+  node: string,
+  workspace: string,
+  summary: OpenSummary,
+): Promise<Advisory | undefined> {
+  let started: Produced
+  try {
+    started = await ctx.mcp.control({ node, workspace }, 'start')
+  } catch (error) {
+    const configured = declaredMcpServers(summary)
+    return configured.length === 0
+      ? undefined
+      : new McpStartup(unreportedStartup(configured, error))
+  }
+  const lifecycle = started.value as unknown as McpLifecycleResult
+  if (!Array.isArray(lifecycle.servers)) throw new Error('MCP start returned no server statuses')
+  return lifecycle.servers.length === 0 ? undefined : new McpStartup(lifecycle.servers)
 }
 
 export async function openWorkspaceWithMcp(
@@ -83,24 +109,31 @@ export async function openWorkspaceWithMcp(
   const workspaceName = summary['name']
   if (typeof workspaceName !== 'string')
     throw new Error('workspace open returned no workspace name')
-  let started: Produced
+  const startup = await startMcpServers(ctx, node, workspaceName, summary)
+  // The observation follows the start attempt on every path, including a
+  // workspace with no configured server and a start request that failed: it
+  // reports the state the open actually led to. A failed observation keeps the
+  // successful open and says the current status was not obtained; the pre-start
+  // snapshot is never presented as current.
   try {
-    started = await ctx.mcp.control({ node, workspace: workspaceName }, 'start')
+    const observed = await ctx.workspace.observe(node, workspaceName)
+    // The open's own trailing parts — the Agent's context push — ride beside
+    // the observed body; only the receipt the body states is replaced.
+    const advisories = [...(opened.advisories ?? []), ...(observed.advisories ?? [])]
+    const receipt: Produced = {
+      ...observed,
+      ...(opened.parts === undefined ? {} : { parts: opened.parts }),
+      ...(advisories.length === 0 ? {} : { advisories }),
+    }
+    return startup === undefined
+      ? receipt
+      : { ...receipt, advisories: [...(receipt.advisories ?? []), startup] }
   } catch (error) {
-    // The node already holds the alias and this Agent's lease, so a start
-    // request that never answered cannot turn a successful open into a failure.
-    // Silence would leave the caller holding a lease with no word about the
-    // servers it asked to start, so the advisory reports the request's failure
-    // against every configured server instead. A workspace with nothing
-    // configured stays silent.
-    const configured = declaredMcpServers(summary)
-    if (configured.length === 0) return opened
-    return withStartupAdvisory(opened, unreportedStartup(configured, error))
+    const kept = unobservedOpen(node, workspaceName, opened, error)
+    return startup === undefined
+      ? kept
+      : { ...kept, advisories: [...(kept.advisories ?? []), startup] }
   }
-  const lifecycle = started.value as unknown as McpLifecycleResult
-  if (!Array.isArray(lifecycle.servers)) throw new Error('MCP start returned no server statuses')
-  if (lifecycle.servers.length === 0) return opened
-  return withStartupAdvisory(opened, lifecycle.servers)
 }
 
 export const workspaceOpen: Operation = async (args, ctx) =>

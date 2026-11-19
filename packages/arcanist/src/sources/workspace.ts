@@ -1,4 +1,4 @@
-import { METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS } from 'sigil'
+import { describeError, METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS } from 'sigil'
 
 import { formatTarget } from '#arcanist/domain/target'
 import { continuation, pageFields, pageText, textProduced } from '#arcanist/render/text'
@@ -10,6 +10,7 @@ import type { ReadPage, WorkspaceInfo, WorkspaceStatusResult } from 'sigil'
 import type { Json } from '#arcanist/domain/errors'
 import type { BindingPort, RpcPort, WorkspaceSummary } from '#arcanist/ports/types'
 import type { WorkspaceSource } from '#arcanist/sources/types'
+import type { Produced } from '#arcanist/tools/produced'
 
 function summaryValue(workspace: WorkspaceSummary): Record<string, Json> {
   return {
@@ -65,6 +66,58 @@ function identityOf(node: string, info: WorkspaceInfo): Record<string, Json> {
   }
 }
 
+/** One JSON record, or nothing when the value is not an object. */
+function recordOf(value: Json): Record<string, Json> | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) ? value : undefined
+}
+
+/**
+ * The successful open's receipt when the post-start observation failed.
+ *
+ * The bind succeeded and this Agent's lease is held; only the state read did
+ * not answer. The answer keeps the identity and lease facts the open reported
+ * and drops the status it recorded before the start pass, because that snapshot
+ * is not current. The body says the open succeeded and the current status was
+ * not obtained; no running or degraded state is invented.
+ */
+export function unobservedOpen(
+  node: string,
+  workspace: string,
+  opened: Produced,
+  error: unknown,
+): Produced {
+  const value = recordOf(opened.value)
+  const line = [`node=${node}`, `workspace=${workspace}`]
+  let kept = opened.value
+  if (value !== undefined) {
+    const path = value['path']
+    const lifecycle = value['lifecycle']
+    const holders = value['holder_count']
+    const mcp = value['mcp']
+    const lsp = value['lsp']
+    if (typeof path === 'string') line.push(`path=${path}`)
+    if (typeof lifecycle === 'string') line.push(`lifecycle=${lifecycle}`)
+    if (typeof holders === 'number') line.push(`holders=${holders}`)
+    if (Array.isArray(mcp)) {
+      const names = mcp.filter((entry): entry is string => typeof entry === 'string')
+      if (names.length > 0) line.push(`mcp [${names.join(', ')}]`)
+    }
+    if (Array.isArray(lsp)) {
+      const names = lsp.filter((entry): entry is string => typeof entry === 'string')
+      if (names.length > 0) line.push(`lsp [${names.join(', ')}]`)
+    }
+    const rest: Record<string, Json> = { ...value }
+    delete rest['status']
+    kept = rest
+  }
+  return {
+    value: kept,
+    text: `${line.join(' ')}\nopen succeeded; current status was not obtained: ${describeError(error)}`,
+    ...(opened.parts === undefined ? {} : { parts: opened.parts }),
+    ...(opened.advisories === undefined ? {} : { advisories: opened.advisories }),
+  }
+}
+
 /** Workspace aliases and lifecycle over the binding port plus workspace RPCs. */
 export function workspaceSource(rpc: RpcPort, bindings: BindingPort): WorkspaceSource {
   return {
@@ -106,6 +159,14 @@ export function workspaceSource(rpc: RpcPort, bindings: BindingPort): WorkspaceS
     async reload(node, name) {
       const raw = await rpc.request<WorkspaceInfo>(node, METHOD_WORKSPACE_RELOAD, { name })
       const workspace = summaryOf(node, raw)
+      return textProduced(summaryValue(workspace), render(workspace))
+    },
+    async observe(node, name) {
+      // No view and no selector: the node overlays the live service statuses on
+      // this registration and derives the aggregate. The receipt keeps the
+      // one-line shape `open` answers, with those observed facts.
+      const info = await rpc.request<WorkspaceInfo>(node, METHOD_WORKSPACE_STATUS, { name })
+      const workspace = summaryOf(node, info)
       return textProduced(summaryValue(workspace), render(workspace))
     },
     async status(node, name, selector = []) {

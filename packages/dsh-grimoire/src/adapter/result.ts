@@ -26,15 +26,23 @@ type ImageBlock = Extract<ContentBlock, { type: 'image' }>
  */
 export function toCanonical(outcome: ToolOutcome): CanonicalOutcome {
   const ordered = [...outcome.advisories].sort((left, right) => left.order - right.order)
+  // A suggestion is a sentence the model reads *and* a fact the caller can act
+  // on. The sentence joins the content beside the body; the fact travels in
+  // `advisories`. Both come from the same object, so they cannot disagree.
+  //
+  // The body keeps its exact bytes; every suggestion is its own Markdown block,
+  // separated from what precedes it by one blank line. A result with no body —
+  // or an empty one — opens with the suggestion instead of a leading blank line.
+  const content = [...outcome.content]
+  let separated = content.some((part) => part.type === 'attachment' || part.text.length > 0)
+  for (const advisory of ordered) {
+    const text = advisory.render()
+    content.push({ type: 'text' as const, text: separated ? `\n\n${text}` : text })
+    separated = true
+  }
   return {
     value: outcome.value,
-    // A suggestion is a sentence the model reads *and* a fact the caller can act
-    // on. The sentence joins the content beside the body; the fact travels in
-    // `advisories`. Both come from the same object, so they cannot disagree.
-    content: [
-      ...outcome.content,
-      ...ordered.map((advisory) => ({ type: 'text' as const, text: advisory.render() })),
-    ],
+    content,
     advisories: ordered.map((advisory) => ({ kind: advisory.kind, fields: advisory.fields() })),
     isError: outcome.isError ?? false,
   }

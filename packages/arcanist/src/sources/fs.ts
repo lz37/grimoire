@@ -199,7 +199,7 @@ export function fsSource(
         })
         const next = continuation(list.page, 'read', {
           target: targetOf(scope),
-          path,
+          path: list.path,
         })
         return textProduced(list as unknown as Json, pageText(list.page, next))
       }
@@ -211,7 +211,7 @@ export function fsSource(
       observations.record(scope, path, page.version)
       const next = continuation(page, 'read', {
         target: targetOf(scope),
-        path,
+        path: page.path,
       })
       return textProduced(page as unknown as Json, pageText(page, next))
     },
@@ -267,7 +267,7 @@ export function fsSource(
       })
       const next = continuation(result.page, 'glob', {
         target: targetOf(scope),
-        path,
+        path: result.path,
         pattern,
       })
       return textProduced(result as unknown as Json, pageText(result.page, next))
@@ -285,7 +285,7 @@ export function fsSource(
       // this side never re-aggregates a returned subset.
       const next = continuation(result.page, 'grep', {
         target: targetOf(scope),
-        path,
+        path: result.path,
         pattern,
         ...(mode === 'count' ? { mode } : {}),
       })

@@ -176,7 +176,7 @@ describe('advice at the result exit', () => {
     // reads the text, the caller reads `advisories`.
     expect(outcome.content).toEqual([
       { type: 'text', text: `wrote ${RESULT_PATH}` },
-      { type: 'text', text: 'LSP CONFIG EXAMPLE' },
+      { type: 'text', text: '\n\nLSP CONFIG EXAMPLE' },
     ])
     expect(outcome.advisories).toEqual([
       {
@@ -364,7 +364,7 @@ describe('advice at the result exit', () => {
     expect(outcome.content.map((part) => part.text)).toEqual([
       'wrote it',
       expect.stringContaining('LSP DIAGNOSTICS'),
-      'LSP CONFIG EXAMPLE',
+      '\n\nLSP CONFIG EXAMPLE',
     ])
   })
 

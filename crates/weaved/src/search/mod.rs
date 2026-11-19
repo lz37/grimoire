@@ -64,7 +64,7 @@ use vfs_core::{Capability, SEARCH_GLOB, SEARCH_GREP, SEARCH_GREP_COUNT, Selector
 
 use crate::exec::{
   StopSignal, StreamTask, Terminal, associated, cancelled, deadline_error, decode, encode,
-  routed_path,
+  model_root, replayable_path, routed_path,
 };
 use crate::fs::{invalid_param, path};
 use crate::workspace::Registry;
@@ -186,8 +186,12 @@ where
 /// Everything `search.glob` decided before touching the tree.
 #[derive(Debug)]
 struct GlobPlan {
-  /// Canonical root directory; also the `path` the result reports.
+  /// Canonical root directory the walk visits.
   root: PathBuf,
+  /// The root as the node accepted it, before canonicalization. Only used to
+  /// keep the result's path replayable when a link takes the canonical root
+  /// outside the workspace the caller named.
+  requested: PathBuf,
   /// Registered root of the workspace the caller named, when it named one;
   /// every displayed path is relative to it.
   workspace_root: Option<PathBuf>,
@@ -203,6 +207,8 @@ struct GlobPlan {
 #[derive(Debug)]
 struct GrepPlan {
   root: PathBuf,
+  /// The root as the node accepted it, before canonicalization; see [`GlobPlan`].
+  requested: PathBuf,
   workspace_root: Option<PathBuf>,
   /// The root is one explicit file rather than a tree to walk.
   single: bool,
@@ -243,7 +249,8 @@ fn plan_glob(
     pattern,
     limit,
     selector,
-    workspace_root: workspace_root_of(explicit.as_deref(), workspaces)?,
+    requested: PathBuf::from(&params.path),
+    workspace_root: model_root(workspaces, explicit.as_deref())?,
     workspace: associated(explicit.clone(), workspaces, &display),
     root,
   })
@@ -290,7 +297,8 @@ fn plan_grep(
     include,
     mode,
     selector,
-    workspace_root: workspace_root_of(explicit.as_deref(), workspaces)?,
+    requested: PathBuf::from(&params.path),
+    workspace_root: model_root(workspaces, explicit.as_deref())?,
     workspace: associated(explicit.clone(), workspaces, &display),
     root,
   })
@@ -302,17 +310,6 @@ fn mode_capability(mode: GrepMode) -> Capability {
     GrepMode::Content => SEARCH_GREP,
     GrepMode::Count => SEARCH_GREP_COUNT,
   }
-}
-
-/// The registered root a named workspace projects its paths against.
-///
-/// The root is looked up before the walk, so a workspace that closed between
-/// routing and planning fails here instead of half-projecting a result.
-fn workspace_root_of(
-  explicit: Option<&str>,
-  workspaces: &Registry,
-) -> Result<Option<PathBuf>, ProtocolError> {
-  explicit.map(|name| workspaces.root(name)).transpose()
 }
 
 /// The caller's scan budget, refused when it is outside the protocol's range.
@@ -437,8 +434,38 @@ fn compile_regex(raw: &str, ignore_case: bool, method: &str) -> Result<Regex, Pr
 
 // ---- walks ---------------------------------------------------------------
 
+/// One match's model path, rebased on the spelling of the search root.
+///
+/// Every walked entry is under the canonical search root, so a root the
+/// workspace cannot name is still copyable: its matches keep the root's
+/// accepted spelling followed by the canonical suffix. A bare node call and a
+/// target that is not below the root keep their own absolute spelling instead of
+/// an invented relative one.
+fn match_path(
+  canonical_root: &Path,
+  shown_root: &str,
+  workspace_root: Option<&Path>,
+  target: &Path,
+) -> String {
+  let shown = path::model(target, workspace_root);
+  if workspace_root.is_none() || !Path::new(&shown).is_absolute() {
+    return shown;
+  }
+  let Ok(suffix) = target.strip_prefix(canonical_root) else {
+    return shown;
+  };
+  if suffix.as_os_str().is_empty() {
+    return shown_root.to_string();
+  }
+  if shown_root == "." {
+    return path::display(suffix);
+  }
+  path::display(&Path::new(shown_root).join(suffix))
+}
+
 fn walk_glob(plan: &GlobPlan, stop: &StopSignal) -> Result<SearchGlobResult, ProtocolError> {
   let root = plan.workspace_root.as_deref();
+  let shown_root = replayable_path(root, &plan.requested, path::model(&plan.root, root));
   let mut matches: Vec<SearchPathMatch> = Vec::new();
   for entry in walker(&plan.root).build() {
     if stop.is_stopped() {
@@ -458,7 +485,7 @@ fn walk_glob(plan: &GlobPlan, stop: &StopSignal) -> Result<SearchGlobResult, Pro
       continue;
     }
     matches.push(SearchPathMatch {
-      path: path::model(entry.path(), root),
+      path: match_path(&plan.root, &shown_root, root, entry.path()),
       kind: kind_of(&entry),
     });
     if plan.limit.is_some_and(|limit| matches.len() >= limit) {
@@ -469,7 +496,7 @@ fn walk_glob(plan: &GlobPlan, stop: &StopSignal) -> Result<SearchGlobResult, Pro
   let rendered = vfs_render::search::read_glob(&matches, &plan.selector)
     .map_err(|error| error.protocol(&SEARCH_GLOB.action))?;
   Ok(SearchGlobResult {
-    path: path::model(&plan.root, root),
+    path: shown_root,
     matches: rendered
       .match_indices
       .iter()
@@ -483,9 +510,10 @@ fn walk_glob(plan: &GlobPlan, stop: &StopSignal) -> Result<SearchGlobResult, Pro
 
 fn walk_grep(plan: &GrepPlan, stop: &StopSignal) -> Result<SearchGrepResult, ProtocolError> {
   let root = plan.workspace_root.as_deref();
+  let shown_root = replayable_path(root, &plan.requested, path::model(&plan.root, root));
   let (rows, total, page) = match plan.mode {
     GrepMode::Content => {
-      let matches = grep_lines(plan, root, stop);
+      let matches = grep_lines(plan, root, &shown_root, stop);
       let total = u32::try_from(matches.len()).unwrap_or(u32::MAX);
       let rendered = vfs_render::search::read_matches(&matches, &plan.selector)
         .map_err(|error| error.protocol(&SEARCH_GREP.action))?;
@@ -501,7 +529,7 @@ fn walk_grep(plan: &GrepPlan, stop: &StopSignal) -> Result<SearchGrepResult, Pro
       )
     }
     GrepMode::Count => {
-      let counts = grep_counts(plan, root, stop);
+      let counts = grep_counts(plan, root, &shown_root, stop);
       let total = u32::try_from(counts.len()).unwrap_or(u32::MAX);
       let rendered = vfs_render::search::read_counts(&counts, &plan.selector)
         .map_err(|error| error.protocol(&SEARCH_GREP_COUNT.action))?;
@@ -518,7 +546,7 @@ fn walk_grep(plan: &GrepPlan, stop: &StopSignal) -> Result<SearchGrepResult, Pro
     }
   };
   Ok(SearchGrepResult {
-    path: path::model(&plan.root, root),
+    path: shown_root,
     rows,
     total,
     page: page.into(),
@@ -527,7 +555,12 @@ fn walk_grep(plan: &GrepPlan, stop: &StopSignal) -> Result<SearchGrepResult, Pro
 }
 
 /// Every matching line the search keeps, in walk order.
-fn grep_lines(plan: &GrepPlan, root: Option<&Path>, stop: &StopSignal) -> Vec<SearchLineMatch> {
+fn grep_lines(
+  plan: &GrepPlan,
+  root: Option<&Path>,
+  shown_root: &str,
+  stop: &StopSignal,
+) -> Vec<SearchLineMatch> {
   let mut matches: Vec<SearchLineMatch> = Vec::new();
   if plan.single {
     // An explicitly named file is read even when it is hidden or matches an
@@ -539,7 +572,7 @@ fn grep_lines(plan: &GrepPlan, root: Option<&Path>, stop: &StopSignal) -> Vec<Se
       .unwrap_or_default();
     let relative = basename.clone();
     if include_allows(plan, &relative, &basename) {
-      collect_lines(plan, &plan.root, root, stop, &mut matches);
+      collect_lines(plan, &plan.root, root, shown_root, stop, &mut matches);
     }
     return matches;
   }
@@ -558,7 +591,7 @@ fn grep_lines(plan: &GrepPlan, root: Option<&Path>, stop: &StopSignal) -> Vec<Se
     if !include_allows(plan, &relative, &basename) {
       continue;
     }
-    collect_lines(plan, entry.path(), root, stop, &mut matches);
+    collect_lines(plan, entry.path(), root, shown_root, stop, &mut matches);
   }
   matches
 }
@@ -568,10 +601,11 @@ fn collect_lines(
   plan: &GrepPlan,
   file: &Path,
   root: Option<&Path>,
+  shown_root: &str,
   stop: &StopSignal,
   matches: &mut Vec<SearchLineMatch>,
 ) {
-  let shown = path::model(file, root);
+  let shown = match_path(&plan.root, shown_root, root, file);
   let mut hits: Vec<SearchLineMatch> = Vec::new();
   let text = scan_file(file, &plan.regex, stop, |line, text| {
     hits.push(SearchLineMatch {
@@ -590,7 +624,12 @@ fn collect_lines(
 ///
 /// Counting keeps no line text: a file that matches a million times costs one
 /// counter, so `mode=count` answers the complete set at the cost of the scan.
-fn grep_counts(plan: &GrepPlan, root: Option<&Path>, stop: &StopSignal) -> Vec<SearchFileCount> {
+fn grep_counts(
+  plan: &GrepPlan,
+  root: Option<&Path>,
+  shown_root: &str,
+  stop: &StopSignal,
+) -> Vec<SearchFileCount> {
   let mut counts: Vec<SearchFileCount> = Vec::new();
   if plan.single {
     let basename = plan
@@ -600,7 +639,7 @@ fn grep_counts(plan: &GrepPlan, root: Option<&Path>, stop: &StopSignal) -> Vec<S
       .unwrap_or_default();
     let relative = basename.clone();
     if include_allows(plan, &relative, &basename) {
-      collect_count(plan, &plan.root, root, stop, &mut counts);
+      collect_count(plan, &plan.root, root, shown_root, stop, &mut counts);
     }
     return counts;
   }
@@ -619,7 +658,7 @@ fn grep_counts(plan: &GrepPlan, root: Option<&Path>, stop: &StopSignal) -> Vec<S
     if !include_allows(plan, &relative, &basename) {
       continue;
     }
-    collect_count(plan, entry.path(), root, stop, &mut counts);
+    collect_count(plan, entry.path(), root, shown_root, stop, &mut counts);
   }
   counts
 }
@@ -629,6 +668,7 @@ fn collect_count(
   plan: &GrepPlan,
   file: &Path,
   root: Option<&Path>,
+  shown_root: &str,
   stop: &StopSignal,
   counts: &mut Vec<SearchFileCount>,
 ) {
@@ -639,7 +679,7 @@ fn collect_count(
   });
   if text && found > 0 {
     counts.push(SearchFileCount {
-      path: path::model(file, root),
+      path: match_path(&plan.root, shown_root, root, file),
       count: found,
     });
   }

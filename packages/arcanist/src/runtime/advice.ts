@@ -31,12 +31,11 @@ export interface AdviceOffer {
   readonly nodeId: string
   /** Workspace alias, as the node answered with it. */
   readonly workspace: string
-  /** The file the call changed, when a trigger names one. */
+  /** The changed file in the calling target's spelling. */
   readonly path?: string
   /**
    * The same file relative to `workspace`, for RPCs that require a bound path.
-   * Keeping this beside the absolute display path prevents diagnostics from
-   * being re-attributed to a different nested workspace.
+   * This keeps the diagnostic request bound to the workspace that queued it.
    */
   readonly workspacePath?: string
   readonly trigger: AdviceTrigger

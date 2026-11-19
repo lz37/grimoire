@@ -39,16 +39,16 @@ export const s4Global: Scenario = {
       `an empty global layer lists no files: ${list1.result.slice(0, 200)}`,
     ])
     checks.push([
-      write.result.includes('wrote skills/e2e-field/SKILL.md'),
-      `global write: ${write.result.slice(0, 200)}`,
+      write.result.startsWith('wrote skills/e2e-field/SKILL.md ('),
+      `global write names the virtual path: ${write.result.slice(0, 200)}`,
     ])
     checks.push([
       read1.result.includes('body-one'),
       `global read after write: ${read1.result.slice(0, 300)}`,
     ])
     checks.push([
-      edit.result.includes('updated skills/e2e-field/SKILL.md'),
-      `global edit: ${edit.result.slice(0, 200)}`,
+      edit.result === 'updated skills/e2e-field/SKILL.md',
+      `global edit names the virtual path: ${edit.result.slice(0, 200)}`,
     ])
     checks.push([
       read2.result.includes('body-two'),
@@ -60,8 +60,8 @@ export const s4Global: Scenario = {
       `global list names the skill: ${list2.result.slice(0, 400)}`,
     ])
     checks.push([
-      del.result.includes('deleted skills/e2e-field'),
-      `global delete whole skill: ${del.result.slice(0, 200)}`,
+      del.result === 'deleted skills/e2e-field',
+      `global delete names the virtual path: ${del.result.slice(0, 200)}`,
     ])
     checks.push([
       read3.result.includes('path_invalid'),

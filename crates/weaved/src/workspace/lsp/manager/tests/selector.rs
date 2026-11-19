@@ -430,6 +430,7 @@ async fn diagnostics_render_every_server_section_of_one_document() {
   };
   let exact: LspDiagnosticsResult = serde_json::from_value(value).expect("diagnostics shape");
   assert_eq!(exact.version, version);
+  assert_eq!(exact.path, crate::fs::path::display(&canonical));
   let facts = exact.servers.expect("a pinned version carries its facts");
   assert_eq!(facts.len(), 1);
   assert_eq!(facts[0].server, "rust-analyzer");

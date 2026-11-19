@@ -17,6 +17,19 @@ import type { Produced } from '#arcanist/tools/produced'
 
 const ok: Produced = { value: { ok: true }, text: 'ok' }
 
+/** The receipt the node answers after the start pass: the open's own shape. */
+const observed: Produced = {
+  value: {
+    node: 'dev',
+    name: 'proj',
+    path: '/work/project',
+    status: 'running',
+    lifecycle: 'open',
+    holder_count: 1,
+  },
+  text: 'node=dev workspace=proj path=/work/project (running) lifecycle=open holders=1',
+}
+
 function context(target: ResolvedTarget, workspace: Partial<WorkspaceSource>): OperationContext {
   const base = makeContext({
     bindings: {
@@ -31,21 +44,38 @@ function context(target: ResolvedTarget, workspace: Partial<WorkspaceSource>): O
       unbind: vi.fn(),
     },
   })
-  return { ...base, workspace: { ...base.workspace, ...workspace }, target }
+  return {
+    ...base,
+    workspace: { ...base.workspace, observe: vi.fn(async () => observed), ...workspace },
+    target,
+  }
 }
 
 describe('flat workspace operations', () => {
-  it('lists and opens on the selected node', async () => {
+  it('opens, starts, then reads the status the open led to', async () => {
+    const calls: string[] = []
     const list = vi.fn(async () => ok)
-    const open = vi.fn(async () => ({
-      value: { node: 'dev', name: 'proj', path: '/work/project', status: 'stopped' },
-      text: 'dev/proj',
-    }))
-    const ctx = context({ kind: 'node', node: 'dev' }, { list, open })
-    const control = vi.spyOn(ctx.mcp, 'control')
+    const open = vi.fn(async () => {
+      calls.push('open')
+      return {
+        value: { node: 'dev', name: 'proj', path: '/work/project', status: 'stopped' },
+        text: 'dev/proj',
+      }
+    })
+    const observe = vi.fn(async () => {
+      calls.push('observe')
+      return observed
+    })
+    const ctx = context({ kind: 'node', node: 'dev' }, { list, open, observe })
+    const control = vi.spyOn(ctx.mcp, 'control').mockImplementation(async () => {
+      calls.push('start')
+      return { value: { workspace: 'proj', servers: [] }, text: 'start all servers' }
+    })
 
     await expect(workspaceList({ selector: ['1-10'] }, ctx)).resolves.toBe(ok)
-    await workspaceOpen({ path: '/work/project', name: 'proj' }, ctx)
+    await expect(workspaceOpen({ path: '/work/project', name: 'proj' }, ctx)).resolves.toEqual(
+      observed,
+    )
 
     expect(list).toHaveBeenCalledWith('dev', ['1-10'], {
       node: expect.any(Function),
@@ -56,14 +86,35 @@ describe('flat workspace operations', () => {
       agent: 'agent',
     })
     expect(control).toHaveBeenCalledWith({ node: 'dev', workspace: 'proj' }, 'start')
+    expect(observe).toHaveBeenCalledWith('dev', 'proj')
+    expect(calls).toEqual(['open', 'start', 'observe'])
   })
 
-  it('reports every MCP startup outcome without rolling back the open', async () => {
+  it('reports every MCP startup outcome beside the observed status', async () => {
     const open = vi.fn(async () => ({
-      value: { node: 'dev', name: 'proj', path: '/work/project', status: 'degraded' },
+      value: {
+        node: 'dev',
+        name: 'proj',
+        path: '/work/project',
+        status: 'stopped',
+        mcp: ['good', 'bad'],
+      },
       text: 'dev/proj',
     }))
-    const ctx = context({ kind: 'node', node: 'dev' }, { open })
+    const degraded: Produced = {
+      value: {
+        node: 'dev',
+        name: 'proj',
+        path: '/work/project',
+        status: 'degraded',
+        lifecycle: 'open',
+        holder_count: 1,
+        mcp: ['good', 'bad'],
+      },
+      text: 'node=dev workspace=proj path=/work/project (degraded) lifecycle=open holders=1 mcp [good, bad]',
+    }
+    const observe = vi.fn(async () => degraded)
+    const ctx = context({ kind: 'node', node: 'dev' }, { open, observe })
     vi.spyOn(ctx.mcp, 'control').mockResolvedValue({
       value: {
         workspace: 'proj',
@@ -82,6 +133,8 @@ describe('flat workspace operations', () => {
     const result = await workspaceOpen({ path: '/work/project', name: 'proj' }, ctx)
 
     expect(result.value).toMatchObject({ name: 'proj', status: 'degraded' })
+    expect(result.text).toBe(degraded.text)
+    expect(observe).toHaveBeenCalledWith('dev', 'proj')
     expect(result.advisories).toHaveLength(1)
     expect(result.advisories?.[0]?.kind).toBe('mcp_startup')
     expect(result.advisories?.[0]?.fields()).toMatchObject({
@@ -104,15 +157,17 @@ describe('flat workspace operations', () => {
       },
       text: 'dev/proj',
     }))
-    const ctx = context({ kind: 'node', node: 'dev' }, { open })
+    const observe = vi.fn(async () => observed)
+    const ctx = context({ kind: 'node', node: 'dev' }, { open, observe })
     vi.spyOn(ctx.mcp, 'control').mockRejectedValue(
       new SigilError('timeout', 'dev: mcp.start timed out'),
     )
 
     const result = await workspaceOpen({ path: '/work/project', name: 'proj' }, ctx)
 
-    expect(result.value).toMatchObject({ name: 'proj', status: 'stopped' })
-    expect(result.text).toBe('dev/proj')
+    expect(result.value).toMatchObject({ name: 'proj', status: 'running' })
+    expect(result.text).toBe(observed.text)
+    expect(observe).toHaveBeenCalledWith('dev', 'proj')
     expect(result.advisories).toHaveLength(1)
     expect(result.advisories?.[0]?.kind).toBe('mcp_startup')
     expect(result.advisories?.[0]?.fields()).toMatchObject({
@@ -157,7 +212,7 @@ describe('flat workspace operations', () => {
       await vi.advanceTimersByTimeAsync(5000)
       const result = await pending
 
-      expect(result.value).toMatchObject({ name: 'proj' })
+      expect(result.value).toMatchObject({ name: 'proj', status: 'running' })
       expect(result.advisories?.[0]?.fields()).toMatchObject({
         mcp_server_statuses: [{ server: 'files', status: 'degraded', error: { code: 'timeout' } }],
       })
@@ -166,20 +221,22 @@ describe('flat workspace operations', () => {
     }
   })
 
-  it('stays silent when a workspace with no configured servers cannot start them', async () => {
+  it('observes a workspace with no configured servers even when the start request fails', async () => {
     const open = vi.fn(async () => ({
       value: { node: 'dev', name: 'proj', path: '/work/project', status: 'stopped' },
       text: 'dev/proj',
     }))
-    const ctx = context({ kind: 'node', node: 'dev' }, { open })
+    const observe = vi.fn(async () => observed)
+    const ctx = context({ kind: 'node', node: 'dev' }, { open, observe })
     vi.spyOn(ctx.mcp, 'control').mockRejectedValue(
       new SigilError('node_offline', 'dev: link closed'),
     )
 
-    const result = await workspaceOpen({ path: '/work/project', name: 'proj' }, ctx)
+    await expect(workspaceOpen({ path: '/work/project', name: 'proj' }, ctx)).resolves.toEqual(
+      observed,
+    )
 
-    expect(result.value).toMatchObject({ name: 'proj' })
-    expect(result.advisories).toBeUndefined()
+    expect(observe).toHaveBeenCalledWith('dev', 'proj')
   })
 
   it('names a non-transport start failure mcp_unavailable', async () => {
@@ -198,6 +255,8 @@ describe('flat workspace operations', () => {
 
     const result = await workspaceOpen({ path: '/work/project', name: 'proj' }, ctx)
 
+    expect(result.value).toMatchObject({ name: 'proj', status: 'running' })
+    expect(result.text).toBe(observed.text)
     expect(result.advisories?.[0]?.fields()).toMatchObject({
       mcp_server_statuses: [
         {
@@ -206,6 +265,53 @@ describe('flat workspace operations', () => {
           error: { code: 'mcp_unavailable', message: 'start seam is not mounted' },
         },
       ],
+    })
+  })
+
+  it('keeps the successful open and says the current status was not obtained', async () => {
+    const open = vi.fn(async () => ({
+      value: {
+        node: 'dev',
+        name: 'proj',
+        path: '/work/project',
+        status: 'stopped',
+        lifecycle: 'open',
+        holder_count: 1,
+        mcp: ['files'],
+        lsp: ['tsgo'],
+      },
+      text: 'node=dev workspace=proj path=/work/project (stopped) lifecycle=open holders=1 mcp [files] lsp [tsgo]',
+    }))
+    const observe = vi.fn(async () => {
+      throw new SigilError('timeout', 'dev: workspace.status timed out')
+    })
+    const ctx = context({ kind: 'node', node: 'dev' }, { open, observe })
+    vi.spyOn(ctx.mcp, 'control').mockResolvedValue({
+      value: { workspace: 'proj', servers: [{ server: 'files', status: 'running' }] },
+      text: 'started files',
+    })
+
+    const result = await workspaceOpen({ path: '/work/project', name: 'proj' }, ctx)
+
+    expect(result.isError).toBeUndefined()
+    // The pre-start snapshot is not current: no status travels in the value or
+    // the body, and the body says why.
+    expect(result.value).toStrictEqual({
+      node: 'dev',
+      name: 'proj',
+      path: '/work/project',
+      lifecycle: 'open',
+      holder_count: 1,
+      mcp: ['files'],
+      lsp: ['tsgo'],
+    })
+    expect(result.text).toBe(
+      'node=dev workspace=proj path=/work/project lifecycle=open holders=1 mcp [files] lsp [tsgo]\n' +
+        'open succeeded; current status was not obtained: dev: workspace.status timed out',
+    )
+    expect(result.advisories?.[0]?.kind).toBe('mcp_startup')
+    expect(result.advisories?.[0]?.fields()).toMatchObject({
+      mcp_server_statuses: [{ server: 'files', status: 'running' }],
     })
   })
 

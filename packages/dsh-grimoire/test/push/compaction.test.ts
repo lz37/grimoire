@@ -34,6 +34,11 @@ const reply = (request: Request): WeavedToSigil => {
   if (request.method === 'workspace.open') {
     return ok(request, { name: 'proj', path: ROOT, status: 'stopped', lsp: [], mcp: [] })
   }
+  // The open reads the decorate projection after its start pass; this
+  // workspace has no service to start.
+  if (request.method === 'workspace.status') {
+    return ok(request, { name: 'proj', path: ROOT, status: 'stopped', lsp: [], mcp: [] })
+  }
   // An open starts the workspace's configured MCP servers; this node has none.
   if (request.method === 'mcp.start') {
     return ok(request, { workspace: 'proj', servers: [] })

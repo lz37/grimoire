@@ -136,6 +136,14 @@ export interface WorkspaceSource {
    */
   close(node: string, name: string, options: WorkspaceCloseOptions): Promise<Produced>
   reload(node: string, name: string): Promise<Produced>
+  /**
+   * Read the workspace's decorate projection after its MCP start pass.
+   *
+   * The node overlays the live service statuses on one registration and derives
+   * the aggregate from them; asking for neither a view nor a selector leaves
+   * those facts alone. The receipt keeps the one-line shape `open` answers.
+   */
+  observe(node: string, name: string): Promise<Produced>
   /** Read the node's live status document in logical or folded lines. */
   status(node: string, name: string, selector?: readonly string[]): Promise<Produced>
 }

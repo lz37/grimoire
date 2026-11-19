@@ -622,6 +622,51 @@ pub(crate) fn routed_path(
   }
 }
 
+/// The registered root a call that named a workspace projects its paths against.
+///
+/// `None` is a bare node call, which keeps the target's own absolute spelling. The
+/// root is looked up before the operation runs, so a workspace that closed between
+/// routing and the answer fails here instead of half-projecting a result. An
+/// inferred association is not a routing decision and never supplies this root.
+pub(crate) fn model_root(
+  registry: &Registry,
+  workspace: Option<&str>,
+) -> Result<Option<std::path::PathBuf>, ProtocolError> {
+  workspace.map(|name| registry.root(name)).transpose()
+}
+
+/// One result path in the spelling the call that produced it accepts back.
+///
+/// A workspace call is answered relative to that root; a node call keeps the
+/// native absolute string it already has, without a second allocation for a
+/// projection that would return it unchanged.
+pub(crate) fn model_path(root: Option<&std::path::Path>, path: String) -> String {
+  match root {
+    Some(root) => fs::path::model(std::path::Path::new(&path), Some(root)),
+    None => path,
+  }
+}
+
+/// Keep a read result's model path only when the same workspace accepts it back.
+///
+/// `accepted` is the path this node routed the request through, before the
+/// operation canonicalized it. A link can resolve a canonical path beside the
+/// workspace root; the root cannot name that path, so the answer keeps the
+/// spelling the node already accepted. Access, canonical identity and versions
+/// still describe the canonical target; only the displayed path falls back.
+pub(crate) fn replayable_path(
+  root: Option<&std::path::Path>,
+  accepted: &std::path::Path,
+  shown: String,
+) -> String {
+  match root {
+    Some(root) if std::path::Path::new(&shown).is_absolute() => {
+      fs::path::model(accepted, Some(root))
+    }
+    _ => shown,
+  }
+}
+
 /// Which workspace a successful result belongs to.
 ///
 /// An explicit name wins and is never re-derived: `ws/` does not switch to a
