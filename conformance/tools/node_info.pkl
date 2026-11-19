@@ -3,7 +3,7 @@ import "shared/Tool.pkl"
 tool = new Tool.Tool {
   name = "node_info"
   description =
-    "Describe the global target or one node. selector pages the description text; identity and metadata are always returned in full. Copy next_selector into the next call when more description remains."
+    "Describe the global target or one node. The Markdown document contains identity, metadata, and any authored description. Use selector to page the whole document and copy the returned next selector to read more."
   adapter = "node.info"
   next_selectable = true
 

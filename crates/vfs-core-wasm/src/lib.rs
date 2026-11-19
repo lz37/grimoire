@@ -12,6 +12,10 @@
 //! * `read_job_page(inputJson) -> {text, firstLine, pageStart, lastLine,
 //!   totalLines, nextSelector?, truncated, jobIndices}`
 //! * `read_results(inputJson) -> {results, total, page}`
+//! * `read_global_entries(inputJson) -> {page, indices}`
+//! * `read_node_catalog(inputJson) -> {page, indices}`
+//! * `read_node_detail(inputJson) -> page`
+//! * `read_workspace_catalog(inputJson) -> {page, indices}`
 //! * `parse_image_selector(inputJson) -> {image, transform?}`
 //! * `image_transform(inputJson) -> transform?`
 //!
@@ -34,6 +38,7 @@ use vfs_render::jobs::{JobFailure, JobRow, read_jobs};
 use vfs_render::results::read_results as render_results;
 use wasm_bindgen::prelude::wasm_bindgen;
 
+mod host;
 mod mcp;
 
 /// The item budget the span API uses: the contract gives the host no second

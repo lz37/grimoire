@@ -73,10 +73,10 @@ describe('operation permission filters', () => {
 
 describe('permission-filtered source pagination', () => {
   it('filters nodes before computing totals and next selectors', async () => {
-    const visible = Array.from({ length: 301 }, (_, index) => ({
-      name: index === 0 ? 'dev' : `node-${index}`,
-      online: true,
-    }))
+    const visible = [
+      { name: 'zeta', online: true },
+      { name: 'dev', online: true },
+    ]
     const registry: NodeRegistryPort = {
       list: async () => [...visible, { name: 'secret', online: true }],
       info: async () => undefined,
@@ -87,17 +87,21 @@ describe('permission-filtered source pagination', () => {
       context({ permissions: { deny: [{ kind: 'node', node: 'secret' }] } }),
     )
 
-    const produced = await source.list(undefined, filter)
+    const produced = await source.list(['3'], filter)
 
     expect(produced.value).toMatchObject({
-      nodes: visible.slice(0, 300),
-      total: 301,
+      nodes: [{ name: 'dev' }],
+      total: 2,
+      total_lines: 4,
       truncated: true,
-      next_selector: ['301-301'],
+      next_selector: ['4-4'],
     })
+    expect(produced.text).not.toContain('secret')
+    const next = await source.list(['4-4'], filter)
+    expect(next.value).toMatchObject({ nodes: [{ name: 'zeta' }], truncated: false })
   })
 
-  it('filters node RPCs and workspace rows before item pagination', async () => {
+  it('filters node RPCs and workspace rows before document pagination', async () => {
     const rows: readonly WorkspaceSummary[] = [
       {
         node: 'dev',
@@ -110,7 +114,7 @@ describe('permission-filtered source pagination', () => {
       {
         node: 'other',
         name: 'repo',
-        path: '/other/repo',
+        path: '/other/a|b',
         status: 'stopped',
         lifecycle: 'open',
         holderCount: 1,
@@ -145,7 +149,7 @@ describe('permission-filtered source pagination', () => {
     )
     const source = workspaceSource({ request: vi.fn() }, bindings)
 
-    const produced = await source.list(undefined, ['1-1'], filter)
+    const produced = await source.list(undefined, ['3'], filter)
     const permitNode = list.mock.calls[0]?.[1]
 
     expect(permitNode?.('dev')).toBe(false)
@@ -153,7 +157,11 @@ describe('permission-filtered source pagination', () => {
     expect(produced.value).toMatchObject({
       workspaces: [{ node: 'other', name: 'repo' }],
       total: 1,
+      total_lines: 3,
       truncated: false,
     })
+    expect(produced.text).toContain('- other/repo ')
+    expect(produced.text).toContain('root: "/other/a|b"')
+    expect(produced.text).not.toContain('secret')
   })
 })

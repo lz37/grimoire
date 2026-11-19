@@ -14,7 +14,7 @@ import {
 
 import { CoreError } from '#arcanist/domain/errors'
 import { formatTarget } from '#arcanist/domain/target'
-import { textProduced } from '#arcanist/render/text'
+import { continuation, pageText, textProduced } from '#arcanist/render/text'
 import { resultReadContinuation } from '#arcanist/sources/result'
 
 import type {
@@ -145,32 +145,6 @@ function targetOf(scope: Scope): string {
   return scope.workspace === undefined
     ? formatTarget({ kind: 'node', node: scope.node })
     : formatTarget({ kind: 'workspace', workspace: scope.workspace })
-}
-
-/**
- * The copyable continuation of one page, or nothing when the selector served it
- * whole.
- *
- * The hint names the tool and every parameter the call used, so replaying it
- * with the page's own `next_selector` reads the same document: one catalog page
- * keeps the server it was narrowed to, a description keeps its server and tool,
- * and a resource keeps its server and URI.
- */
-function continuation(
-  page: ReadPage,
-  tool: string,
-  params: Record<string, unknown>,
-): string | undefined {
-  if (page.next_selector === undefined) return undefined
-  const fields = Object.entries({ ...params, selector: [...page.next_selector] })
-    .map(([key, value]) => `${key}: ${JSON.stringify(value)}`)
-    .join(', ')
-  return `next: ${tool} { ${fields} }`
-}
-
-/** The page body plus its continuation line, when there is one. */
-function pageText(page: ReadPage, next: string | undefined): string {
-  return next === undefined ? page.text : `${page.text}\n${next}`
 }
 
 function renderContent(result: unknown): string {

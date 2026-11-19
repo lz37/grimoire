@@ -66,7 +66,7 @@ pub fn list(
 
   let total = u32::try_from(entries.len()).unwrap_or(u32::MAX);
   let tokens = params.selector.clone().unwrap_or_default();
-  let rendered = vfs_render::directory::read_directory(&entries, &tokens)
+  let rendered = vfs_render::directory::read_directory(&entries, &tokens, FS_LIST)
     .map_err(|error| error.protocol(&FS_LIST.action))?;
   let served = rendered
     .entry_indices

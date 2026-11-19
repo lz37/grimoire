@@ -12,7 +12,7 @@ import {
 import { CoreError } from '#arcanist/domain/errors'
 import { MemoryObservationStore } from '#arcanist/ports/types'
 import { imageProduced } from '#arcanist/render/image'
-import { textProduced } from '#arcanist/render/text'
+import { continuation, pageText, textProduced } from '#arcanist/render/text'
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
 import { imageTransform } from '#arcanist/selection/core'
 import { assertSelector } from '#arcanist/selection/schema'
@@ -122,31 +122,6 @@ function scopeParams(scope: Scope, path: string): { workspace?: string; path: st
 /** The public `target` spelling for one resolved scope. */
 function targetOf(scope: Scope): string {
   return scope.workspace === undefined ? `node:${scope.node}` : `ws:${scope.workspace}`
-}
-
-/**
- * The copyable continuation of one page, or nothing when the selector served it
- * whole.
- *
- * The hint names the tool and the parameters the call used, so replaying it with
- * the node's `next_selector` reads the same document — a directory is read with
- * `read`, a search with `glob`/`grep` and the pattern that produced it.
- */
-function continuation(
-  page: ReadPage,
-  tool: string,
-  params: Record<string, unknown>,
-): string | undefined {
-  if (page.next_selector === undefined) return undefined
-  const fields = Object.entries({ ...params, selector: [...page.next_selector] })
-    .map(([key, value]) => `${key}: ${JSON.stringify(value)}`)
-    .join(', ')
-  return `next: ${tool} { ${fields} }`
-}
-
-/** The page body plus its continuation line, when there is one. */
-function pageText(page: ReadPage, next: string | undefined): string {
-  return next === undefined ? page.text : `${page.text}\n${next}`
 }
 
 /**

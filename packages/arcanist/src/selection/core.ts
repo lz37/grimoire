@@ -9,10 +9,10 @@ import vfsCore from 'vfs-core-wasm'
 import { CoreError } from '#arcanist/domain/errors'
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
 
-import type { JobInfo, ReadPage, ResultInfo, ResultListResult } from 'sigil'
+import type { FsListEntry, JobInfo, ReadPage, ResultInfo, ResultListResult } from 'sigil'
 
 import type { FailureCode, Json } from '#arcanist/domain/errors'
-import type { ImageTransform } from '#arcanist/ports/types'
+import type { ImageTransform, NodeInfo, WorkspaceSummary } from '#arcanist/ports/types'
 import type { ReadCapability } from '#arcanist/selection/capabilities'
 
 /** The spans the core planned for one selector, and what it left unread. */
@@ -93,6 +93,22 @@ const {
   select_items: selectItemsCore,
   validate_selector: validateSelectorCore,
 } = vfsCore
+
+/**
+ * The catalog renderers the shared core publishes for host-owned listings.
+ *
+ * The generated binding is rebuilt by the Rust build, so this one narrowing is
+ * where the agreed ABI is stated: each renderer takes one declared fact array
+ * plus the tokens, and answers the page with the indices of the rows it served.
+ */
+interface CatalogCore {
+  readonly read_global_entries: (inputJson: string) => string
+  readonly read_node_catalog: (inputJson: string) => string
+  readonly read_node_detail: (inputJson: string) => string
+  readonly read_workspace_catalog: (inputJson: string) => string
+}
+
+const catalogCore = vfsCore as unknown as CatalogCore
 
 function capabilityInput(capability: ReadCapability): CapabilityInput {
   return {
@@ -308,6 +324,89 @@ export function readLinePage(
 ): ReadPage {
   const page = selectLines(text, tokens, capability)
   return wirePage(page, Math.max(1, page.pageStart))
+}
+
+/**
+ * One host-owned listing page and the input rows it served.
+ *
+ * `indices` are zero-based positions in the caller's own fact array, in
+ * document order: the renderer owns ordering, so a caller projects the rows the
+ * page covered instead of re-sorting or re-paging them.
+ */
+export interface CatalogPage {
+  readonly page: ReadPage
+  readonly indices: readonly number[]
+}
+
+/**
+ * Lay out the host's global-layer entries and read one page.
+ *
+ * Each entry arrives as its full virtual path — the name the document renders
+ * and the field a caller copies — with its own size; a subdirectory listing
+ * passes the same rows, never a relative rewrite.
+ *
+ * @throws CoreError carrying the selector error `global.list` would report.
+ */
+export function readGlobalEntries(
+  entries: readonly FsListEntry[],
+  tokens: readonly string[] | undefined,
+): CatalogPage {
+  const capability = READ_CAPABILITIES['global.list']
+  return invoke(capability, () =>
+    catalogCore.read_global_entries(JSON.stringify({ entries, tokens: tokens ?? [] })),
+  )
+}
+
+/**
+ * Lay out the node registry catalog and read one page.
+ *
+ * The registry row keeps its port spelling (`nodeId`, `agentsRoot`, …): the
+ * renderer owns the document, not the fact names.
+ *
+ * @throws CoreError carrying the selector error `node.list` would report.
+ */
+export function readNodeCatalog(
+  nodes: readonly NodeInfo[],
+  tokens: readonly string[] | undefined,
+): CatalogPage {
+  const capability = READ_CAPABILITIES['node.list']
+  return invoke(capability, () =>
+    catalogCore.read_node_catalog(JSON.stringify({ nodes, tokens: tokens ?? [] })),
+  )
+}
+
+/**
+ * Lay out one node's whole identity document and read one page.
+ *
+ * Identity and description are one Markdown document, paged once: an absent
+ * selector names the default window, and the page's own `next_selector` reads
+ * the same document from where it stopped.
+ *
+ * @throws CoreError carrying the selector error `node.info` would report.
+ */
+export function readNodeDetail(node: NodeInfo, tokens: readonly string[] | undefined): ReadPage {
+  const capability = READ_CAPABILITIES['node.info']
+  return invoke(capability, () =>
+    catalogCore.read_node_detail(JSON.stringify({ node, tokens: tokens ?? [] })),
+  )
+}
+
+/**
+ * Lay out the workspace catalog and read one page.
+ *
+ * The gathered facts are complete and unfiltered by the renderer; ordering and
+ * the page window are its decision, and `indices` maps the served rows back.
+ *
+ * @throws CoreError carrying the selector error `workspace.list` would report.
+ */
+export function readWorkspaceCatalog(
+  workspaces: readonly WorkspaceSummary[],
+  tokens: readonly string[] | undefined,
+): CatalogPage {
+  const capability = READ_CAPABILITIES['workspace.list']
+  return invoke(capability, () =>
+    catalogCore.read_workspace_catalog(JSON.stringify({ workspaces, tokens: tokens ?? [] })),
+  )
 }
 
 /** One tool a host runtime enumerated, as the catalog layout takes it. */

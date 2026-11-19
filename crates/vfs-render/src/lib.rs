@@ -1,6 +1,7 @@
 //! Markdown line sources for generated reading surfaces.
 
 pub mod directory;
+pub mod host;
 pub mod jobs;
 pub mod lsp;
 mod markdown;

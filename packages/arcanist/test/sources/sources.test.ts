@@ -35,27 +35,31 @@ function registryOf(nodes: readonly NodeInfo[]): NodeRegistryPort {
 }
 
 describe('node source', () => {
-  it('lists nodes and answers the whole document when no selector is given', async () => {
+  it('lists nodes and describes their identity as Markdown', async () => {
     const registry = registryOf([{ name: 'dev', online: true, machine: 'desk' }])
     const source = nodeSource(registry)
 
     const list = await source.list()
-    expect(list.text).toBe('dev (online) — desk')
+    expect(list.text).toBe(
+      '1:| Node | Status | Machine |\n2:| --- | --- | --- |\n3:| dev | online | desk |',
+    )
 
-    // No selector means the whole node record:
-    // pretty-printed, with no page coordinates and no continuation.
     const info = await source.info('dev')
-    expect(info.value).toStrictEqual({ name: 'dev', online: true, machine: 'desk' })
-    expect(JSON.parse(textOf(info))).toStrictEqual({
+    expect(info.value).toStrictEqual({
       name: 'dev',
       online: true,
       machine: 'desk',
+      first_line: 1,
+      last_line: 3,
+      total_lines: 3,
+      truncated: false,
     })
+    expect(info.text).toBe('1:Node: dev\n2:Status: online\n3:Machine: desk')
 
     await expect(source.info('missing')).rejects.toMatchObject({ code: 'node_unknown' })
   })
 
-  it('keeps a legacy document complete even when the description is long', async () => {
+  it('reads authored description lines under the node identity', async () => {
     const description = Array.from({ length: 301 }, (_, index) => `line ${index + 1}`).join('\n')
     const source = nodeSource(
       registryOf([{ name: 'dev', online: true, machine: 'desk', description }]),
@@ -63,14 +67,9 @@ describe('node source', () => {
 
     const info = await source.info('dev')
 
-    expect(info.value).toStrictEqual({
-      name: 'dev',
-      online: true,
-      machine: 'desk',
-      description,
-    })
-    // The model-facing body carries the whole prose, not a first window.
-    expect(info.text).toContain('line 301')
+    expect(info.value).toMatchObject({ name: 'dev', last_line: 306, truncated: false })
+    expect(info.text).toContain('5:## Description\n6:line 1')
+    expect(textOf(info).endsWith('306:line 301')).toBe(true)
   })
 
   it('pages one description and keeps every identity field complete', async () => {
@@ -87,8 +86,7 @@ describe('node source', () => {
     }
     const source = nodeSource(registryOf([node]))
 
-    // `[]` is the flat call's omitted selector: the default folded page.
-    const first = await source.info('dev', [])
+    const first = await source.info('dev')
 
     expect(first.value).toMatchObject({
       name: 'dev',
@@ -100,65 +98,66 @@ describe('node source', () => {
       capabilities: ['fs', 'shell'],
       first_line: 1,
       last_line: 2000,
-      total_lines: 2001,
+      total_lines: 2010,
       truncated: true,
-      next_selector: ['folded:2001-2001'],
+      next_selector: ['folded:2001-2010'],
     })
     // The description is the paged body, not a second copy of metadata.
     expect(first.value).not.toHaveProperty('description')
     expect(first.text).not.toContain('line 2001')
     expect(first.text).toContain(
-      'next: node_info { target: "node:dev", selector: ["folded:2001-2001"] }',
+      'next: node_info { target: "node:dev", selector: ["folded:2001-2010"] }',
     )
 
-    const continuation = await source.info('dev', ['folded:2001-2001'])
-    expect(continuation.text).toBe('2001:line 2001')
-    expect(continuation.value).toMatchObject({ total_lines: 2001, truncated: false })
+    const continuation = await source.info('dev', ['folded:2001-2010'])
+    expect(textOf(continuation).split('\n')[0]).toBe('2001:line 1992')
+    expect(textOf(continuation).endsWith('2010:line 2001')).toBe(true)
+    expect(continuation.value).toMatchObject({ total_lines: 2010, truncated: false })
 
-    const empty = await source.info('dev', ['2002-2100'])
-    expect(empty.value).toMatchObject({ total_lines: 2001, last_line: 0 })
-    expect(empty.text).toBe('(empty page)')
+    const empty = await source.info('dev', ['2011-2100'])
+    expect(empty.value).toMatchObject({ total_lines: 2010, last_line: 0 })
+    expect(empty.text).toBe('')
   })
 
-  it('answers the global target with real identity and an empty description page', async () => {
+  it('pages only the global host identity without borrowing registry facts', async () => {
     const source = nodeSource(registryOf([{ name: 'dev', online: true }]))
 
-    const global = await source.global([])
+    const global = await source.global()
     expect(global.value).toStrictEqual({
       name: 'global',
       online: true,
       first_line: 1,
-      last_line: 0,
-      total_lines: 0,
+      last_line: 2,
+      total_lines: 2,
       truncated: false,
     })
-    expect(global.text).toBe('(no description)')
+    expect(global.text).toBe('1:Node: global\n2:Status: online')
 
-    // No description port exists, so a selector names nothing rather than
-    // borrowing a node row or listing global files.
-    const selected = await source.global(['1-5'])
-    expect(selected.value).toStrictEqual(global.value)
-    expect(selected.text).toBe('(no description)')
-
-    // A caller with no selector at all keeps the whole (identity-only) record.
-    const whole = await source.global()
-    expect(whole.value).toStrictEqual({ name: 'global', online: true })
-    expect(JSON.parse(textOf(whole))).toStrictEqual({ name: 'global', online: true })
+    const selected = await source.global(['2', 'raw'])
+    expect(selected.text).toBe('Status: online')
+    expect(selected.value).toMatchObject({ first_line: 2, last_line: 2, total_lines: 2 })
   })
 
   it('continues after the default node window', async () => {
-    const rows = Array.from({ length: 301 }, (_, index) => ({
-      name: `n${String(index + 1).padStart(3, '0')}`,
+    const rows = Array.from({ length: 2001 }, (_, index) => ({
+      name: `n${String(2001 - index).padStart(4, '0')}`,
       online: true,
     }))
     const source = nodeSource(registryOf(rows))
     const outcome = await source.list()
     expect(outcome.value).toMatchObject({
-      total: 301,
+      total: 2001,
+      last_line: 2000,
+      total_lines: 2003,
       truncated: true,
-      next_selector: ['301-301'],
+      next_selector: ['folded:2001-2003'],
     })
-    expect(outcome.text).toContain('next: node_ls { selector: ["301-301"] }')
+    expect(outcome.text).toContain('next: node_ls { selector: ["folded:2001-2003"] }')
+    const next = await source.list(['folded:2001-2003'])
+    expect(next.value).toMatchObject({
+      nodes: [{ name: 'n1999' }, { name: 'n2000' }, { name: 'n2001' }],
+      truncated: false,
+    })
   })
 })
 
@@ -391,17 +390,26 @@ describe('workspace source', () => {
     expect(status.text).toBe(wire.page.text)
   })
 
-  it('continues after the default workspace window', async () => {
-    const rows = Array.from({ length: 301 }, (_, index) => ({
+  it('keeps the node filter in a folded workspace continuation', async () => {
+    const rows = Array.from({ length: 2001 }, (_, index) => ({
       ...summary,
-      name: `w${String(index + 1).padStart(3, '0')}`,
+      name: `w${String(2001 - index).padStart(4, '0')}`,
     }))
     const source = workspaceSource({ request: vi.fn() }, { ...bindings, list: async () => rows })
-    const outcome = await source.list()
+    const outcome = await source.list('dev')
     expect(outcome.value).toMatchObject({
-      total: 301,
+      total: 2001,
+      total_lines: 2003,
       truncated: true,
-      next_selector: ['301-301'],
+      next_selector: ['folded:2001-2003'],
+    })
+    expect(outcome.text).toContain(
+      'next: ws_ls { target: "node:dev", selector: ["folded:2001-2003"] }',
+    )
+    const next = await source.list('dev', ['folded:2001-2003'])
+    expect(next.value).toMatchObject({
+      workspaces: [{ name: 'w1999' }, { name: 'w2000' }, { name: 'w2001' }],
+      truncated: false,
     })
   })
 })
@@ -445,9 +453,9 @@ describe('global source', () => {
     ).rejects.toMatchObject({ code: 'edit_no_match' })
   })
 
-  it('continues after the default file window and applies line selectors', async () => {
-    const files = Array.from({ length: 301 }, (_, index) => ({
-      file: `f${String(index + 1).padStart(3, '0')}.md`,
+  it('continues after the default directory window and keeps authored text', async () => {
+    const files = Array.from({ length: 2001 }, (_, index) => ({
+      file: `f${String(index + 1).padStart(4, '0')}.md`,
       bytes: 1,
       updatedAt: 1,
     }))
@@ -460,18 +468,46 @@ describe('global source', () => {
 
     const list = await source.list()
     expect(list.value).toMatchObject({
-      total: 301,
+      total: 2001,
+      total_lines: 2003,
       truncated: true,
-      next_selector: ['301-301'],
+      next_selector: ['folded:2001-2003'],
     })
 
-    const page = await source.read('f001.md', ['2-3', 'raw'])
+    const page = await source.read('f0001.md', ['2-3', 'raw'])
     expect(page.text).toBe('b\nc')
     expect(page.value).toMatchObject({
       total_lines: 3,
       last_line: 3,
       truncated: false,
     })
+  })
+
+  it('keeps full virtual paths when paging a subdirectory', async () => {
+    const read = vi.fn(async (_file: string) => ({ body: '# Body\n', updatedAt: 1 }))
+    const source = globalSource({
+      ...store(),
+      read,
+      list: async () => [
+        { file: 'skills/z.md', bytes: 7, updatedAt: 1 },
+        { file: 'AGENTS.md', bytes: 5, updatedAt: 1 },
+        { file: 'skills/a.md', bytes: 7, updatedAt: 1 },
+      ],
+    })
+    const first = await source.list('skills/', ['3'])
+    expect(first.value).toMatchObject({
+      files: [{ file: 'skills/a.md' }],
+      total: 2,
+      next_selector: ['4-4'],
+    })
+    expect(first.text).toBe(
+      '3:| skills/a.md | file | 7 B |\nnext: read { target: "global", path: "skills/", selector: ["4-4"] }',
+    )
+    const next = await source.list('skills/', ['4-4'])
+    expect(next.value).toMatchObject({ files: [{ file: 'skills/z.md' }], truncated: false })
+    const copied = await source.read(textOf(next).split('|')[1].trim(), ['raw'])
+    expect(read).toHaveBeenCalledWith('skills/z.md')
+    expect(copied.text).toBe('# Body')
   })
 
   it('serves an oversized first global line whole', async () => {

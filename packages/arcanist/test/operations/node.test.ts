@@ -9,11 +9,17 @@ import type { NodeSource } from '#arcanist/sources/types'
 import type { OperationContext } from '#arcanist/tools/pipeline'
 import type { Produced } from '#arcanist/tools/produced'
 
-const listed: Produced = { value: { nodes: [{ name: 'dev' }], total: 1 }, text: 'dev (online)' }
-const described: Produced = { value: { name: 'dev', online: true }, text: '{"name":"dev"}' }
+const listed: Produced = {
+  value: { nodes: [{ name: 'dev' }], total: 1 },
+  text: '| dev | online | |',
+}
+const described: Produced = {
+  value: { name: 'dev', online: true },
+  text: '1:Node: dev\n2:Status: online',
+}
 const globalDescribed: Produced = {
   value: { name: 'global', online: true },
-  text: '(no description)',
+  text: '1:Node: global\n2:Status: online',
 }
 
 const nodeTarget: ResolvedTarget = { kind: 'node', node: 'dev' }
@@ -53,15 +59,17 @@ describe('node.list', () => {
     expect(list.mock.calls).toEqual([[undefined, expect.any(Function)]])
   })
 
-  it('refuses raw with the item selector error and never reaches the registry', async () => {
+  it('accepts raw and refuses mixing raw with folded before calling the source', async () => {
     const list = vi.fn(async () => listed)
     const ctx = nodeContext(globalTarget, { list })
 
-    await expect(nodeList({ selector: ['raw'] }, ctx)).rejects.toMatchObject({
+    await expect(nodeList({ selector: ['raw'] }, ctx)).resolves.toBe(listed)
+    expect(list.mock.calls).toEqual([[['raw'], expect.any(Function)]])
+    await expect(nodeList({ selector: ['raw', 'folded:1-2'] }, ctx)).rejects.toMatchObject({
       code: 'bad_frame',
-      data: { reason: 'selector_unsupported', action: 'node.list' },
+      data: { reason: 'selector_unsupported', kind: 'raw_folded', action: 'node.list' },
     })
-    expect(list).not.toHaveBeenCalled()
+    expect(list).toHaveBeenCalledTimes(1)
   })
 })
 
@@ -82,8 +90,7 @@ describe('node.info', () => {
 
     await nodeInfo({}, ctx)
 
-    // `[]`, not `undefined`: the flat tool never asks for the legacy whole
-    // document, so an omitted selector still starts at the default page.
+    // An omitted selector starts on the same document's default folded page.
     expect(info.mock.calls).toEqual([['dev', []]])
   })
 

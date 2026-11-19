@@ -1,13 +1,10 @@
 import { CoreError } from '#arcanist/domain/errors'
-import { textProduced } from '#arcanist/render/text'
-import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
-import { readItems } from '#arcanist/selection/items'
-import { readLines } from '#arcanist/selection/lines'
+import { formatTarget } from '#arcanist/domain/target'
+import { continuation, pageFields, pageText, textProduced } from '#arcanist/render/text'
+import { readNodeCatalog, readNodeDetail } from '#arcanist/selection/core'
 
 import type { Json } from '#arcanist/domain/errors'
-import type { NodeRegistryPort } from '#arcanist/ports/types'
-import type { NodeInfo } from '#arcanist/ports/types'
-import type { LinePage } from '#arcanist/selection/lines'
+import type { NodeInfo, NodeRegistryPort } from '#arcanist/ports/types'
 import type { NodeSource } from '#arcanist/sources/types'
 
 /** The identity and metadata half of one node: what a selector never pages. */
@@ -31,44 +28,23 @@ function fullNodeValue(info: NodeInfo): Json {
   }
 }
 
-function render(info: NodeInfo): string {
-  const state = info.online ? 'online' : 'offline'
-  return `${info.name} (${state})${info.machine === undefined ? '' : ` — ${info.machine}`}`
-}
-
-/** One description answer: identity complete, plus the page coordinates. */
-function infoValue(identity: Record<string, Json>, page: LinePage): Json {
-  return {
-    ...identity,
-    first_line: page.firstLine,
-    last_line: page.lastLine,
-    total_lines: page.totalLines,
-    truncated: page.truncated,
-    ...(page.nextSelector === undefined ? {} : { next_selector: [...page.nextSelector] }),
-  }
-}
-
-/** The page body, plus the public flat call continued when text did not fit. */
-function renderPage(page: LinePage, name: string): string {
-  const text =
-    page.totalLines === 0 ? '(no description)' : page.text.length === 0 ? '(empty page)' : page.text
-  if (page.nextSelector === undefined) return text
-  const selector = JSON.stringify(page.nextSelector)
-  return `${text}\nnext: node_info { target: ${JSON.stringify(`node:${name}`)}, selector: ${selector} }`
-}
-
 /**
  * The global virtual node as this host can honestly describe it.
  *
  * The global layer is a text store with no operator prose, so the only real
  * runtime facts are its reserved name and the fact that this host is answering
- * for it. No files are listed and no node metadata is borrowed: the description
- * is empty, and a selector over it is an empty page rather than an invention.
+ * for it. No files are listed and no node metadata is borrowed: the shared
+ * renderer lays out that identity and nothing else.
  */
-const GLOBAL_IDENTITY: Record<string, Json> = { name: 'global', online: true }
-const NO_GLOBAL_DESCRIPTION = ''
+const GLOBAL_NODE: NodeInfo = { name: 'global', online: true }
 
-/** Node listings and info over the registry projection. */
+/**
+ * Node listings and info over the registry projection.
+ *
+ * Both listings are laid out and paged by the shared core — the same renderer a
+ * node uses — so this side only gathers the complete facts, applies the caller's
+ * permission predicate before rendering, and projects the rows the page served.
+ */
 export function nodeSource(registry: NodeRegistryPort): NodeSource {
   return {
     async names(filter) {
@@ -80,43 +56,43 @@ export function nodeSource(registry: NodeRegistryPort): NodeSource {
     async list(selector, filter) {
       const nodes = await registry.list()
       const visible = filter === undefined ? nodes : nodes.filter((info) => filter(info.name))
-      const page = readItems(visible, selector, READ_CAPABILITIES['node.list'])
-      const text = page.items.map(render).join('\n') || '(no nodes)'
-      const notes =
-        page.nextSelector === undefined
-          ? text
-          : `${text}\nnext: node_ls { selector: ${JSON.stringify(page.nextSelector)} }`
+      const { page, indices } = readNodeCatalog(visible, selector)
       return textProduced(
         {
-          nodes: page.items.map(fullNodeValue),
-          total: page.total,
-          truncated: page.truncated,
-          ...(page.nextSelector === undefined ? {} : { next_selector: [...page.nextSelector] }),
+          nodes: indices.map((index) => fullNodeValue(visible[index])),
+          total: visible.length,
+          ...pageFields(page),
         },
-        notes,
+        pageText(page, continuation(page, 'node_ls', {})),
       )
     },
+
     async info(name, selector) {
       const info = await registry.info(name)
       if (info === undefined) throw new CoreError('node_unknown', `unknown node ${name}`)
-      // An absent selector is the legacy whole document; a selector array — even
-      // an empty one — is the paged form, so a flat call that omitted the
-      // selector still gets the target's default first page and its next.
-      if (selector === undefined) {
-        const value = fullNodeValue(info)
-        return textProduced(value, JSON.stringify(value, null, 2))
-      }
-      // The registry keeps the node's whole prose, so an offline node pages
-      // exactly like an online one and no `node.describe` request comes back.
-      const page = readLines(info.description ?? '', selector, READ_CAPABILITIES['node.info'])
-      return textProduced(infoValue(identityOf(info), page), renderPage(page, name))
+      // Identity and description are one document, paged once: an absent
+      // selector is the default first window, never a separate whole-record
+      // answer, and the registry keeps the whole prose for an offline node too.
+      const page = readNodeDetail(info, selector)
+      const target = formatTarget({ kind: 'node', node: name })
+      return textProduced(
+        { ...identityOf(info), ...pageFields(page) },
+        pageText(page, continuation(page, 'node_info', { target })),
+      )
     },
+
     async global(selector) {
-      if (selector === undefined) {
-        return textProduced(GLOBAL_IDENTITY, JSON.stringify(GLOBAL_IDENTITY, null, 2))
-      }
-      const page = readLines(NO_GLOBAL_DESCRIPTION, selector, READ_CAPABILITIES['node.info'])
-      return textProduced(infoValue(GLOBAL_IDENTITY, page), renderPage(page, 'global'))
+      // The synthetic global node has no registry row, so it is described with
+      // the same renderer and the same whole-document page as a real node: its
+      // identity is the document, and its exact target stays `global`.
+      const page = readNodeDetail(GLOBAL_NODE, selector)
+      return textProduced(
+        { ...identityOf(GLOBAL_NODE), ...pageFields(page) },
+        pageText(
+          page,
+          continuation(page, 'node_info', { target: formatTarget({ kind: 'global' }) }),
+        ),
+      )
     },
   }
 }

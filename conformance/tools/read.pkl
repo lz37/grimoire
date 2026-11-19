@@ -9,7 +9,10 @@ tool = new Tool.Tool {
 
   parameters {
     ["target"] = Tool.target
-    ["path"] = Tool.string("Relative path for a ws target, absolute otherwise")
+    ["path"] =
+      Tool.string(
+        "Virtual path for global, workspace-root-relative for ws, target-native absolute for node",
+      )
     ["selector"] = Tool.imageSelector
   }
 

@@ -2,7 +2,8 @@ import "shared/Tool.pkl"
 
 tool = new Tool.Tool {
   name = "ws_ls"
-  description = "List workspace aliases this caller may use."
+  description =
+    "List permitted workspace aliases and roots as a Markdown document. Select lines of the rendered document."
   adapter = "workspace.list"
   next_selectable = true
 
@@ -12,10 +13,7 @@ tool = new Tool.Tool {
         "Optional node:<node> filter; omit to list every permitted workspace",
         Tool.nodeOnlyTargetKinds,
       )
-    ["selector"] =
-      Tool.itemSelector(
-        "Item ranges over workspaces, e.g. \"1-10\" or \"-5\"; \"raw\" is rejected.",
-      )
+    ["selector"] = Tool.selector
   }
 }
 

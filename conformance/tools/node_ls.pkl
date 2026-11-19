@@ -2,12 +2,12 @@ import "shared/Tool.pkl"
 
 tool = new Tool.Tool {
   name = "node_ls"
-  description = "List nodes."
+  description = "List nodes as a Markdown table. Select lines of the rendered document."
   adapter = "node.list"
   next_selectable = true
 
   parameters {
-    ["selector"] = Tool.itemSelector("Item ranges over nodes; raw is rejected.")
+    ["selector"] = Tool.selector
   }
 }
 

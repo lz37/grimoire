@@ -14,7 +14,7 @@
 use std::fmt::Write;
 
 use sigil_protocol::rpc::fs::FsListEntry;
-use vfs_core::{FS_LIST, LineError, LinePage};
+use vfs_core::{Capability, LineError, LinePage};
 
 use crate::markdown::{push_cell, push_identity_cell, read_view, selected_rows};
 
@@ -34,16 +34,16 @@ pub struct DirectoryPage {
 ///
 /// # Errors
 ///
-/// Returns the selector error when the token list is not valid for
-/// [`FS_LIST`].
+/// Returns the selector error when the token list is not valid for the target.
 pub fn read_directory(
   entries: &[FsListEntry],
   tokens: &[String],
+  capability: Capability,
 ) -> Result<DirectoryPage, LineError> {
   let mut order: Vec<usize> = (0..entries.len()).collect();
   order.sort_unstable_by(|left, right| entries[*left].name.cmp(&entries[*right].name));
   if order.is_empty() {
-    let page = read_view(1, |_, out| out.push_str(EMPTY), tokens, FS_LIST)?;
+    let page = read_view(1, |_, out| out.push_str(EMPTY), tokens, capability)?;
     return Ok(DirectoryPage {
       page,
       entry_indices: Vec::new(),
@@ -56,7 +56,7 @@ pub fn read_directory(
       None => write_entry(out, &entries[order[index - HEADER.len()]]),
     },
     tokens,
-    FS_LIST,
+    capability,
   )?;
   let entry_indices = selected_rows(&page, HEADER.len(), order.len())
     .map(|row| order[row])

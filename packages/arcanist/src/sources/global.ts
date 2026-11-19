@@ -1,8 +1,10 @@
 import { CoreError } from '#arcanist/domain/errors'
-import { textProduced } from '#arcanist/render/text'
+import { continuation, pageFields, pageText, textProduced } from '#arcanist/render/text'
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
-import { readItems } from '#arcanist/selection/items'
+import { readGlobalEntries } from '#arcanist/selection/core'
 import { readLines } from '#arcanist/selection/lines'
+
+import type { FsListEntry } from 'sigil'
 
 import type { GlobalStorePort } from '#arcanist/ports/types'
 import type { GlobalSource } from '#arcanist/sources/types'
@@ -25,28 +27,22 @@ export function globalSource(store: GlobalStorePort): GlobalSource {
       const all = await store.list()
       const root = prefix === undefined || prefix === '' || prefix === '.'
       const wanted = root ? '' : prefix.endsWith('/') ? prefix : `${prefix}/`
-      const rows = root ? all : all.filter((row) => row.file.startsWith(wanted))
-      const page = readItems(rows, selector, READ_CAPABILITIES['global.list'])
-      const display = (file: string) => (root ? file : file.slice(wanted.length))
-      const text = page.items.map((row) => `${display(row.file)} (${row.bytes} B)`).join('\n')
-      const nextPath = root ? '.' : prefix
-      const notes =
-        page.nextSelector === undefined
-          ? text || '(no global files)'
-          : `${text || '(no global files)'}\nnext: read { target: "global", path: ${JSON.stringify(nextPath)}, selector: ${JSON.stringify(page.nextSelector)} }`
+      const entries = root ? all : all.filter((row) => row.file.startsWith(wanted))
+      const { page, indices } = readGlobalEntries(
+        entries.map((row): FsListEntry => ({ name: row.file, kind: 'file', size: row.bytes })),
+        selector,
+      )
+      // The document's own row is the virtual path the caller copies, even when
+      // the listing was narrowed to a subdirectory; only `path` stays the
+      // directory the caller asked for, so the continuation replays it verbatim.
+      const path = root ? '.' : prefix
+      const files = indices.map((index) => {
+        const row = entries[index]
+        return { file: row.file, bytes: row.bytes, updatedAt: row.updatedAt }
+      })
       return textProduced(
-        {
-          path: nextPath,
-          files: page.items.map((row) => ({
-            file: display(row.file),
-            bytes: row.bytes,
-            updatedAt: row.updatedAt,
-          })),
-          total: page.total,
-          truncated: page.truncated,
-          ...(page.nextSelector === undefined ? {} : { next_selector: [...page.nextSelector] }),
-        },
-        notes,
+        { path, files, total: entries.length, ...pageFields(page) },
+        pageText(page, continuation(page, 'read', { target: 'global', path })),
       )
     },
     async read(file, selector) {

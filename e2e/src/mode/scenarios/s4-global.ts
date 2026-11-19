@@ -25,7 +25,7 @@ export const s4Global: Scenario = {
       },
     },
     { tool: 'read', args: { target: 'global', path: 'skills/e2e-field/SKILL.md' } },
-    { tool: 'read', args: { target: 'global', path: '.' } },
+    { tool: 'read', args: { target: 'global', path: 'skills/e2e-field/' } },
     { tool: 'delete', args: { target: 'global', path: 'skills/e2e-field' } },
     { tool: 'read', args: { target: 'global', path: 'skills/e2e-field/SKILL.md' } },
     { tool: 'read', args: { target: 'global', path: '.' } },
@@ -35,7 +35,7 @@ export const s4Global: Scenario = {
     const [list1, write, read1, edit, read2, list2, del, read3, list3] = rows
     const checks: Check[] = []
     checks.push([
-      list1.tool === 'read' && list1.result.includes('(no global files)'),
+      list1.tool === 'read' && list1.result === '1:No entries.',
       `an empty global layer lists no files: ${list1.result.slice(0, 200)}`,
     ])
     checks.push([
@@ -55,7 +55,8 @@ export const s4Global: Scenario = {
       `global read after edit: ${read2.result.slice(0, 300)}`,
     ])
     checks.push([
-      list2.result.includes('skills/e2e-field/SKILL.md'),
+      list2.result.includes('| Name | Kind | Size |') &&
+        list2.result.includes('| skills/e2e-field/SKILL.md | file |'),
       `global list names the skill: ${list2.result.slice(0, 400)}`,
     ])
     checks.push([
@@ -67,7 +68,7 @@ export const s4Global: Scenario = {
       `read after delete fails: ${read3.status} ${read3.result.slice(0, 200)}`,
     ])
     checks.push([
-      !list3.result.includes('skills/e2e-field/SKILL.md'),
+      list3.result === '1:No entries.',
       `global list no longer names it: ${list3.result.slice(0, 400)}`,
     ])
     const all = rows.map((row) => row.result).join('\n')

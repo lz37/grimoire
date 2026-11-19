@@ -18,20 +18,19 @@ export const nodeList: Operation = async (args, ctx) => {
  * `node.info`: describe the global host or exactly one node.
  *
  * The target is already resolved and authorized, so a call that may not address
- * a node never reaches the registry. The selector pages the description text
- * only: identity and metadata come back complete, and the continuation is the
- * same `node_info` target with the next selector.
+ * a node never reaches the registry. The selector pages the whole
+ * identity-and-description document once: identity and metadata come back
+ * complete, and the continuation is the same `node_info` target with the next
+ * selector.
  *
  * The global target answers from what the host really has, not from files or a
- * borrowed node row: when the global layer holds no description the page is
- * empty rather than invented prose.
+ * borrowed node row: its document is the reserved identity and nothing else.
  */
 export const nodeInfo: Operation = async (args, ctx) => {
   const selector = optionalStrings(args, 'selector')
   assertSelector(READ_CAPABILITIES['node.info'], selector)
-  // The flat tool's omitted selector asks for the target's default first page,
-  // not the whole document: `[]` is how that reaches the source, while a legacy
-  // caller that passes nothing at all keeps the whole projection.
+  // An omitted selector is the target's default first page; the source pages
+  // regardless, so there is no whole-document branch left to reach.
   const page = selector ?? []
   const target = ctx.target
   if (target?.kind === 'global') return ctx.node.global(page)

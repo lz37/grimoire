@@ -1,9 +1,9 @@
 import { METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS } from 'sigil'
 
-import { textProduced } from '#arcanist/render/text'
+import { formatTarget } from '#arcanist/domain/target'
+import { continuation, pageFields, pageText, textProduced } from '#arcanist/render/text'
 import { summaryOf } from '#arcanist/runtime/bindings'
-import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
-import { readItems } from '#arcanist/selection/items'
+import { readWorkspaceCatalog } from '#arcanist/selection/core'
 
 import type { ReadPage, WorkspaceInfo, WorkspaceStatusResult } from 'sigil'
 
@@ -69,25 +69,25 @@ function identityOf(node: string, info: WorkspaceInfo): Record<string, Json> {
 export function workspaceSource(rpc: RpcPort, bindings: BindingPort): WorkspaceSource {
   return {
     async list(node, selector, filter) {
+      // The bindings already gathered every node's complete answer; only the
+      // permission predicate narrows it, and it runs before rendering so a
+      // denied alias is neither counted nor described.
       const rows = await bindings.list(node, filter?.node)
       const visible =
         filter === undefined
           ? rows
           : rows.filter((workspace) => filter.workspace(workspace.node, workspace.name))
-      const page = readItems(visible, selector, READ_CAPABILITIES['workspace.list'])
-      const text = page.items.map(render).join('\n') || '(no workspaces)'
-      const notes =
-        page.nextSelector === undefined
-          ? text
-          : `${text}\nnext: ws_ls { selector: ${JSON.stringify(page.nextSelector)} }`
+      const { page, indices } = readWorkspaceCatalog(visible, selector)
+      // A node-scoped listing continues on the same node; an unscoped one keeps
+      // the target out of the hint, exactly as the call itself did.
+      const params = node === undefined ? {} : { target: formatTarget({ kind: 'node', node }) }
       return textProduced(
         {
-          workspaces: page.items.map(summaryValue),
-          total: page.total,
-          truncated: page.truncated,
-          ...(page.nextSelector === undefined ? {} : { next_selector: [...page.nextSelector] }),
+          workspaces: indices.map((index) => summaryValue(visible[index])),
+          total: visible.length,
+          ...pageFields(page),
         },
-        notes,
+        pageText(page, continuation(page, 'ws_ls', params)),
       )
     },
     async open(node, path, name, options = {}) {

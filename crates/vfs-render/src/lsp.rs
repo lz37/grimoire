@@ -18,7 +18,7 @@ use sigil_protocol::rpc::lsp::{LspCodeAction, LspLocation, LspRange, LspSymbol};
 use sigil_protocol::rpc::workspace::WorkspaceService;
 use vfs_core::{Capability, LineError, LinePage};
 
-use crate::markdown::{push_cell, push_identity_cell, read_view};
+use crate::markdown::{push_cell, push_identity_cell, push_text, read_view};
 
 /// The leading lines of one table section: heading, blank, header, separator.
 const TABLE_LEADING: usize = 4;
@@ -508,20 +508,6 @@ fn action_row(index: usize, out: &mut String, action: &LspCodeAction) {
   push_cell(out, action.disabled.as_deref().unwrap_or_default());
   push_cell(out, if action.has_edit { "edit" } else { "" });
   push_cell(out, action.command.as_deref().unwrap_or_default());
-}
-
-/// Append text that is not a table cell.
-///
-/// A line break would otherwise split one heading or one error line in two and
-/// put every line after it at the wrong number; every other character is written
-/// as it is, because this renders text a server authored.
-fn push_text(out: &mut String, text: &str) {
-  for ch in text.chars() {
-    match ch {
-      '\n' | '\r' => out.push_str("<br>"),
-      _ => out.push(ch),
-    }
-  }
 }
 
 #[cfg(test)]

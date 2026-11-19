@@ -94,3 +94,17 @@ pub(crate) fn selected_rows(
     (span.start.max(first)..=span.end.min(last)).map(move |line| (line - first) as usize)
   })
 }
+
+/// Append text that is not a table cell.
+///
+/// A line break would otherwise split one heading, error line or label line in
+/// two and put every line after it at the wrong number; every other character is
+/// written as it is, because this renders text a source authored.
+pub(crate) fn push_text(out: &mut String, text: &str) {
+  for ch in text.chars() {
+    match ch {
+      '\n' | '\r' => out.push_str("<br>"),
+      _ => out.push(ch),
+    }
+  }
+}

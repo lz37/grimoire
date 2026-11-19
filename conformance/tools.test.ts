@@ -119,7 +119,7 @@ const EXPECTED_TOOLS: Record<string, ExpectedTool> = {
   mcp_tool_call: ['mcp.tool_call', ALL_TARGETS, null, false, true],
   mcp_tool_describe: ['mcp.tool_describe', ALL_TARGETS, 'logical', true, false],
   node_info: ['node.info', GLOBAL_NODE_TARGETS, 'logical', true, false],
-  node_ls: ['node.list', null, 'item', true, false],
+  node_ls: ['node.list', null, 'logical', true, false],
   read: ['fs.read', ALL_TARGETS, 'image', true, false],
   result_ls: ['result.list', ALL_TARGETS, 'logical', true, false],
   result_read: ['result.read', ALL_TARGETS, 'logical', true, false],
@@ -129,7 +129,7 @@ const EXPECTED_TOOLS: Record<string, ExpectedTool> = {
   wait: ['wait.settle', null, null, false, false],
   write: ['fs.write', ALL_TARGETS, null, false, false],
   ws_close: ['workspace.close', WORKSPACE_TARGET, null, false, false],
-  ws_ls: ['workspace.list', NODE_TARGET, 'item', true, false],
+  ws_ls: ['workspace.list', NODE_TARGET, 'logical', true, false],
   ws_open: ['workspace.open', NODE_TARGET, null, false, false],
   ws_stat: ['workspace.status', WORKSPACE_TARGET, 'logical', true, false],
 }

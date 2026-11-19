@@ -108,9 +108,11 @@ export interface NodeSource {
    */
   names(filter?: NodeFilter): Promise<readonly string[]>
   /**
-   * One node. An absent selector answers the whole document for legacy callers;
-   * a selector array — even an empty one — pages the description text only, with
-   * identity complete.
+   * One node: the whole identity-and-description document, paged once.
+   *
+   * An absent selector and an empty array both name the default first window;
+   * identity and metadata come back complete, and the page's `next_selector`
+   * reads the same document from where it stopped.
    */
   info(node: string, selector?: readonly string[]): Promise<Produced>
   /** The dsh host's own global virtual node: identity and status, no files. */
