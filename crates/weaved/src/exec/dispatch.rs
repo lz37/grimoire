@@ -238,6 +238,7 @@ impl Backend for NodeBackend {
         task,
         Arc::clone(&self.workspaces),
         Arc::clone(&self.lsp),
+        Arc::clone(&self.streams),
       )),
       StreamMethod::LspStatus => Some(lsp::status(
         task,

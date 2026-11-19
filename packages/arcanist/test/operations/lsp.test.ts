@@ -86,26 +86,42 @@ describe('lsp operations', () => {
     expect(list).not.toHaveBeenCalled()
   })
 
-  it('reports lifecycle status with the call deadline', async () => {
+  it('pages lifecycle status with the call deadline', async () => {
     const { ctx, query } = recording()
 
-    const result = await lspStatus({ timeout: 12 }, ctx)
+    const result = await lspStatus({ timeout: 12, selector: ['folded:11-20'] }, ctx)
 
     expect(result).toBe(produced)
-    expect(query).toHaveBeenCalledWith(scope, 'status', { deadlineMs: 12_000 })
+    expect(query).toHaveBeenCalledWith(scope, 'status', {
+      deadlineMs: 12_000,
+      selector: ['folded:11-20'],
+    })
   })
 
-  it('narrows capabilities by path only when one was given', async () => {
+  it('keeps the capability selector and its optional path together', async () => {
     const { ctx, query } = recording()
 
-    await lspCapabilities({ timeout: 30, path: 'src/a.ts' }, ctx)
+    await lspCapabilities({ timeout: 30, path: 'src/a.ts', selector: ['3-4', 'raw'] }, ctx)
     await lspCapabilities({ timeout: 30 }, ctx)
 
     expect(query).toHaveBeenNthCalledWith(1, scope, 'capabilities', {
       path: 'src/a.ts',
+      selector: ['3-4', 'raw'],
       deadlineMs: 30_000,
     })
     expect(query).toHaveBeenNthCalledWith(2, scope, 'capabilities', { deadlineMs: 30_000 })
+  })
+
+  it('rejects incompatible selector units before querying live status', async () => {
+    const { ctx, query } = recording()
+
+    await expect(
+      lspStatus({ timeout: 12, selector: ['raw', 'folded:1'] }, ctx),
+    ).rejects.toMatchObject({
+      code: 'bad_frame',
+      data: { action: 'lsp.status', kind: 'raw_folded' },
+    })
+    expect(query).not.toHaveBeenCalled()
   })
 
   it('queries diagnostics with only the path and selector it was given', async () => {

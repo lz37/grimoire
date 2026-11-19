@@ -106,6 +106,12 @@ pub const MCP_RESOURCES: Capability = logical("mcp.resources", 2000);
 pub const MCP_RESOURCE_TEXT: Capability = logical("mcp.resource.text", 2000);
 /// Configured language servers in one workspace.
 pub const LSP_LIST: Capability = logical("lsp.list", 2000);
+/// One workspace's live language-server status as a rendered document.
+pub const LSP_STATUS: Capability = logical("lsp.status", 2000);
+/// One workspace's language-server capabilities as a rendered document.
+pub const LSP_CAPABILITIES: Capability = logical("lsp.capabilities", 2000);
+/// One raw LSP reply as a rendered document.
+pub const LSP_REQUEST: Capability = logical("lsp.request", 2000);
 /// `lsp.diagnostics` item ranges per server.
 pub const LSP_DIAGNOSTICS: Capability = items("lsp.diagnostics", 300);
 /// One server's `lsp.definition` locations.

@@ -109,15 +109,21 @@ export const lspList: Operation = async (args, ctx) => {
 
 /** `lsp.status`: lifecycle and indexing state for every configured server. */
 export const lspStatus: Operation = async (args, ctx) => {
-  const input: LspInput = { deadlineMs: deadlineMsOf(args) }
+  const selector = selectorOf(args, READ_CAPABILITIES['lsp.status'])
+  const input: LspInput = {
+    ...(selector === undefined ? {} : { selector }),
+    deadlineMs: deadlineMsOf(args),
+  }
   return ctx.lsp.query(lspScope(ctx), 'status', input)
 }
 
 /** `lsp.capabilities`: the `initialize` answer of every matching server. */
 export const lspCapabilities: Operation = async (args, ctx) => {
   const path = optionalString(args, 'path')
+  const selector = selectorOf(args, READ_CAPABILITIES['lsp.capabilities'])
   const input: LspInput = {
     ...(path === undefined ? {} : { path }),
+    ...(selector === undefined ? {} : { selector }),
     deadlineMs: deadlineMsOf(args),
   }
   return ctx.lsp.query(lspScope(ctx), 'capabilities', input)

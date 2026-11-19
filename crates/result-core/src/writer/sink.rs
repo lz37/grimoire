@@ -214,11 +214,14 @@ impl ResultSink {
 
   /// Rewrite the file when it outgrew `Yp`, keeping its last `Y` folded bytes.
   ///
-  /// Two streaming passes: the first finds where the retained part begins, the
-  /// second copies from there. Nothing larger than one line is ever held in
-  /// memory, and the temporary file is bounded by `Y` plus one line. A file whose
-  /// stream is already closed keeps its `end` record, because the rewrite drops
-  /// whatever sat behind it.
+  /// Only folded bytes are retained, so JSONL overhead can carry the file past
+  /// `Yp` while every folded byte still fits `Y`: there is nothing to drop then,
+  /// and the file is left exactly as written. When there is excess, two streaming
+  /// passes follow: the first finds where the retained part begins, the second
+  /// copies from there. Nothing larger than one line is ever held in memory, and
+  /// the temporary file is bounded by `Y` plus one line. A file whose stream is
+  /// already closed keeps its `end` record, because the rewrite drops whatever sat
+  /// behind it.
   pub(crate) fn compact<S: Storage>(
     &mut self,
     store: &Store<S>,
@@ -232,6 +235,12 @@ impl ResultSink {
       return Ok(());
     };
     let drop = self.logical.saturating_sub(retention.retain());
+    // JSONL overhead is not retained output: a file can pass `Yp` while every
+    // folded byte still fits `Y`. There is nothing to drop then, so nothing is
+    // rewritten — a rewrite here would drop a line that was never excess.
+    if drop == 0 {
+      return Ok(());
+    }
     let start = retained_start(store, &handle.key, drop)?;
     let temporary = temporary_key(&handle.key);
     let kept = {

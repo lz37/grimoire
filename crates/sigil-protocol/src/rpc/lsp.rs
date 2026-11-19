@@ -597,6 +597,14 @@ where
 
 /// Result of `lsp.request`: the server that answered and its own result object,
 /// passed through unchanged.
+///
+/// `page` is the reply as one Markdown document: a string result is supplied line
+/// for line, and every other JSON value becomes one deterministic fenced JSON
+/// block, so a real `null` answer stays distinguishable from a failed call. The
+/// method runs exactly once; a document too long for the inline budget is sealed
+/// in the caller's result store, and `result_id` names it. `page.next_selector`
+/// is a `result.read` selector for that stored document — following it never
+/// replays the method.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct LspRequestResult {
   pub workspace: String,
@@ -604,6 +612,12 @@ pub struct LspRequestResult {
   pub method: String,
   #[ts(type = "unknown")]
   pub result: serde_json::Value,
+  pub page: ReadPage,
+  /// The sealed result holding the whole document, present only when it did not
+  /// fit the inline budget.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub result_id: Option<String>,
 }
 
 /// One `$/progress` window a server reported.
@@ -655,6 +669,10 @@ impl LspProgressKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct LspStatusParams {
   pub workspace: String,
+  /// Document line ranges over the rendered Markdown.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub selector: Option<Vec<String>>,
 }
 
 /// One server's live lifecycle and what it is doing.
@@ -673,10 +691,15 @@ pub struct LspServerStatus {
 }
 
 /// Result of `lsp.status`.
+///
+/// `page` is the same facts as one Markdown table: one row per server, ordered by
+/// server name, with the lifecycle, whether the handshake finished and the
+/// progress windows that are still open.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct LspStatusResult {
   pub workspace: String,
   pub servers: Vec<LspServerStatus>,
+  pub page: ReadPage,
 }
 
 /// `lsp.capabilities` parameters: one workspace, and an optional document path
@@ -687,6 +710,10 @@ pub struct LspCapabilitiesParams {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub path: Option<String>,
+  /// Document line ranges over the rendered Markdown.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub selector: Option<Vec<String>>,
 }
 
 /// One server's `initialize` answer.
@@ -706,10 +733,15 @@ pub struct LspServerCapabilities {
 }
 
 /// Result of `lsp.capabilities`.
+///
+/// `page` is the same facts as one Markdown section per server, ordered by server
+/// name: the handshake state in the heading and the `initialize` answer as one
+/// fenced JSON block, supplied exactly as the server sent it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct LspCapabilitiesResult {
   pub workspace: String,
   pub servers: Vec<LspServerCapabilities>,
+  pub page: ReadPage,
 }
 
 /// `lsp.reload` parameters.

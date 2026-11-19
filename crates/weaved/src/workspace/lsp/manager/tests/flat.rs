@@ -109,10 +109,12 @@ async fn a_raw_request_carries_the_callers_method_and_payload() {
     }),
     5_000,
   );
+  let store = streams("lsp-raw-short");
   let terminal = answered(super::request(
     task,
     Arc::clone(&registry),
     Arc::clone(&services),
+    Arc::clone(&store),
   ))
   .await;
   let sent = request
@@ -127,6 +129,18 @@ async fn a_raw_request_carries_the_callers_method_and_payload() {
   assert_eq!(answer.server, SERVER);
   assert_eq!(answer.method, "custom/ping");
   assert_eq!(answer.result, json!({ "pong": true }));
+  assert_eq!(
+    answer.page.text, "1:```json\n2:{\n3:  \"pong\": true\n4:}\n5:```",
+    "a structured reply is one deterministic fenced JSON document"
+  );
+  assert_eq!(
+    answer.result_id, None,
+    "a short reply is answered whole and stores nothing"
+  );
+  assert!(
+    store.list(None).expect("list the results").is_empty(),
+    "nothing was sealed, so the store holds nothing"
+  );
   drop(driven.join().expect("peer"));
   services.stop_workspace("proj");
 }
@@ -153,10 +167,12 @@ async fn a_raw_request_propagates_the_servers_error() {
     json!({ "workspace": "proj", "method": "custom/missing", "payload": {} }),
     5_000,
   );
+  let store = streams("lsp-raw-error");
   let terminal = answered(super::request(
     task,
     Arc::clone(&registry),
     Arc::clone(&services),
+    Arc::clone(&store),
   ))
   .await;
   let Terminal::Err(error) = terminal else {
@@ -168,6 +184,10 @@ async fn a_raw_request_propagates_the_servers_error() {
   assert_eq!(data["server"], SERVER);
   assert_eq!(data["method"], "custom/missing");
   assert_eq!(data["code"], -32601);
+  assert!(
+    store.list(None).expect("list the results").is_empty(),
+    "a refused method seals nothing"
+  );
   drop(driven.join().expect("peer"));
   services.stop_workspace("proj");
 }
@@ -209,6 +229,7 @@ async fn an_auto_built_request_fills_the_document_and_the_position() {
     task,
     Arc::clone(&registry),
     Arc::clone(&services),
+    streams("lsp-request"),
   ))
   .await;
   let sent = request
@@ -253,6 +274,7 @@ async fn an_auto_built_workspace_symbol_request_carries_only_the_query() {
     task,
     Arc::clone(&registry),
     Arc::clone(&services),
+    streams("lsp-request"),
   ))
   .await;
   let sent = request
@@ -289,6 +311,7 @@ async fn a_request_that_needs_a_position_without_one_is_refused() {
     task,
     Arc::clone(&registry),
     Arc::clone(&services),
+    streams("lsp-request"),
   ))
   .await;
   let Terminal::Err(error) = terminal else {
@@ -317,6 +340,7 @@ async fn a_request_for_a_name_that_is_not_a_method_is_refused() {
     task,
     Arc::clone(&registry),
     Arc::clone(&services),
+    streams("lsp-request"),
   ))
   .await;
   let Terminal::Err(error) = terminal else {
@@ -325,6 +349,173 @@ async fn a_request_for_a_name_that_is_not_a_method_is_refused() {
   assert_eq!(error.code, ErrorCode::BadFrame);
   assert_eq!(error.reason(), Some("lsp_request_invalid"));
   assert_eq!(error.data.expect("data")["method"], "hover");
+  services.stop_workspace("proj");
+}
+
+#[tokio::test]
+async fn a_long_reply_is_sealed_once_and_later_pages_read_the_copy() {
+  let (_root, services, registry, peer) = served("lsp-flat-raw-sealed");
+  // 3000 short lines: past the inline budget and past the default folded window.
+  let body: String = (0..3000)
+    .map(|index| format!("line {index:04} ..............................\n"))
+    .collect();
+  let reply = body.clone();
+  let driven = std::thread::spawn(move || {
+    let mut peer = peer;
+    peer.expect_initialize();
+    peer.expect("initialized");
+    peer.answer_request("custom/long", json!(reply));
+    peer
+  });
+  let store = streams("lsp-raw-sealed");
+  let task = navigation_task(
+    "q1",
+    REQUEST,
+    json!({ "workspace": "proj", "method": "custom/long" }),
+    5_000,
+  );
+  let terminal = answered(super::request(
+    task,
+    Arc::clone(&registry),
+    Arc::clone(&services),
+    Arc::clone(&store),
+  ))
+  .await;
+  let Terminal::Ok(value) = terminal else {
+    panic!("a long reply is still a successful call");
+  };
+  let answer: LspRequestResult = serde_json::from_value(value).expect("request shape");
+  assert_eq!(
+    answer.result,
+    json!(body),
+    "the value keeps the structured reply"
+  );
+  let id = answer.result_id.clone().expect("a long reply is sealed");
+  assert_eq!(answer.page.first_line, 1);
+  assert_eq!(answer.page.total_lines, 3000);
+  assert_eq!(answer.page.last_line, 2000);
+  assert!(answer.page.truncated);
+  let next = answer.page.next_selector.clone().expect("a continuation");
+  assert_eq!(next, vec!["folded:2001-3000".to_string()]);
+  // The method is over before any page is read: only the sealed copy can answer.
+  drop(driven.join().expect("peer"));
+  services.stop_workspace("proj");
+  let key = store.resolve(None, &id).expect("the sealed reply");
+  let head = store.page(&key, &[]).expect("the stored head");
+  assert_eq!(
+    head.text, answer.page.text,
+    "the preview and the stored head are one document"
+  );
+  let tail = store.page(&key, &next).expect("the stored tail");
+  assert!(
+    tail.text.starts_with("2001:line 2000 "),
+    "the tail continues at the folded line the preview named: {}",
+    &tail.text[..40]
+  );
+  assert_eq!(tail.total_lines, 3000);
+  assert!(!tail.truncated);
+  assert_eq!(
+    tail.next_selector, None,
+    "the stored reply ends where it ends"
+  );
+}
+
+#[test]
+fn a_spilled_reply_previews_the_stored_bare_cr_at_eof() {
+  let store = streams("lsp-raw-cr-at-eof");
+  let body = format!("{}\r", "x".repeat(52_800));
+  let (preview, pending) = super::super::page::sealed(&store, None, &body).expect("captured reply");
+  let id = pending.id().expect("sealed");
+  let key = store.resolve(None, &id).expect("result key");
+  let saved = store.page(&key, &[]).expect("stored page");
+  assert!(saved.text.ends_with('\r'));
+  assert_eq!(preview.text, saved.text);
+  assert_eq!(preview.total_lines, saved.total_lines);
+  drop(pending);
+  assert!(
+    store.resolve(None, &id).is_err(),
+    "unpublished results are discarded"
+  );
+}
+
+#[test]
+fn an_inline_reply_preserves_the_bare_carriage_return_at_eof() {
+  let store = streams("lsp-raw-inline-cr");
+  let (preview, pending) =
+    super::super::page::sealed(&store, None, "x\r\r\ny\r").expect("inline reply");
+  assert_eq!(preview.text, "1:x\r\n2:y\r");
+  assert_eq!(pending.id(), None);
+}
+
+#[test]
+fn the_retention_limit_counts_content_not_raw_or_jsonl_bytes() {
+  let store = crate::stream::open_store(
+    crate::test_support::temp_dir("lsp-raw-retention"),
+    result_core::Limits {
+      retain: 4096,
+      compact_at: 8192,
+      ..result_core::Limits::default()
+    },
+  )
+  .expect("open a small store");
+  let (page, pending) = super::super::page::sealed(&store, None, &"x\n".repeat(2049))
+    .expect("content fits despite raw and encoded byte sizes");
+  let id = pending.id().expect("sealed");
+  pending.publish();
+  assert_eq!(page.next_selector, Some(vec!["folded:2001-2049".into()]));
+  let key = store.resolve(None, &id).expect("published result");
+  let tail = store
+    .page(&key, &page.next_selector.unwrap())
+    .expect("tail");
+  assert!(tail.text.ends_with("2049:x"));
+  assert!(!tail.truncated);
+
+  let Err(error) = super::super::page::sealed(&store, None, &"x\n".repeat(4097)) else {
+    panic!("an over-limit reply must not seal a partial result");
+  };
+  assert_eq!(error.reason(), Some("result_too_large"));
+  assert_eq!(store.list(None).expect("list the results").len(), 1);
+}
+
+#[tokio::test]
+async fn a_null_reply_is_a_document_not_a_failure() {
+  let (_root, services, registry, peer) = served("lsp-flat-raw-null");
+  let driven = std::thread::spawn(move || {
+    let mut peer = peer;
+    peer.expect_initialize();
+    peer.expect("initialized");
+    peer.answer_request("custom/optional", json!(null));
+    peer
+  });
+  let task = navigation_task(
+    "q1",
+    REQUEST,
+    json!({
+        "workspace": "proj",
+        "method": "custom/optional",
+        "payload": {},
+    }),
+    5_000,
+  );
+  let terminal = answered(super::request(
+    task,
+    Arc::clone(&registry),
+    Arc::clone(&services),
+    streams("lsp-raw-null"),
+  ))
+  .await;
+  let Terminal::Ok(value) = terminal else {
+    panic!("a server that answered null is a successful call");
+  };
+  let answer: LspRequestResult = serde_json::from_value(value).expect("request shape");
+  assert_eq!(
+    answer.result,
+    json!(null),
+    "the null answer is kept as it is"
+  );
+  assert_eq!(answer.page.text, "1:```json\n2:null\n3:```");
+  assert_eq!(answer.result_id, None);
+  drop(driven.join().expect("peer"));
   services.stop_workspace("proj");
 }
 
@@ -687,6 +878,15 @@ async fn capabilities_report_what_the_server_advertised() {
     }),
     "the server's own initialize answer is passed through"
   );
+  assert_eq!(
+    answer.page.text,
+    "1:## rust-analyzer (initialized)\n\
+     2:\n\
+     3:```json\n\
+     4:{\"documentFormattingProvider\":true,\"documentSymbolProvider\":{\"label\":\"symbols\"},\"hoverProvider\":true}\n\
+     5:```",
+    "the capabilities document is one fenced section per server"
+  );
   drop(driven.join().expect("peer"));
   services.stop_workspace("proj");
 }
@@ -753,6 +953,13 @@ async fn status_reports_the_lifecycle_and_the_open_progress_windows() {
   assert_eq!(window.title.as_deref(), Some("Indexing"));
   assert_eq!(window.message.as_deref(), Some("crates"));
   assert_eq!(window.percentage, Some(5));
+  assert_eq!(
+    answer.page.text,
+    "1:| Server | Status | Initialized | Indexing |\n\
+     2:| --- | --- | --- | --- |\n\
+     3:| rust-analyzer | running | initialized | begin Indexing: crates 5% |",
+    "the status document is the same facts as one table"
+  );
   drop(driven.join().expect("peer"));
   services.stop_workspace("proj");
 }

@@ -132,6 +132,20 @@ export const READ_CAPABILITIES = {
     multipleRanges: true,
     defaultItems: 2000,
   },
+  'lsp.status': {
+    action: 'lsp.status',
+    unit: 'logical',
+    raw: true,
+    multipleRanges: true,
+    defaultItems: 2000,
+  },
+  'lsp.capabilities': {
+    action: 'lsp.capabilities',
+    unit: 'logical',
+    raw: true,
+    multipleRanges: true,
+    defaultItems: 2000,
+  },
   'lsp.diagnostics': {
     action: 'lsp.diagnostics',
     unit: 'logical',

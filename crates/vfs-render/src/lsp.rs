@@ -3,18 +3,28 @@
 //! One document per call. Every server the workspace declared keeps its place,
 //! and every fact that server named stays in the server's own order, so the same
 //! answer always spells the same lines. A server that failed is a section of its
-//! own rather than a dropped answer, and nothing here rewrites the Markdown a
-//! server already authored: hover contents are supplied line for line.
+//! own rather than a dropped answer, and nothing here rewrites the text a server
+//! authored: hover contents are supplied line for line, and a server's own JSON
+//! answer is fenced as it arrived.
 //!
-//! Sections are `##` headings over a table, or, for hover, over the server's own
-//! text. The shared line core owns folding, `raw`, numbering and the
-//! continuation, so a page here cannot disagree with `read` about what a line is.
+//! Sections are `##` headings over a table, over the server's own text, or over
+//! one fenced JSON block; the live-status document is a single table. The shared
+//! line core owns folding, `raw`, numbering and the continuation, so a page here
+//! cannot disagree with `read` about what a line is.
+//!
+//! [`reply_document`] is the one view whose content is a raw reply: a string
+//! payload is lent to the caller unchanged, and every other JSON value becomes one
+//! deterministic fenced block.
 
+use std::borrow::Cow;
 use std::fmt::Write;
 
 use serde_json::Value;
 use sigil_protocol::error::ProtocolError;
-use sigil_protocol::rpc::lsp::{LspCodeAction, LspLocation, LspRange, LspSymbol};
+use sigil_protocol::rpc::lsp::{
+  LspCodeAction, LspLocation, LspProgress, LspRange, LspServerCapabilities, LspServerStatus,
+  LspSymbol,
+};
 use sigil_protocol::rpc::workspace::WorkspaceService;
 use vfs_core::{Capability, LineError, LinePage};
 
@@ -62,6 +72,174 @@ pub fn read_servers(
     tokens,
     capability,
   )
+}
+
+/// Every configured language server and its live state as one table.
+///
+/// `indexing` keeps the progress windows the server has opened and not ended, in
+/// the order it reported them: the fact that work is still running is what a
+/// reader needs, and a window that carries only a token still appears.
+///
+/// Rows are ordered by server name, compared as code points, so two nodes that
+/// hold the same servers spell the same document.
+///
+/// # Errors
+/// Returns a selector error from the shared line reader.
+pub fn read_status(
+  rows: &[LspServerStatus],
+  tokens: &[String],
+  capability: Capability,
+) -> Result<LinePage, LineError> {
+  const HEADER: [&str; 2] = [
+    "| Server | Status | Initialized | Indexing |",
+    "| --- | --- | --- | --- |",
+  ];
+  let mut ordered: Vec<&LspServerStatus> = rows.iter().collect();
+  ordered.sort_unstable_by(|left, right| left.server.cmp(&right.server));
+  if ordered.is_empty() {
+    return read_view(
+      1,
+      |_, out| out.push_str("No language servers."),
+      tokens,
+      capability,
+    );
+  }
+  let mut progress = String::new();
+  read_view(
+    HEADER.len() + ordered.len(),
+    |index, out| {
+      if let Some(line) = HEADER.get(index) {
+        out.push_str(line);
+        return;
+      }
+      let row = ordered[index - HEADER.len()];
+      out.push('|');
+      push_identity_cell(out, &row.server);
+      let _ = write!(
+        out,
+        " {} | {} |",
+        row.status.as_str(),
+        if row.initialized {
+          "initialized"
+        } else {
+          "not initialized"
+        }
+      );
+      progress.clear();
+      progress_of(&row.indexing, &mut progress);
+      push_cell(out, &progress);
+    },
+    tokens,
+    capability,
+  )
+}
+
+/// One server's progress windows as the text of a table cell.
+///
+/// Entries keep the server's own order and are separated by `, `; each one is the
+/// window's kind, its title when it carries one, and then its message and
+/// percentage when it carries those.
+fn progress_of(entries: &[LspProgress], out: &mut String) {
+  for (index, entry) in entries.iter().enumerate() {
+    if index > 0 {
+      out.push_str(", ");
+    }
+    out.push_str(entry.kind.as_str());
+    if let Some(title) = &entry.title {
+      out.push(' ');
+      out.push_str(title);
+    }
+    let message = entry.message.is_some();
+    if message || entry.percentage.is_some() {
+      out.push_str(": ");
+    }
+    if let Some(text) = &entry.message {
+      out.push_str(text);
+    }
+    if let Some(percentage) = entry.percentage {
+      if message {
+        out.push(' ');
+      }
+      let _ = write!(out, "{percentage}%");
+    }
+  }
+}
+
+/// Every configured language server and the `initialize` answer it gave.
+///
+/// One section per server, ordered by name: the handshake state in the heading and
+/// the capabilities object as one fenced JSON block. The JSON is the server's own
+/// answer and stays exactly as it arrived — compact, so it is one logical line and
+/// a line break inside a value can never end the fence early.
+///
+/// # Errors
+/// Returns a selector error from the shared line reader.
+pub fn read_capabilities(
+  rows: &[LspServerCapabilities],
+  tokens: &[String],
+  capability: Capability,
+) -> Result<LinePage, LineError> {
+  /// Heading, blank, fence open, JSON, fence close.
+  const SECTION: usize = 5;
+  let mut ordered: Vec<&LspServerCapabilities> = rows.iter().collect();
+  ordered.sort_unstable_by(|left, right| left.server.cmp(&right.server));
+  if ordered.is_empty() {
+    return read_view(
+      1,
+      |_, out| out.push_str("No language servers."),
+      tokens,
+      capability,
+    );
+  }
+  let bodies: Vec<String> = ordered
+    .iter()
+    .map(|row| serde_json::to_string(&row.capabilities).expect("a JSON value always serializes"))
+    .collect();
+  // One blank line between sections belongs to neither, so it is counted here and
+  // rendered as the closing line of the section before it.
+  let stride = SECTION + 1;
+  read_view(
+    SECTION * ordered.len() + ordered.len() - 1,
+    |index, out| {
+      let local = index % stride;
+      let row = ordered[index / stride];
+      match local {
+        0 => {
+          out.push_str("## ");
+          push_text(out, &row.server);
+          out.push_str(if row.initialized {
+            " (initialized)"
+          } else {
+            " (not initialized)"
+          });
+        }
+        2 => out.push_str("```json"),
+        3 => out.push_str(&bodies[index / stride]),
+        4 => out.push_str("```"),
+        _ => {}
+      }
+    },
+    tokens,
+    capability,
+  )
+}
+
+/// The model-facing document of one raw `lsp.request` reply.
+///
+/// A string result is supplied exactly as the server returned it: it is text the
+/// server authored, so it is neither re-fenced nor re-escaped. Every other JSON
+/// value, `null` included, becomes one fenced JSON block, so a real `null` answer
+/// stays distinguishable from a failed call. The block keeps `serde_json`'s own
+/// two-space layout and sorted object keys, so the same answer always spells the
+/// same document.
+pub fn reply_document(result: &Value) -> Cow<'_, str> {
+  match result {
+    Value::String(text) => Cow::Borrowed(text),
+    _ => Cow::Owned(format!(
+      "```json\n{}\n```",
+      serde_json::to_string_pretty(result).expect("a JSON value always serializes")
+    )),
+  }
 }
 
 /// One server's locations, or the failure that kept it from naming any.

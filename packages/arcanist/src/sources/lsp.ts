@@ -17,9 +17,10 @@ import {
 } from 'sigil'
 
 import { CoreError } from '#arcanist/domain/errors'
-import { textProduced } from '#arcanist/render/text'
+import { pageText, textProduced } from '#arcanist/render/text'
+import { resultReadContinuation } from '#arcanist/sources/result'
 
-import type { WorkspaceStatusResult } from 'sigil'
+import type { LspRequestResult, WorkspaceStatusResult } from 'sigil'
 
 import type { Json } from '#arcanist/domain/errors'
 import type { Scope } from '#arcanist/domain/scope'
@@ -59,10 +60,6 @@ function textOf(value: unknown): string | undefined {
   return typeof value === 'string' ? value : undefined
 }
 
-function countOf(value: unknown): number | undefined {
-  return typeof value === 'number' ? value : undefined
-}
-
 /** The continuation hint naming the public tool that reads on. */
 function nextNote(
   tool: string,
@@ -82,20 +79,6 @@ function nextNote(
     .map(([key, value]) => `${key}: ${JSON.stringify(value)}`)
     .join(', ')
   return `\nnext: ${tool} { ${fields} }`
-}
-
-function renderProgress(value: unknown): string {
-  const progress = recordOf(value)
-  const kind = textOf(progress?.kind) ?? '?'
-  const title = textOf(progress?.title)
-  const message = textOf(progress?.message)
-  const percentage = countOf(progress?.percentage)
-  const head = title === undefined ? kind : `${kind} ${title}`
-  const parts = [
-    ...(message === undefined ? [] : [message]),
-    ...(percentage === undefined ? [] : [`${percentage}%`]),
-  ]
-  return parts.length === 0 ? head : `${head}: ${parts.join(' ')}`
 }
 
 function renderEdits(value: unknown): string {
@@ -170,32 +153,6 @@ function renderRenameFile(result: unknown): string {
   ].join('\n')
 }
 
-function renderStatus(result: unknown): string {
-  const servers = arrayOf(recordOf(result)?.servers)
-  return (
-    servers
-      .map((server) => {
-        const row = recordOf(server)
-        const indexing = arrayOf(row?.indexing).map(renderProgress)
-        return `${textOf(row?.server) ?? '?'} (${textOf(row?.status) ?? '?'}) ${row?.initialized === true ? 'initialized' : 'not initialized'}${indexing.length === 0 ? '' : ` indexing: ${indexing.join(', ')}`}`
-      })
-      .join('\n') || '(no language servers)'
-  )
-}
-
-function renderCapabilities(result: unknown): string {
-  const servers = arrayOf(recordOf(result)?.servers)
-  return (
-    servers
-      .map((server) => {
-        const row = recordOf(server)
-        const capabilities = row?.capabilities
-        return `${textOf(row?.server) ?? '?'} (${row?.initialized === true ? 'initialized' : 'not initialized'}): ${capabilities === undefined ? '{}' : JSON.stringify(capabilities)}`
-      })
-      .join('\n') || '(no language servers)'
-  )
-}
-
 function renderReload(result: unknown): string {
   const servers = arrayOf(recordOf(result)?.servers)
   return (
@@ -212,8 +169,10 @@ function renderReload(result: unknown): string {
 /**
  * Render one native answer; the value always stays the wire's own result.
  */
-function renderResult(result: unknown, op: LspOp): string {
+function renderResult(result: unknown, op: Exclude<LspOp, 'request'>): string {
   switch (op) {
+    case 'status':
+    case 'capabilities':
     case 'diagnostics':
     case 'definition':
     case 'implementation':
@@ -228,12 +187,6 @@ function renderResult(result: unknown, op: LspOp): string {
       return renderRename(result)
     case 'rename_file':
       return renderRenameFile(result)
-    case 'request':
-      return JSON.stringify(recordOf(result)?.result ?? null, null, 2)
-    case 'status':
-      return renderStatus(result)
-    case 'capabilities':
-      return renderCapabilities(result)
     case 'reload':
       return renderReload(result)
   }
@@ -252,11 +205,15 @@ function paramsOf(op: LspOp, workspace: string, input: LspInput): Record<string,
   const base = { workspace }
   switch (op) {
     case 'status':
-      return base
+      return { ...base, ...(input.selector === undefined ? {} : { selector: input.selector }) }
     case 'reload':
       return { ...base, ...(input.server === undefined ? {} : { server: input.server }) }
     case 'capabilities':
-      return { ...base, ...(input.path === undefined ? {} : { path: input.path }) }
+      return {
+        ...base,
+        ...(input.path === undefined ? {} : { path: input.path }),
+        ...(input.selector === undefined ? {} : { selector: input.selector }),
+      }
     case 'symbols':
       return {
         ...base,
@@ -341,9 +298,8 @@ export function lspSource(rpc: RpcPort): LspSource {
           'LSP needs a workspace target; pass target: "ws:<workspace>" or set a default target',
         )
       }
-      // The `lsp` view is the node's own rendered table of the servers it
-      // manages, paged by the shared core, so the listing is the same document
-      // `lsp_stat` would describe rather than a host-side rearrangement of it.
+      // The node pages its brief server table. Detailed progress is a separate
+      // live document read by lsp_stat.
       const params = { name: scope.workspace, view: 'lsp', selector: selector ?? [] }
       const status =
         deadlineMs === undefined
@@ -375,6 +331,14 @@ export function lspSource(rpc: RpcPort): LspSource {
           : await rpc.request<unknown>(scope.node, method, params, {
               deadlineMs: input.deadlineMs,
             })
+      if (op === 'request') {
+        const { page, result_id: id } = result as LspRequestResult
+        if (id === undefined) return textProduced(result as Json, page.text)
+        const label = page.next_selector === undefined ? 'stored' : 'next'
+        const address = resultReadContinuation(scope, id, page.next_selector ?? [])
+        return textProduced(result as Json, pageText(page, `${label}: ${address}`))
+      }
+
       const text = renderResult(result, op)
       const next = recordOf(recordOf(result)?.page)?.next_selector
       if (!Array.isArray(next)) return textProduced(result as Json, text)
@@ -385,7 +349,8 @@ export function lspSource(rpc: RpcPort): LspSource {
         delete replay.apply
         delete replay.query
       }
-      const note = nextNote(`lsp_${op}`, next, scope.workspace, input.deadlineMs, replay)
+      const tool = op === 'status' ? 'lsp_stat' : `lsp_${op}`
+      const note = nextNote(tool, next, scope.workspace, input.deadlineMs, replay)
       return textProduced(result as Json, `${text}${note}`)
     },
   }

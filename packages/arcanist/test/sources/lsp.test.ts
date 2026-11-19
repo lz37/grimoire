@@ -219,7 +219,7 @@ describe('lsp source', () => {
     })
   })
 
-  it('projects native lifecycle and capability answers without renaming fields', async () => {
+  it('continues the native status and capability pages without changing their scope', async () => {
     const status = {
       workspace: 'proj',
       servers: [
@@ -233,10 +233,12 @@ describe('lsp source', () => {
         },
         { server: 'ts', status: 'stopped', initialized: false, indexing: [] },
       ],
+      page: page('1:## ra (running)\n2:Initialized\n3:Indexing: report index: crates 42%', ['4-6']),
     }
     const capabilities = {
       workspace: 'proj',
       servers: [{ server: 'ra', initialized: true, capabilities: { hoverProvider: true } }],
+      page: page('1:## ra (initialized)\n2:```json', ['3-4']),
     }
     const reload = {
       workspace: 'proj',
@@ -252,18 +254,24 @@ describe('lsp source', () => {
     })
     const source = lspSource(port)
 
-    const statusOutcome = await source.query(scope, 'status', { deadlineMs: 12_000 })
+    const statusOutcome = await source.query(scope, 'status', {
+      deadlineMs: 12_000,
+      selector: ['1-3'],
+    })
     expect(statusOutcome.value).toEqual(status)
     expect(statusOutcome.text).toBe(
-      'ra (running) initialized indexing: report index: crates 42%\nts (stopped) not initialized',
+      `${status.page.text}\nnext: lsp_stat { target: "ws:proj", timeout: 12, selector: ["4-6"] }`,
     )
 
     const capabilitiesOutcome = await source.query(scope, 'capabilities', {
       path: 'src/a.ts',
+      selector: ['1-2'],
       deadlineMs: 30_000,
     })
     expect(capabilitiesOutcome.value).toEqual(capabilities)
-    expect(capabilitiesOutcome.text).toBe('ra (initialized): {"hoverProvider":true}')
+    expect(capabilitiesOutcome.text).toBe(
+      `${capabilities.page.text}\nnext: lsp_capabilities { target: "ws:proj", path: "src/a.ts", timeout: 30, selector: ["3-4"] }`,
+    )
 
     const reloadOutcome = await source.query(scope, 'reload', {
       server: 'ra',
@@ -276,13 +284,13 @@ describe('lsp source', () => {
       {
         node: 'dev',
         method: 'lsp.status',
-        params: { workspace: 'proj' },
+        params: { workspace: 'proj', selector: ['1-3'] },
         options: { deadlineMs: 12_000 },
       },
       {
         node: 'dev',
         method: 'lsp.capabilities',
-        params: { workspace: 'proj', path: 'src/a.ts' },
+        params: { workspace: 'proj', path: 'src/a.ts', selector: ['1-2'] },
         options: { deadlineMs: 30_000 },
       },
       {
@@ -377,6 +385,7 @@ describe('lsp source', () => {
       server: 'ra',
       method: 'textDocument/hover',
       result: { contents: 'string' },
+      page: page('1:```json\n2:{\n3:  "contents": "string"\n4:}\n5:```'),
     }
     const { port, calls } = makeRpc(() => raw)
     const source = lspSource(port)
@@ -387,7 +396,7 @@ describe('lsp source', () => {
       deadlineMs: 30_000,
     })
     expect(explicit.value).toEqual(raw)
-    expect(explicit.text).toBe('{\n  "contents": "string"\n}')
+    expect(explicit.text).toBe(raw.page.text)
 
     await source.query(scope, 'request', {
       method: 'workspace/symbol',
@@ -409,6 +418,47 @@ describe('lsp source', () => {
       line: 1,
       symbol: 'Order',
     })
+  })
+
+  it('hands off a stored request to result_read, not another LSP request', async () => {
+    const reply = {
+      workspace: 'proj',
+      server: 'ra',
+      method: 'workspace/describe',
+      result: 'complete text',
+      result_id: 'epoch-9',
+      page: page('1:preview', ['folded:2001-4000']),
+    }
+    const { port, request } = makeRpc(() => reply)
+    const answer = await lspSource(port).query(scope, 'request', {
+      method: reply.method,
+      deadlineMs: 30_000,
+    })
+
+    expect(answer.value).toBe(reply)
+    expect(answer.text).toBe(
+      '1:preview\nnext: result_read { target: "ws:proj", id: "epoch-9", selector: ["folded:2001-4000"] }',
+    )
+    expect(request).toHaveBeenCalledTimes(1)
+  })
+
+  it('names a sealed result even when its entire preview fits', async () => {
+    const reply = {
+      workspace: 'proj',
+      server: 'ra',
+      method: 'workspace/describe',
+      result: 'whole response',
+      result_id: 'epoch-9',
+      page: page('1:whole response'),
+    }
+    const answer = await lspSource(makeRpc(() => reply).port).query(scope, 'request', {
+      method: reply.method,
+      deadlineMs: 30_000,
+    })
+
+    expect(answer.text).toBe(
+      '1:whole response\nstored: result_read { target: "ws:proj", id: "epoch-9", selector: [] }',
+    )
   })
 
   it('propagates a native reload timeout instead of rendering a completed reload', async () => {

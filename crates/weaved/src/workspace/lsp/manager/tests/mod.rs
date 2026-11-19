@@ -54,6 +54,16 @@ fn second() -> LspServer {
   }
 }
 
+/// A result store for one test: a reply long enough to be sealed lands here, and a
+/// short one never touches the directory.
+fn streams(label: &str) -> Arc<crate::stream::StreamStore> {
+  crate::stream::open_store(
+    crate::test_support::temp_dir(label),
+    result_core::Limits::default(),
+  )
+  .expect("open the result store")
+}
+
 /// A workspace with one file the configured server handles.
 fn project(label: &str) -> (PathBuf, PathBuf) {
   let root = crate::test_support::temp_dir(label);

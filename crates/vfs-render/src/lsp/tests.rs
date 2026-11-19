@@ -1,15 +1,19 @@
 use serde_json::json;
 use sigil_protocol::error::{ErrorCode, ProtocolError};
-use sigil_protocol::rpc::lsp::{LspCodeAction, LspLocation, LspPoint, LspRange, LspSymbol};
+use sigil_protocol::rpc::lsp::{
+  LspCodeAction, LspLocation, LspPoint, LspProgress, LspProgressKind, LspRange,
+  LspServerCapabilities, LspServerStatus, LspSymbol,
+};
 use sigil_protocol::rpc::workspace::{WorkspaceService, WorkspaceStatus};
 use vfs_core::{
-  LSP_CODE_ACTIONS_LOGICAL, LSP_DIAGNOSTICS_LOGICAL, LSP_HOVER_LOGICAL, LSP_LIST, LSP_REFERENCES,
-  LSP_SYMBOLS,
+  LSP_CAPABILITIES, LSP_CODE_ACTIONS_LOGICAL, LSP_DIAGNOSTICS_LOGICAL, LSP_HOVER_LOGICAL, LSP_LIST,
+  LSP_REFERENCES, LSP_STATUS, LSP_SYMBOLS,
 };
 
 use super::{
   ServerActions, ServerDiagnostics, ServerHover, ServerLocations, ServerSymbols, read_actions,
-  read_diagnostics, read_hover, read_locations, read_servers, read_symbols,
+  read_capabilities, read_diagnostics, read_hover, read_locations, read_servers, read_status,
+  read_symbols, reply_document,
 };
 
 fn tokens(list: &[&str]) -> Vec<String> {
@@ -307,4 +311,138 @@ fn the_same_answer_always_spells_the_same_bytes() {
     read_locations(&servers, &tokens(&["folded:1-2000"]), LSP_REFERENCES).expect("a page")
   };
   assert_eq!(build(), build());
+}
+
+fn status_row(server: &str, state: WorkspaceStatus, indexing: Vec<LspProgress>) -> LspServerStatus {
+  LspServerStatus {
+    server: server.to_string(),
+    status: state,
+    initialized: state == WorkspaceStatus::Running,
+    indexing,
+  }
+}
+
+#[test]
+fn status_spells_one_row_per_server_in_name_order() {
+  let rows = [
+    status_row(
+      "ts",
+      WorkspaceStatus::Stopped,
+      vec![LspProgress {
+        token: json!("ts/indexing"),
+        kind: LspProgressKind::Begin,
+        title: Some("Indexing".to_string()),
+        message: None,
+        percentage: None,
+      }],
+    ),
+    status_row("ra", WorkspaceStatus::Running, Vec::new()),
+  ];
+  let page = read_status(&rows, &raw(), LSP_STATUS).expect("a page");
+  assert_eq!(
+    page.text,
+    "| Server | Status | Initialized | Indexing |\n\
+     | --- | --- | --- | --- |\n\
+     | ra | running | initialized |  |\n\
+     | ts | stopped | not initialized | begin Indexing |"
+  );
+  assert_eq!(page.total_lines, 4);
+}
+
+#[test]
+fn a_progress_window_spells_its_message_and_percentage() {
+  let rows = [status_row(
+    "ra",
+    WorkspaceStatus::Running,
+    vec![
+      LspProgress {
+        token: json!("ra/indexing"),
+        kind: LspProgressKind::Report,
+        title: Some("Indexing".to_string()),
+        message: Some("128/256".to_string()),
+        percentage: Some(50),
+      },
+      LspProgress {
+        token: json!("ra/fetch"),
+        kind: LspProgressKind::Begin,
+        title: None,
+        message: Some("downloading".to_string()),
+        percentage: None,
+      },
+    ],
+  )];
+  let page = read_status(&rows, &raw(), LSP_STATUS).expect("a page");
+  assert_eq!(
+    page.text,
+    "| Server | Status | Initialized | Indexing |\n\
+     | --- | --- | --- | --- |\n\
+     | ra | running | initialized | report Indexing: 128/256 50%, begin: downloading |"
+  );
+}
+
+#[test]
+fn status_without_servers_says_so() {
+  let page = read_status(&[], &raw(), LSP_STATUS).expect("a page");
+  assert_eq!(page.text, "No language servers.");
+  assert_eq!(page.total_lines, 1);
+}
+
+#[test]
+fn capabilities_spell_one_fenced_section_per_server() {
+  let rows = [
+    LspServerCapabilities {
+      server: "ts".to_string(),
+      initialized: false,
+      capabilities: serde_json::Value::Null,
+    },
+    LspServerCapabilities {
+      server: "ra".to_string(),
+      initialized: true,
+      capabilities: json!({ "textDocumentSync": 1, "definitionProvider": true }),
+    },
+  ];
+  let page = read_capabilities(&rows, &raw(), LSP_CAPABILITIES).expect("a page");
+  assert_eq!(
+    page.text,
+    "## ra (initialized)\n\
+     \n\
+     ```json\n\
+     {\"definitionProvider\":true,\"textDocumentSync\":1}\n\
+     ```\n\
+     \n\
+     ## ts (not initialized)\n\
+     \n\
+     ```json\n\
+     null\n\
+     ```"
+  );
+  assert_eq!(page.total_lines, 11);
+}
+
+#[test]
+fn capabilities_without_servers_say_so() {
+  let page = read_capabilities(&[], &raw(), LSP_CAPABILITIES).expect("a page");
+  assert_eq!(page.text, "No language servers.");
+}
+
+#[test]
+fn a_string_reply_is_the_document_itself() {
+  let reply = json!("hover 你好 😀\nsecond line");
+  let document = reply_document(&reply);
+  assert_eq!(document, "hover 你好 😀\nsecond line");
+}
+
+#[test]
+fn other_replies_are_one_deterministic_fenced_json_block() {
+  assert_eq!(
+    reply_document(&json!({ "b": 1, "a": [true, null] })),
+    "```json\n{\n  \"a\": [\n    true,\n    null\n  ],\n  \"b\": 1\n}\n```"
+  );
+  // A real null answer is a fact of its own, not silence.
+  assert_eq!(
+    reply_document(&serde_json::Value::Null),
+    "```json\nnull\n```"
+  );
+  assert_eq!(reply_document(&json!(7)), "```json\n7\n```");
+  assert_eq!(reply_document(&json!([])), "```json\n[]\n```");
 }

@@ -177,8 +177,9 @@ describe('tool contract catalog', () => {
     expect(CONTRACTS).toHaveLength(41)
     expect(new Set(CONTRACTS.map((entry) => entry.name)).size).toBe(41)
     expect(new Set(CONTRACTS.map((entry) => entry.adapter)).size).toBe(41)
-    expect(CONTRACTS.filter((entry) => entry.nextSelectable)).toHaveLength(23)
+    expect(CONTRACTS.filter((entry) => entry.nextSelectable)).toHaveLength(25)
     expect(CONTRACTS.filter((entry) => entry.resultable).map((entry) => entry.name)).toEqual([
+      'lsp_request',
       'mcp_tool_call',
       'shell',
     ])

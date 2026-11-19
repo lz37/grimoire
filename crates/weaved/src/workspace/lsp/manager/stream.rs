@@ -22,13 +22,15 @@ use serde_json::Value;
 use sigil_protocol::error::{ErrorCode, ProtocolError};
 use sigil_protocol::rpc::lsp::{
   LspCapabilitiesParams, LspCodeActionsParams, LspReloadParams, LspReloadResult,
-  LspRenameFileParams, LspRenameParams, LspRequestParams, LspStatusParams, LspSymbolsParams,
+  LspRenameFileParams, LspRenameParams, LspRequestParams, LspRequestResult, LspStatusParams,
+  LspSymbolsParams,
 };
 
 use super::queries::REASON_LSP_NO_SERVER;
 use super::reload::{Accepted, REASON_LSP_RELOAD_IN_PROGRESS, ReloadJob};
 use super::{LspRuntime, REASON_LSP_UNCONFIGURED, target, task_failed};
 use crate::exec::{StreamTask, Terminal, cancelled, deadline_error, decode, encode};
+use crate::stream::StreamStore;
 use crate::workspace::Registry;
 
 /// One request: decode it, bound it by the caller's budget, answer it.
@@ -57,7 +59,7 @@ where
         () = stop.stopped() => Terminal::Err(cancelled("cancelled")),
         () = tokio::time::sleep(budget) => Terminal::Err(deadline_error(budget)),
         outcome = work(params, budget) => match outcome {
-            Ok(value) => encode(Ok::<_, ProtocolError>(value)),
+            Ok(value) => Terminal::Ok(value),
             Err(error) => Terminal::Err(error),
         },
     }
@@ -73,7 +75,8 @@ pub fn status(
   bounded::<LspStatusParams, _>(task, move |params, _budget| {
     Box::pin(async move {
       let servers = configured(&registry, &params.workspace).await?;
-      super::encode_navigation(services.status(&params.workspace, &servers))
+      let selector = params.selector.unwrap_or_default();
+      super::encode_navigation(services.status(&params.workspace, &servers, &selector)?)
     })
   })
 }
@@ -107,8 +110,9 @@ pub fn capabilities(
         &root,
         &selected,
         &access,
+        params.selector.as_deref().unwrap_or_default(),
         Instant::now() + budget,
-      );
+      )?;
       super::encode_navigation(result)
     })
   })
@@ -238,12 +242,21 @@ pub fn rename_file(
 }
 
 /// One `lsp.request` request.
+///
+/// The method runs once. Its reply is laid out as one document and handed to the
+/// caller's result store before it is paged, so a reply too long for the inline
+/// budget is sealed and every later page reads that copy rather than replaying the
+/// method.
 pub fn request(
   task: StreamTask,
   registry: Arc<Registry>,
   services: Arc<LspRuntime>,
+  streams: Arc<StreamStore>,
 ) -> BoxFuture<'static, Terminal> {
+  let agent = task.request.agent.clone();
+  let stop = task.stop.clone();
   bounded::<LspRequestParams, _>(task, move |params, budget| {
+    let deadline = Instant::now() + budget;
     Box::pin(async move {
       let servers = configured(&registry, &params.workspace).await?;
       let (root, access) = roots(&registry, &params.workspace).await?;
@@ -254,7 +267,7 @@ pub fn request(
       let position = params
         .line
         .map(|line| (line, params.column, params.symbol.clone()));
-      let result = services
+      let reply = services
         .request(
           &params.workspace,
           &root,
@@ -266,7 +279,34 @@ pub fn request(
           budget,
         )
         .await?;
-      super::encode_navigation(result)
+      // The deadline can expire while the filesystem is writing a result. A
+      // dropped task output discards the still-unpublished capture.
+      let (value, pending) = tokio::task::spawn_blocking(move || {
+        if Instant::now() >= deadline {
+          return Err(deadline_error(budget));
+        }
+        let document = vfs_render::lsp::reply_document(&reply.result);
+        let (page, pending) = super::page::sealed(&streams, agent, &document)?;
+        let value = super::encode_navigation(LspRequestResult {
+          workspace: reply.workspace,
+          server: reply.server,
+          method: reply.method,
+          result: reply.result,
+          page,
+          result_id: pending.id(),
+        })?;
+        Ok((value, pending))
+      })
+      .await
+      .map_err(task_failed)??;
+      if stop.is_stopped() {
+        return Err(cancelled("cancelled"));
+      }
+      if Instant::now() >= deadline {
+        return Err(deadline_error(budget));
+      }
+      pending.publish();
+      Ok(value)
     })
   })
 }

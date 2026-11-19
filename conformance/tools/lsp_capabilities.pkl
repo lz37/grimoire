@@ -3,12 +3,14 @@ import "shared/Tool.pkl"
 tool = new Tool.Tool {
   name = "lsp_capabilities"
   description =
-    "Describe the capabilities of every language server matching path, or of all servers when path is omitted."
+    "Read capabilities of every language server matching path, or all servers when path is omitted. Copy the next selector to continue the same query."
   adapter = "lsp.capabilities"
+  next_selectable = true
 
   parameters {
     ["target"] = Tool.workspaceTarget
     ["path"] = Tool.string("Optional file path used to select the matching language servers")
+    ["selector"] = Tool.selector
     ["timeout"] = Tool.boundedInteger("Request timeout in seconds, between 5 and 300", 5, 300)
   }
 

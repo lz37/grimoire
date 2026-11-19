@@ -3,11 +3,13 @@ import "shared/Tool.pkl"
 tool = new Tool.Tool {
   name = "lsp_stat"
   description =
-    "Report language-server lifecycle and indexing status for every language server of the selected workspace."
+    "Read lifecycle and indexing status for the selected workspace's language servers. Copy the next selector to continue."
   adapter = "lsp.status"
+  next_selectable = true
 
   parameters {
     ["target"] = Tool.workspaceTarget
+    ["selector"] = Tool.selector
     ["timeout"] = Tool.boundedInteger("Request timeout in seconds, between 5 and 300", 5, 300)
   }
 

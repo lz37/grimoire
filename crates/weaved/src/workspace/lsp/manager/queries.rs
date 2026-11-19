@@ -41,11 +41,11 @@ use sigil_protocol::error::{ErrorCode, ProtocolError, REASON_ALREADY_EXISTS};
 use sigil_protocol::rpc::lsp::{
   LspAppliedAction, LspCapabilitiesResult, LspCodeAction, LspCodeActionsParams,
   LspCodeActionsResult, LspRenameFileParams, LspRenameFileResult, LspRenameParams, LspRenameResult,
-  LspRequestParams, LspRequestResult, LspServerCapabilities, LspServerStatus, LspStatusResult,
-  LspSymbol, LspSymbolsParams, LspSymbolsResult,
+  LspRequestParams, LspServerCapabilities, LspServerStatus, LspStatusResult, LspSymbol,
+  LspSymbolsParams, LspSymbolsResult,
 };
 use sigil_protocol::rpc::workspace::WorkspaceStatus;
-use vfs_core::{LSP_CODE_ACTIONS_LOGICAL, LSP_SYMBOLS, Selector};
+use vfs_core::{LSP_CAPABILITIES, LSP_CODE_ACTIONS_LOGICAL, LSP_STATUS, LSP_SYMBOLS, Selector};
 use vfs_render::lsp::{ServerActions, ServerSymbols, read_actions, read_symbols};
 
 use super::{
@@ -77,7 +77,16 @@ pub(crate) const REASON_LSP_REQUEST_NO_POSITION: &str = "lsp_request_no_position
 
 impl LspRuntime {
   /// Every configured server's lifecycle and progress windows.
-  pub(crate) fn status(&self, workspace: &str, servers: &[LspServer]) -> LspStatusResult {
+  ///
+  /// # Errors
+  /// Returns the selector error when `selector` is not valid for the status
+  /// document.
+  pub(crate) fn status(
+    &self,
+    workspace: &str,
+    servers: &[LspServer],
+    selector: &[String],
+  ) -> Result<LspStatusResult, ProtocolError> {
     let rows = match self.live(workspace) {
       Some(service) => service.states(servers),
       None => servers
@@ -90,10 +99,15 @@ impl LspRuntime {
         })
         .collect(),
     };
-    LspStatusResult {
+    let page = super::page::read(
+      vfs_render::lsp::read_status(&rows, selector, LSP_STATUS),
+      LSP_STATUS.action.as_ref(),
+    )?;
+    Ok(LspStatusResult {
       workspace: workspace.to_string(),
       servers: rows,
-    }
+      page,
+    })
   }
 
   /// Start every selected server and report the capabilities each answered with.
@@ -101,27 +115,38 @@ impl LspRuntime {
   /// A server that cannot start is `initialized: false` with `null` capabilities
   /// rather than a failed call: the answer is about what the workspace's servers
   /// can do, and one broken entry does not make another one's capabilities unknown.
+  ///
+  /// # Errors
+  /// Returns the selector error when `selector` is not valid for the capabilities
+  /// document.
   pub(crate) fn capabilities(
     &self,
     workspace: &str,
     root: &Path,
     servers: &[LspServer],
     access: &Environment,
+    selector: &[String],
     deadline: Instant,
-  ) -> LspCapabilitiesResult {
+  ) -> Result<LspCapabilitiesResult, ProtocolError> {
     let service = self.workspace(workspace, root, access);
-    LspCapabilitiesResult {
+    let rows: Vec<LspServerCapabilities> = service
+      .capabilities(servers, deadline)
+      .into_iter()
+      .map(|(server, capabilities)| LspServerCapabilities {
+        server,
+        initialized: capabilities.is_some(),
+        capabilities: capabilities.unwrap_or(Value::Null),
+      })
+      .collect();
+    let page = super::page::read(
+      vfs_render::lsp::read_capabilities(&rows, selector, LSP_CAPABILITIES),
+      LSP_CAPABILITIES.action.as_ref(),
+    )?;
+    Ok(LspCapabilitiesResult {
       workspace: workspace.to_string(),
-      servers: service
-        .capabilities(servers, deadline)
-        .into_iter()
-        .map(|(server, capabilities)| LspServerCapabilities {
-          server,
-          initialized: capabilities.is_some(),
-          capabilities: capabilities.unwrap_or(Value::Null),
-        })
-        .collect(),
-    }
+      servers: rows,
+      page,
+    })
   }
 
   /// Every server this workspace has started, in name order.
@@ -616,6 +641,9 @@ impl LspRuntime {
 
   /// Send one method with the caller's own parameters, or with parameters this
   /// node builds from the document and position it was given.
+  ///
+  /// The answer is the reply itself: the page and any sealed result are the
+  /// transport's, because only the transport holds the caller's result store.
   #[allow(clippy::too_many_arguments)]
   pub(crate) async fn request(
     &self,
@@ -627,7 +655,7 @@ impl LspRuntime {
     document: Option<&Path>,
     position_parts: Option<(u32, Option<u32>, Option<String>)>,
     budget: Duration,
-  ) -> Result<LspRequestResult, ProtocolError> {
+  ) -> Result<RawReply, ProtocolError> {
     if !params.method.contains('/') {
       return Err(
         ProtocolError::new(
@@ -676,13 +704,25 @@ impl LspRuntime {
       deadline,
     )
     .await?;
-    Ok(LspRequestResult {
+    Ok(RawReply {
       workspace: workspace.to_string(),
       server: config.name,
       method: params.method.clone(),
       result: answer,
     })
   }
+}
+
+/// One raw reply before the protocol's page envelope exists.
+///
+/// The page and any sealed result belong to the transport, which holds the
+/// caller's result store; the reply itself carries only what the server said, so
+/// the same facts can be paged without the LSP runtime knowing about storage.
+pub(crate) struct RawReply {
+  pub(crate) workspace: String,
+  pub(crate) server: String,
+  pub(crate) method: String,
+  pub(crate) result: Value,
 }
 
 /// The one configured entry a single-server call uses.

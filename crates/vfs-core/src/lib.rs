@@ -22,12 +22,13 @@ mod text;
 pub mod fold;
 
 pub use capability::{
-  Capability, CapabilityUnit, FS_LIST, FS_READ, JOB_LIST, LSP_CODE_ACTIONS,
+  Capability, CapabilityUnit, FS_LIST, FS_READ, JOB_LIST, LSP_CAPABILITIES, LSP_CODE_ACTIONS,
   LSP_CODE_ACTIONS_LOGICAL, LSP_DEFINITION, LSP_DEFINITION_LOGICAL, LSP_DIAGNOSTICS,
   LSP_DIAGNOSTICS_LOGICAL, LSP_HOVER, LSP_HOVER_LOGICAL, LSP_IMPLEMENTATION,
-  LSP_IMPLEMENTATION_LOGICAL, LSP_LIST, LSP_REFERENCES, LSP_SYMBOLS, LSP_TYPE_DEFINITION, MCP_LIST,
-  MCP_RESOURCE_TEXT, MCP_RESOURCES, MCP_TOOL_DESCRIBE, NODE_INFO, RESULT_LIST, RESULT_READ,
-  SEARCH_GLOB, SEARCH_GREP, SEARCH_GREP_COUNT, WORKSPACE_LIST, WORKSPACE_STATUS,
+  LSP_IMPLEMENTATION_LOGICAL, LSP_LIST, LSP_REFERENCES, LSP_REQUEST, LSP_STATUS, LSP_SYMBOLS,
+  LSP_TYPE_DEFINITION, MCP_LIST, MCP_RESOURCE_TEXT, MCP_RESOURCES, MCP_TOOL_DESCRIBE, NODE_INFO,
+  RESULT_LIST, RESULT_READ, SEARCH_GLOB, SEARCH_GREP, SEARCH_GREP_COUNT, WORKSPACE_LIST,
+  WORKSPACE_STATUS,
 };
 pub use image::{IMAGE_ACTION, ImageSelection, is_image_token};
 pub use items::{
@@ -35,7 +36,7 @@ pub use items::{
 };
 pub use lines::{LineError, LinePage, LineSource, read_lines};
 pub use selector::{Coordinate, Selector, SelectorError, Span};
-pub use text::{TextPage, read_text, read_text_page};
+pub use text::{TextPage, read_captured_text_page, read_text, read_text_page};
 
 #[cfg(test)]
 mod tests {

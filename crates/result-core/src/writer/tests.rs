@@ -438,6 +438,9 @@ fn a_compaction_keeps_meta_and_invalidates_the_checkpoints() {
   // A read leaves a checkpoint set behind, which the rewrite must invalidate.
   let _before = page(&harness, &stream, &["1-5"]);
   let generation = store.generation(&key);
+  // One line past `Y` is what makes a rewrite due: `Yp` alone has nothing to
+  // drop while the folded bytes still fit.
+  stream.write(Channel::Stdout, b"line 1200\n");
   stream.finish(EndReason::SourceEnd);
   assert!(
     store.generation(&key) > generation,
@@ -450,7 +453,7 @@ fn a_compaction_keeps_meta_and_invalidates_the_checkpoints() {
     "first_line moved to {}",
     after.first_line
   );
-  assert_eq!(after.total_lines, 1200, "the numbering never resets");
+  assert_eq!(after.total_lines, 1201, "the numbering never resets");
   let all = records(&harness, &stream);
   assert_eq!(all[0].kind(), "meta", "the rewrite keeps the meta record");
   assert_eq!(all.last().map(Record::kind), Some("end"));
@@ -466,6 +469,78 @@ fn a_compaction_keeps_meta_and_invalidates_the_checkpoints() {
   assert!(!first.0, "the first kept record starts its line");
   assert_eq!(first.2, after.first_line, "and it is `first_line`");
   assert!(!first.1, "a whole line was kept, not a partial one");
+}
+
+/// Each record costs more than the folded text it carries, so a file can pass
+/// `Yp` while every folded byte still fits `Y`. Nothing is excess then: no
+/// rewrite, no dropped head, and a read returns the whole text unchanged.
+#[test]
+fn jsonl_overhead_past_compact_at_keeps_every_line() {
+  // A 2 KiB retention with a rewrite trigger barely above it: one short line
+  // renders to a record dozens of times its folded byte, so `written` crosses
+  // `Yp` long before `logical` can reach `Y`.
+  let harness = Harness::open(Limits {
+    retain: 2048,
+    compact_at: 2304,
+    discard: 4096,
+    ..Limits::default()
+  });
+  let store = Arc::clone(&harness.store);
+  let stream = Stream::create(Arc::clone(&store), None, 1024).expect("create");
+  let key = stream.key().expect("path");
+  let generation = store.generation(&key);
+  const LINES: u64 = 400;
+  for _ in 0..LINES {
+    stream.write(Channel::Stdout, b"x\n");
+  }
+  let facts = stream.finish(EndReason::SourceEnd);
+  // The precondition this test is about: the file is past `Yp` on record
+  // overhead alone, while the folded bytes it holds are still inside `Y`.
+  assert!(
+    facts.bytes_kept > harness.limits.compact_at,
+    "the file outgrew the rewrite threshold: {} bytes",
+    facts.bytes_kept
+  );
+  assert!(
+    facts.bytes_seen <= harness.limits.retain,
+    "the folded text never reached `Y`: {} bytes",
+    facts.bytes_seen
+  );
+  assert_eq!(
+    store.generation(&key),
+    generation,
+    "with nothing to drop the file is not rewritten"
+  );
+  assert!(!facts.head_dropped, "no line was dropped");
+  assert!(!facts.partial_first_line, "no line was cut");
+  assert_eq!(facts.bytes_seen, LINES, "one folded byte per short line");
+  assert_eq!(facts.total_lines, LINES, "every line was numbered");
+  let stored = text(&harness, &stream);
+  assert_eq!(facts.bytes_kept as usize, stored.len());
+  // The stored file is the meta record, one whole record per line, and `end`:
+  // an unnecessary rewrite would have marked the first kept record `partial`.
+  let all = records(&harness, &stream);
+  assert_eq!(all.first().map(Record::kind), Some("meta"));
+  assert_eq!(all.last().map(Record::kind), Some("end"));
+  let kept = all.iter().filter(|record| record.kind() == "r").count();
+  assert_eq!(kept as u64, LINES, "one record per short line");
+  assert!(
+    !stored.contains("\"partial\":true"),
+    "no kept record was marked as a cut line"
+  );
+  // A read returns the complete text from line 1, without truncation.
+  let whole = format!("1-{LINES}");
+  let numbered = page(&harness, &stream, &[whole.as_str()]);
+  assert_eq!(numbered.first_line, 1);
+  assert_eq!(numbered.total_lines, LINES);
+  assert!(!numbered.head_dropped, "the head is intact");
+  assert!(!numbered.partial_first_line);
+  assert!(!numbered.truncated);
+  let expected: Vec<String> = (1..=LINES).map(|line| format!("{line}:x")).collect();
+  assert_eq!(numbered.text, expected.join("\n"));
+  // `raw` shows the exact producer text: one `x` per line, nothing missing.
+  let raw = page(&harness, &stream, &[whole.as_str(), "raw"]);
+  assert_eq!(raw.text, vec!["x"; LINES as usize].join("\n"));
 }
 
 // ---------------------------------------------------------------------------
@@ -682,8 +757,11 @@ fn a_folded_line_keeps_one_number_for_every_continuation() {
   assert_eq!(shown.total_lines, 2);
 }
 
-/// `Y` is folded bytes: repeated rewrites of twelve hundred nine-byte lines
-/// leave the exact whole-line tail 1104..=1200, with the `meta` record in front.
+/// `Y` is folded bytes: a rewrite keeps the last `Y` of them and drops whole
+/// lines from the head. Twelve hundred nine-byte lines therefore settle on the
+/// last 455 lines, 746..=1200, with the `meta` record in front. The physical file
+/// stays above `Yp` on record overhead alone, which is why the next line rewrites
+/// again rather than the tail growing past `Y`.
 #[test]
 fn a_compaction_drops_whole_lines_and_keeps_an_exact_tail() {
   let harness = narrow();
@@ -695,7 +773,7 @@ fn a_compaction_drops_whole_lines_and_keeps_an_exact_tail() {
   let facts = stream.finish(EndReason::SourceEnd);
   let text = text(&harness, &stream);
   let mut expected = vec![meta_record()];
-  for line in 1104..=1200 {
+  for line in 746..=1200 {
     expected.push(segment_record(
       line,
       false,
@@ -710,11 +788,11 @@ fn a_compaction_drops_whole_lines_and_keeps_an_exact_tail() {
   assert_eq!(facts.bytes_seen, 10_800);
   assert_eq!(facts.bytes_kept as usize, text.len());
   assert_eq!(facts.total_lines, 1200, "the numbering never resets");
-  let page = page(&harness, &stream, &["1104-1108"]);
-  assert_eq!(page.first_line, 1104);
+  let page = page(&harness, &stream, &["746-750"]);
+  assert_eq!(page.first_line, 746);
   assert_eq!(page.total_lines, 1200);
   assert!(page.head_dropped);
-  assert!(page.text.starts_with("1104:line 1103\n"), "{:?}", page.text);
+  assert!(page.text.starts_with("746:line 0745\n"), "{:?}", page.text);
 }
 
 /// A single line larger than the whole retention budget cannot be dropped as a

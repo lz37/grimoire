@@ -30,6 +30,28 @@ const RANGE = {
   end: { line: 0, character: 6 },
 }
 
+/**
+ * The line count of the custom method's payload.
+ *
+ * The mode scenario asks for `e2e/large` and reads the result on: the default
+ * first window is folded lines 1-2000, so 4100 lines span three windows. Every
+ * line carries a filler so the whole reply crosses the 50 KiB inline budget and
+ * is sealed, while the last window stays small enough to assert its exact tail
+ * in the bounded JSON log.
+ */
+const LARGE_ROWS = 4100
+
+/** Filler that keeps the whole payload over the inline budget. */
+const LARGE_FILLER = 'x'.repeat(40)
+
+/** The large payload as plain text: one numbered row per line. */
+function largePayload(): string {
+  return Array.from(
+    { length: LARGE_ROWS },
+    (_, index) => `row-${String(index + 1).padStart(4, '0')} ${LARGE_FILLER}`,
+  ).join('\n')
+}
+
 interface Message {
   readonly id?: unknown
   readonly method?: unknown
@@ -149,6 +171,11 @@ function handle(message: Message): void {
         id,
         result: { contents: { kind: 'markdown', value: 'hover 你好 😀' }, range: RANGE },
       })
+      return
+    case 'e2e/large':
+      // A string result is a text payload: the node supplies it plainly, so the
+      // scenario can name exact folded lines without a fenced JSON prefix.
+      write({ id, result: largePayload() })
       return
     default:
       write({ id, error: { code: -32601, message: `method not found: ${String(method)}` } })

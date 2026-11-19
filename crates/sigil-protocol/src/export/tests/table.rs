@@ -1066,6 +1066,8 @@ pub(super) fn samples() -> Vec<Sample> {
         server: "rust-analyzer".to_string(),
         method: "rust-analyzer/analyzerStatus".to_string(),
         result: serde_json::json!({ "crates": [] }),
+        page: page("1:```json\n2:{\n3:  \"crates\": []\n4:}\n5:```"),
+        result_id: Some("0-1".to_string()),
       },
     ),
     sample(
@@ -1082,6 +1084,7 @@ pub(super) fn samples() -> Vec<Sample> {
       "LspStatusParams",
       LspStatusParams {
         workspace: "proj".to_string(),
+        selector: Some(vec!["folded:1-2000".to_string()]),
       },
     ),
     sample(
@@ -1098,6 +1101,7 @@ pub(super) fn samples() -> Vec<Sample> {
       LspStatusResult {
         workspace: "proj".to_string(),
         servers: Vec::new(),
+        page: page("1:| Server | Status | Initialized | Indexing |"),
       },
     ),
     sample(
@@ -1105,6 +1109,7 @@ pub(super) fn samples() -> Vec<Sample> {
       LspCapabilitiesParams {
         workspace: "proj".to_string(),
         path: Some("src/a.rs".to_string()),
+        selector: Some(vec!["folded:1-2000".to_string()]),
       },
     ),
     sample(
@@ -1120,6 +1125,7 @@ pub(super) fn samples() -> Vec<Sample> {
       LspCapabilitiesResult {
         workspace: "proj".to_string(),
         servers: Vec::new(),
+        page: page("1:## rust-analyzer (initialized)"),
       },
     ),
     sample(

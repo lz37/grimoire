@@ -97,7 +97,7 @@ const EXPECTED_TOOLS: Record<string, ExpectedTool> = {
   grep: ['fs.grep', NODE_WORKSPACE_TARGETS, 'logical', true, false],
   job_kill: ['job.kill', NODE_WORKSPACE_TARGETS, null, false, false],
   job_ls: ['job.list', null, 'logical', true, false],
-  lsp_capabilities: ['lsp.capabilities', WORKSPACE_TARGET, null, false, false],
+  lsp_capabilities: ['lsp.capabilities', WORKSPACE_TARGET, 'logical', true, false],
   lsp_code_actions: ['lsp.code_actions', WORKSPACE_TARGET, 'logical', true, false],
   lsp_definition: ['lsp.definition', WORKSPACE_TARGET, 'logical', true, false],
   lsp_diagnostics: ['lsp.diagnostics', WORKSPACE_TARGET, 'logical', true, false],
@@ -108,8 +108,8 @@ const EXPECTED_TOOLS: Record<string, ExpectedTool> = {
   lsp_reload: ['lsp.reload', WORKSPACE_TARGET, null, false, false],
   lsp_rename: ['lsp.rename', WORKSPACE_TARGET, null, false, false],
   lsp_rename_file: ['lsp.rename_file', WORKSPACE_TARGET, null, false, false],
-  lsp_request: ['lsp.request', WORKSPACE_TARGET, null, false, false],
-  lsp_stat: ['lsp.status', WORKSPACE_TARGET, null, false, false],
+  lsp_request: ['lsp.request', WORKSPACE_TARGET, null, false, true],
+  lsp_stat: ['lsp.status', WORKSPACE_TARGET, 'logical', true, false],
   lsp_symbols: ['lsp.symbols', WORKSPACE_TARGET, 'logical', true, false],
   lsp_type_definition: ['lsp.type_definition', WORKSPACE_TARGET, 'logical', true, false],
   mcp_ls: ['mcp.list', ALL_TARGETS, 'logical', true, false],
@@ -291,14 +291,14 @@ void test('execution, result, next, and interruption sets match the frozen contr
     .filter(([, expected]) => expected[3])
     .map(([name]) => name)
     .toSorted()
-  assert.equal(expectedNext.length, 23)
+  assert.equal(expectedNext.length, 25)
   assert.deepEqual(
     contracts.filter(({ next_selectable }) => next_selectable).map(({ name }) => name),
     expectedNext,
   )
   assert.deepEqual(
     contracts.filter(({ resultable }) => resultable).map(({ name }) => name),
-    ['mcp_tool_call', 'shell'],
+    ['lsp_request', 'mcp_tool_call', 'shell'],
   )
   assert.deepEqual(
     contracts.filter(({ interruptible }) => interruptible).map(({ name }) => name),

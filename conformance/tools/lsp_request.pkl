@@ -3,8 +3,9 @@ import "shared/Tool.pkl"
 tool = new Tool.Tool {
   name = "lsp_request"
   description =
-    "Send a raw LSP method with JSON payload, or auto-build payload from path and position fields."
+    "Send one raw LSP method with JSON payload, or build parameters from path and position. Use `result_read` to continue a stored response."
   adapter = "lsp.request"
+  resultable = true
 
   parameters {
     ["target"] = Tool.workspaceTarget

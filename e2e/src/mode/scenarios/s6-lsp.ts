@@ -1,12 +1,14 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { readNdjson } from '../../harness/events.ts'
 import { NODES, ROOT_A } from '../config.ts'
 
 import type { Check, Scenario } from '../scenario.ts'
 
 interface TraceEntry {
   readonly message?: {
+    readonly method?: unknown
     readonly params?: {
       readonly position?: { readonly line?: unknown; readonly character?: unknown }
     }
@@ -60,10 +62,35 @@ export const s6Lsp: Scenario = {
     },
     { tool: 'lsp_hover', args: { path: 'src/sample.rs', line: 1, column: 5, timeout: 30 } },
     { tool: 'lsp_stat', args: { timeout: 30 } },
+    {
+      tool: 'lsp_stat',
+      args: { target: 'ws:root', selector: ['folded:1-1'], timeout: 30 },
+    },
+    {
+      tool: 'lsp_stat',
+      args: { target: 'ws:root', selector: ['folded:2-2'], timeout: 30 },
+    },
     { tool: 'lsp_capabilities', args: { path: 'src/sample.rs', timeout: 30 } },
+    {
+      tool: 'lsp_capabilities',
+      args: { target: 'ws:root', path: 'src/sample.rs', selector: ['folded:1-1'], timeout: 30 },
+    },
+    {
+      tool: 'lsp_capabilities',
+      args: { target: 'ws:root', path: 'src/sample.rs', selector: ['folded:2-2'], timeout: 30 },
+    },
     {
       tool: 'lsp_request',
       args: { query: 'textDocument/hover', path: 'src/sample.rs', line: 1, column: 5, timeout: 30 },
+    },
+    { tool: 'lsp_request', args: { query: 'e2e/large', timeout: 30 } },
+    {
+      tool: 'result_read',
+      args: { target: 'ws:root', id: '$RESULT_ID', selector: '$NEXT_SELECTOR' },
+    },
+    {
+      tool: 'result_read',
+      args: { target: 'ws:root', id: '$RESULT_ID', selector: '$NEXT_SELECTOR' },
     },
     { tool: 'lsp_reload', args: { server: 'e2e', timeout: 20 } },
     { text: 'lsp complete' },
@@ -84,8 +111,15 @@ export const s6Lsp: Scenario = {
       renameFile,
       hover,
       stat,
+      statHead,
+      statNext,
       capabilities,
+      capabilitiesHead,
+      capabilitiesNext,
       request,
+      largeRequest,
+      firstRead,
+      secondRead,
       reload,
     ] = rows
     const checks: Check[] = []
@@ -149,18 +183,81 @@ export const s6Lsp: Scenario = {
       hover.result.includes('hover 你好 😀'),
       `hover carries the server's payload: ${hover.result.slice(0, 300)}`,
     ])
+    const inputOf = (row: (typeof rows)[number]): Record<string, unknown> => {
+      const input = row.input
+      return typeof input === 'object' && input !== null && !Array.isArray(input)
+        ? (input as Record<string, unknown>)
+        : {}
+    }
+    const selectorOf = (row: (typeof rows)[number]): readonly unknown[] => {
+      const selector = inputOf(row)['selector']
+      return Array.isArray(selector) ? selector : []
+    }
     checks.push([
-      stat.result.includes('e2e (running)') && stat.result.includes('initialized'),
+      stat.result.includes('| e2e | running | initialized |'),
       `lsp_stat reports lifecycle and initialization: ${stat.result.slice(0, 300)}`,
     ])
     checks.push([
-      capabilities.result.includes('initialized') &&
+      statHead.result.startsWith('1:') &&
+        statHead.result.includes(
+          'next: lsp_stat { target: "ws:root", timeout: 30, selector: ["folded:2-2"] }',
+        ),
+      `lsp_stat's logical continuation replays target and timeout: ${statHead.result}`,
+    ])
+    checks.push([
+      statNext.status === 'completed' && statNext.result.startsWith('2:'),
+      `the copied lsp_stat continuation serves the next document line: ${statNext.result.slice(0, 200)}`,
+    ])
+    checks.push([
+      capabilities.result.includes('## e2e (initialized)') &&
         capabilities.result.includes('"definitionProvider":true'),
       `lsp_capabilities reports what the server advertised: ${capabilities.result.slice(0, 300)}`,
     ])
     checks.push([
+      capabilitiesHead.result.startsWith('1:') &&
+        capabilitiesHead.result.includes(
+          'next: lsp_capabilities { target: "ws:root", path: "src/sample.rs", timeout: 30, selector: ["folded:2-2"] }',
+        ),
+      `lsp_capabilities' logical continuation replays target, path, and timeout: ${capabilitiesHead.result}`,
+    ])
+    checks.push([
+      capabilitiesNext.status === 'completed' && capabilitiesNext.result.startsWith('2:'),
+      `the copied lsp_capabilities continuation serves the next document line: ${capabilitiesNext.result.slice(0, 200)}`,
+    ])
+    checks.push([
       request.result.includes('hover 你好 😀'),
       `lsp_request forwards the raw method: ${request.result.slice(0, 300)}`,
+    ])
+    checks.push([
+      largeRequest.status === 'completed' && largeRequest.result.startsWith('1:row-0001'),
+      `the large reply's preview is the first default window: ${largeRequest.result.slice(0, 200)}`,
+    ])
+    const largeId = inputOf(firstRead)['id']
+    checks.push([
+      firstRead.status === 'completed' &&
+        secondRead.status === 'completed' &&
+        typeof largeId === 'string' &&
+        largeId.length > 0 &&
+        !largeId.includes('$') &&
+        largeId === inputOf(secondRead)['id'],
+      `both stored pages read the same sealed result address: ${String(largeId)} / ${String(inputOf(secondRead)['id'])}`,
+    ])
+    checks.push([
+      selectorOf(firstRead).length === 1 &&
+        selectorOf(firstRead)[0] === 'folded:2001-4000' &&
+        selectorOf(secondRead).length === 1 &&
+        selectorOf(secondRead)[0] === 'folded:4001-4100',
+      `the emitted selectors are reused verbatim: ${JSON.stringify([selectorOf(firstRead), selectorOf(secondRead)])}`,
+    ])
+    checks.push([
+      firstRead.result.startsWith('2001:row-2001'),
+      `the first read starts at the default window's boundary: ${firstRead.result.slice(0, 120)}`,
+    ])
+    checks.push([
+      secondRead.result.startsWith('4001:row-4001') &&
+        secondRead.result.includes('4100:row-4100') &&
+        !secondRead.result.includes('next: result_read'),
+      `the second read serves the exact tail of the same document: ${secondRead.result.slice(0, 120)} … ${secondRead.result.slice(-120)}`,
     ])
     checks.push([
       reload.status === 'completed' && reload.result.includes('e2e ('),
@@ -182,6 +279,13 @@ export const s6Lsp: Scenario = {
     checks.push([
       open1 !== undefined && open1.includes('😀漢'),
       'node-side: the server received the document text',
+    ])
+    const largeCalls = readNdjson<TraceEntry>(traceFile).filter(
+      (entry) => entry.message?.method === 'e2e/large',
+    )
+    checks.push([
+      largeCalls.length === 1,
+      `reading both stored pages never replays the raw request: ${largeCalls.length} e2e/large call(s)`,
     ])
     return checks
   },

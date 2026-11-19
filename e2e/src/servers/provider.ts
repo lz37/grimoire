@@ -124,20 +124,73 @@ function lastJobId(serialized: string): string | undefined {
   return matches.length === 0 ? undefined : matches[matches.length - 1][1]
 }
 
+/** The id and the exact selector one `result_read` continuation names. */
+interface ResultRef {
+  readonly id: string
+  readonly selector: readonly string[]
+}
+
+/**
+ * The most recent `result_read { ... }` continuation the conversation has seen.
+ *
+ * A sealed result's id is only known after the producing call came back, and the
+ * page that reads on names both the id and the selector as a JSON array. The
+ * conversation is a JSON string here, so the quotes around the id and the
+ * selector's elements may be escaped; the captured array is unescaped and parsed
+ * rather than reconstructed from an assumed offset.
+ */
+function lastResultRef(serialized: string): ResultRef | undefined {
+  const pattern =
+    /result_read \{ target: [^,]+, id: \\?"([A-Za-z0-9._:-]+)\\?", selector: (\[[^\]]*\])/gu
+  let ref: ResultRef | undefined
+  for (const match of serialized.matchAll(pattern)) {
+    // The last continuation is the only usable address: a later malformed hint
+    // must fail the step rather than silently fall back to an older result.
+    ref = undefined
+    try {
+      const parsed: unknown = JSON.parse(match[2].replaceAll('\\"', '"'))
+      if (Array.isArray(parsed) && parsed.every((item) => typeof item === 'string')) {
+        ref = { id: match[1], selector: parsed }
+      }
+    } catch {
+      // a malformed continuation is not a usable address
+    }
+  }
+  return ref
+}
+
 /**
  * `$JOB_ID` in any argument string is replaced with the job id the harness
  * scenario last saw, read back out of the conversation: the model has no memory
  * between steps here, so this is the only way a scripted turn can continue a
  * background job it just started.
+ *
+ * `$RESULT_ID` and `$NEXT_SELECTOR` do the same for a sealed result: the id
+ * becomes a string and the selector becomes the parsed array, never a guessed
+ * offset. A step that names them without a preceding continuation is a scenario
+ * defect, so it throws rather than sending a placeholder to the node.
  */
-function substitute(value: unknown, jobId: string | undefined): unknown {
+function substitute(
+  value: unknown,
+  jobId: string | undefined,
+  ref: ResultRef | undefined,
+): unknown {
   if (typeof value === 'string') {
+    if (value === '$RESULT_ID') {
+      if (ref === undefined) throw new Error('$RESULT_ID has no preceding result_read continuation')
+      return ref.id
+    }
+    if (value === '$NEXT_SELECTOR') {
+      if (ref === undefined)
+        throw new Error('$NEXT_SELECTOR has no preceding result_read continuation')
+      return [...ref.selector]
+    }
     return jobId === undefined ? value : value.replaceAll('$JOB_ID', jobId)
   }
-  if (Array.isArray(value)) return value.map((item) => substitute(item, jobId))
+  if (Array.isArray(value)) return value.map((item) => substitute(item, jobId, ref))
   if (value !== null && typeof value === 'object') {
     return Object.fromEntries(
-      Object.entries(value).map(([key, item]) => [key, substitute(item, jobId)]),
+      Object.entries(value).map(([key, item]) => [key, substitute(item, jobId, ref)]),
     )
   }
   return value
@@ -197,11 +250,17 @@ const server = http.createServer(async (req, res) => {
   if (step.delay_ms) await sleep(step.delay_ms)
 
   if (step.tool) {
-    const args = substitute(step.args ?? {}, lastJobId(serialized))
+    const args = substitute(step.args ?? {}, lastJobId(serialized), lastResultRef(serialized))
     sse(res, toolCallChunks(model, step.tool, args, `call_${index}`))
     return
   }
-  sse(res, textChunks(model, String(substitute(step.text ?? 'ok', lastJobId(serialized)))))
+  sse(
+    res,
+    textChunks(
+      model,
+      String(substitute(step.text ?? 'ok', lastJobId(serialized), lastResultRef(serialized))),
+    ),
+  )
 })
 
 server.listen(port, '127.0.0.1', () => {

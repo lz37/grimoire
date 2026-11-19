@@ -6,8 +6,10 @@
 //!
 //! * **A real line is split on `\n` from any source.** The fold never guesses a
 //!   line boundary from a length; a segment boundary is always inside one line.
-//! * **`\r\n` loses the `\r`.** A terminal line is the text between the two
-//!   control characters, and a carriage return is not part of it.
+//! * **`\r\n` loses exactly one `\r`.** Only the carriage return directly
+//!   before a line feed terminates that line, even when the pair straddles two
+//!   chunks; every other carriage return is content, including one that ends the
+//!   stream with no line feed after it.
 //! * **A break prefers whitespace.** Within the next `width` graphemes the last
 //!   whitespace is the cut, and the whitespace stays at the end of the earlier
 //!   segment; a run with no whitespace (CJK, base64, a hash) is cut exactly at
@@ -171,9 +173,17 @@ impl Folder {
     let mut rest = text;
     while let Some(index) = rest.find('\n') {
       let (head, after) = rest.split_at(index);
-      let line = head.strip_suffix('\r').unwrap_or(head);
-      self.push_fragment(line, emit);
-      self.end_line(emit);
+      if head.is_empty() {
+        // Nothing of the line arrived in this chunk, so a carriage return the
+        // previous chunk withheld sits directly before this line feed: it is
+        // the CR of a CRLF split across the boundary.
+        self.end_split_line(emit);
+      } else {
+        // Exactly the one carriage return directly before the line feed is the
+        // CRLF terminator; an earlier one belongs to the line.
+        self.push_fragment(head.strip_suffix('\r').unwrap_or(head), emit);
+        self.end_line(emit);
+      }
       rest = &after[1..];
     }
     self.push_fragment(rest, emit);
@@ -264,11 +274,28 @@ impl Folder {
     Some(tail)
   }
 
-  /// Close one real line: its held grapheme is final, and an empty line still counts.
+  /// Close one real line whose line feed arrived in this chunk.
+  ///
+  /// The tail the folder withheld is content here: the CRLF rule already ran on
+  /// the head, so a carriage return there was not the terminator.
   fn end_line(&mut self, emit: &mut impl FnMut(Segment, &str)) {
-    // A CR held from the previous chunk is CRLF's first half, not content.
+    self.close_line(emit, false);
+  }
+
+  /// Close one real line whose line feed starts the chunk.
+  ///
+  /// A carriage return withheld at the end of the previous chunk precedes this
+  /// line feed, so it is the CR of a CRLF split across the boundary and drops
+  /// exactly once. Any other withheld tail is content.
+  fn end_split_line(&mut self, emit: &mut impl FnMut(Segment, &str)) {
+    self.close_line(emit, true);
+  }
+
+  /// Close one real line: flush the withheld tail, and an empty line still counts.
+  fn close_line(&mut self, emit: &mut impl FnMut(Segment, &str), split_crlf: bool) {
+    // Only a CR that this line feed directly follows is CRLF's first half.
     if let Some(tail) = self.take_tail()
-      && tail != "\r"
+      && !(split_crlf && tail == "\r")
     {
       self.pending.push(tail);
     }
@@ -338,9 +365,8 @@ pub enum FoldedEvent<'a> {
 ///
 /// This is the streaming half of [`fold_line`]: the same 240-grapheme widths,
 /// the same preference for a whitespace cut, the same empty line, and the same
-/// treatment of a trailing `\r` as the first half of a CRLF. A source that
-/// cannot hold a whole file — the node's file reader — folds while it reads, so
-/// the segments it serves are exactly the ones an in-memory text would.
+/// CRLF rule. The node's file reader uses it instead of holding a whole file;
+/// it also strips a final bare CR to match that reader's logical-line view.
 ///
 /// The consumer sees one [`FoldedEvent::Segment`] per folded line in order and
 /// one [`FoldedEvent::EndLine`] after the last segment of each real line. An
@@ -425,7 +451,8 @@ impl FoldedStream {
     keep
   }
 
-  /// Close one real line, dropping a final `\r` because it opened a CRLF pair.
+  /// Close one file line, dropping one trailing CR just as the file reader's
+  /// logical-line path does.
   ///
   /// [`Folder::finish`] leaves the folder empty and ready for the next line, so
   /// one stream folds a whole text without a fresh allocation per line.
@@ -797,14 +824,12 @@ mod tests {
       "\r".to_string(),
     ];
     for line in cases {
-      // A trailing `\r` is the first half of a CRLF and is not content, which is
-      // the rule every line reader applies before folding.
-      let content = line.strip_suffix('\r').unwrap_or(&line);
-      let expected: Vec<String> = fold_line(content)
+      let normalized = line.strip_suffix('\r').unwrap_or(&line);
+      let expected: Vec<String> = fold_line(normalized)
         .split('\n')
         .map(|part| part.strip_prefix(CONTINUATION).unwrap_or(part).to_string())
         .collect();
-      assert_eq!(count(content), expected.len() as u64, "{line:?}");
+      assert_eq!(count(normalized), expected.len() as u64, "{line:?}");
       if line.is_empty() {
         // A whole text with no bytes has no lines; one empty *line* is one
         // folded line, which `count` reports.
@@ -847,13 +872,49 @@ mod tests {
     assert_eq!(kind, Segment::Start);
     assert_eq!(text, "one\rtwo");
     assert_eq!(count("one\rtwo"), 1);
-    // A final CR without a newline is the CRLF half the stream holds back, so it
-    // is dropped and creates no phantom segment.
+    // A node file's unterminated last line uses its existing trailing-CR rule.
     let trailing = format!("{}\r", "x".repeat(FOLD_WIDTH));
-    assert_eq!(streamed_segments(&trailing, 7).len(), 1);
-    // Once a source's CRLF rule lets that CR through, it is line content: the
-    // per-line fold keeps it in a segment of its own, and the count says so.
+    assert_eq!(
+      streamed_texts(&trailing, 7),
+      vec!["x".repeat(FOLD_WIDTH)],
+      "streaming and logical file reads agree at EOF"
+    );
     assert_eq!(count(&trailing), 2);
+  }
+
+  /// Fold one text pushed in chunks of `chunk` bytes.
+  fn fold_chunks(text: &str, chunk: usize) -> Vec<(Segment, String)> {
+    let chunks: Vec<&[u8]> = text.as_bytes().chunks(chunk.max(1)).collect();
+    fold(&chunks)
+  }
+
+  /// The segment texts one stream emits for a whole text.
+  fn streamed_texts(text: &str, chunk: usize) -> Vec<String> {
+    streamed_segments(text, chunk)
+      .into_iter()
+      .map(|(_, text)| text)
+      .collect()
+  }
+
+  #[test]
+  fn strips_exactly_one_crlf_terminator_in_any_chunking() {
+    // The CR directly before the line feed terminates the line; the CR before it
+    // is content, whether or not the pair straddles two chunks.
+    let input = "x\r\r\n";
+    for chunk in 1..=input.len() {
+      let folded = fold_chunks(input, chunk);
+      assert_eq!(texts(&folded), vec!["x\r"], "folder {chunk}");
+      let streamed = streamed_texts(input, chunk);
+      assert_eq!(streamed, vec!["x\r".to_string()], "stream {chunk}");
+    }
+    // A normal pair loses only its CR; a bare final CR is content.
+    assert_eq!(texts(&fold(&[b"x\r\n"])), vec!["x"]);
+    assert_eq!(texts(&fold(&[b"x\r"])), vec!["x\r"]);
+    assert_eq!(streamed_texts("x\r", 1), vec!["x".to_string()]);
+    assert_eq!(texts(&fold(&[b"a\r\r\nb\n"])), vec!["a\r", "b"]);
+    // A CR that does not precede the line feed is content even when the chunk
+    // boundary falls right after it.
+    assert_eq!(texts(&fold_chunks("a\rb\n", 2)), vec!["a\rb"]);
   }
 
   #[test]
