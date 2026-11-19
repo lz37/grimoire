@@ -318,8 +318,8 @@ impl<S: Storage> Store<S> {
   }
 
   /// One page of one result, addressed by the selector a file read uses.
-  pub fn page(&self, key: &Key, selector: &[String], max_bytes: usize) -> io::Result<Page> {
-    read::page(self, key, selector, max_bytes)
+  pub fn page(&self, key: &Key, selector: &[String]) -> io::Result<Page> {
+    read::page(self, key, selector)
   }
 
   /// The `end` record of a closed file, for a listing that wants the reason.

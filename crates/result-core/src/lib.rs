@@ -36,7 +36,7 @@ pub use limits::{
   Limits,
 };
 pub use port::{Append, Entry, Host, Source, Storage};
-pub use read::{DEFAULT_PAGE_BYTES, Page};
+pub use read::Page;
 pub use record::{
   Channel, EndReason, FORMAT_VERSION, Record, parse_record, render_record, write_record,
 };

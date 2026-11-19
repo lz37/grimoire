@@ -49,8 +49,10 @@ export const s7ShellJob: Scenario = {
       `a job's output is a stored result: ${output.result.slice(0, 300)}`,
     ])
     checks.push([
-      jobId !== undefined && list.result.includes(`${jobId} (running)`),
-      `job_ls names the job by the same handle: ${list.result.slice(0, 400)}`,
+      jobId !== undefined &&
+        list.result.includes('| Target | Job | Status |') &&
+        list.result.includes(`| node:${NODES.a.alias} | ${jobId} | running |`),
+      `job_ls returns a Markdown row for the running job: ${list.result.slice(0, 400)}`,
     ])
     checks.push([
       list.result.includes('bg demo') && list.result.includes(`node:${NODES.a.alias}`),
@@ -62,7 +64,9 @@ export const s7ShellJob: Scenario = {
     ])
     const after = listAfter.result
     checks.push([
-      !after.includes('(running)'),
+      jobId !== undefined &&
+        after.includes(`| ${jobId} |`) &&
+        !after.includes(`| ${jobId} | running |`),
       `job no longer running after kill: ${after.slice(0, 400)}`,
     ])
     return checks

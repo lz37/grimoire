@@ -440,7 +440,7 @@ describe('global source', () => {
     })
   })
 
-  it('keeps an oversized first global line to a prefix', async () => {
+  it('serves an oversized first global line whole', async () => {
     const body = 'x'.repeat(70_000)
     const source = globalSource({
       list: async () => [],
@@ -449,10 +449,12 @@ describe('global source', () => {
       delete: async () => {},
     })
     const page = await source.read('README.md')
-    expect(page.value).toMatchObject({ truncated: true })
+    expect(page.value).toMatchObject({ total_lines: 1, truncated: false })
     const text = textOf(page)
     expect(text.startsWith('1:')).toBe(true)
-    expect(Buffer.byteLength(text, 'utf8')).toBeLessThanOrEqual(64 * 1024)
+    expect(text).toContain('\n↳')
+    expect(text.endsWith('x')).toBe(true)
+    expect(Buffer.byteLength(text, 'utf8')).toBeGreaterThan(64 * 1024)
   })
 })
 

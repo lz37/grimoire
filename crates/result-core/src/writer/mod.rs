@@ -275,11 +275,11 @@ impl<S: Storage> Stream<S> {
   }
 
   /// One page of this result, addressed by the selector a file read uses.
-  pub fn page(&self, selector: &[String], max_bytes: usize) -> io::Result<read::Page> {
+  pub fn page(&self, selector: &[String]) -> io::Result<read::Page> {
     let key = self
       .key()
       .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "this result has no file"))?;
-    let page = read::page(self.store.as_ref(), &key, selector, max_bytes)?;
+    let page = read::page(self.store.as_ref(), &key, selector)?;
     self.store.touch(&key);
     Ok(page)
   }

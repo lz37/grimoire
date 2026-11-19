@@ -255,9 +255,8 @@ class Results implements HostResultProvider {
     const store = this.#live('read a result')
     let page: ResultPage
     try {
-      // The node's defaults: no selector is `[]` and no budget is `0`, which the
-      // core turns into its own page budget. Neither is decided here.
-      page = storePage(store, agentId, id, input.selector ?? [], input.maxBytes ?? 0)
+      // No selector is `[]`, which the core turns into its own default page.
+      page = storePage(store, agentId, id, input.selector ?? [])
     } catch (thrown) {
       const failure = asCoreError(thrown)
       // The core resolves the id inside the page call and answers `gone` for a

@@ -51,9 +51,6 @@ export function resultReadContinuation(
 /** The page plus the facts a caller needs to decide whether to read on. */
 function renderPage(page: ResultReadResult, place: ResultPlace, id: string): string {
   const notes: string[] = []
-  if (page.truncated) {
-    notes.push('the page stopped at its byte budget')
-  }
   if (page.facts.head_dropped) {
     notes.push(`the head was dropped; this result starts at line ${page.first_line}`)
   }
@@ -111,7 +108,6 @@ export function resultSource(rpc: RpcPort, agentId: string, host?: HostResultPor
         : await rpc.request<ResultReadResult>(place.node, METHOD_RESULT_READ, {
             id,
             ...(input.selector === undefined ? {} : { selector: input.selector }),
-            ...(input.maxBytes === undefined ? {} : { max_bytes: input.maxBytes }),
           })
       return textProduced(page, renderPage(page, place, id))
     },

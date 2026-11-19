@@ -256,7 +256,6 @@ fn resource_shapes_carry_pages_templates_and_text_only() {
       server: "docs".to_string(),
       uri: "file:///a".to_string(),
       selector: None,
-      max_bytes: None,
     }),
     json!({ "workspace": "proj", "server": "docs", "uri": "file:///a" })
   );
@@ -306,7 +305,6 @@ fn read_shapes_carry_the_shared_selector_and_the_page_fields() {
       path: "/home/dev/proj/src/a.ts".to_string(),
       selector_fallback: None,
       selector: None,
-      max_bytes: None,
       workspace: None,
     }),
     json!({ "path": "/home/dev/proj/src/a.ts" })
@@ -316,14 +314,12 @@ fn read_shapes_carry_the_shared_selector_and_the_page_fields() {
       path: "/home/dev/proj/src/a.ts".to_string(),
       selector_fallback: Some(":10-20".to_string()),
       selector: Some(vec!["1-5".to_string(), "raw".to_string()]),
-      max_bytes: Some(4096),
       workspace: None,
     }),
     json!({
         "path": "/home/dev/proj/src/a.ts",
         "selectorFallback": ":10-20",
         "selector": ["1-5", "raw"],
-        "max_bytes": 4096,
     })
   );
   assert_eq!(
@@ -630,7 +626,6 @@ fn payloads_round_trip_through_json() {
     path: "/tmp/a.txt".to_string(),
     selector_fallback: Some(":2-3".to_string()),
     selector: Some(vec!["2-3".to_string()]),
-    max_bytes: Some(1024),
     workspace: Some("proj".to_string()),
   };
   let text = serde_json::to_string(&params).expect("serialises");

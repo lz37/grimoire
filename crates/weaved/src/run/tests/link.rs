@@ -227,7 +227,6 @@ async fn a_job_survives_a_dropped_link_and_is_visible_to_the_next_one() {
         &format!("rr{attempt}"),
         &started.id,
         serde_json::json!(["1-10", "raw"]),
-        65_536,
       )
       .await;
       text = page.text;

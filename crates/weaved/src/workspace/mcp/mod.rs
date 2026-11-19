@@ -56,8 +56,8 @@
 //! stored body; they are named in `facts.parts`.
 //!
 //! `mcp.resource` is a static, re-readable resource: its text — one part or the
-//! several a multipart answer carries — is paged by `selector` within the same
-//! byte budget and answers `next_selector` for the rest. It never writes a result
+//! several a multipart answer carries — is paged by `selector` and answers
+//! `next_selector` for the rest. It never writes a result
 //! and never returns an `id`, however large the resource is.
 //!
 //! Every one of them runs on the streaming request path, inside the caller's
@@ -653,8 +653,8 @@ pub fn resources(
 
 /// Answer one `mcp.resource`: one URI of one server.
 ///
-/// The answer is one page of the text and never a stored result: `max_bytes` is
-/// the page budget, text it left unread comes back as `next_selector`, and the
+/// The answer is one page of the text and never a stored result: the selector
+/// bounds the page, text it left unread comes back as `next_selector`, and the
 /// response carries no `id` however large the resource is. A multipart answer is
 /// paged as the one document its text parts spell, so its page can cross a part
 /// boundary; the facts still name every part with the bytes the server sent.
@@ -662,22 +662,14 @@ pub fn resource(
   task: StreamTask,
   registry: Arc<Registry>,
   runtime: Arc<McpRuntime>,
-  streams: Arc<StreamStore>,
 ) -> BoxFuture<'static, Terminal> {
   Box::pin(answer(
     task,
     move |params: McpResourceParams, _agent| async move {
       let workspace = target(&registry, params.workspace.as_deref())?;
       let server = select_one(&workspace, &params.server)?;
-      let budget = response_budget(&streams, params.max_bytes)?;
       let answer = runtime
-        .resource(
-          &workspace,
-          server,
-          &params.uri,
-          params.selector.as_deref(),
-          usize::try_from(budget).unwrap_or(usize::MAX),
-        )
+        .resource(&workspace, server, &params.uri, params.selector.as_deref())
         .await?;
       Ok(McpResult {
         value: encode_value(answer.result)?,
@@ -729,8 +721,7 @@ pub fn call(
 /// The node owns the retention rules, so the caller's budget has to sit inside
 /// them: the same refusal `shell.run` gives, not a silent clamp, because a budget
 /// the node cannot honour is a broken request. A call spends it as its stored
-/// result's inline budget; a resource spends it as one page's budget and stores
-/// nothing.
+/// result's inline budget.
 fn response_budget(
   streams: &Arc<StreamStore>,
   max_bytes: Option<u64>,

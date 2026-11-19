@@ -1,0 +1,11 @@
+[package]
+name = "vfs-render"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Markdown views over Grimoire virtual read sources"
+
+[dependencies]
+sigil-protocol = { path = "../sigil-protocol" }
+vfs-core = { path = "../vfs-core" }

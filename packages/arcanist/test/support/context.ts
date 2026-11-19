@@ -76,7 +76,7 @@ export function makeContext(overrides: Partial<ToolContext> = {}): ToolContext {
     },
     results: { list: unused, read: unused },
     shell: { run: unused },
-    job: { list: unused, kill: unused },
+    job: { list: async () => [], kill: unused },
     wait: {
       settle: async () => ({
         jobs: [],

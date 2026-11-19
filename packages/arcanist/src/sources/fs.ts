@@ -85,18 +85,14 @@ function targetOf(scope: Scope): string {
 }
 
 /**
- * The rendered page plus what the text cannot say: whether the budget cut it and
- * what to read next.
+ * The rendered page plus what to read next.
  *
  * The continuation names the target and path the caller used, so the hint is
  * copy-pasteable, and the selector the node offered, so `raw` and the unread
- * ranges survive.
+ * ranges survive. A page is bounded by its selector, never by a byte budget.
  */
 function renderPage(page: ReadPage, path: string, target: string): string {
   const notes: string[] = []
-  if (page.truncated) {
-    notes.push('the page stopped at its byte budget')
-  }
   if (page.next_selector !== undefined) {
     const selector = JSON.stringify(page.next_selector)
     notes.push(
@@ -196,7 +192,6 @@ export function fsSource(
       const page = await rpc.request<ReadPage>(scope.node, METHOD_FS_READ, {
         ...scopeParams(scope, path),
         ...(window.selector === undefined ? {} : { selector: window.selector }),
-        ...(window.maxBytes === undefined ? {} : { max_bytes: window.maxBytes }),
       })
       observations.record(scope, path, page.version)
       return textProduced(page as unknown as Json, renderPage(page, path, targetOf(scope)))

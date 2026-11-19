@@ -15,7 +15,6 @@ fn read_params(path: &str, selector: &[&str]) -> FsReadParams {
     path: path.to_string(),
     selector_fallback: None,
     selector: tokens(selector),
-    max_bytes: None,
     workspace: None,
   }
 }
@@ -25,7 +24,6 @@ fn with_selector(path: &str, suffix: &str, selector: &[&str]) -> FsReadParams {
     path: path.to_string(),
     selector_fallback: Some(suffix.to_string()),
     selector: tokens(selector),
-    max_bytes: None,
     workspace: None,
   }
 }
@@ -113,8 +111,8 @@ fn read_returns_the_selected_lines_of_the_literal_path() {
   assert_eq!(result.first_line, 1);
   assert_eq!(result.last_line, 2);
   assert_eq!(result.total_lines, 3);
-  assert!(!result.truncated);
-  assert_eq!(result.next_selector, None);
+  assert!(result.truncated, "the document continues after line 2");
+  assert_eq!(result.next_selector, Some(vec!["3-3".to_string()]));
 }
 
 #[test]
@@ -350,23 +348,24 @@ fn the_default_page_is_folded_1_to_2000() {
 }
 
 #[test]
-fn a_page_that_stops_at_its_budget_offers_the_rest() {
+fn an_explicit_range_returns_every_selected_line_whole() {
   let mut content = String::new();
   for index in 0..3000 {
     content.push_str(&format!("{index}\n"));
   }
-  let path = file("read-page-budget", content.as_bytes());
-  let params = FsReadParams {
-    max_bytes: Some(64),
-    ..read_params(&text(&path), &["1-20"])
-  };
-  let result = read(&params, &crate::observe::Watch::default()).expect("read");
-  assert!(result.truncated);
-  assert!(result.text.len() <= 64);
-  assert!(result.last_line < 20);
-  assert_eq!(
-    result.next_selector,
-    Some(vec![format!("{}-20", result.last_line + 1)])
+  let path = file("read-whole-range", content.as_bytes());
+  let result = read(
+    &read_params(&text(&path), &["1-20"]),
+    &crate::observe::Watch::default(),
+  )
+  .expect("read");
+  assert!(
+    result.truncated,
+    "the explicit range continues the document"
   );
-  assert!(result.text.starts_with("1:0\n2:1\n"));
+  assert_eq!(result.last_line, 20);
+  assert_eq!(result.text.lines().count(), 20);
+  assert_eq!(result.next_selector, Some(vec!["21-40".to_string()]));
+  assert_eq!(result.text.lines().next(), Some("1:0"));
+  assert!(result.text.ends_with("\n20:19"));
 }

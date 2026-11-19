@@ -180,7 +180,6 @@ pub(super) fn samples() -> Vec<Sample> {
         path: "/home/dev/proj/src/a.ts".to_string(),
         selector_fallback: Some(":10-20".to_string()),
         selector: Some(vec!["10-20".to_string()]),
-        max_bytes: Some(65_536),
         workspace: None,
       },
     ),
@@ -449,7 +448,6 @@ pub(super) fn samples() -> Vec<Sample> {
       ResultReadParams {
         id: "3-1k".to_string(),
         selector: Some(vec!["100-200".to_string(), "raw".to_string()]),
-        max_bytes: Some(65_536),
       },
     ),
     sample(
@@ -1307,7 +1305,6 @@ pub(super) fn samples() -> Vec<Sample> {
         server: "docs".to_string(),
         uri: "file:///srv/docs/README.md".to_string(),
         selector: Some(vec!["1-10".to_string()]),
-        max_bytes: None,
       },
     ),
     sample(

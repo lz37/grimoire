@@ -38,7 +38,7 @@ use sigil_protocol::rpc::result::{
   ResultInfo, ResultListParams, ResultListResult, ResultReadParams, ResultReadResult,
   ResultReleaseParams, ResultReleaseResult,
 };
-use sigil_protocol::rpc::shared::{REASON_INVALID_PARAMS, REASON_TASK_FAILED, RESULT_PAGE_BYTES};
+use sigil_protocol::rpc::shared::{REASON_INVALID_PARAMS, REASON_TASK_FAILED};
 use sigil_protocol::rpc::workspace::{
   WorkspaceInfo, WorkspaceListParams, WorkspaceListResult, WorkspaceNameParams, WorkspaceOpenParams,
 };

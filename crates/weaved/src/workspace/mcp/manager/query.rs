@@ -552,8 +552,8 @@ impl McpRuntime {
 
   /// Read one resource of one running server.
   ///
-  /// Text comes back as one page of what the server sent, paged by the caller's
-  /// `max_bytes` budget with a `next_selector` for the rest. A multipart answer
+  /// Text comes back as one page of what the server sent, bounded by the
+  /// caller's selector with a `next_selector` for the rest. A multipart answer
   /// is paged as one document built from its text parts in response order, so a
   /// page can cross a part boundary. A binary part is projected as one
   /// placeholder line naming its type and size, never its base64 bytes: this
@@ -564,7 +564,6 @@ impl McpRuntime {
     config: &McpServer,
     uri: &str,
     selector: Option<&[String]>,
-    max_bytes: usize,
   ) -> Result<ResourceAnswer, ProtocolError> {
     let active = self.enter(workspace, config)?;
     let instance = active.instance();
@@ -593,7 +592,7 @@ impl McpRuntime {
       truncated: false,
       next_selector: None,
     };
-    let page = select_resource_text(&mut result, &blocks, selector, max_bytes)?;
+    let page = select_resource_text(&mut result, &blocks, selector)?;
     Ok(ResourceAnswer {
       result,
       blocks,

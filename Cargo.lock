@@ -1636,7 +1636,16 @@ dependencies = [
  "serde_json",
  "sigil-protocol",
  "vfs-core",
+ "vfs-render",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "vfs-render"
+version = "0.0.0"
+dependencies = [
+ "sigil-protocol",
+ "vfs-core",
 ]
 
 [[package]]

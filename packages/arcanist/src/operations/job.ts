@@ -8,9 +8,8 @@ import { optionalStrings, requiredString } from '#arcanist/operations/args'
 import { operationScope } from '#arcanist/operations/scope'
 import { textProduced } from '#arcanist/render/text'
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
-import { readItems } from '#arcanist/selection/items'
+import { readJobPage } from '#arcanist/selection/core'
 import { assertSelector } from '#arcanist/selection/schema'
-import { jobDescription, renderJobRow } from '#arcanist/sources/job'
 
 import type { JobInfo } from 'sigil'
 
@@ -131,43 +130,6 @@ async function visibleTargets(ctx: OperationContext): Promise<JobTargetPlan[]> {
   return dedupeTargets(plans)
 }
 
-/**
- * Whether one port value carries job rows.
- *
- * The job port projects the node's own answer into JSON, so this is the point
- * that trusts its required identity fields; a malformed answer is an error, not
- * an empty listing, because silently dropping it would hide every job behind a
- * broken projection.
- */
-function isJobRows(value: unknown): value is readonly JobInfo[] {
-  return (
-    Array.isArray(value) &&
-    value.every(
-      (row) =>
-        typeof row === 'object' &&
-        row !== null &&
-        !Array.isArray(row) &&
-        typeof row['id'] === 'string' &&
-        typeof row['kind'] === 'string' &&
-        typeof row['label'] === 'string' &&
-        typeof row['status'] === 'string' &&
-        typeof row['started_at'] === 'number' &&
-        typeof row['bytes'] === 'number' &&
-        typeof row['lines'] === 'number',
-    )
-  )
-}
-
-/** The jobs a target answered with, read from the port's own value. */
-function jobsOf(value: Json): readonly JobInfo[] {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    throw new Error('job.list returned no value record')
-  }
-  const jobs = value['jobs']
-  if (!isJobRows(jobs)) throw new Error('job.list returned malformed job rows')
-  return jobs
-}
-
 /** One failed target as a stable row, never a dropped answer. */
 function failureOf(target: string, error: unknown): JobTargetFailure {
   if (isSigilError(error)) return { target, code: error.code, message: error.message }
@@ -177,7 +139,6 @@ function failureOf(target: string, error: unknown): JobTargetFailure {
 /** One aggregated row as a JSON value, with the target the caller names. */
 function rowValue(row: JobListRow): Json {
   const job = row.job
-  const description = jobDescription(job)
   return {
     target: row.target,
     node: row.node,
@@ -186,7 +147,7 @@ function rowValue(row: JobListRow): Json {
     label: job.label,
     status: job.status,
     ...(job.detail === undefined ? {} : { detail: job.detail }),
-    ...(description === undefined ? {} : { description }),
+    ...(job.description === undefined ? {} : { description: job.description }),
     started_at: job.started_at,
     ...(job.finished_at === undefined ? {} : { finished_at: job.finished_at }),
     bytes: job.bytes,
@@ -206,9 +167,10 @@ type JobAnswer =
  * An omitted `targets` lists every permission-visible target; an explicit list
  * is exactly the targets it names, and an explicitly empty list is refused. Each
  * target is resolved and authorized before any node is asked, aliases that name
- * the same node are queried once, and the selector is applied to the merged
- * rows — so page boundaries are stable across targets. A target that cannot
- * answer stays visible as a failure row rather than disappearing.
+ * the same node are queried once, and the merged facts become one Markdown
+ * document with one selector — so page boundaries are stable across targets. A
+ * target that cannot answer stays visible inside that document rather than
+ * disappearing.
  */
 export const jobList: Operation = async (args, ctx) => {
   const selector = optionalStrings(args, 'selector')
@@ -227,8 +189,7 @@ export const jobList: Operation = async (args, ctx) => {
   const answers: JobAnswer[] = await Promise.all(
     plans.map(async (plan): Promise<JobAnswer> => {
       try {
-        const produced = await ctx.job.list(plan.scope)
-        return { plan, jobs: jobsOf(produced.value) }
+        return { plan, jobs: await ctx.job.list(plan.scope) }
       } catch (error) {
         return { plan, failure: failureOf(plan.target, error) }
       }
@@ -247,23 +208,23 @@ export const jobList: Operation = async (args, ctx) => {
     }
   }
 
-  const page = readItems(rows, selector, READ_CAPABILITIES['job.list'])
-  const lines = page.items.map((row) => renderJobRow(row.target, row.job))
-  for (const failure of failures) {
-    lines.push(`${failure.target} (failed) — ${failure.code}: ${failure.message}`)
-  }
-  const body = lines.length === 0 ? '(no jobs)' : lines.join('\n')
+  // The core sorts the merged facts, lays them out as one Markdown table, and
+  // pages the whole document: job rows first, then the targets that failed.
+  const page = readJobPage(rows, failures, selector)
   const next =
     page.nextSelector === undefined
       ? undefined
       : targets === undefined
         ? `job_ls { selector: ${JSON.stringify(page.nextSelector)} }`
         : `job_ls { targets: ${JSON.stringify(targets)}, selector: ${JSON.stringify(page.nextSelector)} }`
-  const text = next === undefined ? body : `${body}\nnext: ${next}`
+  const text = next === undefined ? page.text : `${page.text}\nnext: ${next}`
   return textProduced(
     {
-      jobs: page.items.map(rowValue),
-      total: page.total,
+      jobs: page.jobIndices.map((index) => rowValue(rows[index])),
+      total: rows.length,
+      first_line: Math.max(1, page.pageStart),
+      last_line: page.lastLine,
+      total_lines: page.totalLines,
       truncated: page.truncated,
       failures: failures.map((failure) => ({
         target: failure.target,

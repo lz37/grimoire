@@ -14,11 +14,9 @@
 //! `raw` drops the number. A folded page may therefore start or stop inside one
 //! logical line; `first_line` and `last_line` stay logical-line addresses.
 //!
-//! The page is bounded twice: by the caller's byte budget (the shared default
-//! when it names none) and by one line's own accumulation, which stops at the
-//! budget, so a single enormous line is never held whole. A page that stopped at
-//! its budget reports `truncated` and the selector for the units it did not
-//! reach.
+//! The page is bounded by the selector: a whole real line is never cut, however
+//! wide it is. A page that leaves whole lines unread reports `truncated` and the
+//! selector for the units it did not reach.
 //!
 //! Line text loses its terminator, including the `\r` of a CRLF pair, which is
 //! what the native `read` tool shows. Everything else is byte-exact: nothing is
@@ -36,7 +34,6 @@ use vfs_core::fold::{FoldedEvent, FoldedStream, Segment};
 use vfs_core::{Coordinate, FS_READ, LineError, LinePage, LineSource, Selector, Span, read_lines};
 
 use super::{not_a_file, not_utf8, path};
-use crate::stream::DEFAULT_PAGE_BYTES;
 
 /// Read size. Large enough to amortize syscalls, small enough that neither pass
 /// ever holds a whole file.
@@ -58,17 +55,13 @@ pub struct Outcome {
   pub total_lines: u64,
   /// What to read next, when units remain unread.
   pub next_selector: Option<Vec<String>>,
-  /// The page stopped at its byte budget.
+  /// The page left lines unread.
   pub truncated: bool,
   pub version: String,
 }
 
 /// Read one file and render the page `selector` asks for.
-pub fn read_file(
-  target: &Path,
-  selector: &[String],
-  max_bytes: usize,
-) -> Result<Outcome, ProtocolError> {
+pub fn read_file(target: &Path, selector: &[String]) -> Result<Outcome, ProtocolError> {
   let display = path::display(target);
   let mut file = File::open(target).map_err(|error| path::from_io(&display, "open", &error))?;
   let before = file
@@ -89,25 +82,18 @@ pub fn read_file(
     Err(error) => return Err(error.protocol("read.text")),
   };
   let (total_lines, total_folded) = scan_file(&mut file, &display, folded)?;
-  let budget = if max_bytes == 0 {
-    DEFAULT_PAGE_BYTES
-  } else {
-    max_bytes
-  };
   let mut source = FileLines {
     file,
     display: display.clone(),
     total_lines,
     total_folded,
-    line_budget: budget,
   };
-  let page: LinePage =
-    read_lines(&mut source, selector, FS_READ, budget).map_err(|error| match error {
-      // The selector error already carries the canonical projection the WASM
-      // adapter and the host raise; nothing here reinterprets it.
-      LineError::Selector(error) => error.protocol("read.text"),
-      LineError::Source(error) => error,
-    })?;
+  let page: LinePage = read_lines(&mut source, selector, FS_READ).map_err(|error| match error {
+    // The selector error already carries the canonical projection the WASM
+    // adapter and the host raise; nothing here reinterprets it.
+    LineError::Selector(error) => error.protocol("read.text"),
+    LineError::Source(error) => error,
+  })?;
 
   let after = source
     .file
@@ -144,12 +130,6 @@ struct FileLines {
   /// whole file a second time. `None` when the page is in logical coordinates
   /// and the scan skipped the fold.
   total_folded: Option<u64>,
-  /// The largest line prefix a page can use; the driver owns the page budget.
-  ///
-  /// Clipping at the page budget is enough for both coordinates: folding keeps
-  /// every byte, and markers, newlines and numbers only add bytes, so a page of
-  /// at most `line_budget` rendered bytes never needs a longer prefix.
-  line_budget: usize,
 }
 
 impl LineSource for FileLines {
@@ -212,7 +192,7 @@ impl LineSource for FileLines {
   fn read_range(
     &mut self,
     span: Span,
-    sink: &mut dyn FnMut(u64, &[u8], bool) -> bool,
+    sink: &mut dyn FnMut(u64, &[u8]) -> bool,
   ) -> Result<(), ProtocolError> {
     self
       .file
@@ -221,7 +201,6 @@ impl LineSource for FileLines {
     let mut reader = BufReader::with_capacity(CHUNK_BYTES, &mut self.file);
     let mut line = 0u64;
     let mut content = Vec::new();
-    let mut overflowed = false;
     loop {
       let buffer = reader
         .fill_buf()
@@ -233,22 +212,17 @@ impl LineSource for FileLines {
       for &byte in buffer {
         if byte == b'\n' {
           line += 1;
-          if line >= span.start && line <= span.end && !sink(line, &content, overflowed) {
+          if line >= span.start && line <= span.end && !sink(line, &content) {
             return Ok(());
           }
           content.clear();
-          overflowed = false;
           if line >= span.end {
             return Ok(());
           }
           continue;
         }
-        if line + 1 >= span.start && line < span.end && !overflowed {
-          if content.len() < self.line_budget {
-            content.push(byte);
-          } else {
-            overflowed = true;
-          }
+        if line + 1 >= span.start && line < span.end {
+          content.push(byte);
         }
       }
       reader.consume(consumed);
@@ -257,7 +231,7 @@ impl LineSource for FileLines {
     if line < self.total_lines {
       line += 1;
       if line >= span.start && line <= span.end {
-        let _ = sink(line, &content, overflowed);
+        let _ = sink(line, &content);
       }
     }
     Ok(())

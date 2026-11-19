@@ -25,9 +25,7 @@ pub fn temp_dir(label: &str) -> PathBuf {
 /// One page of a written result, as `result.read` would answer it.
 pub fn page(stream: &Stream, selector: &[&str]) -> Page {
   let tokens: Vec<String> = selector.iter().map(|token| token.to_string()).collect();
-  stream
-    .page(&tokens, 0)
-    .expect("a written result has a page")
+  stream.page(&tokens).expect("a written result has a page")
 }
 
 /// A request as a test writes it: no agent, no session.

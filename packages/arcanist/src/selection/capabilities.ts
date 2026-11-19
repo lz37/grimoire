@@ -92,10 +92,10 @@ export const READ_CAPABILITIES = {
   },
   'job.list': {
     action: 'job.list',
-    unit: 'item',
-    raw: false,
+    unit: 'logical',
+    raw: true,
     multipleRanges: true,
-    defaultItems: 64,
+    defaultItems: 2000,
   },
   'mcp.list': {
     action: 'mcp.list',

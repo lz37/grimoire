@@ -95,7 +95,7 @@ fn serve(
 ) -> Result<LspSelectorPage, ProtocolError> {
   let action = capability.action.clone();
   let page: TextPage =
-    read_text(document, tokens, capability, usize::MAX).map_err(|error| error.protocol(&action))?;
+    read_text(document, tokens, capability).map_err(|error| error.protocol(&action))?;
   let served = page.text.len();
   if served > max_bytes {
     return Err(

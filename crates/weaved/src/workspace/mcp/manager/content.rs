@@ -38,8 +38,9 @@ fn no_text_page() -> ResourcePage {
 
 /// Page the text of one resource, or reject a selector on a non-text answer.
 ///
-/// `max_bytes` is the caller's page budget: text left unread comes back as the
-/// page's `next_selector`, because a static resource is never stored as a result.
+/// The page is bounded by the selector: text left unread comes back as the
+/// page's `next_selector`, because a static resource is never stored as a
+/// result.
 ///
 /// A multipart answer has one text page, not one per part: the parts' texts are
 /// the one document in response order, so a page can cross a part boundary. The
@@ -51,7 +52,6 @@ pub(super) fn select_resource_text(
   result: &mut McpResourceResult,
   blocks: &[Block],
   selector: Option<&[String]>,
-  max_bytes: usize,
 ) -> Result<ResourcePage, ProtocolError> {
   let text_parts: Vec<usize> = (0..result.contents.len())
     .filter(|index| {
@@ -105,13 +105,8 @@ pub(super) fn select_resource_text(
     }
     document
   };
-  let page: TextPage = read_text(
-    &document,
-    selector.unwrap_or_default(),
-    MCP_RESOURCE_TEXT,
-    max_bytes,
-  )
-  .map_err(|error| error.protocol(&MCP_RESOURCE_TEXT.action))?;
+  let page: TextPage = read_text(&document, selector.unwrap_or_default(), MCP_RESOURCE_TEXT)
+    .map_err(|error| error.protocol(&MCP_RESOURCE_TEXT.action))?;
   let bytes_kept = page.text.len() as u64;
   let carrier = text_parts[0];
   result.contents[carrier].text = Some(page.text);

@@ -134,6 +134,10 @@ describe('mcp source', () => {
     for (const [, , params] of request.mock.calls) {
       expect(params).not.toHaveProperty('workspace')
     }
+    expect(request).toHaveBeenNthCalledWith(4, 'dev', 'mcp.resource', {
+      server: 'files',
+      uri: 'memo://a',
+    })
     expect(request).toHaveBeenNthCalledWith(
       5,
       'dev',
@@ -424,9 +428,10 @@ describe('mcp source', () => {
     const { port } = makeRpc(() => ({ value: summary, id: '4-2k', facts: mcpFacts }))
     const source = mcpSource(port)
 
-    await expect(
-      source.resource(scope, 'files', 'file:///tmp/a.txt', undefined, 8192),
-    ).rejects.toMatchObject({ code: 'bad_frame', data: { reason: 'static_result', id: '4-2k' } })
+    await expect(source.resource(scope, 'files', 'file:///tmp/a.txt')).rejects.toMatchObject({
+      code: 'bad_frame',
+      data: { reason: 'static_result', id: '4-2k' },
+    })
   })
 
   it('renders a text resource continuation from the node selector', async () => {
@@ -829,22 +834,43 @@ describe('shell source', () => {
 })
 
 describe('job source', () => {
-  it('lists and kills a job, leaving its output to result', async () => {
+  it('collects every window the node answers with and kills by id', async () => {
+    let lists = 0
     const { port, request } = makeRpc((_node, method) => {
       if (method === 'job.list') {
-        return {
-          jobs: [
-            {
-              id: '3-1k',
-              kind: 'bash',
-              label: 'x',
-              status: 'running',
-              started_at: 1,
-              bytes: 64,
-              lines: 2,
-            },
-          ],
-        }
+        lists += 1
+        return lists === 1
+          ? {
+              jobs: [
+                {
+                  id: '3-1k',
+                  kind: 'bash',
+                  label: 'x',
+                  status: 'running',
+                  started_at: 1,
+                  bytes: 64,
+                  lines: 2,
+                },
+              ],
+              total: 2,
+              truncated: true,
+              next_selector: ['2-'],
+            }
+          : {
+              jobs: [
+                {
+                  id: '3-2k',
+                  kind: 'bash',
+                  label: 'y',
+                  status: 'completed',
+                  started_at: 2,
+                  bytes: 8,
+                  lines: 1,
+                },
+              ],
+              total: 2,
+              truncated: false,
+            }
       }
       return {
         outcome: 'cancellation-requested',
@@ -861,9 +887,12 @@ describe('job source', () => {
     })
     const source = jobSource(port)
 
-    const list = await source.list(scope)
-    expect(list.text).toBe('3-1k (running) bash: x — 64 B, 2 lines')
-    expect(request).toHaveBeenCalledWith('dev', 'job.list', {})
+    // The node windows its own listing; the host follows the continuation so
+    // the operations layer pages one complete set of facts.
+    const jobs = await source.list(scope)
+    expect(jobs.map((row) => row.id)).toEqual(['3-1k', '3-2k'])
+    expect(request).toHaveBeenNthCalledWith(1, 'dev', 'job.list', { selector: ['1-'] })
+    expect(request).toHaveBeenNthCalledWith(2, 'dev', 'job.list', { selector: ['2-'] })
 
     // The id is the job's result, so killing is addressed by it and the node
     // travels in the scope rather than inside the id.
@@ -874,7 +903,7 @@ describe('job source', () => {
 })
 
 describe('fs source wire shape', () => {
-  it('crosses the selector and the budget, never a window', async () => {
+  it('crosses the selector, never a window or a page budget', async () => {
     const { port, request } = makeRpc((_node, method) => {
       if (method === 'fs.stat') return { kind: 'file' }
       return {
@@ -892,7 +921,6 @@ describe('fs source wire shape', () => {
 
     const outcome = await source.read(scope, 'src/a.ts', {
       selector: ['100-200'],
-      maxBytes: 8192,
       mode: 'text',
     })
 
@@ -901,10 +929,10 @@ describe('fs source wire shape', () => {
       path: 'src/a.ts',
       workspace: 'proj',
       selector: ['100-200'],
-      max_bytes: 8192,
     })
-    // The old window fields are gone from the request, not merely unused.
+    // The old window fields and the hidden page budget are gone from the
+    // request, not merely unused.
     const params = request.mock.calls.at(-1)?.[2] as Record<string, unknown>
-    expect(Object.keys(params).sort()).toEqual(['max_bytes', 'path', 'selector', 'workspace'])
+    expect(Object.keys(params).sort()).toEqual(['path', 'selector', 'workspace'])
   })
 })

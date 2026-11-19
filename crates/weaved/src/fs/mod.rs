@@ -11,8 +11,8 @@
 //!   (which follows symlinks) before any file is opened, so every result and
 //!   every refusal names the path the node actually touched.
 //! * **Bounded work.** A read scans the file for its exact line count but
-//!   returns one page, bounded by its byte budget and cut only at a whole real
-//!   line.
+//!   returns only the selected page; the selector is the whole budget and no
+//!   real line is ever cut.
 //!
 //! Mutations add a fourth rule, which [`mutate`] owns: a `fs.write`/`fs.edit`
 //! only ever lands through an atomic rename of a fully written temp file, so a
@@ -95,7 +95,6 @@ pub fn stat(params: &FsStatParams) -> Result<FsStatResult, ProtocolError> {
 /// `fs.read`: a literal-file read, or the selector over its base path.
 pub fn read(params: &FsReadParams, watch: &Watch) -> Result<FsReadResult, ProtocolError> {
   let selector = params.selector.clone().unwrap_or_default();
-  let max_bytes = usize::try_from(params.max_bytes.unwrap_or(0)).unwrap_or(usize::MAX);
 
   path::validate(&params.path)?;
   let attempt = attempts(&params.path, params.selector_fallback.as_deref())?;
@@ -108,7 +107,7 @@ pub fn read(params: &FsReadParams, watch: &Watch) -> Result<FsReadResult, Protoc
     Ok(canonical) => {
       // A literal path keeps the request's selector: its own suffix-shaped
       // tail is part of the file's name, not a selection.
-      let outcome = read::read_file(&canonical, &selector, max_bytes)?;
+      let outcome = read::read_file(&canonical, &selector)?;
       // A read is the observation a later write is compared against, keyed by
       // the canonical path this node resolved rather than by its spelling.
       watch.record(&canonical, &outcome.version);
@@ -133,7 +132,7 @@ pub fn read(params: &FsReadParams, watch: &Watch) -> Result<FsReadResult, Protoc
     }
     Err(error) => return Err(path::from_io(&attempt.base, "resolve", &error)),
   };
-  let outcome = read::read_file(&canonical, &selector, max_bytes)?;
+  let outcome = read::read_file(&canonical, &selector)?;
   watch.record(&canonical, &outcome.version);
   Ok(result(canonical, outcome, ReadResolution::Lines))
 }

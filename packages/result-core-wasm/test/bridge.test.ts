@@ -104,7 +104,7 @@ void test('a page whose checkpoint is not at zero reaches the host as a seek', (
     streamWrite(stream, 'stdout', encodeText('x\n'))
   }
   streamFinish(stream, 'source-end')
-  const page = streamPage(stream, ['1030-'], 0)
+  const page = streamPage(stream, ['1030-'])
   // `firstLine` is the file's own first line; the page's own window is the text.
   assert.equal(page.firstLine, 1)
   assert.equal(page.lastLine, 1_100)
@@ -121,7 +121,7 @@ void test('a read slides the idle clock, and a sweep removes what nobody read', 
   streamFinish(stream, 'source-end')
 
   fixture.namespace.advance(10)
-  streamPage(stream, ['1-'], 0)
+  streamPage(stream, ['1-'])
   const written = fixture.namespace.files().find((entry) => entry.key.endsWith('.jsonl'))
   assert.ok(written !== undefined, 'the result has a file')
   assert.equal(written.modifiedMs, 5_010, 'the read slid the file its own idle clock')
@@ -207,7 +207,7 @@ void test('a dispose leaves the open file for the next open to seal', () => {
   assert.equal(storeEpoch(restarted).epoch, 2)
   const sealed = fixture.namespace.text(key)
   assert.ok(sealed.includes('"reason":"node-shutdown"'), sealed)
-  const page = storePage(restarted, undefined, '1-1', ['1-'], 0)
+  const page = storePage(restarted, undefined, '1-1', ['1-'])
   assert.equal(page.closed, true)
   assert.equal(page.endReason, 'node-shutdown')
 })

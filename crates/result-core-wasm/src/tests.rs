@@ -231,7 +231,7 @@ fn the_exported_surface_round_trips_through_the_registry() {
   assert_eq!(header["stderr"]["bytes"], 0);
   assert_eq!(body, b"alpha\nbeta\n");
 
-  let page = stream_page(stream, vec!["1-".to_string()], 0.0).expect("page");
+  let page = stream_page(stream, vec!["1-".to_string()]).expect("page");
   let (header, body) = frame(&page);
   let text = String::from_utf8_lossy(body);
   assert!(text.contains("1:alpha"), "{text}");
@@ -251,7 +251,7 @@ fn the_exported_surface_round_trips_through_the_registry() {
     id["key"].as_str().expect("key")
   );
 
-  let page = store_page(handle, None, &id_text, vec!["2-2".to_string()], 0.0).expect("page");
+  let page = store_page(handle, None, &id_text, vec!["2-2".to_string()]).expect("page");
   let (header, _) = frame(&page);
   // `firstLine` is the file's own first line, not the page's.
   assert_eq!(header["firstLine"], 1);
@@ -264,7 +264,7 @@ fn the_exported_surface_round_trips_through_the_registry() {
 
   // The page above slid the idle clock, so the sweep keeps the result.
   calls.advance(limits().idle_ttl_ms as i64 + 1);
-  let body = store_page(handle, None, &id_text, vec!["1-".to_string()], 0.0).expect("page");
+  let body = store_page(handle, None, &id_text, vec!["1-".to_string()]).expect("page");
   let (header, _) = frame(&body);
   assert_eq!(header["totalLines"], 3);
   let report = parse(&store_sweep(handle).expect("sweep"));
@@ -304,7 +304,7 @@ fn an_unusable_budget_is_refused_before_the_core_sees_it() {
   let stream = stream_foreground(handle, None, 0.0).expect("the default budget");
   assert_eq!(parse(&stream_id(stream).expect("id"))["id"], Value::Null);
   assert_eq!(
-    parse(&stream_page(stream, vec![], 0.0).expect_err("no file"))["code"],
+    parse(&stream_page(stream, vec![]).expect_err("no file"))["code"],
     "gone"
   );
   stream_release(stream).expect("release");

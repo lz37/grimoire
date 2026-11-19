@@ -40,9 +40,5 @@ fn job_result_and_image_methods_and_limits_are_frozen() {
   assert_eq!(MAX_RETAINED_JOBS, 64);
   assert_eq!(MAX_IMAGE_BYTES, 8_388_608);
   assert_eq!(IMAGE_CHUNK_BYTES, 262_144);
-  // One result's inline budget and one page's budget are separate numbers:
-  // the first decides whether a result is stored at all, the second how much
-  // of a stored result one read shows.
   assert_eq!(DEFAULT_RESULT_BYTES, 50 * 1024);
-  assert_eq!(RESULT_PAGE_BYTES, 256 * 1024);
 }

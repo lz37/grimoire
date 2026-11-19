@@ -193,13 +193,7 @@ async fn resources_answer_a_page_templates_and_both_content_kinds() {
     json!({ "workspace": workspace.name, "server": "alpha", "uri": TEXT }),
     5_000,
   ));
-  let Terminal::Ok(value) = resource(
-    stream,
-    Arc::clone(&registry),
-    Arc::clone(&runtime),
-    Arc::clone(&harness.streams),
-  )
-  .await
+  let Terminal::Ok(value) = resource(stream, Arc::clone(&registry), Arc::clone(&runtime)).await
   else {
     panic!("a text resource must succeed");
   };
@@ -239,13 +233,7 @@ async fn resources_answer_a_page_templates_and_both_content_kinds() {
     }),
     5_000,
   ));
-  let Terminal::Ok(value) = resource(
-    stream,
-    Arc::clone(&registry),
-    Arc::clone(&runtime),
-    Arc::clone(&harness.streams),
-  )
-  .await
+  let Terminal::Ok(value) = resource(stream, Arc::clone(&registry), Arc::clone(&runtime)).await
   else {
     panic!("a raw text resource must succeed");
   };
@@ -264,13 +252,7 @@ async fn resources_answer_a_page_templates_and_both_content_kinds() {
     }),
     5_000,
   ));
-  let Terminal::Ok(value) = resource(
-    stream,
-    Arc::clone(&registry),
-    Arc::clone(&runtime),
-    Arc::clone(&harness.streams),
-  )
-  .await
+  let Terminal::Ok(value) = resource(stream, Arc::clone(&registry), Arc::clone(&runtime)).await
   else {
     panic!("a ranged text resource must succeed");
   };
@@ -290,13 +272,7 @@ async fn resources_answer_a_page_templates_and_both_content_kinds() {
     json!({ "workspace": workspace.name, "server": "alpha", "uri": BLOB }),
     5_000,
   ));
-  let Terminal::Ok(value) = resource(
-    stream,
-    Arc::clone(&registry),
-    Arc::clone(&runtime),
-    Arc::clone(&harness.streams),
-  )
-  .await
+  let Terminal::Ok(value) = resource(stream, Arc::clone(&registry), Arc::clone(&runtime)).await
   else {
     panic!("a binary resource must succeed");
   };
@@ -336,13 +312,7 @@ async fn resources_answer_a_page_templates_and_both_content_kinds() {
     }),
     5_000,
   ));
-  let Terminal::Err(error) = resource(
-    stream,
-    Arc::clone(&registry),
-    Arc::clone(&runtime),
-    Arc::clone(&harness.streams),
-  )
-  .await
+  let Terminal::Err(error) = resource(stream, Arc::clone(&registry), Arc::clone(&runtime)).await
   else {
     panic!("a binary resource has no text lines to select");
   };
@@ -377,13 +347,7 @@ async fn a_text_resource_default_window_offers_a_continuation() {
     json!({ "workspace": workspace.name, "server": "alpha", "uri": URI }),
     5_000,
   ));
-  let Terminal::Ok(value) = resource(
-    stream,
-    Arc::clone(&registry),
-    Arc::clone(&runtime),
-    Arc::clone(&harness.streams),
-  )
-  .await
+  let Terminal::Ok(value) = resource(stream, Arc::clone(&registry), Arc::clone(&runtime)).await
   else {
     panic!("a text resource must answer");
   };
@@ -431,17 +395,10 @@ async fn a_large_text_resource_pages_without_writing_a_result() {
         "workspace": workspace.name,
         "server": "alpha",
         "uri": URI,
-        "max_bytes": 4_096,
     }),
     5_000,
   ));
-  let Terminal::Ok(value) = resource(
-    stream,
-    Arc::clone(&registry),
-    Arc::clone(&runtime),
-    Arc::clone(&harness.streams),
-  )
-  .await
+  let Terminal::Ok(value) = resource(stream, Arc::clone(&registry), Arc::clone(&runtime)).await
   else {
     panic!("a large text resource must answer its first page");
   };
@@ -470,20 +427,16 @@ async fn a_large_text_resource_pages_without_writing_a_result() {
   let read: McpResourceResult = serde_json::from_value(answer.value).expect("resource shape");
   assert_eq!(read.first_line, Some(1));
   assert_eq!(read.total_lines, Some(LINES as u64));
-  assert!(read.truncated, "the page stopped at its byte budget");
+  assert!(read.truncated, "the default window left text unread");
   let last = read.last_line.expect("the page returned lines");
-  assert!(last < LINES as u64, "the page left text unread");
+  assert_eq!(last, 300, "the default window is 300 lines");
   let next = read
     .next_selector
     .clone()
     .expect("the page names what to read next");
-  assert_eq!(next, vec![format!("{}-{}", last + 1, LINES)]);
+  assert_eq!(next, vec![format!("{}-{}", last + 1, last + 300)]);
   let page = read.contents[0].text.clone().unwrap_or_default();
-  assert!(
-    page.len() <= 4_096,
-    "the page stayed inside the caller's budget: {} bytes",
-    page.len()
-  );
+  assert_eq!(page.lines().count(), 300, "the whole default window");
   assert!(page.contains(&format!("{last}:")));
   assert!(!page.contains(&format!("{LINES}:")));
 
@@ -496,17 +449,10 @@ async fn a_large_text_resource_pages_without_writing_a_result() {
         "server": "alpha",
         "uri": URI,
         "selector": next,
-        "max_bytes": 4_096,
     }),
     5_000,
   ));
-  let Terminal::Ok(value) = resource(
-    stream,
-    Arc::clone(&registry),
-    Arc::clone(&runtime),
-    Arc::clone(&harness.streams),
-  )
-  .await
+  let Terminal::Ok(value) = resource(stream, Arc::clone(&registry), Arc::clone(&runtime)).await
   else {
     panic!("a continuation page must answer");
   };
@@ -562,17 +508,10 @@ async fn a_multipart_text_resource_pages_as_one_document() {
         "workspace": workspace.name,
         "server": "alpha",
         "uri": URI,
-        "max_bytes": 4_096,
     }),
     5_000,
   ));
-  let Terminal::Ok(value) = resource(
-    stream,
-    Arc::clone(&registry),
-    Arc::clone(&runtime),
-    Arc::clone(&harness.streams),
-  )
-  .await
+  let Terminal::Ok(value) = resource(stream, Arc::clone(&registry), Arc::clone(&runtime)).await
   else {
     panic!("a multipart text resource must answer one page");
   };
@@ -594,21 +533,22 @@ async fn a_multipart_text_resource_pages_as_one_document() {
     "a later text part is named, not repeated, in the page"
   );
   assert_eq!(read.total_lines, Some(200));
-  assert!(read.truncated);
-  let last = read.last_line.expect("the page returned lines");
-  assert!(last < 200, "the page left text unread");
+  assert!(
+    !read.truncated,
+    "the default window covers both parts' 200 lines"
+  );
+  assert_eq!(read.last_line, Some(200));
+  assert_eq!(read.next_selector, None);
   let page = read.contents[0].text.clone().unwrap_or_default();
   assert!(
-    page.len() <= 4_096,
-    "the page stayed inside the caller's budget: {} bytes",
-    page.len()
+    page.contains("100:part one line 100"),
+    "the first part is paged"
   );
-  assert!(!page.contains("200:part two"));
-  let next = read
-    .next_selector
-    .clone()
-    .expect("the page names what to read next");
-  assert_eq!(next, vec![format!("{}-200", last + 1)]);
+  assert!(
+    page.contains("101:part two line 101"),
+    "the page crosses the part boundary"
+  );
+  assert!(page.contains("200:part two line 200"));
   assert_eq!(answer.facts.parts.len(), 2);
   assert!(
     answer
@@ -619,7 +559,7 @@ async fn a_multipart_text_resource_pages_as_one_document() {
   );
   assert_eq!(answer.facts.parts[0].bytes, first.len() as u64);
   assert_eq!(answer.facts.parts[1].bytes, second.len() as u64);
-  assert!(!answer.facts.source_complete, "text remains unread");
+  assert!(answer.facts.source_complete);
   assert_eq!(answer.facts.total_lines, 200);
   assert_eq!(
     answer.facts.bytes_seen,
@@ -628,8 +568,8 @@ async fn a_multipart_text_resource_pages_as_one_document() {
   );
   assert_eq!(answer.facts.bytes_kept, page.len() as u64);
 
-  // The continuation crosses the part boundary: part one ends at line 100 and
-  // part two begins at line 101 in the same document.
+  // An explicit selector still crosses the part boundary: part one ends at line
+  // 100 and part two begins at line 101 in the same document.
   let (stream, _stop) = task(request(
     "m2",
     METHOD_MCP_RESOURCE,
@@ -637,39 +577,31 @@ async fn a_multipart_text_resource_pages_as_one_document() {
         "workspace": workspace.name,
         "server": "alpha",
         "uri": URI,
-        "selector": next,
-        "max_bytes": 8_192,
+        "selector": ["101-101"],
     }),
     5_000,
   ));
-  let Terminal::Ok(value) = resource(
-    stream,
-    Arc::clone(&registry),
-    Arc::clone(&runtime),
-    Arc::clone(&harness.streams),
-  )
-  .await
+  let Terminal::Ok(value) = resource(stream, Arc::clone(&registry), Arc::clone(&runtime)).await
   else {
     panic!("a multipart continuation must answer");
   };
   let answer: McpResult = serde_json::from_value(value).expect("answer shape");
   assert!(answer.id.is_none());
   let read: McpResourceResult = serde_json::from_value(answer.value).expect("resource shape");
-  assert_eq!(read.first_line, Some(last + 1));
-  assert_eq!(read.last_line, Some(200));
-  assert!(!read.truncated);
-  assert_eq!(read.next_selector, None);
+  assert_eq!(read.first_line, Some(101));
+  assert_eq!(read.last_line, Some(101));
+  assert!(read.truncated, "the document continues after line 101");
+  assert_eq!(read.next_selector, Some(vec!["102-102".to_string()]));
   let page = read.contents[0].text.clone().unwrap_or_default();
-  assert!(page.contains("100:part one line 100"));
-  assert!(page.contains("101:part two line 101"));
-  assert!(answer.facts.source_complete);
+  assert_eq!(page, "101:part two line 101 with some payload text");
+  assert!(!answer.facts.source_complete);
 }
 
 #[tokio::test]
-async fn a_multipart_text_page_stays_inside_an_explicit_budget() {
+async fn a_multipart_long_lines_are_returned_whole_and_stay_pageable() {
   const URI: &str = "file:///srv/wide.txt";
-  // Two parts of one 4 KiB line each: a page cannot take both, and neither part
-  // may be returned whole just because it arrived beside another.
+  // Two parts of one 4 KiB line each: the selector, not a byte budget, bounds
+  // the page, so both selected lines arrive whole.
   let first = "a".repeat(4_096);
   let second = "b".repeat(4_096);
   let harness = Harness::new();
@@ -696,19 +628,12 @@ async fn a_multipart_text_page_stays_inside_an_explicit_budget() {
         "workspace": workspace.name,
         "server": "alpha",
         "uri": URI,
-        "max_bytes": 4_096,
     }),
     5_000,
   ));
-  let Terminal::Ok(value) = resource(
-    stream,
-    Arc::clone(&registry),
-    Arc::clone(&runtime),
-    Arc::clone(&harness.streams),
-  )
-  .await
+  let Terminal::Ok(value) = resource(stream, Arc::clone(&registry), Arc::clone(&runtime)).await
   else {
-    panic!("an oversized multipart resource must answer a bounded page");
+    panic!("a multipart resource must answer its whole selected page");
   };
   let answer: McpResult = serde_json::from_value(value).expect("answer shape");
   assert!(answer.id.is_none());
@@ -716,25 +641,25 @@ async fn a_multipart_text_page_stays_inside_an_explicit_budget() {
   let read: McpResourceResult = serde_json::from_value(answer.value).expect("resource shape");
   assert_eq!(read.contents.len(), 2);
   let page = read.contents[0].text.clone().unwrap_or_default();
-  assert!(
-    page.len() <= 4_096,
-    "the page stayed inside the caller's budget: {} bytes",
-    page.len()
-  );
   assert!(page.starts_with("1:"));
-  assert!(
-    page.chars().filter(|character| *character == 'a').count() > 3_000,
-    "the page carries the first part's bytes"
+  assert_eq!(
+    page.chars().filter(|character| *character == 'a').count(),
+    4_096,
+    "the first part is whole"
   );
-  assert!(!page.contains('b'), "the second part is not in this page");
+  assert_eq!(
+    page.chars().filter(|character| *character == 'b').count(),
+    4_096,
+    "the second part is whole"
+  );
   assert_eq!(read.total_lines, Some(2));
-  assert!(read.truncated);
-  assert_eq!(read.next_selector, Some(vec!["2-2".to_string()]));
-  assert!(!answer.facts.source_complete);
+  assert!(!read.truncated);
+  assert_eq!(read.next_selector, None);
+  assert!(answer.facts.source_complete);
   assert_eq!(answer.facts.bytes_seen, (4_096 + 4_096) as u64);
   assert_eq!(answer.facts.bytes_kept, page.len() as u64);
 
-  // The continuation selector that used to be rejected reads the second part.
+  // An explicit selector still pages the second part alone.
   let (stream, _stop) = task(request(
     "m2",
     METHOD_MCP_RESOURCE,
@@ -743,27 +668,25 @@ async fn a_multipart_text_page_stays_inside_an_explicit_budget() {
         "server": "alpha",
         "uri": URI,
         "selector": ["2-2"],
-        "max_bytes": 4_096,
     }),
     5_000,
   ));
-  let Terminal::Ok(value) = resource(
-    stream,
-    Arc::clone(&registry),
-    Arc::clone(&runtime),
-    Arc::clone(&harness.streams),
-  )
-  .await
+  let Terminal::Ok(value) = resource(stream, Arc::clone(&registry), Arc::clone(&runtime)).await
   else {
     panic!("a multipart selector must page the second part");
   };
   let answer: McpResult = serde_json::from_value(value).expect("answer shape");
   assert!(answer.id.is_none());
   let read: McpResourceResult = serde_json::from_value(answer.value).expect("resource shape");
+  assert_eq!(read.last_line, Some(2));
+  assert!(!read.truncated);
   let page = read.contents[0].text.clone().unwrap_or_default();
-  assert!(page.len() <= 4_096);
   assert!(page.starts_with("2:"));
-  assert!(page.contains('b'), "the second part's bytes are paged");
+  assert_eq!(
+    page.chars().filter(|character| *character == 'b').count(),
+    4_096,
+    "the second part's bytes are paged whole"
+  );
   assert!(!page.contains('a'), "the first part is not repeated");
 }
 
@@ -793,13 +716,7 @@ async fn a_part_that_ends_with_a_newline_does_not_add_a_blank_line() {
     json!({ "workspace": workspace.name, "server": "alpha", "uri": URI }),
     5_000,
   ));
-  let Terminal::Ok(value) = resource(
-    stream,
-    Arc::clone(&registry),
-    Arc::clone(&runtime),
-    Arc::clone(&harness.streams),
-  )
-  .await
+  let Terminal::Ok(value) = resource(stream, Arc::clone(&registry), Arc::clone(&runtime)).await
   else {
     panic!("a multipart text resource must answer");
   };
@@ -818,7 +735,7 @@ async fn a_part_that_ends_with_a_newline_does_not_add_a_blank_line() {
 }
 
 #[tokio::test]
-async fn a_multipart_text_resource_pages_inside_the_default_budget() {
+async fn a_multipart_text_resource_pages_inside_the_default_window() {
   const URI: &str = "file:///srv/defaults.txt";
   let first = (1..=500)
     .map(|line| format!("first part {line:03} {}", "payload ".repeat(12)))
@@ -845,21 +762,15 @@ async fn a_multipart_text_resource_pages_inside_the_default_budget() {
   let runtime = Arc::clone(&harness.runtime);
   started(&registry, &runtime, &workspace.name).await;
 
-  // No `max_bytes`: the default page budget bounds the page even though the
-  // answer arrives as two parts.
+  // No selector: the default window covers 300 lines even though the answer
+  // arrives as two parts.
   let (stream, _stop) = task(request(
     "m1",
     METHOD_MCP_RESOURCE,
     json!({ "workspace": workspace.name, "server": "alpha", "uri": URI }),
     5_000,
   ));
-  let Terminal::Ok(value) = resource(
-    stream,
-    Arc::clone(&registry),
-    Arc::clone(&runtime),
-    Arc::clone(&harness.streams),
-  )
-  .await
+  let Terminal::Ok(value) = resource(stream, Arc::clone(&registry), Arc::clone(&runtime)).await
   else {
     panic!("a multipart text resource must answer its first page");
   };
@@ -870,16 +781,12 @@ async fn a_multipart_text_resource_pages_inside_the_default_budget() {
   assert_eq!(read.contents.len(), 2);
   assert_eq!(read.total_lines, Some(1_000));
   let page = read.contents[0].text.clone().unwrap_or_default();
-  assert!(
-    page.len() <= 50 * 1024,
-    "the default budget bounds the page: {} bytes",
-    page.len()
-  );
+  assert_eq!(page.lines().count(), 300, "the default window is whole");
   assert!(read.truncated);
   assert_eq!(
     read.next_selector,
-    Some(vec!["301-1000".to_string()]),
-    "the default window and the rest of the document"
+    Some(vec!["301-600".to_string()]),
+    "the next window has the served width"
   );
   assert!(!answer.facts.source_complete);
   assert_eq!(answer.facts.total_lines, 1_000);
@@ -916,13 +823,7 @@ async fn a_binary_part_keeps_its_placeholder_beside_a_text_page() {
     json!({ "workspace": workspace.name, "server": "alpha", "uri": URI }),
     5_000,
   ));
-  let Terminal::Ok(value) = resource(
-    stream,
-    Arc::clone(&registry),
-    Arc::clone(&runtime),
-    Arc::clone(&harness.streams),
-  )
-  .await
+  let Terminal::Ok(value) = resource(stream, Arc::clone(&registry), Arc::clone(&runtime)).await
   else {
     panic!("a mixed resource must answer its text page");
   };
@@ -966,13 +867,7 @@ async fn a_binary_part_keeps_its_placeholder_beside_a_text_page() {
     }),
     5_000,
   ));
-  let Terminal::Ok(value) = resource(
-    stream,
-    Arc::clone(&registry),
-    Arc::clone(&runtime),
-    Arc::clone(&harness.streams),
-  )
-  .await
+  let Terminal::Ok(value) = resource(stream, Arc::clone(&registry), Arc::clone(&runtime)).await
   else {
     panic!("a mixed resource selector must page its text");
   };
@@ -982,8 +877,8 @@ async fn a_binary_part_keeps_its_placeholder_beside_a_text_page() {
   assert_eq!(read.contents[0].text.as_deref(), Some("2:note line 002"));
   assert_eq!(read.first_line, Some(2));
   assert_eq!(read.last_line, Some(2));
-  assert!(!read.truncated);
-  assert_eq!(read.next_selector, None);
+  assert!(read.truncated);
+  assert_eq!(read.next_selector, Some(vec!["3-3".to_string()]));
   assert_eq!(
     read.contents[1].text.as_deref(),
     Some("[Binary content: image/png, 8 base64 chars]")
@@ -1022,13 +917,7 @@ async fn a_server_without_the_resources_capability_answers_mcp_unsupported() {
     json!({ "workspace": workspace.name, "server": "alpha", "uri": "file:///a" }),
     5_000,
   ));
-  let Terminal::Err(error) = resource(
-    stream,
-    Arc::clone(&registry),
-    Arc::clone(&runtime),
-    Arc::clone(&harness.streams),
-  )
-  .await
+  let Terminal::Err(error) = resource(stream, Arc::clone(&registry), Arc::clone(&runtime)).await
   else {
     panic!("one resource read has nowhere to report a per-server failure");
   };
@@ -1420,7 +1309,7 @@ async fn a_large_call_is_stored_and_readable_through_result() {
   let key = harness.streams.resolve(None, &id).expect("the id resolves");
   let page = harness
     .streams
-    .page(&key, &["-50".to_string()], 65_536)
+    .page(&key, &["-50".to_string()])
     .expect("the stored result pages");
   assert!(page.closed);
   assert_eq!(page.total_lines, LINES as u64);

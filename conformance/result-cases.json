@@ -190,8 +190,7 @@
         },
         {
           "op": "page",
-          "selector": ["1-"],
-          "maxBytes": 300
+          "selector": ["1-", "raw"]
         },
         {
           "op": "tail"
@@ -296,23 +295,19 @@
         },
         {
           "op": "page",
-          "selector": ["1-"],
-          "maxBytes": 25
+          "selector": ["1-5"]
         },
         {
           "op": "page",
-          "follow": true,
-          "maxBytes": 25
+          "follow": true
         },
         {
           "op": "page",
-          "follow": true,
-          "maxBytes": 25
+          "follow": true
         },
         {
           "op": "page",
-          "follow": true,
-          "maxBytes": 25
+          "follow": true
         },
         {
           "op": "state"

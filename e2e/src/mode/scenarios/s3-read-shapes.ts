@@ -30,8 +30,9 @@ export const s3ReadShapes: Scenario = {
       `full read renders every numbered line: ${JSON.stringify(full.result)}`,
     ])
     checks.push([
-      window.result === '2:line-2\n3:line-3',
-      `selector window is exactly lines 2-3: ${JSON.stringify(window.result)}`,
+      window.result ===
+        '2:line-2\n3:line-3\nnext: read { target: "ws:root", path: "lines.txt", selector: ["4-5"] }',
+      `selector returns exactly lines 2-3 plus a reusable next page: ${JSON.stringify(window.result)}`,
     ])
     checks.push([
       disjoint.result === '1:line-1\n2:line-2\n5:line-5',
@@ -46,8 +47,9 @@ export const s3ReadShapes: Scenario = {
       `a complete page carries no continuation note: ${JSON.stringify(disjoint.result.slice(-120))}`,
     ])
     checks.push([
-      raw.result === 'line-2\nline-3',
-      `raw suppresses the numbers: ${JSON.stringify(raw.result)}`,
+      raw.result ===
+        'line-2\nline-3\nnext: read { target: "ws:root", path: "lines.txt", selector: ["4-5","raw"] }',
+      `raw suppresses numbers and carries into the next page: ${JSON.stringify(raw.result)}`,
     ])
     checks.push([
       srcDir.result.includes('sample.rs') && srcDir.result.includes('lib.rs'),

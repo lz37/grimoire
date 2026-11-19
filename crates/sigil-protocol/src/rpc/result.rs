@@ -137,26 +137,21 @@ pub struct Facts {
 /// `result.read` parameters.
 ///
 /// `id` is the name `shell` or `shell.start` answered with. `selector` is the same
-/// token list a file read takes; absent means `["1-300"]`. `max_bytes` bounds this
-/// page, and a page never cuts inside a real line unless the line alone is larger
-/// than the whole budget.
+/// token list a file read takes; absent means `["1-300"]`. A page never cuts
+/// inside a real line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ResultReadParams {
   pub id: String,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub selector: Option<Vec<String>>,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  #[ts(optional)]
-  pub max_bytes: Option<u64>,
 }
 
 /// `result.read` result: one page of a stored result.
 ///
 /// `next_selector` is the selector for what this page did not return; it is absent
-/// when everything selected was returned. `truncated` says the page stopped at
-/// `max_bytes`, and a page that stopped inside its very first line has no selector
-/// for the rest of that line.
+/// when everything selected was returned. `truncated` says the selector left lines
+/// unread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ResultReadResult {
   pub text: String,

@@ -165,7 +165,7 @@ export interface ResultPage {
   bytes: number
   /** What to read next, when whole lines remain unread; `null` when everything was returned. */
   nextSelector: string[] | null
-  /** The page stopped at the byte budget. */
+  /** The selector left lines unread after this page. */
   truncated: boolean
   /** Lines were dropped from the head of this result. */
   headDropped: boolean
@@ -278,7 +278,6 @@ interface WasmCore {
     agent: string | undefined,
     id: string,
     selector: readonly string[],
-    maxBytes: number,
   ): Uint8Array
   store_sweep(store: number): string
   store_release(store: number): string
@@ -290,7 +289,7 @@ interface WasmCore {
   stream_tail(stream: number): Uint8Array
   stream_id(stream: number): string
   stream_state(stream: number): string
-  stream_page(stream: number, selector: readonly string[], maxBytes: number): Uint8Array
+  stream_page(stream: number, selector: readonly string[]): Uint8Array
   stream_release(stream: number): string
 }
 
@@ -446,11 +445,8 @@ export function storePage(
   agent: string | undefined,
   id: string,
   selector: readonly string[],
-  maxBytes: number,
 ): ResultPage {
-  return pageOf(
-    guard(() => core.store_page(store, agent ?? undefined, id, selector ?? [], maxBytes ?? 0)),
-  )
+  return pageOf(guard(() => core.store_page(store, agent ?? undefined, id, selector ?? [])))
 }
 
 /** One sweep: idle and absolute lifetime first, then the quota. */
@@ -524,12 +520,8 @@ export function streamState(stream: number): ResultStreamState {
 }
 
 /** One page of one live stream. */
-export function streamPage(
-  stream: number,
-  selector: readonly string[],
-  maxBytes: number,
-): ResultPage {
-  return pageOf(guard(() => core.stream_page(stream, selector ?? [], maxBytes ?? 0)))
+export function streamPage(stream: number, selector: readonly string[]): ResultPage {
+  return pageOf(guard(() => core.stream_page(stream, selector ?? [])))
 }
 
 /** Drop one stream handle. */

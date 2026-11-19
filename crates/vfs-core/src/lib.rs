@@ -10,7 +10,7 @@
 //! drift.
 //!
 //! The crate is pure: no filesystem, network, clock or async runtime. Every
-//! source, budget and error projection is supplied by the caller.
+//! source and error projection is supplied by the caller.
 
 mod capability;
 mod image;

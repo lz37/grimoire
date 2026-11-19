@@ -126,8 +126,6 @@ enum Op {
     #[serde(default)]
     selector: Vec<String>,
     #[serde(default)]
-    max_bytes: f64,
-    #[serde(default)]
     follow: bool,
     #[serde(default)]
     expect_error: bool,
@@ -138,8 +136,6 @@ enum Op {
     agent: Option<String>,
     #[serde(default)]
     selector: Option<Vec<String>>,
-    #[serde(default)]
-    max_bytes: Option<f64>,
     #[serde(default)]
     expect_error: bool,
   },
@@ -505,7 +501,6 @@ impl Run<'_> {
       }
       Op::Page {
         selector,
-        max_bytes,
         follow,
         expect_error,
       } => {
@@ -514,7 +509,7 @@ impl Run<'_> {
         } else {
           selector.clone()
         };
-        let observation = match self.stream().page(&selector, page_budget(*max_bytes)) {
+        let observation = match self.stream().page(&selector) {
           Ok(page) => {
             self.follow = page.next_selector.clone();
             json!({ "op": "page", "page": page_of(&page) })
@@ -531,14 +526,12 @@ impl Run<'_> {
         id,
         agent,
         selector,
-        max_bytes,
         expect_error,
       } => {
         let agent = agent.as_ref().or(self.case.agent.as_ref());
         let selector = selector.clone().unwrap_or_default();
-        let budget = page_budget(max_bytes.unwrap_or(0.0));
         let observation = match self.store.resolve(agent.map(String::as_str), id) {
-          Ok(key) => match self.store.page(&key, &selector, budget) {
+          Ok(key) => match self.store.page(&key, &selector) {
             Ok(page) => {
               self.store.touch(&key);
               json!({ "op": "storePage", "page": page_of(&page) })
@@ -685,11 +678,6 @@ fn check_expected(case: &str, observation: &Value, expect_error: bool) {
     failed, expect_error,
     "case {case}: expected error = {expect_error}, observation = {observation}"
   );
-}
-
-/// A page budget, clamped the way the export clamps it.
-fn page_budget(value: f64) -> usize {
-  usize::try_from(value.max(0.0) as u64).unwrap_or(usize::MAX)
 }
 
 /// Bytes from a hex string, ignoring whitespace.

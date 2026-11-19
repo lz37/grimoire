@@ -1,3 +1,5 @@
+import type { JobInfo } from 'sigil'
+
 import type { Scope } from '#arcanist/domain/scope'
 import type { Window } from '#arcanist/domain/window'
 import type {
@@ -187,7 +189,6 @@ export interface McpSource {
     server: string,
     uri: string,
     selector?: readonly string[],
-    maxBytes?: number,
   ): Promise<Produced>
   control(scope: Scope, op: 'start' | 'stop' | 'restart', server?: string): Promise<Produced>
   reload(scope: Scope, server: string | undefined, timeout: number): Promise<Produced>
@@ -200,12 +201,7 @@ export interface McpSource {
    */
   hostList(server?: string, selector?: readonly string[]): Promise<Produced>
   hostResources(server: string, selector?: readonly string[]): Promise<Produced>
-  hostResource(
-    server: string,
-    uri: string,
-    selector?: readonly string[],
-    maxBytes?: number,
-  ): Promise<Produced>
+  hostResource(server: string, uri: string, selector?: readonly string[]): Promise<Produced>
   hostDescribe(server: string, tool: string, selector?: readonly string[]): Promise<Produced>
   hostReload(server: string | undefined, timeout: number): Promise<Produced>
   /**
@@ -270,9 +266,14 @@ export interface ShellSource {
   run(scope: Scope, input: ShellInput): Promise<Produced>
 }
 
-/** Background jobs. Their output is a stored result, read through `result`. */
+/**
+ * Background jobs. Their output is a stored result, read through `result`.
+ *
+ * `list` returns every retained job the node holds, gathered across the node's
+ * own listing windows: the host renders one document and pages it itself.
+ */
 export interface JobSource {
-  list(scope: Scope, selector?: readonly string[]): Promise<Produced>
+  list(scope: Scope): Promise<readonly JobInfo[]>
   kill(input: JobKillInput): Promise<Produced>
 }
 

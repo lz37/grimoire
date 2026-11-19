@@ -14,10 +14,8 @@
 //! marker stays, because without it two folded parts of one line would be
 //! indistinguishable from two lines.
 //!
-//! The one cut allowed inside a real line is the first line of the page being
-//! larger than the whole byte budget. That page returns the line's prefix and says
-//! `truncated`; it does **not** offer a selector for the rest of that line,
-//! because the unit of continuation is a whole real line.
+//! A page never cuts inside a real line: the selector is the whole budget, so an
+//! explicit range returns every selected line in full, however wide it is.
 
 use std::io::{self, BufRead, Seek, SeekFrom};
 
@@ -28,9 +26,6 @@ use crate::limits::CHECKPOINT_LINES;
 use crate::port::{Source, Storage};
 use crate::record::{EndReason, Record, parse_record};
 use crate::store::{Checkpoints, Store};
-
-/// Bytes one page returns when the caller names no budget.
-pub const DEFAULT_PAGE_BYTES: usize = 256 * 1024;
 
 /// One page of a virtual file.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -48,7 +43,7 @@ pub struct Page {
   pub bytes: u64,
   /// What to read next, when whole lines remain unread.
   pub next_selector: Option<Vec<String>>,
-  /// The page stopped at the byte budget.
+  /// The page left lines unread.
   pub truncated: bool,
   /// Lines were dropped from the head of this result.
   pub head_dropped: bool,
@@ -99,17 +94,7 @@ impl Page {
 ///
 /// The selector follows the shared grammar; an unusable token is an
 /// `InvalidInput` error rather than a silently different page.
-pub fn page<S: Storage>(
-  store: &Store<S>,
-  key: &Key,
-  selector: &[String],
-  max_bytes: usize,
-) -> io::Result<Page> {
-  let budget = if max_bytes == 0 {
-    DEFAULT_PAGE_BYTES
-  } else {
-    max_bytes
-  };
+pub fn page<S: Storage>(store: &Store<S>, key: &Key, selector: &[String]) -> io::Result<Page> {
   // A compaction can rename the file between the scan and the seek, which would
   // make every checkpoint an offset into bytes that are no longer there. The
   // generation is re-checked after the scan; a mismatch rescans once.
@@ -126,11 +111,10 @@ pub fn page<S: Storage>(
     key: key.clone(),
     checkpoints: checkpoints.clone(),
   };
-  let line_page =
-    read_lines(&mut source, selector, RESULT_READ, budget).map_err(|error| match error {
-      LineError::Selector(error) => io::Error::new(io::ErrorKind::InvalidInput, error.to_string()),
-      LineError::Source(error) => io::Error::other(error.message),
-    })?;
+  let line_page = read_lines(&mut source, selector, RESULT_READ).map_err(|error| match error {
+    LineError::Selector(error) => io::Error::new(io::ErrorKind::InvalidInput, error.to_string()),
+    LineError::Source(error) => io::Error::other(error.message),
+  })?;
   Ok(Page {
     text: line_page.text,
     first_line: line_page.first_line,
@@ -169,7 +153,7 @@ impl<S: Storage> vfs_core::LineSource for ResultLines<'_, S> {
   fn read_range(
     &mut self,
     span: Span,
-    sink: &mut dyn FnMut(u64, &[u8], bool) -> bool,
+    sink: &mut dyn FnMut(u64, &[u8]) -> bool,
   ) -> Result<(), sigil_protocol::error::ProtocolError> {
     use sigil_protocol::error::{ErrorCode, ProtocolError};
 
@@ -186,7 +170,7 @@ impl<S: Storage> vfs_core::LineSource for ResultLines<'_, S> {
       if read == 0 {
         if let Some(number) = current
           && span.holds(number)
-          && !sink(number, content.as_bytes(), false)
+          && !sink(number, content.as_bytes())
         {
           return Ok(());
         }
@@ -195,7 +179,7 @@ impl<S: Storage> vfs_core::LineSource for ResultLines<'_, S> {
       if let Some(Record::R { l, d, .. }) = parse_record(line.trim_end_matches(['\n', '\r'])) {
         if current != Some(l) {
           if let Some(previous) = current {
-            if span.holds(previous) && !sink(previous, content.as_bytes(), false) {
+            if span.holds(previous) && !sink(previous, content.as_bytes()) {
               return Ok(());
             }
             if previous >= span.end {

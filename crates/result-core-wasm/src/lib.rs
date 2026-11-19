@@ -182,15 +182,13 @@ pub fn store_page(
   agent: Option<String>,
   id: &str,
   selector: Vec<String>,
-  max_bytes: f64,
 ) -> Result<Vec<u8>, String> {
   let store = store_of(store)?;
-  let budget = page_budget(max_bytes)?;
   let key = store
     .resolve(agent.as_deref(), id)
     .map_err(|error| io_failure(&error))?;
   let page = store
-    .page(&key, &selector, budget)
+    .page(&key, &selector)
     .map_err(|error| io_failure(&error))?;
   store.touch(&key);
   wire::page_frame(&page).map_err(|error| {
@@ -376,12 +374,9 @@ pub fn stream_state(stream: u32) -> Result<String, String> {
 /// `gone` when the stream never spilled, `bad_frame` for an unusable selector, or
 /// the host failure that blocked the read.
 #[wasm_bindgen]
-pub fn stream_page(stream: u32, selector: Vec<String>, max_bytes: f64) -> Result<Vec<u8>, String> {
+pub fn stream_page(stream: u32, selector: Vec<String>) -> Result<Vec<u8>, String> {
   let stream = stream_of(stream)?;
-  let budget = page_budget(max_bytes)?;
-  let page = stream
-    .page(&selector, budget)
-    .map_err(|error| io_failure(&error))?;
+  let page = stream.page(&selector).map_err(|error| io_failure(&error))?;
   wire::page_frame(&page).map_err(|error| {
     failure(
       "bad_frame",
@@ -466,12 +461,6 @@ fn budget(value: f64) -> Result<u64, String> {
     ));
   }
   Ok(value as u64)
-}
-
-/// A page budget, clamped to this target's `usize`.
-fn page_budget(value: f64) -> Result<usize, String> {
-  let budget = budget(value)?;
-  Ok(usize::try_from(budget).unwrap_or(usize::MAX))
 }
 
 #[cfg(test)]

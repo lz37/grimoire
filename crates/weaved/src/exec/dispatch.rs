@@ -326,7 +326,6 @@ impl Backend for NodeBackend {
         task,
         Arc::clone(&self.workspaces),
         Arc::clone(&self.mcp),
-        Arc::clone(&self.streams),
       )),
       // A reload's timeout bounds the caller's wait only; the accepted
       // reconcile continues and is observed through `workspace.status`.

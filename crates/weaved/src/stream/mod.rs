@@ -14,9 +14,7 @@ pub mod janitor;
 pub mod native;
 
 pub use native::{FsStorage, open_store};
-pub use result_core::{
-  Channel, DEFAULT_PAGE_BYTES, EndReason, GROUP_BYTES, Tail, Verdict, valid_budget,
-};
+pub use result_core::{Channel, EndReason, GROUP_BYTES, Tail, Verdict, valid_budget};
 use result_core::{Store, Stream as CoreStream};
 
 /// Every result this node has stored, one JSONL file each.

@@ -139,8 +139,7 @@ pub struct FsListResult {
 ///
 /// `selector` is the shared line-selector token list — `"100-200"`, `"100-"`,
 /// `"-100"`, `"100+20"` and the `"raw"` modifier — and an absent or empty list is
-/// the default page. `max_bytes` is the byte budget of that page; zero and absent
-/// both mean the node's default.
+/// the default page.
 ///
 /// `selector_fallback` carries only the raw `:...` suffix of a path the model
 /// wrote; weaved tries the literal path first and falls back to the suffix only
@@ -160,10 +159,6 @@ pub struct FsReadParams {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub selector: Option<Vec<String>>,
-  /// Byte budget for the page; `0` and absent both mean the default.
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  #[ts(optional)]
-  pub max_bytes: Option<u64>,
   /// Workspace `path` is relative to; absent keeps `path` absolute.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
@@ -200,7 +195,7 @@ impl ReadResolution {
 /// cut only at a whole real line. `last_line` is the last line this page
 /// returned, `0` when it returned none; `first_line` is the first line the file
 /// holds, which a real file never drops. `next_selector` is present only when
-/// the page stopped at its byte budget and whole lines remain unread.
+/// the selector left whole lines unread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct FsReadResult {
   pub path: String,
@@ -216,7 +211,7 @@ pub struct FsReadResult {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub next_selector: Option<Vec<String>>,
-  /// The page stopped at its byte budget.
+  /// The page left lines unread.
   pub truncated: bool,
   /// Opaque observation token for preconditions.
   pub version: String,

@@ -1,14 +1,15 @@
 /**
  * The shared Rust core, reached through its generated WASM binding.
  *
- * The core owns selector parsing, normalization, continuation, line splitting,
- * numbering, folding, the byte budget, and the image-token grammar; this module
- * only carries the declarative capability across, and turns the core's JSON back
- * into the host's page shapes. Nothing here decides what a range means.
+ * The core owns selectors, line rendering, folding, continuation, and image grammar.
+ * This module passes typed facts and capabilities through the WASM JSON boundary.
  */
 import vfsCore from 'vfs-core-wasm'
 
 import { CoreError } from '#arcanist/domain/errors'
+import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
+
+import type { JobInfo } from 'sigil'
 
 import type { FailureCode, Json } from '#arcanist/domain/errors'
 import type { ImageTransform } from '#arcanist/ports/types'
@@ -32,6 +33,22 @@ export interface LineSelection {
   readonly totalLines: number
   readonly nextSelector?: readonly string[]
   readonly truncated: boolean
+}
+
+interface JobRow {
+  readonly target: string
+  readonly node: string
+  readonly job: JobInfo
+}
+
+interface JobFailure {
+  readonly target: string
+  readonly code: string
+  readonly message: string
+}
+
+interface JobSelection extends LineSelection {
+  readonly jobIndices: readonly number[]
 }
 
 /** The image decision the core made for one read selector. */
@@ -59,7 +76,7 @@ interface FailurePayload {
 }
 
 /**
- * The three entry points, taken from the generated CommonJS default export.
+ * Entry points taken from the generated CommonJS default export.
  *
  * Only `module.exports` is dependable at import time, so the calls go through
  * these bindings instead of named imports.
@@ -67,6 +84,7 @@ interface FailurePayload {
 const {
   image_transform: imageTransformCore,
   parse_image_selector: parseImageSelectorCore,
+  read_job_page: readJobPageCore,
   read_lines: readLinesCore,
   select_items: selectItemsCore,
   validate_selector: validateSelectorCore,
@@ -193,11 +211,22 @@ export function selectLines(
   text: string,
   tokens: readonly string[] | undefined,
   capability: ReadCapability,
-  maxBytes: number,
 ): LineSelection {
   return invoke(capability, () =>
-    readLinesCore(
-      JSON.stringify({ text, tokens, capability: capabilityInput(capability), maxBytes }),
+    readLinesCore(JSON.stringify({ text, tokens, capability: capabilityInput(capability) })),
+  )
+}
+
+/** Render merged job facts and read a page in the document's line coordinates. */
+export function readJobPage(
+  rows: readonly JobRow[],
+  failures: readonly JobFailure[],
+  tokens: readonly string[] | undefined,
+): JobSelection {
+  const capability = READ_CAPABILITIES['job.list']
+  return invoke(capability, () =>
+    readJobPageCore(
+      JSON.stringify({ rows, failures, tokens, capability: capabilityInput(capability) }),
     ),
   )
 }

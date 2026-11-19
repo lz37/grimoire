@@ -130,8 +130,9 @@ export const s5Mcp: Scenario = {
       `the emitted resource continuation replays through mcp_res: ${JSON.stringify(continued.result)}`,
     ])
     checks.push([
-      ranged.result === '2:memo line 002\n3:memo line 003',
-      `mcp_res honours an explicit window: ${JSON.stringify(ranged.result)}`,
+      ranged.result ===
+        '2:memo line 002\n3:memo line 003\nnext: mcp_res { target: "ws:root", server: "e2e", uri: "memo://text", selector: ["4-5"] }',
+      `mcp_res returns the explicit window and its next page: ${JSON.stringify(ranged.result)}`,
     ])
     checks.push([third.result.includes('memo 内容 ok'), `mcp third resource: ${third.result}`])
     checks.push([

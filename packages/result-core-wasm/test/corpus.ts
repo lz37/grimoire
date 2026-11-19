@@ -61,7 +61,6 @@ export interface Op {
   readonly times?: number
   readonly reason?: ResultEndReason
   readonly selector?: readonly string[]
-  readonly maxBytes?: number
   readonly follow?: boolean
   readonly id?: string
   readonly agent?: string
@@ -160,7 +159,7 @@ function runCase(corpus: Corpus, entry: Case): CaseObservations {
         const selector = op.follow === true && follow != null ? follow : (op.selector ?? [])
         let observation: unknown
         try {
-          const page = streamPage(stream, selector, op.maxBytes ?? 0)
+          const page = streamPage(stream, selector)
           follow = page.nextSelector
           observation = { op: 'page', page }
         } catch (thrown) {
@@ -174,13 +173,7 @@ function runCase(corpus: Corpus, entry: Case): CaseObservations {
       case 'storePage': {
         let observation: unknown
         try {
-          const page = storePage(
-            store,
-            op.agent ?? entry.agent,
-            op.id ?? '',
-            op.selector ?? [],
-            op.maxBytes ?? 0,
-          )
+          const page = storePage(store, op.agent ?? entry.agent, op.id ?? '', op.selector ?? [])
           observation = { op: 'storePage', page }
         } catch (thrown) {
           observation = { op: 'storePage', error: failureOf(thrown) }

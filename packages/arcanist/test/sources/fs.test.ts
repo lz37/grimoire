@@ -77,18 +77,20 @@ describe('fs source', () => {
     })
   })
 
-  it('forwards a byte budget as max_bytes', async () => {
+  it('sends a selector and never a page budget', async () => {
     const { port, request } = makeRpc((_node, method) =>
       method === 'fs.stat' ? { kind: 'file' } : page(),
     )
     const source = fsSource(port)
-    await source.read(scope, 'src/a.ts', { maxBytes: 4096, mode: 'text' })
+    await source.read(scope, 'src/a.ts', { selector: ['1-2'], mode: 'text' })
 
     expect(request).toHaveBeenLastCalledWith('dev', 'fs.read', {
       path: 'src/a.ts',
       workspace: 'proj',
-      max_bytes: 4096,
+      selector: ['1-2'],
     })
+    const params = request.mock.calls.at(-1)?.[2] as Record<string, unknown>
+    expect(params).not.toHaveProperty('max_bytes')
   })
 
   it('renders a raw page exactly as the node folded it', async () => {
@@ -107,7 +109,7 @@ describe('fs source', () => {
     expect(outcome.text).toBe(`first\n${CONTINUATION_MARK}continued\nsecond`)
   })
 
-  it('names the continuation when the page stopped at a line boundary', async () => {
+  it('names the continuation when the selector leaves lines unread', async () => {
     const { port } = makeRpc((_node, method) =>
       method === 'fs.stat'
         ? { kind: 'file' }
@@ -123,20 +125,20 @@ describe('fs source', () => {
     const outcome = await source.read(scope, 'src/a.ts', { selector: ['1-20'], mode: 'text' })
 
     expect(outcome.text).toBe(
-      '1:a\n2:b\nthe page stopped at its byte budget\nnext: read { target: "ws:proj", path: "src/a.ts", selector: ["3-40"] }',
+      '1:a\n2:b\nnext: read { target: "ws:proj", path: "src/a.ts", selector: ["3-40"] }',
     )
   })
 
-  it('says only that the page stopped when nothing of it is left to select', async () => {
+  it('adds no note when the selector covered the whole page', async () => {
     const { port } = makeRpc((_node, method) =>
       method === 'fs.stat'
         ? { kind: 'file' }
-        : page({ text: '1:a very long li', last_line: 1, total_lines: 1, truncated: true }),
+        : page({ text: '1:a very long li', last_line: 1, total_lines: 1, truncated: false }),
     )
     const source = fsSource(port)
     const outcome = await source.read(scope, 'src/a.ts', { mode: 'text' })
 
-    expect(outcome.text).toBe('1:a very long li\nthe page stopped at its byte budget')
+    expect(outcome.text).toBe('1:a very long li')
   })
 
   it('rejects raw directory selectors before fs.list', async () => {

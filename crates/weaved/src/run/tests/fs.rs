@@ -32,8 +32,8 @@ async fn real_files_are_read_over_the_wire() {
     assert_eq!(read.first_line, 1);
     assert_eq!(read.last_line, 2);
     assert_eq!(read.total_lines, 3);
-    assert!(!read.truncated);
-    assert_eq!(read.next_selector, None);
+    assert!(read.truncated, "the document continues after line 2");
+    assert_eq!(read.next_selector, Some(vec!["3-3".to_string()]));
     assert!(read.version.starts_with("v1-"));
 
     send(

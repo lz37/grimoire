@@ -19,9 +19,6 @@ pub const MAX_RETAINED_JOBS: u64 = 64;
 /// inline and never gets an id.
 pub const DEFAULT_RESULT_BYTES: u64 = 50 * 1024;
 
-/// Bytes one page of a stored result returns when the caller names no budget.
-pub const RESULT_PAGE_BYTES: u64 = 256 * 1024;
-
 /// The marker that starts every continuation line of a folded result.
 ///
 /// The node folds a rendered line at its grapheme budget and prefixes each

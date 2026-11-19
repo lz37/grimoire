@@ -181,9 +181,7 @@ describe('mcpResource', () => {
       'files',
       'file:///tmp/a',
       ['100-200'],
-      undefined,
     )
-    expect(resource.mock.calls[0]).toHaveLength(5)
   })
 
   it('accepts raw because a resource read is real lines', async () => {
@@ -197,7 +195,6 @@ describe('mcpResource', () => {
       'files',
       'file:///tmp/a',
       ['raw'],
-      undefined,
     )
   })
 
@@ -208,7 +205,7 @@ describe('mcpResource', () => {
 
     await mcpResource({ server: 'files', uri: 'memo://a', selector: ['2-2'] }, ctx)
 
-    expect(hostResource).toHaveBeenCalledWith('files', 'memo://a', ['2-2'], undefined)
+    expect(hostResource).toHaveBeenCalledWith('files', 'memo://a', ['2-2'])
     expect(resource).not.toHaveBeenCalled()
   })
 })

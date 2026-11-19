@@ -63,11 +63,13 @@
 //! entries and call results are the upstream MCP objects as sent, not a second
 //! schema declared here.
 //!
-//! `mcp.call` and `mcp.resource` are bounded like `shell.run`: `max_bytes` is the
-//! inline budget of one answer, an answer that fits answers with the upstream
-//! object unchanged in [`McpResult::value`], and a larger one is stored on the
-//! node, with `id`, the facts and an [`McpSummary`] in place of the object. Only
-//! text blocks enter the stored body; a binary block is named in `facts.parts`.
+//! `mcp.call` is bounded like `shell.run`: `max_bytes` is the inline budget of
+//! one answer, an answer that fits answers with the upstream object unchanged
+//! in [`McpResult::value`], and a larger one is stored on the node, with `id`,
+//! the facts and an [`McpSummary`] in place of the object. Only text blocks
+//! enter the stored body; a binary block is named in `facts.parts`.
+//! `mcp.resource` is never stored: its selector bounds the page, and text left
+//! unread comes back as `next_selector`.
 //!
 //! The navigation slice adds `lsp.definition`, `lsp.references` and `lsp.hover`.
 //! Every one of them asks only the language servers that already track the

@@ -1,14 +1,15 @@
 //! One line driver for every text reading surface.
 //!
 //! A source owns how lines are found; this driver owns numbering, `raw`,
-//! 240-grapheme folding, the byte budget and the continuation selector. File
-//! reads, stored results and in-memory text resources therefore cannot drift.
+//! 240-grapheme folding and the continuation selector. File reads, stored
+//! results and in-memory text resources therefore cannot drift.
 
 use std::fmt;
 
 use sigil_protocol::error::ProtocolError;
 
 use crate::fold::{CONTINUATION, Segment, fold_line, folded_lines};
+use crate::selector::FOLDED_PREFIX;
 use crate::{Capability, Coordinate, Selector, SelectorError, Span};
 
 /// One page of real lines.
@@ -26,8 +27,14 @@ pub struct LinePage {
   pub total_lines: u64,
   /// What to read next, when whole lines remain unread.
   pub next_selector: Option<Vec<String>>,
-  /// The page stopped at its byte budget or left lines unread.
+  /// The page left lines unread.
   pub truncated: bool,
+  /// The logical lines this page actually served, merged and inclusive.
+  ///
+  /// Internal to the reader: a folded page maps the folded units it served
+  /// back onto their real lines, so a caller can tell which logical rows the
+  /// page covers without re-deriving the fold.
+  pub logical_spans: Vec<Span>,
 }
 
 /// A source that can hand the driver one real line at a time.
@@ -81,8 +88,8 @@ pub trait LineSource {
         start: first,
         end: total,
       },
-      &mut |line, bytes, overflowed| {
-        for (kind, text) in fold_segments(content_of(bytes, overflowed, normalize_cr)) {
+      &mut |line, bytes| {
+        for (kind, text) in fold_segments(content_of(bytes, normalize_cr)) {
           unit = unit.saturating_add(1);
           if unit < span.start {
             continue;
@@ -98,13 +105,12 @@ pub trait LineSource {
 
   /// Visit the lines inside `span`, stopping when `sink` answers false.
   ///
-  /// `overflowed` means the bytes are the bounded prefix of a line larger than
-  /// the caller's line budget; the driver must not fold an incomplete tail as if
-  /// it were the whole line.
+  /// The bytes are the whole line, without its line feed, exactly as the source
+  /// holds it; the driver owns CRLF normalization and any rendering.
   fn read_range(
     &mut self,
     span: Span,
-    sink: &mut dyn FnMut(u64, &[u8], bool) -> bool,
+    sink: &mut dyn FnMut(u64, &[u8]) -> bool,
   ) -> Result<(), ProtocolError>;
 }
 
@@ -154,12 +160,11 @@ pub fn read_lines<S: LineSource>(
   source: &mut S,
   tokens: &[String],
   capability: Capability,
-  byte_budget: usize,
 ) -> Result<LinePage, LineError> {
   let selector = Selector::parse(tokens.iter().map(String::as_str), capability)?;
   match selector.coordinate() {
-    Coordinate::Logical => read_logical_lines(source, &selector, byte_budget),
-    Coordinate::Folded => read_folded_lines(source, &selector, byte_budget),
+    Coordinate::Logical => read_logical_lines(source, &selector),
+    Coordinate::Folded => read_folded_lines(source, &selector),
   }
 }
 
@@ -167,7 +172,6 @@ pub fn read_lines<S: LineSource>(
 fn read_logical_lines<S: LineSource>(
   source: &mut S,
   selector: &Selector,
-  byte_budget: usize,
 ) -> Result<LinePage, LineError> {
   let total = source.total_lines();
   let first = source.first_line();
@@ -184,78 +188,33 @@ fn read_logical_lines<S: LineSource>(
   if ranges.is_empty() {
     return Ok(page);
   }
-
-  let mut served: Vec<Span> = Vec::new();
-  let mut budget = byte_budget;
   let normalize_cr = source.normalize_cr();
-  for span in ranges {
-    let mut stopped = false;
-    let mut last_for_span = 0u64;
-    source.read_range(span, &mut |line, bytes, overflowed| {
-      let bytes = if overflowed {
-        bytes
-      } else if normalize_cr && bytes.last() == Some(&b'\r') {
-        &bytes[..bytes.len() - 1]
-      } else {
-        bytes
-      };
-      let content = match std::str::from_utf8(bytes) {
-        Ok(text) => text.to_owned(),
-        Err(error) => String::from_utf8_lossy(&bytes[..error.valid_up_to()]).into_owned(),
-      };
+  for &span in &ranges {
+    source.read_range(span, &mut |line, bytes| {
+      let content = content_of(bytes, normalize_cr);
       let folded = fold_line(&content);
       let rendered = if selector.raw() {
         folded
       } else {
         format!("{line}:{folded}")
       };
-      let separator = usize::from(!page.text.is_empty());
-      if page.text.is_empty() && rendered.len() + separator > budget {
-        page.text.push_str(clip(&rendered, budget));
-        page.page_start = line;
-        page.last_line = line;
-        page.truncated = true;
-        served.push(Span {
-          start: span.start,
-          end: line,
-        });
-        stopped = true;
-        return false;
-      }
-      if separator + rendered.len() > budget {
-        page.truncated = true;
-        if last_for_span >= span.start {
-          served.push(Span {
-            start: span.start,
-            end: last_for_span,
-          });
-        }
-        stopped = true;
-        return false;
-      }
-      if separator == 1 {
+      if page.page_start != 0 {
         page.text.push('\n');
-        budget = budget.saturating_sub(1);
       }
       page.text.push_str(&rendered);
-      budget = budget.saturating_sub(rendered.len());
       page.page_start = if page.page_start == 0 {
         line
       } else {
         page.page_start
       };
       page.last_line = line;
-      last_for_span = line;
       true
     })?;
-    if stopped {
-      break;
-    }
-    served.push(span);
   }
 
-  page.next_selector = selector.next_selector(total, first, &served);
-  page.truncated = page.truncated || page.next_selector.is_some();
+  page.next_selector = next_line_selector(selector, total, &ranges);
+  page.logical_spans = ranges;
+  page.truncated = page.next_selector.is_some();
   Ok(page)
 }
 
@@ -269,7 +228,6 @@ fn read_logical_lines<S: LineSource>(
 fn read_folded_lines<S: LineSource>(
   source: &mut S,
   selector: &Selector,
-  byte_budget: usize,
 ) -> Result<LinePage, LineError> {
   let total_logical = source.total_lines();
   let first = source.first_line();
@@ -296,8 +254,8 @@ fn read_folded_lines<S: LineSource>(
           start: first,
           end: total_logical,
         },
-        &mut |_, bytes, overflowed| {
-          total = total.saturating_add(folded_lines(&content_of(bytes, overflowed, normalize_cr)));
+        &mut |_, bytes| {
+          total = total.saturating_add(folded_lines(&content_of(bytes, normalize_cr)));
           true
         },
       )?;
@@ -310,72 +268,68 @@ fn read_folded_lines<S: LineSource>(
     return Ok(page);
   }
 
-  let mut served: Vec<Span> = Vec::new();
-  let mut budget = byte_budget;
-  for span in ranges {
-    let mut stopped = false;
-    let mut last_for_span = 0u64;
-    source.read_folded(span, &mut |line, unit, kind, text| {
+  let mut logical_spans: Vec<Span> = Vec::new();
+  for &span in &ranges {
+    source.read_folded(span, &mut |line, _unit, kind, text| {
+      match logical_spans.last_mut() {
+        Some(last) if line <= last.end => {}
+        Some(last) if line == last.end.saturating_add(1) => last.end = line,
+        _ => logical_spans.push(Span {
+          start: line,
+          end: line,
+        }),
+      }
       let rendered = match kind {
         Segment::Start => format!("{line}:{text}"),
         Segment::Continuation => format!("{CONTINUATION}{text}"),
       };
-      let separator = usize::from(!page.text.is_empty());
-      if page.text.is_empty() && rendered.len() + separator > budget {
-        page.text.push_str(clip(&rendered, budget));
-        page.page_start = line;
-        page.last_line = line;
-        page.truncated = true;
-        served.push(Span {
-          start: span.start,
-          end: unit,
-        });
-        stopped = true;
-        return false;
-      }
-      if separator + rendered.len() > budget {
-        page.truncated = true;
-        if last_for_span >= span.start {
-          served.push(Span {
-            start: span.start,
-            end: last_for_span,
-          });
-        }
-        stopped = true;
-        return false;
-      }
-      if separator == 1 {
+      if !page.text.is_empty() {
         page.text.push('\n');
-        budget = budget.saturating_sub(1);
       }
       page.text.push_str(&rendered);
-      budget = budget.saturating_sub(rendered.len());
       page.page_start = if page.page_start == 0 {
         line
       } else {
         page.page_start
       };
       page.last_line = line;
-      last_for_span = unit;
       true
     })?;
-    if stopped {
-      break;
-    }
-    served.push(span);
   }
 
-  page.next_selector = selector.next_selector(total_folded, 1, &served);
-  page.truncated = page.truncated || page.next_selector.is_some();
+  page.logical_spans = logical_spans;
+  page.next_selector = next_line_selector(selector, total_folded, &ranges);
+  page.truncated = page.next_selector.is_some();
   Ok(page)
+}
+
+/// Resume after the last selected unit with the same width as the served union.
+fn next_line_selector(selector: &Selector, total: u64, served: &[Span]) -> Option<Vec<String>> {
+  let last = served.last()?.end;
+  if last >= total {
+    return None;
+  }
+  let width = served
+    .iter()
+    .map(|span| span.end - span.start + 1)
+    .sum::<u64>();
+  let start = last + 1;
+  let end = last.saturating_add(width).min(total);
+  let prefix = match selector.coordinate() {
+    Coordinate::Logical => "",
+    Coordinate::Folded => FOLDED_PREFIX,
+  };
+  let mut next = vec![format!("{prefix}{start}-{end}")];
+  if selector.raw() {
+    next.push("raw".to_string());
+  }
+  Some(next)
 }
 
 /// One line's bytes as text, with the CRLF carriage return dropped unless the
 /// source keeps it.
-fn content_of(bytes: &[u8], overflowed: bool, normalize_cr: bool) -> String {
-  let bytes: &[u8] = if overflowed {
-    bytes
-  } else if normalize_cr && bytes.last() == Some(&b'\r') {
+fn content_of(bytes: &[u8], normalize_cr: bool) -> String {
+  let bytes: &[u8] = if normalize_cr && bytes.last() == Some(&b'\r') {
     &bytes[..bytes.len() - 1]
   } else {
     bytes
@@ -405,18 +359,6 @@ fn fold_segments(content: String) -> Vec<(Segment, String)> {
     .collect()
 }
 
-/// Cut a rendered line at the largest UTF-8 boundary within `budget` bytes.
-fn clip(text: &str, budget: usize) -> &str {
-  if text.len() <= budget {
-    return text;
-  }
-  let mut cut = budget;
-  while cut > 0 && !text.is_char_boundary(cut) {
-    cut -= 1;
-  }
-  &text[..cut]
-}
-
 #[cfg(test)]
 mod tests {
   use super::{LineSource, read_lines};
@@ -434,10 +376,10 @@ mod tests {
     fn read_range(
       &mut self,
       span: Span,
-      sink: &mut dyn FnMut(u64, &[u8], bool) -> bool,
+      sink: &mut dyn FnMut(u64, &[u8]) -> bool,
     ) -> Result<(), sigil_protocol::error::ProtocolError> {
       for line in span.start..=span.end {
-        if !sink(line, self.lines[line as usize - 1], false) {
+        if !sink(line, self.lines[line as usize - 1]) {
           break;
         }
       }
@@ -454,61 +396,96 @@ mod tests {
     let mut source = Lines {
       lines: vec![b"a", b"b", b"c"],
     };
-    let page = read_lines(&mut source, &tokens(&["2-3"]), RESULT_READ, 1024).expect("page");
+    let page = read_lines(&mut source, &tokens(&["2-3"]), RESULT_READ).expect("page");
     assert_eq!(page.text, "2:b\n3:c");
     assert_eq!(page.page_start, 2);
     assert_eq!(page.last_line, 3);
+    assert_eq!(page.logical_spans, vec![Span { start: 2, end: 3 }]);
     assert!(!page.truncated);
 
-    let raw = read_lines(&mut source, &tokens(&["2-3", "raw"]), RESULT_READ, 1024).expect("raw");
+    let raw = read_lines(&mut source, &tokens(&["2-3", "raw"]), RESULT_READ).expect("raw");
     assert_eq!(raw.text, "b\nc");
   }
 
   #[test]
-  fn a_raw_capped_multibyte_line_keeps_its_valid_prefix() {
-    struct Capped;
-    impl LineSource for Capped {
+  fn explicit_raw_pages_keep_blank_lines_and_continue_with_merged_width() {
+    let mut source = Lines {
+      lines: vec![b""; 11],
+    };
+    source.lines[1] = b"a";
+    source.lines[4] = b"b";
+    let page = read_lines(
+      &mut source,
+      &tokens(&["1-2", "2-3", "5", "raw"]),
+      RESULT_READ,
+    )
+    .expect("page");
+    assert_eq!(page.text, "\na\n\nb");
+    assert!(page.truncated);
+    assert_eq!(page.next_selector, Some(tokens(&["6-9", "raw"])));
+  }
+
+  #[test]
+  fn an_invalid_utf8_tail_is_dropped_at_the_last_valid_boundary() {
+    struct InvalidUtf8;
+    impl LineSource for InvalidUtf8 {
       fn total_lines(&self) -> u64 {
         1
       }
       fn read_range(
         &mut self,
         _span: Span,
-        sink: &mut dyn FnMut(u64, &[u8], bool) -> bool,
+        sink: &mut dyn FnMut(u64, &[u8]) -> bool,
       ) -> Result<(), sigil_protocol::error::ProtocolError> {
-        // Budget 4 holds `a` plus the first three bytes of a four-byte emoji.
+        // `a` then the first three bytes of a four-byte emoji: the line cannot
+        // be UTF-8, so the reader keeps the valid prefix.
         let bytes = [b'a', 0xf0, 0x9f, 0x92];
-        let _ = sink(1, &bytes, true);
+        let _ = sink(1, &bytes);
         Ok(())
       }
     }
-    let mut source = Capped;
-    let page = read_lines(&mut source, &tokens(&["raw"]), RESULT_READ, 4).expect("page");
+    let mut source = InvalidUtf8;
+    let page = read_lines(&mut source, &tokens(&["raw"]), RESULT_READ).expect("page");
     assert_eq!(page.text, "a");
     assert!(!page.truncated);
     assert_eq!(page.next_selector, None);
   }
 
   #[test]
-  fn a_budget_cuts_on_a_real_line_and_offers_the_rest() {
+  fn an_explicit_range_returns_every_selected_line_whole() {
+    let wide = "x".repeat(4_000);
     let mut source = Lines {
-      lines: vec![b"aaaa", b"bbbb", b"cccc"],
+      lines: (0..10).map(|_| wide.as_bytes()).collect(),
     };
-    let page = read_lines(&mut source, &tokens(&["1-3"]), RESULT_READ, 9).expect("page");
-    assert_eq!(page.text, "1:aaaa");
-    assert!(page.truncated);
-    assert_eq!(page.next_selector, Some(vec!["2-3".to_string()]));
+    let page = read_lines(&mut source, &tokens(&["1-10"]), RESULT_READ).expect("page");
+    assert!(
+      !page.truncated,
+      "the selector, not a byte budget, ends a page"
+    );
+    assert_eq!(page.last_line, 10);
+    let expected = (1..=10)
+      .map(|line| format!("{line}:{}", crate::fold::fold_line(&wide)))
+      .collect::<Vec<_>>()
+      .join("\n");
+    assert_eq!(page.text, expected);
+    assert_eq!(
+      page.logical_spans,
+      vec![Span { start: 1, end: 10 }],
+      "the whole requested range was served"
+    );
   }
 
   #[test]
-  fn an_oversized_first_line_continues_after_that_real_line() {
+  fn an_oversized_first_line_is_returned_whole_with_the_next_line() {
+    let long = "x".repeat(20);
     let mut source = Lines {
-      lines: vec![b"xxxxxxxxxxxxxxxxxxxx", b"y"],
+      lines: vec![long.as_bytes(), b"y"],
     };
-    let page = read_lines(&mut source, &tokens(&["1-2"]), RESULT_READ, 8).expect("page");
-    assert_eq!(page.text.len(), 8);
-    assert_eq!(page.last_line, 1);
-    assert_eq!(page.next_selector, Some(vec!["2-2".to_string()]));
+    let page = read_lines(&mut source, &tokens(&["1-2"]), RESULT_READ).expect("page");
+    assert_eq!(page.text, format!("1:{long}\n2:y"));
+    assert_eq!(page.last_line, 2);
+    assert!(!page.truncated);
+    assert_eq!(page.next_selector, None);
   }
 
   #[test]
@@ -516,7 +493,7 @@ mod tests {
     let lines: Vec<String> = (1..=2_001).map(|index| index.to_string()).collect();
     let bytes: Vec<&[u8]> = lines.iter().map(String::as_bytes).collect();
     let mut source = Lines { lines: bytes };
-    let page = read_lines(&mut source, &[], crate::NODE_INFO, 1_000_000).expect("page");
+    let page = read_lines(&mut source, &[], crate::NODE_INFO).expect("page");
     assert_eq!(page.total_lines, 2_001);
     assert_eq!(page.page_start, 1);
     assert_eq!(page.last_line, 2_000);
@@ -524,6 +501,14 @@ mod tests {
     assert_eq!(
       page.next_selector,
       Some(vec!["folded:2001-2001".to_string()])
+    );
+    assert_eq!(
+      page.logical_spans,
+      vec![Span {
+        start: 1,
+        end: 2_000
+      }],
+      "two thousand one-segment lines are one merged logical span"
     );
     assert!(page.text.ends_with("2000:2000"));
   }
@@ -534,18 +519,17 @@ mod tests {
     let mut source = Lines {
       lines: vec![long.as_bytes()],
     };
-    let page = read_lines(
-      &mut source,
-      &tokens(&["folded:2-2"]),
-      crate::NODE_INFO,
-      1024,
-    )
-    .expect("page");
+    let page = read_lines(&mut source, &tokens(&["folded:2-2"]), crate::NODE_INFO).expect("page");
     assert_eq!(page.text, format!("↳{}", "x".repeat(10)));
     assert_eq!(page.first_line, 1);
     assert_eq!(page.page_start, 1);
     assert_eq!(page.last_line, 1);
     assert_eq!(page.total_lines, 1);
+    assert_eq!(
+      page.logical_spans,
+      vec![Span { start: 1, end: 1 }],
+      "a folded unit maps back to its logical line"
+    );
     assert!(!page.truncated);
     assert_eq!(page.next_selector, None);
   }
@@ -555,16 +539,11 @@ mod tests {
     let mut source = Lines {
       lines: vec![b"a", b"b", b"c"],
     };
-    let page = read_lines(
-      &mut source,
-      &tokens(&["folded:2-3"]),
-      crate::NODE_INFO,
-      1024,
-    )
-    .expect("page");
+    let page = read_lines(&mut source, &tokens(&["folded:2-3"]), crate::NODE_INFO).expect("page");
     assert_eq!(page.text, "2:b\n3:c");
     assert_eq!(page.page_start, 2);
     assert_eq!(page.last_line, 3);
+    assert_eq!(page.logical_spans, vec![Span { start: 2, end: 3 }]);
   }
 
   #[test]
@@ -573,7 +552,7 @@ mod tests {
     let mut source = Lines {
       lines: vec![line.as_bytes()],
     };
-    let page = read_lines(&mut source, &[], crate::NODE_INFO, usize::MAX).expect("page");
+    let page = read_lines(&mut source, &[], crate::NODE_INFO).expect("page");
     assert_eq!(page.total_lines, 1);
     assert_eq!(page.first_line, 1);
     assert_eq!(page.last_line, 1);
@@ -581,6 +560,11 @@ mod tests {
     assert_eq!(
       page.next_selector,
       Some(vec!["folded:2001-2001".to_string()])
+    );
+    assert_eq!(
+      page.logical_spans,
+      vec![Span { start: 1, end: 1 }],
+      "every served segment belongs to the same logical line"
     );
     let rendered = page.text.split('\n').count();
     assert_eq!(rendered, 2_000, "one rendered line per folded segment");
@@ -598,26 +582,51 @@ mod tests {
       &mut source,
       &tokens(&["folded:1-1", "folded:3-3"]),
       crate::NODE_INFO,
-      1024,
     )
     .expect("page");
-    // Unit 1 is line 1's only segment; unit 3 is the second half of line 2, and
-    // line 3 has moved to folded unit 4.
+    // Line 2 spans units 2-4; unit 3 is its second segment.
     assert_eq!(page.text, format!("1:a\n↳{}", "y".repeat(240)));
     assert_eq!(page.page_start, 1);
     assert_eq!(page.last_line, 2);
-    assert_eq!(page.next_selector, None);
+    assert_eq!(
+      page.logical_spans,
+      vec![Span { start: 1, end: 2 }],
+      "consecutive served logical lines merge"
+    );
+    assert_eq!(page.next_selector, Some(tokens(&["folded:4-5"])));
   }
 
   #[test]
-  fn a_folded_budget_cut_continues_with_the_folded_coordinate() {
+  fn a_folded_selection_of_disjoint_lines_keeps_disjoint_spans() {
+    let long = "y".repeat(500);
     let mut source = Lines {
-      lines: vec![b"aaaa", b"bbbb"],
+      lines: vec![b"a", long.as_bytes(), b"c"],
     };
-    let page =
-      read_lines(&mut source, &tokens(&["folded:1-2"]), crate::NODE_INFO, 9).expect("page");
-    assert_eq!(page.text, "1:aaaa");
-    assert!(page.truncated);
-    assert_eq!(page.next_selector, Some(vec!["folded:2-2".to_string()]));
+    let page = read_lines(
+      &mut source,
+      &tokens(&["folded:1-1", "folded:5-5"]),
+      crate::NODE_INFO,
+    )
+    .expect("page");
+    assert_eq!(page.text, "1:a\n3:c");
+    assert_eq!(
+      page.logical_spans,
+      vec![Span { start: 1, end: 1 }, Span { start: 3, end: 3 },],
+      "a skipped logical line stays a gap"
+    );
+  }
+
+  #[test]
+  fn a_logical_union_reports_disjoint_spans() {
+    let mut source = Lines {
+      lines: vec![b"a", b"b", b"c"],
+    };
+    let page = read_lines(&mut source, &tokens(&["1", "3"]), RESULT_READ).expect("page");
+    assert_eq!(page.text, "1:a\n3:c");
+    assert_eq!(
+      page.logical_spans,
+      vec![Span { start: 1, end: 1 }, Span { start: 3, end: 3 },]
+    );
+    assert!(!page.truncated);
   }
 }

@@ -310,7 +310,7 @@ function withNodeTarget(error: unknown, scope: Scope): unknown {
   if (data === undefined || data['reason'] !== REASON_MCP_RELOAD_IN_PROGRESS) return error
   if (data['target'] !== NODE_SCOPE_TARGET) return error
   const target = formatTarget({ kind: 'node', node: scope.node })
-  return new CoreError(error.code, error.message, { ...data, target } as Json)
+  return new CoreError(error.code, error.message, { ...data, target })
 }
 
 /**
@@ -382,14 +382,13 @@ export function mcpSource(rpc: RpcPort, host?: HostMcpPort): McpSource {
       return bounded(result, current, renderContent)
     },
 
-    async resource(scope, server, uri, selector, maxBytes) {
+    async resource(scope, server, uri, selector) {
       const current = targetOf(scope)
       const result = await rpc.request<McpResult>(current.node, METHOD_MCP_RESOURCE, {
         ...scopeParams(current),
         server,
         uri,
         ...(selector === undefined ? {} : { selector }),
-        max_bytes: maxBytes ?? DEFAULT_RESULT_BYTES,
       })
       return staticAnswer(result, (value) => renderResource(value, current, uri))
     },
@@ -449,8 +448,8 @@ export function mcpSource(rpc: RpcPort, host?: HostMcpPort): McpSource {
       return textProduced(result as unknown as Json, renderResources(result, { kind: 'global' }))
     },
 
-    async hostResource(server, uri, selector, maxBytes) {
-      const result = await hostOf(host).resource(server, uri, selector, maxBytes)
+    async hostResource(server, uri, selector) {
+      const result = await hostOf(host).resource(server, uri, selector)
       return staticAnswer(result, (value) => renderResource(value, { kind: 'global' }, uri))
     },
 

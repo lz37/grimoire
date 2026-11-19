@@ -210,18 +210,37 @@ describe('selector grammar', () => {
     }
   })
 
-  it('clips one oversized folded first line inside the byte budget', () => {
-    const page = readLines(
-      `${'x'.repeat(70_000)}\ny\n`,
-      ['1-2'],
-      READ_CAPABILITIES['global.read'],
-      64 * 1024,
-    )
-    expect(Buffer.byteLength(page.text, 'utf8')).toBeLessThanOrEqual(64 * 1024)
+  it('serves a large explicit range whole, with the continuation in the next selector', () => {
+    const body = `${'x'.repeat(70_000)}\nlast\n`
+    const page = readLines(body, ['1-2'], READ_CAPABILITIES['global.read'])
     expect(page.text.startsWith('1:x')).toBe(true)
-    expect(page.lastLine).toBe(1)
-    expect(page.truncated).toBe(true)
-    expect(page.nextSelector).toEqual(['2-2'])
+    expect(page.text.endsWith('2:last')).toBe(true)
+    // The line is folded at 240 graphemes; the whole explicit range is served.
+    expect(page.text).toContain('\n↳')
+    expect(Buffer.byteLength(page.text, 'utf8')).toBeGreaterThan(64 * 1024)
+    expect(page.firstLine).toBe(1)
+    expect(page.lastLine).toBe(2)
+    expect(page.totalLines).toBe(2)
+    expect(page.truncated).toBe(false)
+    expect(page.nextSelector).toBeUndefined()
+
+    const partial = readLines(body, ['1-1'], READ_CAPABILITIES['global.read'])
+    expect(partial.lastLine).toBe(1)
+    expect(partial.nextSelector).toEqual(['2-2'])
+  })
+
+  it('keeps raw original content under the same folding, without a page clip', () => {
+    const body = `${'y'.repeat(70_000)}\r\nsecond line\r\n`
+    const page = readLines(body, ['raw'], READ_CAPABILITIES['global.read'])
+    expect(page.text.startsWith('y'.repeat(240))).toBe(true)
+    expect(page.text).toContain('\n↳')
+    expect(page.text.endsWith('second line')).toBe(true)
+    expect(page.text).not.toContain('1:')
+    expect(Buffer.byteLength(page.text, 'utf8')).toBeGreaterThan(64 * 1024)
+    expect(page.lastLine).toBe(2)
+    expect(page.totalLines).toBe(2)
+    expect(page.truncated).toBe(false)
+    expect(page.nextSelector).toBeUndefined()
   })
 
   it('projects a core rejection with the native wire data', () => {
@@ -265,7 +284,7 @@ describe('selector grammar', () => {
     const folded = readLines('a\n↳b\n', ['raw'], READ_CAPABILITIES['global.read'])
     expect(folded.text).toBe('a\n↳b')
 
-    const cut = readLines('aaaa\nbbbb\n', ['1-2'], READ_CAPABILITIES['global.read'], 10)
+    const cut = readLines('aaaa\nbbbb\n', ['1-1'], READ_CAPABILITIES['global.read'])
     expect(cut.text).toBe('1:aaaa')
     expect(cut.truncated).toBe(true)
     expect(cut.nextSelector).toEqual(['2-2'])

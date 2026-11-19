@@ -14,17 +14,16 @@ export interface LinePage {
 /**
  * Apply one selector to host-local text.
  *
- * The core owns line splitting, numbering, folding, the byte budget and the
- * continuation; the host only restores its own empty-source `firstLine`
- * projection. A node-side read is folded and paged by the same core.
+ * The core owns line splitting, numbering, folding and the continuation; the
+ * host only restores its own empty-source `firstLine` projection. A node-side
+ * read is folded and paged by the same core.
  */
 export function readLines(
   text: string,
   tokens: readonly string[] | undefined,
   capability: ReadCapability,
-  maxBytes = 64 * 1024,
 ): LinePage {
-  const page = selectLines(text, tokens, capability, maxBytes)
+  const page = selectLines(text, tokens, capability)
   return {
     text: page.text,
     firstLine: Math.max(1, page.pageStart),

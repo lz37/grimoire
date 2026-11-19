@@ -60,9 +60,9 @@ export async function mcpResource(args: ValidatedArgs, ctx: OperationContext): P
   const selector = optionalStrings(args, 'selector')
   assertSelector(READ_CAPABILITIES['mcp.resource.text'], selector)
   if (ctx.target?.kind === 'global') {
-    return ctx.mcp.hostResource(server, uri, selector, undefined)
+    return ctx.mcp.hostResource(server, uri, selector)
   }
-  return ctx.mcp.resource(operationScope(ctx), server, uri, selector, undefined)
+  return ctx.mcp.resource(operationScope(ctx), server, uri, selector)
 }
 
 /**

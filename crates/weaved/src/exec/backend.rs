@@ -468,9 +468,7 @@ impl NodeBackend {
     if let Err(error) = Selector::parse(selector.iter().map(String::as_str), RESULT_READ) {
       return Terminal::Err(error.protocol(&RESULT_READ.action));
     }
-    let max_bytes =
-      usize::try_from(params.max_bytes.unwrap_or(RESULT_PAGE_BYTES)).unwrap_or(usize::MAX);
-    match self.streams.page(&key, &selector, max_bytes) {
+    match self.streams.page(&key, &selector) {
       Ok(page) => {
         self.streams.touch(&key);
         Terminal::Ok(serde_json::json!(ResultReadResult {

@@ -83,7 +83,6 @@ export interface ImagePort {
 /** What one stored-result read may carry beyond its provider and id. */
 export interface ResultReadInput {
   readonly selector?: readonly string[]
-  readonly maxBytes?: number
 }
 
 /**
@@ -91,10 +90,10 @@ export interface ResultReadInput {
  *
  * One provider per process holds the results a global call produced. The port is
  * deliberately neutral: it receives the calling Agent's own id — ownership is
- * never inferred from a target or from global storage — and the same selector
- * and page budget a node read takes, and it answers the wire's own DTOs. The
- * provider owns the bytes, the numbering, the selector grammar, retention and
- * expiry; nothing here parses a range, decodes a record or reads a file.
+ * never inferred from a target or from global storage — and the same selector a
+ * node read takes, and it answers the wire's own DTOs. The provider owns the
+ * bytes, the numbering, the selector grammar, retention and expiry; nothing here
+ * parses a range, decodes a record or reads a file.
  */
 export interface HostResultPort {
   list(agentId: string, selector?: readonly string[]): Promise<ResultListResult>
@@ -153,12 +152,7 @@ export interface HostMcpPort {
    */
   list(server?: string, selector?: readonly string[]): Promise<readonly McpServerTools[]>
   resources(server: string, selector?: readonly string[]): Promise<readonly McpServerResources[]>
-  resource(
-    server: string,
-    uri: string,
-    selector?: readonly string[],
-    maxBytes?: number,
-  ): Promise<McpResult>
+  resource(server: string, uri: string, selector?: readonly string[]): Promise<McpResult>
   describe(server: string, tool: string): Promise<HostMcpToolDescription>
   reload(
     server: string | undefined,

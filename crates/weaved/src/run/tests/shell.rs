@@ -557,7 +557,7 @@ async fn large_output_is_stored_in_full_and_paged_back() {
       &mut socket,
       "sh9",
       "bash",
-      "head -c 3000000 /dev/zero | tr '\\0' x",
+      "head -c 1500000 /dev/zero | tr '\\0' x; printf '\\n'; head -c 1500000 /dev/zero | tr '\\0' y",
       &workdir,
       60_000,
       65_000,
@@ -582,42 +582,35 @@ async fn large_output_is_stored_in_full_and_paged_back() {
       shell.tail.stdout.len()
     );
 
-    // The output has no newline, so it is one real line: the result holds it
-    // as one line, and a page that cannot fit a line returns its prefix
-    // without offering the rest of it. What proves the file kept every byte
-    // is the fact that nothing was dropped, not a page.
-    let prefix = read_result(
+    // The whole selection exceeds the transport frame. The same stored result
+    // remains fully readable in two selected pages; neither page is clipped.
+    let refusal = decoded_call::<ResultReadResult>(
       &mut socket,
-      "rr1",
-      &id,
-      serde_json::json!(["1-1", "raw"]),
-      1_000_000,
+      "rr0",
+      METHOD_RESULT_READ,
+      serde_json::json!({"id": id, "selector": ["1-2", "raw"]}),
     )
-    .await;
-    assert_eq!(prefix.total_lines, 1, "one real line, one number");
-    assert!(!prefix.facts.head_dropped);
-    assert!(prefix.truncated);
-    assert_eq!(prefix.text.len(), 1_000_000);
-    assert!(
-      prefix
-        .text
-        .replace('\n', "")
-        .replace(CONTINUATION_MARK, "")
-        .bytes()
-        .all(|byte| byte == b'x'),
-      "the prefix is the command's own bytes"
-    );
+    .await
+    .expect_err("the whole answer exceeds the frame limit");
+    assert_eq!(refusal.reason(), Some("response_too_large"));
 
-    // A page smaller than the line returns its prefix and offers no selector
-    // for the rest of it: a cut never lands inside a line and then pretends
-    // the remainder is addressable.
-    let prefix = read_result(&mut socket, "rr2", &id, serde_json::json!(["1-1"]), 1024).await;
-    assert!(prefix.truncated);
-    assert_eq!(prefix.text.len(), 1024);
-    assert_eq!(
-      prefix.next_selector, None,
-      "a cut inside a line offers no selector for the rest of it"
-    );
+    let first = read_result(&mut socket, "rr1", &id, serde_json::json!(["1-1", "raw"])).await;
+    assert_eq!(first.total_lines, 2);
+    assert!(!first.facts.head_dropped);
+    assert!(first.truncated);
+    let next = first.next_selector.expect("second page");
+    assert_eq!(next, ["2-2", "raw"]);
+    let second = read_result(&mut socket, "rr2", &id, serde_json::json!(next)).await;
+    assert_eq!(second.last_line, 2);
+    assert!(!second.truncated);
+    assert_eq!(second.next_selector, None);
+    for (body, byte) in [(first.text, b'x'), (second.text, b'y')] {
+      let segments = body
+        .lines()
+        .map(|line| line.trim_start_matches(CONTINUATION_MARK));
+      assert_eq!(segments.clone().map(str::len).sum::<usize>(), 1_500_000);
+      assert!(segments.flat_map(str::bytes).all(|item| item == byte));
+    }
 
     let listed: ResultListResult = decoded_call(
       &mut socket,

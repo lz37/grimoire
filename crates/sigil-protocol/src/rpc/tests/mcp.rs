@@ -235,7 +235,7 @@ fn mcp_answers_keep_the_upstream_value_or_its_summary() {
 }
 
 #[test]
-fn mcp_budgets_default_to_absent_and_cross_as_one_number() {
+fn mcp_call_budget_defaults_to_absent_and_crosses_as_one_number() {
   let omitted: McpCallParams =
     serde_json::from_str(r#"{"workspace":"proj","server":"git","tool":"status"}"#)
       .expect("max_bytes is optional");
@@ -245,27 +245,20 @@ fn mcp_budgets_default_to_absent_and_cross_as_one_number() {
       .expect("serialises")
       .contains("max_bytes")
   );
-
   assert_eq!(
     to_json(McpResourceParams {
       workspace: Some("proj".to_string()),
       server: "docs".to_string(),
       uri: "file:///srv/a.md".to_string(),
       selector: Some(vec!["2-3".to_string()]),
-      max_bytes: Some(1024),
     }),
     json!({
         "workspace": "proj",
         "server": "docs",
         "uri": "file:///srv/a.md",
         "selector": ["2-3"],
-        "max_bytes": 1024,
     })
   );
-  let omitted: McpResourceParams =
-    serde_json::from_str(r#"{"workspace":"proj","server":"docs","uri":"file:///srv/a.md"}"#)
-      .expect("max_bytes is optional");
-  assert_eq!(omitted.max_bytes, None);
 }
 
 #[test]
@@ -323,7 +316,6 @@ fn an_omitted_workspace_selects_the_node_resident_scope() {
       server: "docs".to_string(),
       uri: "file:///srv/a.md".to_string(),
       selector: None,
-      max_bytes: None,
     }),
     to_json(McpReloadParams {
       workspace: None,

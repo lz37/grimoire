@@ -71,7 +71,7 @@ use crate::rpc::shared::{
   DETAIL_IMAGE_TYPE_MISMATCH, DETAIL_NOT_A_REGULAR_FILE, DETAIL_NOT_ABSOLUTE, DETAIL_NOT_AN_IMAGE,
   DETAIL_NUL, DETAIL_UNSUPPORTED_IMAGE_TYPE, IMAGE_CHUNK_BYTES, MAX_DELETE_ENTRIES,
   MAX_IMAGE_BYTES, MAX_LIST_ENTRIES, MAX_RETAINED_JOBS, MAX_SEARCH_RESULTS, REASON_FILE_CHANGED,
-  REASON_JOB_CAPACITY, REASON_JOB_UNKNOWN, RESULT_PAGE_BYTES,
+  REASON_JOB_CAPACITY, REASON_JOB_UNKNOWN,
 };
 use crate::rpc::shell::{
   ShellKind, ShellRunParams, ShellRunResult, ShellStartParams, ShellStartResult, ShellTail,
@@ -194,10 +194,6 @@ const CONSTANTS_AFTER_METHODS: &[Constant] = &[
   documented(
     number("DEFAULT_RESULT_BYTES", DEFAULT_RESULT_BYTES),
     "Inline budget of one result; a result within it gets no id.",
-  ),
-  documented(
-    number("RESULT_PAGE_BYTES", RESULT_PAGE_BYTES),
-    "Bytes one `result.read` page returns when it names no budget.",
   ),
   documented(
     text("CONTINUATION_MARK", CONTINUATION_MARK),

@@ -174,13 +174,11 @@ fn result_shapes_carry_a_page_its_facts_and_a_continuation() {
     ResultReadParams {
       id: "3-1k".to_string(),
       selector: None,
-      max_bytes: None,
     }
   );
   let full = ResultReadParams {
     id: "3-1k".to_string(),
     selector: Some(vec!["100-200".to_string(), "raw".to_string()]),
-    max_bytes: Some(65_536),
   };
   let text = serde_json::to_string(&full).expect("serialises");
   assert_eq!(

@@ -21,15 +21,10 @@ fn narrow() -> Harness {
   })
 }
 
-fn page(
-  harness: &Harness,
-  stream: &Stream<MemStorage>,
-  selector: &[&str],
-  max_bytes: usize,
-) -> crate::Page {
+fn page(harness: &Harness, stream: &Stream<MemStorage>, selector: &[&str]) -> crate::Page {
   let tokens: Vec<String> = selector.iter().map(|token| token.to_string()).collect();
   let key = stream.key().expect("a written result");
-  harness.store.page(&key, &tokens, max_bytes).expect("page")
+  harness.store.page(&key, &tokens).expect("page")
 }
 
 fn text(harness: &Harness, stream: &Stream<MemStorage>) -> String {
@@ -89,8 +84,8 @@ fn crossing_the_budget_creates_one_file_and_an_id() {
     "{file}"
   );
   let expected = [line.as_str(); 8].join("\n");
-  assert_eq!(page(&harness, &stream, &["1-10", "raw"], 0).text, expected);
-  assert_eq!(page(&harness, &stream, &["1-10"], 0).total_lines, 8);
+  assert_eq!(page(&harness, &stream, &["1-10", "raw"]).text, expected);
+  assert_eq!(page(&harness, &stream, &["1-10"]).total_lines, 8);
   assert_eq!(store.resolve(None, &id).expect("resolves"), key);
 }
 
@@ -116,10 +111,10 @@ fn interleaved_channels_share_one_monotonic_line_sequence() {
   // `a` is written when stdout's next line completes it, so the two complete
   // stderr lines wait behind it and take the numbers that follow.
   assert_eq!(
-    page(&harness, &stream, &["1-10", "raw"], 0).text,
+    page(&harness, &stream, &["1-10", "raw"]).text,
     "a\nc\nd\nbe"
   );
-  assert_eq!(page(&harness, &stream, &["1-10"], 0).total_lines, 4);
+  assert_eq!(page(&harness, &stream, &["1-10"]).total_lines, 4);
 }
 
 #[test]
@@ -144,7 +139,7 @@ fn a_cut_never_lands_between_the_segments_of_one_line() {
     }
   }
   assert_eq!(runs, vec![1, 2], "each real line is one contiguous run");
-  let rendered = page(&harness, &stream, &["1-1"], 0).text;
+  let rendered = page(&harness, &stream, &["1-1"]).text;
   assert!(
     rendered.lines().count() >= 5,
     "a 1200-byte line is at least five display lines: {rendered:?}"
@@ -259,7 +254,7 @@ fn a_long_real_line_stays_one_group_even_with_another_channel_writing() {
     long + 24,
     "nothing else was written"
   );
-  let first = page(&harness, &stream, &["1-1"], 0);
+  let first = page(&harness, &stream, &["1-1"]);
   assert_eq!(first.first_line, 1);
   assert!(first.text.starts_with("1:aaa"));
   assert_eq!(stream.size().1, 25, "the long line plus every tick");
@@ -273,16 +268,16 @@ fn a_page_returns_only_the_selected_line() {
   let stream = Stream::create(Arc::clone(&store), None, 2048).expect("create");
   stream.write(Channel::Stdout, b"one\ntwo\n");
   stream.finish(EndReason::SourceEnd);
-  let first = page(&harness, &stream, &["1-1"], 0);
+  let first = page(&harness, &stream, &["1-1"]);
   assert_eq!(first.total_lines, 2);
   assert_eq!(first.text, "1:one");
   assert_eq!(first.last_line, 1);
   assert!(!first.text.contains("two"), "line 2 was not selected");
-  // A page that stopped inside its first line still names the whole lines that
-  // follow it, and only those.
-  let truncated = page(&harness, &stream, &["1-2"], 1);
-  assert!(truncated.truncated);
-  assert_eq!(truncated.next_selector, Some(vec!["2-2".to_string()]));
+  // A selected range returns both whole lines; no byte budget cuts the page.
+  let whole = page(&harness, &stream, &["1-2"]);
+  assert!(!whole.truncated);
+  assert_eq!(whole.text, "1:one\n2:two");
+  assert_eq!(whole.next_selector, None);
 }
 
 /// A budget outside the retention rules is not obeyed, and it never raises the
@@ -422,7 +417,7 @@ fn a_single_line_past_the_retention_budget_keeps_its_tail_as_partial() {
     })
     .expect("one kept segment");
   assert!(first, "the first kept segment is marked partial");
-  let page = page(&harness, &stream, &["1-1"], 0);
+  let page = page(&harness, &stream, &["1-1"]);
   assert!(
     page.partial_first_line,
     "the page says its first line is cut"
@@ -441,14 +436,14 @@ fn a_compaction_keeps_meta_and_invalidates_the_checkpoints() {
   }
   let key = stream.key().expect("path");
   // A read leaves a checkpoint set behind, which the rewrite must invalidate.
-  let _before = page(&harness, &stream, &["1-5"], 0);
+  let _before = page(&harness, &stream, &["1-5"]);
   let generation = store.generation(&key);
   stream.finish(EndReason::SourceEnd);
   assert!(
     store.generation(&key) > generation,
     "the file was rewritten"
   );
-  let after = page(&harness, &stream, &["1-5"], 0);
+  let after = page(&harness, &stream, &["1-5"]);
   assert!(after.head_dropped, "the head was dropped");
   assert!(
     after.first_line > 1,
@@ -651,10 +646,10 @@ fn cross_channel_lines_are_numbered_in_the_order_they_complete() {
   ]);
   assert_eq!(stamped(&text), golden);
   assert_eq!(
-    page(&harness, &stream, &["1-10", "raw"], 0).text,
+    page(&harness, &stream, &["1-10", "raw"]).text,
     "a\nc\nd\nbe"
   );
-  assert_eq!(page(&harness, &stream, &["1-10"], 0).total_lines, 4);
+  assert_eq!(page(&harness, &stream, &["1-10"]).total_lines, 4);
 }
 
 /// Folding does not number anything: every continuation of one real line carries
@@ -681,7 +676,7 @@ fn a_folded_line_keeps_one_number_for_every_continuation() {
     end_record("source-end"),
   ]);
   assert_eq!(stamped(&text), golden);
-  let shown = page(&harness, &stream, &["1-2"], 0);
+  let shown = page(&harness, &stream, &["1-2"]);
   assert_eq!(shown.first_line, 1);
   assert_eq!(shown.last_line, 2, "the 500-byte line is one number");
   assert_eq!(shown.total_lines, 2);
@@ -715,7 +710,7 @@ fn a_compaction_drops_whole_lines_and_keeps_an_exact_tail() {
   assert_eq!(facts.bytes_seen, 10_800);
   assert_eq!(facts.bytes_kept as usize, text.len());
   assert_eq!(facts.total_lines, 1200, "the numbering never resets");
-  let page = page(&harness, &stream, &["1104-1108"], 0);
+  let page = page(&harness, &stream, &["1104-1108"]);
   assert_eq!(page.first_line, 1104);
   assert_eq!(page.total_lines, 1200);
   assert!(page.head_dropped);
@@ -750,7 +745,7 @@ fn one_line_past_the_retention_budget_keeps_an_exact_partial_tail() {
   assert_eq!(facts.bytes_seen, 12_288);
   assert_eq!(facts.total_lines, 1, "one real line, one number");
   assert_eq!(facts.bytes_kept as usize, text.len());
-  let page = page(&harness, &stream, &["1-1"], 0);
+  let page = page(&harness, &stream, &["1-1"]);
   assert!(page.partial_first_line);
   assert_eq!(page.first_line, 1);
   assert!(!page.head_dropped);
@@ -841,7 +836,7 @@ fn cross_chunk_text_survives_the_storage_boundary() {
   stream.write(Channel::Stdout, &[0xff]);
   stream.write(Channel::Stdout, "fin\n".as_bytes());
   let facts = stream.finish(EndReason::SourceEnd);
-  let raw = page(&harness, &stream, &["1-10", "raw"], 0);
+  let raw = page(&harness, &stream, &["1-10", "raw"]);
   assert_eq!(
     raw.text, "😀\nfin",
     "CRLF loses the `\\r`, the emoji is whole"

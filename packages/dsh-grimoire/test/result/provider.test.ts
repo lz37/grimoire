@@ -3,10 +3,10 @@
  *
  * These tests prove the seam rather than the rules: a body under its budget stays in
  * memory and gets no id, a body past it becomes a result the wire DTOs can list and
- * page, the selector and the byte budget are the core's (`raw`, ranges, `next`), an
- * id that is unknown, cross-agent or malformed answers the node's own codes, the
- * injected clock drives the idle sweep, a restart seals what the previous process
- * left open, and a dispose deletes nothing.
+ * page, the selector is the core's (`raw`, ranges, `next`), an id that is unknown,
+ * cross-agent or malformed answers the node's own codes, the injected clock drives
+ * the idle sweep, a restart seals what the previous process left open, and a dispose
+ * deletes nothing.
  */
 import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -160,7 +160,7 @@ describe('a foreground body', () => {
     expect(touched?.last_read_s).toBe(Math.trunc(clock.ms / 1000))
   })
 
-  it('takes its ranges and its page budget from the core, not from a host parser', async () => {
+  it('takes its ranges from the core, not from a host parser or a page budget', async () => {
     const root = join(fresh(), 'results')
     const clock = { ms: Date.now() }
     const { provider } = open(root, clock)
@@ -178,15 +178,15 @@ describe('a foreground body', () => {
     expect(window.text).toContain('2:line 1 ')
     expect(window.text).toContain('3:line 2 ')
     expect(window.text).not.toContain('1:line 0 ')
-    expect(window.next_selector).toBeUndefined()
+    expect(window.next_selector).toEqual(['4-5'])
 
-    // A budget that fits line 1 and not line 2 stops there and names the rest.
-    const budgeted = await provider.read('agent-a', storedId, { maxBytes: 60 })
-    expect(budgeted.truncated).toBe(true)
-    expect(budgeted.last_line).toBe(1)
-    expect(budgeted.text).toContain('1:line 0 ')
-    expect(budgeted.text).not.toContain('2:line 1 ')
-    expect(budgeted.next_selector).toEqual(['2-40'])
+    // Continuation retains the explicit page width.
+    const ranged = await provider.read('agent-a', storedId, { selector: ['1'] })
+    expect(ranged.truncated).toBe(true)
+    expect(ranged.last_line).toBe(1)
+    expect(ranged.text).toContain('1:line 0 ')
+    expect(ranged.text).not.toContain('2:line 1 ')
+    expect(ranged.next_selector).toEqual(['2-2'])
   })
 
   it('renders folded lines and suppresses the numbers under raw', async () => {

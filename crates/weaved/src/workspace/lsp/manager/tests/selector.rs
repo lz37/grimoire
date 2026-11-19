@@ -137,11 +137,12 @@ async fn one_bare_selector_means_items_or_lines_by_profile() {
   assert_eq!(page.first_line, 1);
   assert_eq!(page.last_line, 1);
   // The caller named exactly line 1 of a three-line document: the page is what
-  // was asked for, so nothing is "left unread" and no continuation is invented.
-  assert!(!page.truncated, "the header fits in one page");
-  assert!(
-    page.next_selector.is_none(),
-    "an explicit range that was served in full has nothing to continue"
+  // was asked for, and the continuation names the next document lines.
+  assert!(page.truncated, "the document continues after line 1");
+  assert_eq!(
+    page.next_selector,
+    Some(vec!["2-2".to_string()]),
+    "an explicit range still names the next document line"
   );
 
   let (peer, item_request, logical_request) = driven.join().expect("peer");

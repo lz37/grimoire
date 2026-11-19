@@ -122,10 +122,12 @@ export const s12Wait: Scenario = {
       noticeWait.result.includes('[message]') && noticeWait.result.includes('pending jobs:'),
       `a completion advisory ends the wait with the job pending: ${noticeWait.result.slice(0, 500)}`,
     ])
+    const noticeId = /started (\S+)/u.exec(noticeJob.result)?.[1]
     checks.push([
-      listNotice.result.includes('notice wait demo') &&
-        listNotice.result.includes('(completed)') &&
-        !listNotice.result.includes('(running)'),
+      noticeId !== undefined &&
+        listNotice.result.includes('notice wait demo') &&
+        listNotice.result.includes(`| ${noticeId} | completed |`) &&
+        !listNotice.result.includes('| running |'),
       `the interrupted job still completed after the wait: ${listNotice.result.slice(0, 500)}`,
     ])
     return checks

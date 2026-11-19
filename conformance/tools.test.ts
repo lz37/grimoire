@@ -96,7 +96,7 @@ const EXPECTED_TOOLS: Record<string, ExpectedTool> = {
   glob: ['fs.glob', NODE_WORKSPACE_TARGETS, 'item', true, false],
   grep: ['fs.grep', NODE_WORKSPACE_TARGETS, 'item', true, false],
   job_kill: ['job.kill', NODE_WORKSPACE_TARGETS, null, false, false],
-  job_ls: ['job.list', null, 'item', true, false],
+  job_ls: ['job.list', null, 'logical', true, false],
   lsp_capabilities: ['lsp.capabilities', WORKSPACE_TARGET, null, false, false],
   lsp_code_actions: ['lsp.code_actions', WORKSPACE_TARGET, 'logical', true, false],
   lsp_definition: ['lsp.definition', WORKSPACE_TARGET, 'logical', true, false],

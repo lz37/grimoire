@@ -1,10 +1,7 @@
-//! The WASM adapter over [`vfs_core`].
+//! The WASM adapter over [`vfs_core`] and [`vfs_render`].
 //!
-//! Every algorithm lives in `vfs-core`: this crate only translates one JSON
-//! string into a capability plus its inputs, calls the same entry points the
-//! native node calls, and projects the answer back to JSON. There is no
-//! selector, fold or page logic here, and no filesystem, clock, network or
-//! async runtime behind it.
+//! This crate translates JSON inputs into native read calls and projects the
+//! answers back to JSON. The core owns rendering, selectors, folding and paging.
 //!
 //! The exported surface is fixed by the host contract:
 //!
@@ -12,6 +9,8 @@
 //! * `select_items(inputJson) -> {spans, total, truncated, nextSelector?}`
 //! * `read_lines(inputJson) -> {text, firstLine, pageStart, lastLine,
 //!   totalLines, nextSelector?, truncated}`
+//! * `read_job_page(inputJson) -> {text, firstLine, pageStart, lastLine,
+//!   totalLines, nextSelector?, truncated, jobIndices}`
 //! * `parse_image_selector(inputJson) -> {image, transform?}`
 //! * `image_transform(inputJson) -> transform?`
 //!
@@ -19,11 +18,17 @@
 //! `{code,message,data?}`, so the host can raise the same `CoreError` the node
 //! would have produced.
 
-use serde::de::DeserializeOwned;
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 use sigil_protocol::error::{ErrorCode, ProtocolError};
 use sigil_protocol::rpc::fs::FsImageTransform;
-use vfs_core::{Capability, CapabilityUnit, ImageSelection, Selector, plan_items, read_text_page};
+use sigil_protocol::rpc::job::JobInfo;
+use vfs_core::{
+  Capability, CapabilityUnit, ImageSelection, LineError, LinePage, Selector, plan_items,
+  read_text_page,
+};
+use vfs_render::jobs::{JobFailure, JobRow, read_jobs};
 use wasm_bindgen::prelude::wasm_bindgen;
 
 /// The item budget the span API uses: the contract gives the host no second
@@ -107,7 +112,36 @@ struct ReadLinesInput {
   #[serde(default)]
   tokens: Vec<String>,
   capability: CapabilityInput,
-  max_bytes: usize,
+}
+
+#[derive(Deserialize)]
+struct JobRowInput<'a> {
+  #[serde(borrow)]
+  target: Cow<'a, str>,
+  #[serde(borrow)]
+  node: Cow<'a, str>,
+  job: JobInfo,
+}
+
+#[derive(Deserialize)]
+struct JobFailureInput<'a> {
+  #[serde(borrow)]
+  target: Cow<'a, str>,
+  #[serde(borrow)]
+  code: Cow<'a, str>,
+  #[serde(borrow)]
+  message: Cow<'a, str>,
+}
+
+#[derive(Deserialize)]
+struct JobPageInput<'a> {
+  #[serde(borrow)]
+  rows: Vec<JobRowInput<'a>>,
+  #[serde(borrow)]
+  failures: Vec<JobFailureInput<'a>>,
+  #[serde(default)]
+  tokens: Vec<String>,
+  capability: CapabilityInput,
 }
 
 /// `parse_image_selector` and `image_transform` input.
@@ -150,6 +184,28 @@ struct LinePageOutput {
   #[serde(skip_serializing_if = "Option::is_none")]
   next_selector: Option<Vec<String>>,
   truncated: bool,
+}
+
+impl From<LinePage> for LinePageOutput {
+  fn from(page: LinePage) -> Self {
+    Self {
+      text: page.text,
+      first_line: page.first_line,
+      page_start: page.page_start,
+      last_line: page.last_line,
+      total_lines: page.total_lines,
+      next_selector: page.next_selector,
+      truncated: page.truncated,
+    }
+  }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JobPageOutput {
+  #[serde(flatten)]
+  page: LinePageOutput,
+  job_indices: Vec<usize>,
 }
 
 /// Parse a selector and report nothing else.
@@ -202,16 +258,38 @@ pub fn select_items(input_json: &str) -> Result<String, String> {
 pub fn read_lines(input_json: &str) -> Result<String, String> {
   let input: ReadLinesInput = decode(input_json)?;
   let (capability, action) = input.capability.into_parts();
-  let page = read_text_page(&input.text, &input.tokens, capability, input.max_bytes)
+  let page = read_text_page(&input.text, &input.tokens, capability)
     .map_err(|error| failure(error.protocol(&action)))?;
-  encode(&LinePageOutput {
-    text: page.text,
-    first_line: page.first_line,
-    page_start: page.page_start,
-    last_line: page.last_line,
-    total_lines: page.total_lines,
-    next_selector: page.next_selector,
-    truncated: page.truncated,
+  encode(&LinePageOutput::from(page))
+}
+
+/// Select a page of Markdown job rows and failures.
+///
+/// # Errors
+/// Returns the native protocol error for an invalid selector or input shape.
+#[wasm_bindgen]
+pub fn read_job_page(input_json: &str) -> Result<String, String> {
+  let input: JobPageInput<'_> = decode(input_json)?;
+  let (capability, action) = input.capability.into_parts();
+  let rows = input.rows.iter().map(|row| JobRow {
+    target: &row.target,
+    node: &row.node,
+    job: &row.job,
+  });
+  let failures = input.failures.iter().map(|row| JobFailure {
+    target: &row.target,
+    code: &row.code,
+    message: &row.message,
+  });
+  let result = read_jobs(rows, failures, &input.tokens, capability).map_err(|error| {
+    failure(match error {
+      LineError::Selector(error) => error.protocol(&action),
+      LineError::Source(error) => error,
+    })
+  })?;
+  encode(&JobPageOutput {
+    page: result.page.into(),
+    job_indices: result.job_indices,
   })
 }
 
@@ -249,7 +327,7 @@ pub fn image_transform(input_json: &str) -> Result<String, String> {
 }
 
 /// Decode one input, reporting a malformed body as the protocol's own shape.
-fn decode<T: DeserializeOwned>(input_json: &str) -> Result<T, String> {
+fn decode<'a, T: Deserialize<'a>>(input_json: &'a str) -> Result<T, String> {
   serde_json::from_str(input_json).map_err(|error| {
     failure(ProtocolError::new(
       ErrorCode::BadFrame,
@@ -317,12 +395,11 @@ mod tests {
     })
   }
 
-  fn read_line_page(text: &str, tokens: &[&str], max_bytes: usize) -> Value {
+  fn read_line_page(text: &str, tokens: &[&str]) -> Value {
     let input = json!({
       "text": text,
       "tokens": tokens,
       "capability": line_capability(),
-      "maxBytes": max_bytes,
     });
     let output = read_lines(&input.to_string()).expect("page");
     serde_json::from_str(&output).expect("json")
@@ -433,7 +510,7 @@ mod tests {
 
   #[test]
   fn read_lines_numbers_folds_and_pages_like_the_node() {
-    let page = read_line_page("a\nb\nc\n", &["2-3"], 1024);
+    let page = read_line_page("a\nb\nc\n", &["2-3"]);
     assert_eq!(page["text"], "2:b\n3:c");
     assert_eq!(page["firstLine"], 1);
     assert_eq!(page["pageStart"], 2);
@@ -445,14 +522,14 @@ mod tests {
 
   #[test]
   fn read_lines_raw_drops_only_the_number() {
-    let page = read_line_page("a\nb\n", &["1-2", "raw"], 1024);
+    let page = read_line_page("a\nb\n", &["1-2", "raw"]);
     assert_eq!(page["text"], "a\nb");
   }
 
   #[test]
   fn read_lines_folds_a_long_line_behind_the_continuation_marker() {
     let text = format!("{}\n", "x".repeat(300));
-    let page = read_line_page(&text, &["1-1"], 1024);
+    let page = read_line_page(&text, &["1-1"]);
     let rendered = page["text"].as_str().expect("text");
     assert!(rendered.starts_with("1:xxx"));
     assert_eq!(rendered.matches('\n').count(), 1, "one continuation");
@@ -460,28 +537,29 @@ mod tests {
   }
 
   #[test]
-  fn read_lines_clips_an_oversized_first_line_and_continues_after_it() {
-    let page = read_line_page("xxxxxxxxxx\ny", &["1-2"], 8);
-    assert_eq!(page["text"], "1:xxxxxx");
-    assert_eq!(page["text"].as_str().expect("text").len(), 8);
+  fn read_lines_serves_an_explicit_range_past_the_old_host_byte_limit() {
+    let row = format!("{}\n", "x".repeat(200));
+    let text = row.repeat(401);
+    let page = read_line_page(&text, &["1-400", "raw"]);
+    assert_eq!(page["text"], text[..400 * row.len() - 1]);
     assert_eq!(page["pageStart"], 1);
-    assert_eq!(page["lastLine"], 1);
-    assert_eq!(page["totalLines"], 2);
+    assert_eq!(page["lastLine"], 400);
+    assert_eq!(page["totalLines"], 401);
     assert_eq!(page["truncated"], true);
-    assert_eq!(page["nextSelector"], json!(["2-2"]));
+    assert_eq!(page["nextSelector"], json!(["401-401", "raw"]));
   }
 
   #[test]
-  fn read_lines_keeps_a_valid_utf8_prefix_when_it_clips() {
-    let page = read_line_page("a中b\n", &["raw"], 4);
-    assert_eq!(page["text"], "a中");
+  fn read_lines_keeps_raw_source_text() {
+    let page = read_line_page("# a中b | c\n", &["raw"]);
+    assert_eq!(page["text"], "# a中b | c");
     assert_eq!(page["lastLine"], 1);
     assert!(page.get("nextSelector").is_none());
   }
 
   #[test]
   fn read_lines_defaults_to_the_capability_window() {
-    let page = read_line_page(&"x\n".repeat(301), &[], 1_000_000);
+    let page = read_line_page(&"x\n".repeat(301), &[]);
     assert_eq!(page["lastLine"], 300);
     assert_eq!(page["totalLines"], 301);
     assert_eq!(page["truncated"], true);
@@ -490,7 +568,7 @@ mod tests {
 
   #[test]
   fn read_lines_an_empty_text_has_no_lines() {
-    let page = read_line_page("", &[], 1024);
+    let page = read_line_page("", &[]);
     assert_eq!(page["text"], "");
     assert_eq!(page["firstLine"], 1);
     assert_eq!(page["pageStart"], 0);
@@ -506,7 +584,6 @@ mod tests {
       "text": "a\n",
       "tokens": ["10-5"],
       "capability": line_capability(),
-      "maxBytes": 1024,
     });
     let error = read_lines(&input.to_string()).expect_err("invalid");
     let body: Value = serde_json::from_str(&error).expect("error json");
@@ -529,7 +606,6 @@ mod tests {
       "text": text,
       "tokens": [],
       "capability": logical_capability(),
-      "maxBytes": 1_000_000,
     });
     let page: Value =
       serde_json::from_str(&read_lines(&input.to_string()).expect("page")).expect("json");
@@ -545,7 +621,6 @@ mod tests {
       "text": "a\nb\n",
       "tokens": ["1-2", "folded:1-1"],
       "capability": logical_capability(),
-      "maxBytes": 1024,
     });
     let error = read_lines(&input.to_string()).expect_err("mixed");
     let body: Value = serde_json::from_str(&error).expect("error json");

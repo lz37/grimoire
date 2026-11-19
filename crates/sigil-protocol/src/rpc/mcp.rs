@@ -265,13 +265,6 @@ pub struct McpResourceParams {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub selector: Option<Vec<String>>,
-  /// Byte budget of the text page (`X`). Absent means
-  /// [`DEFAULT_RESULT_BYTES`]. It bounds one page, never the answer as a whole:
-  /// text left unread comes back as `next_selector`, and a resource is never
-  /// stored as a result.
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  #[ts(optional)]
-  pub max_bytes: Option<u64>,
 }
 
 /// One part of a resource's contents.
@@ -322,7 +315,7 @@ pub struct McpResourceResult {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub total_lines: Option<u64>,
-  /// The page stopped at its byte budget or left text unread.
+  /// The page left text unread.
   #[serde(default)]
   pub truncated: bool,
   #[serde(default, skip_serializing_if = "Option::is_none")]

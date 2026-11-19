@@ -470,13 +470,12 @@ async fn read_result(
   request_id: &str,
   id: &str,
   selector: serde_json::Value,
-  max_bytes: u64,
 ) -> ResultReadResult {
   decoded_call(
     socket,
     request_id,
     METHOD_RESULT_READ,
-    serde_json::json!({ "id": id, "selector": selector, "max_bytes": max_bytes }),
+    serde_json::json!({ "id": id, "selector": selector }),
   )
   .await
   .expect("result.read")

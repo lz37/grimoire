@@ -72,7 +72,6 @@ async fn a_background_job_is_started_listed_read_and_killed() {
         &format!("rr{attempt}"),
         &started.id,
         serde_json::json!(["1-10", "raw"]),
-        65_536,
       )
       .await;
       let closed = page.closed;
@@ -153,7 +152,6 @@ async fn a_background_job_is_started_listed_read_and_killed() {
       "rr-final",
       &started.id,
       serde_json::json!(["1-10"]),
-      65_536,
     )
     .await;
     assert!(page.closed, "the supervisor closed the result");
@@ -324,7 +322,6 @@ async fn a_finished_job_settles_with_its_exit_and_pushes_one_notice() {
             &format!("rr-{label}"),
             &result_id,
             serde_json::json!(["1-10", "raw"]),
-            65_536,
           )
           .await;
           assert_eq!(page.text, "done");

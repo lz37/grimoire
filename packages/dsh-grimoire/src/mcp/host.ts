@@ -78,8 +78,7 @@ export interface HostMcpAdapterOptions {
   /** The host result provider an oversized answer is stored in. */
   readonly results?: HostResultProvider
   /**
-   * Inline budget of one answer, and the default byte budget of one resource
-   * page; defaults to the protocol's 50 KiB.
+   * Inline budget of one answer; defaults to the protocol's 50 KiB.
    */
   readonly inlineBytes?: number
 }
@@ -102,12 +101,7 @@ export interface HostMcpAdapter {
    * shared line core with a real continuation. Nothing here ever produces a
    * stored result a caller could only open with `result`.
    */
-  resource(
-    server: string,
-    uri: string,
-    selector?: readonly string[],
-    maxBytes?: number,
-  ): Promise<McpResult>
+  resource(server: string, uri: string, selector?: readonly string[]): Promise<McpResult>
   /**
    * One tool's exact catalog entry, plus the schema-shaped input a renderer needs.
    *
@@ -391,20 +385,15 @@ function coreFailure(thrown: unknown): CoreError {
 /**
  * Page one resource's text through the shared core.
  *
- * The core owns the token grammar, line counting, folding, the byte budget and
- * the continuation; this function only names the `mcp.resource.text` capability
- * and restores the node's own `first_line` projection for an empty source.
+ * The core owns the token grammar, line counting, folding and the continuation;
+ * this function only names the `mcp.resource.text` capability and restores the
+ * node's own `first_line` projection for an empty source.
  *
  * @param text - the whole text of the answer's text parts, in response order.
  * @param selector - the caller's tokens; absent names the default window.
- * @param maxBytes - the page's byte budget.
  * @returns the core's page, projected like the node's.
  */
-function pageResourceText(
-  text: string,
-  selector: readonly string[] | undefined,
-  maxBytes: number,
-): ResourceTextPage {
+function pageResourceText(text: string, selector: readonly string[] | undefined): ResourceTextPage {
   let page: CoreTextPage
   try {
     page = JSON.parse(
@@ -413,7 +402,6 @@ function pageResourceText(
           text,
           tokens: selector ?? [],
           capability: READ_CAPABILITIES['mcp.resource.text'],
-          maxBytes,
         }),
       ),
     ) as CoreTextPage
@@ -495,14 +483,12 @@ function resourcePartOf(value: unknown): ResourcePart | undefined {
  * @param answer - the upstream `ReadResourceResult`, JSON-normalized.
  * @param server - the addressed server, which the DTO names.
  * @param selector - the caller's line tokens; absent names the default window.
- * @param maxBytes - the page's byte budget.
  * @returns the wire's `McpResult` for a static resource page.
  */
 function pagedResource(
   answer: Json,
   server: string,
   selector: readonly string[] | undefined,
-  maxBytes: number,
 ): McpResult {
   const envelope = recordOf(answer)
   const declared = envelope?.['contents']
@@ -558,7 +544,7 @@ function pagedResource(
     bytesSeen += UTF8.encode(text).byteLength
     document += text
   }
-  const page = pageResourceText(document, selector, maxBytes)
+  const page = pageResourceText(document, selector)
   const carrier = textParts[0]
   const textSet = new Set(textParts)
   const value: McpResourceResult = {
@@ -734,17 +720,12 @@ export function createHostMcpPort(options: HostMcpAdapterOptions): HostMcpAdapte
       ]
     },
 
-    async resource(
-      server: string,
-      uri: string,
-      selector?: readonly string[],
-      maxBytes?: number,
-    ): Promise<McpResult> {
+    async resource(server: string, uri: string, selector?: readonly string[]): Promise<McpResult> {
       const runtime = await started
       const answer = await runtime.readResource(server, uri)
       // Static: the runtime hands back the server's own answer and this page is
       // the shared line core's decision, so the result carries no `id` at all.
-      return pagedResource(answer, server, selector, maxBytes ?? inlineBytes)
+      return pagedResource(answer, server, selector)
     },
 
     async describe(server: string, tool: string): Promise<HostMcpToolDescription> {
