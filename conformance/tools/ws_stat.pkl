@@ -3,13 +3,13 @@ import "shared/Tool.pkl"
 tool = new Tool.Tool {
   name = "ws_stat"
   description =
-    "Report live workspace status. selector pages the combined LSP/MCP service entries, each carrying kind, server and status; workspace identity, path, overall status and environment stay complete. Copy next_selector to continue."
+    "Read the live workspace status and its configured LSP/MCP services. Copy next_selector to read more of the Markdown document."
   adapter = "workspace.status"
   next_selectable = true
 
   parameters {
     ["target"] = Tool.workspaceTarget
-    ["selector"] = Tool.itemSelector("Item ranges over merged LSP/MCP services; raw is rejected.")
+    ["selector"] = Tool.selector
   }
 }
 

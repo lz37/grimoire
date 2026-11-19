@@ -137,8 +137,9 @@ pub struct Facts {
 /// `result.read` parameters.
 ///
 /// `id` is the name `shell` or `shell.start` answered with. `selector` is the same
-/// token list a file read takes; absent means `["1-300"]`. A page never cuts
-/// inside a real line.
+/// token list a file read takes: logical ranges, folded ranges, or `raw`; absent
+/// opens the folded default page. A page never cuts inside a stored segment, so a
+/// folded page may start or end inside one long logical line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ResultReadParams {
   pub id: String,
@@ -184,28 +185,23 @@ pub struct ResultInfo {
   pub closed: bool,
 }
 
-/// `result.list` parameters: the result items to return.
+/// `result.list` parameters: the page of the result catalogue to read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ResultListParams {
-  /// Result item ranges; absent names the default window.
+  /// Logical or folded document ranges; absent opens the default folded page.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub selector: Option<Vec<String>>,
 }
 
-/// `result.list` result, oldest first.
+/// `result.list` result, in result identity order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ResultListResult {
   pub results: Vec<ResultInfo>,
   /// Number of results this agent holds, not the number returned.
   #[serde(default)]
   pub total: u32,
-  /// The selector left results unread.
-  #[serde(default)]
-  pub truncated: bool,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  #[ts(optional)]
-  pub next_selector: Option<Vec<String>>,
+  pub page: super::shared::ReadPage,
 }
 
 /// `result.release` parameters: the result to delete.

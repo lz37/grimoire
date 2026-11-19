@@ -85,28 +85,32 @@ pub struct JobInfo {
   pub exit_code: Option<i32>,
 }
 
-/// `job.list` parameters: the job items to return.
+/// `job.list` fetches neutral facts for aggregation or one native view.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct JobListParams {
-  /// Job item ranges; absent names the default window.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
-  pub selector: Option<Vec<String>>,
+  pub view: Option<JobListView>,
 }
 
-/// `job.list` result, oldest admission first.
+/// The rendered view of one target's jobs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct JobListView {
+  /// The caller-visible target, resolved and authorized by the host.
+  pub target: String,
+  pub selector: Vec<String>,
+}
+
+/// Retained job facts, or selected jobs and a page of the native document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct JobListResult {
   pub jobs: Vec<JobInfo>,
   /// Number of retained jobs, not the number returned.
   #[serde(default)]
   pub total: u32,
-  /// The selector left jobs unread.
-  #[serde(default)]
-  pub truncated: bool,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
-  pub next_selector: Option<Vec<String>>,
+  pub page: Option<super::shared::ReadPage>,
 }
 
 /// Parameters of `job.get`: the job's result id alone.

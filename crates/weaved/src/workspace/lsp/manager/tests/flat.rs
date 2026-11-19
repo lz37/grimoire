@@ -332,7 +332,10 @@ async fn a_request_for_a_name_that_is_not_a_method_is_refused() {
 async fn document_and_workspace_symbols_project_their_own_shapes() {
   let (root, services, registry, peer) = served("lsp-flat-symbols");
   let text = "fn main() {\n    let x = 1;\n}\n";
-  let (canonical, display) = document(&root, text);
+  let (canonical, _document) = document(&root, text);
+  // A workspace call answers in the spelling that workspace accepts back, so an
+  // in-root symbol names the file without the absolute root prefix.
+  let shown = path::model(&canonical, Some(&root));
   let uri = file_uri(&canonical).expect("file uri");
   let driven = std::thread::spawn(move || {
     let mut peer = peer;
@@ -389,7 +392,7 @@ async fn document_and_workspace_symbols_project_their_own_shapes() {
   let open = navigation_task(
     "s1",
     SYMBOLS,
-    json!({ "workspace": "proj", "path": "src/main.rs" }),
+    json!({ "workspace": "proj", "path": "src/main.rs", "selector": ["raw"] }),
     5_000,
   );
   let opened = answered(super::symbols(
@@ -401,40 +404,26 @@ async fn document_and_workspace_symbols_project_their_own_shapes() {
   let Terminal::Ok(value) = opened else {
     panic!("a document symbol answer is a successful call");
   };
-  assert!(
-    value.get("page").is_none(),
-    "an item answer carries no rendered page"
-  );
   let document: LspSymbolsResult = serde_json::from_value(value).expect("symbols shape");
   assert_eq!(document.path, "src/main.rs");
-  assert_eq!(document.servers.len(), 1);
-  assert_eq!(document.servers[0].server, SERVER);
-  assert_eq!(document.servers[0].total, 2);
-  assert!(!document.servers[0].truncated);
+  assert_eq!(shown, format!("src{}main.rs", std::path::MAIN_SEPARATOR));
   assert_eq!(
-    document.servers[0]
-      .symbols
-      .iter()
-      .map(|symbol| (
-        symbol.name.as_str(),
-        symbol.kind,
-        symbol.line,
-        symbol.column
-      ))
-      .collect::<Vec<_>>(),
-    vec![("main", 12, 1, 4), ("x", 13, 2, 9)]
+    document.page.text,
+    format!(
+      "## rust-analyzer (2 symbols)\n\
+       \n\
+       | Name | Kind | Container | Path | Line | Column |\n\
+       | --- | --- | --- | --- | --- | --- |\n\
+       | main | 12 |  | {shown} | 1 | 4 |\n\
+       | x | 13 |  | {shown} | 2 | 9 |"
+    )
   );
-  assert!(
-    document.servers[0]
-      .symbols
-      .iter()
-      .all(|symbol| symbol.path == display)
-  );
+  assert_eq!(document.page.total_lines, 6);
 
   let workspace = navigation_task(
     "s2",
     SYMBOLS,
-    json!({ "workspace": "proj", "path": "*", "query": "main" }),
+    json!({ "workspace": "proj", "path": "*", "query": "main", "selector": ["raw"] }),
     5_000,
   );
   let searched = answered(super::symbols(
@@ -454,18 +443,13 @@ async fn document_and_workspace_symbols_project_their_own_shapes() {
   };
   let searched: LspSymbolsResult = serde_json::from_value(value).expect("symbols shape");
   assert_eq!(searched.path, "*");
-  assert_eq!(searched.servers.len(), 1);
-  assert_eq!(
-    searched.servers[0].symbols[0].container.as_deref(),
-    Some("app")
-  );
-  assert_eq!(searched.servers[0].symbols[0].path, display);
-  assert_eq!(
-    (
-      searched.servers[0].symbols[0].line,
-      searched.servers[0].symbols[0].column
-    ),
-    (1, 4)
+  assert!(
+    searched
+      .page
+      .text
+      .contains(&format!("| main | 12 | app | {shown} | 1 | 4 |")),
+    "the workspace answer names its container: {}",
+    searched.page.text
   );
   drop(peer);
   services.stop_workspace("proj");
@@ -475,7 +459,7 @@ async fn document_and_workspace_symbols_project_their_own_shapes() {
 async fn implementation_and_type_definition_ask_their_own_methods() {
   let (root, services, registry, peer) = served("lsp-flat-navigation");
   let text = "trait A {}\n";
-  let (canonical, display) = document(&root, text);
+  let (canonical, _document) = document(&root, text);
   let target = root.join("src").join("lib.rs");
   std::fs::write(&target, "struct S;\n").expect("write the target");
   let target = std::fs::canonicalize(&target).expect("canonical target");
@@ -519,7 +503,13 @@ async fn implementation_and_type_definition_ask_their_own_methods() {
     &crate::fs::mutate::exclusive(),
   );
   wait_opened(&opened);
-  let params = json!({ "workspace": "proj", "path": "src/main.rs", "line": 1, "column": 1 });
+  let params = json!({
+      "workspace": "proj",
+      "path": "src/main.rs",
+      "line": 1,
+      "column": 1,
+      "selector": ["raw"],
+  });
   let implementation = answered(super::implementation(
     navigation_task("n1", IMPLEMENTATION, params.clone(), 5_000),
     Arc::clone(&registry),
@@ -541,19 +531,27 @@ async fn implementation_and_type_definition_ask_their_own_methods() {
     type_definition_request["method"],
     "textDocument/typeDefinition"
   );
+  // A workspace call names the document and the hit it points at the way that
+  // same target's `read` takes them back.
+  let document_model = path::model(&canonical, Some(&root));
+  let target_model = path::model(&target, Some(&root));
   for (terminal, expected_column) in [(implementation, 1), (type_definition, 8)] {
     let Terminal::Ok(value) = terminal else {
       panic!("a server that answered is a successful call");
     };
     let answer: sigil_protocol::rpc::lsp::LspLocationsResult =
       serde_json::from_value(value).expect("locations shape");
-    assert_eq!(answer.path, display);
-    assert_eq!(answer.servers.len(), 1);
-    assert_eq!(answer.servers[0].error, None);
-    assert_eq!(answer.servers[0].locations.len(), 1);
-    assert_eq!(answer.servers[0].locations[0].path, path::display(&target));
-    assert_eq!(answer.servers[0].locations[0].line, 1);
-    assert_eq!(answer.servers[0].locations[0].column, expected_column);
+    assert_eq!(answer.path, document_model);
+    assert_eq!(
+      answer.page.text,
+      format!(
+        "## rust-analyzer (1 location)\n\
+         \n\
+         | Path | Line | Column |\n\
+         | --- | --- | --- |\n\
+         | {target_model} | 1 | {expected_column} |"
+      )
+    );
   }
   drop(peer);
   services.stop_workspace("proj");
@@ -587,7 +585,13 @@ async fn a_symbol_with_an_occurrence_suffix_addresses_the_nth_match() {
   let task = navigation_task(
     "n1",
     DEFINITION,
-    json!({ "workspace": "proj", "path": "src/main.rs", "line": 1, "symbol": "a#2" }),
+    json!({
+        "workspace": "proj",
+        "path": "src/main.rs",
+        "line": 1,
+        "symbol": "a#2",
+        "selector": ["raw"],
+    }),
     5_000,
   );
   let terminal = answered(super::definition(
@@ -607,9 +611,11 @@ async fn a_symbol_with_an_occurrence_suffix_addresses_the_nth_match() {
   };
   let answer: sigil_protocol::rpc::lsp::LspLocationsResult =
     serde_json::from_value(value).expect("locations shape");
-  assert_eq!(answer.servers.len(), 1);
-  assert!(answer.servers[0].locations.is_empty());
-  assert_eq!(answer.servers[0].error, None);
+  // Nothing found is a section with an empty table, not a missing answer.
+  assert_eq!(
+    answer.page.text,
+    "## rust-analyzer (0 locations)\n\n| Path | Line | Column |\n| --- | --- | --- |"
+  );
   drop(peer);
   services.stop_workspace("proj");
 }
@@ -755,7 +761,7 @@ async fn status_reports_the_lifecycle_and_the_open_progress_windows() {
 async fn a_code_action_listing_reports_what_an_apply_would_do() {
   let (root, services, registry, peer) = served("lsp-flat-actions-list");
   let text = "fn main() {}\n";
-  let (canonical, display) = document(&root, text);
+  let (canonical, _document) = document(&root, text);
   let uri = file_uri(&canonical).expect("file uri");
   let (seen, request) = std::sync::mpsc::channel();
   let driven = std::thread::spawn(move || {
@@ -795,7 +801,13 @@ async fn a_code_action_listing_reports_what_an_apply_would_do() {
   let task = navigation_task(
     "a1",
     CODE_ACTIONS,
-    json!({ "workspace": "proj", "path": "src/main.rs", "line": 1, "symbol": "main" }),
+    json!({
+        "workspace": "proj",
+        "path": "src/main.rs",
+        "line": 1,
+        "symbol": "main",
+        "selector": ["raw"],
+    }),
     5_000,
   );
   let terminal = answered(super::code_actions(
@@ -818,33 +830,18 @@ async fn a_code_action_listing_reports_what_an_apply_would_do() {
   let Terminal::Ok(value) = terminal else {
     panic!("a listing is an answer");
   };
-  assert!(value.get("page").is_none(), "{value}");
   let answer: LspCodeActionsResult = serde_json::from_value(value).expect("actions shape");
-  assert_eq!(answer.path, display);
-  assert!(answer.applied.is_none());
-  assert_eq!(answer.servers.len(), 1);
-  assert_eq!(answer.servers[0].total, 2);
-  assert!(!answer.servers[0].truncated);
-  assert!(answer.servers[0].next_selector.is_none());
-  assert_eq!(answer.servers[0].actions[0].title, "Import `std::fmt`");
+  assert_eq!(answer.path, path::model(&canonical, Some(&root)));
+  assert!(answer.applied.is_none(), "a listing is not an apply");
   assert_eq!(
-    answer.servers[0].actions[0].kind.as_deref(),
-    Some("quickfix")
-  );
-  assert!(answer.servers[0].actions[0].has_edit);
-  assert_eq!(
-    answer.servers[0].actions[0].command.as_deref(),
-    Some("rust-analyzer.applySourceChange"),
-    "a command is named by the name inside its object"
-  );
-  assert_eq!(
-    answer.servers[0].actions[1].disabled.as_deref(),
-    Some("no diagnostics here")
-  );
-  assert!(!answer.servers[0].actions[1].has_edit);
-  assert_eq!(
-    answer.servers[0].actions[1].command.as_deref(),
-    Some("suppress")
+    answer.page.text,
+    "## rust-analyzer (2 actions)\n\
+     \n\
+     | # | Title | Kind | Disabled | Edit | Command |\n\
+     | --- | --- | --- | --- | --- | --- |\n\
+     | 1 | Import &#96;std::fmt&#96; | quickfix |  | edit | rust-analyzer.applySourceChange |\n\
+     | 2 | Suppress this diagnostic |  | no diagnostics here |  | suppress |",
+    "a command is named by the name inside its object, and a disabled action states why"
   );
   drop(driven.join().expect("peer"));
   services.stop_workspace("proj");

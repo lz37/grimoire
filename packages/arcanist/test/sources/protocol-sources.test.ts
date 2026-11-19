@@ -29,11 +29,30 @@ const mcpFacts = {
   source_complete: true,
 }
 
+const listPage = {
+  text: '1:| Server | Tool | Description |\n2:| --- | --- | --- |\n3:| files | read_file | Read one file |',
+  first_line: 1,
+  last_line: 3,
+  total_lines: 3,
+  truncated: false,
+}
+
+const resourcesPage = {
+  text: '1:| Server | Kind | Address | Name | Media type | Description |\n2:| --- | --- | --- | --- | --- | --- |\n3:| files | resource | file:///tmp/a.txt |  | text/plain |  |',
+  first_line: 1,
+  last_line: 3,
+  total_lines: 3,
+  truncated: false,
+}
+
 describe('mcp source', () => {
-  it('lists and calls with a workspace', async () => {
+  it('forwards the native catalog, resource listing and call with a workspace', async () => {
     const { port, request } = makeRpc((_node, method) => {
       if (method === 'mcp.list') {
-        return { servers: [{ server: 'files', tools: [{ name: 'read_file' }] }] }
+        return {
+          servers: [{ server: 'files', tools: [{ name: 'read_file' }], total: 1 }],
+          page: listPage,
+        }
       }
       if (method === 'mcp.resources') {
         return {
@@ -42,8 +61,10 @@ describe('mcp source', () => {
               server: 'files',
               resources: [{ uri: 'file:///tmp/a.txt', mimeType: 'text/plain' }],
               templates: [],
+              total: 1,
             },
           ],
+          page: resourcesPage,
         }
       }
       return {
@@ -54,10 +75,12 @@ describe('mcp source', () => {
     const source = mcpSource(port)
 
     const list = await source.list(scope, 'files')
-    expect(list.text).toBe('files: tools [read_file]')
+    expect(list.text).toBe(listPage.text)
+    expect(list.value).toMatchObject({ servers: [{ server: 'files', total: 1 }], page: listPage })
 
     const resources = await source.resources(scope, 'files')
-    expect(resources.text).toBe('files: resources [file:///tmp/a.txt] templates [none]')
+    expect(resources.text).toBe(resourcesPage.text)
+    expect(resources.value).toMatchObject({ page: resourcesPage })
 
     const call = await source.call(scope, 'files', 'read_file', { path: '/tmp/a' })
     expect(call.text).toBe('ok')
@@ -80,28 +103,39 @@ describe('mcp source', () => {
   })
 
   it('routes every operation to a node target without a workspace', async () => {
+    const describePage = {
+      text: '1:## read_file',
+      first_line: 1,
+      last_line: 1,
+      total_lines: 1,
+      truncated: false,
+    }
+    const resourcePage = {
+      text: '1:a',
+      first_line: 1,
+      last_line: 1,
+      total_lines: 1,
+      truncated: false,
+    }
     const { port, request } = makeRpc((_node, method) => {
       if (method === 'mcp.list') {
-        return { servers: [{ server: 'files', tools: [{ name: 'read_file' }] }] }
+        return {
+          servers: [{ server: 'files', tools: [{ name: 'read_file' }], total: 1 }],
+          page: listPage,
+        }
       }
       if (method === 'mcp.describe') {
-        return { tool: { name: 'read_file' }, sdk: '## read_file\n\ntype Args = {};\n' }
+        return { tool: { name: 'read_file' }, page: describePage }
       }
       if (method === 'mcp.resources') {
         return {
-          servers: [{ server: 'files', resources: [{ uri: 'memo://a' }], templates: [] }],
+          servers: [{ server: 'files', resources: [{ uri: 'memo://a' }], templates: [], total: 1 }],
+          page: resourcesPage,
         }
       }
       if (method === 'mcp.resource') {
         return {
-          value: {
-            server: 'files',
-            contents: [{ uri: 'memo://a', text: '1:a' }],
-            first_line: 1,
-            last_line: 1,
-            total_lines: 1,
-            truncated: false,
-          },
+          value: { server: 'files', contents: [{ uri: 'memo://a' }], page: resourcePage },
           facts: mcpFacts,
         }
       }
@@ -117,7 +151,7 @@ describe('mcp source', () => {
     const node = { node: 'dev' }
 
     await source.list(node, 'files')
-    await source.describe(node, 'files', 'read_file', ['1-1'])
+    await source.describe(node, 'files', 'read_file', ['folded:1-1'])
     await source.resources(node, 'files')
     await source.resource(node, 'files', 'memo://a')
     await source.call(node, 'files', 'read_file', {}, undefined, { deadlineMs: 25 })
@@ -134,6 +168,11 @@ describe('mcp source', () => {
     for (const [, , params] of request.mock.calls) {
       expect(params).not.toHaveProperty('workspace')
     }
+    expect(request).toHaveBeenNthCalledWith(2, 'dev', 'mcp.describe', {
+      server: 'files',
+      tool: 'read_file',
+      selector: ['folded:1-1'],
+    })
     expect(request).toHaveBeenNthCalledWith(4, 'dev', 'mcp.resource', {
       server: 'files',
       uri: 'memo://a',
@@ -159,55 +198,125 @@ describe('mcp source', () => {
     )
   })
 
-  it('uses explicit targets for node list continuations', async () => {
+  it('adds one continuation for the whole multi-server catalog page', async () => {
+    const page = {
+      text: '1:| Server | Tool | Description |\n2:| --- | --- | --- |\n3:| files | read_file | Read one file |',
+      first_line: 1,
+      last_line: 3,
+      total_lines: 42,
+      truncated: true,
+      next_selector: ['folded:4-43'],
+    }
+    const { port, request } = makeRpc(() => ({
+      servers: [
+        { server: 'files', tools: [{ name: 'read_file' }], total: 40 },
+        { server: 'other', tools: [{ name: 'ping' }], total: 2 },
+      ],
+      page,
+    }))
+    const source = mcpSource(port)
+
+    // The selector pages the one catalog document, so it needs no single server.
+    const list = await source.list(scope, undefined, ['folded:1-3'])
+    expect(request).toHaveBeenCalledWith('dev', 'mcp.list', {
+      workspace: 'proj',
+      selector: ['folded:1-3'],
+    })
+    expect(list.text).toBe(
+      `${page.text}\nnext: mcp_ls { target: "ws:proj", selector: ["folded:4-43"] }`,
+    )
+    expect(list.text?.match(/next: mcp_ls/gu)).toHaveLength(1)
+  })
+
+  it('forwards a raw selector to the node unchanged', async () => {
+    const page = {
+      text: '',
+      first_line: 1,
+      last_line: 0,
+      total_lines: 0,
+      truncated: false,
+    }
+    const { port, request } = makeRpc(() => ({ servers: [], page }))
+    const source = mcpSource(port)
+
+    const list = await source.list(scope, undefined, ['raw'])
+
+    // Raw is the wire's own modifier: the node drops the numbering, this side
+    // does not rewrite the token list.
+    expect(request).toHaveBeenCalledWith('dev', 'mcp.list', {
+      workspace: 'proj',
+      selector: ['raw'],
+    })
+    expect(list.text).toBe('')
+  })
+
+  it('keeps the named server in a catalog and resource continuation', async () => {
+    const listWithNext = {
+      text: '1:| Server | Tool | Description |',
+      first_line: 1,
+      last_line: 1,
+      total_lines: 42,
+      truncated: true,
+      next_selector: ['folded:33-64'],
+    }
+    const resourcesWithNext = {
+      text: '1:| Server | Kind | Address | Name | Media type | Description |',
+      first_line: 1,
+      last_line: 1,
+      total_lines: 6,
+      truncated: true,
+      next_selector: ['folded:2-3'],
+    }
     const { port } = makeRpc((_node, method) =>
       method === 'mcp.list'
         ? {
-            servers: [
-              { server: 'files', tools: [{ name: 'read_file' }], next_selector: ['33-64'] },
-            ],
+            servers: [{ server: 'files', tools: [{ name: 'read_file' }], total: 40 }],
+            page: listWithNext,
           }
         : {
             servers: [
-              {
-                server: 'files',
-                resources: [{ uri: 'memo://a' }],
-                templates: [],
-                next_selector: ['2-3'],
-              },
+              { server: 'files', resources: [{ uri: 'memo://a' }], templates: [], total: 2 },
             ],
+            page: resourcesWithNext,
           },
     )
     const source = mcpSource(port)
 
     const list = await source.list(scope, 'files')
     expect(list.text).toContain(
-      'next: mcp_ls { target: "ws:proj", server: "files", selector: ["33-64"] }',
+      'next: mcp_ls { target: "ws:proj", server: "files", selector: ["folded:33-64"] }',
     )
     const resources = await source.resources(scope, 'files')
     expect(resources.text).toContain(
-      'next: mcp_res_ls { target: "ws:proj", server: "files", selector: ["2-3"] }',
+      'next: mcp_res_ls { target: "ws:proj", server: "files", selector: ["folded:2-3"] }',
     )
   })
 
   it('uses node targets in continuations for node-resident servers', async () => {
+    const nodeListPage = {
+      text: '1:| Server | Tool | Description |',
+      first_line: 1,
+      last_line: 1,
+      total_lines: 42,
+      truncated: true,
+      next_selector: ['folded:33-64'],
+    }
+    const nodeResourcePage = {
+      text: '1:a',
+      first_line: 1,
+      last_line: 1,
+      total_lines: 2,
+      truncated: true,
+      next_selector: ['2-2'],
+    }
     const { port } = makeRpc((_node, method) =>
       method === 'mcp.list'
         ? {
-            servers: [
-              { server: 'files', tools: [{ name: 'read_file' }], next_selector: ['33-64'] },
-            ],
+            servers: [{ server: 'files', tools: [{ name: 'read_file' }], total: 40 }],
+            page: nodeListPage,
           }
         : {
-            value: {
-              server: 'files',
-              contents: [{ uri: 'memo://a', text: '1:a' }],
-              first_line: 1,
-              last_line: 1,
-              total_lines: 2,
-              truncated: true,
-              next_selector: ['2-2'],
-            },
+            value: { server: 'files', contents: [{ uri: 'memo://a' }], page: nodeResourcePage },
             facts: mcpFacts,
           },
     )
@@ -216,7 +325,7 @@ describe('mcp source', () => {
 
     const list = await source.list(node, 'files')
     expect(list.text).toContain(
-      'next: mcp_ls { target: "node:dev", server: "files", selector: ["33-64"] }',
+      'next: mcp_ls { target: "node:dev", server: "files", selector: ["folded:33-64"] }',
     )
     const resource = await source.resource(node, 'files', 'memo://a')
     expect(resource.text).toContain(
@@ -434,107 +543,121 @@ describe('mcp source', () => {
     })
   })
 
-  it('renders a text resource continuation from the node selector', async () => {
-    const value = {
-      server: 'files',
-      contents: [
-        { uri: 'file:///tmp/a.txt', text: '1:a' },
-        { uri: 'file:///tmp/other.txt', text: '' },
-      ],
+  it('forwards a text resource page and its node selector', async () => {
+    const page = {
+      text: '1:a',
       first_line: 1,
       last_line: 1,
       total_lines: 301,
       truncated: true,
-      next_selector: ['2-301'],
+      next_selector: ['folded:2-301'],
     }
-    const { port } = makeRpc(() => ({
-      value,
+    const result = {
+      value: {
+        server: 'files',
+        contents: [
+          { uri: 'file:///tmp/a.txt', mimeType: 'text/plain' },
+          { uri: 'file:///tmp/other.txt' },
+        ],
+        page,
+      },
       facts: mcpFacts,
-    }))
+    }
+    const { port } = makeRpc(() => result)
     const source = mcpSource(port)
     const read = await source.resource(scope, 'files', 'memo://requested')
 
     // The node already paged the text; the host adds no second page and no id.
-    expect(read.value).toBe(value)
-    expect(read.text).toContain('1:a')
-    expect(read.text).not.toContain('1:a\n\nnext:')
-    expect(read.text).toContain(
-      'next: mcp_res { target: "ws:proj", server: "files", uri: "memo://requested", selector: ["2-301"] }',
+    expect(read.value).toBe(result)
+    expect(read.text).toBe(
+      `${page.text}\nnext: mcp_res { target: "ws:proj", server: "files", uri: "memo://requested", selector: ["folded:2-301"] }`,
     )
   })
 
-  it('does not call an out-of-range page an empty resource', async () => {
-    const value = {
-      server: 'files',
-      contents: [],
+  it('forwards an empty resource page verbatim', async () => {
+    const page = {
+      text: '',
       first_line: 1,
       last_line: 0,
       total_lines: 301,
       truncated: false,
     }
-    const { port } = makeRpc(() => ({ value, facts: mcpFacts }))
+    const result = { value: { server: 'files', contents: [], page }, facts: mcpFacts }
+    const { port } = makeRpc(() => result)
     const source = mcpSource(port)
 
-    const read = await source.resource(scope, 'files', 'file:///tmp/a.txt', ['400-400'])
+    const read = await source.resource(scope, 'files', 'file:///tmp/a.txt', ['folded:400-400'])
 
-    expect(read.value).toBe(value)
-    expect(read.text).toBe('(empty page)')
+    expect(read.value).toBe(result)
+    expect(read.text).toBe('')
   })
 
-  it('keeps the legacy whole describe document when no selector is passed', async () => {
-    const tool = { name: 'read_file' }
-    const sdk = '## read_file\n\ntype Files_ReadFileArgs = Record<string, unknown>;\n'
-    const { port } = makeRpc(() => ({ tool, sdk }))
-    const source = mcpSource(port)
-
-    // No selector is the legacy whole document: unnumbered, unpaged.
-    const described = await source.describe(scope, 'files', 'read_file')
-
-    expect(described.value).toStrictEqual({ tool, sdk })
-    expect(described.text).toBe(sdk)
-  })
-
-  it('pages the static describe sdk text instead of returning it whole', async () => {
-    const sdk = '## read_file\n\ntype Files_ReadFileArgs = Record<string, unknown>;\n'
-    const { port, request } = makeRpc(() => ({
-      tool: { name: 'read_file' },
-      sdk,
-    }))
-    const source = mcpSource(port)
-
-    const described = await source.describe(scope, 'files', 'read_file', ['3-3'])
-
-    expect(described.text).toBe('3:type Files_ReadFileArgs = Record<string, unknown>;')
-    expect(described.value).toStrictEqual({
-      server: 'files',
-      tool: 'read_file',
-      first_line: 3,
+  it('forwards the node describe page verbatim', async () => {
+    const page = {
+      text: '1:## read_file\n2:\n3:type Files_ReadFileArgs = Record<string, unknown>;',
+      first_line: 1,
       last_line: 3,
       total_lines: 3,
       truncated: false,
-    })
+    }
+    const result = { tool: { name: 'read_file' }, page }
+    const { port, request } = makeRpc(() => result)
+    const source = mcpSource(port)
+
+    const described = await source.describe(scope, 'files', 'read_file')
+
+    expect(described.value).toBe(result)
+    expect(described.text).toBe(page.text)
+    // No selector names the default window; the node owns the fold and the cut.
     expect(request).toHaveBeenCalledWith('dev', 'mcp.describe', {
       workspace: 'proj',
       server: 'files',
       tool: 'read_file',
     })
-
-    const empty = await source.describe(scope, 'files', 'read_file', ['4-4'])
-    expect(empty.value).toMatchObject({ total_lines: 3, last_line: 0 })
-    expect(empty.text).toBe('(empty page)')
   })
 
   it('continues a long describe page under the same tool call', async () => {
-    const sdk = Array.from({ length: 2001 }, (_, index) => `line ${index + 1}`).join('\n')
-    const { port } = makeRpc(() => ({ tool: { name: 'read_file' }, sdk }))
+    const { port, request } = makeRpc((_node, _method, params) => {
+      const selector =
+        typeof params === 'object' && params !== null && 'selector' in params
+          ? params.selector
+          : undefined
+      if (!Array.isArray(selector) || selector.length === 0) {
+        return {
+          tool: { name: 'read_file' },
+          page: {
+            text: '1:## read_file',
+            first_line: 1,
+            last_line: 1,
+            total_lines: 2001,
+            truncated: true,
+            next_selector: ['folded:2001-2001'],
+          },
+        }
+      }
+      return {
+        tool: { name: 'read_file' },
+        page: {
+          text: '2001:line 2001',
+          first_line: 2001,
+          last_line: 2001,
+          total_lines: 2001,
+          truncated: false,
+        },
+      }
+    })
     const source = mcpSource(port)
 
     const first = await source.describe(scope, 'files', 'read_file', [])
 
+    expect(request).toHaveBeenNthCalledWith(1, 'dev', 'mcp.describe', {
+      workspace: 'proj',
+      server: 'files',
+      tool: 'read_file',
+      selector: [],
+    })
     expect(first.value).toMatchObject({
-      total_lines: 2001,
-      truncated: true,
-      next_selector: ['folded:2001-2001'],
+      page: { total_lines: 2001, truncated: true, next_selector: ['folded:2001-2001'] },
     })
     expect(first.text).toContain(
       'next: mcp_tool_describe { target: "ws:proj", server: "files", tool: "read_file", selector: ["folded:2001-2001"] }',
@@ -542,7 +665,7 @@ describe('mcp source', () => {
 
     const continuation = await source.describe(scope, 'files', 'read_file', ['folded:2001-2001'])
     expect(continuation.text).toBe('2001:line 2001')
-    expect(continuation.value).toMatchObject({ total_lines: 2001, truncated: false })
+    expect(continuation.value).toMatchObject({ page: { total_lines: 2001, truncated: false } })
   })
 
   it('requires a resolved target', async () => {
@@ -569,28 +692,57 @@ function hostPort(list: HostMcpPort['list'], call: HostMcpPort['call']): HostMcp
 }
 
 describe('host MCP plane', () => {
-  it('lists the host catalog through the same renderer a node page uses', async () => {
-    const rows = [
-      {
-        server: 'files',
-        tools: [{ name: 'read_file' }],
-        total: 40,
-        truncated: true,
-        next_selector: ['33-64'],
-      },
-    ]
-    const list = vi.fn(async () => rows)
+  it('forwards the host catalog page and its one continuation', async () => {
+    const page = {
+      text: '1:| Server | Tool | Description |\n2:| --- | --- | --- |\n3:| files | read_file | Read one file |',
+      first_line: 1,
+      last_line: 3,
+      total_lines: 42,
+      truncated: true,
+      next_selector: ['folded:4-43'],
+    }
+    const result = {
+      servers: [{ server: 'files', tools: [{ name: 'read_file' }], total: 40 }],
+      page,
+    }
+    const list = vi.fn(async () => result)
     const call = vi.fn()
     const source = mcpSource(unusedRpc(), hostPort(list, call))
 
-    const outcome = await source.hostList('files', ['1-32'])
+    const outcome = await source.hostList('files', ['folded:1-3'])
 
     expect(outcome.text).toBe(
-      'files: tools [read_file]\nnext: mcp_ls { target: "global", server: "files", selector: ["33-64"] }',
+      `${page.text}\nnext: mcp_ls { target: "global", server: "files", selector: ["folded:4-43"] }`,
     )
-    expect(outcome.value).toStrictEqual({ servers: rows })
-    expect(list.mock.calls).toEqual([['files', ['1-32']]])
+    expect(outcome.value).toBe(result)
+    expect(list.mock.calls).toEqual([['files', ['folded:1-3']]])
     expect(call).not.toHaveBeenCalled()
+
+    // One catalog page over every host server continues without a server field.
+    const whole = await source.hostList()
+    expect(whole.text).toContain('next: mcp_ls { target: "global", selector: ["folded:4-43"] }')
+  })
+
+  it('forwards the host describe page and continues with server and tool', async () => {
+    const page = {
+      text: '1:## read_file\n2:type Files_ReadFileArgs = Record<string, unknown>;',
+      first_line: 1,
+      last_line: 2,
+      total_lines: 4,
+      truncated: true,
+      next_selector: ['folded:3-4'],
+    }
+    const described = { tool: { name: 'read_file' }, page }
+    const describeTool = vi.fn(async () => described)
+    const source = mcpSource(unusedRpc(), { ...hostPort(vi.fn(), vi.fn()), describe: describeTool })
+
+    const outcome = await source.hostDescribe('files', 'read_file', ['folded:1-2'])
+
+    expect(describeTool).toHaveBeenCalledWith('files', 'read_file', ['folded:1-2'])
+    expect(outcome.value).toBe(described)
+    expect(outcome.text).toBe(
+      `${page.text}\nnext: mcp_tool_describe { target: "global", server: "files", tool: "read_file", selector: ["folded:3-4"] }`,
+    )
   })
 
   it('forwards the budget and signal and renders a fitting host answer', async () => {
@@ -678,29 +830,31 @@ describe('host MCP plane', () => {
     })
   })
 
-  it('pages global static resources with global continuations and no result id', async () => {
+  it('forwards global static resource pages with global continuations and no result id', async () => {
+    const hostListingPage = {
+      text: '1:| Server | Kind | Address | Name | Media type | Description |\n2:| --- | --- | --- | --- | --- | --- |\n3:| files | resource | memo://a |  |  |  |',
+      first_line: 1,
+      last_line: 3,
+      total_lines: 6,
+      truncated: true,
+      next_selector: ['folded:4-6'],
+    }
+    const hostResourcePage = {
+      text: '1:a',
+      first_line: 1,
+      last_line: 1,
+      total_lines: 2,
+      truncated: true,
+      next_selector: ['2-2'],
+    }
     const port: HostMcpPort = {
       ...hostPort(vi.fn(), vi.fn()),
-      resources: async () => [
-        {
-          server: 'files',
-          resources: [{ uri: 'memo://a' }],
-          templates: [],
-          total: 2,
-          truncated: true,
-          next_selector: ['2-2'],
-        },
-      ],
+      resources: async () => ({
+        servers: [{ server: 'files', resources: [{ uri: 'memo://a' }], templates: [], total: 2 }],
+        page: hostListingPage,
+      }),
       resource: async () => ({
-        value: {
-          server: 'files',
-          contents: [{ uri: 'memo://a', text: '1:a' }],
-          first_line: 1,
-          last_line: 1,
-          total_lines: 2,
-          truncated: true,
-          next_selector: ['2-2'],
-        },
+        value: { server: 'files', contents: [{ uri: 'memo://a' }], page: hostResourcePage },
         facts: mcpFacts,
       }),
     }
@@ -708,41 +862,57 @@ describe('host MCP plane', () => {
 
     const listed = await source.hostResources('files')
     expect(listed.text).toContain(
-      'next: mcp_res_ls { target: "global", server: "files", selector: ["2-2"] }',
+      'next: mcp_res_ls { target: "global", server: "files", selector: ["folded:4-6"] }',
     )
     const read = await source.hostResource('files', 'memo://a')
     expect(read.text).not.toContain('result_read')
-    expect(read.text).toContain(
-      'next: mcp_res { target: "global", server: "files", uri: "memo://a", selector: ["2-2"] }',
+    expect(read.text).toBe(
+      `${hostResourcePage.text}\nnext: mcp_res { target: "global", server: "files", uri: "memo://a", selector: ["2-2"] }`,
     )
   })
 })
 
 describe('lsp source', () => {
-  it('renders diagnostics and navigation', async () => {
+  it('preserves native diagnostics and navigation pages', async () => {
     const { port, request } = makeRpc((_node, method) => {
-      if (method === 'workspace.status') return { lsp: [{ server: 'pyright', status: 'running' }] }
-      if (method === 'lsp.diagnostics') {
+      const page = { first_line: 1, last_line: 1, total_lines: 1, truncated: false }
+      const identity = { workspace: 'proj', path: 'src/a.ts' }
+      if (method === 'workspace.status') {
         return {
-          servers: [
-            { server: 'pyright', diagnostics: [{ message: 'x', range: { start: { line: 2 } } }] },
-          ],
+          lsp: [{ server: 'pyright', status: 'running' }],
+          page: {
+            ...page,
+            text: '3:| pyright | running |',
+            first_line: 3,
+            last_line: 3,
+            total_lines: 4,
+            truncated: true,
+            next_selector: ['4-4'],
+          },
         }
       }
-      return {
-        servers: [{ server: 'pyright', locations: [{ path: '/x/a.ts', line: 3, column: 1 }] }],
+      if (method === 'lsp.diagnostics') {
+        return { ...identity, version: 1, page: { ...page, text: '1:| pyright | 3 | x |' } }
       }
+      return { ...identity, page: { ...page, text: '1:| pyright | src/a.ts | 3 | 1 |' } }
     })
     const source = lspSource(port)
 
     const list = await source.list(scope)
-    expect(list.text).toBe('pyright (running)')
+    expect(list.text).toBe(
+      '3:| pyright | running |\nnext: lsp_ls { target: "ws:proj", selector: ["4-4"] }',
+    )
+    expect(request).toHaveBeenLastCalledWith('dev', 'workspace.status', {
+      name: 'proj',
+      view: 'lsp',
+      selector: [],
+    })
 
     const diag = await source.query(scope, 'diagnostics', { path: 'src/a.ts' })
-    expect(diag.text).toBe('pyright: 3: x')
+    expect(diag.text).toBe('1:| pyright | 3 | x |')
 
     const def = await source.query(scope, 'definition', { path: 'src/a.ts', line: 4, column: 2 })
-    expect(def.text).toBe('pyright: /x/a.ts:3:1')
+    expect(def.text).toBe('1:| pyright | src/a.ts | 3 | 1 |')
 
     // The position crosses as the 1-based character pair the schema documents;
     // the node owns the UTF-16 conversion and needs the real line to do it.
@@ -834,65 +1004,47 @@ describe('shell source', () => {
 })
 
 describe('job source', () => {
-  it('collects every window the node answers with and kills by id', async () => {
-    let lists = 0
-    const { port, request } = makeRpc((_node, method) => {
+  it('asks for neutral facts once, forwards one node view, and kills by id', async () => {
+    const listed = {
+      id: '3-1k',
+      kind: 'bash',
+      label: 'x',
+      status: 'running',
+      started_at: 1,
+      bytes: 64,
+      lines: 2,
+    }
+    const page = {
+      text: '| Target | Job | Status |\n| --- | --- | --- |\n| ws:proj | 3-1k | running |',
+      first_line: 1,
+      last_line: 3,
+      total_lines: 3,
+      truncated: true,
+      next_selector: ['folded:3-'],
+    }
+    const { port, request } = makeRpc((_node, method, params) => {
       if (method === 'job.list') {
-        lists += 1
-        return lists === 1
-          ? {
-              jobs: [
-                {
-                  id: '3-1k',
-                  kind: 'bash',
-                  label: 'x',
-                  status: 'running',
-                  started_at: 1,
-                  bytes: 64,
-                  lines: 2,
-                },
-              ],
-              total: 2,
-              truncated: true,
-              next_selector: ['2-'],
-            }
-          : {
-              jobs: [
-                {
-                  id: '3-2k',
-                  kind: 'bash',
-                  label: 'y',
-                  status: 'completed',
-                  started_at: 2,
-                  bytes: 8,
-                  lines: 1,
-                },
-              ],
-              total: 2,
-              truncated: false,
-            }
+        // A view request names the target and the selector; the neutral request
+        // carries neither and answers the complete retained facts.
+        return params !== null && typeof params === 'object' && 'view' in params
+          ? { jobs: [listed], total: 9, page }
+          : { jobs: [listed], total: 9 }
       }
-      return {
-        outcome: 'cancellation-requested',
-        job: {
-          id: '3-1k',
-          kind: 'bash',
-          label: 'x',
-          status: 'stopping',
-          started_at: 1,
-          bytes: 64,
-          lines: 2,
-        },
-      }
+      return { outcome: 'cancellation-requested', job: listed }
     })
     const source = jobSource(port)
 
-    // The node windows its own listing; the host follows the continuation so
-    // the operations layer pages one complete set of facts.
     const jobs = await source.list(scope)
-    expect(jobs.map((row) => row.id)).toEqual(['3-1k', '3-2k'])
-    expect(request).toHaveBeenNthCalledWith(1, 'dev', 'job.list', { selector: ['1-'] })
-    expect(request).toHaveBeenNthCalledWith(2, 'dev', 'job.list', { selector: ['2-'] })
+    expect(jobs.map((row) => row.id)).toEqual(['3-1k'])
+    expect(request).toHaveBeenNthCalledWith(1, 'dev', 'job.list', {})
+
+    // The node's page is the answer: the source forwards its rows and fields
+    // without re-rendering or re-selecting anything.
+    const viewed = await source.view({ node: 'dev', target: 'ws:proj', selector: ['folded:1-3'] })
+    expect(viewed).toEqual({ jobs: [listed], total: 9, page })
+    expect(request).toHaveBeenNthCalledWith(2, 'dev', 'job.list', {
+      view: { target: 'ws:proj', selector: ['folded:1-3'] },
+    })
 
     // The id is the job's result, so killing is addressed by it and the node
     // travels in the scope rather than inside the id.

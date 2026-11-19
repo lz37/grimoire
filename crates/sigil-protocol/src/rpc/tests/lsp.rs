@@ -219,7 +219,6 @@ fn diagnostics_params_bind_a_workspace_or_an_absolute_path() {
       version: None,
       wait_ms: None,
       selector: None,
-      selector_profile: None,
     }),
     json!({ "path": "/home/dev/proj/src/a.rs" })
   );
@@ -231,7 +230,6 @@ fn diagnostics_params_bind_a_workspace_or_an_absolute_path() {
       version: Some(3),
       wait_ms: Some(2_000),
       selector: Some(vec!["1-5".to_string()]),
-      selector_profile: Some(SelectorProfile::Logical),
     }),
     json!({
         "path": "src/a.rs",
@@ -240,7 +238,6 @@ fn diagnostics_params_bind_a_workspace_or_an_absolute_path() {
         "version": 3,
         "wait_ms": 2_000,
         "selector": ["1-5"],
-        "selector_profile": "logical",
     })
   );
   // Naming a server and a version narrows the wait to that pair; either may
@@ -254,150 +251,194 @@ fn diagnostics_params_bind_a_workspace_or_an_absolute_path() {
       version: Some(3),
       wait_ms: None,
       selector: None,
-      selector_profile: None,
     }),
     json!({ "path": "/home/dev/proj/src/a.rs", "version": 3 })
   );
+  // `selector` counts the lines of the one rendered document and there is no
+  // second dialect key: `1-5` cannot mean five items anywhere in this answer.
+  let profiled = to_json(LspDiagnosticsParams {
+    path: "src/a.rs".to_string(),
+    workspace: Some("proj".to_string()),
+    server: None,
+    version: None,
+    wait_ms: None,
+    selector: Some(vec!["raw".to_string()]),
+  });
+  assert_eq!(profiled["selector"], json!(["raw"]));
+  assert!(profiled.get("selector_profile").is_none());
   let params: LspDiagnosticsParams =
     serde_json::from_str(r#"{"path":"/home/dev/proj/src/a.rs"}"#).expect("parses");
   assert_eq!(params.workspace, None);
   assert_eq!(params.server, None);
   assert_eq!(params.version, None);
   assert_eq!(params.wait_ms, None);
+  assert_eq!(params.selector, None);
+}
+
+/// One rendered page, in the envelope every LSP read answer carries.
+fn page() -> ReadPage {
+  ReadPage {
+    text:
+      "## rust-analyzer (1 diagnostic)\n\n| Line | Column | Severity | Source | Code | Message |\n\
+           | --- | --- | --- | --- | --- | --- |\n\
+           | 5 | 9 | error | rust-analyzer | E0308 | mismatched types |"
+        .to_string(),
+    first_line: 1,
+    last_line: 5,
+    total_lines: 5,
+    truncated: true,
+    next_selector: Some(vec!["folded:6-".to_string()]),
+  }
 }
 
 #[test]
-fn diagnostics_result_answers_per_server_and_keeps_partial_success() {
-  let published = json!({
-      "range": {
-          "start": { "line": 4, "character": 8 },
-          "end": { "line": 4, "character": 12 },
-      },
-      "severity": 1,
-      "code": "E0308",
-      "source": "rust-analyzer",
-      "message": "mismatched types",
-      "data": { "rendered": "expected `u32`, found `&str`" },
-  });
-  // One server published for the version; the other had nothing to say and
-  // failed on its own. The call still succeeds and both answers are visible.
+fn diagnostics_result_carries_the_version_and_one_document() {
+  // A server that failed is a section of the same document, not a second shape:
+  // the result carries the version the sections describe and the page itself.
   let result = LspDiagnosticsResult {
     workspace: "proj".to_string(),
     path: "/home/dev/proj/src/a.rs".to_string(),
     version: 3,
-    servers: vec![
-      LspServerDiagnostics {
+    page: page(),
+    servers: None,
+  };
+  assert_eq!(
+    to_json(result.clone()),
+    json!({
+        "workspace": "proj",
+        "path": "/home/dev/proj/src/a.rs",
+        "version": 3,
+        "page": {
+            "text": "## rust-analyzer (1 diagnostic)\n\n| Line | Column | Severity | Source | Code | Message |\n\
+                     | --- | --- | --- | --- | --- | --- |\n\
+                     | 5 | 9 | error | rust-analyzer | E0308 | mismatched types |",
+            "first_line": 1,
+            "last_line": 5,
+            "total_lines": 5,
+            "truncated": true,
+            "next_selector": ["folded:6-"],
+        },
+    })
+  );
+  // There is no second, unpaged copy of the answer on the wire.
+  assert!(to_json(&result).get("servers").is_none());
+  // The page survives a round trip, continuation included, and a page with no
+  // continuation omits the key.
+  let text = serde_json::to_string(&result).expect("serialises");
+  assert_eq!(
+    serde_json::from_str::<LspDiagnosticsResult>(&text).expect("parses"),
+    result
+  );
+  let mut short = page();
+  short.truncated = false;
+  short.next_selector = None;
+  let text = serde_json::to_string(&LspDiagnosticsResult {
+    workspace: "proj".to_string(),
+    path: "/w/a.rs".to_string(),
+    version: 1,
+    page: short,
+    servers: None,
+  })
+  .expect("serialises");
+  assert!(!text.contains("next_selector"), "{text}");
+  // An unpinned read has the page alone; the wire does not carry a second copy.
+  assert!(!text.contains("servers"), "{text}");
+}
+
+#[test]
+fn a_version_pinned_diagnostics_answer_carries_its_facts() {
+  // A caller that pinned the version asked about one write's bytes, so the same
+  // answers travel as facts beside the page — with no item page of their own.
+  let result = LspDiagnosticsResult {
+    workspace: "proj".to_string(),
+    path: "/w/a.rs".to_string(),
+    version: 3,
+    page: page(),
+    servers: Some(vec![
+      LspDiagnosticFacts {
         server: "rust-analyzer".to_string(),
-        diagnostics: vec![published.clone()],
-        total: 1,
-        truncated: false,
-        next_selector: None,
+        diagnostics: vec![json!({ "message": "bad", "severity": 1 })],
         error: None,
       },
-      LspServerDiagnostics {
-        server: "typescript-language-server".to_string(),
+      LspDiagnosticFacts {
+        server: "ts".to_string(),
         diagnostics: Vec::new(),
-        total: 0,
-        truncated: false,
-        next_selector: None,
         error: Some(ProtocolError::new(
           ErrorCode::LspUnavailable,
           "server exited",
         )),
       },
-    ],
-    page: None,
+    ]),
   };
+  let value = to_json(result.clone());
+  assert_eq!(value["servers"][0]["server"], json!("rust-analyzer"));
   assert_eq!(
-    to_json(result.clone()),
-    json!({
-        "workspace": "proj",
-        "path": "/home/dev/proj/src/a.rs",
-        "version": 3,
-        "servers": [
-            {
-                "server": "rust-analyzer",
-                "diagnostics": [published],
-                "total": 1,
-                "truncated": false,
-            },
-            {
-                "server": "typescript-language-server",
-                "diagnostics": [],
-                "total": 0,
-                "truncated": false,
-                "error": { "code": "lsp_unavailable", "message": "server exited" },
-            },
-        ],
-    })
+    value["servers"][0]["diagnostics"][0]["message"],
+    json!("bad")
   );
-  // The document version every entry describes travels with the result, so a
-  // caller that waited on receipts can tell whether the wait was satisfied.
+  assert_eq!(
+    value["servers"][1]["error"]["code"],
+    json!("lsp_unavailable")
+  );
+  assert!(value["servers"][0].get("total").is_none());
+  assert!(value["servers"][0].get("truncated").is_none());
+  assert!(value["servers"][0].get("next_selector").is_none());
   let text = serde_json::to_string(&result).expect("serialises");
   assert_eq!(
     serde_json::from_str::<LspDiagnosticsResult>(&text).expect("parses"),
     result
   );
-  // An empty answer with no matching server is valid, and a diagnostic field
-  // this crate does not know survives the round trip unchanged.
-  let none: LspDiagnosticsResult =
-    serde_json::from_str(r#"{"workspace":"proj","path":"/w/a.rs","version":1,"servers":[]}"#)
-      .expect("parses");
-  assert!(none.servers.is_empty());
-  let unknown_field: LspDiagnosticsResult = serde_json::from_str(
-    r#"{"workspace":"proj","path":"/w/a.rs","version":1,
-            "servers":[{"server":"rust-analyzer",
-                        "diagnostics":[{"futureField":{"kept":true}}]}]}"#,
-  )
-  .expect("parses");
-  assert_eq!(
-    unknown_field.servers[0].diagnostics[0],
-    json!({ "futureField": { "kept": true } })
-  );
-  assert_eq!(unknown_field.servers[0].error, None);
 }
 
 #[test]
-fn a_logical_profile_answers_one_text_page_and_no_rows() {
-  // The rendered document is the answer: `servers` stays an empty list so a
-  // caller cannot read a second, unpaged copy of what the page already holds.
-  let result = LspDiagnosticsResult {
+fn every_read_result_carries_one_required_page() {
+  // Locations, symbols and hover answer the same envelope; code actions add the
+  // apply receipt beside it, and nothing re-introduces per-server rows.
+  let locations = to_json(LspLocationsResult {
     workspace: "proj".to_string(),
-    path: "/home/dev/proj/src/a.rs".to_string(),
-    version: 3,
-    servers: Vec::new(),
-    page: Some(LspSelectorPage {
-      text: "1:== rust-analyzer (1 diagnostics)\n2:1:9 error E0308 mismatched types".to_string(),
-      first_line: 1,
-      last_line: 2,
-      total_lines: 2,
-      truncated: false,
-      next_selector: Some(vec!["folded:3-".to_string()]),
+    path: "/w/a.rs".to_string(),
+    page: page(),
+  });
+  assert_eq!(locations["page"]["total_lines"], json!(5));
+  assert!(locations.get("servers").is_none());
+  let symbols = to_json(LspSymbolsResult {
+    workspace: "proj".to_string(),
+    path: "*".to_string(),
+    page: page(),
+  });
+  assert_eq!(symbols["path"], json!("*"));
+  assert!(symbols.get("servers").is_none());
+  let hover = to_json(LspHoverResult {
+    workspace: "proj".to_string(),
+    path: "/w/a.rs".to_string(),
+    page: page(),
+  });
+  assert!(hover.get("servers").is_none());
+  assert!(hover.get("total").is_none());
+  let actions = to_json(LspCodeActionsResult {
+    workspace: "proj".to_string(),
+    path: "/w/a.rs".to_string(),
+    page: page(),
+    applied: None,
+  });
+  assert!(actions.get("applied").is_none());
+  // An apply is a receipt about the call, carried beside — never inside — the page.
+  let applied = to_json(LspCodeActionsResult {
+    workspace: "proj".to_string(),
+    path: "/w/a.rs".to_string(),
+    page: page(),
+    applied: Some(LspAppliedAction {
+      server: "ra".to_string(),
+      title: "Organize imports".to_string(),
+      applied: true,
+      edits: Vec::new(),
+      operations: Vec::new(),
+      command: None,
+      error: None,
     }),
-  };
-  assert_eq!(
-    to_json(result.clone()),
-    json!({
-        "workspace": "proj",
-        "path": "/home/dev/proj/src/a.rs",
-        "version": 3,
-        "servers": [],
-        "page": {
-            "text": "1:== rust-analyzer (1 diagnostics)\n2:1:9 error E0308 mismatched types",
-            "first_line": 1,
-            "last_line": 2,
-            "total_lines": 2,
-            "truncated": false,
-            "next_selector": ["folded:3-"],
-        },
-    })
-  );
-  // The page survives a round trip, continuation included.
-  let text = serde_json::to_string(&result).expect("serialises");
-  assert_eq!(
-    serde_json::from_str::<LspDiagnosticsResult>(&text).expect("parses"),
-    result
-  );
+  });
+  assert_eq!(applied["applied"]["applied"], json!(true));
+  assert_eq!(applied["page"]["last_line"], json!(5));
 }
 
 #[test]

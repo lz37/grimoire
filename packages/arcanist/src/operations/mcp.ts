@@ -1,4 +1,3 @@
-import { CoreError } from '#arcanist/domain/errors'
 import {
   optionalObject,
   optionalString,
@@ -17,9 +16,9 @@ import type { OperationTable } from '#arcanist/tools/registry'
 /**
  * List the tool summaries one target exposes.
  *
- * `selector` pages tool summaries, so it names exactly one server; the node
- * enforces the same rule, and answering it here keeps the failure a local
- * `bad_frame` instead of a round trip.
+ * `selector` pages the one rendered catalog document, whichever servers it
+ * covers, so naming a server narrows the catalog but is never required to page
+ * it.
  *
  * A `global` target runs on the host plane, which the deployment either mounted
  * or did not: an absent host runtime is `mcp_unavailable`, never a node call.
@@ -29,12 +28,6 @@ export async function mcpList(args: ValidatedArgs, ctx: OperationContext): Promi
   const server = optionalString(args, 'server')
   const selector = optionalStrings(args, 'selector')
   assertSelector(READ_CAPABILITIES['mcp.list'], selector)
-  if (selector !== undefined && server === undefined) {
-    throw new CoreError('bad_frame', 'list selector needs server', {
-      reason: 'target_required',
-      field: 'selector',
-    })
-  }
   if (ctx.target?.kind === 'global') return ctx.mcp.hostList(server, selector)
   return ctx.mcp.list(operationScope(ctx), server, selector)
 }
@@ -68,8 +61,9 @@ export async function mcpResource(args: ValidatedArgs, ctx: OperationContext): P
 /**
  * Describe one tool a server exposes, including its input schema.
  *
- * The node answers one rendered document — argument type and raw schema — and
- * the host pages that static text; nothing here stores it as a result.
+ * The node answers one rendered document — argument type and raw schema — as
+ * its own page, and this side forwards that page; nothing here stores it as a
+ * result.
  */
 export async function mcpToolDescribe(
   args: ValidatedArgs,
@@ -79,8 +73,8 @@ export async function mcpToolDescribe(
   const tool = requiredString(args, 'tool')
   const selector = optionalStrings(args, 'selector')
   assertSelector(READ_CAPABILITIES['mcp.tool_describe'], selector)
-  // `[]` asks for the default first page so an omitted selector still pages;
-  // a legacy caller that passes no selector keeps the whole document.
+  // `[]` asks for the node's default window, so an omitted selector still pages
+  // instead of asking for an unbounded document.
   const page = selector ?? []
   if (ctx.target?.kind === 'global') return ctx.mcp.hostDescribe(server, tool, page)
   return ctx.mcp.describe(operationScope(ctx), server, tool, page)

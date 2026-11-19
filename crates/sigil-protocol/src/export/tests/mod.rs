@@ -20,19 +20,18 @@ use crate::rpc::fs::{
   Precondition, ReadResolution, WriteOperation,
 };
 use crate::rpc::job::{
-  JobGetParams, JobInfo, JobKillOutcome, JobKillParams, JobKillResult, JobListResult, JobStatus,
-  JobWaitMode, JobWaitParams, JobWaitResult,
+  JobGetParams, JobInfo, JobKillOutcome, JobKillParams, JobKillResult, JobListParams,
+  JobListResult, JobListView, JobStatus, JobWaitMode, JobWaitParams, JobWaitResult,
 };
 use crate::rpc::lsp::{
-  FormatStatus, LspAppliedAction, LspCapabilitiesParams, LspCapabilitiesResult, LspCodeAction,
-  LspCodeActionsParams, LspCodeActionsResult, LspCodeActionsServer, LspDiagnosticsParams,
+  FormatStatus, LspAppliedAction, LspCapabilitiesParams, LspCapabilitiesResult,
+  LspCodeActionsParams, LspCodeActionsResult, LspDiagnosticFacts, LspDiagnosticsParams,
   LspDiagnosticsResult, LspFileEdits, LspFileOperation, LspFileOperationKind, LspFormat,
-  LspHoverResult, LspHoverServer, LspLocation, LspLocationsResult, LspLocationsServer, LspPoint,
-  LspPositionParams, LspProgress, LspProgressKind, LspRange, LspReloadParams, LspReloadResult,
-  LspReloadServer, LspRenameFileParams, LspRenameFileResult, LspRenameParams, LspRenameResult,
-  LspRequestParams, LspRequestResult, LspSelectorPage, LspServerCapabilities, LspServerDiagnostics,
-  LspServerStatus, LspStatusParams, LspStatusResult, LspSymbol, LspSymbolsParams, LspSymbolsResult,
-  LspSymbolsServer, LspSync, LspTextEdit, SelectorProfile,
+  LspHoverResult, LspLocation, LspLocationsResult, LspPoint, LspPositionParams, LspProgress,
+  LspProgressKind, LspRange, LspReloadParams, LspReloadResult, LspReloadServer,
+  LspRenameFileParams, LspRenameFileResult, LspRenameParams, LspRenameResult, LspRequestParams,
+  LspRequestResult, LspServerCapabilities, LspServerStatus, LspStatusParams, LspStatusResult,
+  LspSymbol, LspSymbolsParams, LspSymbolsResult, LspSync, LspTextEdit,
 };
 use crate::rpc::mcp::{
   McpCallParams, McpDescribeResult, McpLifecycleResult, McpListParams, McpListResult,
@@ -43,9 +42,10 @@ use crate::rpc::result::{
   ResultReadResult, ResultReleaseParams, ResultReleaseResult,
 };
 use crate::rpc::search::{
-  SearchGlobParams, SearchGlobResult, SearchGrepParams, SearchGrepResult, SearchLineMatch,
-  SearchPathMatch,
+  GrepMode, SearchFileCount, SearchGlobParams, SearchGlobResult, SearchGrepParams,
+  SearchGrepResult, SearchGrepRows, SearchLineMatch, SearchPathMatch,
 };
+use crate::rpc::shared::ReadPage;
 use crate::rpc::shell::{
   ShellKind, ShellRunParams, ShellRunResult, ShellStartParams, ShellStartResult, ShellTail,
 };
@@ -53,6 +53,7 @@ use crate::rpc::workspace::{
   WorkspaceCloseParams, WorkspaceInfo, WorkspaceLifecycle, WorkspaceListResult,
   WorkspaceNameParams, WorkspaceOpenParams, WorkspaceReleaseItem, WorkspaceReleaseOutcome,
   WorkspaceReleaseParams, WorkspaceReleaseResult, WorkspaceService, WorkspaceStatus,
+  WorkspaceStatusParams, WorkspaceStatusResult, WorkspaceStatusView,
 };
 use crate::test_fixtures::public_key;
 use crate::version::{
@@ -183,14 +184,16 @@ const DEDICATED_TEST_DECLARATIONS: &[&str] = &[
   "ReadResolution",
   "WriteOperation",
   "DeletedKind",
+  "GrepMode",
+  "SearchGrepRows",
   "FormatStatus",
-  "SelectorProfile",
   "LspProgressKind",
   "LspFileOperationKind",
   "ShellKind",
   "EnvironmentStatus",
   "WorkspaceStatus",
   "WorkspaceLifecycle",
+  "WorkspaceStatusView",
   "WorkspaceReleaseOutcome",
   "JobStatus",
   "JobKillOutcome",

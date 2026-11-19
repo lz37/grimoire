@@ -200,7 +200,7 @@ impl<T> ItemSource for SliceItems<'_, T> {
 #[cfg(test)]
 mod tests {
   use super::{ItemSource, SliceItems, plan_items, read_items};
-  use crate::{FS_LIST, RESULT_LIST, Selector, SelectorError, Span};
+  use crate::{Selector, SelectorError, Span, WORKSPACE_LIST};
 
   fn page<'a>(items: &'a [&'a str], tokens: &[&str], budget: usize) -> (Vec<String>, u64, bool) {
     let source = SliceItems {
@@ -208,7 +208,7 @@ mod tests {
       source_truncated: false,
     };
     let tokens: Vec<String> = tokens.iter().map(|token| token.to_string()).collect();
-    let page = read_items(&source, &tokens, FS_LIST, budget).expect("valid selector");
+    let page = read_items(&source, &tokens, WORKSPACE_LIST, budget).expect("valid selector");
     (
       page
         .items
@@ -252,7 +252,7 @@ mod tests {
       source_truncated: false,
     };
     let tokens = vec!["1-4".to_string()];
-    let page = read_items(&source, &tokens, FS_LIST, 2).expect("valid");
+    let page = read_items(&source, &tokens, WORKSPACE_LIST, 2).expect("valid");
     assert_eq!(
       page.items.iter().map(|item| **item).collect::<Vec<_>>(),
       vec!["a", "b"]
@@ -269,9 +269,10 @@ mod tests {
       source_truncated: false,
     };
     let tokens = vec!["2-6".to_string(), "8-9".to_string()];
-    let selector = Selector::parse(tokens.iter().map(String::as_str), FS_LIST).expect("valid");
+    let selector =
+      Selector::parse(tokens.iter().map(String::as_str), WORKSPACE_LIST).expect("valid");
     let plan = plan_items(&selector, source.len(), 3);
-    let page = read_items(&source, &tokens, FS_LIST, 3).expect("valid");
+    let page = read_items(&source, &tokens, WORKSPACE_LIST, 3).expect("valid");
 
     assert_eq!(plan.spans, vec![Span { start: 2, end: 4 }]);
     assert_eq!(plan.next_selector, page.next_selector);
@@ -295,7 +296,7 @@ mod tests {
       source_truncated: true,
     };
     let tokens = vec!["1-2".to_string()];
-    let page = read_items(&source, &tokens, FS_LIST, 32).expect("valid");
+    let page = read_items(&source, &tokens, WORKSPACE_LIST, 32).expect("valid");
     assert!(page.truncated);
     assert_eq!(page.next_selector, None);
   }
@@ -306,7 +307,7 @@ mod tests {
       items: &["a", "b", "c"],
       source_truncated: false,
     };
-    let page = read_items(&source, &[], FS_LIST, 2000).expect("default");
+    let page = read_items(&source, &[], WORKSPACE_LIST, 300).expect("default");
     assert_eq!(
       page.items.iter().map(|item| **item).collect::<Vec<_>>(),
       vec!["a", "b", "c"],
@@ -320,7 +321,7 @@ mod tests {
       items: &["a"],
       source_truncated: false,
     };
-    let error = read_items(&source, &["raw".to_string()], FS_LIST, 10)
+    let error = read_items(&source, &["raw".to_string()], WORKSPACE_LIST, 10)
       .expect_err("items have no line numbers");
     assert!(matches!(error, SelectorError::RawUnsupported { .. }));
   }
@@ -332,7 +333,7 @@ mod tests {
       items: &items,
       source_truncated: false,
     };
-    let page = read_items(&source, &[], RESULT_LIST, 300).expect("default");
+    let page = read_items(&source, &[], WORKSPACE_LIST, 300).expect("default");
     assert_eq!(page.items.len(), 300);
     assert!(page.truncated);
     assert_eq!(page.next_selector, Some(vec!["301-301".to_string()]));
@@ -344,7 +345,7 @@ mod tests {
       items: &["a", "b"],
       source_truncated: false,
     };
-    let page = read_items(&source, &["10-20".to_string()], FS_LIST, 10).expect("valid");
+    let page = read_items(&source, &["10-20".to_string()], WORKSPACE_LIST, 10).expect("valid");
     assert!(page.items.is_empty());
     assert!(!page.truncated);
     assert_eq!(page.next_selector, None);
@@ -357,7 +358,7 @@ mod tests {
 
   #[test]
   fn a_plan_without_a_budget_cut_still_merges_and_clamps() {
-    let selector = Selector::parse(["4-5", "1-2"], FS_LIST).expect("valid");
+    let selector = Selector::parse(["4-5", "1-2"], WORKSPACE_LIST).expect("valid");
     let plan = plan_items(&selector, 5, usize::MAX);
     assert_eq!(
       plan.spans,
@@ -366,7 +367,7 @@ mod tests {
     assert_eq!(plan.next_selector, None);
     assert!(!plan.truncated(false));
 
-    let beyond = Selector::parse(["100-200"], FS_LIST).expect("valid");
+    let beyond = Selector::parse(["100-200"], WORKSPACE_LIST).expect("valid");
     let plan = plan_items(&beyond, 40, usize::MAX);
     assert!(plan.spans.is_empty());
     assert!(!plan.truncated(false));

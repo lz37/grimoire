@@ -40,6 +40,32 @@ export function fullChecks(code: number, events: readonly DshEvent[]): Check[] {
   const inputsOf = (tool: string): Record<string, unknown>[] =>
     rows.filter((row) => row.tool === tool).map((row) => input(row.input))
   const mcpList = inputsOf('mcp_ls')
+  const catalog = rows.filter((row) => row.tool === 'mcp_ls')
+  const firstCatalog = catalog.findIndex((row) => {
+    const { target, server, selector } = input(row.input)
+    return (
+      row.status === 'completed' &&
+      typeof target === 'string' &&
+      target.startsWith('ws:') &&
+      server === 'full' &&
+      JSON.stringify(selector) === '["folded:1-34"]' &&
+      row.result.includes(
+        `next: mcp_ls { target: ${JSON.stringify(target)}, server: "full", selector: ["folded:35-36"] }`,
+      )
+    )
+  })
+  const continuedCatalog =
+    firstCatalog >= 0 &&
+    catalog
+      .slice(firstCatalog + 1)
+      .some(
+        (row) =>
+          row.status === 'completed' &&
+          input(row.input).server === 'full' &&
+          input(row.input).target === input(catalog[firstCatalog].input).target &&
+          JSON.stringify(input(row.input).selector) === '["folded:35-36"]' &&
+          row.result.includes('| full | tool-34 |'),
+      )
   const mcpDescribe = inputsOf('mcp_tool_describe')
   const mcpResource = inputsOf('mcp_res')
   const resultRead = inputsOf('result_read')
@@ -65,10 +91,7 @@ export function fullChecks(code: number, events: readonly DshEvent[]): Check[] {
       `the global file was written and read back: ${JSON.stringify(globalWrites)}`,
     ],
     [called.has('mcp_ls'), 'mcp_ls was called'],
-    [
-      mcpList.length >= 2 && mcpList.some((entry) => Array.isArray(entry.selector)),
-      `mcp_ls was continued with a selector: ${JSON.stringify(mcpList)}`,
-    ],
+    [continuedCatalog, `mcp_ls was continued with a selector: ${JSON.stringify(mcpList)}`],
     [mcpDescribe.length >= 1, 'mcp_tool_describe was called'],
     [
       mcpResource.some(

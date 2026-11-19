@@ -344,19 +344,29 @@ async fn a_missing_server_binary_leaves_the_write_successful_and_reports_degrade
     ),
   )
   .await;
-  // A server that cannot start is that entry's failure: the call still answers,
-  // naming the server and the reason, with no diagnostics for it.
+  // A server that cannot start is that section's failure: the call still
+  // answers, naming the server and the reason, with no diagnostics for it.
   let Terminal::Ok(result) = terminal else {
     panic!("a whole-call failure would hide the other servers' answers");
   };
   let answer: sigil_protocol::rpc::lsp::LspDiagnosticsResult =
     serde_json::from_value(result).expect("diagnostics shape");
   assert_eq!(answer.workspace, info.name);
-  assert_eq!(answer.servers.len(), 1);
-  assert_eq!(answer.servers[0].server, "rust-analyzer");
-  assert!(answer.servers[0].diagnostics.is_empty());
-  let error = answer.servers[0].error.as_ref().expect("the start failure");
-  assert_eq!(error.code, ErrorCode::LspUnavailable);
+  assert!(
+    answer.page.text.starts_with("1:## rust-analyzer"),
+    "{}",
+    answer.page.text
+  );
+  assert!(
+    answer.page.text.contains("error `lsp_unavailable`"),
+    "the section states the start failure: {}",
+    answer.page.text
+  );
+  assert!(
+    !answer.page.text.contains("| Line |"),
+    "a server that never started has no diagnostics table: {}",
+    answer.page.text
+  );
 }
 
 #[cfg(unix)]

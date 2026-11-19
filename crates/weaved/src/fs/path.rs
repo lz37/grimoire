@@ -168,6 +168,71 @@ pub fn display(path: &Path) -> String {
   }
 }
 
+/// The model path of one target path: absolute, or relative to a workspace root.
+///
+/// A call that named a workspace is answered in workspace-root-relative form,
+/// because that is the spelling the same call accepts back: the root itself is
+/// `.`, a child is `src/main.ts` (or `src\main.ts` where the target spells it
+/// that way), and nothing above the root is reachable. The projection is the
+/// target's own component walk — separators, drive prefixes and case stay exactly
+/// as the target spells them — so no caller may re-spell a path this side
+/// produced. A path beside the root keeps its absolute spelling rather than a
+/// fabricated relative one.
+pub fn model(path: &Path, root: Option<&Path>) -> String {
+  let Some(root) = root else {
+    return display(path);
+  };
+  let relative = path.strip_prefix(root).ok();
+  #[cfg(windows)]
+  let relative = relative.or_else(|| relative_across_windows_prefixes(path, root));
+  match relative {
+    Some(relative) if relative.as_os_str().is_empty() => ".".to_string(),
+    Some(relative) => display(relative),
+    None => display(path),
+  }
+}
+
+// A file URI can use an ordinary prefix for the same drive or share that a
+// canonical workspace root names with a verbatim prefix. Compare only the
+// aliases here; do not re-spell or resolve either path used for I/O.
+#[cfg(windows)]
+fn relative_across_windows_prefixes<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
+  use std::path::{Component, Prefix};
+
+  let mut path = path.components();
+  let mut root = root.components();
+  let (Some(Component::Prefix(path_prefix)), Some(Component::Prefix(root_prefix))) =
+    (path.next(), root.next())
+  else {
+    return None;
+  };
+  match (path_prefix.kind(), root_prefix.kind()) {
+    (Prefix::Disk(a), Prefix::VerbatimDisk(b)) | (Prefix::VerbatimDisk(a), Prefix::Disk(b))
+      if a == b =>
+    {
+      if path.next() != Some(Component::RootDir) || root.next() != Some(Component::RootDir) {
+        return None;
+      }
+    }
+    (Prefix::UNC(a, s), Prefix::VerbatimUNC(b, t))
+    | (Prefix::VerbatimUNC(a, s), Prefix::UNC(b, t))
+      if a == b && s == t =>
+    {
+      // The share itself also names a root without a trailing separator.
+      if path.clone().next() == Some(Component::RootDir) {
+        path.next();
+      }
+      if root.clone().next() == Some(Component::RootDir) {
+        root.next();
+      }
+    }
+    _ => return None,
+  }
+  root
+    .all(|component| path.next() == Some(component))
+    .then(|| path.as_path())
+}
+
 #[cfg(any(windows, test))]
 fn strip_verbatim(text: &str) -> String {
   if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
@@ -269,6 +334,53 @@ mod tests {
       error.data.as_ref().and_then(|data| data["kind"].as_str()),
       Some("permission_denied")
     );
+  }
+
+  #[test]
+  fn the_model_path_is_absolute_or_relative_to_a_root() {
+    let root = Path::new("/work/proj");
+    let nested = root.join("src").join("main.rs");
+    // No workspace: the target's own absolute spelling, untouched.
+    assert_eq!(model(&nested, None), display(&nested));
+    // A workspace call: relative to the root, spelled the target's own way, so
+    // the separators are whatever the target uses and this test says nothing
+    // about `/`.
+    let relative = nested.strip_prefix(root).expect("below the root");
+    assert_eq!(model(&nested, Some(root)), display(relative));
+    // The separator is the target's own, never a host `/` substituted for it.
+    assert_eq!(
+      model(&nested, Some(root)),
+      format!("src{}main.rs", std::path::MAIN_SEPARATOR)
+    );
+    assert_eq!(model(root, Some(root)), ".", "the root itself is `.`");
+    assert_eq!(display(root), model(root, None));
+    // A path beside the root keeps its absolute spelling rather than a
+    // fabricated relative one.
+    let beside = Path::new("/elsewhere/a.rs");
+    assert_eq!(model(beside, Some(root)), display(beside));
+  }
+
+  #[cfg(windows)]
+  #[test]
+  fn ordinary_lsp_paths_project_below_verbatim_workspace_roots() {
+    let root = Path::new(r"\\?\C:\repo");
+    assert_eq!(
+      model(Path::new(r"C:\repo\src\lib.rs"), Some(root)),
+      r"src\lib.rs"
+    );
+    assert_eq!(model(Path::new(r"C:\repo"), Some(root)), ".");
+    let beside = r"C:\repository\src\lib.rs";
+    assert_eq!(model(Path::new(beside), Some(root)), beside);
+    let other_drive = r"D:\repo\src\lib.rs";
+    assert_eq!(model(Path::new(other_drive), Some(root)), other_drive);
+
+    let share = Path::new(r"\\?\UNC\server\share");
+    assert_eq!(
+      model(Path::new(r"\\server\share\src\lib.rs"), Some(share)),
+      r"src\lib.rs"
+    );
+    let other_share = r"\\server\elsewhere\src\lib.rs";
+    assert_eq!(model(Path::new(other_share), Some(share)), other_share);
   }
 
   #[test]

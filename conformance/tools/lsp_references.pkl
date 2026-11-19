@@ -13,8 +13,7 @@ tool = new Tool.Tool {
     ["line"] = Tool.integer("One-based line number", 1)
     ["column"] = Tool.integer("One-based character column on that line", 1)
     ["include_declaration"] = Tool.boolean("Include the declaration itself; defaults to true")
-    ["selector"] =
-      Tool.itemSelector("Item ranges over locations, e.g. \"1-300\"; \"raw\" is rejected.")
+    ["selector"] = Tool.selector
     ["timeout"] = Tool.boundedInteger("Request timeout in seconds, between 5 and 300", 5, 300)
   }
 

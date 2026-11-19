@@ -193,6 +193,13 @@ describe('mutation advice offers', () => {
         status: 'open',
         mcp: [],
         lsp: [],
+        page: {
+          text: '3:| outer | /repo | stopped | open | 1 |',
+          first_line: 3,
+          last_line: 3,
+          total_lines: 3,
+          truncated: false,
+        },
       },
       'fs.write': {
         path: '/repo/sub/a.rs',
@@ -231,6 +238,13 @@ describe('mutation advice offers', () => {
         status: 'open',
         mcp: [],
         lsp: [],
+        page: {
+          text: '3:| outer | /repo | stopped | open | 1 |',
+          first_line: 3,
+          last_line: 3,
+          total_lines: 3,
+          truncated: false,
+        },
       },
       'fs.write': {
         path,

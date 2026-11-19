@@ -40,15 +40,13 @@ use serde_json::{Value, json};
 use sigil_protocol::error::{ErrorCode, ProtocolError, REASON_ALREADY_EXISTS};
 use sigil_protocol::rpc::lsp::{
   LspAppliedAction, LspCapabilitiesResult, LspCodeAction, LspCodeActionsParams,
-  LspCodeActionsResult, LspCodeActionsServer, LspRenameFileParams, LspRenameFileResult,
-  LspRenameParams, LspRenameResult, LspRequestParams, LspRequestResult, LspServerCapabilities,
-  LspServerStatus, LspStatusResult, LspSymbol, LspSymbolsParams, LspSymbolsResult,
-  LspSymbolsServer,
+  LspCodeActionsResult, LspRenameFileParams, LspRenameFileResult, LspRenameParams, LspRenameResult,
+  LspRequestParams, LspRequestResult, LspServerCapabilities, LspServerStatus, LspStatusResult,
+  LspSymbol, LspSymbolsParams, LspSymbolsResult,
 };
 use sigil_protocol::rpc::workspace::WorkspaceStatus;
-use vfs_core::{
-  LSP_CODE_ACTIONS, LSP_CODE_ACTIONS_LOGICAL, LSP_SYMBOLS, SelectedItems, Selector, select_items,
-};
+use vfs_core::{LSP_CODE_ACTIONS_LOGICAL, LSP_SYMBOLS, Selector};
+use vfs_render::lsp::{ServerActions, ServerSymbols, read_actions, read_symbols};
 
 use super::{
   LspRuntime, REASON_LSP_FILE_TYPE, REASON_LSP_UNCONFIGURED, task_failed, unavailable_for,
@@ -218,34 +216,35 @@ impl LspRuntime {
       let mut files = position::Files::new();
       let mut all = Vec::new();
       match &at {
-        Some(path) => symbols_of(
-          &mut files,
-          Some(path.as_path()),
-          &path::display(path),
-          &value,
-          &mut all,
-        ),
-        None => symbols_of(&mut files, None, "", &value, &mut all),
+        Some(path) => symbols_of(&mut files, root, Some(path.as_path()), &value, &mut all),
+        None => symbols_of(&mut files, root, None, &value, &mut all),
       }
-      let page: SelectedItems<LspSymbol> = select_items(
-        all,
-        params.selector.as_deref().unwrap_or_default(),
-        LSP_SYMBOLS,
-        LSP_SYMBOLS.default_items as usize,
-      )?;
-      answers.push(LspSymbolsServer {
+      answers.push(SymbolsAnswer {
         server: config.name,
-        symbols: page.items,
-        total: page.total,
-        truncated: page.truncated,
-        next_selector: page.next_selector,
+        symbols: all,
         error: None,
       });
     }
+    // One document: every server's symbols in declared order, with a failure
+    // section for a server that could not answer.
+    let rows: Vec<ServerSymbols<'_>> = answers
+      .iter()
+      .map(|answer| ServerSymbols {
+        server: &answer.server,
+        error: answer.error.as_ref(),
+        symbols: &answer.symbols,
+      })
+      .collect();
+    let capability = LSP_SYMBOLS;
+    let page = read_symbols(
+      &rows,
+      params.selector.as_deref().unwrap_or_default(),
+      capability.clone(),
+    );
     Ok(LspSymbolsResult {
       workspace: workspace.to_string(),
       path: params.path.clone(),
-      servers: answers,
+      page: super::page::read(page, capability.action.as_ref())?,
     })
   }
 
@@ -264,12 +263,9 @@ impl LspRuntime {
     budget: Duration,
   ) -> Result<LspCodeActionsResult, ProtocolError> {
     let selector = params.selector.as_deref().unwrap_or_default();
-    let logical = super::page::logical(params.selector_profile);
-    let capability = if logical {
-      LSP_CODE_ACTIONS_LOGICAL
-    } else {
-      LSP_CODE_ACTIONS
-    };
+    let capability = LSP_CODE_ACTIONS_LOGICAL;
+    // The selector is checked before anything is asked or applied: a bad range
+    // must not spend a round trip, and must never be discovered after an apply.
     Selector::parse(selector.iter().map(String::as_str), capability.clone())
       .map_err(|error| error.protocol(&capability.action))?;
     let deadline = Instant::now() + budget;
@@ -310,33 +306,6 @@ impl LspRuntime {
       other => vec![other],
     };
     let listed: Vec<LspCodeAction> = actions.iter().map(listed_action).collect();
-    let listing = if logical {
-      // The rendered listing is the page: nothing is paged by item, and the row
-      // is only what the document is rendered from.
-      LspCodeActionsServer {
-        server: name.clone(),
-        total: super::page::count(listed.len()),
-        actions: listed,
-        truncated: false,
-        next_selector: None,
-        error: None,
-      }
-    } else {
-      let page: SelectedItems<LspCodeAction> = select_items(
-        listed,
-        selector,
-        LSP_CODE_ACTIONS,
-        LSP_CODE_ACTIONS.default_items as usize,
-      )?;
-      LspCodeActionsServer {
-        server: name.clone(),
-        actions: page.items,
-        total: page.total,
-        truncated: page.truncated,
-        next_selector: page.next_selector,
-        error: None,
-      }
-    };
     let applied = if params.apply.unwrap_or(false) {
       let query = params.query.as_deref().ok_or_else(|| {
         ProtocolError::new(
@@ -418,7 +387,7 @@ impl LspRuntime {
         }
       }
       Some(LspAppliedAction {
-        server: name,
+        server: name.clone(),
         title,
         applied,
         edits: preview.edits,
@@ -430,26 +399,18 @@ impl LspRuntime {
       None
     };
     // The document is rendered after `applied` is known so an apply and its
-    // listing describe one answer; `listing` is what the document is made of.
-    let rendered = if logical {
-      Some(super::page::page(
-        &super::page::actions_document(&listing),
-        selector,
-        LSP_CODE_ACTIONS_LOGICAL,
-      )?)
-    } else {
-      None
-    };
+    // listing describe one answer; `listed` is what the document is made of.
+    let rows = [ServerActions {
+      server: &name,
+      error: None,
+      actions: &listed,
+    }];
+    let page = read_actions(&rows, selector, capability.clone());
     Ok(LspCodeActionsResult {
       workspace: workspace.to_string(),
-      path: display,
-      servers: if rendered.is_some() {
-        Vec::new()
-      } else {
-        vec![listing]
-      },
+      path: path::model(document, Some(root)),
+      page: super::page::read(page, capability.action.as_ref())?,
       applied,
-      page: rendered,
     })
   }
 
@@ -992,11 +953,14 @@ fn command_name(value: &Value) -> Option<String> {
 /// Two shapes reach this function: `SymbolInformation`, which already names a
 /// location, and the hierarchical `DocumentSymbol`, which names ranges inside the
 /// document that was asked about. A workspace answer may name a location with no
-/// range, which has no position to report.
+/// range, which has no position to report. Every path is projected against the
+/// workspace root the call was made through, so an in-root symbol names the file
+/// the way that same target's `read` takes it, while the position is converted
+/// against the canonical path.
 fn symbols_of(
   files: &mut position::Files,
+  root: &Path,
   document: Option<&Path>,
-  document_display: &str,
   value: &Value,
   out: &mut Vec<LspSymbol>,
 ) {
@@ -1038,7 +1002,7 @@ fn symbols_of(
         name,
         kind,
         container,
-        path: path::display(&target),
+        path: path::model(&target, Some(root)),
         line: point.line,
         column: point.column,
       });
@@ -1063,12 +1027,12 @@ fn symbols_of(
       name,
       kind,
       container,
-      path: document_display.to_string(),
+      path: path::model(document, Some(root)),
       line: point.line,
       column: point.column,
     });
     if let Some(children) = entry.get("children") {
-      symbols_of(files, Some(document), document_display, children, out);
+      symbols_of(files, root, Some(document), children, out);
     }
   }
 }
@@ -1933,14 +1897,21 @@ fn not_tracking(server: &str, display: &str) -> ProtocolError {
   }))
 }
 
+/// One server's symbols, kept until the whole document is rendered.
+///
+/// A failed server keeps its place with an empty list and the error it reported,
+/// so the document states what happened instead of dropping the entry.
+struct SymbolsAnswer {
+  server: String,
+  symbols: Vec<LspSymbol>,
+  error: Option<ProtocolError>,
+}
+
 /// One server's symbols answer that failed before anything was asked.
-fn failed_symbols(server: &str, error: ProtocolError) -> LspSymbolsServer {
-  LspSymbolsServer {
+fn failed_symbols(server: &str, error: ProtocolError) -> SymbolsAnswer {
+  SymbolsAnswer {
     server: server.to_string(),
     symbols: Vec::new(),
-    total: 0,
-    truncated: false,
-    next_selector: None,
     error: Some(error),
   }
 }

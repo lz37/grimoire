@@ -15,10 +15,7 @@ tool = new Tool.Tool {
         "content"
         "count"
       })
-    ["selector"] =
-      Tool.itemSelector(
-        "Item ranges over results for both content and count modes, e.g. \"1-100\"; \"raw\" is rejected.",
-      )
+    ["selector"] = Tool.selector
   }
 
   required {

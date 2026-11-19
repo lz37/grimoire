@@ -147,7 +147,7 @@ function namesOf(row: { readonly tools: readonly { readonly name: string }[] }):
 }
 
 describe('createHostMcpPort catalog', () => {
-  it('walks every configured server freshly and pages one server’s tools', async () => {
+  it('walks every configured server freshly and pages one catalog document', async () => {
     const alpha = await linkServer('alpha', (server) => {
       registerEcho(server)
       registerResult(server, 'second', { content: [{ type: 'text', text: 'two' }] })
@@ -156,47 +156,69 @@ describe('createHostMcpPort catalog', () => {
     const beta = await linkServer('beta', (server) => registerEcho(server))
     const { port } = await host([alpha, beta])
 
-    const rows = await port.list()
-    expect(rows.map((row) => row.server)).toEqual(['alpha', 'beta'])
-    expect(namesOf(rows[0])).toEqual(['echo', 'second', 'third'])
-    expect(namesOf(rows[1])).toEqual(['echo'])
-    expect(rows[0]).toMatchObject({ total: 3, truncated: false })
-    expect(rows[0].next_selector).toBeUndefined()
+    const result = await port.list()
+    expect(result.servers.map((row) => row.server)).toEqual(['alpha', 'beta'])
+    expect(namesOf(result.servers[0])).toEqual(['echo', 'second', 'third'])
+    expect(namesOf(result.servers[1])).toEqual(['echo'])
+    expect(result.servers[0]).toMatchObject({ total: 3 })
+    expect(result.servers[1]).toMatchObject({ total: 1 })
+    // One document across every selected server: a header, then one row each.
+    expect(result.page).toMatchObject({ first_line: 1, last_line: 6, total_lines: 6 })
+    expect(result.page.truncated).toBe(false)
+    expect(result.page.next_selector).toBeUndefined()
+    expect(result.page.text).toContain('| Server | Tool | Description |')
+    expect(result.page.text).toContain('| --- | --- | --- |')
 
-    // An explicit range through the final item is complete; continuation belongs
-    // to an implicit or budget-clipped window, not to an explicit selection.
-    const page = await port.list('alpha', ['2-3'])
-    expect(namesOf(page[0])).toEqual(['second', 'third'])
-    expect(page[0]).toMatchObject({ server: 'alpha', total: 3, truncated: false })
-    expect(page[0].next_selector).toBeUndefined()
+    // An explicit window addresses the rendered document's own lines, and what
+    // it leaves unread is the shared driver's continuation.
+    const page = await port.list('alpha', ['3-4'])
+    expect(namesOf(page.servers[0])).toEqual(['echo', 'second'])
+    expect(page.servers[0]).toMatchObject({ server: 'alpha', total: 3 })
+    expect(page.page).toMatchObject({
+      first_line: 3,
+      last_line: 4,
+      total_lines: 5,
+      truncated: true,
+    })
+    expect(page.page.next_selector).toEqual(['5-5'])
 
     // The walk is the server's current answer, never a held catalog: a tool
-    // registered after the first listing appears in the next one.
+    // registered after the first listing appears in the next one, at the
+    // position the shared layout orders it to.
     registerResult(alpha.server, 'fourth', { content: [{ type: 'text', text: 'four' }] })
     const fresh = await port.list('alpha')
-    expect(namesOf(fresh[0])).toEqual(['echo', 'second', 'third', 'fourth'])
+    expect(namesOf(fresh.servers[0])).toEqual(['echo', 'fourth', 'second', 'third'])
   })
 
   it('clips the implicit window and hands back a continuation for the rest', async () => {
     const wide = await linkServer('wide', (server) => {
-      for (let index = 0; index < 40; index += 1) {
-        const name = `tool-${String(index).padStart(2, '0')}`
+      for (let index = 0; index < 2050; index += 1) {
+        const name = `tool-${String(index).padStart(4, '0')}`
         registerResult(server, name, { content: [{ type: 'text', text: 'ok' }] })
       }
     })
     const { port } = await host([wide])
 
-    // The default window is the capability's item count; what it left unread is
-    // the continuation, and following it serves the rest.
+    // The default window is the capability's line count over the whole
+    // document; what it left unread is the shared driver's continuation.
     const page = await port.list('wide')
-    expect(page[0].tools).toHaveLength(32)
-    expect(page[0]).toMatchObject({ total: 40, truncated: true })
-    const next = page[0].next_selector
-    expect(next).toBeDefined()
+    expect(page.page).toMatchObject({
+      first_line: 1,
+      last_line: 2000,
+      total_lines: 2052,
+      truncated: true,
+    })
+    expect(namesOf(page.servers[0])).toHaveLength(1998)
+    expect(page.servers[0].total).toBe(2050)
+    const next = page.page.next_selector
+    expect(next).toEqual(['folded:2001-2052'])
+
     const rest = await port.list('wide', next)
-    expect(namesOf(rest[0])).toHaveLength(8)
-    expect(namesOf(rest[0])[0]).toBe('tool-32')
-    expect(namesOf(rest[0]).at(-1)).toBe('tool-39')
+    expect(namesOf(rest.servers[0])).toHaveLength(52)
+    expect(namesOf(rest.servers[0])[0]).toBe('tool-1998')
+    expect(namesOf(rest.servers[0]).at(-1)).toBe('tool-2049')
+    expect(rest.page.truncated).toBe(false)
+    expect(rest.page.next_selector).toBeUndefined()
   })
 
   it('retains one server’s start failure and reports it from the catalog', async () => {
@@ -205,7 +227,7 @@ describe('createHostMcpPort catalog', () => {
       mcp: { broken: { command: 'nope' }, alpha: { command: 'alpha' } },
     })
     const rows = await port.list('alpha')
-    expect(namesOf(rows[0])).toEqual(['echo'])
+    expect(namesOf(rows.servers[0])).toEqual(['echo'])
     await expect(port.list('broken')).rejects.toMatchObject({
       code: 'mcp_unavailable',
       data: { reason: 'mcp_start_failed', server: 'broken' },
@@ -396,7 +418,7 @@ function registerText(server: McpServer, name: string, uri: string, text: string
 }
 
 describe('createHostMcpPort resources', () => {
-  it('pages the complete resource inventory and lists templates only in the first batch', async () => {
+  it('pages the whole resource inventory and the templates it covered', async () => {
     const alpha = await linkServer('alpha', (server) => {
       for (let index = 0; index < 40; index += 1) {
         const name = `note-${String(index).padStart(2, '0')}`
@@ -411,73 +433,89 @@ describe('createHostMcpPort resources', () => {
     })
     const { port } = await host([alpha])
 
-    // The default window is the capability's item count; what it left is a real
-    // continuation over resources the runtime enumerated itself.
+    // One document: the header, the 40 resources sorted by address, then the
+    // one template. The default window covers all of it.
     const page = await port.resources('alpha')
-    expect(page[0]).toMatchObject({ server: 'alpha', total: 40, truncated: true })
-    expect(page[0].resources).toHaveLength(32)
-    expect(page[0]).not.toHaveProperty('error')
-    const next = page[0].next_selector
-    expect(next).toBeDefined()
-    expect(page[0].templates.map((template) => recordOf(template)['uriTemplate'])).toEqual([
+    expect(page.servers[0]).toMatchObject({ server: 'alpha', total: 40 })
+    expect(page.servers[0].resources).toHaveLength(40)
+    expect(page.servers[0]).not.toHaveProperty('error')
+    expect(page.servers[0].templates.map((template) => recordOf(template)['uriTemplate'])).toEqual([
       'file:///{path}',
     ])
+    expect(page.page).toMatchObject({ first_line: 1, last_line: 43, total_lines: 43 })
+    expect(page.page.truncated).toBe(false)
+    expect(page.page.next_selector).toBeUndefined()
 
-    const rest = await port.resources('alpha', next)
-    expect(rest[0].resources).toHaveLength(8)
-    expect(recordOf(rest[0].resources[0])['uri']).toBe('note:///32')
-    // Templates appear once, with the batch that holds item 1.
-    expect(rest[0].templates).toEqual([])
-    expect(rest[0]).toMatchObject({ total: 40, truncated: false })
-    expect(rest[0].next_selector).toBeUndefined()
+    // A window over resource rows lists resources only: a template is covered
+    // exactly when the page covers its own row.
+    const sliced = await port.resources('alpha', ['3-4'])
+    expect(sliced.servers[0].resources.map((resource) => recordOf(resource)['uri'])).toEqual([
+      'note:///00',
+      'note:///01',
+    ])
+    expect(sliced.servers[0].templates).toEqual([])
+    expect(sliced.page).toMatchObject({
+      first_line: 3,
+      last_line: 4,
+      total_lines: 43,
+      truncated: true,
+    })
+    expect(sliced.page.next_selector).toEqual(['5-6'])
 
-    // An explicit range through the final item is complete, never truncated.
-    const explicit = await port.resources('alpha', ['40'])
-    expect(explicit[0].resources).toHaveLength(1)
-    expect(explicit[0].templates).toEqual([])
-    expect(explicit[0].next_selector).toBeUndefined()
+    const template = await port.resources('alpha', ['43'])
+    expect(template.servers[0].resources).toEqual([])
+    expect(template.servers[0].templates.map((row) => recordOf(row)['uriTemplate'])).toEqual([
+      'file:///{path}',
+    ])
   })
 
-  it('pages a resource’s text through the shared line core and never stores it', async () => {
-    const lines = Array.from({ length: 400 }, (_value, index) => `line ${index + 1}`)
+  it('pages a resource’s text through the shared line layout and never stores it', async () => {
+    const lines = Array.from({ length: 2100 }, (_value, index) => `line ${index + 1}`)
+    const document = lines.join('\n')
     const alpha = await linkServer('alpha', (server) => {
-      registerText(server, 'big', 'doc:///big', lines.join('\n'))
+      registerText(server, 'big', 'doc:///big', document)
     })
     const { port } = await host([alpha])
 
     const first = await port.resource('alpha', 'doc:///big')
     // A resource is static: no id, so no continuation could ever be a `result`.
     expect(first.id).toBeUndefined()
-    const page = recordOf(first.value)
+    const answer = recordOf(first.value)
+    expect(answer['server']).toBe('alpha')
+    const page = recordOf(answer['page'])
     expect(page).toMatchObject({
-      server: 'alpha',
       first_line: 1,
-      last_line: 300,
-      total_lines: 400,
+      last_line: 2000,
+      total_lines: 2100,
       truncated: true,
     })
     const next = page['next_selector']
-    expect(next).toEqual(['301-400'])
-    const contents = page['contents']
-    if (!Array.isArray(contents)) throw new Error('a resource answer carries no contents')
-    const body = recordOf(contents[0])
-    expect(String(body['text']).startsWith('1:line 1\n')).toBe(true)
-    expect(String(body['text']).endsWith('300:line 300')).toBe(true)
-    expect(first.facts).toMatchObject({ total_lines: 400, source_complete: false })
+    expect(next).toEqual(['folded:2001-2100'])
+    // The parts keep their own identity; the page carries the text.
+    expect(answer['contents']).toEqual([{ uri: 'doc:///big', mimeType: 'text/plain' }])
+    const text = String(page['text'])
+    expect(text.startsWith('1:line 1\n')).toBe(true)
+    expect(text.endsWith('2000:line 2000')).toBe(true)
+    expect(first.facts).toMatchObject({
+      bytes_seen: document.length,
+      total_lines: 2100,
+      source_complete: false,
+      parts: [
+        { index: 0, kind: 'text', mime: 'text/plain', bytes: document.length, stored: false },
+      ],
+    })
 
     const rest = await port.resource('alpha', 'doc:///big', next as string[])
-    const restPage = recordOf(rest.value)
+    const restPage = recordOf(recordOf(rest.value)['page'])
     expect(restPage).toMatchObject({
-      first_line: 301,
-      last_line: 400,
-      total_lines: 400,
+      first_line: 2001,
+      last_line: 2100,
+      total_lines: 2100,
       truncated: false,
     })
     expect(restPage['next_selector']).toBeUndefined()
-    const restContents = restPage['contents']
-    if (!Array.isArray(restContents)) throw new Error('a resource answer carries no contents')
-    expect(String(recordOf(restContents[0])['text'])).toBe(
-      Array.from({ length: 100 }, (_value, index) => `${index + 301}:line ${index + 301}`).join(
+    expect(String(restPage['text'])).toBe(
+      Array.from({ length: 100 }, (_value, index) => `${index + 2001}:line ${index + 2001}`).join(
         '\n',
       ),
     )
@@ -498,24 +536,31 @@ describe('createHostMcpPort resources', () => {
 
     const answer = await port.resource('alpha', 'doc:///multi', ['raw'])
     expect(answer.id).toBeUndefined()
-    const page = recordOf(answer.value)
-    expect(page).toMatchObject({ first_line: 1, last_line: 2, total_lines: 2, truncated: false })
-    const contents = page['contents']
-    if (!Array.isArray(contents)) throw new Error('a resource answer carries no contents')
-    // One document, one separator only where the previous part left a line open;
-    // every later text part keeps its identity with an empty body.
-    expect(recordOf(contents[0])).toMatchObject({ uri: 'doc:///multi', text: 'alpha\nbeta' })
-    expect(recordOf(contents[1])['text']).toBe('')
-    // The projection, never the payload.
-    expect(recordOf(contents[2])['text']).toBe('[Binary content: image/png, 8 base64 chars]')
+    const value = recordOf(answer.value)
+    // One document in response order: a separator only where the previous part
+    // left a line open, and the binary part's own placeholder line.
+    expect(recordOf(value['page'])).toMatchObject({
+      text: 'alpha\nbeta\n[Binary content: image/png, 8 base64 chars]',
+      first_line: 1,
+      last_line: 3,
+      total_lines: 3,
+      truncated: false,
+    })
+    expect(value['contents']).toEqual([
+      { uri: 'doc:///multi', mimeType: 'text/plain' },
+      { uri: 'doc:///multi', mimeType: 'text/plain' },
+      { uri: 'doc:///blob', mimeType: 'image/png' },
+    ])
     expect(answer.facts.parts).toEqual([
       { index: 0, kind: 'text', mime: 'text/plain', bytes: 5, stored: false },
       { index: 1, kind: 'text', mime: 'text/plain', bytes: 4, stored: false },
       { index: 2, kind: 'resource', mime: 'image/png', bytes: 4, stored: false },
     ])
+    expect(answer.facts.bytes_seen).toBe(9)
+    expect(answer.facts.total_lines).toBe(3)
   })
 
-  it('refuses an item selector on a resource with no text', async () => {
+  it('pages a binary-only resource as its one placeholder line', async () => {
     const alpha = await linkServer('alpha', (server) => {
       server.registerResource('binary', 'bin:///one', { mimeType: 'image/png' }, () => ({
         contents: [{ uri: 'bin:///one', mimeType: 'image/png', blob: 'AAAA' }],
@@ -523,19 +568,23 @@ describe('createHostMcpPort resources', () => {
     })
     const { port } = await host([alpha])
 
-    await expect(port.resource('alpha', 'bin:///one', ['1-2'])).rejects.toMatchObject({
-      code: 'bad_frame',
-      data: {
-        reason: 'selector_unsupported',
-        field: 'selector',
-        action: 'mcp.resource.text',
-        accepted: [],
-      },
-    })
-    // Without a selector the same answer is a complete, empty page.
-    const answer = await port.resource('alpha', 'bin:///one')
+    const answer = await port.resource('alpha', 'bin:///one', ['1-1'])
     expect(answer.id).toBeUndefined()
-    expect(answer.facts).toMatchObject({ total_lines: 0, source_complete: true })
+    // The placeholder is the layout's own line, so a selector can address it.
+    expect(recordOf(recordOf(answer.value)['page'])).toMatchObject({
+      text: '1:[Binary content: image/png, 4 base64 chars]',
+      first_line: 1,
+      last_line: 1,
+      total_lines: 1,
+      truncated: false,
+    })
+    // The server sent no text bytes; only the payload it did not send is named.
+    expect(answer.facts).toMatchObject({
+      bytes_seen: 0,
+      total_lines: 1,
+      source_complete: true,
+      parts: [{ index: 0, kind: 'resource', mime: 'image/png', bytes: 3, stored: false }],
+    })
   })
 
   it('answers mcp_resource_failed for a URI the server refuses', async () => {
@@ -566,7 +615,7 @@ describe('createHostMcpPort resources', () => {
 })
 
 describe('createHostMcpPort describe', () => {
-  it('returns the exact catalog entry and its shared schema-ts document', async () => {
+  it('returns the exact catalog entry and its shared schema-ts page', async () => {
     const alpha = await linkServer('alpha', (server) => {
       server.registerTool(
         'echo',
@@ -576,25 +625,39 @@ describe('createHostMcpPort describe', () => {
     })
     const { port } = await host([alpha])
 
-    const described = await port.describe('alpha', 'echo')
-    expect(described.server).toBe('alpha')
+    // `raw` keeps the document's own bytes, so the assertions below read the
+    // renderer's text rather than the driver's line numbers.
+    const described = await port.describe('alpha', 'echo', ['raw'])
     // The raw entry is the server's own object, untouched.
     const raw = recordOf(described.tool)
     expect(raw['name']).toBe('echo')
     expect(raw['description']).toBe('Echo the arguments')
-    // The schema half is the renderer's input; sdk is produced by the same Rust
-    // core that answers native node describe, not by a second TypeScript renderer.
-    expect(described.schema).toEqual({
-      server: 'alpha',
-      name: 'echo',
-      description: 'Echo the arguments',
-      input_schema: raw['inputSchema'],
-    })
-    expect(described.sdk.startsWith('## echo\n\nEcho the arguments\n\n')).toBe(true)
-    expect(described.sdk).toContain('type Alpha_EchoArgs')
-    expect(described.sdk).toContain('mcp_tool_call({\n  server: "alpha",')
-    expect(described.sdk).toContain('timeout: 30000,')
-    expect(described.sdk).toContain('```json\n')
+    // The document is produced by the same Rust core that answers native node
+    // describe, not by a second TypeScript renderer, and paged by the same
+    // driver.
+    expect(described.page.first_line).toBe(1)
+    expect(described.page.text.startsWith('## echo\n\nEcho the arguments\n\n')).toBe(true)
+    expect(described.page.text).toContain('type Alpha_EchoArgs')
+    expect(described.page.text).toContain('mcp_tool_call({\n  server: "alpha",')
+    expect(described.page.text).toContain('timeout: 30000,')
+    expect(described.page.text).toContain('```json\n')
+    expect(described.page.next_selector).toBeUndefined()
+  })
+
+  it('pages the description document with the caller’s selector', async () => {
+    const alpha = await linkServer('alpha', registerEcho)
+    const { port } = await host([alpha])
+
+    const whole = await port.describe('alpha', 'echo')
+    const sliced = await port.describe('alpha', 'echo', ['1-2', 'raw'])
+    expect(sliced.page.first_line).toBe(1)
+    expect(sliced.page.last_line).toBe(2)
+    expect(sliced.page.total_lines).toBe(whole.page.total_lines)
+    expect(sliced.page.text).toBe('## echo\n')
+    // A window that leaves lines unread hands back the same continuation the
+    // line driver produces for any other text, in the caller's own units.
+    expect(sliced.page.truncated).toBe(true)
+    expect(sliced.page.next_selector).toEqual(['3-4', 'raw'])
   })
 
   it('answers mcp_unknown_tool with the names the server does list', async () => {
@@ -636,7 +699,7 @@ describe('createHostMcpPort reload', () => {
     // between two concurrent restarts is not part of the contract.
     expect(linked.started().toSorted()).toEqual(['alpha', 'alpha', 'beta', 'beta'])
     // The restart is the observable state `mcp_ls` reports afterwards.
-    expect((await port.list('alpha'))[0].tools.map((tool) => tool.name)).toEqual(['echo'])
+    expect((await port.list('alpha')).servers[0].tools.map((tool) => tool.name)).toEqual(['echo'])
   })
 
   it('starts a server that failed its first start', async () => {

@@ -1,6 +1,5 @@
-// Minimal MCP server for the real-model run: 34 tools so `mcp list` must page
-// once, plus one text resource. It exists to prove the model can copy a
-// next_selector from one call into the next.
+// The catalog has 36 document lines (two headers and 34 tools); the real-model
+// run reads a 34-line window, then copies its next_selector to reach the tail.
 import fs from 'node:fs'
 
 interface Message {

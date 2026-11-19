@@ -1,8 +1,24 @@
 use super::*;
 
+/// The served matching lines of a `content` answer.
+fn lines(result: &SearchGrepResult) -> &[sigil_protocol::rpc::search::SearchLineMatch] {
+  match &result.rows {
+    sigil_protocol::rpc::search::SearchGrepRows::Content { matches } => matches,
+    sigil_protocol::rpc::search::SearchGrepRows::Count { .. } => panic!("a content document"),
+  }
+}
+
+/// The served per-file counts of a `count` answer.
+fn counts(result: &SearchGrepResult) -> &[sigil_protocol::rpc::search::SearchFileCount] {
+  match &result.rows {
+    sigil_protocol::rpc::search::SearchGrepRows::Count { counts } => counts,
+    sigil_protocol::rpc::search::SearchGrepRows::Content { .. } => panic!("a count document"),
+  }
+}
+
 /// The `search.*` pair over a real socket: an absolute root and a
 /// workspace-relative one, the same filters `fs.*` applies, the basename rule,
-/// truncation, and a closed workspace.
+/// the bounded scan, both grep documents, and a closed workspace.
 #[tokio::test]
 async fn searches_walk_a_real_tree_for_both_roots_and_budgets() {
   let (listener, address) = bind().await;
@@ -33,7 +49,6 @@ async fn searches_walk_a_real_tree_for_both_roots_and_budgets() {
     .to_string_lossy()
     .into_owned();
   let crlf = canonical.join("crlf.txt").to_string_lossy().into_owned();
-  let src_root = canonical.join("src").to_string_lossy().into_owned();
   let config = config_for(address);
 
   let server = tokio::spawn(async move {
@@ -56,18 +71,19 @@ async fn searches_walk_a_real_tree_for_both_roots_and_budgets() {
     .expect("opening the tree must succeed");
     assert_eq!(opened.name, name);
 
-    // An absolute root: hidden and ignored entries are pruned, and
-    // `*.rs` reaches every depth because it names no directory.
+    // An absolute root is answered in absolute paths: hidden and ignored entries
+    // are pruned, and `*.rs` reaches every depth because it names no directory.
     let glob: SearchGlobResult = decoded_call(
       &mut socket,
       "g1",
       METHOD_SEARCH_GLOB,
-      serde_json::json!({ "path": served, "pattern": "*.rs", "max_results": 100 }),
+      serde_json::json!({ "path": served, "pattern": "*.rs" }),
     )
     .await
     .expect("an absolute glob must succeed");
     assert_eq!(glob.path, served);
-    assert!(!glob.truncated);
+    assert_eq!(glob.total, 3);
+    assert!(!glob.page.truncated);
     assert_eq!(
       glob
         .matches
@@ -77,13 +93,21 @@ async fn searches_walk_a_real_tree_for_both_roots_and_budgets() {
       ["a.rs", "src/c.rs", "src/deep/d.rs"],
       "hidden and ignored entries must not be visited"
     );
+    // The document names every match in code-point order behind a table header.
+    assert_eq!(
+      glob.page.text.lines().take(2).collect::<Vec<_>>(),
+      ["1:| Path | Kind |", "2:| --- | --- |"]
+    );
+    assert_eq!(glob.page.total_lines, 5);
     assert_eq!(
       glob.workspace.as_deref(),
       Some(name.as_str()),
       "an absolute search of an open root is associated with it"
     );
 
-    // The same tree through the workspace, scoped by a directory pattern.
+    // The same tree through the workspace, scoped by a directory pattern. Every
+    // path is relative to the *workspace* root, not to the searched subdirectory,
+    // so a result can be copied straight back into `read`.
     let scoped: SearchGlobResult = decoded_call(
       &mut socket,
       "g2",
@@ -92,26 +116,48 @@ async fn searches_walk_a_real_tree_for_both_roots_and_budgets() {
           "path": "src",
           "pattern": "**/*.rs",
           "workspace": name,
-          "max_results": 100,
       }),
     )
     .await
     .expect("a workspace-relative glob must succeed");
     assert_eq!(
-      scoped.path, src_root,
-      "the result names the resolved root the walk started at"
+      scoped.path, "src",
+      "a workspace call answers the root relative to the workspace"
     );
     assert_eq!(
       scoped
         .matches
         .iter()
-        .map(|entry| relative(&entry.path))
+        .map(|entry| entry.path.clone())
         .collect::<Vec<_>>(),
       ["src/c.rs", "src/deep/d.rs"]
     );
     assert_eq!(scoped.workspace.as_deref(), Some(name.as_str()));
 
-    // Reaching the budget stops the walk and says so.
+    // The workspace root itself is `.`, which resolves back to the root.
+    let at_root: SearchGlobResult = decoded_call(
+      &mut socket,
+      "g2b",
+      METHOD_SEARCH_GLOB,
+      serde_json::json!({
+          "path": ".",
+          "pattern": "crlf.txt",
+          "workspace": name,
+      }),
+    )
+    .await
+    .expect("a workspace-root glob must succeed");
+    assert_eq!(at_root.path, ".");
+    assert_eq!(
+      at_root
+        .matches
+        .iter()
+        .map(|entry| entry.path.clone())
+        .collect::<Vec<_>>(),
+      ["crlf.txt"]
+    );
+
+    // An explicit scan bound keeps the first matches in walk order.
     let limited: SearchGlobResult = decoded_call(
       &mut socket,
       "g3",
@@ -121,7 +167,7 @@ async fn searches_walk_a_real_tree_for_both_roots_and_budgets() {
     .await
     .expect("a limited glob must succeed");
     assert_eq!(limited.matches.len(), 1);
-    assert!(limited.truncated);
+    assert_eq!(limited.total, 1, "the bound is the whole document");
 
     // Every matching line, ordered by path and line: the CRLF file's `\r`
     // is not part of the text and the binary file is not read at all.
@@ -129,15 +175,14 @@ async fn searches_walk_a_real_tree_for_both_roots_and_budgets() {
       &mut socket,
       "p1",
       METHOD_SEARCH_GREP,
-      serde_json::json!({ "path": served, "pattern": "fn", "max_results": 100 }),
+      serde_json::json!({ "path": served, "pattern": "fn" }),
     )
     .await
     .expect("an absolute grep must succeed");
     assert_eq!(grep.path, served);
-    assert!(!grep.truncated);
+    assert_eq!(grep.total, 4);
     assert_eq!(
-      grep
-        .matches
+      lines(&grep)
         .iter()
         .map(|hit| (relative(&hit.path), hit.line, hit.text.clone()))
         .collect::<Vec<_>>(),
@@ -159,33 +204,125 @@ async fn searches_walk_a_real_tree_for_both_roots_and_budgets() {
           "pattern": "fn",
           "include": "*.txt",
           "workspace": name,
-          "max_results": 100,
       }),
     )
     .await
     .expect("an include-filtered grep must succeed");
     assert_eq!(
-      narrowed
-        .matches
+      lines(&narrowed)
         .iter()
-        .map(|hit| relative(&hit.path))
+        .map(|hit| hit.path.clone())
         .collect::<Vec<_>>(),
       ["crlf.txt"]
     );
+
+    // `mode: count` answers one row per file and the complete count of each,
+    // keeping no line text on the node.
+    let counted: SearchGrepResult = decoded_call(
+      &mut socket,
+      "p2b",
+      METHOD_SEARCH_GREP,
+      serde_json::json!({
+          "path": ".",
+          "pattern": "fn",
+          "workspace": name,
+          "mode": "count",
+      }),
+    )
+    .await
+    .expect("a count grep must succeed");
+    assert_eq!(counted.path, ".");
+    assert_eq!(counted.total, 4, "one row per file with a match");
+    assert_eq!(
+      counts(&counted)
+        .iter()
+        .map(|row| (row.path.clone(), row.count))
+        .collect::<Vec<_>>(),
+      [
+        ("a.rs".to_string(), 1),
+        ("crlf.txt".to_string(), 1),
+        ("src/c.rs".to_string(), 1),
+        ("src/deep/d.rs".to_string(), 1),
+      ]
+    );
+    assert_eq!(
+      counted.page.text,
+      "1:- a.rs: 1\n2:- crlf.txt: 1\n3:- src/c.rs: 1\n4:- src/deep/d.rs: 1"
+    );
+
+    // The default page is bounded by folded lines, and the continuation is the
+    // same closed range over the same document.
+    let first: SearchGrepResult = decoded_call(
+      &mut socket,
+      "p2c",
+      METHOD_SEARCH_GREP,
+      serde_json::json!({
+          "path": ".",
+          "pattern": "fn",
+          "workspace": name,
+          "selector": ["folded:1-2"],
+      }),
+    )
+    .await
+    .expect("a folded page must succeed");
+    assert_eq!(lines(&first).len(), 2);
+    assert_eq!(
+      first.page.next_selector,
+      Some(vec!["folded:3-4".to_string()])
+    );
+    let next: SearchGrepResult = decoded_call(
+      &mut socket,
+      "p2d",
+      METHOD_SEARCH_GREP,
+      serde_json::json!({
+          "path": ".",
+          "pattern": "fn",
+          "workspace": name,
+          "selector": ["folded:3-4"],
+      }),
+    )
+    .await
+    .expect("the continuation must succeed");
+    assert_eq!(
+      lines(&next)
+        .iter()
+        .map(|hit| hit.path.clone())
+        .collect::<Vec<_>>(),
+      ["src/c.rs", "src/deep/d.rs"]
+    );
+    assert_eq!(next.page.next_selector, None);
+    // A page past the end is empty and still counts the whole document.
+    let beyond: SearchGrepResult = decoded_call(
+      &mut socket,
+      "p2e",
+      METHOD_SEARCH_GREP,
+      serde_json::json!({
+          "path": ".",
+          "pattern": "fn",
+          "workspace": name,
+          "selector": ["folded:99-100"],
+      }),
+    )
+    .await
+    .expect("a page past the end must succeed");
+    assert!(lines(&beyond).is_empty());
+    assert_eq!(beyond.page.text, "");
+    assert_eq!(beyond.page.total_lines, 4);
+    assert_eq!(beyond.total, 4);
 
     // A single file is a root of its own, hidden or not.
     let single: SearchGrepResult = decoded_call(
       &mut socket,
       "p3",
       METHOD_SEARCH_GREP,
-      serde_json::json!({ "path": crlf, "pattern": "two", "max_results": 10 }),
+      serde_json::json!({ "path": crlf, "pattern": "two" }),
     )
     .await
     .expect("a single-file grep must succeed");
     assert_eq!(single.path, crlf);
-    assert_eq!(single.matches.len(), 1);
-    assert_eq!(single.matches[0].line, 2);
-    assert_eq!(single.matches[0].text, "fn two");
+    assert_eq!(lines(&single).len(), 1);
+    assert_eq!(lines(&single)[0].line, 2);
+    assert_eq!(lines(&single)[0].text, "fn two");
     assert_eq!(single.workspace.as_deref(), Some(name.as_str()));
 
     // A broken request is `bad_frame`, naming the field to fix.
@@ -193,7 +330,7 @@ async fn searches_walk_a_real_tree_for_both_roots_and_budgets() {
       (
         "e1",
         METHOD_SEARCH_GLOB,
-        serde_json::json!({ "path": served, "pattern": "", "max_results": 10 }),
+        serde_json::json!({ "path": served, "pattern": "" }),
         "pattern",
       ),
       (
@@ -211,7 +348,7 @@ async fn searches_walk_a_real_tree_for_both_roots_and_budgets() {
       (
         "e4",
         METHOD_SEARCH_GREP,
-        serde_json::json!({ "path": served, "pattern": "(", "max_results": 10 }),
+        serde_json::json!({ "path": served, "pattern": "(" }),
         "pattern",
       ),
       (
@@ -221,9 +358,18 @@ async fn searches_walk_a_real_tree_for_both_roots_and_budgets() {
             "path": served,
             "pattern": "fn",
             "include": "!*.rs",
-            "max_results": 10,
         }),
         "include",
+      ),
+      (
+        "e6",
+        METHOD_SEARCH_GREP,
+        serde_json::json!({
+            "path": served,
+            "pattern": "fn",
+            "mode": "tally",
+        }),
+        "params",
       ),
     ] {
       let Response::Err { error, .. } = call(&mut socket, id, method, params).await else {
@@ -251,7 +397,6 @@ async fn searches_walk_a_real_tree_for_both_roots_and_budgets() {
           "path": "src",
           "pattern": "*.rs",
           "workspace": name,
-          "max_results": 10,
       }),
     )
     .await
@@ -264,7 +409,7 @@ async fn searches_walk_a_real_tree_for_both_roots_and_budgets() {
       &mut socket,
       "g5",
       METHOD_SEARCH_GLOB,
-      serde_json::json!({ "path": served, "pattern": "*.rs", "max_results": 100 }),
+      serde_json::json!({ "path": served, "pattern": "*.rs" }),
     )
     .await
     .expect("the tree stays reachable by absolute path");

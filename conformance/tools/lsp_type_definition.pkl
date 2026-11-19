@@ -13,7 +13,7 @@ tool = new Tool.Tool {
     ["line"] = Tool.integer("One-based line number", 1)
     ["column"] = Tool.integer("One-based character column on that line", 1)
     ["symbol"] = Tool.string("Symbol substring; #N selects the Nth match; alternative to column")
-    ["selector"] = Tool.itemSelector("Item ranges over locations; \"raw\" is rejected.")
+    ["selector"] = Tool.selector
     ["timeout"] = Tool.boundedInteger("Request timeout in seconds, between 5 and 300", 5, 300)
   }
 

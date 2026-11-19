@@ -321,7 +321,10 @@ describe('tool contract catalog', () => {
     expect(schemaAt(contract('glob'), ['selector'])).toMatchObject({
       type: 'array',
       items: { type: 'string' },
-      description: 'Item ranges over matched paths, e.g. "1-100" or "-20"; "raw" is rejected.',
+      // The glob document is one logical surface, so it takes the shared
+      // generated selector: logical ranges, folded ranges, or `raw`.
+      description:
+        'Logical ranges ("100-200", "-100", "100+20"), folded ranges ("folded:1-2000"), or "raw" to drop line numbers; omit for folded:1-2000. Do not mix logical and folded coordinates; raw is incompatible with folded.',
     })
   })
 
@@ -329,7 +332,7 @@ describe('tool contract catalog', () => {
     expect(contract('glob').targetKinds).toEqual([
       { path: ['target'], kinds: ['node', 'workspace'] },
     ])
-    expect(contract('glob').selectorProfiles).toEqual([{ path: ['selector'], profile: 'item' }])
+    expect(contract('glob').selectorProfiles).toEqual([{ path: ['selector'], profile: 'logical' }])
     expect(contract('subagent').targetKinds).toEqual([
       { path: ['default_target'], kinds: ['global', 'node', 'workspace'] },
       { path: ['permissions', 'allow', '[]'], kinds: ['global', 'node', 'workspace'] },

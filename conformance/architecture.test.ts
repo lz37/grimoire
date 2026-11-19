@@ -67,17 +67,14 @@ test('the grouped tool surface is gone from production source', () => {
   }
 })
 
-test('selector and text paging enter through the vfs-core adapters', () => {
-  const adapters = new Set([
-    'packages/arcanist/src/selection/core.ts',
-    'packages/dsh-grimoire/src/mcp/host.ts',
-    'packages/dsh-grimoire/src/result/selection.ts',
-  ])
+test('selector and text paging enter through the vfs-core adapter', () => {
+  const adapter = 'packages/arcanist/src/selection/core.ts'
   for (const path of SOURCES) {
     if (!imports(path, 'vfs-core-wasm')) continue
-    assert.ok(
-      adapters.has(path),
-      `${path} imports vfs-core-wasm directly; add it to the one adapter inventory instead of starting a second selector implementation`,
+    assert.equal(
+      path,
+      adapter,
+      `${path} imports vfs-core-wasm directly; the one adapter owns the selector implementation`,
     )
   }
 })

@@ -4,6 +4,7 @@ use ts_rs::TS;
 use super::result::{FactPart, Facts};
 #[expect(unused_imports, reason = "named by the doc links below")]
 use super::shared::DEFAULT_RESULT_BYTES;
+use super::shared::ReadPage;
 use super::workspace::WorkspaceStatus;
 use crate::error::ProtocolError;
 
@@ -94,6 +95,11 @@ pub struct McpToolSummary {
 }
 
 /// One running MCP server's selected tool summaries.
+///
+/// `tools` holds the rows the answer's page covered, in document order;
+/// `total` counts every tool that server listed, so a caller can tell how much
+/// of the catalog the window left unread. The page itself — one Markdown table
+/// across every selected server — carries the continuation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct McpServerTools {
   pub server: String,
@@ -101,12 +107,6 @@ pub struct McpServerTools {
   /// Number of tools the server listed, not the number returned.
   #[serde(default)]
   pub total: u32,
-  /// The selector left tools unread.
-  #[serde(default)]
-  pub truncated: bool,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  #[ts(optional)]
-  pub next_selector: Option<Vec<String>>,
 }
 
 /// Parameters of `mcp.list`: one scope, optional server selection, and a tool window.
@@ -119,13 +119,19 @@ pub struct McpListParams {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub servers: Option<Vec<String>>,
-  /// Tool item ranges; absent names the default window.
+  /// Logical or folded ranges of the rendered catalog document; absent names
+  /// the default page.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub selector: Option<Vec<String>>,
 }
 
 /// `mcp.list` result: one selected page per server that is running.
+///
+/// `page` is the one Markdown document the node laid out: a table of every
+/// selected server's tool summaries, ordered by server and tool name, with the
+/// selector's window already applied. `servers` reports which of those rows the
+/// page covered.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct McpListResult {
   /// The workspace answered for; absent means the node-resident scope.
@@ -133,6 +139,7 @@ pub struct McpListResult {
   #[ts(optional)]
   pub workspace: Option<String>,
   pub servers: Vec<McpServerTools>,
+  pub page: ReadPage,
 }
 
 /// Parameters of `mcp.describe`: the one tool whose full description is wanted.
@@ -147,18 +154,24 @@ pub struct McpToolParams {
   pub server: String,
   /// Tool name as the server's catalog spells it.
   pub tool: String,
+  /// Logical or folded ranges of the rendered document; absent names the
+  /// default page.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub selector: Option<Vec<String>>,
 }
 
-/// Answer of `mcp.describe`: the tool's own JSON plus its model-facing SDK text.
+/// Answer of `mcp.describe`: the tool's own JSON plus its model-facing page.
 ///
-/// `tool` is the catalog entry unchanged; `sdk` is the deterministic Markdown
-/// document with the TypeScript argument type and the raw schema block. The host
-/// projects `sdk`, not the raw object.
+/// `tool` is the catalog entry unchanged. `page` is the deterministic Markdown
+/// document `schema-ts` already renders — the TypeScript argument type and the
+/// raw schema block — read as one page of the shared line driver, so the node
+/// and the host page the same text the same way.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct McpDescribeResult {
   #[ts(type = "Record<string, unknown>")]
   pub tool: serde_json::Value,
-  pub sdk: String,
+  pub page: ReadPage,
 }
 
 /// Parameters of `mcp.call`: the tool to run and the arguments to run it with.
@@ -213,9 +226,11 @@ pub struct McpResourcesParams {
 /// One server's selected resource page.
 ///
 /// `resources` and `templates` are the server's own `resources/list` and
-/// `resources/templates/list` objects, unchanged. A template is listed, never
-/// expanded: the caller decides which URI to build and read. Templates appear
-/// only in the first batch.
+/// `resources/templates/list` objects, unchanged, for the rows the answer's page
+/// covered. A template is listed, never expanded: the caller decides which URI
+/// to build and read. `total` counts every resource that server listed, and
+/// `error` is why its listing could not be produced at all, in which case it
+/// contributes no rows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct McpServerResources {
   pub server: String,
@@ -228,18 +243,17 @@ pub struct McpServerResources {
   /// Number of resources the server listed, not the number returned.
   #[serde(default)]
   pub total: u32,
-  /// The selector left resources unread.
-  #[serde(default)]
-  pub truncated: bool,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  #[ts(optional)]
-  pub next_selector: Option<Vec<String>>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub error: Option<ProtocolError>,
 }
 
 /// `mcp.resources` result: one page per selected server that is running.
+///
+/// `page` is the one Markdown document the node laid out: a table of every
+/// selected server's resources and templates, ordered by server and address,
+/// followed by the servers whose listing failed. `servers` reports which of
+/// those rows the page covered.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct McpResourcesResult {
   /// The workspace answered for; absent means the node-resident scope.
@@ -247,6 +261,7 @@ pub struct McpResourcesResult {
   #[ts(optional)]
   pub workspace: Option<String>,
   pub servers: Vec<McpServerResources>,
+  pub page: ReadPage,
 }
 
 /// Parameters of `mcp.resource`: one resource URI of one server.
@@ -269,16 +284,11 @@ pub struct McpResourceParams {
 
 /// One part of a resource's contents.
 ///
-/// A resource answer has one text page, not one per part: the text of every text
-/// part is the one document and the page can cross a part boundary. The page is
-/// carried by the first text part, whose own `uri` and `mimeType` stay attached;
-/// every other text part keeps its identity with an empty `text`, and every part
-/// is still named in `facts.parts` with the payload size the server sent.
-///
-/// A binary part is never returned as base64: `text` carries one placeholder line,
-/// `[Binary content: <mime>, <n> base64 chars]`, so a caller can
-/// tell what it did not get and how large it was without decoding a payload this
-/// protocol does not carry.
+/// This names the part, not its payload: every text part and every binary part
+/// keeps the `uri` and `mimeType` the server sent, in response order, so a
+/// caller can tell what the answer held. The payload itself lives in the page —
+/// a text part's own bytes, or the placeholder line a binary part becomes —
+/// and `facts.parts` counts the bytes the server sent for each part.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct McpResourceContents {
   pub uri: String,
@@ -287,40 +297,21 @@ pub struct McpResourceContents {
   #[serde(rename = "mimeType", default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub mime_type: Option<String>,
-  /// This part's page text: the whole page for the first text part, empty for a
-  /// later text part of the same page, and the binary placeholder for a blob.
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  #[ts(optional)]
-  pub text: Option<String>,
 }
 
 /// `mcp.resource` result: one server's contents for one URI.
 ///
 /// This is the `value` shape of a [`McpResult`]: the node builds it, and the
-/// answer always carries it. Text is paged by `selector` and `next_selector`; a
-/// resource is never replaced by a stored result.
+/// answer always carries it. `page` is the one document the server's parts spell
+/// in response order — text preserved byte for byte, a binary payload replaced
+/// by the placeholder line naming its media type and base64 length — read as one
+/// page of the shared line driver. A resource is never replaced by a stored
+/// result.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct McpResourceResult {
   pub server: String,
   pub contents: Vec<McpResourceContents>,
-  /// First line this page selected, when one was selected.
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  #[ts(optional)]
-  pub first_line: Option<u64>,
-  /// Last line of this page, or 0 when it returned none.
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  #[ts(optional)]
-  pub last_line: Option<u64>,
-  /// Number of lines in the text resource.
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  #[ts(optional)]
-  pub total_lines: Option<u64>,
-  /// The page left text unread.
-  #[serde(default)]
-  pub truncated: bool,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  #[ts(optional)]
-  pub next_selector: Option<Vec<String>>,
+  pub page: ReadPage,
 }
 
 /// What one `mcp.call` or `mcp.resource` answers.

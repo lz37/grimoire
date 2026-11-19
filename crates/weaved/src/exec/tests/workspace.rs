@@ -47,6 +47,39 @@ fn a_workspace_outlives_the_link_but_not_the_backend() {
   );
 }
 
+#[test]
+fn workspace_status_reads_the_live_document_without_changing_fact_requests() {
+  let dir = temp_dir("exec-workspace-status-page");
+  let backend = NodeBackend::new(Arc::new(Shells::detect()));
+  let info = opened(&backend, &dir);
+  let status = |params| {
+    let terminal = backend.execute(
+      &request("s1", METHOD_WORKSPACE_STATUS, params, 5_000),
+      &crate::observe::Watch::default(),
+    );
+    let Terminal::Ok(value) = terminal else {
+      panic!("workspace.status must answer: {terminal:?}");
+    };
+    serde_json::from_value::<WorkspaceStatusResult>(value).expect("workspace status shape")
+  };
+  let facts = status(serde_json::json!({ "name": info.name }));
+  assert_eq!(facts.info, info);
+  assert_eq!(facts.page, None);
+  let first = status(serde_json::json!({ "name": info.name, "selector": ["folded:1-3"] }));
+  assert_eq!(first.info, info);
+  let page = first.page.expect("a document page was requested");
+  assert!(page.text.starts_with("1:| Workspace | Root | Status |"));
+  assert_eq!(page.last_line, 3);
+  assert!(page.truncated);
+  let next = page.next_selector.expect("the document continues");
+  assert!(next[0].starts_with("folded:4-"));
+  let last = status(serde_json::json!({ "name": info.name, "selector": next }))
+    .page
+    .expect("final page");
+  assert!(last.text.ends_with("No services."));
+  assert_eq!(last.next_selector, None);
+}
+
 /// A request carrying an agent label, which is the only identity a lease uses.
 fn request_as(
   id: &str,

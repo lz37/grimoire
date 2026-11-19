@@ -56,7 +56,7 @@ async fn describe_error(
   tool: &str,
 ) -> ProtocolError {
   for _ in 0..400 {
-    match runtime.describe(workspace, server, tool).await {
+    match runtime.describe(workspace, server, tool, None).await {
       Err(error) => return error,
       Ok(_) => tokio::time::sleep(Duration::from_millis(5)).await,
     }

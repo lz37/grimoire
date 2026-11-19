@@ -11,7 +11,20 @@ import type { ResultSource } from '#arcanist/sources/types'
 import type { OperationContext } from '#arcanist/tools/pipeline'
 import type { Produced } from '#arcanist/tools/produced'
 
-const listed: Produced = { value: { results: [], total: 0 }, text: '(no results)' }
+const listed: Produced = {
+  value: {
+    results: [],
+    total: 0,
+    page: {
+      text: '1:No results.',
+      first_line: 1,
+      last_line: 1,
+      total_lines: 1,
+      truncated: false,
+    },
+  },
+  text: '1:No results.',
+}
 const page: Produced = { value: { id: 'r1', text: 'line' }, text: 'line' }
 
 const nodeResolvedTarget: ResolvedTarget = { kind: 'node', node: 'dev' }
@@ -89,14 +102,26 @@ describe('result.list', () => {
     expect(globalRead).not.toHaveBeenCalled()
   })
 
-  it('refuses raw on the item listing before asking any provider', async () => {
+  it('refuses a selector the listing cannot take before asking any provider', async () => {
     const { ctx, list } = context(nodeResolvedTarget)
 
-    await expect(resultList({ selector: ['raw'] }, ctx)).rejects.toMatchObject({
+    await expect(resultList({ selector: ['1-2', 'folded:1-1'] }, ctx)).rejects.toMatchObject({
       code: 'bad_frame',
-      data: { reason: 'selector_unsupported', action: 'result.list' },
+      data: { reason: 'selector_unsupported', action: 'result.list', kind: 'mixed_units' },
+    })
+    await expect(resultList({ selector: ['0-1'] }, ctx)).rejects.toMatchObject({
+      code: 'bad_frame',
+      data: { reason: 'invalid_selector', action: 'result.list' },
     })
     expect(list).not.toHaveBeenCalled()
+  })
+
+  it('accepts raw, because the listing document has numbering to drop', async () => {
+    const { ctx, list } = context(nodeResolvedTarget)
+
+    await resultList({ selector: ['raw'] }, ctx)
+
+    expect(list.mock.calls).toEqual([[{ node: 'dev' }, ['raw']]])
   })
 })
 

@@ -1,6 +1,35 @@
 use super::*;
 
 #[test]
+fn grep_rows_distinguish_content_from_complete_counts() {
+  let module = protocol_ts();
+  let decl = declaration(&module, "SearchGrepRows");
+  assert!(
+    decl.contains("\"content\"") && decl.contains("Array<SearchLineMatch>"),
+    "{decl}"
+  );
+  assert!(
+    decl.contains("\"count\"") && decl.contains("Array<SearchFileCount>"),
+    "{decl}"
+  );
+  assert_eq!(
+    to_json(SearchGrepRows::Content {
+      matches: Vec::new()
+    }),
+    serde_json::json!({"mode": "content", "matches": []})
+  );
+  assert_eq!(
+    to_json(SearchGrepRows::Count {
+      counts: vec![SearchFileCount {
+        path: "src/a.ts".to_string(),
+        count: 2300
+      }]
+    }),
+    serde_json::json!({"mode": "count", "counts": [{"path": "src/a.ts", "count": 2300}]})
+  );
+}
+
+#[test]
 fn wire_enums_declare_exactly_the_values_serde_emits() {
   let module = protocol_ts();
   fn literals<T: Serialize>(name: &str, decl: &str, values: &[T]) {
@@ -31,10 +60,10 @@ fn wire_enums_declare_exactly_the_values_serde_emits() {
   literals("DeletedKind", decl, &DeletedKind::ALL);
   let decl = declaration(&module, "FormatStatus");
   literals("FormatStatus", decl, &FormatStatus::ALL);
-  let decl = declaration(&module, "SelectorProfile");
-  literals("SelectorProfile", decl, &SelectorProfile::ALL);
   let decl = declaration(&module, "LspProgressKind");
   literals("LspProgressKind", decl, &LspProgressKind::ALL);
+  let decl = declaration(&module, "GrepMode");
+  literals("GrepMode", decl, &GrepMode::ALL);
   let decl = declaration(&module, "LspFileOperationKind");
   literals("LspFileOperationKind", decl, &LspFileOperationKind::ALL);
   let decl = declaration(&module, "ShellKind");
@@ -43,6 +72,8 @@ fn wire_enums_declare_exactly_the_values_serde_emits() {
   literals("EnvironmentStatus", decl, &EnvironmentStatus::ALL);
   let decl = declaration(&module, "WorkspaceStatus");
   literals("WorkspaceStatus", decl, &WorkspaceStatus::ALL);
+  let decl = declaration(&module, "WorkspaceStatusView");
+  literals("WorkspaceStatusView", decl, &[WorkspaceStatusView::Lsp]);
   let decl = declaration(&module, "WorkspaceLifecycle");
   literals("WorkspaceLifecycle", decl, &WorkspaceLifecycle::ALL);
   let decl = declaration(&module, "WorkspaceReleaseOutcome");

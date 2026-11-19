@@ -107,7 +107,9 @@ class VirtualNode {
     if (method === 'fs.read') return this.read(path)
     if (method === 'search.glob') {
       const pattern = params['pattern']
-      return this.glob(path, typeof pattern === 'string' ? pattern : '')
+      const workspace = params['workspace']
+      const workspaceRoot = typeof workspace === 'string' ? this.roots.get(workspace) : undefined
+      return this.glob(path, typeof pattern === 'string' ? pattern : '', workspaceRoot)
     }
     throw new SigilError('bad_frame', `unexpected method ${method}`)
   }
@@ -128,7 +130,7 @@ class VirtualNode {
     }
   }
 
-  glob(root: string, pattern: string): unknown {
+  glob(root: string, pattern: string, workspaceRoot?: string): unknown {
     const matches: Array<{ path: string; kind: string }> = []
     for (const path of [...this.files.keys()].toSorted()) {
       if (!path.startsWith(`${root}/`)) continue
@@ -138,7 +140,12 @@ class VirtualNode {
         pattern === '*/SKILL.md'
           ? segments.length === 2 && segments[1] === 'SKILL.md'
           : relative === 'AGENTS.md' || relative.endsWith('/AGENTS.md')
-      if (matched) matches.push({ path, kind: 'file' })
+      if (matched) {
+        matches.push({
+          path: workspaceRoot === undefined ? path : path.slice(workspaceRoot.length + 1),
+          kind: 'file',
+        })
+      }
     }
     if (
       matches.length === 0 &&
@@ -146,7 +153,13 @@ class VirtualNode {
     ) {
       throw notFound(root)
     }
-    return { path: root, matches, truncated: false }
+    const path =
+      workspaceRoot === undefined
+        ? root
+        : root === workspaceRoot
+          ? '.'
+          : root.slice(workspaceRoot.length + 1)
+    return { path, matches, truncated: false }
   }
 }
 

@@ -138,8 +138,7 @@ fn job_info_omits_what_a_live_job_does_not_have() {
     to_json(JobListResult {
       jobs: vec![settled],
       total: 1,
-      truncated: false,
-      next_selector: None,
+      page: None,
     }),
     json!({
         "jobs": [{
@@ -155,7 +154,6 @@ fn job_info_omits_what_a_live_job_does_not_have() {
             "exit_code": 1,
         }],
         "total": 1,
-        "truncated": false,
     })
   );
   assert_eq!(
@@ -221,8 +219,14 @@ fn result_shapes_carry_a_page_its_facts_and_a_continuation() {
       closed: true,
     }],
     total: 1,
-    truncated: false,
-    next_selector: None,
+    page: crate::rpc::shared::ReadPage {
+      text: "3:| 3-1k | closed | 42 | 4096 |".to_string(),
+      first_line: 3,
+      last_line: 3,
+      total_lines: 3,
+      truncated: false,
+      next_selector: None,
+    },
   });
   assert_eq!(
     listing,
@@ -236,7 +240,13 @@ fn result_shapes_carry_a_page_its_facts_and_a_continuation() {
             "closed": true,
         }],
         "total": 1,
-        "truncated": false,
+        "page": {
+            "text": "3:| 3-1k | closed | 42 | 4096 |",
+            "first_line": 3,
+            "last_line": 3,
+            "total_lines": 3,
+            "truncated": false,
+        },
     })
   );
   assert_eq!(

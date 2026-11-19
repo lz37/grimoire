@@ -31,20 +31,24 @@ use sigil_protocol::frame::{Request, Response, WeavedToSigil};
 use sigil_protocol::rpc::fs::{
   FsDeleteParams, FsEditParams, FsListParams, FsReadParams, FsStatParams, FsWriteParams,
 };
-use sigil_protocol::rpc::job::{JobGetParams, JobKillParams, JobListParams};
+use sigil_protocol::rpc::job::{JobGetParams, JobKillParams, JobListParams, JobListResult};
 use sigil_protocol::rpc::lsp::{FormatStatus, LspFormat, LspSync};
 use sigil_protocol::rpc::methods::Method;
 use sigil_protocol::rpc::result::{
-  ResultInfo, ResultListParams, ResultListResult, ResultReadParams, ResultReadResult,
-  ResultReleaseParams, ResultReleaseResult,
+  ResultInfo, ResultListParams, ResultReadParams, ResultReadResult, ResultReleaseParams,
+  ResultReleaseResult,
 };
 use sigil_protocol::rpc::shared::{REASON_INVALID_PARAMS, REASON_TASK_FAILED};
 use sigil_protocol::rpc::workspace::{
-  WorkspaceInfo, WorkspaceListParams, WorkspaceListResult, WorkspaceNameParams, WorkspaceOpenParams,
+  WorkspaceInfo, WorkspaceListParams, WorkspaceListResult, WorkspaceNameParams,
+  WorkspaceOpenParams, WorkspaceStatusParams, WorkspaceStatusResult, WorkspaceStatusView,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
-use vfs_core::{JOB_LIST, RESULT_LIST, RESULT_READ, Selector, WORKSPACE_LIST, select_items};
+use vfs_core::{
+  JOB_LIST, LSP_LIST, RESULT_LIST, RESULT_READ, Selector, WORKSPACE_LIST, WORKSPACE_STATUS,
+  select_items,
+};
 
 use crate::config::EnvironmentConfig;
 use crate::job::JobManager;

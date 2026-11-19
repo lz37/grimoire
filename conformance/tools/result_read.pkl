@@ -3,17 +3,14 @@ import "shared/Tool.pkl"
 tool = new Tool.Tool {
   name = "result_read"
   description =
-    "Read one stored execution result by id on a node or the global host. The selected provider renders the page: numbering, folded continuations and the cut all happen there, so nothing here parses a range."
+    "Read one stored execution result by id on a node or the global host. The captured body is served by the same line core as a file read: logical ranges keep the captured line numbers, folded ranges page the folded lines the producer stored, and \"raw\" drops the numbers. The selected provider renders the page, so nothing here parses a range."
   adapter = "result.read"
   next_selectable = true
 
   parameters {
     ["target"] = Tool.target
     ["id"] = Tool.string("Result id returned by `shell`, a job, or `mcp_tool_call`")
-    ["selector"] =
-      Tool.realLineSelector(
-        "Real-line ranges over the stored result, e.g. \"100-200\", \"-100\", or \"raw\"; omit for the default first window.",
-      )
+    ["selector"] = Tool.selector
   }
 
   required {

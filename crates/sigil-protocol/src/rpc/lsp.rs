@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::error::ProtocolError;
+use crate::rpc::shared::ReadPage;
 use crate::rpc::workspace::WorkspaceStatus;
 
 /// One language server a written or edited document version was queued for.
@@ -65,66 +66,6 @@ pub struct LspFormat {
   pub error: Option<ProtocolError>,
 }
 
-/// Which dialect a `selector` is written in.
-///
-/// The same action answers two different reading surfaces: the structured one this
-/// protocol has always sent, and a text document rendered from the same server
-/// answer. A caller that names a range has to say which of the two its tokens
-/// count, because `1-5` is five items in one dialect and five lines in the other.
-///
-/// * `item` — the default: `selector` counts entries of the structured rows, `raw`
-///   is rejected, and each row keeps its own `total`/`truncated`/`next_selector`.
-/// * `logical` — the answer is rendered as text, `selector` counts that document's
-///   logical lines (or `folded:` lines), `raw` drops the line numbers, and the page
-///   itself is the only page: the structured rows are empty and no row carries a
-///   continuation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "snake_case")]
-pub enum SelectorProfile {
-  /// Structured entries, counted as items.
-  Item,
-  /// A rendered text document, counted as logical lines.
-  Logical,
-}
-
-impl SelectorProfile {
-  /// Every profile, in emitted order.
-  pub const ALL: [Self; 2] = [Self::Item, Self::Logical];
-
-  /// The wire spelling, which is also the generated TypeScript literal.
-  pub fn as_str(self) -> &'static str {
-    match self {
-      Self::Item => "item",
-      Self::Logical => "logical",
-    }
-  }
-}
-
-/// One page of the text document a `logical` selector profile reads.
-///
-/// It is the same envelope `read` returns: the rendered lines this page holds, the
-/// line numbers they came from, how many lines the whole document has, and the
-/// selector that continues after this page. It is never present in `item` mode,
-/// where the structured rows are the page.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-pub struct LspSelectorPage {
-  /// The rendered page, with `N:` line numbers unless `raw` was asked for.
-  pub text: String,
-  /// First line the document holds, or 1 when it holds none.
-  pub first_line: u64,
-  /// Last line this page returned, or 0 when it returned none.
-  pub last_line: u64,
-  /// Number of logical lines in the whole rendered document.
-  pub total_lines: u64,
-  /// The page stopped at its line budget or left lines unread.
-  #[serde(default)]
-  pub truncated: bool,
-  /// What to read next, in the same logical/folded grammar.
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  #[ts(optional)]
-  pub next_selector: Option<Vec<String>>,
-}
-
 /// `lsp.diagnostics` parameters.
 ///
 /// `path` follows the `fs.*` rule: a target-native absolute path when `workspace`
@@ -138,7 +79,12 @@ pub struct LspSelectorPage {
 /// budget the node may spend waiting for those servers to publish for that
 /// version, not the RPC deadline: the request's own `deadline_ms` still bounds
 /// the whole call. An expired per-server wait gives that server a `timeout`
-/// error and empty diagnostics; it never substitutes an older version.
+/// error and no diagnostics; it never substitutes an older version.
+///
+/// `selector` counts the lines of the rendered Markdown document, `raw` leaves
+/// the line numbers off, and an absent selector names the default folded window.
+/// A pinned `version` also carries the per-server answers as structured facts
+/// beside the page; an unpinned read carries the page alone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct LspDiagnosticsParams {
   pub path: String,
@@ -154,42 +100,27 @@ pub struct LspDiagnosticsParams {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub wait_ms: Option<u64>,
-  /// Diagnostic item ranges applied independently to each server.
-  ///
-  /// With `selector_profile: "logical"` these tokens instead count the lines of
-  /// the rendered document, and the answer carries `page` with `servers` empty.
+  /// Document line ranges over the rendered Markdown.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub selector: Option<Vec<String>>,
-  /// Which dialect `selector` is written in; absent means [`SelectorProfile::Item`].
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  #[ts(optional)]
-  pub selector_profile: Option<SelectorProfile>,
 }
 
-/// One language server's answer for the requested document version.
+/// One server's diagnostics for the document version a caller pinned.
 ///
-/// `diagnostics` is that server's `publishDiagnostics` objects exactly as it sent
-/// them: positions, ranges, severities, codes and tags keep their LSP spelling,
-/// and a field this crate has never heard of still reaches the caller. `error` is
-/// set instead when this server had nothing to report for the version — it was
-/// not running, refused the file, or failed before publishing — so one failed
-/// server leaves the other answers intact rather than failing the whole call.
+/// This is not a second reading surface: the page is the answer, and these facts
+/// exist only for a request that named `version` — a mutation's own receipts,
+/// which ask "what did the servers that took *these* bytes publish". They carry
+/// no item totals, no `truncated` and no continuation, because nothing here is
+/// paged.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-pub struct LspServerDiagnostics {
+pub struct LspDiagnosticFacts {
   pub server: String,
   // The server's own `publishDiagnostics` objects, passed through untyped.
   #[ts(type = "Array<unknown>")]
   pub diagnostics: Vec<serde_json::Value>,
-  /// Number of diagnostics this server published, not the number returned.
-  #[serde(default)]
-  pub total: u32,
-  /// The selector left diagnostics unread.
-  #[serde(default)]
-  pub truncated: bool,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  #[ts(optional)]
-  pub next_selector: Option<Vec<String>>,
+  /// Set instead of diagnostics when this server had nothing to report for the
+  /// version: it was not running, refused the file, or failed before publishing.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub error: Option<ProtocolError>,
@@ -197,25 +128,28 @@ pub struct LspServerDiagnostics {
 
 /// `lsp.diagnostics` result.
 ///
-/// `workspace` and `path` are the resolved workspace name and canonical
-/// target-native absolute path. `version` is the document version every entry
-/// describes, so a caller that passed receipts can tell whether it waited for its
-/// own write. `servers` holds one answer per matching language server in the
-/// workspace's declared order, so a partial answer is visible per server rather
-/// than collapsed into one overall failure.
+/// `workspace` is the resolved workspace name, and `path` is the document the
+/// call named: relative to that workspace's root when the call named one, the
+/// target-native absolute path otherwise. `version` is the document version
+/// every server's section describes, so a caller that passed receipts can tell
+/// whether it waited for its own write. `page` is the one Markdown document:
+/// every server that was asked keeps a section, in the workspace's declared
+/// order, and a server that failed states its error there instead of dropping
+/// the other answers.
+///
+/// `servers` carries the same answers as structured facts, and only when the
+/// request pinned `version`: a version-pinned caller is asking about one write's
+/// bytes, and the facts are what a per-server advisory needs. An unpinned read
+/// has the page alone.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct LspDiagnosticsResult {
   pub workspace: String,
   pub path: String,
   pub version: u64,
-  pub servers: Vec<LspServerDiagnostics>,
-  /// The rendered document, present only for `selector_profile: "logical"`.
-  ///
-  /// When it is set, `servers` is empty: the page is the answer, and `version` is
-  /// still the document version the diagnostics describe.
+  pub page: ReadPage,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
-  pub page: Option<LspSelectorPage>,
+  pub servers: Option<Vec<LspDiagnosticFacts>>,
 }
 
 /// Parameters of `lsp.definition`, `lsp.references` and `lsp.hover`.
@@ -261,19 +195,10 @@ pub struct LspPositionParams {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub include_declaration: Option<bool>,
-  /// Location item ranges applied independently to each server.
-  ///
-  /// `lsp.definition`, `lsp.hover` and `lsp.implementation` also read
-  /// `selector_profile`: with `"logical"` these tokens count the lines of the
-  /// rendered document instead of items. `lsp.references` and
-  /// `lsp.type_definition` are item-only and refuse `"logical"`.
+  /// Document line ranges over the rendered Markdown.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub selector: Option<Vec<String>>,
-  /// Which dialect `selector` is written in; absent means [`SelectorProfile::Item`].
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  #[ts(optional)]
-  pub selector_profile: Option<SelectorProfile>,
 }
 
 /// One position inside one file, both numbers 1-based and counted in characters.
@@ -292,9 +217,11 @@ pub struct LspRange {
 
 /// One place a server named, as a field triple: the file and its start position.
 ///
-/// `path` is a target-native absolute path — the file the server pointed at, which
-/// need not be the document that was asked about. Nothing here is an address a
-/// caller has to parse; the fields are already the values a `read` call takes.
+/// `path` names the file the server pointed at, which need not be the document
+/// that was asked about: relative to the workspace root for a hit inside it, the
+/// target-native absolute path for one beside the root. Nothing here is an
+/// address a caller has to parse; the fields are already the values a `read` call
+/// takes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct LspLocation {
   pub path: String,
@@ -304,89 +231,33 @@ pub struct LspLocation {
   pub column: u32,
 }
 
-/// One server's answer to `lsp.definition` or `lsp.references`.
+/// Result of `lsp.definition`, `lsp.references`, `lsp.implementation` and
+/// `lsp.type_definition`.
 ///
-/// `locations` is empty when the server found nothing, which is a valid answer and
-/// not an error. `error` is set instead when this server could not answer — it was
-/// not tracking the document, its session ended, or it answered with an error — so
-/// one failed server leaves the other answers intact.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-pub struct LspLocationsServer {
-  pub server: String,
-  pub locations: Vec<LspLocation>,
-  /// Number of locations this server named, not the number returned.
-  #[serde(default)]
-  pub total: u32,
-  /// The selector left locations unread.
-  #[serde(default)]
-  pub truncated: bool,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  #[ts(optional)]
-  pub next_selector: Option<Vec<String>>,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  #[ts(optional)]
-  pub error: Option<ProtocolError>,
-}
-
-/// Result of `lsp.definition` and `lsp.references`.
-///
-/// `servers` holds one entry per language server that was already tracking the
-/// document, in the workspace's declared order. It is empty when no server tracks
-/// it: nothing is started to answer a query, so an empty list means "ask again
-/// after something has opened this file", not "nothing is defined".
+/// `page` is the one Markdown document: one table per language server that was
+/// already tracking the document, in the workspace's declared order, plus a
+/// failure section for a server that could not answer. When no server tracks the
+/// document the document is empty — nothing is started to answer a query, so an
+/// empty page means "ask again after something has opened this file", not
+/// "nothing is defined".
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct LspLocationsResult {
   pub workspace: String,
   pub path: String,
-  pub servers: Vec<LspLocationsServer>,
-  /// The rendered document, present only for `selector_profile: "logical"`.
-  ///
-  /// When it is set, `servers` is empty: the page is the answer.
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  #[ts(optional)]
-  pub page: Option<LspSelectorPage>,
-}
-
-/// One server's answer to `lsp.hover`.
-///
-/// `contents` is the server's hover text flattened to plain text: markup content
-/// keeps its text, and a `MarkedString`/array answer is joined with blank lines, so
-/// the caller renders prose instead of decoding LSP's union. `range` is the span
-/// the server attributed the hover to, when it named one.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-pub struct LspHoverServer {
-  pub server: String,
-  pub contents: String,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  #[ts(optional)]
-  pub range: Option<LspRange>,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  #[ts(optional)]
-  pub error: Option<ProtocolError>,
+  pub page: ReadPage,
 }
 
 /// Result of `lsp.hover`.
+///
+/// `page` is the one Markdown document: a heading per server, the server's own
+/// hover text line for line, and the span it attributed the text to. A
+/// `MarkedString`/array answer is joined with blank lines before it is supplied,
+/// so the caller reads prose instead of decoding LSP's union.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct LspHoverResult {
   pub workspace: String,
   pub path: String,
-  pub servers: Vec<LspHoverServer>,
-  /// Number of server answers, not the number returned.
-  #[serde(default)]
-  pub total: u32,
-  /// The selector left server answers unread.
-  #[serde(default)]
-  pub truncated: bool,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  #[ts(optional)]
-  pub next_selector: Option<Vec<String>>,
-  /// The rendered document, present only for `selector_profile: "logical"`.
-  ///
-  /// When it is set, `servers` is empty and the row counts above describe that
-  /// empty page; read the page's own `next_selector` and `truncated` instead.
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  #[ts(optional)]
-  pub page: Option<LspSelectorPage>,
+  pub page: ReadPage,
 }
 
 /// `lsp.symbols` parameters.
@@ -407,6 +278,7 @@ pub struct LspSymbolsParams {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub query: Option<String>,
+  /// Document line ranges over the rendered Markdown.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub selector: Option<Vec<String>>,
@@ -417,7 +289,8 @@ pub struct LspSymbolsParams {
 /// `kind` is LSP's own `SymbolKind` number passed through, because a projection
 /// that renamed it would have to keep a second copy of that enumeration.
 /// `container` is the enclosing symbol for a hierarchical answer; `path` and the
-/// position are what a `read` call takes, and they are already target-native.
+/// position are what a `read` call takes. `path` is relative to the workspace
+/// root for a symbol inside it and target-native absolute otherwise.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct LspSymbol {
   pub name: String,
@@ -430,32 +303,16 @@ pub struct LspSymbol {
   pub column: u32,
 }
 
-/// One server's answer to `lsp.symbols`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-pub struct LspSymbolsServer {
-  pub server: String,
-  pub symbols: Vec<LspSymbol>,
-  /// Number of symbols this server named, not the number returned.
-  #[serde(default)]
-  pub total: u32,
-  /// The selector left symbols unread.
-  #[serde(default)]
-  pub truncated: bool,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  #[ts(optional)]
-  pub next_selector: Option<Vec<String>>,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  #[ts(optional)]
-  pub error: Option<ProtocolError>,
-}
-
 /// Result of `lsp.symbols`.
+///
+/// `page` is the one Markdown document: a table per server, in the workspace's
+/// declared order, plus a failure section for a server that could not answer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct LspSymbolsResult {
   pub workspace: String,
   /// The document path, or `"*"` for a workspace symbol search.
   pub path: String,
-  pub servers: Vec<LspSymbolsServer>,
+  pub page: ReadPage,
 }
 
 /// One text replacement, in the same 1-based character spelling as [`LspPoint`].
@@ -536,20 +393,15 @@ pub struct LspCodeActionsParams {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub apply: Option<bool>,
-  /// Action item ranges, or — with `selector_profile: "logical"` — the lines of
-  /// the rendered listing.
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  #[ts(optional)]
-  pub selector: Option<Vec<String>>,
-  /// Which dialect `selector` is written in; absent means [`SelectorProfile::Item`].
+  /// Document line ranges over the rendered listing.
   ///
   /// `query` always indexes the server's full action list, never the rendered page.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
-  pub selector_profile: Option<SelectorProfile>,
+  pub selector: Option<Vec<String>>,
 }
 
-/// One code action a server offered, as a listing needs it.
+/// One code action a server offered, as the rendered listing needs it.
 ///
 /// The server's full object stays on the node: an action's `edit` is a workspace
 /// edit and its `data` is opaque payload, and neither belongs in a page listing.
@@ -569,25 +421,6 @@ pub struct LspCodeAction {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub disabled: Option<String>,
-}
-
-/// One server's actions for one position.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-pub struct LspCodeActionsServer {
-  pub server: String,
-  pub actions: Vec<LspCodeAction>,
-  /// Number of actions this server offered, not the number returned.
-  #[serde(default)]
-  pub total: u32,
-  /// The selector left actions unread.
-  #[serde(default)]
-  pub truncated: bool,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  #[ts(optional)]
-  pub next_selector: Option<Vec<String>>,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  #[ts(optional)]
-  pub error: Option<ProtocolError>,
 }
 
 /// What applying one code action did.
@@ -613,23 +446,20 @@ pub struct LspAppliedAction {
   pub error: Option<ProtocolError>,
 }
 
-/// Result of `lsp.code_actions`: the listing every time, plus what an `apply`
-/// actually did.
+/// Result of `lsp.code_actions`: the one rendered listing every time, plus what
+/// an `apply` actually did.
+///
+/// The page is the listing: the chosen server's table, or its failure section.
+/// `applied` is a receipt about the call, not a second listing, and it is present
+/// only when the request asked to apply an action.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct LspCodeActionsResult {
   pub workspace: String,
   pub path: String,
-  pub servers: Vec<LspCodeActionsServer>,
+  pub page: ReadPage,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub applied: Option<LspAppliedAction>,
-  /// The rendered listing, present only for `selector_profile: "logical"`.
-  ///
-  /// When it is set, `servers` is empty: the page is the listing, and `applied`
-  /// still describes what an `apply` did.
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  #[ts(optional)]
-  pub page: Option<LspSelectorPage>,
 }
 
 /// `lsp.rename` parameters.

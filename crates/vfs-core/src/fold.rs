@@ -467,23 +467,42 @@ impl FoldedStream {
   }
 }
 
-/// The folded lines one real line occupies: one per segment, and one for an
-/// empty line.
+/// Visit the display segments of one real line, exactly as [`fold_line`] renders
+/// them.
 ///
-/// `line` carries no line feed; a source splits lines before asking.
-#[must_use]
-pub fn folded_lines(line: &str) -> u64 {
-  let mut stream = FoldedStream::new();
-  let mut count = 0u64;
-  let mut emit = |event: FoldedEvent<'_>| {
-    if matches!(event, FoldedEvent::Segment { .. }) {
-      count = count.saturating_add(1);
-    }
-    true
-  };
-  stream.push(line.as_bytes(), &mut emit);
-  stream.finish(&mut emit);
-  count.max(1)
+/// `line` carries no line feed. A trailing `\r` is content here: the source's
+/// CRLF rule decides whether a carriage return reaches this function at all, and
+/// once it does it is part of the line rather than a terminator, so it occupies
+/// a segment like any other grapheme. An empty line is one empty segment.
+///
+/// Counting with this function and rendering with it therefore cannot disagree;
+/// a stream that may be cut inside a CRLF pair is [`FoldedStream`]'s job, not
+/// this one's.
+///
+/// Returns `false` as soon as `emit` asked to stop.
+pub fn for_each_segment(line: &str, emit: &mut dyn FnMut(Segment, &str) -> bool) -> bool {
+  let mut folder = Folder::display();
+  let mut emitted = false;
+  let mut keep = true;
+  {
+    let mut out = |kind: Segment, text: &str| {
+      emitted = true;
+      if keep {
+        keep = emit(kind, text);
+      }
+    };
+    folder.push(line.as_bytes(), &mut out);
+    // A caller that asked to stop is not asked again; finishing is the folder's
+    // own bookkeeping and its emissions are already ignored.
+    folder.finish(&mut out);
+  }
+  if !keep {
+    return false;
+  }
+  if emitted {
+    return true;
+  }
+  emit(Segment::Start, "")
 }
 
 /// Fold one complete text for display, preserving its line terminators.
@@ -510,10 +529,9 @@ pub fn fold_display(text: &str) -> String {
 /// Fold one real line; its continuations are joined with a newline and the marker.
 #[must_use]
 pub fn fold_line(line: &str) -> String {
-  let mut folder = Folder::display();
   let mut out = String::with_capacity(line.len());
   let mut started = false;
-  let mut emit = |kind: Segment, text: &str| {
+  let _ = for_each_segment(line, &mut |kind, text| {
     if started {
       out.push('\n');
       if kind == Segment::Continuation {
@@ -522,9 +540,8 @@ pub fn fold_line(line: &str) -> String {
     }
     out.push_str(text);
     started = true;
-  };
-  folder.push(line.as_bytes(), &mut emit);
-  folder.finish(&mut emit);
+    true
+  });
   out
 }
 
@@ -534,8 +551,19 @@ mod tests {
 
   use super::{
     CONTINUATION, FOLD_WIDTH, FoldedEvent, FoldedStream, Folder, Segment, fold_display, fold_line,
-    folded_lines,
+    for_each_segment,
   };
+
+  /// The folded lines one normalized line occupies, counted through the same
+  /// walk a page renders from.
+  fn count(line: &str) -> u64 {
+    let mut total = 0u64;
+    let _ = for_each_segment(line, &mut |_, _| {
+      total = total.saturating_add(1);
+      true
+    });
+    total
+  }
 
   /// Collect what a folder emits, keeping the segment kind.
   fn fold(chunks: &[&[u8]]) -> Vec<(Segment, String)> {
@@ -776,10 +804,10 @@ mod tests {
         .split('\n')
         .map(|part| part.strip_prefix(CONTINUATION).unwrap_or(part).to_string())
         .collect();
-      assert_eq!(folded_lines(&line), expected.len() as u64, "{line:?}");
+      assert_eq!(count(content), expected.len() as u64, "{line:?}");
       if line.is_empty() {
         // A whole text with no bytes has no lines; one empty *line* is one
-        // folded line, which `folded_lines` reports.
+        // folded line, which `count` reports.
         assert!(streamed_segments("", 7).is_empty());
         continue;
       }
@@ -802,9 +830,12 @@ mod tests {
     let split = streamed_segments(&text, 3);
     assert_eq!(split, whole);
     let counted = whole.len() as u64;
-    let by_line: u64 = text.split('\n').map(folded_lines).sum();
+    let by_line: u64 = text
+      .split('\n')
+      .map(|line| count(line.strip_suffix('\r').unwrap_or(line)))
+      .sum();
     assert_eq!(counted, by_line, "a trailing newline adds no line");
-    assert_eq!(counted, 3 + 1 + 2 + folded_lines("last"));
+    assert_eq!(counted, 3 + 1 + 2 + count("last"));
   }
 
   #[test]
@@ -815,9 +846,30 @@ mod tests {
       .expect("one segment");
     assert_eq!(kind, Segment::Start);
     assert_eq!(text, "one\rtwo");
-    assert_eq!(folded_lines("one\rtwo"), 1);
-    // A final CR without a newline is the CRLF half and is dropped, which must
-    // not create a phantom segment either.
-    assert_eq!(folded_lines(&format!("{}\r", "x".repeat(FOLD_WIDTH))), 1);
+    assert_eq!(count("one\rtwo"), 1);
+    // A final CR without a newline is the CRLF half the stream holds back, so it
+    // is dropped and creates no phantom segment.
+    let trailing = format!("{}\r", "x".repeat(FOLD_WIDTH));
+    assert_eq!(streamed_segments(&trailing, 7).len(), 1);
+    // Once a source's CRLF rule lets that CR through, it is line content: the
+    // per-line fold keeps it in a segment of its own, and the count says so.
+    assert_eq!(count(&trailing), 2);
+  }
+
+  #[test]
+  fn a_line_is_counted_with_the_same_fold_it_is_rendered_with() {
+    let cases = vec![
+      String::new(),
+      "a".to_string(),
+      "one\rtwo".to_string(),
+      "x".repeat(FOLD_WIDTH),
+      format!("{}\r", "x".repeat(FOLD_WIDTH)),
+      format!("{}\r", "x".repeat(FOLD_WIDTH - 1)),
+      format!("{}{}", "word ".repeat(80), "tail"),
+    ];
+    for line in &cases {
+      let rendered = fold_line(line).split('\n').count() as u64;
+      assert_eq!(count(line), rendered, "{line:?}");
+    }
   }
 }

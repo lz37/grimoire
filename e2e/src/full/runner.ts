@@ -77,7 +77,7 @@ const task = (root: string): string =>
     '4. Run `printf "fg-ok\\n"` in the workspace with shell and timeout 30000, then start `seq 1 5000` in the background with timeout 30000.',
     '5. Read the background job with result_read using the id the start returned and selector ["-20"], then list the jobs with job_ls and kill it with job_kill.',
     '6. Write the global file AGENTS.md with write using target "global" and path "AGENTS.md", then read it back with read and the same target.',
-    '7. MCP: call mcp_ls for server "full", copy the default page\'s next_selector into a second mcp_ls, describe the last tool with mcp_tool_describe, and read resource memo://full with mcp_res and selector ["301-301"].',
+    `7. MCP: call mcp_ls with target "ws:${WORKSPACE}", server "full" and selector ["folded:1-34"]. Copy the target, server and next_selector from its continuation into a second mcp_ls. Describe the last tool with mcp_tool_describe, and read resource memo://full with mcp_res and selector ["301-301"].`,
     'When every step succeeded, reply with the single line ALL-COMPLETE.',
   ].join('\n')
 

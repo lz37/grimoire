@@ -76,7 +76,21 @@ export function makeContext(overrides: Partial<ToolContext> = {}): ToolContext {
     },
     results: { list: unused, read: unused },
     shell: { run: unused },
-    job: { list: async () => [], kill: unused },
+    job: {
+      list: async () => [],
+      view: async () => ({
+        jobs: [],
+        total: 0,
+        page: {
+          text: 'No jobs.',
+          first_line: 1,
+          last_line: 1,
+          total_lines: 1,
+          truncated: false,
+        },
+      }),
+      kill: unused,
+    },
     wait: {
       settle: async () => ({
         jobs: [],

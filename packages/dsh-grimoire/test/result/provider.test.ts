@@ -3,10 +3,10 @@
  *
  * These tests prove the seam rather than the rules: a body under its budget stays in
  * memory and gets no id, a body past it becomes a result the wire DTOs can list and
- * page, the selector is the core's (`raw`, ranges, `next`), an id that is unknown,
- * cross-agent or malformed answers the node's own codes, the injected clock drives
- * the idle sweep, a restart seals what the previous process left open, and a dispose
- * deletes nothing.
+ * page, the listing is the shared renderer's document page (`raw`, line ranges,
+ * folded ranges, `next`), an id that is unknown, cross-agent or malformed answers the
+ * node's own codes, the injected clock drives the idle sweep, a restart seals what the
+ * previous process left open, and a dispose deletes nothing.
  */
 import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -110,7 +110,17 @@ describe('a foreground body', () => {
     // The folded bytes of the one line, without its separator.
     expect(done.facts.bytes_seen).toBe('hello world'.length)
     expect(done.facts.total_lines).toBe(1)
-    expect(await provider.list('agent-a')).toEqual({ results: [], total: 0, truncated: false })
+    expect(await provider.list('agent-a')).toEqual({
+      results: [],
+      total: 0,
+      page: {
+        text: '1:No results.',
+        first_line: 1,
+        last_line: 1,
+        total_lines: 1,
+        truncated: false,
+      },
+    })
     // Nothing was stored: the namespace holds only the epoch record.
     expect(readdirSync(root)).toEqual(['epoch'])
     // Finishing released the handle, so this is the no-op a `finally` runs.
@@ -135,8 +145,11 @@ describe('a foreground body', () => {
     const listed = await provider.list('agent-a')
     expect(listed.results.map((row) => row.id)).toEqual([id])
     expect(listed.total).toBe(1)
-    expect(listed.truncated).toBe(false)
-    expect(listed.next_selector).toBeUndefined()
+    expect(listed.page.total_lines).toBe(3)
+    expect(listed.page.truncated).toBe(false)
+    expect(listed.page.next_selector).toBeUndefined()
+    expect(listed.page.text.split('\n')[0]).toBe('1:| Result | Status | Lines | Bytes |')
+    expect(listed.page.text).toContain(`| ${id} | closed | 40 |`)
     const row = listed.results[0]
     expect(row?.closed).toBe(true)
     expect(row?.lines).toBe(40)
@@ -209,25 +222,35 @@ describe('a foreground body', () => {
     expect(raw.text).toContain('\n↳')
   })
 
-  it('pages the listing with the spans the core planned, and names what is unread', async () => {
+  it('pages the listing document and names what is unread', async () => {
     const root = join(fresh(), 'results')
     const clock = { ms: Date.now() }
     const { provider } = open(root, clock)
 
-    // One more result than the action's default window of 300.
+    // More results than the old 300-item window, all inside the document's
+    // default folded page of 2000 lines.
     for (let index = 0; index < 301; index += 1) spill(provider, 'agent-a', 1_100)
 
     const all = await provider.list('agent-a')
-    expect(all.results).toHaveLength(300)
+    expect(all.results).toHaveLength(301)
     expect(all.total).toBe(301)
-    expect(all.truncated).toBe(true)
-    expect(all.next_selector).toEqual(['301-301'])
+    expect(all.page.total_lines).toBe(303)
+    expect(all.page.truncated).toBe(false)
+    expect(all.page.next_selector).toBeUndefined()
 
+    // A selector counts document lines, header included: lines 2-3 serve the
+    // separator and the first row.
     const window = await provider.list('agent-a', ['2-3'])
-    expect(window.results).toHaveLength(2)
+    expect(window.results).toHaveLength(1)
     expect(window.total).toBe(301)
-    expect(window.truncated).toBe(false)
-    expect(window.next_selector).toBeUndefined()
+    expect(window.page.last_line).toBe(3)
+    expect(window.page.truncated).toBe(true)
+    expect(window.page.next_selector).toEqual(['4-5'])
+
+    const rest = await provider.list('agent-a', ['2-303'])
+    expect(rest.results).toHaveLength(301)
+    expect(rest.page.truncated).toBe(false)
+    expect(rest.page.next_selector).toBeUndefined()
   })
 })
 
@@ -247,7 +270,7 @@ describe('an id the agent does not hold', () => {
       data: { reason: 'result_unavailable', id: 'zz-1' },
     })
     // Another agent's listing never shows it, and says the same thing for `total`.
-    expect(await provider.list('agent-b')).toEqual({ results: [], total: 0, truncated: false })
+    expect(await provider.list('agent-b')).toMatchObject({ results: [], total: 0 })
   })
 
   it('refuses an id that is not a result id before it can name a path', async () => {

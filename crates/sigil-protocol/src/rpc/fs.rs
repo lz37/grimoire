@@ -2,8 +2,9 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use super::lsp::{LspFormat, LspSync};
+use super::shared::ReadPage;
 #[expect(unused_imports, reason = "named by the doc links below")]
-use super::shared::{IMAGE_CHUNK_BYTES, MAX_DELETE_ENTRIES, MAX_LIST_ENTRIES};
+use super::shared::{IMAGE_CHUNK_BYTES, MAX_DELETE_ENTRIES};
 
 /// What kind of entry a path names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -117,22 +118,21 @@ pub struct FsListEntry {
 
 /// `fs.list` result.
 ///
-/// `entries` is sorted by `name` and carries at most [`MAX_LIST_ENTRIES`] of
-/// them; `total` counts every entry in the directory, so `truncated` is exactly
-/// `total > entries.len()`.
+/// `page` is the rendered listing: a Markdown table of every entry in `name`
+/// order, folded and selected by the shared line core. `entries` are the rows
+/// that page served, in the same order; `total` counts every entry in the
+/// directory, so nothing is hidden by a cap — a page shorter than `total` means
+/// the selector served only part of it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct FsListResult {
-  /// Canonical target-native absolute path of the listed directory.
+  /// The listed directory: target-native absolute, or relative to the workspace
+  /// root when the call named a workspace.
   pub path: String,
   pub entries: Vec<FsListEntry>,
-  /// Number of entries in the directory, not the number returned.
+  /// Number of entries in the directory, not the number of rows served.
   pub total: u32,
-  /// The source cap or the selector left entries unread.
-  pub truncated: bool,
-  /// The selector for entries this page did not return.
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  #[ts(optional)]
-  pub next_selector: Option<Vec<String>>,
+  /// The rendered page.
+  pub page: ReadPage,
 }
 
 /// `fs.read` parameters.

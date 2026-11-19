@@ -1644,6 +1644,7 @@ dependencies = [
 name = "vfs-render"
 version = "0.0.0"
 dependencies = [
+ "serde_json",
  "sigil-protocol",
  "vfs-core",
 ]
@@ -1741,6 +1742,7 @@ dependencies = [
  "url",
  "uuid",
  "vfs-core",
+ "vfs-render",
 ]
 
 [[package]]

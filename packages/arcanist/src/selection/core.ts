@@ -9,7 +9,7 @@ import vfsCore from 'vfs-core-wasm'
 import { CoreError } from '#arcanist/domain/errors'
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
 
-import type { JobInfo } from 'sigil'
+import type { JobInfo, ReadPage, ResultInfo, ResultListResult } from 'sigil'
 
 import type { FailureCode, Json } from '#arcanist/domain/errors'
 import type { ImageTransform } from '#arcanist/ports/types'
@@ -86,6 +86,10 @@ const {
   parse_image_selector: parseImageSelectorCore,
   read_job_page: readJobPageCore,
   read_lines: readLinesCore,
+  read_mcp_catalog: readMcpCatalogCore,
+  read_mcp_resource: readMcpResourceCore,
+  read_mcp_resources: readMcpResourcesCore,
+  read_results: readResultsCore,
   select_items: selectItemsCore,
   validate_selector: validateSelectorCore,
 } = vfsCore
@@ -229,4 +233,212 @@ export function readJobPage(
       JSON.stringify({ rows, failures, tokens, capability: capabilityInput(capability) }),
     ),
   )
+}
+
+/**
+ * Read one page of the retained result catalogue.
+ *
+ * The document (one table row per result, sorted by id) and its page are the
+ * shared renderer's, so this wrapper passes the rows and the tokens across and
+ * returns the wire `ResultListResult` unchanged: a host store and a node store
+ * show the same page for the same results, and `page.next_selector` is the only
+ * continuation either side invents.
+ */
+export function readResultPage(
+  results: readonly ResultInfo[],
+  tokens: readonly string[] | undefined,
+): ResultListResult {
+  const capability = READ_CAPABILITIES['result.list']
+  return invoke(capability, () =>
+    readResultsCore(JSON.stringify({ results, tokens: tokens ?? [] })),
+  )
+}
+
+/** The page fields the wire carries, however the core spelled the first one. */
+interface PageFields {
+  readonly text: string
+  readonly lastLine: number
+  readonly totalLines: number
+  readonly truncated: boolean
+  readonly nextSelector?: readonly string[]
+}
+
+/** One page as a laid-out document publishes it, in camelCase. */
+interface CorePage extends PageFields {
+  /** First line the page serves, already `1` for an empty source. */
+  readonly firstLine: number
+}
+
+/**
+ * One page in the spelling the wire carries, field for field.
+ *
+ * The core names the served first line in two places — `first_line` on a laid-out
+ * document, `page_start` on the line driver's own page — so the caller passes the
+ * one that is this page's address; every other field is copied verbatim.
+ */
+function wirePage(page: PageFields, firstLine: number): ReadPage {
+  return {
+    text: page.text,
+    first_line: firstLine,
+    last_line: page.lastLine,
+    total_lines: page.totalLines,
+    truncated: page.truncated,
+    ...(page.nextSelector === undefined ? {} : { next_selector: [...page.nextSelector] }),
+  }
+}
+
+/**
+ * Read one page of host-local text in the wire's own spelling.
+ *
+ * The line driver owns the page; this only renames the projection the WASM
+ * binding publishes to the `ReadPage` the wire carries, so a host-local document
+ * and a node's document answer the same page for the same bytes. `read_lines`
+ * reports the source's first line and the page's own start separately, and the
+ * wire's `first_line` is the page's — `1` when it served nothing.
+ *
+ * @param text - the complete document, already laid out.
+ * @param tokens - the caller's selector; absent names the default window.
+ * @param capability - the reading action this text is paged as.
+ * @returns the page as the wire spells it.
+ */
+export function readLinePage(
+  text: string,
+  tokens: readonly string[] | undefined,
+  capability: ReadCapability,
+): ReadPage {
+  const page = selectLines(text, tokens, capability)
+  return wirePage(page, Math.max(1, page.pageStart))
+}
+
+/** One tool a host runtime enumerated, as the catalog layout takes it. */
+export interface McpToolFact {
+  /** Tool name as the server's catalog spells it. */
+  readonly name: string
+  /** The server's own description, when it wrote one. */
+  readonly description?: string
+}
+
+/** One server's enumerated catalog, in the order it listed its tools. */
+export interface McpCatalogServerFact {
+  readonly server: string
+  readonly tools: readonly McpToolFact[]
+}
+
+/** A catalog page and the tool rows it covered, per input server. */
+export interface McpCatalogPage {
+  /** The one document every selected server's rows are laid out in. */
+  readonly page: ReadPage
+  /** Per input server, the zero-based tool indices the page covered. */
+  readonly rows: readonly (readonly number[])[]
+}
+
+/** One resource or template a host runtime enumerated. */
+export interface McpAddressFact {
+  /** `uri` for a resource, `uriTemplate` for a template. */
+  readonly address: string
+  /** The upstream's own name for it, when it gave one. */
+  readonly name?: string
+  /** The declared media type, when one is declared. */
+  readonly mime?: string
+  /** The upstream's own description, when it wrote one. */
+  readonly description?: string
+}
+
+/** One server's enumerated resources and templates, in upstream order. */
+export interface McpListingServerFact {
+  readonly server: string
+  readonly resources: readonly McpAddressFact[]
+  readonly templates: readonly McpAddressFact[]
+  /** Why this server's listing could not be produced, when it could not. */
+  readonly error?: string
+}
+
+/** A listing page and the rows it covered, per input server. */
+export interface McpListingPage {
+  readonly page: ReadPage
+  /** Per input server, the zero-based resource indices the page covered. */
+  readonly resources: readonly (readonly number[])[]
+  /** Per input server, the zero-based template indices the page covered. */
+  readonly templates: readonly (readonly number[])[]
+}
+
+/** One part of a resource answer, as the document layout takes it. */
+export interface McpResourcePartFact {
+  /** The media type the upstream declared, when it declared one. */
+  readonly mime?: string
+  /** Text the server authored; an empty string is a real part. */
+  readonly text?: string
+  /** Length of the base64 spelling of a payload this protocol does not carry. */
+  readonly base64Chars?: number
+}
+
+/** A resource page, the parts that carried it, and the text they held. */
+export interface McpResourcePage {
+  readonly page: ReadPage
+  /** Indices of the input parts the document carried, in response order. */
+  readonly kept: readonly number[]
+  /** Bytes of the authored text the server sent, across every text part. */
+  readonly bytesSeen: number
+}
+
+/** One catalog page, laid out from the host's own enumeration. */
+export function readMcpCatalog(
+  servers: readonly McpCatalogServerFact[],
+  tokens: readonly string[] | undefined,
+): McpCatalogPage {
+  const capability = READ_CAPABILITIES['mcp.list']
+  const result = invoke<CorePage & { readonly rows: readonly (readonly number[])[] }>(
+    capability,
+    () =>
+      readMcpCatalogCore(
+        JSON.stringify({ servers, tokens: tokens ?? [], capability: capabilityInput(capability) }),
+      ),
+  )
+  return { page: wirePage(result, result.firstLine), rows: result.rows }
+}
+
+/** One resource listing page, laid out from the host's own enumeration. */
+export function readMcpResources(
+  servers: readonly McpListingServerFact[],
+  tokens: readonly string[] | undefined,
+): McpListingPage {
+  const capability = READ_CAPABILITIES['mcp.resources']
+  const result = invoke<
+    CorePage & {
+      readonly resources: readonly (readonly number[])[]
+      readonly templates: readonly (readonly number[])[]
+    }
+  >(capability, () =>
+    readMcpResourcesCore(
+      JSON.stringify({ servers, tokens: tokens ?? [], capability: capabilityInput(capability) }),
+    ),
+  )
+  return {
+    page: wirePage(result, result.firstLine),
+    resources: result.resources,
+    templates: result.templates,
+  }
+}
+
+/** The one document a resource answer's parts spell, read as one page. */
+export function readMcpResource(
+  parts: readonly McpResourcePartFact[],
+  tokens: readonly string[] | undefined,
+): McpResourcePage {
+  const capability = READ_CAPABILITIES['mcp.resource.text']
+  const result = invoke<
+    CorePage & {
+      readonly kept: readonly number[]
+      readonly bytesSeen: number
+    }
+  >(capability, () =>
+    readMcpResourceCore(
+      JSON.stringify({ parts, tokens: tokens ?? [], capability: capabilityInput(capability) }),
+    ),
+  )
+  return {
+    page: wirePage(result, result.firstLine),
+    kept: result.kept,
+    bytesSeen: result.bytesSeen,
+  }
 }

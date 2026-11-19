@@ -11,7 +11,7 @@ tool = new Tool.Tool {
     ["server"] = Tool.string("Language server name; omit to let the node choose one")
     ["path"] = Tool.string("File path, or \"*\" for a workspace symbol search")
     ["query"] = Tool.string("Workspace symbol query; used with path \"*\"")
-    ["selector"] = Tool.itemSelector("Item ranges over symbols; \"raw\" is rejected.")
+    ["selector"] = Tool.selector
     ["timeout"] = Tool.boundedInteger("Request timeout in seconds, between 5 and 300", 5, 300)
   }
 

@@ -71,6 +71,18 @@ fn mcp_lifecycle_reports_each_server_state_and_keeps_partial_success() {
   );
 }
 
+/// One page as every reading surface answers it.
+fn page(text: &str, last: u64, total: u64) -> ReadPage {
+  ReadPage {
+    text: text.to_string(),
+    first_line: 1,
+    last_line: last,
+    total_lines: total,
+    truncated: false,
+    next_selector: None,
+  }
+}
+
 #[test]
 fn mcp_list_projects_native_tools_into_discovery_summaries() {
   assert_eq!(
@@ -81,8 +93,6 @@ fn mcp_list_projects_native_tools_into_discovery_summaries() {
         description: Some("Show the working tree status".to_string()),
       }],
       total: 1,
-      truncated: false,
-      next_selector: None,
     }),
     json!({
         "server": "git",
@@ -91,7 +101,45 @@ fn mcp_list_projects_native_tools_into_discovery_summaries() {
             "description": "Show the working tree status",
         }],
         "total": 1,
-        "truncated": false,
+    })
+  );
+  // The catalog is one Markdown table, and the page carries the continuation.
+  assert_eq!(
+    to_json(McpListResult {
+      workspace: Some("proj".to_string()),
+      servers: vec![McpServerTools {
+        server: "git".to_string(),
+        tools: vec![McpToolSummary {
+          name: "status".to_string(),
+          description: Some("Show the working tree status".to_string()),
+        }],
+        total: 1,
+      }],
+      page: page(
+        "| Server | Tool | Description |\n\
+         | --- | --- | --- |\n\
+         | git | status | Show the working tree status |",
+        3,
+        3,
+      ),
+    }),
+    json!({
+        "workspace": "proj",
+        "servers": [{
+            "server": "git",
+            "tools": [{
+                "name": "status",
+                "description": "Show the working tree status",
+            }],
+            "total": 1,
+        }],
+        "page": {
+            "text": "| Server | Tool | Description |\n| --- | --- | --- |\n| git | status | Show the working tree status |",
+            "first_line": 1,
+            "last_line": 3,
+            "total_lines": 3,
+            "truncated": false,
+        },
     })
   );
   // An empty successful enumeration is a valid catalog.
@@ -102,9 +150,8 @@ fn mcp_list_projects_native_tools_into_discovery_summaries() {
         server: "git".to_string(),
         tools: Vec::new(),
         total: 0,
-        truncated: false,
-        next_selector: None,
       }],
+      page: page("No MCP tools.", 1, 1),
     }),
     json!({
         "workspace": "proj",
@@ -112,8 +159,14 @@ fn mcp_list_projects_native_tools_into_discovery_summaries() {
             "server": "git",
             "tools": [],
             "total": 0,
-            "truncated": false,
         }],
+        "page": {
+            "text": "No MCP tools.",
+            "first_line": 1,
+            "last_line": 1,
+            "total_lines": 1,
+            "truncated": false,
+        },
     })
   );
 }
@@ -125,8 +178,23 @@ fn mcp_describe_and_call_name_one_tool_and_default_to_no_arguments() {
       workspace: Some("proj".to_string()),
       server: "git".to_string(),
       tool: "status".to_string(),
+      selector: Some(vec!["folded:1-200".to_string()]),
     }),
-    json!({ "workspace": "proj", "server": "git", "tool": "status" })
+    json!({
+        "workspace": "proj",
+        "server": "git",
+        "tool": "status",
+        "selector": ["folded:1-200"],
+    })
+  );
+  // An omitted window names the default page, so the field is absent.
+  let unpaged: McpToolParams =
+    serde_json::from_str(r#"{"server":"git","tool":"status"}"#).expect("no selector");
+  assert_eq!(unpaged.selector, None);
+  assert!(
+    !serde_json::to_string(&unpaged)
+      .expect("serialises")
+      .contains("selector")
   );
   let omitted: McpCallParams =
     serde_json::from_str(r#"{"workspace":"proj","server":"git","tool":"status"}"#)
@@ -298,6 +366,7 @@ fn an_omitted_workspace_selects_the_node_resident_scope() {
       workspace: None,
       server: "git".to_string(),
       tool: "status".to_string(),
+      selector: None,
     }),
     to_json(McpCallParams {
       workspace: None,
@@ -352,14 +421,23 @@ fn an_omitted_workspace_selects_the_node_resident_scope() {
     "an absent wait budget spends the request deadline"
   );
 
-  // A node answer omits the workspace field and stays readable by an older
-  // consumer that looks for it.
+  // A node answer omits the workspace field and still carries the page.
   assert_eq!(
     to_json(McpListResult {
       workspace: None,
       servers: Vec::new(),
+      page: page("No MCP tools.", 1, 1),
     }),
-    json!({ "servers": [] })
+    json!({
+        "servers": [],
+        "page": {
+            "text": "No MCP tools.",
+            "first_line": 1,
+            "last_line": 1,
+            "total_lines": 1,
+            "truncated": false,
+        },
+    })
   );
   assert_eq!(
     to_json(McpLifecycleResult {
@@ -372,15 +450,36 @@ fn an_omitted_workspace_selects_the_node_resident_scope() {
     to_json(McpResourcesResult {
       workspace: None,
       servers: Vec::new(),
+      page: page("No MCP resources.", 1, 1),
     }),
-    json!({ "servers": [] })
+    json!({
+        "servers": [],
+        "page": {
+            "text": "No MCP resources.",
+            "first_line": 1,
+            "last_line": 1,
+            "total_lines": 1,
+            "truncated": false,
+        },
+    })
   );
   // A workspace answer keeps the field it always had.
   assert_eq!(
     to_json(McpListResult {
       workspace: Some("proj".to_string()),
       servers: Vec::new(),
+      page: page("No MCP tools.", 1, 1),
     }),
-    json!({ "workspace": "proj", "servers": [] })
+    json!({
+        "workspace": "proj",
+        "servers": [],
+        "page": {
+            "text": "No MCP tools.",
+            "first_line": 1,
+            "last_line": 1,
+            "total_lines": 1,
+            "truncated": false,
+        },
+    })
   );
 }

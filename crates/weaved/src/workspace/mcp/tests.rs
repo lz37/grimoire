@@ -7,7 +7,6 @@ use sigil_protocol::rpc::methods::{
   METHOD_MCP_RESOURCES, METHOD_MCP_RESTART, METHOD_MCP_START, METHOD_MCP_STOP,
 };
 use sigil_protocol::rpc::result::FactPartKind;
-use sigil_protocol::rpc::shared::REASON_SELECTOR_UNSUPPORTED;
 use sigil_protocol::rpc::workspace::WorkspaceStatus;
 use tokio::sync::mpsc;
 
@@ -128,19 +127,41 @@ async fn resources_answer_a_page_templates_and_both_content_kinds() {
     3,
     "the node caches the whole listing"
   );
+  // Rows are ordered by address, so the same facts read the same way twice.
   assert_eq!(alpha.resources[0]["uri"], TEXT);
   assert_eq!(alpha.resources[0]["name"], "readme");
-  // Templates describe the URI space and are listed once, on the first page.
+  assert_eq!(alpha.resources[1]["uri"], BLOB);
+  // Templates describe the URI space and are rows of the same window.
   assert_eq!(alpha.templates.len(), 1);
   assert_eq!(alpha.templates[0]["name"], "doc");
   assert_eq!(alpha.total, 3);
-  assert!(!alpha.truncated);
-  assert_eq!(alpha.next_selector, None);
+  assert!(!page.page.truncated);
+  assert_eq!(page.page.next_selector, None);
+  assert!(
+    page
+      .page
+      .text
+      .starts_with("1:| Server | Kind | Address | Name | Media type | Description |"),
+    "the listing is one table: {}",
+    page.page.text
+  );
+  assert!(
+    page
+      .page
+      .text
+      .contains("| alpha | resource | file:///srv/logo.png")
+  );
+  assert!(
+    page
+      .page
+      .text
+      .contains("| alpha | template | file:///srv/{path}")
+  );
 
   let (stream, _stop) = task(request(
     "r2",
     METHOD_MCP_RESOURCES,
-    json!({ "workspace": workspace.name, "servers": ["alpha"], "selector": ["2-2"] }),
+    json!({ "workspace": workspace.name, "servers": ["alpha"], "selector": ["4-4"] }),
     5_000,
   ));
   let Terminal::Ok(value) = resources(stream, Arc::clone(&registry), Arc::clone(&runtime)).await
@@ -151,9 +172,9 @@ async fn resources_answer_a_page_templates_and_both_content_kinds() {
   assert_eq!(second.servers[0].resources[0]["uri"], BLOB);
   assert!(
     second.servers[0].templates.is_empty(),
-    "templates are not re-listed for a later page"
+    "a window that covers no template row lists none"
   );
-  assert_eq!(second.servers[0].next_selector, None);
+  assert_eq!(second.page.next_selector, Some(vec!["5-5".to_string()]));
   let beta = &page.servers[1];
   assert_eq!(beta.server, "beta");
   assert!(
@@ -161,29 +182,33 @@ async fn resources_answer_a_page_templates_and_both_content_kinds() {
     "declared and empty is not unsupported"
   );
   assert!(beta.resources.is_empty());
-  assert_eq!(beta.next_selector, None);
 
-  // A list_changed invalidates the complete snapshot; an old continuation
-  // selector must ask for a fresh list instead of re-enumerating silently.
+  // A list_changed clears the complete snapshot. The selector cannot be told
+  // apart from a first read, so the listing enumerates again and serves the row
+  // from the fresh snapshot instead of reading the cleared one.
   alpha_handle.resources_changed();
   tokio::time::sleep(Duration::from_millis(400)).await;
   let (stream, _stop) = task(request(
     "r3",
     METHOD_MCP_RESOURCES,
-    json!({ "workspace": workspace.name, "servers": ["alpha"], "selector": ["2-2"] }),
+    json!({ "workspace": workspace.name, "servers": ["alpha"], "selector": ["3-3"] }),
     5_000,
   ));
   let Terminal::Ok(value) = resources(stream, Arc::clone(&registry), Arc::clone(&runtime)).await
   else {
-    panic!("an invalidated snapshot must answer per server");
+    panic!("a selected listing answers after an invalidation");
   };
-  let blocked: McpResourcesResult = serde_json::from_value(value).expect("resources shape");
-  assert_eq!(
-    blocked.servers[0]
-      .error
-      .as_ref()
-      .and_then(|error| error.reason()),
-    Some(REASON_MCP_NOT_LISTED)
+  let refreshed: McpResourcesResult = serde_json::from_value(value).expect("resources shape");
+  assert!(refreshed.servers[0].error.is_none());
+  assert_eq!(refreshed.servers[0].total, 3);
+  assert_eq!(refreshed.servers[0].resources[0]["uri"], TEXT);
+  assert!(
+    refreshed
+      .page
+      .text
+      .starts_with("3:| alpha | resource | file:///srv/README.md |"),
+    "the window covers the first resource row: {}",
+    refreshed.page.text
   );
 
   // Text is passed through as the server sent it.
@@ -204,12 +229,12 @@ async fn resources_answer_a_page_templates_and_both_content_kinds() {
   assert_eq!(read.contents.len(), 1);
   assert_eq!(read.contents[0].uri, TEXT);
   assert_eq!(read.contents[0].mime_type.as_deref(), Some("text/markdown"));
-  assert_eq!(read.contents[0].text.as_deref(), Some("1:# Docs"));
-  assert_eq!(read.first_line, Some(1));
-  assert_eq!(read.last_line, Some(1));
-  assert_eq!(read.total_lines, Some(1));
-  assert!(!read.truncated);
-  assert_eq!(read.next_selector, None);
+  assert_eq!(read.page.text, "1:# Docs");
+  assert_eq!(read.page.first_line, 1);
+  assert_eq!(read.page.last_line, 1);
+  assert_eq!(read.page.total_lines, 1);
+  assert!(!read.page.truncated);
+  assert_eq!(read.page.next_selector, None);
   assert_eq!(answer.facts.parts.len(), 1);
   assert_eq!(answer.facts.parts[0].kind, FactPartKind::Text);
   assert!(!answer.facts.parts[0].stored);
@@ -239,7 +264,7 @@ async fn resources_answer_a_page_templates_and_both_content_kinds() {
   };
   let answer: McpResult = serde_json::from_value(value).expect("answer shape");
   let read: McpResourceResult = serde_json::from_value(answer.value).expect("resource shape");
-  assert_eq!(read.contents[0].text.as_deref(), Some("# Docs"));
+  assert_eq!(read.page.text, "# Docs");
 
   let (stream, _stop) = task(request(
     "d1range",
@@ -258,12 +283,12 @@ async fn resources_answer_a_page_templates_and_both_content_kinds() {
   };
   let answer: McpResult = serde_json::from_value(value).expect("answer shape");
   let read: McpResourceResult = serde_json::from_value(answer.value).expect("resource shape");
-  assert_eq!(read.contents[0].text.as_deref(), Some("2:note two"));
-  assert_eq!(read.first_line, Some(2));
-  assert_eq!(read.last_line, Some(2));
-  assert_eq!(read.total_lines, Some(2));
-  assert!(!read.truncated);
-  assert_eq!(read.next_selector, None);
+  assert_eq!(read.page.text, "2:note two");
+  assert_eq!(read.page.first_line, 2);
+  assert_eq!(read.page.last_line, 2);
+  assert_eq!(read.page.total_lines, 2);
+  assert!(!read.page.truncated);
+  assert_eq!(read.page.next_selector, None);
 
   // A binary part is one placeholder line: never the base64 bytes.
   let (stream, _stop) = task(request(
@@ -281,9 +306,10 @@ async fn resources_answer_a_page_templates_and_both_content_kinds() {
   let read: McpResourceResult = serde_json::from_value(answer.value).expect("resource shape");
   assert_eq!(read.contents[0].mime_type.as_deref(), Some("image/png"));
   assert_eq!(
-    read.contents[0].text.as_deref(),
-    Some("[Binary content: image/png, 8 base64 chars]")
+    read.page.text, "1:[Binary content: image/png, 8 base64 chars]",
+    "a payload this protocol cannot carry is one placeholder line"
   );
+  assert_eq!(read.page.total_lines, 1);
   assert_eq!(answer.facts.parts.len(), 1);
   assert_eq!(answer.facts.parts[0].kind, FactPartKind::Resource);
   assert_eq!(answer.facts.parts[0].mime.as_deref(), Some("image/png"));
@@ -301,6 +327,8 @@ async fn resources_answer_a_page_templates_and_both_content_kinds() {
   );
   assert_eq!(answer.facts.bytes_seen, 0, "no text part carried bytes");
 
+  // The placeholder is a line of the document, so a window selects it like any
+  // other line instead of refusing the answer.
   let (stream, _stop) = task(request(
     "d2sel",
     METHOD_MCP_RESOURCE,
@@ -312,16 +340,22 @@ async fn resources_answer_a_page_templates_and_both_content_kinds() {
     }),
     5_000,
   ));
-  let Terminal::Err(error) = resource(stream, Arc::clone(&registry), Arc::clone(&runtime)).await
+  let Terminal::Ok(value) = resource(stream, Arc::clone(&registry), Arc::clone(&runtime)).await
   else {
-    panic!("a binary resource has no text lines to select");
+    panic!("a binary resource's placeholder line is selectable");
   };
-  assert_eq!(error.code, ErrorCode::BadFrame);
-  assert_eq!(error.reason(), Some(REASON_SELECTOR_UNSUPPORTED));
+  let answer: McpResult = serde_json::from_value(value).expect("answer shape");
+  let read: McpResourceResult = serde_json::from_value(answer.value).expect("resource shape");
+  assert_eq!(
+    read.page.text,
+    "1:[Binary content: image/png, 8 base64 chars]"
+  );
+  assert_eq!(read.page.first_line, 1);
+  assert!(!read.page.truncated);
 }
 
 #[tokio::test]
-async fn a_text_resource_default_window_offers_a_continuation() {
+async fn an_explicit_folded_window_offers_a_continuation() {
   const URI: &str = "file:///srv/long.txt";
   let text = (1..=301)
     .map(|line| format!("line {line:03}"))
@@ -341,10 +375,18 @@ async fn a_text_resource_default_window_offers_a_continuation() {
   let runtime = Arc::clone(&harness.runtime);
   started(&registry, &runtime, &workspace.name).await;
 
+  // The default window is 2000 folded lines, so a short resource reads whole;
+  // an explicit window is what leaves text unread, and its continuation stays
+  // in the coordinate the caller used.
   let (stream, _stop) = task(request(
     "r1",
     METHOD_MCP_RESOURCE,
-    json!({ "workspace": workspace.name, "server": "alpha", "uri": URI }),
+    json!({
+        "workspace": workspace.name,
+        "server": "alpha",
+        "uri": URI,
+        "selector": ["folded:1-300"],
+    }),
     5_000,
   ));
   let Terminal::Ok(value) = resource(stream, Arc::clone(&registry), Arc::clone(&runtime)).await
@@ -353,17 +395,15 @@ async fn a_text_resource_default_window_offers_a_continuation() {
   };
   let answer: McpResult = serde_json::from_value(value).expect("answer shape");
   let read: McpResourceResult = serde_json::from_value(answer.value).expect("resource shape");
-  assert_eq!(read.total_lines, Some(301));
-  assert_eq!(read.last_line, Some(300));
-  assert!(read.truncated);
-  assert_eq!(read.next_selector, Some(vec!["301-301".to_string()]));
-  assert!(
-    read.contents[0]
-      .text
-      .as_deref()
-      .unwrap_or_default()
-      .contains("300:")
+  assert_eq!(read.page.total_lines, 301);
+  assert_eq!(read.page.last_line, 300);
+  assert!(read.page.truncated);
+  assert_eq!(
+    read.page.next_selector,
+    Some(vec!["folded:301-301".to_string()])
   );
+  assert!(read.page.text.contains("300:"));
+  assert!(!read.page.text.contains("301:"));
 }
 
 #[tokio::test]
@@ -425,18 +465,19 @@ async fn a_large_text_resource_pages_without_writing_a_result() {
   assert_eq!(answer.facts.bytes_seen, text.len() as u64);
 
   let read: McpResourceResult = serde_json::from_value(answer.value).expect("resource shape");
-  assert_eq!(read.first_line, Some(1));
-  assert_eq!(read.total_lines, Some(LINES as u64));
-  assert!(read.truncated, "the default window left text unread");
-  let last = read.last_line.expect("the page returned lines");
-  assert_eq!(last, 300, "the default window is 300 lines");
+  assert_eq!(read.page.first_line, 1);
+  assert_eq!(read.page.total_lines, LINES as u64);
+  assert!(read.page.truncated, "the default window left text unread");
+  let last = read.page.last_line;
+  assert_eq!(last, 2000, "the default window is 2000 lines");
   let next = read
+    .page
     .next_selector
     .clone()
     .expect("the page names what to read next");
-  assert_eq!(next, vec![format!("{}-{}", last + 1, last + 300)]);
-  let page = read.contents[0].text.clone().unwrap_or_default();
-  assert_eq!(page.lines().count(), 300, "the whole default window");
+  assert_eq!(next, vec![format!("folded:{}-{}", last + 1, last + 2000)]);
+  let page = read.page.text.clone();
+  assert_eq!(page.lines().count(), 2000, "the whole default window");
   assert!(page.contains(&format!("{last}:")));
   assert!(!page.contains(&format!("{LINES}:")));
 
@@ -463,8 +504,8 @@ async fn a_large_text_resource_pages_without_writing_a_result() {
     "a continuation page writes no result either"
   );
   let read: McpResourceResult = serde_json::from_value(answer.value).expect("resource shape");
-  assert_eq!(read.first_line, Some(last + 1));
-  let page = read.contents[0].text.clone().unwrap_or_default();
+  assert_eq!(read.page.first_line, last + 1);
+  let page = read.page.text.clone();
   assert!(
     page.contains(&format!("{}:payload line {:04} ok", last + 1, last)),
     "the continuation starts on the line the first page stopped before"
@@ -527,19 +568,14 @@ async fn a_multipart_text_resource_pages_as_one_document() {
   assert_eq!(read.contents[0].mime_type.as_deref(), Some("text/plain"));
   assert_eq!(read.contents[1].uri, SECOND);
   assert_eq!(read.contents[1].mime_type.as_deref(), Some("text/plain"));
-  assert_eq!(
-    read.contents[1].text.as_deref(),
-    Some(""),
-    "a later text part is named, not repeated, in the page"
-  );
-  assert_eq!(read.total_lines, Some(200));
+  assert_eq!(read.page.total_lines, 200);
   assert!(
-    !read.truncated,
+    !read.page.truncated,
     "the default window covers both parts' 200 lines"
   );
-  assert_eq!(read.last_line, Some(200));
-  assert_eq!(read.next_selector, None);
-  let page = read.contents[0].text.clone().unwrap_or_default();
+  assert_eq!(read.page.last_line, 200);
+  assert_eq!(read.page.next_selector, None);
+  let page = read.page.text.clone();
   assert!(
     page.contains("100:part one line 100"),
     "the first part is paged"
@@ -588,11 +624,11 @@ async fn a_multipart_text_resource_pages_as_one_document() {
   let answer: McpResult = serde_json::from_value(value).expect("answer shape");
   assert!(answer.id.is_none());
   let read: McpResourceResult = serde_json::from_value(answer.value).expect("resource shape");
-  assert_eq!(read.first_line, Some(101));
-  assert_eq!(read.last_line, Some(101));
-  assert!(read.truncated, "the document continues after line 101");
-  assert_eq!(read.next_selector, Some(vec!["102-102".to_string()]));
-  let page = read.contents[0].text.clone().unwrap_or_default();
+  assert_eq!(read.page.first_line, 101);
+  assert_eq!(read.page.last_line, 101);
+  assert!(read.page.truncated, "the document continues after line 101");
+  assert_eq!(read.page.next_selector, Some(vec!["102-102".to_string()]));
+  let page = read.page.text.clone();
   assert_eq!(page, "101:part two line 101 with some payload text");
   assert!(!answer.facts.source_complete);
 }
@@ -640,7 +676,7 @@ async fn a_multipart_long_lines_are_returned_whole_and_stay_pageable() {
   assert!(harness.streams.scan().expect("the store scans").is_empty());
   let read: McpResourceResult = serde_json::from_value(answer.value).expect("resource shape");
   assert_eq!(read.contents.len(), 2);
-  let page = read.contents[0].text.clone().unwrap_or_default();
+  let page = read.page.text.clone();
   assert!(page.starts_with("1:"));
   assert_eq!(
     page.chars().filter(|character| *character == 'a').count(),
@@ -652,9 +688,9 @@ async fn a_multipart_long_lines_are_returned_whole_and_stay_pageable() {
     4_096,
     "the second part is whole"
   );
-  assert_eq!(read.total_lines, Some(2));
-  assert!(!read.truncated);
-  assert_eq!(read.next_selector, None);
+  assert_eq!(read.page.total_lines, 2);
+  assert!(!read.page.truncated);
+  assert_eq!(read.page.next_selector, None);
   assert!(answer.facts.source_complete);
   assert_eq!(answer.facts.bytes_seen, (4_096 + 4_096) as u64);
   assert_eq!(answer.facts.bytes_kept, page.len() as u64);
@@ -678,9 +714,9 @@ async fn a_multipart_long_lines_are_returned_whole_and_stay_pageable() {
   let answer: McpResult = serde_json::from_value(value).expect("answer shape");
   assert!(answer.id.is_none());
   let read: McpResourceResult = serde_json::from_value(answer.value).expect("resource shape");
-  assert_eq!(read.last_line, Some(2));
-  assert!(!read.truncated);
-  let page = read.contents[0].text.clone().unwrap_or_default();
+  assert_eq!(read.page.last_line, 2);
+  assert!(!read.page.truncated);
+  let page = read.page.text.clone();
   assert!(page.starts_with("2:"));
   assert_eq!(
     page.chars().filter(|character| *character == 'b').count(),
@@ -723,19 +759,18 @@ async fn a_part_that_ends_with_a_newline_does_not_add_a_blank_line() {
   let answer: McpResult = serde_json::from_value(value).expect("answer shape");
   let read: McpResourceResult = serde_json::from_value(answer.value).expect("resource shape");
   assert_eq!(
-    read.total_lines,
-    Some(2),
+    read.page.total_lines, 2,
     "the terminated parts spell two lines, not four"
   );
-  assert_eq!(read.contents[0].text.as_deref(), Some("1:alpha\n2:beta"));
-  assert!(!read.truncated);
-  assert_eq!(read.next_selector, None);
+  assert_eq!(read.page.text, "1:alpha\n2:beta");
+  assert!(!read.page.truncated);
+  assert_eq!(read.page.next_selector, None);
   assert_eq!(answer.facts.bytes_seen, 11, "the parts' own text only");
   assert!(answer.facts.source_complete);
 }
 
 #[tokio::test]
-async fn a_multipart_text_resource_pages_inside_the_default_window() {
+async fn a_multipart_text_resource_fits_one_default_window() {
   const URI: &str = "file:///srv/defaults.txt";
   let first = (1..=500)
     .map(|line| format!("first part {line:03} {}", "payload ".repeat(12)))
@@ -762,8 +797,8 @@ async fn a_multipart_text_resource_pages_inside_the_default_window() {
   let runtime = Arc::clone(&harness.runtime);
   started(&registry, &runtime, &workspace.name).await;
 
-  // No selector: the default window covers 300 lines even though the answer
-  // arrives as two parts.
+  // No selector: the default window covers every line the two parts spell, so
+  // the one document reads whole.
   let (stream, _stop) = task(request(
     "m1",
     METHOD_MCP_RESOURCE,
@@ -779,16 +814,12 @@ async fn a_multipart_text_resource_pages_inside_the_default_window() {
   assert!(harness.streams.scan().expect("the store scans").is_empty());
   let read: McpResourceResult = serde_json::from_value(answer.value).expect("resource shape");
   assert_eq!(read.contents.len(), 2);
-  assert_eq!(read.total_lines, Some(1_000));
-  let page = read.contents[0].text.clone().unwrap_or_default();
-  assert_eq!(page.lines().count(), 300, "the default window is whole");
-  assert!(read.truncated);
-  assert_eq!(
-    read.next_selector,
-    Some(vec!["301-600".to_string()]),
-    "the next window has the served width"
-  );
-  assert!(!answer.facts.source_complete);
+  assert_eq!(read.page.total_lines, 1_000);
+  let page = read.page.text.clone();
+  assert_eq!(page.lines().count(), 1_000, "the whole document");
+  assert!(!read.page.truncated);
+  assert_eq!(read.page.next_selector, None);
+  assert!(answer.facts.source_complete);
   assert_eq!(answer.facts.total_lines, 1_000);
 }
 
@@ -833,21 +864,25 @@ async fn a_binary_part_keeps_its_placeholder_beside_a_text_page() {
   assert_eq!(read.contents.len(), 2, "the binary part is named too");
   assert_eq!(read.contents[0].uri, URI);
   assert_eq!(read.contents[0].mime_type.as_deref(), Some("text/markdown"));
-  assert!(
-    read.contents[0]
-      .text
-      .as_deref()
-      .unwrap_or_default()
-      .contains("300:note line 300")
-  );
   assert_eq!(read.contents[1].uri, BLOB);
   assert_eq!(read.contents[1].mime_type.as_deref(), Some("image/png"));
+  // The document is every text line, then the placeholder line the binary part
+  // becomes: one page, in response order.
   assert_eq!(
-    read.contents[1].text.as_deref(),
-    Some("[Binary content: image/png, 8 base64 chars]"),
-    "the binary part is never base64 in the answer"
+    read.page.total_lines, 401,
+    "400 text lines and one placeholder line"
   );
-  assert_eq!(read.next_selector, Some(vec!["301-400".to_string()]));
+  assert!(read.page.text.contains("300:note line 300"));
+  assert!(
+    read
+      .page
+      .text
+      .ends_with("[Binary content: image/png, 8 base64 chars]"),
+    "the binary part is one placeholder line at its own position: {}",
+    read.page.text
+  );
+  assert!(!read.page.truncated);
+  assert_eq!(read.page.next_selector, None);
   assert_eq!(answer.facts.parts.len(), 2);
   assert_eq!(answer.facts.parts[0].kind, FactPartKind::Text);
   assert_eq!(answer.facts.parts[1].kind, FactPartKind::Resource);
@@ -874,14 +909,53 @@ async fn a_binary_part_keeps_its_placeholder_beside_a_text_page() {
   let answer: McpResult = serde_json::from_value(value).expect("answer shape");
   assert!(answer.id.is_none());
   let read: McpResourceResult = serde_json::from_value(answer.value).expect("resource shape");
-  assert_eq!(read.contents[0].text.as_deref(), Some("2:note line 002"));
-  assert_eq!(read.first_line, Some(2));
-  assert_eq!(read.last_line, Some(2));
-  assert!(read.truncated);
-  assert_eq!(read.next_selector, Some(vec!["3-3".to_string()]));
+  assert_eq!(read.page.text, "2:note line 002");
+  assert_eq!(read.page.first_line, 2);
+  assert_eq!(read.page.last_line, 2);
+  assert!(read.page.truncated);
+  assert_eq!(read.page.next_selector, Some(vec!["3-3".to_string()]));
+}
+
+#[tokio::test]
+async fn a_selected_first_resource_listing_enumerates() {
+  let harness = Harness::new();
+  harness.server(
+    "alpha",
+    Fixture::default().listing(&[
+      json!({ "uri": "file:///srv/README.md", "name": "readme", "mimeType": "text/markdown" }),
+      json!({ "uri": "file:///srv/notes.txt", "name": "notes", "mimeType": "text/plain" }),
+    ]),
+  );
+  let (registry, workspace) = project("mcp-resources-first", &["alpha"]);
+  let runtime = Arc::clone(&harness.runtime);
+  started(&registry, &runtime, &workspace.name).await;
+
+  // The server was never listed, and a selector is no proof of a continuation.
+  let (stream, _stop) = task(request(
+    "r1",
+    METHOD_MCP_RESOURCES,
+    json!({
+        "workspace": workspace.name,
+        "servers": ["alpha"],
+        "selector": ["folded:1-2"],
+    }),
+    5_000,
+  ));
+  let Terminal::Ok(value) = resources(stream, Arc::clone(&registry), Arc::clone(&runtime)).await
+  else {
+    panic!("a selected first listing enumerates");
+  };
+  let page: McpResourcesResult = serde_json::from_value(value).expect("resources shape");
+  assert!(page.servers[0].error.is_none());
+  assert_eq!(page.servers[0].total, 2);
+  assert!(
+    page.servers[0].resources.is_empty(),
+    "the window covers only the table header"
+  );
+  assert_eq!(page.page.first_line, 1);
   assert_eq!(
-    read.contents[1].text.as_deref(),
-    Some("[Binary content: image/png, 8 base64 chars]")
+    page.page.next_selector,
+    Some(vec!["folded:3-4".to_string()])
   );
 }
 
@@ -1003,10 +1077,12 @@ async fn every_mcp_method_is_answered_on_the_streaming_path() {
   };
   assert_eq!(value["tool"]["name"], "echo");
   assert!(
-    value["sdk"]
+    value["page"]["text"]
       .as_str()
       .unwrap_or_default()
-      .contains("type Alpha_EchoArgs")
+      .contains("type Alpha_EchoArgs"),
+    "the node pages the schema-ts document: {}",
+    value["page"]["text"]
   );
 
   let (stream, _stop) = task(request(

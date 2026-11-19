@@ -21,7 +21,7 @@
  * write and its verdict, and the core's port is synchronous by contract; the only
  * promise in this module is the one `HostResultPort` requires.
  */
-import { CoreError } from 'arcanist'
+import { CoreError, readResultPage } from 'arcanist'
 import {
   ResultCoreError,
   openStore,
@@ -39,7 +39,6 @@ import {
 } from 'result-core-wasm'
 
 import { createResultFileBridge } from '#dsh-grimoire/result/bridge'
-import { selectResultItems } from '#dsh-grimoire/result/selection'
 
 import type { Logger } from '@deepseek-ai/cordis'
 import type { FailureCode, HostResultPort, ResultReadInput } from 'arcanist'
@@ -242,13 +241,7 @@ class Results implements HostResultProvider {
       last_read_s: Math.trunc(row.modifiedMs / 1000),
       closed: row.closed,
     }))
-    const page = selectResultItems(infos, selector)
-    return {
-      results: [...page.items],
-      total: page.total,
-      truncated: page.truncated,
-      ...(page.nextSelector === undefined ? {} : { next_selector: [...page.nextSelector] }),
-    }
+    return core(() => readResultPage(infos, selector))
   }
 
   async read(agentId: string, id: string, input: ResultReadInput): Promise<ResultReadResult> {

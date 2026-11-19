@@ -1,8 +1,25 @@
 export { CoreError } from '#arcanist/domain/errors'
 export { readItems } from '#arcanist/selection/items'
+export {
+  readLinePage,
+  readMcpCatalog,
+  readMcpResource,
+  readMcpResources,
+  readResultPage,
+} from '#arcanist/selection/core'
 export { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
 
 export type { ItemPage } from '#arcanist/selection/items'
+export type {
+  McpAddressFact,
+  McpCatalogPage,
+  McpCatalogServerFact,
+  McpListingPage,
+  McpListingServerFact,
+  McpResourcePage,
+  McpResourcePartFact,
+  McpToolFact,
+} from '#arcanist/selection/core'
 export type { ReadCapability } from '#arcanist/selection/capabilities'
 
 export type { FailureCode, Json } from '#arcanist/domain/errors'

@@ -124,6 +124,35 @@ pub struct WorkspaceInfo {
   pub environment: Option<WorkspaceEnvironment>,
 }
 
+/// Request live workspace facts, optionally with a page of the status document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WorkspaceStatusParams {
+  pub name: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub selector: Option<Vec<String>>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub view: Option<WorkspaceStatusView>,
+}
+
+/// Which document to read from the live workspace observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceStatusView {
+  Lsp,
+}
+
+/// The decorated observation and its page when a view was requested.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WorkspaceStatusResult {
+  #[serde(flatten)]
+  pub info: WorkspaceInfo,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub page: Option<super::shared::ReadPage>,
+}
+
 /// `workspace.open` parameters. Reusing a registered name or canonical root is
 /// rejected as `ws_name_taken` or `ws_path_taken`; open is not idempotent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

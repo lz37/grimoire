@@ -126,7 +126,9 @@ fn a_generation_change_drops_the_checkpoints_of_that_file() {
     Checkpoints {
       generation,
       points: vec![(0, 1)],
+      folded: vec![(0, 1)],
       total_lines: 1,
+      total_folded: 1,
       first_line: 1,
       partial_first_line: false,
       bytes: 0,

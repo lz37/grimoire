@@ -11,12 +11,14 @@ import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
 import { readJobPage } from '#arcanist/selection/core'
 import { assertSelector } from '#arcanist/selection/schema'
 
-import type { JobInfo } from 'sigil'
+import type { JobInfo, ReadPage } from 'sigil'
 
 import type { Json } from '#arcanist/domain/errors'
 import type { Permissions } from '#arcanist/domain/permissions'
 import type { Scope } from '#arcanist/domain/scope'
+import type { JobViewResult } from '#arcanist/sources/types'
 import type { Operation, OperationContext } from '#arcanist/tools/pipeline'
+import type { Produced } from '#arcanist/tools/produced'
 import type { OperationTable } from '#arcanist/tools/registry'
 
 /** One target a job listing will query, after resolution and authorization. */
@@ -162,15 +164,86 @@ type JobAnswer =
   | { readonly plan: JobTargetPlan; readonly failure: JobTargetFailure }
 
 /**
+ * The host envelope: the answer's own page and the continuation hint.
+ *
+ * The value is the action's answer — the selected job facts, the retained
+ * total, and the page — plus the failure rows a target that could not answer
+ * contributes, empty when every target answered. The body is the page's text
+ * verbatim; only the hint is added.
+ */
+function jobEnvelope(
+  jobs: Json[],
+  total: number,
+  page: ReadPage,
+  failures: readonly JobTargetFailure[],
+  targets: readonly string[] | undefined,
+): Produced {
+  const next =
+    page.next_selector === undefined
+      ? undefined
+      : targets === undefined
+        ? `job_ls { selector: ${JSON.stringify(page.next_selector)} }`
+        : `job_ls { targets: ${JSON.stringify(targets)}, selector: ${JSON.stringify(page.next_selector)} }`
+  const text = next === undefined ? page.text : `${page.text}\nnext: ${next}`
+  return textProduced(
+    {
+      jobs,
+      total,
+      page,
+      failures: failures.map((failure) => ({
+        target: failure.target,
+        code: failure.code,
+        message: failure.message,
+      })),
+    },
+    text,
+  )
+}
+
+/**
+ * Merge every target's facts into one document and page it here.
+ *
+ * This is the path a fanned-out listing and a single failed read take: the
+ * merged facts are sorted and laid out once by the shared renderer, so the
+ * document has one global coordinate and one continuation across targets.
+ */
+function mergedDocument(
+  rows: readonly JobListRow[],
+  failures: readonly JobTargetFailure[],
+  selector: readonly string[] | undefined,
+  targets: readonly string[] | undefined,
+): Produced {
+  const page = readJobPage(rows, failures, selector)
+  return jobEnvelope(
+    page.jobIndices.map((index) => rowValue(rows[index])),
+    rows.length,
+    {
+      text: page.text,
+      first_line: Math.max(1, page.pageStart),
+      last_line: page.lastLine,
+      total_lines: page.totalLines,
+      truncated: page.truncated,
+      ...(page.nextSelector === undefined ? {} : { next_selector: [...page.nextSelector] }),
+    },
+    failures,
+    targets,
+  )
+}
+
+/**
  * `job.list`: background jobs across one or more targets.
  *
  * An omitted `targets` lists every permission-visible target; an explicit list
  * is exactly the targets it names, and an explicitly empty list is refused. Each
  * target is resolved and authorized before any node is asked, aliases that name
- * the same node are queried once, and the merged facts become one Markdown
- * document with one selector — so page boundaries are stable across targets. A
- * target that cannot answer stays visible inside that document rather than
- * disappearing.
+ * the same node are queried once, and the answer is one pageable document — so
+ * page boundaries are stable. A target that cannot answer stays visible inside
+ * that document rather than disappearing.
+ *
+ * One resolved node answers with its own rendered document: it folds and pages
+ * exactly once, and this side forwards that page. Several nodes cannot see each
+ * other's jobs, so each returns complete neutral facts and the host merges them
+ * into one document with one global coordinate.
  */
 export const jobList: Operation = async (args, ctx) => {
   const selector = optionalStrings(args, 'selector')
@@ -184,8 +257,32 @@ export const jobList: Operation = async (args, ctx) => {
   }
   const plans = targets === undefined ? await visibleTargets(ctx) : explicitTargets(targets, ctx)
 
-  // Every target is queried once and answers on its own: one node's failure
-  // cannot hide another node's rows, and `Promise.all` keeps the plan order.
+  // One node, however it was spelled or found: its own document is the answer.
+  // A failed read still has to keep the target visible, so it falls through to
+  // the merged document that renders the failure row.
+  if (plans.length === 1) {
+    const plan = plans[0]
+    let answer: JobViewResult
+    try {
+      answer = await ctx.job.view({
+        node: plan.node,
+        target: plan.target,
+        selector: selector ?? [],
+      })
+    } catch (error) {
+      return mergedDocument([], [failureOf(plan.target, error)], selector, targets)
+    }
+    return jobEnvelope(
+      answer.jobs.map((job) => rowValue({ target: plan.target, node: plan.node, job })),
+      answer.total,
+      answer.page,
+      [],
+      targets,
+    )
+  }
+
+  // Zero targets is the empty document; several targets are asked once each and
+  // answer on their own, so one node's failure cannot hide another node's rows.
   const answers: JobAnswer[] = await Promise.all(
     plans.map(async (plan): Promise<JobAnswer> => {
       try {
@@ -208,33 +305,7 @@ export const jobList: Operation = async (args, ctx) => {
     }
   }
 
-  // The core sorts the merged facts, lays them out as one Markdown table, and
-  // pages the whole document: job rows first, then the targets that failed.
-  const page = readJobPage(rows, failures, selector)
-  const next =
-    page.nextSelector === undefined
-      ? undefined
-      : targets === undefined
-        ? `job_ls { selector: ${JSON.stringify(page.nextSelector)} }`
-        : `job_ls { targets: ${JSON.stringify(targets)}, selector: ${JSON.stringify(page.nextSelector)} }`
-  const text = next === undefined ? page.text : `${page.text}\nnext: ${next}`
-  return textProduced(
-    {
-      jobs: page.jobIndices.map((index) => rowValue(rows[index])),
-      total: rows.length,
-      first_line: Math.max(1, page.pageStart),
-      last_line: page.lastLine,
-      total_lines: page.totalLines,
-      truncated: page.truncated,
-      failures: failures.map((failure) => ({
-        target: failure.target,
-        code: failure.code,
-        message: failure.message,
-      })),
-      ...(page.nextSelector === undefined ? {} : { next_selector: [...page.nextSelector] }),
-    },
-    text,
-  )
+  return mergedDocument(rows, failures, selector, targets)
 }
 
 /**

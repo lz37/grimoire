@@ -18,25 +18,14 @@ import {
 
 import { CoreError } from '#arcanist/domain/errors'
 import { textProduced } from '#arcanist/render/text'
-import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
-import { readItems } from '#arcanist/selection/items'
+
+import type { WorkspaceStatusResult } from 'sigil'
 
 import type { Json } from '#arcanist/domain/errors'
 import type { Scope } from '#arcanist/domain/scope'
 import type { RpcPort } from '#arcanist/ports/types'
 import type { LspInput, LspOp, LspSource } from '#arcanist/sources/types'
 import type { Produced } from '#arcanist/tools/produced'
-
-/**
- * The `lsp` half of a `workspace.status` answer.
- *
- * Each row is a configured server and its state, spelled exactly as the wire
- * spells it (`server`, `status`); a projection that renamed the field would
- * report `undefined` where the model needs a server name.
- */
-interface LspServices {
-  readonly lsp?: readonly { readonly server: string; readonly status?: string }[]
-}
 
 /** The wire method one flat LSP operation sends. */
 const METHOD_BY_LSP_OP: Readonly<Record<LspOp, string>> = {
@@ -75,10 +64,24 @@ function countOf(value: unknown): number | undefined {
 }
 
 /** The continuation hint naming the public tool that reads on. */
-function flatNextNote(tool: string, server: string | undefined, next: unknown): string {
+function nextNote(
+  tool: string,
+  next: unknown,
+  workspace: string,
+  deadlineMs: number | undefined,
+  params: Record<string, unknown> = {},
+): string {
   if (!Array.isArray(next)) return ''
-  const owner = server === undefined ? '' : `server: ${JSON.stringify(server)}, `
-  return `\nnext: ${tool} { ${owner}selector: ${JSON.stringify(next)} }`
+  const fields = Object.entries({
+    target: `ws:${workspace}`,
+    ...params,
+    timeout: deadlineMs === undefined ? undefined : deadlineMs / 1_000,
+    selector: next,
+  })
+    .filter(([, value]) => value !== undefined)
+    .map(([key, value]) => `${key}: ${JSON.stringify(value)}`)
+    .join(', ')
+  return `\nnext: ${tool} { ${fields} }`
 }
 
 function renderProgress(value: unknown): string {
@@ -93,74 +96,6 @@ function renderProgress(value: unknown): string {
     ...(percentage === undefined ? [] : [`${percentage}%`]),
   ]
   return parts.length === 0 ? head : `${head}: ${parts.join(' ')}`
-}
-
-function renderDiagnostics(result: unknown): string {
-  const servers = arrayOf(recordOf(result)?.servers)
-  return (
-    servers
-      .map((server) => {
-        const row = recordOf(server)
-        const name = textOf(row?.server) ?? '?'
-        const error = recordOf(row?.error)
-        if (error !== undefined) return `${name}: ${textOf(error.message) ?? 'error'}`
-        const items = arrayOf(row?.diagnostics)
-        const lines = items.map((item) => {
-          const diagnostic = recordOf(item)
-          const message = textOf(diagnostic?.message) ?? ''
-          const range = recordOf(diagnostic?.range)
-          const start = recordOf(range?.start)
-          const line = countOf(start?.line)
-          return `${line === undefined ? '' : `${line + 1}: `}${message}`
-        })
-        const note = flatNextNote('lsp_diagnostics', name, row?.next_selector)
-        return `${name}: ${lines.join('; ') || 'ok'}${note}`
-      })
-      .join('\n') || '(no diagnostics)'
-  )
-}
-
-function renderLocations(
-  result: unknown,
-  op: 'definition' | 'implementation' | 'type_definition' | 'references',
-): string {
-  const servers = arrayOf(recordOf(result)?.servers)
-  return (
-    servers
-      .map((server) => {
-        const row = recordOf(server)
-        const name = textOf(row?.server) ?? '?'
-        const error = recordOf(row?.error)
-        if (error !== undefined) return `${name}: ${textOf(error.message) ?? 'error'}`
-        const locations = arrayOf(row?.locations).map((location) => {
-          const item = recordOf(location)
-          return `${textOf(item?.path) ?? '?'}:${countOf(item?.line) ?? '?'}:${countOf(item?.column) ?? '?'}`
-        })
-        const note = flatNextNote(`lsp_${op}`, name, row?.next_selector)
-        return `${name}: ${locations.join(', ') || '(none)'}${note}`
-      })
-      .join('\n') || '(no locations)'
-  )
-}
-
-function renderSymbols(result: unknown): string {
-  const servers = arrayOf(recordOf(result)?.servers)
-  return (
-    servers
-      .map((server) => {
-        const row = recordOf(server)
-        const name = textOf(row?.server) ?? '?'
-        const error = recordOf(row?.error)
-        if (error !== undefined) return `${name}: ${textOf(error.message) ?? 'error'}`
-        const symbols = arrayOf(row?.symbols).map((symbol) => {
-          const item = recordOf(symbol)
-          const container = textOf(item?.container)
-          return `${textOf(item?.name) ?? '?'} [${countOf(item?.kind) ?? '?'}] ${textOf(item?.path) ?? '?'}:${countOf(item?.line) ?? '?'}:${countOf(item?.column) ?? '?'}${container === undefined ? '' : ` in ${container}`}`
-        })
-        return `${name}: ${symbols.join(', ') || '(no symbols)'}${flatNextNote('lsp_symbols', name, row?.next_selector)}`
-      })
-      .join('\n') || '(no symbols)'
-  )
 }
 
 function renderEdits(value: unknown): string {
@@ -181,54 +116,32 @@ function renderOperations(value: unknown): string {
 }
 
 /**
- * The native logical text page, when the node answered in logical mode.
+ * The one page a read action answers with.
  *
- * One whole-answer page, never per server: its text is already the
- * deterministic rendering, and `page.next_selector` continues the same
- * logical/folded grammar. Item-mode answers omit `page` and keep their
- * structured server rows.
+ * Every read action — diagnostics, the four navigations, hover and symbols —
+ * returns the rendered Markdown document, never a second structured listing, so
+ * a node answer without it is a broken peer rather than an older shape to
+ * support.
  */
-function renderPage(result: unknown, op: LspOp): string | undefined {
+function renderPage(result: unknown, op: LspOp): string {
   const page = recordOf(recordOf(result)?.page)
-  if (page === undefined) return undefined
-  const text = textOf(page.text) ?? ''
-  const note = flatNextNote(`lsp_${op}`, undefined, page.next_selector)
-  return `${text || '(empty page)'}${note}`
+  if (page === undefined) {
+    throw new CoreError('upstream_error', `the node answered lsp_${op} without a page`, {
+      reason: 'invalid_response',
+      field: 'page',
+      tool: `lsp_${op}`,
+    })
+  }
+  return textOf(page.text) ?? ''
 }
 
 function renderCodeActions(result: unknown): string {
   const page = renderPage(result, 'code_actions')
-  const lines =
-    page === undefined
-      ? arrayOf(recordOf(result)?.servers).map((server) => {
-          const row = recordOf(server)
-          const name = textOf(row?.server) ?? '?'
-          const error = recordOf(row?.error)
-          if (error !== undefined) return `${name}: ${textOf(error.message) ?? 'error'}`
-          const actions = arrayOf(row?.actions).map((action) => {
-            const item = recordOf(action)
-            const kind = textOf(item?.kind)
-            const command = textOf(item?.command)
-            const disabled = textOf(item?.disabled)
-            const notes = [
-              ...(item?.has_edit === true ? ['edit'] : []),
-              ...(command === undefined ? [] : [`command ${command}`]),
-              ...(disabled === undefined ? [] : [`disabled: ${disabled}`]),
-            ]
-            return `${textOf(item?.title) ?? '?'}${kind === undefined ? '' : ` [${kind}]`}${notes.length === 0 ? '' : ` (${notes.join('; ')})`}`
-          })
-          return `${name}: ${actions.join(', ') || '(no actions)'}${flatNextNote('lsp_code_actions', undefined, row?.next_selector)}`
-        })
-      : [page]
   const applied = recordOf(recordOf(result)?.applied)
-  if (applied !== undefined) {
-    const error = recordOf(applied.error)
-    const outcome = applied.applied === true ? 'applied' : 'not applied'
-    lines.push(
-      `${textOf(applied.server) ?? '?'} "${textOf(applied.title) ?? '?'}": ${outcome}${error === undefined ? '' : ` — ${textOf(error.message) ?? 'error'}`} ${renderEdits(applied.edits)}${renderOperations(applied.operations)}`,
-    )
-  }
-  return lines.join('\n') || '(no code actions)'
+  if (applied === undefined) return page
+  const error = recordOf(applied.error)
+  const outcome = applied.applied === true ? 'applied' : 'not applied'
+  return `${page}\n${textOf(applied.server) ?? '?'} "${textOf(applied.title) ?? '?'}": ${outcome}${error === undefined ? '' : ` — ${textOf(error.message) ?? 'error'}`} ${renderEdits(applied.edits)}${renderOperations(applied.operations)}`
 }
 
 function renderRename(result: unknown): string {
@@ -302,16 +215,13 @@ function renderReload(result: unknown): string {
 function renderResult(result: unknown, op: LspOp): string {
   switch (op) {
     case 'diagnostics':
-      return renderPage(result, op) ?? renderDiagnostics(result)
     case 'definition':
     case 'implementation':
     case 'type_definition':
     case 'references':
-      return renderPage(result, op) ?? renderLocations(result, op)
     case 'hover':
-      return renderPage(result, op) ?? JSON.stringify(result, null, 2)
     case 'symbols':
-      return renderSymbols(result)
+      return renderPage(result, op)
     case 'code_actions':
       return renderCodeActions(result)
     case 'rename':
@@ -330,24 +240,13 @@ function renderResult(result: unknown, op: LspOp): string {
 }
 
 /**
- * The optional page discriminator, sent only by the five logical actions.
- *
- * Absent means the node's legacy item page; every item action omits it rather
- * than sending `"item"`, so the item path keeps its exact wire.
- */
-function profileParam(profile: LspInput['selectorProfile']): {
-  readonly selector_profile?: 'item' | 'logical'
-} {
-  return profile === undefined ? {} : { selector_profile: profile }
-}
-
-/**
  * The exact wire parameters one operation sends.
  *
  * Position fields cross as the same 1-based character pair the contracts
  * document: the node reads the document and converts to LSP's UTF-16
  * coordinates, so decrementing here would address a different character.
- * `column` and `symbol` stay alternatives because the node resolves both.
+ * `column` and `symbol` stay alternatives because the node resolves both, and
+ * `selector` always counts the lines of the one rendered document.
  */
 function paramsOf(op: LspOp, workspace: string, input: LspInput): Record<string, unknown> {
   const base = { workspace }
@@ -404,7 +303,6 @@ function paramsOf(op: LspOp, workspace: string, input: LspInput): Record<string,
         ...(input.query === undefined ? {} : { query: input.query }),
         ...(input.apply === undefined ? {} : { apply: input.apply }),
         ...(input.selector === undefined ? {} : { selector: input.selector }),
-        ...profileParam(input.selectorProfile),
       }
     case 'diagnostics':
       return {
@@ -412,7 +310,6 @@ function paramsOf(op: LspOp, workspace: string, input: LspInput): Record<string,
         path: input.path,
         ...(input.server === undefined ? {} : { server: input.server }),
         ...(input.selector === undefined ? {} : { selector: input.selector }),
-        ...profileParam(input.selectorProfile),
       }
     case 'definition':
     case 'implementation':
@@ -430,9 +327,6 @@ function paramsOf(op: LspOp, workspace: string, input: LspInput): Record<string,
           ? { include_declaration: input.includeDeclaration }
           : {}),
         ...(input.selector === undefined ? {} : { selector: input.selector }),
-        ...(op === 'type_definition' || op === 'references'
-          ? {}
-          : profileParam(input.selectorProfile)),
       }
   }
 }
@@ -447,30 +341,26 @@ export function lspSource(rpc: RpcPort): LspSource {
           'LSP needs a workspace target; pass target: "ws:<workspace>" or set a default target',
         )
       }
-      const params = { name: scope.workspace }
+      // The `lsp` view is the node's own rendered table of the servers it
+      // manages, paged by the shared core, so the listing is the same document
+      // `lsp_stat` would describe rather than a host-side rearrangement of it.
+      const params = { name: scope.workspace, view: 'lsp', selector: selector ?? [] }
       const status =
         deadlineMs === undefined
-          ? await rpc.request<LspServices>(scope.node, METHOD_WORKSPACE_STATUS, params)
-          : await rpc.request<LspServices>(scope.node, METHOD_WORKSPACE_STATUS, params, {
+          ? await rpc.request<WorkspaceStatusResult>(scope.node, METHOD_WORKSPACE_STATUS, params)
+          : await rpc.request<WorkspaceStatusResult>(scope.node, METHOD_WORKSPACE_STATUS, params, {
               deadlineMs,
             })
-      const rows = status.lsp ?? []
-      const page = readItems(rows, selector, READ_CAPABILITIES['lsp.list'])
-      const text = page.items.map((row) => `${row.server} (${row.status ?? 'unknown'})`).join('\n')
-      const continuation = flatNextNote('lsp_ls', undefined, page.nextSelector)
-      const notes = `${text || '(no language servers)'}${continuation}`
-      return textProduced(
-        {
-          servers: page.items.map((row) => ({
-            server: row.server,
-            ...(row.status === undefined ? {} : { status: row.status }),
-          })),
-          total: page.total,
-          truncated: page.truncated,
-          ...(page.nextSelector === undefined ? {} : { next_selector: [...page.nextSelector] }),
-        },
-        notes,
-      )
+      const page = status.page
+      if (page === undefined) {
+        throw new CoreError('upstream_error', 'the node answered workspace.status without a page', {
+          reason: 'invalid_response',
+          field: 'page',
+          tool: 'lsp_ls',
+        })
+      }
+      const text = `${page.text}${nextNote('lsp_ls', page.next_selector, scope.workspace, deadlineMs)}`
+      return textProduced(status, text)
     },
 
     async query(scope, op: LspOp, input: LspInput): Promise<Produced> {
@@ -485,7 +375,18 @@ export function lspSource(rpc: RpcPort): LspSource {
           : await rpc.request<unknown>(scope.node, method, params, {
               deadlineMs: input.deadlineMs,
             })
-      return textProduced(result as Json, renderResult(result, op))
+      const text = renderResult(result, op)
+      const next = recordOf(recordOf(result)?.page)?.next_selector
+      if (!Array.isArray(next)) return textProduced(result as Json, text)
+
+      const { workspace: _workspace, selector: _selector, ...replay } = params
+      if (op === 'code_actions') {
+        // Following a list page must not reapply the previous action.
+        delete replay.apply
+        delete replay.query
+      }
+      const note = nextNote(`lsp_${op}`, next, scope.workspace, input.deadlineMs, replay)
+      return textProduced(result as Json, `${text}${note}`)
     },
   }
 }

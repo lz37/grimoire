@@ -422,6 +422,63 @@ impl NodeBackend {
     info
   }
 
+  pub(super) fn workspace_status(
+    &self,
+    params: WorkspaceStatusParams,
+  ) -> Result<WorkspaceStatusResult, ProtocolError> {
+    let info = self.decorate(
+      self
+        .workspaces
+        .status(&WorkspaceNameParams { name: params.name })?,
+    );
+    let page = match (params.view, params.selector) {
+      (Some(WorkspaceStatusView::Lsp), tokens) => Some(
+        vfs_render::lsp::read_servers(&info.lsp, tokens.as_deref().unwrap_or_default(), LSP_LIST)
+          .map(Into::into)
+          .map_err(|error| error.protocol(&LSP_LIST.action))?,
+      ),
+      (None, Some(tokens)) => Some(
+        vfs_render::workspace::read_status(&info, &tokens)
+          .map_err(|error| error.protocol(&WORKSPACE_STATUS.action))?,
+      ),
+      (None, None) => None,
+    };
+    Ok(WorkspaceStatusResult { info, page })
+  }
+
+  pub(super) fn job_list(&self, params: JobListParams) -> Result<JobListResult, ProtocolError> {
+    let jobs = self.jobs.list();
+    let total = jobs.len() as u32;
+    let Some(view) = params.view else {
+      return Ok(JobListResult {
+        jobs,
+        total,
+        page: None,
+      });
+    };
+    let rendered = vfs_render::jobs::read_jobs(
+      jobs.iter().map(|job| vfs_render::jobs::JobRow {
+        target: &view.target,
+        node: "",
+        job,
+      }),
+      [],
+      &view.selector,
+      JOB_LIST,
+    )
+    .map_err(|error| error.protocol(&JOB_LIST.action))?;
+    let mut jobs: Vec<_> = jobs.into_iter().map(Some).collect();
+    Ok(JobListResult {
+      jobs: rendered
+        .job_indices
+        .into_iter()
+        .filter_map(|index| jobs[index].take())
+        .collect(),
+      total,
+      page: Some(rendered.page.into()),
+    })
+  }
+
   /// Every workspace, with the same overlay `workspace.status` applies.
   pub(super) fn decorated_list(
     &self,
@@ -509,20 +566,10 @@ impl NodeBackend {
         closed: file.closed,
       })
       .collect();
-    match select_items(
-      items,
-      params.selector.as_deref().unwrap_or_default(),
-      RESULT_LIST,
-      RESULT_LIST.default_items as usize,
-    ) {
-      Ok(page) => encode(Ok(ResultListResult {
-        results: page.items,
-        total: page.total,
-        truncated: page.truncated,
-        next_selector: page.next_selector,
-      })),
-      Err(error) => Terminal::Err(error),
-    }
+    encode(
+      vfs_render::results::read_results(items, params.selector.as_deref().unwrap_or_default())
+        .map_err(|error| error.protocol(&RESULT_LIST.action)),
+    )
   }
 
   /// `result.release`: delete one result. Releasing twice is not an error.

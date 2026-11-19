@@ -25,8 +25,8 @@ const MAX_TIMEOUT_SECONDS = 300
  * The call's selector, after the action's rules accepted it.
  *
  * The contract schema carries the selector property but not its coordinate
- * rules, so the operation is still the place that rejects `raw` on an item
- * action — the same check the source relies on.
+ * rules, so the operation is still the place that applies them — the same check
+ * the source relies on.
  */
 function selectorOf(
   args: ValidatedArgs,
@@ -129,7 +129,6 @@ export const lspDiagnostics: Operation = async (args, ctx) => {
   const input: LspInput = {
     path: requiredString(args, 'path'),
     ...(selector === undefined ? {} : { selector }),
-    selectorProfile: 'logical',
     deadlineMs: deadlineMsOf(args),
   }
   return ctx.lsp.query(lspScope(ctx), 'diagnostics', input)
@@ -146,7 +145,6 @@ function navigation(action: 'definition' | 'implementation' | 'type_definition')
       ...positionOf(args, action),
       ...(server === undefined ? {} : { server }),
       ...(selector === undefined ? {} : { selector }),
-      ...(action === 'type_definition' ? {} : ({ selectorProfile: 'logical' } as const)),
       deadlineMs: deadlineMsOf(args),
     }
     return ctx.lsp.query(lspScope(ctx), action, input)
@@ -196,7 +194,6 @@ export const lspHover: Operation = async (args, ctx) => {
     line: requiredNumber(args, 'line'),
     column: requiredNumber(args, 'column'),
     ...(selector === undefined ? {} : { selector }),
-    selectorProfile: 'logical',
     deadlineMs: deadlineMsOf(args),
   }
   return ctx.lsp.query(lspScope(ctx), 'hover', input)
@@ -228,7 +225,6 @@ export const lspCodeActions: Operation = async (args, ctx) => {
     ...(query === undefined ? {} : { query }),
     ...(apply === undefined ? {} : { apply }),
     ...(selector === undefined ? {} : { selector }),
-    selectorProfile: 'logical',
     deadlineMs: deadlineMsOf(args),
   }
   return ctx.lsp.query(lspScope(ctx), 'code_actions', input)

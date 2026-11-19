@@ -39,17 +39,16 @@ use futures_util::future::join_all;
 use serde_json::Value;
 use sigil_protocol::error::{ErrorCode, ProtocolError};
 use sigil_protocol::rpc::lsp::{
-  FormatStatus, LspDiagnosticsParams, LspDiagnosticsResult, LspFormat, LspHoverResult,
-  LspHoverServer, LspLocation, LspLocationsResult, LspLocationsServer, LspPositionParams, LspRange,
-  LspServerDiagnostics, LspSync,
+  FormatStatus, LspDiagnosticFacts, LspDiagnosticsParams, LspDiagnosticsResult, LspFormat,
+  LspHoverResult, LspLocation, LspLocationsResult, LspPositionParams, LspRange, LspSync,
 };
 use sigil_protocol::rpc::shared::{DETAIL_NOT_UTF8, REASON_INVALID_PARAMS, REASON_TASK_FAILED};
 use sigil_protocol::rpc::workspace::WorkspaceStatus;
 use vfs_core::{
-  LSP_DEFINITION, LSP_DEFINITION_LOGICAL, LSP_DIAGNOSTICS, LSP_DIAGNOSTICS_LOGICAL, LSP_HOVER,
-  LSP_HOVER_LOGICAL, LSP_IMPLEMENTATION, LSP_IMPLEMENTATION_LOGICAL, LSP_REFERENCES,
-  LSP_TYPE_DEFINITION, SelectedItems, select_items,
+  LSP_DEFINITION_LOGICAL, LSP_DIAGNOSTICS_LOGICAL, LSP_HOVER_LOGICAL, LSP_IMPLEMENTATION_LOGICAL,
+  LSP_REFERENCES, LSP_TYPE_DEFINITION,
 };
+use vfs_render::lsp::{ServerHover, ServerLocations, read_hover, read_locations};
 
 use super::config::LspServer;
 use super::docs::{Docs, VersionState, Wait};
@@ -1156,61 +1155,50 @@ async fn query(
     )
     .await?;
   let selector = params.selector.as_deref().unwrap_or_default();
-  let display = path::display(&path);
-  if page::logical(params.selector_profile) {
-    // The rendered document is the page, so no row is paged by item and none of
-    // them carries a continuation of its own.
-    let rows: Vec<LspServerDiagnostics> = answer
+  // The document is named the way the same call accepts it back: relative to the
+  // root a named workspace is addressed by, or the target's own absolute spelling
+  // for a bare path. The canonical path stays what the answer was computed for.
+  let model = path::model(&path, params.workspace.as_deref().map(|_| root.as_path()));
+  // Every server keeps a section, and one that failed states its own error
+  // there: the document is the answer, so no server's answer is dropped and
+  // none is paged a second time.
+  let page = {
+    let rows: Vec<vfs_render::lsp::ServerDiagnostics<'_>> = answer
       .servers
-      .into_iter()
-      .map(|answer| LspServerDiagnostics {
-        server: answer.server,
-        total: page::count(answer.diagnostics.len()),
-        diagnostics: answer.diagnostics,
-        truncated: false,
-        next_selector: None,
-        error: answer.error,
+      .iter()
+      .map(|server| vfs_render::lsp::ServerDiagnostics {
+        server: &server.server,
+        error: server.error.as_ref(),
+        diagnostics: &server.diagnostics,
       })
       .collect();
-    let rendered = page::page(
-      &page::diagnostics_document(&rows),
-      selector,
-      LSP_DIAGNOSTICS_LOGICAL,
-    )?;
-    return Ok(LspDiagnosticsResult {
-      workspace,
-      path: display,
-      version: answer.version,
-      servers: Vec::new(),
-      page: Some(rendered),
-    });
-  }
-  let servers = answer
-    .servers
-    .into_iter()
-    .map(|answer| {
-      let page: SelectedItems<serde_json::Value> = select_items(
-        answer.diagnostics,
-        selector,
-        LSP_DIAGNOSTICS,
-        LSP_DIAGNOSTICS.default_items as usize,
-      )?;
-      Ok(LspServerDiagnostics {
-        server: answer.server,
-        diagnostics: page.items,
-        total: page.total,
-        truncated: page.truncated,
-        next_selector: page.next_selector,
-        error: answer.error,
+    let capability = LSP_DIAGNOSTICS_LOGICAL;
+    page::read(
+      vfs_render::lsp::read_diagnostics(&rows, selector, capability.clone()),
+      capability.action.as_ref(),
+    )?
+  };
+  // A caller that pinned a version asked about one write's bytes — a mutation's
+  // own receipts — so it also gets the answers as facts. The unpinned public
+  // read has the page alone, and the facts move out of the same answer rather
+  // than being asked for twice.
+  let servers = params.version.map(|_| {
+    answer
+      .servers
+      .into_iter()
+      .map(|server| LspDiagnosticFacts {
+        server: server.server,
+        diagnostics: server.diagnostics,
+        error: server.error,
       })
-    })
-    .collect::<Result<Vec<_>, ProtocolError>>()?;
+      .collect()
+  });
   Ok(LspDiagnosticsResult {
     workspace,
-    path: display,
+    path: model,
     version: answer.version,
+    page,
     servers,
-    page: None,
   })
 }
 
@@ -1348,129 +1336,80 @@ async fn asked(
       budget,
     )
     .await?;
-  let display = path::display(&path);
+  // Every navigation call names a workspace, so the document and every location
+  // it points at are spelled relative to that root; a path beside the root keeps
+  // its absolute spelling. The canonical paths are what positions are converted
+  // against and what the server was asked about.
+  let model = path::model(&path, Some(&root));
   let mut files = super::position::Files::new();
   let selector = params.selector.as_deref().unwrap_or_default();
-  let logical = page::logical(params.selector_profile);
   let value = match which {
     Navigation::Definition
     | Navigation::References
     | Navigation::Implementation
     | Navigation::TypeDefinition => {
-      // The item capability and the rendered one, if this method has a rendered
-      // form at all: a navigation the item tools own refuses the profile rather
-      // than reading the caller's lines as items.
-      let (item, rendered) = match which {
-        Navigation::Definition => (LSP_DEFINITION, Some(LSP_DEFINITION_LOGICAL)),
-        Navigation::References => (LSP_REFERENCES, None),
-        Navigation::Implementation => (LSP_IMPLEMENTATION, Some(LSP_IMPLEMENTATION_LOGICAL)),
-        Navigation::TypeDefinition => (LSP_TYPE_DEFINITION, None),
+      let capability = match which {
+        Navigation::Definition => LSP_DEFINITION_LOGICAL,
+        Navigation::References => LSP_REFERENCES,
+        Navigation::Implementation => LSP_IMPLEMENTATION_LOGICAL,
+        Navigation::TypeDefinition => LSP_TYPE_DEFINITION,
         Navigation::Hover => unreachable!("hover is not a location answer"),
       };
-      let rendered = match (logical, rendered) {
-        (false, _) => None,
-        (true, Some(capability)) => Some(capability),
-        (true, None) => return Err(page::refuse_logical(&item.action)),
-      };
-      let mut rows: Vec<LspLocationsServer> = Vec::with_capacity(answers.len());
-      for answer in &answers {
-        let all = answer
-          .value
-          .as_ref()
-          .map(|value| locations(&mut files, value))
-          .unwrap_or_default();
-        rows.push(match &rendered {
-          // Nothing is paged by item in this profile: the rendered document is
-          // the page, and a row only carries what it renders.
-          Some(_) => LspLocationsServer {
-            server: answer.server.clone(),
-            total: page::count(all.len()),
-            locations: all,
-            truncated: false,
-            next_selector: None,
-            error: answer.error.clone(),
-          },
-          None => {
-            let page = select_items(all, selector, item.clone(), item.default_items as usize)?;
-            LspLocationsServer {
-              server: answer.server.clone(),
-              locations: page.items,
-              total: page.total,
-              truncated: page.truncated,
-              next_selector: page.next_selector,
-              error: answer.error.clone(),
-            }
-          }
-        });
-      }
-      match rendered {
-        Some(capability) => {
-          let rendered = page::page(&page::locations_document(&rows), selector, capability)?;
-          encode_navigation(LspLocationsResult {
-            workspace,
-            path: display,
-            servers: Vec::new(),
-            page: Some(rendered),
-          })?
-        }
-        None => encode_navigation(LspLocationsResult {
-          workspace,
-          path: display,
-          servers: rows,
-          page: None,
-        })?,
-      }
-    }
-    Navigation::Hover => {
-      let rows: Vec<LspHoverServer> = answers
+      // Each server's locations are projected once and lent to the document, so
+      // the renderer reads the same facts the answer holds.
+      let projected: Vec<Vec<LspLocation>> = answers
         .iter()
-        .map(|answer| match (&answer.value, &answer.error) {
-          (Some(value), _) => {
-            let (contents, range) = hovered(&mut files, &path, value);
-            LspHoverServer {
-              server: answer.server.clone(),
-              contents,
-              range,
-              error: None,
-            }
-          }
-          (None, error) => LspHoverServer {
-            server: answer.server.clone(),
-            contents: String::new(),
-            range: None,
-            error: error.clone(),
-          },
+        .map(|answer| {
+          answer
+            .value
+            .as_ref()
+            .map(|value| locations(&mut files, &root, value))
+            .unwrap_or_default()
         })
         .collect();
-      if logical {
-        // The row counts describe the empty `servers` page; the page's own
-        // `truncated` and `next_selector` are the continuation a caller reads.
-        let rendered = page::page(
-          &page::hover_document(&rows, &display),
-          selector,
-          LSP_HOVER_LOGICAL,
-        )?;
-        encode_navigation(LspHoverResult {
-          workspace,
-          path: display,
-          servers: Vec::new(),
-          total: 0,
-          truncated: false,
-          next_selector: None,
-          page: Some(rendered),
-        })?
-      } else {
-        let page = select_items(rows, selector, LSP_HOVER, LSP_HOVER.default_items as usize)?;
-        encode_navigation(LspHoverResult {
-          workspace,
-          path: display,
-          servers: page.items,
-          total: page.total,
-          truncated: page.truncated,
-          next_selector: page.next_selector,
-          page: None,
-        })?
-      }
+      let rows: Vec<ServerLocations<'_>> = answers
+        .iter()
+        .zip(&projected)
+        .map(|(answer, locations)| ServerLocations {
+          server: &answer.server,
+          error: answer.error.as_ref(),
+          locations,
+        })
+        .collect();
+      let page = read_locations(&rows, selector, capability.clone());
+      encode_navigation(LspLocationsResult {
+        workspace,
+        path: model,
+        page: page::read(page, capability.action.as_ref())?,
+      })?
+    }
+    Navigation::Hover => {
+      // Hover text is the server's own prose or Markdown: it is supplied line
+      // for line, with the span the server attributed it to.
+      let projected: Vec<(String, Option<LspRange>)> = answers
+        .iter()
+        .map(|answer| match &answer.value {
+          Some(value) => hovered(&mut files, &path, value),
+          None => (String::new(), None),
+        })
+        .collect();
+      let rows: Vec<ServerHover<'_>> = answers
+        .iter()
+        .zip(&projected)
+        .map(|(answer, (contents, range))| ServerHover {
+          server: &answer.server,
+          error: answer.error.as_ref(),
+          contents,
+          range: *range,
+        })
+        .collect();
+      let capability = LSP_HOVER_LOGICAL;
+      let page = read_hover(&rows, &model, selector, capability.clone());
+      encode_navigation(LspHoverResult {
+        workspace,
+        path: model,
+        page: page::read(page, capability.action.as_ref())?,
+      })?
     }
   };
   Ok(value)
@@ -1480,8 +1419,12 @@ async fn asked(
 ///
 /// A server may answer `null`, one `Location`, one `LocationLink`, or an array of
 /// either. A location that is not a `file:` URI has no path to report and is
-/// dropped: this protocol reports files, not opaque addresses.
-fn locations(files: &mut super::position::Files, value: &Value) -> Vec<LspLocation> {
+/// dropped: this protocol reports files, not opaque addresses. Each path is
+/// projected against the workspace root the call was made through, so a hit
+/// inside the workspace is the spelling that same target's `read` takes; a target
+/// beside the root keeps its absolute spelling. Positions are converted against
+/// the canonical path, never against the spelling the answer shows.
+fn locations(files: &mut super::position::Files, root: &Path, value: &Value) -> Vec<LspLocation> {
   let entries: Vec<&Value> = match value {
     Value::Null => Vec::new(),
     Value::Array(items) => items.iter().collect(),
@@ -1518,7 +1461,7 @@ fn locations(files: &mut super::position::Files, value: &Value) -> Vec<LspLocati
     };
     let point = files.point(&target, line as u32 + 1, character as u32);
     out.push(LspLocation {
-      path: path::display(&target),
+      path: path::model(&target, Some(root)),
       line: point.line,
       column: point.column,
     });

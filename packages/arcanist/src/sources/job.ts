@@ -2,7 +2,7 @@ import { METHOD_JOB_KILL, METHOD_JOB_LIST } from 'sigil'
 
 import { textProduced } from '#arcanist/render/text'
 
-import type { JobInfo, JobKillResult, JobListResult } from 'sigil'
+import type { JobKillResult, JobListResult, ReadPage } from 'sigil'
 
 import type { RpcPort } from '#arcanist/ports/types'
 import type { JobSource } from '#arcanist/sources/types'
@@ -18,16 +18,23 @@ import type { JobSource } from '#arcanist/sources/types'
 export function jobSource(rpc: RpcPort): JobSource {
   return {
     async list(scope) {
-      // The node still windows its own listing, so the host follows the
-      // continuation it answers with and returns the retained jobs as one set.
-      const jobs: JobInfo[] = []
-      let selector = ['1-']
-      for (;;) {
-        const result = await rpc.request<JobListResult>(scope.node, METHOD_JOB_LIST, { selector })
-        jobs.push(...result.jobs)
-        if (result.next_selector === undefined) return jobs
-        selector = result.next_selector
-      }
+      // Neutral facts: no selector and no rendering. A host merging several
+      // targets gets every retained job in one answer and renders the merged
+      // document itself.
+      const result = await rpc.request<JobListResult>(scope.node, METHOD_JOB_LIST, {})
+      return result.jobs
+    },
+
+    async view(input) {
+      // One target's own document. The node owns the layout, the fold and the
+      // page, so the answer already carries the selected jobs and the page the
+      // caller reads; this side forwards both without re-reading the body.
+      const result = await rpc.request<JobListResult & { page: ReadPage }>(
+        input.node,
+        METHOD_JOB_LIST,
+        { view: { target: input.target, selector: [...input.selector] } },
+      )
+      return { jobs: result.jobs, total: result.total, page: result.page }
     },
 
     async kill(input) {

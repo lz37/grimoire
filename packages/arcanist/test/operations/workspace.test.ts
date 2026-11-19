@@ -229,11 +229,11 @@ describe('flat workspace operations', () => {
     ])
   })
 
-  it('rejects raw on the combined service page before the node is asked', async () => {
+  it('rejects mixed coordinates before the node is asked', async () => {
     const status = vi.fn(async () => ok)
     const ctx = context({ kind: 'workspace', node: 'dev', workspace: 'proj' }, { status })
 
-    await expect(workspaceStatus({ selector: ['raw'] }, ctx)).rejects.toMatchObject({
+    await expect(workspaceStatus({ selector: ['1-2', 'folded:3'] }, ctx)).rejects.toMatchObject({
       code: 'bad_frame',
       data: { reason: 'selector_unsupported', action: 'workspace.status' },
     })

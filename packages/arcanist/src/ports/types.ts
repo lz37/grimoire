@@ -1,8 +1,9 @@
 import type {
   FsImageTransform,
+  McpListResult,
+  McpResourcesResult,
   McpResult,
-  McpServerResources,
-  McpServerTools,
+  ReadPage,
   ResultListResult,
   ResultReadResult,
 } from 'sigil'
@@ -119,9 +120,8 @@ export interface HostMcpCallOptions {
 
 /** One host tool description rendered by the shared schema-ts core. */
 export interface HostMcpToolDescription {
-  readonly server: string
   readonly tool: Json
-  readonly sdk: string
+  readonly page: ReadPage
 }
 
 /** One accepted host reload's final server state. */
@@ -135,25 +135,22 @@ export interface HostMcpReloadOutcome {
 /**
  * The host plane's own MCP servers, when this deployment mounted them.
  *
- * Neutral on purpose: it names a server (and the item window a `mcp_ls` pages)
- * or a server/tool/argument triple with its budget, and answers the wire's own
- * DTOs. The provider owns the stdio runtime, the catalog it enumerates and the
+ * The provider reads one shared Markdown page of the selected catalogue, or
+ * performs one server/tool/argument exchange within its budget. It answers the
+ * wire's own DTOs, owns the stdio runtime, the catalogue it enumerates and the
  * host result an oversized call stored; nothing here speaks an SDK type, parses
  * a selector, or reads a result file. Absent means the deployment has no host
  * MCP plane at all, so a `global` MCP call refuses rather than addressing a node.
  */
 export interface HostMcpPort {
-  /**
-   * One page of tool summaries per selected server.
-   *
-   * `server` narrows to one configured server; the selector pages its tool
-   * summaries, and each row carries its own `total`, `truncated`, and
-   * `next_selector`, exactly as the node reports them.
-   */
-  list(server?: string, selector?: readonly string[]): Promise<readonly McpServerTools[]>
-  resources(server: string, selector?: readonly string[]): Promise<readonly McpServerResources[]>
+  list(server?: string, selector?: readonly string[]): Promise<McpListResult>
+  resources(server: string, selector?: readonly string[]): Promise<McpResourcesResult>
   resource(server: string, uri: string, selector?: readonly string[]): Promise<McpResult>
-  describe(server: string, tool: string): Promise<HostMcpToolDescription>
+  describe(
+    server: string,
+    tool: string,
+    selector?: readonly string[],
+  ): Promise<HostMcpToolDescription>
   reload(
     server: string | undefined,
     options: { readonly timeout: number },

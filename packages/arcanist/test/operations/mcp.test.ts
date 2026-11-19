@@ -36,7 +36,7 @@ const project: ResolvedTarget = { kind: 'workspace', node: 'dev', workspace: 'pr
 const host: ResolvedTarget = { kind: 'global' }
 
 describe('mcpList', () => {
-  it('forwards the server and item selector through a workspace target', async () => {
+  it('forwards the server and logical selector through a workspace target', async () => {
     const list = vi.fn(ok)
     const ctx = context(project, { bindings: bindingsHolding('dev'), mcp: mcpWith({ list }) })
 
@@ -62,26 +62,30 @@ describe('mcpList', () => {
     )
   })
 
-  it('needs a server before a selector can page tools', async () => {
+  it('pages the whole catalog without naming a server', async () => {
     const list = vi.fn(ok)
     const ctx = context(dev, { mcp: mcpWith({ list }) })
 
-    await expect(mcpList({ selector: ['1-32'] }, ctx)).rejects.toMatchObject({
-      code: 'bad_frame',
-      data: { reason: 'target_required', field: 'selector' },
-    })
-    expect(list).not.toHaveBeenCalled()
+    await mcpList({ selector: ['folded:1-12'] }, ctx)
+
+    expect(list).toHaveBeenCalledWith(
+      { node: 'dev', workspace: undefined, root: undefined },
+      undefined,
+      ['folded:1-12'],
+    )
   })
 
-  it('rejects raw on an item selector', async () => {
+  it('accepts raw because the catalog is a rendered document', async () => {
     const list = vi.fn(ok)
     const ctx = context(dev, { mcp: mcpWith({ list }) })
 
-    await expect(mcpList({ server: 'files', selector: ['raw'] }, ctx)).rejects.toMatchObject({
-      code: 'bad_frame',
-      data: { reason: 'selector_unsupported', kind: 'raw' },
-    })
-    expect(list).not.toHaveBeenCalled()
+    await mcpList({ server: 'files', selector: ['raw'] }, ctx)
+
+    expect(list).toHaveBeenCalledWith(
+      { node: 'dev', workspace: undefined, root: undefined },
+      'files',
+      ['raw'],
+    )
   })
 
   it('routes a global target to the host plane and never to a node', async () => {
@@ -106,15 +110,13 @@ describe('mcpList', () => {
     expect(list).not.toHaveBeenCalled()
   })
 
-  it('needs a server before a global selector can page host tools', async () => {
+  it('pages the whole host catalog without naming a server', async () => {
     const hostList = vi.fn(ok)
     const ctx = context(host, { mcp: mcpWith({ hostList }) })
 
-    await expect(mcpList({ selector: ['1-32'] }, ctx)).rejects.toMatchObject({
-      code: 'bad_frame',
-      data: { reason: 'target_required', field: 'selector' },
-    })
-    expect(hostList).not.toHaveBeenCalled()
+    await mcpList({ selector: ['folded:1-12'] }, ctx)
+
+    expect(hostList).toHaveBeenCalledWith(undefined, ['folded:1-12'])
   })
 
   it('keeps a node target on the node plane', async () => {
@@ -134,7 +136,7 @@ describe('mcpList', () => {
 })
 
 describe('mcpResources', () => {
-  it('forwards the one required server and its item selector', async () => {
+  it('forwards the one required server and its logical selector', async () => {
     const resources = vi.fn(ok)
     const ctx = context(dev, { mcp: mcpWith({ resources }) })
 
@@ -147,15 +149,17 @@ describe('mcpResources', () => {
     )
   })
 
-  it('rejects raw on an item selector', async () => {
+  it('accepts raw because the listing is a rendered document', async () => {
     const resources = vi.fn(ok)
     const ctx = context(dev, { mcp: mcpWith({ resources }) })
 
-    await expect(mcpResources({ server: 'files', selector: ['raw'] }, ctx)).rejects.toMatchObject({
-      code: 'bad_frame',
-      data: { reason: 'selector_unsupported', kind: 'raw' },
-    })
-    expect(resources).not.toHaveBeenCalled()
+    await mcpResources({ server: 'files', selector: ['raw'] }, ctx)
+
+    expect(resources).toHaveBeenCalledWith(
+      { node: 'dev', workspace: undefined, root: undefined },
+      'files',
+      ['raw'],
+    )
   })
   it('routes a global resource list only to the host plane', async () => {
     const resources = vi.fn(ok)
@@ -170,7 +174,7 @@ describe('mcpResources', () => {
 })
 
 describe('mcpResource', () => {
-  it('forwards the URI and real-line selector without an inline budget', async () => {
+  it('forwards the URI and logical selector without an inline budget', async () => {
     const resource = vi.fn(ok)
     const ctx = context(dev, { mcp: mcpWith({ resource }) })
 
@@ -242,7 +246,7 @@ describe('mcpToolDescribe', () => {
     )
   })
 
-  it('accepts raw because the description is paged as real lines', async () => {
+  it('accepts raw because the description is a rendered document', async () => {
     const describeTool = vi.fn(ok)
     const ctx = context(dev, { mcp: mcpWith({ describe: describeTool }) })
 

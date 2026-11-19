@@ -114,7 +114,7 @@ pub fn read_text(
 mod tests {
   use super::{read_text, read_text_page};
   use crate::fold::CONTINUATION;
-  use crate::{FS_LIST, FS_READ, RESULT_READ, SelectorError};
+  use crate::{FS_READ, RESULT_READ, SelectorError, WORKSPACE_LIST};
 
   fn tokens(tokens: &[&str]) -> Vec<String> {
     tokens.iter().map(|token| token.to_string()).collect()
@@ -169,12 +169,15 @@ mod tests {
   }
 
   #[test]
-  fn a_stored_result_keeps_its_real_line_default() {
-    let input = "x\n".repeat(301);
+  fn a_stored_result_defaults_to_folded_lines() {
+    let input = "x\n".repeat(2001);
     let page = read_text(&input, &[], RESULT_READ).expect("page");
-    assert_eq!(page.last_line, 300);
+    assert_eq!(page.last_line, 2_000);
     assert!(page.truncated);
-    assert_eq!(page.next_selector, Some(vec!["301-301".to_string()]));
+    assert_eq!(
+      page.next_selector,
+      Some(vec!["folded:2001-2001".to_string()])
+    );
   }
 
   #[test]
@@ -230,8 +233,8 @@ mod tests {
 
   #[test]
   fn raw_is_refused_where_the_action_has_no_numbering() {
-    let error =
-      read_text("a\n", &tokens(&["raw"]), FS_LIST).expect_err("items do not have line numbers");
+    let error = read_text("a\n", &tokens(&["raw"]), WORKSPACE_LIST)
+      .expect_err("items do not have line numbers");
     assert!(matches!(error, SelectorError::RawUnsupported { .. }));
   }
 }

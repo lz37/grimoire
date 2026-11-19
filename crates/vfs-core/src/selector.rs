@@ -584,7 +584,7 @@ fn number(text: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
   use super::{Coordinate, Selector, Span};
-  use crate::{FS_READ, MCP_TOOL_DESCRIBE, NODE_INFO, RESULT_READ};
+  use crate::{FS_READ, MCP_TOOL_DESCRIBE, NODE_INFO, RESULT_READ, WORKSPACE_LIST};
 
   fn parse(tokens: &[&str]) -> Selector {
     Selector::parse(tokens.iter().copied(), FS_READ).expect("valid selector")
@@ -592,11 +592,14 @@ mod tests {
 
   #[test]
   fn defaults_follow_the_capability_coordinate() {
+    let result = Selector::parse([], RESULT_READ).expect("result default");
+    assert_eq!(result.coordinate(), Coordinate::Folded);
     assert_eq!(
-      Selector::parse([], RESULT_READ)
-        .expect("result default")
-        .normalize(1000),
-      vec![Span { start: 1, end: 300 }]
+      result.normalize(5_000),
+      vec![Span {
+        start: 1,
+        end: 2_000
+      }]
     );
     let file = Selector::parse([], FS_READ).expect("file default");
     assert_eq!(file.coordinate(), Coordinate::Folded);
@@ -702,9 +705,9 @@ mod tests {
   }
 
   #[test]
-  fn folded_ranges_are_outside_a_real_line_capability() {
-    assert!(Selector::parse(["folded:1-2"], RESULT_READ).is_err());
-    assert!(Selector::parse(["folded:1-2"], FS_READ).is_ok());
+  fn only_line_documents_accept_folded_ranges() {
+    assert!(Selector::parse(["folded:1-2"], WORKSPACE_LIST).is_err());
+    assert!(Selector::parse(["folded:1-2"], RESULT_READ).is_ok());
   }
 
   #[test]
@@ -890,7 +893,7 @@ mod tests {
 
   #[test]
   fn raw_is_refused_where_the_action_cannot_suppress_numbers() {
-    let error = Selector::parse(["raw"], crate::FS_LIST).expect_err("raw is not an item feature");
+    let error = Selector::parse(["raw"], WORKSPACE_LIST).expect_err("raw is not an item feature");
     assert!(error.to_string().contains("does not support raw"));
   }
 

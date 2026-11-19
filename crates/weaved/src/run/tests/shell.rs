@@ -620,6 +620,14 @@ async fn large_output_is_stored_in_full_and_paged_back() {
     )
     .await
     .expect("result.list");
+    assert!(
+      listed
+        .page
+        .text
+        .starts_with("1:| Result | Status | Lines | Bytes |")
+    );
+    assert!(listed.page.text.contains(&format!("| {id} | closed |")));
+    assert_eq!(listed.page.next_selector, None);
     let listed = listed
       .results
       .iter()
@@ -646,6 +654,123 @@ async fn large_output_is_stored_in_full_and_paged_back() {
     .await
     .expect("releasing twice is not an error");
     assert!(!gone.released);
+
+    close(&mut socket).await;
+  });
+
+  let end = drive(&config_for(address)).await;
+  assert!(!end.reconnects());
+  server.await.expect("server task");
+}
+
+/// The text one folded page served, with its numbers and continuation markers
+/// removed.
+fn folded_content(text: &str) -> String {
+  let mut out = String::new();
+  for (index, line) in text.lines().enumerate() {
+    if let Some(rest) = line.strip_prefix(CONTINUATION_MARK) {
+      out.push_str(rest);
+      continue;
+    }
+    if index == 0
+      && let Some((number, rest)) = line.split_once(':')
+      && !number.is_empty()
+      && number.bytes().all(|byte| byte.is_ascii_digit())
+    {
+      out.push_str(rest);
+      continue;
+    }
+    out.push_str(line);
+  }
+  out
+}
+
+/// One stored real line larger than the transport frame is still readable: the
+/// folded default page serves 2000 of its stored segments, and `next_selector`
+/// continues inside the same line instead of the whole line arriving at once.
+///
+/// This is the single-line counterpart of the two-line pipeline above: that one
+/// proves the frame refusal, this one proves the stored segments page a line that
+/// could never be one response.
+#[cfg(unix)]
+#[tokio::test]
+async fn one_giant_stored_line_is_read_in_folded_pages() {
+  let (listener, address) = bind().await;
+  let node_id = node_id();
+  let workdir = temp_dir("shell-folded").to_string_lossy().into_owned();
+
+  let server = tokio::spawn(async move {
+    let mut socket = handshake(&listener, &node_id).await;
+    // No newline: the whole output is one real line of 1_500_000 bytes, which
+    // the producer folds into 6250 stored segments.
+    shell_run(
+      &mut socket,
+      "sh10",
+      "bash",
+      "head -c 1500000 /dev/zero | tr '\\0' z",
+      &workdir,
+      60_000,
+      65_000,
+    )
+    .await;
+    let (_, response) = settle(&mut socket, "sh10").await;
+    let Response::Ok { result, .. } = response else {
+      panic!("the pipeline must succeed");
+    };
+    let shell: ShellRunResult = serde_json::from_value(result).expect("shell result");
+    assert_eq!(shell.facts.exit_code, Some(0));
+    assert_eq!(shell.facts.total_lines, 1, "no newline, one real line");
+    let id = shell
+      .id
+      .clone()
+      .expect("a result past its budget has an id");
+
+    let mut text = String::new();
+    let mut selector = serde_json::json!([]);
+    let mut pages = 0;
+    loop {
+      let page = read_result(&mut socket, &format!("fp{pages}"), &id, selector).await;
+      pages += 1;
+      assert_eq!(page.total_lines, 1, "folded pages keep the logical total");
+      assert_eq!(page.first_line, 1);
+      assert_eq!(page.last_line, 1);
+      assert_eq!(page.facts.total_lines, 1);
+      assert!(!page.facts.head_dropped);
+      assert!(!page.facts.partial_first_line);
+      text.push_str(&folded_content(&page.text));
+      match page.next_selector {
+        Some(next) => {
+          assert!(page.truncated);
+          selector = serde_json::json!(next);
+        }
+        None => {
+          assert!(!page.truncated);
+          break;
+        }
+      }
+    }
+    assert_eq!(pages, 4, "6250 folded lines are four default pages");
+    assert_eq!(text.len(), 1_500_000, "the pages are lossless");
+    assert!(text.bytes().all(|byte| byte == b'z'));
+
+    // A slice deep inside the same line: one continuation segment, no number,
+    // and the selector that continues after it.
+    let slice = read_result(
+      &mut socket,
+      "fs9",
+      &id,
+      serde_json::json!(["folded:6001-6001"]),
+    )
+    .await;
+    assert_eq!(slice.last_line, 1);
+    assert_eq!(
+      slice.next_selector,
+      Some(vec!["folded:6002-6002".to_string()])
+    );
+    assert_eq!(
+      slice.text,
+      format!("{CONTINUATION_MARK}{}", "z".repeat(240))
+    );
 
     close(&mut socket).await;
   });

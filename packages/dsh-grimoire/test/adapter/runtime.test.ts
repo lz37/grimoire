@@ -299,6 +299,21 @@ describe('one call over a real link', () => {
           status: 'running',
           lsp: [{ server: 'rust-analyzer', status: 'running' }],
           mcp: [],
+          page: {
+            text: [
+              '1:| Workspace | Root | Status | Lifecycle | Holders |',
+              '2:| --- | --- | --- | --- | --- |',
+              '3:| proj | /home/zero/proj | running | open | 0 |',
+              '4:',
+              '5:| Kind | Server | Status |',
+              '6:| --- | --- | --- |',
+              '7:| lsp | rust-analyzer | running |',
+            ].join('\n'),
+            first_line: 1,
+            last_line: 7,
+            total_lines: 7,
+            truncated: false,
+          },
         })
       }
       if (request.method === 'fs.stat') return ok(request, { path: 'file.txt', kind: 'file' })
@@ -347,13 +362,16 @@ describe('one call over a real link', () => {
     const status = await call<{
       node: string
       name: string
-      services: readonly Record<string, unknown>[]
+      lsp: readonly Record<string, unknown>[]
     }>(tool(host, agent, 'ws_stat'), { target: 'ws:proj' }, execFor(agent))
     expect(status.value).toMatchObject({
       node: 'alpha',
       name: 'proj',
-      services: [{ kind: 'lsp', server: 'rust-analyzer', status: 'running' }],
+      lsp: [{ server: 'rust-analyzer', status: 'running' }],
     })
+    expect(status.content.map((part) => part.text).join('\n')).toContain(
+      '7:| lsp | rust-analyzer | running |',
+    )
 
     // A stored default is what an omitted target resolves to, and a workspace
     // default makes the path relative to that workspace's own root.
@@ -364,6 +382,19 @@ describe('one call over a real link', () => {
 })
 
 describe('cross-deployment discovery', () => {
+  const catalogPage = {
+    text: [
+      '1:| Server | Tool | Description |',
+      '2:| --- | --- | --- |',
+      '3:| docs | fetch |  |',
+      '4:| docs | search |  |',
+    ].join('\n'),
+    first_line: 1,
+    last_line: 4,
+    total_lines: 4,
+    truncated: false,
+  }
+
   /** One workspace descriptor as the node reports it. */
   function workspace(name: string): Record<string, unknown> {
     return { name, path: `/home/zero/${name}`, status: 'running', lsp: [], mcp: [] }
@@ -401,7 +432,8 @@ describe('cross-deployment discovery', () => {
       if (request.method === 'mcp.list') {
         return ok(request, {
           workspace: 'proj',
-          servers: [{ server: 'docs', tools: [{ name: 'search' }, { name: 'fetch' }] }],
+          servers: [{ server: 'docs', tools: [{ name: 'fetch' }, { name: 'search' }], total: 2 }],
+          page: catalogPage,
         })
       }
       if (request.method === 'mcp.call') {
@@ -411,6 +443,13 @@ describe('cross-deployment discovery', () => {
         return ok(request, {
           ...workspace('proj'),
           lsp: [{ server: 'rust-analyzer', status: 'running' }],
+          page: {
+            text: '1:| Server | Status |\n2:| --- | --- |\n3:| rust-analyzer | running |',
+            first_line: 1,
+            last_line: 3,
+            total_lines: 3,
+            truncated: false,
+          },
         })
       }
       return undefined
@@ -436,8 +475,10 @@ describe('cross-deployment discovery', () => {
     expect(listed.isError).toBe(false)
     expect(listed.value).toEqual({
       workspace: 'proj',
-      servers: [{ server: 'docs', tools: [{ name: 'search' }, { name: 'fetch' }] }],
+      servers: [{ server: 'docs', tools: [{ name: 'fetch' }, { name: 'search' }], total: 2 }],
+      page: catalogPage,
     })
+    expect(listed.content.map((part) => part.text).join('\n')).toBe(catalogPage.text)
 
     // The healthy call did not touch the broken workspace.
     expect(
@@ -451,14 +492,17 @@ describe('cross-deployment discovery', () => {
     await waitFor(() => host.logs.some((line) => line.message.includes('is online')))
     await mirror(host, agent)
 
-    const listed = await call<{ servers: readonly Record<string, unknown>[] }>(
+    const listed = await call<{ lsp: readonly Record<string, unknown>[] }>(
       tool(host, agent, 'lsp_ls'),
       { target: 'ws:proj', timeout: 5 },
       execFor(agent),
     )
 
     expect(listed.isError).toBe(false)
-    expect(listed.value.servers).toEqual([{ server: 'rust-analyzer', status: 'running' }])
+    expect(listed.value.lsp).toEqual([{ server: 'rust-analyzer', status: 'running' }])
+    expect(listed.content.map((part) => part.text).join('\n')).toContain(
+      '3:| rust-analyzer | running |',
+    )
   })
 
   it('refuses an LSP call whose resolved target is not a workspace', async () => {

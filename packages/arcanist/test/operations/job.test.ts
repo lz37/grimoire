@@ -5,12 +5,12 @@ import { jobKill, jobList } from '#arcanist/operations/job'
 
 import { makeContext } from '../support/context.js'
 
-import type { JobInfo } from 'sigil'
+import type { JobInfo, ReadPage } from 'sigil'
 
 import type { Json } from '#arcanist/domain/errors'
 import type { ResolvedTarget } from '#arcanist/domain/target'
 import type { BindingPort } from '#arcanist/ports/types'
-import type { JobSource, NodeSource } from '#arcanist/sources/types'
+import type { JobSource, JobViewResult, NodeSource } from '#arcanist/sources/types'
 import type { OperationContext } from '#arcanist/tools/pipeline'
 import type { Produced } from '#arcanist/tools/produced'
 import type { ToolContext } from '#arcanist/tools/spec'
@@ -26,6 +26,33 @@ function job(id: string, overrides: Partial<JobInfo> = {}): JobInfo {
     bytes: 4,
     lines: 1,
     ...overrides,
+  }
+}
+
+/**
+ * One node's native view answer: the selected jobs and the page it laid out.
+ *
+ * `total` is the node's retained job count, which a page can leave larger than
+ * the rows it selected.
+ */
+function view(
+  jobs: readonly JobInfo[],
+  text: string,
+  page: Partial<ReadPage> = {},
+  total = jobs.length,
+): JobViewResult {
+  const lines = text === '' ? 1 : text.split('\n').length
+  return {
+    jobs,
+    total,
+    page: {
+      text,
+      first_line: 1,
+      last_line: lines,
+      total_lines: lines,
+      truncated: false,
+      ...page,
+    },
   }
 }
 
@@ -82,7 +109,11 @@ function continuation(value: Json): readonly string[] {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     throw new Error('the page carried no value record')
   }
-  const selector = value['next_selector']
+  const page = value['page']
+  if (typeof page !== 'object' || page === null || Array.isArray(page)) {
+    throw new Error('the value carried no page record')
+  }
+  const selector = page['next_selector']
   if (!Array.isArray(selector) || !selector.every((token) => typeof token === 'string')) {
     throw new Error('the page did not continue with string tokens')
   }
@@ -90,51 +121,113 @@ function continuation(value: Json): readonly string[] {
 }
 
 describe('job.list', () => {
-  it('queries every permission-visible node and renders the job it reports', async () => {
+  it('asks the one permission-visible node for its own view, never for facts', async () => {
     const list = vi.fn<JobSource['list']>(async (scope) => [job(scope.node)])
+    const seen = vi.fn<JobSource['view']>(async (input) =>
+      view(
+        [job('dev')],
+        `| Target | Job | Status |\n| --- | --- | --- |\n| ${input.target} | dev | running |`,
+      ),
+    )
     const ctx = context({
       access: { permissions: { deny: [], allow: [{ kind: 'node', node: 'dev' }] } },
       node: nodes(['dev', 'prod']),
-      job: { list, kill: vi.fn() },
+      job: { list, view: seen, kill: vi.fn() },
     })
 
     const produced = await jobList({}, ctx)
 
-    expect(list.mock.calls).toEqual([[{ node: 'dev' }]])
-    expect(produced.text).toContain('node:dev')
+    // One node is a native view: the node lays out and pages the document, and
+    // the host never asks for the complete fact set.
+    expect(seen.mock.calls).toEqual([[{ node: 'dev', target: 'node:dev', selector: [] }]])
+    expect(list).not.toHaveBeenCalled()
+    expect(produced.text).toContain('| node:dev | dev | running |')
     expect(produced.value).toMatchObject({
       jobs: [{ target: 'node:dev', node: 'dev', id: 'dev', status: 'running' }],
       total: 1,
-      truncated: false,
+      page: { truncated: false },
       failures: [],
     })
   })
 
-  it('renders an empty listing as one line', async () => {
-    const list = vi.fn<JobSource['list']>(async () => [])
-    const ctx = context({ node: nodes(['dev']), job: { list, kill: vi.fn() } })
+  it('renders a node view with no jobs as one line', async () => {
+    const seen = vi.fn<JobSource['view']>(async () => view([], 'No jobs.'))
+    const ctx = context({ node: nodes(['dev']), job: { list: vi.fn(), view: seen, kill: vi.fn() } })
 
     const produced = await jobList({}, ctx)
 
-    expect(produced.text).toContain('No jobs.')
+    expect(seen).toHaveBeenCalledTimes(1)
+    expect(produced.text).toBe('No jobs.')
     expect(produced.value).toEqual({
       jobs: [],
       total: 0,
-      first_line: 1,
-      last_line: 1,
-      total_lines: 1,
-      truncated: false,
+      page: {
+        text: 'No jobs.',
+        first_line: 1,
+        last_line: 1,
+        total_lines: 1,
+        truncated: false,
+      },
+      failures: [],
+    })
+  })
+
+  it('forwards the node page fields instead of recomputing them', async () => {
+    const seen = vi.fn<JobSource['view']>(async () =>
+      view([job('j1')], 'No jobs.', {
+        first_line: 7,
+        last_line: 9,
+        total_lines: 42,
+        truncated: true,
+        next_selector: ['folded:10-'],
+      }),
+    )
+    const ctx = context({ node: nodes(['dev']), job: { list: vi.fn(), view: seen, kill: vi.fn() } })
+
+    const produced = await jobList({ selector: ['folded:7-9'] }, ctx)
+
+    expect(seen.mock.calls).toEqual([
+      [{ node: 'dev', target: 'node:dev', selector: ['folded:7-9'] }],
+    ])
+    expect(produced.text).toContain('No jobs.')
+    expect(produced.value).toEqual({
+      jobs: [
+        {
+          target: 'node:dev',
+          node: 'dev',
+          id: 'j1',
+          kind: 'bash',
+          label: 'run j1',
+          status: 'running',
+          started_at: 1,
+          bytes: 4,
+          lines: 1,
+        },
+      ],
+      total: 1,
+      page: {
+        text: 'No jobs.',
+        first_line: 7,
+        last_line: 9,
+        total_lines: 42,
+        truncated: true,
+        next_selector: ['folded:10-'],
+      },
       failures: [],
     })
   })
 
   it('queries exactly the explicit target and names it in the row', async () => {
-    const list = vi.fn<JobSource['list']>(async (scope) => [job(`j-${scope.node}`)])
-    const ctx = context({ node: nodes([]), job: { list, kill: vi.fn() } })
+    const seen = vi.fn<JobSource['view']>(async (input) =>
+      view([job('j-linux_box')], `| ${input.target} | j-linux_box | running |`),
+    )
+    const ctx = context({ node: nodes([]), job: { list: vi.fn(), view: seen, kill: vi.fn() } })
 
     const produced = await jobList({ targets: ['node:linux_box'] }, ctx)
 
-    expect(list.mock.calls).toEqual([[{ node: 'linux_box' }]])
+    expect(seen.mock.calls).toEqual([
+      [{ node: 'linux_box', target: 'node:linux_box', selector: [] }],
+    ])
     expect(produced.text).toContain('| node:linux_box | j-linux_box |')
     expect(produced.value).toMatchObject({
       jobs: [{ target: 'node:linux_box', node: 'linux_box', id: 'j-linux_box' }],
@@ -143,73 +236,124 @@ describe('job.list', () => {
   })
 
   it('queries exactly the explicit targets and collapses aliases of one node', async () => {
-    const list = vi.fn<JobSource['list']>(async (scope) => [job(`j-${scope.node}`)])
-    const ctx = context({ node: nodes([]), bindings, job: { list, kill: vi.fn() } })
+    const seen = vi.fn<JobSource['view']>(async (input) => view([job('j-dev')], input.target))
+    const ctx = context({
+      node: nodes([]),
+      bindings,
+      job: { list: vi.fn(), view: seen, kill: vi.fn() },
+    })
 
     const produced = await jobList({ targets: ['ws:proj', 'node:dev'] }, ctx)
 
-    // Both spellings address `dev`; the node spelling wins and is queried once.
-    expect(list.mock.calls).toEqual([[{ node: 'dev' }]])
+    // Both spellings address `dev`; the node spelling wins and is asked once.
+    expect(seen.mock.calls).toEqual([[{ node: 'dev', target: 'node:dev', selector: [] }]])
     expect(produced.value).toMatchObject({ jobs: [{ target: 'node:dev', id: 'j-dev' }] })
   })
 
   it('keeps a workspace spelling when that is the target the caller named', async () => {
-    const list = vi.fn<JobSource['list']>(async (scope) => [job(`j-${scope.node}`)])
-    const ctx = context({ node: nodes([]), bindings, job: { list, kill: vi.fn() } })
+    const seen = vi.fn<JobSource['view']>(async (input) =>
+      view([job('j-dev')], `| ${input.target} | j-dev | running |`),
+    )
+    const ctx = context({
+      node: nodes([]),
+      bindings,
+      job: { list: vi.fn(), view: seen, kill: vi.fn() },
+    })
 
     const produced = await jobList({ targets: ['ws:proj'] }, ctx)
 
-    expect(list.mock.calls).toEqual([[{ node: 'dev', workspace: 'proj', root: '/real/dev/proj' }]])
+    expect(seen.mock.calls).toEqual([[{ node: 'dev', target: 'ws:proj', selector: [] }]])
     expect(produced.text).toContain('ws:proj')
     expect(produced.value).toMatchObject({ jobs: [{ target: 'ws:proj', id: 'j-dev' }] })
   })
 
   it('refuses an explicitly empty targets list', async () => {
     const list = vi.fn<JobSource['list']>(async () => [])
-    const ctx = context({ node: nodes(['dev']), job: { list, kill: vi.fn() } })
+    const seen = vi.fn<JobSource['view']>(async () => view([], 'No jobs.'))
+    const ctx = context({ node: nodes(['dev']), job: { list, view: seen, kill: vi.fn() } })
 
     await expect(jobList({ targets: [] }, ctx)).rejects.toMatchObject({
       code: 'bad_frame',
       data: { reason: 'invalid_params', field: 'targets' },
     })
     expect(list).not.toHaveBeenCalled()
+    expect(seen).not.toHaveBeenCalled()
   })
 
   it('authorizes an explicit target before asking any node', async () => {
     const list = vi.fn<JobSource['list']>(async () => [])
+    const seen = vi.fn<JobSource['view']>(async () => view([], 'No jobs.'))
     const ctx = context({
       access: { permissions: { deny: [], allow: [{ kind: 'node', node: 'dev' }] } },
       node: nodes([]),
-      job: { list, kill: vi.fn() },
+      job: { list, view: seen, kill: vi.fn() },
     })
 
     await expect(jobList({ targets: ['node:prod'] }, ctx)).rejects.toMatchObject({
       code: 'target_denied',
     })
     expect(list).not.toHaveBeenCalled()
+    expect(seen).not.toHaveBeenCalled()
   })
 
-  it('selects the document row and maps it back to the job that produced it', async () => {
-    // The node reports b before a and the document is sorted, so line 3 is a
-    // and line 4 is b: the value follows the document, not the input array.
-    const list = vi.fn<JobSource['list']>(async () => [job('b'), job('a')])
-    const ctx = context({ node: nodes(['dev']), job: { list, kill: vi.fn() } })
+  it('reports the jobs the node selected for the page it was asked for', async () => {
+    // The node owns the ordering, so the value follows the rows it returns for
+    // the selector, not any host-side re-sorting of the facts.
+    const seen = vi.fn<JobSource['view']>(async (input) =>
+      view(
+        input.selector[0] === '3-3' ? [job('a')] : [job('b')],
+        input.selector[0] === '3-3' ? 'a' : 'b',
+        { total_lines: 4 },
+        4,
+      ),
+    )
+    const ctx = context({ node: nodes(['dev']), job: { list: vi.fn(), view: seen, kill: vi.fn() } })
 
     const first = await jobList({ selector: ['3-3'] }, ctx)
     const second = await jobList({ selector: ['4-4'] }, ctx)
 
-    expect(first.value).toMatchObject({ jobs: [{ id: 'a' }], total: 2 })
-    expect(second.value).toMatchObject({ jobs: [{ id: 'b' }], total: 2 })
+    expect(first.value).toMatchObject({ jobs: [{ id: 'a' }], total: 4 })
+    expect(second.value).toMatchObject({ jobs: [{ id: 'b' }], total: 4 })
   })
 
-  it('orders rows by target and job id across targets', async () => {
+  it('renders zero visible targets as the empty document without asking a node', async () => {
+    const list = vi.fn<JobSource['list']>(async () => [])
+    const seen = vi.fn<JobSource['view']>(async () => view([], 'No jobs.'))
+    const ctx = context({ node: nodes([]), job: { list, view: seen, kill: vi.fn() } })
+
+    const produced = await jobList({}, ctx)
+
+    expect(list).not.toHaveBeenCalled()
+    expect(seen).not.toHaveBeenCalled()
+    // The empty document is one numbered line of the shared job layout.
+    expect(produced.text).toBe('1:No jobs.')
+    expect(produced.value).toEqual({
+      jobs: [],
+      total: 0,
+      page: {
+        text: '1:No jobs.',
+        first_line: 1,
+        last_line: 1,
+        total_lines: 1,
+        truncated: false,
+      },
+      failures: [],
+    })
+  })
+
+  it('merges several targets from facts and never asks for a view', async () => {
     const list = vi.fn<JobSource['list']>(async (scope) =>
       scope.node === 'zeta' ? [job('a')] : [job('z')],
     )
-    const ctx = context({ node: nodes([]), job: { list, kill: vi.fn() } })
+    const seen = vi.fn<JobSource['view']>(async () => view([], 'unused'))
+    const ctx = context({ node: nodes([]), job: { list, view: seen, kill: vi.fn() } })
 
     const produced = await jobList({ targets: ['node:zeta', 'node:alpha'] }, ctx)
 
+    // No node can see another node's jobs, so each answers complete facts once
+    // and the host merges them; a native view would leave the other node out.
+    expect(list.mock.calls).toEqual([[{ node: 'alpha' }], [{ node: 'zeta' }]])
+    expect(seen).not.toHaveBeenCalled()
     expect(produced.value).toMatchObject({
       jobs: [
         { target: 'node:alpha', id: 'z' },
@@ -219,58 +363,100 @@ describe('job.list', () => {
     })
   })
 
-  it('keeps explicit targets in a page continuation', async () => {
-    const list = vi.fn<JobSource['list']>(async () =>
-      Array.from({ length: 3 }, (_, index) => job(`j-${index}`)),
+  it('copies the continuation a single node view returned', async () => {
+    const seen = vi.fn<JobSource['view']>(async (input) =>
+      input.selector.length === 0
+        ? view([job('j0')], 'first page', {
+            truncated: true,
+            total_lines: 4,
+            next_selector: ['folded:4-'],
+          })
+        : view([job('j3')], 'second page', { first_line: 4, total_lines: 4 }),
     )
-    const ctx = context({ node: nodes([]), job: { list, kill: vi.fn() } })
+    const ctx = context({ node: nodes([]), job: { list: vi.fn(), view: seen, kill: vi.fn() } })
 
-    const produced = await jobList({ targets: ['node:dev'], selector: ['3-3'] }, ctx)
+    const first = await jobList({ targets: ['node:dev'] }, ctx)
 
-    expect(produced.value).toMatchObject({ total: 3, truncated: true })
-    expect(continuation(produced.value)).not.toEqual([])
-    expect(produced.text).toContain('next: job_ls { targets: ["node:dev"], selector:')
+    expect(first.value).toMatchObject({ total: 1, page: { truncated: true } })
+    const next = continuation(first.value)
+    expect(next).toEqual(['folded:4-'])
+    expect(first.text).toContain(
+      `next: job_ls { targets: ["node:dev"], selector: ${JSON.stringify(next)} }`,
+    )
+
+    const second = await jobList({ targets: ['node:dev'], selector: [...next] }, ctx)
+
+    expect(seen.mock.calls[1]).toEqual([
+      { node: 'dev', target: 'node:dev', selector: ['folded:4-'] },
+    ])
+    expect(second.text).toContain('second page')
+    expect(second.value).toMatchObject({ jobs: [{ id: 'j3' }], page: { first_line: 4 } })
   })
 
-  it('renders a failed target inside the same pageable document', async () => {
+  it('keeps a single failed target inside the same pageable document', async () => {
+    const seen = vi.fn<JobSource['view']>(async () => {
+      throw new CoreError('upstream_error', 'link down')
+    })
+    const ctx = context({ node: nodes(['dev']), job: { list: vi.fn(), view: seen, kill: vi.fn() } })
+
+    const produced = await jobList({}, ctx)
+
+    expect(produced.text).toContain('node:dev')
+    expect(produced.text).toContain('link down')
+    expect(produced.value).toMatchObject({
+      jobs: [],
+      total: 0,
+      failures: [{ target: 'node:dev', code: 'upstream_error', message: 'link down' }],
+    })
+  })
+
+  it('keeps one failed target inside the merged document of several', async () => {
     const list = vi.fn<JobSource['list']>(async (scope) => {
       if (scope.node === 'prod') throw new CoreError('upstream_error', 'link down')
       return [job('j-dev')]
     })
-    const ctx = context({ node: nodes(['dev', 'prod']), job: { list, kill: vi.fn() } })
+    const seen = vi.fn<JobSource['view']>(async () => view([], 'unused'))
+    const ctx = context({ node: nodes(['dev', 'prod']), job: { list, view: seen, kill: vi.fn() } })
 
-    const jobsOnly = await jobList({ selector: ['3-3'] }, ctx)
-    const everything = await jobList({ selector: ['3-'] }, ctx)
+    const produced = await jobList({}, ctx)
 
-    // The failure follows the job table in one document, so a window over the
-    // job rows alone does not reach it.
-    expect(jobsOnly.text).not.toContain('link down')
-    expect(everything.text).toContain('node:prod')
-    expect(everything.text).toContain('link down')
-    expect(everything.value).toMatchObject({
+    expect(seen).not.toHaveBeenCalled()
+    expect(produced.text).toContain('node:prod')
+    expect(produced.text).toContain('link down')
+    expect(produced.value).toMatchObject({
       jobs: [{ target: 'node:dev', id: 'j-dev' }],
       total: 1,
       failures: [{ target: 'node:prod', code: 'upstream_error', message: 'link down' }],
     })
   })
 
-  it('continues a long description on the next page', async () => {
+  it('continues a long description on the next page of a merged document', async () => {
     const description = `start-${'x'.repeat(600)}-tail`
-    const list = vi.fn<JobSource['list']>(async () => [job('j1', { description })])
-    const ctx = context({ node: nodes(['dev']), job: { list, kill: vi.fn() } })
+    const list = vi.fn<JobSource['list']>(async (scope) =>
+      scope.node === 'dev' ? [job('j1', { description })] : [],
+    )
+    const ctx = context({ node: nodes([]), job: { list, view: vi.fn(), kill: vi.fn() } })
 
-    const first = await jobList({ selector: ['folded:1-3'] }, ctx)
-    expect(first.value).toMatchObject({ total: 1, truncated: true })
+    const first = await jobList(
+      { targets: ['node:dev', 'node:prod'], selector: ['folded:1-3'] },
+      ctx,
+    )
+    expect(first.value).toMatchObject({ total: 1, page: { truncated: true } })
     expect(first.text).not.toContain('-tail')
 
-    const second = await jobList({ selector: [...continuation(first.value)] }, ctx)
+    const second = await jobList(
+      { targets: ['node:dev', 'node:prod'], selector: [...continuation(first.value)] },
+      ctx,
+    )
     expect(second.text).toContain('-tail')
     expect(second.value).toMatchObject({ jobs: [{ id: 'j1' }], total: 1 })
   })
 
-  it('carries the description the node reports into the value and the document', async () => {
-    const list = vi.fn<JobSource['list']>(async () => [job('j1', { description: 'build it' })])
-    const ctx = context({ node: nodes(['dev']), job: { list, kill: vi.fn() } })
+  it('carries the description the node reports into the value', async () => {
+    const seen = vi.fn<JobSource['view']>(async () =>
+      view([job('j1', { description: 'build it' })], '| j1 | build it |'),
+    )
+    const ctx = context({ node: nodes(['dev']), job: { list: vi.fn(), view: seen, kill: vi.fn() } })
 
     const produced = await jobList({}, ctx)
 
@@ -283,10 +469,9 @@ describe('job.kill', () => {
   const killed: Produced = { value: { outcome: 'cancellation-requested' }, text: 'killed j1' }
 
   it('kills by node and id, leaving the workspace out of the input', async () => {
-    const list = vi.fn<JobSource['list']>(async () => [])
     const kill = vi.fn<JobSource['kill']>(async () => killed)
     const ctx: OperationContext = {
-      ...makeContext({ job: { list, kill }, bindings }),
+      ...makeContext({ job: { list: vi.fn(), view: vi.fn(), kill }, bindings }),
       target: workspaceResolvedTarget,
     }
 
@@ -299,10 +484,9 @@ describe('job.kill', () => {
   })
 
   it('kills on a node target with the same input shape', async () => {
-    const list = vi.fn<JobSource['list']>(async () => [])
     const kill = vi.fn<JobSource['kill']>(async () => killed)
     const ctx: OperationContext = {
-      ...makeContext({ job: { list, kill } }),
+      ...makeContext({ job: { list: vi.fn(), view: vi.fn(), kill } }),
       target: nodeResolvedTarget,
     }
 
@@ -312,10 +496,9 @@ describe('job.kill', () => {
   })
 
   it('refuses the global target: jobs live on a node', async () => {
-    const list = vi.fn<JobSource['list']>(async () => [])
     const kill = vi.fn<JobSource['kill']>(async () => killed)
     const ctx: OperationContext = {
-      ...makeContext({ job: { list, kill } }),
+      ...makeContext({ job: { list: vi.fn(), view: vi.fn(), kill } }),
       target: globalResolvedTarget,
     }
 

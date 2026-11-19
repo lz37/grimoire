@@ -1,4 +1,4 @@
-//! `search.glob` and `search.grep`: bounded, cancellable tree search.
+//! `search.glob` and `search.grep`: cancellable tree search.
 //!
 //! Five rules shape this module:
 //!
@@ -16,14 +16,24 @@
 //!   that carries a NUL byte is skipped as binary rather than reported line by
 //!   line — a grep over a mixed tree reports the text it could read, not an error
 //!   per binary file.
-//! * **Bounded and interruptible.** A search returns at most `max_results`
-//!   entries and stops as soon as it has them. The traversal checks the request's
-//!   stop latch between entries and between read chunks, so a cancel or the
-//!   caller's deadline ends the work promptly instead of when the tree is
-//!   exhausted; the answer itself is settled by the dispatcher.
-//! * **Deterministic order.** Matches are sorted by `path` (then by `line`), so
-//!   the same tree yields the same answer regardless of the target's directory
-//!   order.
+//! * **Every match, and the page is the selector's.** A search keeps the whole
+//!   match set and renders it as one Markdown document; the shared line core
+//!   decides what one page holds, so no fixed count hides a match past a budget.
+//!   `grep mode=count` counts a file's matching lines without keeping them. The
+//!   traversal still checks the request's stop latch between entries and between
+//!   read chunks, so a cancel or the caller's deadline ends the work promptly
+//!   instead of when the tree is exhausted; the answer itself is settled by the
+//!   dispatcher. `glob` alone may take `max_results`, a scan bound for an
+//!   internal caller that needs a bounded fact set of its own — a hint probe, a
+//!   context gatherer — never a model page.
+//! * **Deterministic documents.** Matches are collected in walk order and the
+//!   renderer orders them by path (then by line) in code-point order, so the same
+//!   tree yields the same answer regardless of the target's directory order.
+//!
+//! Paths are model paths: target-native absolute for a node call, relative to the
+//! workspace root for a call that named a workspace. The relative spelling is
+//! always taken from the *workspace* root, never from the searched subdirectory,
+//! so a result can be copied straight back into `read` or `edit`.
 //!
 //! Parameter problems use `bad_frame`, for the same reason `fs.*` does: the frozen
 //! error table has no `invalid_argument`, and an empty pattern, an uncompilable
@@ -44,12 +54,13 @@ use serde_json::json;
 use sigil_protocol::error::{ErrorCode, ProtocolError};
 use sigil_protocol::rpc::fs::EntryKind;
 use sigil_protocol::rpc::search::{
-  SearchGlobParams, SearchGlobResult, SearchGrepParams, SearchGrepResult, SearchLineMatch,
-  SearchPathMatch,
+  GrepMode, SearchFileCount, SearchGlobParams, SearchGlobResult, SearchGrepParams,
+  SearchGrepResult, SearchGrepRows, SearchLineMatch, SearchPathMatch,
 };
 use sigil_protocol::rpc::shared::{
   DETAIL_NOT_A_REGULAR_FILE, MAX_SEARCH_RESULTS, REASON_TASK_FAILED,
 };
+use vfs_core::{Capability, SEARCH_GLOB, SEARCH_GREP, SEARCH_GREP_COUNT, Selector};
 
 use crate::exec::{
   StopSignal, StreamTask, Terminal, associated, cancelled, deadline_error, decode, encode,
@@ -172,15 +183,17 @@ where
 
 // ---- plans ---------------------------------------------------------------
 
-use vfs_core::{SEARCH_GLOB, SEARCH_GREP, Selector, SliceItems, read_items};
-
 /// Everything `search.glob` decided before touching the tree.
 #[derive(Debug)]
 struct GlobPlan {
   /// Canonical root directory; also the `path` the result reports.
   root: PathBuf,
+  /// Registered root of the workspace the caller named, when it named one;
+  /// every displayed path is relative to it.
+  workspace_root: Option<PathBuf>,
   pattern: Pattern,
-  limit: usize,
+  /// Most matches the walk keeps, when the caller asked for a bounded scan.
+  limit: Option<usize>,
   selector: Vec<String>,
   /// Workspace the node associated with `root`, when any.
   workspace: Option<String>,
@@ -190,11 +203,12 @@ struct GlobPlan {
 #[derive(Debug)]
 struct GrepPlan {
   root: PathBuf,
+  workspace_root: Option<PathBuf>,
   /// The root is one explicit file rather than a tree to walk.
   single: bool,
   regex: Regex,
   include: Option<Pattern>,
-  limit: usize,
+  mode: GrepMode,
   selector: Vec<String>,
   workspace: Option<String>,
 }
@@ -205,7 +219,10 @@ fn plan_glob(
   workspaces: &Registry,
 ) -> Result<GlobPlan, ProtocolError> {
   let method = "search.glob";
-  let limit = limit_of(params.max_results, method)?;
+  let limit = params
+    .max_results
+    .map(|max| limit_of(max, method))
+    .transpose()?;
   let selector = params.selector.clone().unwrap_or_default();
   Selector::parse(selector.iter().map(String::as_str), SEARCH_GLOB)
     .map_err(|error| error.protocol(&SEARCH_GLOB.action))?;
@@ -226,6 +243,7 @@ fn plan_glob(
     pattern,
     limit,
     selector,
+    workspace_root: workspace_root_of(explicit.as_deref(), workspaces)?,
     workspace: associated(explicit.clone(), workspaces, &display),
     root,
   })
@@ -237,10 +255,10 @@ fn plan_grep(
   workspaces: &Registry,
 ) -> Result<GrepPlan, ProtocolError> {
   let method = "search.grep";
-  let limit = limit_of(params.max_results, method)?;
   let selector = params.selector.clone().unwrap_or_default();
-  Selector::parse(selector.iter().map(String::as_str), SEARCH_GREP)
-    .map_err(|error| error.protocol(&SEARCH_GREP.action))?;
+  let mode = params.mode.unwrap_or_default();
+  Selector::parse(selector.iter().map(String::as_str), mode_capability(mode))
+    .map_err(|error| error.protocol(&mode_capability(mode).action))?;
   let regex = compile_regex(&params.pattern, params.ignore_case.unwrap_or(false), method)?;
   let include = params
     .include
@@ -270,14 +288,34 @@ fn plan_grep(
     single,
     regex,
     include,
-    limit,
+    mode,
     selector,
+    workspace_root: workspace_root_of(explicit.as_deref(), workspaces)?,
     workspace: associated(explicit.clone(), workspaces, &display),
     root,
   })
 }
 
-/// The caller's result budget, refused when it is outside the protocol's range.
+/// The document capability one grep mode renders: matching lines, or counts.
+fn mode_capability(mode: GrepMode) -> Capability {
+  match mode {
+    GrepMode::Content => SEARCH_GREP,
+    GrepMode::Count => SEARCH_GREP_COUNT,
+  }
+}
+
+/// The registered root a named workspace projects its paths against.
+///
+/// The root is looked up before the walk, so a workspace that closed between
+/// routing and planning fails here instead of half-projecting a result.
+fn workspace_root_of(
+  explicit: Option<&str>,
+  workspaces: &Registry,
+) -> Result<Option<PathBuf>, ProtocolError> {
+  explicit.map(|name| workspaces.root(name)).transpose()
+}
+
+/// The caller's scan budget, refused when it is outside the protocol's range.
 fn limit_of(max_results: u64, method: &str) -> Result<usize, ProtocolError> {
   if max_results == 0 || max_results > MAX_SEARCH_RESULTS {
     return Err(invalid_param(
@@ -400,8 +438,8 @@ fn compile_regex(raw: &str, ignore_case: bool, method: &str) -> Result<Regex, Pr
 // ---- walks ---------------------------------------------------------------
 
 fn walk_glob(plan: &GlobPlan, stop: &StopSignal) -> Result<SearchGlobResult, ProtocolError> {
+  let root = plan.workspace_root.as_deref();
   let mut matches: Vec<SearchPathMatch> = Vec::new();
-  let mut truncated = false;
   for entry in walker(&plan.root).build() {
     if stop.is_stopped() {
       break;
@@ -420,39 +458,77 @@ fn walk_glob(plan: &GlobPlan, stop: &StopSignal) -> Result<SearchGlobResult, Pro
       continue;
     }
     matches.push(SearchPathMatch {
-      path: path::display(entry.path()),
+      path: path::model(entry.path(), root),
       kind: kind_of(&entry),
     });
-    if matches.len() >= plan.limit {
-      truncated = true;
+    if plan.limit.is_some_and(|limit| matches.len() >= limit) {
       break;
     }
   }
-  matches.sort_by(|left, right| left.path.cmp(&right.path));
-  let source = SliceItems {
-    items: &matches,
-    source_truncated: truncated,
-  };
-  let page = read_items(
-    &source,
-    &plan.selector,
-    SEARCH_GLOB,
-    SEARCH_GLOB.default_items as usize,
-  )
-  .map_err(|error| error.protocol(&SEARCH_GLOB.action))?;
+  let total = u32::try_from(matches.len()).unwrap_or(u32::MAX);
+  let rendered = vfs_render::search::read_glob(&matches, &plan.selector)
+    .map_err(|error| error.protocol(&SEARCH_GLOB.action))?;
   Ok(SearchGlobResult {
-    path: path::display(&plan.root),
-    matches: page.items.into_iter().cloned().collect(),
-    total: page.total as u32,
-    truncated: page.truncated,
-    next_selector: page.next_selector,
+    path: path::model(&plan.root, root),
+    matches: rendered
+      .match_indices
+      .iter()
+      .map(|index| matches[*index].clone())
+      .collect(),
+    total,
+    page: rendered.page.into(),
     workspace: plan.workspace.clone(),
   })
 }
 
 fn walk_grep(plan: &GrepPlan, stop: &StopSignal) -> Result<SearchGrepResult, ProtocolError> {
+  let root = plan.workspace_root.as_deref();
+  let (rows, total, page) = match plan.mode {
+    GrepMode::Content => {
+      let matches = grep_lines(plan, root, stop);
+      let total = u32::try_from(matches.len()).unwrap_or(u32::MAX);
+      let rendered = vfs_render::search::read_matches(&matches, &plan.selector)
+        .map_err(|error| error.protocol(&SEARCH_GREP.action))?;
+      let served = rendered
+        .match_indices
+        .iter()
+        .map(|index| matches[*index].clone())
+        .collect();
+      (
+        SearchGrepRows::Content { matches: served },
+        total,
+        rendered.page,
+      )
+    }
+    GrepMode::Count => {
+      let counts = grep_counts(plan, root, stop);
+      let total = u32::try_from(counts.len()).unwrap_or(u32::MAX);
+      let rendered = vfs_render::search::read_counts(&counts, &plan.selector)
+        .map_err(|error| error.protocol(&SEARCH_GREP_COUNT.action))?;
+      let served = rendered
+        .count_indices
+        .iter()
+        .map(|index| counts[*index].clone())
+        .collect();
+      (
+        SearchGrepRows::Count { counts: served },
+        total,
+        rendered.page,
+      )
+    }
+  };
+  Ok(SearchGrepResult {
+    path: path::model(&plan.root, root),
+    rows,
+    total,
+    page: page.into(),
+    workspace: plan.workspace.clone(),
+  })
+}
+
+/// Every matching line the search keeps, in walk order.
+fn grep_lines(plan: &GrepPlan, root: Option<&Path>, stop: &StopSignal) -> Vec<SearchLineMatch> {
   let mut matches: Vec<SearchLineMatch> = Vec::new();
-  let mut truncated = false;
   if plan.single {
     // An explicitly named file is read even when it is hidden or matches an
     // ignore rule: the caller asked for this file, not for a tree it lives in.
@@ -463,60 +539,110 @@ fn walk_grep(plan: &GrepPlan, stop: &StopSignal) -> Result<SearchGrepResult, Pro
       .unwrap_or_default();
     let relative = basename.clone();
     if include_allows(plan, &relative, &basename) {
-      let (hits, capped) = scan_file(&plan.root, &plan.regex, plan.limit, stop);
-      matches = hits;
-      truncated = capped;
+      collect_lines(plan, &plan.root, root, stop, &mut matches);
     }
-  } else {
-    for entry in walker(&plan.root).build() {
-      if stop.is_stopped() {
-        break;
-      }
-      let Ok(entry) = entry else { continue };
-      if entry.depth() == 0 || !entry.file_type().is_some_and(|kind| kind.is_file()) {
-        continue;
-      }
-      let Some(relative) = relative_of(&plan.root, entry.path()) else {
-        continue;
-      };
-      let basename = entry.file_name().to_string_lossy().into_owned();
-      if !include_allows(plan, &relative, &basename) {
-        continue;
-      }
-      let remaining = plan.limit - matches.len();
-      let (hits, capped) = scan_file(entry.path(), &plan.regex, remaining, stop);
-      matches.extend(hits);
-      if capped {
-        truncated = true;
-        break;
-      }
-    }
+    return matches;
   }
-  matches.sort_by(|left, right| {
-    left
-      .path
-      .cmp(&right.path)
-      .then_with(|| left.line.cmp(&right.line))
+  for entry in walker(&plan.root).build() {
+    if stop.is_stopped() {
+      break;
+    }
+    let Ok(entry) = entry else { continue };
+    if entry.depth() == 0 || !entry.file_type().is_some_and(|kind| kind.is_file()) {
+      continue;
+    }
+    let Some(relative) = relative_of(&plan.root, entry.path()) else {
+      continue;
+    };
+    let basename = entry.file_name().to_string_lossy().into_owned();
+    if !include_allows(plan, &relative, &basename) {
+      continue;
+    }
+    collect_lines(plan, entry.path(), root, stop, &mut matches);
+  }
+  matches
+}
+
+/// Append one file's matching lines, or nothing when the file is not text.
+fn collect_lines(
+  plan: &GrepPlan,
+  file: &Path,
+  root: Option<&Path>,
+  stop: &StopSignal,
+  matches: &mut Vec<SearchLineMatch>,
+) {
+  let shown = path::model(file, root);
+  let mut hits: Vec<SearchLineMatch> = Vec::new();
+  let text = scan_file(file, &plan.regex, stop, |line, text| {
+    hits.push(SearchLineMatch {
+      path: shown.clone(),
+      line,
+      text: text.to_string(),
+    });
+    true
   });
-  let source = SliceItems {
-    items: &matches,
-    source_truncated: truncated,
-  };
-  let page = read_items(
-    &source,
-    &plan.selector,
-    SEARCH_GREP,
-    SEARCH_GREP.default_items as usize,
-  )
-  .map_err(|error| error.protocol(&SEARCH_GREP.action))?;
-  Ok(SearchGrepResult {
-    path: path::display(&plan.root),
-    matches: page.items.into_iter().cloned().collect(),
-    total: page.total as u32,
-    truncated: page.truncated,
-    next_selector: page.next_selector,
-    workspace: plan.workspace.clone(),
-  })
+  if text {
+    matches.append(&mut hits);
+  }
+}
+
+/// Every file with at least one match and its count, in walk order.
+///
+/// Counting keeps no line text: a file that matches a million times costs one
+/// counter, so `mode=count` answers the complete set at the cost of the scan.
+fn grep_counts(plan: &GrepPlan, root: Option<&Path>, stop: &StopSignal) -> Vec<SearchFileCount> {
+  let mut counts: Vec<SearchFileCount> = Vec::new();
+  if plan.single {
+    let basename = plan
+      .root
+      .file_name()
+      .map(|name| name.to_string_lossy().into_owned())
+      .unwrap_or_default();
+    let relative = basename.clone();
+    if include_allows(plan, &relative, &basename) {
+      collect_count(plan, &plan.root, root, stop, &mut counts);
+    }
+    return counts;
+  }
+  for entry in walker(&plan.root).build() {
+    if stop.is_stopped() {
+      break;
+    }
+    let Ok(entry) = entry else { continue };
+    if entry.depth() == 0 || !entry.file_type().is_some_and(|kind| kind.is_file()) {
+      continue;
+    }
+    let Some(relative) = relative_of(&plan.root, entry.path()) else {
+      continue;
+    };
+    let basename = entry.file_name().to_string_lossy().into_owned();
+    if !include_allows(plan, &relative, &basename) {
+      continue;
+    }
+    collect_count(plan, entry.path(), root, stop, &mut counts);
+  }
+  counts
+}
+
+/// Append one file's count, or nothing when it is not text or never matched.
+fn collect_count(
+  plan: &GrepPlan,
+  file: &Path,
+  root: Option<&Path>,
+  stop: &StopSignal,
+  counts: &mut Vec<SearchFileCount>,
+) {
+  let mut found: u32 = 0;
+  let text = scan_file(file, &plan.regex, stop, |_, _| {
+    found = found.saturating_add(1);
+    true
+  });
+  if text && found > 0 {
+    counts.push(SearchFileCount {
+      path: path::model(file, root),
+      count: found,
+    });
+  }
 }
 
 fn include_allows(plan: &GrepPlan, relative: &str, basename: &str) -> bool {
@@ -547,6 +673,9 @@ fn walker(root: &Path) -> WalkBuilder {
 }
 
 /// The root-relative path of `path`, spelled with `/` on every target.
+///
+/// This is the glob's own coordinate — what a pattern is matched against — not
+/// the model path a result carries.
 fn relative_of(root: &Path, path: &Path) -> Option<String> {
   let relative = path.strip_prefix(root).ok()?;
   let mut text = String::new();
@@ -569,65 +698,53 @@ fn kind_of(entry: &DirEntry) -> EntryKind {
 
 // ---- line scanning -------------------------------------------------------
 
-/// Read one file and collect at most `capacity` matching lines.
+/// Visit every line of one file the pattern matches.
 ///
-/// Returns `(hits, capped)`. `capped` means the capacity was reached, which is
-/// what turns the caller's `truncated` on. A file that turns out to be binary
-/// yields no hits at all: its earlier lines are dropped rather than reported as
-/// text the caller could not actually have read.
+/// Returns `false` when the file is not text — unreadable, not UTF-8, carrying a
+/// NUL byte, or holding a line longer than [`MAX_LINE_BYTES`] — so the caller
+/// drops whatever the visit collected for it: a binary file's earlier lines are
+/// not text the caller could actually have read. A visit that answers `false`
+/// stops reading that file, and the lines already visited stay.
 fn scan_file(
   path: &Path,
   regex: &Regex,
-  capacity: usize,
   stop: &StopSignal,
-) -> (Vec<SearchLineMatch>, bool) {
-  if capacity == 0 {
-    return (Vec::new(), true);
-  }
+  mut visit: impl FnMut(u64, &str) -> bool,
+) -> bool {
   let file = match std::fs::File::open(path) {
     Ok(file) => file,
     // A file the node cannot open is skipped, like a binary one.
-    Err(_) => return (Vec::new(), false),
+    Err(_) => return false,
   };
-  let display = path::display(path);
   let mut reader = BufReader::new(file);
   let mut chunk = vec![0u8; READ_CHUNK];
   let mut pending: Vec<u8> = Vec::new();
-  let mut hits: Vec<SearchLineMatch> = Vec::new();
   let mut number = 0u64;
   loop {
     if stop.is_stopped() {
-      return (hits, false);
+      return true;
     }
     let read = match reader.read(&mut chunk) {
       Ok(0) => break,
       Ok(read) => read,
-      Err(_) => return (Vec::new(), false),
+      Err(_) => return false,
     };
     let mut rest = &chunk[..read];
     while let Some(index) = rest.iter().position(|byte| *byte == b'\n') {
       pending.extend_from_slice(&rest[..index]);
       number += 1;
-      let text = match text_of(&pending) {
-        Ok(text) => text,
-        Err(()) => return (Vec::new(), false),
+      let Ok(text) = text_of(&pending) else {
+        return false;
       };
-      if regex.is_match(text) {
-        hits.push(SearchLineMatch {
-          path: display.clone(),
-          line: number,
-          text: text.to_string(),
-        });
-        if hits.len() >= capacity {
-          return (hits, true);
-        }
+      if regex.is_match(text) && !visit(number, text) {
+        return true;
       }
       pending.clear();
       rest = &rest[index + 1..];
     }
     pending.extend_from_slice(rest);
     if pending.len() > MAX_LINE_BYTES {
-      return (Vec::new(), false);
+      return false;
     }
   }
   // The last line may be unterminated; an empty tail is not a line.
@@ -635,20 +752,13 @@ fn scan_file(
     number += 1;
     match text_of(&pending) {
       Ok(text) if regex.is_match(text) => {
-        hits.push(SearchLineMatch {
-          path: display,
-          line: number,
-          text: text.to_string(),
-        });
-        if hits.len() >= capacity {
-          return (hits, true);
-        }
+        visit(number, text);
       }
       Ok(_) => {}
-      Err(()) => return (Vec::new(), false),
+      Err(()) => return false,
     }
   }
-  (hits, false)
+  true
 }
 
 /// One line's text without its terminator, or `Err` when the line is not text.

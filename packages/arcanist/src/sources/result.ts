@@ -10,12 +10,6 @@ import type { HostResultPort, RpcPort } from '#arcanist/ports/types'
 import type { HostResultPlace, ResultPlace, ResultSource } from '#arcanist/sources/types'
 import type { Produced } from '#arcanist/tools/produced'
 
-/** One stored result as one line: what it costs to read is the line count. */
-function renderResult(result: ResultListResult['results'][number]): string {
-  const state = result.closed ? 'closed' : 'running'
-  return `${result.id} (${state}, ${result.lines} lines, ${result.bytes} B)`
-}
-
 /** Whether one place names the host's own store rather than a node's. */
 function isHostPlace(place: ResultPlace): place is HostResultPlace {
   return 'kind' in place && place.kind === 'global'
@@ -70,12 +64,14 @@ function renderPage(page: ResultReadResult, place: ResultPlace, id: string): str
  * Stored execution results, read from whichever provider holds them.
  *
  * A node or workspace place keeps the node's own provider: this source forwards
- * an id, a selector and a budget, and renders what came back. The host place
- * asks the deployment's host provider the same question, with the calling
- * Agent's id, so ownership is explicit rather than inferred from the target.
- * Neither path slices, caches or parses a selector, and neither ever falls back
- * to the other: a deployment with no host provider refuses `global` instead of
- * reading a node or a global file.
+ * an id or a selector, and renders what came back. A listing's body is the
+ * provider's page as it came — the shared renderer decides the rows, their order
+ * and the page coordinates, so the only thing added here is the continuation
+ * envelope. The host place asks the deployment's host provider the same question,
+ * with the calling Agent's id, so ownership is explicit rather than inferred from
+ * the target. Neither path slices, caches or parses a selector, and neither ever
+ * falls back to the other: a deployment with no host provider refuses `global`
+ * instead of reading a node or a global file.
  */
 export function resultSource(rpc: RpcPort, agentId: string, host?: HostResultPort): ResultSource {
   const hostProvider = (): HostResultPort => {
@@ -96,9 +92,12 @@ export function resultSource(rpc: RpcPort, agentId: string, host?: HostResultPor
             METHOD_RESULT_LIST,
             selector === undefined ? {} : { selector },
           )
-      const text = result.results.map(renderResult).join('\n') || '(no results)'
-      if (result.next_selector === undefined) return textProduced(result, text)
-      const continuation = `result_ls { ${continuationAddress(place)}, selector: ${JSON.stringify(result.next_selector)} }`
+      // The body is the shared renderer's page as it came: the rows, their order
+      // and the page coordinates are decided once, so a node and the host store
+      // read the same catalogue the same way.
+      const text = result.page.text
+      if (result.page.next_selector === undefined) return textProduced(result, text)
+      const continuation = `result_ls { ${continuationAddress(place)}, selector: ${JSON.stringify(result.page.next_selector)} }`
       return textProduced(result, `${text}\nnext: ${continuation}`)
     },
 

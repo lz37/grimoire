@@ -33,23 +33,23 @@ fn tree(label: &str) -> PathBuf {
   root
 }
 
-fn glob_params(root: &Path, pattern: &str, limit: u64) -> SearchGlobParams {
+fn glob_params(root: &Path, pattern: &str) -> SearchGlobParams {
   SearchGlobParams {
     path: path::display(root),
     pattern: pattern.to_string(),
     workspace: None,
-    max_results: limit,
+    max_results: None,
     selector: None,
   }
 }
 
-fn grep_params(root: &Path, pattern: &str, limit: u64) -> SearchGrepParams {
+fn grep_params(root: &Path, pattern: &str) -> SearchGrepParams {
   SearchGrepParams {
     path: path::display(root),
     pattern: pattern.to_string(),
     include: None,
     workspace: None,
-    max_results: limit,
+    mode: None,
     ignore_case: None,
     selector: None,
   }
@@ -65,6 +65,22 @@ fn run_grep(params: &SearchGrepParams) -> Result<SearchGrepResult, ProtocolError
   let registry = Registry::new();
   let plan = plan_grep(params, &None, &registry)?;
   walk_grep(&plan, &StopSignal::new())
+}
+
+/// The served matching lines of a `content` document.
+fn lines(result: &SearchGrepResult) -> &[SearchLineMatch] {
+  match &result.rows {
+    SearchGrepRows::Content { matches } => matches,
+    SearchGrepRows::Count { .. } => panic!("a content document, not counts"),
+  }
+}
+
+/// The served per-file counts of a `count` document.
+fn counts(result: &SearchGrepResult) -> &[SearchFileCount] {
+  match &result.rows {
+    SearchGrepRows::Count { counts } => counts,
+    SearchGrepRows::Content { .. } => panic!("a count document, not lines"),
+  }
 }
 
 fn glob_paths(root: &Path, result: &SearchGlobResult) -> Vec<String> {
@@ -83,8 +99,7 @@ fn glob_paths(root: &Path, result: &SearchGlobResult) -> Vec<String> {
 }
 
 fn grep_paths(root: &Path, result: &SearchGrepResult) -> Vec<(String, u64, String)> {
-  result
-    .matches
+  lines(result)
     .iter()
     .map(|entry| {
       (
@@ -111,14 +126,19 @@ fn assert_bad_frame(error: &ProtocolError, field: &str) {
 #[test]
 fn a_pattern_without_a_slash_matches_the_basename_at_any_depth() {
   let root = tree("search-glob-basename");
-  let result = run_glob(&glob_params(&root, "*.rs", 100)).expect("a walk");
+  let result = run_glob(&glob_params(&root, "*.rs")).expect("a walk");
   assert_eq!(
     glob_paths(&root, &result),
     vec!["a.rs", "src/c.rs", "src/deep/d.rs"],
     "`*.rs` must reach every depth, and only the Rust files"
   );
-  assert!(!result.truncated);
   assert_eq!(result.path, path::display(&root));
+  assert_eq!(result.total, 3);
+  assert_eq!(
+    result.page.total_lines, 5,
+    "two header lines and three rows"
+  );
+  assert!(!result.page.truncated);
   assert_eq!(
     result.matches.first().map(|entry| entry.kind),
     Some(EntryKind::File)
@@ -126,15 +146,28 @@ fn a_pattern_without_a_slash_matches_the_basename_at_any_depth() {
 }
 
 #[test]
+fn the_glob_document_is_a_table_of_every_matched_path() {
+  let root = tree("search-glob-document");
+  let result = run_glob(&glob_params(&root, "a.rs")).expect("a walk");
+  let served = result.matches[0].path.clone();
+  assert_eq!(
+    result.page.text,
+    format!("1:| Path | Kind |\n2:| --- | --- |\n3:| {served} | file |")
+  );
+  assert_eq!(result.page.first_line, 1);
+  assert_eq!(result.page.last_line, 3);
+}
+
+#[test]
 fn a_pattern_with_a_slash_matches_the_root_relative_path() {
   let root = tree("search-glob-relative");
-  let one_level = run_glob(&glob_params(&root, "src/*.rs", 100)).expect("a walk");
+  let one_level = run_glob(&glob_params(&root, "src/*.rs")).expect("a walk");
   assert_eq!(glob_paths(&root, &one_level), vec!["src/c.rs"]);
-  let deep = run_glob(&glob_params(&root, "src/**/*.rs", 100)).expect("a walk");
+  let deep = run_glob(&glob_params(&root, "src/**/*.rs")).expect("a walk");
   assert_eq!(glob_paths(&root, &deep), vec!["src/c.rs", "src/deep/d.rs"]);
   // A basename pattern is never applied to the absolute path, so it cannot
   // accidentally match a directory prefix.
-  let directory = run_glob(&glob_params(&root, "src", 100)).expect("a walk");
+  let directory = run_glob(&glob_params(&root, "src")).expect("a walk");
   assert_eq!(glob_paths(&root, &directory), vec!["src"]);
   assert_eq!(
     directory.matches.first().map(|entry| entry.kind),
@@ -145,7 +178,7 @@ fn a_pattern_with_a_slash_matches_the_root_relative_path() {
 #[test]
 fn hidden_and_ignored_entries_are_skipped() {
   let root = tree("search-glob-filters");
-  let result = run_glob(&glob_params(&root, "*.rs", 100)).expect("a walk");
+  let result = run_glob(&glob_params(&root, "*.rs")).expect("a walk");
   let found = glob_paths(&root, &result);
   for skipped in [".hidden/h.rs", "ignored/i.rs", "binary.dat", "crlf.txt"] {
     assert!(
@@ -160,61 +193,81 @@ fn a_broken_pattern_or_budget_is_a_bad_frame() {
   let root = tree("search-glob-invalid");
   for pattern in ["", "/etc/*", "../x", "src/../x", "a\0b", "C:/x"] {
     let error =
-      run_glob(&glob_params(&root, pattern, 10)).expect_err("a broken pattern must be refused");
+      run_glob(&glob_params(&root, pattern)).expect_err("a broken pattern must be refused");
     assert_bad_frame(&error, "pattern");
   }
   // A leading `!` names a file, so a glob keeps it; only `include` reads it
   // as a negation it must refuse.
   let literal =
-    run_glob(&glob_params(&root, "!*.rs", 10)).expect("`!` is an ordinary character in a glob");
+    run_glob(&glob_params(&root, "!*.rs")).expect("`!` is an ordinary character in a glob");
   assert!(literal.matches.is_empty());
   for limit in [0, MAX_SEARCH_RESULTS + 1] {
-    let error = run_glob(&glob_params(&root, "*.rs", limit))
-      .expect_err("a budget outside the protocol range must be refused");
+    let mut params = glob_params(&root, "*.rs");
+    params.max_results = Some(limit);
+    let error = run_glob(&params).expect_err("a bound outside the protocol range must be refused");
     assert_bad_frame(&error, "max_results");
   }
   // The extremes of the allowed range are accepted.
   for limit in [1, MAX_SEARCH_RESULTS] {
-    let result = run_glob(&glob_params(&root, "*.rs", limit)).expect("a walk");
+    let mut params = glob_params(&root, "*.rs");
+    params.max_results = Some(limit);
+    let result = run_glob(&params).expect("a walk");
     assert!(result.matches.len() <= limit as usize);
   }
 }
 
 #[test]
-fn glob_stops_at_the_limit_and_says_so() {
+fn a_bounded_scan_stops_at_max_results_and_the_selector_still_pages() {
   let root = tree("search-glob-limit");
-  let limited = run_glob(&glob_params(&root, "*.rs", 2)).expect("a walk");
+  let mut params = glob_params(&root, "*.rs");
+  params.max_results = Some(2);
+  let limited = run_glob(&params).expect("a walk");
   assert_eq!(glob_paths(&root, &limited), vec!["a.rs", "src/c.rs"]);
-  assert!(limited.truncated, "reaching the budget must be reported");
+  assert_eq!(limited.total, 2, "total counts the matches the walk kept");
 
-  let ample = run_glob(&glob_params(&root, "*.rs", 50)).expect("a walk");
-  assert!(!ample.truncated);
+  let ample = run_glob(&glob_params(&root, "*.rs")).expect("a walk");
+  assert_eq!(ample.total, 3, "an unbounded scan keeps every match");
+  assert!(!ample.page.truncated);
 }
 
 #[test]
-fn a_search_selector_windows_the_bounded_matches() {
+fn a_selector_pages_the_rendered_document() {
   let root = tree("search-selector");
-  let mut params = glob_params(&root, "*.rs", 100);
-  params.selector = Some(vec!["2-2".to_string()]);
+  let mut params = glob_params(&root, "*.rs");
+  // Rows start after the two header lines.
+  params.selector = Some(vec!["3-3".to_string()]);
   let result = run_glob(&params).expect("a walk");
-  assert_eq!(glob_paths(&root, &result), vec!["src/c.rs"]);
+  assert_eq!(glob_paths(&root, &result), vec!["a.rs"]);
   assert_eq!(result.total, 3);
-  assert!(!result.truncated);
-  assert_eq!(result.next_selector, None);
-
-  params.selector = Some(vec!["raw".to_string()]);
-  let error = run_glob(&params).expect_err("matches are items, not numbered lines");
-  assert_eq!(error.code.as_str(), "bad_frame");
+  assert_eq!(result.page.total_lines, 5);
+  assert!(result.page.truncated);
+  assert_eq!(result.page.next_selector, Some(vec!["4-4".to_string()]));
   assert_eq!(
-    error.data.as_ref().map(|data| data["reason"].clone()),
-    Some(serde_json::json!("selector_unsupported"))
+    result.page.text,
+    format!("3:| {} | file |", result.matches[0].path)
   );
+
+  params.selector = Some(vec!["3-4".to_string()]);
+  let two = run_glob(&params).expect("a walk");
+  assert_eq!(two.matches.len(), 2);
+  assert_eq!(two.page.next_selector, Some(vec!["5-5".to_string()]));
+  assert!(two.page.truncated);
+
+  params.selector = Some(vec!["3-3".to_string(), "raw".to_string()]);
+  let raw = run_glob(&params).expect("a raw page drops the numbering");
+  assert_eq!(raw.page.text, format!("| {} | file |", raw.matches[0].path));
+
+  params.selector = Some(vec!["9-9".to_string()]);
+  let beyond = run_glob(&params).expect("a page past the end is empty");
+  assert_eq!(beyond.page.text, "");
+  assert_eq!(beyond.page.total_lines, 5);
+  assert!(beyond.matches.is_empty());
 }
 
 #[test]
 fn glob_needs_a_directory_root() {
   let root = tree("search-glob-file-root");
-  let params = glob_params(&root.join("a.rs"), "*.rs", 10);
+  let params = glob_params(&root.join("a.rs"), "*.rs");
   let error = run_glob(&params).expect_err("a file is not a root");
   assert_eq!(error.code.as_str(), "path_invalid");
   assert_eq!(error.reason(), Some(path::REASON_NOT_A_DIRECTORY));
@@ -223,7 +276,7 @@ fn glob_needs_a_directory_root() {
 #[test]
 fn grep_reports_stable_ordered_lines_without_terminators() {
   let root = tree("search-grep-order");
-  let result = run_grep(&grep_params(&root, "two|fn a", 100)).expect("a walk");
+  let result = run_grep(&grep_params(&root, "two|fn a")).expect("a walk");
   assert_eq!(
     grep_paths(&root, &result),
     vec![
@@ -232,14 +285,24 @@ fn grep_reports_stable_ordered_lines_without_terminators() {
       ("crlf.txt".to_string(), 2, "two".to_string()),
     ]
   );
-  assert!(!result.truncated);
   assert_eq!(result.path, path::display(&root));
+  assert_eq!(result.total, 2);
+  assert_eq!(result.page.total_lines, 2, "one row per matching line");
+  let served = lines(&result);
+  assert_eq!(
+    result.page.text,
+    format!(
+      "1:    {}:1: fn a() {{}}\n2:    {}:2: two",
+      served[0].path, served[1].path
+    ),
+    "a matching line is its own bytes, never escaped"
+  );
 }
 
 #[test]
 fn grep_skips_binary_and_non_utf8_files() {
   let root = tree("search-grep-binary");
-  let result = run_grep(&grep_params(&root, "fn", 100)).expect("a walk");
+  let result = run_grep(&grep_params(&root, "fn")).expect("a walk");
   let found: Vec<String> = grep_paths(&root, &result)
     .into_iter()
     .map(|(path, _, _)| path)
@@ -252,7 +315,7 @@ fn grep_skips_binary_and_non_utf8_files() {
 #[test]
 fn grep_include_narrows_the_files_it_reads() {
   let root = tree("search-grep-include");
-  let mut params = grep_params(&root, "fn", 100);
+  let mut params = grep_params(&root, "fn");
   params.include = Some("*.rs".to_string());
   let basename = run_grep(&params).expect("a walk");
   assert_eq!(
@@ -278,7 +341,7 @@ fn grep_include_narrows_the_files_it_reads() {
 fn grep_reads_one_named_file_even_when_it_is_hidden() {
   let root = tree("search-grep-single");
   let file = root.join(".hidden/h.rs");
-  let params = grep_params(&file, "fn h", 10);
+  let params = grep_params(&file, "fn h");
   let result = run_grep(&params).expect("a walk");
   assert_eq!(result.path, path::display(&file));
   assert_eq!(
@@ -286,42 +349,40 @@ fn grep_reads_one_named_file_even_when_it_is_hidden() {
     vec![("".to_string(), 1, "fn h() {}".to_string())]
   );
   // A rooted glob sees the explicitly named file by its own basename.
-  let mut included = grep_params(&file, "fn h", 10);
+  let mut included = grep_params(&file, "fn h");
   included.include = Some("**/*.rs".to_string());
   let included = run_grep(&included).expect("a walk");
-  assert_eq!(included.matches.len(), 1);
+  assert_eq!(lines(&included).len(), 1);
   // An `include` that cannot match the file's own name filters it out.
-  let mut filtered = grep_params(&file, "fn h", 10);
+  let mut filtered = grep_params(&file, "fn h");
   filtered.include = Some("*.txt".to_string());
   let empty = run_grep(&filtered).expect("a walk");
-  assert!(empty.matches.is_empty());
-  assert!(!empty.truncated);
+  assert!(lines(&empty).is_empty());
+  assert_eq!(empty.page.text, "1:No matches.");
+  assert!(!empty.page.truncated);
 }
 
 #[test]
 fn grep_refuses_a_broken_regex_or_include() {
   let root = tree("search-grep-invalid");
   for pattern in ["", "(", "a{2,1}"] {
-    let error =
-      run_grep(&grep_params(&root, pattern, 10)).expect_err("a broken regex must be refused");
+    let error = run_grep(&grep_params(&root, pattern)).expect_err("a broken regex must be refused");
     assert_bad_frame(&error, "pattern");
   }
   for include in ["", "!*.rs", "../*.rs", "src/[", "C:/x"] {
-    let mut params = grep_params(&root, "fn", 10);
+    let mut params = grep_params(&root, "fn");
     params.include = Some(include.to_string());
     let error = run_grep(&params).expect_err("a broken include must be refused");
     assert_bad_frame(&error, "include");
   }
-  let error = run_grep(&grep_params(&root, "fn", 0)).expect_err("a zero budget must be refused");
-  assert_bad_frame(&error, "max_results");
 }
 
 #[test]
 fn grep_ignores_case_only_when_asked() {
   let root = tree("search-grep-case");
-  let sensitive = run_grep(&grep_params(&root, "TWO", 10)).expect("a walk");
-  assert!(sensitive.matches.is_empty());
-  let mut params = grep_params(&root, "TWO", 10);
+  let sensitive = run_grep(&grep_params(&root, "TWO")).expect("a walk");
+  assert!(lines(&sensitive).is_empty());
+  let mut params = grep_params(&root, "TWO");
   params.ignore_case = Some(true);
   let insensitive = run_grep(&params).expect("a walk");
   assert_eq!(
@@ -331,29 +392,83 @@ fn grep_ignores_case_only_when_asked() {
 
   let unicode = root.join("unicode.txt");
   std::fs::write(&unicode, "ſ\n").expect("write Unicode case sample");
-  let sensitive =
-    run_grep(&grep_params(&unicode, "s", 10)).expect("case-sensitive Unicode control");
-  assert!(sensitive.matches.is_empty());
-  let mut params = grep_params(&unicode, "s", 10);
+  let sensitive = run_grep(&grep_params(&unicode, "s")).expect("case-sensitive Unicode control");
+  assert!(lines(&sensitive).is_empty());
+  let mut params = grep_params(&unicode, "s");
   params.ignore_case = Some(true);
   let folded = run_grep(&params).expect("Unicode simple case folding");
-  assert_eq!(folded.matches.len(), 1);
+  assert_eq!(lines(&folded).len(), 1);
 }
 
 #[test]
-fn grep_stops_at_the_limit_and_says_so() {
-  let root = tree("search-grep-limit");
-  let limited = run_grep(&grep_params(&root, "fn", 2)).expect("a walk");
-  assert_eq!(limited.matches.len(), 2);
-  assert!(limited.truncated);
-  // Still ordered by path even though the walk stopped early.
-  let paths: Vec<String> = grep_paths(&root, &limited)
-    .into_iter()
-    .map(|(path, _, _)| path)
+fn grep_count_counts_every_matching_line_and_keeps_no_text() {
+  let root = temp_dir("search-grep-count");
+  let root = std::fs::canonicalize(root).expect("canonical root");
+  write(root.join("a.rs"), "fn a() {}\nfn b() {}\nlet x = 1;\n");
+  write(root.join("b.rs"), "fn c() {}\n");
+  write(root.join("none.txt"), "plain\n");
+
+  let mut params = grep_params(&root, "fn");
+  params.mode = Some(GrepMode::Count);
+  let result = run_grep(&params).expect("a walk");
+  let served = counts(&result);
+  assert_eq!(served.len(), 2, "one row per file with at least one match");
+  assert_eq!(served[0].count, 2, "a.rs matches two lines");
+  assert_eq!(served[1].count, 1, "b.rs matches one");
+  assert_eq!(result.total, 2);
+  assert_eq!(
+    result.page.text,
+    format!("1:- {}: 2\n2:- {}: 1", served[0].path, served[1].path)
+  );
+
+  // The count document pages by file, not by matching line.
+  params.selector = Some(vec!["2".to_string()]);
+  let second = run_grep(&params).expect("a walk");
+  assert_eq!(counts(&second).len(), 1);
+  assert_eq!(counts(&second)[0].count, 1);
+  assert_eq!(second.page.total_lines, 2);
+
+  // The count is the complete count even when the file matches far more often
+  // than one page of lines would hold.
+  let many = root.join("many.txt");
+  let body: String = (0..5_000)
+    .map(|index| format!("fn n{index}() {{}}\n"))
     .collect();
-  let mut sorted = paths.clone();
-  sorted.sort();
-  assert_eq!(paths, sorted);
+  std::fs::write(&many, body).expect("write many matches");
+  let mut params = grep_params(&root, "fn");
+  params.mode = Some(GrepMode::Count);
+  let counted = run_grep(&params).expect("a walk");
+  let many_row = counts(&counted)
+    .iter()
+    .find(|row| row.count == 5_000)
+    .expect("the whole file is counted");
+  assert_eq!(many_row.path, path::display(&many));
+}
+
+#[test]
+fn a_search_answers_every_match_past_the_old_thousand_result_budget() {
+  let root = temp_dir("search-past-budget");
+  let root = std::fs::canonicalize(root).expect("canonical root");
+  let count = 1_200_u64;
+  for index in 0..count {
+    write(root.join(format!("f{index:04}.rs")), "fn one() {}\n");
+  }
+
+  let globbed = run_glob(&glob_params(&root, "*.rs")).expect("a walk");
+  assert_eq!(globbed.total, 1_200, "the walk keeps every match");
+  assert_eq!(globbed.matches.len(), 1_200, "the default page serves them");
+  assert_eq!(globbed.page.total_lines, 1_202);
+  assert!(!globbed.page.truncated);
+
+  let mut params = grep_params(&root, "fn");
+  params.mode = Some(GrepMode::Count);
+  let counted = run_grep(&params).expect("a walk");
+  assert_eq!(counted.total, 1_200, "one row per file with a match");
+  assert_eq!(counts(&counted).len(), 1_200);
+  assert!(
+    counts(&counted).iter().all(|row| row.count == 1),
+    "each file's complete count"
+  );
 }
 
 #[test]
@@ -361,11 +476,11 @@ fn a_missing_root_is_path_invalid() {
   let root = tree("search-missing");
   let missing = root.join("nope");
   let error =
-    run_grep(&grep_params(&missing, "fn", 10)).expect_err("a missing root cannot be searched");
+    run_grep(&grep_params(&missing, "fn")).expect_err("a missing root cannot be searched");
   assert_eq!(error.code.as_str(), "path_invalid");
   assert_eq!(error.reason(), Some(path::REASON_NOT_FOUND));
   let error =
-    run_glob(&glob_params(&missing, "*.rs", 10)).expect_err("a missing root cannot be walked");
+    run_glob(&glob_params(&missing, "*.rs")).expect_err("a missing root cannot be walked");
   assert_eq!(error.code.as_str(), "path_invalid");
 }
 
@@ -398,7 +513,7 @@ fn stream_task(
 #[tokio::test]
 async fn a_pre_cancelled_search_answers_cancelled_without_planning_or_walking() {
   let root = tree("search-cancel").join("missing");
-  let params = serde_json::to_value(glob_params(&root, "*.rs", 100)).expect("params encode");
+  let params = serde_json::to_value(glob_params(&root, "*.rs")).expect("params encode");
   let stop = StopSignal::new();
   stop.stop();
   let (task, _rx) = stream_task("g1", METHOD_SEARCH_GLOB, params, stop);
@@ -415,7 +530,7 @@ async fn a_pre_cancelled_search_answers_cancelled_without_planning_or_walking() 
 #[tokio::test]
 async fn a_cancelled_grep_answering_mid_walk_is_also_cancelled() {
   let root = tree("search-cancel-grep");
-  let params = serde_json::to_value(grep_params(&root, "fn", 100)).expect("params encode");
+  let params = serde_json::to_value(grep_params(&root, "fn")).expect("params encode");
   let stop = StopSignal::new();
   stop.stop();
   let (task, _rx) = stream_task("g2", METHOD_SEARCH_GREP, params, stop);

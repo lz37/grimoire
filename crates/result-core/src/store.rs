@@ -61,7 +61,12 @@ pub struct Checkpoints {
   pub generation: u64,
   /// `(offset, l)` pairs, ascending, one per [`crate::limits::CHECKPOINT_LINES`] groups.
   pub points: Vec<(u64, u64)>,
+  /// `(offset, folded)` pairs, ascending, one per [`crate::limits::CHECKPOINT_LINES`]
+  /// folded lines; `folded` is the 1-based ordinal of the record at `offset`.
+  pub folded: Vec<(u64, u64)>,
   pub total_lines: u64,
+  /// Every folded line the file holds: one per stored segment, exactly as written.
+  pub total_folded: u64,
   pub first_line: u64,
   /// The first record of the file is the tail of a line whose start was dropped.
   pub partial_first_line: bool,

@@ -78,10 +78,7 @@ fn json_passthrough_fields_stay_untyped() {
   let type_of = |object: &str, field: &str| field_type(declaration(&module, object), field);
   assert_eq!(type_of("Request", "params"), "unknown");
   assert_eq!(type_of("ProtocolError", "data"), "unknown");
-  assert_eq!(
-    type_of("LspServerDiagnostics", "diagnostics"),
-    "Array<unknown>"
-  );
+  assert_eq!(type_of("LspRequestResult", "result"), "unknown");
   assert_eq!(type_of("McpServerTools", "tools"), "Array<McpToolSummary>");
   assert_eq!(type_of("McpServerResources", "resources"), "Array<unknown>");
   assert_eq!(type_of("McpServerResources", "templates"), "Array<unknown>");
@@ -111,8 +108,6 @@ fn json_passthrough_fields_stay_untyped() {
       description: None,
     }],
     total: 1,
-    truncated: false,
-    next_selector: None,
   };
   assert_eq!(to_json(&tools)["tools"][0]["name"], "status");
 }

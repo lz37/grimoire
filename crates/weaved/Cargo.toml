@@ -33,6 +33,7 @@ toml.workspace = true
 url.workspace = true
 uuid.workspace = true
 vfs-core = { path = "../vfs-core" }
+vfs-render = { path = "../vfs-render" }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

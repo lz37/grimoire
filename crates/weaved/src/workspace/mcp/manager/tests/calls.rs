@@ -117,7 +117,7 @@ async fn an_empty_catalog_is_a_valid_answer_and_is_not_the_same_as_none() {
     .await
     .expect("start");
 
-  let catalog = harness
+  let (catalog, page) = harness
     .runtime
     .list(&workspace, &[server], None)
     .await
@@ -127,10 +127,11 @@ async fn an_empty_catalog_is_a_valid_answer_and_is_not_the_same_as_none() {
     catalog[0].tools.is_empty(),
     "zero tools is a catalog, not a missing one"
   );
+  assert_eq!(page.text, "1:No MCP tools.");
 
   let error = harness
     .runtime
-    .describe(&workspace, server, "echo")
+    .describe(&workspace, server, "echo", None)
     .await
     .expect_err("an empty catalog holds no tool");
   assert_eq!(error.code.as_str(), "path_invalid");

@@ -164,10 +164,14 @@ describe('selector grammar', () => {
   })
 
   it('keeps folded ranges outside real-line and item capabilities', () => {
+    // Only the surfaces that still count their own units refuse the folded
+    // coordinate: an item list has no folded lines and a real-line document
+    // counts its own lines.
     for (const capability of [
-      READ_CAPABILITIES['result.read'],
-      READ_CAPABILITIES['mcp.resource.text'],
+      READ_CAPABILITIES['global.list'],
       READ_CAPABILITIES['node.list'],
+      READ_CAPABILITIES['workspace.list'],
+      READ_CAPABILITIES['global.read'],
     ]) {
       const error = failureOf(() => assertSelector(capability, ['folded:1-2']))
       expect(error.code, capability.action).toBe('bad_frame')
@@ -177,6 +181,29 @@ describe('selector grammar', () => {
         token: 'folded:1-2',
         action: capability.action,
       })
+    }
+  })
+
+  it('accepts folded ranges on the migrated logical profiles', () => {
+    // A logical document owns both coordinates, so the folded range is part of
+    // its grammar rather than an error.
+    for (const capability of [
+      READ_CAPABILITIES['read.directory'],
+      READ_CAPABILITIES['result.read'],
+      READ_CAPABILITIES['result.list'],
+      READ_CAPABILITIES['workspace.status'],
+      READ_CAPABILITIES['mcp.list'],
+      READ_CAPABILITIES['mcp.resources'],
+      READ_CAPABILITIES['mcp.resource.text'],
+      READ_CAPABILITIES['lsp.list'],
+      READ_CAPABILITIES['lsp.type_definition'],
+      READ_CAPABILITIES['lsp.references'],
+      READ_CAPABILITIES['lsp.symbols'],
+      READ_CAPABILITIES['glob'],
+      READ_CAPABILITIES['grep.content'],
+      READ_CAPABILITIES['grep.count'],
+    ]) {
+      expect(() => assertSelector(capability, ['folded:1-2']), capability.action).not.toThrow()
     }
   })
 
@@ -430,8 +457,6 @@ describe('selector grammar', () => {
       'read.text: logical lines and folded ranges ("folded:1-2000"), raw supported',
     )
     expect(property.description).toContain('node.list: items, raw unsupported')
-    expect(selectorProperty(READ_CAPABILITIES['mcp.list']).description).toContain(
-      '"raw" is rejected',
-    )
+    expect(selectorProperty(READ_CAPABILITIES['mcp.list']).description).toContain('logical lines')
   })
 })

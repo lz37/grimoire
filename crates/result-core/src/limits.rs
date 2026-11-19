@@ -27,7 +27,8 @@ pub const DEFAULT_QUOTA_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Default sweep period, in milliseconds.
 pub const DEFAULT_SWEEP_INTERVAL_MS: u64 = 60 * 1000;
 
-/// Groups between two in-memory checkpoints.
+/// Units between two in-memory checkpoints: real lines for the logical
+/// coordinate, stored segments for the folded one.
 pub const CHECKPOINT_LINES: u64 = 1024;
 
 /// The limits the store and its writer obey.

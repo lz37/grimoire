@@ -21,9 +21,9 @@ export const s3ReadShapes: Scenario = {
     const [, , dirRead, full, window, disjoint, raw, srcDir] = rows
     const checks: Check[] = []
     checks.push([
-      /^hello\.txt \(file, \d+ B\)$/mu.test(dirRead.result) &&
-        /^src \(dir\)$/mu.test(dirRead.result),
-      `read on a directory lists entries via fs.list: ${dirRead.result.slice(0, 300)}`,
+      /^\d+:\| hello\.txt \| file \| \d+ B \|$/mu.test(dirRead.result) &&
+        /^\d+:\| src \| dir \| {2}\|$/mu.test(dirRead.result),
+      `read on a directory renders the entry table: ${dirRead.result.slice(0, 300)}`,
     ])
     checks.push([
       full.result === '1:line-1\n2:line-2\n3:line-3\n4:line-4\n5:line-5',

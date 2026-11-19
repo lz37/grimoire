@@ -27,7 +27,7 @@ import type { OperationContext } from '#arcanist/tools/pipeline'
 import type { Produced } from '#arcanist/tools/produced'
 import type { ToolContext } from '#arcanist/tools/spec'
 
-const produced: Produced = { value: { servers: [] }, text: '(no language servers)' }
+const produced: Produced = { value: { page: { text: '' } }, text: '' }
 
 const scope = { node: 'dev', workspace: 'proj', root: '/roots/dev/proj' }
 
@@ -77,10 +77,10 @@ describe('lsp operations', () => {
     expect(list).toHaveBeenCalledWith(scope, ['1-5'], 30_000)
   })
 
-  it('rejects raw on the item selector before touching the source', async () => {
+  it('refuses a selector the action declares no grammar for', async () => {
     const { ctx, list } = recording()
 
-    await expect(lspList({ selector: ['raw'], timeout: 30 }, ctx)).rejects.toMatchObject({
+    await expect(lspList({ selector: ['nonsense'], timeout: 30 }, ctx)).rejects.toMatchObject({
       code: 'bad_frame',
     })
     expect(list).not.toHaveBeenCalled()
@@ -117,7 +117,6 @@ describe('lsp operations', () => {
     expect(query).toHaveBeenCalledWith(scope, 'diagnostics', {
       path: 'src/a.ts',
       selector: ['1-10'],
-      selectorProfile: 'logical',
       deadlineMs: 20_000,
     })
   })
@@ -141,9 +140,9 @@ describe('lsp operations', () => {
       defaultItems: 2000,
     })
     expect(READ_CAPABILITIES['lsp.references']).toMatchObject({
-      unit: 'item',
-      raw: false,
-      defaultItems: 300,
+      unit: 'logical',
+      raw: true,
+      defaultItems: 2000,
     })
   })
 
@@ -161,7 +160,6 @@ describe('lsp operations', () => {
       line: 10,
       column: 5,
       selector: ['1-3'],
-      selectorProfile: 'logical',
       deadlineMs: 30_000,
     })
   })
@@ -183,7 +181,6 @@ describe('lsp operations', () => {
       path: 'src/a.ts',
       line: 10,
       symbol: 'run#2',
-      selectorProfile: 'logical',
       deadlineMs: 30_000,
     })
     expect(query).toHaveBeenNthCalledWith(2, scope, 'implementation', {
@@ -191,7 +188,6 @@ describe('lsp operations', () => {
       line: 4,
       symbol: 'impl',
       selector: ['folded:1-5'],
-      selectorProfile: 'logical',
       deadlineMs: 30_000,
     })
     expect(query).toHaveBeenNthCalledWith(3, scope, 'type_definition', {
@@ -284,7 +280,6 @@ describe('lsp operations', () => {
       line: 4,
       column: 2,
       selector: ['folded:1-3'],
-      selectorProfile: 'logical',
       deadlineMs: 30_000,
     })
   })
@@ -331,7 +326,6 @@ describe('lsp operations', () => {
       query: 'Organize',
       apply: true,
       selector: ['folded:1-4'],
-      selectorProfile: 'logical',
       deadlineMs: 30_000,
     })
   })

@@ -9,24 +9,31 @@
 //! * **The entry, never what it names.** The kind comes from the directory
 //!   entry's own file type, so a symlink is reported as `link` and is never
 //!   followed. A link to a directory is one entry, not a subtree.
-//! * **Bounded, and honest about it.** The answer is sorted by name and carries
-//!   at most [`MAX_LIST_ENTRIES`] of them; `total` counts every entry, so
-//!   `truncated` says exactly how much the caller did not see. The walk keeps
-//!   only the names it will return, so a directory of a million entries costs
-//!   the same memory as a directory of two thousand.
+//! * **Every entry, rendered once.** The whole directory is read and handed to the
+//!   Markdown renderer, which orders it by name and lets the shared line core
+//!   select the page. Nothing is dropped for being past a count: `total` is the
+//!   directory, and a page shorter than it is the selector's doing.
+//!
+//! The `path` a caller sees is the model path of the listed directory: absolute
+//! for a node call, workspace-root-relative for a call that named a workspace.
 
-use std::collections::BTreeMap;
+use std::path::Path;
 
 use serde_json::json;
 use sigil_protocol::error::ProtocolError;
 use sigil_protocol::rpc::fs::{FsListEntry, FsListParams, FsListResult, ListEntryKind};
-use sigil_protocol::rpc::shared::MAX_LIST_ENTRIES;
-use vfs_core::{FS_LIST, SliceItems, read_items};
+use vfs_core::FS_LIST;
 
 use super::path;
 
 /// `fs.list`: the immediate entries of one directory.
-pub fn list(params: &FsListParams) -> Result<FsListResult, ProtocolError> {
+///
+/// `workspace_root` is the registered root of the workspace the call named, when
+/// it named one; every displayed path is relative to it.
+pub fn list(
+  params: &FsListParams,
+  workspace_root: Option<&Path>,
+) -> Result<FsListResult, ProtocolError> {
   path::validate(&params.path)?;
   let canonical = std::fs::canonicalize(&params.path)
     .map_err(|error| path::from_io(&params.path, "resolve", &error))?;
@@ -42,52 +49,35 @@ pub fn list(params: &FsListParams) -> Result<FsListResult, ProtocolError> {
 
   let listing =
     std::fs::read_dir(&canonical).map_err(|error| path::from_io(&display, "list", &error))?;
-  let cap = MAX_LIST_ENTRIES as usize;
-  let mut total: u32 = 0;
-  let mut kept: BTreeMap<String, FsListEntry> = BTreeMap::new();
+  let mut entries: Vec<FsListEntry> = Vec::new();
   for item in listing {
     let item = item.map_err(|error| path::from_io(&display, "list", &error))?;
-    total = total.saturating_add(1);
     let name = item.file_name().to_string_lossy().into_owned();
-    // Bounded memory without changing the answer: the map holds the smallest
-    // `cap` names seen so far, so a name that sorts after the current largest
-    // one can be dropped unread. `total` above still counted it.
-    if kept.len() >= cap && kept.keys().next_back().is_some_and(|last| *last <= name) {
-      continue;
-    }
     let entry_path = canonical.join(&name);
     let file_type = item
       .file_type()
       .map_err(|error| path::from_io(&path::display(&entry_path), "stat", &error))?;
-    let entry = FsListEntry {
-      name: name.clone(),
+    entries.push(FsListEntry {
+      name,
       kind: kind_of(&file_type),
       size: entry_size(&entry_path, &file_type)?,
-    };
-    if kept.len() >= cap {
-      kept.pop_last();
-    }
-    kept.insert(name, entry);
+    });
   }
 
-  let entries: Vec<FsListEntry> = kept.into_values().collect();
-  let source = SliceItems {
-    items: &entries,
-    source_truncated: total as usize > entries.len(),
-  };
-  let page = read_items(
-    &source,
-    params.selector.as_deref().unwrap_or_default(),
-    FS_LIST,
-    MAX_LIST_ENTRIES as usize,
-  )
-  .map_err(|error| error.protocol(&FS_LIST.action))?;
+  let total = u32::try_from(entries.len()).unwrap_or(u32::MAX);
+  let tokens = params.selector.clone().unwrap_or_default();
+  let rendered = vfs_render::directory::read_directory(&entries, &tokens)
+    .map_err(|error| error.protocol(&FS_LIST.action))?;
+  let served = rendered
+    .entry_indices
+    .iter()
+    .map(|index| entries[*index].clone())
+    .collect();
   Ok(FsListResult {
-    path: display,
-    truncated: page.truncated,
+    path: path::model(&canonical, workspace_root),
+    entries: served,
     total,
-    entries: page.items.into_iter().cloned().collect(),
-    next_selector: page.next_selector,
+    page: rendered.page.into(),
   })
 }
 
@@ -161,11 +151,10 @@ mod tests {
     std::fs::create_dir(dir.join("sub")).expect("mkdir");
     std::fs::create_dir(dir.join("sub").join("deep.txt")).expect("write");
 
-    let result = list(&params(&dir)).expect("list");
+    let result = list(&params(&dir), None).expect("list");
     // Sorted by name, and the entry inside `sub` is not listed: one level.
     assert_eq!(names(&result), vec!["a.txt", "b.txt", "sub"]);
     assert_eq!(result.total, 3);
-    assert!(!result.truncated);
     assert_eq!(
       result.path,
       path::display(&std::fs::canonicalize(&dir).unwrap())
@@ -177,22 +166,62 @@ mod tests {
   }
 
   #[test]
-  fn a_selector_names_a_slice_of_the_sorted_entries() {
+  fn the_document_is_a_table_of_every_entry() {
+    let dir = temp_dir("list-document");
+    std::fs::write(dir.join("a.txt"), "1").expect("write");
+    std::fs::create_dir(dir.join("sub")).expect("mkdir");
+
+    let result = list(&params(&dir), None).expect("list");
+    assert_eq!(
+      result.page.text,
+      "1:| Name | Kind | Size |\n2:| --- | --- | --- |\n3:| a.txt | file | 1 B |\n\
+       4:| sub | dir |  |"
+    );
+    assert_eq!(result.page.first_line, 1);
+    assert_eq!(result.page.last_line, 4);
+    assert_eq!(result.page.total_lines, 4);
+    assert!(!result.page.truncated);
+    assert_eq!(result.page.next_selector, None);
+  }
+
+  #[test]
+  fn a_selector_windows_the_document_by_its_logical_lines() {
     let dir = temp_dir("list-selector");
     for name in ["a.txt", "b.txt", "c.txt"] {
       std::fs::write(dir.join(name), "").expect("write");
     }
 
     let mut chosen = params(&dir);
-    chosen.selector = Some(vec!["2-2".to_string()]);
-    let result = list(&chosen).expect("list");
+    // Rows start after the two header lines, so line 4 is the second entry.
+    chosen.selector = Some(vec!["4-4".to_string()]);
+    let result = list(&chosen, None).expect("list");
     assert_eq!(names(&result), vec!["b.txt"]);
-    assert_eq!(result.total, 3, "total counts the whole bounded source");
-    assert!(!result.truncated);
-    assert_eq!(result.next_selector, None);
+    assert_eq!(result.total, 3, "total counts the whole directory");
+    assert!(result.page.truncated);
+    assert_eq!(result.page.next_selector, Some(vec!["5-5".to_string()]));
 
-    chosen.selector = Some(vec!["raw".to_string()]);
-    let error = list(&chosen).expect_err("directory entries have no numbering");
+    chosen.selector = Some(vec!["folded:1-3".to_string()]);
+    let folded = list(&chosen, None).expect("a folded page");
+    assert_eq!(folded.page.last_line, 3);
+    assert_eq!(
+      folded.page.next_selector,
+      Some(vec!["folded:4-5".to_string()])
+    );
+
+    // `raw` drops the numbering and keeps the rows.
+    chosen.selector = Some(vec!["4".to_string(), "raw".to_string()]);
+    let raw = list(&chosen, None).expect("a raw page");
+    assert_eq!(raw.page.text, "| b.txt | file | 0 B |");
+
+    chosen.selector = Some(vec!["9-9".to_string()]);
+    let beyond = list(&chosen, None).expect("a page past the end is empty");
+    assert_eq!(beyond.page.text, "");
+    assert_eq!(beyond.page.total_lines, 5);
+    assert!(beyond.page.next_selector.is_none());
+    assert!(beyond.entries.is_empty());
+
+    chosen.selector = Some(vec!["1-100".to_string(), "folded:1-2".to_string()]);
+    let error = list(&chosen, None).expect_err("tokens from two coordinates mix");
     assert_eq!(error.reason(), Some("selector_unsupported"));
   }
 
@@ -208,7 +237,7 @@ mod tests {
     std::os::unix::fs::symlink(dir.join("file.txt"), dir.join("file-link")).expect("symlink");
     std::os::unix::fs::symlink(dir.join("absent"), dir.join("dangling")).expect("symlink");
 
-    let result = list(&params(&dir)).expect("list");
+    let result = list(&params(&dir), None).expect("list");
     // Neither link is followed: a link to a directory is one `link` entry and
     // the tree behind it is not listed.
     assert_eq!(
@@ -221,64 +250,75 @@ mod tests {
     }
     assert_eq!(entry(&result, "real").kind, ListEntryKind::Dir);
     assert_eq!(entry(&result, "file.txt").size, Some(3));
+
+    // The document names the link as a link and reports no size for it.
+    assert!(
+      result.page.text.contains("| dir-link | link |  |"),
+      "{}",
+      result.page.text
+    );
   }
 
   #[test]
-  fn more_entries_than_the_cap_is_truncated_to_the_first_names() {
-    let dir = temp_dir("list-cap");
-    // One more than the cap, named so the sort order and creation order differ.
-    for index in 0..=MAX_LIST_ENTRIES {
-      let name = format!("{:05}.txt", MAX_LIST_ENTRIES - index);
-      std::fs::write(dir.join(name), "").expect("write");
+  fn more_entries_than_the_old_cap_are_all_listed_and_all_counted() {
+    let dir = temp_dir("list-past-cap");
+    let count = 2_001_u32;
+    for index in 0..count {
+      std::fs::write(dir.join(format!("{index:05}.txt")), "").expect("write");
     }
 
-    let result = list(&params(&dir)).expect("list");
-    assert_eq!(result.entries.len(), MAX_LIST_ENTRIES as usize);
-    assert_eq!(result.total, MAX_LIST_ENTRIES + 1);
-    assert!(result.truncated);
-    // The kept names are the first ones in sort order, not the first seen and
-    // not the first created.
+    // Two header lines, so entry index `n` is document line `n + 3`.
+    let mut chosen = params(&dir);
+    chosen.selector = Some(vec!["folded:2000-2001".to_string()]);
+    let result = list(&chosen, None).expect("list");
+    assert_eq!(result.total, count);
+    assert_eq!(result.page.total_lines, u64::from(count) + 2);
     assert_eq!(
-      result.entries.first().map(|entry| entry.name.as_str()),
-      Some("00000.txt")
+      result.page.next_selector,
+      Some(vec!["folded:2002-2003".to_string()]),
+      "the document continues past the old entry cap"
     );
-    assert_eq!(
-      result.entries.last().map(|entry| entry.name.as_str()),
-      Some("01999.txt")
-    );
-    assert!(
-      !names(&result).contains(&"02000.txt"),
-      "the last name sorts past the cap"
-    );
+    assert_eq!(names(&result), vec!["01997.txt", "01998.txt"]);
+
+    // The last entry is reachable, which a 2000-entry cap made impossible.
+    chosen.selector = Some(vec!["folded:2003".to_string()]);
+    let last = list(&chosen, None).expect("the final row");
+    assert_eq!(names(&last), vec!["02000.txt"]);
+    assert_eq!(last.page.next_selector, None);
   }
 
   #[test]
-  fn the_cap_keeps_the_smallest_names_whatever_order_they_arrive_in() {
-    let dir = temp_dir("list-cap-order");
-    // `zzz` arrives first and must be evicted once 2000 smaller names exist.
-    std::fs::write(dir.join("zzz.txt"), "").expect("write");
-    for index in 0..MAX_LIST_ENTRIES {
-      std::fs::write(dir.join(format!("a{index:04}.txt")), "").expect("write");
-    }
-
-    let result = list(&params(&dir)).expect("list");
-    assert_eq!(result.entries.len(), MAX_LIST_ENTRIES as usize);
-    assert_eq!(result.total, MAX_LIST_ENTRIES + 1);
-    assert!(result.truncated);
-    assert!(
-      !names(&result).contains(&"zzz.txt"),
-      "the largest name is the one dropped"
-    );
-    assert!(names(&result).iter().all(|name| name.starts_with('a')));
-  }
-
-  #[test]
-  fn an_empty_directory_lists_nothing() {
+  fn an_empty_directory_listed_nothing() {
     let dir = temp_dir("list-empty");
-    let result = list(&params(&dir)).expect("list");
+    let result = list(&params(&dir), None).expect("list");
     assert!(result.entries.is_empty());
     assert_eq!(result.total, 0);
-    assert!(!result.truncated);
+    assert_eq!(result.page.text, "1:No entries.");
+    assert_eq!(result.page.total_lines, 1);
+    assert!(!result.page.truncated);
+  }
+
+  #[test]
+  fn a_workspace_call_answers_a_root_relative_path() {
+    let dir = temp_dir("list-workspace");
+    let root = std::fs::canonicalize(&dir).expect("canonical root");
+    let nested = root.join("src");
+    std::fs::create_dir(&nested).expect("mkdir");
+
+    let mut chosen = params(&nested);
+    chosen.workspace = Some("proj".to_string());
+    let listed = list(&chosen, Some(&root)).expect("list");
+    assert_eq!(
+      listed.path, "src",
+      "the root is the workspace, not the call"
+    );
+
+    let at_root = list(&params(&root), Some(&root)).expect("list the root");
+    assert_eq!(at_root.path, ".");
+
+    // A path beside the root keeps its absolute spelling.
+    let beside = list(&params(&dir), Some(std::path::Path::new("/nowhere"))).expect("list");
+    assert_eq!(beside.path, path::display(&root));
   }
 
   #[test]
@@ -286,24 +326,27 @@ mod tests {
     let dir = temp_dir("list-file");
     let file = dir.join("a.txt");
     std::fs::write(&file, "x").expect("write");
-    let error = list(&params(&file)).expect_err("a file is not a directory");
+    let error = list(&params(&file), None).expect_err("a file is not a directory");
     assert_eq!(error.reason(), Some(path::REASON_NOT_A_DIRECTORY));
   }
 
   #[test]
   fn a_missing_target_is_not_found() {
     let dir = temp_dir("list-missing");
-    let error = list(&params(&dir.join("absent"))).expect_err("missing");
+    let error = list(&params(&dir.join("absent")), None).expect_err("missing");
     assert_eq!(error.reason(), Some(path::REASON_NOT_FOUND));
   }
 
   #[test]
   fn a_relative_spelling_is_refused() {
-    let error = list(&FsListParams {
-      path: "relative/dir".to_string(),
-      workspace: None,
-      selector: None,
-    })
+    let error = list(
+      &FsListParams {
+        path: "relative/dir".to_string(),
+        workspace: None,
+        selector: None,
+      },
+      None,
+    )
     .expect_err("relative");
     assert_eq!(error.reason(), Some(path::REASON_ILLEGAL_ON_TARGET));
   }

@@ -14,16 +14,13 @@ pub(super) fn samples() -> Vec<Sample> {
     ping_interval_ms: HEARTBEAT_PING_INTERVAL_MS,
     pong_timeout_ms: HEARTBEAT_PONG_TIMEOUT_MS,
   };
-  let diagnostics = || {
-    serde_json::json!({
-        "range": {
-            "start": { "line": 4, "character": 8 },
-            "end": { "line": 4, "character": 12 },
-        },
-        "severity": 1,
-        "source": "rust-analyzer",
-        "message": "mismatched types",
-    })
+  let page = |text: &str| ReadPage {
+    text: text.to_string(),
+    first_line: 1,
+    last_line: 1,
+    total_lines: 2,
+    truncated: true,
+    next_selector: Some(vec!["2-2".to_string()]),
   };
   vec![
     sample(
@@ -159,8 +156,7 @@ pub(super) fn samples() -> Vec<Sample> {
           },
         ],
         total: 3,
-        truncated: false,
-        next_selector: None,
+        page: page("1:| Name | Kind | Size |"),
       },
     ),
     sample(
@@ -406,12 +402,27 @@ pub(super) fn samples() -> Vec<Sample> {
     ),
     sample("JobInfo", job(JobStatus::Failed)),
     sample(
+      "JobListParams",
+      JobListParams {
+        view: Some(JobListView {
+          target: "node:dev".to_string(),
+          selector: vec!["1".to_string()],
+        }),
+      },
+    ),
+    sample(
+      "JobListView",
+      JobListView {
+        target: "node:dev".to_string(),
+        selector: vec!["1".to_string()],
+      },
+    ),
+    sample(
       "JobListResult",
       JobListResult {
         jobs: vec![job(JobStatus::Running)],
         total: 1,
-        truncated: false,
-        next_selector: None,
+        page: Some(page("1:| Target | Job | Status |")),
       },
     ),
     sample(
@@ -486,8 +497,7 @@ pub(super) fn samples() -> Vec<Sample> {
           closed: true,
         }],
         total: 1,
-        truncated: false,
-        next_selector: None,
+        page: page("1:| Result | Status | Lines | Bytes |"),
       },
     ),
     sample(
@@ -559,6 +569,21 @@ pub(super) fn samples() -> Vec<Sample> {
       },
     ),
     sample(
+      "WorkspaceStatusParams",
+      WorkspaceStatusParams {
+        name: "proj".to_string(),
+        selector: Some(vec!["1".to_string()]),
+        view: Some(WorkspaceStatusView::Lsp),
+      },
+    ),
+    sample(
+      "WorkspaceStatusResult",
+      WorkspaceStatusResult {
+        info: workspace_info(),
+        page: Some(page("1:| Workspace | Root | Status |")),
+      },
+    ),
+    sample(
       "WorkspaceCloseParams",
       WorkspaceCloseParams {
         name: "proj".to_string(),
@@ -608,7 +633,7 @@ pub(super) fn samples() -> Vec<Sample> {
         path: "/home/dev/proj".to_string(),
         pattern: "src/**/*.ts".to_string(),
         workspace: Some("proj".to_string()),
-        max_results: 200,
+        max_results: Some(200),
         selector: Some(vec!["1-50".to_string()]),
       },
     ),
@@ -628,8 +653,7 @@ pub(super) fn samples() -> Vec<Sample> {
           kind: EntryKind::File,
         }],
         total: 1,
-        truncated: false,
-        next_selector: None,
+        page: page("1:| Path | Kind |"),
         workspace: Some("proj".to_string()),
       },
     ),
@@ -640,7 +664,7 @@ pub(super) fn samples() -> Vec<Sample> {
         pattern: "TODO|FIXME".to_string(),
         include: Some("*.[ch]".to_string()),
         workspace: Some("proj".to_string()),
-        max_results: 50,
+        mode: Some(GrepMode::Count),
         ignore_case: Some(true),
         selector: Some(vec!["1-10".to_string()]),
       },
@@ -654,17 +678,25 @@ pub(super) fn samples() -> Vec<Sample> {
       },
     ),
     sample(
+      "SearchFileCount",
+      SearchFileCount {
+        path: "src/a.ts".to_string(),
+        count: 2300,
+      },
+    ),
+    sample(
       "SearchGrepResult",
       SearchGrepResult {
         path: "/home/dev/proj".to_string(),
-        matches: vec![SearchLineMatch {
-          path: "/home/dev/proj/src/a.ts".to_string(),
-          line: 7,
-          text: "// TODO: drop this".to_string(),
-        }],
+        rows: SearchGrepRows::Content {
+          matches: vec![SearchLineMatch {
+            path: "/home/dev/proj/src/a.ts".to_string(),
+            line: 7,
+            text: "// TODO: drop this".to_string(),
+          }],
+        },
         total: 1,
-        truncated: true,
-        next_selector: Some(vec!["2-3".to_string()]),
+        page: page("1:| Path | Line | Match |"),
         workspace: None,
       },
     ),
@@ -677,17 +709,13 @@ pub(super) fn samples() -> Vec<Sample> {
         version: Some(2),
         wait_ms: Some(2_000),
         selector: Some(vec!["1-10".to_string()]),
-        selector_profile: None,
       },
     ),
     sample(
-      "LspServerDiagnostics",
-      LspServerDiagnostics {
+      "LspDiagnosticFacts",
+      LspDiagnosticFacts {
         server: "rust-analyzer".to_string(),
-        diagnostics: vec![diagnostics()],
-        total: 1,
-        truncated: false,
-        next_selector: None,
+        diagnostics: vec![serde_json::json!({"message": "mismatched types"})],
         error: None,
       },
     ),
@@ -697,28 +725,12 @@ pub(super) fn samples() -> Vec<Sample> {
         workspace: "proj".to_string(),
         path: "/home/dev/proj/src/a.rs".to_string(),
         version: 2,
-        servers: vec![
-          LspServerDiagnostics {
-            server: "rust-analyzer".to_string(),
-            diagnostics: vec![diagnostics()],
-            total: 1,
-            truncated: false,
-            next_selector: None,
-            error: None,
-          },
-          LspServerDiagnostics {
-            server: "typescript-language-server".to_string(),
-            diagnostics: Vec::new(),
-            total: 0,
-            truncated: false,
-            next_selector: None,
-            error: Some(ProtocolError::new(
-              ErrorCode::LspUnavailable,
-              "server exited",
-            )),
-          },
-        ],
-        page: None,
+        page: page("1:| rust-analyzer | error | mismatched types |"),
+        servers: Some(vec![LspDiagnosticFacts {
+          server: "rust-analyzer".to_string(),
+          diagnostics: vec![serde_json::json!({"message": "mismatched types"})],
+          error: None,
+        }]),
       },
     ),
     sample(
@@ -782,8 +794,6 @@ pub(super) fn samples() -> Vec<Sample> {
           description: Some("Show the working tree status".to_string()),
         }],
         total: 1,
-        truncated: false,
-        next_selector: None,
       },
     ),
     sample(
@@ -794,9 +804,8 @@ pub(super) fn samples() -> Vec<Sample> {
           server: "git".to_string(),
           tools: Vec::new(),
           total: 0,
-          truncated: false,
-          next_selector: None,
         }],
+        page: page("1:| Server | Tool | Description |"),
       },
     ),
     sample(
@@ -805,6 +814,7 @@ pub(super) fn samples() -> Vec<Sample> {
         workspace: Some("proj".to_string()),
         server: "git".to_string(),
         tool: "status".to_string(),
+        selector: Some(vec!["1-3".to_string()]),
       },
     ),
     sample(
@@ -814,7 +824,7 @@ pub(super) fn samples() -> Vec<Sample> {
           "name": "status",
           "inputSchema": { "type": "object" }
         }),
-        sdk: "## status\n\n```ts\ntype Git_StatusArgs = Record<string, unknown>;\n```".to_string(),
+        page: page("1:## status"),
       },
     ),
     sample(
@@ -838,7 +848,6 @@ pub(super) fn samples() -> Vec<Sample> {
         server: Some("rust-analyzer".to_string()),
         include_declaration: Some(false),
         selector: Some(vec!["1-20".to_string()]),
-        selector_profile: None,
       },
     ),
     sample(
@@ -870,80 +879,20 @@ pub(super) fn samples() -> Vec<Sample> {
       },
     ),
     sample(
-      "LspLocationsServer",
-      LspLocationsServer {
-        server: "rust-analyzer".to_string(),
-        locations: vec![LspLocation {
-          path: "/home/dev/proj/src/lib.rs".to_string(),
-          line: 3,
-          column: 1,
-        }],
-        total: 1,
-        truncated: false,
-        next_selector: None,
-        error: None,
-      },
-    ),
-    sample(
       "LspLocationsResult",
       LspLocationsResult {
         workspace: "proj".to_string(),
         path: "/home/dev/proj/src/a.rs".to_string(),
-        servers: vec![LspLocationsServer {
-          server: "rust-analyzer".to_string(),
-          locations: Vec::new(),
-          total: 0,
-          truncated: false,
-          next_selector: None,
-          error: None,
-        }],
-        page: None,
+        page: page("1:## rust-analyzer"),
       },
     ),
-    sample(
-      "LspSelectorPage",
-      LspSelectorPage {
-        text: "1:rust-analyzer: no diagnostics".to_string(),
-        first_line: 1,
-        last_line: 1,
-        total_lines: 1,
-        truncated: false,
-        next_selector: None,
-      },
-    ),
-    sample(
-      "LspHoverServer",
-      LspHoverServer {
-        server: "rust-analyzer".to_string(),
-        contents: "fn main()".to_string(),
-        range: Some(LspRange {
-          start: LspPoint {
-            line: 12,
-            column: 7,
-          },
-          end: LspPoint {
-            line: 12,
-            column: 11,
-          },
-        }),
-        error: None,
-      },
-    ),
+    sample("ReadPage", page("1:| Path | Line | Column |")),
     sample(
       "LspHoverResult",
       LspHoverResult {
         workspace: "proj".to_string(),
         path: "/home/dev/proj/src/a.rs".to_string(),
-        servers: vec![LspHoverServer {
-          server: "rust-analyzer".to_string(),
-          contents: "fn main()".to_string(),
-          range: None,
-          error: None,
-        }],
-        total: 1,
-        truncated: false,
-        next_selector: None,
-        page: None,
+        page: page("1:fn main()"),
       },
     ),
     sample(
@@ -968,36 +917,11 @@ pub(super) fn samples() -> Vec<Sample> {
       },
     ),
     sample(
-      "LspSymbolsServer",
-      LspSymbolsServer {
-        server: "rust-analyzer".to_string(),
-        symbols: vec![LspSymbol {
-          name: "main".to_string(),
-          kind: 12,
-          container: None,
-          path: "/home/dev/proj/src/main.rs".to_string(),
-          line: 1,
-          column: 4,
-        }],
-        total: 1,
-        truncated: false,
-        next_selector: None,
-        error: None,
-      },
-    ),
-    sample(
       "LspSymbolsResult",
       LspSymbolsResult {
         workspace: "proj".to_string(),
         path: "*".to_string(),
-        servers: vec![LspSymbolsServer {
-          server: "rust-analyzer".to_string(),
-          symbols: Vec::new(),
-          total: 0,
-          truncated: false,
-          next_selector: None,
-          error: None,
-        }],
+        page: page("1:| Symbol | Kind | Path |"),
       },
     ),
     sample(
@@ -1051,34 +975,6 @@ pub(super) fn samples() -> Vec<Sample> {
         query: Some("import".to_string()),
         apply: Some(true),
         selector: Some(vec!["1-20".to_string()]),
-        selector_profile: None,
-      },
-    ),
-    sample(
-      "LspCodeAction",
-      LspCodeAction {
-        title: "Import `std::fmt`".to_string(),
-        kind: Some("quickfix".to_string()),
-        has_edit: true,
-        command: Some("rust-analyzer.applySourceChange".to_string()),
-        disabled: Some("already imported".to_string()),
-      },
-    ),
-    sample(
-      "LspCodeActionsServer",
-      LspCodeActionsServer {
-        server: "rust-analyzer".to_string(),
-        actions: vec![LspCodeAction {
-          title: "Import `std::fmt`".to_string(),
-          kind: None,
-          has_edit: false,
-          command: None,
-          disabled: None,
-        }],
-        total: 1,
-        truncated: false,
-        next_selector: None,
-        error: None,
       },
     ),
     sample(
@@ -1098,16 +994,8 @@ pub(super) fn samples() -> Vec<Sample> {
       LspCodeActionsResult {
         workspace: "proj".to_string(),
         path: "/home/dev/proj/src/a.rs".to_string(),
-        servers: vec![LspCodeActionsServer {
-          server: "rust-analyzer".to_string(),
-          actions: Vec::new(),
-          total: 0,
-          truncated: false,
-          next_selector: None,
-          error: None,
-        }],
         applied: None,
-        page: None,
+        page: page("1:| Action | Title | Kind |"),
       },
     ),
     sample(
@@ -1278,8 +1166,6 @@ pub(super) fn samples() -> Vec<Sample> {
             "name": "doc",
         })],
         total: 1,
-        truncated: false,
-        next_selector: None,
         error: None,
       },
     ),
@@ -1292,10 +1178,9 @@ pub(super) fn samples() -> Vec<Sample> {
           resources: Vec::new(),
           templates: Vec::new(),
           total: 0,
-          truncated: false,
-          next_selector: None,
           error: None,
         }],
+        page: page("1:| Server | URI | Name |"),
       },
     ),
     sample(
@@ -1312,7 +1197,6 @@ pub(super) fn samples() -> Vec<Sample> {
       McpResourceContents {
         uri: "file:///srv/docs/README.md".to_string(),
         mime_type: Some("text/markdown".to_string()),
-        text: Some("# Docs".to_string()),
       },
     ),
     sample(
@@ -1322,13 +1206,8 @@ pub(super) fn samples() -> Vec<Sample> {
         contents: vec![McpResourceContents {
           uri: "file:///srv/docs/README.md".to_string(),
           mime_type: Some("text/markdown".to_string()),
-          text: Some("1:# Docs".to_string()),
         }],
-        first_line: Some(1),
-        last_line: Some(1),
-        total_lines: Some(1),
-        truncated: false,
-        next_selector: None,
+        page: page("1:# Docs"),
       },
     ),
     sample(

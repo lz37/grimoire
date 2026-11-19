@@ -36,19 +36,18 @@ use crate::rpc::fs::{
   WriteOperation,
 };
 use crate::rpc::job::{
-  JobGetParams, JobInfo, JobKillOutcome, JobKillParams, JobKillResult, JobListResult, JobStatus,
-  JobWaitMode, JobWaitParams, JobWaitResult,
+  JobGetParams, JobInfo, JobKillOutcome, JobKillParams, JobKillResult, JobListParams,
+  JobListResult, JobListView, JobStatus, JobWaitMode, JobWaitParams, JobWaitResult,
 };
 use crate::rpc::lsp::{
-  FormatStatus, LspAppliedAction, LspCapabilitiesParams, LspCapabilitiesResult, LspCodeAction,
-  LspCodeActionsParams, LspCodeActionsResult, LspCodeActionsServer, LspDiagnosticsParams,
+  FormatStatus, LspAppliedAction, LspCapabilitiesParams, LspCapabilitiesResult,
+  LspCodeActionsParams, LspCodeActionsResult, LspDiagnosticFacts, LspDiagnosticsParams,
   LspDiagnosticsResult, LspFileEdits, LspFileOperation, LspFileOperationKind, LspFormat,
-  LspHoverResult, LspHoverServer, LspLocation, LspLocationsResult, LspLocationsServer, LspPoint,
-  LspPositionParams, LspProgress, LspProgressKind, LspRange, LspReloadParams, LspReloadResult,
-  LspReloadServer, LspRenameFileParams, LspRenameFileResult, LspRenameParams, LspRenameResult,
-  LspRequestParams, LspRequestResult, LspSelectorPage, LspServerCapabilities, LspServerDiagnostics,
-  LspServerStatus, LspStatusParams, LspStatusResult, LspSymbol, LspSymbolsParams, LspSymbolsResult,
-  LspSymbolsServer, LspSync, LspTextEdit, SelectorProfile,
+  LspHoverResult, LspLocation, LspLocationsResult, LspPoint, LspPositionParams, LspProgress,
+  LspProgressKind, LspRange, LspReloadParams, LspReloadResult, LspReloadServer,
+  LspRenameFileParams, LspRenameFileResult, LspRenameParams, LspRenameResult, LspRequestParams,
+  LspRequestResult, LspServerCapabilities, LspServerStatus, LspStatusParams, LspStatusResult,
+  LspSymbol, LspSymbolsParams, LspSymbolsResult, LspSync, LspTextEdit,
 };
 use crate::rpc::mcp::{
   McpCallParams, McpDescribeResult, McpLifecycleResult, McpListParams, McpListResult,
@@ -62,16 +61,16 @@ use crate::rpc::result::{
   ResultReadResult, ResultReleaseParams, ResultReleaseResult,
 };
 use crate::rpc::search::{
-  SearchGlobParams, SearchGlobResult, SearchGrepParams, SearchGrepResult, SearchLineMatch,
-  SearchPathMatch,
+  GrepMode, SearchFileCount, SearchGlobParams, SearchGlobResult, SearchGrepParams,
+  SearchGrepResult, SearchGrepRows, SearchLineMatch, SearchPathMatch,
 };
 use crate::rpc::shared::{
   CONTINUATION_MARK, DEFAULT_RESULT_BYTES, DETAIL_EMPTY, DETAIL_IMAGE_DECODE_FAILED,
   DETAIL_IMAGE_TOO_LARGE, DETAIL_IMAGE_TRANSFORM_INVALID, DETAIL_IMAGE_TRANSFORM_UNSUPPORTED,
   DETAIL_IMAGE_TYPE_MISMATCH, DETAIL_NOT_A_REGULAR_FILE, DETAIL_NOT_ABSOLUTE, DETAIL_NOT_AN_IMAGE,
   DETAIL_NUL, DETAIL_UNSUPPORTED_IMAGE_TYPE, IMAGE_CHUNK_BYTES, MAX_DELETE_ENTRIES,
-  MAX_IMAGE_BYTES, MAX_LIST_ENTRIES, MAX_RETAINED_JOBS, MAX_SEARCH_RESULTS, REASON_FILE_CHANGED,
-  REASON_JOB_CAPACITY, REASON_JOB_UNKNOWN,
+  MAX_IMAGE_BYTES, MAX_RETAINED_JOBS, MAX_SEARCH_RESULTS, REASON_FILE_CHANGED, REASON_JOB_CAPACITY,
+  REASON_JOB_UNKNOWN, ReadPage,
 };
 use crate::rpc::shell::{
   ShellKind, ShellRunParams, ShellRunResult, ShellStartParams, ShellStartResult, ShellTail,
@@ -80,7 +79,7 @@ use crate::rpc::workspace::{
   EnvironmentStatus, WorkspaceCloseParams, WorkspaceEnvironment, WorkspaceInfo, WorkspaceLifecycle,
   WorkspaceListResult, WorkspaceNameParams, WorkspaceOpenParams, WorkspaceReleaseItem,
   WorkspaceReleaseOutcome, WorkspaceReleaseParams, WorkspaceReleaseResult, WorkspaceService,
-  WorkspaceStatus,
+  WorkspaceStatus, WorkspaceStatusParams, WorkspaceStatusResult, WorkspaceStatusView,
 };
 use crate::version::{
   CLOSE_BAD_FRAME, CLOSE_NAME_CONFLICT, CLOSE_OVERLOADED, CLOSE_REPLACED, CLOSE_SHUTDOWN,
@@ -210,10 +209,6 @@ const CONSTANTS_AFTER_METHODS: &[Constant] = &[
   documented(
     number("MAX_DELETE_ENTRIES", MAX_DELETE_ENTRIES as u64),
     "Most entries one `fs.delete` call may enumerate before it refuses.",
-  ),
-  documented(
-    number("MAX_LIST_ENTRIES", MAX_LIST_ENTRIES as u64),
-    "Most entries one `fs.list` answer carries; `total` still counts them all.",
   ),
   text("REASON_METHOD_UNKNOWN", REASON_METHOD_UNKNOWN),
   text("REASON_ALREADY_EXISTS", REASON_ALREADY_EXISTS),
@@ -596,6 +591,8 @@ fn push_declarations(out: &mut String, cfg: &Config) {
   push_type::<ShellStartParams>(out, cfg);
   push_type::<ShellStartResult>(out, cfg);
   push_type::<JobInfo>(out, cfg);
+  push_type::<JobListParams>(out, cfg);
+  push_type::<JobListView>(out, cfg);
   push_type::<JobListResult>(out, cfg);
   push_type::<JobGetParams>(out, cfg);
   push_type::<JobKillParams>(out, cfg);
@@ -615,6 +612,9 @@ fn push_declarations(out: &mut String, cfg: &Config) {
   push_type::<WorkspaceInfo>(out, cfg);
   push_type::<WorkspaceOpenParams>(out, cfg);
   push_type::<WorkspaceNameParams>(out, cfg);
+  push_type::<WorkspaceStatusParams>(out, cfg);
+  push_type::<WorkspaceStatusResult>(out, cfg);
+  push_type::<WorkspaceStatusView>(out, cfg);
   push_type::<WorkspaceCloseParams>(out, cfg);
   push_type::<WorkspaceReleaseParams>(out, cfg);
   push_type::<WorkspaceReleaseItem>(out, cfg);
@@ -624,30 +624,28 @@ fn push_declarations(out: &mut String, cfg: &Config) {
   push_type::<SearchPathMatch>(out, cfg);
   push_type::<SearchGlobResult>(out, cfg);
   push_type::<SearchGrepParams>(out, cfg);
+  push_type::<GrepMode>(out, cfg);
+  push_type::<SearchFileCount>(out, cfg);
+  push_type::<SearchGrepRows>(out, cfg);
   push_type::<SearchLineMatch>(out, cfg);
   push_type::<SearchGrepResult>(out, cfg);
   push_type::<LspDiagnosticsParams>(out, cfg);
-  push_type::<LspServerDiagnostics>(out, cfg);
+  push_type::<LspDiagnosticFacts>(out, cfg);
   push_type::<LspDiagnosticsResult>(out, cfg);
-  push_type::<LspSelectorPage>(out, cfg);
+  push_type::<ReadPage>(out, cfg);
   push_type::<LspPositionParams>(out, cfg);
   push_type::<LspPoint>(out, cfg);
   push_type::<LspRange>(out, cfg);
   push_type::<LspLocation>(out, cfg);
-  push_type::<LspLocationsServer>(out, cfg);
   push_type::<LspLocationsResult>(out, cfg);
-  push_type::<LspHoverServer>(out, cfg);
   push_type::<LspHoverResult>(out, cfg);
   push_type::<LspSymbolsParams>(out, cfg);
   push_type::<LspSymbol>(out, cfg);
-  push_type::<LspSymbolsServer>(out, cfg);
   push_type::<LspSymbolsResult>(out, cfg);
   push_type::<LspTextEdit>(out, cfg);
   push_type::<LspFileEdits>(out, cfg);
   push_type::<LspFileOperation>(out, cfg);
   push_type::<LspCodeActionsParams>(out, cfg);
-  push_type::<LspCodeAction>(out, cfg);
-  push_type::<LspCodeActionsServer>(out, cfg);
   push_type::<LspAppliedAction>(out, cfg);
   push_type::<LspCodeActionsResult>(out, cfg);
   push_type::<LspRenameParams>(out, cfg);
@@ -695,7 +693,6 @@ fn push_declarations(out: &mut String, cfg: &Config) {
   push_type::<WriteOperation>(out, cfg);
   push_type::<DeletedKind>(out, cfg);
   push_type::<FormatStatus>(out, cfg);
-  push_type::<SelectorProfile>(out, cfg);
   push_type::<LspProgressKind>(out, cfg);
   push_type::<LspFileOperationKind>(out, cfg);
   push_type::<ShellKind>(out, cfg);

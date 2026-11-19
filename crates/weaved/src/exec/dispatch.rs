@@ -22,7 +22,11 @@ impl Backend for NodeBackend {
       InlineMethod::FsList => encode(decode::<FsListParams>(request).and_then(|mut params| {
         let explicit = params.workspace.clone();
         params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
-        fs::list::list(&params)
+        let root = explicit
+          .as_deref()
+          .map(|name| self.workspaces.root(name))
+          .transpose()?;
+        fs::list::list(&params, root.as_deref())
       })),
       InlineMethod::FsRead => encode(decode::<FsReadParams>(request).and_then(|mut params| {
         let explicit = params.workspace.clone();
@@ -128,27 +132,14 @@ impl Backend for NodeBackend {
         }))
       }
       InlineMethod::WorkspaceStatus => encode(
-        decode::<WorkspaceNameParams>(request)
-          .and_then(|params| self.workspaces.status(&params))
-          .map(|info| self.decorate(info)),
+        decode::<WorkspaceStatusParams>(request).and_then(|params| self.workspace_status(params)),
       ),
       InlineMethod::WorkspaceList => encode(
         decode::<WorkspaceListParams>(request).and_then(|params| self.decorated_list(&params)),
       ),
-      InlineMethod::JobList => encode(decode::<JobListParams>(request).and_then(|params| {
-        let page = select_items(
-          self.jobs.list(),
-          params.selector.as_deref().unwrap_or_default(),
-          JOB_LIST,
-          JOB_LIST.default_items as usize,
-        )?;
-        Ok(sigil_protocol::rpc::job::JobListResult {
-          jobs: page.items,
-          total: page.total,
-          truncated: page.truncated,
-          next_selector: page.next_selector,
-        })
-      })),
+      InlineMethod::JobList => {
+        encode(decode::<JobListParams>(request).and_then(|params| self.job_list(params)))
+      }
       InlineMethod::JobGet => encode(
         decode::<JobGetParams>(request)
           .and_then(|params| self.jobs.get(&params.id))

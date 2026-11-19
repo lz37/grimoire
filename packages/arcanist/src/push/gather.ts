@@ -284,8 +284,16 @@ function globMatches(raw: unknown): GlobMatches | undefined {
   return { root: path, paths }
 }
 
-/** One path below `root`, spelled with `/`, or undefined when outside it. */
+/**
+ * One path below `root`, spelled with `/`, or undefined when outside it.
+ *
+ * A workspace search answers paths relative to the workspace root, so the root
+ * of such a search is `.` and every match is already below it.
+ */
 function relativeEntry(root: string, candidate: string): string | undefined {
+  if (root === '.' || root === '') {
+    return candidate.length === 0 ? undefined : candidate.split(/[\\/]/u).join('/')
+  }
   if (!candidate.startsWith(root)) return undefined
   const trimmed = candidate.slice(root.length).replace(/^[\\/]+/u, '')
   return trimmed.length === 0 ? undefined : trimmed.split(/[\\/]/u).join('/')
@@ -472,11 +480,13 @@ export function skillDescription(text: string): string {
 async function readSkillDescription(
   context: PushContext,
   path: string,
+  workspace: string | undefined,
 ): Promise<SourceAnswer<string>> {
   let raw: unknown
   try {
     raw = await call<unknown>(context, METHOD_FS_READ, {
       path,
+      ...(workspace === undefined ? {} : { workspace }),
       selector: [`1-${SKILL_HEAD_LINES}`, 'raw'],
     })
   } catch (error) {
@@ -496,11 +506,14 @@ async function readSkillDescription(
 async function readDescriptions(
   context: PushContext,
   paths: readonly string[],
+  workspace: string | undefined,
 ): Promise<readonly SourceAnswer<string>[]> {
   const answers: SourceAnswer<string>[] = []
   for (let at = 0; at < paths.length; at += DESCRIPTION_CONCURRENCY) {
     const chunk = paths.slice(at, at + DESCRIPTION_CONCURRENCY)
-    answers.push(...(await Promise.all(chunk.map((path) => readSkillDescription(context, path)))))
+    answers.push(
+      ...(await Promise.all(chunk.map((path) => readSkillDescription(context, path, workspace)))),
+    )
   }
   return answers
 }
@@ -568,6 +581,7 @@ async function readSkillRoot(
   const answers = await readDescriptions(
     context,
     kept.map((entry) => entry.path),
+    root.workspace,
   )
   const skills: SkillPush[] = []
   let unreadable = 0

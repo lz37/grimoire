@@ -29,75 +29,61 @@ function applyOf(params: unknown): boolean | undefined {
   return typeof value === 'boolean' ? value : undefined
 }
 
+/** One page envelope, with its continuation when the document had more lines. */
+function page(text: string, next?: readonly string[]) {
+  return {
+    text,
+    first_line: 1,
+    last_line: 2,
+    total_lines: 10,
+    truncated: next !== undefined,
+    ...(next === undefined ? {} : { next_selector: [...next] }),
+  }
+}
+
 describe('lsp source', () => {
-  it('pages servers and carries the caller deadline to workspace.status', async () => {
-    const servers = Array.from({ length: 301 }, (_, index) => ({
-      server: `s${index + 1}`,
-      status: 'running',
-    }))
-    const { port, calls } = makeRpc(() => ({ lsp: servers }))
+  it('pages the node’s lsp table and carries the caller deadline', async () => {
+    const result = {
+      workspace: 'proj',
+      lsp: [
+        { server: 'ra', status: 'running' },
+        { server: 'ts', status: 'stopped' },
+      ],
+      page: page('| Server | Status |\n| --- | --- |\n| ra | running |\n| ts | stopped |', ['5-']),
+    }
+    const { port, calls } = makeRpc(() => result)
     const source = lspSource(port)
 
-    const page = await source.list(scope, undefined, 30_000)
+    const listed = await source.list(scope, ['folded:1-4'], 30_000)
 
-    expect(page.value).toMatchObject({
-      total: 301,
-      truncated: true,
-      next_selector: ['301-301'],
-    })
-    expect(page.text).toContain('next: lsp_ls { selector: ["301-301"] }')
+    expect(listed.value).toEqual(result)
+    expect(listed.text).toBe(
+      '| Server | Status |\n| --- | --- |\n| ra | running |\n| ts | stopped |\nnext: lsp_ls { target: "ws:proj", timeout: 30, selector: ["5-"] }',
+    )
+    // The listing is the node's own rendered view of the servers it manages.
     expect(calls[0]).toEqual({
       node: 'dev',
       method: 'workspace.status',
-      params: { name: 'proj' },
+      params: { name: 'proj', view: 'lsp', selector: ['folded:1-4'] },
       options: { deadlineMs: 30_000 },
     })
   })
 
-  it('spells continuations with the public tool names', async () => {
-    const servers = Array.from({ length: 301 }, (_, index) => ({ server: `s${index}` }))
-    const references = {
-      servers: [
-        {
-          server: 'ra',
-          locations: [{ path: '/srv/a.ts', line: 3, column: 1 }],
-          next_selector: ['2-2'],
-        },
-      ],
-    }
-    const diagnostics = {
-      servers: [],
-      page: { text: '== ra\n3:5 error: bad', next_selector: ['folded:3-'] },
-    }
-    const { port } = makeRpc((method) => {
-      if (method === 'workspace.status') return { lsp: servers }
-      if (method === 'lsp.references') return references
-      return diagnostics
-    })
+  it('asks for the default window when no selector was given', async () => {
+    const { port, calls } = makeRpc(() => ({
+      workspace: 'proj',
+      lsp: [],
+      page: page('| Server | Status |\n| --- | --- |'),
+    }))
     const source = lspSource(port)
 
-    const list = await source.list(scope, undefined, 30_000)
-    expect(list.text).toContain('next: lsp_ls { selector: ["301-301"] }')
+    await source.list(scope, undefined)
 
-    const locations = await source.query(scope, 'references', {
-      path: 'src/a.ts',
-      line: 3,
-      column: 1,
-      deadlineMs: 30_000,
-    })
-    expect(locations.text).toContain('next: lsp_references { server: "ra", selector: ["2-2"] }')
-
-    const page = await source.query(scope, 'diagnostics', {
-      path: 'src/a.ts',
-      selectorProfile: 'logical',
-    })
-    expect(page.text).toBe(
-      '== ra\n3:5 error: bad\nnext: lsp_diagnostics { selector: ["folded:3-"] }',
-    )
+    expect(calls[0]?.params).toEqual({ name: 'proj', view: 'lsp', selector: [] })
   })
 
   it('refuses a listing without a workspace before any request', async () => {
-    const { port, request } = makeRpc(() => ({ lsp: [] }))
+    const { port, request } = makeRpc(() => ({ lsp: [], page: page('') }))
     const source = lspSource(port)
 
     await expect(source.list({ node: 'dev' })).rejects.toMatchObject({ code: 'target_required' })
@@ -105,6 +91,132 @@ describe('lsp source', () => {
       source.query({ node: 'dev' }, 'status', { deadlineMs: 30_000 }),
     ).rejects.toMatchObject({ code: 'target_required' })
     expect(request).not.toHaveBeenCalled()
+  })
+
+  it('refuses a listing answer that lost its page', async () => {
+    const { port } = makeRpc(() => ({ workspace: 'proj', lsp: [] }))
+    const source = lspSource(port)
+
+    await expect(source.list(scope)).rejects.toMatchObject({
+      code: 'upstream_error',
+      data: { reason: 'invalid_response', field: 'page' },
+    })
+  })
+
+  it('relays one page for every read action and names its own tool', async () => {
+    const ops = [
+      ['diagnostics', 'lsp_diagnostics'],
+      ['definition', 'lsp_definition'],
+      ['implementation', 'lsp_implementation'],
+      ['type_definition', 'lsp_type_definition'],
+      ['references', 'lsp_references'],
+      ['hover', 'lsp_hover'],
+      ['symbols', 'lsp_symbols'],
+    ] as const
+    const { port, calls } = makeRpc(() => ({
+      workspace: 'proj',
+      path: 'src/a.ts',
+      version: 3,
+      page: page('## ra\n\n| Path | Line | Column |', ['folded:3-']),
+    }))
+    const source = lspSource(port)
+
+    for (const [op, tool] of ops) {
+      const outcome = await source.query(scope, op, {
+        path: 'src/a.ts',
+        line: 1,
+        column: 1,
+        deadlineMs: 30_000,
+      })
+      const position = op === 'diagnostics' || op === 'symbols' ? '' : ', line: 1, column: 1'
+      expect(outcome.text).toBe(
+        `## ra\n\n| Path | Line | Column |\nnext: ${tool} { target: "ws:proj", path: "src/a.ts"${position}, timeout: 30, selector: ["folded:3-"] }`,
+      )
+      // The page is the answer; the node's facts travel beside it unchanged.
+      expect(outcome.value).toMatchObject({ workspace: 'proj', path: 'src/a.ts' })
+      expect(calls.at(-1)?.params).not.toHaveProperty('selector_profile')
+    }
+    expect(calls).toHaveLength(ops.length)
+  })
+
+  it('sends document lines and never a second dialect key', async () => {
+    const { port, calls } = makeRpc(() => ({
+      workspace: 'proj',
+      path: 'src/a.ts',
+      page: page('## ra'),
+    }))
+    const source = lspSource(port)
+
+    await source.query(scope, 'diagnostics', {
+      path: 'src/a.ts',
+      selector: ['folded:1-10'],
+      deadlineMs: 20_000,
+    })
+    await source.query(scope, 'references', {
+      path: 'src/a.ts',
+      line: 3,
+      column: 1,
+      server: 'ra',
+      includeDeclaration: false,
+      selector: ['1-50'],
+      deadlineMs: 30_000,
+    })
+
+    expect(calls[0]?.params).toEqual({
+      workspace: 'proj',
+      path: 'src/a.ts',
+      selector: ['folded:1-10'],
+    })
+    expect(calls[1]?.params).toEqual({
+      workspace: 'proj',
+      path: 'src/a.ts',
+      line: 3,
+      column: 1,
+      server: 'ra',
+      include_declaration: false,
+      selector: ['1-50'],
+    })
+  })
+
+  it('keeps an apply receipt beside the page', async () => {
+    const result = {
+      workspace: 'proj',
+      path: 'src/a.ts',
+      page: page('## ra\n\n| # | Title |\n| --- | --- |\n| 1 | Organize imports |', ['folded:2-']),
+      applied: {
+        server: 'ra',
+        title: 'Organize imports',
+        applied: true,
+        edits: [{ path: '/srv/a.ts', edits: [{}] }],
+        operations: [],
+      },
+    }
+    const { port, calls } = makeRpc(() => result)
+    const source = lspSource(port)
+
+    const outcome = await source.query(scope, 'code_actions', {
+      path: 'src/a.ts',
+      line: 1,
+      column: 1,
+      query: 'Organize',
+      apply: true,
+      selector: ['1-2'],
+      deadlineMs: 30_000,
+    })
+
+    expect(outcome.value).toEqual(result)
+    expect(outcome.text).toBe(
+      '## ra\n\n| # | Title |\n| --- | --- |\n| 1 | Organize imports |\nra "Organize imports": applied edits: /srv/a.ts (1 edits)\nnext: lsp_code_actions { target: "ws:proj", path: "src/a.ts", line: 1, column: 1, timeout: 30, selector: ["folded:2-"] }',
+    )
+    expect(calls[0]?.params).toEqual({
+      workspace: 'proj',
+      path: 'src/a.ts',
+      line: 1,
+      column: 1,
+      query: 'Organize',
+      apply: true,
+      selector: ['1-2'],
+    })
   })
 
   it('projects native lifecycle and capability answers without renaming fields', async () => {
@@ -180,127 +292,6 @@ describe('lsp source', () => {
         options: { deadlineMs: 5_000 },
       },
     ])
-  })
-
-  it('lists document or workspace symbols and keeps node paging', async () => {
-    const result = {
-      workspace: 'proj',
-      path: 'src/a.ts',
-      servers: [
-        {
-          server: 'ra',
-          symbols: [
-            { name: 'run', kind: 12, container: 'Runner', path: '/srv/a.ts', line: 3, column: 1 },
-          ],
-          total: 2,
-          truncated: true,
-          next_selector: ['2-2'],
-        },
-      ],
-    }
-    const { port, calls } = makeRpc(() => result)
-    const source = lspSource(port)
-
-    const document = await source.query(scope, 'symbols', {
-      path: 'src/a.ts',
-      server: 'ra',
-      selector: ['1-1'],
-      deadlineMs: 30_000,
-    })
-    expect(document.value).toEqual(result)
-    expect(document.text).toBe(
-      'ra: run [12] /srv/a.ts:3:1 in Runner\nnext: lsp_symbols { server: "ra", selector: ["2-2"] }',
-    )
-
-    const workspace = await source.query(scope, 'symbols', {
-      path: '*',
-      query: 'Order',
-      deadlineMs: 30_000,
-    })
-    expect(workspace.text).toContain('ra: run [12] /srv/a.ts:3:1 in Runner')
-
-    expect(calls[0]?.params).toEqual({
-      workspace: 'proj',
-      path: 'src/a.ts',
-      server: 'ra',
-      selector: ['1-1'],
-    })
-    expect(calls[1]?.params).toEqual({ workspace: 'proj', path: '*', query: 'Order' })
-  })
-
-  it('lists and applies code actions without reading a preview as applied', async () => {
-    const listing = {
-      workspace: 'proj',
-      path: 'src/a.ts',
-      servers: [
-        {
-          server: 'ra',
-          actions: [
-            { title: 'Organize imports', kind: 'source.organizeImports', has_edit: true },
-            { title: 'Explain', disabled: 'no source' },
-          ],
-          total: 2,
-          truncated: false,
-        },
-      ],
-    }
-    const appliedListing = {
-      ...listing,
-      applied: {
-        server: 'ra',
-        title: 'Organize imports',
-        applied: false,
-        edits: [],
-        operations: [],
-        error: { code: 'upstream_error', message: 'declined' },
-      },
-    }
-    const { port, calls } = makeRpc((_method, params) =>
-      applyOf(params) === true ? appliedListing : listing,
-    )
-    const source = lspSource(port)
-
-    const preview = await source.query(scope, 'code_actions', {
-      path: 'src/a.ts',
-      line: 1,
-      column: 1,
-      query: 'Organize',
-      apply: true,
-      selector: ['1-2'],
-      selectorProfile: 'logical',
-      deadlineMs: 30_000,
-    })
-    expect(preview.value).toEqual(appliedListing)
-    expect(preview.text).toContain('ra: Organize imports [source.organizeImports] (edit)')
-    expect(preview.text).toContain('ra "Organize imports": not applied — declined edits: none')
-
-    const plain = await source.query(scope, 'code_actions', {
-      path: 'src/a.ts',
-      line: 1,
-      symbol: 'import',
-      selectorProfile: 'logical',
-      deadlineMs: 30_000,
-    })
-    expect(plain.text).toContain('Explain (disabled: no source)')
-    expect(plain.text).not.toContain('applied')
-
-    expect(calls[0]?.params).toEqual({
-      workspace: 'proj',
-      path: 'src/a.ts',
-      line: 1,
-      column: 1,
-      query: 'Organize',
-      apply: true,
-      selector: ['1-2'],
-      selector_profile: 'logical',
-    })
-    expect(calls[1]?.params).toEqual({
-      workspace: 'proj',
-      path: 'src/a.ts',
-      line: 1,
-      symbol: 'import',
-      selector_profile: 'logical',
-    })
   })
 
   it('keeps a rename preview distinct from an applied rename', async () => {
@@ -418,354 +409,6 @@ describe('lsp source', () => {
       line: 1,
       symbol: 'Order',
     })
-  })
-
-  it('sends a symbol instead of a column and keeps the node continuation', async () => {
-    const result = {
-      workspace: 'proj',
-      path: 'src/a.ts',
-      servers: [
-        {
-          server: 'ra',
-          locations: [{ path: '/srv/a.ts', line: 3, column: 1 }],
-          total: 2,
-          truncated: true,
-          next_selector: ['2-2'],
-        },
-      ],
-    }
-    const { port, calls } = makeRpc(() => result)
-    const source = lspSource(port)
-
-    const outcome = await source.query(scope, 'definition', {
-      path: 'src/a.ts',
-      line: 10,
-      symbol: 'run#2',
-      selector: ['1-1'],
-      selectorProfile: 'logical',
-      deadlineMs: 30_000,
-    })
-
-    expect(outcome.value).toEqual(result)
-    expect(outcome.text).toBe(
-      'ra: /srv/a.ts:3:1\nnext: lsp_definition { server: "ra", selector: ["2-2"] }',
-    )
-    expect(calls[0]?.params).toEqual({
-      workspace: 'proj',
-      path: 'src/a.ts',
-      line: 10,
-      symbol: 'run#2',
-      selector: ['1-1'],
-      selector_profile: 'logical',
-    })
-    expect(calls[0]?.params).not.toHaveProperty('column')
-  })
-
-  it('renders a per-server failure without losing the other answers', async () => {
-    const result = {
-      workspace: 'proj',
-      path: 'src/a.ts',
-      servers: [
-        {
-          server: 'ra',
-          locations: [],
-          total: 0,
-          truncated: false,
-          error: { code: 'lsp_unavailable', message: 'gone' },
-        },
-        { server: 'ts', locations: [], total: 0, truncated: false },
-      ],
-    }
-    const { port } = makeRpc(() => result)
-    const source = lspSource(port)
-
-    const outcome = await source.query(scope, 'implementation', {
-      path: 'src/a.ts',
-      line: 1,
-      column: 1,
-      selectorProfile: 'logical',
-      deadlineMs: 30_000,
-    })
-
-    expect(outcome.text).toBe('ra: gone\nts: (none)')
-  })
-
-  it('sends every remaining query family with its own method and fields', async () => {
-    const diag = {
-      workspace: 'proj',
-      path: '/srv/a.ts',
-      version: 1,
-      servers: [
-        {
-          server: 'ra',
-          diagnostics: [{ message: 'bad', range: { start: { line: 2 } } }],
-          total: 1,
-          truncated: false,
-        },
-        {
-          server: 'ts',
-          diagnostics: [],
-          total: 0,
-          truncated: false,
-          error: { code: 'timeout', message: 'slow' },
-        },
-      ],
-    }
-    const locations = {
-      workspace: 'proj',
-      path: 'src/a.ts',
-      servers: [
-        {
-          server: 'ra',
-          locations: [{ path: '/srv/a.ts', line: 3, column: 1 }],
-          total: 1,
-          truncated: false,
-        },
-      ],
-    }
-    const hover = {
-      workspace: 'proj',
-      path: 'src/a.ts',
-      servers: [{ server: 'ra', contents: 'docs' }],
-      total: 1,
-      truncated: false,
-    }
-    const { port, calls } = makeRpc((method) => {
-      if (method === 'lsp.diagnostics') return diag
-      if (method === 'lsp.hover') return hover
-      return locations
-    })
-    const source = lspSource(port)
-
-    const diagnostics = await source.query(scope, 'diagnostics', {
-      path: 'src/a.ts',
-      selector: ['folded:1-10'],
-      selectorProfile: 'logical',
-      deadlineMs: 20_000,
-    })
-    expect(diagnostics.text).toBe('ra: 3: bad\nts: slow')
-
-    const references = await source.query(scope, 'references', {
-      path: 'src/a.ts',
-      line: 3,
-      column: 1,
-      server: 'ra',
-      includeDeclaration: false,
-      selector: ['1-50'],
-      deadlineMs: 30_000,
-    })
-    expect(references.text).toBe('ra: /srv/a.ts:3:1')
-
-    const typeDefinition = await source.query(scope, 'type_definition', {
-      path: 'src/a.ts',
-      line: 3,
-      column: 1,
-      server: 'ra',
-      selector: ['1-2'],
-      deadlineMs: 30_000,
-    })
-    expect(typeDefinition.text).toBe('ra: /srv/a.ts:3:1')
-
-    const hovered = await source.query(scope, 'hover', {
-      path: 'src/a.ts',
-      line: 3,
-      column: 1,
-      selectorProfile: 'logical',
-      deadlineMs: 30_000,
-    })
-    expect(hovered.text).toBe(JSON.stringify(hover, null, 2))
-
-    expect(calls.map((call) => call.method)).toEqual([
-      'lsp.diagnostics',
-      'lsp.references',
-      'lsp.type_definition',
-      'lsp.hover',
-    ])
-    expect(calls[0]?.params).toEqual({
-      workspace: 'proj',
-      path: 'src/a.ts',
-      selector: ['folded:1-10'],
-      selector_profile: 'logical',
-    })
-    expect(calls[1]?.params).toEqual({
-      workspace: 'proj',
-      path: 'src/a.ts',
-      line: 3,
-      column: 1,
-      server: 'ra',
-      include_declaration: false,
-      selector: ['1-50'],
-    })
-    expect(calls[2]?.params).toEqual({
-      workspace: 'proj',
-      path: 'src/a.ts',
-      line: 3,
-      column: 1,
-      server: 'ra',
-      selector: ['1-2'],
-    })
-    expect(calls[3]?.params).toEqual({
-      workspace: 'proj',
-      path: 'src/a.ts',
-      line: 3,
-      column: 1,
-      selector_profile: 'logical',
-    })
-  })
-
-  it('projects the native logical page and its continuation instead of server rows', async () => {
-    const page = (text: string, next?: string[]) => ({
-      text,
-      first_line: 1,
-      last_line: 2,
-      total_lines: 10,
-      truncated: next !== undefined,
-      ...(next === undefined ? {} : { next_selector: next }),
-    })
-    const diagnostics = {
-      workspace: 'proj',
-      path: '/srv/a.ts',
-      version: 7,
-      servers: [],
-      page: page('== ra\n3:5 error TS1: bad', ['folded:3-']),
-    }
-    const definition = {
-      workspace: 'proj',
-      path: 'src/a.ts',
-      servers: [],
-      page: page('== ra\n/srv/a.ts:3:1', ['folded:2001-']),
-    }
-    const implementation = {
-      workspace: 'proj',
-      path: 'src/a.ts',
-      servers: [],
-      page: page('== ts\n/srv/a.ts:9:2'),
-    }
-    const hover = {
-      workspace: 'proj',
-      path: 'src/a.ts',
-      servers: [],
-      total: 0,
-      truncated: false,
-      page: page('== ra\n**docs**'),
-    }
-    const { port, calls } = makeRpc((method) => {
-      if (method === 'lsp.diagnostics') return diagnostics
-      if (method === 'lsp.definition') return definition
-      if (method === 'lsp.implementation') return implementation
-      return hover
-    })
-    const source = lspSource(port)
-
-    const diagnosticsOutcome = await source.query(scope, 'diagnostics', {
-      path: 'src/a.ts',
-      selector: ['folded:1-2'],
-      selectorProfile: 'logical',
-      deadlineMs: 20_000,
-    })
-    expect(diagnosticsOutcome.value).toEqual(diagnostics)
-    expect(diagnosticsOutcome.text).toBe(
-      '== ra\n3:5 error TS1: bad\nnext: lsp_diagnostics { selector: ["folded:3-"] }',
-    )
-
-    const definitionOutcome = await source.query(scope, 'definition', {
-      path: 'src/a.ts',
-      line: 3,
-      column: 1,
-      selectorProfile: 'logical',
-      deadlineMs: 30_000,
-    })
-    expect(definitionOutcome.text).toBe(
-      '== ra\n/srv/a.ts:3:1\nnext: lsp_definition { selector: ["folded:2001-"] }',
-    )
-
-    const implementationOutcome = await source.query(scope, 'implementation', {
-      path: 'src/a.ts',
-      line: 9,
-      column: 2,
-      selectorProfile: 'logical',
-      deadlineMs: 30_000,
-    })
-    expect(implementationOutcome.text).toBe('== ts\n/srv/a.ts:9:2')
-
-    const hoverOutcome = await source.query(scope, 'hover', {
-      path: 'src/a.ts',
-      line: 3,
-      column: 1,
-      selectorProfile: 'logical',
-      deadlineMs: 30_000,
-    })
-    expect(hoverOutcome.text).toBe('== ra\n**docs**')
-
-    expect(calls.map((call) => call.params)).toEqual([
-      {
-        workspace: 'proj',
-        path: 'src/a.ts',
-        selector: ['folded:1-2'],
-        selector_profile: 'logical',
-      },
-      {
-        workspace: 'proj',
-        path: 'src/a.ts',
-        line: 3,
-        column: 1,
-        selector_profile: 'logical',
-      },
-      {
-        workspace: 'proj',
-        path: 'src/a.ts',
-        line: 9,
-        column: 2,
-        selector_profile: 'logical',
-      },
-      {
-        workspace: 'proj',
-        path: 'src/a.ts',
-        line: 3,
-        column: 1,
-        selector_profile: 'logical',
-      },
-    ])
-  })
-
-  it('keeps an apply outcome beside a logical code action page', async () => {
-    const result = {
-      workspace: 'proj',
-      path: 'src/a.ts',
-      servers: [],
-      page: {
-        text: '== ra\n1. Organize imports [source.organizeImports] edit',
-        first_line: 1,
-        last_line: 1,
-        total_lines: 1,
-        truncated: true,
-        next_selector: ['folded:2-'],
-      },
-      applied: {
-        server: 'ra',
-        title: 'Organize imports',
-        applied: true,
-        edits: [{ path: '/srv/a.ts', edits: [{}] }],
-        operations: [],
-      },
-    }
-    const { port } = makeRpc(() => result)
-    const source = lspSource(port)
-
-    const outcome = await source.query(scope, 'code_actions', {
-      path: 'src/a.ts',
-      line: 1,
-      column: 1,
-      query: 'Organize',
-      apply: true,
-      selectorProfile: 'logical',
-      deadlineMs: 30_000,
-    })
-
-    expect(outcome.value).toEqual(result)
-    expect(outcome.text).toBe(
-      '== ra\n1. Organize imports [source.organizeImports] edit\nnext: lsp_code_actions { selector: ["folded:2-"] }\nra "Organize imports": applied edits: /srv/a.ts (1 edits)',
-    )
   })
 
   it('propagates a native reload timeout instead of rendering a completed reload', async () => {

@@ -14,10 +14,11 @@ export const s5Mcp: Scenario = {
     { tool: 'set_default_target', args: { target: 'ws:root' } },
     { tool: 'mcp_ls', args: {} },
     { tool: 'mcp_ls', args: { server: 'e2e' } },
-    { tool: 'mcp_ls', args: { server: 'e2e', selector: ['33-64'] } },
+    { tool: 'mcp_ls', args: { server: 'e2e', selector: ['folded:1-12'] } },
+    { tool: 'mcp_ls', args: { server: 'e2e', selector: ['folded:13-24'] } },
     { tool: 'mcp_tool_describe', args: { server: 'e2e', tool: 'tool-39' } },
     { tool: 'mcp_res_ls', args: { server: 'e2e' } },
-    { tool: 'mcp_res_ls', args: { server: 'e2e', selector: ['2-2'] } },
+    { tool: 'mcp_res_ls', args: { server: 'e2e', selector: ['4-4'] } },
     {
       tool: 'mcp_tool_call',
       args: { server: 'e2e', tool: 'echo', arguments: { text: 'hi' }, timeout: 10000 },
@@ -25,6 +26,11 @@ export const s5Mcp: Scenario = {
     { tool: 'mcp_tool_call', args: { server: 'e2e', tool: 'bulk', timeout: 10000 } },
     { tool: 'result_read', args: { id: '$JOB_ID', selector: ['-50'] } },
     { tool: 'mcp_res', args: { server: 'e2e', uri: 'memo://text' } },
+    { tool: 'mcp_res', args: { server: 'e2e', uri: 'memo://text', selector: ['folded:1-200'] } },
+    {
+      tool: 'mcp_res',
+      args: { server: 'e2e', uri: 'memo://text', selector: ['folded:201-301'] },
+    },
     { tool: 'mcp_res', args: { server: 'e2e', uri: 'memo://text', selector: ['301-301'] } },
     { tool: 'mcp_res', args: { server: 'e2e', uri: 'memo://text', selector: ['2-3'] } },
     { tool: 'mcp_res', args: { server: 'e2e', uri: 'memo://third' } },
@@ -38,15 +44,18 @@ export const s5Mcp: Scenario = {
       ,
       list,
       expand,
-      next,
+      first,
+      firstNext,
       describe,
       resources,
       resourcesPage,
       call,
       bulk,
       page,
-      text,
-      continued,
+      whole,
+      head,
+      tail,
+      last,
       ranged,
       third,
       blob,
@@ -58,41 +67,59 @@ export const s5Mcp: Scenario = {
       `ws_open starts and reports the configured MCP server: ${open.result.slice(0, 300)}`,
     ])
     checks.push([
-      list.result.includes('e2e: tools [echo, bulk') &&
-        list.result.includes('next: mcp_ls') &&
-        list.result.includes('target: "ws:root"'),
-      `mcp_ls names the first summary batch and its flat continuation: ${list.result.slice(0, 400)}`,
+      list.result.includes('1:| Server | Tool | Description |') &&
+        list.result.includes('| e2e | bulk | Return more text than one inline budget holds |') &&
+        list.result.includes('| e2e | tool-39 | Synthetic tool 39 |') &&
+        !list.result.includes('next: mcp_ls'),
+      `mcp_ls reads the whole 40-tool catalog page: ${list.result.slice(0, 400)}`,
     ])
     checks.push([
-      expand.result.includes('e2e: tools [echo, bulk'),
-      `mcp_ls with a server names the tools: ${expand.result.slice(0, 300)}`,
+      expand.result === list.result,
+      `mcp_ls with a server narrows the same whole page: ${expand.result.slice(0, 300)}`,
     ])
     checks.push([
-      next.result.includes('tool-39') && !next.result.includes('next: '),
-      `mcp_ls continuation carries the remaining tools: ${next.result.slice(0, 300)}`,
+      first.result.includes('1:| Server | Tool | Description |') &&
+        first.result.includes('2:| --- | --- | --- |') &&
+        first.result.includes('| e2e | tool-02 | Synthetic tool 2 |') &&
+        first.result.includes(
+          'next: mcp_ls { target: "ws:root", server: "e2e", selector: ["folded:13-24"] }',
+        ),
+      `mcp_ls first folded window names the next page: ${first.result.slice(-400)}`,
     ])
     checks.push([
-      describe.result.includes('type E2e_Tool39Args') &&
+      firstNext.result.includes('| e2e | tool-10 | Synthetic tool 10 |') &&
+        firstNext.result.includes('| e2e | tool-21 | Synthetic tool 21 |') &&
+        firstNext.result.includes(
+          'next: mcp_ls { target: "ws:root", server: "e2e", selector: ["folded:25-36"] }',
+        ),
+      `the copied mcp_ls continuation reads the next window: ${firstNext.result.slice(0, 300)}`,
+    ])
+    checks.push([
+      describe.result.includes('1:## tool-39') &&
+        describe.result.includes('type E2e_Tool39Args') &&
         describe.result.includes('mcp_tool_call({') &&
         describe.result.includes('```json') &&
         describe.result.includes('"properties"'),
       `mcp_tool_describe renders the SDK and raw schema: ${describe.result.slice(0, 300)}`,
     ])
     checks.push([
-      resources.result.includes('memo://text') &&
-        resources.result.includes('memo://blob') &&
-        resources.result.includes('memo://third'),
+      resources.result.includes('| e2e | resource | memo://blob |') &&
+        resources.result.includes('| e2e | resource | memo://text |') &&
+        resources.result.includes('| e2e | resource | memo://third |'),
       `mcp_res_ls lists all three resources: ${resources.result.slice(0, 300)}`,
     ])
     checks.push([
-      resources.result.includes('memo://{name}'),
+      resources.result.includes('| e2e | template | memo://{name} |'),
       `mcp_res_ls keeps the first-batch template: ${resources.result.slice(0, 300)}`,
     ])
     checks.push([
-      resourcesPage.result.includes('memo://blob') &&
-        !resourcesPage.result.includes('memo://text') &&
-        !resourcesPage.result.includes('memo://third'),
-      `mcp_res_ls range reads one item from the cached page: ${resourcesPage.result.slice(0, 300)}`,
+      resourcesPage.result.includes('| e2e | resource | memo://text |') &&
+        !resourcesPage.result.includes('memo://blob') &&
+        !resourcesPage.result.includes('memo://third') &&
+        resourcesPage.result.includes(
+          'next: mcp_res_ls { target: "ws:root", server: "e2e", selector: ["5-5"] }',
+        ),
+      `mcp_res_ls range reads one logical row and continues: ${resourcesPage.result.slice(0, 300)}`,
     ])
     checks.push([
       call.result.includes('echo: hi'),
@@ -119,15 +146,28 @@ export const s5Mcp: Scenario = {
       `a -50 page of the stored answer is its last lines: ${page.result.slice(0, 400)}`,
     ])
     checks.push([
-      text.result.includes('memo line 300') &&
-        text.result.includes(
-          `next: mcp_res { target: "ws:root", server: "e2e", uri: "memo://text", selector: ["301-301"] }`,
-        ),
-      `mcp_res carries a callable flat continuation: ${text.result.slice(-400)}`,
+      whole.result.includes('1:memo line 001') &&
+        whole.result.includes('301:memo line 301') &&
+        !whole.result.includes('next: mcp_res'),
+      `mcp_res reads the whole 301-line default page: ${whole.result.slice(0, 300)}`,
     ])
     checks.push([
-      continued.result === '301:memo line 301',
-      `the emitted resource continuation replays through mcp_res: ${JSON.stringify(continued.result)}`,
+      head.result.includes('1:memo line 001') &&
+        head.result.includes('200:memo line 200') &&
+        head.result.includes(
+          'next: mcp_res { target: "ws:root", server: "e2e", uri: "memo://text", selector: ["folded:201-301"] }',
+        ),
+      `mcp_res folded first window names the exact next page: ${head.result.slice(-400)}`,
+    ])
+    checks.push([
+      tail.result.includes('201:memo line 201') &&
+        tail.result.includes('301:memo line 301') &&
+        !tail.result.includes('next: mcp_res'),
+      `the copied mcp_res continuation reads the rest: ${tail.result.slice(0, 300)}`,
+    ])
+    checks.push([
+      last.result === '301:memo line 301',
+      `mcp_res logical line reads one numbered line: ${JSON.stringify(last.result)}`,
     ])
     checks.push([
       ranged.result ===

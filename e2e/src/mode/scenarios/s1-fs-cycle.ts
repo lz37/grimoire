@@ -75,6 +75,8 @@ export const s1FsCycle: Scenario = {
     { tool: 'node_ls', args: {} },
     { tool: 'ws_open', args: { target: `node:${NODES.a.alias}`, path: ROOT_A } },
     { tool: 'set_default_target', args: { target: 'ws:root' } },
+    { tool: 'ws_stat', args: { selector: ['folded:1-3'] } },
+    { tool: 'ws_stat', args: { selector: ['folded:4-6'] } },
     { tool: 'read', args: { path: 'hello.txt' } },
     { tool: 'write', args: { path: 'cycle.rs', content: 'alpha\n' } },
     { tool: 'edit', args: { path: 'cycle.rs', old_string: 'alpha', new_string: 'beta' } },
@@ -86,7 +88,8 @@ export const s1FsCycle: Scenario = {
     { text: 'fs cycle complete' },
   ],
   check({ rows, logDir }) {
-    const [list, open, set, read1, write, edit, read2, glob, grep, del, read3] = rows
+    const [list, open, set, stat, statNext, read1, write, edit, read2, glob, grep, del, read3] =
+      rows
     const checks: Check[] = []
     const providerLog = path.join(logDir, 's1-fs-cycle-requests.ndjson')
     const requests = readNdjson<ProviderEntry>(providerLog)
@@ -120,6 +123,18 @@ export const s1FsCycle: Scenario = {
       set.result.includes('default target: ws:root'),
       `set_default_target pins the workspace: ${set.result}`,
     ])
+    checks.push([
+      stat.result.startsWith('1:| Workspace | Root | Status |') &&
+        stat.result.includes(`| root | ${ROOT_A} |`) &&
+        stat.result.includes('next: ws_stat { target: "ws:root", selector: ["folded:4-6"] }') &&
+        !stat.result.includes('| Kind | Server | Status |'),
+      `ws_stat pages the native Markdown observation: ${stat.result}`,
+    ])
+    checks.push([
+      statNext.result.includes('| Kind | Server | Status |') &&
+        !statNext.result.includes('| Workspace | Root | Status |'),
+      `ws_stat continuation stays in the same document: ${statNext.result}`,
+    ])
     checks.push([read1.result.includes('hello from node a'), `read hello.txt: ${read1.result}`])
     checks.push([
       write.result.startsWith('wrote ') && write.result.includes('/cycle.rs'),
@@ -142,12 +157,13 @@ export const s1FsCycle: Scenario = {
     ])
     checks.push([read2.result.includes('1:beta'), `read after edit: ${read2.result}`])
     checks.push([
-      glob.result.includes('cycle.rs') && glob.result.includes('src/lib.rs'),
-      `glob names the written file and the fixture: ${glob.result.slice(0, 300)}`,
+      /^\d+:\| cycle\.rs \| file \|$/mu.test(glob.result) &&
+        /^\d+:\| src\/lib\.rs \| file \|$/mu.test(glob.result),
+      `glob names the written file and the fixture as path rows: ${glob.result.slice(0, 300)}`,
     ])
     checks.push([
-      grep.result.includes('cycle.rs:1') && grep.result.includes('beta'),
-      `grep finds the edited line: ${grep.result.slice(0, 300)}`,
+      /^\d+:    cycle\.rs:1: beta$/mu.test(grep.result),
+      `grep finds the edited line in a code block: ${grep.result.slice(0, 300)}`,
     ])
     checks.push([
       del.result.startsWith('deleted 1 entries') && del.result.includes('under'),

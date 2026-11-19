@@ -33,8 +33,8 @@ fn the_module_carries_the_header_and_the_named_constants() {
     "export const METHOD_FS_READ = \"fs.read\" as const;",
     "export const REASON_FILE_CHANGED = \"file_changed\" as const;",
     "export type ErrorCode =",
-    "export type McpDescribeResult =",
-    "export type McpDescribeResult = { tool: Record<string, unknown>, sdk: string, };",
+    "export type ReadPage =",
+    "export type McpDescribeResult = { tool: Record<string, unknown>, page: ReadPage, };",
   ] {
     assert!(module.contains(expected), "the module omits `{expected}`");
   }

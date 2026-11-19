@@ -1,3 +1,19 @@
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+/// A page of an already-laid-out reading document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ReadPage {
+  pub text: String,
+  pub first_line: u64,
+  pub last_line: u64,
+  pub total_lines: u64,
+  pub truncated: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub next_selector: Option<Vec<String>>,
+}
+
 /// Most results one `search.*` call may return.
 ///
 /// A larger `max_results` is a broken request (`bad_frame`), not a clamp: the
@@ -39,13 +55,6 @@ pub const IMAGE_CHUNK_BYTES: u64 = 256 * 1024;
 /// "too_many_entries"` without deleting anything: a bound the caller cannot see
 /// must not turn into a half-removed tree.
 pub const MAX_DELETE_ENTRIES: u32 = 10_000;
-
-/// Most entries one `fs.list` answer carries.
-///
-/// A directory with more entries is answered with its first
-/// [`MAX_LIST_ENTRIES`] names in ascending order and `truncated: true`; `total`
-/// still counts every entry, so a caller can tell how much it did not see.
-pub const MAX_LIST_ENTRIES: u32 = 2000;
 
 // The image-specific `data.detail` values. Every one of them travels with
 // `path_invalid` and `data.reason = "illegal_on_target"`, exactly like the `fs.read`

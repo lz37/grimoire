@@ -1,9 +1,10 @@
-//! The two selector dialects: the item page this protocol always sent, and the
-//! rendered text document a `logical` profile reads.
+//! One reading dialect for the LSP family: the rendered Markdown document.
 //!
-//! Every assertion is a consumer's: the same bare selector has two meanings, the
-//! logical one honours the shared line grammar (default folded window, `folded:`
-//! ranges, `raw`, continuation), and a call without the profile carries no page.
+//! Every assertion is a consumer's. An absent selector is the folded window, a
+//! logical range names document lines, `folded:` ranges may start inside one,
+//! `raw` drops the numbers, and the continuation names the lines the page left
+//! unread — for every one of these actions, because they all answer the same
+//! envelope.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -27,22 +28,23 @@ async fn answered(future: impl Future<Output = Terminal>) -> Terminal {
     .expect("the call answers")
 }
 
-/// Write `src/lib.rs` and return its canonical display, which is what a location
-/// names.
+/// Write `src/lib.rs` and return its canonical path and the path a location
+/// names: relative to the workspace root, because that is the spelling the same
+/// workspace call takes back.
 fn target(root: &Path, text: &str) -> (PathBuf, String) {
   let file = root.join("src").join("lib.rs");
   std::fs::write(&file, text).expect("write the target");
   let canonical = std::fs::canonicalize(&file).expect("canonical target");
-  let display = path::display(&canonical);
-  (canonical, display)
+  let model = path::model(&canonical, Some(root));
+  (canonical, model)
 }
 
 #[tokio::test]
-async fn one_bare_selector_means_items_or_lines_by_profile() {
+async fn a_range_names_document_lines_and_the_header_is_line_one() {
   let (root, services, registry, peer) = served("lsp-selector-definition");
   let text = "fn main() {}\n";
   let (canonical, _document) = document(&root, text);
-  let (target, _target_display) = target(&root, "first\nsecond line\n");
+  let (target, target_model) = target(&root, "first\nsecond line\n");
   let target_uri = file_uri(&target).expect("target uri");
   let (sync, opened) = std::sync::mpsc::channel();
   let driven = std::thread::spawn(move || {
@@ -67,9 +69,9 @@ async fn one_bare_selector_means_items_or_lines_by_profile() {
             },
         },
     ]);
-    let item = peer.answer_request("textDocument/definition", locations.clone());
-    let logical = peer.answer_request("textDocument/definition", locations);
-    (peer, item, logical)
+    let first = peer.answer_request("textDocument/definition", locations.clone());
+    let whole = peer.answer_request("textDocument/definition", locations);
+    (peer, first, whole)
   });
   services.synced(
     "proj",
@@ -81,73 +83,70 @@ async fn one_bare_selector_means_items_or_lines_by_profile() {
     &crate::fs::mutate::exclusive(),
   );
   wait_opened(&opened);
-  let params = json!({
-      "workspace": "proj",
-      "path": "src/main.rs",
-      "line": 1,
-      "column": 4,
-      "selector": ["1"],
-  });
+  let params = |selector: serde_json::Value| {
+    json!({
+        "workspace": "proj",
+        "path": "src/main.rs",
+        "line": 1,
+        "column": 4,
+        "selector": selector,
+    })
+  };
 
-  // Item dialect: `1` is the first location, and the row is the page.
-  let item = answered(super::definition(
-    navigation_task("n1", DEFINITION, params.clone(), 5_000),
+  // `1` is the document's first line — the server heading — not the first
+  // location, because the answer has one reading coordinate now.
+  let first = answered(super::definition(
+    navigation_task("n1", DEFINITION, params(json!(["1"])), 5_000),
     Arc::clone(&registry),
     Arc::clone(&services),
   ))
   .await;
-  let Terminal::Ok(value) = item else {
-    panic!("an item answer is a success");
+  let Terminal::Ok(value) = first else {
+    panic!("a definition answer is a success");
   };
-  assert!(value.get("page").is_none(), "{value}");
-  let item: LspLocationsResult = serde_json::from_value(value).expect("locations shape");
-  assert_eq!(item.servers.len(), 1);
-  assert_eq!(item.servers[0].total, 2);
-  assert_eq!(item.servers[0].locations.len(), 1);
+  let first: LspLocationsResult = serde_json::from_value(value).expect("locations shape");
   assert_eq!(
-    (
-      item.servers[0].locations[0].line,
-      item.servers[0].locations[0].column
-    ),
-    (1, 1),
-    "the first location, in character coordinates"
+    first.page.text, "1:## rust-analyzer (2 locations)",
+    "the heading is the document's first line"
   );
-
-  // Logical dialect: the same `1` is the document's first line, which is the
-  // header the renderer wrote — not the first location.
-  let mut logical_params = params.clone();
-  logical_params["selector_profile"] = json!("logical");
-  let logical = answered(super::definition(
-    navigation_task("n2", DEFINITION, logical_params, 5_000),
-    Arc::clone(&registry),
-    Arc::clone(&services),
-  ))
-  .await;
-  let Terminal::Ok(value) = logical else {
-    panic!("a logical answer is a success");
-  };
-  assert!(
-    value["servers"].as_array().is_some_and(Vec::is_empty),
-    "the page is the only page: {value}"
-  );
-  let logical: LspLocationsResult = serde_json::from_value(value).expect("locations shape");
-  let page = logical.page.expect("a logical answer carries its page");
-  assert_eq!(page.text, "1:== rust-analyzer (2 locations)");
-  assert_eq!(page.total_lines, 3);
-  assert_eq!(page.first_line, 1);
-  assert_eq!(page.last_line, 1);
-  // The caller named exactly line 1 of a three-line document: the page is what
-  // was asked for, and the continuation names the next document lines.
-  assert!(page.truncated, "the document continues after line 1");
+  assert_eq!(first.page.total_lines, 6);
+  assert_eq!(first.page.first_line, 1);
+  assert_eq!(first.page.last_line, 1);
+  assert!(first.page.truncated, "the document continues after line 1");
   assert_eq!(
-    page.next_selector,
+    first.page.next_selector,
     Some(vec!["2-2".to_string()]),
-    "an explicit range still names the next document line"
+    "the continuation names the next document line"
   );
 
-  let (peer, item_request, logical_request) = driven.join().expect("peer");
-  // Both calls asked the same question of the server; only the projection differs.
-  for request in [item_request, logical_request] {
+  // The whole document, unnumbered: one table per server, every location it
+  // named, in its own order.
+  let whole = answered(super::definition(
+    navigation_task("n2", DEFINITION, params(json!(["raw"])), 5_000),
+    Arc::clone(&registry),
+    Arc::clone(&services),
+  ))
+  .await;
+  let Terminal::Ok(value) = whole else {
+    panic!("a raw answer is a success");
+  };
+  let whole: LspLocationsResult = serde_json::from_value(value).expect("locations shape");
+  assert_eq!(
+    whole.page.text,
+    format!(
+      "## rust-analyzer (2 locations)\n\n\
+       | Path | Line | Column |\n\
+       | --- | --- | --- |\n\
+       | {target_model} | 1 | 1 |\n\
+       | {target_model} | 2 | 3 |"
+    )
+  );
+  assert!(!whole.page.truncated);
+  assert!(whole.page.next_selector.is_none());
+
+  let (peer, first_request, whole_request) = driven.join().expect("peer");
+  // Both calls asked the same question of the server; only the page differs.
+  for request in [first_request, whole_request] {
     assert_eq!(
       request["params"]["position"],
       json!({ "line": 0, "character": 3 })
@@ -158,7 +157,7 @@ async fn one_bare_selector_means_items_or_lines_by_profile() {
 }
 
 #[tokio::test]
-async fn the_logical_default_is_a_folded_window_and_raw_drops_the_numbers() {
+async fn the_default_is_a_folded_window_and_raw_drops_the_numbers() {
   let (root, services, registry, peer) = served("lsp-selector-hover");
   let text = "fn main() {}\n";
   let (canonical, _document) = document(&root, text);
@@ -204,7 +203,6 @@ async fn the_logical_default_is_a_folded_window_and_raw_drops_the_numbers() {
         "path": "src/main.rs",
         "line": 1,
         "column": 1,
-        "selector_profile": "logical",
     });
     if let Some(selector) = selector {
       params["selector"] = selector;
@@ -212,7 +210,7 @@ async fn the_logical_default_is_a_folded_window_and_raw_drops_the_numbers() {
     navigation_task(id, HOVER, params, 5_000)
   };
 
-  // The absent selector is the folded window, not a logical one.
+  // The absent selector is the folded window, which is every folded line here.
   let default = answered(super::hover(
     hover("h1", None),
     Arc::clone(&registry),
@@ -223,16 +221,19 @@ async fn the_logical_default_is_a_folded_window_and_raw_drops_the_numbers() {
     panic!("a hover answer is a success");
   };
   let default: LspHoverResult = serde_json::from_value(value).expect("hover shape");
-  let default = default.page.expect("a page");
-  assert_eq!(default.total_lines, 2, "two logical lines, folded");
+  assert_eq!(default.page.total_lines, 3, "heading, blank line, contents");
   assert_eq!(
-    default.text,
-    format!("1:== rust-analyzer\n2:{}", fold_line(&contents)),
+    default.page.text,
+    format!("1:## rust-analyzer\n2:\n3:{}", fold_line(&contents)),
     "the absent selector opens the folded window and numbers every logical line"
   );
-  assert!(default.text.contains(CONTINUATION), "{}", default.text);
-  assert!(default.next_selector.is_none());
-  assert!(!default.truncated);
+  assert!(
+    default.page.text.contains(CONTINUATION),
+    "{}",
+    default.page.text
+  );
+  assert!(default.page.next_selector.is_none());
+  assert!(!default.page.truncated);
 
   // A folded window that names everything is the default, byte for byte.
   let folded_all = answered(super::hover(
@@ -245,11 +246,11 @@ async fn the_logical_default_is_a_folded_window_and_raw_drops_the_numbers() {
     panic!("a folded answer is a success");
   };
   let folded_all: LspHoverResult = serde_json::from_value(value).expect("hover shape");
-  assert_eq!(folded_all.page.expect("a page"), default);
+  assert_eq!(folded_all.page, default.page);
 
   // A folded address can start inside a logical line, and continue in it.
   let folded_start = answered(super::hover(
-    hover("h3", Some(json!(["folded:2-2"]))),
+    hover("h3", Some(json!(["folded:3-3"]))),
     Arc::clone(&registry),
     Arc::clone(&services),
   ))
@@ -258,11 +259,10 @@ async fn the_logical_default_is_a_folded_window_and_raw_drops_the_numbers() {
     panic!("a folded answer is a success");
   };
   let folded_start: LspHoverResult = serde_json::from_value(value).expect("hover shape");
-  let folded_start = folded_start.page.expect("a page");
   assert_eq!(
-    folded_start.text,
+    folded_start.page.text,
     format!(
-      "2:{}",
+      "3:{}",
       fold_line(&contents)
         .lines()
         .next()
@@ -270,11 +270,11 @@ async fn the_logical_default_is_a_folded_window_and_raw_drops_the_numbers() {
     ),
     "the first folded segment of the contents line, numbered by its logical line"
   );
-  assert_eq!(folded_start.first_line, 2);
-  assert_eq!(folded_start.last_line, 2);
+  assert_eq!(folded_start.page.first_line, 3);
+  assert_eq!(folded_start.page.last_line, 3);
 
   let folded_continuation = answered(super::hover(
-    hover("h4", Some(json!(["folded:4-4"]))),
+    hover("h4", Some(json!(["folded:5-5"]))),
     Arc::clone(&registry),
     Arc::clone(&services),
   ))
@@ -283,9 +283,8 @@ async fn the_logical_default_is_a_folded_window_and_raw_drops_the_numbers() {
     panic!("a folded answer is a success");
   };
   let folded_continuation: LspHoverResult = serde_json::from_value(value).expect("hover shape");
-  let folded_continuation = folded_continuation.page.expect("a page");
   assert_eq!(
-    folded_continuation.text,
+    folded_continuation.page.text,
     fold_line(&contents)
       .lines()
       .nth(2)
@@ -293,10 +292,9 @@ async fn the_logical_default_is_a_folded_window_and_raw_drops_the_numbers() {
       .to_string(),
     "a page that begins inside a line starts with the marker"
   );
-  assert!(folded_continuation.text.starts_with(CONTINUATION));
+  assert!(folded_continuation.page.text.starts_with(CONTINUATION));
 
-  // `raw` keeps the fold but drops the line numbers, which is the one thing an
-  // item selector can never do.
+  // `raw` keeps the fold but drops the line numbers.
   let raw = answered(super::hover(
     hover("h5", Some(json!(["raw"]))),
     Arc::clone(&registry),
@@ -307,13 +305,12 @@ async fn the_logical_default_is_a_folded_window_and_raw_drops_the_numbers() {
     panic!("a raw answer is a success");
   };
   let raw: LspHoverResult = serde_json::from_value(value).expect("hover shape");
-  let raw = raw.page.expect("a page");
   assert_eq!(
-    raw.text,
-    format!("== rust-analyzer\n{}", fold_line(&contents)),
+    raw.page.text,
+    format!("## rust-analyzer\n\n{}", fold_line(&contents)),
     "raw keeps the document and the fold, and drops the `N:` numbers"
   );
-  assert_eq!(raw.total_lines, 2);
+  assert_eq!(raw.page.total_lines, 3);
 
   let (
     peer,
@@ -340,7 +337,7 @@ async fn the_logical_default_is_a_folded_window_and_raw_drops_the_numbers() {
 }
 
 #[tokio::test]
-async fn diagnostics_read_as_items_or_as_lines_by_profile() {
+async fn diagnostics_render_every_server_section_of_one_document() {
   let (root, services, registry, peer) = served("lsp-selector-diagnostics");
   let text = "fn main() {}\n";
   let (canonical, _document) = document(&root, text);
@@ -370,70 +367,85 @@ async fn diagnostics_read_as_items_or_as_lines_by_profile() {
     peer.expect_initialize();
     peer.expect("initialized");
     let version = expect_open(&mut peer, "fn main() {}\n");
-    peer.publish(&uri, Some(version), published.clone());
-    // A second versionless read queues the next version for the same document.
-    let change = peer.expect("textDocument/didChange");
-    let version = change["params"]["textDocument"]["version"]
-      .as_u64()
-      .expect("a version");
-    peer.expect("textDocument/didSave");
     peer.publish(&uri, Some(version), published);
-    peer
+    (peer, version)
   });
   let params = json!({
       "workspace": "proj",
       "path": "src/main.rs",
-      "selector": ["1"],
       "wait_ms": 5_000,
   });
-  let item = answered(super::diagnostics(
-    diagnostics_task("d1", params.clone(), 5_000, StopSignal::new()),
+  let answer = answered(super::diagnostics(
+    diagnostics_task("d1", params, 5_000, StopSignal::new()),
     Arc::clone(&registry),
     Arc::clone(&services),
   ))
   .await;
-  let Terminal::Ok(value) = item else {
+  let (peer, version) = driven.join().expect("peer");
+  let Terminal::Ok(value) = answer else {
     panic!("a publish is a success");
   };
-  assert!(value.get("page").is_none(), "{value}");
-  let item: LspDiagnosticsResult = serde_json::from_value(value).expect("diagnostics shape");
-  assert_eq!(item.servers.len(), 1);
-  assert_eq!(item.servers[0].total, 2);
-  assert_eq!(item.servers[0].diagnostics.len(), 1);
-  assert_eq!(item.servers[0].diagnostics[0]["message"], "unused variable");
-
-  let mut logical_params = params;
-  logical_params["selector_profile"] = json!("logical");
-  let logical = answered(super::diagnostics(
-    diagnostics_task("d2", logical_params, 5_000, StopSignal::new()),
-    Arc::clone(&registry),
-    Arc::clone(&services),
-  ))
-  .await;
-  let peer = driven.join().expect("peer");
-  let Terminal::Ok(value) = logical else {
-    panic!("a publish is a success");
-  };
-  let logical: LspDiagnosticsResult = serde_json::from_value(value).expect("diagnostics shape");
-  assert!(
-    logical.servers.is_empty(),
-    "the page is the only page, and `version` still names the document"
+  let answer: LspDiagnosticsResult = serde_json::from_value(value).expect("diagnostics shape");
+  assert_eq!(answer.version, version, "the version the sections describe");
+  // The answer names the document the way this workspace call takes it back.
+  assert_eq!(
+    answer.path,
+    format!("src{}main.rs", std::path::MAIN_SEPARATOR)
   );
-  let page = logical.page.expect("a page");
-  assert_eq!(page.text, "1:== rust-analyzer (2 diagnostics)");
-  assert_eq!(page.total_lines, 3);
-  assert_eq!(logical.version, 2);
+  assert_eq!(
+    answer.page.text,
+    "1:## rust-analyzer (2 diagnostics)\n\
+     2:\n\
+     3:| Line | Column | Severity | Source | Code | Message |\n\
+     4:| --- | --- | --- | --- | --- | --- |\n\
+     5:| 1 | 5 | warning | rust-analyzer | unused | unused variable |\n\
+     6:| 1 | 1 | error |  |  | mismatched types |"
+  );
+  assert_eq!(answer.page.total_lines, 6);
+  assert!(!answer.page.truncated);
+  // An unpinned read is the page alone: nothing on the wire is a second copy.
+  assert!(answer.servers.is_none());
+
+  // A version-pinned read is a mutation's own question — "what did the servers
+  // that took these bytes publish" — so the same answers also travel as facts,
+  // from the same answer and with no item page of their own.
+  let exact = answered(super::diagnostics(
+    diagnostics_task(
+      "d2",
+      json!({
+          "workspace": "proj",
+          "path": "src/main.rs",
+          "version": version,
+          "wait_ms": 5_000,
+      }),
+      5_000,
+      StopSignal::new(),
+    ),
+    Arc::clone(&registry),
+    Arc::clone(&services),
+  ))
+  .await;
+  let Terminal::Ok(value) = exact else {
+    panic!("a pinned version is answered");
+  };
+  let exact: LspDiagnosticsResult = serde_json::from_value(value).expect("diagnostics shape");
+  assert_eq!(exact.version, version);
+  let facts = exact.servers.expect("a pinned version carries its facts");
+  assert_eq!(facts.len(), 1);
+  assert_eq!(facts[0].server, "rust-analyzer");
+  assert_eq!(facts[0].diagnostics.len(), 2);
+  assert!(facts[0].error.is_none());
+  assert_eq!(exact.page, answer.page, "the page is still the answer");
   drop(peer);
   services.stop_workspace("proj");
 }
 
 #[tokio::test]
-async fn raw_is_an_item_refusal_and_a_logical_modifier() {
+async fn a_failed_server_keeps_its_section_and_raw_drops_the_numbers() {
   let (root, services, registry, peer) = served("lsp-selector-raw");
   document(&root, "fn main() {}\n");
-  // No server is needed to parse a selector against its capability: the refusal
-  // happens before anything is paged, and the logical page renders the entry the
-  // failed server left behind.
+  // No server is needed to render the entry a failed one left behind: the
+  // document states what the server had to say instead of dropping the section.
   drop(peer);
   let task = diagnostics_task(
     "d1",
@@ -447,92 +459,108 @@ async fn raw_is_an_item_refusal_and_a_logical_modifier() {
     Arc::clone(&services),
   ))
   .await;
-  let Terminal::Err(error) = terminal else {
-    panic!("an item selector cannot ask for raw");
-  };
-  assert_eq!(error.code, ErrorCode::BadFrame);
-  assert_eq!(error.reason(), Some("selector_unsupported"));
-  let data = error.data.expect("structured data");
-  assert_eq!(data["kind"], "raw");
-  assert_eq!(data["action"], "lsp.diagnostics");
-
-  let task = diagnostics_task(
-    "d2",
-    json!({
-        "workspace": "proj",
-        "path": "src/main.rs",
-        "selector": ["raw"],
-        "selector_profile": "logical",
-        "wait_ms": 1,
-    }),
-    5_000,
-    StopSignal::new(),
-  );
-  let terminal = answered(super::diagnostics(
-    task,
-    Arc::clone(&registry),
-    Arc::clone(&services),
-  ))
-  .await;
   let Terminal::Ok(value) = terminal else {
-    panic!("the logical profile accepts raw");
+    panic!("a failed server is an answer, not a call failure");
   };
   let answer: LspDiagnosticsResult = serde_json::from_value(value).expect("diagnostics shape");
-  let page = answer.page.expect("a page");
-  // The entry is rendered as what it had to say: whether the session died or its
-  // wait expired is the server's own error, and both are an `error` line.
   assert!(
-    page.text.starts_with("== rust-analyzer error "),
+    answer.page.text.starts_with("## rust-analyzer"),
     "{}",
-    page.text
+    answer.page.text
   );
   assert!(
-    !page.text.starts_with("1:"),
+    answer.page.text.contains("error `"),
+    "the section states the server's own failure: {}",
+    answer.page.text
+  );
+  assert!(
+    !answer.page.text.starts_with("1:"),
     "raw drops the line numbers: {}",
-    page.text
+    answer.page.text
   );
   services.stop_workspace("proj");
 }
 
 #[tokio::test]
-async fn a_logical_profile_is_refused_where_the_frozen_tool_counts_items() {
-  let (root, services, registry, peer) = served("lsp-selector-refusal");
-  document(&root, "fn main() {}\n");
-  drop(peer);
-  let task = navigation_task(
-    "n1",
-    REFERENCES,
-    json!({
-        "workspace": "proj",
-        "path": "src/main.rs",
-        "line": 1,
-        "column": 1,
-        "selector": ["1-5"],
-        "selector_profile": "logical",
-    }),
-    5_000,
+async fn references_read_document_lines_too() {
+  let (root, services, registry, peer) = served("lsp-selector-references");
+  let text = "fn main() {}\n";
+  let (canonical, _document) = document(&root, text);
+  let (target, target_model) = target(&root, "first\nsecond line\n");
+  let target_uri = file_uri(&target).expect("target uri");
+  let (sync, opened) = std::sync::mpsc::channel();
+  let driven = std::thread::spawn(move || {
+    let mut peer = peer;
+    peer.expect_initialize();
+    peer.expect("initialized");
+    expect_open(&mut peer, "fn main() {}\n");
+    sync.send(()).expect("the test is waiting");
+    let answer = peer.answer_request(
+      "textDocument/references",
+      json!([{
+          "uri": target_uri,
+          "range": {
+              "start": { "line": 0, "character": 0 },
+              "end": { "line": 0, "character": 5 },
+          },
+      }]),
+    );
+    (peer, answer)
+  });
+  services.synced(
+    "proj",
+    &root,
+    &[config()],
+    &environment(),
+    &canonical,
+    text,
+    &crate::fs::mutate::exclusive(),
   );
+  wait_opened(&opened);
   let terminal = answered(super::references(
-    task,
+    navigation_task(
+      "n1",
+      REFERENCES,
+      json!({
+          "workspace": "proj",
+          "path": "src/main.rs",
+          "line": 1,
+          "column": 1,
+          "selector": ["3-"],
+      }),
+      5_000,
+    ),
     Arc::clone(&registry),
     Arc::clone(&services),
   ))
   .await;
-  let Terminal::Err(error) = terminal else {
-    panic!("references count items and cannot read lines");
+  let (peer, request) = driven.join().expect("peer");
+  let Terminal::Ok(value) = terminal else {
+    panic!("a references answer is a success");
   };
-  assert_eq!(error.code, ErrorCode::BadFrame);
-  assert_eq!(error.reason(), Some("selector_unsupported"));
-  let data = error.data.expect("structured data");
-  assert_eq!(data["kind"], "selector_profile");
-  assert_eq!(data["field"], "selector_profile");
-  assert_eq!(data["action"], "lsp.references");
-  assert_eq!(data["accepted"], json!(["item"]));
+  let answer: LspLocationsResult = serde_json::from_value(value).expect("locations shape");
+  assert_eq!(
+    answer.page.text,
+    format!(
+      "3:| Path | Line | Column |\n\
+       4:| --- | --- | --- |\n\
+       5:| {target_model} | 1 | 1 |"
+    ),
+    "references answer the same document as definitions"
+  );
+  assert_eq!(answer.page.first_line, 3);
+  assert_eq!(answer.page.total_lines, 5);
+  assert_eq!(
+    request["params"]["context"],
+    json!({ "includeDeclaration": true }),
+    "the reference request keeps its own parameters"
+  );
+  drop(peer);
   services.stop_workspace("proj");
 }
 
 #[tokio::test]
-async fn a_code_action_listing_reads_as_lines_and_still_refuses_item_raw() {
+async fn a_code_action_listing_indexes_the_servers_own_list() {
   let (root, services, registry, peer) = served("lsp-selector-actions");
   let text = "fn main() {}\n";
   let (canonical, _document) = document(&root, text);
@@ -562,11 +590,11 @@ async fn a_code_action_listing_reads_as_lines_and_still_refuses_item_raw() {
         },
         { "title": "Inline variable" },
     ]);
-    // The explicit synced() setup queues its document update before either listing.
+    // The explicit synced() setup queues its document update before the listing.
     peer.expect("textDocument/didChange");
     peer.expect("textDocument/didSave");
-    let logical = peer.answer_request("textDocument/codeAction", answer);
-    (peer, logical)
+    let listing = peer.answer_request("textDocument/codeAction", answer);
+    (peer, listing)
   });
   services.synced(
     "proj",
@@ -579,7 +607,7 @@ async fn a_code_action_listing_reads_as_lines_and_still_refuses_item_raw() {
   );
   wait_opened(&opened);
 
-  let logical = answered(super::code_actions(
+  let terminal = answered(super::code_actions(
     navigation_task(
       "a1",
       CODE_ACTIONS,
@@ -589,7 +617,6 @@ async fn a_code_action_listing_reads_as_lines_and_still_refuses_item_raw() {
           "line": 1,
           "column": 4,
           "selector": ["raw"],
-          "selector_profile": "logical",
       }),
       5_000,
     ),
@@ -597,53 +624,33 @@ async fn a_code_action_listing_reads_as_lines_and_still_refuses_item_raw() {
     Arc::clone(&services),
   ))
   .await;
-  let Terminal::Ok(value) = logical else {
-    panic!("a logical listing is a success");
+  let Terminal::Ok(value) = terminal else {
+    panic!("a listing is a success");
   };
-  let logical: LspCodeActionsResult = serde_json::from_value(value).expect("actions shape");
-  assert!(logical.servers.is_empty(), "the page is the listing");
-  let page = logical.page.expect("a page");
+  let listing: LspCodeActionsResult = serde_json::from_value(value).expect("actions shape");
+  assert!(listing.applied.is_none(), "a listing is not an apply");
   assert_eq!(
-    page.text.lines().next(),
-    Some("== rust-analyzer (2 actions)"),
+    listing.page.text.lines().next(),
+    Some("## rust-analyzer (2 actions)"),
     "{}",
-    page.text
+    listing.page.text
   );
   assert!(
-    page
-      .text
-      .contains("1. Import `std::fmt` [quickfix] edit command=rust-analyzer.applySourceChange"),
-    "{}",
-    page.text
-  );
-  assert!(page.text.contains("2. Inline variable"), "{}", page.text);
-
-  let item = answered(super::code_actions(
-    navigation_task(
-      "a2",
-      CODE_ACTIONS,
-      json!({
-          "workspace": "proj",
-          "path": "src/main.rs",
-          "line": 1,
-          "column": 4,
-          "selector": ["raw"],
-      }),
-      5_000,
+    listing.page.text.contains(
+      "| 1 | Import &#96;std::fmt&#96; | quickfix |  | edit | rust-analyzer.applySourceChange |"
     ),
-    Arc::clone(&registry),
-    Arc::clone(&services),
-  ))
-  .await;
-  let Terminal::Err(error) = item else {
-    panic!("an item listing cannot ask for raw");
-  };
-  assert_eq!(error.reason(), Some("selector_unsupported"));
-  assert_eq!(error.data.expect("data")["action"], "lsp.code_actions");
+    "{}",
+    listing.page.text
+  );
+  assert!(
+    listing.page.text.contains("| 2 | Inline variable |"),
+    "{}",
+    listing.page.text
+  );
 
-  let (peer, logical_request) = driven.join().expect("peer");
+  let (peer, request) = driven.join().expect("peer");
   assert_eq!(
-    logical_request["params"]["range"],
+    request["params"]["range"],
     json!({
         "start": { "line": 0, "character": 3 },
         "end": { "line": 0, "character": 7 },
@@ -654,7 +661,7 @@ async fn a_code_action_listing_reads_as_lines_and_still_refuses_item_raw() {
 }
 
 #[tokio::test]
-async fn a_logical_page_continues_where_the_default_window_stops() {
+async fn a_page_continues_where_the_default_window_stops() {
   const LINES: u32 = 2_500;
   let (root, services, registry, peer) = served("lsp-selector-continuation");
   let text = "fn main() {}\n";
@@ -690,7 +697,6 @@ async fn a_logical_page_continues_where_the_default_window_stops() {
         "path": "src/main.rs",
         "line": 1,
         "column": 1,
-        "selector_profile": "logical",
     });
     if let Some(selector) = selector {
       params["selector"] = selector;
@@ -707,18 +713,17 @@ async fn a_logical_page_continues_where_the_default_window_stops() {
     panic!("a hover answer is a success");
   };
   let first: LspHoverResult = serde_json::from_value(value).expect("hover shape");
-  let first = first.page.expect("a page");
   assert_eq!(
-    first.total_lines,
-    u64::from(LINES) + 1,
-    "header plus every line"
+    first.page.total_lines,
+    u64::from(LINES) + 2,
+    "heading, blank line, and every contents line"
   );
   assert!(
-    first.truncated,
+    first.page.truncated,
     "the default window stops before the document does"
   );
-  assert_eq!(first.last_line, 2_000, "the folded window ends here");
-  let next = first.next_selector.expect("the window stopped early");
+  assert_eq!(first.page.last_line, 2_000, "the folded window ends here");
+  let next = first.page.next_selector.expect("the window stopped early");
 
   // Reading the continuation is the same call with the page's own selector; the
   // page begins where the first one stopped and finishes the document.
@@ -741,13 +746,16 @@ async fn a_logical_page_continues_where_the_default_window_stops() {
     panic!("a continuation is a success");
   };
   let continued: LspHoverResult = serde_json::from_value(value).expect("hover shape");
-  let continued = continued.page.expect("a page");
-  assert_eq!(continued.total_lines, u64::from(LINES) + 1);
-  assert_eq!(continued.first_line, 2_001);
-  assert_eq!(continued.last_line, u64::from(LINES) + 1);
-  assert!(continued.text.starts_with("2001:"), "{}", continued.text);
-  assert!(!continued.truncated);
-  assert!(continued.next_selector.is_none());
+  assert_eq!(continued.page.total_lines, u64::from(LINES) + 2);
+  assert_eq!(continued.page.first_line, 2_001);
+  assert_eq!(continued.page.last_line, u64::from(LINES) + 2);
+  assert!(
+    continued.page.text.starts_with("2001:"),
+    "{}",
+    continued.page.text
+  );
+  assert!(!continued.page.truncated);
+  assert!(continued.page.next_selector.is_none());
   drop(peer);
   services.stop_workspace("proj");
 }
@@ -757,13 +765,13 @@ async fn a_logical_page_continues_where_the_default_window_stops() {
 /// it is served — numbered and raw — and no tail hides behind a continuation that
 /// starts after it.
 #[tokio::test]
-async fn a_logical_line_over_the_file_page_default_is_served_whole() {
+async fn a_line_over_the_file_page_default_is_served_whole() {
   let (root, services, registry, peer) = served("lsp-selector-long-line");
   let text = "fn main() {}\n";
   let (canonical, _document) = document(&root, text);
-  // One hover line of 300 KiB: over the file page default, and 1280 folded
-  // segments inside the default 2000-line window, so the line budget is what a
-  // page is cut by and it does not cut this one.
+  // One hover line of 300 KiB: over the file page default, and far inside the
+  // default 2000-line window, so the line budget is what a page is cut by and it
+  // does not cut this one.
   let contents = "x".repeat(300 * 1024);
   let announced = contents.clone();
   let (sync, opened) = std::sync::mpsc::channel();
@@ -795,7 +803,6 @@ async fn a_logical_line_over_the_file_page_default_is_served_whole() {
         "path": "src/main.rs",
         "line": 1,
         "column": 1,
-        "selector_profile": "logical",
     });
     if let Some(selector) = selector {
       params["selector"] = selector;
@@ -813,24 +820,26 @@ async fn a_logical_line_over_the_file_page_default_is_served_whole() {
     panic!("a hover answer is a success");
   };
   let default: LspHoverResult = serde_json::from_value(value).expect("hover shape");
-  let default = default.page.expect("a page");
   assert!(
-    default.text.len() > 256 * 1024,
+    default.page.text.len() > 256 * 1024,
     "the page carries more than the file page default: {} bytes",
-    default.text.len()
+    default.page.text.len()
   );
   assert_eq!(
-    default.text,
-    format!("1:== rust-analyzer\n2:{}", fold_line(&contents)),
+    default.page.text,
+    format!("1:## rust-analyzer\n2:\n3:{}", fold_line(&contents)),
     "the whole line is served, folded but never clipped"
   );
-  assert_eq!(default.total_lines, 2, "one header and one logical line");
+  assert_eq!(
+    default.page.total_lines, 3,
+    "a heading, a blank line and one contents line"
+  );
   assert!(
-    !default.truncated,
+    !default.page.truncated,
     "a page budgeted in lines is not cut by a byte budget"
   );
   assert!(
-    default.next_selector.is_none(),
+    default.page.next_selector.is_none(),
     "no part of the line is left behind"
   );
 
@@ -852,15 +861,14 @@ async fn a_logical_line_over_the_file_page_default_is_served_whole() {
     panic!("a raw answer is a success");
   };
   let raw: LspHoverResult = serde_json::from_value(value).expect("hover shape");
-  let raw = raw.page.expect("a page");
   assert_eq!(
-    raw.text,
-    format!("== rust-analyzer\n{}", fold_line(&contents)),
+    raw.page.text,
+    format!("## rust-analyzer\n\n{}", fold_line(&contents)),
     "raw keeps every segment of the long line"
   );
-  assert!(raw.text.len() > 256 * 1024);
-  assert!(!raw.truncated);
-  assert!(raw.next_selector.is_none());
+  assert!(raw.page.text.len() > 256 * 1024);
+  assert!(!raw.page.truncated);
+  assert!(raw.page.next_selector.is_none());
   drop(peer);
   services.stop_workspace("proj");
 }

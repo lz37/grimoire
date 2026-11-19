@@ -141,14 +141,14 @@ describe('fs source', () => {
     expect(outcome.text).toBe('1:a very long li')
   })
 
-  it('rejects raw directory selectors before fs.list', async () => {
+  it('refuses a mixed-coordinate directory selector before fs.list', async () => {
     const { port, request } = makeRpc((_node, method) =>
-      method === 'fs.stat' ? { kind: 'directory' } : { entries: [], total: 0, truncated: false },
+      method === 'fs.stat' ? { kind: 'directory' } : { entries: [], total: 0 },
     )
     const source = fsSource(port)
     await expect(
-      source.read(scope, '.', { selector: ['raw'], mode: 'text' }),
-    ).rejects.toMatchObject({ data: { reason: 'selector_unsupported', kind: 'raw' } })
+      source.read(scope, '.', { selector: ['1-2', 'folded:1-2'], mode: 'text' }),
+    ).rejects.toMatchObject({ data: { reason: 'selector_unsupported', kind: 'mixed_units' } })
     expect(request).toHaveBeenCalledTimes(1)
     expect(request).toHaveBeenCalledWith('dev', 'fs.stat', {
       path: '.',
@@ -156,31 +156,34 @@ describe('fs source', () => {
     })
   })
 
-  it('lists a directory', async () => {
-    const { port } = makeRpc((_node, method) => {
+  it('lists a directory from the node-rendered table', async () => {
+    const table = '1:| Name | Kind | Size |\n2:| --- | --- | --- |\n3:| a.ts | file | 12 B |'
+    const { port, request } = makeRpc((_node, method) => {
       if (method === 'fs.stat') return { kind: 'directory' }
       return {
         path: '.',
-        entries: [
-          { name: 'src', kind: 'dir' },
-          { name: 'a.ts', kind: 'file', size: 12 },
-        ],
+        entries: [{ name: 'a.ts', kind: 'file', size: 12 }],
         total: 2,
-        truncated: false,
+        page: {
+          text: table,
+          first_line: 1,
+          last_line: 3,
+          total_lines: 4,
+          truncated: true,
+          next_selector: ['folded:4-5'],
+        },
       }
     })
     const source = fsSource(port)
     const outcome = await source.read(scope, '.', { mode: 'text' })
 
-    expect(outcome.text).toBe('src (dir)\na.ts (file, 12 B)')
-    expect(outcome.value).toEqual({
+    expect(outcome.text).toBe(
+      `${table}\nnext: read { target: "ws:proj", path: ".", selector: ["folded:4-5"] }`,
+    )
+    expect(outcome.value).toMatchObject({ path: '.', total: 2 })
+    expect(request).toHaveBeenLastCalledWith('dev', 'fs.list', {
       path: '.',
-      entries: [
-        { name: 'src', kind: 'dir' },
-        { name: 'a.ts', kind: 'file', size: 12 },
-      ],
-      total: 2,
-      truncated: false,
+      workspace: 'proj',
     })
   })
 
@@ -199,30 +202,92 @@ describe('fs source', () => {
     expect(methods).toEqual(['fs.write', 'fs.edit', 'fs.delete'])
   })
 
-  it('searches with field params', async () => {
+  it('renders a glob document and its continuation', async () => {
+    const document = '1:| Path | Kind |\n2:| --- | --- |\n3:| /x/a.ts | file |'
     const { port, request } = makeRpc(() => ({
-      matches: [{ path: '/x/a.ts', line: 1, text: 'ok' }],
-      truncated: false,
+      path: '.',
+      matches: [{ path: '/x/a.ts', kind: 'file' }],
+      total: 2,
+      page: {
+        text: document,
+        first_line: 1,
+        last_line: 3,
+        total_lines: 3,
+        truncated: false,
+      },
+    }))
+    const source = fsSource(port)
+    const outcome = await source.glob(scope, '.', '*.ts')
+
+    expect(outcome.text).toBe(document)
+    // No count budget is sent: the document holds every match.
+    expect(request).toHaveBeenCalledWith('dev', 'search.glob', {
+      path: '.',
+      workspace: 'proj',
+      pattern: '*.ts',
+    })
+
+    const paged = fsSource(
+      makeRpc(() => ({
+        path: '.',
+        matches: [{ path: '/x/a.ts', kind: 'file' }],
+        total: 2,
+        page: {
+          text: '1:| Path | Kind |',
+          first_line: 1,
+          last_line: 1,
+          total_lines: 3,
+          truncated: true,
+          next_selector: ['folded:2-3'],
+        },
+      })).port,
+    )
+    const first = await paged.glob(scope, '.', '*.ts')
+    expect(first.text).toBe(
+      '1:| Path | Kind |\nnext: glob { target: "ws:proj", path: ".", pattern: "*.ts", selector: ["folded:2-3"] }',
+    )
+  })
+
+  it('searches with field params and prints the node document', async () => {
+    const { port, request } = makeRpc(() => ({
+      path: '.',
+      rows: { mode: 'content', matches: [{ path: '/x/a.ts', line: 1, text: 'ok' }] },
+      total: 1,
+      page: {
+        text: '1:/x/a.ts:1: ok',
+        first_line: 1,
+        last_line: 1,
+        total_lines: 1,
+        truncated: false,
+      },
     }))
     const source = fsSource(port)
     const outcome = await source.grep(scope, '.', 'ok', { mode: 'content' })
 
-    expect(outcome.text).toBe('/x/a.ts:1: ok')
+    expect(outcome.text).toBe('1:/x/a.ts:1: ok')
     expect(request).toHaveBeenCalledWith(
       'dev',
       'search.grep',
       expect.objectContaining({ path: '.', workspace: 'proj', pattern: 'ok' }),
     )
+    const params = request.mock.calls.at(-1)?.[2] as Record<string, unknown>
+    expect(params).not.toHaveProperty('max_results')
+    expect(params).not.toHaveProperty('mode')
   })
 
-  it('counts per file and windows those rows, not matching lines', async () => {
+  it('asks the node to count every match and pages that document', async () => {
     const { port, request } = makeRpc(() => ({
-      matches: [
-        { path: '/x/a.ts', line: 1, text: 'ok' },
-        { path: '/x/a.ts', line: 2, text: 'ok' },
-        { path: '/x/b.ts', line: 9, text: 'ok' },
-      ],
-      truncated: false,
+      path: '.',
+      rows: { mode: 'count', counts: [{ path: '/x/b.ts', count: 3 }] },
+      total: 2,
+      page: {
+        text: '2:/x/b.ts: 3',
+        first_line: 2,
+        last_line: 2,
+        total_lines: 2,
+        truncated: true,
+        next_selector: ['3-4'],
+      },
     }))
     const source = fsSource(port)
     const outcome = await source.grep(scope, '.', 'ok', {
@@ -230,17 +295,18 @@ describe('fs source', () => {
       selector: ['2-2'],
     })
 
-    expect(outcome.text).toBe('/x/b.ts: 1')
-    expect(outcome.value).toMatchObject({
-      counts: [{ path: '/x/b.ts', count: 1 }],
-      total: 2,
-      truncated: false,
-    })
-    expect(request).toHaveBeenCalledWith(
-      'dev',
-      'search.grep',
-      expect.not.objectContaining({ selector: expect.anything() }),
+    expect(outcome.text).toBe(
+      '2:/x/b.ts: 3\nnext: grep { target: "ws:proj", path: ".", pattern: "ok", mode: "count", selector: ["3-4"] }',
     )
+    expect(outcome.value).toMatchObject({ total: 2 })
+    // The node counts the complete set, so the selector goes straight to it.
+    expect(request).toHaveBeenCalledWith('dev', 'search.grep', {
+      path: '.',
+      workspace: 'proj',
+      pattern: 'ok',
+      mode: 'count',
+      selector: ['2-2'],
+    })
   })
 })
 

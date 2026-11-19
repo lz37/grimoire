@@ -69,10 +69,6 @@ impl Capability {
   }
 }
 
-const fn line(action: &'static str, default_items: u64) -> Capability {
-  Capability::new(action, CapabilityUnit::RealLine, true, true, default_items)
-}
-
 const fn items(action: &'static str, default_items: u64) -> Capability {
   Capability::new(action, CapabilityUnit::Item, false, true, default_items)
 }
@@ -91,35 +87,39 @@ pub const NODE_INFO: Capability = logical("node.info", 2000);
 /// `mcp.tool_describe` rendering one tool's document.
 pub const MCP_TOOL_DESCRIBE: Capability = logical("mcp.tool_describe", 2000);
 /// `read` on a directory.
-pub const FS_LIST: Capability = items("read.directory", 2000);
+pub const FS_LIST: Capability = logical("read.directory", 2000);
 /// `result` reading one stored result.
-pub const RESULT_READ: Capability = line("result.read", 300);
+pub const RESULT_READ: Capability = logical("result.read", 2000);
 /// `result` listing stored results.
-pub const RESULT_LIST: Capability = items("result.list", 300);
+pub const RESULT_LIST: Capability = logical("result.list", 2000);
 /// `workspace` listing workspaces.
 pub const WORKSPACE_LIST: Capability = items("workspace.list", 300);
+/// The document of one workspace's live status.
+pub const WORKSPACE_STATUS: Capability = logical("workspace.status", 2000);
 /// `job` listing background jobs.
-pub const JOB_LIST: Capability = items("job.list", 64);
+pub const JOB_LIST: Capability = logical("job.list", 2000);
 /// `mcp` listing tool summaries per server.
-pub const MCP_LIST: Capability = items("mcp.list", 32);
+pub const MCP_LIST: Capability = logical("mcp.list", 2000);
 /// `mcp` listing resources per server.
-pub const MCP_RESOURCES: Capability = items("mcp.resources", 32);
+pub const MCP_RESOURCES: Capability = logical("mcp.resources", 2000);
 /// `mcp` reading one text resource.
-pub const MCP_RESOURCE_TEXT: Capability = line("mcp.resource.text", 300);
+pub const MCP_RESOURCE_TEXT: Capability = logical("mcp.resource.text", 2000);
+/// Configured language servers in one workspace.
+pub const LSP_LIST: Capability = logical("lsp.list", 2000);
 /// `lsp.diagnostics` item ranges per server.
 pub const LSP_DIAGNOSTICS: Capability = items("lsp.diagnostics", 300);
 /// One server's `lsp.definition` locations.
 pub const LSP_DEFINITION: Capability = items("lsp.definition", 300);
 /// One server's `lsp.references` locations.
-pub const LSP_REFERENCES: Capability = items("lsp.references", 300);
+pub const LSP_REFERENCES: Capability = logical("lsp.references", 2000);
 /// The server answers to `lsp.hover`.
 pub const LSP_HOVER: Capability = items("lsp.hover", 300);
 /// One server's `lsp.implementation` locations.
 pub const LSP_IMPLEMENTATION: Capability = items("lsp.implementation", 300);
 /// One server's `lsp.type_definition` locations.
-pub const LSP_TYPE_DEFINITION: Capability = items("lsp.type_definition", 300);
+pub const LSP_TYPE_DEFINITION: Capability = logical("lsp.type_definition", 2000);
 /// One server's `lsp.symbols` entries.
-pub const LSP_SYMBOLS: Capability = items("lsp.symbols", 300);
+pub const LSP_SYMBOLS: Capability = logical("lsp.symbols", 2000);
 /// One server's `lsp.code_actions` entries.
 pub const LSP_CODE_ACTIONS: Capability = items("lsp.code_actions", 300);
 
@@ -139,7 +139,9 @@ pub const LSP_HOVER_LOGICAL: Capability = logical("lsp.hover", 2000);
 pub const LSP_IMPLEMENTATION_LOGICAL: Capability = logical("lsp.implementation", 2000);
 /// `lsp.code_actions` read as a rendered document.
 pub const LSP_CODE_ACTIONS_LOGICAL: Capability = logical("lsp.code_actions", 2000);
-/// `glob` match items.
-pub const SEARCH_GLOB: Capability = items("glob", 1000);
-/// `grep` content match items.
-pub const SEARCH_GREP: Capability = items("grep.content", 1000);
+/// `glob` results as one document.
+pub const SEARCH_GLOB: Capability = logical("glob", 2000);
+/// `grep` content matches as one document.
+pub const SEARCH_GREP: Capability = logical("grep.content", 2000);
+/// `grep` counts by file as one document.
+pub const SEARCH_GREP_COUNT: Capability = logical("grep.count", 2000);

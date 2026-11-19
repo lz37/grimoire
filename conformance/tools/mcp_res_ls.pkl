@@ -9,8 +9,7 @@ tool = new Tool.Tool {
   parameters {
     ["target"] = Tool.target
     ["server"] = Tool.string("MCP server name")
-    ["selector"] =
-      Tool.itemSelector("Item ranges over resources, e.g. \"1-32\"; \"raw\" is rejected.")
+    ["selector"] = Tool.selector
   }
 
   required {

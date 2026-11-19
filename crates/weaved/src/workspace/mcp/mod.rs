@@ -31,13 +31,19 @@
 //!   restart always replaces. An omitted `servers` selects every configured server,
 //!   an empty array selects none, and a name the workspace does not configure is
 //!   `bad_frame` naming the servers that do exist.
-//! * `mcp.list` enumerates every page of every selected server's tools and passes
-//!   the upstream `Tool` objects through as their own JSON. It requires those
-//!   servers to be running and never starts one; an empty catalog is a valid answer.
+//! * `mcp.list` enumerates every page of every selected server's tools and lays
+//!   their summaries out as one Markdown table, ordered by server and tool name,
+//!   then pages it. It requires those servers to be running and never starts one;
+//!   an empty catalog is a valid answer. A continuation selector reads the catalog
+//!   this scope last published, so a second page describes the same rows.
 //! * `mcp.describe` answers one tool's own JSON from the catalog the server last
-//!   enumerated, without enumerating. Before that enumeration, and after a
-//!   `tools/list_changed`, there is no current catalog and the answer is
-//!   `mcp_unavailable`; a name that is not in it is `path_invalid`.
+//!   enumerated, without enumerating, plus one page of the schema-ts document.
+//!   Before that enumeration, and after a `tools/list_changed`, there is no current
+//!   catalog and the answer is `mcp_unavailable`; a name that is not in it is
+//!   `path_invalid`.
+//! * `mcp.resources` lays the selected servers' resources and templates out as one
+//!   Markdown table, with the servers that could not answer after it, and pages
+//!   that one document.
 //! * `mcp.call` runs one tool and answers the upstream's own `CallToolResult`. It
 //!   needs no catalog and never starts a server. A tool-level `isError` result stays
 //!   a successful call.
@@ -55,10 +61,10 @@
 //! with its tail plus an [`McpSummary`]. Blocks that are not text never enter the
 //! stored body; they are named in `facts.parts`.
 //!
-//! `mcp.resource` is a static, re-readable resource: its text — one part or the
-//! several a multipart answer carries — is paged by `selector` and answers
-//! `next_selector` for the rest. It never writes a result
-//! and never returns an `id`, however large the resource is.
+//! `mcp.resource` is a static, re-readable resource: its parts spell one
+//! document — each text part byte for byte in response order, a binary payload as
+//! one placeholder line — which `selector` pages. It never writes a result and
+//! never returns an `id`, however large the resource is.
 //!
 //! Every one of them runs on the streaming request path, inside the caller's
 //! relative deadline and stop latch, so a handshake, a pagination walk, a describe
@@ -579,15 +585,13 @@ pub fn list(
     move |params: McpListParams, _agent| async move {
       let workspace = target(&registry, params.workspace.as_deref())?;
       let selected = select(&workspace, params.servers.as_deref())?;
-      if params.selector.is_some() && selected.len() != 1 {
-        return Err(selector_needs_one_server("mcp.list"));
-      }
-      let servers = runtime
+      let (servers, page) = runtime
         .list(&workspace, &selected, params.selector.as_deref())
         .await?;
       Ok(McpListResult {
         workspace: params.workspace,
         servers,
+        page,
       })
     },
   ))
@@ -604,29 +608,15 @@ pub fn describe(
     move |params: McpToolParams, _agent| async move {
       let workspace = target(&registry, params.workspace.as_deref())?;
       let server = select_one(&workspace, &params.server)?;
-      runtime.describe(&workspace, server, &params.tool).await
+      runtime
+        .describe(&workspace, server, &params.tool, params.selector.as_deref())
+        .await
     },
   ))
 }
 
-/// Answer one `mcp.resources`.
-///
-/// A selector on an MCP reading action needs one logical server.
-fn selector_needs_one_server(action: &str) -> ProtocolError {
-  ProtocolError::new(
-    ErrorCode::BadFrame,
-    format!("{action} selector needs exactly one server"),
-  )
-  .with_data(json!({
-      "reason": REASON_INVALID_PARAMS,
-      "field": "selector",
-      "action": action,
-  }))
-}
-
-/// One page per selected server, plus that server's templates on the first page.
-/// A server that is stopped, or that never declared the `resources` capability, is
-/// reported in its own entry: the other servers still answer.
+/// Answer one `mcp.resources`: one page of every selected server's rows and the
+/// servers that could not answer.
 pub fn resources(
   task: StreamTask,
   registry: Arc<Registry>,
@@ -637,15 +627,13 @@ pub fn resources(
     move |params: McpResourcesParams, _agent| async move {
       let workspace = target(&registry, params.workspace.as_deref())?;
       let selected = select(&workspace, params.servers.as_deref())?;
-      if params.selector.is_some() && selected.len() != 1 {
-        return Err(selector_needs_one_server("mcp.resources"));
-      }
-      let servers = runtime
+      let (servers, page) = runtime
         .resources(&workspace, &selected, params.selector.as_deref())
         .await?;
       Ok(McpResourcesResult {
         workspace: params.workspace,
         servers,
+        page,
       })
     },
   ))
@@ -653,11 +641,12 @@ pub fn resources(
 
 /// Answer one `mcp.resource`: one URI of one server.
 ///
-/// The answer is one page of the text and never a stored result: the selector
-/// bounds the page, text it left unread comes back as `next_selector`, and the
-/// response carries no `id` however large the resource is. A multipart answer is
-/// paged as the one document its text parts spell, so its page can cross a part
-/// boundary; the facts still name every part with the bytes the server sent.
+/// The answer is one page of the document the resource's parts spell, and never a
+/// stored result: the selector bounds the page, lines it left unread come back as
+/// `next_selector`, and the response carries no `id` however large the resource
+/// is. A multipart answer is that one document in response order, so its page can
+/// cross a part boundary; the facts still name every part with the bytes the
+/// server sent.
 pub fn resource(
   task: StreamTask,
   registry: Arc<Registry>,

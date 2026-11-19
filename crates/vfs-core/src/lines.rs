@@ -1,14 +1,17 @@
 //! One line driver for every text reading surface.
 //!
-//! A source owns how lines are found; this driver owns numbering, `raw`,
-//! 240-grapheme folding and the continuation selector. File reads, stored
-//! results and in-memory text resources therefore cannot drift.
+//! A source owns how lines are found and, when it stores the presentation, how
+//! they were folded; this driver owns numbering, `raw`, 240-grapheme folding,
+//! the continuation selector and the page. File reads, stored results and
+//! in-memory text resources therefore cannot drift.
 
 use std::fmt;
+use std::fmt::Write as _;
 
 use sigil_protocol::error::ProtocolError;
+use sigil_protocol::rpc::shared::ReadPage;
 
-use crate::fold::{CONTINUATION, Segment, fold_line, folded_lines};
+use crate::fold::{CONTINUATION, Segment, for_each_segment};
 use crate::selector::FOLDED_PREFIX;
 use crate::{Capability, Coordinate, Selector, SelectorError, Span};
 
@@ -63,13 +66,40 @@ pub trait LineSource {
     true
   }
 
+  /// Visit the display segments of the selected logical lines.
+  ///
+  /// A segment is one folded line of the document: the first of a logical line
+  /// is a [`Segment::Start`], each later one a [`Segment::Continuation`]. The
+  /// default folds every selected line with the display fold, which is what a
+  /// source holding plain text needs. A source that already stores folded
+  /// segments — a captured result — overrides it and hands them over as they
+  /// were captured, so neither the page nor the count folds the text a second
+  /// time.
+  ///
+  /// # Errors
+  ///
+  /// Returns the source error when a line cannot be read.
+  fn read_segments(
+    &mut self,
+    span: Span,
+    sink: &mut dyn FnMut(u64, Segment, &str) -> bool,
+  ) -> Result<(), ProtocolError> {
+    let normalize_cr = self.normalize_cr();
+    self.read_range(span, &mut |line, bytes| {
+      let content = content_of(bytes, normalize_cr);
+      for_each_segment(&content, &mut |kind, text| sink(line, kind, text))
+    })
+  }
+
   /// Visit the folded lines inside `span`, one segment at a time.
   ///
   /// `line` is the real line the segment belongs to, `unit` its 1-based folded
   /// index, and `kind` whether it is that line's first segment or a
-  /// continuation. The default implementation folds the held lines, which is
-  /// enough for an in-memory text; a file source overrides it to fold while it
-  /// reads, so a page never buffers a whole line.
+  /// continuation. The default numbers the segments [`read_segments`] hands
+  /// over; a file source overrides it to fold while it reads, so a page never
+  /// buffers a whole line.
+  ///
+  /// [`read_segments`]: LineSource::read_segments
   ///
   /// # Errors
   ///
@@ -79,28 +109,18 @@ pub trait LineSource {
     span: Span,
     sink: &mut dyn FnMut(u64, u64, Segment, &str) -> bool,
   ) -> Result<(), ProtocolError> {
-    let normalize_cr = self.normalize_cr();
-    let first = self.first_line();
-    let total = self.total_lines();
+    let whole = Span {
+      start: self.first_line(),
+      end: self.total_lines(),
+    };
     let mut unit = 0u64;
-    self.read_range(
-      Span {
-        start: first,
-        end: total,
-      },
-      &mut |line, bytes| {
-        for (kind, text) in fold_segments(content_of(bytes, normalize_cr)) {
-          unit = unit.saturating_add(1);
-          if unit < span.start {
-            continue;
-          }
-          if unit > span.end || !sink(line, unit, kind, &text) {
-            return false;
-          }
-        }
-        true
-      },
-    )
+    self.read_segments(whole, &mut |line, kind, text| {
+      unit = unit.saturating_add(1);
+      if unit < span.start {
+        return true;
+      }
+      unit <= span.end && sink(line, unit, kind, text)
+    })
   }
 
   /// Visit the lines inside `span`, stopping when `sink` answers false.
@@ -121,6 +141,29 @@ pub enum LineError {
   Selector(SelectorError),
   /// The source could not provide the requested lines.
   Source(ProtocolError),
+}
+
+impl LineError {
+  /// Project a page error to the same protocol shape on native and WASM.
+  pub fn protocol(self, action: &str) -> ProtocolError {
+    match self {
+      Self::Selector(error) => error.protocol(action),
+      Self::Source(error) => error,
+    }
+  }
+}
+
+impl From<LinePage> for ReadPage {
+  fn from(page: LinePage) -> Self {
+    Self {
+      text: page.text,
+      first_line: page.page_start.max(1),
+      last_line: page.last_line,
+      total_lines: page.total_lines,
+      truncated: page.truncated,
+      next_selector: page.next_selector,
+    }
+  }
 }
 
 impl fmt::Display for LineError {
@@ -168,7 +211,13 @@ pub fn read_lines<S: LineSource>(
   }
 }
 
-/// Serve whole logical lines.
+/// Serve whole logical lines as the segments the source holds for them.
+///
+/// A logical line is one document line, and the source decides how it is
+/// presented: plain text is folded here, a captured result hands back the
+/// segments its producer stored. Each served segment is one display line — the
+/// first keeps the line number, every continuation carries [`CONTINUATION`] and
+/// no number — so folded and logical pages render the same document.
 fn read_logical_lines<S: LineSource>(
   source: &mut S,
   selector: &Selector,
@@ -188,25 +237,26 @@ fn read_logical_lines<S: LineSource>(
   if ranges.is_empty() {
     return Ok(page);
   }
-  let normalize_cr = source.normalize_cr();
+  let raw = selector.raw();
+  let mut started = false;
   for &span in &ranges {
-    source.read_range(span, &mut |line, bytes| {
-      let content = content_of(bytes, normalize_cr);
-      let folded = fold_line(&content);
-      let rendered = if selector.raw() {
-        folded
-      } else {
-        format!("{line}:{folded}")
-      };
-      if page.page_start != 0 {
+    source.read_segments(span, &mut |line, kind, text| {
+      if started {
         page.text.push('\n');
       }
-      page.text.push_str(&rendered);
-      page.page_start = if page.page_start == 0 {
-        line
-      } else {
-        page.page_start
-      };
+      started = true;
+      match kind {
+        Segment::Start => {
+          if !raw {
+            let _ = write!(page.text, "{line}:");
+          }
+        }
+        Segment::Continuation => page.text.push_str(CONTINUATION),
+      }
+      page.text.push_str(text);
+      if page.page_start == 0 {
+        page.page_start = line;
+      }
       page.last_line = line;
       true
     })?;
@@ -239,23 +289,24 @@ fn read_folded_lines<S: LineSource>(
   if first > total_logical {
     return Ok(page);
   }
-  let normalize_cr = source.normalize_cr();
 
   // Folded ranges need the whole folded total: `-N` and `A-` are stated against
   // the end of the document, and the default window is a folded range too.
-  // A source that already scanned its bytes supplies it; otherwise the held
-  // lines are folded to count them, using the same rule the page renders by.
+  // A source that already scanned its bytes supplies it; otherwise the segments
+  // are counted through the same producer that serves them, so the count and
+  // the page can never disagree about a line — a second fold rule would count
+  // away a segment (a retained `\r`) that the page still delivers.
   let total_folded = match source.total_folded_lines() {
     Some(total) => total,
     None => {
       let mut total = 0u64;
-      source.read_range(
+      source.read_segments(
         Span {
           start: first,
           end: total_logical,
         },
-        &mut |_, bytes| {
-          total = total.saturating_add(folded_lines(&content_of(bytes, normalize_cr)));
+        &mut |_, _, _| {
+          total = total.saturating_add(1);
           true
         },
       )?;
@@ -269,6 +320,7 @@ fn read_folded_lines<S: LineSource>(
   }
 
   let mut logical_spans: Vec<Span> = Vec::new();
+  let mut started = false;
   for &span in &ranges {
     source.read_folded(span, &mut |line, _unit, kind, text| {
       match logical_spans.last_mut() {
@@ -279,19 +331,20 @@ fn read_folded_lines<S: LineSource>(
           end: line,
         }),
       }
-      let rendered = match kind {
-        Segment::Start => format!("{line}:{text}"),
-        Segment::Continuation => format!("{CONTINUATION}{text}"),
-      };
-      if !page.text.is_empty() {
+      if started {
         page.text.push('\n');
       }
-      page.text.push_str(&rendered);
-      page.page_start = if page.page_start == 0 {
-        line
-      } else {
-        page.page_start
-      };
+      started = true;
+      match kind {
+        Segment::Start => {
+          let _ = write!(page.text, "{line}:");
+        }
+        Segment::Continuation => page.text.push_str(CONTINUATION),
+      }
+      page.text.push_str(text);
+      if page.page_start == 0 {
+        page.page_start = line;
+      }
       page.last_line = line;
       true
     })?;
@@ -340,25 +393,6 @@ fn content_of(bytes: &[u8], normalize_cr: bool) -> String {
   }
 }
 
-/// One logical line as folded segments: the first keeps the line's number, each
-/// continuation carries [`CONTINUATION`] and no number.
-fn fold_segments(content: String) -> Vec<(Segment, String)> {
-  fold_line(&content)
-    .split('\n')
-    .enumerate()
-    .map(|(index, part)| {
-      if index == 0 {
-        (Segment::Start, part.to_string())
-      } else {
-        (
-          Segment::Continuation,
-          part.strip_prefix(CONTINUATION).unwrap_or(part).to_string(),
-        )
-      }
-    })
-    .collect()
-}
-
 #[cfg(test)]
 mod tests {
   use super::{LineSource, read_lines};
@@ -389,6 +423,84 @@ mod tests {
 
   fn tokens(tokens: &[&str]) -> Vec<String> {
     tokens.iter().map(|token| token.to_string()).collect()
+  }
+
+  /// A source whose lines keep their carriage returns, like a captured page.
+  struct KeptLines<'a> {
+    lines: Vec<&'a [u8]>,
+  }
+
+  impl LineSource for KeptLines<'_> {
+    fn normalize_cr(&self) -> bool {
+      false
+    }
+
+    fn total_lines(&self) -> u64 {
+      self.lines.len() as u64
+    }
+
+    fn read_range(
+      &mut self,
+      span: Span,
+      sink: &mut dyn FnMut(u64, &[u8]) -> bool,
+    ) -> Result<(), sigil_protocol::error::ProtocolError> {
+      for line in span.start..=span.end {
+        if !sink(line, self.lines[line as usize - 1]) {
+          break;
+        }
+      }
+      Ok(())
+    }
+  }
+
+  #[test]
+  fn the_folded_total_counts_the_segments_the_page_delivers() {
+    // 240 graphemes plus a carriage return the source keeps as content: the page
+    // delivers that `\r` as a segment of its own, so the counted total must see
+    // it instead of dropping it as a CRLF half.
+    let kept = format!("{}\r", "x".repeat(crate::fold::FOLD_WIDTH));
+    let mut source = KeptLines {
+      lines: vec![kept.as_bytes()],
+    };
+    let page = read_lines(&mut source, &[], crate::NODE_INFO).expect("page");
+    assert_eq!(page.total_lines, 1);
+    assert_eq!(
+      page.text,
+      format!("1:{}\n↳\r", "x".repeat(crate::fold::FOLD_WIDTH))
+    );
+    assert!(!page.truncated);
+    assert_eq!(page.next_selector, None);
+
+    let second =
+      read_lines(&mut source, &tokens(&["folded:2-2"]), crate::NODE_INFO).expect("segment");
+    assert_eq!(second.text, "↳\r", "the counted segment is a delivered one");
+    assert_eq!(second.logical_spans, vec![Span { start: 1, end: 1 }]);
+
+    // The logical coordinate hands the same segments over.
+    let logical = read_lines(&mut source, &tokens(&["1"]), RESULT_READ).expect("line");
+    assert_eq!(logical.text, page.text);
+  }
+
+  #[test]
+  fn a_content_carriage_return_is_not_dropped_as_a_second_crlf_half() {
+    // `content_of` removes the CRLF terminator; a second `\r` is content, so the
+    // count must not fold it away again after the CRLF rule already applied.
+    let line = format!("{}\r\r", "y".repeat(crate::fold::FOLD_WIDTH));
+    let mut source = Lines {
+      lines: vec![line.as_bytes()],
+    };
+    let page = read_lines(&mut source, &[], crate::NODE_INFO).expect("page");
+    assert_eq!(
+      page.text,
+      format!("1:{}\n↳\r", "y".repeat(crate::fold::FOLD_WIDTH))
+    );
+    assert!(!page.truncated);
+    assert_eq!(
+      page.next_selector, None,
+      "the counted total is the delivered total"
+    );
+    let tail = read_lines(&mut source, &tokens(&["folded:2-2"]), crate::NODE_INFO).expect("tail");
+    assert_eq!(tail.text, "↳\r");
   }
 
   #[test]

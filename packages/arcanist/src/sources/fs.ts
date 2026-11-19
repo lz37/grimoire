@@ -15,7 +15,6 @@ import { imageProduced } from '#arcanist/render/image'
 import { textProduced } from '#arcanist/render/text'
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
 import { imageTransform } from '#arcanist/selection/core'
-import { readItems } from '#arcanist/selection/items'
 import { assertSelector } from '#arcanist/selection/schema'
 
 import type { Json } from '#arcanist/domain/errors'
@@ -38,19 +37,24 @@ interface StatResult {
 }
 
 /**
- * One page of a file, as the node rendered it.
+ * One page of an already-laid-out reading document.
  *
  * The node folded the lines, numbered them and cut the page; this side only
- * forwards the selector and reads the facts back.
+ * forwards the selector and reads the facts back. A directory, a glob and a
+ * grep answer the same envelope: the rendered Markdown is the document.
  */
 interface ReadPage {
-  readonly path: string
   readonly text: string
   readonly first_line: number
   readonly last_line: number
   readonly total_lines: number
   readonly next_selector?: readonly string[]
   readonly truncated: boolean
+}
+
+/** One page of a file, as the node rendered it. */
+interface ReadResult extends ReadPage {
+  readonly path: string
   readonly version: string
   readonly resolved_as: 'literal' | 'lines'
   readonly workspace?: string
@@ -66,8 +70,44 @@ interface ListResult {
   readonly path: string
   readonly entries: readonly ListEntry[]
   readonly total: number
-  readonly truncated: boolean
-  readonly next_selector?: readonly string[]
+  readonly page: ReadPage
+}
+
+interface PathMatch {
+  readonly path: string
+  readonly kind: 'file' | 'directory' | 'other'
+}
+
+interface GlobResult {
+  readonly path: string
+  readonly matches: readonly PathMatch[]
+  readonly total: number
+  readonly page: ReadPage
+  readonly workspace?: string
+}
+
+interface LineMatch {
+  readonly path: string
+  readonly line: number
+  readonly text: string
+}
+
+interface FileCount {
+  readonly path: string
+  readonly count: number
+}
+
+/** The rows a grep answer carries, by mode: matching lines, or per-file counts. */
+type GrepRows =
+  | { readonly mode: 'content'; readonly matches: readonly LineMatch[] }
+  | { readonly mode: 'count'; readonly counts: readonly FileCount[] }
+
+interface GrepResult {
+  readonly path: string
+  readonly rows: GrepRows
+  readonly total: number
+  readonly page: ReadPage
+  readonly workspace?: string
 }
 
 interface WriteResult {
@@ -85,32 +125,28 @@ function targetOf(scope: Scope): string {
 }
 
 /**
- * The rendered page plus what to read next.
+ * The copyable continuation of one page, or nothing when the selector served it
+ * whole.
  *
- * The continuation names the target and path the caller used, so the hint is
- * copy-pasteable, and the selector the node offered, so `raw` and the unread
- * ranges survive. A page is bounded by its selector, never by a byte budget.
+ * The hint names the tool and the parameters the call used, so replaying it with
+ * the node's `next_selector` reads the same document — a directory is read with
+ * `read`, a search with `glob`/`grep` and the pattern that produced it.
  */
-function renderPage(page: ReadPage, path: string, target: string): string {
-  const notes: string[] = []
-  if (page.next_selector !== undefined) {
-    const selector = JSON.stringify(page.next_selector)
-    notes.push(
-      `next: read { target: ${JSON.stringify(target)}, path: ${JSON.stringify(path)}, selector: ${selector} }`,
-    )
-  }
-  return notes.length === 0 ? page.text : `${page.text}\n${notes.join('\n')}`
+function continuation(
+  page: ReadPage,
+  tool: string,
+  params: Record<string, unknown>,
+): string | undefined {
+  if (page.next_selector === undefined) return undefined
+  const fields = Object.entries({ ...params, selector: [...page.next_selector] })
+    .map(([key, value]) => `${key}: ${JSON.stringify(value)}`)
+    .join(', ')
+  return `next: ${tool} { ${fields} }`
 }
 
-function renderEntries(result: ListResult, path: string, target: string): string {
-  const text = result.entries
-    .map(
-      (entry) =>
-        `${entry.name} (${entry.kind}${entry.size === undefined ? '' : `, ${entry.size} B`})`,
-    )
-    .join('\n')
-  if (result.next_selector === undefined) return text
-  return `${text}\nnext: read { target: ${JSON.stringify(target)}, path: ${JSON.stringify(path)}, selector: ${JSON.stringify(result.next_selector)} }`
+/** The page body plus its continuation line, when there is one. */
+function pageText(page: ReadPage, next: string | undefined): string {
+  return next === undefined ? page.text : `${page.text}\n${next}`
 }
 
 /**
@@ -186,15 +222,23 @@ export function fsSource(
           ...scopeParams(scope, path),
           ...(window.selector === undefined ? {} : { selector: window.selector }),
         })
-        return textProduced(list as unknown as Json, renderEntries(list, path, targetOf(scope)))
+        const next = continuation(list.page, 'read', {
+          target: targetOf(scope),
+          path,
+        })
+        return textProduced(list as unknown as Json, pageText(list.page, next))
       }
 
-      const page = await rpc.request<ReadPage>(scope.node, METHOD_FS_READ, {
+      const page = await rpc.request<ReadResult>(scope.node, METHOD_FS_READ, {
         ...scopeParams(scope, path),
         ...(window.selector === undefined ? {} : { selector: window.selector }),
       })
       observations.record(scope, path, page.version)
-      return textProduced(page as unknown as Json, renderPage(page, path, targetOf(scope)))
+      const next = continuation(page, 'read', {
+        target: targetOf(scope),
+        path,
+      })
+      return textProduced(page as unknown as Json, pageText(page, next))
     },
 
     async write(scope, path, content) {
@@ -241,72 +285,36 @@ export function fsSource(
     },
 
     async glob(scope, path, pattern, selector) {
-      const result = await rpc.request<{
-        matches: readonly { path: string }[]
-        total: number
-        truncated: boolean
-        next_selector?: readonly string[]
-      }>(scope.node, METHOD_SEARCH_GLOB, {
+      const result = await rpc.request<GlobResult>(scope.node, METHOD_SEARCH_GLOB, {
         ...scopeParams(scope, path),
         pattern,
-        max_results: 1000,
         ...(selector === undefined ? {} : { selector }),
       })
-      const text = result.matches.map((match) => match.path).join('\n') || '(no matches)'
-      const notes =
-        result.next_selector === undefined
-          ? text
-          : `${text}\nnext: glob { target: ${JSON.stringify(targetOf(scope))}, path: ${JSON.stringify(path)}, pattern: ${JSON.stringify(pattern)}, selector: ${JSON.stringify(result.next_selector)} }`
-      return textProduced(result as unknown as Json, notes)
+      const next = continuation(result.page, 'glob', {
+        target: targetOf(scope),
+        path,
+        pattern,
+      })
+      return textProduced(result as unknown as Json, pageText(result.page, next))
     },
 
     async grep(scope, path, pattern, options) {
-      const result = await rpc.request<{
-        matches: readonly { path: string; line: number; text: string }[]
-        total: number
-        truncated: boolean
-        next_selector?: readonly string[]
-      }>(scope.node, METHOD_SEARCH_GREP, {
+      const mode = options.mode ?? 'content'
+      const result = await rpc.request<GrepResult>(scope.node, METHOD_SEARCH_GREP, {
         ...scopeParams(scope, path),
         pattern,
-        max_results: 1000,
-        ...(options.mode === 'count' || options.selector === undefined
-          ? {}
-          : { selector: options.selector }),
+        ...(mode === 'count' ? { mode } : {}),
+        ...(options.selector === undefined ? {} : { selector: options.selector }),
       })
-      if (options.mode === 'count') {
-        const counts = new Map<string, number>()
-        for (const match of result.matches) {
-          counts.set(match.path, (counts.get(match.path) ?? 0) + 1)
-        }
-        const rows = [...counts.entries()]
-          .toSorted(([left], [right]) => left.localeCompare(right))
-          .map(([file, count]) => ({ path: file, count }))
-        const page = readItems(rows, options.selector, READ_CAPABILITIES['grep.count'])
-        const text =
-          page.items.map((row) => `${row.path}: ${row.count}`).join('\n') || '(no matches)'
-        const notes =
-          page.nextSelector === undefined
-            ? text
-            : `${text}\nnext: grep { target: ${JSON.stringify(targetOf(scope))}, path: ${JSON.stringify(path)}, pattern: ${JSON.stringify(pattern)}, mode: "count", selector: ${JSON.stringify(page.nextSelector)} }`
-        return textProduced(
-          {
-            counts: page.items.map((row) => ({ path: row.path, count: row.count })),
-            total: page.total,
-            truncated: result.truncated || page.truncated,
-            ...(page.nextSelector === undefined ? {} : { next_selector: [...page.nextSelector] }),
-          },
-          notes,
-        )
-      }
-      const text = result.matches
-        .map((match) => `${match.path}:${match.line}: ${match.text}`)
-        .join('\n')
-      const notes =
-        result.next_selector === undefined
-          ? text || '(no matches)'
-          : `${text || '(no matches)'}\nnext: grep { target: ${JSON.stringify(targetOf(scope))}, path: ${JSON.stringify(path)}, pattern: ${JSON.stringify(pattern)}, selector: ${JSON.stringify(result.next_selector)} }`
-      return textProduced(result as unknown as Json, notes)
+      // The node counted the complete match set, so the document is the answer:
+      // this side never re-aggregates a returned subset.
+      const next = continuation(result.page, 'grep', {
+        target: targetOf(scope),
+        path,
+        pattern,
+        ...(mode === 'count' ? { mode } : {}),
+      })
+      return textProduced(result as unknown as Json, pageText(result.page, next))
     },
   }
 }

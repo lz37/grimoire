@@ -387,3 +387,117 @@ fn a_failed_write_is_reported_through_the_injected_host() {
   assert!(!facts.source_complete);
   assert!(!stream.closed());
 }
+
+#[test]
+fn a_folded_page_crosses_the_host_boundary_as_the_stored_segments() {
+  let calls = MemCalls::at(1_000);
+  let bridge = Bridge::install(Rc::new(calls.clone()));
+  let store = open_with(bridge, limits()).expect("open");
+  let handle = registry::insert_store(store);
+  let mark = sigil_protocol::rpc::shared::CONTINUATION_MARK;
+
+  let stream = stream_create(handle, None, 0.0).expect("create");
+  let id = parse(&stream_id(stream).expect("id"))["id"]
+    .as_str()
+    .expect("an id")
+    .to_string();
+  // One 600-byte line, stored as three segments, then a second line.
+  stream_write(stream, "stdout", &[b'x'; 600]).expect("write");
+  stream_write(stream, "stdout", b"\ntail\n").expect("write");
+  stream_finish(stream, "source-end").expect("finish");
+
+  let page = store_page(handle, None, &id, vec![]).expect("the default page");
+  let (header, body) = frame(&page);
+  assert_eq!(header["firstLine"], 1);
+  assert_eq!(header["lastLine"], 2);
+  assert_eq!(header["totalLines"], 2);
+  assert_eq!(header["truncated"], false);
+  assert!(header["nextSelector"].is_null());
+  assert_eq!(header["textBytes"], body.len());
+  assert_eq!(
+    String::from_utf8_lossy(body),
+    format!(
+      "1:{}\n{mark}{}\n{mark}{}\n2:tail",
+      "x".repeat(240),
+      "x".repeat(240),
+      "x".repeat(120)
+    )
+  );
+
+  // The logical coordinate selects the whole `l` group and serves the same
+  // stored segments: `raw` removes the number and keeps every cut.
+  let page = store_page(handle, None, &id, vec!["1-1".to_string()]).expect("the stored line");
+  let (header, body) = frame(&page);
+  assert_eq!(header["lastLine"], 1);
+  assert_eq!(header["totalLines"], 2);
+  assert_eq!(header["nextSelector"], json!(["2-2"]));
+  assert_eq!(
+    String::from_utf8_lossy(body),
+    format!(
+      "1:{}\n{mark}{}\n{mark}{}",
+      "x".repeat(240),
+      "x".repeat(240),
+      "x".repeat(120)
+    )
+  );
+  let page = store_page(
+    handle,
+    None,
+    &id,
+    vec!["1-1".to_string(), "raw".to_string()],
+  )
+  .expect("the stored line, raw");
+  let (_, body) = frame(&page);
+  assert_eq!(
+    String::from_utf8_lossy(body),
+    format!(
+      "{}\n{mark}{}\n{mark}{}",
+      "x".repeat(240),
+      "x".repeat(240),
+      "x".repeat(120)
+    )
+  );
+
+  let page = store_page(handle, None, &id, vec!["folded:2-2".to_string()]).expect("slice");
+  let (header, body) = frame(&page);
+  assert_eq!(header["lastLine"], 1);
+  assert_eq!(header["totalLines"], 2);
+  assert_eq!(header["nextSelector"], json!(["folded:3-3"]));
+  assert_eq!(
+    String::from_utf8_lossy(body),
+    format!("{mark}{}", "x".repeat(240))
+  );
+
+  let next = serde_json::from_value(header["nextSelector"].clone()).expect("continuation tokens");
+  let page = store_page(handle, None, &id, next).expect("continuation inside the stored line");
+  let (header, body) = frame(&page);
+  assert_eq!(header["lastLine"], 1);
+  assert_eq!(header["truncated"], true);
+  assert_eq!(header["nextSelector"], json!(["folded:4-4"]));
+  assert_eq!(
+    String::from_utf8_lossy(body),
+    format!("{mark}{}", "x".repeat(120))
+  );
+
+  let next = serde_json::from_value(header["nextSelector"].clone()).expect("continuation tokens");
+  let page = store_page(handle, None, &id, next).expect("the next stored line");
+  let (header, body) = frame(&page);
+  assert_eq!(header["lastLine"], 2);
+  assert_eq!(header["truncated"], false);
+  assert!(header["nextSelector"].is_null());
+  assert_eq!(body, b"2:tail");
+
+  // `raw` cannot be paired with folded coordinates, and the refusal is the
+  // host's own error projection.
+  let refused = parse(
+    &store_page(
+      handle,
+      None,
+      &id,
+      vec!["folded:1-1".to_string(), "raw".to_string()],
+    )
+    .expect_err("refused"),
+  );
+  assert_eq!(refused["code"], "bad_frame");
+  stream_release(stream).expect("release");
+}

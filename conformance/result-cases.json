@@ -490,6 +490,159 @@
           "selector": ["1-"]
         }
       ]
+    },
+    {
+      "name": "folded-slices-a-stored-line",
+      "stream": {
+        "kind": "create",
+        "maxBytes": 1200
+      },
+      "ops": [
+        {
+          "op": "write",
+          "channel": "stdout",
+          "text": "x",
+          "times": 600
+        },
+        {
+          "op": "write",
+          "channel": "stdout",
+          "text": "\ntail\n"
+        },
+        {
+          "op": "finish",
+          "reason": "source-end"
+        },
+        {
+          "op": "id"
+        },
+        {
+          "op": "storePage",
+          "id": "1-1",
+          "selector": ["folded:2-2"]
+        },
+        {
+          "op": "storePage",
+          "id": "1-1",
+          "selector": ["folded:3-4"]
+        },
+        {
+          "op": "storePage",
+          "id": "1-1",
+          "selector": []
+        },
+        {
+          "op": "storePage",
+          "id": "1-1",
+          "selector": ["1-1"]
+        },
+        {
+          "op": "storePage",
+          "id": "1-1",
+          "selector": ["1-2"]
+        },
+        {
+          "op": "storePage",
+          "id": "1-1",
+          "selector": ["1-1", "raw"]
+        },
+        {
+          "op": "storePage",
+          "id": "1-1",
+          "selector": ["1-2", "raw"]
+        },
+        {
+          "op": "storePage",
+          "id": "1-1",
+          "selector": ["2-2"]
+        },
+        {
+          "op": "storePage",
+          "id": "1-1",
+          "selector": ["folded:1-1", "raw"],
+          "expectError": true
+        }
+      ]
+    },
+    {
+      "name": "folded-continues-across-pages",
+      "stream": {
+        "kind": "create",
+        "maxBytes": 1200
+      },
+      "limits": {
+        "retain": 1000000,
+        "compactAt": 2000000,
+        "discard": 4000000,
+        "quota": 8000000
+      },
+      "dumpFiles": false,
+      "ops": [
+        {
+          "op": "write",
+          "channel": "stdout",
+          "text": "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+          "times": 2010
+        },
+        {
+          "op": "finish",
+          "reason": "source-end"
+        },
+        {
+          "op": "id"
+        },
+        {
+          "op": "storePage",
+          "id": "1-1"
+        },
+        {
+          "op": "storePage",
+          "id": "1-1",
+          "selector": ["folded:2001-2010"]
+        },
+        {
+          "op": "storePage",
+          "id": "1-1",
+          "selector": ["folded:1999-2001"]
+        }
+      ]
+    },
+    {
+      "name": "folded-numbering-after-head-drop",
+      "stream": {
+        "kind": "create",
+        "maxBytes": 1200
+      },
+      "dumpFiles": false,
+      "ops": [
+        {
+          "op": "write",
+          "channel": "stdout",
+          "text": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n",
+          "times": 80
+        },
+        {
+          "op": "finish",
+          "reason": "source-end"
+        },
+        {
+          "op": "id"
+        },
+        {
+          "op": "storePage",
+          "id": "1-1"
+        },
+        {
+          "op": "storePage",
+          "id": "1-1",
+          "selector": ["folded:-3"]
+        },
+        {
+          "op": "storePage",
+          "id": "1-1",
+          "selector": ["-2"]
+        }
+      ]
     }
   ]
 }

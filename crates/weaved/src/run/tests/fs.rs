@@ -337,3 +337,169 @@ async fn an_image_streams_its_bytes_as_base64_chunks_then_describes_them() {
   assert!(!end.reconnects());
   server.await.expect("server task");
 }
+
+/// `fs.list` over a real socket: the entry facts, the rendered table, the node
+/// path for an absolute call, the workspace-root-relative path for a `ws` call,
+/// a page window and one past the end.
+#[tokio::test]
+async fn directories_are_listed_over_the_wire_as_a_table() {
+  use sigil_protocol::rpc::fs::{FsListResult, ListEntryKind};
+  use sigil_protocol::rpc::methods::METHOD_FS_LIST;
+
+  let (listener, address) = bind().await;
+  let node_id = node_id();
+  let parent = temp_dir("wire-list");
+  let root = parent.join("proj");
+  std::fs::create_dir_all(root.join("src")).expect("create tree");
+  std::fs::write(root.join("a.ts"), "12").expect("write file");
+  std::fs::write(root.join("src").join("b.ts"), "x").expect("write file");
+  #[cfg(unix)]
+  std::os::unix::fs::symlink(root.join("a.ts"), root.join("link")).expect("symlink");
+
+  let canonical = std::fs::canonicalize(&root).expect("canonical root");
+  let served = canonical.to_string_lossy().into_owned();
+  let name = canonical
+    .file_name()
+    .expect("basename")
+    .to_string_lossy()
+    .into_owned();
+  #[cfg(unix)]
+  let expected = ["a.ts", "link", "src"];
+  #[cfg(not(unix))]
+  let expected = ["a.ts", "src"];
+  let config = config_for(address);
+
+  let server = tokio::spawn(async move {
+    let mut socket = handshake(&listener, &node_id).await;
+
+    let listed: FsListResult = decoded_call(
+      &mut socket,
+      "l1",
+      METHOD_FS_LIST,
+      serde_json::json!({ "path": served }),
+    )
+    .await
+    .expect("an absolute list must succeed");
+    assert_eq!(listed.path, served);
+    assert_eq!(listed.total, expected.len() as u32);
+    assert_eq!(listed.entries.len(), expected.len());
+    let names: Vec<&str> = listed
+      .entries
+      .iter()
+      .map(|entry| entry.name.as_str())
+      .collect();
+    assert_eq!(names, expected, "one level, ordered by name");
+    assert_eq!(listed.entries[0].kind, ListEntryKind::File);
+    assert_eq!(listed.entries[0].size, Some(2));
+    assert_eq!(
+      listed.entries.last().expect("the directory").kind,
+      ListEntryKind::Dir
+    );
+    assert_eq!(listed.entries.last().expect("the directory").size, None);
+    #[cfg(unix)]
+    {
+      let link = listed
+        .entries
+        .iter()
+        .find(|entry| entry.name == "link")
+        .expect("the link is one entry");
+      assert_eq!(link.kind, ListEntryKind::Link, "a link is never followed");
+      assert_eq!(link.size, None, "a link's length is not content");
+    }
+    assert_eq!(listed.page.total_lines, expected.len() as u64 + 2);
+    assert!(!listed.page.truncated);
+    assert_eq!(
+      listed.page.text.lines().take(2).collect::<Vec<_>>(),
+      ["1:| Name | Kind | Size |", "2:| --- | --- | --- |"]
+    );
+    assert!(
+      listed.page.text.contains("3:| a.ts | file | 2 B |"),
+      "{}",
+      listed.page.text
+    );
+
+    // A raw page keeps the rows and drops the numbering.
+    let raw: FsListResult = decoded_call(
+      &mut socket,
+      "l2",
+      METHOD_FS_LIST,
+      serde_json::json!({ "path": served, "selector": ["3", "raw"] }),
+    )
+    .await
+    .expect("a raw page must succeed");
+    assert_eq!(raw.page.text, "| a.ts | file | 2 B |");
+    assert_eq!(raw.entries.len(), 1);
+
+    // The header alone leaves every row unread, and the continuation names the
+    // same closed range.
+    let header: FsListResult = decoded_call(
+      &mut socket,
+      "l3",
+      METHOD_FS_LIST,
+      serde_json::json!({ "path": served, "selector": ["folded:1-2"] }),
+    )
+    .await
+    .expect("a header page must succeed");
+    assert!(header.entries.is_empty());
+    assert_eq!(
+      header.page.next_selector,
+      Some(vec!["folded:3-4".to_string()])
+    );
+
+    // A page past the end is empty and still counts the whole document.
+    let beyond: FsListResult = decoded_call(
+      &mut socket,
+      "l4",
+      METHOD_FS_LIST,
+      serde_json::json!({ "path": served, "selector": ["folded:99-100"] }),
+    )
+    .await
+    .expect("a page past the end must succeed");
+    assert_eq!(beyond.page.text, "");
+    assert_eq!(beyond.page.total_lines, expected.len() as u64 + 2);
+    assert_eq!(beyond.total, expected.len() as u32);
+
+    // A workspace call answers paths relative to the workspace root — here the
+    // searched subdirectory, not the call's own spelling.
+    let opened = workspace_call(
+      &mut socket,
+      "o1",
+      METHOD_WORKSPACE_OPEN,
+      serde_json::json!({ "path": served }),
+    )
+    .await
+    .expect("opening the tree must succeed");
+    assert_eq!(opened.name, name);
+    let relative: FsListResult = decoded_call(
+      &mut socket,
+      "l5",
+      METHOD_FS_LIST,
+      serde_json::json!({ "path": "src", "workspace": name }),
+    )
+    .await
+    .expect("a workspace-relative list must succeed");
+    assert_eq!(relative.path, "src");
+    assert_eq!(relative.total, 1);
+    assert_eq!(relative.entries[0].name, "b.ts");
+    assert_eq!(
+      relative.page.text,
+      "1:| Name | Kind | Size |\n2:| --- | --- | --- |\n3:| b.ts | file | 1 B |"
+    );
+
+    let at_root: FsListResult = decoded_call(
+      &mut socket,
+      "l6",
+      METHOD_FS_LIST,
+      serde_json::json!({ "path": ".", "workspace": name }),
+    )
+    .await
+    .expect("a workspace-root list must succeed");
+    assert_eq!(at_root.path, ".", "the workspace root is `.`");
+
+    close(&mut socket).await;
+  });
+
+  let end = drive(&config).await;
+  assert!(!end.reconnects());
+  server.await.expect("server task");
+}

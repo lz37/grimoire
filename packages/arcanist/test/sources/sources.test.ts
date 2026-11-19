@@ -195,6 +195,13 @@ describe('workspace source', () => {
       holder_count: 2,
       mcp: [{ server: 'full', status: 'stopped' }],
       lsp: [{ server: 'tsgo', status: 'running' }],
+      page: {
+        text: '1:| Workspace | Root | Status |\n3:| proj | /home/dev/proj | stopped |',
+        first_line: 1,
+        last_line: 3,
+        total_lines: 3,
+        truncated: false,
+      },
     }
     const request = vi.fn(async (_node: string, method: string) =>
       method === 'workspace.reload' ? { ...wire, status: 'running' } : wire,
@@ -215,7 +222,10 @@ describe('workspace source', () => {
       value: { node: 'dev', status: 'running', mcp: ['full'], lsp: ['tsgo'] },
     })
     const status = await source.status('dev', 'proj')
-    // No selector means the whole workspace record, including the split name lists.
+    expect(request).toHaveBeenLastCalledWith('dev', 'workspace.status', {
+      name: 'proj',
+      selector: [],
+    })
     expect(status.value).toStrictEqual({
       node: 'dev',
       name: 'proj',
@@ -223,15 +233,17 @@ describe('workspace source', () => {
       status: 'stopped',
       lifecycle: 'open',
       holder_count: 2,
-      mcp: ['full'],
-      lsp: ['tsgo'],
+      mcp: wire.mcp,
+      lsp: wire.lsp,
+      first_line: 1,
+      last_line: 3,
+      total_lines: 3,
+      truncated: false,
     })
-    expect(status.text).toBe(
-      'node=dev workspace=proj path=/home/dev/proj (stopped) lifecycle=open holders=2 mcp [full] lsp [tsgo]',
-    )
+    expect(status.text).toBe(wire.page.text)
   })
 
-  it('pages the combined service list with a stable order', async () => {
+  it('preserves the decorated facts and the native document slice', async () => {
     const wire = {
       name: 'proj',
       path: '/home/dev/proj',
@@ -247,16 +259,23 @@ describe('workspace source', () => {
         { server: 'beta', status: 'stopped' },
         { server: 'alpha', status: 'running' },
       ],
+      page: {
+        text: '8:| lsp | alpha | degraded |\n9:| lsp | zeta | running |\n10:| mcp | alpha | running |',
+        first_line: 8,
+        last_line: 10,
+        total_lines: 11,
+        truncated: true,
+        next_selector: ['11-11'],
+      },
     }
-    const source = workspaceSource({ request: vi.fn(async () => wire) } as unknown as RpcPort, {
-      ...bindings,
-      list: async () => [],
+    const request = vi.fn(async () => wire)
+    const source = workspaceSource({ request: request as unknown as RpcPort['request'] }, bindings)
+
+    const page = await source.status('dev', 'proj', ['8-10'])
+    expect(request).toHaveBeenCalledExactlyOnceWith('dev', 'workspace.status', {
+      name: 'proj',
+      selector: ['8-10'],
     })
-
-    const page = await source.status('dev', 'proj', ['1-3'])
-
-    // Kind first, then server: the same workspace always pages the same order,
-    // and the shared `alpha` stays two rows because `kind` differs.
     expect(page.value).toMatchObject({
       node: 'dev',
       name: 'proj',
@@ -265,29 +284,18 @@ describe('workspace source', () => {
       lifecycle: 'closing',
       holder_count: 0,
       environment: { direnv: true, status: 'resolved' },
-      services: [
-        { kind: 'lsp', server: 'alpha', status: 'degraded' },
-        { kind: 'lsp', server: 'zeta', status: 'running' },
-        { kind: 'mcp', server: 'alpha', status: 'running' },
-      ],
-      total: 4,
-      truncated: false,
+      lsp: wire.lsp,
+      mcp: wire.mcp,
+      total_lines: 11,
+      truncated: true,
+      next_selector: ['11-11'],
     })
-    expect(page.text).not.toContain('next: ws_stat')
-
-    const rest = await source.status('dev', 'proj', ['4-4'])
-    expect(rest.value).toMatchObject({
-      services: [{ kind: 'mcp', server: 'beta', status: 'stopped' }],
-      truncated: false,
-    })
-    expect(rest.text).toContain('mcp beta stopped')
+    expect(page.text).toBe(
+      `${wire.page.text}\n\nnext: ws_stat { target: "ws:proj", selector: ["11-11"] }`,
+    )
   })
 
-  it('starts the flat paged form at the default service window', async () => {
-    const services = Array.from({ length: 301 }, (_, index) => ({
-      server: `s${String(index + 1).padStart(3, '0')}`,
-      status: 'running',
-    }))
+  it('copies a folded continuation and distinguishes the final slice from past EOF', async () => {
     const wire = {
       name: 'proj',
       path: '/home/dev/proj',
@@ -295,33 +303,51 @@ describe('workspace source', () => {
       lifecycle: 'open',
       holder_count: 1,
       lsp: [],
-      mcp: services,
+      mcp: [{ server: 's2001', status: 'running' }],
     }
-    const source = workspaceSource({ request: vi.fn(async () => wire) } as unknown as RpcPort, {
-      ...bindings,
-      list: async () => [],
-    })
-
-    // `[]` is the flat call's omitted selector: the default first page plus a
-    // continuation, never the legacy whole answer.
-    const page = await source.status('dev', 'proj', [])
+    const total_lines = 2008
+    const request = vi.fn(
+      async (_node: string, _method: string, params: { selector: string[] }) => ({
+        ...wire,
+        page:
+          params.selector.length === 0
+            ? {
+                text: '1:| Workspace | Root | Status |',
+                first_line: 1,
+                last_line: 2000,
+                total_lines,
+                truncated: true,
+                next_selector: ['folded:2001-2008'],
+              }
+            : params.selector[0] === 'folded:2001-2008'
+              ? {
+                  text: '2008:| mcp | s2001 | running |',
+                  first_line: 2001,
+                  last_line: 2008,
+                  total_lines,
+                  truncated: false,
+                }
+              : { text: '', first_line: 1, last_line: 0, total_lines, truncated: false },
+      }),
+    )
+    const source = workspaceSource({ request: request as unknown as RpcPort['request'] }, bindings)
+    const page = await source.status('dev', 'proj')
     expect(page.value).toMatchObject({
-      total: 301,
+      total_lines,
       truncated: true,
-      next_selector: ['301-301'],
+      next_selector: ['folded:2001-2008'],
     })
-    expect(page.text).toContain('next: ws_stat { target: "ws:proj", selector: ["301-301"] }')
+    expect(page.text).toContain(
+      'next: ws_stat { target: "ws:proj", selector: ["folded:2001-2008"] }',
+    )
 
-    const continuation = await source.status('dev', 'proj', ['301-301'])
-    expect(continuation.value).toMatchObject({
-      services: [{ kind: 'mcp', server: 's301', status: 'running' }],
-      truncated: false,
-    })
+    const continuation = await source.status('dev', 'proj', ['folded:2001-2008'])
+    expect(continuation.text).toBe('2008:| mcp | s2001 | running |')
+    expect(continuation.value).toMatchObject({ last_line: 2008, truncated: false })
 
-    const empty = await source.status('dev', 'proj', ['400-400'])
-    expect(empty.value).toMatchObject({ total: 301 })
-    expect(empty.text).toContain('(empty page)')
-    expect(empty.text).not.toContain('(no services)')
+    const empty = await source.status('dev', 'proj', ['4000-4000'])
+    expect(empty.value).toMatchObject({ total_lines, last_line: 0 })
+    expect(empty.text).toBe('(empty page)')
   })
 
   it('keeps identity complete when a workspace has no services', async () => {
@@ -333,13 +359,20 @@ describe('workspace source', () => {
       holder_count: 1,
       lsp: [],
       mcp: [],
+      page: {
+        text: '3:| proj | /home/dev/proj | stopped | open | 1 |\n4:\n5:No services.',
+        first_line: 3,
+        last_line: 5,
+        total_lines: 5,
+        truncated: false,
+      },
     }
     const source = workspaceSource({ request: vi.fn(async () => wire) } as unknown as RpcPort, {
       ...bindings,
       list: async () => [],
     })
 
-    const status = await source.status('dev', 'proj', ['1-3'])
+    const status = await source.status('dev', 'proj', ['3-5'])
 
     expect(status.value).toStrictEqual({
       node: 'dev',
@@ -348,13 +381,14 @@ describe('workspace source', () => {
       status: 'stopped',
       lifecycle: 'open',
       holder_count: 1,
-      services: [],
-      total: 0,
+      lsp: [],
+      mcp: [],
+      first_line: 3,
+      last_line: 5,
+      total_lines: 5,
       truncated: false,
     })
-    expect(status.text).toBe(
-      'node=dev workspace=proj path=/home/dev/proj (stopped) lifecycle=open holders=1\n(no services)',
-    )
+    expect(status.text).toBe(wire.page.text)
   })
 
   it('continues after the default workspace window', async () => {
@@ -459,7 +493,14 @@ describe('global source', () => {
 })
 
 describe('lsp source', () => {
-  it('renders the node continuation for each server action', async () => {
+  it('continues the whole native diagnostics or navigation document', async () => {
+    const page = {
+      first_line: 1,
+      last_line: 1,
+      total_lines: 2,
+      truncated: true,
+      next_selector: ['2-2'],
+    }
     const rpc: RpcPort = {
       request: vi.fn(async (_node, method) =>
         method === 'lsp.diagnostics'
@@ -467,28 +508,12 @@ describe('lsp source', () => {
               workspace: 'proj',
               path: '/srv/a.ts',
               version: 1,
-              servers: [
-                {
-                  server: 'ra',
-                  diagnostics: [{ message: 'bad' }],
-                  total: 2,
-                  truncated: true,
-                  next_selector: ['2-2'],
-                },
-              ],
+              page: { ...page, text: '1:| ra | error | bad |' },
             }
           : {
               workspace: 'proj',
               path: '/srv/a.ts',
-              servers: [
-                {
-                  server: 'ra',
-                  locations: [{ path: '/srv/b.ts', line: 3, column: 1 }],
-                  total: 2,
-                  truncated: true,
-                  next_selector: ['2-2'],
-                },
-              ],
+              page: { ...page, text: '1:| ra | b.ts | 3 | 1 |' },
             },
       ) as unknown as RpcPort['request'],
     }
@@ -496,18 +521,26 @@ describe('lsp source', () => {
     const scope = { node: 'dev', workspace: 'proj', root: '/srv' }
 
     const diagnostics = await source.query(scope, 'diagnostics', { path: 'a.ts' })
-    expect(diagnostics.text).toContain('next: lsp_diagnostics { server: "ra", selector: ["2-2"] }')
+    expect(diagnostics.text).toBe(
+      '1:| ra | error | bad |\nnext: lsp_diagnostics { target: "ws:proj", path: "a.ts", selector: ["2-2"] }',
+    )
 
     const definition = await source.query(scope, 'definition', {
       path: 'a.ts',
       line: 1,
       column: 1,
     })
-    expect(definition.text).toContain('next: lsp_definition { server: "ra", selector: ["2-2"] }')
+    expect(definition.text).toBe(
+      '1:| ra | b.ts | 3 | 1 |\nnext: lsp_definition { target: "ws:proj", path: "a.ts", line: 1, column: 1, selector: ["2-2"] }',
+    )
   })
 })
 
 describe('result source', () => {
+  const listText =
+    '1:| Result | Status | Lines | Bytes |\n' +
+    '2:| --- | --- | --- | --- |\n' +
+    '3:| 3-1k | closed | 2 | 10 |'
   const listResult: ResultListResult = {
     results: [
       {
@@ -520,8 +553,14 @@ describe('result source', () => {
       },
     ],
     total: 1,
-    truncated: true,
-    next_selector: ['2-1'],
+    page: {
+      text: listText,
+      first_line: 1,
+      last_line: 3,
+      total_lines: 3,
+      truncated: true,
+      next_selector: ['4-4'],
+    },
   }
   const readResult: ResultReadResult = {
     text: '1:ok',
@@ -554,8 +593,16 @@ describe('result source', () => {
     const source = resultSource(rpc, 'agent', { list: hostList, read: hostRead })
 
     const listed = await source.list({ node: 'dev' })
-    expect(listed.value).toMatchObject({ results: [{ id: '3-1k' }] })
-    expect(listed.text).toContain('next: result_ls { target: "node:dev", selector: ["2-1"] }')
+    expect(listed.value).toMatchObject({
+      results: [{ id: '3-1k' }],
+      total: 1,
+      page: { last_line: 3, total_lines: 3, truncated: true },
+    })
+    // The body is the shared renderer's page, byte for byte; only the envelope
+    // line is the source's.
+    expect(listed.text).toBe(
+      `${listText}\nnext: result_ls { target: "node:dev", selector: ["4-4"] }`,
+    )
 
     const page = await source.read({ node: 'dev' }, '3-1k', { selector: ['1-1'] })
     expect(page.text).toContain('1:ok')
@@ -597,8 +644,11 @@ describe('result source', () => {
     const source = resultSource(rpc, 'agent-7', { list: hostList, read: hostRead })
 
     const listed = await source.list({ kind: 'global' }, ['-100'])
-    expect(listed.value).toMatchObject({ results: [{ id: '3-1k' }] })
-    expect(listed.text).toContain('next: result_ls { target: "global", selector: ["2-1"] }')
+    expect(listed.value).toMatchObject({
+      results: [{ id: '3-1k' }],
+      page: { next_selector: ['4-4'] },
+    })
+    expect(listed.text).toBe(`${listText}\nnext: result_ls { target: "global", selector: ["4-4"] }`)
     expect(hostList.mock.calls).toEqual([['agent-7', ['-100']]])
 
     const page = await source.read({ kind: 'global' }, '3-1k', { selector: ['1-1'] })
@@ -606,6 +656,30 @@ describe('result source', () => {
       'next: result_read { target: "global", id: "3-1k", selector: ["2-2"] }',
     )
     expect(hostRead.mock.calls).toEqual([['agent-7', '3-1k', { selector: ['1-1'] }]])
+  })
+
+  it('answers only the page body when the listing has nothing left', async () => {
+    const terminal: ResultListResult = {
+      ...listResult,
+      page: {
+        text: listText,
+        first_line: 1,
+        last_line: 3,
+        total_lines: 3,
+        truncated: false,
+      },
+    }
+    const rpc: RpcPort = {
+      async request<T>(): Promise<T> {
+        return terminal as T
+      },
+    }
+    const source = resultSource(rpc, 'agent')
+
+    const listed = await source.list({ node: 'dev' }, ['3-3'])
+
+    expect(listed.value).toBe(terminal)
+    expect(listed.text).toBe(listText)
   })
 
   it('refuses the global place when no host provider is mounted', async () => {

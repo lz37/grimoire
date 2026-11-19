@@ -93,10 +93,13 @@ export const s6Lsp: Scenario = {
       open.result.includes('lsp [e2e]'),
       `ws_open reports the configured language server: ${open.result.slice(0, 300)}`,
     ])
-    checks.push([list.result.includes('e2e'), `lsp_ls names the server: ${list.result}`])
     checks.push([
-      diagnostics.result.includes('== e2e (4 diagnostics)') &&
-        diagnostics.result.includes('2:1 error') &&
+      list.result.includes('| Server | Status |') && list.result.includes('| e2e |'),
+      `lsp_ls names the server in a Markdown table: ${list.result}`,
+    ])
+    checks.push([
+      diagnostics.result.includes('## e2e (4 diagnostics)') &&
+        diagnostics.result.includes('| 2 | 1 | error |') &&
         diagnostics.result.includes('未知标识符 café'),
       `diagnostics carry UTF-8 text and a 1-based line: ${diagnostics.result}`,
     ])
@@ -107,23 +110,23 @@ export const s6Lsp: Scenario = {
       `diagnostics preserve error, warning, information, and hint severities: ${diagnostics.result}`,
     ])
     checks.push([
-      definition.result.includes('src/lib.rs:1:5'),
+      definition.result.includes('| src/lib.rs | 1 | 5 |'),
       `definition converts the answer back to character columns: ${definition.result}`,
     ])
     checks.push([
-      references.result.includes('src/lib.rs:1:5'),
+      references.result.includes('| src/lib.rs | 1 | 5 |'),
       `references answers the same location: ${references.result}`,
     ])
     checks.push([
-      implementation.result.includes('src/lib.rs:1:5'),
+      implementation.result.includes('| src/lib.rs | 1 | 5 |'),
       `implementation answers the same location: ${implementation.result}`,
     ])
     checks.push([
-      typeDefinition.result.includes('src/lib.rs:1:5'),
+      typeDefinition.result.includes('| src/lib.rs | 1 | 5 |'),
       `type_definition answers the same location: ${typeDefinition.result}`,
     ])
     checks.push([
-      symbols.result.includes('main [12]') && symbols.result.includes('src/sample.rs'),
+      symbols.result.includes('| main | 12 |') && symbols.result.includes('| src/sample.rs |'),
       `lsp_symbols renders the document symbol and its location: ${symbols.result.slice(0, 300)}`,
     ])
     checks.push([

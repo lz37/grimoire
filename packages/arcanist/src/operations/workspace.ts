@@ -130,10 +130,6 @@ export const workspaceStatus: Operation = async (args, ctx) => {
   assertSelector(READ_CAPABILITIES['workspace.status'], selector)
   const scope = operationScope(ctx)
   if (scope.workspace === undefined) throw new Error('workspace target resolved without a name')
-  // The node's `workspace.status` request is unchanged; the merged service page
-  // and its continuation are this side's projection of that one answer. `[]`
-  // asks for the default first page, while a legacy caller passing no selector
-  // at all keeps the whole split projection.
   return ctx.workspace.status(scope.node, scope.workspace, selector ?? [])
 }
 

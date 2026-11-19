@@ -128,11 +128,19 @@ fn fs_list_routes_a_workspace_relative_path_and_an_absolute_one() {
     ["a.rs", "b.rs"]
   );
   assert_eq!(listed.total, 2);
-  assert!(!listed.truncated);
+  assert_eq!(
+    listed.path, "src",
+    "a workspace call answers the workspace-root-relative path"
+  );
+  assert!(!listed.page.truncated);
+  assert_eq!(
+    listed.page.text,
+    "1:| Name | Kind | Size |\n2:| --- | --- | --- |\n3:| a.rs | file | 10 B |\n\
+     4:| b.rs | file | 10 B |"
+  );
   let root = std::fs::canonicalize(&dir).expect("canonical");
-  assert_eq!(listed.path, crate::fs::path::display(&root.join("src")));
 
-  // Absolute, and the same answer.
+  // Absolute: the same document, under the target's own path.
   let Terminal::Ok(value) = backend.execute(
     &request(
       "l2",
@@ -145,7 +153,13 @@ fn fs_list_routes_a_workspace_relative_path_and_an_absolute_one() {
     panic!("an absolute list must succeed");
   };
   let absolute: FsListResult = serde_json::from_value(value).expect("list shape");
-  assert_eq!(absolute, listed);
+  assert_eq!(absolute.path, crate::fs::path::display(&root.join("src")));
+  assert_eq!(absolute.total, listed.total);
+  assert_eq!(absolute.entries, listed.entries);
+  assert_eq!(
+    absolute.page, listed.page,
+    "only the displayed path depends on the target the caller used"
+  );
 
   // A workspace-relative spelling may not climb out of its root.
   let Terminal::Err(error) = backend.execute(

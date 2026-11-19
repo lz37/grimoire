@@ -15,9 +15,7 @@ import {
 import { CoreError } from '#arcanist/domain/errors'
 import { formatTarget } from '#arcanist/domain/target'
 import { textProduced } from '#arcanist/render/text'
-import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
-import { readLines } from '#arcanist/selection/lines'
-import { continuationAddress, resultReadContinuation } from '#arcanist/sources/result'
+import { resultReadContinuation } from '#arcanist/sources/result'
 
 import type {
   Facts,
@@ -27,8 +25,8 @@ import type {
   McpReloadParams,
   McpResourcesResult,
   McpResult,
-  McpServerTools,
   McpSummary,
+  ReadPage,
 } from 'sigil'
 
 import type { Json } from '#arcanist/domain/errors'
@@ -92,143 +90,87 @@ function bounded(
 }
 
 /**
- * One static answer: rendered from the value, never through a stored result.
+ * A resource's answer is static.
  *
- * A resource's text is paged by the node itself, so an `id` would mean a static
- * body was replaced by a pointer the caller can only open with `result`. That is
- * a wire-contract violation here, and refusing it is the only honest answer.
+ * Its text is paged by the node itself, so an `id` would mean a static body was
+ * replaced by a pointer the caller can only open with `result`. That is a
+ * wire-contract violation here, and refusing it is the only honest answer.
  */
-function staticAnswer(result: McpResult, render: (value: unknown) => string): Produced {
-  if (result.id !== undefined) {
-    throw new CoreError('bad_frame', 'a static MCP answer must not be stored as a result', {
-      reason: 'static_result',
-      id: result.id,
-    })
-  }
-  return textProduced(result.value as Json, render(result.value))
-}
-
-/** One MCP continuation naming the public tool and its `target` address. */
-function mcpContinuation(
-  tool: 'mcp_ls' | 'mcp_res_ls' | 'mcp_tool_describe' | 'mcp_res',
-  place: ResultPlace,
-  fields: string,
-): string {
-  return `${tool} { ${continuationAddress(place)}, ${fields} }`
-}
-
-function nextLine(
-  action: 'list' | 'resources',
-  place: ResultPlace,
-  server: string,
-  selector: readonly string[] | undefined,
-): string {
-  if (selector === undefined) return ''
-  const fields = `server: ${JSON.stringify(server)}, selector: ${JSON.stringify(selector)}`
-  return `\nnext: ${mcpContinuation(action === 'list' ? 'mcp_ls' : 'mcp_res_ls', place, fields)}`
-}
-
-/** Page one schema-ts document identically on the node and host planes. */
-function renderDescribe(
-  rawTool: unknown,
-  server: string,
-  tool: string,
-  sdk: string,
-  selector: readonly string[] | undefined,
-  place: ResultPlace,
-): Produced {
-  // An absent selector is the legacy whole document; [] is the default page.
-  if (selector === undefined) return textProduced({ tool: rawTool, sdk } as Json, sdk)
-  const page = readLines(sdk, selector, READ_CAPABILITIES['mcp.tool_describe'])
-  const text =
-    page.totalLines === 0 ? '(no description)' : page.text.length === 0 ? '(empty page)' : page.text
-  let rendered = text
-  if (page.nextSelector !== undefined) {
-    const fields = `server: ${JSON.stringify(server)}, tool: ${JSON.stringify(tool)}, selector: ${JSON.stringify(page.nextSelector)}`
-    rendered = `${text}\nnext: ${mcpContinuation('mcp_tool_describe', place, fields)}`
-  }
-  return textProduced(
-    {
-      server,
-      tool,
-      first_line: page.firstLine,
-      last_line: page.lastLine,
-      total_lines: page.totalLines,
-      truncated: page.truncated,
-      ...(page.nextSelector === undefined ? {} : { next_selector: [...page.nextSelector] }),
-    },
-    rendered,
-  )
-}
-
-function renderCatalog(servers: readonly McpServerTools[], place: ResultPlace): string {
-  return (
-    servers
-      .map((row) => {
-        const tools = row.tools.map((tool) => tool.name).join(', ')
-        return `${row.server}: tools [${tools || 'none'}]${nextLine('list', place, row.server, row.next_selector)}`
-      })
-      .join('\n') || '(no MCP servers)'
-  )
-}
-
-function renderResources(result: Pick<McpResourcesResult, 'servers'>, place: ResultPlace): string {
-  return (
-    result.servers
-      .map((row) => {
-        if (row.error !== undefined) {
-          return `${row.server}: ${row.error.message ?? row.error.code ?? 'unavailable'}`
-        }
-        const resources = row.resources
-          .map((resource) => {
-            const value = recordOf(resource)
-            return typeof value?.uri === 'string' ? value.uri : JSON.stringify(resource)
-          })
-          .join(', ')
-        const templates = row.templates
-          .map((template) => {
-            const value = recordOf(template)
-            return typeof value?.uriTemplate === 'string'
-              ? value.uriTemplate
-              : JSON.stringify(template)
-          })
-          .join(', ')
-        return `${row.server}: resources [${resources || 'none'}] templates [${templates || 'none'}]${nextLine('resources', place, row.server, row.next_selector)}`
-      })
-      .join('\n') || '(no resources)'
-  )
+function assertStatic(result: McpResult): void {
+  if (result.id === undefined) return
+  throw new CoreError('bad_frame', 'a static MCP answer must not be stored as a result', {
+    reason: 'static_result',
+    id: result.id,
+  })
 }
 
 /**
- * One resource page, plus the same read continued.
+ * The page one resource answer carries.
  *
- * The node already paged the text and chose the unread ranges, so the host only
- * renders what crossed and repeats the call with the selector the node offered.
+ * The node laid the document out and cut the page; this side only reads it back.
+ * An answer without one is a broken peer rather than an older shape to support,
+ * so the wire value is narrowed field by field before it is used.
  */
-function renderResource(value: unknown, place: ResultPlace, uri: string): string {
-  const resource = recordOf(value)
-  if (!Array.isArray(resource?.contents)) {
-    return JSON.stringify(value, null, 2)
-  }
-  const body = resource.contents
-    .map((part) => {
-      const block = recordOf(part)
-      return typeof block?.text === 'string' ? block.text : JSON.stringify(part)
+function resourcePage(value: unknown): ReadPage {
+  const page = recordOf(recordOf(value)?.['page'])
+  const next = page?.['next_selector']
+  if (
+    page === undefined ||
+    typeof page['text'] !== 'string' ||
+    typeof page['first_line'] !== 'number' ||
+    typeof page['last_line'] !== 'number' ||
+    typeof page['total_lines'] !== 'number' ||
+    typeof page['truncated'] !== 'boolean' ||
+    (next !== undefined &&
+      (!Array.isArray(next) || !next.every((token) => typeof token === 'string')))
+  ) {
+    throw new CoreError('upstream_error', 'the MCP answer carries no resource page', {
+      reason: 'invalid_response',
+      field: 'page',
+      tool: 'mcp_res',
     })
-    .filter((part) => typeof part === 'string' && part.length > 0)
-    .join('\n')
-  const total = resource.total_lines
-  const text =
-    body.length > 0
-      ? body
-      : typeof total === 'number' && total > 0
-        ? '(empty page)'
-        : '(empty resource)'
-  const next = resource.next_selector
-  if (!Array.isArray(next)) return text
-  const server = typeof resource.server === 'string' ? resource.server : '?'
-  const fields = `server: ${JSON.stringify(server)}, uri: ${JSON.stringify(uri)}, selector: ${JSON.stringify(next)}`
-  return `${text}\nnext: ${mcpContinuation('mcp_res', place, fields)}`
+  }
+  return {
+    text: page['text'],
+    first_line: page['first_line'],
+    last_line: page['last_line'],
+    total_lines: page['total_lines'],
+    truncated: page['truncated'],
+    ...(next === undefined ? {} : { next_selector: next }),
+  }
+}
+
+/** The public `target` spelling for one resolved scope. */
+function targetOf(scope: Scope): string {
+  return scope.workspace === undefined
+    ? formatTarget({ kind: 'node', node: scope.node })
+    : formatTarget({ kind: 'workspace', workspace: scope.workspace })
+}
+
+/**
+ * The copyable continuation of one page, or nothing when the selector served it
+ * whole.
+ *
+ * The hint names the tool and every parameter the call used, so replaying it
+ * with the page's own `next_selector` reads the same document: one catalog page
+ * keeps the server it was narrowed to, a description keeps its server and tool,
+ * and a resource keeps its server and URI.
+ */
+function continuation(
+  page: ReadPage,
+  tool: string,
+  params: Record<string, unknown>,
+): string | undefined {
+  if (page.next_selector === undefined) return undefined
+  const fields = Object.entries({ ...params, selector: [...page.next_selector] })
+    .map(([key, value]) => `${key}: ${JSON.stringify(value)}`)
+    .join(', ')
+  return `next: ${tool} { ${fields} }`
+}
+
+/** The page body plus its continuation line, when there is one. */
+function pageText(page: ReadPage, next: string | undefined): string {
+  return next === undefined ? page.text : `${page.text}\n${next}`
 }
 
 function renderContent(result: unknown): string {
@@ -268,7 +210,7 @@ function hostOf(host: HostMcpPort | undefined): HostMcpPort {
  * address the workspace's own servers. The list fan-out handles an absent
  * scope before it reaches this source.
  */
-function targetOf(scope: Scope | undefined): Scope {
+function targetOfScope(scope: Scope | undefined): Scope {
   if (scope === undefined) {
     throw new CoreError('target_required', 'MCP needs a node or workspace target')
   }
@@ -337,37 +279,53 @@ const MCP_RELOAD_DEADLINE_HEADROOM_MS = 5_000
 export function mcpSource(rpc: RpcPort, host?: HostMcpPort): McpSource {
   return {
     async list(scope, server, selector) {
-      const current = targetOf(scope)
+      const current = targetOfScope(scope)
       const result = await rpc.request<McpListResult>(current.node, METHOD_MCP_LIST, {
         ...scopeParams(current),
         ...(server === undefined ? {} : { servers: [server] }),
         ...(selector === undefined ? {} : { selector }),
       })
-      return textProduced(result, renderCatalog(result.servers, current))
+      // The node laid out one catalog document across every selected server and
+      // cut the page; this side forwards it and names the same call once.
+      const next = continuation(result.page, 'mcp_ls', {
+        target: targetOf(current),
+        ...(server === undefined ? {} : { server }),
+      })
+      return textProduced(result, pageText(result.page, next))
     },
 
     async describe(scope, server, tool, selector) {
-      const current = targetOf(scope)
+      const current = targetOfScope(scope)
       const result = await rpc.request<McpDescribeResult>(current.node, METHOD_MCP_DESCRIBE, {
         ...scopeParams(current),
         server,
         tool,
+        ...(selector === undefined ? {} : { selector }),
       })
-      return renderDescribe(result.tool, server, tool, result.sdk, selector, current)
+      const next = continuation(result.page, 'mcp_tool_describe', {
+        target: targetOf(current),
+        server,
+        tool,
+      })
+      return textProduced(result as unknown as Json, pageText(result.page, next))
     },
 
     async resources(scope, server, selector) {
-      const current = targetOf(scope)
+      const current = targetOfScope(scope)
       const result = await rpc.request<McpResourcesResult>(current.node, METHOD_MCP_RESOURCES, {
         ...scopeParams(current),
         servers: [server],
         ...(selector === undefined ? {} : { selector }),
       })
-      return textProduced(result as unknown as Json, renderResources(result, current))
+      const next = continuation(result.page, 'mcp_res_ls', {
+        target: targetOf(current),
+        server,
+      })
+      return textProduced(result as unknown as Json, pageText(result.page, next))
     },
 
     async call(scope, server, tool, args, maxBytes, options) {
-      const current = targetOf(scope)
+      const current = targetOfScope(scope)
       const params = {
         ...scopeParams(current),
         server,
@@ -383,18 +341,25 @@ export function mcpSource(rpc: RpcPort, host?: HostMcpPort): McpSource {
     },
 
     async resource(scope, server, uri, selector) {
-      const current = targetOf(scope)
+      const current = targetOfScope(scope)
       const result = await rpc.request<McpResult>(current.node, METHOD_MCP_RESOURCE, {
         ...scopeParams(current),
         server,
         uri,
         ...(selector === undefined ? {} : { selector }),
       })
-      return staticAnswer(result, (value) => renderResource(value, current, uri))
+      assertStatic(result)
+      const page = resourcePage(result.value)
+      const next = continuation(page, 'mcp_res', {
+        target: targetOf(current),
+        server,
+        uri,
+      })
+      return textProduced(result as unknown as Json, pageText(page, next))
     },
 
     async control(scope, op, server) {
-      const current = targetOf(scope)
+      const current = targetOfScope(scope)
       const method =
         op === 'start' ? METHOD_MCP_START : op === 'stop' ? METHOD_MCP_STOP : METHOD_MCP_RESTART
       const result = await rpc.request<unknown>(current.node, method, {
@@ -405,7 +370,7 @@ export function mcpSource(rpc: RpcPort, host?: HostMcpPort): McpSource {
     },
 
     async reload(scope, server, timeout) {
-      const current = targetOf(scope)
+      const current = targetOfScope(scope)
       // The wait budget crosses as its own field and the transport deadline
       // carries headroom over it, so the node's structured timeout is what
       // reaches the model. The call's own cancellation still ends this request:
@@ -436,28 +401,45 @@ export function mcpSource(rpc: RpcPort, host?: HostMcpPort): McpSource {
     },
 
     async hostList(server, selector) {
-      const servers = await hostOf(host).list(server, selector)
-      // The rows are the wire's own DTOs and the renderer is the one the node
-      // plane uses, so a global page reads exactly like a node page.
-      return textProduced({ servers: [...servers] }, renderCatalog(servers, { kind: 'global' }))
+      const result = await hostOf(host).list(server, selector)
+      // The host provider answers the wire's own result, so the page it laid out
+      // is the page the model reads; a global call continues on `global`.
+      const next = continuation(result.page, 'mcp_ls', {
+        target: formatTarget({ kind: 'global' }),
+        ...(server === undefined ? {} : { server }),
+      })
+      return textProduced(result, pageText(result.page, next))
     },
 
     async hostResources(server, selector) {
-      const servers = await hostOf(host).resources(server, selector)
-      const result: Pick<McpResourcesResult, 'servers'> = { servers: [...servers] }
-      return textProduced(result as unknown as Json, renderResources(result, { kind: 'global' }))
+      const result = await hostOf(host).resources(server, selector)
+      const next = continuation(result.page, 'mcp_res_ls', {
+        target: formatTarget({ kind: 'global' }),
+        server,
+      })
+      return textProduced(result as unknown as Json, pageText(result.page, next))
     },
 
     async hostResource(server, uri, selector) {
       const result = await hostOf(host).resource(server, uri, selector)
-      return staticAnswer(result, (value) => renderResource(value, { kind: 'global' }, uri))
+      assertStatic(result)
+      const page = resourcePage(result.value)
+      const next = continuation(page, 'mcp_res', {
+        target: formatTarget({ kind: 'global' }),
+        server,
+        uri,
+      })
+      return textProduced(result as unknown as Json, pageText(page, next))
     },
 
     async hostDescribe(server, tool, selector) {
-      const described = await hostOf(host).describe(server, tool)
-      return renderDescribe(described.tool, server, tool, described.sdk, selector, {
-        kind: 'global',
+      const described = await hostOf(host).describe(server, tool, selector)
+      const next = continuation(described.page, 'mcp_tool_describe', {
+        target: formatTarget({ kind: 'global' }),
+        server,
+        tool,
       })
+      return textProduced(described as unknown as Json, pageText(described.page, next))
     },
 
     async hostReload(server, timeout) {

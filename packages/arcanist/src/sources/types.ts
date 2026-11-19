@@ -1,4 +1,4 @@
-import type { JobInfo } from 'sigil'
+import type { JobInfo, ReadPage } from 'sigil'
 
 import type { Scope } from '#arcanist/domain/scope'
 import type { Window } from '#arcanist/domain/window'
@@ -62,12 +62,6 @@ export interface LspInput {
   readonly method?: string
   readonly payload?: unknown
   readonly selector?: readonly string[]
-  /**
-   * The page the node should produce. Only diagnostics, definition,
-   * implementation, hover and code actions accept `logical`; the node refuses
-   * it elsewhere, so the operation layer never sends it to the item actions.
-   */
-  readonly selectorProfile?: 'item' | 'logical'
   readonly deadlineMs?: number
 }
 
@@ -140,10 +134,7 @@ export interface WorkspaceSource {
    */
   close(node: string, name: string, options: WorkspaceCloseOptions): Promise<Produced>
   reload(node: string, name: string): Promise<Produced>
-  /**
-   * One workspace. An absent selector answers the legacy split `mcp`/`lsp` name
-   * lists; a selector array pages the merged service rows, identity complete.
-   */
+  /** Read the node's live status document in logical or folded lines. */
   status(node: string, name: string, selector?: readonly string[]): Promise<Produced>
 }
 
@@ -166,8 +157,9 @@ export interface McpNodeCallOptions {
 export interface McpSource {
   list(scope: Scope | undefined, server?: string, selector?: readonly string[]): Promise<Produced>
   /**
-   * One tool. An absent selector answers the whole rendered document; a selector
-   * array pages it as real lines, schema body included.
+   * One tool. The node answers the schema-ts document as its own page; an
+   * absent selector names the default window and a selector array pages that
+   * document.
    */
   describe(
     scope: Scope,
@@ -196,8 +188,9 @@ export interface McpSource {
    * The host plane's catalog for a `global` target.
    *
    * The deployment's host MCP provider answers; a deployment without one
-   * refuses `mcp_unavailable` instead of addressing a node. Rendering is the
-   * same catalog renderer the node plane uses, so both planes page identically.
+   * refuses `mcp_unavailable` instead of addressing a node. The provider lays
+   * out the same catalog document the node does, so both planes page and
+   * continue identically.
    */
   hostList(server?: string, selector?: readonly string[]): Promise<Produced>
   hostResources(server: string, selector?: readonly string[]): Promise<Produced>
@@ -266,14 +259,35 @@ export interface ShellSource {
   run(scope: Scope, input: ShellInput): Promise<Produced>
 }
 
+/** One native job view: the target the caller named and the page selector. */
+export interface JobViewInput {
+  /** The node whose jobs this view reads. */
+  readonly node: string
+  /** The caller-visible spelling the node renders into its own table. */
+  readonly target: string
+  /** The page selector; an empty list is the capability's default window. */
+  readonly selector: readonly string[]
+}
+
+/** Selected job facts plus the node's own page of its document. */
+export interface JobViewResult {
+  readonly jobs: readonly JobInfo[]
+  /** Retained jobs on the node, not the number this page selected. */
+  readonly total: number
+  readonly page: ReadPage
+}
+
 /**
  * Background jobs. Their output is a stored result, read through `result`.
  *
- * `list` returns every retained job the node holds, gathered across the node's
- * own listing windows: the host renders one document and pages it itself.
+ * `list` returns the node's complete neutral facts — every retained job, one
+ * request, nothing rendered — for a host that merges several targets. `view`
+ * asks the node for its own rendered document and returns the selected jobs
+ * with that page untouched, so a single-target read is the node's answer.
  */
 export interface JobSource {
   list(scope: Scope): Promise<readonly JobInfo[]>
+  view(input: JobViewInput): Promise<JobViewResult>
   kill(input: JobKillInput): Promise<Produced>
 }
 

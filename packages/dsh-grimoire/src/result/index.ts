@@ -3,9 +3,9 @@
  * stored results, and what the adapter asks for a listing, a page or a live stream.
  *
  * Everything below the factory is internal: the core, the filesystem adapter and the
- * selector driver are one implementation of the port, and a consumer that imported
- * them directly could page a result by hand. The one exception is the bridge, whose
- * handle and close behaviour is worth its own tests.
+ * shared reading core are one implementation of the port, and a consumer that
+ * imported them directly could page a result by hand. The one exception is the
+ * bridge, whose handle and close behaviour is worth its own tests.
  */
 export { createResultFileBridge } from '#dsh-grimoire/result/bridge'
 export { createHostResultProvider } from '#dsh-grimoire/result/provider'

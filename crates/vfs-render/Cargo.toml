@@ -7,5 +7,6 @@ license.workspace = true
 description = "Markdown views over Grimoire virtual read sources"
 
 [dependencies]
+serde_json.workspace = true
 sigil-protocol = { path = "../sigil-protocol" }
 vfs-core = { path = "../vfs-core" }

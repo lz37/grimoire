@@ -52,7 +52,13 @@ async fn a_character_position_crosses_as_utf16_and_the_answer_comes_back_as_char
   let task = navigation_task(
     "n1",
     sigil_protocol::rpc::methods::METHOD_LSP_DEFINITION,
-    json!({ "workspace": "proj", "path": "src/main.rs", "line": 1, "column": 5 }),
+    json!({
+        "workspace": "proj",
+        "path": "src/main.rs",
+        "line": 1,
+        "column": 5,
+        "selector": ["raw"],
+    }),
     5_000,
   );
   let terminal = tokio::time::timeout(
@@ -74,16 +80,31 @@ async fn a_character_position_crosses_as_utf16_and_the_answer_comes_back_as_char
   let answer: sigil_protocol::rpc::lsp::LspLocationsResult =
     serde_json::from_value(result).expect("locations shape");
   assert_eq!(answer.workspace, "proj");
-  assert_eq!(answer.path, path::display(&document));
-  assert_eq!(answer.servers.len(), 1);
-  assert_eq!(answer.servers[0].error, None);
+  // A call through a workspace answers in the spelling that workspace accepts
+  // back, so the document and the hit it named carry no absolute root prefix.
+  let document_model = path::model(&document, Some(&root));
+  let target_model = path::model(&target, Some(&root));
+  assert_eq!(answer.path, document_model);
   assert_eq!(
-    answer.servers[0].locations,
-    vec![sigil_protocol::rpc::lsp::LspLocation {
-      path: path::display(&target),
-      line: 1,
-      column: 5,
-    }]
+    document_model,
+    format!("src{}main.rs", std::path::MAIN_SEPARATOR)
+  );
+  assert_eq!(
+    target_model,
+    format!("src{}lib.rs", std::path::MAIN_SEPARATOR)
+  );
+  // The target's own line and character survive the projection: the answer
+  // names a place a `read` call takes, not a UTF-16 offset.
+  assert_eq!(
+    answer.page.text,
+    format!(
+      "## rust-analyzer (1 location)\n\
+       \n\
+       | Path | Line | Column |\n\
+       | --- | --- | --- |\n\
+       | {} | 1 | 5 |",
+      target_model
+    )
   );
   drop(peer);
   services.stop_workspace("proj");
@@ -125,6 +146,7 @@ async fn references_carry_the_declaration_flag_and_an_empty_answer_is_not_an_err
         "line": 2,
         "column": 1,
         "include_declaration": false,
+        "selector": ["raw"],
     }),
     5_000,
   );
@@ -144,9 +166,12 @@ async fn references_carry_the_declaration_flag_and_an_empty_answer_is_not_an_err
   };
   let answer: sigil_protocol::rpc::lsp::LspLocationsResult =
     serde_json::from_value(result).expect("locations shape");
-  assert_eq!(answer.servers.len(), 1);
-  assert!(answer.servers[0].locations.is_empty());
-  assert_eq!(answer.servers[0].error, None);
+  // An empty answer is the server's section with an empty table: the caller
+  // sees which server said nothing, and nothing here is an error.
+  assert_eq!(
+    answer.page.text,
+    "## rust-analyzer (0 locations)\n\n| Path | Line | Column |\n| --- | --- | --- |"
+  );
   drop(peer);
   services.stop_workspace("proj");
 }
@@ -190,7 +215,13 @@ async fn hover_flattens_markup_and_projects_its_range() {
   let task = navigation_task(
     "n1",
     sigil_protocol::rpc::methods::METHOD_LSP_HOVER,
-    json!({ "workspace": "proj", "path": "src/main.rs", "line": 1, "column": 4 }),
+    json!({
+        "workspace": "proj",
+        "path": "src/main.rs",
+        "line": 1,
+        "column": 4,
+        "selector": ["raw"],
+    }),
     5_000,
   );
   let terminal = tokio::time::timeout(
@@ -205,14 +236,15 @@ async fn hover_flattens_markup_and_projects_its_range() {
   };
   let answer: sigil_protocol::rpc::lsp::LspHoverResult =
     serde_json::from_value(result).expect("hover shape");
-  assert_eq!(answer.servers.len(), 1);
-  assert_eq!(answer.servers[0].contents, "fn main() -> ()");
+  // The markup's own text is relayed line for line, and the span the server
+  // attributed it to is stated in the document's own 1-based characters. The
+  // document is named the way the workspace call takes it back.
+  let model = path::model(&document, Some(&root));
+  assert_eq!(answer.path, model);
+  assert_eq!(model, format!("src{}main.rs", std::path::MAIN_SEPARATOR));
   assert_eq!(
-    answer.servers[0].range,
-    Some(sigil_protocol::rpc::lsp::LspRange {
-      start: sigil_protocol::rpc::lsp::LspPoint { line: 1, column: 4 },
-      end: sigil_protocol::rpc::lsp::LspPoint { line: 1, column: 8 },
-    })
+    answer.page.text,
+    format!("## rust-analyzer\n\nfn main() -> ()\n\nrange: `{model}`:1:4-1:8")
   );
   drop(peer);
   services.stop_workspace("proj");
@@ -260,7 +292,10 @@ async fn a_document_no_server_holds_answers_an_empty_fan_out() {
   };
   let answer: sigil_protocol::rpc::lsp::LspLocationsResult =
     serde_json::from_value(result).expect("locations shape");
-  assert!(answer.servers.is_empty());
+  // No server answered, so the document has no sections at all: it is empty
+  // rather than a heading for a server nothing was asked of.
+  assert!(answer.page.text.is_empty());
+  assert_eq!(answer.page.total_lines, 0);
   assert_eq!(
     services.service_status("proj", SERVER),
     WorkspaceStatus::Stopped,

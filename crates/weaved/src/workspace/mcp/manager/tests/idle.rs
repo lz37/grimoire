@@ -24,7 +24,7 @@ async fn opening_a_workspace_starts_nothing_and_reads_never_start_one() {
 
   let error = harness
     .runtime
-    .describe(&workspace, server, "echo")
+    .describe(&workspace, server, "echo", None)
     .await
     .expect_err("no server is running");
   assert_eq!(error.reason(), Some(REASON_MCP_STOPPED));
@@ -201,7 +201,7 @@ async fn using_a_server_restarts_its_idle_window() {
   // describe and call are uses as well.
   harness
     .runtime
-    .describe(&workspace, server, "echo")
+    .describe(&workspace, server, "echo", None)
     .await
     .expect("describe");
   harness

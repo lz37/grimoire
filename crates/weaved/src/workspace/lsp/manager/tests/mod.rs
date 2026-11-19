@@ -177,6 +177,9 @@ fn config_json() -> String {
 /// streaming entry can be driven end to end through the registry.
 fn served(label: &str) -> (PathBuf, Arc<LspRuntime>, Arc<Registry>, Peer) {
   let (root, _file) = project(label);
+  // A registry canonicalizes a root at open, so the root a test reasons about is
+  // the same one the node projects its answers against.
+  let root = std::fs::canonicalize(&root).expect("canonical root");
   std::fs::write(root.join(".lsp.json"), config_json()).expect("write the workspace configuration");
   let registry = Registry::new();
   registry

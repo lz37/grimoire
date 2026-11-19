@@ -34,9 +34,18 @@ async fn the_streaming_entry_answers_a_publish_within_its_deadline() {
   let answer: sigil_protocol::rpc::lsp::LspDiagnosticsResult =
     serde_json::from_value(result).expect("diagnostics shape");
   assert_eq!(answer.version, 1);
-  assert_eq!(answer.servers.len(), 1);
-  assert_eq!(answer.servers[0].error, None);
-  assert_eq!(answer.servers[0].diagnostics[0]["message"], "unused");
+  // The publish is the server's section of the one document: a diagnostic with
+  // no range still carries its severity and message at the place it named.
+  assert_eq!(
+    answer.page.text,
+    "1:## rust-analyzer (1 diagnostic)\n\
+     2:\n\
+     3:| Line | Column | Severity | Source | Code | Message |\n\
+     4:| --- | --- | --- | --- | --- | --- |\n\
+     5:| 0 | 0 | warning |  |  | unused |"
+  );
+  assert_eq!(answer.page.total_lines, 5);
+  assert!(!answer.page.truncated);
   drop(driven.join().expect("peer"));
   services.stop_workspace("proj");
 }

@@ -98,18 +98,42 @@ fn list_shapes_carry_names_kinds_and_sizes() {
         size: Some(42),
       }],
       total: 9,
-      truncated: true,
-      next_selector: Some(vec!["11-20".to_string()]),
+      page: ReadPage {
+        text: "1:| Name | Kind | Size |".to_string(),
+        first_line: 1,
+        last_line: 1,
+        total_lines: 3,
+        truncated: true,
+        next_selector: Some(vec!["folded:2-3".to_string()]),
+      },
     }),
     json!({
         "path": "/home/dev/proj/src",
         "entries": [{ "name": "a.ts", "kind": "file", "size": 42 }],
         "total": 9,
-        "truncated": true,
-        "next_selector": ["11-20"],
+        "page": {
+            "text": "1:| Name | Kind | Size |",
+            "first_line": 1,
+            "last_line": 1,
+            "total_lines": 3,
+            "truncated": true,
+            "next_selector": ["folded:2-3"],
+        },
     })
   );
-  assert_eq!(MAX_LIST_ENTRIES, 2000);
+}
+
+/// One wire page for the assertions below: they check the envelope, not a
+/// layout another family's test owns.
+fn sample_page(text: &str, total_lines: u64) -> ReadPage {
+  ReadPage {
+    text: text.to_string(),
+    first_line: 1,
+    last_line: 1,
+    total_lines,
+    truncated: false,
+    next_selector: None,
+  }
 }
 
 #[test]
@@ -124,24 +148,25 @@ fn navigation_shapes_are_field_triples_with_no_address() {
       server: None,
       include_declaration: None,
       selector: None,
-      selector_profile: None,
     }),
     json!({ "workspace": "proj", "path": "src/a.rs", "line": 3, "column": 5 })
   );
-  let profiled = to_json(LspPositionParams {
+  // A symbol and an occurrence suffix travel as one string, so a caller that
+  // cannot count a column still addresses one character.
+  let by_symbol = to_json(LspPositionParams {
     workspace: "proj".to_string(),
     path: "src/a.rs".to_string(),
     line: 3,
-    column: Some(5),
-    symbol: Some("main".to_string()),
+    column: None,
+    symbol: Some("main#2".to_string()),
     server: Some("rust-analyzer".to_string()),
     include_declaration: Some(false),
     selector: Some(vec!["1-5".to_string()]),
-    selector_profile: Some(SelectorProfile::Logical),
   });
-  assert_eq!(profiled["include_declaration"], json!(false));
-  // The profile is the one key that says which grammar `selector` is written in.
-  assert_eq!(profiled["selector_profile"], json!("logical"));
+  assert_eq!(by_symbol["symbol"], json!("main#2"));
+  assert_eq!(by_symbol["include_declaration"], json!(false));
+  assert_eq!(by_symbol["selector"], json!(["1-5"]));
+  assert!(by_symbol.get("column").is_none());
   assert_eq!(
     to_json(LspLocation {
       path: "/home/dev/proj/src/lib.rs".to_string(),
@@ -150,67 +175,24 @@ fn navigation_shapes_are_field_triples_with_no_address() {
     }),
     json!({ "path": "/home/dev/proj/src/lib.rs", "line": 3, "column": 1 })
   );
+  // Every read result is one document plus the fields that name it: no second,
+  // per-server copy of the answer reaches the wire.
   let locations = to_json(LspLocationsResult {
     workspace: "proj".to_string(),
     path: "/home/dev/proj/src/a.rs".to_string(),
-    servers: vec![
-      LspLocationsServer {
-        server: "rust-analyzer".to_string(),
-        locations: Vec::new(),
-        total: 0,
-        truncated: false,
-        next_selector: None,
-        error: None,
-      },
-      LspLocationsServer {
-        server: "eslint".to_string(),
-        locations: Vec::new(),
-        total: 0,
-        truncated: false,
-        next_selector: None,
-        error: Some(ProtocolError::new(ErrorCode::LspUnavailable, "exited")),
-      },
-    ],
-    page: None,
+    page: sample_page("1:| rust-analyzer | /w/lib.rs | 3 | 1 |", 1),
   });
-  // An empty answer and a failed server are different rows, never collapsed.
-  assert_eq!(locations["servers"][0]["locations"], json!([]));
-  assert!(locations["servers"][0].get("error").is_none());
-  assert_eq!(
-    locations["servers"][1]["error"]["code"],
-    json!("lsp_unavailable")
-  );
+  assert_eq!(locations["page"]["total_lines"], json!(1));
+  assert!(locations.get("servers").is_none());
   assert!(!locations.to_string().contains("res://"));
-  // An item answer carries no rendered page: the rows are the page.
-  assert!(locations.get("page").is_none(), "{locations}");
-
-  assert_eq!(
-    to_json(LspHoverResult {
-      workspace: "proj".to_string(),
-      path: "/home/dev/proj/src/a.rs".to_string(),
-      servers: vec![LspHoverServer {
-        server: "rust-analyzer".to_string(),
-        contents: "fn main()".to_string(),
-        range: Some(LspRange {
-          start: LspPoint { line: 3, column: 1 },
-          end: LspPoint { line: 3, column: 9 },
-        }),
-        error: None,
-      }],
-      total: 1,
-      truncated: false,
-      next_selector: None,
-      page: None,
-    })["servers"][0],
-    json!({
-        "server": "rust-analyzer",
-        "contents": "fn main()",
-        "range": {
-            "start": { "line": 3, "column": 1 },
-            "end": { "line": 3, "column": 9 },
-        },
-    })
-  );
+  let hover = to_json(LspHoverResult {
+    workspace: "proj".to_string(),
+    path: "/home/dev/proj/src/a.rs".to_string(),
+    page: sample_page("## rust-analyzer\n\nfn main", 3),
+  });
+  assert_eq!(hover["page"]["text"], json!("## rust-analyzer\n\nfn main"));
+  assert!(hover.get("servers").is_none());
+  assert!(hover.get("total").is_none());
 }
 
 #[test]
@@ -237,8 +219,6 @@ fn resource_shapes_carry_pages_templates_and_text_only() {
       resources: vec![json!({ "uri": "file:///a", "name": "a" })],
       templates: vec![json!({ "uriTemplate": "file:///{p}", "name": "t" })],
       total: 3,
-      truncated: true,
-      next_selector: Some(vec!["3-3".to_string()]),
       error: None,
     }),
     json!({
@@ -246,8 +226,6 @@ fn resource_shapes_carry_pages_templates_and_text_only() {
         "resources": [{ "uri": "file:///a", "name": "a" }],
         "templates": [{ "uriTemplate": "file:///{p}", "name": "t" }],
         "total": 3,
-        "truncated": true,
-        "next_selector": ["3-3"],
     })
   );
   assert_eq!(
@@ -259,18 +237,16 @@ fn resource_shapes_carry_pages_templates_and_text_only() {
     }),
     json!({ "workspace": "proj", "server": "docs", "uri": "file:///a" })
   );
-  // A text part carries its text; a binary part carries the placeholder and
-  // never the bytes, because `text` is the only content field there is.
+  // A part names its own URI and media type; the text it carries is the page's,
+  // and a binary part is a placeholder line there rather than a field here.
   assert_eq!(
     to_json(McpResourceContents {
       uri: "file:///a.png".to_string(),
       mime_type: Some("image/png".to_string()),
-      text: Some("[Binary content: image/png, 24 base64 chars]".to_string()),
     }),
     json!({
         "uri": "file:///a.png",
         "mimeType": "image/png",
-        "text": "[Binary content: image/png, 24 base64 chars]",
     })
   );
   assert_eq!(
@@ -279,21 +255,19 @@ fn resource_shapes_carry_pages_templates_and_text_only() {
       contents: vec![McpResourceContents {
         uri: "file:///a".to_string(),
         mime_type: None,
-        text: Some("1:hi".to_string()),
       }],
-      first_line: Some(1),
-      last_line: Some(1),
-      total_lines: Some(1),
-      truncated: false,
-      next_selector: None,
+      page: sample_page("1:hi", 1),
     }),
     json!({
         "server": "docs",
-        "contents": [{ "uri": "file:///a", "text": "1:hi" }],
-        "first_line": 1,
-        "last_line": 1,
-        "total_lines": 1,
-        "truncated": false,
+        "contents": [{ "uri": "file:///a" }],
+        "page": {
+            "text": "1:hi",
+            "first_line": 1,
+            "last_line": 1,
+            "total_lines": 1,
+            "truncated": false,
+        },
     })
   );
 }

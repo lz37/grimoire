@@ -11,6 +11,7 @@
 //!   totalLines, nextSelector?, truncated}`
 //! * `read_job_page(inputJson) -> {text, firstLine, pageStart, lastLine,
 //!   totalLines, nextSelector?, truncated, jobIndices}`
+//! * `read_results(inputJson) -> {results, total, page}`
 //! * `parse_image_selector(inputJson) -> {image, transform?}`
 //! * `image_transform(inputJson) -> transform?`
 //!
@@ -24,12 +25,16 @@ use serde::{Deserialize, Serialize};
 use sigil_protocol::error::{ErrorCode, ProtocolError};
 use sigil_protocol::rpc::fs::FsImageTransform;
 use sigil_protocol::rpc::job::JobInfo;
+use sigil_protocol::rpc::result::ResultInfo;
 use vfs_core::{
-  Capability, CapabilityUnit, ImageSelection, LineError, LinePage, Selector, plan_items,
-  read_text_page,
+  Capability, CapabilityUnit, ImageSelection, LineError, LinePage, RESULT_LIST, Selector,
+  plan_items, read_text_page,
 };
 use vfs_render::jobs::{JobFailure, JobRow, read_jobs};
+use vfs_render::results::read_results as render_results;
 use wasm_bindgen::prelude::wasm_bindgen;
+
+mod mcp;
 
 /// The item budget the span API uses: the contract gives the host no second
 /// budget, so the core serves every unit the selector names up to `total`.
@@ -148,6 +153,18 @@ struct JobPageInput<'a> {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ImageInput {
+  #[serde(default)]
+  tokens: Vec<String>,
+}
+
+/// `read_results` input: one agent's catalogue and the selector tokens.
+///
+/// The rows are the wire's own `ResultInfo`, so nothing is renamed on the way in
+/// or out: the host hands over what its store listed, and the answer is the wire
+/// `ResultListResult`.
+#[derive(Deserialize)]
+struct ResultListInput {
+  results: Vec<ResultInfo>,
   #[serde(default)]
   tokens: Vec<String>,
 }
@@ -293,6 +310,24 @@ pub fn read_job_page(input_json: &str) -> Result<String, String> {
   })
 }
 
+/// Render one page of the retained result catalogue.
+///
+/// The document and the page are the shared renderer's: it sorts the rows by id,
+/// lays out the table and hands the tokens to the line core, so this export
+/// carries only the rows and the tokens across. The answer is the wire
+/// `ResultListResult` unchanged, which is what makes a host store and a node's
+/// store the same listing for the same results.
+///
+/// # Errors
+/// Returns the native protocol error for an invalid selector or input shape.
+#[wasm_bindgen]
+pub fn read_results(input_json: &str) -> Result<String, String> {
+  let input: ResultListInput = decode(input_json)?;
+  let result = render_results(input.results, &input.tokens)
+    .map_err(|error| failure(error.protocol(RESULT_LIST.action.as_ref())))?;
+  encode(&result)
+}
+
 /// Decide whether one read selector is an image read and which transform it names.
 ///
 /// The grammar is the core's; this export only carries the tokens across.
@@ -360,7 +395,10 @@ mod tests {
   use serde_json::{Value, json};
   use vfs_core::fold::CONTINUATION;
 
-  use super::{image_transform, parse_image_selector, read_lines, select_items, validate_selector};
+  use super::{
+    image_transform, parse_image_selector, read_lines, read_results, select_items,
+    validate_selector,
+  };
 
   /// A text capability shaped like the node's `fs.read`.
   fn line_capability() -> Value {
@@ -701,5 +739,113 @@ mod tests {
     let error = image_transform(&json!({ "tokens": ["1-2"] }).to_string()).expect_err("text");
     let body: Value = serde_json::from_str(&error).expect("error json");
     assert_eq!(body["data"]["kind"], "img_combined");
+  }
+
+  /// Three stored results, deliberately listed out of identity order.
+  fn result_rows() -> Value {
+    json!([
+      {
+        "id": "2-1",
+        "bytes": 20,
+        "lines": 2,
+        "created_s": 1_700_000_000,
+        "last_read_s": 1_700_000_010,
+        "closed": true,
+      },
+      {
+        "id": "1-1k",
+        "bytes": 30,
+        "lines": 3,
+        "created_s": 1_700_000_000,
+        "last_read_s": 1_700_000_020,
+        "closed": false,
+      },
+    ])
+  }
+
+  fn read_results_page(tokens: &[&str]) -> Value {
+    let input = json!({ "results": result_rows(), "tokens": tokens });
+    serde_json::from_str(&read_results(&input.to_string()).expect("page")).expect("json")
+  }
+
+  #[test]
+  fn read_results_answers_the_native_renderer_unchanged() {
+    let rows: Vec<sigil_protocol::rpc::result::ResultInfo> =
+      serde_json::from_value(result_rows()).expect("rows");
+    let tokens = vec!["2-2".to_string()];
+    let input = json!({ "results": rows.clone(), "tokens": &tokens });
+    let exported = read_results(&input.to_string()).expect("page");
+    let native =
+      serde_json::to_string(&vfs_render::results::read_results(rows, &tokens).expect("page"))
+        .expect("json");
+    // The adapter renames, reorders and drops nothing the renderer produced.
+    assert_eq!(exported, native);
+  }
+
+  #[test]
+  fn read_results_sorts_by_identity_and_serves_one_page() {
+    let page = read_results_page(&[]);
+    let ids: Vec<&str> = page["results"]
+      .as_array()
+      .expect("rows")
+      .iter()
+      .map(|row| row["id"].as_str().expect("id"))
+      .collect();
+    let text = "1:| Result | Status | Lines | Bytes |\n\
+      2:| --- | --- | --- | --- |\n\
+      3:| 1-1k | running | 3 | 30 |\n\
+      4:| 2-1 | closed | 2 | 20 |";
+    assert_eq!(page["total"], 2);
+    assert_eq!(ids, ["1-1k", "2-1"]);
+    assert_eq!(page["page"]["text"], text);
+    assert_eq!(page["page"]["first_line"], 1);
+    assert_eq!(page["page"]["last_line"], 4);
+    assert_eq!(page["page"]["total_lines"], 4);
+    assert_eq!(page["page"]["truncated"], false);
+    assert!(page["page"].get("next_selector").is_none());
+  }
+
+  #[test]
+  fn read_results_pages_rows_and_names_the_continuation() {
+    let page = read_results_page(&["2-3"]);
+    let ids: Vec<&str> = page["results"]
+      .as_array()
+      .expect("rows")
+      .iter()
+      .map(|row| row["id"].as_str().expect("id"))
+      .collect();
+    assert_eq!(ids, ["1-1k"]);
+    assert_eq!(page["total"], 2);
+    assert_eq!(page["page"]["last_line"], 3);
+    assert_eq!(page["page"]["truncated"], true);
+    assert_eq!(page["page"]["next_selector"], json!(["4-4"]));
+  }
+
+  #[test]
+  fn read_results_an_empty_catalogue_says_so() {
+    let input = json!({ "results": [], "tokens": [] });
+    let page: Value =
+      serde_json::from_str(&read_results(&input.to_string()).expect("page")).expect("json");
+    assert_eq!(page["results"], json!([]));
+    assert_eq!(page["total"], 0);
+    assert_eq!(page["page"]["text"], "1:No results.");
+    assert_eq!(page["page"]["total_lines"], 1);
+  }
+
+  #[test]
+  fn read_results_projects_selector_refusals_with_the_listing_action() {
+    let input = json!({ "results": result_rows(), "tokens": ["10-5"] });
+    let body: Value =
+      serde_json::from_str(&read_results(&input.to_string()).expect_err("bad")).expect("json");
+    assert_eq!(body["code"], "bad_frame");
+    assert_eq!(body["data"]["reason"], "invalid_selector");
+    assert_eq!(body["data"]["token"], "10-5");
+    assert_eq!(body["data"]["action"], "result.list");
+
+    let mixed = json!({ "results": result_rows(), "tokens": ["1-2", "folded:1-1"] });
+    let body: Value =
+      serde_json::from_str(&read_results(&mixed.to_string()).expect_err("mixed")).expect("json");
+    assert_eq!(body["data"]["kind"], "mixed_units");
+    assert_eq!(body["data"]["action"], "result.list");
   }
 }
