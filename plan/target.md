@@ -1,694 +1,526 @@
-# Grimoire Pkl 工具契约全量落地执行文档
+# 虚拟阅读面实施流程与代码样例
 
-> 2026-11-17。本文是实施顺序、模块边界和验收清单，不把目标写成当前能力。
+> 2026-11-18。虚拟阅读面的 Markdown 呈现与共享行处理实施计划。
 >
-> `plan/plan.md` §22–§29 是行为背景；`conformance/tools/*.pkl` 是模型面、target、selector、执行模式和 advisory 的机器可读真源。冲突时先修 Pkl 或明确修订契约，不在代码里偷偷采用第三套规则。
+> 行为契约见 `plan/read-surface.md`。P0-P10 已完成，旧计划与验收见 `5307ff7:plan/target.md`、`plan/plan.md` §21 和 `docs/mode-acceptance.md`。
 
-## 0. 总结论
+## 1. 起点与完成目标
 
-采用一条单一生产链：
+在现有 41 个平铺工具、Pkl 契约和 native/WASM 核心上，将虚拟阅读面统一为 Markdown，并与文件读取共用行处理核心。
 
-**Pkl → 编译期宏求值与归一化 → Arcanist 工具注册表 / target 与 advisory 元数据 → 业务 operations → native 或 host ports。**
+**所有虚拟阅读面都呈现为 Markdown；`read` 读取实际文件时保持原文。两者共用折行、选择、编号和续读。**
 
-另有三条共享 Rust 核心链，不在 TypeScript 重写算法：
+阅读规则：
 
-- `familiar/crates/schema-ts`：native 给 weaved 节点端，WASM 给 dsh 端/global MCP；同一包也可供前端复用；
-- `crates/vfs-core` + `crates/result-core`：native 给 weaved，WASM 给宿主 global result provider；
-- `crates/image-core`：仅在节点 native 编译，给图片读取做真实裁剪/缩放；不做 WASM 包，dsh/前端只接收处理后的图片附件。
+- 按内容来源分流：实际文件、global 已有文本和 result 已捕获正文直接进入行核心；目录、列表、状态、搜索等生成视图先排成 Markdown。`read` 是读取入口，不能仅凭工具名决定内容格式。
+- 文本使用 logical 行坐标及其 folded 叠层，默认 `folded:1-2000`。每折行 240 个内容 grapheme，随后添加 `N:` / `↳` 注解；页可以切在逻辑行中间。
+- `raw` 去掉编号，与 `folded:` 互斥。显式范围完整服务，续读使用同坐标的闭区间 `next_selector`。
+- 静态阅读用 `next_selector`；一次性执行结果超出内联窗口后，复用 result 存储和续读。
+- global 返回虚拟路径，node 返回目标平台绝对路径，ws 返回 workspace 根相对路径；内部身份与版本沿用现有语义。
+- 沿用现有 41 个工具的 target、权限、图片能力和 timeout 契约。
 
-最终一次性删除 15 个 grouped 工具及旧 `node/workspace/anchor/global_*` 模型面，只注册 Pkl 声明的 41 个平铺工具。开发期间可以逐层实现和测试，但不公开半套兼容面。
+待评审调整：`lsp_capabilities` / `lsp_stat` 增加 selector，`lsp_request` 增加 resultable，见 `plan/read-surface.md` §3.4。R4 给出对应实施步骤。
 
-## 1. 当前基线与本轮已修正声明
+各项安排的实际问题、备选做法和取舍见 §7：阅读规则在 §7.1，代码复用在 §7.2，工具差异在 §7.3，实施顺序在 §7.4。
 
-### 1.1 代码事实
+## 2. 结构与复用
 
-- 当前模型面仍是 15 个 grouped 工具；41 个 Pkl 文件没有生产消费者。
-- `familiar/crates/schema-ts` 已是 weaved `mcp.describe` 的唯一 schema→TS 渲染核心；code-mode 渲染有库和测试，但没有生产调用方。
-- 当前 selector 主要是 numeric/logical line；Pkl 的 folded、item、real-line、image profile 需要完整落地。
-- 当前 LSP 只有部分查询；target 要求的其余 LSP 操作、workspace-only 校验和写后诊断仍需补齐。
-- 当前没有统一 `wait`、global execution result、权限化 `subagent`、idle wake；`ws_open` 也不会自动启动 MCP。
-- 当前图片路径只做格式校验、字节读取、分片与附件保存；没有 crop/scale。
-
-### 1.2 已写入 Pkl 的修正
-
-1. `TargetParameter.kinds` 结构化声明 `global/node/workspace`；`SelectorParameter.profile` 结构化声明 `logical/item/real-line/image`。它们是内部元数据，宏生成模型 JSON Schema 时必须删除。
-2. 所有 `lsp_*` 只接受 `ws:<workspace>`；global 和裸 node 都没有 LSP。
-3. LSP timeout 统一为必填整数秒、5–300；`shell` 与 `mcp_tool_call` 的 timeout 都是必填整数毫秒、最小 1，不虚构 300 秒上限。
-4. `shell.description` 是可选的调用级显示摘要；`job_ls` / `job_kill` 参数不变。后台 job 保存并投影这个摘要。
-5. `edit` / `write` 同时声明：
-   - `lsp-diagnostics`：workspace 内、配置 LSP 匹配变更文档时，返回同一 mutation version 的非空 error/warning/information/hint；
-   - `lsp-config`：缺少匹配配置时的条件建议；
-   - `edit` 另保留 `retry`。
-6. `delete` 不声明自动 LSP 诊断。删除后的 deleted URI 没有有效文档诊断，其他文件也缺乏 workspace 级版本与完成信号；不能用空结果制造安全假象。
-7. `mcp_call` / `mcp_describe` 改名为 `mcp_tool_call` / `mcp_tool_describe`，与 `mcp_reload` 等 server 生命周期操作明确分名；旧名称不保留 alias。
-8. 删除重复的 `ws_reload`，工具总数降为 41；LSP/MCP 配置重载分别由 `lsp_reload` / `mcp_reload` 承担。
-9. `mcp_reload`、`lsp_reload` 的 timeout 只限制等待，不取消已接受 reload；`ws_close` 增加必填毫秒 timeout，并声明 `ws_in_use` 与 `ws_close_in_progress` 失败路径。
-10. `selector-cases` 仅是回归语料；selector 及所有双实现模块必须收敛到单 Rust core 的 native/WASM 编译产物，见 §8.2。
-
-本轮 Pkl 的 `lsp-diagnostics` 是对 `plan/plan.md` §29 的明确修订。实施第一阶段必须同步 §29.1 的 `carries`、§29.2/§29.4 的矩阵和验收，不得保留“write/edit 不得产生 diagnostics”的旧句子。
-
-## 2. 权威边界与不变式
-
-### 2.1 Pkl 负责什么
-
-Pkl 直接决定：
-
-- `name`、`description`、`parameters`、`required`；
-- `adapter`、`execution`、`execution_parameter`、`interruptible`；
-- `resultable`、`next_selectable`、`advisories`；
-- 参数附带的 `target.kinds` 与 `selector.profile`；
-- object 的 `properties/required/additionalProperties`、enum、整数上下限和数组 item 形状。
-
-`Tool.Tool.description`、参数 description、Advisory.condition 都复制给模型或供人审计；**运行时不解析这些自然语言字符串推导行为**。机器行为只读结构化字段。
-
-工具级和嵌套参数级 `description` 提到其他 Grimoire 工具时，精确工具名必须用 Markdown 反引号包裹，例如 `` `result_read` ``、`` `mcp_tool_call` ``；普通英文动词不机械加引号。P0 的结构扫描覆盖所有 description，不允许只修顶层示例。
-
-### 2.2 TypeScript 负责什么
-
-- 编译期把 Pkl 归一化为 JSON-safe `ToolContract[]`；
-- 注册 `adapter -> operation`；
-- target/default/permission 解析与调用编排；
-- dsh/host 适配、异步工作所有权、消息和存储；
-- 将核心返回的中立 DTO 投影成工具结果，不重复实现 fold/selector/schema/image 算法。
-
-### 2.3 Rust 负责什么
-
-- schema→TS/Markdown、selector/VFS、result 字节与页面、图片像素处理；
-- weaved RPC 与节点资源生命周期；
-- 同一核心跨 native/WASM 的确定性输出。
-
-### 2.4 全局不变式
-
-- 41 个工具、23 个 `next_selectable`、2 个 `resultable`、1 个 `interruptible`；只允许 Pkl 改变这些集合。
-- 只有 `subagent` 是 async，只有 `shell` 是 `by_parameter(run_in_background)`，只有 `wait` 可中断。
-- `kinds/profile` 不出现在模型 JSON Schema；description 不被代码解析。
-- 所有 target 先过权限，再做存在性检查和 RPC；拒绝统一为 `target_denied`。
-- 所有 LSP 与 LSP advisory 只在 workspace 生效。
-- 静态资源走 `next_selector`，动态执行溢出走 result；`mcp_res` 永不转 result。
-- foreground shell 无 advisory；后台 job/subagent 完成通知归生产者，`wait` 不拥有或转发它们。
-- native 与 WASM 调同一 Rust 函数；TS 不得出现第二套算法。
-
-## 3. 目标结构
+### 2.1 固定管线
 
 ```mermaid
 flowchart LR
-  Pkl[conformance/tools/*.pkl] --> Macro[compile-time Pkl macro]
-  Macro --> Catalog[ToolContract catalog]
-  Catalog --> Registry[41-tool registry]
-  Registry --> Pipeline[target/permission/execute/project]
-  Pipeline --> Ops[adapter operations]
-  Ops --> Host[dsh/host ports]
-  Ops --> Sigil[Sigil RPC / weaved]
-
-  Schema[JSON Schema / MCP catalog] --> SchemaTs[familiar-schema-ts]
-  SchemaTs --> SchemaNative[native weaved]
-  SchemaTs --> SchemaWasm[schema-ts WASM]
-  SchemaWasm --> GlobalDescribe[host/global describe + frontend]
-
-  Vfs[vfs-core] --> ResultCore[result-core]
-  Vfs --> VfsNative[native selectors]
-  Vfs --> VfsWasm[host WASM]
-  ResultCore --> ResultNative[node/ws results]
-  ResultCore --> ResultWasm[global result WASM]
-
-  Image[image-core + image crate] --> ImageNative[node image transform]
+  S["实际文件 / 已有正文"] --> C["vfs-core: fold / selector / merge / 编号 / next"]
+  V["虚拟状态 / 列表事实"] --> P["按 target 投影路径"]
+  P --> R["vfs-render: 逐行 Markdown"]
+  R --> C
+  M["schema-ts 等已有 Markdown"] --> C
+  C --> A["adapter: facts / next / advisory / 附件"]
 ```
 
-## 4. 编译期 Pkl contract kernel
+生成视图的路径与布局在分页前确定，其标题、表头、空行和正文共用一份行坐标与预算。实际文件和已存正文直接供给核心，保留内容及其逻辑行；adapter 封装核心返回的页面。
 
-### 4.1 依赖与构建
+### 2.2 现有代码与落点
 
-新增为开发/构建依赖，而不是运行时依赖：
+| 位置                                                                         | 做法                                                                                  |
+| ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| `crates/vfs-core/src/lines.rs`、`text.rs`、`fold.rs`                         | 保留 `LineSource`、`read_lines`、`read_text_page` 和 fold；去掉字节页预算，统一行语义 |
+| `crates/vfs-render`（新增）                                                  | 按具体 DTO 逐行生成虚拟阅读面的 Markdown；实际文件与已有正文直接使用行核心            |
+| `crates/vfs-core-wasm`、`packages/vfs-core-wasm`                             | 复用现有构建、加载和 JSON 边界，调用同一 Rust renderer/core                           |
+| `familiar/crates/schema-ts`、`packages/schema-ts`                            | 复用现有 describe Markdown 产出，直接接入行核心                                       |
+| `crates/result-core`、`crates/result-core-wasm`、`packages/result-core-wasm` | 迁移读页和列表；复用存储、捕获、封存、TTL 与 JSONL                                    |
+| `packages/arcanist/src/selection/`                                           | 保留薄 WASM 调用和 `READ_CAPABILITIES`；删除 TS item 分页、旧 profile 和隐藏页限      |
+| `packages/arcanist/src/operations/`、`sources/`                              | 业务调用、事实合并与结果封装                                                          |
+| `packages/dsh-grimoire/src/adapter/result.ts`                                | 在正文与 advisory 块之间添加空行，保留附件与 value                                    |
 
-- `@pkl-community/pkl`：宏中求值；
-- `@pkl-community/pkl-typescript`：生成 raw Pkl DTO 类型；
-- `unplugin-macros`：在 build/test 编译期执行宏并内联值。
+### 2.3 职责分工
 
-接入点：
+- **Pipeline**：取数后按内容来源分流；已有正文直接读取，虚拟状态经过路径投影与 Markdown 布局，再共用分页。
+- **Ports & Adapters**：provider 负责 I/O，Rust core 负责计算，沿用 native/WASM 入口。
+- **组合**：具体 DTO 经布局函数生成行，通过现有 `LineSource` 接入核心；转义、行供给、fold 和分页各自复用。
 
-- `packages/arcanist` 的 esbuild 添加 macro plugin；
-- Vitest 添加同一 macro plugin；
-- macro 模块只含可擦除 TypeScript，使用 relative import，不依赖 `#arcanist/*` alias；
-- raw DTO 生成文件进入明确的 generated 目录并由 `.gitignore` 排除，`prebuild` / `pretest` / `precheck` 先生成；
-- 生产 `lib` 只含内联字面量，不含 Pkl evaluator、Pkl 文件路径或 `@pkl-community/*` import。
+renderer 按 `jobs`、`workspace`、`mcp`、`lsp`、`search` 等消费者分模块。各模块保留自己的字段映射，共享实际相同的处理。
 
-### 4.2 宏输入与输出
+## 3. 实施顺序
 
-伪代码：
+以下六步在同一开发批次完成。每个工具的 Pkl、producer、消费者和行为用例一起迁移，收尾统一切换。
 
-```ts
-// contracts/pkl.macro.ts：仅编译期运行
-export function loadContracts(): readonly ToolContract[] {
-  const files = sortedPklFiles('conformance/tools/*.pkl')
-  return files.map(evaluateAndNormalize)
-}
+### R1：先打通文件读取 + 一个列表
 
-// contracts/catalog.ts：被打包器在编译期替换为字面量
-import { loadContracts } from './pkl.macro.ts' with { type: 'macro' }
-export const CONTRACTS = loadContracts()
-```
+从现有 `read` 和 `job_ls` 入手：文件原文直接进入行核心，job 事实先生成 Markdown。用这两类内容走完 native 与 host 路径。
 
-归一化一次完成：
+1. 保留 `FileLines` 的原文供给、扫描、流式 `read_folded` 与版本观察，直接接入行核心。删除 `read_lines` / `read_text_page` 的 `byte_budget` 参数及 clip/提前停止分支，同步调用者。
+2. 同步 `selection/core.ts`、`lines.ts` 和 WASM 入参，删除 host 64 KiB 与 result 256 KiB 页限。存储、执行输出和传输限制保持各自作用域。
+3. 建立 `vfs-render` 的 job 列表布局，逐行生成 Markdown，经 `LineSource` 交给核心。
+4. `operations/job.ts` 保留 target 解析与事实合并，将 `readItems -> renderJobRow` 替换为合并事实后的统一渲染、分页。
+5. `job_ls.pkl` 改用 `Tool.selector`，同步 `job.list` 能力项。
 
-1. 按文件名排序求值，校验 `output.value` 是 `Tool.Tool`；
-2. 复制 description 原文；
-3. 把 `Mapping<String, Parameter>` 递归变成 JSON Schema object；
-4. 从参数提取 `kinds/profile` 到内部 metadata，再从模型 schema 删除；
-5. 保留 enum、minimum/maximum、items、封闭 object 与 required；
-6. 生成稳定的 `advisories` 顺序和 `trigger/kind/carries` 注册键；
-7. 校验 adapter、执行字段和互斥关系，失败让构建失败。
+完成后，文件仍返回原文，job 列表返回生成的 Markdown；文件长行与 job description 都按 240 grapheme 折行、跨页。跨 target job 列表使用一个全局坐标和一个 `next_selector`。
 
-宏返回 plain JSON value，不返回 Pkl object、class instance、函数或 Promise。
+### R2：迁完节点单源阅读
 
-### 4.3 注册表与 operation 绑定
+按数据所有者迁移：
 
-`createTools(CONTRACTS, OPERATIONS, runtime)` 只做组合：
+- `crates/weaved/src/fs/`：文件沿用原文读取；目录、glob、grep 的生成视图接入 Markdown renderer。移除搜索的固定 1000 条截断，`grep count` 统计完整匹配集合。
+- `crates/result-core/src/read.rs` 与列表入口：逻辑行对应真实捕获行，已有折行段按原序供给核心，保留捕获行号和 JSONL。
+- `crates/weaved/src/workspace/mcp/`：迁移列表、resource 列表、describe、resource；多段文本组成一个文档，附件保持原顺序与身份。
+- `crates/weaved/src/workspace/` 与 LSP：迁移 workspace 状态、服务列表、位置、诊断、hover、symbols、code actions；完整模型正文参与分页。
+- 单节点 job 调用同一 renderer；host 聚合接口返回完整事实。
 
-- 每个 contract 恰好对应一个 operation；
-- operation 名缺失、重复或有多余注册都在启动前失败；
-- `ToolSpec` 增加内部 metadata，但 dsh schema 仍只接收 name/description/parameters；
-- `packages/arcanist/src/tools/schema.ts` 与 dsh adapter 支持嵌套 object properties/required/additionalProperties；
-- `BUILT_IN_TOOL_POLICY` 只管 dsh 内建遮蔽，只有 `subagent` 从 inherit 改为 replace，其他插件工具不受影响。
+源文本和 schema-ts 已生成的 Markdown 直接进入核心。节点完成分页后，host 封装返回页面。
 
-通用管线只编排一次：
+### R3：迁完宿主阅读与聚合
 
-`schema validation → target/default 解析 → permission → operation → 中立 outcome → result/next 选择 → sync advisory 收集 → adapter 投影。`
+- `packages/arcanist/src/sources/global.ts`：文本 read 复用 `readLines`，目录/list 调用 WASM renderer。
+- node 注册表、workspace 列表、跨 target job 列表：按现有规则获取和过滤事实，由 Rust 稳定排序、生成 Markdown、分页。
+- `packages/dsh-grimoire/src/result/provider.ts`、`result/selection.ts`：result 正文按已捕获内容接入行核心，result 列表由事实生成 Markdown 后分页；删除 `selectResultItems`。
+- global MCP：复用现有 port 和 `schema-ts` WASM，在宿主完成渲染与分页。
 
-失败路径也经过同一个 outcome 投影，确保 `edit_ambiguous` 的 `retry` 带结构化 fields，而不是拼进错误文案后丢失。
+Rust 按 Unicode code point 排序一次：job 用 target + job id，其它集合用实际身份键。内存中保留合并所需的事实，Markdown 逐行供给；`next_selector` 对应合并文档。
 
-### 4.4 设计模式约束与代码样例
+### R4：收齐无 selector 的阅读缺口
 
-只使用下面四组模式。它们是函数注册、窄接口和显式状态迁移，不是新增 class 继承体系。
+按 §1 的待评审方案：
 
-#### Registry + Composition Root + Strategy
+1. `lsp_capabilities`、`lsp_stat` 增加可选 selector 和 `next_selectable = true`，读取 live 状态后走统一分页。
+2. `lsp_request` 增加 `resultable = true`。RPC 执行一次，成功响应中的文本原样供给，JSON 值渲染为确定性 fenced JSON，保留 `null` 与 absent 的区别。
+3. 同一文档进入既有捕获/预览链：小结果内联，溢出封存 result，`result_read` 从存储续读。协议与 TTL 错误沿现有错误通道返回。
 
-- **Registry** 只保存 `Pkl adapter -> operation`；**Composition Root** 只在 `createTools` 组装 catalog、operations 和 runtime；每个 operation 是可替换的 **Strategy**。
-- operation 是普通函数，不为 41 个工具建立 abstract class、factory 或逐工具继承树。
-- 启动前同时拒绝 missing 与 extra 注册；未知 adapter 不允许运行到调用时才失败。
+复用 result writer 的 feed/finish、内联阈值和所有者绑定。完成后为 41 个工具、25 个 next_selectable、3 个 resultable、1 个 interruptible。
 
-```ts
-type Operation = (args: ValidatedArgs, ctx: ToolContext) => Promise<ToolOutcome>
+### R5：路径与已认可的回执修复
 
-const OPERATIONS: Readonly<Record<string, Operation>> = {
-  'mcp.tool_call': mcpToolCall,
-  'mcp.tool_describe': mcpToolDescribe,
-  'mcp.reload': mcpReload,
-  'workspace.close': workspaceClose,
-  // 其余 operation 同样以函数注册，不建立工具基类。
-}
+路径投影随各读面迁移，在 renderer 之前完成；本步收齐可复制出口和回执。
 
-export function createTools(
-  contracts: readonly ToolContract[],
-  runtime: Runtime,
-  operations: Readonly<Record<string, Operation>> = OPERATIONS,
-): ToolSpec[] {
-  assertExactAdapters(contracts, operations) // missing 与 extra 都在启动前失败
-  return contracts.map((contract) => ({
-    name: contract.name,
-    description: contract.description,
-    parameters: contract.parameters,
-    execute: (args, ctx) =>
-      executeContract(contract, operations[contract.adapter]!, args, ctx, runtime),
-  }))
-}
-```
+- global 使用虚拟路径，node 使用远端平台原生绝对路径，ws 以 workspace 根为基准。
+- 使用数据所有者的平台路径解析，保留分隔符、盘符和大小写。正文、可复制字段与 next 参数共用模型路径；内部 canonical identity、observation 与版本保持原语义。
+- `ws_open`：open 成功 -> 启动 MCP -> 读取现有 `workspace.status` 的 `decorate` 投影 -> 返回。观察失败时，正文说明 open 已成功、当前状态未取得。
+- advisory：正文与每个 advisory 块之间添加 Markdown 空行，保留正文原字节和附件顺序、identity。
+- `job_kill`：`cancellation-requested` 显示请求取消；`already-finished` 显示已结束、未发信号。
 
-#### 固定 Pipeline，不用动态责任链
+### R6：一次性删除旧面并同步文档
 
-所有工具经过同一条固定顺序；步骤不能按 description 动态拼链，也不允许 operation 绕过权限直接调用 RPC。
+全部消费者迁完后：
 
-```ts
-async function executeContract(
-  contract: ToolContract,
-  operation: Operation,
-  rawArgs: unknown,
-  ctx: ToolContext,
-  runtime: Runtime,
-): Promise<Produced> {
-  const outcome = await (async (): Promise<ToolOutcome> => {
-    const args = validateArguments(contract.parameters, rawArgs)
-    const target = await resolveTarget(contract, args, ctx.defaultTarget)
-    await authorizeTarget(ctx.agentId, target, runtime.permissions)
-    return operation(args, { ...ctx, target, runtime })
-  })().catch(errorOutcome)
-  return projectOutcome(outcome, contract) // 成功和失败共用 next/result/advisory/error 投影
+1. 删除 `Tool.itemSelector`、`Tool.realLineSelector` 与旧 profile 声明；文本统一 `logical`，`read` 保留互斥 image 模式。
+2. 删除 Rust item 分页、`CapabilityUnit` 及旧 Item/RealLine 分支、`default_items` 和对应 WASM 导出，使用统一的行默认值。
+3. 删除 TS `selection/items.ts`、`selectResultItems`、旧布局、二次分页和兼容 re-export，收敛到现有 `READ_CAPABILITIES`。
+4. 更新变化的行为用例，删除绑定旧措辞和内部布局的断言。
+5. 同步 `docs/` 与 `plan/plan.md` 的目标段落，保留历史验收记录和 `e2e/.artifacts/`。
+
+## 4. 迁移覆盖表
+
+全部 41 个工具按以下归属迁移：
+
+| 组                        | 工具                                                                                                                                                                | 本轮动作                                                                              |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| 现有 logical（7）         | `lsp_code_actions`、`lsp_definition`、`lsp_diagnostics`、`lsp_hover`、`lsp_implementation`、`mcp_tool_describe`、`node_info`                                        | 保留语法，统一完整文档的布局与分页                                                    |
+| 现有 item（13）           | `glob`、`grep`、`job_ls`、`lsp_ls`、`lsp_references`、`lsp_symbols`、`lsp_type_definition`、`mcp_ls`、`mcp_res_ls`、`node_ls`、`result_ls`、`ws_ls`、`ws_stat`      | facts -> Markdown -> logical/folded                                                   |
+| 现有 real-line（2）       | `mcp_res`、`result_read`                                                                                                                                            | 并入 logical，支持同一 folded 默认页                                                  |
+| 文本 / 图片（1）          | `read`                                                                                                                                                              | 实际文件保持原文；目录等生成视图使用 Markdown；文本共用行核心，img 附件与互斥语法不变 |
+| 静态状态补分页（2，提案） | `lsp_capabilities`、`lsp_stat`                                                                                                                                      | 增加 selector，使用 next 续读                                                         |
+| 一次性调用（1，提案）     | `lsp_request`                                                                                                                                                       | 一次执行，Markdown 投影，溢出复用 result                                              |
+| 已有执行输出（2）         | `shell`、`mcp_tool_call`                                                                                                                                            | 保留执行与捕获策略，统一 result 读回                                                  |
+| 回执 / 消息（13）         | `delete`、`edit`、`job_kill`、`lsp_reload`、`lsp_rename`、`lsp_rename_file`、`mcp_reload`、`set_default_target`、`write`、`ws_close`、`ws_open`、`subagent`、`wait` | 保留回执与消息形态，按 R5 修正路径、指定回执和 advisory                               |
+
+## 5. 代码样例
+
+以下展示目标代码形态，沿用现有 DTO、import 和错误类型。新增部分为具体 renderer、行视图与薄 WASM 入口。
+
+### 5.1 Pkl：统一 selector helper
+
+已有 item/real-line 工具的对应参数统一改成：
+
+```pkl
+parameters {
+  ["selector"] = Tool.selector
 }
 ```
 
-#### Ports & Adapters
+`lsp_stat` 的拟议工具块如下；`lsp_capabilities` 同样增加可选 selector，保留自己的 path 参数。
 
-- 核心只暴露窄 DTO 接口；WASM、native RPC、host storage 和时钟都在边缘适配。
-- 适配器不做第二套算法。下面两个 `DescribePort` 最终必须进入同一个 `schema-ts` Rust 核心，只是一个经 native RPC、一个经 WASM。
+```pkl
+tool = new Tool.Tool {
+  name = "lsp_stat"
+  description = "Report language-server lifecycle and indexing status for the selected workspace."
+  adapter = "lsp.status"
+  next_selectable = true
 
-```ts
-type DescribePort = (input: DescribeInput) => Promise<DescribeDocument>
+  parameters {
+    ["target"] = Tool.workspaceTarget
+    ["selector"] = Tool.selector
+    ["timeout"] = Tool.boundedInteger("Request timeout in seconds, between 5 and 300", 5, 300)
+  }
 
-const wasmDescribePort =
-  (core: SchemaTsWasm): DescribePort =>
-  (input) =>
-    core.renderDescribe(input)
-
-const remoteDescribePort =
-  (rpc: RpcPort, target: NodeTarget): DescribePort =>
-  (input) =>
-    rpc.request(target.node, 'mcp.describe', { ...target, input })
+  required {
+    "timeout"
+  }
+}
 ```
 
-#### 生命周期 State Machine
+`lsp_request` 增加 `resultable = true`，续读交给 `result_read`。声明与对应运行时消费者一起落地。
 
-- MCP、LSP、job/subagent、workspace close 都集中定义状态和合法迁移；定时器、RPC 与通知只推进状态，不各自发明一套隐含状态。
-- 纯 transition 决定能否迁移，副作用在 manager 执行。`ws_close` 在发现其他 Agent holder 时不得先移除绑定或停止进程。
+### 5.2 Rust：具体布局 + 一个可复用的 cell writer
+
+这个例子显示目标、任务 ID、状态和描述。`JobRow` 中的 `&str` 直接引用已有字符串，省掉复制；完整列表按现有工具字段补齐。具体取舍见 §7.2 的 D17。
 
 ```rust
-pub enum WorkspaceState {
-    Open { holders: BTreeSet<AgentId> },
-    Closing { owner: AgentId },
-    Closed,
+pub struct JobRow<'a> {
+    pub target: &'a str,
+    pub id: &'a str,
+    pub status: &'a str,
+    pub description: &'a str,
 }
 
-pub fn begin_close(state: &mut WorkspaceState, caller: AgentId) -> Result<(), CloseError> {
-    match state {
-        WorkspaceState::Open { holders }
-            if holders.iter().any(|holder| *holder != caller) =>
-        {
-            return Err(CloseError::InUse);
+fn push_cell(out: &mut String, value: &str) {
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '|' => out.push_str("&#124;"),
+            '`' => out.push_str("&#96;"),
+            '\\' => out.push_str("&#92;"),
+            '*' => out.push_str("&#42;"),
+            '_' => out.push_str("&#95;"),
+            '[' => out.push_str("&#91;"),
+            ']' => out.push_str("&#93;"),
+            '\r' => out.push_str("&#13;"),
+            '\n' => out.push_str("<br>"),
+            _ => out.push(ch),
         }
-        WorkspaceState::Open { .. } => *state = WorkspaceState::Closing { owner: caller },
-        WorkspaceState::Closing { .. } => return Err(CloseError::AlreadyClosing),
-        WorkspaceState::Closed => return Err(CloseError::Unknown),
     }
-    Ok(())
+}
+
+pub fn visit_jobs(rows: &[JobRow<'_>], sink: &mut impl FnMut(&str) -> bool) {
+    for header in [
+        "| Target | Job | Status | Description |",
+        "| --- | --- | --- | --- |",
+    ] {
+        if !sink(header) {
+            return;
+        }
+    }
+
+    let mut line = String::new();
+    for row in rows {
+        line.clear();
+        line.push('|');
+        for cell in [row.target, row.id, row.status, row.description] {
+            line.push(' ');
+            push_cell(&mut line, cell);
+            line.push_str(" |");
+        }
+        if !sink(&line) {
+            return;
+        }
+    }
 }
 ```
 
-**明确不采用**：动态 Chain of Responsibility、Template Method 工具基类、AbstractFactory 工具族、Visitor 渲染树、通用事件总线代替显式状态。只有出现本文未覆盖的真实变化点才能新增模式，且必须先修订本节。
+`push_cell` 处理生成结构的转义，源文本直接供给核心，结构化字段保留原值。renderer 复用一块行缓冲；sink 返回 false 时结束本次行供给。
 
-## 5. schema-ts：weaved native 与 dsh/前端 WASM 复用
+`JobLines` 将供给接到 `LineSource::read_range`。表头占两行，每个 job 占一条逻辑行，长 description 由核心折成多段；其它布局按实际内容计算行数。
 
-### 5.1 核心和适配器
-
-双编译的目的很明确：**weaved 节点端 native，dsh 端 WASM，两端调用同一套 schema→TS 逻辑，不维护重复实现。** 前端复用是同一 dsh 包的附带收益，不是另起一套渲染器或图像处理路径。
-
-保留 `familiar/crates/schema-ts` 的 borrowed native API 和现有 golden；增加 owned Serde DTO 与单一 JSON entry point。核心只依赖 `serde`/`serde_json`，不引入 fs、Tokio、weaved 或浏览器 API，也不提供二进制入口。
-
-新增薄适配器：
-
-- `familiar/crates/schema-ts-wasm`：`cdylib`/`rlib`，只把 JSON string 转交同一核心并返回 JSON string；
-- `packages/schema-ts`：异步加载 `--target web` 生成的 ESM/WASM，导出 `renderTool`、`renderMcpDescribe`、`renderCodeModeSdk`。parity test 直接对照 native crate 与 WASM 库，不经过子进程。
-
-请求使用 versioned operation envelope，错误使用稳定 code；schema 本身不支持的结构仍按现有行为降级为 `unknown + degraded`，不把降级变成传输错误。保留 inputSchema 缺省 `{}`、outputSchema 当前不参与渲染、tool 数组顺序和现有 `{tool,sdk}` wire 结果。
-
-### 5.2 消费关系
-
-- node/ws `mcp_tool_describe`：weaved 继续直接调 native crate；
-- global `mcp_tool_describe`：dsh 端调 `packages/schema-ts` 的 WASM 加载器，与节点渲染完全一致；
-- 前端：可复用同一包渲染工具 schema/MCP describe，不引用 arcanist、dsh 或 Node fs；
-- code-mode SDK 仍不接入生产，除非另有 PTC 契约，不能借 WASM 包暗中开放 code-mode。
-
-### 5.3 产物与加载
-
-wasm-bindgen 产物放 `packages/schema-ts/lib/wasm`，沿用 `lib` ignore/package files 约定。加载器：
-
-- 浏览器由调用方传入 WASM URL/bytes 或由 bundler 解析资产 URL；
-- Node 测试显式读构建后的 bytes；
-- import 时不做顶层初始化、不访问 fs、不假设 HTTP 服务；
-- 初始化完成后才暴露调用；
-- 大 schema 的输入输出大小单独设预算，`MAX_DEPTH=20` 不被误认为总字节限制。
-
-## 6. 开发环境与 WASM 工具链
-
-修改 `flake.nix`：
-
-- dev shell 增加与 lockfile 对齐的 `wasm-bindgen-cli`；
-- 在当前 flake pin 中确认对应 attribute 存在，不能用 live unstable 的结果替代 pin 验证；
-- 构建脚本读取 CLI 版本并与 `Cargo.lock` 的 `wasm-bindgen` 完全匹配。
-
-修改 `rust-toolchain.toml`：targets 增加 `wasm32-unknown-unknown`。flake 继续引用该 toolchain 文件；**不要**把 wasm target 加进 flake 的 host `systems`，也不要求用户手工 `rustup target add` 或 `cargo install`。
-
-`wasm-bindgen` 只作为 WASM adapter 的 target/feature dependency，native weaved 不增加 wasm 运行时依赖。生成物、WASM glue 和 raw DTO 均不进 git。
-
-## 7. target、默认目标与权限
-
-实现 `packages/arcanist/src/domain/target.ts`、`permissions.ts` 和宿主持久索引：
-
-1. 只接受 `global` / `node:<name>` / `ws:<name>`；异常 target 在路由前报 `target_invalid`。
-2. 显式 target 完整替换默认目标；`set_default_target` 只改调用者，省略清空。
-3. workspace 在宿主 catalog 全局唯一，包含离线绑定；`ws_ls` 省略 target 时不回落默认 node。
-4. `TargetParameter.kinds` 驱动静态可接受集合和 operation 路由，operation 仍可附加 `ws_ls` 等例外语义。
-5. `subagent.permissions` 使用封闭 object；allow 省略/空数组、deny 优先、node 覆盖其 ws、global 独立。
-6. 子 Agent 权限必须是父权限子集，创建后不可变；默认目标不继承。
-7. `grimoire_agents` 持久化 child Session 的权限和当前 default target；创建失败清理，冷启动/插件重载恢复，记录缺失失败关闭。
-8. `node_ls/ws_ls` 先过滤权限；任何越权都在存在性检查之前返回 `target_denied`。
-
-`AnchorStore` 的整组替换语义可以迁移成 `DefaultTargetStore`，但删除跨 Agent 设置和 anchor 合并模型，不保留兼容 alias。
-
-## 8. vfs-core、selector 与静态续读
-
-### 8.1 核心边界
-
-新增 `crates/vfs-core`，只处理：
-
-- typed selector 解析；
-- logical/folded/real-line/item 坐标；
-- 稳定排序后的窗口、raw 规则、默认页；
-- `next_selector`；
-- 图片 token 的语法解析，像素处理交给 image-core。
-
-Pkl profile 与核心 driver 一一对应：
-
-| profile     | 语义                                            |
-| ----------- | ----------------------------------------------- |
-| `logical`   | logical + folded + raw；默认 folded:1-2000      |
-| `item`      | 条目编号；拒绝 raw                              |
-| `real-line` | 真实行号；raw 只去编号                          |
-| `image`     | logical/folded/raw 之外，允许一个互斥 img token |
-
-operation 提供中立 `entries/documents`，核心返回 page，不再由每个 source 各写 selector 分支。宿主静态字符串选择走 `vfs-core` WASM；weaved 走 native。
-
-`conformance/selector-cases.json` 只是回归语料，**不是允许两套实现长期存在的 parity 方案**。当前 `packages/arcanist/src/selection/select.ts` 与 `crates/weaved/src/selection/selector.rs` 各自解析、归并和生成 next，必须迁入同一 `vfs-core`；最终删除 TypeScript `parseSelector/normalize/nextSelector` 算法，而不是继续修改两边让测试对齐。
-
-### 8.2 双实现清零任务：一个核心，native/WASM 两种编译产物
-
-P5 开始先建立全仓 **dual-implementation inventory**，并在 P10 关闭。凡是 native/node 与 host/dsh 两端各有一份相同领域算法的模块，一律采用：
-
-**单一纯 Rust 核心 + 同一 DTO + native adapter + WASM adapter + 删除旧双实现。**
-
-| 模块                                                       | 当前或目标双实现风险                                    | 最终单源归属                                      |
-| ---------------------------------------------------------- | ------------------------------------------------------- | ------------------------------------------------- |
-| selector 解析、clamp/merge、next                           | TS `selection/select.ts` + Rust `selection/selector.rs` | `vfs-core`                                        |
-| logical/folded/real-line/item 渲染、折叠和分页             | TS selection/render 与 weaved selection                 | `vfs-core`；最终文本生产者同时负责 fold/page      |
-| JSON Schema → TS/Markdown                                  | weaved native 与 global/frontend host 消费              | `familiar/crates/schema-ts`；禁止新增 TS renderer |
-| result JSONL、facts、stream、retention、TTL、janitor、next | weaved 与宿主 global result                             | `result-core`                                     |
-| 后续 inventory 发现的任何同算法副本                        | 不得以“已有 golden”豁免                                 | 同样抽 Rust core，native/WASM 共用                |
-
-硬性约束：
-
-1. 核心不含 fs/net/time/async/tokio；I/O、时钟、epoch、存储和 RPC 全部注入边缘 adapter。
-2. native 与 WASM 调同一 Rust entry point；不得为核心逻辑另写 TypeScript fast path、host fallback 或 WASM 专用算法。
-3. `selector-cases` 及其他 golden 同时跑 native 与 WASM，用来证明**同一核心跨编译目标确定**，不再用来证明两个实现相互追平。
-4. 每迁完一行 inventory 就删除旧实现、旧测试副本、兼容 re-export 和调用分支；P10 用源码面 drift test 拒绝 TS 中重新出现 selector/fold/schema/result 算法。
-5. image-core 只有节点 native 消费者，不构成双实现例外；若未来 host 也要执行像素算法，必须复用同一 Rust core，不得新增 JS 图像算法。
-
-门禁不是“TS 与 Rust 测试都绿”，而是：**旧算法源码已删除，native/WASM 产物来自同一 crate，所有原消费者已切到对应 adapter。**
-
-### 8.3 静态资源
-
-- `node_info` 只分页 description，身份/metadata 完整保留，不恢复 node.describe RPC；
-- `ws_stat` 合并 LSP/MCP 为稳定排序的 `{kind,server,status}` services 页，身份/path/environment 完整保留；
-- `mcp_tool_describe` 支持 selector；
-- `mcp_res` 在所有 target 直接分页，永不产生 result id；
-- `result_read/result_ls` 的 target 只选择 provider，不混淆 global 文件与 execution result。
-
-## 9. imageSelector 与多媒体库
-
-### 9.1 库选择
-
-首版使用 [`image 0.25.10`](https://docs.rs/image/latest/image/)：
-
-```toml
-image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
+```rust
+// Shared driver after removing the byte-budget parameter.
+let mut source = JobLines::new(&rows);
+let page = read_lines(&mut source, tokens, JOB_LIST)?;
 ```
 
-理由：同一 crate 提供内存解码、`DynamicImage::crop_imm`、resize、PNG 编码和 `ImageReader`/`Limits`；关闭默认格式可减少依赖和节点交叉编译风险。解码前设置 width/height/max_alloc，不能只在解码后检查文件字节。
+`JobLines` 是惰性行视图，native/WASM 共用。核心负责 selector、编号和页预算；总行数通过计数取得。
 
-不采用：
+### 5.3 源文本：直接复用已有行入口
 
-| 候选                  | 决定                                                                                  |
-| --------------------- | ------------------------------------------------------------------------------------- |
-| `fast_image_resize`   | 首版不引入；它只解决 resize，额外 alpha/SIMD feature 复杂度需要真实性能数据才值得承担 |
-| `sharp` / libvips     | 不采用；绑定系统 libvips，不适合当前无系统依赖的节点核心                              |
-| FFmpeg                | 不采用；进程和系统依赖过重，静态图 crop/scale 不需要                                  |
-| JS canvas / JS 解码库 | 不采用；会让 host/node/前端各自产生不同像素语义                                       |
+宿主已有的小文本直接读取；已有 Markdown 文档也直接使用正文，无需重新排版：
 
-### 9.2 image-core 契约
+```ts
+const page = readLines(body, selector, READ_CAPABILITIES['global.read'])
+```
 
-新增 `crates/image-core`，输入原始 bytes、media type 和一个 transform，输出图片 bytes与 metadata。**它只编译为 native 并链接进 weaved，不新增 `image-core-wasm` 或对应 pnpm WASM 包。** weaved 的文件、版本、分片、取消和附件协议留在外层；dsh/前端只接收最终附件，不执行像素处理。
+`readLines -> selectLines -> WASM read_lines` 全链删除 `maxBytes`，WASM 内部复用 `read_text_page`。
 
-- `img`：原字节、原 media type，完全保持现状；
-- `img:rect=X,Y,W,H`：X/Y 为零基，W/H 必须大于零，矩形必须完全在图内，不自动 clamp；
-- `img:scale=R`：R 必须有限且大于零，保持宽高比，宽高分别 round 后至少为 1，使用 `resize_exact(..., Lanczos3)`；
-- 一个 selector 只能有一个 image token，rect/scale 不与 raw/文本范围组合；
-- transform 后统一输出 PNG，media type 为 `image/png`，不写回源文件；
-- 解码后先应用可获得的 EXIF orientation，再解释用户坐标；
-- 只支持静态 PNG/JPEG/WebP transform。GIF 可原始读取，但 transform 拒绝；动画 WebP 或解码器无法保证静态语义的输入同样拒绝，不静默取第一帧；
-- 输入仍受现有 `MAX_IMAGE_BYTES` 限制，另设解码宽高、总像素、max_alloc、输出像素和编码字节上限，所有运算先检查溢出再分配；
-- global 不开放图片；node/ws 使用同一规则，ws 相对路径、node 绝对路径不变。
+节点文件保留 `FileLines` 的原文、`total_folded_lines` 和流式 `read_folded`；result 保留 `ResultLines`、捕获正文和 checkpoints。两者按范围直接供给核心，不经过 Markdown 布局函数。
 
-`FsImageParams` 增加可选 transform，`ImagePort.read` 传结构化选项；附件存储仍只接收最终 bytes 和最终 media type。原始 version 继续绑定源文件版本，transform 不制造第二份磁盘文件。
+### 5.4 宿主：合并事实后分页
 
-验收覆盖：PNG/JPEG/WebP 的 crop/scale、EXIF、透明通道、边界坐标、非法/非有限 scale、动画拒绝、超大尺寸与分配上限、原图不变、输出 PNG sniff 和现有 base64 分片回归。
+拟新增的 `readJobPage` 薄包装调用 Rust job 布局和 `read_lines`：
 
-## 10. LSP 与写后诊断
+```ts
+// rows come from the existing target resolution and job-fact merge.
+const page = readJobPage(rows, selector)
 
-### 10.1 平铺工具
+// Keep the existing envelope; there is only one continuation for this document.
+const nextSelector = page.nextSelector
+```
 
-先复用现有 exchange/manager，再补 Pkl 声明的缺失操作：capabilities、code actions、implementation、reload、rename、rename_file、request、stat、symbols、type_definition。只有真正需要节点能力的操作才增加 Sigil RPC；host 投影不伪造 RPC。
+沿用 `selection/core.ts` 的包装方式、`vfs-core-wasm` 加载器和类型解码。Rust 按 target + id 排序一次，再建立 `JobLines`。
 
-所有 15 个工具：
+下一页仍调用 `job_ls`，保留最初的 targets 过滤条件：
 
-- 只接受 workspace target；
-- timeout 按 Pkl 必填并传递,LSP 查询使用 5-300 秒;
-- selector 按各自 profile 由 vfs-core 处理;
-- `lsp_diagnostics` / `lsp_definition` / `lsp_hover` / `lsp_implementation` / `lsp_code_actions` 的 frozen `logical` profile 与 P10 前 grouped `lsp` 的 item/300 共存:flat RPC 显式携带 profile,缺省保持 legacy item;logical 返回独立文本页并支持 folded/raw/默认窗口,不得改写 Pkl 或旧 grouped 结果;
-- global/node target 在发 RPC 前拒绝。
+```json
+{ "targets": ["node:build", "ws:api"], "selector": ["folded:1-2000"] }
+```
 
-### 10.2 `lsp-diagnostics` advisory
+合并文档若有 2003 折行，续读为 `next_selector: ["folded:2001-2003"]`。每次调用读取当前 live 状态。
 
-`edit/write` 成功后，operation 记录 `{node,workspace,path,version}`。provider：
+### 5.5 一次性结果：捕获与续读
 
-1. 仅 workspace mutation 触发；global/node 不写 advisory；
-2. 找匹配该文档的已配置 LSP server，复用 mutation 已排队的 version；
-3. 用同一 version 请求诊断，避免把后续版本或旧快照混入；
-4. 返回所有非空 severity：error、warning、information、hint；
-5. 携带结构化 `{path,version,server,diagnostics[]}`，每项保留 range、severity、code、source、message；
-6. 同一路径/version/诊断快照去重，空数组不产 advisory；
-7. provider 未挂载、无 server、版本被取代、超时或失败都不改变已成功写入的结果。
+调用关系：
 
-配置建议 `lsp-config` 与诊断是独立条目，可以同时出现；诊断排在配置建议前。`edit_ambiguous` 没有成功 mutation，只产 `retry`。
+```text
+lsp_request
+  -> existing exchange: execute once
+  -> successful reply -> source text / deterministic JSON Markdown
+  -> existing result writer: feed, finish
+  -> inline preview OR preview + sealed result id
 
-`delete` 不调用 file-scoped diagnostics。若未来需要 workspace diagnostics，必须另立 LSP `workspace/diagnostic` 能力、等待、版本、降级和成本契约，不能复用 deleted URI 或假设所有 server 支持。
+result_read(target, id, selector)
+  -> existing result store -> ResultLines -> read_lines
+```
 
-## 11. result-core 与 global result
+预览与封存来自同一份文档，`value` 保留结构化响应。exchange 执行一次，后续 `result_read` 访问已封存的存储。
 
-按 `plan/plan.md` §28 抽取，不在本文重写 retention 规则：
+### 5.6 回执：直接按既有 outcome 分支
 
-1. **纯抽取**：固定现有 JSONL、fold、selection、stream、facts、retention、TTL 和 next golden，把确定性核心移入 `crates/result-core`，weaved 改调 native；
-2. **同步存储抽象**：append、rewrite、snapshot、remove 由核心发计划，平台只做 I/O；时钟、epoch、计数器注入；
-3. **WASM provider**：`crates/result-core-wasm` + `packages/result-core-wasm`，宿主提供专用 result 目录和同步存储适配；大 body 用 typed bytes，小 metadata 才走 JSON；
-4. **global MCP 动态结果**：global call 在宿主执行，超预算写宿主 result；server 只来自 dsh-grimoire 受信任插件配置中的 stdio `mcp` 映射，不从 global files 读配置，也不转发到 node；result 默认使用 dsh home 下独立的 `grimoire/results` 目录（权限 0700，可由受信任配置覆盖），不能进入 global files domain；
-5. **静态收束**：删除 MCP resource 超预算转 result 的旧路径和文案；
-6. **删除重复**：TS 不保留 fold/selector/JSONL/retention/janitor 第二实现。
+`job_kill` 在正文投影处按 outcome 返回措辞，保留原 `value`：
 
-native/WASM 对同一语料必须逐字节一致，包括跨块 emoji、CRLF、非法 UTF-8、单行超预算、head drop、closed、TTL、页面和 next。
+```ts
+switch (result.outcome) {
+  case 'cancellation-requested':
+    return `cancellation requested for ${result.job}`
+  case 'already-finished':
+    return `${result.job} had already finished; nothing was signalled`
+}
+```
 
-## 12. MCP/LSP 生命周期与 workspace 持有
+## 6. 验收
 
-### 12.1 工具边界与 reload
+更新现有行为用例，为新增的消费者可见行为补充回归测试。
 
-- 六个 MCP 工具是 `mcp_ls`、`mcp_tool_describe`、`mcp_tool_call`、`mcp_res_ls`、`mcp_res`、`mcp_reload`，全部接受 global/node/ws；global 由 host MCP port 执行，node/ws 由 weaved 执行。
-- `mcp_tool_describe` 与 `mcp_tool_call` 只操作 MCP server **暴露的工具**；`mcp_reload` 只操作 MCP server 配置和生命周期。旧 `mcp_describe` / `mcp_call` 名称与 adapter 不保留 alias。
-- **删除 `ws_reload`**：它就是 LSP/MCP 配置重载的重复组合入口。模型分别调用 `lsp_reload` 与 `mcp_reload`，不保留 `workspace.reload` adapter、旧 action 或兼容转发；内部同名 RPC 在没有其他消费者后同样删除。
-- `lsp_reload` 重读 LSP 配置并 reconcile 选中 server；`mcp_reload` 重读对应目标 MCP 配置并 reconcile added/changed/removed/disabled server，down→start、running→restart。`server` 省略时作用于该目标全部已配置 server。
-- 同一 target/server 的 reload 使用 single-flight；读取到相同配置的并发调用等待同一个已接受 operation，不得把同一 server 重叠 restart 两次。在途期间读到不同新配置时，必须接受一个接续执行的 follow-up；不得先记账为新配置已应用，却只等待并完成旧配置的 job。
-- `mcp_reload.timeout` 为必填毫秒，`lsp_reload.timeout` 保持必填秒。**两者都是调用方等待预算，不是实际 reload 的取消令牌**：到期返回稳定 `timeout` 错误，`data.reason` 分别为 `mcp_reload_in_progress` / `lsp_reload_in_progress`，携带 target、可选 server 和 timeout；已接受的配置重载、进程停止与启动继续完成。
-- 超时后模型用 `ws_stat` / `lsp_stat` / `mcp_ls` 观察结果；不能把 timeout 当成 reload 未发生，也不能自动再发一次造成重叠 restart。
-- `mcp_tool_call.timeout` 与 lifecycle reload 不同：它是必填毫秒并取消上游 MCP call，不能只取消宿主等待而留下无归属工作。
-- `ws_open` 成功后启动配置的全部 MCP server并等待所有尝试；有配置时必产一次同步 `mcp_startup`，逐 server running/error，单个失败不回滚 open。
-- TTL 只用于 workspace；list/describe/call/resources/resource/reload 刷新 deadline，在途不回收，到期后普通访问不隐式重启。node/global MCP 随 node/host 常驻，不参与 ws open，也无 idle TTL。
-- node/ws describe 继续 native schema-ts；global describe 调 WASM 包；同一 catalog 输入产生相同文本。`mcp_res` 直接 next，只有 `mcp_tool_call` 可 resultable。
+| 场景                           | 必须看到的行为                                                                                                      |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------- |
+| 文件原文与虚拟文档分流         | 源码、JSON、日志按既有行尾规则保留内容；`raw` 不新增标题、围栏或转义。目录、状态和列表生成 Markdown，再按文档行选页 |
+| 文件长行 + 长 description 列表 | CJK、组合字符、emoji 按 240 grapheme 折行；跨页内容连续，续段保留逻辑行号                                           |
+| 显式范围越过旧页限             | 请求范围超过旧 host 64 KiB / result 256 KiB 仍完整返回；搜索和 count 包含 1000 条之后的匹配                         |
+| 大文件小切片                   | 流式读取 `folded:1-200` 和末尾小范围                                                                                |
+| native / WASM 同输入           | 对应原文或生成 Markdown、页正文、facts、next 逐字节一致；两端来自同一核心                                           |
+| 静态续读与真实 EOF             | next 续读，越界为空页，适用机器上限通过错误返回                                                                     |
+| 路径复制                       | global/node/ws 返回路径原样传给相应 `read` / `edit` 命中同一文件；ws 搜子目录也返回根相对路径                       |
+| 新 LSP 补口（提案实施时）      | capabilities/stat 使用 next；request 调用一次，result 支持多页读取                                                  |
+| 可见回执与附件                 | ws_open 返回启动后状态；advisory 有空行分隔；附件保留身份/顺序；已完成 job 显示实际 outcome                         |
 
-### 12.2 `ws_close`：Agent lease、优雅退出与失败
+`raw`、多范围、默认页、next、图片互斥和错误路径复用现有回归语料。布局用例直接调用 renderer/core。
 
-- `ws_open` 为调用 Agent 获取该 workspace 的 lease；对同一 node/path 的重复 open 幂等获取自己的 lease，不替换其他 Agent 的持有。名字或路径冲突仍按现有错误拒绝。
-- Agent dispose 释放自己的 lease；同 ID Agent 重建必须等待前一 incarnation 的 release，旧 dispose 不得删除替代 Agent 的持有。节点暂时离线或请求暂时失败时，宿主保留待 release 工作并在重连后重试，不得静默遗留 lease 与进程。workspace 的显式关闭仍只由 `ws_close` 发起。除 lease 外，runtime 还跟踪在途操作，close 不得把仍在执行的 RPC 当作已退出。
-- 调用方提交 `ws_close { target, timeout }`，timeout 为必填毫秒。若存在**其他 Agent 的 lease**，在改变 binding、状态或进程之前返回 `precondition_failed`，`data.reason = "ws_in_use"`，并携带 `holder_count`；不提供 force 参数，不偷取或强清其他 Agent 的 lease。
-- 无其他 holder 后，状态机从 `open` 进入 `closing`：停止接受新 lease 和新业务操作，等待已在途操作退出，然后对 LSP 发送 `shutdown`/`exit`、对 MCP 执行优雅 close。`ws_stat` 在此期间可读并显示 `closing`；binding 只有清理完成后才删除。close single-flight 以 workspace registration 为边界，同名旧 registration 的收尾不得让新 registration 的 close 加入旧 job 后无人清理。
-- 在 timeout 内全部退出才返回成功。到期返回 `timeout`，`data.reason = "ws_close_in_progress"`，携带 target/timeout；不得返回“已关闭”。剩余进程在优雅期限后强制终止并继续清理，模型用 `ws_stat` 观察，最终删除后按现有规则为 `ws_unknown`。
-- close 已进入 `closing` 后的基础设施失败返回 `upstream_error`，`data.reason = "workspace_close_failed"`，保留可重试的关闭状态和失败明细；不得删除 binding 后遗留进程。
+收尾运行受影响的 Rust/TS/WASM 检查和现有 mode/full E2E。完成条件：覆盖表中的文件原文和虚拟文档按各自入口接入同一行核心，旧分页与重复布局删除，实际工具输出符合契约。
 
-Prompts、remote transport、MRTR、subscriptions、completion、annotations 仍按 §24.2 后续候选，不混入本轮。
+## 7. 决策依据与取舍
 
-## 13. shell、job、subagent、wait 与 advisory
+这里说明前面每项安排为什么这样做。标记含义：**需求**是用户明确要求，**沿用**是已有契约或实现，**方案**是本计划采用的实现选择，**待评审**是尚待确定的接口调整。备选项按当前需求、行为和实现成本比较；已观察到的问题给出证据来源。
 
-### 13.1 shell/job
+### 7.1 阅读规则
 
-- `shell.description` 可选，仅作 tool card 和后台 job 显示摘要，不进入 shell 环境或命令文本。
-- `shell.timeout` 必填毫秒；foreground 按现有 command budget 执行，request deadline另留响应余量。
-- 后台 job 接受后返回 id；job 元数据保存 description，`job_ls` 行和 `job_finished` 可投影它，两个 job 工具的参数不变。
-- `job_ls` 支持省略/多 target 聚合、权限过滤、稳定排序和 selector。
-- 终态先提交 result `end`，再发一次 `job_finished`；foreground 即使产生 result id 也无 advisory。
+#### D01 虚拟阅读面用 Markdown，实际文件读原文（需求 + 沿用 + 方案）
 
-### 13.2 subagent
+- **实际问题**：虚拟列表各自拼文本、先按条目分页，模型看到的文档行与预算不一致。实际文件保持原文是既有设计；本轮草稿把“所有虚拟阅读面”扩大成“所有 read/list 内容转 Markdown”，混淆了内容格式与共同读取机制。原边界见 `plan/plan.md` §22.1、§22.6。
+- **选择与原因**：实际文件、已写入的 global 文本和已捕获的 result 正文直接供给行核心；目录、列表、状态、搜索等生成视图排成 Markdown；schema-ts 已生成的文档直接复用。两类内容共用 selector、fold 与分页，代码、日志和用户文档保留内容及行号。OMP 也按源内容与生成资源分流，具体证据见 `plan/read-surface.md` §2.1。
+- **备选与取舍**：按工具名统一转换会误改 `read` 的实际文件；所有内容外包标题和围栏会增加源文件不存在的行；给文件和虚拟文档分别实现分页，又会重复算法。选择两个内容入口、一个行核心，需要迁移虚拟布局与分页消费者，同时沿用文件原文读取。
 
-包装器替换同名内建工具，只保留 `description/prompt/default_target/permissions`。调用 dsh `startActivation`，注册 activation 与 child Session 映射，完成时产生一次 `subagent_finished`，携带完整最终回答或失败诊断。`send_message`、`interrupt_agent` 保持 dsh 原实现。
+#### D02 用逻辑行定位，用 folded 行控制阅读长度（需求 + 沿用）
 
-### 13.3 wait 与投递
+- **实际问题**：grep 和编辑定位使用文件原始行号；一行压缩代码可能展开成很多行，一个列表条目也可能有很长的描述。按原始行数或条目数计页，无法反映实际返回的文本量。
+- **选择与原因**：保留 logical 坐标定位内容，使用 folded 坐标选择折行后的范围。文件的 logical 行就是原始行；列表的 logical 行是生成 Markdown 后的行。item 退休，real-line 并入同一语义。
+- **备选与取舍**：只保留原始行，容易定位但长行大小失控；只保留 folded 行，grep 报出的原始行号就需要额外换算；继续保留 item，列表依然需要另一套阅读规则。两个坐标各有明确用途，调用时选择其中一个。依据：`plan/read-surface.md` §3.2、§5。
 
-- 新 `job.wait` 只处理节点 job；host `wait` 聚合 node jobs 与 subagents，支持 all/any 和有界 timeout。
-- 任意消息或 advisory 到达立即返回当前 ready/pending/interrupted；timeout/cancel 同样返回 pending，不取消底层工作。
-- unknown、越权、已结束 id 的语义各有测试；不存在轮询忙等。
-- 完成 advisory 有单一 pending/delivered 账本；忙时下一步注入，空闲 follow-up 唤醒，失败有界重试并记录，不重复投递。
-- `wait` 不拥有、hold、release 或转发 job/subagent advisory。
+#### D03 沿用 240 grapheme 折行、默认 2000 折行（沿用）
 
-## 14. 分阶段实施与门禁
+- **实际问题**：UTF-8 字节数与人看到的字符数量不同；组合字符和 emoji 可能由多个码点组成。现有 `vfs-core` 已有 240-grapheme 折行，logical 读面也已有 `folded:1-2000` 默认值。
+- **选择与原因**：复用这组既有规则，扩展到全部文本读面。240 计算正文内容，行号随后添加。2000 是省略 selector 时的默认请求宽度，显式范围按其自身宽度读取。
+- **备选与取舍**：按字节或码点切分更直接，但可能拆开完整字符；按模型 token 计量需要引入分词器和模型相关规则；重新选一组宽度会增加行为变更，当前缺口也不是这两个数值造成的。这里选择的是延续已有契约，没有把 240/2000 当作本轮测出的最优值。依据：`plan/read-surface.md` §3.2、§3.3。
 
-### P0：契约冻结与文档同步
+#### D04 页可以停在逻辑行、表格或代码围栏中间（沿用）
 
-文件：`conformance/tools/**`、`plan/plan.md` §22–§29、本文件。
+- **实际问题**：一条逻辑行可能超过整页预算。如果为保持完整行而继续输出，页长会失去意义；如果直接跳过，用户会读不到内容。
+- **选择与原因**：在 folded 边界精确切页，下一页继续同一逻辑行，用原行号和 `↳` 标明续段。表头、空行和正文都属于原文档的坐标；页面保留实际选中的片段。
+- **备选与取舍**：展开到完整逻辑行会突破请求范围；每页补表头或配平围栏能让单页更适合独立渲染，却会插入额外文本并扰动坐标；把行号宽度算进 240，会让内容在跨到更多位数的行号时改变折行位置。采用精确片段的代价是单页 Markdown 可能呈现为不完整结构。依据：`plan/read-surface.md` §3.2。
 
-- 固定 target kinds、selector profiles、timeout、LSP workspace-only、写后诊断、delete 不诊断、image 规则。
-- 固定 `mcp_tool_call` / `mcp_tool_describe` 新名称，删除 `ws_reload` 与旧名称 alias；同步 plan 中的旧目标契约，历史实现记录不改写。
-- 增加机器校验：41/23/2/1、执行模式、producer、advisory kind/carries、required timeout、LSP target kinds、内部字段不属于模型 schema。
-- 同步 §29 的 `lsp_diagnostics` 和 diagnostics 验收，消除旧文案冲突。
+#### D05 selector 同时承担定位和续读（沿用）
 
-门禁：全部 Pkl eval 成功；contract invariant 测试通过。
+- **实际问题**：引入另一种续读地址后，需要同时维护用户请求的范围和内部游标。多段、重叠范围及折行中间的停点会让两者更难保持一致。
+- **选择与原因**：多范围继续用数组，先归并重叠和相邻范围，再按实际服务的最右端加一计算 next；下一页宽度取归并后的并集大小，末页截到 EOF。`raw` 只去编号，单独使用时读取逻辑行 `1-2000`；混合坐标或 raw/folded 冲突由现有解析器处理。
+- **备选与取舍**：opaque cursor 适合服务端持有查询状态的系统，但这里会增加第二套地址和生命周期；offset/limit 能定位，却与现有范围语法重复；保留旧 item 解释则让同一个 `1-100` 有两种含义。选闭区间后，模型可以直接看到并复用下一段范围，越界也能明确返回空页。依据：`plan/read-surface.md` §3.3。
 
-### P1：构建与 WASM 工具链
+#### D06 删除页面字节裁剪，保留各领域自身的上限（需求 + 方案）
 
-文件：`flake.nix`、`rust-toolchain.toml`、`Cargo.toml/Cargo.lock`、`package.json/pnpm-lock.yaml`、`.gitignore`。
+- **实际问题**：host 64 KiB、result 256 KiB 等隐藏页限会在 selector 选完之后再次裁剪。同样的行数，中文和 ASCII 可能得到不同的服务范围。具体位置见 `plan/read-surface.md` §2。
+- **选择与原因**：阅读长度由 selector/folded 决定；执行输出、传输和存储限制各自保留原作用域。适用上限被触发时返回明确错误，源文件总大小与本次读取的小切片分开处理。
+- **备选与取舍**：增大字节阈值或传 `usize::MAX` 改动少，却仍留下第二套页预算；把执行输出的 16 MiB 套到整个静态文件，会连小切片也拒绝；保留部分成功的裁剪容易被当成正常 EOF。选择完整服务意味着较大的显式请求可能返回更多内容，其真实传输错误按现有通道报告。依据：`plan/read-surface.md` §3.5。
 
-- 固定 Rust target、wasm-bindgen crate/CLI、Pkl/macro 依赖和 generated ignore。
-- 用最小 hello core 验证 native 与 wasm32 编译链，不先迁移业务。
+#### D07 可重读内容用 next，一次执行的内容用 result（需求 + 沿用）
 
-门禁：干净 devenv 中无需手工安装即可完成 native/WASM 构建。
+- **实际问题**：文件和状态列表有现成来源，命令或协议调用的结果则可能只产生一次。两者需要的续读方式不同。
+- **选择与原因**：静态阅读继续调用原工具和 `next_selector`；一次性执行超出内联窗口后，保存结果供 `result_read` 读取。静态列表每次反映当前状态，执行结果封存后保持不变。
+- **备选与取舍**：所有阅读都保存快照可以固定翻页期间的内容，但会给普通 read/list 增加存储、ID 和过期处理；所有内容都通过重新调用获取，则可能重复执行命令或产生不同结果。当前选择的代价是 live 列表在源变化时页面也会变化；同状态同请求的确定性由 D15 保证。依据：`plan/read-surface.md` §3.4。
 
-### P2：Pkl macro 与 contract catalog
+#### D08 保留图片、消息、回执各自的用途（沿用 + 方案）
 
-文件：`packages/arcanist/src/contracts/**`、构建/Vitest 配置、raw DTO generation。
+- **实际问题**：41 个工具中，部分返回可分页文档，部分返回图片、执行回执或 Agent 消息。阅读统一需要覆盖所有文档内容，也需要保留这些用途的区别。
+- **选择与原因**：`read` 的 img 继续使用附件和现有互斥语法；write、reload 等保留回执；subagent/wait 保留消息与完成结果。shell 的前台 200 折行内联窗口继续属于执行策略。工具名、target、权限与 timeout 沿用现有契约。
+- **备选与取舍**：把所有响应改成可分页文件，接口形式更统一，却需要给操作回执和消息增加读取步骤；把图片转成文本记录，会改变附件消费方式。保留这些形式让本轮集中处理文本阅读，图片旁注及附带正文仍采用一致的呈现。工具分类见 §4 和 `plan/read-surface.md` §6。
 
-- 完成宏求值、JSON Schema 归一化、内部 metadata 提取和校验。
-- build/test 两条路径都得到同一份内联 catalog。
+### 7.2 代码复用与数据归属
 
-门禁：生产 bundle 无 Pkl runtime；catalog 与直接 Pkl eval 的结构化 golden 一致；description 原文不变。
+#### D09 复用一个 Rust 核心，编译给 native 和 WASM（沿用）
 
-### P3：平铺 registry、通用管线与 schema 支持
+- **实际问题**：节点和宿主都需要同样的 selector、fold、行号和 next。两套算法即使使用同一批测试，也要同时修复每个边界问题。
+- **选择与原因**：复用 `read_lines`、`read_text_page` 和已有 native/WASM 接入。实际需要修改的是参数和消费者，函数名、错误类型和能力表继续沿用。
+- **备选与取舍**：宿主另写 TS 版本便于直接操作 JS 数据，但会恢复双实现；重写一个新分页器可以重新设计 API，却要迁移已有消费者并重新证明旧行为；只改函数名不会改善阅读功能。沿用现有核心的成本是继续维护 WASM 产物和边界包装，这条构建链已经具备。
 
-文件：`packages/arcanist/src/tools/**`、`runtime/**`、`packages/dsh-grimoire/src/adapter/**`。
+#### D10 把 Markdown 布局放进相邻的 `vfs-render`（方案）
 
-- 建立 41 operations 注册约束、嵌套 object schema、统一 outcome 和错误 advisory 投影。
-- 先迁移已有 operation，缺失 operation 在内部注册检查中明确报未实现，不公开不完整工具面。
+- **实际问题**：vfs-core 已经负责行处理，但多数列表仍在业务代码中临时拼文本。布局和分页分散后，容易出现先按条目选页、再决定输出有多少行的顺序问题。
+- **选择与原因**：新增纯 Rust `vfs-render`，负责虚拟阅读面的 Markdown 行；实际文件与已有正文直接进入 `vfs-core`。核心继续处理通用行规则，生成视图先确定布局，再按实际文档行分页。
+- **备选与取舍**：把所有布局塞进 vfs-core 可以少一个 crate，但核心会逐渐依赖 job、MCP、LSP 等业务字段；每个 provider 自行拼文本改起来近，却容易在 node/host 重复布局。独立 renderer 增加一个小 crate，换来清晰的复用位置。依据：`plan/read-surface.md` §2、§4。
 
-门禁：现有 behavior golden 不变；Pkl↔registry drift test 能抓缺失、多余和参数差异。
+#### D11 用具体 DTO 和普通函数组织布局（方案）
 
-### P4：target/default/permission 与子 Agent 持久索引
+- **实际问题**：各类文档的字段不同，真正共同的部分是行供给、转义、折行和分页。把字段差异也抽成一套配置，需要额外解释配置如何映射到业务。
+- **选择与原因**：每类读面保留自己的布局函数，通过现有 `LineSource` 接入核心；取数到返回的顺序直接写在调用中。少量字段映射留在各自模块，排查一个输出时可以直接找到生成它的函数。
+- **备选与取舍**：通用 Document/Block AST 适合多种输出介质或用户自定义模板，但当前只有固定 Markdown 读面；注册表和自定义回调适合运行时扩展，但这里的消费者已经确定；动态管线便于任意换步骤，却增加执行顺序的排查成本。普通函数的代价是新增读面时要写具体布局，这也正是实际变化的部分。
 
-文件：`domain/target.ts`、`permissions.ts`、host ports、`grimoire_agents`、subagent wrapper 内部部分。
+#### D12 在数据所在的一侧渲染，复用现有 WASM 包（沿用 + 方案）
 
-门禁：§25.4 全部行为测试，尤其 deny 优先、node 子树、冷恢复、缺失记录 fail-closed、无存在性泄露。
+- **实际问题**：节点拥有文件和服务，宿主拥有 global 内容及跨节点目录。渲染放错位置，会先搬运整份数据，或者让已有本地数据依赖另一台机器才能读取。
+- **选择与原因**：节点单源数据走 native；宿主数据走已有 `vfs-core-wasm` 包和加载器。生成视图的薄入口调用 renderer/core，原文入口直接调用 core；两者沿用已有 JSON 边界与类型解码。
+- **备选与取舍**：统一在 host 渲染，结构看似集中，但大文件原文需要先传到 host；统一在 node 渲染，global 数据又要反向传输；新建独立 renderer WASM 包可以单独发布，却多一套构建、加载和版本配对。当前选择继续使用已有两个运行入口，计算逻辑共享。
 
-### P5：vfs-core、静态 next 与 image-core
+#### D13 复用 schema-ts 的说明文档，合并 MCP 文本后统一分页（沿用 + 方案）
 
-文件：新 Rust crates、selector conformance、image port/protocol、相关 sources。
+- **实际问题**：`render_mcp_describe` 已经生成 Markdown 和 TypeScript 参数说明。MCP resource 又可能包含多个文本段和附件，若分段各自分页，模型会面对多套行号和下一页位置。
+- **选择与原因**：直接使用 schema-ts 的文档产出；resource 文本按原顺序组成一份逻辑文档再分页，附件保留原身份和顺序。schema→TS、SDK/code-mode/export 继续由现有模块负责。
+- **备选与取舍**：在 vfs-render 重写 describe 可以统一代码位置，但需要同步维护类型说明的两份布局；迁走 schema-ts 会扩大本轮范围；每段 resource 单独分页处理简单，却把分段结构暴露成额外阅读操作。采用整份文档后，分页可能停在段落或围栏中间，按 D04 处理。
 
-- 建立 §8.2 全仓 dual-implementation inventory；selector 首先把 weaved native 调用迁到 `vfs-core`，再让 host 调同一 crate 的 WASM。
-- 删除 TS selector 解析、归并、next 与 fold/page 算法；`selector-cases` 只保留为同一核心的 native/WASM 回归语料。
-- 静态资源全部脱离 result；完成图片 transform 和限制。
+#### D14 改 result 的阅读方式，复用存储和捕获（沿用 + 方案）
 
-门禁：同一 `vfs-core` 的 native/WASM 语料一致、TS selector 算法源码已删除、image-core 的 native 像素语料通过、`mcp_res` 无 result id、global 无图片/LSP；不存在 image WASM 构建目标。
+- **实际问题**：result 已有 JSONL、真实捕获行号、折行段、checkpoints、封存和 TTL。为了统一阅读重新存一份 Markdown，会出现两份内容及其生命周期需要同步的问题。
+- **选择与原因**：保留 `result-core` 的捕获和存储；`ResultLines` 按既有记录供给内容，统一 logical/folded 阅读。一次性结果沿用 target/agent 归属，续读使用同一封存内容。
+- **备选与取舍**：另外建 Markdown result store 能独立设计格式，但要重做保存、索引、清理及错误处理；读取时重新编号或把已有续段再次折行会改变地址；过期后重新执行只能得到另一次执行结果。复用存储意味着读取器要正确理解已有记录，TTL/不可用仍按现有错误返回。
 
-### P6：LSP 完整工具面与 mutation diagnostics
+#### D15 跨目标列表先合并事实，按稳定键排序后分页（方案）
 
-文件：weaved LSP、Sigil methods/types、Arcanist LSP operations、dsh diagnostics provider。
+- **实际问题**：先从每个节点各取一页再拼接，会产生多个局部预算；长描述也会让“每个节点相同条目数”变成不同的文本长度。返回顺序若随网络完成顺序变化，同一个 selector 也会读到不同内容。
+- **选择与原因**：host 取得完整或按已有接口续取得到的事实后合并，由 Rust 按 Unicode code point 排序一次；job 使用 target + id，其它集合使用实际身份键。最终得到一个全局坐标和一个 next。渲染过程使用源数据中的真实字段，不额外插入每次变化的时间或随机值。
+- **备选与取舍**：拼节点页可以少传部分元数据，却需要额外处理全局页和各节点续读；按到达顺序或 locale 排序写起来方便，但顺序会依赖网络或运行环境；给列表建快照能固定多次调用，却增加快照管理。当前选择需要收集聚合事实，只保证相同源状态和相同请求得到相同页面；live 源变化时页面随之变化。
 
-门禁：15 个 workspace-only 工具；所有 timeout 必填；`lsp_reload` 超时继续实际 reload 并返回 `timeout/lsp_reload_in_progress`；同一 mutation version 的四级诊断；空诊断无 advisory；edit/write 成功不被 advice 失败改写；delete 无伪诊断。5 个 logical flat 与 grouped item/300 的共存、folded/raw/默认窗口及 legacy 结果不变均有行为测试。
+#### D16 逐行生成，按需扫描计数（方案）
 
-### P7：result-core native 抽取与 global WASM provider
+- **实际问题**：完整列表或大文件可能很长，但一次只读其中一段。先拼完整列表文档、复制文件全文或收集 `Vec<String>`，会为未请求的内容分配内存。
+- **选择与原因**：已有小文本走 `read_text_page`；大文件复用 `FileLines` 的流式折行；result 复用 `ResultLines` 和 checkpoints；生成列表通过行视图供给。需要总行数时扫描计数，已有计数和索引可以直接使用。
+- **备选与取舍**：完整字符串最容易实现，适合本来就在内存中的小文本，但会扩大大文档读取成本；永久缓存渲染文档能省重复计算，却需要处理状态变化和失效；新建持久索引同样增加更新工作。逐行处理的代价是部分范围、尾页和 open-ended 请求需要扫描，扫描时内存仍可保持流式。
 
-文件：`crates/result-core*`、`packages/result-core-wasm`、weaved stream、host result port。
+#### D17 JobRow、行缓冲和表格分别解决什么（方案）
 
-门禁：先证明节点字节/页面/facts/next 不变，再证明 global result round-trip、ownership、TTL 和重启封存；无 TS 算法副本。
+- **实际问题**：任务事实已经含有显示所需字段；为了排一行文本再复制整份任务没有收益。字段中的竖线和换行又可能改变 Markdown 表格的结构。
+- **选择与原因**：样例的 `JobRow` 用 `&str` 引用已有字段，原数据及确需新生成的字符串由调用方持有，借用持续到本次读取结束。布局复用一个 `String` 行缓冲，把生成结构中的特殊字符交给 `push_cell`。`JobLines` 统计两行表头和任务行，通过 `read_range` 供给；描述的实际 folded 高度由核心计算。
+- **备选与取舍**：owned String 让行对象可独立保存或跨异步边界，但同步布局通常用不到这份所有权；收集所有文本行更容易随机访问，却要保存整份渲染结果；对源文件也做 Markdown 转义会改变文件内容。表格适合样例中的短字段对照，长段正文可以使用段落或列表。四列是说明数据流的样例，实际迁移保留原工具应展示的字段；转义也只影响 Markdown 排版，结构化字段仍保存原值。
 
-### P8：MCP 三层路由、生命周期、workspace lease 与 describe 单核心
+### 7.3 各工具的具体取舍
 
-文件：MCP runtime/ports、workspace open/close、`familiar/crates/schema-ts-*`、`packages/schema-ts`。
+#### D18 搜索统计完整匹配集合（方案）
 
-门禁：ws_open 全量启动与逐 server advisory、TTL 只限 ws、无 ws_reload、mcp_reload 超时继续实际 reload、mcp_tool_call timeout/cancel、ws_close 的 ws_in_use/优雅退出/超时清理、global/node/ws 路由、同一 schema-ts 核心的 native/WASM/前端 describe 一致。
+- **实际问题**：当前搜索在阅读前固定取最多 1000 条，`grep count` 据返回的子集统计，会把截断结果当作完整数量。位置见 `plan/read-surface.md` §2。
+- **选择与原因**：搜索提供完整匹配集合的计数与内容，再由统一核心选择页面。已有底层 API 如按批返回数据，内部继续按其接口取数；模型仍使用文档的 selector。
+- **备选与取舍**：把 1000 改成更大的数可以推迟问题，但仍会给更大的结果集报错数量；只扫描到当前页就停能更快返回，却不能同时声称掌握完整 count/EOF。完整统计的代价是扫描完整集合，文本仍可逐行供给，避免再保存整份排版结果。
 
-### P9：执行生命周期、wait 与完整 advisory 投递
+#### D19 路径按调用目标输出，并在分页前确定（需求 + 方案）
 
-文件：job manager/RPC、shell metadata、subagent tracking、wait broker、host follow-up。
+- **实际问题**：当前 node/ws 都会返回绝对路径，ws 的调用输入却按工作区相对路径使用，复制结果回下一次调用会产生冲突。用户已明确 global 虚拟、node 绝对、ws 根相对。
+- **选择与原因**：由数据所有者按远端平台处理路径，正文、可复制字段和 next 参数使用同一写法；排版前完成转换，使折行与行号对应最终文本。内部 canonical identity、observation 和版本保留，继续定位原来的文件。
+- **备选与取舍**：全部返回绝对路径便于调试，但不匹配 ws 输入；全部相对路径缺少裸 node 的统一根；相对搜索子目录会让 `src/lib/util.ts` 变成 `util.ts`，再调用时落到不同位置；host 字符串切割无法可靠处理远端盘符、分隔符和大小写；分页后替换路径会改变已计算的行长。需要修改的是各个输出出口，原有文件身份继续复用。
 
-门禁：all/any、消息打断、pending 不取消、完成一次投递、idle wake、shell description 渲染、retry 结构化 fields；现有 12 个 E2E 场景中相关断言先回放再改。
+#### D20 给 capabilities/stat 增加可选 selector（待评审）
 
-### P10：原子切换、删除旧面与真实验收
+- **实际问题**：`lsp_capabilities` 和 `lsp_stat` 目前没有 selector。保持原样会留下两处不受统一阅读长度控制的状态文档。
+- **选择与原因**：提案给两个既有工具增加可选 selector 和 next，复用相同默认页与 Markdown 规则，每次查询当前 live 状态。
+- **备选与取舍**：继续一次性返回所有内容，调用简单但长度取决于 server 数量和内容；转成 result 可以固定快照，但会让普通状态查询承担存储和 TTL；新增两个分页工具会增加模型工具面。该提案只扩展现有参数，next_selectable 从 23 变为 25。来源：`plan/read-surface.md` §3.4。
 
-- 注册恰好 41 个工具；删除 grouped registrations、旧 action maps、`anchor/global_*`、`ws_reload`、旧 `mcp_call/mcp_describe`、旧 MCP 管理动作、废弃 selector/result 分支和兼容 shims。
-- 关闭 §8.2 dual-implementation inventory：每一行都指向同一 Rust core 的 native/WASM adapter，旧 TS/Rust 算法副本、兼容 re-export 和双实现测试全部删除。
-- 更新 `docs/index.md`、`docs/workspaces.md`、`docs/lsp.md`、`docs/jobs.md` 等；历史实现记录只加新章节，不篡改旧验收事实。
-- 更新 E2E 到 target/permission/selector/LSP diagnostics/MCP startup、reload 超时后继续、ws_close 多 Agent 持有、global result/wait/idle wake。
-- 先回放失败 artifact，再运行真实 dsh + weaved + 真实模型全量验收；新问题按 `plan/llm-problems.md` 记录工具事实，不依据模型 thinking 自述。
+#### D21 lsp_request 执行一次，超长响应通过 result 读（待评审）
 
-## 15. 最终验收矩阵
+- **实际问题**：原始 LSP 请求可能有副作用，也可能得到很长的响应。给“下一页”重新发一次 RPC，会改变执行次数及结果含义。
+- **选择与原因**：提案在一次成功响应后生成文档：文本沿用内容，JSON 值用确定性 fenced JSON；`value` 保留结构化语义和 null/absent 区别。预览与封存共用该文档，复用已有 writer、内联阈值和归属，resultable 从 2 变为 3。
+- **备选与取舍**：给请求加 selector 后重复执行，容易实现但会重放调用；截掉长响应会丢掉已执行的结果；另外建 LSP 专用结果缓存又要维护过期和读取。复用 result 会多一次保存及后续读取，换来读取同一次响应的能力；序列化保留 JSON 含义，原始 wire 的空白排列不作为结果身份。来源：`plan/read-surface.md` §3.4。
 
-| 层              | 必须证明                                                                                                                                 |
-| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| Pkl             | 41 个 eval；无 ws_reload/旧 MCP 名称；name/schema/required/execution/advisory/target/selector 全部结构化校验；kinds/profile 不泄露给模型 |
-| Macro           | build 与 Vitest 产物一致；生产无 Pkl evaluator；description 原文不变                                                                     |
-| Registry        | 41 operations 一一对应，无旧 alias；其他 dsh/plugin 工具不受影响                                                                         |
-| Design patterns | 只有 Composition Root 组装；固定 Pipeline；Strategy 为函数；native/WASM 走 Ports & Adapters；生命周期用集中 State Machine                |
-| Target          | 三种形式、默认替换/清空、权限先于存在性、子 Agent 子集与冷恢复                                                                           |
-| schema-ts       | 同一 Rust core 的 native/WASM 库输出一致；浏览器资产加载实测；global/node describe 无 TS 第二 renderer                                   |
-| VFS/result      | 同一 Rust core 编译 native/WASM；fold/item/real-line/raw/next、JSONL/facts/retention/TTL 一致；旧双实现源码已删除                        |
-| Image           | crop/scale 像素 golden、PNG 输出、EXIF、动画拒绝、尺寸/分配上限、原始 img 不变                                                           |
-| LSP             | 15 个 ws-only 工具、timeout、reload 超时继续后台执行并报错、四级写后诊断、delete 无假诊断                                                |
-| MCP             | mcp_tool_* 新名称、三层路由、ws 自动启停、reload 超时继续后台执行并报错、call timeout/cancel、静态 next/动态 result                      |
-| Workspace       | 多 Agent lease、ws_in_use 不改变状态、优雅 close、close timeout 可见、最终清理与 binding 删除顺序正确                                    |
-| Execution       | shell description/timeout、job 元数据、subagent 权限与完成、wait 中断、完成一次投递与 idle wake                                          |
-| Repo            | `cargo fmt`、严格 clippy、`cargo test`、`pnpm check`、`pnpm test`、相关 WASM/前端 smoke、真实 E2E 全绿                                   |
+#### D22 ws_open 返回启动后的实际观察（已认可修复）
 
-## 16. 非目标与明确不做
+- **实际问题**：实际输出里，正文仍显示 open 时的 stopped，后面的 MCP advisory 已显示 running。两个时刻的状态挤在同一回执里。证据见 `plan/read-surface.md` §2、§8。
+- **选择与原因**：open 成功、MCP 启动尝试完成后，调用现有 `workspace.status`，返回其 `decorate` 状态。单个 server 启动失败由 advisory 说明；状态观察失败时保留“open 已成功”这一事实，并说明当前状态未取得。
+- **备选与取舍**：正文直接改成 running 最省事，但忽略部分启动失败和其它服务；host 从 MCP 列表拼整体状态会复制节点已有规则；新增组合 RPC 可以收敛调用次数，但会扩展协议。当前选择多一次已有状态查询，得到较新的真实观察；正文和 advisory 仍各自对应实际观察时刻。
 
-- 不在生产运行时 eval Pkl，不引入第二套手写工具 schema。
-- 不把共享 `selector-cases` parity 当作最终架构；不保留 selector/fold/schema/result 或其他已识别模块的 TS/Rust 双算法实现。
-- 不用 description/condition 文本驱动路由、selector 或 advisory。
-- 不开放 global shell/job/LSP/image，不把 global result 映射成任意宿主文件。
-- 不构建 image-core WASM；schema2ts 的 WASM 只承担 weaved/dsh 渲染逻辑复用，不承担图片处理。
-- 不为 delete 伪造 workspace 诊断，不默认执行昂贵 lint/typecheck。
-- 不接入 PTC/host code-mode、MCP prompts/remote transport 等后续候选。
-- 不保留 ws_reload、旧 grouped 工具或旧 MCP 名称的兼容 alias，不写“暂时转发”的永久 shim。
-- 不提供 ws_close force 参数，不强清其他 Agent 的 lease，不把 close timeout 报告成成功。
-- 首版不引入 fast_image_resize、sharp/libvips、FFmpeg；只有像素 benchmark 证明需要时才另开性能切片。
+#### D23 在 adapter 统一分隔正文与 advisory（已认可修复）
 
-## 17. 完成定义
+- **实际问题**：实际出现过 `mcp [full]full: running`，两个独立文本块直接粘连。连接位置在 `packages/dsh-grimoire/src/adapter/result.ts`。
+- **选择与原因**：在这个共同出口添加 Markdown 空行。正文原字节、advisory 顺序、附件顺序和 identity 继续保留，结构化 value 沿用原结果。
+- **备选与取舍**：要求每个 producer 自己补空行，短期改动分散且以后新增 producer 仍可能遗漏；对所有块 trim 后再 join，能得到整齐间距，却会改动正文原有空白；只修 MCP 这一处输出会留下相同连接方式的其它工具。统一连接允许已有尾部换行继续存在，换来正文原样保留。
 
-只有以下全部成立才算完成：
+#### D24 job_kill 按 outcome 写回执（已认可修复）
 
-1. Pkl 是唯一工具契约，宏在编译期消费，运行时没有 Pkl。
-2. 41 个工具端到端可用，ws_reload、旧 MCP 名称、旧 15 个 grouped 工具及其死代码已删除。
-3. §4.4 的 Registry/Composition Root/Strategy、固定 Pipeline、Ports & Adapters 和 State Machine 约束落实到真实源码，没有平行框架。
-4. target/permission、selector/next、result、execution/advisory 的 drift test 与真实行为一致。
-5. dual-implementation inventory 全部关闭：schema-ts、vfs/result 及后续发现的模块共享同一 Rust 核心，native/WASM 只是两种编译产物，旧算法副本已删除。
-6. LSP workspace-only、edit/write 四级诊断、lsp_reload 超时继续执行并报错均落地；delete 的边界有明确测试与文档。
-7. mcp_tool_call/mcp_tool_describe 与 server 管理隔离，mcp_reload 超时继续执行并报错；ws_close 的多 Agent 持有、优雅退出和失败路径可观察。
-8. 图片 transform 使用受限解码和真实像素处理，不是仅改 selector 文案。
-9. 所有静态/单元/集成/WASM/浏览器/真实 dsh 验收通过，文档与当前代码一致。
+- **实际问题**：当前 `already-finished` 也被写成 killed，会让模型以为刚刚终止了任务。
+- **选择与原因**：直接使用已有 outcome：请求已接受就说 cancellation requested；任务已结束就说 already finished、nothing was signalled。保留已有 job/outcome 字段和任务生命周期。
+- **备选与取舍**：所有成功调用统一说 killed，文案短但含义不实；为了说“已经杀掉”而等待最终状态，会把原来的取消请求变成一个等待操作，并带来新的超时语义。准确描述当前 outcome 已能解决观察到的问题。依据：`plan/read-surface.md` §8。
 
-## 18. P4 落地记录（2026-11-17）
+#### D25 撤回 bytes 误诊，修实际输出问题（用户纠正 + 方案）
 
-- `domain/target.ts` 只解析 `global` / `node:<name>` / `ws:<name>`；`runtime/target-stages.ts` 接入固定管线，权限拒绝发生在节点/workspace 存在性检查和 RPC 之前。默认目标按调用者替换或清空，拒绝时不改旧值；无持久记录的 managed Session 失败关闭。
-- `domain/permissions.ts` 固定 allow 省略/空数组、deny 优先、node 子树和独立 global 语义。`node_ls` / `ws_ls` 在分页前过滤 RPC 与行；缺少策略时列表同样失败关闭，不能退化成全量可见。
-- workspace catalog 可跨在线/离线绑定定位唯一名字。flat `ws_open` 的显式重名预检、省略名字后的冲突回滚，以及 `ws_close` 后名字复用都走同一宿主级顺序链；grouped 工具在 P10 前保留原逐 node 行为，lease 与 close timeout 仍归 P8。
-- `grimoire_agents` 以 child Session id 保存权限和当前默认目标。root 只存在宿主内存；managed `get` 每次读取并解码权威 table，读不到或解不开都拒绝，不用私有快照或 root 兜底。check-write 在 table 级共享顺序链上执行，持久记录 create-only。
-- 宿主按 facility/domain 共享 in-flight open，按 lease 计数并等待最后关闭；关闭期间的新 attach 等旧 domain 释放后再开。外部已打开但不归协调器所有的 domain 拒绝接管。root/resumed-child 分类有直接 host 测试，不依赖 mock 的 port 返回形状。
-- P9 才接入实际 `subagent` 包装器、创建失败 `removeManaged` 和完成通知；P10 才原子公开 41 个工具并删除 grouped/anchor/global_*。因此本阶段不更新公开工具文档，也不宣称 §25.4 的端到端子 Agent 验收已提前完成。
-- 验证：`pnpm check`、`pnpm test`、`pnpm e2e`、`pnpm e2e:full` 全绿；Arcanist 284、dsh-grimoire 230、Sigil 122、契约 5 项测试通过，12 个真实 dsh/weaved 场景与 21 项 scripted full acceptance 通过。
+- **实际问题**：之前把 `job_ls.bytes` 当作命令 stdout 字节数来比较，这个诊断已被用户纠正。存储/传输量与命令原文大小不同，本身不能证明输出丢失。
+- **选择与原因**：保留该字段的现有语义，把工作放回 Markdown、folded 预算、路径和真实回执。模型 CoT 没有表现出需要靠提示词纠正的这类错误。
+- **备选与取舍**：重命名 bytes 或另外算一个原始输出大小，可以做独立产品改动，却解决不了本轮阅读缺口；添加提示让模型自行修路径、猜状态，会把工具本可直接给出的信息转成模型负担。本轮优先修 producer 和共同输出出口。来源：本轮用户纠正、`plan/read-surface.md` §8。
 
-## 19. P5 落地记录（2026-11-17）
+### 7.4 实施、验证与文档
 
-- 新增 `crates/vfs-core`：selector 语法、canonical selector error、capability、真实行与 item 分页、编号/raw/fold/byte budget/continuation 只有一个实现。`crates/vfs-core-wasm` 以 Node `wasm-bindgen` 导出同一核心，wasm-bindgen CLI 与 Cargo.lock 版本由构建脚本核对；weaved 的 `selection/` 与 `fold.rs` 已删除，fs/search/workspace/MCP/job/stream 全部改用该核心。
-- `sigil-protocol` 的 TypeScript 导出器支持 enum 的 TypeScript literal union、Rust 数值 union 与运行时常量数组，registry 不再靠手写 `as const` 镜像 RPC 常量；构建时 re-export/import 链可加载，旧 consumer 不需要逐处增加 import。新旧 31 个 schema 的 emitted bytes 逐文件比对一致。
-- MCP tool/resource 的静态文本页改由同一 vfs-core 选择，旧 grouped `mcp` 在省略 selector 时也得到默认首页和 `next` 续读文本；resource 不再创建 result id，dynamic tool call 仍可 resultable。`node_info` 只分页 description，`ws_stat` 对合并后的稳定 services 分页；global 文件路径保持旧行为，grouped 工具名与 result 归属在 P10 前不变，所有模型可见 continuation 在 P10 前只引用当前已公开的 grouped 工具。host `LinePage.firstLine` 按 native wire 表示本页首行，空文本仍为 1。
-- `ImageOutputConfig` 进入协议和 native `fs.image`，受限解码的输出上限按目标格式检查。scale/crop/rotate/quality/format 由 node 流式读取、处理并写回，输出版本和文件版本分别校验；host `read mode=img` 增加与 read 共用的 selector 解析并传递 transform，最终仍是 PNG 附件，没有宿主像素算法或 image-core WASM。
-- Reviewer 复审后补齐 frozen logical 契约：`node.info`、`mcp.tool_describe` 与 `read.text` 都是 logical/folded、默认 2000 个 folded units；未加前缀的 range 是 logical，`folded:` 可选择折行段，`raw` 只去掉行号，real-line/item 的既有资源不变。图片 selector 的 `img`、`img:rect`、`img:scale`、组合冲突与 canonical error 也全部进入 vfs-core/WASM，TS 图片语法副本已删除；图片读取记录真实 source version，后续 mutation 不再退化为无版本 precondition。
-- grouped `node`、`workspace`、`mcp` 的显式 selector 现在真正传到 source；静态 `next` 调用包含 action、node/workspace 和 MCP server/tool/uri 等完整参数。非空文档的越界页统一显示 `(empty page)`，不再误报空 node/workspace/tool/resource。MCP multipart resource 按所有 text parts 的原始顺序组成一个文档分页，`max_bytes` 始终约束页面，后续 text part 以空 text 表示本页无贡献，binary part 保留摘要；host 续读始终使用调用方请求的 URI，不产生 result id，`source_complete` 与 bytes/lines facts 按实际上游读取和截断计算。
-- `node_ls`/`job_ls` 改为 item selector profile，`ws_stat` 改为 item selector profile，与各自 source 的真实分页语义一致。本阶段没有接入 P6 的 LSP 完整工具面、P7 的 result-core、P8/P9 生命周期或 P10 的 41 工具原子切换；公开文档只同步现有 grouped 工具的 selector/resource/image 行为，不提前宣称 41 工具面已经切换。
-- 验证：`cargo fmt --check`、严格 `cargo clippy`、`cargo test --workspace` 通过，共 883 个 Rust 测试（15 suites）；`pnpm check`、`pnpm test` 通过，共契约 5、Sigil 122、Arcanist 330、dsh-grimoire 230 个测试；`pnpm e2e` 12/12 场景通过（artifact `mode/2026-11-17T00-22-01-363Z`），`pnpm e2e:full` 真实模型全量验收通过（artifact `full/2026-11-17T00-22-25-203Z`），实际 MCP list 续读使用 `['33-34']`、resource 使用 `['301-301']`，s5 新增 grouped next 的 301 续读重放。
+#### D26 先做 read + job_ls，再按数据所有者迁移（方案）
 
-## 20. P6 落地记录（2026-11-17）
+- **实际问题**：只先搭通用组件，要等全部工具迁完才知道真实调用是否接得上；同时改全部工具，又难以分辨问题来自新核心还是某个消费者。
+- **选择与原因**：R1 用文件读取覆盖原文和 native 路径，用 job_ls 覆盖生成 Markdown、host WASM 和跨目标聚合。获得这两条完整路径后，R2/R3 按节点、宿主逐类迁移，R4 补口，R5 收齐输出修复，R6 清理。
+- **备选与取舍**：先写全套框架再迁移，前期接口比较整齐，但会更晚得到真实工具反馈；一次铺开全部消费者可以并行，却放大共享接口改动的返工；每步单独对外发布，则会让用户经历混合的阅读语义。当前顺序允许在开发批次内逐步验证，完整迁移后统一切换。
 
-- weaved 已有 15 个 flat LSP 操作及直接/raw 调用；raw 在 caller 侧统一包装 `{method, params}`，由共享 transport lane 还原真实方法。code-action selector 在打开或同步文档前校验，非法 item/raw 不产生 server side effect。
-- 协议新增 `selector_profile`，默认/显式 `item` 保持 grouped item/300 结果不变；diagnostics、definition、implementation、hover、code actions 支持 logical/folded/raw/默认 2000 窗口，grouped 当前公开的 diagnostics、definition、hover 也使用同一能力表校验与转发，item-only 动作用 `selector_unsupported` 拒绝 logical。
-- write/edit 按 mutation 自带 server/version receipt 收集同一版本的 error/warning/information/hint；offer 的绝对路径以裸路径回传，由节点归属最深 open root，不与 workspace 组成非法请求。空诊断无 advisory，delete 无伪诊断，advice 失败不改写成功 mutation。
-- 复审补齐 native 写入边界：workspace edit 在解析阶段 confine 所有 URI，有序 `documentChanges` 优先于 `changes`；一个 mutation slot 内逐步执行 confine/版本门禁、prepare→commit 和失败回滚，后续 step 能看到前序 create/rename 的结果，前序 step 也不能把 symlink 变成后续写入的逃逸通道。`rename_file` 询问所有可启动 server、确定性合并编辑并在同一 slot 最终移动；disabled code action 无任何副作用；当前 step 不可回滚的部分删除会如实报告 `applied: true` 与 `partial`；同一文档的重复 edit 只豁免上一次真实写入所接受的原版本，no-op 或其他旧版本不会绕过 stale 检查。reload 在 close/reopen 时重新校验注册并 fence start/stop，accept 也受调用方绝对 deadline 限制，超时后的已接受工作继续运行。
-- logical page 不再经过 result 的 256 KiB 截断，选中页只受 16 MiB raw 硬上限，超限显式返回 `bad_frame/output_too_large`；raw request 保留显式 JSON `null` 与 absent 的区别。host 复审修正 mutation 的 node/workspace 归属诊断请求、nested workspace 归因、flat/grouped continuation 各自工具面与 logical profile，并保留 POSIX 文件名里的反斜杠。
-- 验证：`cargo fmt --check`、严格 `cargo clippy`、`cargo test --workspace` 全绿，共 960 个 Rust 测试（15 suites）；`pnpm check`、`pnpm test` 全绿，共契约 5、Sigil 122、Arcanist 371、dsh-grimoire 246 个测试；`pnpm e2e` 12/12 场景通过（artifact `mode/2026-11-17T03-22-09-404Z`，s1 write/edit 四级诊断各 14 项检查通过），`pnpm e2e:full` 真实模型 21/21 通过（artifact `full/2026-11-17T03-23-08-642Z`）。
+#### D27 Pkl、producer、消费者与用例一起变更（沿用 + 方案）
+
+- **实际问题**：旧 target 冻结 item/real-line，较早主计划却说它们已退休，最终实现沿用了旧 target。只有文档统一，运行中的参数和行为仍可能分叉。
+- **选择与原因**：每个工具同时修改 Pkl helper/profile、生产代码、能力项和现有行为用例；继续由现有生成和检查链处理参数结构。内部传递已解析的数据，renderer 专注布局。41 工具覆盖表用于逐项确认迁移范围，23/2/1 与拟议 25/3/1 表示不同阶段的元数据。
+- **备选与取舍**：先改 schema 再补运行时，会短暂暴露实现未支持的参数；只在 TS 写另一份声明，会产生新的同步点；在每层重新按描述文本推断参数，增加重复逻辑。配对修改需要同时看接口两端，换来声明和实际调用一致。依据：`plan/read-surface.md` §2、§5。
+
+#### D28 全部接齐后删除旧分页和兼容入口（方案）
+
+- **实际问题**：旧 item 和新 logical 都使用 `1-100` 这样的参数，靠字符串无法判断调用者想读条目还是文档行。保留两条分支会长期留下解释差异。
+- **选择与原因**：开发中先迁完消费者，随后删除旧 helper/profile、item 算法、WASM 导出、重复布局和兼容 re-export。现有能力表收敛到目标规则，统一部署这轮变更。
+- **备选与取舍**：永久保留 alias 有利于兼容明确不同的旧名字，但这里同一语法的含义已经改变；增加版本或模式参数能区分两套行为，却要让所有调用者持续选择。采用直接切换需要成套更新 Pkl 和消费者，后续维护只面对一套含义。
+
+#### D29 验证可见行为，复用现有测试与 E2E（需求 + 方案）
+
+- **实际问题**：格式或源码结构检查无法证明模型真的读到了正确页面。现有真实模型 E2E 也只执行了一部分工具，不能替代完整工具覆盖表。
+- **选择与原因**：先验证文件保持原文、虚拟视图生成 Markdown，再验证长行、跨页、搜索完整计数、路径复制、一次执行多页读取及回执；native/WASM 对相同输入比较输出，验证同一 Rust 核心的两种产物。已有语法、图片和错误用例继续使用，受影响的 Rust/TS/WASM 检查与 mode/full 在收尾集中运行。
+- **备选与取舍**：只看模型最终说“成功”，可能漏掉工具输出问题；用源码字符串断言布局，容易绑定实现细节；每改一个函数跑全仓，反馈慢且重复；立即扩成 benchmark，会把本轮变成另一个评测项目。新增测试集中在尚未覆盖的行为边界，benchmark 和扩大真实模型覆盖按用户要求留给后续工作。
+
+#### D30 契约、实施理由与历史记录各有位置（用户要求 + 方案）
+
+- **实际问题**：执行者只有“做什么”的清单，就可能在不了解实际问题时选择另一条实现；如果历史验收和新目标混在一起，又容易把目标当作已经实现。
+- **选择与原因**：`read-surface.md` 保存行为规则和证据，`target.md` 保存施工步骤、样例和本节的取舍；旧计划引用固定到 `5307ff7`，已完成的验收保留在原记录及 artifacts。接口待评审项单独标记，已有代码与本计划新增选择分别说明。
+- **备选与取舍**：两份文档各抄一套完整步骤，阅读方便但容易改一处漏一处；覆盖历史验收让文件更短，却会丢掉判断回归的依据；只列禁令会说明“不能做什么”，却留下选择理由的空白。当前分工让执行者既能找到操作步骤，也能追到这一步要解决的问题。

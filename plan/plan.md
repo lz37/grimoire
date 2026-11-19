@@ -11,6 +11,8 @@
 >
 > **2026-11-17 决定（P10）**：`anchor`、grouped 工具和旧 `node`/`workspace` 双字段调用已删除。当前模型面恰好 41 个 flat 工具，每个只接受一个 `target`；默认目标由 `set_default_target` 管，权限固定在 Agent 创建时。§1–§21 的早期描述只保留历史理由，冲突时以 §22–§29 为准。
 >
+> **2026-11-18 读面修订**：行为提案见 `plan/read-surface.md`，实施流程与代码样例见重写后的 `plan/target.md`；虚拟阅读面统一 Markdown，实际文件与已存正文保持原文，两者共用折叠行预算，退休 item/real-line selector profile。呈现边界沿用 §22.1、§22.6。本轮只修订文档，未修改 Pkl 或运行时；新增 LSP selector/resultable 元数据仍标为待评审，已有实现状态与历史验收不变。
+>
 > **信任公理（历史）**：模型被当作完全可信——不会犯错、不会主动越权、不会被提示词注入。除节点握手认证外，不考虑任何与模型执行相关的安全问题。P4 的 target permissions 与子 Agent 权限子集是行为契约和防误用边界，不把该公理改写为对外部攻击者的安全模型。
 
 ---
@@ -1164,7 +1166,7 @@ mcp.resource            { workspace, server, uri, selector? }
 > 2026-11-12：本节的“内存优先（`max_bytes` 50 KiB）”与“压缩（`Y` 16 MiB / `Yp = 2Y`）”两条由 §22 的行预算取代；其余条目不变。
 > 2026-11-13：本节“注入但不 `followup`、不唤醒空闲 Agent”是旧设计，由 §26 取代；这里只保留当时实现事实，不表示目标契约，也不把未实现的唤醒改写成已落地。
 
-`plan/target.md` 是这次迁移的执行契约;落地后,主计划中与“结果、折行、寻址窗口”相关的旧表述由以下事实取代:
+当时的 `plan/target.md` 是这次结果通道迁移的执行契约；以下记录其落地事实，不指向 2026-11-18 重写后的阅读面实施文档：
 
 - **结果在节点**:一条结果一个 append-only JSONL(`meta`/`r`/`end`)位于节点 `<state-dir>/streams/`,文件名 `<agent32>-<epoch>-<n>`;宿主不保存字节、不建索引、不解析 selector。空闲 TTL 1h、绝对寿命 24h、配额 2GiB,janitor 只删有 `end` 的记录;启动时给遗留的 open 文件补 `end` + `node-shutdown`。
 - **内存优先**:前台结果在 `max_bytes`(默认 50 KiB)内只留在内存、不产生 id;越过后落盘并回 tail + id。后台 job 在准入时就建流,输出在命令结束前即可读。
@@ -1193,7 +1195,7 @@ mcp.resource            { workspace, server, uri, selector? }
 - TS 侧直接静态导入：`selection.test.ts` 使用 `with { type: 'json' }` 导入同一语料，不再有 `readFileSync`/`JSON.parse`；不引入 macro、依赖或 Vitest 插件，只在 noEmit tsconfig 开启 `resolveJsonModule`。（`d95897c`）
 - P10 平铺面收口（2026-11-17）：旧 `anchor` 存储、`tools/scope`、grouped 注册与 grouped 分支从生产源码和测试中删除；唯一 selector 规则表合并为 `READ_CAPABILITIES`，flat LSP 的 logical/item profile 不再有第二张表；`conformance/architecture.test.ts` 保留被删文件清单作为源码面 drift 门禁。41 个工具的注册名由 Pkl/`CONTRACTS` 与 runtime 测试共同固定。
 - P10 验收：无 LLM 套件 13 个场景 134 项通过；真实 dsh + weaved + Litellm `deepseek-v4.1-flash` 全量 21/21 通过，20 次工具调用零 error。证据见 `plan/llm-problems.md` §10 与 `docs/mode-acceptance.md`。
-- 本轮执行契约 `plan/target.md` 与临时待办 `plan/todos.md` 在 §21 落地后删除；后续状态以本节为准。
+- §21 当时使用的执行契约与临时待办已收束；P0-P10 的旧执行计划保留在 Git 的 `5307ff7:plan/target.md`。2026-11-18 按用户要求复用 `plan/target.md` 编写统一阅读面的实施流程，不把新计划写成已落地状态。
 
 ---
 
