@@ -6,14 +6,14 @@ Use `glob` when you want names, `grep` when you want text.
 
 ## Common fields
 
-| Field      | Notes                                                                       |
-| ---------- | --------------------------------------------------------------------------- |
-| `target`   | `node:<node>` or `ws:<workspace>`. Omit to use this Agent's default target. |
-| `path`     | Required. The root to walk: relative for `ws:`, absolute for `node:`.       |
-| `pattern`  | Required. A glob for `glob`; a Rust regular expression for `grep`.          |
-| `selector` | Item ranges over matches. Default `["1-1000"]`; `raw` is rejected.          |
+| Field      | Notes                                                                                  |
+| ---------- | -------------------------------------------------------------------------------------- |
+| `target`   | `node:<node>` or `ws:<workspace>`. Omit to use this Agent's default target.            |
+| `path`     | Required. The root to walk: relative for `ws:`, absolute for `node:`.                  |
+| `pattern`  | Required. A glob for `glob`; a Rust regular expression for `grep`.                     |
+| `selector` | Line ranges over the rendered document. Default `["folded:1-2000"]`; `raw` drops `N:`. |
 
-`path` follows the file path rules (`docs/files.md`): relative and inside the workspace root for a `ws:` target, absolute for a `node:` target. The root must exist. A wildcard in `path` is a literal path character, and a path that contains one is usually just not found. The `global` target is not accepted, because the global layer is not a filesystem to walk.
+`path` follows the file path rules (`docs/files.md`): relative and inside the workspace root for a `ws:` target, absolute for a `node:` target. The root must exist. A wildcard in `path` is a literal path character, and a path that contains one is usually just not found. Every path in a result uses the same spelling: the node's native absolute path for `node:`, and the path relative to the workspace root for `ws:` — not relative to the searched subdirectory. The `global` target is not accepted, because the global layer is not a filesystem to walk.
 
 ## glob
 
@@ -23,19 +23,25 @@ Use `glob` when you want names, `grep` when you want text.
 
 ```json
 {
-  "path": "/home/dev/proj",
+  "path": ".",
   "matches": [
-    { "path": "/home/dev/proj/src/a.ts", "kind": "file" },
-    { "path": "/home/dev/proj/src/lib", "kind": "dir" }
+    { "path": "src/a.ts", "kind": "file" },
+    { "path": "src/lib", "kind": "dir" }
   ],
-  "truncated": false
+  "total": 2,
+  "page": {
+    "text": "| Path | Kind |\n| --- | --- |\n| src/a.ts | file |\n| src/lib | dir |",
+    "first_line": 1,
+    "last_line": 4,
+    "total_lines": 4,
+    "truncated": false
+  }
 }
 ```
 
 - `pattern` is a glob over the **root-relative** path, spelled with `/` on every target. A pattern with no `/` matches the basename at any depth, so `*.ts` means the same as `**/*.ts`.
 - An absolute pattern, a NUL byte, or a `..` segment is a broken request: each of those is a way to mean something outside the root.
-- `matches` is ordered by path. `kind` is `file`, `dir`, or `link`; links are entries, never followed.
-- `truncated` says the walk stopped at the match budget and more may exist.
+- The document is a `Path`/`Kind` table ordered by path. `matches` are the rows that page served; `total` counts every match in the walk, so a short page is the selector's doing, not a hidden cap. `kind` is `file`, `dir`, or `link`; links are entries, never followed. With no rows the body is `No matches.`.
 
 ## grep
 
@@ -45,16 +51,26 @@ Use `glob` when you want names, `grep` when you want text.
 
 ```json
 {
-  "path": "/home/dev/proj/src",
-  "matches": [{ "path": "/home/dev/proj/src/a.ts", "line": 12, "text": "  // TODO: retry" }],
-  "truncated": false
+  "path": "src",
+  "rows": {
+    "mode": "content",
+    "matches": [{ "path": "src/a.ts", "line": 12, "text": "  // TODO: retry" }]
+  },
+  "total": 1,
+  "page": {
+    "text": "    src/a.ts:12:   // TODO: retry",
+    "first_line": 1,
+    "last_line": 1,
+    "total_lines": 1,
+    "truncated": false
+  }
 }
 ```
 
 - `pattern` is a Rust regular expression matched one line at a time, case-sensitively. An empty pattern or one that does not compile is a broken request.
 - `path` may name one file or a directory. A file named explicitly is read even when it is hidden or matches an ignore rule: you asked for that file, not for a tree it happens to live in.
-- `line` is 1-based, and `text` is the line without its terminator, so a CRLF file's `\r` is not part of it.
-- `mode: "count"` replaces the matching lines with one row per file that matched, carrying its path and match count; `truncated` still says whether the walk stopped early. The default mode is `content`.
+- The content document is one row per matching line, `<path>:<line>: <text>`, ordered by path then line. `line` is 1-based, and `text` is the file's own line without its terminator, so a CRLF file's `\r` is not part of it; the excerpt is never escaped.
+- `mode: "count"` replaces the matching lines with one row per file that matched, `<path>: <count>`. The default mode is `content`. Either way `total` counts the rows of the complete document, and `rows` carries the served subset.
 
 ## What the walk skips
 
@@ -66,10 +82,11 @@ Use `glob` when you want names, `grep` when you want text.
 
 ## Results and budgets
 
-- `glob` answers `{ path, matches, truncated, workspace? }`; `grep` answers the same shape with line matches, or count rows in `count` mode. `path` is the canonical root the walk started at; `workspace` is present when the node tied the root to one.
-- One call returns at most 1000 matches by default. `truncated: true` means the walk stopped early or the selector left matches unread; `next_selector` is the range to pass back. Narrow the `path` or the pattern, or continue with `next_selector` instead of guessing an offset. `raw` is rejected because matches are items, not numbered lines.
+- `glob` answers `{ path, matches, total, page, workspace? }`; `grep` answers `{ path, rows, total, page, workspace? }` with `rows.mode` naming the document. `path` is the root the walk started at, in the model spelling; `workspace` is present when the node tied the root to one.
+- The document holds every match; the selector alone decides the page. `truncated: true` means the selector left rows unread, and `next_selector` is the range to pass back. Narrow the `path` or the pattern, or continue with `next_selector` instead of guessing an offset. `raw` drops the `N:` prefixes.
+- `grep mode: "count"` counts matching lines per file across the complete walk before taking a page.
 - There is no size, mtime, or kind filter on `glob`, and no include-file filter on `grep`.
-- Both tools are bounded and interruptible: a call that is cancelled stops the walk.
+- Cancelling the underlying request stops the walk.
 
 ## Common errors
 
@@ -85,6 +102,6 @@ Use `glob` when you want names, `grep` when you want text.
 
 - One root per call on one node or workspace.
 - One pattern per call.
-- At most 1000 matches returned.
+- No fixed match cap: the selector serves the requested lines of the complete result set.
 - Ignore rules and hidden-entry rules apply; there is no flag to include them.
 - No node-wide or cross-node search, and no global search.

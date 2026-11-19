@@ -15,16 +15,7 @@ import type { FailureCode, Json } from '#arcanist/domain/errors'
 import type { ImageTransform, NodeInfo, WorkspaceSummary } from '#arcanist/ports/types'
 import type { ReadCapability } from '#arcanist/selection/capabilities'
 
-/** The spans the core planned for one selector, and what it left unread. */
-export interface ItemSelection {
-  /** Inclusive, normalized, merged spans bounded by the item total. */
-  readonly spans: readonly (readonly [start: number, end: number])[]
-  readonly total: number
-  readonly truncated: boolean
-  readonly nextSelector?: readonly string[]
-}
-
-/** One page of real lines as the core produced it. */
+/** One page of logical lines as the core produced it. */
 export interface LineSelection {
   readonly text: string
   readonly firstLine: number
@@ -59,15 +50,6 @@ export interface ImageSelection {
   readonly transform?: ImageTransform
 }
 
-/** The capability as the core reads it: counts, never a range string. */
-interface CapabilityInput {
-  readonly action: string
-  readonly unit: ReadCapability['unit']
-  readonly raw: boolean
-  readonly multipleRanges: boolean
-  readonly defaultItems: number
-}
-
 /** The failure object the core answers instead of a page. */
 interface FailurePayload {
   readonly code?: unknown
@@ -90,7 +72,6 @@ const {
   read_mcp_resource: readMcpResourceCore,
   read_mcp_resources: readMcpResourcesCore,
   read_results: readResultsCore,
-  select_items: selectItemsCore,
   validate_selector: validateSelectorCore,
 } = vfsCore
 
@@ -109,16 +90,6 @@ interface CatalogCore {
 }
 
 const catalogCore = vfsCore as unknown as CatalogCore
-
-function capabilityInput(capability: ReadCapability): CapabilityInput {
-  return {
-    action: capability.action,
-    unit: capability.unit,
-    raw: capability.raw,
-    multipleRanges: capability.multipleRanges,
-    defaultItems: capability.defaultItems,
-  }
-}
 
 /**
  * Project one core failure into the host's typed error.
@@ -202,39 +173,16 @@ export function validateSelector(
   tokens: readonly string[] | undefined,
   capability: ReadCapability,
 ): void {
-  invoke(capability, () =>
-    validateSelectorCore(JSON.stringify({ tokens, capability: capabilityInput(capability) })),
-  )
+  invoke(capability, () => validateSelectorCore(JSON.stringify({ tokens, capability })))
 }
 
-/** Ask the core which item spans one selector means for a known total. */
-export function selectItems(
-  total: number,
-  tokens: readonly string[] | undefined,
-  capability: ReadCapability,
-  sourceTruncated = false,
-): ItemSelection {
-  return invoke(capability, () =>
-    selectItemsCore(
-      JSON.stringify({
-        total,
-        tokens,
-        capability: capabilityInput(capability),
-        sourceTruncated,
-      }),
-    ),
-  )
-}
-
-/** Read one page of real lines from text the host already holds. */
+/** Read one page of logical lines from text the host already holds. */
 export function selectLines(
   text: string,
   tokens: readonly string[] | undefined,
   capability: ReadCapability,
 ): LineSelection {
-  return invoke(capability, () =>
-    readLinesCore(JSON.stringify({ text, tokens, capability: capabilityInput(capability) })),
-  )
+  return invoke(capability, () => readLinesCore(JSON.stringify({ text, tokens, capability })))
 }
 
 /** Render merged job facts and read a page in the document's line coordinates. */
@@ -245,9 +193,7 @@ export function readJobPage(
 ): JobSelection {
   const capability = READ_CAPABILITIES['job.list']
   return invoke(capability, () =>
-    readJobPageCore(
-      JSON.stringify({ rows, failures, tokens, capability: capabilityInput(capability) }),
-    ),
+    readJobPageCore(JSON.stringify({ rows, failures, tokens, capability })),
   )
 }
 
@@ -488,10 +434,7 @@ export function readMcpCatalog(
   const capability = READ_CAPABILITIES['mcp.list']
   const result = invoke<CorePage & { readonly rows: readonly (readonly number[])[] }>(
     capability,
-    () =>
-      readMcpCatalogCore(
-        JSON.stringify({ servers, tokens: tokens ?? [], capability: capabilityInput(capability) }),
-      ),
+    () => readMcpCatalogCore(JSON.stringify({ servers, tokens: tokens ?? [], capability })),
   )
   return { page: wirePage(result, result.firstLine), rows: result.rows }
 }
@@ -508,9 +451,7 @@ export function readMcpResources(
       readonly templates: readonly (readonly number[])[]
     }
   >(capability, () =>
-    readMcpResourcesCore(
-      JSON.stringify({ servers, tokens: tokens ?? [], capability: capabilityInput(capability) }),
-    ),
+    readMcpResourcesCore(JSON.stringify({ servers, tokens: tokens ?? [], capability })),
   )
   return {
     page: wirePage(result, result.firstLine),
@@ -531,9 +472,7 @@ export function readMcpResource(
       readonly bytesSeen: number
     }
   >(capability, () =>
-    readMcpResourceCore(
-      JSON.stringify({ parts, tokens: tokens ?? [], capability: capabilityInput(capability) }),
-    ),
+    readMcpResourceCore(JSON.stringify({ parts, tokens: tokens ?? [], capability })),
   )
   return {
     page: wirePage(result, result.firstLine),

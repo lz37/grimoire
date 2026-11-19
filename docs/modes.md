@@ -72,9 +72,7 @@ must also set `preset.enabled: false`.
 
 ## Where results live
 
-A node or workspace `shell` result that is too large to inline, a background job,
-and an oversized `mcp_tool_call` are written by the selected node to its own
-`streams` directory (one append-only JSONL per result) and answered with an id;
+A node or workspace `shell` result that is too large to inline, a background job, an oversized `mcp_tool_call` answer, and an oversized `lsp_request` reply are written by the selected node to its own `streams` directory (one append-only JSONL per result) and answered with an id;
 `result_read { target, id, selector }` pages it. The dsh host keeps no copy or index
 of those node results. A `global` `mcp_tool_call` instead uses a dedicated host
 result directory, by default `grimoire/results` under dsh home with mode 0700. A
@@ -102,11 +100,7 @@ node. Host-local collections, host MCP text, and global results use the shared
 Rust cores through their native or WASM providers. The dsh-grimoire mode plane
 never parses a selector, computes a page, or rewrites a continuation.
 
-Each declaration fixes a selector profile: `logical` for document-like text
-(including `read`, `node_info`, `mcp_tool_describe`, and the navigating
-`lsp_*` tools), `real-line` for `result_read` and `mcp_res`, `item` for
-listings, and `image` for file reads that may select an image. `raw` is legal
-only in the profiles that say so; item listings reject it.
+Each declaration uses one line profile: logical lines with the `folded:` overlay, so `folded:1-2000` is the default page for every document — file text, results, MCP text, node and workspace catalogs, LSP answers, and search listings. `raw` means only "drop the `N:` prefix" and is accepted wherever text is read; `img` is an exclusive mode of `read`. Item and real-line profiles are retired, not aliases kept for compatibility.
 
 ## Retired surface
 

@@ -11,7 +11,7 @@
 >
 > **2026-11-17 决定（P10）**：`anchor`、grouped 工具和旧 `node`/`workspace` 双字段调用已删除。当前模型面恰好 41 个 flat 工具，每个只接受一个 `target`；默认目标由 `set_default_target` 管，权限固定在 Agent 创建时。§1–§21 的早期描述只保留历史理由，冲突时以 §22–§29 为准。
 >
-> **2026-11-18 读面修订**：行为提案见 `plan/read-surface.md`，实施流程与代码样例见重写后的 `plan/target.md`；虚拟阅读面统一 Markdown，实际文件与已存正文保持原文，两者共用折叠行预算，退休 item/real-line selector profile。呈现边界沿用 §22.1、§22.6。本轮只修订文档，未修改 Pkl 或运行时；新增 LSP selector/resultable 元数据仍标为待评审，已有实现状态与历史验收不变。
+> **2026-11-18/19 读面修订**：行为契约见 `plan/read-surface.md`，实施流程与代码样例见 `plan/target.md`。虚拟阅读面统一 Markdown，实际文件与已存正文保持原文，两者共用折叠行预算；item / real-line profile 已退休，`lsp_stat` / `lsp_capabilities` 增加既有 selector，`lsp_request` 执行一次并以 `result_read` 续读封存结果。R1–R6 已验收；最终脚本与真实模型证据见 `docs/mode-acceptance.md` 的 R6 记录。
 >
 > **信任公理（历史）**：模型被当作完全可信——不会犯错、不会主动越权、不会被提示词注入。除节点握手认证外，不考虑任何与模型执行相关的安全问题。P4 的 target permissions 与子 Agent 权限子集是行为契约和防误用边界，不把该公理改写为对外部攻击者的安全模型。
 
@@ -1313,15 +1313,14 @@ mcp.resource            { workspace, server, uri, selector? }
 - MCP 一次调用只生成一份文档：按 server 稳定排列，一个全局坐标；`describe` 接受 selector；删除每 server 各自的 `next_selector`。
 - 虚拟文件无 version、无 LSP；`global` 例外是可写。
 
-### 22.8 shell 与 result：只追加、无损压缩、稳定
+### 22.8 shell 与 result：只追加、压缩、稳定
 
-- `shell` 前台返回的是 txt 预览：带 `N:`、不折行；超过 `SHELL_INLINE_FOLDED`（200 折行）就落盘并返回尾部 + id。
-- result 逻辑上只追加；封存后不可变；不丢头、不重排、不改行号。
-- 物理存储用 zstd（推荐）或 xz 无损压缩；分块 + 索引（块偏移、首行、折行偏移）；读页只解压覆盖到的块，解压结果与原字节逐字节相同。
-- 上限：`Y_lines` 2000 折行（逻辑）与 `Y_bytes` 16 MiB（压缩后存储）先到者；停止追加、封存，标 `incomplete_reason: ceiling`。
-- 单条逻辑行在边界被截断：保留到上限，标 `partial_last_line`；不回头找行头。
-- 为什么：压缩是磁盘问题，不是内容问题；无损压缩不改变读。任何改变已读内容或行号的“压缩”都是错误。
-- 后台 job 在准入时就建 result 文件，输出在命令结束前可读；封存后稳定。
+- `shell` 前台在固定 50 KiB 内联预算内直接返回预览；超过就落盘为 result 并返回尾部 + id。后台 job 在准入时就建 result 文件，输出在命令结束前可读。
+- result 逻辑上只追加；封存后不可变；不重排、不改行号。
+- 物理存储用 zstd 无损压缩；分块 + 索引（块偏移、首行、折行偏移）；读页只解压覆盖到的块，解压结果与原字节逐字节相同。
+- 保留上限只有一个字节数：`Y` = 16 MiB 折行字节。文件超过 `Yp` = 2×`Y` 时做一次物理重写，丢掉最旧的整行来回到 `Y` 以内，并在 facts 里标 `head_dropped`；重写起点落在一条逻辑行中间时标 `partial_first_line`。没有折行条数上限。
+- `D` = 64 MiB：生产者越过该阈值就被取消，result 以 `incomplete_reason: ceiling` 封存。
+- 为什么：页预算按折行，字节只约束存储与传输；压缩是磁盘问题，不是内容问题，任何改变已读内容或行号的“压缩”都是错误。
 
 ### 22.9 稳定性：同一状态，同一页
 
@@ -1365,25 +1364,28 @@ mcp.resource            { workspace, server, uri, selector? }
 
 ### 22.13 存储与传输上限
 
-| 常量      | 值         | 单位           | 含义                                      |
-| --------- | ---------- | -------------- | ----------------------------------------- |
-| `Y_lines` | 2000       | 折行           | 一条结果逻辑保留的折行上限                |
-| `Y_bytes` | 16 MiB     | 字节（压缩后） | 单条结果存储上限；与 `Y_lines` 先到者生效 |
-| `quota`   | 2 GiB      | 字节           | janitor 的磁盘配额；节点配置              |
-| TTL       | 1 h / 24 h | —              | 空闲 / 绝对寿命；只删除，不改写           |
+| 常量    | 值         | 单位     | 含义                                  |
+| ------- | ---------- | -------- | ------------------------------------- |
+| `Y`     | 16 MiB     | 折行字节 | 一条结果逻辑保留的上限                |
+| `Yp`    | 2 × `Y`    | 文件字节 | 一次物理重写的触发阈值                |
+| `D`     | 64 MiB     | 折行字节 | 生产者取消阈值，结果以 `ceiling` 封存 |
+| `quota` | 2 GiB      | 字节     | janitor 的磁盘配额；节点配置          |
+| TTL     | 1 h / 24 h | —        | 空闲 / 绝对寿命；只删除，不改写       |
 
-- 没有 `Yp`、`D`、丢头、压缩重排。
-- 页预算没有字节；这些只约束存储和传输。
+- 没有折行条数保留上限、没有 `Yp` 之外的第二个页预算、也没有 `partial_last_line`。
+- 页预算没有字节；这些常量只约束存储和传输。
 - **sigil 传输**：发送前 zstd 压缩，压缩后按帧上限切 chunk；终帧携带 `chunks / bytes / hash`；接收端校验 seq、块数、hash 后解压并拼回逐字节相同的内容。请求和响应都走同一条路，任何请求不再因大小被 `overloaded/response_too_large` 拒绝。解压必须有上限，防止压缩炸弹；这个上限是传输内部的，不是模型页预算。
 - 为什么：页是语义单位，帧是传输单位；压缩 + 分块把两者解耦，页不必因为帧小而缩。
 
 ### 22.14 版本
 
-不升协议版本。所有包 `0.0.0`；协议版本直接取 `packages/sigil/package.json` 的 `version`：Rust 构建期读取（include / `CARGO_PKG_VERSION`），TS 用 unplugin-macro 在构建期内联。握手仍要求完全相等；删掉硬编码的 `"3"`。
+不升协议版本。协议号是 `crates/sigil-protocol/src/version.rs` 的单一常量 `"3"`，由导出器写进 `packages/sigil/src/protocol.gen.ts` 的 `PROTOCOL_VERSION`；TS 侧不手写，握手仍要求完全相等。所有包自身的版本都是 `0.0.0`，与协议号无关；同一构建部署，不承诺滚动升级。
 
-为什么：版本只能有一个事实源；手写协议号必然和包版本漂移。
+为什么：版本只能有一个事实源；手写协议号必然漂移。包版本与协议版本是两个问题，不互相冒充。
 
-### 22.15 取代关系与待改清单
+### 22.15 取代关系与待改清单（历史）
+
+> 本节是 2026-11-12 的迁移清单，仅作历史对照。条目已由后续切片（协议与节点 → VFS 抽取 → TS/WASM → 文档 → golden，直至 R1–R6）完成或被取代；其中“协议版本取包版本”“`Y_lines` + `Y_bytes`”两列的写法不是现行契约，现行口径见 §22.8、§22.13、§22.14。本表不再指导实现。
 
 本轮只改本文件。后续切片按“协议与节点 → VFS 抽取 → TS/WASM → 文档 → golden”排序。
 
@@ -1417,7 +1419,9 @@ mcp.resource            { workspace, server, uri, selector? }
 | `packages/sigil`                                      | 单帧超限即拒绝                               | zstd 压缩 + chunk + 终帧 hash；请求和响应                        |
 | 新增                                                  | —                                            | `vfs-core`、`vfs-render`、host provider、WASM 构建与 parity 测试 |
 
-### 22.16 Reviewer 阻断项的处置
+### 22.16 Reviewer 阻断项的处置（历史）
+
+> 本节记录 2026-11-12 的处置决定。第 4、5 项里的 `Y_lines` 与 `partial_last_line` 已被 §22.8 / §22.13 的字节保留模型取代：现行只有一个 `Y` = 16 MiB 折行字节保留上限，重写丢头时标 `head_dropped`，起点落在行中时标 `partial_first_line`。原记录保留用于对照。
 
 | #   | 阻断项                            | 处置                                                                                            |
 | --- | --------------------------------- | ----------------------------------------------------------------------------------------------- |
@@ -1435,7 +1439,7 @@ mcp.resource            { workspace, server, uri, selector? }
 
 1. 所有可读对象都是文件；四个 provider：fs、result、virtual-node、virtual-host。
 2. 行号、折行、分页、`raw`、`next_selector` 全部统一。
-3. 页预算按折行；默认 `folded:1-2000`；`shell` 内联 200 折行。
+3. 页预算按折行；默认 `folded:1-2000`；`shell` 的内联预算是固定 50 KiB 字节，越过后才落 result。
 4. `folded:` 精确切折行，允许半行，不扩成逻辑行。
 5. 显式 selector 全部服务；续读闭区间，宽度 = 并集总单位。
 6. 没有 cursor；不加 `render_id`。
@@ -1444,17 +1448,19 @@ mcp.resource            { workspace, server, uri, selector? }
 9. 不加逗号；多段用数组；多段结果渲染用 `…` 标空档，和 OMP 一致。
 10. 虚拟文件是内存中渲染的 Markdown；确定性；不落盘。
 11. MCP `describe` 接受 selector；一次调用一份文档、一个全局坐标；TS `type Args` 是主契约。
-12. result 只追加、封存后不可变；不丢头、不重排、不改行号。
-13. 物理存储用 zstd/xz 无损压缩；`Y_bytes = 16 MiB` 是压缩后上限；`Y_lines = 2000` 是逻辑上限。
-14. 单条逻辑行在边界被截断时标 `partial_last_line`。
+12. result 只追加、封存后不可变；不重排、不改行号。`Yp` 触发的物理重写会丢掉最旧的整行并标 `head_dropped`。
+13. 物理存储用 zstd 无损压缩；`Y = 16 MiB` 折行字节是保留上限，`Yp = 2 × Y` 触发一次重写，`D = 64 MiB` 取消生产者并以 `ceiling` 封存。
+14. 重写起点落在一条逻辑行中间时标 `partial_first_line`，保留该行尾部。
 15. 稳定性：同一状态 + 同一请求 = 同一页；状态丢失返回明确错误。
 16. 目录/搜索按 selector 起点续扫；`grep count` 完整聚合。
 17. `writable` = fs + global；`lsp` = fs；`version` = fs。
 18. VFS 核心 `vfs-core` 原生 + WASM 双编译；provider 分平面。
 19. sigil 传输：发送前压缩、分块、终帧 hash、接收校验；任何请求不再因大小被拒绝。
-20. 版本跟 `packages/sigil/package.json`，全部 `0.0.0`，不手写协议号。
+20. 协议号是 `sigil-protocol` 的单一常量 `"3"`，由导出器生成 TS 的 `PROTOCOL_VERSION`；TS 不手写。所有包版本为 `0.0.0`。
 
-### 22.18 交给新 reviewer 的问题
+### 22.18 交给新 reviewer 的问题（已结案）
+
+> 以下是 2026-11-12 提出的问题。2026-11-13 至 11-19 的切片已给出结论：压缩选用 zstd，解压上限在传输内部实现；WASM 只承载同一份核心（`vfs-core`、`vfs-render`、`result-core`）；多段续读宽度沿用并集总单位；`["raw"]` 固定为逻辑行 `1-2000`；目录与搜索按 selector 重扫而不做快照；MCP 一次调用一份文档；result 块索引随增量追加维护；不引入 `partial_last_line`（改用 `head_dropped` / `partial_first_line`）；host provider 的 renderer 输入是具体 DTO，不是通用 `Document`。原问题保留作历史。
 
 1. **压缩格式**：zstd 还是 xz？块索引怎么设计才能按行随机读、支持运行中追加？
 2. **解压上限**：压缩炸弹的 cap 怎么定，放在 sigil 还是 provider？
@@ -1470,6 +1476,8 @@ mcp.resource            { workspace, server, uri, selector? }
 另有两处与预算无关的既有漂移，本轮不处理，记录在此：`plan/plan.md:90-98` 的方法表仍列着 `node.info`、`fs.readRange`、`fs.glob`、`fs.grep`、`job.output`、`lsp.start|stop|request`；`docs/files.md:159` 说“未读文件在调用前被拒绝”，实际是节点在 `not_observed` 时拒绝（`crates/weaved/src/fs/mutate/mod.rs:222-255`）。
 
 ### 22.19 图片读取（`img` selector）
+
+> 状态：已实现。下面“现状”一段是 2026-11-12 设计时的记录，保留作对照；现行行为以该节设计段与 `docs/files.md` 为准。
 
 现状：没有 `img` selector；`read` 用 `mode: "img"`，且该模式拒绝 selector；`fs.image` 只做类型嗅探、字节上限和原始字节的分块流，节点不解码；宽高由 host 的 attachment store 解码后提供。旧 `:img` 是 `res://` 路径后缀，已随 `res://` 删除，没有继承。
 
@@ -1513,17 +1521,19 @@ mcp.resource            { workspace, server, uri, selector? }
 - `docs/files.md`、`docs/index.md` 的 `mode` 全部改成 `img` selector。
 - 旧 `:img` 不恢复为路径后缀；只在 selector 里。
 
-交给 reviewer 的待确认：
+交给 reviewer 的待确认（已结案）：
 
 1. `img:rect=X,Y,W,H` 的语法与逗号是否可接受。
 2. 格式策略与质量参数。
 3. 动图策略。
 4. 最大像素、输出字节、解码超时的具体数值。
 
+结论：四项都已按本节设计实施；现行口径以 `docs/files.md` 的图片段和 `crates/sigil-protocol` 导出的图片常量为准（例如 8 MiB 编码上限）。原问题保留作历史。
+
 ### 22.20 global：文件与执行 result 分离
 
 - `global` 文件是 host storage 里的文件层：`AGENTS.md`、`skills/<name>/SKILL.md`；`read` / `list` / `write` / `edit` / `delete` 直接操作文件。
-- global 文件没有动态执行，所以**不进入 result**：不产生 result id，不落 result 文件，不受 `Y_lines` / `Y_bytes` / TTL / janitor 约束。
+- global 文件没有动态执行，所以**不进入 result**：不产生 result id，不落 result 文件，不受 `Y` / `Yp` / `D` / TTL / janitor 约束。
 - 文件读取走同一套文件管线（逻辑行 + `folded:` + `raw` + `next_selector`）；写入 / 编辑 / 删除直接改 host storage，返回一个确认，不是 result。
 - 文件仅有的上限来自存储层：单文件 body 64 KiB；一次 skill 删除最多 32 个 key。它们是文件/存储限制，不是 result 上限。
 - `updatedAt` / version 是存储元数据；不是 fs 的读后写 version，也不参与 LSP。
@@ -2021,7 +2031,7 @@ permissions {
 
 ## 27. 结果与续读能力标记（2026-11-13）
 
-> 本节是目标契约，未写成已实现。`resultable` / `next_selectable` 是给宿主业务逻辑消费的声明元数据，位于 `parameters` 之外；它们不是新的调用参数，不改变模型工具 JSON Schema、RPC 或权限。
+> 本节是目标契约，2026-11-19 已按 R4/R6 落地：41 个工具、25 个 `next_selectable`、3 个 `resultable`、1 个 `interruptible`。`resultable` / `next_selectable` 是给宿主业务逻辑消费的声明元数据，位于 `parameters` 之外；它们不是新的调用参数，不改变模型工具 JSON Schema、RPC 或权限。
 
 ### 27.1 两个标记只描述当前响应的后续处理
 
@@ -2045,24 +2055,25 @@ permissions {
 
 ### 27.3 声明矩阵
 
-| 声明                                                                                                                                                                 | resultable | next_selectable | 说明                                                            |
-| -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- | --------------- | --------------------------------------------------------------- |
-| `shell`                                                                                                                                                              | `true`     | `false`         | 前台超预算或后台任务可能给 id，分页由 `result_read` 承担        |
-| `mcp_tool_call`                                                                                                                                                      | `true`     | `false`         | 所有 target 都是动态执行；global 使用宿主 result provider       |
-| `mcp_res`                                                                                                                                                            | `false`    | `true`          | 所有 target 都直接分页，大资源也不转 result                     |
-| `read`                                                                                                                                                               | `false`    | `true`          | 所有 target 都是文件页，不是执行 result                         |
-| `result_read` / `result_ls`                                                                                                                                          | `false`    | `true`          | 只消费已有 result；接受 global/node/ws target                   |
-| `job_ls`                                                                                                                                                             | `false`    | `true`          | 动态元数据列表；状态漂移靠 advisory 与重查，job 输出仍走 result |
-| `glob` / `grep` / `node_ls` / `node_info` / `ws_ls` / `ws_stat`                                                                                                      | `false`    | `true`          | 静态列表或搜索页                                                |
-| `lsp_code_actions` / `lsp_definition` / `lsp_diagnostics` / `lsp_hover` / `lsp_implementation` / `lsp_ls` / `lsp_references` / `lsp_symbols` / `lsp_type_definition` | `false`    | `true`          | 静态导航或列表页                                                |
-| `mcp_tool_describe` / `mcp_ls` / `mcp_res_ls`                                                                                                                        | `false`    | `true`          | 静态 MCP 目录页                                                 |
-| 其余声明                                                                                                                                                             | `false`    | `false`         | 无后续 result 或 selector 通道                                  |
+| 声明                                                                                                                                                                                                   | resultable | next_selectable | 说明                                                                     |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------- | --------------- | ------------------------------------------------------------------------ |
+| `shell`                                                                                                                                                                                                | `true`     | `false`         | 前台超预算或后台任务可能给 id，分页由 `result_read` 承担                 |
+| `mcp_tool_call`                                                                                                                                                                                        | `true`     | `false`         | 所有 target 都是动态执行；global 使用宿主 result provider                |
+| `lsp_request`                                                                                                                                                                                          | `true`     | `false`         | 方法只执行一次；回复超内联预算时封存为 result，后续用 `result_read` 翻页 |
+| `mcp_res`                                                                                                                                                                                              | `false`    | `true`          | 所有 target 都直接分页，大资源也不转 result                              |
+| `read`                                                                                                                                                                                                 | `false`    | `true`          | 所有 target 都是文件页，不是执行 result                                  |
+| `result_read` / `result_ls`                                                                                                                                                                            | `false`    | `true`          | 只消费已有 result；接受 global/node/ws target                            |
+| `job_ls`                                                                                                                                                                                               | `false`    | `true`          | 动态元数据列表；状态漂移靠 advisory 与重查，job 输出仍走 result          |
+| `glob` / `grep` / `node_ls` / `node_info` / `ws_ls` / `ws_stat`                                                                                                                                        | `false`    | `true`          | 静态列表或搜索页                                                         |
+| `lsp_capabilities` / `lsp_code_actions` / `lsp_definition` / `lsp_diagnostics` / `lsp_hover` / `lsp_implementation` / `lsp_ls` / `lsp_references` / `lsp_stat` / `lsp_symbols` / `lsp_type_definition` | `false`    | `true`          | 静态导航、状态或列表页；两个静态状态面也接受 selector                    |
+| `mcp_tool_describe` / `mcp_ls` / `mcp_res_ls`                                                                                                                                                          | `false`    | `true`          | 静态 MCP 目录页                                                          |
+| 其余声明                                                                                                                                                                                               | `false`    | `false`         | 无后续 result 或 selector 通道                                           |
 
 ### 27.4 验收
 
 1. 每份声明都导出两个布尔默认值；未标注工具均为 false/false，元数据不出现在 `parameters`，不再导出 `target_capabilities`。
-2. 每个带 `selector` / `imageSelector` 的声明都有 `next_selectable=true`，没有 selector 的声明不得误标 true；`shell` 的下游分页不误传给 shell 自己。
-3. `resultable=true` 只出现在 `shell`、`mcp_tool_call`；全部 41 份声明中没有任何双 true。`read`、`mcp_res`、`result_read`、`subagent`、`wait` 明确为 false。
+2. 每个带 `selector` / `imageSelector` 的声明都有 `next_selectable=true`，共 25 个；没有 selector 的声明不得误标 true；`shell` 的下游分页不误传给 shell 自己。
+3. `resultable=true` 只出现在 `shell`、`mcp_tool_call`、`lsp_request`（共 3 个）；全部 41 份声明中没有任何双 true。`read`、`mcp_res`、`result_read`、`lsp_capabilities`、`lsp_stat`、`subagent`、`wait` 明确为 false。
 4. `result_read` / `result_ls` 的 target schema 接受 global/node/ws；业务解析覆盖显式 target 与省略 target 后的实际默认目标，global 文件不会因此进入 result。
 5. 全部 Pkl 解析通过，并对全部声明做矩阵一致性检查，而不是只检查几个示例。
 
@@ -2070,7 +2081,7 @@ permissions {
 
 ## 28. 共享 result-core：native 与 WASM（2026-11-13）
 
-> 本节是目标契约，尚未实现。global `mcp_tool_call` 需要宿主执行结果，因此取代 §22.20 早期“global 完全无 result”的规则；§27 的标记与工具 target 以本节为最终语义。§23 的“不做 wasm”仅属于 familiar/host code-mode，不阻止这里为 result 引入专用 WASM 构建。
+> 状态：已实现。`crates/result-core` 以 native 与 WASM 两种产物供节点与宿主使用；本节取代 §22.20 早期“global 完全无 result”的规则，§27 的标记与工具 target 以本节为最终语义。§23 的“不做 wasm”仅属于 familiar/host code-mode，不阻止这里的专用 WASM 构建。下面保留设计与实施顺序，作为已完成工作的记录。
 
 ### 28.1 一份 Rust 核心，不在 TypeScript 重写
 
@@ -2086,7 +2097,7 @@ permissions {
 2. 多通道按到达顺序合并、真实行号、folded continuation、tail 与 `Facts`。
 3. result id 形状、Agent ownership 判定、JSONL `meta` / `r` / `end` 记录编码与解码。
 4. `Y` 保留、`Yp` 压缩、丢弃上限、closed 判定、TTL/绝对寿命/配额与 janitor 决策。
-5. selector 解析、真实行分页、页字节预算、`next_selector`、head drop 与 partial first line。
+5. selector 解析、真实行分页、`next_selector`、head drop 与 partial first line。页预算按折行，没有页字节预算。
 6. 中立的 `Page` / `Facts` / `Record` / `ResultInfo` 类型；RPC DTO 适配只做字段转换，不重新解释语义。
 
 ### 28.2 平台只适配存储与调度

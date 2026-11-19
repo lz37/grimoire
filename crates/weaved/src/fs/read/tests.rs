@@ -108,6 +108,31 @@ fn a_folded_total_counts_a_giant_line_whole() {
 }
 
 #[test]
+fn small_folded_slices_read_a_file_above_the_output_ceiling() {
+  use std::io::Write;
+
+  let path = crate::test_support::temp_dir("read-large-slices").join("source.txt");
+  let mut file = std::fs::File::create(&path).expect("create source");
+  let row = "x".repeat(vfs_core::fold::FOLD_WIDTH);
+  let batch = format!("{row}\n").repeat(512);
+  for _ in 0..160 {
+    file.write_all(batch.as_bytes()).expect("write rows");
+  }
+  file.write_all(b"last\n").expect("write tail");
+  drop(file);
+
+  let head = read_file(&path, &tokens(&["folded:1-200"])).expect("head");
+  let tail = read_file(&path, &tokens(&["folded:-1"])).expect("tail");
+  std::fs::remove_file(path).expect("remove source");
+  assert_eq!(head.text.lines().count(), 200);
+  assert!(head.text.ends_with(&format!("\n200:{row}")));
+  assert_eq!(head.next_selector, Some(tokens(&["folded:201-400"])));
+  assert_eq!(head.total_lines, 81_921);
+  assert_eq!(tail.text, "81921:last");
+  assert_eq!(tail.next_selector, None);
+}
+
+#[test]
 fn mixed_coordinates_and_raw_folded_are_typed_refusals() {
   let path = write("read-mixed", b"a\nb\n");
   let mixed = read_file(&path, &tokens(&["1-2", "folded:1-1"])).expect_err("mixed");

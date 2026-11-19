@@ -2,25 +2,13 @@ import { describe, expect, it } from 'vitest'
 
 import { CoreError } from '#arcanist/domain/errors'
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
-import { selectItems } from '#arcanist/selection/core'
-import { readItems } from '#arcanist/selection/items'
 import { readLines } from '#arcanist/selection/lines'
-import {
-  assertNoSelector,
-  assertSelector,
-  selectorProperty,
-  selectorPropertyForActions,
-} from '#arcanist/selection/schema'
+import { assertNoSelector, assertSelector } from '#arcanist/selection/schema'
 
 import cases from '../../../../conformance/selector-cases.json' with { type: 'json' }
 
-const legacyItems = {
-  action: 'fixture.items',
-  unit: 'item',
-  raw: false,
-  multipleRanges: true,
-  defaultItems: 300,
-} as const
+/** The one window an absent selector names, shared by every reading action. */
+const DEFAULT_WINDOW = 2000
 
 /** The typed failure one consumer call raised. */
 function failureOf(run: () => unknown): CoreError {
@@ -33,59 +21,64 @@ function failureOf(run: () => unknown): CoreError {
   throw new Error('the core accepted an invalid selector')
 }
 
+/** The logical lines one page served, read back from its `N:` gutter. */
+function servedLines(text: string): number[] {
+  const lines: number[] = []
+  for (const row of text.split('\n')) {
+    const match = /^(\d+):/u.exec(row)
+    if (match !== null) lines.push(Number(match[1]))
+  }
+  return lines
+}
+
+/** A body of numbered one-word lines, one per logical line. */
+function bodyOf(total: number): string {
+  return `${Array.from({ length: total }, (_, index) => String(index + 1)).join('\n')}\n`
+}
+
 describe('selector grammar', () => {
-  it('matches the shared core corpus through the host adapter', () => {
+  it('matches the shared core corpus as line pages', () => {
     for (const entry of cases) {
-      const page = selectItems(entry.total, entry.tokens, READ_CAPABILITIES['read.text'])
-      expect(
-        page.spans.map(([start, end]) => [start, end]),
-        entry.name,
-      ).toEqual(entry.spans)
-      expect(page.total, entry.name).toBe(entry.total)
+      const page = readLines(bodyOf(entry.total), entry.tokens, READ_CAPABILITIES['read.text'])
+      const expected = entry.spans.flatMap(([start, end]) =>
+        Array.from({ length: end - start + 1 }, (_, offset) => start + offset),
+      )
+      expect(servedLines(page.text), entry.name).toEqual(expected)
+      expect(page.totalLines, entry.name).toBe(entry.total)
     }
   })
 
   it('selects closed, open, tail, count and single ranges', () => {
-    const items = ['a', 'b', 'c', 'd', 'e']
-    const selected = (selector: string[]) => readItems(items, selector, legacyItems).items.join('')
+    const body = 'a\nb\nc\nd\ne\n'
+    const selected = (selector: string[]) =>
+      readLines(body, selector, READ_CAPABILITIES['read.text']).text
 
-    expect(selected(['2-4'])).toBe('bcd')
-    expect(selected(['3-'])).toBe('cde')
-    expect(selected(['-2'])).toBe('de')
-    expect(selected(['2+2'])).toBe('bc')
-    expect(selected(['4'])).toBe('d')
+    expect(selected(['2-4'])).toBe('2:b\n3:c\n4:d')
+    expect(selected(['3-'])).toBe('3:c\n4:d\n5:e')
+    expect(selected(['-2'])).toBe('4:d\n5:e')
+    expect(selected(['2+2'])).toBe('2:b\n3:c')
+    expect(selected(['4'])).toBe('4:d')
   })
 
   it('merges overlapping ranges and preserves source order', () => {
-    const items = ['a', 'b', 'c', 'd']
-    const page = readItems(items, ['4-4', '1-2', '2-3'], legacyItems)
-    expect(page.items).toEqual(['a', 'b', 'c', 'd'])
-    expect(page.total).toBe(4)
+    const page = readLines('a\nb\nc\nd\n', ['4-4', '1-2', '2-3'], READ_CAPABILITIES['read.text'])
+    expect(page.text).toBe('1:a\n2:b\n3:c\n4:d')
+    expect(page.totalLines).toBe(4)
     expect(page.truncated).toBe(false)
   })
 
   it('keeps a tail and an open range relative to the source total', () => {
-    const items = Array.from({ length: 10 }, (_, index) => String(index + 1))
-    const page = readItems(items, ['-3', '2+2'], legacyItems)
-    expect(page.items).toEqual(['2', '3', '8', '9', '10'])
+    const page = readLines(bodyOf(10), ['-3', '2+2'], READ_CAPABILITIES['read.text'])
+    expect(servedLines(page.text)).toEqual([2, 3, 8, 9, 10])
   })
 
   it('accepts leading zeroes like the node grammar', () => {
-    const page = readItems(['a', 'b', 'c'], ['02-03'], legacyItems)
-    expect(page.items).toEqual(['b', 'c'])
-  })
-
-  it('continues after an implicit default window', () => {
-    const items = Array.from({ length: 301 }, (_, index) => String(index + 1))
-    const page = readItems(items, undefined, legacyItems)
-    expect(page.items).toHaveLength(300)
-    expect(page.truncated).toBe(true)
-    expect(page.nextSelector).toEqual(['301-301'])
+    const page = readLines('a\nb\nc\n', ['02-03'], READ_CAPABILITIES['read.text'])
+    expect(page.text).toBe('2:b\n3:c')
   })
 
   it('continues after the default line window', () => {
-    const text = `${Array.from({ length: 2001 }, (_, index) => String(index + 1)).join('\n')}\n`
-    const page = readLines(text, undefined, READ_CAPABILITIES['global.read'])
+    const page = readLines(bodyOf(2001), undefined, READ_CAPABILITIES['global.read'])
     expect(page.lastLine).toBe(2000)
     expect(page.truncated).toBe(true)
     expect(page.nextSelector).toEqual(['folded:2001-2001'])
@@ -114,20 +107,18 @@ describe('selector grammar', () => {
     })
   })
 
-  it('pages node_info in folded coordinates beyond the old 300-line window', () => {
-    const text = `${Array.from({ length: 301 }, (_, index) => `line ${index + 1}`).join('\n')}\n`
-    const page = readLines(text, undefined, READ_CAPABILITIES['node.info'])
+  it('pages node_info in folded coordinates past 300 lines', () => {
+    const page = readLines(bodyOf(301), undefined, READ_CAPABILITIES['node.info'])
     expect(page.firstLine).toBe(1)
     expect(page.lastLine).toBe(301)
     expect(page.totalLines).toBe(301)
     expect(page.truncated).toBe(false)
     expect(page.nextSelector).toBeUndefined()
-    expect(page.text.endsWith('301:line 301')).toBe(true)
+    expect(page.text.endsWith('301:301')).toBe(true)
   })
 
   it('defaults a logical action to folded:1-2000 and continues in folded', () => {
-    const text = `${Array.from({ length: 2001 }, (_, index) => String(index + 1)).join('\n')}\n`
-    const page = readLines(text, undefined, READ_CAPABILITIES['mcp.tool_describe'])
+    const page = readLines(bodyOf(2001), undefined, READ_CAPABILITIES['mcp.tool_describe'])
     expect(page.lastLine).toBe(2000)
     expect(page.totalLines).toBe(2001)
     expect(page.truncated).toBe(true)
@@ -165,20 +156,6 @@ describe('selector grammar', () => {
       kind: 'raw_folded',
       action: 'node.info',
     })
-  })
-
-  it('keeps folded ranges outside legacy real-line and item capabilities', () => {
-    const legacyLines = { ...legacyItems, unit: 'real-line' } as const
-    for (const capability of [legacyItems, legacyLines]) {
-      const error = failureOf(() => assertSelector(capability, ['folded:1-2']))
-      expect(error.code, capability.action).toBe('bad_frame')
-      expect(error.data, capability.action).toMatchObject({
-        reason: 'invalid_selector',
-        field: 'selector',
-        token: 'folded:1-2',
-        action: capability.action,
-      })
-    }
   })
 
   it('serves folded ranges on every reading capability', () => {
@@ -254,17 +231,6 @@ describe('selector grammar', () => {
   })
 
   it('projects a core rejection with the native wire data', () => {
-    const raw = failureOf(() => readItems(['a'], ['raw'], legacyItems))
-    expect(raw).toBeInstanceOf(CoreError)
-    expect(raw.code).toBe('bad_frame')
-    expect(raw.data).toMatchObject({
-      reason: 'selector_unsupported',
-      field: 'selector',
-      kind: 'raw',
-      action: legacyItems.action,
-      accepted: ['range'],
-    })
-
     const malformed = failureOf(() => assertSelector(READ_CAPABILITIES['node.list'], ['0']))
     expect(malformed.code).toBe('bad_frame')
     expect(malformed.data).toMatchObject({
@@ -300,7 +266,7 @@ describe('selector grammar', () => {
     expect(cut.nextSelector).toEqual(['2-2'])
   })
 
-  it('keeps one long real line folded into the same numbering', () => {
+  it('keeps one long logical line folded into the same numbering', () => {
     const page = readLines(`${'x'.repeat(250)}\n`, ['1', 'raw'], READ_CAPABILITIES['global.read'])
     expect(page.text).toBe(`${'x'.repeat(240)}\n↳${'x'.repeat(10)}`)
     expect(page.totalLines).toBe(1)
@@ -335,33 +301,26 @@ describe('selector grammar', () => {
     }
   })
 
-  it('applies every action default window and continuation', () => {
+  it('applies the shared default window and continuation to every action', () => {
     for (const capability of Object.values(READ_CAPABILITIES)) {
-      const end = capability.defaultItems
-      const total = end + 1
-      const text = `${Array.from({ length: total }, (_, index) => String(index + 1)).join('\n')}\n`
-      const page = readLines(text, undefined, capability)
+      const total = DEFAULT_WINDOW + 1
+      const page = readLines(bodyOf(total), undefined, capability)
       expect(page.firstLine, capability.action).toBe(1)
-      expect(page.lastLine, capability.action).toBe(end)
+      expect(page.lastLine, capability.action).toBe(DEFAULT_WINDOW)
       expect(page.truncated, capability.action).toBe(true)
-      expect(page.nextSelector, capability.action).toEqual([`folded:${end + 1}-${end + 1}`])
+      expect(page.nextSelector, capability.action).toEqual([
+        `folded:${DEFAULT_WINDOW + 1}-${DEFAULT_WINDOW + 1}`,
+      ])
     }
   })
 
-  it('declares and enforces raw for every reading action', () => {
+  it('accepts raw on every reading action', () => {
     for (const capability of Object.values(READ_CAPABILITIES)) {
-      const property = selectorProperty(capability)
-      expect(property.description).toContain(`${capability.action}:`)
-      expect(property.description).toContain('"raw" suppresses numbering')
       expect(readLines('a\n', ['raw'], capability).text, capability.action).toBe('a')
     }
   })
 
-  it('rejects raw before asking a legacy item source', () => {
-    expect(() => assertSelector(legacyItems, ['raw'])).toThrowError(CoreError)
-  })
-
-  it('describes every action from the same capability table', () => {
+  it('names every reading action once, and the action is the whole declaration', () => {
     expect(Object.keys(READ_CAPABILITIES).toSorted()).toEqual([
       'glob',
       'global.list',
@@ -393,15 +352,8 @@ describe('selector grammar', () => {
       'workspace.list',
       'workspace.status',
     ])
-    const property = selectorPropertyForActions([
-      READ_CAPABILITIES['read.text'],
-      READ_CAPABILITIES['node.list'],
-    ])
-    expect(property.type).toBe('array')
-    expect(property.description).toContain(
-      'read.text: logical lines and folded ranges ("folded:1-2000"), raw supported',
-    )
-    expect(property.description).toContain('node.list: logical lines and folded ranges')
-    expect(selectorProperty(READ_CAPABILITIES['mcp.list']).description).toContain('logical lines')
+    for (const [name, capability] of Object.entries(READ_CAPABILITIES)) {
+      expect(capability, name).toEqual({ action: name })
+    }
   })
 })

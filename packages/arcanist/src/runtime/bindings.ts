@@ -2,7 +2,7 @@ import { METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN } 
 
 import { CoreError } from '#arcanist/domain/errors'
 
-import type { WorkspaceInfo } from 'sigil'
+import type { WorkspaceInfo, WorkspaceListResult } from 'sigil'
 
 import type { WorkspaceLocation } from '#arcanist/domain/target'
 import type {
@@ -282,24 +282,19 @@ export class Bindings {
     const visible = permitNode === undefined ? metas : metas.filter((meta) => permitNode(meta.name))
     const rows: WorkspaceSummary[] = []
     for (const meta of visible) {
-      const collected: WorkspaceInfo[] = []
-      let selector: readonly string[] | undefined
-      for (;;) {
-        const answer = await this.#rpc.request<{
-          readonly workspaces?: readonly WorkspaceInfo[]
-          readonly next_selector?: readonly string[]
-        }>(meta.name, METHOD_WORKSPACE_LIST, selector === undefined ? {} : { selector }, {
-          mirror: false,
-        })
-        const page = Array.isArray(answer?.workspaces) ? answer.workspaces : []
-        collected.push(...page)
-        if (answer?.next_selector === undefined) break
-        selector = answer.next_selector
-      }
+      // The node answers its whole registration list; the model-facing page is
+      // laid out later from these neutral facts.
+      const answer = await this.#rpc.request<WorkspaceListResult>(
+        meta.name,
+        METHOD_WORKSPACE_LIST,
+        {},
+        { mirror: false },
+      )
+      const workspaces = Array.isArray(answer.workspaces) ? answer.workspaces : []
       if (meta.nodeId !== undefined) {
-        this.#catalog.replace(meta.name, meta.nodeId, collected)
+        this.#catalog.replace(meta.name, meta.nodeId, workspaces)
       }
-      for (const info of collected) rows.push(summaryOf(meta.name, info))
+      for (const info of workspaces) rows.push(summaryOf(meta.name, info))
     }
     return rows
   }

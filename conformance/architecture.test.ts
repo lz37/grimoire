@@ -67,6 +67,28 @@ test('the grouped tool surface is gone from production source', () => {
   }
 })
 
+test('the item-selection surface is gone from production source', () => {
+  assert.equal(
+    statSafe('packages/arcanist/src/selection/items.ts'),
+    false,
+    'the item page is retired; every reading action uses the one line profile',
+  )
+  const retired = [
+    'select_items',
+    'selectItems',
+    'readItems',
+    'selectResultItems',
+    'defaultItems',
+    'CapabilityUnit',
+  ]
+  for (const path of SOURCES) {
+    const text = readFileSync(path, 'utf8')
+    for (const name of retired) {
+      assert.equal(text.includes(name), false, `${path} still names the retired ${name} surface`)
+    }
+  }
+})
+
 test('selector and text paging enter through the vfs-core adapter', () => {
   const adapter = 'packages/arcanist/src/selection/core.ts'
   for (const path of SOURCES) {

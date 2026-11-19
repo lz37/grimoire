@@ -3,6 +3,8 @@
 > 2026-11-18。虚拟阅读面的 Markdown 呈现与共享行处理实施计划。
 >
 > 行为契约见 `plan/read-surface.md`。P0-P10 已完成，旧计划与验收见 `5307ff7:plan/target.md`、`plan/plan.md` §21 和 `docs/mode-acceptance.md`。
+>
+> 状态：R1–R6 已实施并通过验收。§5 样例与 §7 决策保留为实施依据；行为检查和最终 E2E 证据见 `docs/mode-acceptance.md` 的 R6 记录。
 
 ## 1. 起点与完成目标
 
@@ -19,7 +21,7 @@
 - global 返回虚拟路径，node 返回目标平台绝对路径，ws 返回 workspace 根相对路径；内部身份与版本沿用现有语义。
 - 沿用现有 41 个工具的 target、权限、图片能力和 timeout 契约。
 
-待评审调整：`lsp_capabilities` / `lsp_stat` 增加 selector，`lsp_request` 增加 resultable，见 `plan/read-surface.md` §3.4。R4 给出对应实施步骤。
+已实施的接口调整：`lsp_capabilities` / `lsp_stat` 增加 selector，`lsp_request` 增加 resultable，见 `plan/read-surface.md` §3.4。R4 给出对应实施步骤。
 
 各项安排的实际问题、备选做法和取舍见 §7：阅读规则在 §7.1，代码复用在 §7.2，工具差异在 §7.3，实施顺序在 §7.4。
 
@@ -99,7 +101,7 @@ Rust 按 Unicode code point 排序一次：job 用 target + job id，其它集�
 
 ### R4：收齐无 selector 的阅读缺口
 
-按 §1 的待评审方案：
+按 §1 已实施的方案：
 
 1. `lsp_capabilities`、`lsp_stat` 增加可选 selector 和 `next_selectable = true`，读取 live 状态后走统一分页。
 2. `lsp_request` 增加 `resultable = true`。RPC 执行一次，成功响应中的文本原样供给，JSON 值渲染为确定性 fenced JSON，保留 `null` 与 absent 的区别。
@@ -326,7 +328,7 @@ switch (result.outcome) {
 | native / WASM 同输入           | 对应原文或生成 Markdown、页正文、facts、next 逐字节一致；两端来自同一核心                                           |
 | 静态续读与真实 EOF             | next 续读，越界为空页，适用机器上限通过错误返回                                                                     |
 | 路径复制                       | global/node/ws 返回路径原样传给相应 `read` / `edit` 命中同一文件；ws 搜子目录也返回根相对路径                       |
-| 新 LSP 补口（提案实施时）      | capabilities/stat 使用 next；request 调用一次，result 支持多页读取                                                  |
+| 新 LSP 补口                    | capabilities/stat 使用 next；request 调用一次，result 支持多页读取                                                  |
 | 可见回执与附件                 | ws_open 返回启动后状态；advisory 有空行分隔；附件保留身份/顺序；已完成 job 显示实际 outcome                         |
 
 `raw`、多范围、默认页、next、图片互斥和错误路径复用现有回归语料。布局用例直接调用 renderer/core。
@@ -457,16 +459,16 @@ switch (result.outcome) {
 - **选择与原因**：由数据所有者按远端平台处理路径，正文、可复制字段和 next 参数使用同一写法；排版前完成转换，使折行与行号对应最终文本。内部 canonical identity、observation 和版本保留，继续定位原来的文件。
 - **备选与取舍**：全部返回绝对路径便于调试，但不匹配 ws 输入；全部相对路径缺少裸 node 的统一根；相对搜索子目录会让 `src/lib/util.ts` 变成 `util.ts`，再调用时落到不同位置；host 字符串切割无法可靠处理远端盘符、分隔符和大小写；分页后替换路径会改变已计算的行长。需要修改的是各个输出出口，原有文件身份继续复用。
 
-#### D20 给 capabilities/stat 增加可选 selector（待评审）
+#### D20 给 capabilities/stat 增加可选 selector（已实施）
 
-- **实际问题**：`lsp_capabilities` 和 `lsp_stat` 目前没有 selector。保持原样会留下两处不受统一阅读长度控制的状态文档。
-- **选择与原因**：提案给两个既有工具增加可选 selector 和 next，复用相同默认页与 Markdown 规则，每次查询当前 live 状态。
+- **实际问题**：`lsp_capabilities` 和 `lsp_stat` 原本没有 selector。保持原样会留下两处不受统一阅读长度控制的状态文档。
+- **选择与原因**：给两个既有工具增加可选 selector 和 next，复用相同默认页与 Markdown 规则，每次查询当前 live 状态。已实施，`next_selectable` 从 23 变为 25。
 - **备选与取舍**：继续一次性返回所有内容，调用简单但长度取决于 server 数量和内容；转成 result 可以固定快照，但会让普通状态查询承担存储和 TTL；新增两个分页工具会增加模型工具面。该提案只扩展现有参数，next_selectable 从 23 变为 25。来源：`plan/read-surface.md` §3.4。
 
-#### D21 lsp_request 执行一次，超长响应通过 result 读（待评审）
+#### D21 lsp_request 执行一次，超长响应通过 result 读（已实施）
 
 - **实际问题**：原始 LSP 请求可能有副作用，也可能得到很长的响应。给“下一页”重新发一次 RPC，会改变执行次数及结果含义。
-- **选择与原因**：提案在一次成功响应后生成文档：文本沿用内容，JSON 值用确定性 fenced JSON；`value` 保留结构化语义和 null/absent 区别。预览与封存共用该文档，复用已有 writer、内联阈值和归属，resultable 从 2 变为 3。
+- **选择与原因**：在一次成功响应后生成文档：文本沿用内容，JSON 值用确定性 fenced JSON；`value` 保留结构化语义和 null/absent 区别。预览与封存共用该文档，复用已有 writer、内联阈值和归属。已实施，`resultable` 从 2 变为 3。
 - **备选与取舍**：给请求加 selector 后重复执行，容易实现但会重放调用；截掉长响应会丢掉已执行的结果；另外建 LSP 专用结果缓存又要维护过期和读取。复用 result 会多一次保存及后续读取，换来读取同一次响应的能力；序列化保留 JSON 含义，原始 wire 的空白排列不作为结果身份。来源：`plan/read-surface.md` §3.4。
 
 #### D22 ws_open 返回启动后的实际观察（已认可修复）

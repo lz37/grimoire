@@ -480,27 +480,19 @@ impl NodeBackend {
   }
 
   /// Every workspace, with the same overlay `workspace.status` applies.
-  pub(super) fn decorated_list(
-    &self,
-    params: &WorkspaceListParams,
-  ) -> Result<WorkspaceListResult, ProtocolError> {
-    let mut listed = self.workspaces.list();
-    let items = std::mem::take(&mut listed.workspaces)
-      .into_iter()
-      .map(|info| self.decorate(info))
-      .collect();
-    let page = select_items(
-      items,
-      params.selector.as_deref().unwrap_or_default(),
-      WORKSPACE_LIST,
-      WORKSPACE_LIST.default_items as usize,
-    )?;
-    Ok(WorkspaceListResult {
-      workspaces: page.items,
-      total: page.total,
-      truncated: page.truncated,
-      next_selector: page.next_selector,
-    })
+  ///
+  /// The internal RPC carries complete neutral facts: the host merges them and
+  /// lays out the model's page, so this call neither slices nor truncates.
+  pub(super) fn decorated_list(&self) -> WorkspaceListResult {
+    WorkspaceListResult {
+      workspaces: self
+        .workspaces
+        .list()
+        .workspaces
+        .into_iter()
+        .map(|info| self.decorate(info))
+        .collect(),
+    }
   }
 }
 

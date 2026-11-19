@@ -45,10 +45,7 @@ use sigil_protocol::rpc::workspace::{
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
-use vfs_core::{
-  JOB_LIST, LSP_LIST, RESULT_LIST, RESULT_READ, Selector, WORKSPACE_LIST, WORKSPACE_STATUS,
-  select_items,
-};
+use vfs_core::{JOB_LIST, LSP_LIST, RESULT_LIST, RESULT_READ, Selector, WORKSPACE_STATUS};
 
 use crate::config::EnvironmentConfig;
 use crate::job::JobManager;

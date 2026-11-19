@@ -18,7 +18,7 @@ type Parameter = {
   required?: string[]
   items?: Parameter
   kinds?: string[]
-  profile?: 'logical' | 'item' | 'real-line' | 'image'
+  profile?: 'logical' | 'image'
 }
 
 type Advisory = {
@@ -232,7 +232,7 @@ function validateParameter(parameter: Parameter, path: string) {
   }
   if (parameter.profile) {
     assert.equal(parameter.type, 'array', `${path}: profiles belong only to selector arrays`)
-    assert.ok(['logical', 'item', 'real-line', 'image'].includes(parameter.profile), path)
+    assert.ok(['logical', 'image'].includes(parameter.profile), path)
   }
 }
 

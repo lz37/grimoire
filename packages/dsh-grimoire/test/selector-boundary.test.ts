@@ -18,10 +18,9 @@ const FORBIDDEN = [
   /\bparseSelector\b/u,
   /\bparseRange\b/u,
   // A continuation function is a second algorithm; a `next_selector` DTO field
-  // or the shared `readItems`/`READ_CAPABILITIES` core is not.
+  // or the shared `READ_CAPABILITIES` core is not.
   /\bnextSelector\s*\(/u,
   /\breadLines\b/u,
-  /\bselectorProperty\b/u,
   /\brange(?:Token|Set|Span)\b/u,
   /\bselection(?:For|Range)\b/u,
 ]

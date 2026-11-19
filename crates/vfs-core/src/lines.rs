@@ -602,17 +602,17 @@ mod tests {
 
   #[test]
   fn a_folded_default_serves_two_thousand_folded_lines() {
-    let lines: Vec<String> = (1..=2_001).map(|index| index.to_string()).collect();
+    let lines: Vec<String> = (1..=5_000).map(|index| index.to_string()).collect();
     let bytes: Vec<&[u8]> = lines.iter().map(String::as_bytes).collect();
     let mut source = Lines { lines: bytes };
     let page = read_lines(&mut source, &[], crate::NODE_INFO).expect("page");
-    assert_eq!(page.total_lines, 2_001);
+    assert_eq!(page.total_lines, 5_000);
     assert_eq!(page.page_start, 1);
     assert_eq!(page.last_line, 2_000);
     assert!(page.truncated);
     assert_eq!(
       page.next_selector,
-      Some(vec!["folded:2001-2001".to_string()])
+      Some(vec!["folded:2001-4000".to_string()])
     );
     assert_eq!(
       page.logical_spans,

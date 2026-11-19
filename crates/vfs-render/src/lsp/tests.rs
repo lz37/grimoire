@@ -6,8 +6,8 @@ use sigil_protocol::rpc::lsp::{
 };
 use sigil_protocol::rpc::workspace::{WorkspaceService, WorkspaceStatus};
 use vfs_core::{
-  LSP_CAPABILITIES, LSP_CODE_ACTIONS_LOGICAL, LSP_DIAGNOSTICS_LOGICAL, LSP_HOVER_LOGICAL, LSP_LIST,
-  LSP_REFERENCES, LSP_STATUS, LSP_SYMBOLS,
+  LSP_CAPABILITIES, LSP_CODE_ACTIONS, LSP_DIAGNOSTICS, LSP_HOVER, LSP_LIST, LSP_REFERENCES,
+  LSP_STATUS, LSP_SYMBOLS,
 };
 
 use super::{
@@ -122,7 +122,7 @@ fn a_diagnostic_row_names_position_severity_code_and_message() {
     error: None,
     diagnostics: &published,
   }];
-  let page = read_diagnostics(&servers, &raw(), LSP_DIAGNOSTICS_LOGICAL).expect("a page");
+  let page = read_diagnostics(&servers, &raw(), LSP_DIAGNOSTICS).expect("a page");
   assert_eq!(
     page.text,
     "## ra (2 diagnostics)\n\
@@ -194,7 +194,7 @@ fn an_action_row_indexes_the_servers_own_list_and_states_what_apply_does() {
     error: None,
     actions: &actions,
   }];
-  let page = read_actions(&servers, &raw(), LSP_CODE_ACTIONS_LOGICAL).expect("a page");
+  let page = read_actions(&servers, &raw(), LSP_CODE_ACTIONS).expect("a page");
   assert_eq!(
     page.text,
     "## ra (2 actions)\n\
@@ -217,7 +217,7 @@ fn hover_keeps_the_authored_lines_and_names_the_span_it_belongs_to() {
       end: point(1, 4),
     }),
   }];
-  let page = read_hover(&servers, "/src/a.rs", &raw(), LSP_HOVER_LOGICAL).expect("a page");
+  let page = read_hover(&servers, "/src/a.rs", &raw(), LSP_HOVER).expect("a page");
   assert_eq!(
     page.text,
     "## ra\n\n```rust\nfn main()\n```\n\nrange: `/src/a.rs`:1:1-1:4"
@@ -230,7 +230,7 @@ fn hover_keeps_the_authored_lines_and_names_the_span_it_belongs_to() {
     contents: "a type",
     range: None,
   }];
-  let page = read_hover(&plain, "/src/a.rs", &raw(), LSP_HOVER_LOGICAL).expect("a page");
+  let page = read_hover(&plain, "/src/a.rs", &raw(), LSP_HOVER).expect("a page");
   assert_eq!(page.text, "## ra\n\na type");
   // The index keeps the authored lines exactly as the splitter always spelled
   // them: a CRLF answer loses only its terminator, blank lines stay blank,
@@ -241,7 +241,7 @@ fn hover_keeps_the_authored_lines_and_names_the_span_it_belongs_to() {
     contents: "first\r\n\r\nsecond\r\r\n",
     range: None,
   }];
-  let page = read_hover(&crlf, "/src/a.rs", &raw(), LSP_HOVER_LOGICAL).expect("a page");
+  let page = read_hover(&crlf, "/src/a.rs", &raw(), LSP_HOVER).expect("a page");
   assert_eq!(page.text, "## ra\n\nfirst\n\nsecond\r");
   assert_eq!(page.total_lines, 5);
 }

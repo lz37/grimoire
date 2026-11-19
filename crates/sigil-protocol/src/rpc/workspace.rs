@@ -263,27 +263,16 @@ pub struct WorkspaceNameParams {
   pub name: String,
 }
 
-/// `workspace.list` parameters: the workspace items to return.
+/// `workspace.list` parameters: none.
+///
+/// The internal RPC returns every registered workspace as neutral facts; the
+/// host owns the model's Markdown page, so there is no selector here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-pub struct WorkspaceListParams {
-  /// Workspace item ranges; absent names the default window.
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  #[ts(optional)]
-  pub selector: Option<Vec<String>>,
-}
+pub struct WorkspaceListParams {}
 
-/// `workspace.list` result. `open`, `close`, `reload` and `status` all answer
-/// with a single [`WorkspaceInfo`] instead.
+/// `workspace.list` result: every registered workspace. `open`, `close`,
+/// `reload` and `status` all answer with a single [`WorkspaceInfo`] instead.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct WorkspaceListResult {
   pub workspaces: Vec<WorkspaceInfo>,
-  /// Number of registered workspaces, not the number returned.
-  #[serde(default)]
-  pub total: u32,
-  /// The selector left workspaces unread.
-  #[serde(default)]
-  pub truncated: bool,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  #[ts(optional)]
-  pub next_selector: Option<Vec<String>>,
 }

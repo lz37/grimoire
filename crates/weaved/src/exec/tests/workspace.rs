@@ -48,6 +48,39 @@ fn a_workspace_outlives_the_link_but_not_the_backend() {
 }
 
 #[test]
+fn workspace_list_returns_every_registered_fact_without_paging() {
+  let parent = temp_dir("ws-complete-list");
+  let backend = NodeBackend::new(Arc::new(Shells::detect()));
+  let watch = crate::observe::Watch::default();
+  for index in 0..301 {
+    let name = format!("ws{index:03}");
+    let dir = parent.join(&name);
+    std::fs::create_dir(&dir).expect("create workspace");
+    let opened = backend.execute(
+      &request(
+        &name,
+        METHOD_WORKSPACE_OPEN,
+        serde_json::json!({ "path": dir, "name": name }),
+        5_000,
+      ),
+      &watch,
+    );
+    assert!(matches!(opened, Terminal::Ok(_)), "open: {opened:?}");
+  }
+  let Terminal::Ok(result) = backend.execute(
+    &request("l1", METHOD_WORKSPACE_LIST, serde_json::json!({}), 5_000),
+    &watch,
+  ) else {
+    panic!("list must succeed");
+  };
+  assert_eq!(result.as_object().expect("workspace facts").len(), 1);
+  let listed: WorkspaceListResult = serde_json::from_value(result).expect("list shape");
+  assert_eq!(listed.workspaces.len(), 301);
+  assert_eq!(listed.workspaces[0].name, "ws000");
+  assert_eq!(listed.workspaces[300].name, "ws300");
+}
+
+#[test]
 fn workspace_status_reads_the_live_document_without_changing_fact_requests() {
   let dir = temp_dir("exec-workspace-status-page");
   let backend = NodeBackend::new(Arc::new(Shells::detect()));

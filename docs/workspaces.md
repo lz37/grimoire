@@ -39,11 +39,24 @@ A workspace is not a filesystem boundary. With `target: "node:<node>"`, an absol
       "mcp": ["files"],
       "lsp": ["pyright"]
     }
-  ]
+  ],
+  "total": 1,
+  "first_line": 1,
+  "last_line": 3,
+  "total_lines": 3,
+  "truncated": false
 }
 ```
 
-Omitting `target` lists every permitted workspace on every connected node; it does not fall back to the default node. A `node:<node>` target filters one node. Listing reports the bindings this session holds; `ws_stat` is the call that asks the node for its live state. `ws_ls` accepts an item `selector`, default 300; a page with more carries `next_selector`.
+The body is one Markdown document, `# Workspaces` followed by one bullet per alias in node-then-name code-point order:
+
+```text
+# Workspaces
+
+- dev/proj (running, open; holders: 1; MCP: files; LSP: pyright; root: "/home/dev/proj")
+```
+
+Omitting `target` lists every permitted workspace on every connected node; it does not fall back to the default node. A `node:<node>` target filters one node. The host gathers every node's complete facts, applies the permission predicate, then folds and pages once, so the document has one coordinate and one `next_selector`; `workspaces` holds the rows that page served and `total` counts every permitted alias. Listing reports the bindings this session holds; `ws_stat` is the call that asks the node for its live state. The default page is `folded:1-2000`, and `raw` drops the line numbers.
 
 ### ws_open
 
@@ -64,12 +77,20 @@ Omitting `target` lists every permitted workspace on every connected node; it do
 }
 ```
 
+The body is one line, built from the state observed after the open:
+
+```text
+node=dev workspace=proj path=/home/dev/proj (running) lifecycle=open holders=1 mcp [files] lsp [pyright]
+```
+
 - `target` names a node; `global` and `ws:` are not valid here.
 - `path` must be an absolute path the node can resolve. A root that does not exist fails the call atomically: nothing is registered.
 - `name` is optional. Without it the node derives one from the directory's basename. A basename that is not a valid name is refused (with `data.derived: true` and suggestions) rather than mangled into one.
 - Reusing a name for a different path on that node is `ws_name_taken` (with suggested alternatives in `error.data`); registering a path already open under another name is `ws_path_taken`. The host-wide workspace catalog keeps one alias per workspace; repeating the same open for one Agent is idempotent and keeps one lease. Another Agent may share that workspace by opening the same node/path.
 - Names use lowercase letters, digits, `.`, `_`, `-`.
-- Opening reads the workspace's `.lsp.json` and `.mcp.json`, starts every configured MCP server, and waits for every start attempt. With at least one configured server, the result always includes one synchronous `mcp_startup` advisory carrying each server's running/error outcome; a startup failure, including a start request that fails or hits its deadline, does not roll back the open. Language servers still start lazily.
+- The sequence is fixed: the bind succeeds, every configured MCP server is asked to start, then the node's own `workspace.status` is read and its decorated projection becomes the answer. The body therefore reports the state the open led to, not a snapshot taken before the servers started.
+- With at least one configured server, the result always carries one synchronous `mcp_startup` advisory naming each server's running or failed outcome. It is its own Markdown block, separated from the body by a blank line; a startup failure, including a start request that fails or hits its deadline, never rolls back the open. Language servers still start lazily.
+- If the status observation itself fails, the open still succeeded and the lease is held. The body says so — `open succeeded; current status was not obtained: <reason>` — keeps the identity, path, lifecycle, holder count, and configured services it already knows, and omits `status` rather than presenting the pre-start snapshot or inventing `running`/`degraded`.
 - A node with direnv enabled resolves the workspace environment during `ws_open` and gives the exported variables to later shell, LSP, and MCP children. A failed resolution fails the open and registers nothing.
 - File access never registers a workspace implicitly. `read`, `write`, `edit`, `delete`, `glob`, and `grep` work on absolute paths without one.
 
@@ -88,13 +109,31 @@ Omitting `target` lists every permitted workspace on every connected node; it do
   "lifecycle": "open",
   "holder_count": 1,
   "environment": { "direnv": true, "status": "resolved" },
-  "services": [{ "kind": "lsp", "server": "pyright", "status": "running" }],
-  "total": 1,
+  "lsp": [{ "server": "pyright", "status": "running" }],
+  "mcp": [],
+  "first_line": 1,
+  "last_line": 8,
+  "total_lines": 8,
   "truncated": false
 }
 ```
 
-`ws_stat` is the node's live answer, not the catalog the plugin holds. Use it after `ws_open` or a reload when the exact lifecycle matters. The workspace `status` is `stopped`, `running`, or `degraded`; `lifecycle` is `open` or `closing`; `holder_count` is the number of Agents holding a lease. The `services` page merges LSP and MCP rows, sorted by kind and server, each carrying `kind`, `server`, and live `status`. Identity, path, overall status, environment, and lease state stay complete; unread services carry `next_selector`.
+`ws_stat` is the node's live answer, not the catalog the plugin holds. Use it after `ws_open` or a reload when the exact lifecycle matters. The workspace `status` is `stopped`, `running`, or `degraded`; `lifecycle` is `open` or `closing`; `holder_count` is the number of Agents holding a lease.
+
+The body is one Markdown document: a `Workspace | Root | Status | Lifecycle | Holders` row, an `Environment:` line when one was resolved, then a `Kind | Server | Status` table merging LSP and MCP services sorted by kind and server:
+
+```text
+| Workspace | Root | Status | Lifecycle | Holders |
+| --- | --- | --- | --- | --- |
+| proj | /home/dev/proj | running | open | 1 |
+Environment: resolved (direnv: true)
+
+| Kind | Server | Status |
+| --- | --- | --- |
+| lsp | pyright | running |
+```
+
+Identity, path, overall status, environment, and lease state stay complete; unread service rows carry `next_selector`. The default page is `folded:1-2000`, and `raw` drops the line numbers. `value` carries `lsp` and `mcp` as the served `{ server, status }` rows plus the page coordinates, not a separate `services` array.
 
 ### ws_close
 
@@ -171,31 +210,41 @@ Node-resident servers are declared in `weaved.toml` and start with the node; hos
 ### Listing and calling
 
 ```json
-{ "target": "ws:proj", "server": "files" }
+{ "target": "ws:proj", "server": "files", "selector": ["folded:1-3"] }
 ```
 
 ```json
 {
+  "workspace": "proj",
   "servers": [
     {
       "server": "files",
       "tools": [{ "name": "read_file", "description": "Read one file" }],
-      "total": 40,
-      "truncated": true,
-      "next_selector": ["33-64"]
+      "total": 40
     }
-  ]
+  ],
+  "page": {
+    "text": "1:| Server | Tool | Description |\n2:| --- | --- | --- |\n3:| files | read_file | Read one file |",
+    "first_line": 1,
+    "last_line": 3,
+    "total_lines": 42,
+    "truncated": true,
+    "next_selector": ["folded:4-6"]
+  }
 }
 ```
 
-- `mcp_ls` returns tool summaries only, at most 32 per server, with `truncated`, `total`, and `next_selector` when tools remain. The selector is an item range over tools, rejects `raw`, and needs exactly one `server`; a selector without `server` is `bad_frame`.
-- Omitting `server` lists every server on the target; the default list never expands resources. Use `mcp_res_ls` with one `server` for the resource catalog; its selector is the same item range (default 32, `raw` rejected) and a page that leaves resources unread carries `next_selector`. A server that did not declare the resources capability reports `mcp_unsupported` instead of an empty list. The resource catalog is a provider-side snapshot: the node or host pages through the upstream list once, and a later `list_changed` clears it.
+- `mcp_ls` answers one Markdown table across every selected server — `| Server | Tool | Description |`, ordered by server then tool name — with the `workspace` it answered for and the document's page. `servers` reports the rows that page served and each server's `total` tool count; nothing is capped at a fixed item count.
+- `server` is optional and narrows the catalog to one server; omitting it lists every server on the target. The default list never expands resources.
+- The selector pages the rendered catalog, so it does not need `server`. The default page is `folded:1-2000`, `raw` drops line numbers, and an unread page carries `next_selector`.
+
+Use `mcp_res_ls` with one `server` for the resource catalog. It answers one `| Server | Kind | Address | Name | Media type | Description |` table of resources and templates, with an `## Unavailable servers` table after it naming servers that could not answer. `server` is required; a server that did not declare the resources capability reports `mcp_unsupported` instead of an empty list. The resource catalog is a provider-side snapshot: the node or host pages through the upstream list once, and a later `list_changed` clears it.
 
 ```json
 { "target": "ws:proj", "server": "files", "tool": "read_file" }
 ```
 
-`mcp_tool_describe` returns the tool's model-facing SDK text: a generated TypeScript type, an `mcp_tool_call({ ... })` fragment with its required millisecond `timeout`, and the raw `inputSchema` in a JSON fence. Its selector is a logical page over that text: omitting it asks for `folded:1-2000`, and a partial page carries `next_selector`. The wire envelope also carries the original tool object, but the model only receives the SDK text. Large schemas are never inlined into a listing. Global descriptions are rendered by the same schema code compiled to WASM, so the same catalog produces the same text on either plane.
+`mcp_tool_describe` returns the tool's model-facing Markdown document: a generated TypeScript type, an `mcp_tool_call({ ... })` fragment with its required millisecond `timeout`, and the raw `inputSchema` in a JSON fence. Its selector is a line range over that document: omitting it asks for `folded:1-2000`, and a partial page carries `next_selector`. The wire envelope also carries the original tool object, but the model only receives the document. Large schemas are never inlined into a listing. Global descriptions are rendered by the same schema code compiled to WASM, so the same catalog produces the same text on either plane.
 
 ```json
 {
@@ -213,9 +262,9 @@ Node-resident servers are declared in `weaved.toml` and start with the node; hos
 { "target": "ws:proj", "server": "files", "uri": "file:///notes.md" }
 ```
 
-`mcp_res` answers `{ "server": ..., "contents": [{ "uri", "mimeType?", "text?" }] }`, plus `first_line`, `last_line`, `total_lines`, `truncated`, and `next_selector` for text. The text selector is a real-line range and accepts `raw`; omit it for the first 300 lines. All text parts form one document in response order. The first text part carries the current page with its own URI/MIME; a later text part with empty `text` contributed no lines to that page, not an invented blank line. A binary part is never returned as base64: its placeholder is `[Binary content: <mime>, <n> base64 chars]`. Templates are listed, never expanded.
+`mcp_res` answers `{ "server": ..., "contents": [{ "uri", "mimeType?", "text?" }], "page": { text, first_line, last_line, total_lines, truncated, next_selector? } }`. The page's text is the resource's own text: every text part is preserved byte for byte and starts on its own line, so all parts form one document in response order. A part with empty `text` adds no line rather than an invented blank. A binary part is never returned as base64: its placeholder line is `[Binary content: <mime>, <n> base64 chars]`. Templates are listed, never expanded.
 
-Unread text carries `next_selector`, and the continuation reuses the original request URI. Resource reads never create a stored result or return an `id`; only a dynamic `mcp_tool_call` answer can cross the 50 KiB budget and become a stored result on the selected provider.
+The selector is a line range over that document with the default `folded:1-2000`; `raw` drops the numbering. Unread text carries `next_selector`, and the continuation reuses the original request URI. Resource reads never create a stored result or return an `id`; only `mcp_tool_call`, `shell`, and `lsp_request` execution output can cross the inline budget and become a stored result on the selected provider.
 
 `ws_open` performs the initial start for configured workspace servers. Ordinary MCP calls never implicitly restart a stopped or idle-reclaimed server; they answer `mcp_unavailable`, and `mcp_reload` is the recovery entrypoint. Prompts, MCP tasks, remote transport, and sampling are not exposed.
 

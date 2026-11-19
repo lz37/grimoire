@@ -1,5 +1,4 @@
 export { CoreError } from '#arcanist/domain/errors'
-export { readItems } from '#arcanist/selection/items'
 export {
   readLinePage,
   readMcpCatalog,
@@ -9,7 +8,6 @@ export {
 } from '#arcanist/selection/core'
 export { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
 
-export type { ItemPage } from '#arcanist/selection/items'
 export type {
   McpAddressFact,
   McpCatalogPage,

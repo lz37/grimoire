@@ -53,8 +53,6 @@ const TARGET_KINDS: Record<TargetKind, true> = {
 
 const SELECTOR_PROFILES: Record<SelectorProfileName, true> = {
   logical: true,
-  item: true,
-  'real-line': true,
   image: true,
 }
 

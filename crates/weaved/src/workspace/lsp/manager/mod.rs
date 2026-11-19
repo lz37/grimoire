@@ -45,8 +45,8 @@ use sigil_protocol::rpc::lsp::{
 use sigil_protocol::rpc::shared::{DETAIL_NOT_UTF8, REASON_INVALID_PARAMS, REASON_TASK_FAILED};
 use sigil_protocol::rpc::workspace::WorkspaceStatus;
 use vfs_core::{
-  LSP_DEFINITION_LOGICAL, LSP_DIAGNOSTICS_LOGICAL, LSP_HOVER_LOGICAL, LSP_IMPLEMENTATION_LOGICAL,
-  LSP_REFERENCES, LSP_TYPE_DEFINITION,
+  LSP_DEFINITION, LSP_DIAGNOSTICS, LSP_HOVER, LSP_IMPLEMENTATION, LSP_REFERENCES,
+  LSP_TYPE_DEFINITION,
 };
 use vfs_render::lsp::{ServerHover, ServerLocations, read_hover, read_locations};
 
@@ -1174,7 +1174,7 @@ async fn query(
         diagnostics: &server.diagnostics,
       })
       .collect();
-    let capability = LSP_DIAGNOSTICS_LOGICAL;
+    let capability = LSP_DIAGNOSTICS;
     page::read(
       vfs_render::lsp::read_diagnostics(&rows, selector, capability.clone()),
       capability.action.as_ref(),
@@ -1351,9 +1351,9 @@ async fn asked(
     | Navigation::Implementation
     | Navigation::TypeDefinition => {
       let capability = match which {
-        Navigation::Definition => LSP_DEFINITION_LOGICAL,
+        Navigation::Definition => LSP_DEFINITION,
         Navigation::References => LSP_REFERENCES,
-        Navigation::Implementation => LSP_IMPLEMENTATION_LOGICAL,
+        Navigation::Implementation => LSP_IMPLEMENTATION,
         Navigation::TypeDefinition => LSP_TYPE_DEFINITION,
         Navigation::Hover => unreachable!("hover is not a location answer"),
       };
@@ -1405,7 +1405,7 @@ async fn asked(
           range: *range,
         })
         .collect();
-      let capability = LSP_HOVER_LOGICAL;
+      let capability = LSP_HOVER;
       let page = read_hover(&rows, &model, selector, capability.clone());
       encode_navigation(LspHoverResult {
         workspace,

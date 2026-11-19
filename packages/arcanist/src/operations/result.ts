@@ -31,7 +31,7 @@ function resultPlace(ctx: OperationContext): ResultPlace {
  * `result.list`: the stored results this caller still has in one place.
  *
  * The provider owns the bytes, the numbering and the page, so the operation
- * forwards the item selector unchanged. `target` decides the provider: a node or
+ * forwards the selector unchanged. `target` decides the provider: a node or
  * workspace answers from the node that holds the results, `global` from the
  * host's own execution results. Global files never enter this listing.
  */

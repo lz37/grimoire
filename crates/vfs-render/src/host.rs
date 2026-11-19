@@ -15,7 +15,7 @@
 
 use std::fmt::Write;
 
-use vfs_core::{Capability, CapabilityUnit, LineError, LinePage, NODE_INFO};
+use vfs_core::{Capability, LineError, LinePage, NODE_INFO};
 
 use crate::markdown::{push_cell, push_identity_cell, push_text, read_view, selected_rows};
 
@@ -25,18 +25,11 @@ pub const NODE_LIST_ACTION: &str = "node.list";
 /// The action `workspace.list` names when its selector is refused.
 pub const WORKSPACE_LIST_ACTION: &str = "workspace.list";
 
-/// `node.list`: one generated document, defaulting to the first folded page.
-const NODE_CATALOG: Capability =
-  Capability::new(NODE_LIST_ACTION, CapabilityUnit::Logical, true, true, 2000);
+/// `node.list`: one generated document, opened on the folded window.
+const NODE_CATALOG: Capability = Capability::new(NODE_LIST_ACTION);
 
-/// `workspace.list`: one generated document, defaulting to the first folded page.
-const WORKSPACE_CATALOG: Capability = Capability::new(
-  WORKSPACE_LIST_ACTION,
-  CapabilityUnit::Logical,
-  true,
-  true,
-  2000,
-);
+/// `workspace.list`: one generated document, opened on the folded window.
+const WORKSPACE_CATALOG: Capability = Capability::new(WORKSPACE_LIST_ACTION);
 
 /// The node table's header lines.
 const NODE_HEADER: [&str; 2] = ["| Node | Status | Machine |", "| --- | --- | --- |"];

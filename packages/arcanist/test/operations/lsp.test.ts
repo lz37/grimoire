@@ -18,7 +18,6 @@ import {
   lspSymbols,
   lspTypeDefinition,
 } from '#arcanist/operations/lsp'
-import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
 
 import { makeContext } from '../support/context.js'
 
@@ -137,7 +136,7 @@ describe('lsp operations', () => {
     })
   })
 
-  it('validates flat selectors against the frozen contract profiles', async () => {
+  it('accepts folded and raw selectors before querying the server', async () => {
     const { ctx, query } = recording()
 
     await lspDefinition(
@@ -150,16 +149,6 @@ describe('lsp operations', () => {
     )
 
     expect(query).toHaveBeenCalledTimes(2)
-    expect(READ_CAPABILITIES['lsp.definition']).toMatchObject({
-      unit: 'logical',
-      raw: true,
-      defaultItems: 2000,
-    })
-    expect(READ_CAPABILITIES['lsp.references']).toMatchObject({
-      unit: 'logical',
-      raw: true,
-      defaultItems: 2000,
-    })
   })
 
   it('sends a definition by column when the call counted one', async () => {

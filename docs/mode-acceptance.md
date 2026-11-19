@@ -1,6 +1,23 @@
 # Grimoire mode acceptance
 
-## Current flat surface (2026-11-17)
+## R6 read-surface acceptance
+
+- Mode artifacts: `e2e/.artifacts/mode/2026-11-19T14-10-53-160Z` (13 scenarios, 159 checks).
+- Real-model artifacts: `e2e/.artifacts/full/2026-11-19T14-13-03-891Z` (21/21 checks, exit 0).
+- Real dsh 0.2.1-rc.2 and weaved 0.0.0; LiteLLM `deepseek-v4.1-flash`, `reasoningEffort: max` for the full run only.
+- `cargo fmt --check`, strict workspace Clippy, 1125 Rust tests, native/WASM builds, `pnpm check`, and `pnpm test` passed. R6 code review cleared all findings.
+
+| `plan/target.md` §6             | Passing evidence                                                                                                                                                                                                                                            |
+| ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Source and virtual views        | `s3-read-shapes`, `s4-global`, and `s5-mcp` distinguish original text from generated Markdown.                                                                                                                                                              |
+| Folded pages and parity         | `s7-shell-job` compares native and WASM Markdown, the closed next range, and both Unicode continuation segments. The shared result corpus compares native/WASM page text and facts.                                                                         |
+| Explicit ranges and search      | Host and stored-result tests return pages past the former 64 KiB and 256 KiB limits; the native search test counts all 1200 matches. The large-file regression reads the first 200 folded lines and a one-line tail.                                        |
+| EOF and LSP                     | Core tests distinguish out-of-range EOF from continuation. `s6-lsp` verifies live status/capabilities pages and a single upstream request followed by stored-result reads.                                                                                  |
+| Paths, receipts and attachments | `s1-fs-cycle` and `s4-global` exercise target-specific paths; `s5-mcp` checks post-start state and advisory separation; `s12-wait` checks the already-finished outcome. `s10-image` and canonical adapter tests cover attachments and their identity/order. |
+
+The full run called 15 of 41 tools in 20 calls, with no error results or retries. The model copied `folded:35-36` from the MCP continuation, retained the workspace default, and used the global virtual path explicitly. The output and recorded reasoning showed no additional actionable tool defect or model misuse in this run. LSP and other tools the full run did not call are not counted as real-model coverage.
+
+## P10 flat surface (2026-11-17, baseline)
 
 - Tree: `e08250e` plus the pending P10 flat-surface change
 - dsh: 0.2.1-rc.2

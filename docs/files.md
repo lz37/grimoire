@@ -53,7 +53,7 @@ The text selector is a list of tokens; `raw` is accepted only for text:
 | `"img:rect=X,Y,W,H"` | A crop in display pixels.                 |
 | `"img:scale=R"`      | A scaled image, aspect ratio preserved.   |
 
-Logical tokens form one union, sorted and merged: `["1-20", "100-120"]`; folded tokens form a separate union. Do not mix the two coordinate systems. A long line is folded at 240 graphemes; continuation segments after the first start with `↳` and carry no number. `first_line`, `last_line`, and `total_lines` remain logical line addresses even for a folded page. A directory's unit is one entry; `raw` is rejected there and in every other item listing. Because the provider decides whether a path is a file or a directory by `stat`, a directory's `raw` rejection happens at the provider, after that one stat; a file's `raw` is accepted and the page is unchanged. An empty page keeps `first_line = 1` and `last_line = 0`; the next call copies `next_selector` unchanged instead of guessing an offset.
+Logical tokens form one union, sorted and merged: `["1-20", "100-120"]`; folded tokens form a separate union. Do not mix the two coordinate systems. A long line is folded at 240 graphemes; continuation segments after the first start with `↳` and carry no number. `first_line`, `last_line`, and `total_lines` remain logical line addresses even for a folded page. This is the only unit: a directory entry, a search match, a listing row, and an LSP result are each one logical line of the rendered document, and `raw` is accepted on every text page. Because the provider decides whether a path is a file or a directory by `stat`, a directory answers a generated Markdown listing rather than the file's own bytes. An empty page keeps `first_line = 1` and `last_line = 0`; the next call copies `next_selector` unchanged instead of guessing an offset.
 
 The provider stats the path once before reading and once after:
 
@@ -68,29 +68,31 @@ The provider stats the path once before reading and once after:
     "next_selector": ["folded:2001-2001"],
     "truncated": true,
     "version": "…",
-    "resolved_as": "text"
+    "resolved_as": "literal"
   }
   ```
 
-  `text` is the page as the model reads it: `N:` prefixes unless the selector had `raw`, and `↳` on folded continuations after a line's first segment. `first_line`, `last_line`, and `total_lines` are logical lines, not folded segments. A page that hits the byte budget or leaves requested ranges unread sets `truncated` and returns `next_selector` for the ranges it did not serve. An oversized first selected unit may be byte-clipped; it never receives an inline continuation marker. The omitted selector asks for at most 2000 folded units, and the byte budget may shorten that page further.
+  `text` is the page as the model reads it: `N:` prefixes unless the selector had `raw`, and `↳` on folded continuations after a line's first segment. `first_line`, `last_line`, and `total_lines` are logical lines, not folded segments. A page with more text after its last selected line or segment sets `truncated` and returns `next_selector` in the same coordinate. An explicit range past EOF is an empty page. The omitted selector asks for the first 2000 folded lines, and no byte budget shortens a page.
 
-- **A directory** answers entries:
+- **A directory** answers a generated Markdown page. This request uses `selector: ["folded:1-3"]`:
 
   ```json
   {
-    "path": "/home/dev/proj/src",
-    "entries": [
-      { "name": "a.ts", "kind": "file", "size": 210 },
-      { "name": "lib", "kind": "dir" },
-      { "name": "latest.ts", "kind": "link" }
-    ],
+    "path": "src",
+    "entries": [{ "name": "a.ts", "kind": "file", "size": 210 }],
     "total": 3,
-    "truncated": false,
-    "resolved_as": "entries"
+    "page": {
+      "text": "1:| Name | Kind | Size |\n2:| --- | --- | --- |\n3:| a.ts | file | 210 B |",
+      "first_line": 1,
+      "last_line": 3,
+      "total_lines": 5,
+      "truncated": true,
+      "next_selector": ["folded:4-5"]
+    }
   }
   ```
 
-  Entries are sorted by name and capped at 2000, with `total` counting every entry and `truncated` saying the answer stopped. `kind` is `file`, `dir`, or `link`; a symlink is never followed, so a link's kind is the link itself. `size` is present for regular files only.
+  The body is `page.text`; `entries` are the rows that page served, in the same order, and `total` counts every entry in the directory, so nothing is hidden by a cap. Rows are ordered by name in code-point order and each is `name`, `kind`, and `size` (regular files only). `kind` is `file`, `dir`, or `link`; a symlink is never followed, so a link's kind is the link itself. An empty directory renders `No entries.`.
 
 - `version` is an opaque observation token for the bytes that were read. It is data, not an argument: you never pass it to another call, and the plugin carries the observation into your next `write` or `edit`. A file that changed between the two stats answers `upstream_error` with `data.reason: "file_changed"` instead of a version for bytes that are already stale.
 - A path that exists but is not regular text answers `path_invalid` with `data.reason: "illegal_on_target"` and a `detail` of `not_a_regular_file` or `not_utf8`. Reading never starts a language server.
@@ -105,7 +107,7 @@ Creates or fully replaces the file. The content is written as UTF-8 bytes exactl
 
 ```json
 {
-  "path": "/home/dev/proj/src/a.ts",
+  "path": "src/a.ts",
   "version": "…",
   "operation": "updated",
   "before": "export const a = 1\n",
@@ -166,8 +168,8 @@ The guard is checked on disk immediately before the rename, so a change that lan
 
 ```json
 {
-  "path": "/home/dev/proj/src/old",
-  "deleted": [{ "path": "/home/dev/proj/src/old/a.ts", "kind": "file", "bytes": 210 }],
+  "path": "src/old",
+  "deleted": [{ "path": "src/old/a.ts", "kind": "file", "bytes": 210 }],
   "count": 1,
   "failed": []
 }
@@ -216,7 +218,7 @@ When the deployment enables format-on-write, a `write` or `edit` inside a worksp
 ## Limits
 
 - One file per call. There is no stat tool: `read` is how you learn a path's kind and size.
-- A read window is at most 2000 logical or folded lines and 256 KiB of text; a directory listing is at most 2000 entries.
+- The default page is 2000 folded lines at 240 graphemes; an explicit selector is served whole. A page never has a byte budget, and a file far larger than any transport frame is still readable as a small range.
 - `write` replaces the whole file; `edit` is a literal replacement, not a regex or a patch.
 - `delete` removes one entry, or one tree when `recursive` is true, capped at 10 000 entries.
 - Global files are text only; the global target has no image, shell, search, LSP, or job surface.

@@ -970,16 +970,11 @@ impl Registry {
   /// Every workspace, ordered by name.
   pub fn list(&self) -> WorkspaceListResult {
     let guard = self.read();
-    let workspaces: Vec<WorkspaceInfo> = guard
-      .iter()
-      .map(|(name, workspace)| workspace.info(name))
-      .collect();
-    let total = workspaces.len() as u32;
     WorkspaceListResult {
-      workspaces,
-      total,
-      truncated: false,
-      next_selector: None,
+      workspaces: guard
+        .iter()
+        .map(|(name, workspace)| workspace.info(name))
+        .collect(),
     }
   }
 

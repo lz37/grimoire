@@ -17,7 +17,7 @@ export interface SelectorProfile {
   readonly profile: SelectorProfileName
 }
 
-export type SelectorProfileName = 'logical' | 'item' | 'real-line' | 'image'
+export type SelectorProfileName = 'logical' | 'image'
 
 export type ExecutionMode = 'sync' | 'async' | 'by_parameter'
 

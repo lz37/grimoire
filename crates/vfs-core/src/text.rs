@@ -190,7 +190,7 @@ pub fn read_text(
 mod tests {
   use super::{read_captured_text_page, read_text, read_text_page};
   use crate::fold::CONTINUATION;
-  use crate::{FS_READ, RESULT_READ, SelectorError, WORKSPACE_LIST};
+  use crate::{FS_READ, RESULT_READ};
 
   fn tokens(tokens: &[&str]) -> Vec<String> {
     tokens.iter().map(|token| token.to_string()).collect()
@@ -305,13 +305,6 @@ mod tests {
     assert_eq!(page.logical_spans, vec![crate::Span { start: 2, end: 3 }]);
     assert!(!page.truncated);
     assert_eq!(page.next_selector, None);
-  }
-
-  #[test]
-  fn raw_is_refused_where_the_action_has_no_numbering() {
-    let error = read_text("a\n", &tokens(&["raw"]), WORKSPACE_LIST)
-      .expect_err("items do not have line numbers");
-    assert!(matches!(error, SelectorError::RawUnsupported { .. }));
   }
 
   #[test]

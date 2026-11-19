@@ -21,7 +21,7 @@ use std::borrow::Cow;
 use serde::{Deserialize, Serialize};
 use sigil_protocol::rpc::fs::FsListEntry;
 use sigil_protocol::rpc::shared::ReadPage;
-use vfs_core::{Capability, FS_LIST, NODE_INFO};
+use vfs_core::{Capability, NODE_INFO};
 use vfs_render::directory::read_directory;
 use vfs_render::host::{
   NODE_LIST_ACTION, NodeDetail, NodeRow, WORKSPACE_LIST_ACTION, WorkspaceRow,
@@ -132,10 +132,7 @@ struct CatalogOutput {
 #[wasm_bindgen]
 pub fn read_global_entries(input_json: &str) -> Result<String, String> {
   let input: GlobalEntriesInput = decode(input_json)?;
-  let capability = Capability {
-    action: GLOBAL_LIST_ACTION.into(),
-    ..FS_LIST
-  };
+  let capability = Capability::new(GLOBAL_LIST_ACTION);
   let rendered = read_directory(&input.entries, &input.tokens, capability)
     .map_err(|error| failure(error.protocol(GLOBAL_LIST_ACTION)))?;
   encode(&CatalogOutput {

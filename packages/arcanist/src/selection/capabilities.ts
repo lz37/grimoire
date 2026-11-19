@@ -1,228 +1,47 @@
 /**
- * The selector rules one reading action declares.
+ * The reading actions the shared Rust core serves.
  *
- * The tables in this module are the only place a host-side reader may learn
- * whether an action accepts `raw`, how its ranges are counted, and what an
- * absent selector means. Schemas, runtime validation, host-local drivers, and
- * the shared Rust core all read these values; `defaultItems` is the count an
- * absent selector names, not a range. A `logical` action counts folded lines by
- * default — the profile the Pkl freezes as `folded:1-N` — while `real-line`,
- * `item` and a `raw`-only selector count the source's own units.
+ * Every action uses the same line profile: logical lines, their folded overlay,
+ * `raw` numbering, and the `folded:1-2000` window an absent selector names. The
+ * action id is therefore the whole capability — it names the action in errors —
+ * and a table entry carries no rule of its own. Runtime validation and the core
+ * read these ids; a capability that ever differs gains a field here and nowhere
+ * else.
  */
-export type CapabilityUnit = 'real-line' | 'item' | 'logical'
-
 export interface ReadCapability {
   readonly action: string
-  readonly unit: CapabilityUnit
-  readonly raw: boolean
-  readonly multipleRanges: boolean
-  readonly defaultItems: number
 }
 
 export const READ_CAPABILITIES = {
-  'read.text': {
-    action: 'read.text',
-    unit: 'logical',
-    raw: true,
-    multipleRanges: true,
-    defaultItems: 2000,
-  },
-  'read.directory': {
-    action: 'read.directory',
-    unit: 'logical',
-    raw: true,
-    multipleRanges: true,
-    defaultItems: 2000,
-  },
-  'result.read': {
-    action: 'result.read',
-    unit: 'logical',
-    raw: true,
-    multipleRanges: true,
-    defaultItems: 2000,
-  },
-  'result.list': {
-    action: 'result.list',
-    unit: 'logical',
-    raw: true,
-    multipleRanges: true,
-    defaultItems: 2000,
-  },
-  'global.read': {
-    action: 'global.read',
-    unit: 'logical',
-    raw: true,
-    multipleRanges: true,
-    defaultItems: 2000,
-  },
-  'global.list': {
-    action: 'global.list',
-    unit: 'logical',
-    raw: true,
-    multipleRanges: true,
-    defaultItems: 2000,
-  },
-  'node.list': {
-    action: 'node.list',
-    unit: 'logical',
-    raw: true,
-    multipleRanges: true,
-    defaultItems: 2000,
-  },
-  'node.info': {
-    action: 'node.info',
-    unit: 'logical',
-    raw: true,
-    multipleRanges: true,
-    defaultItems: 2000,
-  },
-  'workspace.list': {
-    action: 'workspace.list',
-    unit: 'logical',
-    raw: true,
-    multipleRanges: true,
-    defaultItems: 2000,
-  },
-  'workspace.status': {
-    action: 'workspace.status',
-    unit: 'logical',
-    raw: true,
-    multipleRanges: true,
-    defaultItems: 2000,
-  },
-  'job.list': {
-    action: 'job.list',
-    unit: 'logical',
-    raw: true,
-    multipleRanges: true,
-    defaultItems: 2000,
-  },
-  'mcp.list': {
-    action: 'mcp.list',
-    unit: 'logical',
-    raw: true,
-    multipleRanges: true,
-    defaultItems: 2000,
-  },
-  'mcp.resources': {
-    action: 'mcp.resources',
-    unit: 'logical',
-    raw: true,
-    multipleRanges: true,
-    defaultItems: 2000,
-  },
-  'mcp.resource.text': {
-    action: 'mcp.resource.text',
-    unit: 'logical',
-    raw: true,
-    multipleRanges: true,
-    defaultItems: 2000,
-  },
-  'mcp.tool_describe': {
-    action: 'mcp.tool_describe',
-    unit: 'logical',
-    raw: true,
-    multipleRanges: true,
-    defaultItems: 2000,
-  },
-  'lsp.list': {
-    action: 'lsp.list',
-    unit: 'logical',
-    raw: true,
-    multipleRanges: true,
-    defaultItems: 2000,
-  },
-  'lsp.status': {
-    action: 'lsp.status',
-    unit: 'logical',
-    raw: true,
-    multipleRanges: true,
-    defaultItems: 2000,
-  },
-  'lsp.capabilities': {
-    action: 'lsp.capabilities',
-    unit: 'logical',
-    raw: true,
-    multipleRanges: true,
-    defaultItems: 2000,
-  },
-  'lsp.diagnostics': {
-    action: 'lsp.diagnostics',
-    unit: 'logical',
-    raw: true,
-    multipleRanges: true,
-    defaultItems: 2000,
-  },
-  'lsp.definition': {
-    action: 'lsp.definition',
-    unit: 'logical',
-    raw: true,
-    multipleRanges: true,
-    defaultItems: 2000,
-  },
-  'lsp.implementation': {
-    action: 'lsp.implementation',
-    unit: 'logical',
-    raw: true,
-    multipleRanges: true,
-    defaultItems: 2000,
-  },
-  'lsp.type_definition': {
-    action: 'lsp.type_definition',
-    unit: 'logical',
-    raw: true,
-    multipleRanges: true,
-    defaultItems: 2000,
-  },
-  'lsp.references': {
-    action: 'lsp.references',
-    unit: 'logical',
-    raw: true,
-    multipleRanges: true,
-    defaultItems: 2000,
-  },
-  'lsp.hover': {
-    action: 'lsp.hover',
-    unit: 'logical',
-    raw: true,
-    multipleRanges: true,
-    defaultItems: 2000,
-  },
-  'lsp.symbols': {
-    action: 'lsp.symbols',
-    unit: 'logical',
-    raw: true,
-    multipleRanges: true,
-    defaultItems: 2000,
-  },
-  'lsp.code_actions': {
-    action: 'lsp.code_actions',
-    unit: 'logical',
-    raw: true,
-    multipleRanges: true,
-    defaultItems: 2000,
-  },
-  glob: {
-    action: 'glob',
-    unit: 'logical',
-    raw: true,
-    multipleRanges: true,
-    defaultItems: 2000,
-  },
-  'grep.content': {
-    action: 'grep.content',
-    unit: 'logical',
-    raw: true,
-    multipleRanges: true,
-    defaultItems: 2000,
-  },
-  'grep.count': {
-    action: 'grep.count',
-    unit: 'logical',
-    raw: true,
-    multipleRanges: true,
-    defaultItems: 2000,
-  },
+  'read.text': { action: 'read.text' },
+  'read.directory': { action: 'read.directory' },
+  'result.read': { action: 'result.read' },
+  'result.list': { action: 'result.list' },
+  'global.read': { action: 'global.read' },
+  'global.list': { action: 'global.list' },
+  'node.list': { action: 'node.list' },
+  'node.info': { action: 'node.info' },
+  'workspace.list': { action: 'workspace.list' },
+  'workspace.status': { action: 'workspace.status' },
+  'job.list': { action: 'job.list' },
+  'mcp.list': { action: 'mcp.list' },
+  'mcp.resources': { action: 'mcp.resources' },
+  'mcp.resource.text': { action: 'mcp.resource.text' },
+  'mcp.tool_describe': { action: 'mcp.tool_describe' },
+  'lsp.list': { action: 'lsp.list' },
+  'lsp.status': { action: 'lsp.status' },
+  'lsp.capabilities': { action: 'lsp.capabilities' },
+  'lsp.diagnostics': { action: 'lsp.diagnostics' },
+  'lsp.definition': { action: 'lsp.definition' },
+  'lsp.implementation': { action: 'lsp.implementation' },
+  'lsp.type_definition': { action: 'lsp.type_definition' },
+  'lsp.references': { action: 'lsp.references' },
+  'lsp.hover': { action: 'lsp.hover' },
+  'lsp.symbols': { action: 'lsp.symbols' },
+  'lsp.code_actions': { action: 'lsp.code_actions' },
+  glob: { action: 'glob' },
+  'grep.content': { action: 'grep.content' },
+  'grep.count': { action: 'grep.count' },
 } as const satisfies Record<string, ReadCapability>
 
 export type CapabilityName = keyof typeof READ_CAPABILITIES

@@ -86,18 +86,20 @@ The fifteen LSP tools are `lsp_ls`, `lsp_stat`, `lsp_capabilities`,
 
 The surface does not grow with the number of nodes, workspaces, servers, or jobs: those are values inside results, and the listing tools report them. A row returns the alias or name the next target is built from, and a job row returns its own `target` spelling.
 
-Every paged reading tool shares one `selector` grammar. The declaration fixes one profile:
+The surface is 41 flat tools. Twenty-five answer with a static document and may carry `next_selector`; three can hand back a stored result (`shell`, `mcp_tool_call`, `lsp_request`), and `wait` is the one interruptible call. A static page never allocates a result id.
 
-| Profile     | Accepts                                         | Omitted selector           |
-| ----------- | ----------------------------------------------- | -------------------------- |
-| `logical`   | logical ranges, folded ranges, `raw`            | `folded:1-2000`            |
-| `real-line` | real line ranges; `raw` suppresses numbering    | the tool's first 300 lines |
-| `item`      | item ranges over a listing; `raw` is rejected   | the tool's first page      |
-| `image`     | the logical grammar, or exactly one image token | `folded:1-2000`            |
+Every reading tool shares one `selector` grammar and one line profile. Directory, search, status, and catalog selectors count lines of the rendered document, including headings and table headers.
 
-`read`, `node_info`, and `mcp_tool_describe` use `logical`; `result_read` and `mcp_res` use `real-line`; listings use `item`; `read` with an image token uses `image`.
+| Mode    | Accepts                                                               | Omitted selector |
+| ------- | --------------------------------------------------------------------- | ---------------- |
+| text    | logical ranges, folded ranges, `raw`                                  | `folded:1-2000`  |
+| `image` | the text grammar, or exactly one image token (`read` only, exclusive) | `folded:1-2000`  |
 
-A page that stops early carries `next_selector`; pass it back unchanged. `raw` is accepted only where the profile allows it. `docs/files.md` defines the tokens once; `docs/search.md`, `docs/jobs.md`, `docs/lsp.md`, and `docs/workspaces.md` state their own unit and default.
+Directory, search, status, and catalog views (such as `mcp_ls` and `result_ls`) generate Markdown. `read` keeps actual files and existing global text as written; `result_read` serves the captured body, and `mcp_res` serves the resource's text. All use the same line core. A folded line is at most 240 graphemes, `↳` marks a continuation, and a page may begin or end in the middle of one logical line.
+
+`raw` means only "drop the `N:` prefix", never a second format. `raw` and `folded:` are mutually exclusive, and one call uses one coordinate.
+
+A page that stops early carries `next_selector`; pass it back unchanged. An explicit range is served whole, a range past the end of the document is an empty page with `total_lines`, and no page carries a byte budget. `docs/files.md` defines the tokens once; `docs/search.md`, `docs/jobs.md`, `docs/lsp.md`, and `docs/workspaces.md` describe their own documents.
 
 ## How calls flow
 
@@ -128,14 +130,16 @@ A page that stops early carries `next_selector`; pass it back unchanged. `raw` i
 
 ## Results
 
-A foreground `shell` past its inline budget, a background job, or an oversized `mcp_tool_call` answer is a **stored result**: one append-only file on the selected provider, addressed by an id.
+A foreground `shell` past its inline budget, a background job, an oversized `mcp_tool_call` answer, or an oversized `lsp_request` reply is a **stored result**: one append-only file on the selected provider, addressed by an id.
 
 - `shell` answers `{ tail, id?, facts }`. The id appears only when the output crossed the fixed 50 KiB inline budget; a background job always has one.
 - `result_read { "target": "node:dev", "id": "7-1", "selector": ["-200"] }` reads a page. `"raw"` suppresses the numbering. `target: "global"` reads host execution results; global files never enter result listings.
-- `result_ls { "target": "node:dev" }` lists `{ results: [{ id, bytes, lines, created_s, last_read_s }] }`; the list is an item window and returns `next_selector` when more remain. The global target lists only host execution results.
+- `result_ls { "target": "node:dev" }` lists `{ results: [{ id, bytes, lines, created_s, last_read_s }] }`; the body is one Markdown page and carries `next_selector` when more remain. The global target lists only host execution results.
+- `lsp_request` runs its method once. An answer within the inline budget keeps the whole reply in the body; a larger one is sealed on the node and the body names the id and a `result_read` selector. The reply is never regenerated for a later page.
 - Line numbers are one monotonic sequence over the merged stream: any channel's newline ends a real line, and `↳` marks the continuation of a folded long line. There is no channel parameter and no page token.
 - `facts` reports `total_lines`, `head_dropped`, `partial_first_line`, `source_complete`, `incomplete_reason`, and, for a command, `exit_code`, `signal`, `duration_ms`.
 - Results are private to the Agent that produced them: another Agent's id, a missing id, and an expired id are all `result_unavailable` (`data.reason`). For node and workspace targets the node is the holder; for global execution results the dedicated host provider is the holder. Bytes never move to the other provider.
+- Reading a static document — a file, a directory, a catalog, an LSP status page — never produces a result id, however many pages it takes.
 
 ## Big MCP responses
 

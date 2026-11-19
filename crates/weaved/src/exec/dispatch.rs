@@ -165,9 +165,9 @@ impl Backend for NodeBackend {
       InlineMethod::WorkspaceStatus => encode(
         decode::<WorkspaceStatusParams>(request).and_then(|params| self.workspace_status(params)),
       ),
-      InlineMethod::WorkspaceList => encode(
-        decode::<WorkspaceListParams>(request).and_then(|params| self.decorated_list(&params)),
-      ),
+      InlineMethod::WorkspaceList => {
+        encode(decode::<WorkspaceListParams>(request).map(|_params| self.decorated_list()))
+      }
       InlineMethod::JobList => {
         encode(decode::<JobListParams>(request).and_then(|params| self.job_list(params)))
       }

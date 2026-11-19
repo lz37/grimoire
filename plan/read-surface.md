@@ -1,33 +1,35 @@
-# 虚拟阅读面 Markdown 契约（提案）
+# 虚拟阅读面 Markdown 契约
 
-> 状态：**proposed target contract**，2026-11-18。等待用户评审；**未授权实现**。
+> 状态：**approved target contract**，2026-11-18 提案、2026-11-19 按 R1–R6 实施。本文的行为条目现为现行契约；最终 E2E 验收由集成运行后记录到 `docs/mode-acceptance.md`。
 >
-> 本文不宣称任何条目已经落地，也不改写 P0-P10 完成记录或历史验收。`plan/plan.md` 保留已落地记录，`conformance/tools/*.pkl` 是当前机器契约；本文给出行为提案，实施流程与代码样例统一放在 `plan/target.md`。旧 target 的引用固定指向 Git 的 `5307ff7:plan/target.md`，不指向已重写的新文件；代码行号同样以 `5307ff7` 为基线。
+> 本文不改写 P0-P10 完成记录或历史验收。`plan/plan.md` 保留已落地记录，`conformance/tools/*.pkl` 是当前机器契约；实施流程与代码样例统一放在 `plan/target.md`。旧 target 的引用固定指向 Git 的 `5307ff7:plan/target.md`；代码行号同样以 `5307ff7` 为基线。
 
 ## 1. 目标与关系
 
 一句话：**所有虚拟阅读面呈现为 Markdown；`read` 读取实际文件时保持原文。两者共用行核心，读预算只按折叠行计量；带 selector 的静态读取与列表只用 `next_selector`、不分配 result；源数据存储、真实行号与 observation 身份不变。**
 
-41 个工具名、target、权限、workspace 生命周期、图片能力与 timeout 边界不变。当前实现是 23 个 `next_selectable`、2 个 `resultable`、1 个 `interruptible`；这是基线事实，**不是不可变要求**——§3.4 与 §6 有一个待用户确认的元数据提案。
+41 个工具名、target、权限、workspace 生命周期、图片能力与 timeout 边界不变。2026-11-18 的基线是 23 个 `next_selectable`、2 个 `resultable`、1 个 `interruptible`；§3.4 的实施使其变为 25 / 3 / 1。
 
-| 位置                                              | 关系 | 说明                                                                                                                                            |
-| ------------------------------------------------- | ---- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| `plan/plan.md` §22.1 呈现列                       | 保持 | fs 保留文件原文、result 保留捕获正文，虚拟阅读面使用 Markdown；内容格式分流、行处理共用                                                         |
-| `plan/plan.md` §22.2 / §22.3                      | 保持 | selector、240 grapheme、`N:`、`↳`、精确切折行、`raw` 规则保留；profile 收敛见 §3                                                                |
-| `plan/plan.md` §22.4 / §22.5 / §22.6              | 保持 | 闭区间续读、merge、`raw` 只去编号、`raw` + `folded:` 报错                                                                                       |
-| `plan/plan.md` §22.7 / §23                        | 补充 | 虚拟文档仍是确定性 Markdown；复用现有 schema-ts describe 产出，不复制布局                                                                       |
-| `plan/plan.md` §22.8 / §22.13 / §28               | 替换 | 删除 `Y_lines` / `Y_bytes` 页/保留上限与 head-drop；机器上限按 §3.5 各自作用域                                                                  |
-| `plan/plan.md` §22.10 / §22.11 / §22.17           | 保持 | 真实续读、单 Rust 核心 native/WASM、无 cursor、item 退休                                                                                        |
-| 旧 `plan/target.md`（`5307ff7`）§1.2.1 / §8.1     | 替换 | `logical / item / real-line / image` 收敛为一个行 profile；item 退休，real-line 并入 logical                                                    |
-| 旧 `plan/target.md`（`5307ff7`）§8.2 / §8.3 / §15 | 补充 | 新增 `vfs-render` 负责虚拟视图；验收覆盖原文保留、虚拟 Markdown、折叠行与 native/WASM 一致                                                      |
-| `conformance/tools/*.pkl`                         | 实现 | 未来交付物：13 个 item、2 个 real-line helper 改用 `Tool.selector`；不新增工具；`lsp_capabilities` / `lsp_stat` 的既有 selector 参数提案见 §3.4 |
-| `docs/*.md`                                       | 实现 | 未来交付物：按通过后的契约改写读面、路径与预算描述                                                                                              |
+| 位置                                              | 关系 | 说明                                                                                                                                    |
+| ------------------------------------------------- | ---- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `plan/plan.md` §22.1 呈现列                       | 保持 | fs 保留文件原文、result 保留捕获正文，虚拟阅读面使用 Markdown；内容格式分流、行处理共用                                                 |
+| `plan/plan.md` §22.2 / §22.3                      | 保持 | selector、240 grapheme、`N:`、`↳`、精确切折行、`raw` 规则保留；profile 收敛见 §3                                                        |
+| `plan/plan.md` §22.4 / §22.5 / §22.6              | 保持 | 闭区间续读、merge、`raw` 只去编号、`raw` + `folded:` 报错                                                                               |
+| `plan/plan.md` §22.7 / §23                        | 补充 | 虚拟文档仍是确定性 Markdown；复用现有 schema-ts describe 产出，不复制布局                                                               |
+| `plan/plan.md` §22.8 / §22.13 / §28               | 替换 | 删除 `Y_lines` / `Y_bytes` 页/保留上限与 head-drop；机器上限按 §3.5 各自作用域                                                          |
+| `plan/plan.md` §22.10 / §22.11 / §22.17           | 保持 | 真实续读、单 Rust 核心 native/WASM、无 cursor、item 退休                                                                                |
+| 旧 `plan/target.md`（`5307ff7`）§1.2.1 / §8.1     | 替换 | `logical / item / real-line / image` 收敛为一个行 profile；item 退休，real-line 并入 logical                                            |
+| 旧 `plan/target.md`（`5307ff7`）§8.2 / §8.3 / §15 | 补充 | 新增 `vfs-render` 负责虚拟视图；验收覆盖原文保留、虚拟 Markdown、折叠行与 native/WASM 一致                                              |
+| `conformance/tools/*.pkl`                         | 实现 | 已交付：13 个 item、2 个 real-line helper 改用 `Tool.selector`；未新增工具；`lsp_capabilities` / `lsp_stat` 的既有 selector 参数见 §3.4 |
+| `docs/*.md`                                       | 实现 | 已交付：读面、路径与预算描述已按契约改写                                                                                                |
 
-历史验收不属于本提案的改写范围：旧 `plan/target.md`（`5307ff7`）§18-§20 保留 P4-P6 的阶段记录，P10 收口见 `plan/plan.md` §21 与 `docs/mode-acceptance.md`。新 `plan/target.md` 只写本轮实施流程，不重新抄录或解释这些历史数字。
+历史验收不属于本文的改写范围：旧 `plan/target.md`（`5307ff7`）§18-§20 保留 P4-P6 的阶段记录，P10 收口见 `plan/plan.md` §21 与 `docs/mode-acceptance.md`。新 `plan/target.md` 只写本轮实施流程，不重新抄录或解释这些历史数字。
 
-### 1.1 当前与提案
+### 1.1 基线与提案对照（历史）
 
-| 维度        | 当前                                                                                  | 提案                                                                            |
+> 下表是 2026-11-18 的现状与提案对照，保留作判断依据；右列条目已按 §3 实施，左列描述的是当时的实现。
+
+| 维度        | 2026-11-18 的实现                                                                     | 提案（已实施）                                                                  |
 | ----------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
 | 呈现        | fs/result 保留原文；多数虚拟列表是 ad-hoc 行；`mcp_tool_describe` 已是结构化 Markdown | 保留原文读取；所有虚拟阅读面使用 Markdown，与文件读取共用行核心                 |
 | 预算        | 折叠行、字节页预算、按 surface 的条目默认值并存                                       | 只有折叠行决定页；隐藏字节页预算删除                                            |
@@ -92,12 +94,11 @@
 ### 3.4 静态读面、待确认投影与执行输出
 
 - 带 selector 的静态读面与列表：只用 `next_selector`，不分配 result id，也不进入 `result_ls`。默认 `folded` 不是 result 触发器。
-- **当前缺口（待用户确认的元数据提案，未实现；本轮不改 Pkl/代码）**：`lsp_capabilities` 与 `lsp_stat` 今天是无分页的单文档，`lsp_request` 是一次性协议调用。拟议收口：
-  - `lsp_capabilities`、`lsp_stat` 增加**可选** `selector`，复用既有语法、默认 `folded:1-2000` 与 `next_selector`；这是给两个既有工具增加既有 selector 参数，不是新工具、第二坐标、预算或 cursor 字段。目标计数 `next_selectable` 25（当前 23）。
-  - `lsp_request` **只执行一次 RPC**；`value` 保留结构化结果语义（不承诺原始 wire 空白），模型文本中 object/array/scalar 用确定性 Markdown fenced JSON，文本 payload 保持源忠实。成功且超过既有内联阈值时，复用现有 resultable 捕获/预览路径，生成**封存、不可变**的 result；`result_read` 后续可多页读取同一文档，**绝不为翻页重放 RPC**。result 绑定既有 target+agent；无 job、无 phantom running 流；TTL/不可用显式报错且不重放；协议 error 仍是 error，不转成功。目标计数 `resultable` 3（当前 2）。
+- **已实施的元数据调整**：`lsp_capabilities` 与 `lsp_stat` 增加可选 `selector`，复用既有语法、默认 `folded:1-2000` 与 `next_selector`；这是给两个既有工具增加既有 selector 参数，不是新工具、第二坐标、预算或 cursor 字段。目标计数 `next_selectable` 25。
+  - `lsp_request` **只执行一次 RPC**；`value` 保留结构化结果语义（不承诺原始 wire 空白），模型文本中 object/array/scalar 用确定性 Markdown fenced JSON，文本 payload 保持源忠实。成功且超过既有内联阈值时，复用现有 resultable 捕获/预览路径，生成**封存、不可变**的 result；`result_read` 后续可多页读取同一文档，**绝不为翻页重放 RPC**。result 绑定既有 target+agent；无 job、无 phantom running 流；TTL/不可用显式报错且不重放；协议 error 仍是 error，不转成功。目标计数 `resultable` 3。
   - 静态 `lsp_capabilities` / `lsp_stat` 的页是当前 live 状态，可随源变化；`lsp_request` 的 result 封存后不可变。两者都不是“无分页例外”。
-  - 精确措辞与计数等待用户确认，本文不实施；41 个工具名、target、权限、timeout/lifecycle 不变。
-- 动态执行输出（`shell`、`mcp_tool_call`）保持现有 result 策略；`shell` 前台 200 折行内联仍属执行结果策略。
+  - 计数为 25 / 3 / 1，已在 `conformance/tools/*.pkl` 生效；41 个工具名、target、权限、timeout/lifecycle 不变。
+- 动态执行输出（`shell`、`mcp_tool_call`）保持现有 result 策略；`shell` 前台在固定 50 KiB 内联预算内直接返回仍属执行结果策略。
 - `subagent` / `wait` 的输出是消息/完成结果，不是文件，不纳入折叠分页。
 - 当前 23/2/1 仅作基线；若上述提案获批，声明计数随之变化，但工具名、target、权限与 timeout 边界不变。
 
@@ -130,7 +131,7 @@
 
 ### 4.3 `vfs-core`
 
-继续独占 selector、fold、merge、编号、续读与页信封。删除 item 模式、按 surface 的默认条目数（300/64/32/1000）与页字节预算参数/停止逻辑；不恢复 `Y_lines` / `Y_bytes`、head-drop 或 `partial_last_line`。
+继续独占 selector、fold、merge、编号、续读与页信封。删除 item 模式、按 surface 的默认条目数（300/64/32/1000）与页字节预算参数/停止逻辑；不恢复 `Y_lines` / `Y_bytes` 页或保留上限、`partial_last_line`，也不把存储重写产生的 head-drop 当页预算。
 
 ### 4.4 `schema-ts` 职责不变
 
@@ -151,27 +152,29 @@
 - 节点单源视图由节点 native 渲染；跨 target 聚合是宿主拥有的另一种数据：节点返回完整/可续的中立 job facts，不返回预先按预算裁好的模型页；宿主按稳定顺序 merge 后生成一份文档、一个全局坐标与一个 `next_selector`。不得拼接已分页的 Markdown，也不得把纯计算转发给节点。
 - 同一输入在 native 与 WASM 上逐字节相同；这是同一 crate 的两种产物。
 
-## 5. 当前 23 个带 selector 的读面
+## 5. 2026-11-18 的 23 个带 selector 读面（基线）
 
-| 当前 profile  | 工具                                                                                                                                                           | 提案                                 |
+> 下表记录迁移前各工具的 profile，作为历史对照；迁移后它们全部使用同一行 profile，item 与 real-line 已删除。
+
+| 当时 profile  | 工具                                                                                                                                                           | 迁移后                               |
 | ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------ |
 | logical (7)   | `lsp_code_actions`、`lsp_definition`、`lsp_diagnostics`、`lsp_hover`、`lsp_implementation`、`mcp_tool_describe`、`node_info`                                   | 同一行 profile；默认 `folded:1-2000` |
 | item (13)     | `glob`、`grep`、`job_ls`、`lsp_ls`、`lsp_references`、`lsp_symbols`、`lsp_type_definition`、`mcp_ls`、`mcp_res_ls`、`node_ls`、`result_ls`、`ws_ls`、`ws_stat` | 同一行 profile；item 语义删除        |
 | real-line (2) | `mcp_res`、`result_read`                                                                                                                                       | 并入 logical                         |
 | image (1)     | `read`                                                                                                                                                         | 同一行 profile；`img` 仍为互斥模式   |
 
-这 23 个在**目标契约**中默认 `folded:1-2000`；当前并非全部已实现该默认（§2），本文不把目标写成现状。目标契约中它们都是静态读面，只用 `next_selector`、不分配 result；`raw` 只在文本模式允许（只去编号），多段用数组，`raw` + `folded:` 报错。`read` 的 `img` / `img:rect` / `img:scale` 保持独占，不与行范围、`raw`、`folded:` 组合。若 §3.4 提案获批，`lsp_capabilities` / `lsp_stat` 进入同一 selector 面，目标计数 25。
+这 23 个（加上 §3.4 增补的 `lsp_capabilities` / `lsp_stat`，共 25 个）默认 `folded:1-2000`。它们都是静态读面，只用 `next_selector`、不分配 result；`raw` 只去编号，多段用数组，`raw` + `folded:` 报错。`read` 的 `img` / `img:rect` / `img:scale` 保持独占，不与行范围、`raw`、`folded:` 组合。
 
-Pkl 迁移：删除 `Tool.itemSelector` 与 `Tool.realLineSelector`；上述 13 + 2 个工具改用 `Tool.selector`；`profile` 枚举收敛为一个行 profile 与 `image`。上述迁移不新增工具或预算字段；`lsp_capabilities` / `lsp_stat` 的既有 selector 参数是待确认提案（§3.4），不是新字段类型；41 个工具名与 target/权限/timeout 边界不变。
+Pkl 迁移已落地：`Tool.itemSelector` 与 `Tool.realLineSelector` 不再是任何工具的声明；上述 13 + 2 个工具使用 `Tool.selector`；profile 收敛为一个行 profile 与 `image`。未新增工具或预算字段；41 个工具名与 target/权限/timeout 边界不变。
 
-## 6. 当前 18 个非 selector 工具
+## 6. 剩余非 selector 工具（16 个）
 
-| 工具                                                                                                                                                                | 类别                      | 处理                                                                                                                                                                                                                                                |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `lsp_capabilities`、`lsp_stat`                                                                                                                                      | 静态投影，当前无 selector | `value` 保留结果原样；模型文本由确定性 Markdown 生成；拟议增加**可选** selector（复用既有语法/默认/next），使其不成为“无分页例外”（§3.4，待确认，未实现）                                                                                           |
-| `lsp_request`                                                                                                                                                       | 一次性协议调用            | `value` 保留结构化结果语义（不承诺原始 wire 空白）；object/array/scalar 用确定性 Markdown fenced JSON，文本 payload 保持源忠实；只执行一次，不能为 `next` 重放；溢出时按现有 result 捕获/预览封存，`result_read` 可多页续读（§3.4，待确认，未实现） |
-| `shell`、`mcp_tool_call`                                                                                                                                            | 执行输出                  | 保持现有 result 策略；`result_read` 读取同一份已捕获正文，保留生产端的内容格式                                                                                                                                                                      |
-| `delete`、`edit`、`job_kill`、`lsp_reload`、`lsp_rename`、`lsp_rename_file`、`mcp_reload`、`set_default_target`、`write`、`ws_close`、`ws_open`、`subagent`、`wait` | 回执/生命周期             | 保持现有文本形状；不新增分页；§8 的措辞修复与 advisory 分隔适用                                                                                                                                                                                     |
+| 工具                                                                                                                                                                | 类别                    | 处理                                                                                                                                                                                                                                        |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lsp_capabilities`、`lsp_stat`                                                                                                                                      | 静态投影，已补 selector | `value` 保留结果原样；模型文本由确定性 Markdown 生成；已增加**可选** selector（复用既有语法/默认/next），使其不成为“无分页例外”（§3.4，已实施）                                                                                             |
+| `lsp_request`                                                                                                                                                       | 一次性协议调用          | `value` 保留结构化结果语义（不承诺原始 wire 空白）；object/array/scalar 用确定性 Markdown fenced JSON，文本 payload 保持源忠实；只执行一次，不能为 `next` 重放；溢出时按现有 result 捕获/预览封存，`result_read` 可多页续读（§3.4，已实施） |
+| `shell`、`mcp_tool_call`                                                                                                                                            | 执行输出                | 保持现有 result 策略；`result_read` 读取同一份已捕获正文，保留生产端的内容格式                                                                                                                                                              |
+| `delete`、`edit`、`job_kill`、`lsp_reload`、`lsp_rename`、`lsp_rename_file`、`mcp_reload`、`set_default_target`、`write`、`ws_close`、`ws_open`、`subagent`、`wait` | 回执/生命周期           | 保持现有文本形状；不新增分页；§8 的措辞修复与 advisory 分隔适用                                                                                                                                                                             |
 
 ## 7. 路径投影
 
@@ -198,11 +201,11 @@ Pkl 迁移：删除 `Tool.itemSelector` 与 `Tool.realLineSelector`；上述 13 
 
 ## 9. 实现与验收
 
-### 9.1 顺序与交付物（未来；本轮不做）
+### 9.1 顺序与交付物（已执行）
 
 实施顺序、文件落点、完整工具覆盖表与样例代码统一见 `plan/target.md` §2-§6，本文不再维护第二套施工清单。模型参数、producer 与消费者同批迁移，不公开半套模式、不保留兼容 shim。
 
-§3.4 / §6 的元数据调整仍是待评审提案：两个静态工具增加既有 selector 参数，`lsp_request` 复用 result 捕获/预览。新 target 按该方案写出实施路径，不表示已批准或已落地；目标计数 25/3/1，当前仍是 23/2/1。
+§3.4 / §6 的元数据调整已实施：两个静态工具增加了既有 selector 参数，`lsp_request` 复用 result 捕获/预览。计数为 25/3/1。
 
 ### 9.2 验收（窄，模型可见）
 
@@ -232,9 +235,9 @@ Pkl 迁移：删除 `Tool.itemSelector` 与 `Tool.realLineSelector`；上述 13 
 - 字节页预算、`max_bytes`、64 KiB / 256 KiB 隐藏页限、按字节 `clip` 或提前停止；条目选页与 300/64/32/1000 默认条目数。
 - `cursor` / `render_id` / `offset` / `limit`，以及新增 `max_lines` / `max_bytes` 字段。
 - item / real-line 兼容层、别名、双接受或迁移 shim；按内容格式分叉 selector/分页算法；`raw` + `folded:`；`raw` 切换 JSON/文本协议。
-- 恢复 `Y_lines` / `Y_bytes`、head-drop、`partial_last_line`。
+- 恢复 `Y_lines` / `Y_bytes` 作为页或保留上限、`partial_last_line`，以及把存储重写的 head-drop 当成页预算。
 - 新增通用“每页 16 MiB”上限或错误 DTO 字段；把执行输出上限施加到整个静态文件。
 - 给源文本加装饰性标题、frame、围栏或转义；把 `N:` / `↳` 计入 240；合成平衡围栏。
-- 把静态读面的默认 `folded` 当 result 触发器；给静态读页分配 result（一次性协议调用的 result 溢出见 §3.4 待确认提案）。
+- 把静态读面的默认 `folded` 当 result 触发器；给静态读页分配 result（一次性协议调用的 result 溢出是唯一例外，见 §3.4）。
 - host 从部分 MCP 响应重算 ws 状态、新增 status 枚举，或把聚合渲染成节点半页再拼接。
-- 通用插件/渲染器注册表；用提示词补偿输出；benchmark 扩张；改 `bytes` 名字当修复；新增工具、预算字段或 cursor。§3.4 的既有 selector/result 复用是待确认提案，不是新机制。
+- 通用插件/渲染器注册表；用提示词补偿输出；benchmark 扩张；改 `bytes` 名字当修复；新增工具、预算字段或 cursor。§3.4 的 selector/result 复用是既有机制，不是新机制。

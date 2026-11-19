@@ -112,7 +112,13 @@ fn an_explicit_range_returns_every_selected_line_whole() {
 
 #[test]
 fn a_first_line_larger_than_the_old_page_limit_is_returned_whole() {
-  let (harness, stream) = stored(1, 1000);
+  let body = "x".repeat(256 * 1024 + 1);
+  let limits = Limits::default();
+  let retain = limits.retain;
+  let harness = Harness::open(limits);
+  let stream = Stream::create(Arc::clone(&harness.store), None, retain).expect("create");
+  stream.write(Channel::Stdout, body.as_bytes());
+  stream.finish(EndReason::SourceEnd);
   let page = read(&harness, &stream, &["1-1"]);
   assert!(!page.truncated);
   assert_eq!(page.last_line, 1);
@@ -121,7 +127,7 @@ fn a_first_line_larger_than_the_old_page_limit_is_returned_whole() {
     "the whole selected line is one page"
   );
   let unfolded = page.text.replace(&format!("\n{CONTINUATION}"), "");
-  assert_eq!(unfolded, format!("1:{}", "x".repeat(1000)));
+  assert_eq!(unfolded.strip_prefix("1:"), Some(body.as_str()));
 }
 
 #[test]

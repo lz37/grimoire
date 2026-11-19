@@ -622,9 +622,6 @@ pub(super) fn samples() -> Vec<Sample> {
       "WorkspaceListResult",
       WorkspaceListResult {
         workspaces: vec![workspace_info()],
-        total: 1,
-        truncated: false,
-        next_selector: None,
       },
     ),
     sample(

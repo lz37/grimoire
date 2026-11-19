@@ -6,7 +6,6 @@
 //! The exported surface is fixed by the host contract:
 //!
 //! * `validate_selector(inputJson) -> "{}"`
-//! * `select_items(inputJson) -> {spans, total, truncated, nextSelector?}`
 //! * `read_lines(inputJson) -> {text, firstLine, pageStart, lastLine,
 //!   totalLines, nextSelector?, truncated}`
 //! * `read_job_page(inputJson) -> {text, firstLine, pageStart, lastLine,
@@ -31,8 +30,7 @@ use sigil_protocol::rpc::fs::FsImageTransform;
 use sigil_protocol::rpc::job::JobInfo;
 use sigil_protocol::rpc::result::ResultInfo;
 use vfs_core::{
-  Capability, CapabilityUnit, ImageSelection, LineError, LinePage, RESULT_LIST, Selector,
-  plan_items, read_text_page,
+  Capability, ImageSelection, LineError, LinePage, RESULT_LIST, Selector, read_text_page,
 };
 use vfs_render::jobs::{JobFailure, JobRow, read_jobs};
 use vfs_render::results::read_results as render_results;
@@ -41,55 +39,22 @@ use wasm_bindgen::prelude::wasm_bindgen;
 mod host;
 mod mcp;
 
-/// The item budget the span API uses: the contract gives the host no second
-/// budget, so the core serves every unit the selector names up to `total`.
+/// The declarative capability every input carries: the action name.
 ///
-/// `usize::MAX` (not `u64::MAX`) keeps the native and the wasm32 reader on the
-/// same arithmetic.
-const NO_ITEM_BUDGET: usize = usize::MAX;
-
-/// The declarative capability every input carries.
+/// Every text surface shares one selector grammar and one default window, so the
+/// action is the whole declaration; it is what a refusal reports.
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct CapabilityInput {
   /// Stable action name, used verbatim in errors.
   action: String,
-  /// What one range unit means.
-  unit: UnitInput,
-  #[serde(default)]
-  raw: bool,
-  #[serde(default)]
-  multiple_ranges: bool,
-  /// The item count an absent selector names.
-  default_items: u64,
-}
-
-/// The unit spelling the host sends.
-#[derive(Deserialize)]
-#[serde(rename_all = "kebab-case")]
-enum UnitInput {
-  RealLine,
-  Item,
-  Logical,
 }
 
 impl CapabilityInput {
   /// Split the declaration into the core capability and the action name the
   /// error projection needs after the capability has been consumed.
   fn into_parts(self) -> (Capability, String) {
-    let unit = match self.unit {
-      UnitInput::RealLine => CapabilityUnit::RealLine,
-      UnitInput::Item => CapabilityUnit::Item,
-      UnitInput::Logical => CapabilityUnit::Logical,
-    };
-    let capability = Capability::owned(
-      self.action.clone(),
-      unit,
-      self.raw,
-      self.multiple_ranges,
-      self.default_items,
-    );
-    (capability, self.action)
+    let action = self.action;
+    (Capability::owned(action.clone()), action)
   }
 }
 
@@ -100,18 +65,6 @@ struct ValidateInput {
   #[serde(default)]
   tokens: Vec<String>,
   capability: CapabilityInput,
-}
-
-/// `select_items` input.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SelectItemsInput {
-  total: u64,
-  #[serde(default)]
-  tokens: Vec<String>,
-  capability: CapabilityInput,
-  #[serde(default)]
-  source_truncated: bool,
 }
 
 /// `read_lines` input.
@@ -183,17 +136,6 @@ struct ImageSelectionOutput {
   transform: Option<FsImageTransform>,
 }
 
-/// The span plan, in the host's camelCase shape.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SpansOutput {
-  spans: Vec<[u64; 2]>,
-  total: u64,
-  truncated: bool,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  next_selector: Option<Vec<String>>,
-}
-
 /// The core line page, in the host's camelCase shape.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -243,31 +185,6 @@ pub fn validate_selector(input_json: &str) -> Result<String, String> {
   Selector::parse(input.tokens.iter().map(String::as_str), capability)
     .map_err(|error| failure(error.protocol(&action)))?;
   Ok("{}".to_string())
-}
-
-/// Plan one item page and report the spans to slice.
-///
-/// # Errors
-///
-/// Returns the native protocol projection of the selector error, or a
-/// `bad_frame` projection when the input itself is not the declared shape.
-#[wasm_bindgen]
-pub fn select_items(input_json: &str) -> Result<String, String> {
-  let input: SelectItemsInput = decode(input_json)?;
-  let (capability, action) = input.capability.into_parts();
-  let selector = Selector::parse(input.tokens.iter().map(String::as_str), capability)
-    .map_err(|error| failure(error.protocol(&action)))?;
-  let plan = plan_items(&selector, input.total, NO_ITEM_BUDGET);
-  encode(&SpansOutput {
-    spans: plan
-      .spans
-      .iter()
-      .map(|span| [span.start, span.end])
-      .collect(),
-    total: plan.total,
-    truncated: plan.truncated(input.source_truncated),
-    next_selector: plan.next_selector,
-  })
 }
 
 /// Page one in-memory text and report the core line page.
@@ -400,70 +317,32 @@ mod tests {
   use serde_json::{Value, json};
   use vfs_core::fold::CONTINUATION;
 
-  use super::{
-    image_transform, parse_image_selector, read_lines, read_results, select_items,
-    validate_selector,
-  };
+  use super::{image_transform, parse_image_selector, read_lines, read_results, validate_selector};
 
-  /// A text capability shaped like the node's `fs.read`.
-  fn line_capability() -> Value {
-    json!({
-      "action": "global.read",
-      "unit": "real-line",
-      "raw": true,
-      "multipleRanges": true,
-      "defaultItems": 300,
-    })
-  }
-
-  /// An item capability, which has no numbering to suppress.
-  fn item_capability() -> Value {
-    json!({
-      "action": "global.list",
-      "unit": "item",
-      "raw": false,
-      "multipleRanges": true,
-      "defaultItems": 300,
-    })
-  }
-
-  /// A logical capability shaped like the host's `node.info`.
-  fn logical_capability() -> Value {
-    json!({
-      "action": "node.info",
-      "unit": "logical",
-      "raw": true,
-      "multipleRanges": true,
-      "defaultItems": 2000,
-    })
+  /// A capability exactly as the host sends it: the action name alone.
+  fn capability(action: &str) -> Value {
+    json!({ "action": action })
   }
 
   fn read_line_page(text: &str, tokens: &[&str]) -> Value {
     let input = json!({
       "text": text,
       "tokens": tokens,
-      "capability": line_capability(),
+      "capability": capability("global.read"),
     });
     let output = read_lines(&input.to_string()).expect("page");
     serde_json::from_str(&output).expect("json")
   }
 
-  fn select(input: Value) -> Result<Value, Value> {
-    match select_items(&input.to_string()) {
-      Ok(output) => Ok(serde_json::from_str(&output).expect("json")),
-      Err(error) => Err(serde_json::from_str(&error).expect("error json")),
-    }
-  }
-
   #[test]
   fn validate_accepts_the_grammar_and_answers_an_empty_object() {
-    let input = json!({ "tokens": ["1-2", "raw"], "capability": line_capability() });
+    let input = json!({ "tokens": ["1-2", "raw"], "capability": capability("global.read") });
     assert_eq!(validate_selector(&input.to_string()).expect("valid"), "{}");
   }
 
   #[test]
   fn validate_projects_a_malformed_token_as_the_native_error() {
-    let input = json!({ "tokens": ["0"], "capability": line_capability() });
+    let input = json!({ "tokens": ["0"], "capability": capability("global.read") });
     let error = validate_selector(&input.to_string()).expect_err("invalid");
     let body: Value = serde_json::from_str(&error).expect("error json");
     assert_eq!(body["code"], "bad_frame");
@@ -474,81 +353,11 @@ mod tests {
   }
 
   #[test]
-  fn validate_refuses_raw_on_an_item_capability() {
-    let input = json!({ "tokens": ["raw"], "capability": item_capability() });
-    let error = validate_selector(&input.to_string()).expect_err("invalid");
-    let body: Value = serde_json::from_str(&error).expect("error json");
-    assert_eq!(body["code"], "bad_frame");
-    assert_eq!(body["data"]["reason"], "selector_unsupported");
-    assert_eq!(body["data"]["kind"], "raw");
-    assert_eq!(body["data"]["action"], "global.list");
-  }
-
-  #[test]
   fn a_body_outside_the_declared_shape_is_a_bad_frame() {
-    let error = select_items("{not json").expect_err("invalid");
+    let error = validate_selector("{not json").expect_err("invalid");
     let body: Value = serde_json::from_str(&error).expect("error json");
     assert_eq!(body["code"], "bad_frame");
     assert_eq!(body["data"], Value::Null, "an input error carries no data");
-  }
-
-  #[test]
-  fn the_shared_selector_fixture_matches_the_span_api() {
-    let cases: Vec<Value> =
-      serde_json::from_str(include_str!("../../../conformance/selector-cases.json"))
-        .expect("fixture");
-    for case in cases {
-      let output = select(json!({
-        "total": case["total"],
-        "tokens": case["tokens"],
-        "capability": item_capability(),
-      }))
-      .expect("plan");
-      assert_eq!(output["spans"], case["spans"], "{}", case["name"]);
-      assert_eq!(output["total"], case["total"]);
-      assert_eq!(output["truncated"], false);
-      assert!(output.get("nextSelector").is_none());
-    }
-  }
-
-  #[test]
-  fn an_absent_selector_plans_the_capability_window_and_its_continuation() {
-    let output = select(json!({
-      "total": 400,
-      "capability": item_capability(),
-    }))
-    .expect("plan");
-    assert_eq!(output["spans"], json!([[1, 300]]));
-    assert_eq!(output["total"], 400);
-    assert_eq!(output["truncated"], true);
-    assert_eq!(output["nextSelector"], json!(["301-400"]));
-  }
-
-  #[test]
-  fn source_truncation_is_reported_without_a_continuation() {
-    let output = select(json!({
-      "total": 2,
-      "tokens": ["1-2"],
-      "capability": item_capability(),
-      "sourceTruncated": true,
-    }))
-    .expect("plan");
-    assert_eq!(output["spans"], json!([[1, 2]]));
-    assert_eq!(output["truncated"], true);
-    assert!(output.get("nextSelector").is_none());
-  }
-
-  #[test]
-  fn an_explicit_range_serves_only_what_it_names() {
-    let output = select(json!({
-      "total": 9,
-      "tokens": ["2-3", "7"],
-      "capability": item_capability(),
-    }))
-    .expect("plan");
-    assert_eq!(output["spans"], json!([[2, 3], [7, 7]]));
-    assert_eq!(output["truncated"], false);
-    assert!(output.get("nextSelector").is_none());
   }
 
   #[test]
@@ -601,12 +410,12 @@ mod tests {
   }
 
   #[test]
-  fn read_lines_defaults_to_the_capability_window() {
-    let page = read_line_page(&"x\n".repeat(301), &[]);
-    assert_eq!(page["lastLine"], 300);
-    assert_eq!(page["totalLines"], 301);
+  fn read_lines_defaults_to_the_folded_window() {
+    let page = read_line_page(&"x\n".repeat(2_001), &[]);
+    assert_eq!(page["lastLine"], 2_000);
+    assert_eq!(page["totalLines"], 2_001);
     assert_eq!(page["truncated"], true);
-    assert_eq!(page["nextSelector"], json!(["301-301"]));
+    assert_eq!(page["nextSelector"], json!(["folded:2001-2001"]));
   }
 
   #[test]
@@ -626,7 +435,7 @@ mod tests {
     let input = json!({
       "text": "a\n",
       "tokens": ["10-5"],
-      "capability": line_capability(),
+      "capability": capability("global.read"),
     });
     let error = read_lines(&input.to_string()).expect_err("invalid");
     let body: Value = serde_json::from_str(&error).expect("error json");
@@ -637,33 +446,11 @@ mod tests {
   }
 
   #[test]
-  fn a_logical_capability_pages_folded_lines_and_continues_in_them() {
-    let text = format!(
-      "{}\n",
-      (1..=2_001)
-        .map(|n| n.to_string())
-        .collect::<Vec<_>>()
-        .join("\n")
-    );
-    let input = json!({
-      "text": text,
-      "tokens": [],
-      "capability": logical_capability(),
-    });
-    let page: Value =
-      serde_json::from_str(&read_lines(&input.to_string()).expect("page")).expect("json");
-    assert_eq!(page["lastLine"], 2_000);
-    assert_eq!(page["totalLines"], 2_001);
-    assert_eq!(page["truncated"], true);
-    assert_eq!(page["nextSelector"], json!(["folded:2001-2001"]));
-  }
-
-  #[test]
-  fn a_logical_capability_projects_a_mixed_coordinate_refusal() {
+  fn a_text_action_projects_a_mixed_coordinate_refusal() {
     let input = json!({
       "text": "a\nb\n",
       "tokens": ["1-2", "folded:1-1"],
-      "capability": logical_capability(),
+      "capability": capability("node.info"),
     });
     let error = read_lines(&input.to_string()).expect_err("mixed");
     let body: Value = serde_json::from_str(&error).expect("error json");
@@ -677,7 +464,7 @@ mod tests {
   fn an_image_token_on_a_text_capability_is_a_typed_refusal() {
     let input = json!({
       "tokens": ["img:scale=2"],
-      "capability": logical_capability(),
+      "capability": capability("node.info"),
     });
     let error = validate_selector(&input.to_string()).expect_err("no images");
     let body: Value = serde_json::from_str(&error).expect("error json");

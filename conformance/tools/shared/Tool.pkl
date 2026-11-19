@@ -75,7 +75,7 @@ open class ArrayParameter extends Parameter {
   items: Parameter
 }
 
-/// A selector plus its machine-readable coordinate profile, removed from model JSON Schema.
+/// A selector plus its machine-readable coordinate profile (`logical` or `image`), removed from model JSON Schema.
 class SelectorParameter extends ArrayParameter {
   profile: String
 }
@@ -144,20 +144,6 @@ selector: SelectorParameter = new SelectorParameter {
   profile = "logical"
   description =
     "Logical ranges (\"100-200\", \"-100\", \"100+20\"), folded ranges (\"folded:1-2000\"), or \"raw\" to drop line numbers; omit for folded:1-2000. Do not mix logical and folded coordinates; raw is incompatible with folded."
-  items = new StringParameter {}
-}
-
-/// Item-numbered selector: raw is rejected.
-function itemSelector(text: String?): SelectorParameter = new SelectorParameter {
-  profile = "item"
-  description = text
-  items = new StringParameter {}
-}
-
-/// Real-file-line selector: raw suppresses numbering rather than being rejected.
-function realLineSelector(text: String?): SelectorParameter = new SelectorParameter {
-  profile = "real-line"
-  description = text
   items = new StringParameter {}
 }
 

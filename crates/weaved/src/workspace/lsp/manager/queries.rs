@@ -45,7 +45,7 @@ use sigil_protocol::rpc::lsp::{
   LspSymbolsParams, LspSymbolsResult,
 };
 use sigil_protocol::rpc::workspace::WorkspaceStatus;
-use vfs_core::{LSP_CAPABILITIES, LSP_CODE_ACTIONS_LOGICAL, LSP_STATUS, LSP_SYMBOLS, Selector};
+use vfs_core::{LSP_CAPABILITIES, LSP_CODE_ACTIONS, LSP_STATUS, LSP_SYMBOLS, Selector};
 use vfs_render::lsp::{ServerActions, ServerSymbols, read_actions, read_symbols};
 
 use super::{
@@ -288,7 +288,7 @@ impl LspRuntime {
     budget: Duration,
   ) -> Result<LspCodeActionsResult, ProtocolError> {
     let selector = params.selector.as_deref().unwrap_or_default();
-    let capability = LSP_CODE_ACTIONS_LOGICAL;
+    let capability = LSP_CODE_ACTIONS;
     // The selector is checked before anything is asked or applied: a bad range
     // must not spend a round trip, and must never be discovered after an apply.
     Selector::parse(selector.iter().map(String::as_str), capability.clone())

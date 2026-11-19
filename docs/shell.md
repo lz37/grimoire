@@ -29,7 +29,7 @@ It must name an existing directory. When the target is a workspace, `workdir` is
 
 Leave `shell` out unless the command needs a particular family. The node then chooses from its own OS: `windows` gives `pwsh`, every other OS gives `bash`. That is the node's decision, so a node that reports a different OS picks a different default without any change here.
 
-To choose deliberately, read the `node_info` row: `shells` reports each family with `available` and, when configured, the executable that would run. Naming a family the node does not serve fails with `shell_unavailable`, and the error lists the families it does serve.
+To choose deliberately, name one of the six families. The node does not publish a per-family inventory to the model; naming a family it does not serve fails with `shell_unavailable`, and the error lists the families it does serve.
 
 The families invoke their command as:
 

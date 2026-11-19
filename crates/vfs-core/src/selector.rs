@@ -6,11 +6,18 @@ use std::fmt;
 use serde_json::json;
 use sigil_protocol::error::{ErrorCode, ProtocolError};
 
-use super::capability::{Capability, CapabilityUnit};
+use super::capability::Capability;
 use super::image::is_image_token;
 
 /// The prefix that moves a range into folded-line coordinates.
 pub const FOLDED_PREFIX: &str = "folded:";
+
+/// The window an absent selector opens on.
+///
+/// Every text surface reads the same document, so the default is one number:
+/// the first 2000 folded lines, or the first 2000 logical lines when `raw`
+/// suppresses numbering.
+pub const DEFAULT_WINDOW: u64 = 2000;
 
 /// Where one selector token points, once a total is known.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -43,13 +50,12 @@ impl Span {
 
 /// The coordinate a range counts.
 ///
-/// A source has one logical sequence — real lines of text or items of a list —
-/// and text additionally has folded lines: the same sequence after the display
-/// fold. The two numbering schemes are separate addresses, so one selector
-/// stays inside one of them.
+/// A text source has logical lines and, additionally, folded lines: the same
+/// sequence after the display fold. The two numbering schemes are separate
+/// addresses, so one selector stays inside one of them.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Coordinate {
-  /// One logical line, or one item.
+  /// One logical line.
   Logical,
   /// One folded line of a text source.
   Folded,
@@ -81,8 +87,6 @@ pub enum SelectorToken {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Selector {
   tokens: Vec<SelectorToken>,
-  /// The window was supplied by the capability, not by the caller.
-  implicit: bool,
   /// Which numbering the tokens count.
   coordinate: Coordinate,
 }
@@ -94,16 +98,6 @@ pub enum SelectorError {
   Malformed {
     /// The whole token, as the caller wrote it.
     token: String,
-  },
-  /// `raw` was requested but the action has nothing to suppress.
-  RawUnsupported {
-    /// The action that refused the modifier.
-    action: Cow<'static, str>,
-  },
-  /// More than one range was requested but the action accepts one.
-  MultipleUnsupported {
-    /// The action that accepts one range.
-    action: Cow<'static, str>,
   },
   /// A token belongs to a reading mode this action does not offer.
   Unsupported {
@@ -140,10 +134,6 @@ impl fmt::Display for SelectorError {
   fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
       Self::Malformed { token } => write!(formatter, "invalid selector token: {token}"),
-      Self::RawUnsupported { action } => write!(formatter, "{action} does not support raw"),
-      Self::MultipleUnsupported { action } => {
-        write!(formatter, "{action} accepts one range")
-      }
       Self::Unsupported {
         action,
         kind,
@@ -208,28 +198,6 @@ impl SelectorError {
           "token": token,
           "action": action,
       })),
-      Self::RawUnsupported { action } => ProtocolError::new(
-        ErrorCode::BadFrame,
-        format!("raw is not supported for {action}; use an item range"),
-      )
-      .with_data(json!({
-          "reason": sigil_protocol::rpc::shared::REASON_SELECTOR_UNSUPPORTED,
-          "field": "selector",
-          "kind": "raw",
-          "action": action,
-          "accepted": ["range"],
-      })),
-      Self::MultipleUnsupported { action } => {
-        ProtocolError::new(ErrorCode::BadFrame, format!("{action} accepts one range")).with_data(
-          json!({
-              "reason": sigil_protocol::rpc::shared::REASON_SELECTOR_UNSUPPORTED,
-              "field": "selector",
-              "kind": "range",
-              "action": action,
-              "accepted": ["range"],
-          }),
-        )
-      }
       Self::Unsupported {
         action,
         kind,
@@ -282,18 +250,16 @@ impl SelectorError {
 impl Selector {
   /// Parse the token list against one action's capability.
   ///
-  /// An absent selector becomes the capability's default window: folded
-  /// `1-2000` for a `logical` action, the logical line or item window otherwise.
-  /// An empty list means the same thing; `["raw"]` means the default window
-  /// without numbers and therefore always in logical coordinates, because `raw`
-  /// and folded ranges cannot travel together.
+  /// An absent selector becomes [`DEFAULT_WINDOW`]: folded `1-2000`. An empty
+  /// list means the same thing; `["raw"]` means the default window without
+  /// numbers and therefore always in logical coordinates, because `raw` and
+  /// folded ranges cannot travel together.
   ///
   /// # Errors
   ///
-  /// Returns the first token outside the grammar, a `raw` token the action
-  /// cannot honor, a second range when the action accepts one, an image token
-  /// outside an image action, or a selector that mixes coordinates or pairs
-  /// `raw` with a folded range.
+  /// Returns the first token outside the grammar, an image token on a text
+  /// action, or a selector that mixes coordinates or pairs `raw` with a folded
+  /// range.
   pub fn parse<'a>(
     tokens: impl IntoIterator<Item = &'a str>,
     capability: Capability,
@@ -317,16 +283,11 @@ impl Selector {
           action: capability.action.clone(),
           kind: "img_unsupported",
           token: token.to_string(),
-          accepted: accepted_classes(&capability),
+          accepted: vec!["range", "raw"],
         });
       }
       ranges = ranges.saturating_add(1);
       if let Some(rest) = token.strip_prefix(FOLDED_PREFIX) {
-        if capability.unit != CapabilityUnit::Logical {
-          return Err(SelectorError::Malformed {
-            token: token.to_string(),
-          });
-        }
         let piece = parse_piece(rest).map_err(|_| SelectorError::Malformed {
           token: token.to_string(),
         })?;
@@ -354,35 +315,21 @@ impl Selector {
         accepted: vec!["logical", "raw"],
       });
     }
-    if !capability.raw && raw {
-      return Err(SelectorError::RawUnsupported {
-        action: capability.action.clone(),
-      });
-    }
-    if ranges > 1 && !capability.multiple_ranges {
-      return Err(SelectorError::MultipleUnsupported {
-        action: capability.action.clone(),
-      });
-    }
     let mut coordinate = if folded > 0 {
       Coordinate::Folded
     } else {
       Coordinate::Logical
     };
     if !any || ranges == 0 {
-      // A `logical` action opens on folded lines, but `raw` cannot be paired
+      // Every text surface opens on folded lines, but `raw` cannot be paired
       // with them, so a raw-only selector stays in logical coordinates.
-      if capability.unit == CapabilityUnit::Logical && !raw {
+      if !raw {
         coordinate = Coordinate::Folded;
       }
-      parsed.push(SelectorToken::Range(Piece::Span(
-        1,
-        capability.default_items,
-      )));
+      parsed.push(SelectorToken::Range(Piece::Span(1, DEFAULT_WINDOW)));
     }
     Ok(Self {
       tokens: parsed,
-      implicit: ranges == 0,
       coordinate,
     })
   }
@@ -444,94 +391,11 @@ impl Selector {
     merged
   }
 
-  /// What remains after the served spans, as selector tokens.
-  ///
-  /// `raw` survives because a continuation of a raw request must keep the
-  /// same presentation, and a folded range keeps its `folded:` prefix so the
-  /// next call stays in the same coordinate. `first` clamps ranges to what a
-  /// compacted result still holds; callers with a complete source pass `1`.
-  #[must_use]
-  pub fn next_selector(&self, total: u64, first: u64, served: &[Span]) -> Option<Vec<String>> {
-    let mut rest: Vec<Span> = if self.implicit {
-      let start = served
-        .iter()
-        .map(|span| span.end)
-        .max()
-        .unwrap_or(0)
-        .saturating_add(1)
-        .max(first);
-      if start <= total {
-        vec![Span { start, end: total }]
-      } else {
-        Vec::new()
-      }
-    } else {
-      self
-        .normalize(total)
-        .into_iter()
-        .filter_map(|span| {
-          let start = span.start.max(first);
-          (start <= span.end).then_some(Span {
-            start,
-            end: span.end,
-          })
-        })
-        .collect()
-    };
-    for served in served {
-      let mut kept = Vec::with_capacity(rest.len());
-      for span in rest {
-        if served.end < span.start || served.start > span.end {
-          kept.push(span);
-          continue;
-        }
-        if span.start < served.start {
-          kept.push(Span {
-            start: span.start,
-            end: served.start - 1,
-          });
-        }
-        if served.end < span.end {
-          kept.push(Span {
-            start: served.end + 1,
-            end: span.end,
-          });
-        }
-      }
-      rest = kept;
-    }
-    if rest.is_empty() {
-      return None;
-    }
-    let prefix = if self.coordinate == Coordinate::Folded {
-      FOLDED_PREFIX
-    } else {
-      ""
-    };
-    let mut tokens: Vec<String> = rest
-      .iter()
-      .map(|span| format!("{prefix}{}-{}", span.start, span.end))
-      .collect();
-    if self.raw() {
-      tokens.push("raw".to_string());
-    }
-    Some(tokens)
-  }
-
   /// Whether the unit is selected, given the total units.
   #[must_use]
   pub fn holds(&self, unit: u64, total: u64) -> bool {
     self.normalize(total).iter().any(|span| span.holds(unit))
   }
-}
-
-/// The token classes one capability accepts, for an image refusal.
-fn accepted_classes(capability: &Capability) -> Vec<&'static str> {
-  let mut accepted = vec!["range"];
-  if capability.raw {
-    accepted.push("raw");
-  }
-  accepted
 }
 
 /// Parse one non-`raw`, non-`folded:` token.
@@ -584,25 +448,26 @@ fn number(text: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
   use super::{Coordinate, Selector, Span};
-  use crate::{FS_READ, MCP_TOOL_DESCRIBE, NODE_INFO, RESULT_READ, WORKSPACE_LIST};
+  use crate::{FS_READ, MCP_TOOL_DESCRIBE, NODE_INFO, RESULT_READ};
 
   fn parse(tokens: &[&str]) -> Selector {
     Selector::parse(tokens.iter().copied(), FS_READ).expect("valid selector")
   }
 
   #[test]
-  fn defaults_follow_the_capability_coordinate() {
-    let result = Selector::parse([], RESULT_READ).expect("result default");
-    assert_eq!(result.coordinate(), Coordinate::Folded);
-    assert_eq!(
-      result.normalize(5_000),
-      vec![Span {
-        start: 1,
-        end: 2_000
-      }]
-    );
+  fn an_absent_selector_opens_on_the_folded_window() {
+    for capability in [RESULT_READ, FS_READ, NODE_INFO] {
+      let selector = Selector::parse([], capability).expect("default");
+      assert_eq!(selector.coordinate(), Coordinate::Folded);
+      assert_eq!(
+        selector.normalize(5_000),
+        vec![Span {
+          start: 1,
+          end: 2_000
+        }]
+      );
+    }
     let file = Selector::parse([], FS_READ).expect("file default");
-    assert_eq!(file.coordinate(), Coordinate::Folded);
     assert_eq!(
       file.normalize(1_000),
       vec![Span {
@@ -610,41 +475,10 @@ mod tests {
         end: 1_000
       }]
     );
-    assert_eq!(
-      file.normalize(5_000),
-      vec![Span {
-        start: 1,
-        end: 2_000
-      }]
-    );
   }
 
   #[test]
-  fn a_logical_action_defaults_to_folded_lines() {
-    let selector = Selector::parse([], NODE_INFO).expect("default");
-    assert_eq!(selector.coordinate(), Coordinate::Folded);
-    assert_eq!(
-      selector.normalize(5_000),
-      vec![Span {
-        start: 1,
-        end: 2_000
-      }]
-    );
-    assert_eq!(
-      selector.next_selector(
-        5_000,
-        1,
-        &[Span {
-          start: 1,
-          end: 2_000
-        }]
-      ),
-      Some(vec!["folded:2001-5000".to_string()])
-    );
-  }
-
-  #[test]
-  fn a_raw_only_logical_selector_stays_in_logical_coordinates() {
+  fn a_raw_only_selector_stays_in_logical_coordinates() {
     let selector = Selector::parse(["raw"], MCP_TOOL_DESCRIBE).expect("raw");
     assert_eq!(selector.coordinate(), Coordinate::Logical);
     assert!(selector.raw());
@@ -658,14 +492,10 @@ mod tests {
   }
 
   #[test]
-  fn folded_ranges_parse_and_keep_their_prefix() {
+  fn folded_ranges_parse_in_the_folded_coordinate() {
     let selector = Selector::parse(["folded:3-5"], NODE_INFO).expect("folded");
     assert_eq!(selector.coordinate(), Coordinate::Folded);
     assert_eq!(selector.normalize(10), vec![Span { start: 3, end: 5 }]);
-    assert_eq!(
-      selector.next_selector(10, 1, &[Span { start: 3, end: 4 }]),
-      Some(vec!["folded:5-5".to_string()])
-    );
     assert_eq!(
       Selector::parse(["folded:-2"], NODE_INFO)
         .expect("tail")
@@ -702,12 +532,6 @@ mod tests {
         .and_then(|data| data.get("kind"))
         .is_some_and(|kind| kind == "raw_folded")
     );
-  }
-
-  #[test]
-  fn only_line_documents_accept_folded_ranges() {
-    assert!(Selector::parse(["folded:1-2"], WORKSPACE_LIST).is_err());
-    assert!(Selector::parse(["folded:1-2"], RESULT_READ).is_ok());
   }
 
   #[test]
@@ -841,39 +665,6 @@ mod tests {
   }
 
   #[test]
-  fn next_selector_keeps_raw_and_unserved_ranges() {
-    let selector = parse(&["100-200", "330-440", "raw"]);
-    let served = [Span {
-      start: 100,
-      end: 200,
-    }];
-    assert_eq!(
-      selector.next_selector(1000, 1, &served),
-      Some(vec!["330-440".to_string(), "raw".to_string()])
-    );
-    assert_eq!(
-      selector.next_selector(
-        1000,
-        1,
-        &[Span {
-          start: 1,
-          end: 1000
-        }]
-      ),
-      None
-    );
-  }
-
-  #[test]
-  fn next_selector_clamps_a_compacted_head() {
-    let selector = parse(&["1-10"]);
-    assert_eq!(
-      selector.next_selector(10, 5, &[Span { start: 5, end: 7 }]),
-      Some(vec!["8-10".to_string()])
-    );
-  }
-
-  #[test]
   fn accepts_leading_zeroes_like_the_host_parser() {
     assert_eq!(
       parse(&["01-02"]).normalize(10),
@@ -889,12 +680,6 @@ mod tests {
         "{token} should be rejected"
       );
     }
-  }
-
-  #[test]
-  fn raw_is_refused_where_the_action_cannot_suppress_numbers() {
-    let error = Selector::parse(["raw"], WORKSPACE_LIST).expect_err("raw is not an item feature");
-    assert!(error.to_string().contains("does not support raw"));
   }
 
   #[test]

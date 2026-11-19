@@ -9,8 +9,8 @@ Every `lsp_*` tool accepts only a workspace target, `ws:<workspace>`; omitting `
 | Tool                  | Arguments                                                                                      | Does                                                                    |
 | --------------------- | ---------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
 | `lsp_ls`              | `target?`, `selector?`, `timeout`                                                              | List the workspace's servers and their lifecycle status.                |
-| `lsp_stat`            | `target?`, `timeout`                                                                           | Report lifecycle and indexing status for every server.                  |
-| `lsp_capabilities`    | `target?`, `path?`, `timeout`                                                                  | Describe the capabilities of matching servers, or all servers.          |
+| `lsp_stat`            | `target?`, `selector?`, `timeout`                                                              | Report lifecycle and indexing status for every server.                  |
+| `lsp_capabilities`    | `target?`, `path?`, `selector?`, `timeout`                                                     | Describe the capabilities of matching servers, or all servers.          |
 | `lsp_diagnostics`     | `target?`, `path`, `selector?`, `timeout`                                                      | Return each matching server's diagnostics for that document.            |
 | `lsp_definition`      | `target?`, `path`, `line`, `column?` or `symbol?`, `selector?`, `timeout`                      | Return where the symbol is defined, per server.                         |
 | `lsp_implementation`  | `target?`, `path`, `line`, `column?` or `symbol?`, `selector?`, `timeout`                      | Return implementations, per server.                                     |
@@ -28,14 +28,17 @@ Every `lsp_*` tool accepts only a workspace target, `ws:<workspace>`; omitting `
 
 ### Selectors
 
-Each declaration fixes one selector profile:
+Every tool that answers with a document takes the same line selector over the Markdown it renders; there is one unit and one default:
 
-| Profile   | Tools                                                                                      | Omitted selector | `raw`                             |
-| --------- | ------------------------------------------------------------------------------------------ | ---------------- | --------------------------------- |
-| `logical` | `lsp_diagnostics`, `lsp_definition`, `lsp_implementation`, `lsp_hover`, `lsp_code_actions` | `folded:1-2000`  | accepted, suppresses line numbers |
-| `item`    | `lsp_ls`, `lsp_type_definition`, `lsp_references`, `lsp_symbols`                           | first 300 items  | rejected                          |
+| Accepts                                        | Omitted selector | `raw`                             |
+| ---------------------------------------------- | ---------------- | --------------------------------- |
+| logical ranges, folded ranges, `folded:1-2000` | `folded:1-2000`  | accepted, suppresses line numbers |
 
-A logical selector pages the rendered answer as text, with `folded:` ranges for display segments and `raw` to suppress line numbers; a selected logical page has a 16 MiB raw ceiling, exceeded as `bad_frame` with reason `output_too_large` rather than a clipped page. An item selector pages one row per result: servers for `lsp_ls`, locations for `lsp_type_definition` and `lsp_references`, symbols for `lsp_symbols`. A page that leaves items or text unread carries `next_selector`, and the continuation names the same flat tool with the request you need to repeat. `lsp_stat`, `lsp_capabilities`, `lsp_rename`, `lsp_rename_file`, `lsp_request`, and `lsp_reload` take no selector.
+`lsp_ls`, `lsp_stat`, `lsp_capabilities`, `lsp_diagnostics`, `lsp_definition`, `lsp_implementation`, `lsp_type_definition`, `lsp_references`, `lsp_hover`, `lsp_symbols`, and `lsp_code_actions` all page the rendered answer as text. A server, a location, a symbol, or a code action is one logical line of that document, so `folded:` counts display height exactly and no tool has an item count. A page that leaves lines unread carries `next_selector`, and the continuation names the same flat tool with the request to repeat.
+
+`lsp_request` has no selector. It runs its method once; when the reply crosses the inline budget the whole document is sealed in the caller's result store, and the answer names the id plus a `result_read` selector for later pages. `lsp_rename`, `lsp_rename_file`, and `lsp_reload` return receipts and take no selector.
+
+`lsp_stat` and `lsp_capabilities` page the current live state, so their document can change between calls; a sealed `lsp_request` reply is immutable. Neither kind of page ever allocates a result id.
 
 `line` and `column` are **1-based and counted in characters**, not bytes and not UTF-16 code units. The node converts the pair to the position LSP speaks by reading the document, so a line with non-ASCII text before the column still addresses the character you meant. Where the declaration offers `symbol`, it is a substring of the symbol name; `#N` selects the Nth match on that line, and the node resolves it without the host inventing a column.
 
@@ -49,7 +52,9 @@ A logical selector pages the rendered answer as text, with `folded:` ranges for 
 { "servers": [{ "server": "pyright", "status": "running" }] }
 ```
 
-`lsp_ls` reports what the node has configured and its current lifecycle state, using the same `stopped`/`running`/`degraded` vocabulary as `ws_stat`. It starts nothing. A workspace with no `.lsp.json` has no servers, which is a configuration fact, not a broken tool. `lsp_stat` adds the indexing view the server reports; a server that cannot answer carries its own error.
+`lsp_ls` reports what the node has configured and its current lifecycle state, using the same `stopped`/`running`/`degraded` vocabulary as `ws_stat`. The body is one `| Server | Status |` table ordered by server name; it starts nothing. A workspace with no `.lsp.json` has no servers, which is a configuration fact, not a broken tool.
+
+`lsp_stat` adds the indexing view the server reports. Its document is one `| Server | Status | Initialized | Indexing |` table. `Indexing` carries the progress windows the server has opened and not ended, in the order it reported them. The selector pages the table, so a long progress list pages like any other document.
 
 ### capabilities
 
@@ -57,7 +62,7 @@ A logical selector pages the rendered answer as text, with `folded:` ranges for 
 { "target": "ws:proj", "path": "src/a.py", "timeout": 30 }
 ```
 
-`lsp_capabilities` answers each matching server's advertised capabilities. `path` is optional and only selects which configured servers match; omitting it asks about every server. Nothing is started to answer.
+`lsp_capabilities` answers each matching server's advertised capabilities. `path` is optional and only selects which configured servers match; omitting it asks about every server. The body is one section per server, ordered by name: a heading with `(initialized)` or `(not initialized)`, then the server's own `capabilities` object as one compact fenced JSON block, so a value can never end the fence early. The selector pages the document. Answering needs a live handshake, so a matching server that is not running is started first; one that cannot start reports `initialized: false` with `null` capabilities instead of failing the other entries.
 
 ### diagnostics
 
@@ -68,31 +73,24 @@ A logical selector pages the rendered answer as text, with `folded:` ranges for 
 ```json
 {
   "workspace": "proj",
-  "path": "/home/dev/proj/src/a.ts",
+  "path": "src/a.ts",
   "version": 12,
-  "servers": [
-    {
-      "server": "pyright",
-      "diagnostics": [
-        {
-          "range": {
-            "start": { "line": 4, "character": 10 },
-            "end": { "line": 4, "character": 14 }
-          },
-          "severity": 1,
-          "message": "…"
-        }
-      ]
-    }
-  ]
+  "page": {
+    "text": "1:## pyright (1 diagnostics)\n2:\n3:| Line | Column | Severity | Source | Code | Message |\n4:| --- | --- | --- | --- | --- | --- |\n5:| 5 | 11 | error | pyright |  | undefined name |",
+    "first_line": 1,
+    "last_line": 5,
+    "total_lines": 5,
+    "truncated": false
+  }
 }
 ```
 
 - Diagnostics reads the file and queues that exact version for every matching server, starting any that are not running. It then waits up to 1000 ms for that version to be published.
-- `version` is the document version every entry describes. Positions inside `diagnostics` keep the server's own LSP spelling: zero-based lines and UTF-16 code units.
-- `servers` holds one entry per matching server, in the workspace's declared order. An entry that could not answer carries `error` and empty `diagnostics`; one failed server never erases another's answer.
-- An empty `diagnostics` array means that server published nothing for the version — not that the query is still running.
+- `version` is the document version every section describes. The page shows 1-based lines and columns.
+- Each matching server has its own section in the workspace's declared order. A failed server does not erase another server's answer.
 - A wait that expires gives that server `timeout` with `data.reason: "lsp_wait_expired"` rather than another version's results.
+
+The selector pages that Markdown document, including its section headings and table headers. The public tool's structured value carries `{workspace, path, version, page}`; version-pinned diagnostic facts are internal to mutation advisories.
 
 ### definition, implementation, type definition, references
 
@@ -103,20 +101,22 @@ A logical selector pages the rendered answer as text, with `folded:` ranges for 
 ```json
 {
   "workspace": "proj",
-  "path": "/home/dev/proj/src/a.ts",
+  "path": "src/a.ts",
   "servers": [
     {
       "server": "pyright",
-      "locations": [{ "path": "/home/dev/proj/src/a.ts", "line": 8, "column": 5 }]
+      "locations": [{ "path": "src/a.ts", "line": 8, "column": 5 }]
     }
   ]
 }
 ```
 
 - Navigation asks only the servers that are already tracking that document. It does not start a server and does not rescan the file. An empty `servers` array means no server tracks the document yet — open or write it first — not that nothing is defined.
-- `locations[]` is a field triple: `{ path, line, column }`, both numbers 1-based and counted in characters. `path` is a target-native absolute path and may be a different file from the one asked about.
+- `locations[]` is a field triple: `{ path, line, column }`, both numbers 1-based and counted in characters. `path` is relative to the workspace root — the spelling the same target's `read` accepts — and may be a different file from the one asked about; a hit beside the root keeps its absolute spelling.
 - `lsp_references` returns the same shape; `include_declaration` (default `true`) decides whether the symbol's own line is included.
 - `lsp_implementation` and `lsp_type_definition` use the same position rules and return the same location shape.
+
+The body is one document of `## <server> (<n> locations)` sections, each holding a `| Path | Line | Column |` table; a server that failed states its error in its own section. Paths in that document are workspace-root-relative, like every other file path a workspace call returns, and the selector pages the document.
 
 ### hover
 
@@ -124,7 +124,7 @@ A logical selector pages the rendered answer as text, with `folded:` ranges for 
 { "target": "ws:proj", "path": "src/a.ts", "line": 42, "column": 7, "timeout": 30 }
 ```
 
-`lsp_hover` returns `{ path, workspace, servers: [{ server, contents, range?, error? }] }`. `contents` is the server's answer flattened to plain text; `range` is the span the server attributed it to, when it named one, with points 1-based and counted in characters like `locations`. `contents` honours the server's `MarkupContent` kind: `markdown` and `plaintext` are returned as their text unchanged.
+`lsp_hover` returns `{ path, workspace, servers: [{ server, contents, range?, error? }] }`. `contents` is the server's answer flattened to plain text; `range` is the span the server attributed it to, when it named one, with points 1-based and counted in characters like `locations`. `contents` honours the server's `MarkupContent` kind: `markdown` and `plaintext` are returned as their text unchanged. The body is a `## <server>` section per server holding those authored lines and, when present, the range line naming the document they describe; the server's own prose is never reflowed, and the selector pages the document.
 
 ### symbols
 
@@ -133,7 +133,7 @@ A logical selector pages the rendered answer as text, with `folded:` ranges for 
 { "target": "ws:proj", "path": "*", "query": "Widget", "timeout": 30 }
 ```
 
-`lsp_symbols` lists the symbols of one file, or searches the workspace when `path` is `"*"` and `query` names the search. Rows carry the symbol name, kind, container, path, and 1-based line/column. Workspace search asks only servers that declare the capability; a server without it carries its own error rather than failing the call.
+`lsp_symbols` lists the symbols of one file, or searches the workspace when `path` is `"*"` and `query` names the search. Rows carry the symbol name, kind, container, path, and 1-based line/column. The body is one `## <server> (<n> symbols)` section per server with a `| Name | Kind | Container | Path | Line | Column |` table, ordered as the server listed them; paths are workspace-root-relative. Workspace search asks only servers that declare the capability; a server without it carries its own error rather than failing the call.
 
 ### code actions
 
@@ -141,7 +141,7 @@ A logical selector pages the rendered answer as text, with `folded:` ranges for 
 { "target": "ws:proj", "path": "src/a.ts", "line": 42, "column": 7, "timeout": 30 }
 ```
 
-Listing is the default (`apply` false). With `apply: true`, `query` selects the action by title substring or by its index in the listing; the call then applies that action's workspace edit and returns the edit receipts. A position with no actions is an empty page, not an error.
+Listing is the default (`apply` false). With `apply: true`, `query` selects the action by title substring or by its index in the listing; the call then applies that action's workspace edit and returns the edit receipts. A position with no actions is an empty page, not an error. The listing body is one `## <server> (<n> actions)` section per server with a `| # | Title | Kind | Disabled | Edit | Command |` table; `#` is the action's place in that server's own list, which is what an all-digit `query` selects.
 
 ### rename and rename_file
 
@@ -165,7 +165,15 @@ Listing is the default (`apply` false). With `apply: true`, `query` selects the 
 }
 ```
 
-`lsp_request` sends one raw LSP method and its JSON payload to the primary server. With `payload` omitted, the node builds the parameters from `path`, `line`, `column`, or `symbol` when those fields are present. It is the escape hatch for methods the flat tools do not cover; the answer is the server's raw result.
+`lsp_request` sends one raw LSP method and its JSON payload to one server — `server` when named, otherwise the first startable entry the workspace declares. With `payload` omitted, the node builds the parameters from `path`, `line`, `column`, `symbol`, and `query` when those fields are present; an explicit `payload: null` is sent as `null`, not treated as absent. It is the escape hatch for methods the flat tools do not cover.
+
+The call runs the method exactly once and answers `{ workspace, server, method, result, page, result_id? }`:
+
+- `result` is the server's answer unchanged.
+- A string answer is supplied line for line, exactly as the server wrote it; every other JSON value, `null` included, becomes one deterministic fenced JSON block with two-space layout and sorted object keys, so a real `null` answer stays distinguishable from a failed call.
+- When the document fits the fixed 50 KiB inline budget, `page` holds it whole and there is no `result_id`. A larger reply is sealed in the caller's result store and `result_id` names it; the body then carries a `next:` hint with the `result_read` call and selector for the rest of that same document.
+- Later pages read the sealed copy. The method is never replayed for a page, so a call count does not increase and a stateful method does not run twice.
+- A reply that cannot be stored whole — past the result store's retention — is `overloaded` with `data.reason: "result_too_large"`; it is never saved truncated. A protocol error stays an error rather than becoming a successful page.
 
 ### reload
 
@@ -213,9 +221,12 @@ A workspace's servers are exactly what this file declares. The undotted `lsp.jso
 
 ## Lifecycle
 
-- `ws_open` starts no language-server process. `lsp_reload` stops the old server after the new configuration parses; an invalid reload keeps the old configuration and processes.
+- `ws_open` starts no language-server process.
+- `lsp_reload` stops the old server after the new configuration parses; an invalid reload keeps the old configuration and processes.
 - Each configured server has at most one process per node and workspace, shared by all Agents rather than duplicated per Agent.
-- `lsp_diagnostics` may start a matching server; navigation, hover, symbols, code actions, rename, and `lsp_request` never do.
+- `lsp_ls` and `lsp_stat` observe the current slots and start nothing.
+- `lsp_diagnostics`, `lsp_capabilities`, `lsp_symbols`, `lsp_code_actions`, `lsp_rename`, `lsp_rename_file`, and `lsp_request` need an answer from a server, so a matching server that is not running is started first.
+- Navigation (`lsp_definition`, `lsp_implementation`, `lsp_type_definition`, `lsp_references`) and `lsp_hover` ask only servers that already track the document. When none does, the answer carries no server rows; open or write the file first.
 
 ## Format-on-write
 
@@ -259,9 +270,10 @@ When an enabled provider finds a new LSP configuration example, a workspace `ws_
 | `target_denied`         | The workspace is outside this Agent's permissions.                                                                                                        |
 | `target_required`       | The call resolved no workspace.                                                                                                                           |
 | `path_invalid`          | A navigation call names neither `column` nor `symbol`, or the path is unusable.                                                                           |
-| `bad_frame`             | The timeout is outside 5–300 seconds, or a logical page exceeds its ceiling.                                                                              |
+| `bad_frame`             | The timeout is outside 5–300 seconds, or the selector mixes units or pairs `raw` with `folded:`.                                                          |
 | `lsp_unavailable`       | The server is not available to answer; `data.reason` says why.                                                                                            |
 | `upstream_error`        | The configuration is invalid, or a server failed; the file is named.                                                                                      |
+| `overloaded`            | An `lsp_request` reply cannot be stored whole; `data.reason: "result_too_large"`.                                                                         |
 | `timeout` / `cancelled` | The query deadline elapsed, or the call was cancelled. An accepted `lsp_reload` that outlived its budget answers `timeout` with `lsp_reload_in_progress`. |
 
 ## Limits
@@ -269,5 +281,6 @@ When an enabled provider finds a new LSP configuration example, a workspace `ws_
 - Every LSP operation is workspace-only; `global` and bare `node:` targets have no language servers.
 - Every call requires a timeout in seconds between 5 and 300.
 - Diagnostics waits at most 1000 ms for its version; the call's own deadline still applies.
-- Navigation, hover, symbols, code actions, rename, and raw requests only ask servers already tracking the document; `lsp_diagnostics` is the one query that may start a server.
+- `lsp_ls` and `lsp_stat` start nothing. Navigation and hover ask only servers already tracking the document; every other answering call, including `lsp_request`, may start a matching server.
+- `lsp_request` executes once; pages after the inline window read the sealed result and never re-run the method.
 - Several servers may analyse one file; each has its own process, its own answer, and its own error entry.
