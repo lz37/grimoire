@@ -17,12 +17,6 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     mk-shell-bin.url = "github:rrbutani/nix-mk-shell-bin";
-    # hk 自带 flake，直接用它的 packages.hk（从源码构建）。
-    # 跟随根 nixpkgs：hk 自己锁的 nixpkgs 太旧，rustc 不满足 MSRV。
-    hk = {
-      url = "github:jdx/hk/v2.8.1";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
     # 保持上游依赖锁定以命中其 Cachix；不要 follows 根 nixpkgs。
     deepseek-harness.url = "github:moraxyc/deepseek-harness.nix/90b9616d8f1488a95a060e1469260ea4501707ae";
     # 固定 pnpm、Node 和 wasm-bindgen CLI 版本，不受根 nixpkgs 更新影响。
@@ -83,17 +77,13 @@
               deadnix
               statix
               osv-scanner
+              # hk 由 nixpkgs 提供（有缓存，不再从上游 flake 源码构建）。
+              hk
             ])
             ++ [
               (inputs.nixpkgs-multiverse.multiverse.${system}.version "wasm-bindgen-cli" wasmBindgenVersion)
               inputs.deepseek-harness.packages.${system}.dsh
-            ]
-            ++ lib.optional (builtins.hasAttr system inputs.hk.packages) (
-              inputs.hk.packages.${system}.hk.overrideAttrs (_: {
-                # 上游测试依赖真实 git/网络，Nix sandbox 里会挂；只取二进制。
-                doCheck = false;
-              })
-            );
+            ];
 
           # pnpm 由 multiverse 钉在 package.json 声明的版本：
           # overlay 改写 pkgs.pnpm，languages.javascript.pnpm 的默认 package 跟着走。
