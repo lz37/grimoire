@@ -2188,3 +2188,28 @@ permissions {
 5. foreground shell 没有任何 advisory；background 的 `job_finished` 必须在 result close 之后且每 job 一次。异步丢投递与节点不产事件不能被混写成一种“可能”。
 6. `ws_open` 同时有 conditional `lsp-config` 与条件满足时 always 的同步 `mcp_startup`；后者必须等待逐 server 启动结果，不能写成 async、ambient notice 或可选 provider 建议。
 7. 后续代码变更必须通过 Pkl↔adapter/producer drift test；新增 MD 描述不能绕过 Pkl 改执行或 advisory 契约。
+
+## 30. DSH 0.2.2-rc.5 对齐计划
+
+> 状态：已实施并通过 DSH 运行时验收，见 `docs/mode-acceptance.md`。Grimoire 的 npm 依赖和 Nix devshell 的 DSH 宿主已同步固定到 `0.2.2-rc.5`，仅支持此目标版本。§25 的工具、目标与子 Agent 权限契约不变；未改 `weaved`、线协议或历史验收记录。
+
+### 30.1 固定宿主与依赖
+
+1. 先确认 [Moraxyc 打包提交 `90b9616`](https://github.com/Moraxyc/deepseek-harness.nix/commit/90b9616d8f1488a95a060e1469260ea4501707ae) 的 `packages.x86_64-linux.dsh.version` 为 `0.2.2-rc.5`，并用 `nix build --dry-run` 查看 `dsh` 的缓存命中范围。该提交的 [Package CI](https://github.com/Moraxyc/deepseek-harness.nix/actions/runs/44702834711) 已通过；不把 CI 通过视为本地缓存命中。打包仓的分支头会跟踪其他 DSH 版本，因此选择已核对的提交。
+2. 将 `flake.nix` 的 `deepseek-harness.url` 设为 `github:moraxyc/deepseek-harness.nix/90b9616d8f1488a95a060e1469260ea4501707ae`，执行 `nix flake update deepseek-harness` 更新 `flake.lock`。保留该 input 自己的 nixpkgs、Cachix 配置及现有 `packages.${system}.dsh` 接线；根 nixpkgs、Node 和 pnpm 不随此升级。Nix devshell 继续提供唯一的 `dsh` CLI。
+3. 将 `packages/dsh-grimoire/package.json` 中 11 个直接依赖的 `@deepseek-ai/dsh-*` 包及对应 peer 全部钉在 `0.2.2-rc.5`。这些版本均已发布；按包使用 `@latest` 会混入旧版，例如 `dsh-tools@latest` 仍为 `0.0.1-rc.1`。Cordis 和 Schemastery 的 dev pin 改为 `4.1.0`、`3.19.0`，peer 对齐到 `~4.1.0`、`~3.19.0`。`engines.dsh` 精确声明 `0.2.2-rc.5`，避免旧的宽范围放过未适配的宿主。
+4. 用仓库固定的 pnpm 重生成 `pnpm-lock.yaml`。确认 `packages/dsh-grimoire` importer 及其 DSH 依赖树没有旧版本混用，不带入无关依赖升级。根 Node `24.21.0` 满足目标 CLI 的 `>=24.9.0` 要求。
+
+### 30.2 适配已确认的 API 变化
+
+1. **子 Agent 识别。** 在 `packages/dsh-grimoire/src/host/plugin.ts` 的 `attachAgent` 删除 `ctx.agents.isOwnedBy()`，按 `agent.session.header.origin` 区分普通与委派会话。已写入的托管权限优先；标记为 `subagent` 却缺少权限记录的会话必须拒绝工具调用。不能用 `parentSession` 判断，普通 fork 也可能有该字段；也不能在 `agent/created` 中调用 `ctx.subagents.rootOf()`，那时 activation 的归属尚未发布。依据：[Subagent 运行时归属迁移](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/docs/upgrade-guide/v0.2.1-rc.3/subagent-runtime-ownership/guide.zh.md)。
+2. **迁移 `startActivation` 入参并保留创建顺序。** `packages/dsh-grimoire/src/host/subagent.ts` 将 `request.parent` 和 `request.prompt` 移到参数顶层，删除 `request`；`parent` 仍传同一个存活 Agent 实例。省略新版的可选 `name`，由 DSH 命名，不新增模型参数。调用顺序仍是预分配 `childId`、写入 `grimoire_agents`、以 `delivery: 'caller'` 启动；保留失败清理，`agent/disposed` 不删会话权限。更新 `packages/dsh-grimoire/test/host/subagent.test.ts` 的启动断言及测试 activation 返回值（新版要求 `name`），并移除 `packages/dsh-grimoire/test/support/plugin.ts` 的旧 `isOwnedBy` 实现。依据：[RC.5 `SubagentActivationSpec`](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/packages/subagent/subagent/src/types.ts#L29)。
+3. **按作用域选 native executor。** Web preset 挂载 `@deepseek-ai/dsh-tool-executor-native`，空白会话切换时执行器随 preset 改变，工具、掩码和提示同步切换。独立部署（`preset: '*'` 或省略）在 Agent 作用域选择 native，重载模式插件时保留该选择。`run_code` 由 PTC 生成，不传给 `restrict`；按 RC.5 工具名屏蔽 `schedule_view`、`schedule_edit`。依据：[工具执行器迁移](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/docs/upgrade-guide/v0.2.1-rc.2/tool-executor-plugins/guide.zh.md)。
+
+### 30.3 验收与回退
+
+1. **静态与插件测试。** 在新 devshell 核对 `command -v dsh` 和 `dsh --version`，确认宿主来自新 flake pin，输出 `0.2.2-rc.5`。运行 `pnpm check`、`pnpm test:contracts`、`pnpm --filter dsh-grimoire test`。处理导出、类型或配置不匹配时，只改 DSH adapter 和受影响的测试；工具契约保持不变。
+2. **真实 profile 加载。** 用临时 `DSH_HOME` 走一次实际 bundle 安装和 `--dump-config`，确认版本门禁通过、Cordis 能解析宿主依赖和执行器。现有 E2E 的 `writeProfile` 直接写 link 与 patch，不能替代插件安装验收。不使用 `compatibility.json` 豁免。
+3. **真实 headless 和 Web。** 用该 CLI 的绝对路径设定 `DSH_BIN`，运行 `pnpm e2e`，确认远端读写、结构化错误及 node 断线后无本机回退。另用 `e2e/fixtures/preset-grimoire.yml` 在同一个 Web 宿主创建 `standard` 与 `grimoire` 会话：`standard` 保留本地工具，`grimoire` 注册既有远端工具且模型看不到 `run_code`。`pnpm e2e:full` 同样启动 headless，不能替代 Web 检查。
+4. **子 Agent 生命周期。** 用真实宿主验证子 Agent 首次工具调用与冷恢复：允许的调用成功、越权调用在 RPC 前拒绝、缺少持久策略时拒绝、父 Agent 只收到一次完成通知。使用同一临时 profile 完成重启，不修改现有 `DSH_HOME`。需要验证旧 profile 时只操作副本。
+5. **交付与回退。** npm pin、flake pin、两份 lockfile 和 adapter 作为一次升级交付，避免混部新依赖与旧宿主。任一运行时门槛未过，整组保留或回退到 `0.2.1-rc.2`；如已有 profile 发生数据迁移，回退时用升级前备份。新验收结果单独记录到 `docs/mode-acceptance.md`，不改写旧版本的结果。

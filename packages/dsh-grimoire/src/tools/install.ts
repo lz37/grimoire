@@ -16,8 +16,6 @@ export interface AgentToolScope {
   register(definition: ToolDefinition): () => void
   /** Mask inherited tools for this agent only; returns the exact disposer. */
   restrict(filter: { readonly deny: readonly string[] }): () => void
-  /** Keep the reserved PTC transport native and outside the generated program. */
-  presentAs?(mode: 'native'): () => void
 }
 
 /** Background work one agent installation owns and cancels with it. */
@@ -88,17 +86,19 @@ interface RemoteSurface {
 /**
  * One agent's remote installation: its state and the order that state changes in.
  *
- * The object, not its caller, owns the fail-closed order. {@link decide} performs
- * the native presentation and both deny groups before any definition exists;
- * {@link register} adds only the definitions this scope still lacks and then
- * creates the background work, once. Nothing outside can observe a half-installed
- * scope, and the only partial state ever left behind is the deny itself, which is
- * exactly the closed surface.
+ * The object, not its caller, owns the fail-closed order. {@link decide} applies
+ * both deny groups before any definition exists; {@link register} adds only the
+ * definitions this scope still lacks and then creates the background work, once.
+ * Nothing outside can observe a half-installed scope, and the only partial state
+ * ever left behind is the deny itself, which is exactly the closed surface.
  *
  * The two deny groups have different lifetimes on purpose. Replace masks cover
  * names this scope registers over, so plugin unload releases them together with
  * the registrations; disabled masks hide built-ins that stay hidden until dsh
- * disposes the Agent scope, as does the native presentation.
+ * disposes the Agent scope.
+ *
+ * The mode selects a native executor on its Agent before installing the table,
+ * so dsh never generates the reserved `run_code` transport here.
  */
 class ScopeInstallation {
   readonly #surface: RemoteSurface
@@ -112,8 +112,6 @@ class ScopeInstallation {
   readonly #registrations: Array<() => void> = []
   /** Names this scope's own layer already holds, so each name registers once. */
   readonly #registered = new Set<string>()
-  /** Native PTC opt-out; retained on unload, released with the Agent. */
-  #presentation?: () => void
   /**
    * The mask decision, once made: every inherited name this scope hides.
    *
@@ -139,22 +137,9 @@ class ScopeInstallation {
     return this.#registered.size === this.#surface.names.length
   }
 
-  /**
-   * Make this scope's ordering decision, once.
-   *
-   * @throws when `run_code` is visible but the scope cannot present it natively;
-   *   whatever groups were applied before that point stay in place.
-   */
+  /** Make this scope's ordering decision, once. */
   decide(agent: AgentToolTarget): void {
     if (this.#masked !== undefined) return
-    // Native first: every later failure leaves PTC disabled for a live Agent.
-    // After a hot reload the retained native mode also makes run_code absent.
-    if (this.#presentation === undefined && agent.tools.get('run_code') !== undefined) {
-      if (agent.tools.presentAs === undefined) {
-        throw new Error('sigil: run_code is visible but tools.presentAs is unavailable')
-      }
-      this.#presentation = agent.tools.presentAs('native')
-    }
     // Deny before registering: replace masks are released on plugin unload, while
     // disabled masks remain until dsh disposes the Agent scope itself.
     const masked = this.#surface.maskNames.filter((name) => agent.tools.get(name) !== undefined)
@@ -226,18 +211,14 @@ class ScopeInstallation {
    * The returned promise is already caught, so storing it cannot become an
    * unhandled rejection when a teardown fails.
    *
-   * @param agentDisposed - true when dsh disposed the Agent scope, which also
-   *   releases the disabled masks and the native presentation; false on plugin
-   *   unload, which keeps that closed policy for the still-live Agent.
+   * @param releaseDisabledMasks - true when the Agent leaves a named preset
+   *   or is disposed. Standalone mode keeps these denials across plugin reloads.
    * @returns the background settle to await, or undefined when it had none.
    */
-  revoke(agentDisposed: boolean): Promise<void> | undefined {
+  revoke(releaseDisabledMasks: boolean): Promise<void> | undefined {
     this.revokeRegistrations()
     this.#release(this.#replacementDenials)
-    if (agentDisposed) {
-      this.#release(this.#disabledDenials)
-      this.#releasePresentation()
-    }
+    if (releaseDisabledMasks) this.#release(this.#disabledDenials)
     const background = this.#background
     this.#background = undefined
     // Cancel the agent's background work only after its tools are gone, so
@@ -264,20 +245,6 @@ class ScopeInstallation {
       }
     }
   }
-
-  /** Drop the retained native presentation, when this scope ever set one. */
-  #releasePresentation(): void {
-    const presentation = this.#presentation
-    this.#presentation = undefined
-    if (presentation === undefined) return
-    try {
-      presentation()
-    } catch (error) {
-      this.#surface.log.warn(
-        `sigil: revoking agent ${this.#id}'s native presentation failed: ${describeError(error)}`,
-      )
-    }
-  }
 }
 
 /**
@@ -292,28 +259,26 @@ class ScopeInstallation {
  * agent scope, so a process with no agents can never end up with a
  * half-installed remote surface.
  *
- * Fail-closed is the ordering rule, not a catch block's ambition: PTC is opted
- * into native presentation and every inherited managed name is masked before
- * any remote definition is registered.
+ * Fail-closed is the ordering rule, not a catch block's ambition: every
+ * inherited managed name is masked before any remote definition is registered.
  *
- * - native/mask setup fails: nothing was registered, and prior effects stay in
- *   place so a later backfill cannot silently reopen the surface;
- * - registration fails: Grimoire registrations roll back while every mask and
- *   native presentation remains, never exposing the inherited local tools;
- * - plugin unload: replace masks and Grimoire registrations are released, while
- *   disabled masks/native stay until dsh disposes the Agent scope;
+ * - mask setup fails: nothing was registered, and prior effects stay in place
+ *   so a later backfill cannot silently reopen the surface;
+ * - registration fails: Grimoire registrations roll back while every mask
+ *   remains, never exposing the inherited local tools;
+ * - plugin unload: always release replacements; named presets also release
+ *   disabled masks, while standalone masks stay for the Agent's lifetime;
  * - everything succeeds: resolution returns the remote definitions.
  *
  * The one state this class refuses to produce is "remote installation was
  * attempted and a local read, shell, or search is still reachable".
  *
- * Every effect is tracked per agent. `agent/disposed` releases all of them;
- * plugin unload releases only Grimoire's registrations and replace masks so a
- * reload restores remote tools without reopening temporarily disabled built-ins.
+ * Every effect is tracked per Agent. Disposal or leaving a named preset
+ * releases all of them. Standalone reloads leave disabled built-ins masked.
  * Installation is idempotent by agent id and by tool name: `agent/created` and
  * the backfill beside it may both name the same agent, and only one registration
- * per name may exist. A retained native presentation makes `run_code` absent,
- * which also lets a new installer skip a duplicate declaration after reload.
+ * per name may exist. `run_code` has no installer role at all: the mode Agent's
+ * native executor never generates the reserved PTC transport.
  *
  * The same lifetime carries the agent's background work: its factory runs once a
  * complete surface is registered, `agent/disposed` cancels it at once, and plugin
@@ -355,8 +320,8 @@ export class RemoteToolInstaller {
     const known = this.#installations.get(agent.id)
     if (known !== undefined && known.complete) return false
     const installation = known ?? this.#adopt(agent)
-    // Fail-closed ordering belongs to the object: native presentation and both
-    // deny groups land before the first definition does.
+    // Fail-closed ordering belongs to the object: both deny groups land before
+    // the first definition does.
     installation.decide(agent)
     let added: number
     try {
@@ -372,7 +337,7 @@ export class RemoteToolInstaller {
   }
 
   /**
-   * Release one disposed Agent's effects, including its disabled masks/native.
+   * Release one disposed Agent's effects, including its disabled masks.
    * @param id - agent identity.
    * @returns whether anything was installed for that agent.
    */
@@ -383,14 +348,14 @@ export class RemoteToolInstaller {
   /**
    * The one revocation path for a scope.
    *
-   * `remove` releases an Agent's whole scope; `dispose` walks the same path with
-   * the narrower unload range, so the disabled built-in policy survives a reload.
+   * `remove` releases an Agent's whole scope; `dispose` may retain disabled
+   * masks when standalone mode still owns the Agent's execution policy.
    */
-  #revoke(id: string, agentDisposed: boolean): boolean {
+  #revoke(id: string, releaseDisabledMasks: boolean): boolean {
     const installation = this.#installations.get(id)
     if (installation === undefined) return false
     this.#installations.delete(id)
-    const settling = installation.revoke(agentDisposed)
+    const settling = installation.revoke(releaseDisabledMasks)
     if (settling !== undefined) this.#disposals.push(settling)
     return true
   }
@@ -408,11 +373,11 @@ export class RemoteToolInstaller {
    * Safe to call more than once; a second call only awaits what is still
    * outstanding.
    */
-  async dispose(): Promise<void> {
+  async dispose(keepDisabledMasks: boolean): Promise<void> {
     if (!this.#disposed) {
       this.#disposed = true
       // Deleting the entry the iterator is on is safe; nothing is re-inserted.
-      for (const id of this.#installations.keys()) this.#revoke(id, false)
+      for (const id of this.#installations.keys()) this.#revoke(id, !keepDisabledMasks)
     }
     await Promise.allSettled(this.#disposals.splice(0))
   }

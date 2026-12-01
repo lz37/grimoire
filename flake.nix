@@ -24,8 +24,8 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     # 保持上游依赖锁定以命中其 Cachix；不要 follows 根 nixpkgs。
-    deepseek-harness.url = "github:moraxyc/deepseek-harness.nix/023532e23834bbbd7e831b2118363f6ef8c6a22c";
-    # 固定 pnpm 版本，不受 nixpkgs 更新影响。
+    deepseek-harness.url = "github:moraxyc/deepseek-harness.nix/90b9616d8f1488a95a060e1469260ea4501707ae";
+    # 固定 pnpm、Node 和 wasm-bindgen CLI 版本，不受根 nixpkgs 更新影响。
     nixpkgs-multiverse.url = "github:fzakaria/nixpkgs-multiverse";
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
@@ -61,10 +61,12 @@
         system,
         ...
       }: let
-        # 版本号只写在 package.json；flake 直接读，避免两处维护。
+        # JS 工具链的版本只写在 package.json。
         manifest = builtins.fromJSON (builtins.readFile ./package.json);
         pnpmVersion = manifest.devEngines.packageManager.version;
         nodeVersion = manifest.engines.node;
+        cargoManifest = builtins.fromTOML (builtins.readFile ./Cargo.toml);
+        wasmBindgenVersion = pkgs.lib.removePrefix "=" cargoManifest.workspace.dependencies.wasm-bindgen;
       in {
         devenv.shells.default = {
           config,
@@ -81,10 +83,11 @@
               deadnix
               statix
               osv-scanner
-              # 版本必须与 Cargo.lock 的 wasm-bindgen crate 对齐；conformance/check-wasm-toolchain.ts 校验。
-              wasm-bindgen-cli
             ])
-            ++ [inputs.deepseek-harness.packages.${system}.dsh]
+            ++ [
+              (inputs.nixpkgs-multiverse.multiverse.${system}.version "wasm-bindgen-cli" wasmBindgenVersion)
+              inputs.deepseek-harness.packages.${system}.dsh
+            ]
             ++ lib.optional (builtins.hasAttr system inputs.hk.packages) (
               inputs.hk.packages.${system}.hk.overrideAttrs (_: {
                 # 上游测试依赖真实 git/网络，Nix sandbox 里会挂；只取二进制。

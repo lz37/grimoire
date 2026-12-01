@@ -2,10 +2,18 @@
 #
 # dsh-headless creates Agents without a session preset header, so the static
 # field harness mounts the mode plugin directly with `preset: "*"`. This is the
-# dedicated single-mode deployment the plan permits; the real Web preset
-# isolation is exercised by the M6 real-model experiment.
+# dedicated single-mode deployment. Start with a deployment-wide PTC executor
+# and host scheduler to verify the mode neither inherits PTC nor leaks host tasks.
+- id: tool-executor-native
+  disabled: true
+- id: tool-executor-ptc
+  disabled: false
 - insert:
+    - id: schedule
+      name: "@deepseek-ai/dsh-schedule"
+    - id: tool-schedule
+      name: "@deepseek-ai/dsh-tool-schedule"
     - id: grimoire-mode
-      name: 'dsh-grimoire/mode'
+      name: "dsh-grimoire/mode"
       config:
-        preset: '*'
+        preset: "*"

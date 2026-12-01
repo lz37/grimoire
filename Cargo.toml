@@ -44,6 +44,6 @@ ts-rs = { version = "12.0.1", default-features = false, features = [
 ] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
-# 与 flake 的 wasm-bindgen-cli 及 Cargo.lock 严格同版本；两处由
-# conformance/check-wasm-toolchain.ts 校验，bump 时一起改。
+# flake 从这里读取 wasm-bindgen-cli 的精确版本；升级后更新 Cargo.lock，
+# 由 conformance/check-wasm-toolchain.ts 校验两者一致。
 wasm-bindgen = "=0.2.129"

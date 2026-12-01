@@ -1,5 +1,16 @@
 # Grimoire mode acceptance
 
+## DSH 0.2.2-rc.5 upgrade acceptance
+
+- The locked Nix devshell selects `dsh 0.2.2-rc.5` from packaging commit `90b9616`. `dsh plugin add` and `--dump-config` accepted the linked bundle in a fresh Web profile without a compatibility exemption.
+- Scripted headless E2E: 13 scenarios, 160 assertions. The standalone profile mounts deployment-wide PTC and the host scheduler; Grimoire still presents the 41 flat tools without `run_code` or schedule tools. Artifacts: `e2e/.artifacts/mode/2026-12-01T10-14-02-660Z/`.
+- One real Web host presented Standard as the default and listed Grimoire in Chromium. Provider requests and tool results showed a local `read` in `standard`, `run_code` in `ptc`, and a remote `read` without `run_code` in `grimoire`.
+- Blank Web sessions switched from PTC to Grimoire and from Grimoire to Standard or PTC. The next request used the selected tool surface and the corresponding remote or local backend. A separate standalone test reloaded the mode module with dsh HMR; the same live Agent kept native execution and read the remote file again.
+- Two named Grimoire presets handed the same live Agent off in both directions. After a named mode reload, switching a blank session to Standard restored `working_directory`, `read_image`, and the host `read` without exposing Grimoire tools.
+- The delegated child's first turn used its assigned default target, rejected an out-of-policy target with `target_denied`, and produced one completion notice. After restarting the host and reopening the parent, the same child retained its policy. Removing only that child's policy in the scratch profile made the next cold continuation fail closed. Stopping the node returned `node_offline` without falling back to the host file. Web evidence: `web-rc5/` under the headless artifact directory.
+- Real-model E2E: `pnpm e2e:full` passed 21 checks with `deepseek-v4.1-flash` via LiteLLM, using dsh `0.2.2-rc.5` and a real `weaved`. The model made 20 calls across 15 tools. Artifacts: `e2e/.artifacts/full/2026-12-01T10-14-32-409Z/`.
+- Contract tests: 10 passed. Plugin tests: 364 passed. The devshell's `wasm-bindgen` CLI matches `Cargo.lock` at `0.2.129`. Plugin and E2E typechecks and scoped formatting passed. The earlier repository-wide format check flagged unchanged whitespace in `e2e/src/mode/scenarios/s7-shell-job.ts`.
+
 ## R6 read-surface acceptance
 
 - Mode artifacts: `e2e/.artifacts/mode/2026-11-19T14-10-53-160Z` (13 scenarios, 159 checks).

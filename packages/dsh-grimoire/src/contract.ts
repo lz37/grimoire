@@ -87,6 +87,8 @@ export interface GrimoireHost {
   listAgents(): readonly Agent[]
   /** Observe Agent creation on the carrier context the mode plane cannot. */
   onAgentCreated(listener: (agent: Agent) => void): () => void
+  /** Remove old mode effects before installing any new ones on a rebound Agent. */
+  onAgentPresetChanged(hooks: { leave(agent: Agent): void; enter(agent: Agent): void }): () => void
   /** Observe Agent disposal on the carrier context the mode plane cannot. */
   onAgentDisposed(listener: (agent: Agent) => void): () => void
 }

@@ -101,22 +101,24 @@ export const BUILT_IN_TOOL_POLICY = {
     reason: 'Host schedules have no node ownership or remote identity.',
     unlock: ['Define durable node ownership and remote schedule queries.'],
   },
-  schedule_update: {
+  schedule_view: {
     mode: 'disabled',
-    reason: 'Host schedules have no node ownership or remote identity.',
-    unlock: ['Define durable node ownership and remote schedule mutation.'],
+    reason: 'Host schedule details are not scoped to a node.',
+    unlock: ['Define durable node ownership and remote schedule queries.'],
   },
-  schedule_delete: {
+  schedule_edit: {
     mode: 'disabled',
-    reason: 'Host schedules have no node ownership or remote identity.',
-    unlock: ['Define durable node ownership and remote schedule deletion.'],
+    reason: 'Editing or deleting a host schedule mutates state outside the node.',
+    unlock: ['Define durable node ownership and remote schedule mutation.'],
   },
 
   /**
-   * Special case: never pass run_code to restrict. While visible it is presented
-   * as native so dsh keeps it out of PTC; a native declaration is retained across
-   * plugin unload to make hot reload idempotent. Unlock by either proving that the
-   * local PTC has no host ambient access, or by implementing weaved code.run.
+   * Special case: never pass run_code to restrict, and never mask it. dsh
+   * reserves the name for the PTC executor's generated transport, which refuses
+   * registration and restriction outright; Grimoire selects the native
+   * executor in each mode Agent, so it never produces the name. The row is
+   * composition documentation only. Unlock by either proving that the local PTC
+   * has no host ambient access, or by implementing weaved code.run.
    */
   run_code: {
     mode: 'disabled',
@@ -147,7 +149,7 @@ export const BUILT_IN_TOOL_POLICY = {
 export type BuiltInToolName = keyof typeof BUILT_IN_TOOL_POLICY
 
 /**
- * Names masked before Grimoire registrations; run_code uses presentAs instead.
+ * Names masked before Grimoire registrations; `run_code` is never one of them.
  *
  * Masking is independent of mode: `replace` names shadow an inherited tool the
  * remote surface re-provides, `disabled` names are hidden until their unlock
@@ -155,5 +157,7 @@ export type BuiltInToolName = keyof typeof BUILT_IN_TOOL_POLICY
  * the agent scope, because a mask only ever covers inherited tools.
  */
 export const MASKED_TOOL_NAMES: readonly BuiltInToolName[] = Object.entries(BUILT_IN_TOOL_POLICY)
+  // `run_code` is the reserved PTC transport: dsh refuses to restrict it, and a
+  // native-executor Agent never generates it, so denying it would only throw.
   .filter(([name, policy]) => policy.mode !== 'inherit' && name !== 'run_code')
   .map(([name]) => name as BuiltInToolName)

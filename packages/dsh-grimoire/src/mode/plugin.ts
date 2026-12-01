@@ -1,3 +1,5 @@
+import { NativeToolExecutor } from '@deepseek-ai/dsh-tool-executor-native'
+
 import { toDshTool } from '#dsh-grimoire/adapter/tool'
 import { getGrimoireHost, onGrimoireHost } from '#dsh-grimoire/contract'
 import { MASKED_TOOL_NAMES } from '#dsh-grimoire/mode/policy'
@@ -12,10 +14,15 @@ import type { AgentToolTarget } from '#dsh-grimoire/tools/install'
 
 export const name = 'dsh-grimoire-mode'
 
+// Standalone Agents own their native selection beyond a mode module reload.
+const NATIVE_AGENTS = Symbol.for('dsh-grimoire.standalone-native-agents')
+const processState = globalThis as { [NATIVE_AGENTS]?: WeakSet<Agent> }
+const nativeAgents = (processState[NATIVE_AGENTS] ??= new WeakSet<Agent>())
+
 export interface ModeConfig {
   /**
-   * Session header value this plugin installs for. Omit for a dedicated
-   * single-mode deployment; `*` installs for every Agent.
+   * Preset id for a preset-scoped mount with its own native executor. Omit or
+   * use `*` for a dedicated deployment that applies Grimoire to every Agent.
    */
   readonly preset?: string
 }
@@ -69,67 +76,73 @@ function applyWithHost(ctx: Context, config: ModeConfig, host: GrimoireHost): vo
     maskedNames: MASKED_TOOL_NAMES,
   })
 
-  const claimed = new Set<string>()
-  const claim = (agent: Agent): void => {
-    claimed.add(String(agent.id))
+  const claimed = new Map<string, (() => void) | undefined>()
+  const claim = (agent: Agent, disposePrompt: (() => void) | undefined): void => {
+    claimed.set(String(agent.id), disposePrompt)
     host.claimModeAgent(String(agent.id))
   }
-  const release = (agent: Agent): void => {
-    claimed.delete(String(agent.id))
-    host.releaseModeAgent(String(agent.id))
+  const remove = (agent: Agent): void => {
+    const id = String(agent.id)
+    installer.remove(id)
+    claimed.get(id)?.()
+    if (claimed.delete(id)) host.releaseModeAgent(id)
   }
 
+  const standalone = config.preset === undefined || config.preset === '*'
   const belongs = (agent: Agent): boolean =>
-    config.preset === undefined ||
-    config.preset === '*' ||
-    agent.session.header.agentPreset === config.preset
+    standalone ||
+    (agent.ctx.get('agentPresets')?.composedPreset(agent.ctx) ??
+      agent.session.header.agentPreset) === config.preset
 
   const target = (agent: Agent): AgentToolTarget => ({
     id: String(agent.id),
     tools: {
-      get: (toolName) => agent.ctx.tools.get(toolName),
+      get: (toolName) => agent.ctx.tools.get(toolName, agent),
       register: (definition) => agent.ctx.tools.register(definition),
       restrict: (filter) => agent.ctx.tools.restrict(filter),
-      presentAs: (mode) => agent.ctx.tools.presentAs?.(mode),
     },
     inject: agent.inject.bind(agent),
   })
 
   const install = (agent: Agent): void => {
-    if (!belongs(agent)) return
-    registerWorkflowSection(agent.ctx, (message) => log.warn(message), host.toolSpecs)
-    installer.install(target(agent))
-    claim(agent)
-  }
-
-  const offCreated = host.onAgentCreated((agent) => {
+    const id = String(agent.id)
+    if (!belongs(agent) || host.isModeAgent(id)) return
+    // A standalone mount can inherit deployment-wide PTC. Select native in
+    // the Agent itself so neither the surrounding preset nor sibling Agents
+    // change. A conflicting executor in this same scope must abort creation.
+    if (standalone && !nativeAgents.has(agent)) {
+      agent.ctx.tools.setExecutor(new NativeToolExecutor(agent.ctx))
+      nativeAgents.add(agent)
+    }
     try {
-      install(agent)
+      installer.install(target(agent))
+      claim(
+        agent,
+        registerWorkflowSection(agent.ctx, (message) => log.warn(message), host.toolSpecs),
+      )
     } catch (error) {
-      // A live Agent cannot fail closed by aborting creation; the installer's
-      // deny state is the closed surface.
+      // The installer retains its denials when remote registration fails.
       log.error(`mode: cannot install agent ${String(agent.id)}: ${String(error)}`)
     }
-  })
-  const offDisposed = host.onAgentDisposed((agent) => {
-    installer.remove(String(agent.id))
-    release(agent)
-  })
+  }
+
+  const offCreated = host.onAgentCreated(install)
+  const offPresetChanged = standalone
+    ? undefined
+    : host.onAgentPresetChanged({
+        leave(agent) {
+          if (!belongs(agent)) remove(agent)
+        },
+        enter: install,
+      })
+  const offDisposed = host.onAgentDisposed(remove)
 
   const scan = (): void => {
     for (const agent of host.listAgents()) {
-      if (!belongs(agent)) continue
       try {
-        // An older retained preset generation already installed this Agent's
-        // surface; a new generation must not register a duplicate over it.
-        if (target(agent).tools.get('node') !== undefined) {
-          claim(agent)
-          continue
-        }
         install(agent)
       } catch (error) {
-        // A live Agent cannot fail closed by aborting creation; the installer's
-        // deny state is the closed surface.
+        // This Agent already exists; an incompatible executor prevents backfill.
         log.error(`mode: cannot backfill agent ${String(agent.id)}: ${String(error)}`)
       }
     }
@@ -151,9 +164,13 @@ function applyWithHost(ctx: Context, config: ModeConfig, host: GrimoireHost): vo
     return () => {
       for (const timer of timers) clearTimeout(timer)
       offCreated()
+      offPresetChanged?.()
       offDisposed()
-      void installer.dispose()
-      for (const agentId of claimed) host.releaseModeAgent(agentId)
+      void installer.dispose(standalone)
+      for (const [agentId, disposePrompt] of claimed) {
+        disposePrompt?.()
+        host.releaseModeAgent(agentId)
+      }
       claimed.clear()
     }
   })

@@ -14,7 +14,7 @@ import type { AddressInfo } from 'node:net'
 
 import type { WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
-import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import type { ToolDefinition, ToolExecutor } from '@deepseek-ai/dsh-tools'
 import type { LogLine } from 'sigil/testing'
 
 import type { AgentToolScope } from '#dsh-grimoire/tools/install'
@@ -29,9 +29,7 @@ interface Layer {
 export interface FakeAgentOptions {
   /** Preset name the session header reports, the table's preferred lookup key. */
   readonly agentPreset?: string
-  /** Id of the live Agent whose scoped context created this one, when any. */
-  readonly owner?: string
-  /** Durable session origin; a resumed subagent may have no live owner. */
+  /** Durable session origin; it survives a cold resume. */
   readonly origin?: string
 }
 
@@ -48,12 +46,16 @@ export interface FakeAgent {
     }
   }
   readonly ctx: {
-    readonly tools: AgentToolScope
+    readonly tools: AgentToolScope & { setExecutor(executor: ToolExecutor): () => void }
+    get(name: string): unknown
     on(
       event: 'session/event',
       listener: (session: unknown, event: { readonly type: string }) => void,
     ): () => void
-    inject(dependencies: readonly string[], callback: (scope: unknown) => unknown): void
+    inject(
+      dependencies: readonly string[],
+      callback: (scope: unknown) => unknown,
+    ): { dispose(): void }
   }
   readonly injected: readonly UserMessage[]
   /**
@@ -84,11 +86,6 @@ export class FakeToolRegistry {
   readonly layers = new Map<string, Layer>()
   /** Agent ids whose scoped registration refuses, to exercise fail-closed install. */
   readonly refusing = new Set<string>()
-  /** Native declarations observed by the test double, including duplicates. */
-  readonly nativeCalls: string[] = []
-  /** Simulate a deployment whose agents inherit PTC unless opted out. */
-  ptcByDefault = false
-  readonly #native = new Set<string>()
 
   /** The face the plugin sees as the process-global `ctx.tools`. */
   get face(): {
@@ -125,11 +122,6 @@ export class FakeToolRegistry {
           if (index >= 0) layer.restrictions.splice(index, 1)
         }
       },
-      presentAs: () => {
-        this.nativeCalls.push(id)
-        this.#native.add(id)
-        return () => this.#native.delete(id)
-      },
     }
   }
 
@@ -142,9 +134,6 @@ export class FakeToolRegistry {
       if (!denied.has(name)) view.set(name, definition)
     }
     for (const [name, definition] of layer?.tools ?? []) view.set(name, definition)
-    if (this.ptcByDefault && !this.#native.has(id)) {
-      view.set('run_code', { name: 'run_code' } as ToolDefinition)
-    }
     return view
   }
 
@@ -277,8 +266,12 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
         },
       },
       ctx: {
-        tools: registry.scope(id),
-        inject: () => undefined,
+        tools: {
+          ...registry.scope(id),
+          setExecutor: () => () => undefined,
+        },
+        get: () => undefined,
+        inject: () => ({ dispose: () => undefined }),
         on: (event, listener) => {
           let scoped = listeners.get(event)
           if (scoped === undefined) {
@@ -312,8 +305,6 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
     }
   }
   for (const id of options.agents ?? []) agents.set(id, agentFor(id))
-  /** Runtime ownership: child id → the Agent whose scope created it. */
-  const owners = new Map<string, string>()
 
   /** Dispatch one event through the real event bus, listeners included. */
   const dispatch = (event: string, payload: unknown): void => {
@@ -358,11 +349,6 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
     agents: {
       list: () => [...agents.values()],
       get: (id: string) => agents.get(id),
-      // Runtime ownership, exactly the relation the plugin asks about: a child
-      // is owned by the Agent whose scope created it, not by durable lineage.
-      isOwnedBy: (id: string, owner: { readonly id: string }) =>
-        owners.get(String(id)) === String(owner.id),
-      roots: () => [...agents.values()].filter((agent) => !owners.has(agent.id)),
     },
     webServer: {
       registerUpgrade: (route: WebUpgradeRoute) => {
@@ -415,12 +401,10 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
     createAgent(id, agentOptions) {
       const agent = agentFor(id, agentOptions)
       agents.set(id, agent)
-      if (agentOptions?.owner !== undefined) owners.set(id, agentOptions.owner)
       try {
         dispatch('agent/created', { agent })
       } catch (error) {
         agents.delete(id)
-        owners.delete(id)
         throw error
       }
       return agent
@@ -431,9 +415,6 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
       dispatch('agent/disposed', { agent })
       agent.disposeEvents()
       agents.delete(id)
-      // Runtime ownership is a live-entry fact: a reused id is a new Agent
-      // whose creator is whatever created it this time.
-      owners.delete(id)
     },
     async close() {
       for (const dispose of disposers.splice(0)) await dispose()

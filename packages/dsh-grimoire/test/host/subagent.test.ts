@@ -77,6 +77,7 @@ function harness(options: {
         if (childId === undefined) throw new Error('the wrapper must reserve a child id')
         return {
           childId,
+          name: String(childId),
           result: deferred.promise,
           dispose: async () => {},
         }
@@ -206,6 +207,8 @@ describe('subagent wrapper: completion', () => {
       delivery: 'caller',
       provider: 'spawn',
       childId: started.subagentId,
+      parent,
+      prompt: [{ type: 'text', text: 'summarise the module' }],
     })
 
     h.resolve({

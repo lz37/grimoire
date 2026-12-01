@@ -24,17 +24,17 @@
         "systems": "systems"
       },
       "locked": {
-        "lastModified": 1792829812,
-        "narHash": "sha256-LuTXnjIlB+eoMLE4vojI63Mnna5GphTWFhdUW2+UjKM=",
+        "lastModified": 1795163287,
+        "narHash": "sha256-gOYoViYM/ILstN3dmjQo4sWLSUaixoXw3mKm1AyXwtk=",
         "owner": "moraxyc",
         "repo": "deepseek-harness.nix",
-        "rev": "023532e23834bbbd7e831b2118363f6ef8c6a22c",
+        "rev": "90b9616d8f1488a95a060e1469260ea4501707ae",
         "type": "github"
       },
       "original": {
         "owner": "moraxyc",
         "repo": "deepseek-harness.nix",
-        "rev": "023532e23834bbbd7e831b2118363f6ef8c6a22c",
+        "rev": "90b9616d8f1488a95a060e1469260ea4501707ae",
         "type": "github"
       }
     },
@@ -100,11 +100,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1790898470,
-        "narHash": "sha256-zTwuwezD0w3hpga6a6P8emidzAZFyWqlNeRBlpWOOl8=",
+        "lastModified": 1793576659,
+        "narHash": "sha256-V1h85lUaJBQoHFrB2vpXZOE0Ju1MYSnIpsehoVZYlDo=",
         "owner": "hercules-ci",
         "repo": "flake-parts",
-        "rev": "024633cd702b10285db5cb19b40ad48d2399ba60",
+        "rev": "ea2630b7470978622c7689a1ff75d2b389175399",
         "type": "github"
       },
       "original": {
@@ -339,11 +339,11 @@
     },
     "nixpkgs": {
       "locked": {
-        "lastModified": 1792506237,
-        "narHash": "sha256-Q/8KLB6jNfpaUN1HAedE/u/Et9feE/zYSsutBLKrCFk=",
+        "lastModified": 1795095985,
+        "narHash": "sha256-DOTZsOOoEtOY0ysY9L6JzyDHZm4lGBr6P1bt1mFXcRw=",
         "owner": "NixOS",
         "repo": "nixpkgs",
-        "rev": "5adc50831c259f87faeb09ddf930d43597197473",
+        "rev": "19cfded70b91ca0981373973c5b1efffdd4d6647",
         "type": "github"
       },
       "original": {

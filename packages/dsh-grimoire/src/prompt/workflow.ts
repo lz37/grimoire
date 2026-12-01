@@ -162,12 +162,13 @@ function sectionService(scope: Context): PromptSectionService | undefined {
  * @param log - one line when the service is present but refuses the section.
  *   A missing service is not a failure: this plugin works without a prompt.
  * @param specs - the composed tool surface the prompt names.
+ * @returns The disposer for the section and its pending service subscription.
  */
 export function registerWorkflowSection(
   ctx: Context,
   log: (message: string) => void,
   specs: readonly ToolSpec[],
-): void {
+): (() => void) | undefined {
   let text: string
   try {
     text = buildWorkflowSection(specs)
@@ -177,7 +178,7 @@ export function registerWorkflowSection(
     )
     return
   }
-  ctx.inject(['systemPrompt'], (scope) => {
+  const fiber = ctx.inject(['systemPrompt'], (scope) => {
     const prompt = sectionService(scope)
     if (prompt === undefined) {
       log(
@@ -198,4 +199,7 @@ export function registerWorkflowSection(
       )
     }
   })
+  return () => {
+    void fiber.dispose()
+  }
 }

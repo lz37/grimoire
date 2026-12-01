@@ -29,7 +29,14 @@ const REPLACED_BY_RENAME = ['lsp'] as const
 // The host job family is masked because the node owns jobs. `job_kill` is
 // re-provided under its own flat name; the other two have no replacement.
 const REPLACED_WITHOUT_REGISTRATION = ['job_output', 'job_list'] as const
-const DISABLED = ['workflow', 'skill'] as const
+const DISABLED = [
+  'workflow',
+  'skill',
+  'schedule_create',
+  'schedule_list',
+  'schedule_view',
+  'schedule_edit',
+] as const
 
 /**
  * Built-in tool policy and the mask lifetime it produces.
@@ -103,8 +110,6 @@ describe('mask lifetime', () => {
       tools: [...REPLACED, ...REPLACED_BY_RENAME, ...EXCLUDED, ...DISABLED].map(builtin),
     })
     hosts.push(host)
-    // A deployment where PTC is visible by default: the installer opts it out.
-    host.registry.ptcByDefault = true
 
     const agent = host.createAgent('agent-1')
     const installed = host.registry.visible(agent.id)
@@ -118,7 +123,6 @@ describe('mask lifetime', () => {
     for (const name of [...EXCLUDED, ...DISABLED]) {
       expect(installed.has(name), `${name} should be masked`).toBe(false)
     }
-    expect(installed.has('run_code')).toBe(false)
     expect(host.registry.own(agent.id)).toEqual(
       expect.arrayContaining([...REPLACED, 'job_kill', 'lsp_ls', 'shell']),
     )

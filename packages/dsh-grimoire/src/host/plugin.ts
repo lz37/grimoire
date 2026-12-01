@@ -310,6 +310,7 @@ export function apply(ctx: Context, config?: Config): void {
     modeAgents: new Set<string>(),
     /** Listeners the host surface publishes to the preset-scoped mode plane. */
     agentCreated: new Set<(agent: Agent) => void>(),
+    agentPresetChanged: new Set<Parameters<GrimoireHost['onAgentPresetChanged']>[0]>(),
     agentDisposed: new Set<(agent: Agent) => void>(),
     /** Per-Agent teardown the advice seam and the context push subscribe to. */
     disposeHooks: new Set<(agentId: string) => void>(),
@@ -359,6 +360,7 @@ interface Host {
   readonly subagentTool: ToolDefinition
   readonly modeAgents: Set<string>
   readonly agentCreated: Set<(agent: Agent) => void>
+  readonly agentPresetChanged: Set<Parameters<GrimoireHost['onAgentPresetChanged']>[0]>
   readonly agentDisposed: Set<(agent: Agent) => void>
   readonly disposeHooks: Set<(agentId: string) => void>
   readonly compactHooks: Set<(agentId: string) => void>
@@ -834,7 +836,7 @@ function installArcanist(host: Host): ArcanistParts {
 
 /** Publish the host plane's one service to the preset-scoped mode plane. */
 function installHostSurface(host: Host, arcanist: Arcanist): void {
-  const { ctx, toolErrors, modeAgents, agentCreated, agentDisposed } = host
+  const { ctx, toolErrors, modeAgents, agentCreated, agentPresetChanged, agentDisposed } = host
   const hostSurface: GrimoireHost = {
     contextFor: arcanist.contextFor,
     toolSpecs: arcanist.toolSpecs,
@@ -847,6 +849,10 @@ function installHostSurface(host: Host, arcanist: Arcanist): void {
     onAgentCreated: (listener) => {
       agentCreated.add(listener)
       return () => agentCreated.delete(listener)
+    },
+    onAgentPresetChanged: (listener) => {
+      agentPresetChanged.add(listener)
+      return () => agentPresetChanged.delete(listener)
     },
     onAgentDisposed: (listener) => {
       agentDisposed.add(listener)
@@ -1006,31 +1012,45 @@ function installSigilRoute({ ctx, hub, releases }: Host): void {
  * module only decides what they run against.
  */
 function installAgentPlane(host: Host, arcanist: Arcanist): void {
-  const { ctx, access, agentCreated, agentDisposed, disposeHooks, compactHooks } = host
+  const {
+    ctx,
+    access,
+    agentCreated,
+    agentPresetChanged,
+    agentDisposed,
+    disposeHooks,
+    compactHooks,
+  } = host
   /**
    * Install one Agent's in-memory root policy.
    *
-   * A managed subagent is not a root: its policy row is written before the
-   * child is published, and a resumed child remains managed. No default target
-   * is inherited from the creator; the flat surface reads only the per-Agent
-   * access row.
+   * The Session's durable origin is the only classification fact: a delegated
+   * or resumed child is managed even when no live creator remains, and an
+   * ordinary fork is a root even when its header carries a `parentSession`.
+   * Runtime ownership is not consulted — it is published only after the
+   * activation this plugin writes, so it cannot stand in for the durable row.
+   *
+   * A managed child is not a root: its policy row is written before the child
+   * is published, and a durable record always wins over the in-memory root map.
+   * A session marked `subagent` whose row is missing therefore answers "no
+   * access" and every tool call fails closed instead of inheriting the
+   * unrestricted policy of a root. No default target is inherited from the
+   * creator either; the flat surface reads only the per-Agent access row.
    */
   const attachAgent = (agent: Agent): void => {
-    // A child owned by another live Agent is managed even before its durable
-    // record is read; its policy row is the authority. A resumed child has no
-    // live owner, but its durable `subagent` marker still keeps it managed.
-    const managed = ctx.agents
-      .list()
-      .some((candidate) => candidate.id !== agent.id && ctx.agents.isOwnedBy(agent.id, candidate))
-    if (!managed && agent.session.header.origin !== 'subagent') {
+    if (agent.session.header.origin !== 'subagent') {
       access.registerRoot(String(agent.id))
     }
     agent.ctx.on('session/event', (_session, event) => {
       // SessionEventMap is merge-extensible: observing compaction does not make
       // this plugin depend on the package that happens to implement it.
       const type: string = event.type
-      if (type !== 'compaction/end') return
-      for (const listener of compactHooks) listener(String(agent.id))
+      if (type === 'agent-preset/selected') {
+        for (const hooks of agentPresetChanged) hooks.leave(agent)
+        for (const hooks of agentPresetChanged) hooks.enter(agent)
+      } else if (type === 'compaction/end') {
+        for (const listener of compactHooks) listener(String(agent.id))
+      }
     })
   }
 

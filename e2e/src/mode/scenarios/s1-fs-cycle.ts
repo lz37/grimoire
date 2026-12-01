@@ -145,6 +145,12 @@ export const s1FsCycle: Scenario = {
       `the grouped tool families are gone: ${names.join(', ')}`,
     ])
     checks.push([
+      ['run_code', 'schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit'].every(
+        (name) => !names.includes(name),
+      ),
+      'standalone Grimoire keeps flat tools and hides host schedules under deployment PTC',
+    ])
+    checks.push([
       list.tool === 'node_ls' && list.result.includes(`| ${NODES.a.alias} | online |`),
       `node list sees ${NODES.a.alias} online: ${list.result.slice(0, 200)}`,
     ])

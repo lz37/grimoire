@@ -55,7 +55,7 @@ describe('host Agent access classification', () => {
     expect(evaluateTarget(root.permissions, { kind: 'global' })).toBe('allow')
     expect(evaluateTarget(root.permissions, { kind: 'node', node: 'any' })).toBe('allow')
 
-    host.createAgent('child', { owner: 'root' })
+    host.createAgent('child', { origin: 'subagent' })
     host.createAgent('resumed-child', { origin: 'subagent' })
     expectMissing(grimoire, 'child')
     expectMissing(grimoire, 'resumed-child')

@@ -28,8 +28,8 @@ the bundled one off.
 `dsh-headless` creates Agents without a session preset header. The field E2E
 therefore uses a dedicated single-mode headless profile
 (`e2e/fixtures/presets.yml`) that mounts `dsh-grimoire/mode` with `preset: "*"`.
-That proves the tool path, not Web preset isolation; the real-model experiment
-covers the Web composition.
+That proves the tool path, not Web preset isolation; `docs/mode-acceptance.md`
+records the separate Web check.
 
 ## Entries
 
@@ -38,10 +38,10 @@ covers the Web composition.
 | `dsh-grimoire`      | host   | `/sigil`, `SigilHub`, one `arcanist` runtime, the global storage domain, Agent lifetime, `grimoireHost` |
 | `dsh-grimoire/mode` | preset | remote tool registration, local-tool mask, per-Agent `grimoire-workflow`                                |
 
-The mode entry is mounted only by the `grimoire` preset. It filters by
-`agent.session.header.agentPreset` on creation and backfill. A retained older
-preset generation is claimed without re-registering its existing remote surface.
-Standard Agents receive no Grimoire notices and keep their local read/shell.
+In Web profiles, the mode follows the live preset binding. Switching a blank
+session mounts or removes the remote tools, masks, and workflow prompt before
+the next turn. Standard Agents receive no Grimoire notices and keep their
+local read/shell.
 
 The mode plane registers every contract tool plus the `subagent` replacement. The
 `subagent` wrapper takes the built-in name because the policy table masks the
@@ -49,10 +49,12 @@ built-in first; it accepts only `description`, `prompt`, `default_target`, and
 `permissions`, starts the same activation provider, and owns the single completion
 advisory. `send_message` and `interrupt_agent` keep the dsh implementation.
 
-The mask still excludes host execution and host-owned state: host `bash`/`pwsh`,
-`run_code` (PTC can execute with host ambient authority), `read_image`, the host
-editor, and host skill/workflow/schedule tools. MCP prompts, MCP tasks, sampling,
-and remote transport are not exposed.
+The mask excludes host execution and host-owned state: host `bash`/`pwsh`,
+`read_image`, the host editor, and host skill/workflow/schedule tools. The
+Grimoire preset selects native execution in its own scope; custom Grimoire
+presets must also select native there. A dedicated mount (`preset: "*"` or
+omitted) selects native per Agent even if the deployment default is PTC.
+MCP prompts, MCP tasks, sampling, and remote transport are not exposed.
 
 ## Failure modes
 

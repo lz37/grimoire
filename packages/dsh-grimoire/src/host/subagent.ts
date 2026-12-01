@@ -23,7 +23,6 @@ import {
 import { describeError } from 'sigil'
 
 import { settledText } from '#dsh-grimoire/host/activation'
-import { HostBroker } from '#dsh-grimoire/host/wait'
 
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type {
@@ -36,6 +35,7 @@ import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { AgentAccessStore, Permissions, Target, WorkspaceLocation } from 'arcanist'
 
 import type { ActivationLedger, ActivationTable } from '#dsh-grimoire/host/activation'
+import type { HostBroker } from '#dsh-grimoire/host/wait'
 
 /** The model-facing name this wrapper takes from the built-in tool. */
 export const SUBAGENT_TOOL_NAME = 'subagent'
@@ -314,10 +314,8 @@ export function createSubagentTool(options: SubagentToolOptions): ToolDefinition
           provider,
           label: args.description,
           childId,
-          request: {
-            prompt: [{ type: 'text', text: args.prompt }],
-            parent,
-          },
+          prompt: [{ type: 'text', text: args.prompt }],
+          parent,
           signal: exec.signal,
           delivery: 'caller',
         })
