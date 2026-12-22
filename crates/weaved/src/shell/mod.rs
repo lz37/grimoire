@@ -61,7 +61,9 @@ use crate::exec::{StopSignal, StreamTask, Terminal, cancelled, deadline_error, d
 use crate::fs;
 use crate::job::{Job, JobManager};
 use crate::notices::Notices;
-use crate::stream::{Channel, EndReason, Stream, StreamStore, Tail, Verdict, valid_budget};
+use crate::stream::{
+  Channel, EndReason, ResultOwner, Stream, StreamStore, Tail, Verdict, valid_budget,
+};
 use crate::workspace::{Environment, Registry};
 
 /// The inline budget a request asked for, or the refusal it earns.
@@ -281,6 +283,14 @@ async fn background(
   };
   let deadline = Duration::from_millis(request.deadline_ms.max(1));
   let started = Instant::now();
+  let (owner, workspace) = match resolve_target(
+    request.agent.as_deref(),
+    params.workspace.as_deref(),
+    workspaces,
+  ) {
+    Ok(target) => target,
+    Err(error) => return Terminal::Err(error),
+  };
   let workdir = match resolve_workdir(&params.workdir, params.workspace.as_deref(), workspaces) {
     Ok(workdir) => workdir,
     Err(error) => return Terminal::Err(error),
@@ -324,7 +334,7 @@ async fn background(
     params.command,
     params.description,
     Arc::clone(streams),
-    request.agent.clone(),
+    owner,
     max_bytes,
   ) {
     Ok(reservation) => reservation,
@@ -356,7 +366,7 @@ async fn background(
     Arc::clone(&job),
     pumps,
     Arc::clone(notices),
-    params.workspace,
+    workspace,
   ));
 
   if stop.is_stopped() {
@@ -462,6 +472,25 @@ fn shell_environment(
   Ok(Environment::skipped())
 }
 
+/// The result owner and (when workspace-scoped) the canonical workspace label a
+/// shell call resolved at launch. Capturing both here keeps a job's output and
+/// its finished notice on the original root even if the alias is reopened
+/// elsewhere while the process runs.
+fn resolve_target(
+  agent: Option<&str>,
+  workspace: Option<&str>,
+  workspaces: &Registry,
+) -> Result<(ResultOwner, Option<(String, String)>), ProtocolError> {
+  let Some(name) = workspace else {
+    return Ok((ResultOwner::node(agent), None));
+  };
+  let root = workspaces.root(name)?;
+  Ok((
+    ResultOwner::workspace(agent, name, &root),
+    Some((name.to_string(), fs::path::display(&root))),
+  ))
+}
+
 /// A named workspace makes `workdir` relative to its registered root; the joined
 /// path then goes through exactly the resolution an absolute one does.
 fn resolve_workdir(
@@ -556,7 +585,7 @@ async fn supervise(
   job: Arc<Job>,
   mut pumps: Pumps,
   notices: Arc<Notices>,
-  workspace: Option<String>,
+  workspace: Option<(String, String)>,
 ) {
   let status = wait_leader(&mut *child).await;
   let natural_exit = status.is_ok();
@@ -656,6 +685,14 @@ async fn start(
     Err(error) => return Terminal::Err(error),
   };
   let started = Instant::now();
+  let (owner, _workspace) = match resolve_target(
+    request.agent.as_deref(),
+    params.workspace.as_deref(),
+    workspaces,
+  ) {
+    Ok(target) => target,
+    Err(error) => return Terminal::Err(error),
+  };
   let workdir = match resolve_workdir(&params.workdir, params.workspace.as_deref(), workspaces) {
     Ok(workdir) => workdir,
     Err(error) => return Terminal::Err(error),
@@ -694,7 +731,7 @@ async fn start(
     Ok(value) => value,
     Err(error) => return Terminal::Err(error),
   };
-  let stream = Stream::foreground(Arc::clone(streams), request.agent.clone(), max_bytes);
+  let stream = Stream::foreground(Arc::clone(streams), Some(owner.key()), max_bytes);
   let stdout = child.stdout().take().expect("stdout is piped");
   let stderr = child.stderr().take().expect("stderr is piped");
   // The ceiling is reported by the stream and acted on here: only the owner of

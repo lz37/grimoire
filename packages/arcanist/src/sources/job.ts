@@ -10,10 +10,8 @@ import type { JobSource } from '#arcanist/sources/types'
 /**
  * Background jobs, addressed by the result id `shell` answered with.
  *
- * A job's output is not read here: it is a stored result, so `result { node, id }`
- * pages it with the same selector a file read takes. That leaves this source with
- * the two things that are only about the process: what is running, and stopping
- * one.
+ * Listing and stopping use the node. Reading output instead requires the
+ * original execution target, which can be a workspace on that node.
  */
 export function jobSource(rpc: RpcPort): JobSource {
   return {

@@ -3,7 +3,7 @@ import "shared/Tool.pkl"
 tool = new Tool.Tool {
   name = "shell"
   description =
-    "Run one command in a fresh shell; workdir is relative for a ws target, absolute otherwise. run_in_background=true returns a job id; completion actively pushes an advisory with that id for `result_read`. Use `wait` to block for jobs and subagents."
+    "Run one command in a fresh shell; workdir is relative for a ws target, absolute otherwise. run_in_background=true returns a job id and pushes a completion notice when done. Keep the original target and id for `result_read`. Use `wait` to block for jobs and subagents."
   adapter = "shell.run"
   execution = "by_parameter"
   execution_parameter = "run_in_background"

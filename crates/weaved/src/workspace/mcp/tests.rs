@@ -1299,7 +1299,7 @@ fn a_budget_outside_the_retention_rules_is_refused() {
   let harness = Harness::new();
   let error = bounded(
     &harness.streams,
-    None,
+    Default::default(),
     Some(1 << 30),
     json!({}),
     &[Block {
@@ -1383,7 +1383,19 @@ async fn a_large_call_is_stored_and_readable_through_result() {
 
   // The id is the caller's way to the whole answer: one page of the stored
   // result, read through the same selector a file read uses.
-  let key = harness.streams.resolve(None, &id).expect("the id resolves");
+  for target in [None, Some("other")] {
+    let foreign = match target {
+      None => crate::stream::ResultOwner::node(None),
+      Some(name) => crate::stream::ResultOwner::workspace(None, name, &workspace.root),
+    }
+    .key();
+    assert!(harness.streams.resolve(Some(&foreign), &id).is_err());
+  }
+  let owner = crate::stream::ResultOwner::workspace(None, &workspace.name, &workspace.root).key();
+  let key = harness
+    .streams
+    .resolve(Some(&owner), &id)
+    .expect("the id resolves");
   let page = harness
     .streams
     .page(&key, &["-50".to_string()])
@@ -1446,7 +1458,11 @@ async fn a_binary_block_is_listed_in_parts_and_never_stored() {
   assert!(summary.complete, "the text half is stored in full");
   assert_eq!(summary.bytes, text.len() as u64 + 16);
 
-  let key = harness.streams.resolve(None, &id).expect("the id resolves");
+  let owner = crate::stream::ResultOwner::workspace(None, &workspace.name, &workspace.root).key();
+  let key = harness
+    .streams
+    .resolve(Some(&owner), &id)
+    .expect("the id resolves");
   let path = harness.streams.storage().path(&key);
   let stored = std::fs::read_to_string(&path).expect("the stored result");
   assert!(stored.contains("text line"), "the text is stored");

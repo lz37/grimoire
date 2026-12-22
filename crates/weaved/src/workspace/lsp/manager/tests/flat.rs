@@ -138,7 +138,7 @@ async fn a_raw_request_carries_the_callers_method_and_payload() {
     "a short reply is answered whole and stores nothing"
   );
   assert!(
-    store.list(None).expect("list the results").is_empty(),
+    store.scan().expect("list the results").is_empty(),
     "nothing was sealed, so the store holds nothing"
   );
   drop(driven.join().expect("peer"));
@@ -185,7 +185,7 @@ async fn a_raw_request_propagates_the_servers_error() {
   assert_eq!(data["method"], "custom/missing");
   assert_eq!(data["code"], -32601);
   assert!(
-    store.list(None).expect("list the results").is_empty(),
+    store.scan().expect("list the results").is_empty(),
     "a refused method seals nothing"
   );
   drop(driven.join().expect("peer"));
@@ -354,7 +354,7 @@ async fn a_request_for_a_name_that_is_not_a_method_is_refused() {
 
 #[tokio::test]
 async fn a_long_reply_is_sealed_once_and_later_pages_read_the_copy() {
-  let (_root, services, registry, peer) = served("lsp-flat-raw-sealed");
+  let (root, services, registry, peer) = served("lsp-flat-raw-sealed");
   // 3000 short lines: past the inline budget and past the default folded window.
   let body: String = (0..3000)
     .map(|index| format!("line {index:04} ..............................\n"))
@@ -400,7 +400,10 @@ async fn a_long_reply_is_sealed_once_and_later_pages_read_the_copy() {
   // The method is over before any page is read: only the sealed copy can answer.
   drop(driven.join().expect("peer"));
   services.stop_workspace("proj");
-  let key = store.resolve(None, &id).expect("the sealed reply");
+  let node = crate::stream::ResultOwner::default().key();
+  assert!(store.resolve(Some(&node), &id).is_err());
+  let owner = crate::stream::ResultOwner::workspace(None, "proj", &root).key();
+  let key = store.resolve(Some(&owner), &id).expect("the sealed reply");
   let head = store.page(&key, &[]).expect("the stored head");
   assert_eq!(
     head.text, answer.page.text,
@@ -424,16 +427,21 @@ async fn a_long_reply_is_sealed_once_and_later_pages_read_the_copy() {
 fn a_spilled_reply_previews_the_stored_bare_cr_at_eof() {
   let store = streams("lsp-raw-cr-at-eof");
   let body = format!("{}\r", "x".repeat(52_800));
-  let (preview, pending) = super::super::page::sealed(&store, None, &body).expect("captured reply");
+  let (preview, pending) =
+    super::super::page::sealed(&store, Default::default(), &body).expect("captured reply");
   let id = pending.id().expect("sealed");
-  let key = store.resolve(None, &id).expect("result key");
+  let key = store
+    .resolve(Some(&crate::stream::ResultOwner::default().key()), &id)
+    .expect("result key");
   let saved = store.page(&key, &[]).expect("stored page");
   assert!(saved.text.ends_with('\r'));
   assert_eq!(preview.text, saved.text);
   assert_eq!(preview.total_lines, saved.total_lines);
   drop(pending);
   assert!(
-    store.resolve(None, &id).is_err(),
+    store
+      .resolve(Some(&crate::stream::ResultOwner::default().key()), &id)
+      .is_err(),
     "unpublished results are discarded"
   );
 }
@@ -442,7 +450,7 @@ fn a_spilled_reply_previews_the_stored_bare_cr_at_eof() {
 fn an_inline_reply_preserves_the_bare_carriage_return_at_eof() {
   let store = streams("lsp-raw-inline-cr");
   let (preview, pending) =
-    super::super::page::sealed(&store, None, "x\r\r\ny\r").expect("inline reply");
+    super::super::page::sealed(&store, Default::default(), "x\r\r\ny\r").expect("inline reply");
   assert_eq!(preview.text, "1:x\r\n2:y\r");
   assert_eq!(pending.id(), None);
 }
@@ -458,23 +466,26 @@ fn the_retention_limit_counts_content_not_raw_or_jsonl_bytes() {
     },
   )
   .expect("open a small store");
-  let (page, pending) = super::super::page::sealed(&store, None, &"x\n".repeat(2049))
+  let (page, pending) = super::super::page::sealed(&store, Default::default(), &"x\n".repeat(2049))
     .expect("content fits despite raw and encoded byte sizes");
   let id = pending.id().expect("sealed");
   pending.publish();
   assert_eq!(page.next_selector, Some(vec!["folded:2001-2049".into()]));
-  let key = store.resolve(None, &id).expect("published result");
+  let key = store
+    .resolve(Some(&crate::stream::ResultOwner::default().key()), &id)
+    .expect("published result");
   let tail = store
     .page(&key, &page.next_selector.unwrap())
     .expect("tail");
   assert!(tail.text.ends_with("2049:x"));
   assert!(!tail.truncated);
 
-  let Err(error) = super::super::page::sealed(&store, None, &"x\n".repeat(4097)) else {
+  let Err(error) = super::super::page::sealed(&store, Default::default(), &"x\n".repeat(4097))
+  else {
     panic!("an over-limit reply must not seal a partial result");
   };
   assert_eq!(error.reason(), Some("result_too_large"));
-  assert_eq!(store.list(None).expect("list the results").len(), 1);
+  assert_eq!(store.scan().expect("list the results").len(), 1);
 }
 
 #[tokio::test]

@@ -57,8 +57,8 @@ use crate::rpc::mcp::{
 };
 use crate::rpc::methods::METHOD_SPECS;
 use crate::rpc::result::{
-  FactPart, FactPartKind, Facts, IncompleteReason, ResultInfo, ResultListResult, ResultReadParams,
-  ResultReadResult, ResultReleaseParams, ResultReleaseResult,
+  FactPart, FactPartKind, Facts, IncompleteReason, ResultInfo, ResultListParams, ResultListResult,
+  ResultReadParams, ResultReadResult, ResultReleaseParams, ResultReleaseResult,
 };
 use crate::rpc::search::{
   GrepMode, SearchFileCount, SearchGlobParams, SearchGlobResult, SearchGrepParams,
@@ -604,6 +604,7 @@ fn push_declarations(out: &mut String, cfg: &Config) {
   push_type::<ResultReadParams>(out, cfg);
   push_type::<ResultReadResult>(out, cfg);
   push_type::<ResultInfo>(out, cfg);
+  push_type::<ResultListParams>(out, cfg);
   push_type::<ResultListResult>(out, cfg);
   push_type::<ResultReleaseParams>(out, cfg);
   push_type::<ResultReleaseResult>(out, cfg);

@@ -38,8 +38,8 @@ use crate::rpc::mcp::{
   McpReloadParams, McpServerState, McpServerTools, McpServersParams, McpToolParams, McpToolSummary,
 };
 use crate::rpc::result::{
-  FactPart, FactPartKind, Facts, IncompleteReason, ResultInfo, ResultListResult, ResultReadParams,
-  ResultReadResult, ResultReleaseParams, ResultReleaseResult,
+  FactPart, FactPartKind, Facts, IncompleteReason, ResultInfo, ResultListParams, ResultListResult,
+  ResultReadParams, ResultReadResult, ResultReleaseParams, ResultReleaseResult,
 };
 use crate::rpc::search::{
   GrepMode, SearchFileCount, SearchGlobParams, SearchGlobResult, SearchGrepParams,

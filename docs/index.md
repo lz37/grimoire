@@ -138,7 +138,7 @@ A foreground `shell` past its inline budget, a background job, an oversized `mcp
 - `lsp_request` runs its method once. An answer within the inline budget keeps the whole reply in the body; a larger one is sealed on the node and the body names the id and a `result_read` selector. The reply is never regenerated for a later page.
 - Line numbers are one monotonic sequence over the merged stream: any channel's newline ends a real line, and `↳` marks the continuation of a folded long line. There is no channel parameter and no page token.
 - `facts` reports `total_lines`, `head_dropped`, `partial_first_line`, `source_complete`, `incomplete_reason`, and, for a command, `exit_code`, `signal`, `duration_ms`.
-- Results are private to the Agent that produced them: another Agent's id, a missing id, and an expired id are all `result_unavailable` (`data.reason`). For node and workspace targets the node is the holder; for global execution results the dedicated host provider is the holder. Bytes never move to the other provider.
+- Use the original Agent **and target** for `result_ls` and `result_read`. Workspace results belong to both the name and the canonical project root. Reopening that name on another directory does not transfer access. Reopen the original binding to recover unexpired results. Neither a sibling workspace nor the enclosing `node:` can read them. A wrong owner, missing id and expired id all give `result_unavailable` (`data.reason`). Older results without a verifiable owner are not reassigned after upgrade; normal expiry still applies.
 - Reading a static document — a file, a directory, a catalog, an LSP status page — never produces a result id, however many pages it takes.
 
 ## Big MCP responses

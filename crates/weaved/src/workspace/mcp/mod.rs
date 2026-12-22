@@ -722,13 +722,22 @@ pub fn call(
     task,
     move |params: McpCallParams, agent| async move {
       let workspace = target(&registry, params.workspace.as_deref())?;
+      // Capture ownership from the target resolved before the call, so a close
+      // and reopen of the same alias while the server runs cannot move the
+      // stored answer onto the new root.
+      let owner = match workspace.scope {
+        McpScope::Workspace => {
+          crate::stream::ResultOwner::workspace(agent.as_deref(), &workspace.name, &workspace.root)
+        }
+        McpScope::Node => crate::stream::ResultOwner::node(agent.as_deref()),
+      };
       let server = select_one(&workspace, &params.server)?;
       let answer = runtime
         .call(&workspace, server, &params.tool, params.arguments)
         .await?;
       bounded(
         &streams,
-        agent,
+        owner,
         params.max_bytes,
         answer.result,
         &answer.blocks,
@@ -778,13 +787,13 @@ fn response_budget(
 /// not text are never written to the body; they are named in `facts.parts`.
 fn bounded(
   streams: &Arc<StreamStore>,
-  agent: Option<String>,
+  owner: crate::stream::ResultOwner,
   max_bytes: Option<u64>,
   value: serde_json::Value,
   blocks: &[Block],
 ) -> Result<McpResult, ProtocolError> {
   let budget = response_budget(streams, max_bytes)?;
-  let stream = Stream::foreground(Arc::clone(streams), agent, budget);
+  let stream = Stream::foreground(Arc::clone(streams), Some(owner.key()), budget);
   let mut truncated = false;
   'blocks: for block in blocks {
     let Some(text) = &block.text else {

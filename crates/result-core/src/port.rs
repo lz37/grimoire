@@ -39,6 +39,12 @@ impl<T: BufRead + Seek + Send> Source for T {}
 
 /// Every file operation the core's formats and plans need.
 pub trait Storage: Send + Sync {
+  /// Namespace of the adapter's owner encoding. Changing this keeps old files
+  /// visible to cleanup, but not to lookups under a different ownership rule.
+  fn owner_namespace(&self) -> &'static str {
+    ""
+  }
+
   /// Create a file that must not exist yet, and open it for appending.
   fn create(&self, key: &Key) -> io::Result<Box<dyn Append>>;
   /// Create or truncate a file, and open it for writing.

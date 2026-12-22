@@ -3,7 +3,7 @@ import "shared/Tool.pkl"
 tool = new Tool.Tool {
   name = "job_ls"
   description =
-    "List background jobs across targets. Omit targets to list every visible target, or provide one or more node/ws targets to filter. Running jobs appear even when they emit no output. Each row carries target, id and status. The listing is re-queryable metadata: completion advisories announce state changes, and a fresh call obtains current state. Read job output with `result_read` using `{ target, id, selector }`."
+    "List background jobs, including running jobs with no output. Omit targets to query all visible nodes, or filter by node/ws targets. Each row's target and id are for `wait` and `job_kill`. To read output, use `result_read` with the original execution target from `shell` or the completion notice, not a different alias from this listing."
   adapter = "job.list"
   next_selectable = true
 

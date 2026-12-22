@@ -14,7 +14,7 @@ type WaitResultLike = Omit<WaitResult, 'jobs' | 'pendingJobs'> & {
 /** What the text says when a job's original target can no longer be copied. */
 const REDISCOVER = 'target unavailable; rediscover with ws_ls then job_ls'
 
-/** The exact object accepted by wait.jobs, job_kill and result_read. */
+/** A job control reference for wait.jobs and job_kill, not proof of result ownership. */
 function reference({ target, id }: View<WaitJobRef>): string | undefined {
   if (target === undefined) return undefined
   return JSON.stringify({ target, id })

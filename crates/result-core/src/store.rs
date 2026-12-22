@@ -19,7 +19,7 @@ use std::io::{self, BufRead, Read, Write};
 use std::sync::{Arc, Mutex};
 
 use crate::key::{
-  Key, base36, epoch_key, epoch_temp_key, file_key, id_of, is_id, owned_by, parse_base36,
+  Key, base36, epoch_key, epoch_temp_key, file_key, id_of, is_id, owner_prefix, parse_base36,
 };
 use crate::limits::Limits;
 use crate::port::{Append, Host, Source, Storage};
@@ -176,7 +176,7 @@ impl<S: Storage> Store<S> {
       state.counter
     };
     let id = format!("{}-{}", base36(self.epoch), base36(counter));
-    let key = file_key(agent, &id);
+    let key = self.key_of(agent, &id);
     let mut file = self.storage.create(&key)?;
     let meta = Record::Meta {
       v: crate::record::FORMAT_VERSION,
@@ -192,7 +192,7 @@ impl<S: Storage> Store<S> {
 
   /// The key one `<agent, id>` pair names.
   pub fn key_of(&self, agent: Option<&str>, id: &str) -> Key {
-    file_key(agent, id)
+    file_key(self.storage.owner_namespace(), agent, id)
   }
 
   /// Resolve a model-visible id against one agent's files.
@@ -303,11 +303,12 @@ impl<S: Storage> Store<S> {
 
   /// This agent's results, oldest first.
   pub fn list(&self, agent: Option<&str>) -> io::Result<Vec<FileInfo>> {
+    let prefix = owner_prefix(self.storage.owner_namespace(), agent);
     Ok(
       self
         .scan()?
         .into_iter()
-        .filter(|file| owned_by(file.key.as_str(), agent))
+        .filter(|file| file.key.as_str().starts_with(&prefix))
         .collect(),
     )
   }

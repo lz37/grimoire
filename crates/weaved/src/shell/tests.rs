@@ -5,7 +5,7 @@ use tokio::sync::mpsc;
 
 use super::*;
 use crate::job::KILL_GRACE;
-use crate::stream::{NativeStream, open_store};
+use crate::stream::{NativeStream, ResultOwner, open_store};
 use crate::test_support::{alive, page, temp_dir};
 
 /// A result directory of this test's own: every stream is created inside it.
@@ -299,6 +299,61 @@ async fn a_shell_child_receives_the_resolved_direnv_environment() {
   assert_eq!(result.tail.stdout, "from-direnv");
 }
 
+#[test]
+fn a_shell_workspace_target_captures_its_root_at_resolution() {
+  let first = std::fs::canonicalize(temp_dir("shell-target-first")).expect("canonical");
+  let second = std::fs::canonicalize(temp_dir("shell-target-second")).expect("canonical");
+  let registry = Registry::new();
+  registry
+    .open(&sigil_protocol::rpc::workspace::WorkspaceOpenParams {
+      path: fs::path::display(&first),
+      name: Some("proj".to_string()),
+      direnv: None,
+      timeout_ms: None,
+    })
+    .expect("open first root");
+  let (owner, workspace) =
+    resolve_target(Some("caller"), Some("proj"), &registry).expect("resolved target");
+  assert_eq!(
+    workspace,
+    Some(("proj".to_string(), fs::path::display(&first)))
+  );
+  assert_eq!(
+    owner.key(),
+    ResultOwner::workspace(Some("caller"), "proj", &first).key()
+  );
+  assert!(
+    resolve_target(Some("caller"), Some("missing"), &registry).is_err(),
+    "an unknown workspace has no owner instead of falling back to the node"
+  );
+
+  registry
+    .close(&sigil_protocol::rpc::workspace::WorkspaceNameParams {
+      name: "proj".to_string(),
+    })
+    .expect("close");
+  registry
+    .open(&sigil_protocol::rpc::workspace::WorkspaceOpenParams {
+      path: fs::path::display(&second),
+      name: Some("proj".to_string()),
+      direnv: None,
+      timeout_ms: None,
+    })
+    .expect("open second root");
+  let (moved, notice) =
+    resolve_target(Some("caller"), Some("proj"), &registry).expect("resolved moved target");
+  assert_eq!(
+    notice,
+    Some(("proj".to_string(), fs::path::display(&second)))
+  );
+  assert_ne!(moved.key(), owner.key());
+  assert_eq!(
+    owner.key(),
+    ResultOwner::workspace(Some("caller"), "proj", &first).key(),
+    "the launch capture still names the original root"
+  );
+}
+
 /// One `shell.start` against the given shells set.
 async fn start_with(
   shells: &Shells,
@@ -478,7 +533,7 @@ async fn a_refused_start_never_runs_the_command() {
         "occupied".to_string(),
         None,
         Arc::clone(&streams),
-        None,
+        Default::default(),
         64 * 1024,
       )
       .expect("a free slot")
@@ -525,7 +580,7 @@ async fn a_kill_before_the_group_is_attached_still_reaches_it() {
       command.clone(),
       None,
       Arc::clone(&streams),
-      None,
+      Default::default(),
       64 * 1024,
     )
     .expect("a free slot");

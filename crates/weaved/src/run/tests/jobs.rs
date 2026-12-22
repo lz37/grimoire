@@ -276,8 +276,16 @@ async fn a_finished_job_settles_with_its_exit_and_pushes_one_notice() {
       let lines = notify.data["lines"].as_u64().expect("lines");
       if id == started[0].1 {
         assert_eq!(notify.data["workspace"], "project");
+        assert_eq!(
+          notify.data["workspace_root"],
+          std::fs::canonicalize(&workdir)
+            .unwrap()
+            .to_string_lossy()
+            .as_ref()
+        );
       } else {
         assert!(notify.data.get("workspace").is_none());
+        assert!(notify.data.get("workspace_root").is_none());
       }
       assert_eq!(
         lines,
@@ -331,13 +339,14 @@ async fn a_finished_job_settles_with_its_exit_and_pushes_one_notice() {
         JobStatus::Completed => {
           assert!(record.detail.is_none());
           assert_eq!(record.exit_code, Some(0));
-          let page = read_result(
+          let page: ResultReadResult = decoded_call(
             &mut socket,
             &format!("rr-{label}"),
-            &result_id,
-            serde_json::json!(["1-10", "raw"]),
+            METHOD_RESULT_READ,
+            serde_json::json!({"workspace":"project", "id":result_id, "selector":["1-10", "raw"]}),
           )
-          .await;
+          .await
+          .expect("read the completed job on the original workspace target");
           assert_eq!(page.text, "done");
           assert!(page.closed, "the supervisor closed the result");
           assert!(page.facts.source_complete);

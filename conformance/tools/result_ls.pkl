@@ -3,7 +3,7 @@ import "shared/Tool.pkl"
 tool = new Tool.Tool {
   name = "result_ls"
   description =
-    "List this caller's stored execution results on the selected node or global host. Read one with `result_read`."
+    "List this Agent's stored results for exactly one target: global, node:<node> or ws:<workspace>. Use that same target with `result_read`. A node listing excludes workspace results."
   adapter = "result.list"
   next_selectable = true
 

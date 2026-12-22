@@ -33,6 +33,8 @@ The result carries `facts`: `total_lines`, `head_dropped`, `partial_first_line`,
 
 ## Listing and killing
 
+The listing's `Target` is a **control address** for `wait` and `job_kill`. Jobs are listed once per node, so that address can differ from the one used to start a job. Keep the `result_read` instruction returned by `shell`. If you lose it, use `result_ls` on the original execution target, not a different alias from `job_ls`.
+
 | Tool       | Arguments               | Returns                                                                             |
 | ---------- | ----------------------- | ----------------------------------------------------------------------------------- |
 | `job_ls`   | `targets?`, `selector?` | Jobs across the named targets, or every permitted target when `targets` is omitted. |
@@ -53,9 +55,9 @@ When the command ends, the node writes the result's `end` record and sends a `jo
 ```
 
 - The notification is one event per job, never coalesced with another job's.
-- A workspace job keeps its original `ws:` address if the workspace still belongs uniquely to the authenticated node and the recipient may use it. A node job, or an older notice without a workspace, needs permission for that `node:` target. If neither address is usable, the notice still reports the outcome and id but suggests rediscovery rather than an unauthorized read.
+- A workspace job keeps its original `ws:` address only while the name still points to the same root on the authenticated node and the recipient may use it. A node job needs permission for that `node:` target. If the original binding is unavailable, the notice still reports the outcome and id without suggesting an invalid read.
 - Delivery follows the Agent's state: a busy Agent receives it as a next-step injection without a second turn, and an idle Agent is woken with a follow-up turn. Advisories belong to the job or the subagent that settled, never to `wait`; any message or advisory interrupts an active `wait`, which then reports the references that were still pending.
-- Losing it costs nothing: `job_ls` still reports the job and its id.
+- If the notice is lost, `job_ls` still reports the job and its id for control.
 
 ## wait
 
@@ -72,7 +74,7 @@ When the command ends, the node writes the result's `end` record and sends a `jo
 - `jobs` are `{ id, target? }` references on any mix of node and workspace targets; omitting `target` uses this Agent's default target for that item only. Every reference, including one that uses the default, is authorized before waiting starts or duplicates are dropped. `subagents` are ids returned by `subagent`. Both may be combined in one call.
 - Jobs are matched internally by node and id, not by the caller's spelling: two aliases that resolve to the same job on one node wait once and keep the first authorized `target` spelling, while the same id on two different nodes remains two references. The default target may change while the wait runs without changing the spelling in its answer.
 - At settlement each `ws:` reference is checked again against the current bindings and permissions. It stays `ws:` only while that alias still names the original execution node uniquely and this Agent may use it; otherwise the answer switches to the original `node:` if that target is allowed, or omits `target` and says to rediscover with `ws_ls` then `job_ls`. The outcome, status and id are always kept, so timeout, cancellation and message interruptions are never lost.
-- Copy a job reference such as `{"target":"ws:proj","id":"7-1"}` directly into `jobs`, `job_kill` or `result_read`. The `value` rows keep the raw execution `node` alongside any reusable `target` and `id`; `jobs` lists all observations and `pendingJobs` the unfinished subset. A row without `target` is not reusable, and `value.rediscover` repeats the rediscovery instruction when any row is stale.
+- Copy a job reference such as `{"target":"ws:proj","id":"7-1"}` directly into `jobs` or `job_kill`. To read output, use `result_read` with the **original execution target** from `shell` or the completion notice. A node alias that can control a workspace job cannot read its stored bytes. The `value` rows keep the raw execution `node` alongside any reusable `target` and `id`; `jobs` lists all observations and `pendingJobs` the unfinished subset. A row without `target` is not reusable, and `value.rediscover` repeats the rediscovery instruction when any row is stale.
 - `mode: "all"` (default) waits until every reference is terminal; `mode: "any"` returns on the first terminal reference. Failure and cancellation count as terminal.
 - `timeout` defaults to 30000 ms and is capped at 600000. Timeout, interruption, or cancellation returns the pending references without cancelling the underlying work.
 - `wait` owns no advisory and never releases or forwards a job's completion message.

@@ -170,11 +170,13 @@ fn result_shapes_carry_a_page_its_facts_and_a_continuation() {
   assert_eq!(
     serde_json::from_str::<ResultReadParams>(r#"{"id":"3-1k"}"#).expect("parses"),
     ResultReadParams {
+      workspace: None,
       id: "3-1k".to_string(),
       selector: None,
     }
   );
   let full = ResultReadParams {
+    workspace: Some("proj".into()),
     id: "3-1k".to_string(),
     selector: Some(vec!["100-200".to_string(), "raw".to_string()]),
   };
@@ -251,6 +253,7 @@ fn result_shapes_carry_a_page_its_facts_and_a_continuation() {
   );
   assert_eq!(
     to_json(ResultReleaseParams {
+      workspace: None,
       id: "3-1k".to_string(),
     }),
     json!({ "id": "3-1k" })

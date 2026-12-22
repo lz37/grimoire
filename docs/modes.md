@@ -75,7 +75,8 @@ must also set `preset.enabled: false`.
 ## Where results live
 
 A node or workspace `shell` result that is too large to inline, a background job, an oversized `mcp_tool_call` answer, and an oversized `lsp_request` reply are written by the selected node to its own `streams` directory (one append-only JSONL per result) and answered with an id;
-`result_read { target, id, selector }` pages it. The dsh host keeps no copy or index
+`result_read { target, id, selector }` pages it on its original target. A `ws:` result
+is not visible via a `node:` alias. The dsh host keeps no copy or index
 of those node results. A `global` `mcp_tool_call` instead uses a dedicated host
 result directory, by default `grimoire/results` under dsh home with mode 0700. A
 trusted plugin setting may move that directory; model calls and global files

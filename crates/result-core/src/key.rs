@@ -33,9 +33,17 @@ const SUFFIX: &str = ".jsonl";
 /// Name of the epoch record inside the namespace.
 const EPOCH_FILE: &str = "epoch";
 
-/// The key of one `<agent, id>` pair.
-pub(crate) fn file_key(agent: Option<&str>, id: &str) -> Key {
-  Key::new(format!("{}-{id}{SUFFIX}", agent_prefix(agent)))
+/// The exact owner component, including its delimiter so a prefix of another
+/// encoded name never grants access to that owner's catalogue.
+pub(crate) fn owner_prefix(namespace: &str, agent: Option<&str>) -> String {
+  format!("{namespace}{}-", agent_prefix(agent))
+}
+
+pub(crate) fn file_key(namespace: &str, agent: Option<&str>, id: &str) -> Key {
+  let mut name = owner_prefix(namespace, agent);
+  name.push_str(id);
+  name.push_str(SUFFIX);
+  Key::new(name)
 }
 
 /// The key that records the last epoch this namespace used.
@@ -138,10 +146,4 @@ pub fn agent_prefix(agent: Option<&str>) -> String {
     out.push(ALPHABET[((buffer << (5 - bits)) & 0x1f) as usize] as char);
   }
   out
-}
-
-/// Whether one key belongs to the given agent's files.
-pub(crate) fn owned_by(name: &str, agent: Option<&str>) -> bool {
-  let prefix = format!("{}-", agent_prefix(agent));
-  name.starts_with(&prefix)
 }

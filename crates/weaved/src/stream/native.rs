@@ -85,6 +85,12 @@ impl Append for AppendFile {
 }
 
 impl Storage for FsStorage {
+  // Neither the legacy base32 agent alphabet nor the anonymous sentinel `0`
+  // starts with `1`. Untagged files have no recoverable target provenance.
+  fn owner_namespace(&self) -> &'static str {
+    "1"
+  }
+
   fn create(&self, key: &Key) -> io::Result<Box<dyn Append>> {
     let file = OpenOptions::new()
       .create_new(true)

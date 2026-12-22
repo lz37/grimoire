@@ -269,6 +269,9 @@ pub fn request(
     Box::pin(async move {
       let servers = configured(&registry, &params.workspace).await?;
       let (root, access) = roots(&registry, &params.workspace).await?;
+      // Capture ownership at the original target resolution: the reply may
+      // outlive this request, but never moves with a later reopen of the alias.
+      let owner = crate::stream::ResultOwner::workspace(agent.as_deref(), &params.workspace, &root);
       let document = match &params.path {
         Some(path) => Some(resolve(&registry, &params.workspace, path).await?),
         None => None,
@@ -295,7 +298,7 @@ pub fn request(
           return Err(deadline_error(budget));
         }
         let document = vfs_render::lsp::reply_document(&reply.result);
-        let (page, pending) = super::page::sealed(&streams, agent, &document)?;
+        let (page, pending) = super::page::sealed(&streams, owner, &document)?;
         let value = super::encode_navigation(LspRequestResult {
           workspace: reply.workspace,
           server: reply.server,

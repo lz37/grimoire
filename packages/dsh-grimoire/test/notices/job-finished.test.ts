@@ -130,7 +130,8 @@ describe('the message one job becomes', () => {
   it('does not mistake an exited leader for a completed job when pipes were killed', () => {
     const message = jobFinishedText(undefined, { ...JOB, status: 'killed' })
     expect(message).toContain('killed, exit 0')
-    expect(message).toMatch(/ws_ls.*job_ls/u)
+    expect(message).toContain('original shell target')
+    expect(message).toContain('result_ls')
     expect(message).not.toContain('result_read')
   })
 
@@ -144,34 +145,43 @@ describe('the message one job becomes', () => {
 describe('authorized read addresses', () => {
   const restricted = { allow: [{ kind: 'workspace', workspace: 'proj' }], deny: [] } as const
   const binding = { kind: 'unique', node: 'dev', path: '/srv/project' } as const
+  const workspace = { name: 'proj', root: binding.path }
 
   it('keeps the original workspace without requiring the containing node', () => {
     const parsed = asJobFinished(
-      notice(NOTIFY_JOB_FINISHED, { ...finished('child', '3-1k'), workspace: 'proj' }),
+      notice(NOTIFY_JOB_FINISHED, {
+        ...finished('child', '3-1k'),
+        workspace: 'proj',
+        workspace_root: binding.path,
+      }),
     )
     const place = jobReadPlace('dev', parsed?.workspace, restricted, () => binding)
     expect(jobFinishedText(place, JOB)).toContain(
       'result_read { target: "ws:proj", id: "3-1k", selector: ["-200"] }',
     )
     expect(jobReadPlace('dev', undefined, restricted, () => binding)).toBeUndefined()
-    expect(jobReadPlace('dev', 'proj', undefined, () => binding)).toBeUndefined()
+    expect(jobReadPlace('dev', workspace, undefined, () => binding)).toBeUndefined()
+    expect(
+      jobReadPlace('dev', { name: 'proj', root: undefined }, restricted, () => binding),
+    ).toBeUndefined()
   })
 
-  it('falls back only to an authorized original node for a stale or denied alias', () => {
+  it('never offers a node read for a result whose workspace is stale or denied', () => {
     for (const location of [
       { kind: 'unknown' },
       { kind: 'ambiguous', nodes: ['dev', 'other'] },
       { ...binding, node: 'other' },
+      { ...binding, path: '/srv/new-project' },
     ] as const) {
-      const place = jobReadPlace('dev', 'proj', restricted, () => location)
+      const place = jobReadPlace('dev', workspace, restricted, () => location)
       const message = jobFinishedText(place, JOB)
       expect(message).toContain('job 3-1k finished (completed, exit 0, 24 lines)')
       expect(message).not.toContain('result_read')
-      expect(jobReadPlace('dev', 'proj', { deny: [] }, () => location)).toEqual({ node: 'dev' })
+      expect(jobReadPlace('dev', workspace, { deny: [] }, () => location)).toBeUndefined()
     }
-    expect(jobReadPlace('dev', 'proj', { deny: restricted.allow }, () => binding)).toEqual({
-      node: 'dev',
-    })
+    expect(
+      jobReadPlace('dev', workspace, { deny: restricted.allow }, () => binding),
+    ).toBeUndefined()
   })
 })
 

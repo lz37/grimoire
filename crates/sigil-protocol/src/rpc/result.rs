@@ -142,6 +142,10 @@ pub struct Facts {
 /// folded page may start or end inside one long logical line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ResultReadParams {
+  /// Target that produced the result; absent means the node itself.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub workspace: Option<String>,
   pub id: String,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
@@ -188,6 +192,10 @@ pub struct ResultInfo {
 /// `result.list` parameters: the page of the result catalogue to read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ResultListParams {
+  /// Only this target's catalogue; absent means the node itself.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub workspace: Option<String>,
   /// Logical or folded document ranges; absent opens the default folded page.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
@@ -207,6 +215,10 @@ pub struct ResultListResult {
 /// `result.release` parameters: the result to delete.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ResultReleaseParams {
+  /// Target that produced the result; absent means the node itself.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub workspace: Option<String>,
   pub id: String,
 }
 

@@ -205,7 +205,7 @@ impl Notices {
   pub fn post_job_finished(
     &self,
     agent: Option<&str>,
-    workspace: Option<String>,
+    workspace: Option<(String, String)>,
     record: &JobInfo,
     bytes: u64,
     lines: u64,
@@ -214,8 +214,9 @@ impl Notices {
     if let Some(agent) = agent {
       data.insert("agent".to_string(), Value::String(agent.to_string()));
     }
-    if let Some(workspace) = workspace {
+    if let Some((workspace, root)) = workspace {
       data.insert("workspace".to_string(), Value::String(workspace));
+      data.insert("workspace_root".to_string(), Value::String(root));
     }
     if let Some(description) = &record.description {
       data.insert(

@@ -119,7 +119,7 @@ fn the_stop_threshold_is_reported_once_and_recorded() {
       "cmd".to_string(),
       None,
       Arc::clone(&streams),
-      None,
+      Default::default(),
       1024,
     )
     .expect("admitted")
@@ -249,7 +249,7 @@ fn the_table_evicts_the_oldest_settled_job_and_refuses_when_all_are_live() {
       "overflow".to_string(),
       None,
       Arc::clone(&streams),
-      None,
+      Default::default(),
       64 * 1024,
     )
     .expect_err("a full table refuses");
@@ -264,7 +264,7 @@ fn the_table_evicts_the_oldest_settled_job_and_refuses_when_all_are_live() {
       "next".to_string(),
       None,
       Arc::clone(&streams),
-      None,
+      Default::default(),
       64 * 1024,
     )
     .expect("room was made")
@@ -285,7 +285,7 @@ fn a_slot_is_held_before_the_process_exists() {
       "cmd".to_string(),
       None,
       Arc::clone(&streams),
-      None,
+      Default::default(),
       64 * 1024,
     )
     .expect("a free slot");
@@ -309,7 +309,7 @@ fn a_reservation_that_is_never_committed_drops_its_file_and_restores_the_record(
       .admit(ShellKind::Bash, "fill".to_string(), Arc::clone(&streams))
       .expect("a free slot");
   }
-  let files_before = streams.list(None).expect("list").len();
+  let files_before = streams.scan().expect("list").len();
   {
     // The settled record makes room, so this reservation displaces it and
     // creates a file of its own; dropping it must undo both.
@@ -319,12 +319,12 @@ fn a_reservation_that_is_never_committed_drops_its_file_and_restores_the_record(
         "abandoned".to_string(),
         None,
         Arc::clone(&streams),
-        None,
+        Default::default(),
         64 * 1024,
       )
       .expect("the settled job made room");
     assert_eq!(
-      streams.list(None).expect("list").len(),
+      streams.scan().expect("list").len(),
       files_before + 1,
       "the reservation created its result"
     );
@@ -338,7 +338,7 @@ fn a_reservation_that_is_never_committed_drops_its_file_and_restores_the_record(
   );
   assert!(path.exists(), "the restored record keeps its file");
   assert_eq!(
-    streams.list(None).expect("list").len(),
+    streams.scan().expect("list").len(),
     files_before,
     "the abandoned reservation left no file behind"
   );
@@ -551,7 +551,7 @@ fn a_record_carries_the_description_the_start_gave() {
       "pnpm dev".to_string(),
       Some("dev server".to_string()),
       Arc::clone(&streams),
-      None,
+      Default::default(),
       64 * 1024,
     )
     .expect("a free slot")

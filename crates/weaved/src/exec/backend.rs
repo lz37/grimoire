@@ -520,8 +520,14 @@ impl NodeBackend {
       Ok(params) => params,
       Err(error) => return Terminal::Err(error),
     };
-    let agent = request.agent.as_deref();
-    let key = match self.streams.resolve(agent, &params.id) {
+    let Some(owner) = crate::stream::ResultOwner::for_target(
+      &self.workspaces,
+      request.agent.as_deref(),
+      params.workspace.as_deref(),
+    ) else {
+      return Terminal::Err(result_unavailable(&params.id));
+    };
+    let key = match self.streams.resolve(Some(&owner.key()), &params.id) {
       Ok(key) => key,
       Err(_) => return Terminal::Err(result_unavailable(&params.id)),
     };
@@ -557,8 +563,15 @@ impl NodeBackend {
       Ok(params) => params,
       Err(error) => return Terminal::Err(error),
     };
-    let agent = request.agent.as_deref();
-    let results = self.streams.list(agent).unwrap_or_default();
+    let owner = crate::stream::ResultOwner::for_target(
+      &self.workspaces,
+      request.agent.as_deref(),
+      params.workspace.as_deref(),
+    );
+    let results = owner
+      .as_ref()
+      .and_then(|owner| self.streams.list(Some(&owner.key())).ok())
+      .unwrap_or_default();
     let items: Vec<ResultInfo> = results
       .into_iter()
       .map(|file| ResultInfo {
@@ -582,8 +595,14 @@ impl NodeBackend {
       Ok(params) => params,
       Err(error) => return Terminal::Err(error),
     };
-    let agent = request.agent.as_deref();
-    let Ok(key) = self.streams.resolve(agent, &params.id) else {
+    let Some(owner) = crate::stream::ResultOwner::for_target(
+      &self.workspaces,
+      request.agent.as_deref(),
+      params.workspace.as_deref(),
+    ) else {
+      return Terminal::Ok(serde_json::json!(ResultReleaseResult { released: false }));
+    };
+    let Ok(key) = self.streams.resolve(Some(&owner.key()), &params.id) else {
       return Terminal::Ok(serde_json::json!(ResultReleaseResult { released: false }));
     };
     match self.streams.remove(&key) {

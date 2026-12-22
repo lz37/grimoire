@@ -1308,6 +1308,9 @@ pub fn caller_agent(request: &Request) -> &str {
 /// answering during a close. A reload is work: its `name` is the scope.
 pub fn scoped(request: &Request) -> Option<&str> {
   match Method::parse(&request.method)? {
+    // The result's workspace is a durable ownership label, not a request to
+    // run anything in a currently open workspace. Closing must not block it.
+    Method::ResultRead | Method::ResultList | Method::ResultRelease => None,
     Method::WorkspaceOpen
     | Method::WorkspaceClose
     | Method::WorkspaceStatus

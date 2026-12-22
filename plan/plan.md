@@ -2106,7 +2106,7 @@ permissions {
 - 核心通过同步存储抽象执行 append、原子 rewrite、snapshot read、remove 等操作；文件字节格式与操作计划由核心决定，适配器只落实 I/O 并回报失败。时钟、epoch、计数器与 sweep 触发也从平台注入。
 - **native adapter**：保留在 weaved，使用节点专用 result 目录与 `std::fs`；节点输出字节仍只留节点。
 - **WASM adapter**：由 dsh 宿主提供宿主专用 result 目录和同步文件操作；默认目录是 dsh home 下的 `grimoire/results`（0700，受信任插件配置可覆盖）；global 执行结果留宿主，不经过 global files storage domain，不映射成任意宿主目录。
-- global result 复用同一 Agent 隔离、id 校验、selector、TTL 和清理规则；`result_read` / `result_ls` 的 target 只决定选择节点 provider 还是宿主 provider。
+- global result 复用同一 Agent 隔离、id 校验、selector、TTL 和清理规则。`result_read` / `result_ls` 除选择节点或宿主 provider 外，还要求实际执行目标与 Agent 一致；同节点的不同工作区不能互读。`job_ls`、`wait` 与 `job_kill` 的控制地址不是跨目标读取凭据。
 - `packages/result-core-wasm` 不实现 fold、selector、压缩或清理策略。大段 body 以 typed bytes 穿越 WASM 边界，JSON/serde 只用于小型元数据，不让 TS 再解析 JSONL 或复制整套核心逻辑。
 - global MCP server 仍在宿主执行；不得为了复用节点 result 而把 global call 暗中转发到某个 node。
 

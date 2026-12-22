@@ -64,7 +64,7 @@ function renderPage(page: ResultReadResult, place: ResultPlace, id: string): str
  * Stored execution results, read from whichever provider holds them.
  *
  * A node or workspace place keeps the node's own provider: this source forwards
- * an id or a selector, and renders what came back. A listing's body is the
+ * the workspace as well as the id or selector. A listing's body is the
  * provider's page as it came — the shared renderer decides the rows, their order
  * and the page coordinates, so the only thing added here is the continuation
  * envelope. The host place asks the deployment's host provider the same question,
@@ -87,11 +87,10 @@ export function resultSource(rpc: RpcPort, agentId: string, host?: HostResultPor
     async list(place, selector) {
       const result = isHostPlace(place)
         ? await hostProvider().list(agentId, selector)
-        : await rpc.request<ResultListResult>(
-            place.node,
-            METHOD_RESULT_LIST,
-            selector === undefined ? {} : { selector },
-          )
+        : await rpc.request<ResultListResult>(place.node, METHOD_RESULT_LIST, {
+            ...(place.workspace === undefined ? {} : { workspace: place.workspace }),
+            ...(selector === undefined ? {} : { selector }),
+          })
       // The body is the shared renderer's page as it came: the rows, their order
       // and the page coordinates are decided once, so a node and the host store
       // read the same catalogue the same way.
@@ -106,6 +105,7 @@ export function resultSource(rpc: RpcPort, agentId: string, host?: HostResultPor
         ? await hostProvider().read(agentId, id, input)
         : await rpc.request<ResultReadResult>(place.node, METHOD_RESULT_READ, {
             id,
+            ...(place.workspace === undefined ? {} : { workspace: place.workspace }),
             ...(input.selector === undefined ? {} : { selector: input.selector }),
           })
       return textProduced(page, renderPage(page, place, id))

@@ -96,7 +96,7 @@ A result past the budget is read with `result_read`:
 { "resolved_as": "bash", "id": "7-1", "workdir": "/home/dev/proj/src" }
 ```
 
-A background call returns an id and no output. `result_read` reads it, `job_ls` rediscovers it, and `job_kill` stops it (`docs/jobs.md`). `timeout` is still required by the schema, but a background start is not sent a command budget: the job runs until it ends or is killed. When a background call supplies `description`, the job row and its `job_finished` advisory carry that summary as metadata; it never changes the command or its environment.
+A background call returns an id and no output. Use `result_read` with the original `shell` target and id. `job_ls` and `job_kill` control jobs on the node; the address in a job listing does not grant access to the output (`docs/jobs.md`). `timeout` is still required by the schema, but a background start is not sent a command budget: the job runs until it ends or is killed. When a background call supplies `description`, the job row and its `job_finished` advisory carry that summary as metadata; it never changes the command or its environment.
 
 After sealing the result, the node sends one `job_finished` advisory with the id and, for a workspace launch, its original workspace name. Copy the `result_read` call if the notice supplies one. Changing the default target does not change the job's address. `wait` can block for one or more jobs without polling.
 

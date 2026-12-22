@@ -95,8 +95,7 @@ pub(crate) struct Job {
   /// The caller's one-line label from `shell.start`, if it gave one. `label`
   /// stays the raw command: this is an addition, never a rewrite of it.
   description: Option<String>,
-  /// The agent the start named. It only prefixes the file; it is never part of
-  /// the name a caller copies.
+  /// Original agent label for completion notices, not the storage key.
   agent: Option<String>,
   /// The result this job writes.
   stream: Arc<Stream>,
@@ -180,11 +179,11 @@ impl JobManager {
     label: String,
     description: Option<String>,
     streams: Arc<StreamStore>,
-    agent: Option<String>,
+    owner: crate::stream::ResultOwner,
     max_bytes: u64,
   ) -> Result<Reservation<'_>, ProtocolError> {
     let handle = streams
-      .create(agent.as_deref())
+      .create(Some(&owner.key()))
       .map_err(|error| stream_error(&error))?;
     let stream = match Stream::attach(Arc::clone(&streams), handle.clone(), max_bytes) {
       Ok(stream) => stream,
@@ -225,7 +224,7 @@ impl JobManager {
       kind,
       label,
       description,
-      agent,
+      agent: owner.agent().map(str::to_owned),
       stream: Some(stream),
       displaced,
       committed: false,
@@ -242,7 +241,7 @@ impl JobManager {
   ) -> Result<Arc<Job>, ProtocolError> {
     Ok(
       self
-        .reserve(kind, label, None, streams, None, 64 * 1024)?
+        .reserve(kind, label, None, streams, Default::default(), 64 * 1024)?
         .commit(),
     )
   }

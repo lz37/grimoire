@@ -60,7 +60,7 @@ pub(crate) fn read(
 /// it a success.
 pub(super) fn sealed(
   streams: &Arc<StreamStore>,
-  agent: Option<String>,
+  owner: crate::stream::ResultOwner,
   document: &str,
 ) -> Result<(ReadPage, PendingResult), ProtocolError> {
   if document.len() as u64 > MAX_REPLY_BYTES {
@@ -68,7 +68,7 @@ pub(super) fn sealed(
   }
   let limits = streams.limits();
   let pending = PendingResult {
-    stream: Stream::foreground(Arc::clone(streams), agent, DEFAULT_RESULT_BYTES),
+    stream: Stream::foreground(Arc::clone(streams), Some(owner.key()), DEFAULT_RESULT_BYTES),
     published: false,
   };
   let stream = &pending.stream;

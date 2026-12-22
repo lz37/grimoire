@@ -457,6 +457,7 @@ pub(super) fn samples() -> Vec<Sample> {
     sample(
       "ResultReadParams",
       ResultReadParams {
+        workspace: Some("proj".into()),
         id: "3-1k".to_string(),
         selector: Some(vec!["100-200".to_string(), "raw".to_string()]),
       },
@@ -486,6 +487,13 @@ pub(super) fn samples() -> Vec<Sample> {
       },
     ),
     sample(
+      "ResultListParams",
+      ResultListParams {
+        workspace: Some("proj".into()),
+        selector: Some(vec!["1-10".into()]),
+      },
+    ),
+    sample(
       "ResultListResult",
       ResultListResult {
         results: vec![ResultInfo {
@@ -503,6 +511,7 @@ pub(super) fn samples() -> Vec<Sample> {
     sample(
       "ResultReleaseParams",
       ResultReleaseParams {
+        workspace: Some("proj".into()),
         id: "3-1k".to_string(),
       },
     ),

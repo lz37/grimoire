@@ -17,6 +17,8 @@ mod lifecycle;
 mod lsp;
 mod mcp;
 mod observe;
+#[cfg(unix)]
+mod results;
 mod workspace;
 mod writes;
 

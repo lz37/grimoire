@@ -51,8 +51,8 @@ export interface JobFinished {
 export interface JobFinishedNotice {
   /** The Agent that started the job, when the node recorded one. */
   readonly agent: string | undefined
-  /** Original alias, not an authorization decision or a node address. */
-  readonly workspace?: string
+  /** Original binding; neither field is an authorization decision. */
+  readonly workspace?: { readonly name: string; readonly root: string | undefined }
   /** The job itself. */
   readonly job: JobFinished
 }
@@ -87,10 +87,13 @@ export function asJobFinished(notice: NodeNotice): JobFinishedNotice | undefined
   // `exit_code` is likewise only written when the command ended with one.
   const code = 'exit_code' in data ? data.exit_code : undefined
   if (code !== undefined && !isCount(code)) return undefined
-  const workspace = 'workspace' in data ? data.workspace : undefined
+  const name = 'workspace' in data ? data.workspace : undefined
+  const root = 'workspace_root' in data ? data.workspace_root : undefined
+  if (name !== undefined && typeof name !== 'string') return undefined
+  if (root !== undefined && (typeof root !== 'string' || name === undefined)) return undefined
   return {
     agent: named,
-    ...(typeof workspace === 'string' ? { workspace } : {}),
+    ...(name === undefined ? {} : { workspace: { name, root } }),
     job: {
       id,
       status,
@@ -109,19 +112,23 @@ function isCount(value: unknown): value is number {
 /** A job lives on its authenticated node, never on the Agent's current default. */
 export function jobReadPlace(
   node: string,
-  workspace: string | undefined,
+  workspace: JobFinishedNotice['workspace'],
   permissions: Permissions | undefined,
   locate: (name: string) => WorkspaceLocation,
 ): Scope | undefined {
   if (permissions === undefined) return undefined
   if (workspace !== undefined) {
-    const location = locate(workspace)
+    const location = locate(workspace.name)
     if (
       location.kind === 'unique' &&
       location.node === node &&
-      evaluateTarget(permissions, { kind: 'workspace', workspace }, node) === 'allow'
+      location.path === workspace.root &&
+      evaluateTarget(permissions, { kind: 'workspace', workspace: workspace.name }, node) ===
+        'allow'
     )
-      return { node, workspace }
+      return { node, workspace: workspace.name }
+    // The node still knows the job ID, but cannot read a workspace-owned result.
+    return undefined
   }
   return evaluateTarget(permissions, { kind: 'node', node }) === 'allow' ? { node } : undefined
 }
@@ -131,7 +138,7 @@ export function jobFinishedText(place: Scope | undefined, job: JobFinished): str
   const settled = job.exitCode === undefined ? job.status : `${job.status}, exit ${job.exitCode}`
   const summary = `${JOB_FINISHED_LABEL} job ${job.id} finished (${settled}, ${job.lines} lines)`
   return place === undefined
-    ? `${summary}; no confirmed read target. Refresh workspaces with ws_ls, then rediscover accessible jobs with job_ls.`
+    ? `${summary}; no confirmed read target. Check the original shell target with result_ls when it is available. A job_ls target is for job control only.`
     : `${summary}; read: ${resultReadContinuation(place, job.id, JOB_FINISHED_SELECTOR)}`
 }
 
