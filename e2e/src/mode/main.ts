@@ -5,7 +5,7 @@ import { REPO_ROOT } from '../harness/context.ts'
 import { runSync } from '../harness/process.ts'
 import { ensureIdentity, sigilUrl, writeNodeConfig, writeProfile } from '../harness/profile.ts'
 
-import { BASH, CONTEXT, NODES, SH, SIGIL_PORT } from './config.ts'
+import { CONTEXT, NODES, SIGIL_PORT } from './config.ts'
 import { headlessPatchBody, writePatch, writeStandardPatch } from './patch.ts'
 import { runScenario } from './runner.ts'
 import { SCENARIOS } from './scenarios.ts'
@@ -86,8 +86,6 @@ export async function run(): Promise<number> {
       url,
       description: `field e2e node ${node.alias}`,
       machine: 'e2e-lab',
-      bash: BASH,
-      sh: SH,
     })
   }
   writePatch(keys)

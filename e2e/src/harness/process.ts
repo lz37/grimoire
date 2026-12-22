@@ -38,6 +38,10 @@ process.on('SIGINT', () => {
   killAll()
   process.exit(130)
 })
+process.on('SIGTERM', () => {
+  killAll()
+  process.exit(143)
+})
 
 export interface RunResult {
   readonly code: number | null
@@ -62,6 +66,6 @@ export function runSync(
     stderr += chunk.toString('utf8')
   })
   child.on('error', reject)
-  child.on('exit', (code) => resolve({ code, stdout, stderr }))
+  child.on('close', (code) => resolve({ code, stdout, stderr }))
   return promise
 }

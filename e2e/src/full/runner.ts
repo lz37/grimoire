@@ -5,10 +5,12 @@ import { readNdjson } from '../harness/events.ts'
 import { isListening, waitPort } from '../harness/ports.ts'
 import { start } from '../harness/process.ts'
 import { ensureIdentity, sigilUrl, writeNodeConfig, writeProfile } from '../harness/profile.ts'
-import { sleep, waitLog } from '../harness/wait.ts'
+import { waitLog } from '../harness/wait.ts'
 
-import { fullChecks, toolNames } from './checks.ts'
+import { FULL_NOTES_CONTENT, fullChecks, toolNames, toolOutcomeStats } from './checks.ts'
 import { API_KEY, BASE_URL, CONTEXT, MODEL, PORT } from './config.ts'
+
+import type { ChildProcess } from 'node:child_process'
 
 import type { DshEvent } from '../harness/events.ts'
 import type { Node } from '../harness/profile.ts'
@@ -21,6 +23,11 @@ const HOME = path.join(NODE.dir, 'home')
 const CONFIG = path.join(NODE.dir, 'weaved.toml')
 const WORKSPACE = 'proj'
 const OVERLAY = path.join(CONTEXT.runRoot, 'patch.yml')
+const STARTUP_TIMEOUT_MS = 60_000
+/** The whole startup plus turn wait is bounded; a stuck model cannot hang the run. */
+const RUN_TIMEOUT_MS = 600_000
+const REAP_TIMEOUT_MS = 5_000
+const FLUSH_TIMEOUT_MS = 10_000
 
 /** The overlay: the trusted key, no config hints, and the gateway provider. */
 function overlay(key: string): string {
@@ -99,6 +106,96 @@ function setupProfile(key: string): void {
   fs.writeFileSync(OVERLAY, overlay(key))
 }
 
+const remaining = (deadline: number): number => {
+  const left = deadline - Date.now()
+  if (left <= 0) throw new Error(`full run exceeded its ${RUN_TIMEOUT_MS} ms deadline`)
+  return left
+}
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  const expired = Promise.withResolvers<never>()
+  const timer = setTimeout(
+    () => expired.reject(new Error(`${label} timed out after ${timeoutMs} ms`)),
+    timeoutMs,
+  )
+  try {
+    return await Promise.race([promise, expired.promise])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+function didExit(child: ChildProcess): boolean {
+  return child.exitCode !== null || child.signalCode !== null
+}
+
+function waitForExit(child: ChildProcess, timeoutMs: number): Promise<void> {
+  if (didExit(child)) return Promise.resolve()
+  const { promise, resolve } = Promise.withResolvers<void>()
+  let timer: NodeJS.Timeout | undefined
+  const finish = (): void => {
+    child.off('exit', finish)
+    child.off('error', finish)
+    child.off('close', finish)
+    clearTimeout(timer)
+    resolve()
+  }
+  child.once('exit', finish)
+  child.once('error', finish)
+  child.once('close', finish)
+  timer = setTimeout(finish, timeoutMs)
+  return promise
+}
+
+async function stopChild(child: ChildProcess): Promise<void> {
+  if (didExit(child)) return
+  try {
+    child.kill('SIGKILL')
+  } catch {
+    // already gone
+  }
+  await waitForExit(child, REAP_TIMEOUT_MS)
+}
+
+/**
+ * Wait until a piped log stream has flushed its writes before anyone reads it.
+ * A stream that never finishes is destroyed after the bound and reported as a
+ * failure instead of silently disappearing.
+ */
+function finishStream(stream: fs.WriteStream, label: string): Promise<string | undefined> {
+  if (stream.writableFinished) return Promise.resolve(undefined)
+  if (stream.closed || stream.destroyed) return Promise.resolve(`${label} closed before flushing`)
+  const { promise, resolve } = Promise.withResolvers<string | undefined>()
+  let timer: NodeJS.Timeout | undefined
+  const cleanup = (): void => {
+    stream.off('finish', onFinish)
+    stream.off('close', onClose)
+    stream.off('error', onError)
+    clearTimeout(timer)
+  }
+  const onFinish = (): void => {
+    cleanup()
+    resolve(undefined)
+  }
+  const onClose = (): void => {
+    cleanup()
+    resolve(stream.writableFinished ? undefined : `${label} closed before flushing`)
+  }
+  const onError = (error: Error): void => {
+    cleanup()
+    resolve(`${label} failed: ${error.message}`)
+  }
+  stream.once('finish', onFinish)
+  stream.once('close', onClose)
+  stream.once('error', onError)
+  timer = setTimeout(() => {
+    cleanup()
+    stream.destroy()
+    resolve(`${label} did not flush within ${FLUSH_TIMEOUT_MS} ms`)
+  }, FLUSH_TIMEOUT_MS)
+  return promise
+}
+
 /**
  * Run the real-model turn and print the checklist result.
  *
@@ -110,9 +207,10 @@ function setupProfile(key: string): void {
  * environment, exactly as the deployment profile declares them.
  */
 export async function run(): Promise<number> {
+  const deadline = Date.now() + RUN_TIMEOUT_MS
   fs.mkdirSync(CONTEXT.logRoot, { recursive: true })
   fs.mkdirSync(ROOT, { recursive: true })
-  fs.writeFileSync(path.join(ROOT, 'notes.txt'), 'hello from the full e2e node\n')
+  fs.writeFileSync(path.join(ROOT, 'notes.txt'), FULL_NOTES_CONTENT)
   fs.writeFileSync(path.join(ROOT, 'alpha.txt'), 'alpha line\n')
   fs.writeFileSync(path.join(ROOT, 'beta.txt'), 'beta line\n')
   fs.writeFileSync(
@@ -134,27 +232,35 @@ export async function run(): Promise<number> {
     url,
     description: `full e2e node ${NODE.alias}`,
     machine: 'e2e-lab',
-    bash: '/bin/bash',
-    sh: '/bin/sh',
   })
   setupProfile(key)
 
   const logDir = CONTEXT.logRoot
   const nodeLog = path.join(logDir, 'weaved.log')
-  const stream = fs.createWriteStream(nodeLog, { flags: 'a' })
+  const nodeStream = fs.createWriteStream(nodeLog, { flags: 'a' })
+  // Model-issued commands and MCP processes must never inherit the gateway key.
+  const runtime = { PATH: process.env.PATH, LANG: process.env.LANG }
   const node = start(CONTEXT.weaved, ['--config', CONFIG, '--state-dir', STATE], {
-    env: { ...process.env, HOME },
+    cwd: ROOT,
+    env: { ...runtime, HOME },
   })
-  node.stdout?.pipe(stream)
-  node.stderr?.pipe(stream)
+  node.stdout?.pipe(nodeStream)
+  node.stderr?.pipe(nodeStream)
+  let nodeError: Error | undefined
+  node.once('error', (error) => {
+    nodeError = error
+  })
 
   const ndjson = path.join(logDir, 'dsh.stdout.log')
   const dshErr = path.join(logDir, 'dsh.stderr.log')
   const out = fs.createWriteStream(ndjson)
   const err = fs.createWriteStream(dshErr)
   const dsh = start(CONTEXT.dsh, ['--profile', 'full', '--patch', OVERLAY, '--json', task(ROOT)], {
+    // Keep repository instructions and real project files out of model context.
+    cwd: CONTEXT.runRoot,
     env: {
-      ...process.env,
+      ...runtime,
+      HOME: CONTEXT.runRoot,
       DSH_HOME: CONTEXT.dshHome,
       LITELLM_API_KEY: API_KEY,
       LITELLM_BASE_URL: BASE_URL,
@@ -163,27 +269,61 @@ export async function run(): Promise<number> {
   dsh.stdout?.pipe(out)
   dsh.stderr?.pipe(err)
   const exited = Promise.withResolvers<number>()
-  dsh.on('exit', (status) => exited.resolve(status ?? -1))
+  let dshError: Error | undefined
+  dsh.once('close', (status) => exited.resolve(status ?? -1))
+  dsh.once('error', (error) => {
+    dshError = error
+    exited.resolve(-1)
+  })
 
   let code = -1
+  let failure: string | undefined
   try {
-    await waitPort(PORT, 'dsh webserver', 60_000)
-    await waitLog(nodeLog, 'authenticated', NODE.alias, 60_000)
-    code = await exited.promise
+    await waitPort(PORT, 'dsh webserver', Math.min(STARTUP_TIMEOUT_MS, remaining(deadline)))
+    if (nodeError !== undefined) throw nodeError
+    await waitLog(
+      nodeLog,
+      'authenticated',
+      NODE.alias,
+      Math.min(STARTUP_TIMEOUT_MS, remaining(deadline)),
+    )
+    if (nodeError !== undefined) throw nodeError
+    code = await withTimeout(
+      exited.promise,
+      remaining(deadline),
+      `dsh exit (bounded by ${RUN_TIMEOUT_MS} ms)`,
+    )
+    if (dshError !== undefined) failure = `dsh process error: ${dshError.message}`
+  } catch (error) {
+    failure = error instanceof Error ? error.message : String(error)
   } finally {
-    node.kill('SIGKILL')
-    dsh.kill('SIGKILL')
-    await sleep(200)
+    // Every exit path reaps both children, including a startup failure or a
+    // turn that exceeded the bounded wait.
+    await Promise.all([stopChild(dsh), stopChild(node)])
+    const flushFailures = await Promise.all([
+      finishStream(out, 'dsh stdout log'),
+      finishStream(err, 'dsh stderr log'),
+      finishStream(nodeStream, 'weaved log'),
+    ])
+    for (const flushFailure of flushFailures) {
+      if (flushFailure === undefined) continue
+      failure = failure === undefined ? flushFailure : `${failure}; ${flushFailure}`
+    }
   }
 
   const events = readNdjson<DshEvent>(ndjson)
-  const checks = fullChecks(code, events)
+  const options = { node: NODE.alias, workspace: WORKSPACE, root: ROOT, mcpServer: 'full' }
+  const checks = fullChecks(code, events, options)
+  if (failure !== undefined) checks.push([false, failure])
+  const stats = toolOutcomeStats(events, options)
   const summary = checks.map(([ok, label]) => `${ok ? 'PASS' : 'FAIL'} ${label}`).join('\n')
+  const outcomes = `tool outcomes: calls=${stats.total} completed=${stats.completed} failed=${stats.failed} recovered=${stats.recovered} unrecovered=${stats.unrecovered.length} pending=${stats.pending.length}`
   fs.writeFileSync(
     path.join(logDir, 'summary.txt'),
-    `${summary}\n\ntools: ${toolNames(events).join(', ')}\n`,
+    `${summary}\n\n${outcomes}\ntools: ${toolNames(events).join(', ')}\n`,
   )
   console.log(summary)
+  console.log(outcomes)
   console.log(`artifact: ${logDir}`)
   return checks.every(([ok]) => ok) ? 0 : 1
 }

@@ -9,10 +9,12 @@ export interface DshEvent {
   readonly status?: string
   readonly result?: unknown
   readonly text?: unknown
+  readonly reason?: unknown
 }
 
 /** One tool call with the result it settled on, in call order. */
 export interface ToolRow {
+  readonly callId: string
   readonly tool: string
   readonly input: unknown
   status: string
@@ -64,21 +66,39 @@ const isToolResult = (
   typeof event.callId === 'string' &&
   typeof event.status === 'string'
 
-/** Pair every `tool_call` with its `tool_result`, in call order. */
+/**
+ * Pair every `tool_call` with its `tool_result` by `callId`, in call order.
+ *
+ * A duplicate call id cannot silently replace the first call: the repeated call
+ * stays pending so a corrupted stream is visible rather than masked. A result
+ * settles the first matching pending call only once.
+ */
 export function toolOutcomes(events: readonly DshEvent[]): ToolRow[] {
   const calls = new Map<string, ToolRow>()
   const order: ToolRow[] = []
   for (const event of events) {
     if (isToolCall(event)) {
-      const row: ToolRow = { tool: event.tool, input: event.input, status: 'pending', result: '' }
-      calls.set(event.callId, row)
+      const row: ToolRow = {
+        callId: event.callId,
+        tool: event.tool,
+        input: event.input,
+        status: 'pending',
+        result: '',
+      }
       order.push(row)
+      if (!calls.has(event.callId)) calls.set(event.callId, row)
+      continue
     }
     if (isToolResult(event)) {
       const row = calls.get(event.callId)
-      if (row === undefined) continue
+      if (row === undefined || row.status !== 'pending') continue
       row.status = event.status
-      row.result = typeof event.result === 'string' ? event.result : JSON.stringify(event.result)
+      row.result =
+        typeof event.result === 'string'
+          ? event.result
+          : event.result === undefined
+            ? ''
+            : (JSON.stringify(event.result) ?? '')
     }
   }
   return order
@@ -91,6 +111,19 @@ export function finalText(events: readonly DshEvent[]): string {
       event.type === 'text' && typeof event.text === 'string',
   )
   return texts.at(-1)?.text ?? ''
+}
+
+/**
+ * The terminal `final` event, present only after the turn committed its end.
+ *
+ * The stream's `text` events are partial assistant messages; a missing or
+ * truncated `final` must not be replaced by the last of them.
+ */
+export function terminalFinal(events: readonly DshEvent[]): DshEvent | undefined {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    if (events[index].type === 'final') return events[index]
+  }
+  return undefined
 }
 
 /** Parse a tool result that carries the structured value dsh validated. */

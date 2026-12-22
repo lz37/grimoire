@@ -12,9 +12,6 @@ export const SIGIL_PORT = 43827
 /** The loopback OpenAI-completions stub. Fixed for the same reason. */
 export const PROVIDER_PORT = 43120
 
-export const BASH = process.env.E2E_BASH ?? '/bin/bash'
-export const SH = process.env.E2E_SH ?? '/bin/sh'
-
 /** The two nodes every scenario can use. Both roots are directories named `root`. */
 export const NODES = {
   a: { alias: 'e2e-node', dir: path.join(CONTEXT.runRoot, 'node', 'a') },

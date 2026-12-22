@@ -26,15 +26,11 @@ export async function ensureIdentity(node: Node, weaved: string, url: string): P
   fs.mkdirSync(homeOf(node), { recursive: true })
   const identity = path.join(state, 'identity.toml')
   if (!fs.existsSync(identity)) {
-    const result = await runSync(weaved, [
-      'init',
-      '--sigil',
-      url,
-      '--name',
-      node.alias,
-      '--state-dir',
-      state,
-    ])
+    const result = await runSync(
+      weaved,
+      ['init', '--sigil', url, '--name', node.alias, '--state-dir', state],
+      { timeout: 30_000, killSignal: 'SIGKILL' },
+    )
     if (result.code !== 0) throw new Error(`weaved init failed: ${result.stderr}`)
   }
   const text = fs.readFileSync(identity, 'utf8')
@@ -47,14 +43,12 @@ export interface NodeConfigOptions {
   readonly url: string
   readonly description: string
   readonly machine: string
-  readonly bash: string
-  readonly sh: string
 }
 
 /** Write this node's config: no sandbox, no deny roots, one machine. */
 export function writeNodeConfig(
   node: Node,
-  { url, description, machine, bash, sh }: NodeConfigOptions,
+  { url, description, machine }: NodeConfigOptions,
 ): void {
   const toml = [
     `name = "${node.alias}"`,
@@ -67,8 +61,8 @@ export function writeNodeConfig(
     'direnv = false',
     '',
     '[shells]',
-    `bash = "${bash}"`,
-    `sh = "${sh}"`,
+    `bash = ${JSON.stringify(process.env.E2E_BASH ?? '/bin/bash')}`,
+    `sh = ${JSON.stringify(process.env.E2E_SH ?? '/bin/sh')}`,
     '',
   ].join('\n')
   fs.writeFileSync(configOf(node), toml)
