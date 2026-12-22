@@ -14,13 +14,13 @@ use sigil_protocol::error::{ErrorCode, ProtocolError};
 use sigil_protocol::rpc::mcp::McpServerState;
 use sigil_protocol::rpc::workspace::WorkspaceStatus;
 
-use super::process::{Instance, Slot, supervise, wait_closed};
+use super::process::{Instance, Slot, wait_closed};
 use super::{
-  CLOSE_TIMEOUT, Connect, Lifecycle, McpRuntime, McpScope, McpWorkspace, ScopeKey, WorkspaceMcp,
-  state,
+  Connect, Lifecycle, McpRuntime, McpScope, McpWorkspace, ScopeKey, WorkspaceMcp, state,
 };
 use crate::notices::NoticeContext;
 use crate::workspace::mcp::catalog::{Catalog, Resources};
+use crate::workspace::mcp::client::TransportKind;
 use crate::workspace::mcp::config::McpServer;
 use crate::workspace::mcp::tap::Tap;
 use crate::workspace::mcp::{IdleStop, REASON_STALE_REGISTRATION};
@@ -263,6 +263,7 @@ impl WorkspaceMcp {
     let catalog = Arc::new(Catalog::default());
     let resources = Arc::new(Resources::default());
     let tap = Arc::new(Tap::new());
+    let transport = TransportKind::from(&resolved.transport);
     let notice = NoticeContext::new(&self.notice, &config.name, Arc::clone(&self.notices));
     let mut closing = self.closing();
     let started = tokio::select! {
@@ -275,7 +276,10 @@ impl WorkspaceMcp {
             Arc::clone(&resources),
             Arc::clone(&tap),
             notice,
-            self.environment.env.clone(),
+            match config.transport {
+              crate::workspace::McpTransport::Stdio => self.environment.env.clone(),
+              crate::workspace::McpTransport::Network(_) => Default::default(),
+            },
         ) => Some(started),
     };
     let Some(started) = started else {
@@ -286,11 +290,9 @@ impl WorkspaceMcp {
     };
     match started {
       Ok(started) => {
-        let instance = Arc::new(Instance::new(started, catalog, resources, tap));
-        let supervising = Arc::clone(&instance.child);
-        let connection = Arc::clone(&instance.tap);
+        let instance = Arc::new(Instance::new(started, catalog, resources, tap, transport));
         if self.install(&config.name, Arc::clone(&instance)) {
-          supervise(connection, supervising, CLOSE_TIMEOUT);
+          instance.supervise();
           Ok(state(&config.name, WorkspaceStatus::Running, None))
         } else {
           // The close won the install race; end what was just started.

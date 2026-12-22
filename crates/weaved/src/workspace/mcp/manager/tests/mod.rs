@@ -11,6 +11,7 @@ mod calls;
 mod catalog;
 mod close;
 mod idle;
+mod network;
 mod process;
 mod registration;
 mod reload;

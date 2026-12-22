@@ -203,19 +203,27 @@ Failures never fail the open. A node that drops offline during the push, a rule 
 
 The six MCP tools are `mcp_ls`, `mcp_tool_describe`, `mcp_tool_call`, `mcp_res_ls`, `mcp_res`, and `mcp_reload`. All six accept `global`, `node:<node>`, or `ws:<workspace>`; a `global` call runs on the host plane, node and workspace calls run on weaved.
 
-A workspace's `.mcp.json` declares a `mcpServers` map. Each entry is:
+A workspace's `.mcp.json` declares a `mcpServers` map. The project needs neither `.lsp.json` nor a matching node or host entry:
 
 ```json
 {
   "mcpServers": {
-    "files": { "command": "mcp-files", "args": ["--root", "."], "env": { "MODE": "ro" } }
+    "files": { "command": "mcp-files", "args": ["--root", "."], "env": { "MODE": "ro" } },
+    "docs": {
+      "type": "http",
+      "url": "https://docs.example.org/mcp",
+      "headers": { "Authorization": "Bearer ${DOCS_TOKEN}" }
+    },
+    "legacy": { "type": "sse", "url": "https://legacy.example.org/sse" }
   }
 }
 ```
 
-- `command` is required and must be non-empty. `args` is an array of strings. `env` is a string-valued object.
+- For stdio (`type: "stdio"` or omitted), `command` is required and must be non-empty. `args` is an array of strings. `env` is a string-valued object. Only a node or workspace can run a command.
 - `${VAR}` in an env value is expanded from the node's environment; a missing variable fails that server's start. Command and args are never expanded.
-- Servers are started directly, never through a shell. The child's working directory is the workspace root unless the entry names `cwd`: a relative `cwd` resolves under the workspace root, an absolute one is used as given, and an empty `cwd` is refused.
+- Commands start directly, never through a shell. The child's working directory is the workspace root unless the entry names `cwd`: a relative `cwd` resolves under the workspace root, an absolute one is used as given, and an empty `cwd` is refused.
+- For network servers, `type: "http"` accepts JSON or streamed SSE replies. Use `type: "sse"` only for the older protocol with a separate message endpoint. There is no automatic protocol switch. Do not mix network entries with `command`, `args`, `env` or `cwd`.
+- Supply an absolute HTTPS `url` without embedded credentials. In optional `headers`, use environment references such as `Bearer ${DOCS_TOKEN}` rather than secrets. They resolve where the connection lives: dsh for `global`, weaved for `node:` and `ws:`. Plain HTTP is for loopback tests; an explicitly trusted private IP requires `allowInsecureHttp: true` and must not carry credentials. A legacy message endpoint must have the same origin.
 - Server names use the same alphabet as node names.
 
 Node-resident servers are declared in `weaved.toml` and start with the node; host servers are declared in the trusted `dsh-grimoire` plugin map and start with the plugin. Neither is read from a workspace file, and neither has an idle TTL.
@@ -269,7 +277,7 @@ Use `mcp_res_ls` with one `server` for the resource catalog. It answers one `| S
 }
 ```
 
-`arguments` is the tool's own argument object; omitting it means `{}`. `timeout` is required and is the request budget in milliseconds; the node cancels the MCP call at it. The result is the server's native `CallToolResult`, including `content`, optional `structuredContent`, `isError`, and `_meta`. `isError: true` is the upstream tool's answer, not a transport failure.
+`arguments` is the tool's own argument object; omitting it means `{}`. `timeout` is required and is the request budget in milliseconds; the node cancels the MCP call at it. The result is the server's native `CallToolResult`, including `content`, optional `structuredContent`, `isError`, and `_meta`. A tool rejection is shown as `{ "isError": true, "content": "…" }` even when its output is stored. It is not a transport failure.
 
 ```json
 { "target": "ws:proj", "server": "files", "uri": "file:///notes.md" }
@@ -279,7 +287,7 @@ Use `mcp_res_ls` with one `server` for the resource catalog. It answers one `| S
 
 The selector is a line range over that document with the default `folded:1-2000`; `raw` drops the numbering. Unread text carries `next_selector`, and the continuation reuses the original request URI. Resource reads never create a stored result or return an `id`; only `mcp_tool_call`, `shell`, and `lsp_request` execution output can cross the inline budget and become a stored result on the selected provider.
 
-`ws_open` performs the initial start for configured workspace servers. Ordinary MCP calls never implicitly restart a stopped or idle-reclaimed server; they answer `mcp_unavailable`, and `mcp_reload` is the recovery entrypoint. Prompts, MCP tasks, remote transport, and sampling are not exposed.
+`ws_open` performs the initial start for configured workspace servers. Ordinary MCP calls never implicitly restart a stopped or idle-reclaimed server; they answer `mcp_unavailable`, and `mcp_reload` is the recovery entrypoint. Releasing a network server closes the connection, not the remote process. If a call loses its response, check its effects before retrying; it is not automatically replayed. Prompts, MCP tasks, and sampling are not exposed.
 
 ### mcp_reload
 

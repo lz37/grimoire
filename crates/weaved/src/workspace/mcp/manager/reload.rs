@@ -1,16 +1,8 @@
 //! `mcp.reload`: one accepted reconcile per workspace and server.
 //!
-//! A reload re-reads `.mcp.json`, compares it with the configuration the
-//! workspace already had, and only touches the servers the comparison names:
-//!
-//! * **Added** — a name the new configuration declares that the old one did not.
-//!   An enabled entry starts from an empty slot; a disabled one stays stopped.
-//! * **Changed** — the same name with a different `enabled`, `command`, `args`,
-//!   `env` or `cwd`. The previous process ends and the new entry starts.
-//! * **Removed or disabled** — the previous process ends gracefully and the entry
-//!   is reported `stopped`.
-//! * **Unchanged** — nothing runs, nothing stops, and the current state is
-//!   reported.
+//! An explicit reload re-reads the selected definitions and establishes a
+//! fresh connection for every enabled target, even if its definition did not
+//! change. Removed or disabled targets stop. Omission selects the whole scope.
 //!
 //! Two properties make this safe to expose to a model:
 //!
@@ -63,14 +55,10 @@ type Jobs = BTreeMap<Key, Arc<ReloadQueue>>;
 
 /// What reconciling one configured name requires.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Reconcile {
-  /// The configuration is identical; the current state is reported, and a
-  /// running instance is touched because the reload still asked for it.
-  Unchanged,
-  /// A name the previous configuration did not declare. An empty slot starts.
-  Start(McpServer),
-  /// The same name with a different entry: the old process ends, the new starts.
-  Restart(McpServer),
+enum Reconcile {
+  /// Restart also launches a never-started, failed or reclaimed entry. Key the
+  /// decision by the desired definition, not by the caller's previous snapshot.
+  Restart(Arc<McpServer>),
   /// Removed or disabled: the process ends gracefully and the entry is stopped.
   Close,
 }
@@ -83,11 +71,9 @@ impl Reconcile {
   /// arrived out of order. A job that starts after one of those applies its
   /// decision only while the registry still asks for it; otherwise the newer
   /// accepted work owns the server and this job must not overwrite it.
-  /// `Unchanged` names no target, so it is always what the registry says.
   fn describes(&self, registered: Option<&McpServer>) -> bool {
     match self {
-      Reconcile::Unchanged => true,
-      Reconcile::Start(config) | Reconcile::Restart(config) => registered == Some(config),
+      Reconcile::Restart(config) => registered == Some(config.as_ref()),
       Reconcile::Close => registered.is_none_or(|server| !server.enabled),
     }
   }
@@ -160,7 +146,7 @@ struct AcceptedReload {
   job: Arc<ReloadJob>,
   decision: Reconcile,
   registry: Arc<Registry>,
-  workspace: McpWorkspace,
+  workspace: Arc<McpWorkspace>,
   server: String,
 }
 
@@ -227,12 +213,25 @@ impl McpRuntime {
     current: &McpWorkspace,
     requested: Option<&[String]>,
   ) -> Result<Vec<Arc<ReloadJob>>, ProtocolError> {
-    let targets = targets(previous, current, requested)?;
+    let selected = targets(previous, current, requested)?;
+    if selected.is_empty() {
+      return Ok(Vec::new());
+    }
+    let workspace = Arc::new(current.clone());
     Ok(
-      targets
+      selected
         .into_iter()
-        .map(|(server, decision)| {
-          self.begin_reload(Arc::clone(&registry), current.clone(), server, decision)
+        .map(|(server, enabled)| {
+          let decision = match enabled {
+            Some(config) => Reconcile::Restart(Arc::new(config.clone())),
+            None => Reconcile::Close,
+          };
+          self.begin_reload(
+            Arc::clone(&registry),
+            Arc::clone(&workspace),
+            server.to_string(),
+            decision,
+          )
         })
         .collect(),
     )
@@ -253,7 +252,7 @@ impl McpRuntime {
   fn begin_reload(
     self: &Arc<Self>,
     registry: Arc<Registry>,
-    workspace: McpWorkspace,
+    workspace: Arc<McpWorkspace>,
     server: String,
     decision: Reconcile,
   ) -> Arc<ReloadJob> {
@@ -272,6 +271,7 @@ impl McpRuntime {
       let mut state = queue.lock();
       if let Some((tail, accepted)) = state.tail()
         && *accepted == decision
+        && tail.outcome.borrow().is_none()
       {
         return Arc::clone(tail);
       }
@@ -372,20 +372,6 @@ impl McpRuntime {
     if !workspace.is_node() && registry.identity(&workspace.name) != Some(workspace.registration) {
       return state(server, WorkspaceStatus::Stopped, None);
     }
-    let registered = registered(registry, workspace, server);
-    let decision = if decision.describes(registered.as_ref()) {
-      decision
-    } else if matches!(&decision, Reconcile::Close)
-      && let Some(config) = registered
-      && config.enabled
-    {
-      // A removal that a re-added entry superseded still owns the old process:
-      // stop it and start the newest configuration instead of leaving the
-      // process the registry no longer describes running behind a `Start`.
-      Reconcile::Restart(config)
-    } else {
-      Reconcile::Unchanged
-    };
     let (entry, stale) = match self.entry(workspace) {
       Ok(pair) => pair,
       Err(error) => return state(server, WorkspaceStatus::Degraded, Some(error)),
@@ -393,19 +379,12 @@ impl McpRuntime {
     if let Some(stale) = stale {
       stale.close_all().await;
     }
+    // A newer re-add always owns its own restart, so a superseded close must
+    // not replace the connection on its behalf or refresh its idle clock.
+    if !decision.describes(registered(registry, workspace, server).as_ref()) {
+      return state(server, entry.status(server), entry.failure(server));
+    }
     let outcome = match decision {
-      Reconcile::Unchanged => {
-        // A reload that changes nothing is still a caller asking for this
-        // server, so it refreshes the idle clock exactly as a duplicate start
-        // does. The node scope is resident: it has no idle policy.
-        if !workspace.is_node()
-          && let Some(running) = entry.slot(server).running()
-        {
-          running.touch();
-        }
-        Ok(state(server, entry.status(server), entry.failure(server)))
-      }
-      Reconcile::Start(config) => entry.start(&config, &*self.env, &self.connect).await,
       Reconcile::Restart(config) => entry.restart(&config, &*self.env, &self.connect).await,
       Reconcile::Close => Ok(entry.stop_named(server).await),
     };
@@ -433,22 +412,20 @@ fn registered(registry: &Registry, workspace: &McpWorkspace, server: &str) -> Op
     .find(|entry| entry.name == server)
 }
 
-/// The selected servers and what each comparison requires, in configuration
-/// order.
+/// A selection borrows the enabled definition, or only a name for removal or
+/// disablement. Validation does not need to copy definitions or their secrets.
+type Target<'a> = (&'a str, Option<&'a McpServer>);
+
+/// The selected servers and their desired configurations, in configuration order.
 ///
 /// Every name the new configuration lists comes first, in its order; a name the
 /// new file removed follows, in the old configuration's order. An absent
 /// selection names every one of them, and an empty selection names none.
-fn targets(
-  previous: &McpWorkspace,
-  current: &McpWorkspace,
+fn targets<'a>(
+  previous: &'a McpWorkspace,
+  current: &'a McpWorkspace,
   requested: Option<&[String]>,
-) -> Result<Vec<(String, Reconcile)>, ProtocolError> {
-  let before: BTreeMap<&str, &McpServer> = previous
-    .servers
-    .iter()
-    .map(|server| (server.name.as_str(), server))
-    .collect();
+) -> Result<Vec<Target<'a>>, ProtocolError> {
   let after: BTreeMap<&str, &McpServer> = current
     .servers
     .iter()
@@ -490,28 +467,7 @@ fn targets(
   Ok(
     names
       .into_iter()
-      .map(|name| {
-        let decision = match (before.get(name), after.get(name)) {
-          (None, Some(config)) => {
-            if config.enabled {
-              Reconcile::Start((**config).clone())
-            } else {
-              Reconcile::Close
-            }
-          }
-          (Some(_), None) => Reconcile::Close,
-          (Some(config), Some(next)) if config == next => Reconcile::Unchanged,
-          (Some(_), Some(next)) => {
-            if next.enabled {
-              Reconcile::Restart((**next).clone())
-            } else {
-              Reconcile::Close
-            }
-          }
-          (None, None) => Reconcile::Unchanged,
-        };
-        (name.to_string(), decision)
-      })
+      .map(|name| (name, after.get(name).copied().filter(|entry| entry.enabled)))
       .collect(),
   )
 }

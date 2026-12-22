@@ -257,6 +257,7 @@ fn mcp_answers_keep_the_upstream_value_or_its_summary() {
   // A stored answer: the id addresses it, and the value is the summary.
   let stored = McpResult {
     value: to_json(McpSummary {
+      is_error: None,
       result: "ok\n".to_string(),
       bytes: 2,
       complete: true,

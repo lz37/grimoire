@@ -203,6 +203,35 @@ async fn a_selective_reload_leaves_the_other_servers_for_their_own_reload() {
 }
 
 #[tokio::test]
+async fn a_selected_unchanged_reload_starts_down_and_replaces_running_only_for_that_name() {
+  let harness = Harness::new();
+  let alpha = harness.server("alpha", Fixture::default());
+  let beta = harness.server("beta", Fixture::default());
+  let (registry, workspace) = project("mcp-reload-unchanged", &["alpha", "beta"]);
+  harness
+    .runtime
+    .start(&workspace, &[&workspace.servers[1]])
+    .await
+    .expect("start only beta");
+
+  for handshakes in 1..=2 {
+    let states = terminal_states(
+      rpc(
+        &harness,
+        &registry,
+        json!({"workspace":"proj", "servers":["alpha"]}),
+      )
+      .await,
+    );
+    assert_eq!(states, vec![state("alpha", WorkspaceStatus::Running)]);
+    assert_eq!(alpha.initializes(), handshakes);
+    assert_eq!(alpha.open(), 1);
+    assert_eq!(beta.initializes(), 1);
+    assert_eq!(beta.open(), 1);
+  }
+}
+
+#[tokio::test]
 async fn a_selective_node_reload_leaves_the_other_servers_for_their_own_reload() {
   let harness = Harness::new();
   let alpha = harness.server("alpha", Fixture::default());
@@ -300,7 +329,7 @@ async fn one_failed_start_keeps_the_other_servers_running_and_their_statuses() {
 }
 
 #[tokio::test]
-async fn a_reload_touches_only_the_names_the_configuration_changed() {
+async fn a_reload_without_a_selection_refreshes_every_enabled_entry() {
   let harness = Harness::new();
   let alpha = harness.server("alpha", Fixture::default());
   let beta = harness.server("beta", Fixture::default());
@@ -340,8 +369,8 @@ async fn a_reload_touches_only_the_names_the_configuration_changed() {
   assert_eq!(states[0].status, WorkspaceStatus::Running);
   assert_eq!(
     alpha.initializes(),
-    1,
-    "an unchanged server was never replaced"
+    2,
+    "an unchanged server also receives a fresh connection"
   );
   assert_eq!(alpha.open(), 1);
   assert_eq!(states[1].status, WorkspaceStatus::Running);
@@ -430,9 +459,11 @@ async fn concurrent_callers_share_one_reload_and_a_short_caller_only_stops_waiti
     .runtime
     .accept_reload(Arc::clone(&registry), &previous, &current, None)
     .expect("the first caller accepts");
+  // The next caller already sees the committed file. Added and unchanged
+  // snapshots targeting the same definition still share one handshake.
   let second = harness
     .runtime
-    .accept_reload(Arc::clone(&registry), &previous, &current, None)
+    .accept_reload(Arc::clone(&registry), &current, &current, None)
     .expect("the second caller joins");
   assert!(
     Arc::ptr_eq(&first[0], &second[0]),
@@ -511,15 +542,14 @@ async fn a_newer_configuration_is_reconciled_after_the_reload_it_superseded() {
     "the job the newer configuration was chained behind still answers"
   );
 
-  // A reload of the unchanged file is genuinely unchanged: the running process
-  // is still the one the newest configuration started.
+  // A later explicit reload refreshes the newest definition, not its predecessor.
   let states = terminal_states(rpc(&harness, &registry, json!({ "workspace": "proj" })).await);
   assert_eq!(states.len(), 1);
   assert_eq!(states[0].status, WorkspaceStatus::Running);
   assert_eq!(
     slow2.initializes(),
-    1,
-    "an unchanged reload does not restart the newest process"
+    2,
+    "a new reload restarts the newest process"
   );
   assert_eq!(slow2.open(), 1);
 }
@@ -535,7 +565,7 @@ async fn a_removal_superseded_by_a_re_added_entry_stops_the_old_process() {
   let (registry, previous) = project("mcp-reload-readd", &[]);
 
   // The original start is gated so the removal and the re-add are both accepted
-  // before it finishes; the queue therefore holds Close then Start.
+  // before it finishes; the queue therefore holds Close then Restart.
   configure(&previous.root, json!({ "slow": { "command": "slow" } }));
   let v2 = reload_all(&registry, "proj");
   let start = harness
@@ -576,7 +606,7 @@ async fn a_removal_superseded_by_a_re_added_entry_stops_the_old_process() {
       .expect("the superseded removal settles")
       .status,
     WorkspaceStatus::Running,
-    "the removal must reconcile the re-added configuration, not leave the old process"
+    "a superseded removal reports the existing state without closing the connection"
   );
   assert_eq!(
     readd[0]

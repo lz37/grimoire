@@ -225,12 +225,11 @@ async fn using_a_server_restarts_its_idle_window() {
   assert_eq!(stopped[0].idle_ms, 61_000);
 }
 
-/// A reload that changes nothing is still a caller asking for that server, so a
-/// successful reload restarts the workspace's idle window.
+/// The new connection gets a fresh idle window even on unchanged configuration.
 #[tokio::test]
-async fn an_unchanged_reload_restarts_the_idle_window() {
+async fn an_unchanged_reload_refreshes_the_idle_window_and_recovers_a_reclaimed_server() {
   let harness = Harness::new();
-  harness.server("alpha", Fixture::default());
+  let alpha = harness.server("alpha", Fixture::default());
   let (registry, workspace) = project("mcp-idle-reload", &["alpha"]);
   let server = &workspace.servers[0];
   harness
@@ -242,8 +241,7 @@ async fn an_unchanged_reload_restarts_the_idle_window() {
   tokio::time::pause();
   tokio::time::advance(Duration::from_secs(50)).await;
 
-  // The file declares the same entry, so the reconcile changes nothing; the
-  // selected server was still asked for by the reload.
+  // The same definition still gets a fresh connection and idle window.
   let staged = registry.prepare_mcp_reload("proj").expect("prepare");
   assert_eq!(staged.previous().servers, staged.current().servers);
   registry.commit_mcp_reload(&staged, None).expect("commit");
@@ -276,4 +274,20 @@ async fn an_unchanged_reload_restarts_the_idle_window() {
   let stopped = harness.runtime.reclaim(Duration::from_secs(60)).await;
   assert_eq!(stopped.len(), 1);
   assert_eq!(stopped[0].idle_ms, 61_000);
+  assert_eq!(alpha.initializes(), 2);
+
+  let jobs = harness
+    .runtime
+    .accept_reload(registry, &current, &current, Some(&["alpha".to_string()]))
+    .expect("reload the reclaimed server");
+  assert_eq!(
+    jobs[0].wait(Duration::from_secs(5)).await,
+    Some(state("alpha", WorkspaceStatus::Running))
+  );
+  assert_eq!(alpha.initializes(), 3);
+  harness
+    .runtime
+    .list(&current, &[&current.servers[0]], None)
+    .await
+    .expect("a reclaimed server answers again after explicit reload");
 }

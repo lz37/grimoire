@@ -293,3 +293,97 @@ fn a_missing_variable_names_the_server_and_the_variable() {
   assert_eq!(data["server"], "s");
   assert_eq!(data["variable"], "GONE");
 }
+
+#[test]
+fn node_and_workspace_accept_the_same_transports_without_resolving_credentials() {
+  let node = temp_dir("mcp-node-transports").join("weaved.toml");
+  std::fs::write(
+    &node,
+    r#"
+    [mcp.servers.local]
+    command = "private-program"
+    [mcp.servers.events]
+    type = "sse"
+    url = "https://example.test/sensitive-path"
+    enabled = false
+    [mcp.servers.remote]
+    type = "http"
+    url = "https://example.test/mcp"
+    [mcp.servers.remote.headers]
+    Authorization = "Bearer ${PREFIX}-${TOKEN}"
+  "#,
+  )
+  .unwrap();
+  let entries = discover_node(&node).unwrap();
+  let workspace = discovered(r#"{"mcpServers":{
+    "local":{"type":"stdio","command":"private-program"},
+    "events":{"type":"sse","url":"https://example.test/sensitive-path","enabled":false},
+    "remote":{"type":"http","url":"https://example.test/mcp","headers":{"authorization":"Bearer ${PREFIX}-${TOKEN}"}}
+  }}"#).unwrap();
+  assert_eq!(entries, workspace);
+  assert!(matches!(&entries[0].transport, McpTransport::Network(endpoint) if endpoint.legacy_sse));
+  assert!(!entries[0].enabled);
+  let remote = &entries[2];
+  let expanded = remote
+    .expanded(&lookup(&[("PREFIX", "sample"), ("TOKEN", "opaque-value")]))
+    .unwrap();
+  let McpTransport::Network(endpoint) = &expanded.transport else {
+    panic!("expected remote")
+  };
+  assert_eq!(
+    endpoint.headers["authorization"],
+    "Bearer sample-opaque-value"
+  );
+  let missing = remote.expanded(&lookup(&[])).unwrap_err();
+  assert_eq!(missing.reason(), Some(REASON_MCP_ENV_MISSING));
+  let debug = format!("{entries:?} {expanded:?} {missing:?}");
+  for value in [
+    "opaque-value",
+    "Bearer",
+    "private-program",
+    "sensitive-path",
+  ] {
+    assert!(!debug.contains(value));
+  }
+}
+
+#[test]
+fn malformed_node_table_is_not_a_removal() {
+  let node = temp_dir("mcp-node-table").join("weaved.toml");
+  std::fs::write(&node, "mcp = 42").unwrap();
+  assert_eq!(
+    discover_node(&node).unwrap_err().reason(),
+    Some(crate::workspace::REASON_CONFIG_INVALID)
+  );
+}
+
+#[test]
+fn invalid_transports_are_rejected_before_launch_without_printing_the_entry() {
+  let url = "https://example.test/canary";
+  for entry in [
+    json!({"type":"canary", "command":"canary"}),
+    json!({"url":url}),
+    json!({"command":"canary", "headers":{}}),
+    json!({"type":"http", "url":url, "args":[]}),
+    json!({"type":"sse", "url":url, "command":"canary"}),
+    json!({"type":"sse", "url":"https:canary"}),
+    json!({"type":"http", "url":"https://user:canary@example.test"}),
+    json!({"type":"http", "url":"https://example.test/${canary}"}),
+    json!({"type":"http", "url":"file:///canary"}),
+    json!({"type":"http", "url":"http://example.test/canary", "allowInsecureHttp":true}),
+    json!({"type":"sse", "url":"http://192.168.1.4/canary", "allowInsecureHttp":true, "headers":{"X-Test":"${VAR}"}}),
+    json!({"type":"http", "url":url, "allowInsecureHttp":"true"}),
+    json!({"type":"http", "url":url, "headers":{"Authorization":"Bearer canary"}}),
+    json!({"type":"http", "url":url, "headers":{"X-Id":"${canary"}}),
+    json!({"type":"http", "url":url, "headers":{"x-id":"ok", "X-Id":"canary"}}),
+    json!({"type":"http", "url":url, "headers":{"Host":"canary"}, "enabled":false}),
+    json!({"type":"http", "url":url, "headers":{"x-id":"canary\r\n"}}),
+  ] {
+    let error = discovered(&json!({"mcpServers":{"remote":entry}}).to_string()).unwrap_err();
+    assert_eq!(
+      error.reason(),
+      Some(crate::workspace::REASON_CONFIG_INVALID)
+    );
+    assert!(!format!("{error:?}").contains("canary"));
+  }
+}

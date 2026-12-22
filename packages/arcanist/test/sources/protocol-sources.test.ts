@@ -539,6 +539,20 @@ describe('mcp source', () => {
     expect(call.text).toBe('first\nsecond')
   })
 
+  it('distinguishes a stored rejection from a transport error and still supplies its read hint', async () => {
+    const { port } = makeRpc(() => ({
+      value: { isError: true, result: 'invalid input', bytes: 70000, complete: true, parts: [] },
+      id: '3-1k',
+      facts: mcpFacts,
+    }))
+    const call = await mcpSource(port).call(scope, 'files', 'read_file', {})
+    expect(call.isError).toBe(true)
+    expect(JSON.parse(call.text!)).toEqual({
+      isError: true,
+      content: expect.stringMatching(/invalid input[\s\S]+result_read .*ws:proj.*3-1k/u),
+    })
+  })
+
   it('renders a stored answer as its tail, its skipped blocks and a result hint', async () => {
     const summary = {
       result: 'tail line\n',
@@ -822,8 +836,12 @@ describe('host MCP plane', () => {
     ])
   })
 
-  it('keeps a tool-level isError answer a successful host call', async () => {
-    const upstream = { content: [{ type: 'text', text: 'bad arguments' }], isError: true }
+  it('keeps the host answer intact but flags tool rejection without rendering private metadata', async () => {
+    const upstream = {
+      content: [{ type: 'text', text: 'bad arguments' }],
+      isError: true,
+      _meta: { internal: 'private' },
+    }
     const call = vi.fn(async () => ({ value: upstream, facts: mcpFacts }))
     const source = mcpSource(unusedRpc(), hostPort(vi.fn(), call))
 
@@ -835,7 +853,8 @@ describe('host MCP plane', () => {
     )
 
     expect(outcome.value).toBe(upstream)
-    expect(outcome.text).toBe('bad arguments')
+    expect(outcome.isError).toBe(true)
+    expect(JSON.parse(outcome.text!)).toEqual({ isError: true, content: 'bad arguments' })
   })
 
   it('renders a host overflow as the node summary and a global continuation', async () => {

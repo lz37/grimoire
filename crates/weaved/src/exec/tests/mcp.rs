@@ -190,6 +190,7 @@ fn node_server(name: &str, command: &str, enabled: bool) -> crate::workspace::Mc
   crate::workspace::McpServer {
     name: name.to_string(),
     enabled,
+    transport: crate::workspace::McpTransport::Stdio,
     command: command.to_string(),
     args: Vec::new(),
     env: std::collections::BTreeMap::new(),

@@ -245,10 +245,9 @@ pub const MAX_ENVIRONMENT_TIMEOUT_MS: u64 = 300_000;
 /// without a workspace re-reads `[mcp.servers]` and reconciles it.
 ///
 /// A `[mcp.servers.<name>]` entry is the same declaration a workspace's
-/// `.mcp.json` holds — `command`, `args`, `env`, `cwd`, optional `enabled` — and
-/// is parsed by the same code, so there is one schema and one set of errors.
-/// `cwd` is relative to the directory of *this* file, or absolute.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// `.mcp.json` holds: stdio, Streamable HTTP, or legacy SSE. Both use the same
+/// parser. A relative stdio `cwd` resolves from the directory of *this* file.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpConfig {
   #[serde(default = "default_idle_ms", skip_serializing_if = "is_default_idle")]
@@ -258,6 +257,16 @@ pub struct McpConfig {
   /// at every reload.
   #[serde(default, skip_serializing_if = "toml::Table::is_empty")]
   pub servers: toml::Table,
+}
+
+// Raw entries can contain headers, URLs and process environment values.
+impl std::fmt::Debug for McpConfig {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("McpConfig")
+      .field("idle_ms", &self.idle_ms)
+      .field("server_count", &self.servers.len())
+      .finish_non_exhaustive()
+  }
 }
 
 impl McpConfig {

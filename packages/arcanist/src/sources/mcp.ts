@@ -62,14 +62,18 @@ function factsNotes(facts: Facts, place: ResultPlace, id: string): string[] {
   return notes
 }
 
+// A successful RPC may still be a tool rejection. Session events keep the
+// rendered content, not the canonical value. Preserve the bit there too,
+// without exposing private upstream metadata or changing successful text.
+function callAnswer(value: Json, text: string): Produced {
+  if (recordOf(value)?.isError !== true) return textProduced(value, text)
+  return { value, isError: true, text: JSON.stringify({ isError: true, content: text }) }
+}
+
 /** One bounded dynamic answer: the upstream value when it fit, the summary when it did not. */
-function bounded(
-  result: McpResult,
-  place: ResultPlace,
-  render: (value: unknown) => string,
-): Produced {
+function bounded(result: McpResult, place: ResultPlace): Produced {
   if (result.id === undefined) {
-    return textProduced(result.value as Json, render(result.value))
+    return callAnswer(result.value as Json, renderContent(result.value))
   }
   const id = result.id
   const summary = result.value as McpSummary
@@ -88,7 +92,7 @@ function bounded(
   }
   notes.push(...factsNotes(result.facts, place, id))
   const tail = summary.result.endsWith('\n') ? summary.result.slice(0, -1) : summary.result
-  return textProduced(summary, [tail, ...notes].filter((part) => part.length > 0).join('\n'))
+  return callAnswer(summary, [tail, ...notes].filter((part) => part.length > 0).join('\n'))
 }
 
 /**
@@ -325,7 +329,7 @@ export function mcpSource(rpc: RpcPort, host?: HostMcpPort): McpSource {
         options === undefined
           ? await rpc.request<McpResult>(current.node, METHOD_MCP_CALL, params)
           : await rpc.request<McpResult>(current.node, METHOD_MCP_CALL, params, options)
-      return bounded(result, current, renderContent)
+      return bounded(result, current)
     },
 
     async resource(scope, server, uri, selector) {
@@ -448,7 +452,7 @@ export function mcpSource(rpc: RpcPort, host?: HostMcpPort): McpSource {
       const result = await hostOf(host).call(server, tool, args, options)
       // A host overflow is the same envelope: the tail, its block facts and a
       // result continuation owned by the host provider.
-      return bounded(result, { kind: 'global' }, renderContent)
+      return bounded(result, { kind: 'global' })
     },
   }
 }

@@ -1116,8 +1116,7 @@ async fn every_mcp_method_is_answered_on_the_streaming_path() {
     "a fitting answer stores nothing; its value is the whole answer"
   );
 
-  // An unchanged configuration reconciles to the state it already has: the
-  // method answers every selected server without replacing a running process.
+  // A targeted reload replaces the selected connection even on the same file.
   let (stream, _stop) = task(request(
     "q1",
     METHOD_MCP_RELOAD,
@@ -1133,7 +1132,7 @@ async fn every_mcp_method_is_answered_on_the_streaming_path() {
   assert_eq!(
     reloaded.servers[0].status,
     WorkspaceStatus::Running,
-    "an unchanged server is reported untouched, not restarted"
+    "the selected server is running after the reload"
   );
 
   let (stream, _stop) = task(request(
@@ -1332,6 +1331,7 @@ async fn a_large_call_is_stored_and_readable_through_result() {
   harness.server(
     "alpha",
     Fixture::default().answers(json!({
+        "isError": true,
         "content": [{ "type": "text", "text": text }],
     })),
   );
@@ -1361,6 +1361,7 @@ async fn a_large_call_is_stored_and_readable_through_result() {
     .id
     .clone()
     .expect("an answer over the budget is stored");
+  assert_eq!(answer.value["isError"], true);
   let summary: McpSummary = serde_json::from_value(answer.value).expect("summary shape");
   assert_eq!(answer.facts.parts.len(), 1);
   assert_eq!(summary.parts, answer.facts.parts);
@@ -1690,12 +1691,12 @@ async fn a_reload_with_a_waiting_caller_answers_each_server_state() {
       ("quick", WorkspaceStatus::Running),
       ("slow", WorkspaceStatus::Running),
     ],
-    "the answer is in configured (name-ordered) order, and an unchanged server stays up while a new one starts"
+    "the answer is in configured (name-ordered) order, regardless of handshake latency"
   );
   assert_eq!(
     slow.initializes(),
-    1,
-    "the unchanged server was not replaced"
+    2,
+    "the unchanged server was also replaced"
   );
   assert_eq!(quick.initializes(), 1);
 }
@@ -1950,8 +1951,8 @@ async fn a_node_reload_adds_changes_removes_and_disables_servers() {
   }
   assert_eq!(
     alpha.initializes(),
-    1,
-    "an unchanged server is not restarted"
+    2,
+    "joined callers restart an unchanged node server exactly once"
   );
   assert_eq!(beta.open(), 1);
 
@@ -1978,8 +1979,8 @@ async fn a_node_reload_adds_changes_removes_and_disables_servers() {
   };
   assert_eq!(states[0].server, "alpha");
   assert_eq!(states[0].status, WorkspaceStatus::Running);
-  assert_eq!(alpha.initializes(), 2, "a changed entry restarted");
-  assert_eq!(beta.initializes(), 1, "beta was unchanged");
+  assert_eq!(alpha.initializes(), 3, "a changed entry restarted");
+  assert_eq!(beta.initializes(), 2, "the omitted selection includes beta");
 
   // Removed and disabled: both end gracefully and report stopped.
   crate::workspace::mcp::test_server::write_node_entries(

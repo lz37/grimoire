@@ -169,13 +169,25 @@ impl McpRuntime {
       .peer
       .send_cancellable_request(request, PeerRequestOptions::no_options())
       .await
-      .map_err(|error| client::service_failure(REASON_MCP_CALL_FAILED, &config.name, &error))?;
+      .map_err(|error| {
+        client::service_failure(
+          REASON_MCP_CALL_FAILED,
+          &config.name,
+          instance.transport,
+          &error,
+        )
+      })?;
     // The SDK's own request id is this call's identity: the recorded answer is
     // looked up by it, never by the tool name or the arguments.
     let id = handle.id.clone();
-    let reply = answer(&instance.peer, handle)
-      .await
-      .map_err(|error| client::service_failure(REASON_MCP_CALL_FAILED, &config.name, &error))?;
+    let reply = answer(&instance.peer, handle).await.map_err(|error| {
+      client::service_failure(
+        REASON_MCP_CALL_FAILED,
+        &config.name,
+        instance.transport,
+        &error,
+      )
+    })?;
     match reply {
       ServerResult::CallToolResult(result) => {
         let result_frame = recorded_call(&instance.tap, &id, &config.name)?;
@@ -188,12 +200,7 @@ impl McpRuntime {
         Err(unsupported(workspace, config, name, "input_required"))
       }
       ServerResult::CreateTaskResult(_) => Err(unsupported(workspace, config, name, "task")),
-      other => Err(unsupported(
-        workspace,
-        config,
-        name,
-        &format!("unrecognized answer {other:?}"),
-      )),
+      _ => Err(unsupported(workspace, config, name, "unrecognized")),
     }
   }
 }
@@ -243,11 +250,14 @@ async fn enumerate(instance: &Instance, config: &McpServer) -> Result<Vec<Value>
   loop {
     let generation = instance.catalog.generation();
     let mark = instance.tap.mark();
-    let listed = instance
-      .peer
-      .list_all_tools()
-      .await
-      .map_err(|error| client::service_failure(REASON_MCP_LIST_FAILED, &config.name, &error))?;
+    let listed = instance.peer.list_all_tools().await.map_err(|error| {
+      client::service_failure(
+        REASON_MCP_LIST_FAILED,
+        &config.name,
+        instance.transport,
+        &error,
+      )
+    })?;
     let mut typed = Vec::with_capacity(listed.len());
     for tool in listed {
       typed.push(serde_json::to_value(tool).map_err(|error| encode_failure(&config.name, &error))?);
@@ -378,17 +388,17 @@ impl Drop for Withdrawn {
 
 /// The refusal for one server that is not running.
 ///
-/// A workspace scope has its own status surface — the workspace record reports
-/// `degraded` — so its refusal stays exactly what it always was. The node scope
-/// has no workspace to carry that, so the retained start failure travels with
-/// the refusal and is what `mcp.list` reports for it.
+/// Node entries have no workspace status surface. For remote entries retain
+/// sanitized negotiation and authentication failures in either scope.
 fn refusal(
   workspace: &McpWorkspace,
   config: &McpServer,
   absent: Absent,
   failure: Option<ProtocolError>,
 ) -> ProtocolError {
-  match (workspace.is_node(), failure) {
+  let explain =
+    workspace.is_node() || matches!(config.transport, crate::workspace::McpTransport::Network(_));
+  match (explain, failure) {
     (true, Some(failure)) => ProtocolError::new(
       ErrorCode::McpUnavailable,
       format!(
@@ -647,7 +657,14 @@ impl McpRuntime {
       .peer
       .read_resource(ReadResourceRequestParams::new(uri.to_string()))
       .await
-      .map_err(|error| client::service_failure(REASON_MCP_RESOURCE_FAILED, &config.name, &error))?;
+      .map_err(|error| {
+        client::service_failure(
+          REASON_MCP_RESOURCE_FAILED,
+          &config.name,
+          instance.transport,
+          &error,
+        )
+      })?;
     let mut contents = Vec::new();
     let mut blocks = Vec::new();
     let mut bodies = Vec::new();
@@ -728,14 +745,24 @@ async fn enumerate_resources(
   loop {
     let generation = instance.resources.generation();
     let resources = instance.peer.list_all_resources().await.map_err(|error| {
-      client::service_failure(REASON_MCP_RESOURCES_FAILED, &config.name, &error)
+      client::service_failure(
+        REASON_MCP_RESOURCES_FAILED,
+        &config.name,
+        instance.transport,
+        &error,
+      )
     })?;
     let templates = instance
       .peer
       .list_all_resource_templates()
       .await
       .map_err(|error| {
-        client::service_failure(REASON_MCP_RESOURCES_FAILED, &config.name, &error)
+        client::service_failure(
+          REASON_MCP_RESOURCES_FAILED,
+          &config.name,
+          instance.transport,
+          &error,
+        )
       })?;
     let snapshot = ResourceSnapshot {
       resources: encoded(&config.name, resources)?,
@@ -829,6 +856,7 @@ mod tests {
     McpServer {
       name: "alpha".to_string(),
       enabled: true,
+      transport: crate::workspace::McpTransport::Stdio,
       command: "alpha".to_string(),
       args: Vec::new(),
       env: BTreeMap::new(),

@@ -488,6 +488,25 @@ fn a_node_entry_outside_the_workspace_schema_is_a_config_error() {
 }
 
 #[test]
+fn network_config_diagnostics_do_not_print_endpoint_or_credentials() {
+  let text = concat!(
+    "name = 'box'\nsigil = 'wss://dsh.example.com/sigil'\n",
+    "[mcp.servers.docs]\ntype = 'http'\n",
+    "url = 'https://private.example.org/service'\n",
+    "headers = { Authorization = 'Bearer ${SECRET_REFERENCE}' }\n",
+  );
+  let config = Config::load(&write_sample(text)).expect("valid network server");
+  let diagnostic = format!("{config:?}");
+  assert!(!diagnostic.contains("private.example.org"));
+  assert!(!diagnostic.contains("SECRET_REFERENCE"));
+  assert!(
+    config
+      .to_toml()
+      .expect("round trip")
+      .contains("${SECRET_REFERENCE}")
+  );
+}
+#[test]
 fn a_node_table_round_trips_and_reloads_from_its_file() {
   let mut config = sample();
   config.mcp.servers =

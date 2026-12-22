@@ -82,6 +82,7 @@ mod catalog;
 mod client;
 pub(crate) mod config;
 mod manager;
+mod network;
 mod tap;
 
 #[cfg(test)]
@@ -107,7 +108,7 @@ use sigil_protocol::rpc::shared::{
 };
 
 pub use self::config::McpServer;
-pub(crate) use self::config::discover;
+pub(crate) use self::config::{McpTransport, discover};
 use self::manager::ReloadJob;
 pub use self::manager::{McpCloseReport, McpRuntime, REASON_MCP_RELOAD_IN_PROGRESS};
 use crate::exec::{StreamTask, Terminal, cancelled, deadline_error, decode, encode};
@@ -824,6 +825,7 @@ fn bounded(
     None => value,
     Some(_) => {
       let summary = McpSummary {
+        is_error: value.get("isError").and_then(serde_json::Value::as_bool),
         result: stream.tail().body,
         bytes: blocks.iter().map(|block| block.bytes).sum(),
         complete: facts.incomplete_reason.is_none()

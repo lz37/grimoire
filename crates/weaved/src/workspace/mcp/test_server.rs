@@ -380,6 +380,7 @@ impl Fixtures {
     Ok(Started {
       service,
       child: None,
+      bridge: None,
     })
   }
 }

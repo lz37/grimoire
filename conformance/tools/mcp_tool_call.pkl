@@ -3,7 +3,7 @@ import "shared/Tool.pkl"
 tool = new Tool.Tool {
   name = "mcp_tool_call"
   description =
-    "Call one tool exposed by an MCP server; oversized execution output may become a stored result on the selected node or global host."
+    "Call one MCP tool. An isError response is a tool rejection. Read oversized output with `result_read` on the same target."
   adapter = "mcp.tool_call"
   resultable = true
 

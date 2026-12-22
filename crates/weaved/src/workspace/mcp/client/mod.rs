@@ -1,7 +1,7 @@
-//! Starting one MCP server process and speaking the protocol to it.
+//! Connecting to one MCP server over owned stdio or a remote endpoint.
 //!
 //! The protocol is the SDK's, not a hand-rolled one: [`rmcp`] owns the framing, the
-//! `initialize` handshake, request ids, `tools/list` pagination and the
+//! `server/discover` or `initialize` negotiation, request ids, `tools/list` pagination and the
 //! `notifications/cancelled` a dropped request sends upstream. What this module
 //! adds is the three things the SDK cannot know on its own:
 //!
@@ -36,23 +36,24 @@ use process_wrap::tokio::JobObject;
 #[cfg(unix)]
 use process_wrap::tokio::ProcessGroup;
 use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
-use rmcp::model::{ClientCapabilities, ClientConfig, Implementation};
+use rmcp::model::{ClientCapabilities, ClientConfig, Implementation, ProtocolVersion};
 use rmcp::service::{
-  ClientInitializeError, MaybeSendFuture, NotificationContext, RoleClient, RunningService,
+  ClientInitializeError, ClientLifecycleMode, ClientServiceExt, MaybeSendFuture,
+  NotificationContext, RoleClient, RunningService,
 };
 use rmcp::transport::IntoTransport;
 use rmcp::transport::async_rw::AsyncRwTransport;
-use rmcp::{ClientCacheConfig, ClientHandler, ServiceError, ServiceExt};
+use rmcp::{ClientCacheConfig, ClientHandler, ServiceError};
 use serde_json::{Value, json};
 use sigil_protocol::error::{ErrorCode, ProtocolError};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use super::REASON_MCP_START_FAILED;
 use super::catalog::{Catalog, ResourceCapability, Resources};
 use super::config::McpServer;
 use super::tap::Tap;
-use crate::fs::path;
+use super::{REASON_MCP_START_FAILED, network};
 use crate::notices::NoticeContext;
+use crate::workspace::McpTransport;
 
 /// The client a connection runs: a catalog watcher over the SDK's client service.
 pub(crate) type ToolClient = CatalogWatcher;
@@ -68,6 +69,7 @@ pub(crate) struct CatalogWatcher {
   catalog: Arc<Catalog>,
   resources: Arc<Resources>,
   notice: NoticeContext,
+  protocol: ProtocolVersion,
 }
 
 impl CatalogWatcher {
@@ -80,6 +82,7 @@ impl CatalogWatcher {
       catalog,
       resources,
       notice,
+      protocol: ProtocolVersion::LATEST_WITH_INITIALIZE,
     }
   }
 
@@ -129,26 +132,44 @@ impl ClientHandler for CatalogWatcher {
       ClientCapabilities::default(),
       Implementation::new("weaved", env!("CARGO_PKG_VERSION")),
     )
+    .with_protocol_version(self.protocol.clone())
   }
 }
 
-/// A started connection: the SDK service that owns the protocol, and the child it
-/// speaks to.
-pub(crate) struct Started {
-  pub(crate) service: RunningService<RoleClient, ToolClient>,
-  /// `None` when the peer is in-process (the tests' fixture), which has no child
-  /// to end.
-  pub(crate) child: Option<Box<dyn ChildWrapper>>,
+/// Which kind of transport a live connection actually uses.
+///
+/// The full [`McpTransport`] carries endpoint credentials; a live instance and
+/// the error path only need this distinction, so they remember the tag instead
+/// of cloning a configuration snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TransportKind {
+  Stdio,
+  Network,
 }
 
-/// Start `server` in `root` and complete the `initialize` handshake.
-///
-/// A failure here is one server's failure and carries the reason it could not be
-/// started, because the caller reports it next to the servers that did start. A
-/// future dropped mid-handshake drops the child with it: `KillOnDrop` is the
-/// guarantee that an abandoned start leaves no process behind, and the wrappers
-/// make the child the root of its own tree so that "no process" means the tree too.
-#[allow(clippy::too_many_arguments)]
+impl From<&McpTransport> for TransportKind {
+  fn from(transport: &McpTransport) -> Self {
+    match transport {
+      McpTransport::Stdio => Self::Stdio,
+      McpTransport::Network(_) => Self::Network,
+    }
+  }
+}
+
+/// The SDK owns the connection. Only stdio additionally owns a local process.
+pub(crate) struct Started {
+  pub(crate) service: RunningService<RoleClient, ToolClient>,
+  /// `None` for network and in-process peers.
+  pub(crate) child: Option<Box<dyn ChildWrapper>>,
+  /// The network bridge finishes session teardown after SDK transport EOF.
+  pub(crate) bridge: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// Keep the entire network startup below rmcp Auto's ten-second discovery
+/// timeout. Only a protocol response, never silence, may trigger initialization.
+const NETWORK_START_TIMEOUT: Duration = Duration::from_secs(9);
+
+/// Both connection types run the SDK and tap over the same JSON-RPC framing.
 pub(crate) async fn connect(
   server: &McpServer,
   root: &Path,
@@ -158,12 +179,55 @@ pub(crate) async fn connect(
   notice: NoticeContext,
   base_env: &BTreeMap<String, String>,
 ) -> Result<Started, ProtocolError> {
-  let program = Path::new(&server.command).to_path_buf();
-  let args = server.args.clone();
+  let mut client = CatalogWatcher::new(catalog, resources, notice);
+  if let McpTransport::Network(endpoint) = &server.transport {
+    let start = async {
+      let (stream, mut bridge) = network::connect(endpoint)
+        .await
+        .map_err(|detail| start_failure(server, detail))?;
+      let (reader, writer) = tokio::io::split(stream);
+      client.protocol = if endpoint.legacy_sse {
+        ProtocolVersion::V_2024_11_05
+      } else {
+        ProtocolVersion::LATEST
+      };
+      let service = match handshake(recorded(reader, writer, tap), client).await {
+        Ok(service) => service,
+        Err(error) => {
+          let detail = bridge
+            .startup_failure()
+            .unwrap_or_else(|| handshake_failure(&error));
+          return Err(start_failure(server, detail));
+        }
+      };
+      // The SDK reports the handshake complete as soon as it writes the
+      // initialized notification (or discovers a stateless server). Wait for
+      // the bridge to observe the corresponding HTTP exchange under the same
+      // startup budget so a rejected or blocked notification is not Running.
+      bridge
+        .ready()
+        .await
+        .map_err(|detail| start_failure(server, detail))?;
+      Ok(Started {
+        service,
+        child: None,
+        bridge: Some(bridge.into_task()),
+      })
+    };
+    return tokio::time::timeout(NETWORK_START_TIMEOUT, start)
+      .await
+      .map_err(|_| {
+        ProtocolError::new(
+          ErrorCode::Timeout,
+          format!("MCP server {} connection timed out", server.name),
+        )
+        .with_data(json!({"reason": REASON_MCP_START_FAILED, "server": server.name}))
+      })?;
+  }
   let directory = server.directory(root);
-  let mut command = CommandWrap::with_new(&program, |process| {
+  let mut command = CommandWrap::with_new(&server.command, |process| {
     process
-      .args(&args)
+      .args(&server.args)
       .current_dir(&directory)
       .stdin(Stdio::piped())
       .stdout(Stdio::piped())
@@ -180,53 +244,56 @@ pub(crate) async fn connect(
   });
   command.wrap(KillOnDrop);
   configure_tree(&mut command);
-  let mut child = command.spawn().map_err(|error| {
+  let child = command.spawn().map_err(|error| {
     start_failure(
       server,
-      root,
-      format!("cannot run {}: {error}", server.command),
+      format!("cannot run the configured program: {error}"),
     )
   })?;
-  let Some(stdin) = child.stdin().take() else {
-    // A server nobody can talk to is ended here rather than left to the drop of
-    // a child that may already have started a tree of its own.
-    let _ = child.start_kill();
-    return Err(start_failure(
-      server,
-      root,
-      format!("{} has no stdin pipe", server.command),
-    ));
-  };
-  let Some(stdout) = child.stdout().take() else {
-    let _ = child.start_kill();
-    return Err(start_failure(
-      server,
-      root,
-      format!("{} has no stdout pipe", server.command),
-    ));
-  };
-  let transport = AsyncRwTransport::new(
-    RecordedRead::new(stdout, Arc::clone(&tap)),
-    RecordedWrite::new(stdin, tap),
-  );
-  let service = match handshake(transport, CatalogWatcher::new(catalog, resources, notice)).await {
-    Ok(service) => service,
-    // A start that never completed ends its tree here: the future that owned it
-    // is about to return an error, and the drop that follows only reaches the
-    // leader.
-    Err(error) => {
-      let _ = child.start_kill();
-      return Err(start_failure(
-        server,
-        root,
-        format!("initialize failed: {error}"),
-      ));
-    }
-  };
+  // KillOnDrop alone can leave descendants when the handshake is cancelled.
+  let mut pending = StartingChild(Some(child));
+  let child = pending.0.as_mut().expect("newly spawned child");
+  let stdin = child
+    .stdin()
+    .take()
+    .ok_or_else(|| start_failure(server, "missing stdin pipe"))?;
+  let stdout = child
+    .stdout()
+    .take()
+    .ok_or_else(|| start_failure(server, "missing stdout pipe"))?;
+  let service = handshake(recorded(stdout, stdin, tap), client)
+    .await
+    .map_err(|error| start_failure(server, handshake_failure(&error)))?;
   Ok(Started {
     service,
-    child: Some(child),
+    child: pending.0.take(),
+    bridge: None,
   })
+}
+
+struct StartingChild(Option<Box<dyn ChildWrapper>>);
+
+impl Drop for StartingChild {
+  fn drop(&mut self) {
+    if let Some(child) = &mut self.0 {
+      let _ = child.start_kill();
+    }
+  }
+}
+
+fn recorded<R, W>(
+  reader: R,
+  writer: W,
+  tap: Arc<Tap>,
+) -> AsyncRwTransport<RoleClient, RecordedRead<R>, RecordedWrite<W>>
+where
+  R: AsyncRead + Send + Unpin,
+  W: AsyncWrite + Send + Unpin + 'static,
+{
+  AsyncRwTransport::new(
+    RecordedRead::new(reader, Arc::clone(&tap)),
+    RecordedWrite::new(writer, tap),
+  )
 }
 
 /// Make the server the root of the tree this connection owns: the leader of its
@@ -258,7 +325,22 @@ where
   // SDK's own handshake error travels boxed rather than inlined into every
   // result on this path.
   let resources = client.resources();
-  let service = client.serve(transport).await.map_err(Box::new)?;
+  let lifecycle = if client.protocol.has_initialize() {
+    ClientLifecycleMode::Initialize
+  } else {
+    ClientLifecycleMode::Auto {
+      preferred_versions: ProtocolVersion::KNOWN_VERSIONS
+        .iter()
+        .rev()
+        .cloned()
+        .collect(),
+      legacy_version: Some(ProtocolVersion::LATEST_WITH_INITIALIZE),
+    }
+  };
+  let service = client
+    .serve_with_lifecycle(transport, lifecycle)
+    .await
+    .map_err(Box::new)?;
   service
     .peer()
     .set_response_cache_config(ClientCacheConfig::disabled())
@@ -425,17 +507,53 @@ fn unreaped_exit(pid: libc::pid_t) -> std::io::Result<bool> {
 }
 
 /// `degraded` for a server whose process or handshake did not come up.
-fn start_failure(server: &McpServer, root: &Path, detail: String) -> ProtocolError {
+fn start_failure(server: &McpServer, detail: impl std::fmt::Display) -> ProtocolError {
   ProtocolError::new(
     ErrorCode::McpUnavailable,
     format!("MCP server {} cannot be started: {detail}", server.name),
   )
-  .with_data(json!({
-      "reason": REASON_MCP_START_FAILED,
-      "server": server.name,
-      "command": server.command,
-      "root": path::display(root),
-  }))
+  .with_data(json!({ "reason": REASON_MCP_START_FAILED, "server": server.name }))
+}
+
+fn http_status(error: &rmcp::model::ErrorData) -> Option<u64> {
+  error
+    .data
+    .as_ref()?
+    .get("http_status")?
+    .as_u64()
+    .filter(|code| (400..600).contains(code))
+}
+
+fn http_failure(status: u64) -> String {
+  match status {
+    401 | 403 => format!("authentication failed (HTTP {status})"),
+    _ => format!("request rejected (HTTP {status})"),
+  }
+}
+
+// SDK errors can contain untrusted response bodies. Keep only codes and
+// categories, including an HTTP failure surfaced by the discovery probe.
+fn handshake_failure(error: &ClientInitializeError) -> String {
+  match error {
+    ClientInitializeError::LegacyFallbackFailed { discover, fallback } => {
+      if let ClientInitializeError::JsonRpcError(rpc) = discover.as_ref()
+        && let Some(status) = http_status(rpc)
+      {
+        return http_failure(status);
+      }
+      handshake_failure(fallback)
+    }
+    ClientInitializeError::JsonRpcError(rpc) => http_status(rpc)
+      .map(http_failure)
+      .unwrap_or_else(|| format!("handshake rejected (JSON-RPC {})", rpc.code.0)),
+    ClientInitializeError::ConnectionClosed(_) | ClientInitializeError::TransportError { .. } => {
+      "connection closed during handshake".to_string()
+    }
+    ClientInitializeError::NoCompatibleProtocolVersion { .. } => {
+      "no compatible protocol version".to_string()
+    }
+    _ => "invalid MCP handshake".to_string(),
+  }
 }
 
 /// One failed protocol operation, described in this crate's terms.
@@ -444,13 +562,33 @@ fn start_failure(server: &McpServer, root: &Path, detail: String) -> ProtocolErr
 /// the connection this catalog and these calls belong to is gone, so both are
 /// `mcp_unavailable`. Everything else is the upstream's own answer or failure, and
 /// is reported as such: a server that rejects a tool call is not a broken link.
-pub(crate) fn service_failure(reason: &str, server: &str, error: &ServiceError) -> ProtocolError {
+pub(crate) fn service_failure(
+  reason: &str,
+  server: &str,
+  transport: TransportKind,
+  error: &ServiceError,
+) -> ProtocolError {
   let mut data = json!({ "reason": reason, "server": server });
   let (code, message) = match error {
     ServiceError::TransportClosed | ServiceError::TransportSend(_) => (
       ErrorCode::McpUnavailable,
       format!("MCP server {server} is no longer connected"),
     ),
+    ServiceError::McpError(error) if transport == TransportKind::Network => {
+      // An upstream error can echo request headers, URL credentials or body.
+      data["upstream"] = json!({"code": error.code});
+      let detail = match http_status(error) {
+        Some(status) => {
+          data["upstream"]["http_status"] = json!(status);
+          http_failure(status)
+        }
+        None => format!("JSON-RPC error {}", error.code.0),
+      };
+      (
+        ErrorCode::UpstreamError,
+        format!("MCP server {server}: {detail}"),
+      )
+    }
     ServiceError::McpError(error) => {
       data["upstream"] = json!({
           "code": error.code,
@@ -465,9 +603,14 @@ pub(crate) fn service_failure(reason: &str, server: &str, error: &ServiceError) 
         ),
       )
     }
-    other => (
+    ServiceError::Timeout { .. } => (ErrorCode::Timeout, format!("MCP server {server} timed out")),
+    ServiceError::Cancelled { .. } => (
+      ErrorCode::Cancelled,
+      format!("MCP request to {server} was cancelled"),
+    ),
+    _ => (
       ErrorCode::UpstreamError,
-      format!("MCP server {server} failed: {other}"),
+      format!("MCP server {server} returned an invalid response"),
     ),
   };
   ProtocolError::new(code, message).with_data(data)

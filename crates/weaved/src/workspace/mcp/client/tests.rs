@@ -17,7 +17,7 @@ fn unsent(detail: &'static str) -> ServiceError {
 #[test]
 fn a_transport_that_cannot_send_is_the_same_as_a_closed_one() {
   for error in [ServiceError::TransportClosed, unsent("the pipe is gone")] {
-    let mapped = service_failure("mcp_call_failed", "alpha", &error);
+    let mapped = service_failure("mcp_call_failed", "alpha", TransportKind::Stdio, &error);
     assert_eq!(
       mapped.code.as_str(),
       "mcp_unavailable",
@@ -37,7 +37,7 @@ fn an_upstream_error_stays_an_upstream_error() {
     "the tool rejected its arguments",
     None,
   ));
-  let mapped = service_failure("mcp_call_failed", "alpha", &error);
+  let mapped = service_failure("mcp_call_failed", "alpha", TransportKind::Stdio, &error);
   assert_eq!(mapped.code.as_str(), "upstream_error");
   let data = mapped.data.expect("structured data");
   assert_eq!(
@@ -45,6 +45,23 @@ fn an_upstream_error_stays_an_upstream_error() {
     "the tool rejected its arguments"
   );
   assert_eq!(data["upstream"]["code"], -32602);
+}
+
+#[test]
+fn a_network_upstream_error_does_not_echo_the_upstream_body() {
+  let error = ServiceError::McpError(ErrorData::new(
+    RpcCode::INVALID_PARAMS,
+    "Bearer sentinel-token at /private-path",
+    Some(json!("Bearer sentinel-token")),
+  ));
+  let mapped = service_failure("mcp_call_failed", "alpha", TransportKind::Network, &error);
+  assert_eq!(mapped.code.as_str(), "upstream_error");
+  let data = mapped.data.as_ref().expect("structured data");
+  assert_eq!(data["upstream"]["code"], -32602);
+  assert!(data["upstream"].get("message").is_none());
+  assert!(data["upstream"].get("data").is_none());
+  let wire = serde_json::to_string(&mapped).unwrap();
+  assert!(!wire.contains("sentinel-token"));
 }
 
 type ChildSlot = Arc<std::sync::Mutex<Option<Box<dyn ChildWrapper>>>>;

@@ -345,6 +345,10 @@ pub struct McpResult {
 /// readable through `result`, and every content block in response order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct McpSummary {
+  /// Keep the tool's rejection distinct from a failed transport even after spilling.
+  #[serde(rename = "isError", default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub is_error: Option<bool>,
   /// The text tail the node kept inline; the rest is readable through `result`.
   pub result: String,
   /// Payload bytes the upstream's answer carried, across every block. A binary

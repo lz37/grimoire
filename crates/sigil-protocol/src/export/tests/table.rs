@@ -1241,6 +1241,7 @@ pub(super) fn samples() -> Vec<Sample> {
     sample(
       "McpSummary",
       McpSummary {
+        is_error: Some(false),
         result: "ok\n".to_string(),
         bytes: 2,
         complete: true,

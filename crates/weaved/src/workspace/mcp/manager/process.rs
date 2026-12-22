@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use process_wrap::tokio::ChildWrapper;
-use rmcp::service::{Peer, RoleClient, RunningService};
+use rmcp::service::{Peer, RoleClient};
 use serde_json::json;
 use sigil_protocol::error::{ErrorCode, ProtocolError};
 use sigil_protocol::rpc::mcp::McpServerState;
@@ -19,7 +19,7 @@ use tokio::sync::{Notify, watch};
 use super::{Absent, CLOSE_TIMEOUT, state};
 use crate::workspace::mcp::REASON_MCP_STOP_INCOMPLETE;
 use crate::workspace::mcp::catalog::{Catalog, Resources};
-use crate::workspace::mcp::client::{self, Started, ToolClient};
+use crate::workspace::mcp::client::{self, Started, TransportKind};
 use crate::workspace::mcp::tap::Tap;
 
 /// One operation's claim on a running server.
@@ -186,9 +186,7 @@ impl Slot {
 
   /// The reason this slot's last start failed, if it did.
   ///
-  /// A failure is retained rather than answered once: a reload that reports an
-  /// unchanged server keeps the reason the workspace's projection shows as
-  /// `degraded`.
+  /// A failure is retained for status and query refusals until the next start.
   pub(super) fn failure(&self) -> Option<ProtocolError> {
     match &self.lock().state {
       State::Failed { error, .. } => Some(error.clone()),
@@ -350,36 +348,37 @@ impl Slot {
   }
 }
 
-/// One running process: its catalog, the recorded frames of its connection, the
-/// peer calls go through, and the child that owns the other end.
+/// One running connection, with process ownership only for stdio.
 pub(super) struct Instance {
   pub(super) catalog: Arc<Catalog>,
   /// What this connection declared about resources, and its catalog generation.
   pub(super) resources: Arc<Resources>,
   pub(super) tap: Arc<Tap>,
   pub(super) peer: Peer<RoleClient>,
+  /// The kind of transport this connection actually started on, without the
+  /// endpoint or its headers. Query errors use this rather than a caller's
+  /// configuration snapshot, which can be stale across a reload.
+  pub(super) transport: TransportKind,
   /// When an operation last started or ended on this instance. The idle ticker
   /// compares it with `[mcp] idle_ms`; a start sets it.
   touched: Mutex<tokio::time::Instant>,
   /// One catalog walk at a time: a second concurrent walk would only interleave
   /// two enumerations of the same list.
   pub(super) walk: tokio::sync::Mutex<()>,
-  /// The running service, taken exactly once at end of life. `None` means this
-  /// instance has already been closed.
-  service: Mutex<Option<RunningService<RoleClient, ToolClient>>>,
-  /// The child, kept so a stop can let it exit and reap it. `None` when the peer
-  /// is in-process. Shared with the supervisor, which ends it when the connection
-  /// ends on its own; whoever takes it out first reaps it, so the two paths cannot
-  /// race for one process.
-  pub(super) child: Arc<Mutex<Option<Box<dyn ChildWrapper>>>>,
+  /// Take the SDK service and its optional network bridge together on close.
+  connection: Mutex<Option<Started>>,
+  /// Only a local child needs a supervisor. Exactly one of close and the
+  /// supervisor takes it from the slot and reaps the process tree.
+  child: Option<ChildSlot>,
 }
 
 impl Instance {
   pub(super) fn new(
-    started: Started,
+    mut started: Started,
     catalog: Arc<Catalog>,
     resources: Arc<Resources>,
     tap: Arc<Tap>,
+    transport: TransportKind,
   ) -> Self {
     let peer = started.service.peer().clone();
     Self {
@@ -387,10 +386,25 @@ impl Instance {
       resources,
       tap,
       peer,
+      transport,
       touched: Mutex::new(tokio::time::Instant::now()),
       walk: tokio::sync::Mutex::new(()),
-      service: Mutex::new(Some(started.service)),
-      child: Arc::new(Mutex::new(started.child)),
+      child: started
+        .child
+        .take()
+        .map(|child| Arc::new(Mutex::new(Some(child)))),
+      connection: Mutex::new(Some(started)),
+    }
+  }
+
+  pub(super) fn supervise(&self) {
+    if let Some(child) = &self.child {
+      let tap = Arc::clone(&self.tap);
+      let child = Arc::clone(child);
+      tokio::spawn(async move {
+        tap.ended().await;
+        client::end_child(&child, CLOSE_TIMEOUT).await;
+      });
     }
   }
 
@@ -432,17 +446,28 @@ impl Instance {
     let child = self.take_child();
     self.catalog.invalidate();
     self.tap.halt();
-    let service = self.lock().take();
-    let error = match service {
-      Some(mut service) => match service.close_with_timeout(CLOSE_TIMEOUT).await {
+    let mut error = None;
+    let connection = self.lock().take();
+    if let Some(mut connection) = connection {
+      error = match connection.service.close_with_timeout(CLOSE_TIMEOUT).await {
         Ok(Some(_reason)) => None,
         Ok(None) => Some(stop_incomplete()),
-        Err(error) => Some(stop_incomplete_with(format!(
-          "the close task failed: {error}"
-        ))),
-      },
-      None => None,
-    };
+        Err(_) => Some(stop_incomplete_with("the close task failed")),
+      };
+      // Closing the SDK only closes its pipe. Keep the slot's transition lock
+      // until the bridge has finished DELETE for the old authenticated session.
+      drop(connection.service);
+      if let Some(mut bridge) = connection.bridge {
+        match tokio::time::timeout(CLOSE_TIMEOUT, &mut bridge).await {
+          Ok(Ok(())) => {}
+          Ok(Err(_)) => error = Some(stop_incomplete_with("the network bridge failed")),
+          Err(_) => {
+            bridge.abort();
+            error = Some(stop_incomplete());
+          }
+        }
+      }
+    }
     if let Some(child) = child {
       client::reap(child, CLOSE_TIMEOUT).await;
     }
@@ -459,8 +484,10 @@ impl Instance {
     let child = self.take_child();
     self.catalog.invalidate();
     self.tap.halt();
-    if let Some(service) = self.lock().take() {
-      service.cancellation_token().cancel();
+    if let Some(connection) = self.lock().take() {
+      // Detach the bridge on nonblocking cancellation; SDK EOF still drives
+      // bounded remote teardown, even though this caller cannot await it.
+      connection.service.cancellation_token().cancel();
     }
     if let Some(mut child) = child {
       let _ = child.start_kill();
@@ -471,43 +498,27 @@ impl Instance {
   fn take_child(&self) -> Option<Box<dyn ChildWrapper>> {
     self
       .child
+      .as_ref()?
       .lock()
       .unwrap_or_else(|poisoned| poisoned.into_inner())
       .take()
   }
 
-  fn lock(&self) -> MutexGuard<'_, Option<RunningService<RoleClient, ToolClient>>> {
+  fn lock(&self) -> MutexGuard<'_, Option<Started>> {
     self
-      .service
+      .connection
       .lock()
       .unwrap_or_else(|poisoned| poisoned.into_inner())
   }
 }
 
-/// End and reap one child when its connection ends on its own.
-///
-/// The transport can finish without anybody asking: a server that exits, closes its
-/// stdout or faults. Nothing in the SDK reports that back as a call result, so the
-/// child is supervised separately — on the connection's end it is given the same
-/// bounded chance to exit that a stop would give it, and then killed. An explicit
-/// close ends the connection the same way, so both paths take the child out of the
-/// same slot and exactly one of them reaps it.
-pub(super) fn supervise(
-  tap: Arc<Tap>,
-  child: Arc<Mutex<Option<Box<dyn ChildWrapper>>>>,
-  patience: Duration,
-) {
-  tokio::spawn(async move {
-    tap.ended().await;
-    client::end_child(&child, patience).await;
-  });
-}
+type ChildSlot = Arc<Mutex<Option<Box<dyn ChildWrapper>>>>;
 
 fn stop_incomplete() -> ProtocolError {
-  stop_incomplete_with("the server did not finish its cleanup in time".to_string())
+  stop_incomplete_with("the server did not finish its cleanup in time")
 }
 
-fn stop_incomplete_with(detail: String) -> ProtocolError {
+fn stop_incomplete_with(detail: &str) -> ProtocolError {
   ProtocolError::new(
     ErrorCode::UpstreamError,
     format!("MCP server was cancelled, but its cleanup did not confirm: {detail}"),

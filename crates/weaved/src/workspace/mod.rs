@@ -82,6 +82,7 @@ use tokio::sync::watch;
 pub use self::close::{CloseJob, close, release};
 pub use self::environment::Environment;
 pub use self::lsp::{LspRuntime, LspServer};
+pub(crate) use self::mcp::McpTransport;
 pub use self::mcp::{
   IdleStop, McpCloseReport, McpRuntime, McpScope, McpServer, McpWorkspace, NODE_SCOPE_NAME,
 };
