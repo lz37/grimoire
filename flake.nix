@@ -123,19 +123,27 @@
 
           # Pkl 包缓存：解析项目并下载所有声明的依赖。
           # 只有 manifest 比 lock 新时才 resolve，避免每次进 shell 重写被 watch 的 lock。
-          enterShell = ''
-            if [ -f PklProject ]; then
-              if [ ! -f PklProject.deps.json ] || [ PklProject -nt PklProject.deps.json ]; then
-                pkl project resolve >/dev/null || echo "warning: pkl project resolve failed" >&2
+          enterShell =
+            /*
+            bash
+            */
+            ''
+              if [ -f PklProject ]; then
+                if [ ! -f PklProject.deps.json ] || [ PklProject -nt PklProject.deps.json ]; then
+                  pkl project resolve >/dev/null || echo "warning: pkl project resolve failed" >&2
+                fi
+                if [ -f PklProject.deps.json ]; then
+                  jq -r '.resolvedDependencies[].uri' PklProject.deps.json \
+                    | sed 's#^projectpackage://#package://#' \
+                    | xargs -r pkl download-package >/dev/null \
+                    || echo "warning: failed to warm Pkl package cache" >&2
+                fi
               fi
-              if [ -f PklProject.deps.json ]; then
-                jq -r '.resolvedDependencies[].uri' PklProject.deps.json \
-                  | sed 's#^projectpackage://#package://#' \
-                  | xargs -r pkl download-package >/dev/null \
-                  || echo "warning: failed to warm Pkl package cache" >&2
+
+              if [ -e "$DEVENV_ROOT/.git" ] && [ -f "$DEVENV_ROOT/hk.pkl" ]; then
+                hk install --cd "$DEVENV_ROOT" || echo "warning: hk install failed" >&2
               fi
-            fi
-          '';
+            '';
 
           # 开发期与 ~/.dsh 完全隔离；目录在 .gitignore 里。
           env.DSH_HOME = "${config.devenv.root}/.dsh-dev";
