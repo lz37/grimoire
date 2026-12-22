@@ -10,7 +10,7 @@ import path from 'node:path'
 export const PACKAGE_ROOT = path.resolve(import.meta.dirname, '..', '..')
 export const REPO_ROOT = path.resolve(PACKAGE_ROOT, '..')
 
-export type Suite = 'mode' | 'full'
+export type Suite = 'mode' | 'full' | 'recovery' | 'web'
 
 export interface Context {
   readonly suite: Suite

@@ -1,0 +1,10 @@
+{
+  "name": "grimoire-recovery-fixture",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./plugin.js",
+  "exports": {
+    ".": "./plugin.js"
+  }
+}

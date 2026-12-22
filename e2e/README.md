@@ -1,6 +1,6 @@
 # e2e
 
-Version-controlled end-to-end harness for Grimoire. Two suites, one package:
+Version-controlled end-to-end harness for Grimoire. Three suites, one package:
 
 - `src/bin/mode.ts` — the static suite: a real `dsh` headless profile, one or two
   real `weaved` nodes, real plugin load, WebSocket handshake, MCP/LSP child
@@ -10,7 +10,10 @@ Version-controlled end-to-end harness for Grimoire. Two suites, one package:
   gateway model, with a checklist prompt and assertions about the tools the model
   actually reached.
 
-Nothing below the model is faked in either suite.
+- `src/bin/recovery.ts` — a real node behind a loopback relay and three successive
+  host processes, with no model. The relay cuts the link without losing holders.
+
+Nothing below the model is faked.
 
 ## TypeScript, no build
 
@@ -25,6 +28,10 @@ Constraints that come with it: relative imports carry `.ts`, only erasable
 syntax is used (`erasableSyntaxOnly`), and JSON boundaries are narrowed by hand.
 
 ## Run
+
+`pnpm --filter e2e test` replays the offline acceptance cases without a model.
+`pnpm --filter e2e e2e:recovery` verifies disposal across a real host restart
+with a single surviving node. Run it separately from the mode and full suites.
 
 Build the packages and `weaved` first:
 
@@ -46,15 +53,15 @@ The real-model suite needs the gateway in the environment:
 LITELLM_BASE_URL=... LITELLM_API_KEY=... pnpm e2e:full
 ```
 
-| Variable              | Default                            |
-| --------------------- | ---------------------------------- |
-| `DSH_BIN`             | `dsh` on `PATH`                    |
-| `WEAVED_BIN`          | `target/debug/weaved`              |
-| `GRIMOIRE_E2E_RUN_ID` | UTC timestamp                      |
-| `GRIMOIRE_E2E_OUT`    | `e2e/.artifacts/<suite>/<run-id>/` |
-| `GRIMOIRE_E2E_MODEL`  | `deepseek-v4.1-flash` (full only)  |
-| `GRIMOIRE_E2E_PORT`   | `43841` (full only)                |
-| `E2E_BASH`, `E2E_SH`  | `/bin/bash`, `/bin/sh` (mode only) |
+| Variable              | Default                             |
+| --------------------- | ----------------------------------- |
+| `DSH_BIN`             | `dsh` on `PATH`                     |
+| `WEAVED_BIN`          | `target/debug/weaved`               |
+| `GRIMOIRE_E2E_RUN_ID` | UTC timestamp                       |
+| `GRIMOIRE_E2E_OUT`    | `e2e/.artifacts/<suite>/<run-id>/`  |
+| `GRIMOIRE_E2E_MODEL`  | `deepseek-v4.1-flash` (full only)   |
+| `GRIMOIRE_E2E_PORT`   | `43841` (full only)                 |
+| `E2E_BASH`, `E2E_SH`  | `/bin/bash`, `/bin/sh` (all suites) |
 
 The harness creates a fresh `DSH_HOME`, node state, and profile under
 `/tmp/grimoire-<suite>-e2e-*`. It writes logs, `tool-calls.jsonl`, and
@@ -63,13 +70,14 @@ gitignored.
 
 ## Layout
 
-| Path           | Owns                                                              |
-| -------------- | ----------------------------------------------------------------- |
-| `src/harness/` | repository paths, child processes, ports, waits, profiles, events |
-| `src/servers/` | the child processes dsh spawns: stub provider, MCP, LSP, probe    |
-| `src/mode/`    | `config`, `fixtures`, `patch`, `scenarios/`, `runner`, `main`     |
-| `src/full/`    | `config`, `checks`, `runner`                                      |
-| `fixtures/`    | `presets.yml` (headless single-mode), `preset-grimoire.yml` (Web) |
+| Path            | Owns                                                              |
+| --------------- | ----------------------------------------------------------------- |
+| `src/harness/`  | repository paths, child processes, ports, waits, profiles, events |
+| `src/servers/`  | the child processes dsh spawns: stub provider, MCP, LSP, probe    |
+| `src/mode/`     | `config`, `fixtures`, `patch`, `scenarios/`, `runner`, `main`     |
+| `src/full/`     | `config`, `checks`, `runner`                                      |
+| `src/recovery/` | isolated profile, connection relay and restart checks             |
+| `fixtures/`     | `presets.yml` (headless single-mode), `preset-grimoire.yml` (Web) |
 
 `src/harness/context.ts` is the only module that derives a path from
 `import.meta.dirname`; everything else asks it for `PACKAGE_ROOT` or
