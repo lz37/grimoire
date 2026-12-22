@@ -1,6 +1,10 @@
 import { describeError, isSigilError, METHOD_WORKSPACE_RELEASE, SigilError } from 'sigil'
 
+import { journalRequired, releaseKey, requireJournal } from '#dsh-grimoire/storage/releases'
+
 import type { SigilHub, WorkspaceReleaseResult } from 'sigil'
+
+import type { DurableReleaseStore, ReleaseRecord } from '#dsh-grimoire/storage/releases'
 
 /**
  * Graceful wait the host grants every node when a disposed Agent's leases end.
@@ -24,11 +28,6 @@ export const WORKSPACE_RELEASE_DEADLINE_MS = 60_000
 /**
  * First delay before a release the node refused while still reachable is asked
  * again.
- *
- * A transient refusal is not a lost lease, and there is no second disposal that
- * would retry it for us: the work has to stay in this table until the node
- * accepts it. A fixed short delay would be a poll, so each consecutive refusal
- * doubles the wait up to {@link WORKSPACE_RELEASE_RETRY_MAX_MS}.
  */
 export const WORKSPACE_RELEASE_RETRY_MIN_MS = 1_000
 
@@ -60,35 +59,27 @@ export interface AgentWorkspaceReleaser {
    */
   onReleased(listener: (nodeId: string, name: string) => void): void
   /**
-   * Wait for every release attempt still on the wire. Safe to call repeatedly.
-   *
-   * This is the plugin-unload wait, so it observes attempts, not retries: a
-   * release parked on an offline node is not going to answer without a plugin
-   * that could receive it.
+   * Wait for every release attempt still on the wire and every storage write
+   * still in flight. Safe to call repeatedly.
    */
   settle(): Promise<void>
   /**
    * Stop scheduling work because this plugin instance is going away.
    *
-   * The hub is closed at the same moment, so no retry could be delivered:
-   * pending entries are dropped and their {@link beforeOpen} waiters are
-   * released, while attempts already on the wire settle on their own.
+   * Clears this instance's timers and waiters without deleting durable release
+   * records: a later host can still finish what this instance owed.
    */
   shutdown(): void
   /**
    * Hold one `workspace.open` behind the release a disposed Agent still owes
-   * this node.
+   * this node, and behind a storage restore that is still reading records.
    *
-   * The node keys every lease by the caller's Agent string, so a replacement
-   * Agent that reuses a disposed Agent's id would acquire the same holder a
-   * stale release is about to drop. Waiting here is what makes the retry safe:
-   * the open cannot reach the node before the release it is ordered behind.
    * @param agentId - Agent the open is labelled with.
    * @param node - registry name the request addresses.
    * @param signal - caller cancellation, honoured while waiting.
    * @throws SigilError `node_offline` when the node cannot accept the open
    *   anyway, `cancelled` on caller cancellation, and `timeout` when the
-   *   release is still pending after one transport budget.
+   *   release or restore is still pending after one transport budget.
    */
   beforeOpen(agentId: string, node: string, signal?: AbortSignal): Promise<void>
   /**
@@ -96,7 +87,35 @@ export interface AgentWorkspaceReleaser {
    * @param nodeId - node identity the admitted link carries.
    */
   nodeOnline(nodeId: string): void
+  /**
+   * Mark durable storage as restoring. Call synchronously before awaiting the
+   * storage open; `beforeOpen` and new release sends wait for the result.
+   */
+  beginStorageRestore(): void
+  /**
+   * Merge the durable outbox into this instance's pending releases.
+   *
+   * Never waits for a node: offline or not-yet-registered identities stay parked
+   * for later admission. Conflict records are persisted paused and do not run.
+   * Reconciliation still finishes conflict pauses after `shutdown`.
+   */
+  attachStorage(store: DurableReleaseStore): Promise<void>
+  /**
+   * End a restore without durability. With no error the original in-memory
+   * behaviour resumes; with an error the failure is logged and opens fail closed
+   * instead of treating a corrupt/unreadable outbox as empty.
+   */
+  storageUnavailable(error?: unknown): void
+  /**
+   * Detach storage: stop new attempts, wait for restore and storage writes
+   * already started, then detach the store. Durable rows are left for a later
+   * host.
+   */
+  detachStorage(): Promise<void>
 }
+
+/** Whether a durable row has been committed, is still being written, or never existed. */
+type JournalState = 'memory' | 'uncommitted' | 'committed'
 
 /** One node identity an Agent still owes a release on. */
 interface PendingRelease {
@@ -109,10 +128,27 @@ interface PendingRelease {
   timer: NodeJS.Timeout | undefined
   /** The attempt currently on the wire, if any. */
   wire: Promise<void> | undefined
-  /** Resolves when this entry leaves the table, however it leaves. */
+  /** Resolves when this entry leaves the active table, however it leaves. */
   readonly done: Promise<void>
   readonly resolveDone: () => void
   finished: boolean
+  /** The persisted intent's state; memory entries need no storage write. */
+  journal: JournalState
+  /** The active-row write currently publishing this entry, if any. */
+  commit: Promise<boolean> | undefined
+}
+
+/** One persisted release parked until the Agent is disposed again. */
+interface PausedRelease {
+  readonly agent: string
+  readonly nodeId: string
+  node: string
+}
+
+/** A record and its conflict marker key, for durable pause reconciliation. */
+interface ConflictPause {
+  readonly key: string
+  readonly record: ReleaseRecord
 }
 
 /**
@@ -127,8 +163,9 @@ interface PendingRelease {
  *
  * The table is keyed by `node_id`, not by alias: a renamed or replaced machine
  * is a different set of leases, so a release parked on an identity that the
- * registry no longer holds is dropped instead of being aimed at whoever took
- * the name.
+ * registry no longer holds is kept for that identity rather than aimed at
+ * whoever took the name. Without durable storage the historical in-memory
+ * behaviour is preserved and carries no cross-restart guarantee.
  * @param options - the hub to fan out over and where failures are reported.
  * @returns the releaser the disposal path, the `workspace.open` gate, and the
  *   plugin's teardown share.
@@ -136,16 +173,61 @@ interface PendingRelease {
 export function createAgentWorkspaceReleaser(options: {
   readonly hub: SigilHub
   readonly log: (message: string) => void
+  /** Host home interlock. An in-memory embedding has no persistent deployment. */
+  readonly journalMarker?: string
 }): AgentWorkspaceReleaser {
-  /** Every Agent that still owes a release, by Agent id and then node identity. */
+  /** Every Agent that still owes an active release, by Agent id and node identity. */
   const pending = new Map<string, Map<string, PendingRelease>>()
+  /** Persisted intents parked by a generation conflict or a final refusal. */
+  const paused = new Map<string, Map<string, PausedRelease>>()
   /** The disposal round currently being awaited, so a repeat joins it. */
   const rounds = new Map<string, Promise<void>>()
   /** Every attempt on the wire, for {@link settle}. */
   const wires = new Set<Promise<void>>()
+  /** Every storage write started by this instance, for detach/settle. */
+  const storageWrites = new Set<Promise<void>>()
   /** Hosts that drop a name once a release reports the workspace closed. */
   const releaseListeners = new Set<(nodeId: string, name: string) => void>()
+  /**
+   * Opens this instance allowed while durable storage was not yet restored.
+   * A persisted row for such a key is a generation conflict: the open may have
+   * acquired a new holder under the same Agent string, so the old release must
+   * not run over it.
+   */
+  const preMountOpens = new Set<string>()
+  let trackPreMountOpens = true
+  let requiresStorage = false
   let closed = false
+  let storage: DurableReleaseStore | undefined
+  let storageBroken = false
+  let storageGeneration = 0
+  let restoreError: string | undefined
+  let restoring: { readonly promise: Promise<void>; readonly resolve: () => void } | undefined
+  /** The restore currently attaching, so detach can wait for its writes. */
+  let attaching: Promise<void> | undefined
+
+  /** Create one active entry with an unresolved settlement promise. */
+  const makeEntry = (
+    agent: string,
+    nodeId: string,
+    node: string,
+    journal: JournalState,
+  ): PendingRelease => {
+    const done = Promise.withResolvers<void>()
+    return {
+      agent,
+      nodeId,
+      node,
+      attempts: 0,
+      timer: undefined,
+      wire: undefined,
+      done: done.promise,
+      resolveDone: () => done.resolve(),
+      finished: false,
+      journal,
+      commit: undefined,
+    }
+  }
 
   /** Drop one entry and release whoever is waiting on it. Idempotent. */
   const finish = (entry: PendingRelease): void => {
@@ -161,6 +243,117 @@ export function createAgentWorkspaceReleaser(options: {
       if (bucket.size === 0) pending.delete(entry.agent)
     }
     entry.resolveDone()
+  }
+
+  /** Remember a paused intent for the Agent's next real disposal. */
+  const addPaused = (record: PausedRelease): void => {
+    let bucket = paused.get(record.agent)
+    if (bucket === undefined) {
+      bucket = new Map()
+      paused.set(record.agent, bucket)
+    }
+    bucket.set(record.nodeId, record)
+  }
+
+  /** Forget one paused intent once it is activated or no longer applies. */
+  const removePaused = (agent: string, nodeId: string): void => {
+    const bucket = paused.get(agent)
+    if (bucket === undefined) return
+    bucket.delete(nodeId)
+    if (bucket.size === 0) paused.delete(agent)
+  }
+
+  /** Begin a restore gate if one is not already open. */
+  const beginStorageRestore = (): void => {
+    if (closed) return
+    restoreError = undefined
+    if (restoring !== undefined) return
+    const gate = Promise.withResolvers<void>()
+    restoring = { promise: gate.promise, resolve: gate.resolve }
+  }
+
+  /** Release every waiter held by the restore gate. */
+  const endRestoreGate = (): void => {
+    const gate = restoring
+    restoring = undefined
+    // An absent facility is not an empty journal. Keep admission fenced on a
+    // persistent deployment across detach or an unsuccessful service mount.
+    if (requiresStorage && storage === undefined && restoreError === undefined && !closed) {
+      beginStorageRestore()
+    }
+    gate?.resolve()
+  }
+
+  /** Report a durable storage failure and stop all new attempts. */
+  const storageFailure = (message: string): void => {
+    options.log(`sigil: ${message}; stopping new workspace release attempts`)
+    storageBroken = true
+    for (const bucket of pending.values()) {
+      for (const entry of bucket.values()) {
+        if (entry.timer === undefined) continue
+        clearTimeout(entry.timer)
+        entry.timer = undefined
+      }
+    }
+  }
+
+  /** Track one storage write so detach and settle can wait for it. */
+  const trackWrite = async (write: Promise<void>): Promise<void> => {
+    storageWrites.add(write)
+    try {
+      await write
+    } finally {
+      storageWrites.delete(write)
+    }
+  }
+
+  /** Durably write one record through an explicit store. */
+  const persistTo = async (
+    store: DurableReleaseStore,
+    record: ReleaseRecord,
+    action: string,
+  ): Promise<boolean> => {
+    try {
+      await trackWrite(store.put(record))
+      return true
+    } catch (error) {
+      storageFailure(
+        `${action} for agent ${record.agent} on node ${record.nodeId} failed: ${describeError(error)}`,
+      )
+      return false
+    }
+  }
+
+  /** Durably write one record, reporting a failure loudly and stopping attempts. */
+  const persist = async (record: ReleaseRecord, action: string): Promise<boolean> => {
+    const store = storage
+    if (store === undefined) {
+      options.log(
+        `sigil: cannot ${action} for agent ${record.agent} on node ${record.nodeId}: durable storage is detached`,
+      )
+      return false
+    }
+    return persistTo(store, record, action)
+  }
+
+  /** Delete one confirmed record; failure keeps the entry gated for replay. */
+  const removeRecord = async (entry: PendingRelease): Promise<boolean> => {
+    const store = storage
+    if (store === undefined) {
+      options.log(
+        `sigil: workspace release for agent ${entry.agent} on node ${entry.node} was confirmed but durable storage is detached; keeping the record`,
+      )
+      return false
+    }
+    try {
+      await trackWrite(store.remove(entry.agent, entry.nodeId))
+      return true
+    } catch (error) {
+      storageFailure(
+        `deleting workspace release for agent ${entry.agent} on node ${entry.nodeId} failed: ${describeError(error)}`,
+      )
+      return false
+    }
   }
 
   /**
@@ -186,16 +379,67 @@ export function createAgentWorkspaceReleaser(options: {
     }
   }
 
-  /** Report what one answered release did, keeping each failure visible. */
-  const report = (entry: PendingRelease, result: WorkspaceReleaseResult | undefined): void => {
-    const rows = result?.workspaces
-    if (!Array.isArray(rows)) {
-      // A node that answered outside the contract is a failed release, not a
-      // second exception thrown at the disposal that is already committed.
+  /**
+   * Report what one answered release did, keeping each failure visible.
+   * @returns whether the answer named this Agent and carried well-formed rows,
+   *   i.e. whether the node confirmed it processed the release.
+   */
+  const report = (entry: PendingRelease, result: WorkspaceReleaseResult | undefined): boolean => {
+    const answer: unknown = result
+    if (
+      typeof answer !== 'object' ||
+      answer === null ||
+      Array.isArray(answer) ||
+      !('agent' in answer) ||
+      answer.agent !== entry.agent
+    ) {
+      options.log(
+        `sigil: workspace release for agent ${entry.agent} got an answer for another agent from ${entry.node}`,
+      )
+      return false
+    }
+    if (!('workspaces' in answer)) {
       options.log(
         `sigil: workspace release for agent ${entry.agent} got no workspace list from ${entry.node}`,
       )
-      return
+      return false
+    }
+    const rawRows: unknown = answer.workspaces
+    if (!Array.isArray(rawRows)) {
+      options.log(
+        `sigil: workspace release for agent ${entry.agent} got no workspace list from ${entry.node}`,
+      )
+      return false
+    }
+    const rows: Array<{
+      readonly name: string
+      readonly outcome: 'closed' | 'released' | 'closing' | 'failed'
+      readonly reason?: string
+    }> = []
+    for (const raw of rawRows) {
+      if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+        options.log(
+          `sigil: workspace release for agent ${entry.agent} got a malformed workspace row from ${entry.node}`,
+        )
+        return false
+      }
+      const name = Reflect.get(raw, 'name')
+      const outcome = Reflect.get(raw, 'outcome')
+      const reason = Reflect.get(raw, 'reason')
+      if (
+        typeof name !== 'string' ||
+        (outcome !== 'closed' &&
+          outcome !== 'released' &&
+          outcome !== 'closing' &&
+          outcome !== 'failed') ||
+        (reason !== undefined && typeof reason !== 'string')
+      ) {
+        options.log(
+          `sigil: workspace release for agent ${entry.agent} got a malformed workspace row from ${entry.node}`,
+        )
+        return false
+      }
+      rows.push({ name, outcome, ...(reason === undefined ? {} : { reason }) })
     }
     for (const row of rows) {
       if (row.outcome === 'failed') {
@@ -219,6 +463,92 @@ export function createAgentWorkspaceReleaser(options: {
         }
       }
     }
+    return true
+  }
+
+  /**
+   * Publish one active durable row and fence dispatch on that commit.
+   *
+   * A node acknowledgement or reconnect may arrive while the write is still in
+   * flight; neither may run until this promise says the row exists.
+   */
+  const commitEntry = (
+    entry: PendingRelease,
+    storeOverride?: DurableReleaseStore,
+  ): Promise<boolean> => {
+    if (entry.journal === 'memory' || entry.journal === 'committed') {
+      return Promise.resolve(true)
+    }
+    if (entry.commit !== undefined) return entry.commit
+    const store = storeOverride ?? storage
+    if (closed || storageBroken) return Promise.resolve(false)
+    if (store === undefined) {
+      options.log(
+        `sigil: cannot register workspace release for agent ${entry.agent} on node ${entry.nodeId}: durable storage is detached`,
+      )
+      return Promise.resolve(false)
+    }
+    const commit = persistTo(
+      store,
+      { agent: entry.agent, nodeId: entry.nodeId, node: entry.node, paused: false },
+      'register workspace release',
+    )
+      .then((ok) => {
+        if (ok) {
+          entry.journal = 'committed'
+          start(entry)
+        }
+        return ok
+      })
+      .finally(() => {
+        if (entry.commit === commit) entry.commit = undefined
+      })
+    entry.commit = commit
+    return commit
+  }
+
+  /**
+   * Park one durable entry as paused: no retry, no stale replay after restart.
+   * Only the Agent's next real disposal activates it again. If the pause cannot
+   * be persisted the gate stays closed over the still-active durable row.
+   */
+  const pauseEntry = async (entry: PendingRelease, reason: string): Promise<void> => {
+    if (entry.journal === 'memory') {
+      finish(entry)
+      return
+    }
+    if (entry.journal === 'uncommitted') {
+      const committed = await commitEntry(entry)
+      if (!committed) {
+        options.log(
+          `sigil: workspace release for agent ${entry.agent} on ${entry.node} could not finish registration before pausing; keeping the open gate closed`,
+        )
+        return
+      }
+      if (entry.finished || closed) return
+    }
+    if (entry.journal !== 'committed' || storage === undefined || storageBroken) {
+      options.log(
+        `sigil: workspace release for agent ${entry.agent} on ${entry.node} cannot be paused durably; keeping the open gate closed`,
+      )
+      return
+    }
+    options.log(
+      `sigil: workspace release for agent ${entry.agent} on ${entry.node} paused: ${reason}`,
+    )
+    const ok = await persist(
+      { agent: entry.agent, nodeId: entry.nodeId, node: entry.node, paused: true },
+      'pause workspace release',
+    )
+    if (!ok) {
+      options.log(
+        `sigil: workspace release for agent ${entry.agent} on ${entry.node} pause write failed; keeping the open gate closed`,
+      )
+      return
+    }
+    if (entry.finished || closed) return
+    addPaused({ agent: entry.agent, nodeId: entry.nodeId, node: entry.node })
+    finish(entry)
   }
 
   /**
@@ -229,7 +559,7 @@ export function createAgentWorkspaceReleaser(options: {
    * {@link nodeOnline} starts those attempts immediately instead.
    */
   const retryLater = (entry: PendingRelease): void => {
-    if (closed || entry.finished || entry.timer !== undefined) return
+    if (closed || storageBroken || entry.finished || entry.timer !== undefined) return
     const delay = Math.min(
       WORKSPACE_RELEASE_RETRY_MIN_MS * 2 ** Math.max(0, entry.attempts - 1),
       WORKSPACE_RELEASE_RETRY_MAX_MS,
@@ -251,28 +581,47 @@ export function createAgentWorkspaceReleaser(options: {
         { agent: entry.agent, timeout_ms: WORKSPACE_RELEASE_TIMEOUT_MS },
         { agent: entry.agent, deadlineMs: WORKSPACE_RELEASE_DEADLINE_MS },
       )
-      if (entry.finished) return
-      report(entry, result)
-      // The answer is the end of this entry: the lease is gone (or the node says
-      // why a cleanup could not confirm, which asking again would not change).
+      if (entry.finished || closed) return
+      const confirmed = report(entry, result)
+      if (!confirmed) {
+        await pauseEntry(entry, 'node answered with an invalid workspace release result')
+        return
+      }
+      if (entry.journal !== 'memory') {
+        if (entry.journal === 'uncommitted') {
+          const committed = await commitEntry(entry)
+          if (!committed || entry.finished || closed) return
+        }
+        // The row must be gone before a same-id open can pass the gate; a
+        // failed delete keeps the row for an idempotent replay next start.
+        const deleted = await removeRecord(entry)
+        if (!deleted) return
+      }
       finish(entry)
     } catch (error) {
-      if (entry.finished) return
+      if (entry.finished || closed) return
       options.log(
         `sigil: workspace release for agent ${entry.agent} failed on ${entry.node}: ${describeError(error)}${
           transient(error) ? '; retrying' : ''
         }`,
       )
       if (!transient(error)) {
-        finish(entry)
+        await pauseEntry(entry, `node refused the release: ${describeError(error)}`)
         return
+      }
+      if (entry.journal === 'uncommitted') {
+        const committed = await commitEntry(entry)
+        if (!committed || entry.finished || closed) return
       }
       // The hub decides "offline" from the registry, so a retry while it still
       // says online is a race worth a backoff; otherwise the admission event is
       // the next possible attempt and a timer would only poll a known-dead node.
       const meta = options.hub.registry.get(entry.nodeId)
       if (meta === undefined) {
-        finish(entry)
+        // A durable row outlives the registry: a cold start has not admitted
+        // the node yet. Keep waiting for the same identity, never a same-name
+        // replacement. Without durability the historical drop applies.
+        if (entry.journal === 'memory') finish(entry)
         return
       }
       if (meta.status === 'online') retryLater(entry)
@@ -284,13 +633,21 @@ export function createAgentWorkspaceReleaser(options: {
    *
    * Single-flight per entry: a reconnect, a timer, and a repeated disposal can
    * all arrive together, and they must not become duplicate release storms.
+   * Durable entries do not dispatch until their own active row is committed.
    */
   const start = (entry: PendingRelease): void => {
-    if (closed || entry.finished || entry.wire !== undefined) return
+    if (closed || storageBroken || entry.finished || entry.wire !== undefined) return
+    if (restoring !== undefined) return
+    if (entry.journal === 'uncommitted') return
+    if (entry.journal !== 'memory' && storage === undefined) return
     const meta = options.hub.registry.get(entry.nodeId)
     if (meta === undefined) {
+      if (entry.journal !== 'memory') {
+        // A restored row waits for the same node identity to be admitted.
+        return
+      }
       // The identity left the registry: there is nothing left to address, and
-      // the leases died with the machine that held them.
+      // the leases died with the machine that held it.
       options.log(
         `sigil: workspace release for agent ${entry.agent} dropped: ${entry.node} is no longer registered`,
       )
@@ -308,46 +665,112 @@ export function createAgentWorkspaceReleaser(options: {
     wires.add(wire)
   }
 
+  /** Start every active entry that can make progress now (never awaits them). */
+  const startAll = (): void => {
+    for (const bucket of pending.values()) {
+      for (const entry of bucket.values()) start(entry)
+    }
+  }
+
   const release = (agentId: string): Promise<void> => {
     if (closed) return Promise.resolve()
     const running = rounds.get(agentId)
     if (running !== undefined) return running
+    const round = runRelease(agentId)
+    rounds.set(agentId, round)
+    void round.finally(() => {
+      if (rounds.get(agentId) === round) rounds.delete(agentId)
+    })
+    return round
+  }
+
+  const runRelease = async (agentId: string): Promise<void> => {
+    // A restore must merge stored intents before this disposal can decide what
+    // is new and what is already persisted.
+    while (restoring !== undefined) await restoring.promise
+    if (closed) return
+    if (storageBroken) {
+      options.log(
+        `sigil: cannot register workspace release for agent ${agentId}: durable storage is unavailable`,
+      )
+      return
+    }
     const bucket = pending.get(agentId) ?? new Map<string, PendingRelease>()
     const created: PendingRelease[] = []
+    const pausedByEntry = new Map<PendingRelease, string>()
+
+    // A real disposal is the one event that lifts a paused conflict and lets a
+    // fresh release be registered for the same (agent, node) key.
+    const pausedBucket = paused.get(agentId)
+    if (pausedBucket !== undefined) {
+      for (const record of pausedBucket.values()) {
+        const existing = bucket.get(record.nodeId)
+        if (existing !== undefined) {
+          if (existing.finished) continue
+          if (existing.journal === 'memory') {
+            removePaused(agentId, record.nodeId)
+            continue
+          }
+          existing.journal = 'uncommitted'
+          pausedByEntry.set(existing, record.nodeId)
+          continue
+        }
+        const journal: JournalState = storage === undefined ? 'memory' : 'uncommitted'
+        const entry = makeEntry(agentId, record.nodeId, record.node, journal)
+        bucket.set(record.nodeId, entry)
+        created.push(entry)
+        if (journal === 'memory') removePaused(agentId, record.nodeId)
+        else pausedByEntry.set(entry, record.nodeId)
+      }
+    }
+
     // Register every identity the registry holds before the first frame leaves.
     // A replacement Agent that reuses this id is gated on this table, and an
     // offline node is registered too — the disposal cannot ask it now, but the
     // registry outlives the link, so it is asked when it comes back.
     for (const meta of options.hub.registry.list()) {
       if (bucket.has(meta.node_id)) continue
-      const done = Promise.withResolvers<void>()
-      const entry: PendingRelease = {
-        agent: agentId,
-        nodeId: meta.node_id,
-        node: meta.name,
-        attempts: 0,
-        timer: undefined,
-        wire: undefined,
-        done: done.promise,
-        resolveDone: done.resolve,
-        finished: false,
-      }
+      const journal: JournalState = storage === undefined ? 'memory' : 'uncommitted'
+      const entry = makeEntry(agentId, meta.node_id, meta.name, journal)
       bucket.set(meta.node_id, entry)
       created.push(entry)
     }
-    if (bucket.size === 0) return Promise.resolve()
+    if (bucket.size === 0) return
     pending.set(agentId, bucket)
-    const round = Promise.allSettled(
-      created.map((entry) => {
-        start(entry)
-        return entry.wire ?? Promise.resolve()
+
+    // Commit every uncommitted entry synchronously; each write publishes its
+    // own entry and fences dispatch independently of the other nodes.
+    const toCommit = [...bucket.values()].filter(
+      (entry) => !entry.finished && entry.journal === 'uncommitted',
+    )
+    const commits = toCommit.map((entry) => ({
+      entry,
+      commit: commitEntry(entry).then((ok) => {
+        if (!ok) return
+        const nodeId = pausedByEntry.get(entry)
+        if (nodeId === undefined) return
+        removePaused(agentId, nodeId)
+        pausedByEntry.delete(entry)
       }),
-    ).then(() => undefined)
-    rounds.set(agentId, round)
-    void round.finally(() => {
-      if (rounds.get(agentId) === round) rounds.delete(agentId)
-    })
-    return round
+    }))
+
+    const waits: Promise<void>[] = []
+    for (const entry of created) {
+      if (entry.journal !== 'memory') continue
+      start(entry)
+      if (entry.wire !== undefined) waits.push(entry.wire)
+    }
+    for (const { entry, commit } of commits) {
+      waits.push(
+        commit.then(() => {
+          if (entry.journal !== 'committed' || entry.finished) return
+          // The commit already started this entry once; only join its wire so
+          // a refusal's backoff timer is not bypassed by a second start.
+          return entry.wire ?? Promise.resolve()
+        }),
+      )
+    }
+    if (waits.length > 0) await Promise.allSettled(waits)
   }
 
   const nodeOnline = (nodeId: string): void => {
@@ -371,25 +794,237 @@ export function createAgentWorkspaceReleaser(options: {
   }
 
   const beforeOpen = async (agentId: string, node: string, signal?: AbortSignal): Promise<void> => {
-    const bucket = pending.get(agentId)
-    if (bucket === undefined || bucket.size === 0) return
-    const meta = options.hub.registry.findByName(node)
-    if (meta === undefined) return
-    const entry = bucket.get(meta.node_id)
-    if (entry === undefined || entry.finished) return
-    if (meta.status !== 'online') {
-      // The open could not succeed on an unreachable node either, and waiting
-      // for a reconnect would turn a fast refusal into a hung tool call.
-      throw new SigilError('node_offline', `node ${node} is offline`)
+    const deadline = Date.now() + WORKSPACE_RELEASE_DEADLINE_MS
+    for (;;) {
+      if (closed) return
+      if (restoring !== undefined) {
+        await waitFor(restoring.promise, signal, 'workspace release recovery', deadline)
+        // Recheck identity and state after every yield: a wait may finish after
+        // the alias moved to another node identity or a restore failed.
+        continue
+      }
+      if (restoreError !== undefined) {
+        throw new SigilError('upstream_error', `workspace release recovery failed: ${restoreError}`)
+      }
+      const meta = options.hub.registry.findByName(node)
+      if (meta === undefined) return
+      const entry = pending.get(agentId)?.get(meta.node_id)
+      if (entry === undefined || entry.finished) {
+        // This open passed before durable storage was attached; a stored row
+        // for the same key is an older generation and must pause instead of
+        // replaying. An offline node never received it, so it is no conflict.
+        if (trackPreMountOpens && meta.status === 'online') {
+          preMountOpens.add(releaseKey(agentId, meta.node_id))
+        }
+        // A replacement Agent opening after disposal starts its own round; do
+        // not merge its later disposal into a round still waiting elsewhere.
+        rounds.delete(agentId)
+        return
+      }
+      if (meta.status !== 'online') {
+        // The open could not succeed on an unreachable node either, and waiting
+        // for a reconnect would turn a fast refusal into a hung tool call.
+        throw new SigilError('node_offline', `node ${node} is offline`)
+      }
+      await waitFor(
+        entry.done,
+        signal,
+        `workspace release for agent ${agentId} on ${node}`,
+        deadline,
+      )
     }
-    await waitFor(entry.done, signal, `workspace release for agent ${agentId} on ${node}`)
+  }
+
+  const storageUnavailable = (error?: unknown): void => {
+    if (closed) return
+    storageGeneration += 1
+    storage = undefined
+    trackPreMountOpens = true
+    if (error !== undefined) {
+      restoreError = describeError(error)
+      storageBroken = true
+      options.log(
+        `sigil: workspace release storage is unavailable: ${restoreError}; durable releases stay stopped`,
+      )
+    }
+    endRestoreGate()
+    if (error === undefined) startAll()
+  }
+
+  const attachStorage = (store: DurableReleaseStore): Promise<void> => {
+    beginStorageRestore()
+    const generation = ++storageGeneration
+    const task = runAttach(store, generation)
+    attaching = task
+    void task.finally(() => {
+      if (attaching === task) attaching = undefined
+    })
+    return task
+  }
+
+  const runAttach = async (store: DurableReleaseStore, generation: number): Promise<void> => {
+    let loaded: readonly ReleaseRecord[]
+    try {
+      loaded = store.records()
+      if (options.journalMarker !== undefined) {
+        requireJournal(options.journalMarker)
+        requiresStorage = true
+      }
+    } catch (error) {
+      options.log(`sigil: cannot restore workspace releases: ${describeError(error)}`)
+      storageUnavailable(error)
+      return
+    }
+    if (generation !== storageGeneration) return
+    if (!closed) {
+      storage = store
+      storageBroken = false
+      restoreError = undefined
+    }
+
+    const toCommit = new Set<PendingRelease>()
+    const activatedPauses = new Map<PendingRelease, string>()
+    const conflictWrites: ConflictPause[] = []
+
+    for (const record of loaded) {
+      const meta = options.hub.registry.get(record.nodeId)
+      const nodeName = meta?.name ?? record.node
+      const existing = pending.get(record.agent)?.get(record.nodeId)
+      if (existing !== undefined && !existing.finished) {
+        // A disposal in this instance already owes this key; merge the stored
+        // row into the same entry (a paused row is activated by that disposal).
+        if (closed) continue
+        existing.node = nodeName
+        removePaused(record.agent, record.nodeId)
+        if (record.paused) {
+          existing.journal = 'uncommitted'
+          toCommit.add(existing)
+          activatedPauses.set(existing, record.nodeId)
+        } else if (existing.journal === 'memory') {
+          existing.journal = 'committed'
+        } else if (existing.journal === 'uncommitted') {
+          toCommit.add(existing)
+        }
+        continue
+      }
+      const key = releaseKey(record.agent, record.nodeId)
+      const conflict = trackPreMountOpens && preMountOpens.has(key)
+      if (conflict || record.paused) {
+        if (conflict && record.paused) {
+          // Already paused durably: this marker no longer needs to fence it.
+          preMountOpens.delete(key)
+        } else if (conflict) {
+          conflictWrites.push({
+            key,
+            record: {
+              agent: record.agent,
+              nodeId: record.nodeId,
+              node: nodeName,
+              paused: true,
+            },
+          })
+        }
+        if (!closed) addPaused({ agent: record.agent, nodeId: record.nodeId, node: nodeName })
+        continue
+      }
+      if (closed) continue
+      const entry = makeEntry(record.agent, record.nodeId, nodeName, 'committed')
+      let bucket = pending.get(record.agent)
+      if (bucket === undefined) {
+        bucket = new Map()
+        pending.set(record.agent, bucket)
+      }
+      bucket.set(record.nodeId, entry)
+    }
+
+    // Pending entries created before the domain arrived have no stored row yet.
+    if (!closed) {
+      for (const bucket of pending.values()) {
+        for (const entry of bucket.values()) {
+          if (entry.finished) continue
+          if (entry.journal === 'memory') entry.journal = 'uncommitted'
+          if (entry.journal === 'uncommitted') toCommit.add(entry)
+        }
+      }
+    }
+
+    let failed = false
+    // Start every independent write before awaiting any of them. Conflict
+    // pauses still drain after shutdown; network dispatch never starts there.
+    const pausePromises = conflictWrites.map(({ key, record }) =>
+      persistTo(store, record, 'pause conflicting workspace release').then((ok) => {
+        if (ok) {
+          preMountOpens.delete(key)
+        } else {
+          failed = true
+          if (!closed) restoreError ??= 'could not persist a conflicting release pause'
+        }
+        return ok
+      }),
+    )
+    const commitPromises = closed
+      ? []
+      : [...toCommit].map((entry) => {
+          const commit = commitEntry(entry, store)
+          return commit.then((ok) => {
+            if (ok) {
+              const nodeId = activatedPauses.get(entry)
+              if (nodeId !== undefined) {
+                removePaused(entry.agent, nodeId)
+                activatedPauses.delete(entry)
+              }
+            } else {
+              failed = true
+              if (!closed) restoreError ??= 'could not commit a recalled release record'
+            }
+            return ok
+          })
+        })
+    await Promise.allSettled([...pausePromises, ...commitPromises])
+    if (closed || generation !== storageGeneration) return
+    if (failed) {
+      endRestoreGate()
+      return
+    }
+
+    // Persisted state is merged; opens from here on see the real outbox.
+    preMountOpens.clear()
+    trackPreMountOpens = false
+    endRestoreGate()
+    startAll()
+  }
+
+  const detachStorage = async (): Promise<void> => {
+    const current = storage
+    const pendingAttach = attaching
+    storageGeneration += 1
+    storage = undefined
+    trackPreMountOpens = true
+    endRestoreGate()
+    for (const bucket of pending.values()) {
+      for (const entry of bucket.values()) {
+        if (entry.timer === undefined) continue
+        clearTimeout(entry.timer)
+        entry.timer = undefined
+      }
+    }
+    // A restore must stop touching the store before the last storage writes
+    // finish and the domain is closed. It finishes conflict-pause writes even
+    // when the detach raced it.
+    if (pendingAttach !== undefined) await Promise.allSettled([pendingAttach])
+    for (;;) {
+      const writes = [...storageWrites]
+      if (writes.length === 0) break
+      await Promise.allSettled(writes)
+    }
+    current?.detach()
   }
 
   const settle = async (): Promise<void> => {
     // A new attempt may start while an earlier one settles (a backoff firing, a
     // reconnect), so take another snapshot until nothing is left on the wire.
     for (;;) {
-      const current = [...wires]
+      const current = [...wires, ...storageWrites]
       if (current.length === 0) return
       await Promise.allSettled(current)
     }
@@ -398,24 +1033,54 @@ export function createAgentWorkspaceReleaser(options: {
   const shutdown = (): void => {
     if (closed) return
     closed = true
+    endRestoreGate()
     for (const bucket of pending.values()) {
       for (const entry of bucket.values()) finish(entry)
     }
     pending.clear()
+    paused.clear()
     rounds.clear()
   }
 
-  return { release, settle, shutdown, beforeOpen, nodeOnline, onReleased }
+  if (options.journalMarker !== undefined) {
+    try {
+      requiresStorage = journalRequired(options.journalMarker)
+      if (requiresStorage) beginStorageRestore()
+    } catch (error) {
+      storageUnavailable(error)
+    }
+  }
+
+  return {
+    release,
+    settle,
+    shutdown,
+    beforeOpen,
+    nodeOnline,
+    onReleased,
+    beginStorageRestore,
+    attachStorage,
+    storageUnavailable,
+    detachStorage,
+  }
 }
 
-/** Wait for one promise with a caller cancellation and a finite budget. */
+/** Wait for one promise with a caller cancellation and one absolute deadline. */
 async function waitFor(
   done: Promise<void>,
   signal: AbortSignal | undefined,
   what: string,
+  deadline: number,
 ): Promise<void> {
   if (signal?.aborted === true)
     throw new SigilError('cancelled', `cancelled while waiting for ${what}`)
+  const remaining = deadline - Date.now()
+  if (remaining <= 0) {
+    throw new SigilError(
+      'timeout',
+      `${what} is still pending after ${WORKSPACE_RELEASE_DEADLINE_MS}ms`,
+    )
+  }
   const cancelled = Promise.withResolvers<never>()
   const expired = Promise.withResolvers<never>()
   const onAbort = (): void => {
@@ -428,7 +1093,7 @@ async function waitFor(
         `${what} is still pending after ${WORKSPACE_RELEASE_DEADLINE_MS}ms`,
       ),
     )
-  }, WORKSPACE_RELEASE_DEADLINE_MS)
+  }, remaining)
   timer.unref?.()
   signal?.addEventListener('abort', onAbort, { once: true })
   try {

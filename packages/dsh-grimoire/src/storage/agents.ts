@@ -74,13 +74,13 @@ export type AgentAccessRecord = z.infer<typeof AgentAccessRecordSchema>
  * state, and writes that resolve only after durability. Reads are never copied,
  * so nothing here mutates a returned record — every write replaces one.
  */
-export interface AgentTableLike {
+export interface StorageTable<Row> {
   /** One record, by Agent id. */
   get(agentId: string): unknown
   /** Snapshot iterator over `[agentId, record]` pairs. */
   entries(): IterableIterator<[string, unknown]>
   /** Insert or overwrite one record durably. */
-  put(agentId: string, record: AgentAccessRecord): Promise<void>
+  put(agentId: string, record: Row): Promise<void>
   /** Delete one record durably; false when it was already absent. */
   delete(agentId: string): Promise<boolean>
   /**
@@ -90,8 +90,10 @@ export interface AgentTableLike {
    * a default-target change preserve the permissions it never looked at: the
    * read and the write are one step, not two reads of the same row.
    */
-  update(agentId: string, transform: (current: unknown) => AgentAccessRecord): Promise<unknown>
+  update(agentId: string, transform: (current: unknown) => Row): Promise<unknown>
 }
+
+export type AgentTableLike = StorageTable<AgentAccessRecord>
 
 /** A non-null, non-array object. */
 function isRecordObject(value: unknown): value is Record<string, unknown> {
@@ -418,7 +420,7 @@ export class DurableAgentAccessStore implements AgentAccessStore {
 }
 
 /** One domain spec, as the facility validates and `descriptorOf` projects it. */
-interface DomainSpecLike {
+export interface DomainSpecLike<Row = unknown> {
   /** Domain name; doubles as the backend unit name. */
   readonly name: string
   /** Current domain format version. */
@@ -426,7 +428,7 @@ interface DomainSpecLike {
   /** Medium layout: one document per record. */
   readonly layout?: 'single' | 'per-record'
   /** Table declarations: a name and the zod schema of its records. */
-  readonly tables: Record<string, { readonly valueSchema: ZodType }>
+  readonly tables: Record<string, { readonly valueSchema: ZodType<Row> }>
 }
 
 /**
@@ -438,7 +440,7 @@ interface DomainSpecLike {
  * is deliberately absent — the default rejects the whole open, because a
  * policy that cannot be read must not be replaced by "no policy".
  */
-export const AGENT_ACCESS_SPEC: DomainSpecLike = {
+export const AGENT_ACCESS_SPEC: DomainSpecLike<AgentAccessRecord> = {
   name: AGENT_ACCESS_DOMAIN,
   version: 1,
   layout: 'single',
@@ -458,7 +460,7 @@ function isDomainLike(value: unknown): value is DomainLike {
 }
 
 /** Whether a value is a KV table handle with every primitive this module calls. */
-function isAgentTable(value: unknown): value is AgentTableLike {
+function isStorageTable<Row>(value: unknown): value is StorageTable<Row> {
   if (!isRecordObject(value)) return false
   for (const method of ['get', 'entries', 'put', 'delete', 'update']) {
     if (typeof value[method] !== 'function') return false
@@ -484,9 +486,9 @@ function isAlreadyOpen(error: unknown): boolean {
 }
 
 /** One declared table of an open domain, validated as the handle this module uses. */
-function declaredTable(domain: DomainLike, table: string): AgentTableLike {
+function declaredTable<Row>(domain: DomainLike, table: string): StorageTable<Row> {
   const handle = callMethod(domain, 'table', table)
-  if (!isAgentTable(handle)) {
+  if (!isStorageTable<Row>(handle)) {
     fail('upstream_error', `the open ${domain.name} domain declares no usable ${table} table`)
   }
   return handle
@@ -651,27 +653,35 @@ async function releaseLease(slot: DomainSlot, domain: DomainLike): Promise<void>
   }
 }
 
-/** One leased domain: the agents table plus the release that hands it back. */
-interface DomainLease {
-  readonly table: AgentTableLike
+/** One leased domain: its declared table handle plus the release that hands it back. */
+interface DomainLease<Row> {
+  readonly table: StorageTable<Row>
   release(): Promise<void>
 }
 
 /**
- * Take one lease on the coordinated `grimoire_agents` domain.
+ * Take one lease on a coordinated storage domain.
  *
  * All callers share one open, one domain and one table, and the domain closes
  * when its last lease is released. An acquire that arrives during a close waits
  * for that close to finish — the name must be free — and then opens a fresh
  * domain, so a reload never reuses a domain that is shutting down.
  *
- * @param facility - the mounted storage-domain facility.
- * @returns the table and its release.
+ * @param ctx - the scope providing the storage-domain facility, if mounted.
+ * @param spec - the declaration to open.
+ * @param tableName - the table this caller uses from the open domain.
+ * @returns the table handle and its release.
  * @throws HarnessError `upstream_error` when the domain cannot be opened or does
- *   not declare the table this module uses.
+ *   not declare the table this caller uses.
  */
-async function leaseAgentAccessDomain(facility: Record<string, unknown>): Promise<DomainLease> {
-  const slot = slotFor(facility, AGENT_ACCESS_DOMAIN)
+export async function leaseStorageDomain<Row>(
+  ctx: unknown,
+  spec: DomainSpecLike<Row>,
+  tableName: string,
+): Promise<DomainLease<Row> | undefined> {
+  const facility = callMethod(ctx, 'get', 'storageDomain')
+  if (!isRecordObject(facility)) return undefined
+  const slot = slotFor(facility, spec.name)
   slot.waiters += 1
   try {
     for (;;) {
@@ -680,7 +690,7 @@ async function leaseAgentAccessDomain(facility: Record<string, unknown>): Promis
         await closing
         continue
       }
-      const opening = slot.opening ?? startOpen(facility, AGENT_ACCESS_SPEC, slot)
+      const opening = slot.opening ?? startOpen(facility, spec, slot)
       const domain = await opening
       // Even a settled promise yields here. If the last lease started closing
       // that incarnation meanwhile, this caller must join the close wait rather
@@ -688,7 +698,7 @@ async function leaseAgentAccessDomain(facility: Record<string, unknown>): Promis
       if (slot.opening !== opening || slot.closing !== undefined) continue
       slot.leases += 1
       try {
-        const table = declaredTable(domain, AGENT_ACCESS_TABLE)
+        const table = declaredTable<Row>(domain, tableName)
         let released = false
         return {
           table,
@@ -698,7 +708,7 @@ async function leaseAgentAccessDomain(facility: Record<string, unknown>): Promis
             try {
               await releaseLease(slot, domain)
             } finally {
-              forgetIdle(facility, AGENT_ACCESS_DOMAIN, slot)
+              forgetIdle(facility, spec.name, slot)
             }
           },
         }
@@ -710,7 +720,7 @@ async function leaseAgentAccessDomain(facility: Record<string, unknown>): Promis
     }
   } finally {
     slot.waiters -= 1
-    forgetIdle(facility, AGENT_ACCESS_DOMAIN, slot)
+    forgetIdle(facility, spec.name, slot)
   }
 }
 
@@ -751,9 +761,8 @@ export async function attachAgentAccessStorage(
   // A context that answers no facility is a deployment without storage, not an
   // error: the returned `undefined` is what keeps the plugin running with roots
   // and no managed records.
-  const facility = callMethod(ctx, 'get', 'storageDomain')
-  if (!isRecordObject(facility)) return undefined
-  const lease = await leaseAgentAccessDomain(facility)
+  const lease = await leaseStorageDomain(ctx, AGENT_ACCESS_SPEC, AGENT_ACCESS_TABLE)
+  if (!lease) return undefined
   try {
     store.attach(lease.table)
   } catch (error) {

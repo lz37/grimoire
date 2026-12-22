@@ -364,23 +364,29 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
   // `Config` supplies the heartbeat defaults the loader would have applied.
   // Arcanist's LSP hints are opt-in here: they make detection requests after an
   // open or mutation, so a test that is not about them keeps its wire quiet.
-  // The host result directory is this run's own unless the test pinned one:
-  // a suite must never write into the machine's real Harness home.
-  const ownedResults =
-    options.results === undefined ? await mkdtemp(join(tmpdir(), 'grimoire-results-')) : undefined
-  apply(
-    ctx,
-    Config({
-      trusted: options.trusted,
-      heartbeat: options.heartbeat,
-      lsp: { configHints: false, ...options.lsp },
-      ...(options.preset === undefined ? {} : { preset: options.preset }),
-      ...(options.mcp === undefined ? {} : { mcp: options.mcp }),
-      ...(options.results === false
-        ? {}
-        : { results: ownedResults === undefined ? options.results : { path: ownedResults } }),
-    }),
-  )
+  // A real home can require a durable journal even when this fixture has no
+  // storage service. Capture both paths in an isolated home during sync apply.
+  // The default-path test (results: false) already supplies its own home.
+  const ownedHome =
+    options.results === false ? undefined : await mkdtemp(join(tmpdir(), 'grimoire-dsh-home-'))
+  const previous = process.env['DSH_HOME']
+  if (ownedHome !== undefined) process.env['DSH_HOME'] = ownedHome
+  try {
+    apply(
+      ctx,
+      Config({
+        trusted: options.trusted,
+        heartbeat: options.heartbeat,
+        lsp: { configHints: false, ...options.lsp },
+        ...(options.preset === undefined ? {} : { preset: options.preset }),
+        ...(options.mcp === undefined ? {} : { mcp: options.mcp }),
+        ...(options.results ? { results: options.results } : {}),
+      }),
+    )
+  } finally {
+    if (previous === undefined) delete process.env['DSH_HOME']
+    else process.env['DSH_HOME'] = previous
+  }
   applyMode(ctx, { preset: options.modePreset ?? '*' })
 
   const server = createServer()
@@ -423,7 +429,7 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
         closed.resolve()
       })
       await closed.promise
-      if (ownedResults !== undefined) await rm(ownedResults, { recursive: true, force: true })
+      if (ownedHome !== undefined) await rm(ownedHome, { recursive: true, force: true })
     },
   }
 }

@@ -31,6 +31,7 @@ import { ContextPush } from '#dsh-grimoire/push/context-push'
 import { createHostResultProvider } from '#dsh-grimoire/result/index'
 import { attachAgentAccessStorage, DurableAgentAccessStore } from '#dsh-grimoire/storage/agents'
 import { ensureStorageDomains, storageGlobalStore } from '#dsh-grimoire/storage/global'
+import { attachReleaseStorage, DurableReleaseStore } from '#dsh-grimoire/storage/releases'
 import { SigilToolErrorBoundary } from '#dsh-grimoire/tools/harness'
 
 import type { Context, Logger } from '@deepseek-ai/cordis'
@@ -288,7 +289,11 @@ export function apply(ctx: Context, config?: Config): void {
      * It addresses every connected node, so it is built from the hub and lives
      * exactly as long as this plugin instance's links do.
      */
-    releases: createAgentWorkspaceReleaser({ hub, log: (message) => log.warn(message) }),
+    releases: createAgentWorkspaceReleaser({
+      hub,
+      log: (message) => log.warn(message),
+      journalMarker: dshHomePath('grimoire-releases-required'),
+    }),
     toolErrors,
     /**
      * The Agent target-policy index.
@@ -515,7 +520,7 @@ function installHostPlane(host: Host): void {
  * what each managed Session may reach. Each one fails on its own, so a medium
  * that refuses one still serves the other.
  */
-function openStorageDomains({ ctx, log, access }: Host): void {
+function openStorageDomains({ ctx, log, access, releases }: Host): void {
   // Tool paths resolve them structurally (`ctx.get('storageDomain')`), so a
   // missing facility simply means the global tools answer `storage_unavailable`;
   // an open failure is logged and leaves the same behaviour rather than failing
@@ -533,11 +538,21 @@ function openStorageDomains({ ctx, log, access }: Host): void {
     let opened: OpenedStorageDomains | undefined
     let agentAccess: AgentAccessStorage | undefined
     let disposed = false
-    // Both opens settle into these two chains, and disposal awaits them. A
-    // reload therefore cannot race a domain that is still opening, cannot leave
+    // Disposal awaits all domain opens. A reload cannot race a domain that
+    // is still opening, cannot leave
     // a close running in the background, and cannot re-open a name the previous
     // instance still holds: an open that finishes after its owner is gone closes
     // itself before its chain resolves.
+    releases.beginStorageRestore()
+    const journal = new DurableReleaseStore()
+    let releaseStorage: Awaited<ReturnType<typeof attachReleaseStorage>>
+    const restoring = (async () => {
+      releaseStorage = await attachReleaseStorage(scope, journal)
+      // Reconcile pre-mount opens even during teardown. Closing the journal
+      // first would leave a conflicting older row active on the next boot.
+      if (releaseStorage === undefined) releases.storageUnavailable()
+      else await releases.attachStorage(journal)
+    })().catch((error: unknown) => releases.storageUnavailable(error))
     const files = (async () => {
       const domains = await ensureStorageDomains(scope)
       if (domains === undefined) return
@@ -569,11 +584,22 @@ function openStorageDomains({ ctx, log, access }: Host): void {
     scope.effect(() => () => {
       disposed = true
       return (async () => {
-        await Promise.allSettled([files, agents])
+        await Promise.allSettled([files, agents, restoring])
+        const closeJournal = async (): Promise<void> => {
+          try {
+            await releases.detachStorage()
+          } finally {
+            await releaseStorage?.close()
+          }
+        }
         // Closing forgets every managed policy before its domain goes, and each
         // closer is idempotent, so a chain that closed its own result above is
         // not closed again.
-        const closes = await Promise.allSettled([opened?.close(), agentAccess?.close()])
+        const closes = await Promise.allSettled([
+          opened?.close(),
+          agentAccess?.close(),
+          closeJournal(),
+        ])
         for (const result of closes) {
           if (result.status === 'rejected') {
             log.warn(`sigil: storage did not close cleanly: ${describeError(result.reason)}`)
