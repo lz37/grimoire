@@ -422,6 +422,16 @@ impl Config {
     crate::workspace::mcp::config::discover_node(file)
   }
 
+  /// Re-read only `[mcp.servers]` for a passive observation.
+  ///
+  /// The same parser as [`Config::node_mcp_from_file`], but the file is opened
+  /// nonblocking and must be a regular file on the descriptor that is read.
+  pub(crate) fn node_mcp_from_file_passive(
+    file: &Path,
+  ) -> Result<Vec<crate::workspace::McpServer>, sigil_protocol::error::ProtocolError> {
+    crate::workspace::mcp::config::observe_node(file)
+  }
+
   /// Reject values the wire contract cannot carry, before any connection.
   ///
   /// The identity fields are optional; a config that carries a `node_id` still

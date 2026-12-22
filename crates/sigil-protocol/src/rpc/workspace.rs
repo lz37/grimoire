@@ -143,11 +143,43 @@ pub enum WorkspaceStatusView {
   Lsp,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigChangeFamily {
+  Mcp,
+  Lsp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigChangeKind {
+  Added,
+  Modified,
+  Removed,
+  Disabled,
+  Invalid,
+  WatchFailed,
+}
+
+/// An unapplied service definition or a family-wide observation failure.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ConfigChange {
+  pub family: ConfigChangeFamily,
+  pub kind: ConfigChangeKind,
+  /// Omitted for invalid configuration and watcher failures.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub server: Option<String>,
+}
+
 /// The decorated observation and its page when a view was requested.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct WorkspaceStatusResult {
   #[serde(flatten)]
   pub info: WorkspaceInfo,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub pending_config: Option<Vec<ConfigChange>>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub page: Option<super::shared::ReadPage>,

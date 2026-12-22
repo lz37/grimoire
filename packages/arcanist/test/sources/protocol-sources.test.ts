@@ -46,6 +46,58 @@ const resourcesPage = {
 }
 
 describe('mcp source', () => {
+  it('keeps pending configuration out of the catalog and its pagination', async () => {
+    const page = { ...listPage, truncated: true, total_lines: 4, next_selector: ['4-4'] }
+    const { port } = makeRpc(() => ({
+      servers: [],
+      page,
+      pending_config: [
+        { family: 'mcp', kind: 'added', server: 'new', command: 'private-command' },
+        { family: 'mcp', kind: 'invalid', error: 'private-error' },
+        { family: 'mcp', kind: 'added', server: 'inject\nmore' },
+      ],
+    }))
+    const list = await mcpSource(port).list(scope)
+    expect(list.value).toMatchObject({ page, servers: [] })
+    expect(list.text).toContain('next: mcp_ls')
+    expect(list.text).toContain('[config changed] target=ws:proj')
+    expect(list.text).toContain('mcp_reload {"target":"ws:proj","server":"new","timeout":30000}')
+    expect(list.text).toContain('invalid configuration')
+    expect(list.text).not.toMatch(/private-|inject/)
+  })
+
+  it('preserves an idle refusal and names the pending definition on the requested node', async () => {
+    const data = {
+      reason: 'idle_stopped',
+      pending_config: [{ family: 'mcp', kind: 'modified', server: 'docs' }],
+    }
+    const { port } = makeRpc(() => {
+      throw new SigilError('mcp_unavailable', 'stopped', { data })
+    })
+    await expect(mcpSource(port).list({ node: 'dev' }, 'docs')).rejects.toMatchObject({
+      code: 'mcp_unavailable',
+      data,
+      message: expect.stringContaining(
+        'mcp_reload {"target":"node:dev","server":"docs","timeout":30000}',
+      ),
+    })
+  })
+
+  it('uses a seconds budget for workspace LSP hints, never suggesting reload for watch failures', async () => {
+    const { port } = makeRpc(() => ({
+      workspace: 'proj',
+      servers: [],
+      page: listPage,
+      pending_config: [
+        { family: 'lsp', kind: 'modified', server: 'ts' },
+        { family: 'lsp', kind: 'watch_failed' },
+      ],
+    }))
+    const status = await lspSource(port).query(scope, 'status', {})
+    expect(status.text).toContain('lsp_reload {"target":"ws:proj","server":"ts","timeout":30}')
+    expect(status.text).toContain('watcher unavailable')
+    expect(status.text?.match(/lsp_reload/g)).toHaveLength(1)
+  })
   it('forwards the native catalog, resource listing and call with a workspace', async () => {
     const { port, request } = makeRpc((_node, method) => {
       if (method === 'mcp.list') {

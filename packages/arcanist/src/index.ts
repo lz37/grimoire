@@ -94,6 +94,7 @@ export {
   IMAGE_REASON_TYPE_NOT_ACCEPTED,
 } from '#arcanist/sources/image'
 export type { ImageAttachmentStore } from '#arcanist/sources/image'
+export { configChangesText } from '#arcanist/render/config-changes'
 export { textProduced } from '#arcanist/render/text'
 export {
   NESTED_RULES_MAX,

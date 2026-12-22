@@ -233,15 +233,17 @@ impl NodeBackend {
     node_mcp: NodeMcpConfig,
   ) -> Self {
     let notices = Notices::new();
+    let workspaces = Arc::new(Registry::with_node_mcp(
+      environment,
+      node_mcp.source,
+      node_mcp.servers,
+    ));
+    workspaces.watch(Arc::clone(&notices));
     Self {
       streams,
       shells,
       jobs: Arc::new(JobManager::new()),
-      workspaces: Arc::new(Registry::with_node_mcp(
-        environment,
-        node_mcp.source,
-        node_mcp.servers,
-      )),
+      workspaces,
       lsp: Arc::new(LspRuntime::with_notices(Arc::clone(&notices))),
       mcp: Arc::new(McpRuntime::with_notices(Arc::clone(&notices))),
       global_shell,
@@ -408,11 +410,15 @@ impl NodeBackend {
   /// status is the worst of them. An MCP status is only asked of the registration
   /// this record belongs to: a runtime entry left over from a closed or reloaded
   /// generation describes a workspace that no longer exists.
-  pub(super) fn decorate(&self, mut info: WorkspaceInfo) -> WorkspaceInfo {
+  pub(super) fn decorate(&self, info: WorkspaceInfo) -> WorkspaceInfo {
+    let registration = self.workspaces.identity(&info.name);
+    self.decorate_at(info, registration)
+  }
+
+  fn decorate_at(&self, mut info: WorkspaceInfo, registration: Option<u64>) -> WorkspaceInfo {
     for service in &mut info.lsp {
       service.status = self.lsp.service_status(&info.name, &service.server);
     }
-    let registration = self.workspaces.identity(&info.name);
     if let Some(registration) = registration {
       for service in &mut info.mcp {
         service.status = self.mcp.status(&info.name, registration, &service.server);
@@ -426,11 +432,13 @@ impl NodeBackend {
     &self,
     params: WorkspaceStatusParams,
   ) -> Result<WorkspaceStatusResult, ProtocolError> {
-    let info = self.decorate(
-      self
-        .workspaces
-        .status(&WorkspaceNameParams { name: params.name })?,
-    );
+    let (registration, pending_config) = self.workspaces.status_snapshot(
+      &params.name,
+      params
+        .view
+        .map(|_| sigil_protocol::rpc::workspace::ConfigChangeFamily::Lsp),
+    )?;
+    let info = self.decorate_at(registration.info, Some(registration.id));
     let page = match (params.view, params.selector) {
       (Some(WorkspaceStatusView::Lsp), tokens) => Some(
         vfs_render::lsp::read_servers(&info.lsp, tokens.as_deref().unwrap_or_default(), LSP_LIST)
@@ -443,7 +451,11 @@ impl NodeBackend {
       ),
       (None, None) => None,
     };
-    Ok(WorkspaceStatusResult { info, page })
+    Ok(WorkspaceStatusResult {
+      info,
+      page,
+      pending_config,
+    })
   }
 
   pub(super) fn job_list(&self, params: JobListParams) -> Result<JobListResult, ProtocolError> {

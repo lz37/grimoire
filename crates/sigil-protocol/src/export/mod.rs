@@ -20,9 +20,9 @@ use crate::error::{
 use crate::frame::{
   Auth, Cancel, Challenge, Event, FRAME_TYPE_AUTH, FRAME_TYPE_CANCEL, FRAME_TYPE_CHALLENGE,
   FRAME_TYPE_EVENT, FRAME_TYPE_HELLO, FRAME_TYPE_NOTIFY, FRAME_TYPE_REQUEST, FRAME_TYPE_RESPONSE,
-  FRAME_TYPE_WELCOME, Heartbeat, Hello, MAX_DESCRIPTION_BYTES, NOTIFY_JOB_FINISHED,
-  NOTIFY_LSP_EXITED, NOTIFY_MCP_CATALOG_CHANGED, NOTIFY_MCP_IDLE_STOPPED, Notify,
-  REASON_METHOD_UNKNOWN, Request, Response, ResponseErrRef, ResponseOkRef, ShellInfo,
+  FRAME_TYPE_WELCOME, Heartbeat, Hello, MAX_DESCRIPTION_BYTES, NOTIFY_CONFIG_CHANGED,
+  NOTIFY_JOB_FINISHED, NOTIFY_LSP_EXITED, NOTIFY_MCP_CATALOG_CHANGED, NOTIFY_MCP_IDLE_STOPPED,
+  Notify, REASON_METHOD_UNKNOWN, Request, Response, ResponseErrRef, ResponseOkRef, ShellInfo,
   SigilToWeaved, WeavedToSigil, Welcome,
 };
 use crate::keys::{ED25519_PREFIX, PrivateKey, PublicKey};
@@ -76,10 +76,11 @@ use crate::rpc::shell::{
   ShellKind, ShellRunParams, ShellRunResult, ShellStartParams, ShellStartResult, ShellTail,
 };
 use crate::rpc::workspace::{
-  EnvironmentStatus, WorkspaceCloseParams, WorkspaceEnvironment, WorkspaceInfo, WorkspaceLifecycle,
-  WorkspaceListResult, WorkspaceNameParams, WorkspaceOpenParams, WorkspaceReleaseItem,
-  WorkspaceReleaseOutcome, WorkspaceReleaseParams, WorkspaceReleaseResult, WorkspaceService,
-  WorkspaceStatus, WorkspaceStatusParams, WorkspaceStatusResult, WorkspaceStatusView,
+  ConfigChange, ConfigChangeFamily, ConfigChangeKind, EnvironmentStatus, WorkspaceCloseParams,
+  WorkspaceEnvironment, WorkspaceInfo, WorkspaceLifecycle, WorkspaceListResult,
+  WorkspaceNameParams, WorkspaceOpenParams, WorkspaceReleaseItem, WorkspaceReleaseOutcome,
+  WorkspaceReleaseParams, WorkspaceReleaseResult, WorkspaceService, WorkspaceStatus,
+  WorkspaceStatusParams, WorkspaceStatusResult, WorkspaceStatusView,
 };
 use crate::version::{
   CLOSE_BAD_FRAME, CLOSE_NAME_CONFLICT, CLOSE_OVERLOADED, CLOSE_REPLACED, CLOSE_SHUTDOWN,
@@ -181,6 +182,7 @@ const CONSTANTS_AFTER_METHODS: &[Constant] = &[
   text("NOTIFY_MCP_IDLE_STOPPED", NOTIFY_MCP_IDLE_STOPPED),
   text("NOTIFY_LSP_EXITED", NOTIFY_LSP_EXITED),
   text("NOTIFY_MCP_CATALOG_CHANGED", NOTIFY_MCP_CATALOG_CHANGED),
+  text("NOTIFY_CONFIG_CHANGED", NOTIFY_CONFIG_CHANGED),
   text("NOTIFY_JOB_FINISHED", NOTIFY_JOB_FINISHED),
   documented(
     number("MAX_SEARCH_RESULTS", MAX_SEARCH_RESULTS),
@@ -608,6 +610,9 @@ fn push_declarations(out: &mut String, cfg: &Config) {
   push_type::<FsImageParams>(out, cfg);
   push_image_transform(out, cfg);
   push_type::<FsImageResult>(out, cfg);
+  push_type::<ConfigChangeFamily>(out, cfg);
+  push_type::<ConfigChangeKind>(out, cfg);
+  push_type::<ConfigChange>(out, cfg);
   push_type::<WorkspaceService>(out, cfg);
   push_type::<WorkspaceInfo>(out, cfg);
   push_type::<WorkspaceOpenParams>(out, cfg);

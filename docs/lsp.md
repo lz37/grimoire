@@ -188,6 +188,8 @@ The call runs the method exactly once and answers `{ workspace, server, method, 
 
 A workspace's servers are exactly what this file declares. The undotted `lsp.json` is never read, even when `.lsp.json` is absent. There is no built-in server table and nothing is merged in from elsewhere.
 
+Creating, replacing or deleting `.lsp.json` in an open workspace changes the pending configuration, not the running servers. Check `lsp_stat` or `ws_stat`, then use `lsp_reload` on the affected workspace and server. A malformed file does not replace the last applied definitions. There is no node or host LSP configuration.
+
 ```json
 {
   "servers": {

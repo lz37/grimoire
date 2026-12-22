@@ -55,11 +55,13 @@
 //! holders in the same lock section.
 
 pub mod close;
+mod config_watch;
 pub mod environment;
 pub mod lsp;
 pub mod mcp;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -317,6 +319,7 @@ impl Drop for WorkGuard {
 #[derive(Debug, Default)]
 pub struct Registry {
   workspaces: RwLock<BTreeMap<String, Workspace>>,
+  watches: std::sync::OnceLock<config_watch::WatchSet>,
   /// One accepted graceful close per workspace registration, while it is
   /// running. The registration is part of the key: a name reopened after the
   /// previous generation's binding was removed must not join that generation's
@@ -470,6 +473,8 @@ fn merge_servers(
       merged.push(server.clone());
     }
   }
+  // A retained removal may sort before a newly declared entry.
+  merged.sort_unstable_by(|left, right| left.name.cmp(&right.name));
   merged
 }
 
@@ -497,6 +502,7 @@ impl Registry {
     source: Option<PathBuf>,
     servers: Vec<McpServer>,
   ) -> Self {
+    let source = source.map(|file| std::path::absolute(&file).unwrap_or(file));
     let root = source
       .as_deref()
       .and_then(Path::parent)
@@ -504,6 +510,7 @@ impl Registry {
       .unwrap_or_default();
     Self {
       workspaces: RwLock::new(BTreeMap::new()),
+      watches: std::sync::OnceLock::new(),
       closers: Mutex::new(BTreeMap::new()),
       node: RwLock::new(NodeMcp {
         source,
@@ -598,6 +605,13 @@ impl Registry {
       activity: Arc::new(Activity::default()),
     };
     let info = workspace.info(&name);
+    if let Some(watches) = self.watches.get() {
+      watches.subscribe(
+        Some(&name),
+        workspace.registration,
+        workspace.path.join(".mcp.json"),
+      );
+    }
     guard.insert(name, workspace);
     Ok(info)
   }
@@ -759,6 +773,9 @@ impl Registry {
     name: &str,
     closers: &mut BTreeMap<(String, u64), Arc<CloseJob>>,
   ) -> CloseAdmission {
+    if let Some(watches) = self.watches.get() {
+      watches.remove(name, &workspace.path);
+    }
     let key = (name.to_string(), workspace.registration);
     let (job, start) = match closers.get(&key) {
       Some(running) if running.is_pending() => (Arc::clone(running), false),
@@ -846,43 +863,18 @@ impl Registry {
     // configuration belong to an identity that no longer describes the
     // workspace, so a later stop of the old one cannot end the new one's.
     workspace.registration = self.next_registration.fetch_add(1, Ordering::Relaxed);
+    if let Some(watches) = self.watches.get() {
+      watches.remove(&params.name, &workspace.path);
+      watches.subscribe(
+        Some(&params.name),
+        workspace.registration,
+        workspace.path.join(".mcp.json"),
+      );
+    }
     Ok(Registration {
       info: workspace.info(&params.name),
       id: workspace.registration,
     })
-  }
-
-  /// Re-read only the LSP configuration of one workspace.
-  ///
-  /// `lsp_reload` reconciles language servers, not MCP ones, so this reads
-  /// `.lsp.json` alone and replaces the workspace's LSP list. The registration
-  /// identity is untouched: an LSP reload is not a new generation of the workspace,
-  /// and a runtime entry started by it must stay attributable to the same
-  /// registration the MCP side is keyed by. The caller owns stopping and starting
-  /// the processes.
-  pub fn reload_lsp(&self, name: &str) -> Result<Vec<LspServer>, ProtocolError> {
-    let root = {
-      let guard = self.read();
-      guard
-        .get(name)
-        .map(|workspace| workspace.path.clone())
-        .ok_or_else(|| unknown(name, &guard))?
-    };
-    // The new list is parsed in full before the registry is touched, so a reload
-    // that fails leaves the previous list exactly as it was.
-    let servers = lsp::discover(&root)?;
-    let mut guard = self.write();
-    let Some(workspace) = guard.get_mut(name) else {
-      return Err(unknown(name, &guard));
-    };
-    if workspace.path != root {
-      return Err(unknown(name, &guard));
-    }
-    if matches!(workspace.state, WorkspaceState::Closing { .. }) {
-      return Err(closing(name));
-    }
-    workspace.lsp.clone_from(&servers);
-    Ok(servers)
   }
 
   /// Parse `.mcp.json` for `name` without touching the registry.
@@ -938,6 +930,9 @@ impl Registry {
       // scope for the process's whole life, so the merge is the whole answer.
       let mut node = self.node_write();
       node.servers = merge_servers(&node.servers, &reload.current.servers, selected);
+      if let Some(watches) = self.watches.get() {
+        watches.changed(None, &node.root);
+      }
       return Ok(());
     };
     let mut guard = self.write();
@@ -955,16 +950,18 @@ impl Registry {
       return Err(closing(name));
     }
     workspace.mcp = merge_servers(&workspace.mcp, &reload.current.servers, selected);
+    if let Some(watches) = self.watches.get() {
+      watches.changed(Some(name), &workspace.path);
+    }
     Ok(())
   }
 
   /// One workspace as it is right now.
+  #[cfg(test)]
   pub fn status(&self, params: &WorkspaceNameParams) -> Result<WorkspaceInfo, ProtocolError> {
-    let guard = self.read();
-    let workspace = guard
-      .get(&params.name)
-      .ok_or_else(|| unknown(&params.name, &guard))?;
-    Ok(workspace.info(&params.name))
+    self
+      .status_snapshot(&params.name, None)
+      .map(|(record, _)| record.info)
   }
 
   /// Every workspace, ordered by name.
@@ -1460,7 +1457,7 @@ fn unknown(name: &str, workspaces: &BTreeMap<String, Workspace>) -> ProtocolErro
   }))
 }
 
-/// `ws_unknown` for an MCP configuration parsed against a registration the
+/// `ws_unknown` for a configuration parsed against a registration the
 /// registry no longer holds.
 ///
 /// A close and reopen between the file read and the commit makes that parse
@@ -1470,9 +1467,7 @@ fn unknown(name: &str, workspaces: &BTreeMap<String, Workspace>) -> ProtocolErro
 fn stale_registration(name: &str) -> ProtocolError {
   ProtocolError::new(
     ErrorCode::WsUnknown,
-    format!(
-      "workspace {name:?} was closed or reopened before its MCP configuration was reconciled"
-    ),
+    format!("workspace {name:?} was closed or reopened before its configuration was reconciled"),
   )
   .with_data(json!({
       "reason": mcp::REASON_STALE_REGISTRATION,
@@ -1518,13 +1513,28 @@ impl ConfigFile {
   /// MCP file, and nothing else in the directory is consulted, so a file this
   /// node does not read cannot change what a workspace lists.
   fn read(root: &Path, name: &str) -> Result<Option<Self>, ProtocolError> {
+    Self::load(root, name, |canonical| std::fs::read(canonical))
+  }
+
+  /// The same observation as [`ConfigFile::read`], opened nonblocking and
+  /// checked as a regular file on the descriptor that is read. A watcher or a
+  /// status repair must never hang on a pipe or device substituted for a config.
+  fn observe(root: &Path, name: &str) -> Result<Option<Self>, ProtocolError> {
+    Self::load(root, name, read_config_passive)
+  }
+
+  fn load(
+    root: &Path,
+    name: &str,
+    read: impl FnOnce(&Path) -> std::io::Result<Vec<u8>>,
+  ) -> Result<Option<Self>, ProtocolError> {
     let candidate = root.join(name);
     let canonical = match std::fs::canonicalize(&candidate) {
       Ok(canonical) => canonical,
       Err(error) if path::is_missing(&error) => return Ok(None),
       Err(error) => return Err(unreadable(&candidate, &error)),
     };
-    let bytes = std::fs::read(&canonical).map_err(|error| unreadable(&canonical, &error))?;
+    let bytes = read(&canonical).map_err(|error| unreadable(&canonical, &error))?;
     let value = serde_json::from_slice(&bytes)
       .map_err(|error| invalid(&canonical, format!("not valid JSON: {error}")))?;
     Ok(Some(Self {
@@ -1532,6 +1542,30 @@ impl ConfigFile {
       value,
     }))
   }
+}
+
+/// Open `path` for a passive observation without blocking on a pipe or device.
+///
+/// The regular-file check is made on the descriptor that is read, so replacing
+/// the path between validation and read cannot turn this into a blocking open.
+pub(crate) fn read_config_passive(path: &Path) -> std::io::Result<Vec<u8>> {
+  let mut options = std::fs::OpenOptions::new();
+  options.read(true);
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::OpenOptionsExt;
+    options.custom_flags(libc::O_NONBLOCK);
+  }
+  let mut file = options.open(path)?;
+  if !file.metadata()?.is_file() {
+    return Err(std::io::Error::new(
+      std::io::ErrorKind::InvalidInput,
+      "not a regular file",
+    ));
+  }
+  let mut bytes = Vec::new();
+  file.read_to_end(&mut bytes)?;
+  Ok(bytes)
 }
 
 /// The object under `key`, when the document is an object and declares one.

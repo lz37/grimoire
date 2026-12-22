@@ -22,7 +22,7 @@
 //! the file, because a configuration this node half-understands would start a
 //! program nobody wrote down.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 
 use serde_json::{Map, Value};
@@ -206,8 +206,29 @@ impl LspServer {
 /// below is a report, because an unusable configuration must never look like a
 /// workspace with no servers.
 pub(crate) fn discover(root: &Path) -> Result<Vec<LspServer>, ProtocolError> {
+  declarations(root).map(|declared| declared.servers)
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct Declarations {
+  pub servers: Vec<LspServer>,
+  pub disabled: BTreeSet<String>,
+}
+
+/// Disabled names explain why a previously applied entry disappeared. They
+/// must never become candidates for ordinary lazy startup.
+pub(crate) fn declarations(root: &Path) -> Result<Declarations, ProtocolError> {
+  build(root, ConfigFile::read(root, LSP_CONFIG_FILE)?)
+}
+
+/// Passive observation of the same declarations, using the passive config read.
+pub(crate) fn observe(root: &Path) -> Result<Declarations, ProtocolError> {
+  build(root, ConfigFile::observe(root, LSP_CONFIG_FILE)?)
+}
+
+fn build(root: &Path, config: Option<ConfigFile>) -> Result<Declarations, ProtocolError> {
   let mut entries: Entries = BTreeMap::new();
-  if let Some(config) = ConfigFile::read(root, LSP_CONFIG_FILE)?
+  if let Some(config) = config
     && let Some(configured) = servers(&config, "servers")?
   {
     for (name, entry) in configured {
@@ -224,8 +245,10 @@ pub(crate) fn discover(root: &Path) -> Result<Vec<LspServer>, ProtocolError> {
     }
   }
   let mut found = Vec::with_capacity(entries.len());
-  for (_, entry) in entries {
+  let mut disabled = BTreeSet::new();
+  for (name, entry) in entries {
     if entry.disabled {
+      disabled.insert(name);
       continue;
     }
     let server = entry.finish();
@@ -233,7 +256,10 @@ pub(crate) fn discover(root: &Path) -> Result<Vec<LspServer>, ProtocolError> {
       found.push(server);
     }
   }
-  Ok(found)
+  Ok(Declarations {
+    servers: found,
+    disabled,
+  })
 }
 
 /// Configured servers by name, each still carrying the "was it turned off?" fact

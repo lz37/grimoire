@@ -331,6 +331,56 @@ async fn a_close_during_an_accepted_reload_never_starts_the_server_again() {
 }
 
 #[tokio::test]
+async fn a_new_definition_queues_behind_the_old_reload_instead_of_joining_its_result() {
+  let (root, services, registry, mut peer) = served("lsp-reload-newer");
+  let (answer, answered) = std::sync::mpsc::channel();
+  let (stopping, saw_stop) = std::sync::mpsc::channel();
+  let driven = std::thread::spawn(move || {
+    peer.expect_initialize();
+    peer.expect("initialized");
+    let shutdown = peer.expect("shutdown");
+    stopping.send(()).unwrap();
+    answered.recv_timeout(Duration::from_secs(5)).unwrap();
+    peer.send(json!({"jsonrpc":"2.0", "id":shutdown["id"], "result":null}));
+    peer.expect("exit");
+    peer
+  });
+  handshake(&services, &registry).await;
+  let first = tokio::spawn(reload_entry(
+    reload_request("first", 5_000),
+    Arc::clone(&registry),
+    Arc::clone(&services),
+  ));
+  wait_for_stop(saw_stop).await;
+  std::fs::write(root.join(".lsp.json"), r#"{"servers":{}}"#).unwrap();
+  let second = tokio::spawn(reload_entry(
+    reload_request("second", 5_000),
+    Arc::clone(&registry),
+    Arc::clone(&services),
+  ));
+  // Wait for the removal to be installed, not for an arbitrary sleep; its
+  // reconcile must still be waiting behind the older in-flight restart.
+  tokio::time::timeout(Duration::from_secs(2), async {
+    while !registry.lsp_servers("proj").unwrap().is_empty() {
+      tokio::task::yield_now().await;
+    }
+  })
+  .await
+  .unwrap();
+  answer.send(()).unwrap();
+  let Terminal::Ok(older) = first.await.unwrap() else {
+    panic!("older reload")
+  };
+  let Terminal::Ok(newer) = second.await.unwrap() else {
+    panic!("newer reload")
+  };
+  assert_eq!(older["servers"][0]["status"], "degraded");
+  assert_eq!(newer["servers"][0]["status"], "stopped");
+  drop(driven.join().unwrap());
+  services.stop_workspace("proj");
+}
+
+#[tokio::test]
 async fn a_slow_accept_spends_the_callers_whole_budget() {
   let (root, services, registry, peer) = served("lsp-reload-slow-accept");
   let (release, allowed) = std::sync::mpsc::channel();

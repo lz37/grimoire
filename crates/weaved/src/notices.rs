@@ -37,8 +37,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
-use sigil_protocol::frame::NOTIFY_JOB_FINISHED;
+use sigil_protocol::frame::{NOTIFY_CONFIG_CHANGED, NOTIFY_JOB_FINISHED};
 use sigil_protocol::rpc::job::JobInfo;
+use sigil_protocol::rpc::workspace::ConfigChange;
 
 /// Longest a notice waits after the last event that named it.
 pub const COALESCE: Duration = Duration::from_secs(1);
@@ -68,6 +69,14 @@ pub struct Notices {
   /// Notices that are never merged: one entry per event, in the order they
   /// happened.
   queued: Mutex<VecDeque<Ready>>,
+}
+
+fn config_key(workspace: Option<&str>) -> (String, String, &'static str) {
+  (
+    workspace.unwrap_or_default().to_owned(),
+    String::new(),
+    NOTIFY_CONFIG_CHANGED,
+  )
 }
 
 impl Default for Notices {
@@ -129,6 +138,49 @@ impl Notices {
       }
       data = merged;
     }
+    Self::insert(
+      &mut state,
+      key,
+      Pending {
+        due,
+        data: Value::Object(data),
+      },
+    );
+  }
+
+  /// Withdraw stale facts before a new applied version becomes visible.
+  pub(crate) fn retract_config(&self, workspace: Option<&str>) -> bool {
+    self.lock().remove(&config_key(workspace)).is_some()
+  }
+
+  /// Configuration is a replaceable snapshot, not the union of event fields.
+  /// A revert or a registration ending also retracts any still-unsent notice.
+  pub(crate) fn config(&self, workspace: Option<&str>, changes: &[ConfigChange]) {
+    let key = config_key(workspace);
+    let mut state = self.lock();
+    if changes.is_empty() {
+      state.remove(&key);
+      return;
+    }
+    let mut data = serde_json::json!({"changes": changes});
+    if let Some(name) = workspace {
+      data["workspace"] = Value::String(name.to_owned());
+    }
+    Self::insert(
+      &mut state,
+      key,
+      Pending {
+        due: Instant::now() + self.window,
+        data,
+      },
+    );
+  }
+
+  fn insert(
+    state: &mut BTreeMap<(String, String, &'static str), Pending>,
+    key: (String, String, &'static str),
+    pending: Pending,
+  ) {
     if !state.contains_key(&key) && state.len() >= PENDING {
       // Make room for the fact that just happened by dropping the one closest
       // to being delivered. The store exists to collapse bursts, not to keep
@@ -141,13 +193,7 @@ impl Notices {
         state.remove(&oldest);
       }
     }
-    state.insert(
-      key,
-      Pending {
-        due,
-        data: Value::Object(data),
-      },
-    );
+    state.insert(key, pending);
   }
 
   /// Queue the one notice a finished job produces.

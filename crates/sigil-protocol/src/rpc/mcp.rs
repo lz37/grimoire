@@ -139,6 +139,9 @@ pub struct McpListResult {
   #[ts(optional)]
   pub workspace: Option<String>,
   pub servers: Vec<McpServerTools>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub pending_config: Option<Vec<super::workspace::ConfigChange>>,
   pub page: ReadPage,
 }
 

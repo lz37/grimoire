@@ -70,6 +70,23 @@ fn wire_enums_declare_exactly_the_values_serde_emits() {
   literals("ShellKind", decl, &ShellKind::ALL);
   let decl = declaration(&module, "EnvironmentStatus");
   literals("EnvironmentStatus", decl, &EnvironmentStatus::ALL);
+  literals(
+    "ConfigChangeFamily",
+    declaration(&module, "ConfigChangeFamily"),
+    &[ConfigChangeFamily::Mcp, ConfigChangeFamily::Lsp],
+  );
+  literals(
+    "ConfigChangeKind",
+    declaration(&module, "ConfigChangeKind"),
+    &[
+      ConfigChangeKind::Added,
+      ConfigChangeKind::Modified,
+      ConfigChangeKind::Removed,
+      ConfigChangeKind::Disabled,
+      ConfigChangeKind::Invalid,
+      ConfigChangeKind::WatchFailed,
+    ],
+  );
   let decl = declaration(&module, "WorkspaceStatus");
   literals("WorkspaceStatus", decl, &WorkspaceStatus::ALL);
   let decl = declaration(&module, "WorkspaceStatusView");

@@ -701,6 +701,9 @@ pub struct LspServerStatus {
 pub struct LspStatusResult {
   pub workspace: String,
   pub servers: Vec<LspServerStatus>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub pending_config: Option<Vec<super::workspace::ConfigChange>>,
   pub page: ReadPage,
 }
 

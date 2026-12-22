@@ -583,13 +583,44 @@ pub fn list(
   Box::pin(answer(
     task,
     move |params: McpListParams, _agent| async move {
-      let workspace = target(&registry, params.workspace.as_deref())?;
-      let selected = select(&workspace, params.servers.as_deref())?;
-      let (servers, page) = runtime
-        .list(&workspace, &selected, params.selector.as_deref())
-        .await?;
+      let (workspace, mut pending_config) =
+        tokio::task::spawn_blocking(move || registry.mcp_snapshot(params.workspace.as_deref()))
+          .await
+          .map_err(task_failed)??;
+      let requested = params.servers;
+      if let (Some(changes), Some(names)) = (&mut pending_config, &requested) {
+        changes.retain(|change| {
+          change
+            .server
+            .as_ref()
+            .is_none_or(|name| names.contains(name))
+        });
+        if changes.is_empty() {
+          pending_config = None;
+        }
+      }
+      // A stopped or newly declared server can make list fail. The error stays
+      // authoritative, but must not hide the only repair path for a node scope.
+      let listed = match select(&workspace, requested.as_deref()) {
+        Ok(selected) => {
+          runtime
+            .list(&workspace, &selected, params.selector.as_deref())
+            .await
+        }
+        Err(error) => Err(error),
+      };
+      let (servers, page) = listed.map_err(|mut error| {
+        if let Some(changes) = &pending_config {
+          let data = error.data.get_or_insert_with(|| serde_json::json!({}));
+          if let Some(fields) = data.as_object_mut() {
+            fields.insert("pending_config".into(), serde_json::json!(changes));
+          }
+        }
+        error
+      })?;
       Ok(McpListResult {
-        workspace: params.workspace,
+        pending_config,
+        workspace: (!workspace.is_node()).then_some(workspace.name),
         servers,
         page,
       })

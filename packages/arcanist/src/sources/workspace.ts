@@ -1,6 +1,7 @@
 import { describeError, METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS } from 'sigil'
 
 import { formatTarget } from '#arcanist/domain/target'
+import { withPendingConfig } from '#arcanist/render/config-changes'
 import { continuation, pageFields, pageText, textProduced } from '#arcanist/render/text'
 import { summaryOf } from '#arcanist/runtime/bindings'
 import { readWorkspaceCatalog } from '#arcanist/selection/core'
@@ -193,8 +194,14 @@ export function workspaceSource(rpc: RpcPort, bindings: BindingPort): WorkspaceS
           : `\n\nnext: ws_stat { target: ${JSON.stringify(`ws:${name}`)}, selector: ${JSON.stringify(page.next_selector)} }`
       const { text, ...pagination } = page
       return textProduced(
-        { ...identityOf(node, info), lsp: info.lsp, mcp: info.mcp, ...pagination },
-        `${text || '(empty page)'}${next}`,
+        {
+          ...identityOf(node, info),
+          lsp: info.lsp,
+          mcp: info.mcp,
+          ...(info.pending_config ? { pending_config: info.pending_config } : {}),
+          ...pagination,
+        },
+        withPendingConfig(`${text || '(empty page)'}${next}`, `ws:${name}`, info),
       )
     },
   }

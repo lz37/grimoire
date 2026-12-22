@@ -194,6 +194,8 @@ const DEDICATED_TEST_DECLARATIONS: &[&str] = &[
   "WorkspaceStatus",
   "WorkspaceLifecycle",
   "WorkspaceStatusView",
+  "ConfigChangeFamily",
+  "ConfigChangeKind",
   "WorkspaceReleaseOutcome",
   "JobStatus",
   "JobKillOutcome",

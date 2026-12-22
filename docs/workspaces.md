@@ -160,7 +160,7 @@ Identity, path, overall status, environment, and lease state stay complete; unre
 
 ## Services
 
-A workspace owns two configuration files, each read only at `ws_open` and by its own reload tool:
+A workspace watches two files in its root, including files created after `ws_open`:
 
 | File        | Declares                          | Started by                                                                   |
 | ----------- | --------------------------------- | ---------------------------------------------------------------------------- |
@@ -168,6 +168,10 @@ A workspace owns two configuration files, each read only at `ws_open` and by its
 | `.mcp.json` | MCP servers (`mcpServers` map).   | `ws_open`; after idle reclaim or failure, `mcp_reload`.                      |
 
 Both are documented where their tools are: `docs/lsp.md` and the MCP section below. Neither file has a fallback name, a second search location, or a built-in entry list. There is no workspace reload tool: configuration reload is `lsp_reload` for language servers and `mcp_reload` for MCP servers, each with its own target and timeout.
+
+A `[config changed]` notice reports pending definitions, **not** available tools. Editing a file does not start a process, connect to a new address or refresh an idle timer. Check `ws_stat`, `mcp_ls` or `lsp_stat` for pending changes alongside the current state, separate from numbered pages. A malformed file leaves existing services alone; correct it first. Restoring the applied definition clears the hint. If the watcher is unavailable, check status explicitly.
+
+Use the affected `target` and `server` with `mcp_reload` (milliseconds) or `lsp_reload` (seconds). A newer change made during a reload can remain pending after it finishes. Other holders of the same workspace share this state. Closing the last lease ends observation.
 
 ## The open context push
 

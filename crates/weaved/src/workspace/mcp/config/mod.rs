@@ -23,7 +23,7 @@ use sigil_protocol::error::{ErrorCode, ProtocolError};
 use sigil_protocol::node::{NODE_NAME_REGEX, validate_node_name};
 use sigil_protocol::rpc::workspace::WorkspaceService;
 
-use crate::workspace::{ConfigFile, invalid, servers, unreadable};
+use crate::workspace::{ConfigFile, invalid, read_config_passive, servers, unreadable};
 
 /// The one file a workspace's MCP configuration lives in.
 const MCP_CONFIG_FILE: &str = ".mcp.json";
@@ -99,7 +99,16 @@ impl McpServer {
 /// because an unusable configuration must never look like a workspace with no
 /// servers.
 pub(crate) fn discover(root: &Path) -> Result<Vec<McpServer>, ProtocolError> {
-  let Some(config) = ConfigFile::read(root, MCP_CONFIG_FILE)? else {
+  declared(ConfigFile::read(root, MCP_CONFIG_FILE)?)
+}
+
+/// Passive observation of the same workspace table, using the passive read.
+pub(crate) fn observe(root: &Path) -> Result<Vec<McpServer>, ProtocolError> {
+  declared(ConfigFile::observe(root, MCP_CONFIG_FILE)?)
+}
+
+fn declared(config: Option<ConfigFile>) -> Result<Vec<McpServer>, ProtocolError> {
+  let Some(config) = config else {
     return Ok(Vec::new());
   };
   let Some(entries) = servers(&config, "mcpServers")? else {
@@ -145,13 +154,31 @@ pub(crate) fn node_servers(
 /// rather than an error.
 pub(crate) fn discover_node(file: &Path) -> Result<Vec<McpServer>, ProtocolError> {
   let text = std::fs::read_to_string(file).map_err(|error| unreadable(file, &error))?;
-  let document: toml::Value = toml::from_str(&text).map_err(|error| {
-    invalid(
+  parse_node(file, &text)
+}
+
+/// Passive observation of the node table, sharing the parser above.
+pub(crate) fn observe_node(file: &Path) -> Result<Vec<McpServer>, ProtocolError> {
+  let bytes = read_config_passive(file).map_err(|error| unreadable(file, &error))?;
+  let text = String::from_utf8(bytes).map_err(|error| {
+    unreadable(
       file,
-      format!("cannot parse the node config: {}", error.message()),
+      &std::io::Error::new(std::io::ErrorKind::InvalidData, error),
     )
   })?;
-  let Some(servers) = document.get("mcp").and_then(|mcp| mcp.get("servers")) else {
+  parse_node(file, &text)
+}
+
+fn parse_node(file: &Path, text: &str) -> Result<Vec<McpServer>, ProtocolError> {
+  let document: toml::Value =
+    toml::from_str(text).map_err(|_| invalid(file, "cannot parse the node config"))?;
+  let Some(mcp) = document.get("mcp") else {
+    return Ok(Vec::new());
+  };
+  let mcp = mcp
+    .as_table()
+    .ok_or_else(|| invalid(file, "`mcp` must be a table"))?;
+  let Some(servers) = mcp.get("servers") else {
     return Ok(Vec::new());
   };
   let Some(table) = servers.as_table() else {

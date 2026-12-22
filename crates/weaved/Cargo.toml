@@ -16,8 +16,10 @@ getrandom.workspace = true
 globset.workspace = true
 ignore.workspace = true
 image-core = { path = "../image-core" }
+notify.workspace = true
 process-wrap.workspace = true
 regex.workspace = true
+reqwest.workspace = true
 result-core = { path = "../result-core" }
 rmcp.workspace = true
 rustls.workspace = true

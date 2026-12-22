@@ -17,6 +17,7 @@ import {
 } from 'sigil'
 
 import { CoreError } from '#arcanist/domain/errors'
+import { withPendingConfig } from '#arcanist/render/config-changes'
 import { pageText, textProduced } from '#arcanist/render/text'
 import { resultReadContinuation } from '#arcanist/sources/result'
 
@@ -339,7 +340,8 @@ export function lspSource(rpc: RpcPort): LspSource {
         return textProduced(result as Json, pageText(page, `${label}: ${address}`))
       }
 
-      const text = renderResult(result, op)
+      const body = renderResult(result, op)
+      const text = op === 'status' ? withPendingConfig(body, `ws:${scope.workspace}`, result) : body
       const next = recordOf(recordOf(result)?.page)?.next_selector
       if (!Array.isArray(next)) return textProduced(result as Json, text)
 

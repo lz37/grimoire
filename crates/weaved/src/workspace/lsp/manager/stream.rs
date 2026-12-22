@@ -74,9 +74,18 @@ pub fn status(
 ) -> BoxFuture<'static, Terminal> {
   bounded::<LspStatusParams, _>(task, move |params, _budget| {
     Box::pin(async move {
-      let servers = configured(&registry, &params.workspace).await?;
-      let selector = params.selector.unwrap_or_default();
-      super::encode_navigation(services.status(&params.workspace, &servers, &selector)?)
+      tokio::task::spawn_blocking(move || {
+        let name = &params.workspace;
+        let (servers, pending) = registry.lsp_snapshot(name)?;
+        super::encode_navigation(services.status(
+          name,
+          &servers,
+          params.selector.as_deref().unwrap_or_default(),
+          pending,
+        )?)
+      })
+      .await
+      .map_err(task_failed)?
     })
   })
 }
@@ -400,86 +409,115 @@ async fn accept(
   services: Arc<LspRuntime>,
 ) -> Result<Vec<Arc<ReloadJob>>, ProtocolError> {
   let workspace = params.workspace.clone();
+  let requested = params.server.clone();
   let identity = registry.identity(&workspace);
-  let (servers, root, access) = {
-    let registry = Arc::clone(&registry);
-    let workspace = workspace.clone();
-    tokio::task::spawn_blocking(move || {
-      let servers = registry.reload_lsp(&workspace)?;
-      let root = registry.root(&workspace)?;
-      let access = registry.environment(&workspace)?;
-      Ok::<_, ProtocolError>((servers, root, access))
-    })
-    .await
-    .map_err(task_failed)??
-  };
-  let configured: Vec<String> = servers.iter().map(|config| config.name.clone()).collect();
-  let running = services.running(&workspace);
-  let selected: Vec<String> = match params.server.as_deref() {
-    Some("*") | None => {
-      let mut names = configured;
-      for name in running {
-        if !names.contains(&name) {
-          names.push(name);
+  tokio::task::spawn_blocking(move || {
+    let root = registry.root(&workspace)?;
+    let servers = crate::workspace::lsp::discover(&root)?;
+    let mut running = services.running(&workspace);
+    let mut guard = registry.write();
+    let Some(binding) = guard.get_mut(&workspace) else {
+      return Err(crate::workspace::unknown(&workspace, &guard));
+    };
+    if Some(binding.registration) != identity {
+      return Err(ProtocolError::new(ErrorCode::WsUnknown, format!("workspace {workspace:?} was reopened during LSP reload"))
+        .with_data(serde_json::json!({"workspace":workspace,"reason":crate::workspace::REASON_UNKNOWN_WORKSPACE})));
+    }
+    if matches!(
+      binding.state,
+      crate::workspace::WorkspaceState::Closing { .. }
+    ) {
+      return Err(crate::workspace::closing(&workspace));
+    }
+    // Even an unstarted entry can be removed or disabled. Validate against
+    // both sides of the change before installing anything in the registry.
+    running.extend(binding.lsp.iter().map(|config| config.name.clone()));
+    let configured: Vec<String> = servers.iter().map(|config| config.name.clone()).collect();
+    let selected: Vec<String> = match requested.as_deref() {
+      Some("*") | None => {
+        let mut names = configured;
+        for name in running {
+          if !names.contains(&name) {
+            names.push(name);
+          }
         }
+        names
       }
-      names
-    }
-    Some(name) => {
-      if !configured.iter().any(|configured| configured == name)
-        && !running.iter().any(|running| running == name)
-      {
-        return Err(
-          ProtocolError::new(
-            ErrorCode::LspUnavailable,
-            format!("workspace {workspace:?} configures no language server named {name}"),
-          )
-          .with_data(serde_json::json!({
-              "reason": REASON_LSP_UNCONFIGURED,
-              "server": name,
-              "workspace": workspace,
-              "configured": configured,
-          })),
-        );
+      Some(name) => {
+        if !configured.iter().any(|configured| configured == name)
+          && !running.iter().any(|running| running == name)
+        {
+          return Err(
+            ProtocolError::new(
+              ErrorCode::LspUnavailable,
+              format!("workspace {workspace:?} configures no language server named {name}"),
+            )
+            .with_data(serde_json::json!({
+                "reason": REASON_LSP_UNCONFIGURED,
+                "server": name,
+                "workspace": workspace,
+                "configured": configured,
+            })),
+          );
+        }
+        vec![name.to_string()]
       }
-      vec![name.to_string()]
-    }
-  };
-  if selected.is_empty() {
-    return Err(
-      ProtocolError::new(
-        ErrorCode::LspUnavailable,
-        format!("workspace {workspace:?} configures no language server to reload"),
-      )
-      .with_data(serde_json::json!({
-          "reason": REASON_LSP_NO_SERVER,
-          "workspace": workspace,
-      })),
-    );
-  }
-  // One lifetime for the whole acceptance: every server of this call is bound to
-  // the same registration, and so is a second caller that joins any of the jobs.
-  let lease = services.lease(&workspace);
-  Ok(
-    selected
-      .into_iter()
-      .map(|name| {
-        let config = servers.iter().find(|config| config.name == name).cloned();
-        services.begin_reload(
-          Arc::clone(&registry),
-          &name,
-          Accepted {
-            workspace: workspace.clone(),
-            identity,
-            root: root.clone(),
-            access: access.clone(),
-            config,
-            lease: Arc::clone(&lease),
-          },
+    };
+    if selected.is_empty() {
+      return Err(
+        ProtocolError::new(
+          ErrorCode::LspUnavailable,
+          format!("workspace {workspace:?} configures no language server to reload"),
         )
-      })
-      .collect(),
-  )
+        .with_data(serde_json::json!({
+            "reason": REASON_LSP_NO_SERVER,
+            "workspace": workspace,
+        })),
+      );
+    }
+    let access = &binding.environment;
+    if let Some(name) = requested.as_deref().filter(|name| *name != "*") {
+      binding.lsp.retain(|entry| entry.name != name);
+      if let Some(entry) = servers.iter().find(|entry| entry.name == name) {
+        binding.lsp.push(entry.clone());
+        binding.lsp.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+      }
+    } else {
+      binding.lsp = servers;
+    }
+    if let Some(watches) = registry.watches.get() {
+      watches.changed(Some(&workspace), &root);
+    }
+    // One lifetime for the whole acceptance: every server of this call is bound to
+    // the same registration, and so is a second caller that joins any of the jobs.
+    let lease = services.lease(&workspace);
+    Ok(
+      selected
+        .into_iter()
+        .map(|name| {
+          let config = binding
+            .lsp
+            .iter()
+            .find(|config| config.name == name)
+            .cloned();
+          services.begin_reload(
+            Arc::clone(&registry),
+            &name,
+            Accepted {
+              workspace: workspace.clone(),
+              identity: binding.registration,
+              root: root.clone(),
+              access: access.clone(),
+              config,
+              lease: Arc::clone(&lease),
+            },
+          )
+        })
+        .collect(),
+    )
+  })
+  .await
+  .map_err(task_failed)?
 }
 
 /// `timeout` for a caller whose wait expired while the reload continues.

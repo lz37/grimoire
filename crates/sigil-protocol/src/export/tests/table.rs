@@ -577,8 +577,21 @@ pub(super) fn samples() -> Vec<Sample> {
       },
     ),
     sample(
+      "ConfigChange",
+      ConfigChange {
+        family: ConfigChangeFamily::Mcp,
+        kind: ConfigChangeKind::Added,
+        server: Some("docs".to_string()),
+      },
+    ),
+    sample(
       "WorkspaceStatusResult",
       WorkspaceStatusResult {
+        pending_config: Some(vec![ConfigChange {
+          family: ConfigChangeFamily::Lsp,
+          kind: ConfigChangeKind::Invalid,
+          server: None,
+        }]),
         info: workspace_info(),
         page: Some(page("1:| Workspace | Root | Status |")),
       },
@@ -796,6 +809,7 @@ pub(super) fn samples() -> Vec<Sample> {
     sample(
       "McpListResult",
       McpListResult {
+        pending_config: None,
         workspace: Some("proj".to_string()),
         servers: vec![McpServerTools {
           server: "git".to_string(),
@@ -1096,6 +1110,7 @@ pub(super) fn samples() -> Vec<Sample> {
     sample(
       "LspStatusResult",
       LspStatusResult {
+        pending_config: None,
         workspace: "proj".to_string(),
         servers: Vec::new(),
         page: page("1:| Server | Status | Initialized | Indexing |"),

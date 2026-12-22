@@ -45,7 +45,7 @@ use sigil_protocol::error::{ErrorCode, ProtocolError};
 use sigil_protocol::rpc::shared::DETAIL_NOT_ABSOLUTE;
 
 pub use self::config::LspServer;
-pub(crate) use self::config::discover;
+pub(crate) use self::config::{Declarations, discover, observe};
 pub use self::manager::{
   FormatSource, LspRuntime, REASON_LSP_EXITED, REASON_LSP_NAVIGATION_FAILED,
   REASON_LSP_NAVIGATION_TIMEOUT, REASON_LSP_NOT_TRACKING, REASON_LSP_SESSION_EXITED,

@@ -11,6 +11,7 @@ use tokio::time::timeout;
 use super::*;
 use crate::test_support::{request, response, temp_dir};
 
+mod config_watch;
 mod dispatch;
 mod lifecycle;
 mod lsp;

@@ -1,6 +1,7 @@
 import {
   DEFAULT_RESULT_BYTES,
   isSigilError,
+  SigilError,
   METHOD_MCP_CALL,
   METHOD_MCP_DESCRIBE,
   METHOD_MCP_LIST,
@@ -14,6 +15,7 @@ import {
 
 import { CoreError } from '#arcanist/domain/errors'
 import { formatTarget } from '#arcanist/domain/target'
+import { withPendingConfig } from '#arcanist/render/config-changes'
 import { continuation, pageText, textProduced } from '#arcanist/render/text'
 import { resultReadContinuation } from '#arcanist/sources/result'
 
@@ -249,23 +251,35 @@ const MAX_TIMER_MILLISECONDS = 2_147_483_647
  */
 const MCP_RELOAD_DEADLINE_HEADROOM_MS = 5_000
 
+/** Listing a stopped server can fail while a newer definition is pending. */
+function catalogFailure(error: unknown, target: string): never {
+  if (!(error instanceof CoreError) && !isSigilError(error)) throw error
+  const message = withPendingConfig(error.message, target, error.data)
+  if (message === error.message) throw error
+  if (error instanceof CoreError) throw new CoreError(error.code, message, error.data)
+  throw new SigilError(error.code, message, { data: error.data, cause: error })
+}
+
 /** MCP servers and tools over one node or workspace, plus the host plane when mounted. */
 export function mcpSource(rpc: RpcPort, host?: HostMcpPort): McpSource {
   return {
     async list(scope, server, selector) {
       const current = targetOfScope(scope)
-      const result = await rpc.request<McpListResult>(current.node, METHOD_MCP_LIST, {
-        ...scopeParams(current),
-        ...(server === undefined ? {} : { servers: [server] }),
-        ...(selector === undefined ? {} : { selector }),
-      })
+      const target = targetOf(current)
+      const result = await rpc
+        .request<McpListResult>(current.node, METHOD_MCP_LIST, {
+          ...scopeParams(current),
+          ...(server === undefined ? {} : { servers: [server] }),
+          ...(selector === undefined ? {} : { selector }),
+        })
+        .catch((error: unknown) => catalogFailure(error, target))
       // The node laid out one catalog document across every selected server and
       // cut the page; this side forwards it and names the same call once.
       const next = continuation(result.page, 'mcp_ls', {
-        target: targetOf(current),
+        target,
         ...(server === undefined ? {} : { server }),
       })
-      return textProduced(result, pageText(result.page, next))
+      return textProduced(result, withPendingConfig(pageText(result.page, next), target, result))
     },
 
     async describe(scope, server, tool, selector) {
@@ -375,14 +389,16 @@ export function mcpSource(rpc: RpcPort, host?: HostMcpPort): McpSource {
     },
 
     async hostList(server, selector) {
-      const result = await hostOf(host).list(server, selector)
+      const result = await hostOf(host)
+        .list(server, selector)
+        .catch((error: unknown) => catalogFailure(error, 'global'))
       // The host provider answers the wire's own result, so the page it laid out
       // is the page the model reads; a global call continues on `global`.
       const next = continuation(result.page, 'mcp_ls', {
         target: formatTarget({ kind: 'global' }),
         ...(server === undefined ? {} : { server }),
       })
-      return textProduced(result, pageText(result.page, next))
+      return textProduced(result, withPendingConfig(pageText(result.page, next), 'global', result))
     },
 
     async hostResources(server, selector) {

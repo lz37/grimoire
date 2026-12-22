@@ -18,6 +18,7 @@ globset = "0.4"
 ignore = "0.4"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 libc = "0.2"
+notify = "8"
 process-wrap = { version = "10.0.1", default-features = false, features = [
   "tokio1",
   "process-group",
@@ -26,6 +27,7 @@ process-wrap = { version = "10.0.1", default-features = false, features = [
   "creation-flags",
 ] }
 regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 rmcp = { version = "3.8", default-features = false, features = ["client", "transport-async-rw"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }

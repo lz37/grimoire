@@ -86,6 +86,7 @@ impl LspRuntime {
     workspace: &str,
     servers: &[LspServer],
     selector: &[String],
+    pending_config: Option<Vec<sigil_protocol::rpc::workspace::ConfigChange>>,
   ) -> Result<LspStatusResult, ProtocolError> {
     let rows = match self.live(workspace) {
       Some(service) => service.states(servers),
@@ -104,6 +105,7 @@ impl LspRuntime {
       LSP_STATUS.action.as_ref(),
     )?;
     Ok(LspStatusResult {
+      pending_config,
       workspace: workspace.to_string(),
       servers: rows,
       page,

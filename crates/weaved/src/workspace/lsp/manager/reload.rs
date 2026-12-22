@@ -44,7 +44,7 @@ pub(crate) struct Accepted {
   /// Workspace the reload was accepted for.
   pub workspace: String,
   /// Registry identity of the registration it was accepted against.
-  pub identity: Option<u64>,
+  pub identity: u64,
   /// Root and environment of that registration.
   pub root: PathBuf,
   pub access: Environment,
@@ -63,22 +63,33 @@ impl Accepted {
   /// needs both, because either one changing means the configuration it holds is
   /// not the workspace's any more.
   fn current(&self, registry: &Registry, runtime: &LspRuntime) -> bool {
-    self
-      .identity
-      .is_some_and(|identity| registry.identity(&self.workspace) == Some(identity))
+    registry
+      .read()
+      .get(&self.workspace)
+      .is_some_and(|workspace| {
+        workspace.registration == self.identity
+          && matches!(
+            workspace.state,
+            crate::workspace::WorkspaceState::Open { .. }
+          )
+      })
       && runtime.leased(&self.workspace, &self.lease)
   }
 }
 
 /// One accepted reload of one server, awaited by every caller that asked for it.
 pub(crate) struct ReloadJob {
+  accepted: Accepted,
+  next: Mutex<Option<Arc<Self>>>,
   outcome: Mutex<Option<LspReloadServer>>,
   finished: Condvar,
 }
 
 impl ReloadJob {
-  fn new() -> Self {
+  fn new(accepted: Accepted) -> Self {
     Self {
+      accepted,
+      next: Mutex::new(None),
       outcome: Mutex::new(None),
       finished: Condvar::new(),
     }
@@ -126,8 +137,8 @@ impl ReloadJob {
 impl LspRuntime {
   /// Join the reload already running for this key, or accept a new one.
   ///
-  /// The returned job is shared: two callers that ask for the same workspace and
-  /// server wait on the same operation, so the server is stopped and started once.
+  /// Equal declarations within a registration share one job. A newer
+  /// declaration waits its turn on the existing worker, not a new thread.
   /// Whatever the caller accepted travels with the job, which is how work that
   /// outlives the caller still knows what it was accepted against.
   pub(crate) fn begin_reload(
@@ -141,41 +152,45 @@ impl LspRuntime {
       .reloads
       .lock()
       .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(job) = jobs.get(&key) {
-      return Arc::clone(job);
+    if let Some(tail) = jobs.get_mut(&key)
+      && tail.accepted.identity == accepted.identity
+    {
+      if tail.accepted.config == accepted.config {
+        return Arc::clone(tail);
+      }
+      let job = Arc::new(ReloadJob::new(accepted));
+      *crate::sync::lock(&tail.next) = Some(Arc::clone(&job));
+      *tail = Arc::clone(&job);
+      return job;
     }
-    let job = Arc::new(ReloadJob::new());
-    jobs.insert(key.clone(), Arc::clone(&job));
-    drop(jobs);
-
+    let job = Arc::new(ReloadJob::new(accepted));
     let runtime = Arc::clone(self);
-    let worker = Arc::clone(&job);
-    let server_key = server.to_string();
-    // The worker owns the key it removes: the entry it deletes is its own, and a
-    // later caller that arrived meanwhile joined this same job instead of
-    // inserting another one.
+    let mut worker = Arc::clone(&job);
     let worker_key = key.clone();
     let spawned = std::thread::Builder::new()
       .name(format!("lsp-reload-{server}"))
       .spawn(move || {
-        let outcome = runtime.reload_one(&registry, &server_key, &accepted);
-        let mut jobs = runtime
-          .reloads
-          .lock()
-          .unwrap_or_else(|poisoned| poisoned.into_inner());
-        jobs.remove(&worker_key);
-        drop(jobs);
-        worker.finish(outcome);
+        loop {
+          let outcome = runtime.reload_one(&registry, &worker_key.1, &worker.accepted);
+          // Appending, advancing and retiring a queue all happen under one lock.
+          // A reopened name can replace the tail without inheriting its work.
+          let mut jobs = crate::sync::lock(&runtime.reloads);
+          let next = crate::sync::lock(&worker.next).take();
+          worker.finish(outcome);
+          if let Some(next) = next {
+            worker = next;
+          } else {
+            if jobs
+              .get(&worker_key)
+              .is_some_and(|tail| Arc::ptr_eq(tail, &worker))
+            {
+              jobs.remove(&worker_key);
+            }
+            break;
+          }
+        }
       });
     if let Err(error) = spawned {
-      // A thread that cannot start is this reload's outcome; the entry must not
-      // stay behind, or every later caller would join a job nobody is running.
-      let mut jobs = self
-        .reloads
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-      jobs.remove(&key);
-      drop(jobs);
       job.finish(failed(
         server,
         ProtocolError::new(
@@ -183,6 +198,8 @@ impl LspRuntime {
           format!("cannot start a reload thread: {error}"),
         ),
       ));
+    } else {
+      jobs.insert(key, Arc::clone(&job));
     }
     job
   }
@@ -212,6 +229,9 @@ impl LspRuntime {
       let Some(config) = &accepted.config else {
         return Ok(WorkspaceStatus::Stopped);
       };
+      if !accepted.current(registry, self) {
+        return Ok(WorkspaceStatus::Stopped);
+      }
       if !config.is_startable() {
         return Err(
           ProtocolError::new(

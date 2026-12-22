@@ -106,6 +106,7 @@ fn mcp_list_projects_native_tools_into_discovery_summaries() {
   // The catalog is one Markdown table, and the page carries the continuation.
   assert_eq!(
     to_json(McpListResult {
+      pending_config: None,
       workspace: Some("proj".to_string()),
       servers: vec![McpServerTools {
         server: "git".to_string(),
@@ -145,6 +146,7 @@ fn mcp_list_projects_native_tools_into_discovery_summaries() {
   // An empty successful enumeration is a valid catalog.
   assert_eq!(
     to_json(McpListResult {
+      pending_config: None,
       workspace: Some("proj".to_string()),
       servers: vec![McpServerTools {
         server: "git".to_string(),
@@ -424,6 +426,7 @@ fn an_omitted_workspace_selects_the_node_resident_scope() {
   // A node answer omits the workspace field and still carries the page.
   assert_eq!(
     to_json(McpListResult {
+      pending_config: None,
       workspace: None,
       servers: Vec::new(),
       page: page("No MCP tools.", 1, 1),
@@ -466,6 +469,7 @@ fn an_omitted_workspace_selects_the_node_resident_scope() {
   // A workspace answer keeps the field it always had.
   assert_eq!(
     to_json(McpListResult {
+      pending_config: None,
       workspace: Some("proj".to_string()),
       servers: Vec::new(),
       page: page("No MCP tools.", 1, 1),
