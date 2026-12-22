@@ -1,6 +1,6 @@
 import { createPublicKey, randomBytes, timingSafeEqual, verify } from 'node:crypto'
 
-import { isNodeName } from '#sigil/names'
+import { isNodeAlias } from '#sigil/names'
 import { ED25519_PREFIX } from '#sigil/protocol.gen'
 
 import type { KeyObject } from 'node:crypto'
@@ -88,9 +88,9 @@ export function parseTrustedKeys(
     if (name === undefined || name === '') {
       throw new Error(`trusted entry ${index}: name is required and must not be empty`)
     }
-    if (!isNodeName(name)) {
+    if (!isNodeAlias(name)) {
       throw new Error(
-        `trusted ${labelOf(index, name)}: name ${JSON.stringify(name)} must be lowercase letters, digits, ".", "_" and "-"`,
+        `trusted ${labelOf(index, name)}: name ${JSON.stringify(name)} must be lowercase letters, digits, ".", "_" and "-", and must not be ".", ".." or "global"`,
       )
     }
     if (keys.some((existing) => existing.name === name)) {

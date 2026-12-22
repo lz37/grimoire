@@ -119,12 +119,21 @@ describe('trust list', () => {
     expect(empty.message).toMatch(/entry 0/)
     expect(empty.message).toMatch(/name is required/)
 
-    for (const name of ['Alpha', 'web box', 'win-box*', 'ünïcode', 'a/b']) {
+    for (const name of ['Alpha', 'web box', 'win-box*', 'ünïcode', 'a/b', 'global', '.', '..']) {
       const failure = capture(() =>
         parseTrustedKeys([{ name, key: formatPublicKey(keypair().raw) }]),
       )
       expect(failure.message, name).toMatch(/entry 0/)
       expect(failure.message, name).toMatch(/must be lowercase letters, digits/)
+    }
+  })
+
+  it('reserved and dot aliases cannot enter the trust list', () => {
+    for (const name of ['global', '.', '..']) {
+      const failure = capture(() =>
+        parseTrustedKeys([{ name, key: formatPublicKey(keypair().raw) }]),
+      )
+      expect(failure.message, name).toMatch(/must not be "\.", "\.\." or "global"/)
     }
   })
 

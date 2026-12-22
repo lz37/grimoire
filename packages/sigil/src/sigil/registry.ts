@@ -1,4 +1,4 @@
-import { nodeNameMatcher } from '#sigil/names'
+import { isNodeAlias, nodeNameMatcher } from '#sigil/names'
 import { MAX_DESCRIPTION_SUMMARY_BYTES } from '#sigil/protocol.gen'
 
 import type { Hello, NodeMeta } from '#sigil/protocol.gen'
@@ -55,7 +55,7 @@ export type AdmitResult =
       /** Present only when this admission displaced an offline holder of its name. */
       readonly replacement?: NodeReplacement
     }
-  | { readonly ok: false; readonly reason: 'name_conflict' }
+  | { readonly ok: false; readonly reason: 'name_conflict' | 'invalid_name' }
 
 interface NodeRecord {
   identity: NodeIdentity
@@ -189,6 +189,9 @@ export class NodeRegistry {
    * reason.
    */
   admit(identity: NodeIdentity, at: Date): AdmitResult {
+    if (!isNodeAlias(identity.name)) {
+      return { ok: false, reason: 'invalid_name' }
+    }
     const existing = this.#byId.get(identity.node_id)
     const owner = this.#byName.get(identity.name)
     // Only an online record held by a *different* node identity blocks the name.

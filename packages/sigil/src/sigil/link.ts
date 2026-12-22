@@ -417,10 +417,16 @@ export class SigilLink {
     }
     const admission = this.#options.registry.admit(identity, this.#options.now())
     if (!admission.ok) {
+      const conflict = admission.reason === 'name_conflict'
       this.#options.log.warn(
-        `sigil: rejected handshake: node ${identity.node_id} asked for name ${identity.name}, which another online node holds`,
+        conflict
+          ? `sigil: rejected handshake: node ${identity.node_id} asked for name ${identity.name}, which another online node holds`
+          : `sigil: rejected handshake: node ${identity.node_id} asked for unaddressable name ${identity.name}`,
       )
-      this.#closeWith(CLOSE_NAME_CONFLICT, 'name already online')
+      this.#closeWith(
+        conflict ? CLOSE_NAME_CONFLICT : CLOSE_BAD_FRAME,
+        conflict ? 'name already online' : 'invalid node name',
+      )
       return
     }
     this.#generation = admission.generation

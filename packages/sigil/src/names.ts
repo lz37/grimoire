@@ -3,9 +3,14 @@ import { NODE_NAME_REGEX } from '#sigil/protocol.gen'
 /** The name alphabet shared by the registry, the wire handshake, and every resource segment. */
 const NAME = new RegExp(NODE_NAME_REGEX)
 
-/** Whether the value is a legal registry name. */
+/** The wire accepts self-reported names independently of the trusted alias. */
 export function isNodeName(value: string): boolean {
   return NAME.test(value)
+}
+
+/** Only an addressable alias can become a registry target. */
+export function isNodeAlias(value: string): boolean {
+  return value !== 'global' && value !== '.' && value !== '..' && isNodeName(value)
 }
 
 /** Compile a name glob into an anchored matcher (`*` any run, `?` one char). */

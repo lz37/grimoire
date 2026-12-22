@@ -86,6 +86,17 @@ describe('NodeRegistry', () => {
     expect(registry.get('node-1')?.status).toBe('offline')
   })
 
+  it('refuses unaddressable names at admission', () => {
+    const registry = new NodeRegistry()
+    for (const name of ['global', '.', '..']) {
+      expect(registry.admit(identity({ name }), AT)).toEqual({
+        ok: false,
+        reason: 'invalid_name',
+      })
+    }
+    expect(registry.list()).toEqual([])
+  })
+
   it('a different node cannot take a name while it is online', () => {
     const registry = new NodeRegistry()
     expect(registry.admit(identity(), AT).ok).toBe(true)
