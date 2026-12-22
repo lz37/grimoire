@@ -2,6 +2,8 @@ import fs from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
 
+import { toolArguments } from '../harness/arguments.ts'
+
 import type { Scenario } from '../mode/scenario.ts'
 
 const [scenarioPath, logDir, runId, portText] = process.argv.slice(2)
@@ -219,6 +221,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(404).end()
     return
   }
+  const started = performance.now()
   const bodyText = await readBody(req)
   let body: Record<string, unknown>
   try {
@@ -251,21 +254,38 @@ const server = http.createServer(async (req, res) => {
   const step = (delegated ? childSteps : steps).shift() ?? {
     text: `SCRIPT_EXHAUSTED after ${index} requests`,
   }
+  const observe = process.env.E2E_CALL_SHAPES === '1'
   record({
     index,
     runId,
     kind: step.tool ? 'tool' : 'text',
     delegated,
-    step,
+    ...(observe
+      ? {
+          priorAssistant: messages.some((m) => m.role === 'assistant'),
+          feedbackVisible: bodyText.includes('blame'),
+        }
+      : { step }),
     tools,
     messageCount: Array.isArray(body.messages) ? body.messages.length : 0,
   })
-  fs.writeFileSync(path.join(logDir, `${runId}-request-${index}.json`), bodyText)
+  if (!observe) fs.writeFileSync(path.join(logDir, `${runId}-request-${index}.json`), bodyText)
   if (step.delay_ms) await sleep(step.delay_ms)
 
   if (step.tool) {
     const args = substitute(step.args ?? {}, messages)
-    sse(res, toolCallChunks(model, step.tool, args, `call_${index}`))
+    const callId = `call_${index}`
+    if (observe) {
+      const call = {
+        request: index,
+        callId,
+        tool: step.tool,
+        ...toolArguments(step.tool, args),
+        elapsedMs: performance.now() - started,
+      }
+      fs.appendFileSync(path.join(logDir, `${runId}-calls.ndjson`), `${JSON.stringify(call)}\n`)
+    }
+    sse(res, toolCallChunks(model, step.tool, args, callId))
     return
   }
   sse(res, textChunks(model, String(substitute(step.text ?? 'ok', messages))))

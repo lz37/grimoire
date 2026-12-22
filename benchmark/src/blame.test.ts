@@ -1,62 +1,126 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { once } from 'node:events'
+import fs from 'node:fs'
+import net from 'node:net'
+import path from 'node:path'
 import test from 'node:test'
 
+import { ProtocolError, ProtocolErrorCode } from '@modelcontextprotocol/client'
+import { shape } from 'e2e/harness/arguments'
+
+import { serveReceiver } from './blame.ts'
+import { feedbackClient } from './feedback-client.ts'
 import { feedback } from './score.ts'
+import { traceCalls } from './trace.ts'
 
-function object(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-}
+const args = { issues: 'none', limitations: 'unclear workdir', suggestions: 'show the root' }
 
-await test('only the single post-task tool accepts a complete report', () => {
-  const args = { issues: 'none', limitations: 'unclear workdir', suggestions: 'show the root' }
-  const requests = [
-    { method: 'initialize' },
-    { method: 'tools/list' },
-    ...[
+function checkProtocol(mode: 'auto' | 'legacy') {
+  return test(`only the post-task tool accepts a complete report (${mode})`, async (t) => {
+    const { client, peer } = await feedbackClient(t, mode)
+    const list = await client.listTools()
+    assert.deepEqual(
+      list.tools.map((tool) => tool.name),
+      ['blame'],
+    )
+    assert.deepEqual(list.tools[0].inputSchema.required, Object.keys(args))
+    const invalid = [
       { name: 'other', arguments: args },
       { name: 'blame', arguments: { ...args, issues: ' ' } },
       { name: 'blame', arguments: { issues: 'none' } },
       { name: 'blame', arguments: { ...args, extra: 1 } },
       { name: 'blame', arguments: { ...args, issues: 'x'.repeat(501) } },
-      { name: 'blame', arguments: args },
-    ].map((params) => ({ method: 'tools/call', params })),
-  ]
-  const input =
-    requests.map((r, id) => JSON.stringify({ jsonrpc: '2.0', id, ...r })).join('\n') + '\n'
-  const out = execFileSync(process.execPath, [`${import.meta.dirname}/blame.ts`], {
-    input,
-    encoding: 'utf8',
-    timeout: 3000,
+    ]
+    await Promise.all(
+      invalid.map((input) =>
+        assert.rejects(client.callTool(input), (error: unknown) => {
+          assert.ok(error instanceof ProtocolError)
+          assert.equal(error.code, ProtocolErrorCode.InvalidParams)
+          assert.match(error.message, /receipt=[\da-f-]{36}/u)
+          return true
+        }),
+      ),
+    )
+    const success = await client.callTool({ name: 'blame', arguments: args })
+    const receipts = peer.calls()
+    assert.equal(receipts.length, invalid.length + 1)
+    assert.equal(new Set(receipts.map((c) => c.receipt)).size, receipts.length)
+    assert.ok(receipts.slice(0, -1).every((call) => call.result === 'rejected'))
+    const delivered = receipts.at(-1)
+    assert.equal(delivered?.result, 'BLAME_OK')
+    assert.deepEqual(delivered.arguments, shape(args))
+    const result = `BLAME_OK receipt=${delivered.receipt}`
+    assert.deepEqual(success.content, [{ type: 'text', text: result }])
+    const row = {
+      callId: 'feedback',
+      tool: 'mcp_tool_call',
+      input: { server: 'blame', tool: 'blame', arguments: args },
+      status: 'completed',
+      result,
+    }
+    const grade = (change: Partial<typeof row>) => {
+      const rows = [{ ...row, ...change }]
+      return feedback(rows, traceCalls(rows, [], receipts))
+    }
+    assert.deepEqual(grade({}), args)
+    assert.equal(grade({ status: 'failed' }), null)
+    assert.equal(grade({ result: 'error' }), null)
+    assert.equal(grade({ tool: 'shell' }), null)
   })
-  const answers: unknown[] = out
-    .trim()
-    .split('\n')
-    .map((line): unknown => JSON.parse(line))
-  assert.equal(answers.length, requests.length)
-  const list = answers[1]
-  assert.ok(object(list) && object(list.result) && Array.isArray(list.result.tools))
+}
+
+await checkProtocol('auto')
+await checkProtocol('legacy')
+
+await test('oversized and idle connections cannot corrupt receipts or block shutdown', async (t) => {
+  const { client, peer } = await feedbackClient(t)
+  assert.equal(fs.statSync(peer.socketPath).mode & 0o777, 0o600)
+  const oversized = net.connect(peer.socketPath)
+  await once(oversized, 'connect')
+  const closed = Promise.withResolvers<void>()
+  oversized.once('close', () => closed.resolve())
+  oversized.on('error', (error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ECONNRESET' && error.code !== 'EPIPE') closed.reject(error)
+  })
+  oversized.write('x'.repeat(70_000))
+  await closed.promise
+  await client.callTool({ name: 'blame', arguments: args })
   assert.deepEqual(
-    list.result.tools.map((t: unknown) => object(t) && t.name),
-    ['blame'],
+    peer.calls().map((call) => call.result),
+    ['BLAME_OK'],
   )
-  for (const rejected of answers.slice(2, -1)) {
-    assert.ok(object(rejected) && object(rejected.error))
-    assert.equal(rejected.error.code, -32602)
-  }
-  const success = answers.at(-1)
-  const receipt = 'BLAME_OK'
-  assert.ok(object(success))
-  assert.deepEqual(success.result, { content: [{ type: 'text', text: receipt }] })
-  const row = {
-    callId: 'feedback',
-    tool: 'mcp_tool_call',
-    input: { server: 'blame', tool: 'blame', arguments: args },
-    status: 'completed',
-    result: receipt,
-  }
-  assert.deepEqual(feedback([row]), args)
-  assert.equal(feedback([{ ...row, status: 'failed' }]), null)
-  assert.equal(feedback([{ ...row, result: 'error' }]), null)
-  assert.equal(feedback([{ ...row, tool: 'shell' }]), null)
+  const idle = net.connect(peer.socketPath)
+  await once(idle, 'connect')
+  const disconnected = once(idle, 'close')
+  await peer.close()
+  await disconnected
+  assert.equal(fs.lstatSync(peer.socketPath, { throwIfNoEntry: false }), undefined)
+})
+
+await test('the host ignores a replaced node journal and refuses an occupied socket', async (t) => {
+  const { dir, client, peer } = await feedbackClient(t)
+  const node = path.join(dir, 'node')
+  fs.mkdirSync(node)
+  const outside = path.join(dir, 'outside')
+  const journal =
+    JSON.stringify({
+      receipt: '00000000-0000-4000-8000-000000000000',
+      rpcId: 99,
+      arguments: shape(args),
+      result: 'BLAME_OK',
+      elapsedMs: 1,
+    }) + '\n'
+  fs.writeFileSync(outside, journal)
+  const replaced = path.join(node, 'receipts.ndjson')
+  fs.symlinkSync(outside, replaced)
+  assert.deepEqual(peer.calls(), [])
+  await client.callTool({ name: 'blame', arguments: args })
+  const calls = peer.calls()
+  assert.equal(calls.length, 1)
+  assert.notEqual(calls[0].receipt, '00000000-0000-4000-8000-000000000000')
+  assert.deepEqual(calls[0].arguments, shape(args))
+  assert.equal(fs.readFileSync(outside, 'utf8'), journal)
+  assert.equal(fs.readlinkSync(replaced), outside)
+  await assert.rejects(serveReceiver(outside), /EADDRINUSE/)
+  assert.equal(fs.readFileSync(outside, 'utf8'), journal)
 })

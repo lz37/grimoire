@@ -11,7 +11,6 @@ await test('review adds just blame without replacing existing MCPs or following 
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   const work = path.join(dir, 'work')
   fs.mkdirSync(work)
-  fs.mkdirSync(`${dir}/addons`)
   const file = path.join(work, '.mcp.json')
   const outside = path.join(dir, 'outside')
   const initial = {
@@ -21,7 +20,7 @@ await test('review adds just blame without replacing existing MCPs or following 
   fs.writeFileSync(outside, JSON.stringify(initial))
   fs.symlinkSync(outside, file)
   assert.throws(() => installFeedback({ dir, work }), /Unsafe/)
-  assert.equal(fs.existsSync(`${dir}/addons/blame.ts`), false)
+  assert.equal(fs.existsSync(`${dir}/updated.json`), false)
   fs.unlinkSync(file)
   fs.copyFileSync(outside, file)
   installFeedback({ dir, work })
@@ -29,7 +28,10 @@ await test('review adds just blame without replacing existing MCPs or following 
     ...initial,
     mcpServers: {
       ...initial.mcpServers,
-      blame: { command: '/bin/node', args: ['/addons/blame.ts'] },
+      blame: {
+        command: '/runtime/bin/socat',
+        args: ['STDIO', 'UNIX-CONNECT:/feedback/blame'],
+      },
     },
   })
   assert.throws(() => installFeedback({ dir, work }), /preloaded/)
@@ -74,7 +76,7 @@ await test('a receipt alone cannot prove automatic discovery or in-place reload'
   const review = [empty, reload, listed, receipt]
   assert.equal(reloadEvidence([entry], review).path, 'explicit reload')
   assert.equal(reloadEvidence([entry], review).received, true)
-  const badCall = { ...receipt, result: 'upstream_error: invalid arguments' }
+  const badCall = { ...receipt, callId: 'rejected', result: 'upstream_error: invalid arguments' }
   const missing = reloadEvidence([entry], [empty, reload, listed, badCall])
   assert.equal(missing.path, 'explicit reload')
   assert.equal(missing.received, false)

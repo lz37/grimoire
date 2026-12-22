@@ -254,9 +254,16 @@ importers:
 
   benchmark:
     dependencies:
+      '@modelcontextprotocol/server':
+        specifier: 2.4.0
+        version: 2.4.0
       e2e:
         specifier: workspace:*
         version: link:../e2e
+    devDependencies:
+      '@modelcontextprotocol/client':
+        specifier: 2.4.0
+        version: 2.4.0
 
   e2e: {}
 

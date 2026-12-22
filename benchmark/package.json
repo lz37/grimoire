@@ -11,6 +11,10 @@
     "benchmark:live": "bash scripts/compare.sh --live"
   },
   "dependencies": {
+    "@modelcontextprotocol/server": "2.4.0",
     "e2e": "workspace:*"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "2.4.0"
   }
 }

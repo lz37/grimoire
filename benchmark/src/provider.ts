@@ -10,7 +10,9 @@ import { start } from 'e2e/harness/process'
 import { waitLog } from 'e2e/harness/wait'
 
 import { stop } from './lab.ts'
+import { modelResponse } from './model.ts'
 
+import type { ProviderCall } from 'e2e/harness/arguments'
 import type { ProviderEntry } from 'e2e/harness/events'
 
 import type { Task } from './lab.ts'
@@ -124,7 +126,7 @@ export async function provider(dir: string, task: Task) {
     feedbackVisible: false,
     error: '',
   }
-  let current = { ...blankWire }
+  let current = { ...blankWire, calls: [] as ProviderCall[] }
   const ready = () => waitLog(`${dir}/node.log`, 'authenticated', 'isolated weaved', 20000)
   if (!live) {
     const file = `${dir}/scenario.json`
@@ -140,7 +142,7 @@ export async function provider(dir: string, task: Task) {
         'provider',
         String(port),
       ],
-      { env: { PATH: process.env.PATH, E2E_GATE: gate } },
+      { env: { PATH: process.env.PATH, E2E_GATE: gate, E2E_CALL_SHAPES: '1' } },
     )
     try {
       await waitPort(port, 'local provider', 4000)
@@ -148,6 +150,13 @@ export async function provider(dir: string, task: Task) {
       await stop(child)
       throw error
     }
+    let offset = 0
+    let callOffset = 0
+    const requests = () =>
+      readNdjson<ProviderEntry & { priorAssistant: boolean; feedbackVisible: boolean }>(
+        `${dir}/provider-requests.ndjson`,
+      ).filter((entry) => entry.kind !== 'title')
+    const calls = () => readNdjson<ProviderCall>(`${dir}/provider-calls.ndjson`)
     return {
       token,
       yaml,
@@ -155,12 +164,21 @@ export async function provider(dir: string, task: Task) {
         await ready()
         fs.writeFileSync(gate, 'ready')
       },
-      wire: undefined,
+      get wire() {
+        const steps = requests().slice(offset)
+        return {
+          requests: steps.length,
+          feedbackVisible: steps.some((entry) => entry.feedbackVisible),
+          priorAssistant: steps[0]?.priorAssistant,
+          calls: calls().slice(callOffset),
+          error: '',
+        }
+      },
       beginReview() {
         // Only a committed end of the scripted solve may advance the fixture.
-        const requests = readNdjson<ProviderEntry>(`${dir}/provider-requests.ndjson`)
-        const steps = requests.filter((entry) => entry.kind !== 'title')
-        if (steps.length !== scenario.steps.findIndex((step) => 'text' in step) + 1)
+        offset = requests().length
+        callOffset = calls().length
+        if (offset !== scenario.steps.findIndex((step) => 'text' in step) + 1)
           throw new Error('Calibration steps crossed the solve/review boundary')
       },
       close: () => stop(child),
@@ -228,7 +246,8 @@ export async function provider(dir: string, task: Task) {
           return
         }
       }
-      if (active === 'solve' && tools.some((t) => record(t) && t.name === 'blame')) {
+      if (active === 'solve' && body.includes('blame')) {
+        counters.feedbackVisible = true
         counters.error = 'feedback tool exposed during solve'
         res.writeHead(400).end(counters.error)
         return
@@ -245,7 +264,8 @@ export async function provider(dir: string, task: Task) {
       }
       if (typeof req.headers['anthropic-beta'] === 'string')
         headers['anthropic-beta'] = req.headers['anthropic-beta']
-      counters.requests++
+      const request = counters.requests++
+      const trace = modelResponse(request, parsed.stream === true, counters.calls)
       const remote = await fetch(`${gateway}/v1/messages`, {
         method: 'POST',
         headers,
@@ -257,7 +277,12 @@ export async function provider(dir: string, task: Task) {
       res.writeHead(remote.status, {
         'content-type': remote.headers.get('content-type') ?? 'text/event-stream',
       })
-      if (remote.body) for await (const chunk of remote.body) res.write(chunk)
+      if (remote.body)
+        for await (const chunk of remote.body) {
+          res.write(chunk)
+          if (remote.ok) trace.write(chunk)
+        }
+      if (remote.ok) trace.finish()
       res.end()
     } catch (error) {
       if (!abort.signal.aborted)
@@ -281,7 +306,7 @@ export async function provider(dir: string, task: Task) {
     },
     beginReview: () => {
       phase = 'review'
-      current = { ...blankWire }
+      current = { ...blankWire, calls: [] }
     },
     close: async () => {
       gate.resolve()

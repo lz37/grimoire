@@ -116,6 +116,16 @@ from the benchmark workspace's offline unit tests and typecheck:
 `pnpm --filter benchmark test` and `pnpm --filter benchmark typecheck`; neither
 runs live inference or substitutes for a benchmark artifact.
 
+The independent task verdict is frozen before the feedback MCP is added. The
+host runs the official MCP server SDK through a private socket for review only,
+keeping receipts outside the submission's writable files. An attempt
+on the wrong target still counts, but only a matching original workspace and
+receipt can confirm delivery. Injected notices do not replace the acknowledged
+prompt. The report separates workspace continuity, change hints, reload, first
+attempt, retries and confirmed delivery. Run `node benchmark/src/rescore.ts <run-directory>`
+to re-score stored attempts without inference. Missing evidence stays unknown;
+a legacy receipt does not establish what the model originally sent.
+
 ## Layout
 
 | Path            | Owns                                                              |

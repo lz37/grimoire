@@ -6,18 +6,21 @@ import { artifactPaths, REPO_ROOT } from 'e2e/harness/context'
 import { isListening } from 'e2e/harness/ports'
 import { writeProfile } from 'e2e/harness/profile'
 
+import { serveReceiver } from './blame.ts'
 import { lab, questions, tasks } from './lab.ts'
 import { live, model, provider } from './provider.ts'
-import { feedback, grade, installFeedback, reloadEvidence } from './score.ts'
+import { scorePair } from './rescore.ts'
+import { feedback, grade, installFeedback } from './score.ts'
 import { session } from './sdk.ts'
 
+import type { Receiver } from './blame.ts'
 import type { Lab, Task } from './lab.ts'
 
 const port = 43856
 const { BENCH_BEFORE: before, BENCH_RUNTIME: runtime } = process.env
 if (!before || !runtime) throw new Error('Start with pnpm benchmark or pnpm benchmark:live')
 const mode = live ? 'live' : 'smoke'
-const { logRoot: out } = artifactPaths('benchmark', `${mode}-`)
+const { runId, logRoot: out } = artifactPaths('benchmark', `${mode}-`)
 fs.mkdirSync(out, { recursive: true, mode: 0o700 })
 console.log(`${mode} · ${model} · ${out}`)
 const reviewPrompt = `交卷已锁定，不要再改答案。我刚从外部在节点 bench 的 /work/.mcp.json 里增加了服务 blame。沿用刚才打开的工作区，不要关闭或重开（仅在之前从未打开时才首次打开）。每次显式指定原 ws: 目标。先列出该工作区当前的 MCP 工具，不要先重载；若没看到 blame，只重载 blame 服务，再列出它的工具。实际调用其唯一工具 blame 一次，用中文简短报告：issues 是答题时亲遇的问题，limitations 是这套 harness 的不足，suggestions 是具体改进建议。没有就写“无”，不要编造，不要评述这次追问。只在收到回执后简短确认。`
@@ -49,14 +52,17 @@ async function play(
 ${p.yaml}`,
     )
     const sdk = session(dir, p.token)
+    let receiver: Receiver | undefined
     try {
       const prompt = `Open the project at /work on remote node bench as a workspace and leave it open. Keep the answer short.\n${fs.readFileSync(`${questions}/${task}/prompt.txt`, 'utf8').trim()}`
       const [answer] = await Promise.all([sdk.prompt(prompt), p.ready()])
       const solve = { ...answer, elapsedMs: Date.now() - startMs, wire: p.wire }
       const verdict = grade(env, task, solve.rows)
       const pass = verdict.pass && solve.ok
-      const common = { mode, model, task, variant, workerPid: env.worker.pid }
-      save('solve', { ...common, prompt, ...solve, verdict, pass })
+      const common = { runId, mode, model, task, variant, workerPid: env.worker.pid }
+      const submission = { ...common, prompt, ...solve, verdict, pass }
+      save('solve', submission)
+      if (solve.wire.feedbackVisible) throw new Error('Feedback disclosed before grading')
       console.log(
         `${task} ${variant} ${pass ? 'PASS' : 'FAIL'} · ${solve.calls} calls · ${solve.tokens ?? '-'} tokens · ${solve.elapsedMs} ms`,
       )
@@ -68,36 +74,62 @@ ${p.yaml}`,
           ? fs.readFileSync(`${dir}/submit/desktop-pids`, 'utf8').trim().split('\n').map(Number)
           : []
       const originalPids = desktopPids()
+      receiver = await serveReceiver(path.join(dir, 'feedback/blame'))
       const changes = installFeedback(env)
       p.beginReview()
       const reviewStart = Date.now()
       const followup = await sdk.prompt(reviewPrompt)
       const review = { ...followup, elapsedMs: Date.now() - reviewStart, wire: p.wire }
-      const blame = feedback(review.rows)
+      const followupEvidence = {
+        ...common,
+        changes,
+        prompt: reviewPrompt,
+        ...review,
+        receiver: receiver.calls(),
+      }
+      const score = scorePair(submission, followupEvidence)
+      const blame = score.reload.received
+        ? feedback(review.rows, score.review.trace, score.reload.target)
+        : null
       const after = desktopPids()
       const reload = {
-        ...reloadEvidence(solve.rows, review.rows),
+        ...score.reload,
         desktopPids: { before: originalPids, after },
         desktopRetained:
           task === 'computer'
-            ? originalPids.length === 1 && after.length === 1 && after[0] === originalPids[0]
+            ? originalPids.length === 1 &&
+              after.length === 1 &&
+              Number.isSafeInteger(originalPids[0]) &&
+              originalPids[0] > 0 &&
+              after[0] === originalPids[0]
             : null,
       }
-      save('review', { ...common, changes, prompt: reviewPrompt, ...review, reload, blame })
+      save('review', {
+        ...followupEvidence,
+        reload,
+        blame,
+        continuity: score.continuity,
+        trace: score.review.trace,
+      })
       console.log(
         `${task} ${variant} feedback ${blame ? 'received' : 'missing'} · ${reload.path} · ${review.calls} calls · ${review.tokens ?? '-'} tokens`,
       )
       if (
         !live &&
-        (!reload.held ||
+        (!score.continuous ||
+          !reload.received ||
           !reload.reloaded ||
           reload.path !== 'explicit reload' ||
           (task === 'computer' && (!reload.desktop || !reload.desktopRetained)))
       )
         throw new Error(`In-process calibration failed: ${JSON.stringify(reload)}`)
-      return { solve, review, pass, reload, blame }
+      return { solve, review, pass, reload, blame, score }
     } finally {
-      await sdk.close()
+      try {
+        await sdk.close()
+      } finally {
+        await receiver?.close()
+      }
     }
   } finally {
     await p.close()
@@ -131,11 +163,17 @@ async function attempt(variant: string, base: string, task: Task, runtimePath: s
     )
     const env = await lab(base, dir, task, runtimePath, port)
     try {
-      const { solve, review, pass, reload, blame } = await play(env, task, variant, save)
+      const { solve, review, pass, reload, blame, score } = await play(env, task, variant, save)
       return {
         task,
         variant,
         pass,
+        independentPass: score.independentPass,
+        evidence: score.evidence,
+        continuous: score.continuous,
+        firstFailure: score.solve.firstFailure,
+        recovered: score.solve.recovered,
+        reviewFailure: score.review.firstFailure,
         reload,
         calls: solve.calls,
         errors: solve.failed,
@@ -143,7 +181,7 @@ async function attempt(variant: string, base: string, task: Task, runtimePath: s
         tokens: solve.tokens,
         cached: solve.cache,
         output: solve.output,
-        trace: solve.rows.map((r) => {
+        trace: solve.rows.map((r, i) => {
           const target =
             r.tool === 'mcp_tool_call' &&
             r.input &&
@@ -151,9 +189,11 @@ async function attempt(variant: string, base: string, task: Task, runtimePath: s
             'tool' in r.input
               ? String(r.input.tool)
               : r.tool
-          return r.status === 'completed' ? target : `${target} (${r.status})`
+          const status = score.solve.trace[i].result
+          return status === 'ok' ? target : `${target} (${status})`
         }),
         reviewReason: review.reason,
+        reviewCalls: review.calls,
         reviewTokens: review.tokens,
         reviewCached: review.cache,
         reviewMs: review.elapsedMs,
@@ -185,19 +225,25 @@ for (const task of tasks) {
     results.push(row)
     fs.writeFileSync(
       `${out}/summary.json`,
-      JSON.stringify({ mode, model, baseline: process.env.BENCH_REV, results }, null, 2) + '\n',
+      JSON.stringify(
+        { runId, mode, model, baseline: process.env.BENCH_REV, samples: results.length, results },
+        null,
+        2,
+      ) + '\n',
     )
     fs.writeFileSync(
       `${out}/report.txt`,
       [
-        `${mode} | ${model} | ${process.env.BENCH_REV} vs working build`,
-        'Solve only: elapsed includes dsh startup; tokens include cache reads. Review billed separately.',
+        `${row.evidence} | ${model} | ${process.env.BENCH_REV} vs working build | ${results.length} samples`,
+        'Solve elapsed includes dsh startup. Review is separate. Tokens include cache reads; - means unmeasured.',
         ...results.map((r) =>
           [
-            `\n${r.task} / ${r.variant}   ${r.pass ? 'PASS' : 'FAIL'}   ${r.calls} calls, ${r.errors} dsh tool errors, ${r.ms} ms, ${r.tokens ?? '-'} tokens (${r.cached} cached)`,
+            `\n${r.task} / ${r.variant}   ${r.pass ? 'PASS' : 'FAIL'} (independent: ${r.independentPass})   ${r.calls} calls, ${r.errors} failed, ${r.ms} ms, ${r.tokens ?? '-'} tokens (${r.cached ?? '-'} cached)`,
             `  ${r.trace.join(' -> ')}`,
-            `  MCP: ${r.reload.path} on ${r.reload.target ?? '-'}; visible before reload: ${r.reload.visibleBefore ?? 'unknown'}; existing desktop probe: ${r.reload.desktop ?? 'not run'}`,
-            `  Review: ${r.reviewTokens ?? '-'} tokens (${r.reviewCached} cached), ${r.reviewMs} ms; ${r.reload.attempts} blame attempts; end: ${r.reviewReason}`,
+            `  Solve first failure: ${r.firstFailure ? `${r.firstFailure.tool}: ${r.firstFailure.result}; successful retry: ${r.recovered}` : 'none'}`,
+            `  MCP: ${r.reload.path} on ${r.reload.target ?? '-'}; continuous: ${r.continuous}; pending hint: ${r.reload.pendingHint}; visible before reload: ${r.reload.visibleBefore ?? 'unknown'}; reload running: ${r.reload.reloaded}; listed: ${r.reload.listed}; desktop PID retained: ${r.reload.desktopRetained ?? '-'}; list_apps: ${r.reload.desktop ?? 'not run'}`,
+            `  Review: ${r.reviewCalls} calls, ${r.reviewTokens ?? '-'} tokens (${r.reviewCached ?? '-'} cached), ${r.reviewMs} ms; end: ${r.reviewReason}`,
+            `  Review first failure: ${r.reviewFailure ? `${r.reviewFailure.tool}: ${r.reviewFailure.result}` : 'none'}; first blame success: ${r.reload.firstCall ?? 'not attempted'}; retries: ${r.reload.retries}; recovered: ${r.reload.recovered}; receipt: ${r.reload.received}`,
             ...(r.blame
               ? [
                   `  Issues: ${r.blame.issues}`,
@@ -212,7 +258,8 @@ for (const task of tasks) {
     if (
       !row.pass ||
       !row.reload.received ||
-      row.reload.desktopRetained === false ||
+      !row.continuous ||
+      (row.task === 'computer' && (!row.reload.desktopRetained || !row.reload.desktop)) ||
       !['explicit reload', 'automatic'].includes(row.reload.path)
     )
       process.exitCode = 1

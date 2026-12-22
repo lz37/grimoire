@@ -95,8 +95,9 @@ export async function lab(base: string, dir: string, task: Task, runtime: string
   const url = sigilUrl(43800)
   const key = await ensureIdentity(node, weaved, url)
   writeNodeConfig(node, { url, description: 'Project: /work', machine: 'lab' })
-  for (const folder of ['work', 'bus', 'addons', 'submit', 'grading'])
+  for (const folder of ['work', 'bus', 'submit', 'grading', 'feedback'])
     fs.mkdirSync(path.join(dir, folder))
+  fs.chmodSync(path.join(dir, 'feedback'), 0o700)
   const children: ChildProcess[] = []
   function launch(args: string[], log: string) {
     const fd = fs.openSync(path.join(dir, log), 'a')
@@ -169,12 +170,12 @@ export async function lab(base: string, dir: string, task: Task, runtime: string
         '--ro-bind',
         `${dir}/bus`,
         '/bus',
-        '--ro-bind',
-        `${dir}/addons`,
-        '/addons',
         '--bind',
         node.dir,
         '/state',
+        '--ro-bind',
+        `${dir}/feedback`,
+        '/feedback',
         '--ro-bind',
         weaved,
         '/weaved',

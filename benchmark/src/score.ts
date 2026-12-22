@@ -1,12 +1,14 @@
 import fs from 'node:fs'
-import path from 'node:path'
 
 import { valueOf } from 'e2e/harness/events'
 
+import { valid } from './blame.ts'
 import { checkCode, questions } from './lab.ts'
+import { isFeedback, outcome, traceCalls } from './trace.ts'
 
 import type { ToolRow } from 'e2e/harness/events'
 
+import type { ReceiverCall } from './blame.ts'
 import type { Lab, Task } from './lab.ts'
 
 // Read just one regular leaf of the bind-mounted workspace. In particular, do
@@ -90,8 +92,11 @@ export function installFeedback({ work, dir }: Pick<Lab, 'work' | 'dir'>) {
   const servers = config.mcpServers ?? {}
   if (!object(servers) || Object.hasOwn(servers, 'blame'))
     throw new Error('Invalid or preloaded feedback server')
-  fs.copyFileSync(path.join(import.meta.dirname, 'blame.ts'), `${dir}/addons/blame.ts`)
-  const blame = { command: '/bin/node', args: ['/addons/blame.ts'] }
+  // The trusted receiver listens only after solve on a host-private socket.
+  const blame = {
+    command: '/runtime/bin/socat',
+    args: ['STDIO', 'UNIX-CONNECT:/feedback/blame'],
+  }
   const next = { ...config, mcpServers: { ...servers, blame } }
   fs.writeFileSync(`${dir}/updated.json`, JSON.stringify(next))
   fs.renameSync(`${dir}/updated.json`, name)
@@ -99,16 +104,24 @@ export function installFeedback({ work, dir }: Pick<Lab, 'work' | 'dir'>) {
 }
 
 // A new ws_open would also read the modified file. Never count that as a reload.
-export function reloadEvidence(solve: ToolRow[], review: ToolRow[]) {
+export function reloadEvidence(
+  solve: ToolRow[],
+  review: ToolRow[],
+  receiver?: readonly ReceiverCall[],
+  trace = traceCalls(review, [], receiver),
+) {
   const opened = solve.find(
     (row) =>
-      row.tool === 'ws_open' && row.status === 'completed' && row.result.includes('path=/work '),
+      row.tool === 'ws_open' &&
+      outcome(row) === 'ok' &&
+      /\bnode=bench\b.*\bpath=\/work /u.test(row.result),
   )
   const alias = opened?.result.match(/\bworkspace=([a-z0-9._-]+) /u)?.[1]
   const target = alias ? `ws:${alias}` : undefined
   const reopened =
     review.some((row) => row.tool === 'ws_open' || row.tool === 'ws_close') ||
-    solve.some((row) => row.tool === 'ws_close')
+    solve.some((row) => row.tool === 'ws_close') ||
+    solve.filter((row) => row.tool === 'ws_open' && outcome(row) === 'ok').length > 1
   let held = false
   let visibleBefore: boolean | null = null
   let reloaded = false
@@ -117,20 +130,47 @@ export function reloadEvidence(solve: ToolRow[], review: ToolRow[]) {
   let attempts = 0
   let received = false
   let attempted = false
-  for (const row of review) {
-    const { input, tool, status, result } = row
-    if (!target || !object(input) || input.target !== target) continue
-    if (tool === 'mcp_tool_call' && input.server === 'blame' && input.tool === 'blame') {
+  let pendingHint = false
+  let firstCall: boolean | null = null
+  let firstResult: string | null = null
+  for (const [index, row] of review.entries()) {
+    const { input, tool, result } = row
+    const call = trace[index]
+    const onTarget = target !== undefined && object(input) && input.target === target
+    if (isFeedback(row)) {
+      // A misaddressed call still spent an attempt, but cannot earn a receipt.
       attempts++
-      if (listed && report(row)) received = true
+      const delivered = onTarget && call.delivered
+      firstCall ??= delivered
+      firstResult ??= !onTarget && call.result === 'ok' ? 'wrong_target' : call.result
+      received ||= delivered
     }
+    if (!onTarget) continue
     if (tool === 'mcp_reload') {
       attempted = true
-      reloaded =
-        status === 'completed' && input.server === 'blame' && result.includes('blame: running')
+      if (call.result === 'ok' && input.server === 'blame' && /^blame: running\b/mu.test(result))
+        reloaded = true
       continue
     }
-    if (status !== 'completed') continue
+    if (
+      tool === 'mcp_tool_call' &&
+      input.server === 'desktop' &&
+      input.tool === 'list_apps' &&
+      reloaded
+    ) {
+      const response = valueOf(row)
+      desktop =
+        call.result === 'ok' &&
+        response?.accessibility_error === null &&
+        Array.isArray(response.accessible_apps)
+    }
+    if (call.result !== 'ok') continue
+    if (
+      !attempted &&
+      (tool === 'ws_stat' || tool === 'mcp_ls') &&
+      result.includes(`[config changed] target=${target}\nmcp added: blame (not applied)`)
+    )
+      pendingHint = true
     if (
       tool === 'ws_stat' &&
       !attempted &&
@@ -153,15 +193,6 @@ export function reloadEvidence(solve: ToolRow[], review: ToolRow[]) {
       }
       if (present) listed = true
     }
-    if (
-      tool === 'mcp_tool_call' &&
-      input.server === 'desktop' &&
-      input.tool === 'list_apps' &&
-      reloaded
-    ) {
-      const response = valueOf(row)
-      desktop = response?.accessibility_error === null && Array.isArray(response.accessible_apps)
-    }
   }
   // A listed service is loaded even if the model sends bad arguments or
   // exhausts its output budget. Never treat those as a successful submission.
@@ -178,36 +209,29 @@ export function reloadEvidence(solve: ToolRow[], review: ToolRow[]) {
     listed,
     desktop,
     path: route,
+    pendingHint,
+    attempted,
     attempts,
+    firstCall,
+    firstResult,
+    retries: Math.max(attempts - 1, 0),
+    recovered: firstCall === false && received,
     received,
+    receiptSource: receiver === undefined ? 'legacy dsh result' : 'receiver + dsh',
   }
 }
 
-function report({ tool, input, status, result }: ToolRow) {
-  if (
-    tool !== 'mcp_tool_call' ||
-    status !== 'completed' ||
-    !object(input) ||
-    input.server !== 'blame' ||
-    input.tool !== 'blame' ||
-    result.trim() !== 'BLAME_OK' ||
-    !object(input.arguments)
-  )
-    return null
-  const { issues, limitations, suggestions } = input.arguments
-  if (
-    typeof issues === 'string' &&
-    typeof limitations === 'string' &&
-    typeof suggestions === 'string'
-  )
+export function feedback(rows: ToolRow[], trace = traceCalls(rows), target?: string) {
+  for (const [index, { input }] of rows.entries()) {
+    if (
+      !trace[index].delivered ||
+      !object(input) ||
+      (target && input.target !== target) ||
+      !valid(input.arguments)
+    )
+      continue
+    const { issues, limitations, suggestions } = input.arguments
     return { issues, limitations, suggestions }
-  return null
-}
-
-export function feedback(rows: ToolRow[]) {
-  for (const row of rows) {
-    const value = report(row)
-    if (value) return value
   }
   return null
 }

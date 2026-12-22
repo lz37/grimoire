@@ -7,8 +7,11 @@ import { start } from 'e2e/harness/process'
 
 import { stop } from './lab.ts'
 import { live, model } from './provider.ts'
+import { failures } from './trace.ts'
 
 import type { DshEvent } from 'e2e/harness/events'
+
+import type { ObservedRow } from './trace.ts'
 
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -22,50 +25,54 @@ function text(content: unknown): string {
     .join('')
 }
 
-function args(raw: string): unknown {
+function args(raw: unknown): unknown {
+  if (typeof raw !== 'string') return raw
   try {
-    return JSON.parse(raw || '{}')
+    return JSON.parse(raw)
   } catch (error) {
-    if (error instanceof SyntaxError) return raw
+    if (error instanceof SyntaxError) return null
     throw error
   }
 }
 
 // Project only committed SDK events. Raw frames can include reasoning, headers
 // and historical (non-append) results; none belongs in the benchmark report.
-function capture() {
+export function capture() {
   const events: DshEvent[] = []
+  const started = new Map<string, number>()
+  const settled = new Map<string, number>()
+  const ambiguous = new Set<string>()
   let final = ''
   let reason: unknown
   let turn: number | undefined
-  let userId: unknown
+  // The prompt ack can arrive after the append. Injected notices have their
+  // own user IDs and may follow the prompt in this same turn.
+  const userIds = new Set<string>()
   let endSeq: number | undefined
   let tokens: number | null = 0
   let samples = 0
-  let cache = 0
-  let output = 0
+  let cache: number | null = 0
+  let output: number | null = 0
   function observe(event: Record<string, unknown>) {
     const { type, data, surfaceOp, seq } = event
-    if (!record(data)) return
+    if (!record(data) || endSeq !== undefined) return
     const msg = data.message
     if (
       type === 'user/message' &&
       surfaceOp === 'append' &&
       record(data.source) &&
-      data.source.kind === 'user'
+      data.source.kind === 'user' &&
+      typeof data.id === 'string'
     )
-      userId = data.id
+      userIds.add(data.id)
     if (type === 'turn/end' && typeof data.turn === 'number' && typeof seq === 'number') {
       turn = data.turn
       reason = data.reason
       endSeq = seq
     }
-    if (
-      type === 'tool/call' &&
-      typeof data.callId === 'string' &&
-      typeof data.name === 'string' &&
-      typeof data.arguments === 'string'
-    ) {
+    if (type === 'tool/call' && typeof data.callId === 'string' && typeof data.name === 'string') {
+      if (started.has(data.callId)) ambiguous.add(data.callId)
+      started.set(data.callId, performance.now())
       events.push({
         type: 'tool_call',
         callId: data.callId,
@@ -79,6 +86,9 @@ function capture() {
       record(msg) &&
       typeof msg.toolCallId === 'string'
     ) {
+      const began = started.get(msg.toolCallId)
+      if (began === undefined || settled.has(msg.toolCallId)) ambiguous.add(msg.toolCallId)
+      else settled.set(msg.toolCallId, performance.now() - began)
       events.push({
         type: 'tool_result',
         callId: msg.toolCallId,
@@ -98,19 +108,31 @@ function capture() {
     }
     if (!record(usage) || typeof usage.totalTokens !== 'number') {
       tokens = null
+      cache = null
+      output = null
       return
     }
     samples++
     if (tokens !== null) tokens += usage.totalTokens
-    if (typeof usage.cacheReadTokens === 'number') cache += usage.cacheReadTokens
-    if (typeof usage.outputTokens === 'number') output += usage.outputTokens
+    if (cache !== null)
+      cache = typeof usage.cacheReadTokens === 'number' ? cache + usage.cacheReadTokens : null
+    if (output !== null)
+      output = typeof usage.outputTokens === 'number' ? output + usage.outputTokens : null
   }
   function finish(messageId: string) {
-    if (userId !== messageId || turn === undefined || endSeq === undefined)
+    if (!userIds.has(messageId) || turn === undefined || endSeq === undefined)
       throw new Error('SDK did not commit the queued user message and turn end')
     if (!record(reason) || typeof reason.kind !== 'string')
       throw new Error('SDK turn end has no reason')
-    const rows = toolOutcomes(events)
+    const rows: ObservedRow[] = toolOutcomes(events)
+    for (const row of rows) {
+      if (ambiguous.has(row.callId)) {
+        row.ambiguous = true
+        row.status = 'unknown'
+      }
+      row.elapsedMs = row.ambiguous ? null : (settled.get(row.callId) ?? null)
+      if (row.status === 'error') row.isError = true
+    }
     const ok =
       reason.kind === 'completed' && final.length > 0 && !rows.some((r) => r.status === 'pending')
     return {
@@ -120,10 +142,10 @@ function capture() {
       ok,
       reason: reason.kind,
       tokens: samples ? tokens : null,
-      cache,
-      output,
+      cache: samples ? cache : null,
+      output: samples ? output : null,
       calls: rows.length,
-      failed: rows.filter((r) => r.status !== 'completed').length,
+      ...failures(rows),
       rows,
       final,
     }
@@ -207,7 +229,13 @@ export function session(dir: string, token: string) {
       const result = current.finish(ack.messageId)
       if (result.endSeq <= previousEnd) throw new Error('SDK session history did not advance')
       previousEnd = result.endSeq
-      return { session: sessionId, dshPid: child.pid, ...result }
+      // The scripted provider emits no usage. The SDK fills in synthetic zeroes.
+      return {
+        session: sessionId,
+        dshPid: child.pid,
+        ...result,
+        ...(!live && { tokens: null, cache: null, output: null }),
+      }
     } finally {
       clearTimeout(timer)
     }
