@@ -42,7 +42,7 @@ function mayListWorkspace(permissions: AgentAccess['permissions'], node: string)
 }
 
 /** Filter node RPCs first, then workspace rows, all before selector pagination. */
-export function workspaceFilter(ctx: OperationContext): WorkspaceFilter {
+export function workspaceFilter(ctx: ToolContext): WorkspaceFilter {
   const { permissions } = operationAccess(ctx)
   return {
     node: (node) => mayListWorkspace(permissions, node),

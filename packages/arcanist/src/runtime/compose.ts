@@ -2,6 +2,7 @@ import { describeError } from 'sigil'
 
 import { CONTRACTS } from '#arcanist/contracts/catalog'
 import { isAbsolutePath } from '#arcanist/domain/path'
+import { evaluateTarget } from '#arcanist/domain/permissions'
 import { OPERATIONS } from '#arcanist/operations/index'
 import { MemoryObservationStore } from '#arcanist/ports/types'
 import { Bindings, NodeChains, WorkspaceCatalog } from '#arcanist/runtime/bindings'
@@ -238,12 +239,24 @@ export function createArcanist(ports: RuntimePorts, options: ArcanistOptions = {
     // An anonymous call has no conversation to advise, and a deployment that
     // mounted no provider has nothing to advise: both record nothing, so the
     // sources keep the exact shape they had before the seam existed.
+    const access = ports.access.get(call.agentId)
     const provider = call.agentId === ANONYMOUS_AGENT_ID ? undefined : ports.advice
     const offers: AdviceOffer[] = []
     const record =
       provider === undefined
         ? undefined
         : (offer: AdviceOffer): void => {
+            // An open via node: can bind an alias this Agent may not address.
+            if (
+              offer.trigger === 'open' &&
+              (!access ||
+                evaluateTarget(
+                  access.permissions,
+                  { kind: 'workspace', workspace: offer.workspace },
+                  offer.node,
+                ) !== 'allow')
+            )
+              return
             offers.push(offer)
           }
     const runtime = {
@@ -263,7 +276,7 @@ export function createArcanist(ports: RuntimePorts, options: ArcanistOptions = {
     return {
       ...call,
       ...runtime,
-      access: ports.access.get(call.agentId),
+      access,
       setDefaultTarget: (target) => ports.access.setDefaultTarget(call.agentId, target),
       ...(provider === undefined ? {} : { advice: { provider, offers } }),
     }

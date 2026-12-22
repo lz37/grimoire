@@ -32,7 +32,10 @@ const NODE_CATALOG: Capability = Capability::new(NODE_LIST_ACTION);
 const WORKSPACE_CATALOG: Capability = Capability::new(WORKSPACE_LIST_ACTION);
 
 /// The node table's header lines.
-const NODE_HEADER: [&str; 2] = ["| Node | Status | Machine |", "| --- | --- | --- |"];
+const NODE_HEADER: [&str; 2] = [
+  "| Target | Node | Status | Machine |",
+  "| --- | --- | --- | --- |",
+];
 
 /// The document a registry with no visible node renders.
 const NO_NODES: &str = "No nodes.";
@@ -55,7 +58,7 @@ pub struct CatalogPage {
 /// One node as the registry reports it.
 #[derive(Clone, Copy)]
 pub struct NodeRow<'a> {
-  /// Registry name, which is also the target the model addresses.
+  /// Registry name; the row renders its copyable `node:<name>` target.
   pub name: &'a str,
   /// Whether the node answers right now.
   pub online: bool,
@@ -142,9 +145,29 @@ pub fn read_node_catalog<'a>(
   Ok(CatalogPage { page, indices })
 }
 
-/// One node row: the name is copied, the state and the machine are facts.
+/// Write the copyable target cell: `global` stays the reserved word.
+fn push_node_target_cell(out: &mut String, name: &str) {
+  out.push(' ');
+  if name == "global" {
+    out.push_str("global");
+  } else {
+    out.push_str("node:");
+    for ch in name.chars() {
+      match ch {
+        '|' => out.push_str("&#124;"),
+        '\r' => out.push_str("&#13;"),
+        '\n' => out.push_str("<br>"),
+        _ => out.push(ch),
+      }
+    }
+  }
+  out.push_str(" |");
+}
+
+/// One node row: copyable target, original alias, state, and machine.
 fn write_node(out: &mut String, node: &NodeRow<'_>) {
   out.push('|');
+  push_node_target_cell(out, node.name);
   push_identity_cell(out, node.name);
   push_cell(out, if node.online { "online" } else { "offline" });
   push_cell(out, node.machine.unwrap_or_default());
@@ -287,15 +310,18 @@ pub fn read_workspace_catalog<'a>(
   Ok(CatalogPage { page, indices })
 }
 
-/// Keep the copyable path literal outside table syntax.
+/// One row: copyable workspace target, owning node, and its complete facts.
+///
+/// The owning node is a bare fact, never a `node:` target: a caller permitted
+/// only the workspace must not read it as a suggestion to address the node.
 fn write_workspace(out: &mut String, workspace: &WorkspaceRow<'_>) {
-  out.push_str("- ");
-  push_text(out, workspace.node);
-  out.push('/');
+  out.push_str("- ws:");
   push_text(out, workspace.name);
+  out.push_str(" (node: ");
+  push_text(out, workspace.node);
   let _ = write!(
     out,
-    " ({}, {}; holders: {})",
+    "; {}, {}; holders: {}",
     workspace.status, workspace.lifecycle, workspace.holders
   );
   for (label, names) in [("; MCP: ", workspace.mcp), ("; LSP: ", workspace.lsp)] {
@@ -311,6 +337,7 @@ fn write_workspace(out: &mut String, workspace: &WorkspaceRow<'_>) {
   }
   out.push_str("; root: ");
   out.push_str(&serde_json::to_string(workspace.path).expect("a path string serializes"));
+  out.push(')');
 }
 
 #[cfg(test)]
@@ -358,10 +385,10 @@ mod tests {
     let page = read_node_catalog(rows, &tokens(&["raw"])).expect("catalog");
     assert_eq!(
       page.page.text,
-      "| Node | Status | Machine |\n\
-       | --- | --- | --- |\n\
-       | alpha | online | x86_64-linux |\n\
-       | zeta | offline |  |"
+      "| Target | Node | Status | Machine |\n\
+       | --- | --- | --- | --- |\n\
+       | node:alpha | alpha | online | x86_64-linux |\n\
+       | node:zeta | zeta | offline |  |"
     );
     assert_eq!(page.page.total_lines, 4);
     assert_eq!(page.indices, vec![1, 0]);
@@ -378,11 +405,53 @@ mod tests {
     // Sorted order is alpha, beta, gamma: lines 4 and 5 serve beta, then gamma.
     assert_eq!(
       page.page.text,
-      "4:| beta | online |  |\n5:| gamma | online |  |"
+      "4:| node:beta | beta | online |  |\n5:| node:gamma | gamma | online |  |"
     );
     assert_eq!(page.indices, vec![2, 0]);
     assert_eq!(page.page.total_lines, 5);
     assert_eq!(page.page.next_selector, None);
+  }
+
+  #[test]
+  fn a_reserved_global_node_keeps_the_reserved_target_spelling() {
+    let rows = [node("global", true, None)];
+    let page = read_node_catalog(rows, &tokens(&["raw"])).expect("catalog");
+    assert_eq!(
+      page.page.text,
+      "| Target | Node | Status | Machine |\n\
+       | --- | --- | --- | --- |\n\
+       | global | global | online |  |"
+    );
+    assert!(!page.page.text.contains("node:global"));
+  }
+
+  #[test]
+  fn a_folded_node_row_serves_its_first_segment_with_the_row_index() {
+    let machine = "x".repeat(300);
+    let rows = [node("alpha", true, Some(&machine))];
+    let first = read_node_catalog(rows, &tokens(&["folded:3-3"])).expect("catalog");
+    assert!(
+      first
+        .page
+        .text
+        .starts_with("3:| node:alpha | alpha | online |")
+    );
+    assert_eq!(first.page.next_selector, Some(tokens(&["folded:4-4"])));
+    assert_eq!(first.indices, vec![0]);
+    let next = read_node_catalog(
+      [node("alpha", true, Some(&machine))],
+      &tokens(&["folded:4-4"]),
+    )
+    .expect("continuation");
+    assert!(next.page.text.starts_with('↳'));
+    // The fold prefers the last space before the long, unbroken machine name.
+    assert_eq!(next.page.text, format!("↳{}", "x".repeat(240)));
+    assert_eq!(next.indices, vec![0]);
+    let last =
+      read_node_catalog(rows, &next.page.next_selector.expect("last segment")).expect("tail");
+    assert_eq!(last.page.text, format!("↳{} |", "x".repeat(60)));
+    assert_eq!(last.page.next_selector, None);
+    assert_eq!(last.indices, vec![0]);
   }
 
   #[test]
@@ -523,9 +592,9 @@ mod tests {
     assert_eq!(
       page.page.text,
       "# Workspaces\n\n\
-       - alpha/api (open, open; holders: 1); LSP: rust-analyzer; root: \"/repo\"\n\
-       - alpha/web (open, open; holders: 1); MCP: fs, shell; LSP: rust-analyzer; root: \"/repo\"\n\
-       - zeta/api (open, open; holders: 1); root: \"/repo\""
+       - ws:api (node: alpha; open, open; holders: 1; LSP: rust-analyzer; root: \"/repo\")\n\
+       - ws:web (node: alpha; open, open; holders: 1; MCP: fs, shell; LSP: rust-analyzer; root: \"/repo\")\n\
+       - ws:api (node: zeta; open, open; holders: 1; root: \"/repo\")"
     );
     assert_eq!(page.page.total_lines, 5);
     assert_eq!(page.indices, vec![2, 1, 0]);
@@ -539,8 +608,8 @@ mod tests {
       workspace("alpha", "one", &[], &[]),
     ];
     let page = read_workspace_catalog(rows, &tokens(&["3-4"])).expect("catalog");
-    assert!(page.page.text.contains("- alpha/one "));
-    assert!(page.page.text.contains("- alpha/two "));
+    assert!(page.page.text.contains("- ws:one (node: alpha; "));
+    assert!(page.page.text.contains("- ws:two (node: alpha; "));
     assert_eq!(page.indices, vec![2, 1]);
     assert_eq!(page.page.total_lines, 5);
   }
@@ -550,6 +619,40 @@ mod tests {
     let page = read_workspace_catalog(Vec::new(), &tokens(&[])).expect("catalog");
     assert_eq!(page.page.text, "1:No workspaces.");
     assert_eq!(page.page.total_lines, 1);
+  }
+
+  #[test]
+  fn a_folded_workspace_row_serves_its_first_segment_with_the_row_index() {
+    let path = format!("/{}", "x".repeat(300));
+    let rows = [WorkspaceRow {
+      path: &path,
+      ..workspace("alpha", "proj", &[], &[])
+    }];
+    let first = read_workspace_catalog(rows, &tokens(&["folded:3-3"])).expect("catalog");
+    assert!(
+      first
+        .page
+        .text
+        .starts_with("3:- ws:proj (node: alpha; open, open; holders: 1; root: ")
+    );
+    assert_eq!(first.page.next_selector, Some(tokens(&["folded:4-4"])));
+    assert_eq!(first.indices, vec![0]);
+    let next = read_workspace_catalog(
+      [WorkspaceRow {
+        path: &path,
+        ..workspace("alpha", "proj", &[], &[])
+      }],
+      &tokens(&["folded:4-4"]),
+    )
+    .expect("continuation");
+    assert!(next.page.text.starts_with('↳'));
+    assert_eq!(next.indices, vec![0]);
+    let last =
+      read_workspace_catalog(rows, &next.page.next_selector.expect("last segment")).expect("tail");
+    assert!(last.page.text.starts_with('↳'));
+    assert!(last.page.text.ends_with("xxx\")"));
+    assert_eq!(last.page.next_selector, None);
+    assert_eq!(last.indices, vec![0]);
   }
 
   #[test]

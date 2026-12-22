@@ -59,7 +59,10 @@ const wait: RuntimePorts['wait'] = {
 }
 
 /** One core, with a transport that answers the method a test drives. */
-function arcanistAnswering(answers: Readonly<Record<string, unknown>>): {
+function arcanistAnswering(
+  answers: Readonly<Record<string, unknown>>,
+  access = new MemoryAgentAccessStore(),
+): {
   context: (call?: Partial<CallContext>) => ToolContext
 } {
   const rpc: RpcPort = {
@@ -73,7 +76,7 @@ function arcanistAnswering(answers: Readonly<Record<string, unknown>>): {
   // the core recorded, which is what the adapter hands the provider later.
   const advice: AdviceProvider = { collect: async () => [] }
   const ports: RuntimePorts = {
-    access: new MemoryAgentAccessStore(),
+    access,
     rpc,
     registry,
     global,
@@ -183,6 +186,22 @@ describe('mutation advice offers', () => {
       },
     ])
     expect(ctx.advice?.offers[0]?.lsp).toBeUndefined()
+  })
+
+  it('does not offer LSP hints on a workspace denied to the opening Agent', async () => {
+    const access = new MemoryAgentAccessStore()
+    await access.registerManaged('agent-1', {
+      permissions: { deny: [{ kind: 'workspace', workspace: 'secret' }] },
+    })
+    const open = { name: 'secret', status: 'open', path: ROOT, mcp: [], lsp: [] }
+    const { context } = arcanistAnswering({ 'workspace.open': open }, access)
+    const denied = context()
+    await denied.workspace.open('dev', ROOT)
+    expect(denied.advice?.offers).toEqual([])
+    access.registerRoot('root')
+    const allowed = context({ agentId: 'root' })
+    await allowed.workspace.open('dev', ROOT)
+    expect(allowed.advice?.offers).toMatchObject([{ workspace: 'secret', trigger: 'open' }])
   })
 
   it('uses the workspace the node named for an absolute-path mutation', async () => {

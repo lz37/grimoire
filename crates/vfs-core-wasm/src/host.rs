@@ -288,10 +288,10 @@ mod tests {
     let output = call(read_node_catalog, input);
     assert_eq!(
       output["page"]["text"],
-      "| Node | Status | Machine |\n\
-       | --- | --- | --- |\n\
-       | alpha | online | x86_64-linux |\n\
-       | zeta | offline |  |"
+      "| Target | Node | Status | Machine |\n\
+       | --- | --- | --- | --- |\n\
+       | node:alpha | alpha | online | x86_64-linux |\n\
+       | node:zeta | zeta | offline |  |"
     );
     assert_eq!(output["page"]["first_line"], 1);
     assert_eq!(output["page"]["last_line"], 4);
@@ -392,8 +392,8 @@ mod tests {
     assert_eq!(
       output["page"]["text"],
       "# Workspaces\n\n\
-       - alpha/api (degraded, closing; holders: 0); root: \"/srv\"\n\
-       - beta/web (open, open; holders: 2); MCP: fs; LSP: rust-analyzer; root: \"/repo\""
+       - ws:api (node: alpha; degraded, closing; holders: 0; root: \"/srv\")\n\
+       - ws:web (node: beta; open, open; holders: 2; MCP: fs; LSP: rust-analyzer; root: \"/repo\")"
     );
     assert_eq!(output["page"]["total_lines"], 4);
     assert_eq!(output["indices"], json!([1, 0]));

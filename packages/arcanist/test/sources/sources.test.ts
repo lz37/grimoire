@@ -41,8 +41,11 @@ describe('node source', () => {
 
     const list = await source.list()
     expect(list.text).toBe(
-      '1:| Node | Status | Machine |\n2:| --- | --- | --- |\n3:| dev | online | desk |',
+      '1:| Target | Node | Status | Machine |\n2:| --- | --- | --- | --- |\n3:| node:dev | dev | online | desk |',
     )
+    expect(list.value).toMatchObject({
+      nodes: [{ target: 'node:dev', name: 'dev', online: true, machine: 'desk' }],
+    })
 
     const info = await source.info('dev')
     expect(info.value).toStrictEqual({
@@ -138,6 +141,42 @@ describe('node source', () => {
     expect(selected.value).toMatchObject({ first_line: 2, last_line: 2, total_lines: 2 })
   })
 
+  it('lists copyable targets for online and offline nodes and keeps global reserved', async () => {
+    const source = nodeSource(
+      registryOf([
+        { name: 'dev', online: true, machine: 'desk' },
+        { name: 'old', online: false },
+      ]),
+    )
+
+    const listed = await source.list()
+    expect(listed.text).toBe(
+      '1:| Target | Node | Status | Machine |\n' +
+        '2:| --- | --- | --- | --- |\n' +
+        '3:| node:dev | dev | online | desk |\n' +
+        '4:| node:old | old | offline |  |',
+    )
+    expect(listed.value).toMatchObject({
+      nodes: [
+        { target: 'node:dev', name: 'dev', online: true, machine: 'desk' },
+        { target: 'node:old', name: 'old', online: false },
+      ],
+      total: 2,
+    })
+
+    const global = nodeSource(registryOf([{ name: 'global', online: true }]))
+    const reserved = await global.list()
+    expect(textOf(reserved)).toContain('| global | global | online |  |')
+    expect(textOf(reserved)).not.toContain('node:global')
+    expect(reserved.value).toMatchObject({
+      nodes: [{ target: 'global', name: 'global' }],
+    })
+
+    const empty = await nodeSource(registryOf([])).list()
+    expect(empty.text).toBe('1:No nodes.')
+    expect(empty.value).toMatchObject({ nodes: [], total: 0, total_lines: 1 })
+  })
+
   it('continues after the default node window', async () => {
     const rows = Array.from({ length: 2001 }, (_, index) => ({
       name: `n${String(2001 - index).padStart(4, '0')}`,
@@ -155,7 +194,11 @@ describe('node source', () => {
     expect(outcome.text).toContain('next: node_ls { selector: ["folded:2001-2003"] }')
     const next = await source.list(['folded:2001-2003'])
     expect(next.value).toMatchObject({
-      nodes: [{ name: 'n1999' }, { name: 'n2000' }, { name: 'n2001' }],
+      nodes: [
+        { target: 'node:n1999', name: 'n1999' },
+        { target: 'node:n2000', name: 'n2000' },
+        { target: 'node:n2001', name: 'n2001' },
+      ],
       truncated: false,
     })
   })
@@ -208,12 +251,18 @@ describe('workspace source', () => {
     const rpc: RpcPort = { request: request as unknown as RpcPort['request'] }
     const source = workspaceSource(rpc, bindings)
 
-    await expect(source.list()).resolves.toMatchObject({
-      value: { workspaces: [{ name: 'proj' }] },
+    const listed = await source.list()
+    expect(listed.value).toMatchObject({
+      workspaces: [{ target: 'ws:proj', node: 'dev', name: 'proj' }],
     })
-    await expect(source.open('dev', '/home/dev/proj')).resolves.toMatchObject({
-      value: { name: 'proj' },
-    })
+    expect(listed.text).toContain(
+      '- ws:proj (node: dev; stopped, open; holders: 1; root: "/home/dev/proj")',
+    )
+    const opened = await source.open('dev', '/home/dev/proj')
+    expect(opened.value).toMatchObject({ target: 'ws:proj', name: 'proj' })
+    expect(opened.text).toBe(
+      'target=ws:proj node=dev workspace=proj path=/home/dev/proj (stopped) lifecycle=open holders=1',
+    )
     await expect(source.close('dev', 'proj', { timeoutMs: 1000 })).resolves.toMatchObject({
       value: { closed: true, lifecycle: 'closing', holder_count: 0 },
     })
@@ -307,10 +356,11 @@ describe('workspace source', () => {
     const request = vi.fn(async () => wire)
     const source = workspaceSource({ request: request as unknown as RpcPort['request'] }, bindings)
 
-    const observed = await source.observe('dev', 'proj')
+    const observed = await source.observe('dev', 'proj', true)
 
     expect(request).toHaveBeenCalledExactlyOnceWith('dev', 'workspace.status', { name: 'proj' })
     expect(observed.value).toStrictEqual({
+      target: 'ws:proj',
       node: 'dev',
       name: 'proj',
       path: '/home/dev/proj',
@@ -321,7 +371,7 @@ describe('workspace source', () => {
       lsp: ['tsgo'],
     })
     expect(observed.text).toBe(
-      'node=dev workspace=proj path=/home/dev/proj (running) lifecycle=open holders=1 mcp [full] lsp [tsgo]',
+      'target=ws:proj node=dev workspace=proj path=/home/dev/proj (running) lifecycle=open holders=1 mcp [full] lsp [tsgo]',
     )
   })
 
@@ -439,9 +489,56 @@ describe('workspace source', () => {
     )
     const next = await source.list('dev', ['folded:2001-2003'])
     expect(next.value).toMatchObject({
-      workspaces: [{ name: 'w1999' }, { name: 'w2000' }, { name: 'w2001' }],
+      workspaces: [
+        { target: 'ws:w1999', name: 'w1999' },
+        { target: 'ws:w2000', name: 'w2000' },
+        { target: 'ws:w2001', name: 'w2001' },
+      ],
       truncated: false,
     })
+  })
+
+  it('renders an empty workspace catalogue as one line', async () => {
+    const source = workspaceSource({ request: vi.fn() }, { ...bindings, list: async () => [] })
+
+    const empty = await source.list()
+
+    expect(empty.text).toBe('1:No workspaces.')
+    expect(empty.value).toMatchObject({ workspaces: [], total: 0, total_lines: 1 })
+  })
+
+  it('lists ws targets from two nodes while the node filter only narrows rows', async () => {
+    const rows: readonly WorkspaceSummary[] = [
+      { ...summary, node: 'alpha', name: 'web', path: '/alpha/web' },
+      { ...summary, node: 'beta', name: 'api', path: '/beta/api' },
+    ]
+    const list = vi.fn(async (node?: string) =>
+      node === undefined ? rows : rows.filter((row) => row.node === node),
+    )
+    const source = workspaceSource({ request: vi.fn() }, { ...bindings, list })
+
+    const all = await source.list()
+    expect(all.value).toMatchObject({
+      workspaces: [
+        { target: 'ws:web', node: 'alpha', name: 'web', path: '/alpha/web' },
+        { target: 'ws:api', node: 'beta', name: 'api', path: '/beta/api' },
+      ],
+      total: 2,
+    })
+    expect(textOf(all)).toContain(
+      '- ws:web (node: alpha; stopped, open; holders: 1; root: "/alpha/web")',
+    )
+    expect(textOf(all)).toContain(
+      '- ws:api (node: beta; stopped, open; holders: 1; root: "/beta/api")',
+    )
+
+    const filtered = await source.list('beta')
+    expect(list).toHaveBeenLastCalledWith('beta', undefined)
+    expect(filtered.value).toMatchObject({
+      workspaces: [{ target: 'ws:api', node: 'beta', name: 'api' }],
+    })
+    expect(textOf(filtered)).toContain('- ws:api (node: beta; ')
+    expect(textOf(filtered)).not.toContain('ws:web')
   })
 })
 

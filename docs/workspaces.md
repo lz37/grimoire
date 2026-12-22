@@ -30,6 +30,7 @@ A workspace is not a filesystem boundary. With `target: "node:<node>"`, an absol
 {
   "workspaces": [
     {
+      "target": "ws:proj",
       "node": "dev",
       "name": "proj",
       "path": "/home/dev/proj",
@@ -53,10 +54,12 @@ The body is one Markdown document, `# Workspaces` followed by one bullet per ali
 ```text
 # Workspaces
 
-- dev/proj (running, open; holders: 1; MCP: files; LSP: pyright; root: "/home/dev/proj")
+- ws:proj (node: dev; running, open; holders: 1; MCP: files; LSP: pyright; root: "/home/dev/proj")
 ```
 
-Omitting `target` lists every permitted workspace on every connected node; it does not fall back to the default node. A `node:<node>` target filters one node. The host gathers every node's complete facts, applies the permission predicate, then folds and pages once, so the document has one coordinate and one `next_selector`; `workspaces` holds the rows that page served and `total` counts every permitted alias. Listing reports the bindings this session holds; `ws_stat` is the call that asks the node for its live state. The default page is `folded:1-2000`, and `raw` drops the line numbers.
+Every row starts with the exact `ws:<name>` target later calls copy verbatim, followed by the owning node, state, lifecycle, holders, configured services, and the root path. Each `workspaces` row carries the same `target` beside its original fields, including `node` and `name`. The owning node is printed as a fact (`node: dev`), not as a `node:` target, and a caller granted only a workspace permission should keep using `ws:<name>`.
+
+Omitting `target` lists every permitted workspace on every connected node; it does not fall back to the default node or default target. A `node:<node>` target only filters which rows are listed; the returned rows still carry `ws:` targets, and a folded continuation keeps that original node filter. The host gathers every node's complete facts, applies the permission predicate, then lays out, folds and pages once, so the document has one coordinate and one `next_selector`; `workspaces` holds the rows that page served and `total` counts every permitted alias. Listing reports the bindings this session holds; `ws_stat` is the call that asks the node for its live state. The default page is `folded:1-2000`, and `raw` drops the line numbers.
 
 ### ws_open
 
@@ -66,6 +69,7 @@ Omitting `target` lists every permitted workspace on every connected node; it do
 
 ```json
 {
+  "target": "ws:proj",
   "node": "dev",
   "name": "proj",
   "path": "/home/dev/proj",
@@ -80,8 +84,10 @@ Omitting `target` lists every permitted workspace on every connected node; it do
 The body is one line, built from the state observed after the open:
 
 ```text
-node=dev workspace=proj path=/home/dev/proj (running) lifecycle=open holders=1 mcp [files] lsp [pyright]
+target=ws:proj node=dev workspace=proj path=/home/dev/proj (running) lifecycle=open holders=1 mcp [files] lsp [pyright]
 ```
+
+`target=ws:<name>` carries the actual bound alias, including a custom `name` or a node-derived alias that differs from the requested path's basename. The same `target` travels in `value`. If this Agent's permissions deny that bound workspace target, the open still succeeds and keeps the lease, the receipt preserves the node, alias, path, state, and services, but `target` is `null` in `value` and the body shows `target=none` instead of a usable `ws:` target; this applies to both the observed and observation-failure success receipts.
 
 - `target` names a node; `global` and `ws:` are not valid here.
 - `path` must be an absolute path the node can resolve. A root that does not exist fails the call atomically: nothing is registered.
@@ -90,7 +96,7 @@ node=dev workspace=proj path=/home/dev/proj (running) lifecycle=open holders=1 m
 - Names use lowercase letters, digits, `.`, `_`, `-`.
 - The sequence is fixed: the bind succeeds, every configured MCP server is asked to start, then the node's own `workspace.status` is read and its decorated projection becomes the answer. The body therefore reports the state the open led to, not a snapshot taken before the servers started.
 - With at least one configured server, the result always carries one synchronous `mcp_startup` advisory naming each server's running or failed outcome. It is its own Markdown block, separated from the body by a blank line; a startup failure, including a start request that fails or hits its deadline, never rolls back the open. Language servers still start lazily.
-- If the status observation itself fails, the open still succeeded and the lease is held. The body says so — `open succeeded; current status was not obtained: <reason>` — keeps the identity, path, lifecycle, holder count, and configured services it already knows, and omits `status` rather than presenting the pre-start snapshot or inventing `running`/`degraded`.
+- If the status observation itself fails, the open still succeeded and the lease is held. The first line keeps the same `target=ws:<actual bound name>` and the known node, workspace, path, lifecycle, holder count, and configured services; then a second line says `open succeeded; current status was not obtained: <reason>`. `status` is omitted rather than presenting the pre-start snapshot or inventing `running`/`degraded`, and the `mcp_startup` advisory, context push, and surrounding newline boundaries are preserved.
 - A node with direnv enabled resolves the workspace environment during `ws_open` and gives the exported variables to later shell, LSP, and MCP children. A failed resolution fails the open and registers nothing.
 - File access never registers a workspace implicitly. `read`, `write`, `edit`, `delete`, `glob`, and `grep` work on absolute paths without one.
 

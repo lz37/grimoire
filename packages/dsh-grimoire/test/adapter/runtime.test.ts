@@ -338,7 +338,11 @@ describe('one call over a real link', () => {
       {},
       execFor(agent),
     )
-    expect(listed.value.nodes[0]).toMatchObject({ name: 'alpha', online: true })
+    expect(listed.value.nodes[0]).toMatchObject({
+      name: 'alpha',
+      target: 'node:alpha',
+      online: true,
+    })
 
     const workspaces = await call<{ workspaces: readonly unknown[] }>(
       tool(host, agent, 'ws_ls'),
@@ -348,6 +352,7 @@ describe('one call over a real link', () => {
     expect(workspaces.value.workspaces).toEqual([
       {
         node: 'alpha',
+        target: 'ws:proj',
         name: 'proj',
         path: '/home/zero/proj',
         status: 'running',

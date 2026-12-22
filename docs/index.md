@@ -14,10 +14,10 @@ Every call that runs work addresses its target with one `target` string; `job_ls
 | `node:<node>`    | One node's node-global layer, addressed by registry alias.                                |
 | `ws:<workspace>` | One opened workspace. The alias alone decides the node; the host catalog keeps it unique. |
 
-- `global` is a reserved name. A real node can never claim that alias.
+- `global` is a reserved name. A real node can never claim that alias; neither can a real node use `.` or `..`. The trusted list and registry reject those node aliases.
 - A workspace alias is a real absolute path on exactly one node. It is a convenience and a service home (`.lsp.json`, `.mcp.json`), not a boundary: with `node:<node>`, an absolute `path` reaches the same bytes.
 - Neither a node alias nor a workspace alias is a path, and neither ever appears inside `target` with a path appended.
-- `node_ls` and `ws_ls` are how the model discovers aliases; their rows carry the exact strings later calls pass as `target`.
+- `node_ls` and `ws_ls` are how the model discovers targets; `node_ls` gives `node:<node>` in its `Target` column, `ws_ls` gives `ws:<workspace>` on every row, and `ws_open` returns `target=ws:<workspace>`. Copy those strings verbatim into the next call; do not assemble `node:` or `ws:` yourself. Owning nodes shown in workspace rows are plain facts, not callable targets.
 
 ## The default target
 
@@ -42,7 +42,7 @@ explicit target  >  this Agent's default target  >  target_invalid (reason targe
 - The string is parsed before anything leaves the host. Only `global`, `node:<name>`, and `ws:<name>` exist; an empty name, a dot segment, or a character outside the registry alphabet is `target_invalid` with reason `malformed_target`.
 - Each tool declaration allows a fixed set of target kinds. A well-formed target of the wrong kind is `target_invalid` with reason `kind_not_allowed`; for example the fifteen `lsp_*` tools accept only `ws:`.
 - A `ws:<name>` is resolved through the host catalog. One node holding it is used; none is `target_invalid` with reason `workspace_unknown`, several are `target_invalid` with reason `workspace_ambiguous` and the candidate nodes in `error.data`.
-- Authorization runs before existence is reported. A denied target is `target_denied` whether or not it exists, so an unauthorized caller cannot tell a hidden workspace from a missing one.
+- Authorization runs before existence is reported. A denied target is `target_denied` whether or not it exists, so an unauthorized caller cannot tell a hidden workspace from a missing one. A successful `ws_open` whose bound alias is denied keeps its metadata and lease but reports `target: null` / `target=none` rather than a callable alias.
 - `path` and `workdir` are relative for `ws:` targets and absolute for `node:` targets. A `global` target uses paths in the global virtual layer, which are relative (`.` is its root).
 
 ## Tool surface
@@ -103,8 +103,8 @@ A page that stops early carries `next_selector`; pass it back unchanged. An expl
 
 ## How calls flow
 
-1. `node_ls` discovers node aliases; `ws_ls` lists open workspaces; `ws_open { target: "node:dev", path }` binds one and returns its `name`.
-2. `set_default_target { target }` replaces this Agent's default; an explicit `target` on any later call still wins.
+1. `node_ls` shows each node's `Target` (`node:dev`); `ws_ls` lists open workspaces as `ws:<name>`; `ws_open { target: "node:dev", path }` binds one and returns `target=ws:<name>`, the actual bound alias, its path, and the observed state.
+2. `set_default_target { target: "ws:proj" }` replaces this Agent's default; an explicit `target` on any later call still wins.
 3. With a `ws:` target, `path`/`workdir` are relative; with a `node:` target they are absolute; a `global` path names a file in the virtual layer.
 4. List before calling: `mcp_ls` returns tool summaries, `mcp_tool_describe` returns the TypeScript type, call fragment, and raw `inputSchema`, then `mcp_tool_call` runs the tool. `lsp_ls` shows servers before a semantic `lsp_*` call.
 5. Results are fields. Copy target spellings, `path`, `server`, `tool`, `selector`, and ids from results into the next call instead of guessing them.

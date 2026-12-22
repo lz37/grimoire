@@ -20,9 +20,17 @@ function identityOf(info: NodeInfo): Record<string, Json> {
   }
 }
 
-/** One node row as the listing reports it: identity plus the whole description. */
+/** The copyable target for one registry alias; `global` stays reserved. */
+function nodeTarget(name: string): string {
+  return name === 'global'
+    ? formatTarget({ kind: 'global' })
+    : formatTarget({ kind: 'node', node: name })
+}
+
+/** One node row as the listing reports it: copyable target, identity and the whole description. */
 function fullNodeValue(info: NodeInfo): Json {
   return {
+    target: nodeTarget(info.name),
     ...identityOf(info),
     ...(info.description === undefined ? {} : { description: info.description }),
   }

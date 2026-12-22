@@ -109,6 +109,7 @@ export async function openWorkspaceWithMcp(
   const workspaceName = summary['name']
   if (typeof workspaceName !== 'string')
     throw new Error('workspace open returned no workspace name')
+  const addressable = workspaceFilter(ctx).workspace(node, workspaceName)
   const startup = await startMcpServers(ctx, node, workspaceName, summary)
   // The observation follows the start attempt on every path, including a
   // workspace with no configured server and a start request that failed: it
@@ -116,7 +117,7 @@ export async function openWorkspaceWithMcp(
   // successful open and says the current status was not obtained; the pre-start
   // snapshot is never presented as current.
   try {
-    const observed = await ctx.workspace.observe(node, workspaceName)
+    const observed = await ctx.workspace.observe(node, workspaceName, addressable)
     // The open's own trailing parts — the Agent's context push — ride beside
     // the observed body; only the receipt the body states is replaced.
     const advisories = [...(opened.advisories ?? []), ...(observed.advisories ?? [])]
@@ -129,7 +130,7 @@ export async function openWorkspaceWithMcp(
       ? receipt
       : { ...receipt, advisories: [...(receipt.advisories ?? []), startup] }
   } catch (error) {
-    const kept = unobservedOpen(node, workspaceName, opened, error)
+    const kept = unobservedOpen(node, workspaceName, opened, error, addressable)
     return startup === undefined
       ? kept
       : { ...kept, advisories: [...(kept.advisories ?? []), startup] }

@@ -143,7 +143,7 @@ export interface WorkspaceSource {
    * the aggregate from them; asking for neither a view nor a selector leaves
    * those facts alone. The receipt keeps the one-line shape `open` answers.
    */
-  observe(node: string, name: string): Promise<Produced>
+  observe(node: string, name: string, addressable: boolean): Promise<Produced>
   /** Read the node's live status document in logical or folded lines. */
   status(node: string, name: string, selector?: readonly string[]): Promise<Produced>
 }

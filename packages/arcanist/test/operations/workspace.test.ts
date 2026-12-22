@@ -7,10 +7,12 @@ import {
   workspaceOpen,
   workspaceStatus,
 } from '#arcanist/operations/workspace'
+import { workspaceSource } from '#arcanist/sources/workspace'
 
 import { makeContext } from '../support/context.js'
 
 import type { ResolvedTarget } from '#arcanist/domain/target'
+import type { RpcPort } from '#arcanist/ports/types'
 import type { WorkspaceSource } from '#arcanist/sources/types'
 import type { OperationContext } from '#arcanist/tools/pipeline'
 import type { Produced } from '#arcanist/tools/produced'
@@ -20,6 +22,7 @@ const ok: Produced = { value: { ok: true }, text: 'ok' }
 /** The receipt the node answers after the start pass: the open's own shape. */
 const observed: Produced = {
   value: {
+    target: 'ws:proj',
     node: 'dev',
     name: 'proj',
     path: '/work/project',
@@ -27,7 +30,7 @@ const observed: Produced = {
     lifecycle: 'open',
     holder_count: 1,
   },
-  text: 'node=dev workspace=proj path=/work/project (running) lifecycle=open holders=1',
+  text: 'target=ws:proj node=dev workspace=proj path=/work/project (running) lifecycle=open holders=1',
 }
 
 function context(target: ResolvedTarget, workspace: Partial<WorkspaceSource>): OperationContext {
@@ -86,7 +89,7 @@ describe('flat workspace operations', () => {
       agent: 'agent',
     })
     expect(control).toHaveBeenCalledWith({ node: 'dev', workspace: 'proj' }, 'start')
-    expect(observe).toHaveBeenCalledWith('dev', 'proj')
+    expect(observe).toHaveBeenCalledWith('dev', 'proj', true)
     expect(calls).toEqual(['open', 'start', 'observe'])
   })
 
@@ -103,6 +106,7 @@ describe('flat workspace operations', () => {
     }))
     const degraded: Produced = {
       value: {
+        target: 'ws:proj',
         node: 'dev',
         name: 'proj',
         path: '/work/project',
@@ -111,7 +115,7 @@ describe('flat workspace operations', () => {
         holder_count: 1,
         mcp: ['good', 'bad'],
       },
-      text: 'node=dev workspace=proj path=/work/project (degraded) lifecycle=open holders=1 mcp [good, bad]',
+      text: 'target=ws:proj node=dev workspace=proj path=/work/project (degraded) lifecycle=open holders=1 mcp [good, bad]',
     }
     const observe = vi.fn(async () => degraded)
     const ctx = context({ kind: 'node', node: 'dev' }, { open, observe })
@@ -132,9 +136,9 @@ describe('flat workspace operations', () => {
 
     const result = await workspaceOpen({ path: '/work/project', name: 'proj' }, ctx)
 
-    expect(result.value).toMatchObject({ name: 'proj', status: 'degraded' })
+    expect(result.value).toMatchObject({ target: 'ws:proj', name: 'proj', status: 'degraded' })
     expect(result.text).toBe(degraded.text)
-    expect(observe).toHaveBeenCalledWith('dev', 'proj')
+    expect(observe).toHaveBeenCalledWith('dev', 'proj', true)
     expect(result.advisories).toHaveLength(1)
     expect(result.advisories?.[0]?.kind).toBe('mcp_startup')
     expect(result.advisories?.[0]?.fields()).toMatchObject({
@@ -167,7 +171,7 @@ describe('flat workspace operations', () => {
 
     expect(result.value).toMatchObject({ name: 'proj', status: 'running' })
     expect(result.text).toBe(observed.text)
-    expect(observe).toHaveBeenCalledWith('dev', 'proj')
+    expect(observe).toHaveBeenCalledWith('dev', 'proj', true)
     expect(result.advisories).toHaveLength(1)
     expect(result.advisories?.[0]?.kind).toBe('mcp_startup')
     expect(result.advisories?.[0]?.fields()).toMatchObject({
@@ -236,7 +240,7 @@ describe('flat workspace operations', () => {
       observed,
     )
 
-    expect(observe).toHaveBeenCalledWith('dev', 'proj')
+    expect(observe).toHaveBeenCalledWith('dev', 'proj', true)
   })
 
   it('names a non-transport start failure mcp_unavailable', async () => {
@@ -280,7 +284,7 @@ describe('flat workspace operations', () => {
         mcp: ['files'],
         lsp: ['tsgo'],
       },
-      text: 'node=dev workspace=proj path=/work/project (stopped) lifecycle=open holders=1 mcp [files] lsp [tsgo]',
+      text: 'target=ws:proj node=dev workspace=proj path=/work/project (stopped) lifecycle=open holders=1 mcp [files] lsp [tsgo]',
     }))
     const observe = vi.fn(async () => {
       throw new SigilError('timeout', 'dev: workspace.status timed out')
@@ -297,6 +301,7 @@ describe('flat workspace operations', () => {
     // The pre-start snapshot is not current: no status travels in the value or
     // the body, and the body says why.
     expect(result.value).toStrictEqual({
+      target: 'ws:proj',
       node: 'dev',
       name: 'proj',
       path: '/work/project',
@@ -306,13 +311,133 @@ describe('flat workspace operations', () => {
       lsp: ['tsgo'],
     })
     expect(result.text).toBe(
-      'node=dev workspace=proj path=/work/project lifecycle=open holders=1 mcp [files] lsp [tsgo]\n' +
+      'target=ws:proj node=dev workspace=proj path=/work/project lifecycle=open holders=1 mcp [files] lsp [tsgo]\n' +
         'open succeeded; current status was not obtained: dev: workspace.status timed out',
     )
     expect(result.advisories?.[0]?.kind).toBe('mcp_startup')
     expect(result.advisories?.[0]?.fields()).toMatchObject({
       mcp_server_statuses: [{ server: 'files', status: 'running' }],
     })
+  })
+
+  it('does not advertise a bound workspace target the opening agent is denied', async () => {
+    const bound = {
+      node: 'dev',
+      name: 'secret',
+      path: '/work/secret',
+      status: 'stopped',
+      lifecycle: 'open',
+      holder_count: 1,
+    }
+    const open = vi.fn(async () => ({
+      value: { ...bound, target: 'ws:secret' },
+      text: 'target=ws:secret node=dev workspace=secret path=/work/secret (stopped) lifecycle=open holders=1',
+      parts: [{ type: 'text' as const, text: 'rules push' }],
+    }))
+    const request = vi.fn(async () => ({ ...bound, status: 'running', lsp: [], mcp: [] }))
+    const source = workspaceSource(
+      { request: request as unknown as RpcPort['request'] },
+      makeContext().bindings,
+    )
+    const denied = {
+      permissions: {
+        allow: [{ kind: 'node' as const, node: 'dev' }],
+        deny: [{ kind: 'workspace' as const, workspace: 'secret' }],
+      },
+    }
+    const observedBase = context({ kind: 'node', node: 'dev' }, { ...source, open })
+    const observedResult = await workspaceOpen(
+      { path: '/work/secret', name: 'secret' },
+      { ...observedBase, access: denied },
+    )
+
+    expect(request).toHaveBeenCalledWith('dev', 'workspace.status', { name: 'secret' })
+    expect(observedResult.value).toMatchObject({
+      target: null,
+      node: 'dev',
+      name: 'secret',
+      path: '/work/secret',
+      status: 'running',
+    })
+    expect(observedResult.text).not.toContain('ws:secret')
+    expect(observedResult.text).toContain(
+      'target=none node=dev workspace=secret path=/work/secret (running) lifecycle=open holders=1',
+    )
+    expect(observedResult.parts).toEqual([{ type: 'text', text: 'rules push' }])
+
+    const failing = vi.fn(async () => {
+      throw new SigilError('timeout', 'dev: workspace.status timed out')
+    })
+    const unobservedBase = context({ kind: 'node', node: 'dev' }, { open, observe: failing })
+    const unobservedResult = await workspaceOpen(
+      { path: '/work/secret', name: 'secret' },
+      { ...unobservedBase, access: denied },
+    )
+
+    expect(unobservedResult.value).toMatchObject({
+      target: null,
+      node: 'dev',
+      name: 'secret',
+      path: '/work/secret',
+    })
+    expect(unobservedResult.text).not.toContain('ws:secret')
+    expect(unobservedResult.text).toBe(
+      'target=none node=dev workspace=secret path=/work/secret lifecycle=open holders=1\n' +
+        'open succeeded; current status was not obtained: dev: workspace.status timed out',
+    )
+    expect(unobservedResult.parts).toEqual([{ type: 'text', text: 'rules push' }])
+  })
+
+  it('keeps the actual bound name on both observed and unobserved success paths', async () => {
+    const bound = {
+      node: 'dev',
+      name: 'canonical',
+      path: '/work/link',
+      status: 'stopped',
+      lifecycle: 'open',
+      holder_count: 1,
+    }
+    const open = vi.fn(async () => ({
+      value: { ...bound, target: 'ws:canonical' },
+      text: 'target=ws:canonical node=dev workspace=canonical path=/work/link (stopped) lifecycle=open holders=1',
+      parts: [{ type: 'text' as const, text: 'rules push' }],
+    }))
+    const observe = vi.fn(async () => ({
+      value: { ...bound, target: 'ws:canonical', status: 'running' },
+      text: 'target=ws:canonical node=dev workspace=canonical path=/work/link (running) lifecycle=open holders=1',
+    }))
+    const observedCtx = context({ kind: 'node', node: 'dev' }, { open, observe })
+    const observed = await workspaceOpen({ path: '/work/link' }, observedCtx)
+
+    expect(observe).toHaveBeenCalledWith('dev', 'canonical', true)
+    expect(observed.value).toMatchObject({
+      target: 'ws:canonical',
+      node: 'dev',
+      name: 'canonical',
+      path: '/work/link',
+    })
+    expect(observed.text).toBe(
+      'target=ws:canonical node=dev workspace=canonical path=/work/link (running) lifecycle=open holders=1',
+    )
+    expect(observed.parts).toEqual([{ type: 'text', text: 'rules push' }])
+
+    const failing = vi.fn(async () => {
+      throw new SigilError('timeout', 'dev: workspace.status timed out')
+    })
+    const unobservedCtx = context({ kind: 'node', node: 'dev' }, { open, observe: failing })
+    const unobserved = await workspaceOpen({ path: '/work/link' }, unobservedCtx)
+
+    expect(unobserved.value).toMatchObject({
+      target: 'ws:canonical',
+      node: 'dev',
+      name: 'canonical',
+      path: '/work/link',
+    })
+    expect(unobserved.text).toBe(
+      'target=ws:canonical node=dev workspace=canonical path=/work/link lifecycle=open holders=1\n' +
+        'open succeeded; current status was not obtained: dev: workspace.status timed out',
+    )
+    expect(unobserved.parts).toEqual([{ type: 'text', text: 'rules push' }])
   })
 
   it('derives close and status identity from the workspace target', async () => {

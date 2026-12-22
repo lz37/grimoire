@@ -1,6 +1,6 @@
 # Nodes
 
-A node is one machine running `weaved` and connected to this dsh. Its alias is the value inside `target: "node:<node>"`; its `node_id` is identity metadata only and is never passed as an address.
+A node is one machine running `weaved` and connected to this dsh. Its alias is the value inside `target: "node:<node>"`; its `node_id` is identity metadata only and is never passed as an address. `global`, `.` and `..` are not valid node aliases: the trusted configuration and the registry refuse them, while the synthetic host layer keeps the reserved spelling `global`.
 
 ## Listing and info
 
@@ -12,7 +12,15 @@ A node is one machine running `weaved` and connected to this dsh. Its alias is t
 { "target": "node:dev" }
 ```
 
-`node_ls` takes no target and answers a Markdown table over the registry projection — `| Node | Status | Machine |`, ordered by name — plus `{ nodes, total, first_line, last_line, total_lines, truncated, next_selector }`; `node_info` with `target: "node:dev"` answers the document below plus fields only an explicit lookup carries. `node_info { "target": "global" }` describes the global virtual layer instead. Omitting `target` in `node_info` uses this Agent's default target, which must be `global` or a `node:` target; a workspace default is `target_invalid` (`kind_not_allowed`).
+`node_ls` takes no target and answers a Markdown table over the registry projection — `| Target | Node | Status | Machine |`, ordered by name:
+
+```text
+| Target | Node | Status | Machine |
+| --- | --- | --- | --- |
+| node:dev | dev | online | desk-1 |
+```
+
+The `Target` cell is the exact string later calls pass as `target` (`node:<name>`); the `Node` cell keeps the original alias. `global` is reserved and is never spelled `node:global`. The answer carries `{ nodes, total, first_line, last_line, total_lines, truncated, next_selector }`, and each `nodes` row carries the same `target` beside its registry fields. `node_info` with `target: "node:dev"` answers the document below plus fields only an explicit lookup carries. `node_info { "target": "global" }` describes the global virtual layer instead. Omitting `target` in `node_info` uses this Agent's default target, which must be `global` or a `node:` target; a workspace default is `target_invalid` (`kind_not_allowed`).
 
 Listing is a registry read: it contacts no node and works while every node is offline. Its selector is a line range over that table with the default `folded:1-2000`; a page with more carries `next_selector`.
 
@@ -20,18 +28,19 @@ Listing is a registry read: it contacts no node and works while every node is of
 
 A `node_ls` row carries the registry projection:
 
-| Field          | Meaning                                                                                       |
-| -------------- | --------------------------------------------------------------------------------------------- |
-| `name`         | The alias to pass inside `target` as `node:<name>`. Lowercase letters, digits, `.`, `_`, `-`. |
-| `online`       | Whether a connection to the node is live.                                                     |
-| `machine`      | Operator grouping so several nodes of one physical machine can be told apart. Display only.   |
-| `nodeId`       | Stable identity. Metadata only.                                                               |
-| `version`      | The protocol version the node reported at handshake.                                          |
-| `agentsRoot`   | Absolute directory of the node's agent state, when the platform has one.                      |
-| `capabilities` | The capability names the node advertised.                                                     |
-| `description`  | The operator's full prose about the machine, when it wrote any.                               |
+| Field          | Meaning                                                                                     |
+| -------------- | ------------------------------------------------------------------------------------------- |
+| `target`       | The exact callable target for this row: `node:<name>`, or `global` for the reserved alias.  |
+| `name`         | The original alias. Lowercase letters, digits, `.`, `_`, `-`.                               |
+| `online`       | Whether a connection to the node is live.                                                   |
+| `machine`      | Operator grouping so several nodes of one physical machine can be told apart. Display only. |
+| `nodeId`       | Stable identity. Metadata only.                                                             |
+| `version`      | The protocol version the node reported at handshake.                                        |
+| `agentsRoot`   | Absolute directory of the node's agent state, when the platform has one.                    |
+| `capabilities` | The capability names the node advertised.                                                   |
+| `description`  | The operator's full prose about the machine, when it wrote any.                             |
 
-The table body names only the alias, its status, and its machine; the full record travels in `value`, and the alias is the string a later call passes as `target`.
+The table body names the copyable target, the original alias, its status, and its machine; the full record travels in `value`, including the same `target`. Callers copy the `Target` cell or `value.nodes[].target` verbatim instead of assembling `node:` themselves.
 
 `node_info { "target": "node:dev" }` answers the same identity fields without `description`, because the description is the document body, plus the page coordinates.
 
@@ -140,6 +149,6 @@ A devcontainer is a provisioning layer, not a weaved backend: weaved is installe
 ## Limits
 
 - `node_info` takes one exact name; there are no name globs and no name patterns.
-- A `node_ls` row carries the node's description in `value`; the table body keeps only alias, status, and machine.
+- A `node_ls` row carries the node's description and `target` in `value`; the table body keeps only target, alias, status, and machine. `node_ls` never advertises `node:global`, because `global` is the virtual host target.
 - A description is at most 4096 bytes and must not contain NUL.
 - `node_ls` has no target; `node_info` accepts only `global` or `node:<name>`.

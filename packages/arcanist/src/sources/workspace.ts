@@ -12,8 +12,14 @@ import type { BindingPort, RpcPort, WorkspaceSummary } from '#arcanist/ports/typ
 import type { WorkspaceSource } from '#arcanist/sources/types'
 import type { Produced } from '#arcanist/tools/produced'
 
-function summaryValue(workspace: WorkspaceSummary): Record<string, Json> {
+/** The copyable target for one workspace alias. */
+function workspaceTarget(name: string): string {
+  return formatTarget({ kind: 'workspace', workspace: name })
+}
+
+function summaryValue(workspace: WorkspaceSummary, addressable = true): Record<string, Json> {
   return {
+    target: addressable ? workspaceTarget(workspace.name) : null,
     node: workspace.node,
     name: workspace.name,
     path: workspace.path,
@@ -34,7 +40,7 @@ function summaryValue(workspace: WorkspaceSummary): Record<string, Json> {
  * with neither keeps the shorter line. The lease state travels with every line:
  * a closing workspace is still visible so its late cleanup can be retried.
  */
-function render(workspace: WorkspaceSummary): string {
+function render(workspace: WorkspaceSummary, addressable = true): string {
   const services = [
     workspace.mcp === undefined || workspace.mcp.length === 0
       ? undefined
@@ -44,7 +50,8 @@ function render(workspace: WorkspaceSummary): string {
       : `lsp [${workspace.lsp.join(', ')}]`,
   ].filter((part) => part !== undefined)
   const suffix = services.length === 0 ? '' : ` ${services.join(' ')}`
-  return `node=${workspace.node} workspace=${workspace.name} path=${workspace.path} (${workspace.status}) lifecycle=${workspace.lifecycle} holders=${workspace.holderCount}${suffix}`
+  const target = addressable ? workspaceTarget(workspace.name) : 'none'
+  return `target=${target} node=${workspace.node} workspace=${workspace.name} path=${workspace.path} (${workspace.status}) lifecycle=${workspace.lifecycle} holders=${workspace.holderCount}${suffix}`
 }
 
 function identityOf(node: string, info: WorkspaceInfo): Record<string, Json> {
@@ -85,9 +92,11 @@ export function unobservedOpen(
   workspace: string,
   opened: Produced,
   error: unknown,
+  addressable = true,
 ): Produced {
   const value = recordOf(opened.value)
-  const line = [`node=${node}`, `workspace=${workspace}`]
+  const target = addressable ? workspaceTarget(workspace) : 'none'
+  const line = [`target=${target}`, `node=${node}`, `workspace=${workspace}`]
   let kept = opened.value
   if (value !== undefined) {
     const path = value['path']
@@ -106,7 +115,10 @@ export function unobservedOpen(
       const names = lsp.filter((entry): entry is string => typeof entry === 'string')
       if (names.length > 0) line.push(`lsp [${names.join(', ')}]`)
     }
-    const rest: Record<string, Json> = { ...value }
+    const rest: Record<string, Json> = {
+      ...value,
+      target: addressable ? workspaceTarget(workspace) : null,
+    }
     delete rest['status']
     kept = rest
   }
@@ -161,13 +173,13 @@ export function workspaceSource(rpc: RpcPort, bindings: BindingPort): WorkspaceS
       const workspace = summaryOf(node, raw)
       return textProduced(summaryValue(workspace), render(workspace))
     },
-    async observe(node, name) {
+    async observe(node, name, addressable) {
       // No view and no selector: the node overlays the live service statuses on
       // this registration and derives the aggregate. The receipt keeps the
       // one-line shape `open` answers, with those observed facts.
       const info = await rpc.request<WorkspaceInfo>(node, METHOD_WORKSPACE_STATUS, { name })
       const workspace = summaryOf(node, info)
-      return textProduced(summaryValue(workspace), render(workspace))
+      return textProduced(summaryValue(workspace, addressable), render(workspace, addressable))
     },
     async status(node, name, selector = []) {
       const { page, ...info } = await rpc.request<WorkspaceStatusResult & { page: ReadPage }>(

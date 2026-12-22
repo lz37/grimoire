@@ -155,13 +155,57 @@ describe('permission-filtered source pagination', () => {
     expect(permitNode?.('dev')).toBe(false)
     expect(permitNode?.('other')).toBe(true)
     expect(produced.value).toMatchObject({
-      workspaces: [{ node: 'other', name: 'repo' }],
+      workspaces: [{ target: 'ws:repo', node: 'other', name: 'repo' }],
       total: 1,
       total_lines: 3,
       truncated: false,
     })
-    expect(produced.text).toContain('- other/repo ')
+    expect(produced.text).toContain('- ws:repo (node: other; ')
     expect(produced.text).toContain('root: "/other/a|b"')
     expect(produced.text).not.toContain('secret')
+    expect(produced.text).not.toContain('node:other')
+  })
+
+  it('lists workspace-only grants as ws targets without suggesting their node', async () => {
+    const rows: readonly WorkspaceSummary[] = [
+      {
+        node: 'alpha',
+        name: 'only',
+        path: '/alpha/only',
+        status: 'running',
+        lifecycle: 'open',
+        holderCount: 1,
+      },
+      {
+        node: 'beta',
+        name: 'hidden',
+        path: '/beta/hidden',
+        status: 'running',
+        lifecycle: 'open',
+        holderCount: 1,
+      },
+    ]
+    const bindings: BindingPort = {
+      nodesFor: () => [],
+      locate: () => ({ kind: 'unknown' }),
+      root: () => '',
+      list: vi.fn(async () => rows),
+      bind: vi.fn(),
+      unbind: vi.fn(),
+    }
+    const filter = workspaceFilter(
+      context({ permissions: { allow: [{ kind: 'workspace', workspace: 'only' }] } }),
+    )
+    const source = workspaceSource({ request: vi.fn() }, bindings)
+
+    const produced = await source.list(undefined, undefined, filter)
+
+    expect(produced.value).toMatchObject({
+      workspaces: [{ target: 'ws:only', node: 'alpha', name: 'only' }],
+      total: 1,
+    })
+    expect(produced.text).toContain('- ws:only (node: alpha; ')
+    expect(produced.text).not.toContain('node:alpha')
+    expect(produced.text).not.toContain('next:')
   })
 })

@@ -10,8 +10,8 @@ import type { OperationContext } from '#arcanist/tools/pipeline'
 import type { Produced } from '#arcanist/tools/produced'
 
 const listed: Produced = {
-  value: { nodes: [{ name: 'dev' }], total: 1 },
-  text: '| dev | online | |',
+  value: { nodes: [{ target: 'node:dev', name: 'dev' }], total: 1 },
+  text: '| node:dev | dev | online | |',
 }
 const described: Produced = {
   value: { name: 'dev', online: true },
