@@ -13,6 +13,8 @@
 >
 > **2026-11-18/19 读面修订**：行为契约见 `plan/read-surface.md`，实施流程与代码样例见 `plan/target.md`。虚拟阅读面统一 Markdown，实际文件与已存正文保持原文，两者共用折叠行预算；item / real-line profile 已退休，`lsp_stat` / `lsp_capabilities` 增加既有 selector，`lsp_request` 执行一次并以 `result_read` 续读封存结果。R1–R6 已验收；最终脚本与真实模型证据见 `docs/mode-acceptance.md` 的 R6 记录。
 >
+> **2026-12-21 目标与租约修订**：§31 补充 §25–§26。发现结果与后台任务通知应给出可直接使用的授权目标；宿主重启后继续处理已登记的工作区释放请求。
+>
 > **信任公理（历史）**：模型被当作完全可信——不会犯错、不会主动越权、不会被提示词注入。除节点握手认证外，不考虑任何与模型执行相关的安全问题。P4 的 target permissions 与子 Agent 权限子集是行为契约和防误用边界，不把该公理改写为对外部攻击者的安全模型。
 
 ---
@@ -2213,3 +2215,14 @@ permissions {
 3. **真实 headless 和 Web。** 用该 CLI 的绝对路径设定 `DSH_BIN`，运行 `pnpm e2e`，确认远端读写、结构化错误及 node 断线后无本机回退。另用 `e2e/fixtures/preset-grimoire.yml` 在同一个 Web 宿主创建 `standard` 与 `grimoire` 会话：`standard` 保留本地工具，`grimoire` 注册既有远端工具且模型看不到 `run_code`。`pnpm e2e:full` 同样启动 headless，不能替代 Web 检查。
 4. **子 Agent 生命周期。** 用真实宿主验证子 Agent 首次工具调用与冷恢复：允许的调用成功、越权调用在 RPC 前拒绝、缺少持久策略时拒绝、父 Agent 只收到一次完成通知。使用同一临时 profile 完成重启，不修改现有 `DSH_HOME`。需要验证旧 profile 时只操作副本。
 5. **交付与回退。** npm pin、flake pin、两份 lockfile 和 adapter 作为一次升级交付，避免混部新依赖与旧宿主。任一运行时门槛未过，整组保留或回退到 `0.2.1-rc.2`；如已有 profile 发生数据迁移，回退时用升级前备份。新验收结果单独记录到 `docs/mode-acceptance.md`，不改写旧版本的结果。
+
+## 31. 目标传递与工作区租约恢复
+
+父 Agent 只需授予子 Agent 一个工作区，子 Agent 就能在其中启动后台任务，并按完成通知读回结果，无需获得整个节点的权限。
+
+- **工作流与工具声明。** 工作流和全部 41 个工具（含 `subagent`）使用同一份契约目录。Grimoire 的首轮和后续请求都应包含且仅包含一份工作流正文，Standard 不应包含该正文。
+- **目标发现。** `node_ls` 直接返回 `node:dev`，`ws_ls` 和 `ws_open` 返回实际绑定的 `ws:proj`。调用方复制 `target` 即可，不从路径或所属节点推算别名。
+- **后台任务。** `job_finished` 可携带启动时的工作区别名。完成通知和 `wait` 返回结果时重新核对绑定和权限，不依赖当前默认目标。原工作区失效时，仅在已授权的情况下改用原节点；否则保留任务状态和 ID，提示重新发现。详见 [后台任务](../docs/jobs.md)。
+- **租约恢复。** 宿主按 Agent 和节点身份恢复已持久化的释放请求。旧请求不得撤销同一 Agent 新取得的租约，也不得影响其他持有者。断线本身不释放租约，不能根据崩溃或超时推断未登记的释放。详见 [工作区](../docs/workspaces.md)。
+
+验收按 `callId` 配对调用与结果，核对目标、实际输出和最终回答，区分首次成功、失败后恢复和未完成。租约恢复须在同一节点进程存活的条件下验证。结果见 [模式验收记录](../docs/mode-acceptance.md)。

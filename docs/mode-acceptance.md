@@ -1,5 +1,17 @@
 # Grimoire mode acceptance
 
+## Target handoff and restart acceptance (2026-12-21 UTC)
+
+Run `20261221T174354Z`, dsh `0.2.2-rc.5`. Paths below are relative to `e2e/.artifacts/`.
+
+- Scripted provider: `mode/20261221T174354Z-verified/` passed all 14 scenarios (162 checks). The 41 contract tools were present once each. The workflow occurred exactly once in each Grimoire first request (14/14, including the child) and follow-up (139/139); Standard had zero copies in its first request and follow-up. Title requests are excluded. Each scenario records `surface.json`.
+- Web: `web/20261221T174354Z-integrated/verified.json` identifies the captured requests. Blank sessions switched PTC to Grimoire (remote marker), then Grimoire to Standard and Grimoire to PTC (local marker via `read` and `run_code` respectively). The first delegation attempt lacked an executable Bash. The `delegation` run used the devshell Bash: the child with only `ws:proj` read its default workspace, was denied direct node access, and read `scoped-392` using the exact target, id and selector in one completion message. The parent received one child final.
+- After reopening the parent on a new Web host, `send_message` reached the same child. Both default and explicit workspace reads succeeded; direct node access was still denied. Removing only that child's policy while the scratch host was stopped made all three reads fail with `agent_record_missing` on the next cold continuation. This tests policy restoration, not persistence of the host's live `wait` registry.
+- Recovery: `recovery/20261221T174354Z-interlock/` kept weaved PID 476076 alive across hosts 476077, 476422 and 476433. With two holders, A was disposed offline. After reconnection B saw one holder, read the marker and closed the workspace. A reopened under the same ID; after another restart the journal was empty and that new holder could still read and close. Separate failure-injection tests covered a failed pause write and a cold host waiting for the required journal.
+- Real model: `full/20261221T174354Z-final/` passed 24/24 checks in one gateway run configured for `deepseek-v4.1-flash`. All 20 calls across 15 tools completed, with zero failures, retries needed or unmatched results. The job tail contained 4981 through 5000; cancellation correctly reported an already-finished job. MCP reached `tool-34` and line 301. The terminal answer was exactly `ALL-COMPLETE`.
+- The gateway run preceded the final admission interlock and retry-matching corrections. The revised checker passed 25 offline cases and produced the same 24 verdicts on the saved gateway events, without a second model call.
+- Rust formatting, strict Clippy, native and WASM builds, TypeScript checking, lint and 10 contract tests passed. Repository `pnpm check` stopped at formatting: `e2e/fixtures/presets.yml` has four quote-style differences and matches the starting revision byte for byte.
+
 ## DSH 0.2.2-rc.5 upgrade acceptance
 
 - The locked Nix devshell selects `dsh 0.2.2-rc.5` from packaging commit `90b9616`. `dsh plugin add` and `--dump-config` accepted the linked bundle in a fresh Web profile without a compatibility exemption.
