@@ -1,0 +1,231 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+
+import { PACKAGE_ROOT } from '../harness/context.ts'
+import { finalText, readNdjson, terminalFinal, toolOutcomes } from '../harness/events.ts'
+import { isListening, waitPort } from '../harness/ports.ts'
+import { start } from '../harness/process.ts'
+import {
+  configOf,
+  ensureIdentity,
+  homeOf,
+  sigilUrl,
+  stateOf,
+  writeNodeConfig,
+  writeProfile,
+} from '../harness/profile.ts'
+import { auditProviderSurface } from '../harness/surface.ts'
+import { waitLog } from '../harness/wait.ts'
+import { CONTEXT, PROVIDER_PORT, SIGIL_PORT, STANDARD_PATCH } from '../mode/config.ts'
+import { headlessPatchBody, writeStandardPatch } from '../mode/patch.ts'
+
+import type { ChildProcess } from 'node:child_process'
+
+import type { DshEvent, ProviderEntry, ToolRow } from '../harness/events.ts'
+import type { Step } from '../mode/scenario.ts'
+
+import type { Endpoint } from './endpoint.ts'
+
+export const logRoot = path.join(CONTEXT.logRoot, 'net')
+export const nodeTarget = 'node:net-node'
+const { dsh, weaved, nodeBin, runRoot } = CONTEXT
+const provider = path.join(PACKAGE_ROOT, 'src', 'servers', 'provider.ts')
+const task = 'Inspect the available services.'
+
+export interface Case {
+  id: string
+  dir: string
+  steps: Step[]
+  host: Record<string, unknown>
+  endpoints: Endpoint[]
+  node?: Record<string, object>
+  idleMs?: number
+  disconnect?: () => void
+}
+
+export function scenario(id: string): Case {
+  const dir = path.join(runRoot, id)
+  fs.mkdirSync(dir)
+  fs.mkdirSync(path.join(logRoot, id))
+  return { id, dir, steps: [], host: {}, endpoints: [] }
+}
+
+/** Only the process that owns the endpoint has its credential. */
+function credentials(test: Case, host: boolean) {
+  return Object.fromEntries(
+    test.endpoints
+      .filter(({ marker }) => marker.startsWith('host_') === host)
+      .map(({ variable, secret }) => [variable, secret]),
+  )
+}
+
+function writeServers(file: string, servers: Record<string, object>) {
+  for (const [server, entry] of Object.entries(servers)) {
+    fs.appendFileSync(file, `\n[mcp.servers.${server}]\n`)
+    for (const [name, value] of Object.entries(entry)) {
+      const toml =
+        name === 'headers'
+          ? `{ Authorization = ${JSON.stringify(entryHeader(value))} }`
+          : JSON.stringify(value)
+      fs.appendFileSync(file, `${name} = ${toml}\n`)
+    }
+  }
+}
+
+function entryHeader(headers: unknown) {
+  assert(headers && typeof headers === 'object' && 'Authorization' in headers)
+  return headers.Authorization
+}
+
+function child(command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, file: string) {
+  const fd = fs.openSync(file, 'w')
+  try {
+    return start(command, args, { cwd, env, stdio: ['ignore', fd, fd] })
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
+async function stop(proc: ChildProcess | undefined) {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return
+  const done = Promise.withResolvers<void>()
+  proc.once('close', () => done.resolve())
+  proc.kill('SIGTERM')
+  const timer = setTimeout(() => proc.kill('SIGKILL'), 3000)
+  await done.promise
+  clearTimeout(timer)
+}
+
+export function requests(id: string) {
+  const dir = path.join(logRoot, id)
+  return readNdjson<ProviderEntry>(path.join(dir, `${id}-requests.ndjson`))
+    .filter((row) => row.kind !== 'title')
+    .map(({ index }) => {
+      const body = fs.readFileSync(path.join(dir, `${id}-request-${String(index)}.json`), 'utf8')
+      const { messages } = JSON.parse(body) as { messages: { role: string; content: unknown }[] }
+      return messages.filter((m) => m.role === 'user').map((m) => JSON.stringify(m.content))
+    })
+}
+
+export async function execute(test: Case): Promise<ToolRow[]> {
+  const { id, dir, host, steps } = test
+  const logs = path.join(logRoot, id)
+  for (const port of [PROVIDER_PORT, SIGIL_PORT])
+    assert(!(await isListening(port)), `busy port ${port}`)
+  const node = { alias: 'net-node', dir: path.join(dir, 'node') }
+  const url = sigilUrl(SIGIL_PORT)
+  const trusted = []
+  if (test.node) {
+    trusted.push({ name: node.alias, key: await ensureIdentity(node, weaved, url) })
+    writeNodeConfig(node, { url, machine: 'loopback', description: 'isolated transport tests' })
+    if (test.idleMs !== undefined) {
+      fs.appendFileSync(configOf(node), `\n[mcp]\nidle_ms = ${test.idleMs}\n`)
+    }
+    writeServers(configOf(node), test.node)
+  }
+  const dshHome = path.join(dir, 'dsh-home')
+  const config = { trusted, lsp: { configHints: false }, mcp: host }
+  writeProfile({
+    dshHome,
+    name: 'headless',
+    bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-headless', 'dsh-grimoire'],
+    generator: 'e2e/src/net/profile.ts',
+    linkPlugin: true,
+    patchBody: `${headlessPatchBody()}\n- id: dsh-grimoire\n  config: ${JSON.stringify(config)}\n`,
+  })
+  writeStandardPatch()
+  const gate = path.join(dir, 'go')
+  const script = path.join(dir, 'steps.json')
+  const text = `complete ${id}`
+  fs.writeFileSync(script, JSON.stringify({ steps: [...steps, { text }] }))
+  const env = { PATH: process.env.PATH, HOME: dir, DSH_TELEMETRY_DISABLED: '1' }
+  const stub = child(
+    nodeBin,
+    [provider, script, dir, id, String(PROVIDER_PORT)],
+    dir,
+    { ...env, E2E_GATE: gate },
+    path.join(dir, 'provider.log'),
+  )
+  let daemon: ChildProcess | undefined
+  let hostProcess: ChildProcess | undefined
+  const out = path.join(dir, 'dsh.stdout.log')
+  const err = path.join(dir, 'dsh.stderr.log')
+  try {
+    await waitPort(PROVIDER_PORT, 'scripted provider')
+    const stdout = fs.openSync(out, 'w')
+    const stderr = fs.openSync(err, 'w')
+    try {
+      hostProcess = start(
+        dsh,
+        ['--profile', 'headless', '--patch', STANDARD_PATCH, '--json', task],
+        {
+          cwd: dir,
+          timeout: 90_000,
+          killSignal: 'SIGKILL',
+          stdio: ['ignore', stdout, stderr],
+          env: {
+            ...env,
+            ...credentials(test, true),
+            DSH_HOME: dshHome,
+            DSH_LOCAL_API_KEY: 'stub-token',
+          },
+        },
+      )
+    } finally {
+      fs.closeSync(stdout)
+      fs.closeSync(stderr)
+    }
+    const exited = Promise.withResolvers<number | null>()
+    hostProcess.once('close', exited.resolve)
+    if (test.node) {
+      await waitPort(SIGIL_PORT, 'dsh')
+      const log = path.join(dir, 'weaved.log')
+      daemon = child(
+        weaved,
+        ['--config', configOf(node), '--state-dir', stateOf(node)],
+        dir,
+        { ...env, HOME: homeOf(node), ...credentials(test, false) },
+        log,
+      )
+      await waitLog(log, 'authenticated', node.alias)
+      test.disconnect = () => daemon?.kill('SIGTERM')
+    }
+    fs.writeFileSync(gate, 'go')
+    const code = await exited.promise
+    assert.notEqual(code, null, `${id}: dsh killed`)
+    assert.equal(code, 0, `${id}: dsh failed`)
+    const events = readNdjson<DshEvent>(out)
+    const rows = toolOutcomes(events)
+    assert(terminalFinal(events), `${id}: no committed final`)
+    assert.equal(finalText(events), text)
+    assert.deepEqual(
+      rows.map((row) => row.tool),
+      steps.map((step) => step.tool),
+    )
+    auditProviderSurface(dir, id, false, steps.length + 1, 0)
+    fs.writeFileSync(
+      path.join(dir, 'tool-calls.jsonl'),
+      rows.map((row) => JSON.stringify(row)).join('\n') + '\n',
+    )
+    return rows
+  } finally {
+    await Promise.all([stop(hostProcess), stop(daemon), stop(stub)])
+    // Never publish raw credentials, even if a regression prints one in a tool failure.
+    for (const file of fs.readdirSync(dir)) {
+      if (
+        !file.endsWith('.log') &&
+        !file.endsWith('.ndjson') &&
+        !file.startsWith(`${id}-request`) &&
+        !['surface.json', 'tool-calls.jsonl'].includes(file)
+      )
+        continue
+      const body = fs.readFileSync(path.join(dir, file), 'utf8')
+      assert(
+        test.endpoints.every((e) => !body.includes(e.secret)),
+        `${id}: credential leaked into ${file}`,
+      )
+      fs.writeFileSync(path.join(logs, file), body)
+    }
+  }
+}

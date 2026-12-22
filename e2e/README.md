@@ -68,6 +68,16 @@ The harness creates a fresh `DSH_HOME`, node state, and profile under
 `summary.json` under `e2e/.artifacts/<suite>/<run-id>/`; that directory is
 gitignored.
 
+## MCP transport checks
+
+`pnpm --filter e2e e2e:net` runs real dsh profiles against local MCP peers,
+without an inference provider or external credentials. Select one or more of
+`global`, `node`, `workspace`, `discovery`, `isolation`, `idle`, `faults`,
+`node-faults`, `workspace-faults`, `implicit`, `explicit`, `mixed`. The last
+three check refusal of host commands. Run these
+separately from the mode suite: they share ports. Receipts are under
+`e2e/.artifacts/mode/<run>/net/`.
+
 ## Benchmark
 
 The sibling `benchmark/` workspace consumes this harness (harness helpers,
@@ -160,3 +170,6 @@ Web preset isolation. Each scripted scenario saves a `surface.json` count for
 first and later provider requests, checked against the system instructions and
 actual tool schemas. `s13-delegation` also drives a workspace-only child through
 a denied node read, a background job and the completion message's read address.
+`s14-config` changes two workspace configurations and the node map outside
+an active session. It checks the actual parent and child provider requests for
+permission-filtered notices, separately from the status tools' pending changes.

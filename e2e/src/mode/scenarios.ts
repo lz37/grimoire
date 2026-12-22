@@ -12,6 +12,7 @@ import { s10Image } from './scenarios/s10-image.ts'
 import { s11Stream } from './scenarios/s11-stream.ts'
 import { s12Wait } from './scenarios/s12-wait.ts'
 import { s13Delegation } from './scenarios/s13-delegation.ts'
+import { s14Config } from './scenarios/s14-config.ts'
 
 import type { Scenario } from './scenario.ts'
 
@@ -31,4 +32,5 @@ export const SCENARIOS: readonly Scenario[] = [
   s10Image,
   s12Wait,
   s13Delegation,
+  s14Config,
 ]
