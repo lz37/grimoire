@@ -304,16 +304,15 @@ export interface JobSource {
 /** `all` waits for every reference; `any` returns on the first terminal one. */
 export type WaitMode = 'all' | 'any'
 
-/** One background job a wait addresses, already resolved to its node. */
+/** One job's transport address and the authorized spelling to return to its caller. */
 export interface WaitJobRef {
   readonly node: string
+  readonly target: string
   readonly id: string
 }
 
 /** One job row in a settled wait: only state, never the job's output. */
-export interface WaitJobRow {
-  readonly node: string
-  readonly id: string
+export interface WaitJobRow extends WaitJobRef {
   readonly status: string
 }
 

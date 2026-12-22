@@ -49,10 +49,11 @@ The `global` target is not a job target.
 When the command ends, the node writes the result's `end` record and sends a `job_finished` notification. The host delivers one labelled message to the Agent that started the job:
 
 ```
-[job finished] job 7-1 finished (exit 0, 24188 lines); read: result_read { target: "ws:proj", id: "7-1", selector: ["-200"] }
+[job finished] job 7-1 finished (completed, exit 0, 24188 lines); read: result_read { target: "ws:proj", id: "7-1", selector: ["-200"] }
 ```
 
 - The notification is one event per job, never coalesced with another job's.
+- A workspace job keeps its original `ws:` address if the workspace still belongs uniquely to the authenticated node and the recipient may use it. A node job, or an older notice without a workspace, needs permission for that `node:` target. If neither address is usable, the notice still reports the outcome and id but suggests rediscovery rather than an unauthorized read.
 - Delivery follows the Agent's state: a busy Agent receives it as a next-step injection without a second turn, and an idle Agent is woken with a follow-up turn. Advisories belong to the job or the subagent that settled, never to `wait`; any message or advisory interrupts an active `wait`, which then reports the references that were still pending.
 - Losing it costs nothing: `job_ls` still reports the job and its id.
 
@@ -68,7 +69,10 @@ When the command ends, the node writes the result's `end` record and sends a `jo
 }
 ```
 
-- `jobs` are `{ id, target? }` references on any mix of node and workspace targets; `subagents` are ids returned by `subagent`. Both may be combined in one call.
+- `jobs` are `{ id, target? }` references on any mix of node and workspace targets; omitting `target` uses this Agent's default target for that item only. Every reference, including one that uses the default, is authorized before waiting starts or duplicates are dropped. `subagents` are ids returned by `subagent`. Both may be combined in one call.
+- Jobs are matched internally by node and id, not by the caller's spelling: two aliases that resolve to the same job on one node wait once and keep the first authorized `target` spelling, while the same id on two different nodes remains two references. The default target may change while the wait runs without changing the spelling in its answer.
+- At settlement each `ws:` reference is checked again against the current bindings and permissions. It stays `ws:` only while that alias still names the original execution node uniquely and this Agent may use it; otherwise the answer switches to the original `node:` if that target is allowed, or omits `target` and says to rediscover with `ws_ls` then `job_ls`. The outcome, status and id are always kept, so timeout, cancellation and message interruptions are never lost.
+- Copy a job reference such as `{"target":"ws:proj","id":"7-1"}` directly into `jobs`, `job_kill` or `result_read`. The `value` rows keep the raw execution `node` alongside any reusable `target` and `id`; `jobs` lists all observations and `pendingJobs` the unfinished subset. A row without `target` is not reusable, and `value.rediscover` repeats the rediscovery instruction when any row is stale.
 - `mode: "all"` (default) waits until every reference is terminal; `mode: "any"` returns on the first terminal reference. Failure and cancellation count as terminal.
 - `timeout` defaults to 30000 ms and is capped at 600000. Timeout, interruption, or cancellation returns the pending references without cancelling the underlying work.
 - `wait` owns no advisory and never releases or forwards a job's completion message.
@@ -88,7 +92,7 @@ When the command ends, the node writes the result's `end` record and sends a `jo
 
 - `description` is a short 3–5 word summary; `prompt` is the child's complete task, because the child does not see this conversation.
 - `default_target` is optional and is never inherited from the parent. Omitting it starts the child with no default target.
-- `permissions` is required and closed at creation. `allow` lists the permitted `global`/`node:<node>`/`ws:<workspace>` scopes; omitting it allows every target the parent itself may use before `deny`, and `[]` allows none. `deny` is applied after `allow`, and denying a node also forbids all of its workspaces. A node entry covers that node and its workspaces.
+- `permissions` is required and fixed at creation. Omitting `allow` means all targets before `deny`, not a copy of the parent's policy. A restricted parent must supply rules narrow enough to pass the subset check. `allow: []` allows none. A `node:<node>` rule covers that node and its workspaces, and `deny` wins over `allow`.
 - The child cannot widen its permissions. It may later change only its own default target inside them, and a child's permissions must remain a subset of its parent's.
 - Completion produces exactly one `subagent_finished` advisory carrying the complete final answer or failure diagnosis — not only the id. `wait` can block for that id, alone or combined with jobs.
 

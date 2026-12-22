@@ -25,7 +25,7 @@ import { createSubagentTool } from '#dsh-grimoire/host/subagent'
 import { createWaitPort, HostBroker } from '#dsh-grimoire/host/wait'
 import { createLspAdvice } from '#dsh-grimoire/lsp-hints/runtime'
 import { createHostMcpPort, createHostMcpRuntime } from '#dsh-grimoire/mcp/index'
-import { asJobFinished, deliverJobFinished } from '#dsh-grimoire/notices/job-finished'
+import { asJobFinished, deliverJobFinished, jobReadPlace } from '#dsh-grimoire/notices/job-finished'
 import { asMcpIdleStop, deliverMcpIdleStopped } from '#dsh-grimoire/notices/mcp-idle'
 import { ContextPush } from '#dsh-grimoire/push/context-push'
 import { createHostResultProvider } from '#dsh-grimoire/result/index'
@@ -325,8 +325,8 @@ export function apply(ctx: Context, config?: Config): void {
 
   openStorageDomains(host)
   installHostPlane(host)
-  const deliverNotice = createNotices(host)
   const { arcanist, lspAdvice, contextPush } = installArcanist(host)
+  const deliverNotice = createNotices(host, arcanist)
   locateWorkspace = (name) => arcanist.locateWorkspace(name)
   installHostSurface(host, arcanist)
   installPreset(host, presetConfig)
@@ -590,7 +590,10 @@ function openStorageDomains({ ctx, log, access }: Host): void {
  * @param host - the plugin's shared state.
  * @returns the router `hub.onNotify` calls for every frame.
  */
-function createNotices(host: Host): (link: SigilLink, notice: NodeNotice) => void {
+function createNotices(
+  host: Host,
+  arcanist: Arcanist,
+): (link: SigilLink, notice: NodeNotice) => void {
   const { ctx, hub, log, modeAgents } = host
 
   /**
@@ -700,7 +703,12 @@ function createNotices(host: Host): (link: SigilLink, notice: NodeNotice) => voi
     const outcome = deliverJobFinished({
       agents: ctx.agents.list().filter((agent) => modeAgents.has(String(agent.id))),
       agent: finished.agent,
-      node,
+      place: jobReadPlace(
+        node,
+        finished.workspace,
+        finished.agent === undefined ? undefined : host.access.get(finished.agent)?.permissions,
+        (name) => arcanist.locateWorkspace(name, link.nodeId),
+      ),
       job: finished.job,
       deliver: deliverAgentMessage,
     })

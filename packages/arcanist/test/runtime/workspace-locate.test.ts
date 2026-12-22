@@ -102,6 +102,16 @@ describe('WorkspaceCatalog.locate', () => {
     })
   })
 
+  it('does not route a completion through a replaced or ambiguous binding', () => {
+    const catalog = new WorkspaceCatalog()
+    catalog.replace('dev', 'first', [ws('proj')])
+    expect(catalog.locate('proj', 'first').kind).toBe('unique')
+    catalog.replace('dev', 'second', [ws('proj')])
+    expect(catalog.locate('proj', 'first')).toEqual({ kind: 'unknown' })
+    catalog.replace('other', 'third', [ws('proj')])
+    expect(catalog.locate('proj', 'second').kind).toBe('ambiguous')
+  })
+
   it('keeps an offline binding visible, because the mirror is not a liveness view', () => {
     const catalog = new WorkspaceCatalog()
     catalog.replace('offline-node', 'node-o', [ws('proj')])

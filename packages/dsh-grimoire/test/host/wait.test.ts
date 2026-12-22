@@ -13,6 +13,7 @@ interface Call {
   readonly mode: string
   readonly timeoutMs: number
   readonly signal: AbortSignal | undefined
+  readonly fields: readonly string[]
 }
 
 /** A node that answers `job.wait` through one scripted handler. */
@@ -45,6 +46,7 @@ function fakeHub(
           mode: wire.mode,
           timeoutMs: wire.timeout_ms,
           signal: options?.signal,
+          fields: Object.keys(wire),
         })
         return (await answer(node, wire.ids, options?.signal)) as Result
       },
@@ -91,18 +93,18 @@ describe('wait port: node fan-out', () => {
       input({
         mode: 'all',
         jobs: [
-          { node: 'alpha', id: '1' },
-          { node: 'beta', id: '2' },
-          { node: 'alpha', id: '3' },
+          { target: 'node:alpha', node: 'alpha', id: '1' },
+          { target: 'ws:beta', node: 'beta', id: '2' },
+          { target: 'node:alpha', node: 'alpha', id: '3' },
         ],
       }),
     )
 
     expect(result.outcome).toBe('ready')
     expect(result.jobs).toEqual([
-      { node: 'alpha', id: '1', status: 'completed' },
-      { node: 'beta', id: '2', status: 'killed' },
-      { node: 'alpha', id: '3', status: 'completed' },
+      { target: 'node:alpha', node: 'alpha', id: '1', status: 'completed' },
+      { target: 'ws:beta', node: 'beta', id: '2', status: 'killed' },
+      { target: 'node:alpha', node: 'alpha', id: '3', status: 'completed' },
     ])
     expect(result.pendingJobs).toEqual([])
     // One call per node, each carrying only its own ids in request order.
@@ -110,6 +112,38 @@ describe('wait port: node fan-out', () => {
     expect(calls.find((call) => call.node === 'alpha')?.ids).toEqual(['1', '3'])
     expect(calls.every((call) => call.mode === 'all')).toBe(true)
     expect(calls.every((call) => call.timeoutMs > 0)).toBe(true)
+    // Internal fields such as node or target never travel to `job.wait`.
+    expect(calls.every((call) => call.fields.join(',') === 'ids,mode,timeout_ms')).toBe(true)
+  })
+
+  it('dedupes one node and id by the first target spelling and keeps same ids on another node', async () => {
+    const { hub, calls } = fakeHub(async (node, ids) =>
+      node === 'alpha'
+        ? { jobs: ids.map((id) => ({ id, status: 'completed' })), pending: [] }
+        : { jobs: ids.map((id) => ({ id, status: 'killed' })), pending: [] },
+    )
+    const port = createWaitPort({ hub, ledger: new ActivationLedger(), broker: new HostBroker() })
+
+    const result = await port.settle(
+      input({
+        mode: 'all',
+        jobs: [
+          { target: 'ws:proj', node: 'alpha', id: '1' },
+          { target: 'node:alpha', node: 'alpha', id: '1' },
+          { target: 'node:alpha', node: 'alpha', id: '2' },
+          { target: 'ws:other', node: 'beta', id: '1' },
+        ],
+      }),
+    )
+
+    expect(result.outcome).toBe('ready')
+    expect(result.jobs).toEqual([
+      { target: 'ws:proj', node: 'alpha', id: '1', status: 'completed' },
+      { target: 'node:alpha', node: 'alpha', id: '2', status: 'completed' },
+      { target: 'ws:other', node: 'beta', id: '1', status: 'killed' },
+    ])
+    expect(calls.find((call) => call.node === 'alpha')?.ids).toEqual(['1', '2'])
+    expect(calls.find((call) => call.node === 'beta')?.ids).toEqual(['1'])
   })
 
   it('reports a pending row and a timeout when the budget expires', async () => {
@@ -125,14 +159,20 @@ describe('wait port: node fan-out', () => {
       const port = createWaitPort({ hub, ledger: new ActivationLedger(), broker: new HostBroker() })
 
       const settling = port.settle(
-        input({ mode: 'all', timeoutMs: 25, jobs: [{ node: 'alpha', id: '1' }] }),
+        input({
+          mode: 'all',
+          timeoutMs: 25,
+          jobs: [{ target: 'ws:proj', node: 'alpha', id: '1' }],
+        }),
       )
       await vi.advanceTimersByTimeAsync(25)
       const result = await settling
 
       expect(result.outcome).toBe('timeout')
-      expect(result.jobs).toEqual([{ node: 'alpha', id: '1', status: 'running' }])
-      expect(result.pendingJobs).toEqual([{ node: 'alpha', id: '1' }])
+      expect(result.jobs).toEqual([
+        { target: 'ws:proj', node: 'alpha', id: '1', status: 'running' },
+      ])
+      expect(result.pendingJobs).toEqual([{ target: 'ws:proj', node: 'alpha', id: '1' }])
     } finally {
       vi.useRealTimers()
     }
@@ -159,18 +199,18 @@ describe('wait port: node fan-out', () => {
         mode: 'any',
         timeoutMs: 5_000,
         jobs: [
-          { node: 'alpha', id: '1' },
-          { node: 'beta', id: '2' },
+          { target: 'node:alpha', node: 'alpha', id: '1' },
+          { target: 'ws:beta', node: 'beta', id: '2' },
         ],
       }),
     )
 
     expect(result.outcome).toBe('ready')
     expect(result.jobs).toEqual([
-      { node: 'alpha', id: '1', status: 'completed' },
-      { node: 'beta', id: '2', status: 'running' },
+      { target: 'node:alpha', node: 'alpha', id: '1', status: 'completed' },
+      { target: 'ws:beta', node: 'beta', id: '2', status: 'running' },
     ])
-    expect(result.pendingJobs).toEqual([{ node: 'beta', id: '2' }])
+    expect(result.pendingJobs).toEqual([{ target: 'ws:beta', node: 'beta', id: '2' }])
     expect(betaAborted).toBe(true)
   })
 })
@@ -191,14 +231,18 @@ describe('wait port: interruption', () => {
     const port = createWaitPort({ hub, ledger: new ActivationLedger(), broker })
 
     const settling = port.settle(
-      input({ mode: 'all', timeoutMs: 5_000, jobs: [{ node: 'alpha', id: '1' }] }),
+      input({
+        mode: 'all',
+        timeoutMs: 5_000,
+        jobs: [{ target: 'ws:proj', node: 'alpha', id: '1' }],
+      }),
     )
     broker.announce('agent-1')
     const result = await settling
 
     expect(aborted).toBe(true)
     expect(result.outcome).toBe('message')
-    expect(result.pendingJobs).toEqual([{ node: 'alpha', id: '1' }])
+    expect(result.pendingJobs).toEqual([{ target: 'ws:proj', node: 'alpha', id: '1' }])
   })
 
   it('answers cancelled when the caller aborts', async () => {
@@ -212,7 +256,7 @@ describe('wait port: interruption', () => {
       input({
         mode: 'all',
         timeoutMs: 5_000,
-        jobs: [{ node: 'alpha', id: '1' }],
+        jobs: [{ target: 'ws:proj', node: 'alpha', id: '1' }],
         signal: controller.signal,
       }),
     )
@@ -220,7 +264,7 @@ describe('wait port: interruption', () => {
     const result = await settling
 
     expect(result.outcome).toBe('cancelled')
-    expect(result.pendingJobs).toEqual([{ node: 'alpha', id: '1' }])
+    expect(result.pendingJobs).toEqual([{ target: 'ws:proj', node: 'alpha', id: '1' }])
   })
 
   it('stops sibling node waits when one node fails', async () => {
@@ -243,8 +287,8 @@ describe('wait port: interruption', () => {
           mode: 'all',
           timeoutMs: 5_000,
           jobs: [
-            { node: 'alpha', id: '1' },
-            { node: 'beta', id: '2' },
+            { target: 'node:alpha', node: 'alpha', id: '1' },
+            { target: 'node:beta', node: 'beta', id: '2' },
           ],
         }),
       ),
@@ -307,5 +351,72 @@ describe('wait port: interruption', () => {
     ])
     expect(result.pendingSubagents).toEqual([])
     expect(calls).toEqual([])
+  })
+
+  it('waits for both a job and a subagent under all and keeps the job target', async () => {
+    const ledger = new ActivationLedger()
+    ledger.begin('child-1', 'parent')
+    const jobAnswer = Promise.withResolvers<unknown>()
+    const { hub } = fakeHub(async () => jobAnswer.promise)
+    const port = createWaitPort({ hub, ledger, broker: new HostBroker() })
+
+    const settling = port.settle(
+      input({
+        mode: 'all',
+        timeoutMs: 5_000,
+        jobs: [{ target: 'ws:proj', node: 'alpha', id: '1' }],
+        subagents: ['child-1'],
+      }),
+    )
+    ledger.settle('child-1', { output: [], stopReason: 'completed' })
+    await Promise.resolve()
+    jobAnswer.resolve({ jobs: [{ id: '1', status: 'completed' }], pending: [] })
+    const result = await settling
+
+    expect(result.outcome).toBe('ready')
+    expect(result.jobs).toEqual([
+      { target: 'ws:proj', node: 'alpha', id: '1', status: 'completed' },
+    ])
+    expect(result.pendingJobs).toEqual([])
+    expect(result.subagents).toEqual([
+      { id: 'child-1', status: 'completed', stopReason: 'completed' },
+    ])
+    expect(result.pendingSubagents).toEqual([])
+  })
+
+  it('returns ready for any when the subagent settles before the job and keeps the pending job target', async () => {
+    const ledger = new ActivationLedger()
+    ledger.begin('child-1', 'parent')
+    let aborted = false
+    const { hub } = fakeHub(async (node, ids, signal) =>
+      stopAnswer(node, ids, signal, {
+        jobs: ids.map((id) => ({ id, status: 'running' })),
+        pending: [...ids],
+      }).then((answer) => {
+        aborted = true
+        return answer
+      }),
+    )
+    const port = createWaitPort({ hub, ledger, broker: new HostBroker() })
+
+    const settling = port.settle(
+      input({
+        mode: 'any',
+        timeoutMs: 5_000,
+        jobs: [{ target: 'ws:proj', node: 'alpha', id: '1' }],
+        subagents: ['child-1'],
+      }),
+    )
+    ledger.settle('child-1', { output: [], stopReason: 'completed' })
+    const result = await settling
+
+    expect(aborted).toBe(true)
+    expect(result.outcome).toBe('ready')
+    expect(result.jobs).toEqual([{ target: 'ws:proj', node: 'alpha', id: '1', status: 'running' }])
+    expect(result.subagents).toEqual([
+      { id: 'child-1', status: 'completed', stopReason: 'completed' },
+    ])
+    expect(result.pendingJobs).toEqual([{ target: 'ws:proj', node: 'alpha', id: '1' }])
+    expect(result.pendingSubagents).toEqual([])
   })
 })

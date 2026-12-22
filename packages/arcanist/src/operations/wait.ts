@@ -1,10 +1,11 @@
 import { CoreError } from '#arcanist/domain/errors'
-import { authorizeTarget } from '#arcanist/domain/permissions'
-import { selectTarget } from '#arcanist/domain/target'
+import { authorizeTarget, evaluateTarget } from '#arcanist/domain/permissions'
+import { formatTarget, selectTarget } from '#arcanist/domain/target'
 import { operationAccess } from '#arcanist/operations/access'
 import { waitProduced } from '#arcanist/sources/wait'
 
-import type { ResolvedTarget } from '#arcanist/domain/target'
+import type { AgentAccess } from '#arcanist/domain/access'
+import type { ResolvedTarget, WorkspaceLocator } from '#arcanist/domain/target'
 import type { WaitInput, WaitJobRef, WaitMode } from '#arcanist/sources/types'
 import type { Operation, ValidatedArgs } from '#arcanist/tools/pipeline'
 import type { Produced } from '#arcanist/tools/produced'
@@ -115,26 +116,63 @@ function nodeOf(resolved: ResolvedTarget): string {
   return resolved.node
 }
 
+/** The original node as a copyable address this Agent may still use, when allowed. */
+function nodeFallback(access: AgentAccess, node: string): string | undefined {
+  if (evaluateTarget(access.permissions, { kind: 'node', node }, node) !== 'allow') return undefined
+  return formatTarget({ kind: 'node', node })
+}
+
+/**
+ * Recheck one settled reference against the current binding mirror.
+ *
+ * After confirming that the node identity hasn't changed, a workspace target is reusable only while the
+ * alias still belongs uniquely to the original execution node and this Agent
+ * may use it; otherwise an allowed original `node:` replaces it, and when
+ * neither is usable the target is omitted so the answer never points at another
+ * node's job.
+ */
+function settledTarget(
+  access: AgentAccess,
+  bindings: WorkspaceLocator,
+  job: WaitJobRef,
+): string | undefined {
+  if (!job.target.startsWith('ws:')) return job.target
+  const workspace = job.target.slice('ws:'.length)
+  const location = bindings.locate(workspace)
+  if (
+    location.kind === 'unique' &&
+    location.node === job.node &&
+    evaluateTarget(access.permissions, { kind: 'workspace', workspace }, job.node) === 'allow'
+  ) {
+    return job.target
+  }
+  return nodeFallback(access, job.node)
+}
+
 /**
  * Authorize every reference before the wait reaches the port.
  *
  * Each job target is the caller's explicit `node:`/`ws:` spelling or their
  * default target, resolved and authorized through the same bindings the rest
- * of the core uses. Deduplication happens after resolution, by node and id, so
- * two spellings of one job wait once. Subagents have no target and are
- * deduplicated by id. The port performs existence checks only after this.
+ * of the core uses; authorization covers every reference, including a later
+ * duplicate. Deduplication happens after resolution, by node and id, so two
+ * spellings of one job wait once and keep the first authorized target spelling.
+ * Subagents have no target and are deduplicated by id. The port performs
+ * existence checks only after this.
  */
 export async function settleWait(request: WaitRequest, ctx: ToolContext): Promise<Produced> {
   const access = operationAccess(ctx)
   const jobs: WaitJobRef[] = []
   const seenJobs = new Set<string>()
+  const identities = new Map<string, string | undefined>()
   for (const job of request.jobs) {
     const target = selectTarget(job.target, access.defaultTarget, ['node', 'workspace'])
     const node = nodeOf(authorizeTarget(access.permissions, target, ctx.bindings))
     const key = `${node}\u0000${job.id}`
     if (seenJobs.has(key)) continue
     seenJobs.add(key)
-    jobs.push({ node, id: job.id })
+    if (!identities.has(node)) identities.set(node, ctx.nodeId(node))
+    jobs.push({ target: formatTarget(target), node, id: job.id })
   }
 
   const subagents: string[] = []
@@ -153,7 +191,22 @@ export async function settleWait(request: WaitRequest, ctx: ToolContext): Promis
     timeoutMs: request.timeoutMs,
     signal: ctx.signal,
   }
-  return waitProduced(await ctx.wait.settle(input))
+  const settled = await ctx.wait.settle(input)
+  if (jobs.length === 0) return waitProduced(settled)
+  for (const [alias, original] of identities) {
+    if (original === undefined || original !== ctx.nodeId(alias)) identities.delete(alias)
+  }
+  const project = <T extends WaitJobRef>(job: T) => {
+    const address = identities.has(job.node) ? settledTarget(access, ctx.bindings, job) : undefined
+    if (address === job.target) return job
+    const { target: _original, ...facts } = job
+    return address === undefined ? facts : { ...facts, target: address }
+  }
+  return waitProduced({
+    ...settled,
+    jobs: settled.jobs.map(project),
+    pendingJobs: settled.pendingJobs.map(project),
+  })
 }
 
 /**

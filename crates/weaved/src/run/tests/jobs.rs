@@ -213,6 +213,14 @@ async fn a_finished_job_settles_with_its_exit_and_pushes_one_notice() {
 
   let server = tokio::spawn(async move {
     let mut socket = handshake(&listener, &node_id).await;
+    workspace_call(
+      &mut socket,
+      "open",
+      METHOD_WORKSPACE_OPEN,
+      serde_json::json!({ "path": workdir, "name": "project" }),
+    )
+    .await
+    .expect("open a workspace covering the node job's directory");
     let mut started: Vec<(String, String, JobStatus)> = Vec::new();
     let mut notices = Vec::new();
 
@@ -228,7 +236,8 @@ async fn a_finished_job_settles_with_its_exit_and_pushes_one_notice() {
           serde_json::json!({
               "shell": "bash",
               "command": command,
-              "workdir": workdir,
+              "workspace": (id == "ok").then_some("project"),
+              "workdir": if id == "ok" { "." } else { &workdir },
           }),
           5_000,
         )),
@@ -265,6 +274,11 @@ async fn a_finished_job_settles_with_its_exit_and_pushes_one_notice() {
       let status = notify.data["status"].as_str().expect("status").to_string();
       assert!(notify.data["bytes"].as_u64().expect("bytes") > 0);
       let lines = notify.data["lines"].as_u64().expect("lines");
+      if id == started[0].1 {
+        assert_eq!(notify.data["workspace"], "project");
+      } else {
+        assert!(notify.data.get("workspace").is_none());
+      }
       assert_eq!(
         lines,
         if status == "completed" { 1 } else { 0 },

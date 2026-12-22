@@ -7,6 +7,7 @@ import {
   asJobFinished,
   deliverJobFinished,
   jobFinishedText,
+  jobReadPlace,
 } from '#dsh-grimoire/notices/job-finished'
 
 import { startPlugin } from '../support/plugin.js'
@@ -120,16 +121,57 @@ describe('reading a finished-job payload', () => {
 
 describe('the message one job becomes', () => {
   it('names the job and the exact call that reads it', () => {
-    const text = jobFinishedText('alpha', JOB)
+    const text = jobFinishedText({ node: 'alpha' }, JOB)
     expect(text.startsWith(`${JOB_FINISHED_LABEL} `)).toBe(true)
-    expect(text).toContain('job 3-1k finished (exit 0, 24 lines)')
+    expect(text).toContain('job 3-1k finished (completed, exit 0, 24 lines)')
     expect(text).toContain('result_read { target: "node:alpha", id: "3-1k", selector: ["-200"] }')
   })
 
+  it('does not mistake an exited leader for a completed job when pipes were killed', () => {
+    const message = jobFinishedText(undefined, { ...JOB, status: 'killed' })
+    expect(message).toContain('killed, exit 0')
+    expect(message).toMatch(/ws_ls.*job_ls/u)
+    expect(message).not.toContain('result_read')
+  })
+
   it('names the status when the command had no exit code', () => {
-    expect(jobFinishedText('alpha', { ...JOB, status: 'killed', exitCode: undefined })).toContain(
-      'job 3-1k finished (killed, 24 lines)',
+    expect(
+      jobFinishedText({ node: 'alpha' }, { ...JOB, status: 'killed', exitCode: undefined }),
+    ).toContain('job 3-1k finished (killed, 24 lines)')
+  })
+})
+
+describe('authorized read addresses', () => {
+  const restricted = { allow: [{ kind: 'workspace', workspace: 'proj' }], deny: [] } as const
+  const binding = { kind: 'unique', node: 'dev', path: '/srv/project' } as const
+
+  it('keeps the original workspace without requiring the containing node', () => {
+    const parsed = asJobFinished(
+      notice(NOTIFY_JOB_FINISHED, { ...finished('child', '3-1k'), workspace: 'proj' }),
     )
+    const place = jobReadPlace('dev', parsed?.workspace, restricted, () => binding)
+    expect(jobFinishedText(place, JOB)).toContain(
+      'result_read { target: "ws:proj", id: "3-1k", selector: ["-200"] }',
+    )
+    expect(jobReadPlace('dev', undefined, restricted, () => binding)).toBeUndefined()
+    expect(jobReadPlace('dev', 'proj', undefined, () => binding)).toBeUndefined()
+  })
+
+  it('falls back only to an authorized original node for a stale or denied alias', () => {
+    for (const location of [
+      { kind: 'unknown' },
+      { kind: 'ambiguous', nodes: ['dev', 'other'] },
+      { ...binding, node: 'other' },
+    ] as const) {
+      const place = jobReadPlace('dev', 'proj', restricted, () => location)
+      const message = jobFinishedText(place, JOB)
+      expect(message).toContain('job 3-1k finished (completed, exit 0, 24 lines)')
+      expect(message).not.toContain('result_read')
+      expect(jobReadPlace('dev', 'proj', { deny: [] }, () => location)).toEqual({ node: 'dev' })
+    }
+    expect(jobReadPlace('dev', 'proj', { deny: restricted.allow }, () => binding)).toEqual({
+      node: 'dev',
+    })
   })
 })
 
@@ -139,7 +181,7 @@ describe('choosing the audience', () => {
     const outcome = deliverJobFinished({
       agents: [audience('agent-1'), audience('agent-2')],
       agent: 'agent-2',
-      node: 'alpha',
+      place: { node: 'alpha' },
       job: JOB,
       deliver: (target, text) => {
         received.push({ id: target.id, text })
@@ -147,7 +189,7 @@ describe('choosing the audience', () => {
       },
     })
     expect(outcome).toEqual({ delivered: true, agent: 'agent-2' })
-    expect(received).toEqual([{ id: 'agent-2', text: jobFinishedText('alpha', JOB) }])
+    expect(received).toEqual([{ id: 'agent-2', text: jobFinishedText({ node: 'alpha' }, JOB) }])
   })
 
   it('reports a drop instead of broadcasting', () => {
@@ -156,7 +198,7 @@ describe('choosing the audience', () => {
       received.push(target.id)
       return true
     }
-    const base = { agents: [audience('agent-1')], node: 'alpha', job: JOB, deliver }
+    const base = { agents: [audience('agent-1')], place: { node: 'alpha' }, job: JOB, deliver }
     expect(deliverJobFinished({ ...base, agent: undefined })).toEqual({
       delivered: false,
       reason: 'agent_missing',

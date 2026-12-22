@@ -141,6 +141,7 @@ export type {
   WorkspaceSummary,
 } from '#arcanist/ports/types'
 export { createArcanist } from '#arcanist/runtime/compose'
+export { resultReadContinuation } from '#arcanist/sources/result'
 export type {
   Arcanist,
   ArcanistOptions,

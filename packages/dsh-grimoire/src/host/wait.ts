@@ -99,7 +99,7 @@ export function createWaitPort(options: WaitPortOptions): WaitSource {
   }
 }
 
-/** Drop duplicate references while keeping first-seen order. */
+/** Drop duplicate `(node, id)` references, keeping the first target spelling and order. */
 function uniqueJobs(input: WaitInput): WaitInput['jobs'] {
   const seen = new Set<string>()
   const jobs: Array<WaitInput['jobs'][number]> = []
@@ -166,6 +166,7 @@ function rows(
 ): WaitRows {
   const seen = new Observations(calls)
   const jobRows = jobs.map((job) => ({
+    target: job.target,
     node: job.node,
     id: job.id,
     status: seen.job(job.node, job.id)?.status ?? 'unknown',

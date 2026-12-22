@@ -98,7 +98,7 @@ A result past the budget is read with `result_read`:
 
 A background call returns an id and no output. `result_read` reads it, `job_ls` rediscovers it, and `job_kill` stops it (`docs/jobs.md`). `timeout` is still required by the schema, but a background start is not sent a command budget: the job runs until it ends or is killed. When a background call supplies `description`, the job row and its `job_finished` advisory carry that summary as metadata; it never changes the command or its environment.
 
-The node sends one `job_finished` advisory when the job reaches a terminal state, carrying the id to read. `wait` can block for one or more jobs without polling.
+After sealing the result, the node sends one `job_finished` advisory with the id and, for a workspace launch, its original workspace name. Copy the `result_read` call if the notice supplies one. Changing the default target does not change the job's address. `wait` can block for one or more jobs without polling.
 
 ## Deadlines
 

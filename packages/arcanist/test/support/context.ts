@@ -9,6 +9,7 @@ const unused = async (): Promise<Produced> => ok
 export function makeContext(overrides: Partial<ToolContext> = {}): ToolContext {
   return {
     agentId: 'agent',
+    nodeId: (alias) => alias,
     signal: new AbortController().signal,
     log: () => {},
     access: { permissions: { deny: [] } },

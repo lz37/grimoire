@@ -1,6 +1,8 @@
+import { evaluateTarget, resultReadContinuation } from 'arcanist'
 import { NOTIFY_JOB_FINISHED } from 'sigil'
 
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
+import type { Permissions, Scope, WorkspaceLocation } from 'arcanist'
 import type { JobStatus, NodeNotice } from 'sigil'
 
 import type { NoticeAgent } from '#dsh-grimoire/notices/agent'
@@ -49,6 +51,8 @@ export interface JobFinished {
 export interface JobFinishedNotice {
   /** The Agent that started the job, when the node recorded one. */
   readonly agent: string | undefined
+  /** Original alias, not an authorization decision or a node address. */
+  readonly workspace?: string
   /** The job itself. */
   readonly job: JobFinished
 }
@@ -83,8 +87,10 @@ export function asJobFinished(notice: NodeNotice): JobFinishedNotice | undefined
   // `exit_code` is likewise only written when the command ended with one.
   const code = 'exit_code' in data ? data.exit_code : undefined
   if (code !== undefined && !isCount(code)) return undefined
+  const workspace = 'workspace' in data ? data.workspace : undefined
   return {
     agent: named,
+    ...(typeof workspace === 'string' ? { workspace } : {}),
     job: {
       id,
       status,
@@ -100,24 +106,33 @@ function isCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 }
 
-/**
- * The one message one finished job becomes.
- *
- * It names the job, how it ended, and the exact call that reads what the command
- * printed, because the Agent reading this has no other way to learn the job
- * existed: its result is on the node, where only `result` can reach it. The tool
- * name and fields are the ones the model's surface actually exposes.
- * @param node - registry name of the node that finished the job.
- * @param job - the job, as the notice described it.
- * @returns the message body the owning Agent receives.
- */
-export function jobFinishedText(node: string, job: JobFinished): string {
-  const settled = job.exitCode === undefined ? job.status : `exit ${job.exitCode}`
-  return (
-    `${JOB_FINISHED_LABEL} job ${job.id} finished (${settled}, ${job.lines} lines); read: ` +
-    `result_read { target: ${JSON.stringify(`node:${node}`)}, id: ${JSON.stringify(job.id)}, ` +
-    `selector: ${JSON.stringify(JOB_FINISHED_SELECTOR)} }`
-  )
+/** A job lives on its authenticated node, never on the Agent's current default. */
+export function jobReadPlace(
+  node: string,
+  workspace: string | undefined,
+  permissions: Permissions | undefined,
+  locate: (name: string) => WorkspaceLocation,
+): Scope | undefined {
+  if (permissions === undefined) return undefined
+  if (workspace !== undefined) {
+    const location = locate(workspace)
+    if (
+      location.kind === 'unique' &&
+      location.node === node &&
+      evaluateTarget(permissions, { kind: 'workspace', workspace }, node) === 'allow'
+    )
+      return { node, workspace }
+  }
+  return evaluateTarget(permissions, { kind: 'node', node }) === 'allow' ? { node } : undefined
+}
+
+/** Keep the completion even when there is no longer a usable read address. */
+export function jobFinishedText(place: Scope | undefined, job: JobFinished): string {
+  const settled = job.exitCode === undefined ? job.status : `${job.status}, exit ${job.exitCode}`
+  const summary = `${JOB_FINISHED_LABEL} job ${job.id} finished (${settled}, ${job.lines} lines)`
+  return place === undefined
+    ? `${summary}; no confirmed read target. Refresh workspaces with ws_ls, then rediscover accessible jobs with job_ls.`
+    : `${summary}; read: ${resultReadContinuation(place, job.id, JOB_FINISHED_SELECTOR)}`
 }
 
 /** Why a finished-job notice reached nobody. */
@@ -134,8 +149,8 @@ export interface JobFinishedDelivery {
   readonly agents: readonly DeliverableAgent[]
   /** The Agent the notice names, when the payload named one. */
   readonly agent: string | undefined
-  /** Registry name of the node that finished the job, from its link. */
-  readonly node: string
+  /** Confirmed read address for the recipient, if any. */
+  readonly place: Scope | undefined
   /** The job, as the notice described it. */
   readonly job: JobFinished
   /**
@@ -179,7 +194,7 @@ export function deliverJobFinished(delivery: JobFinishedDelivery): JobFinishedOu
   if (agent === undefined) return { delivered: false, reason: 'agent_missing' }
   const target = delivery.agents.find((candidate) => candidate.id === agent)
   if (target === undefined) return { delivered: false, reason: 'agent_unknown' }
-  if (!delivery.deliver(target, jobFinishedText(delivery.node, delivery.job))) {
+  if (!delivery.deliver(target, jobFinishedText(delivery.place, delivery.job))) {
     return { delivered: false, reason: 'undelivered' }
   }
   return { delivered: true, agent }

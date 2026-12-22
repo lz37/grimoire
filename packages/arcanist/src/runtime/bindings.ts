@@ -130,7 +130,7 @@ export class WorkspaceCatalog {
    * view. Several nodes reporting one name is a state the caller must refuse,
    * not a choice to make here.
    */
-  locate(name: string): WorkspaceLocation {
+  locate(name: string, expectedNodeId?: string): WorkspaceLocation {
     const matches: WorkspaceCatalogEntry[] = []
     for (const [node, record] of this.#nodes) {
       const path = record.workspaces.get(name)
@@ -139,6 +139,9 @@ export class WorkspaceCatalog {
     }
     if (matches.length === 0) return { kind: 'unknown' }
     if (matches.length === 1) {
+      if (expectedNodeId !== undefined && matches[0].nodeId !== expectedNodeId) {
+        return { kind: 'unknown' }
+      }
       return { kind: 'unique', node: matches[0].node, path: matches[0].path }
     }
     return {

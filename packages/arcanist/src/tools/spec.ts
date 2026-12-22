@@ -45,6 +45,8 @@ export interface CallContext {
 
 /** The port set the adapter builds once per plugin. */
 export interface Runtime {
+  /** Authenticated identity behind an alias, including while offline. */
+  readonly nodeId: (alias: string) => string | undefined
   readonly bindings: BindingPort
   readonly node: NodeSource
   readonly workspace: WorkspaceSource

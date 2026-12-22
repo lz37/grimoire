@@ -97,6 +97,6 @@ export interface Arcanist {
   forgetNodeId(nodeId: string): void
   /** Drop one workspace a confirmed release removed, without touching a sibling. */
   forgetWorkspace(nodeId: string, name: string): void
-  /** Where one workspace name lives in the host mirror, for pre-start policy checks. */
-  locateWorkspace(name: string): WorkspaceLocation
+  /** A notice may only use a unique binding reported by its authenticated node. */
+  locateWorkspace(name: string, expectedNodeId?: string): WorkspaceLocation
 }

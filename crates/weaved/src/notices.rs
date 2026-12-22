@@ -156,10 +156,20 @@ impl Notices {
   /// record (its id, status, exit code and caller description), and the numbers
   /// are what the closed file holds. Nothing is merged: two jobs that finish
   /// together produce two notices.
-  pub fn post_job_finished(&self, agent: Option<&str>, record: &JobInfo, bytes: u64, lines: u64) {
+  pub fn post_job_finished(
+    &self,
+    agent: Option<&str>,
+    workspace: Option<String>,
+    record: &JobInfo,
+    bytes: u64,
+    lines: u64,
+  ) {
     let mut data = Map::new();
     if let Some(agent) = agent {
       data.insert("agent".to_string(), Value::String(agent.to_string()));
+    }
+    if let Some(workspace) = workspace {
+      data.insert("workspace".to_string(), Value::String(workspace));
     }
     if let Some(description) = &record.description {
       data.insert(

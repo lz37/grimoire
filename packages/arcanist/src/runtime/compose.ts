@@ -260,6 +260,7 @@ export function createArcanist(ports: RuntimePorts, options: ArcanistOptions = {
             offers.push(offer)
           }
     const runtime = {
+      nodeId: (alias: string) => ports.registry.nodeId(alias),
       bindings,
       node: nodeSource(ports.registry),
       workspace: workspacePort(rpc, bindings, ports, call, record),
@@ -290,6 +291,6 @@ export function createArcanist(ports: RuntimePorts, options: ArcanistOptions = {
     contextFor,
     forgetNodeId: (nodeId) => catalog.clearNodeId(nodeId),
     forgetWorkspace: (nodeId, name) => catalog.removeByIdentity(nodeId, name),
-    locateWorkspace: (name) => catalog.locate(name),
+    locateWorkspace: (name, expectedNodeId) => catalog.locate(name, expectedNodeId),
   }
 }

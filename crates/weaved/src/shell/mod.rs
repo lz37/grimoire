@@ -356,6 +356,7 @@ async fn background(
     Arc::clone(&job),
     pumps,
     Arc::clone(notices),
+    params.workspace,
   ));
 
   if stop.is_stopped() {
@@ -550,7 +551,13 @@ async fn wait_leader(child: &mut dyn ChildWrapper) -> io::Result<ExitStatus> {
 /// The order at the end is the contract: the result is closed first (its `end`
 /// record is what makes the file safe to reap), and only then does the notice go
 /// out, so a caller that reacts to `job_finished` cannot read an open file.
-async fn supervise(mut child: ChildGuard, job: Arc<Job>, mut pumps: Pumps, notices: Arc<Notices>) {
+async fn supervise(
+  mut child: ChildGuard,
+  job: Arc<Job>,
+  mut pumps: Pumps,
+  notices: Arc<Notices>,
+  workspace: Option<String>,
+) {
   let status = wait_leader(&mut *child).await;
   let natural_exit = status.is_ok();
   match &status {
@@ -598,6 +605,7 @@ async fn supervise(mut child: ChildGuard, job: Arc<Job>, mut pumps: Pumps, notic
   if job.closed() {
     notices.post_job_finished(
       job.agent_label(),
+      workspace,
       &record,
       facts.bytes_kept,
       facts.total_lines,
