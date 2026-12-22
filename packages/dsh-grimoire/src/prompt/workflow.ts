@@ -1,5 +1,7 @@
+import { CONTRACTS } from 'arcanist'
+
 import type { Context } from '@deepseek-ai/cordis'
-import type { ToolSpec } from 'arcanist'
+import type { ToolContract } from 'arcanist'
 
 /**
  * Section name, unique within one prompt assembly.
@@ -53,6 +55,8 @@ type AdapterKey = keyof typeof ADAPTERS
  */
 const REQUIRED_ARGUMENTS: Partial<Record<AdapterKey, readonly string[]>> = {
   open: ['target', 'path'],
+  subagent: ['permissions', 'default_target'],
+  resultRead: ['target', 'id', 'selector'],
   close: ['target', 'timeout'],
   defaultTarget: ['target'],
   read: ['target', 'path'],
@@ -63,12 +67,8 @@ const REQUIRED_ARGUMENTS: Partial<Record<AdapterKey, readonly string[]>> = {
 } as const
 
 /** Resolve every public name from the one composed surface; never hardcode it. */
-function toolNames(specs: readonly ToolSpec[]): Readonly<Record<AdapterKey, string>> {
-  const byAdapter = new Map<string, ToolSpec>()
-  for (const spec of specs) {
-    const adapter = spec.contract?.adapter
-    if (adapter !== undefined) byAdapter.set(adapter, spec)
-  }
+function toolNames(contracts: readonly ToolContract[]): Readonly<Record<AdapterKey, string>> {
+  const byAdapter = new Map(contracts.map((contract) => [contract.adapter, contract]))
   const missing = Object.values(ADAPTERS).filter((adapter) => !byAdapter.has(adapter))
   if (missing.length > 0) {
     throw new Error(
@@ -79,8 +79,7 @@ function toolNames(specs: readonly ToolSpec[]): Readonly<Record<AdapterKey, stri
     AdapterKey,
     readonly string[],
   ][]) {
-    const spec = byAdapter.get(ADAPTERS[key])
-    const properties = spec?.contract?.parameters.properties
+    const properties = byAdapter.get(ADAPTERS[key])?.parameters.properties
     for (const argument of arguments_) {
       if (properties === undefined || !Object.hasOwn(properties, argument)) {
         throw new Error(
@@ -89,35 +88,46 @@ function toolNames(specs: readonly ToolSpec[]): Readonly<Record<AdapterKey, stri
       }
     }
   }
+  const child = byAdapter.get(ADAPTERS.subagent)?.parameters
+  const policy = child?.properties['permissions']
+  if (
+    !child?.required?.includes('permissions') ||
+    child.required.includes('default_target') ||
+    policy?.type !== 'object' ||
+    policy.required?.includes('allow') ||
+    policy.properties?.['allow']?.type !== 'array'
+  ) {
+    throw new Error(
+      'the workflow requires subagent permissions with optional allow and default_target',
+    )
+  }
   return Object.fromEntries(
     Object.entries(ADAPTERS).map(([key, adapter]) => [key, byAdapter.get(adapter)?.name]),
   ) as Record<AdapterKey, string>
 }
 
-/**
- * Build the cross-tool workflow from the names the current surface registered.
- *
- * Every tool name comes from a `ToolSpec` adapter, so a renamed tool changes the
- * system prompt with it. The rules themselves are not derived from prose: they
- * describe the order the contract's tools are meant to be used in, and the
- * routing failures whose repairs are known before a node is asked.
- *
- * @param specs - every tool in the installed surface.
- * @returns the model-facing workflow section.
- * @throws when one required adapter is absent, so the prompt never teaches a name
- *   the surface does not serve.
- */
-export function buildWorkflowSection(specs: readonly ToolSpec[]): string {
-  const name = toolNames(specs)
+/** Validate the complete surface once, including tools executed by the host. */
+export function buildWorkflowSection(
+  definitions: readonly { readonly name: string }[],
+  contracts: readonly ToolContract[] = CONTRACTS,
+): string {
+  const missing = new Set(contracts.map((contract) => contract.name))
+  for (const definition of definitions) {
+    if (!missing.delete(definition.name)) {
+      throw new Error(`unexpected or duplicate Grimoire tool: ${definition.name}`)
+    }
+  }
+  if (missing.size !== 0) throw new Error(`missing Grimoire tools: ${[...missing].join(', ')}`)
+  const name = toolNames(contracts)
   const code = (value: string): string => `\`${value}\``
-  return `Grimoire tools address one target: ${code('global')}, ${code('node:<node>')}, or ${code('ws:<workspace>')}. Omit it only when this agent has a default target.
+  return `Grimoire tools address one target: ${code('global')}, ${code('node:<node>')}, or ${code('ws:<workspace>')}. For a tool that needs a target, supply one or set a default.
 
-1. ${code(name.open)} ${code('{target: "node:<node>", path}')} answers with a workspace name. Pass that name as ${code('target: "ws:<name>"')} to every later call; ${code('path')} is the real directory on the node. ${code(name.close)} needs the same workspace target and a millisecond ${code('timeout')}.
-2. ${code(name.defaultTarget)} ${code('{target?}')} replaces this agent's default target as a whole: an omitted ${code('target')} clears it. A ${code('target')} passed to a call always wins over the default. A subagent starts with no default and cannot widen its permissions.
+1. ${code(name.open)} ${code('{target: "node:<node>", path}')} opens an absolute directory on that node. Copy the returned ${code('ws:<name>')} target for work inside it. ${code(name.close)} needs the same workspace target and a millisecond ${code('timeout')}.
+2. ${code(name.defaultTarget)} ${code('{target?}')} replaces this agent's default target; omitting ${code('target')} clears it. An explicit target overrides the whole default. ${code(name.subagent)} inherits neither defaults nor permissions. Pass ${code('default_target')} for a child default and specify ${code('permissions')} within your own. Omitting ${code('allow')} leaves it unrestricted before denies, not inherited; ${code('allow: []')} allows nothing.
 3. With ${code('target: "ws:<workspace>"')} or ${code('target: "global"')}, ${code('path')} and ${code('workdir')} are relative; with ${code('target: "node:<node>"')}, they are absolute.
 4. Discover before calling. ${code(name.mcpList)} lists MCP servers and tools; ${code(name.mcpDescribe)} returns one tool's schema and call shape; ${code(name.mcpCall)} runs it. ${code(name.lspList)} lists language servers; use the ${code('lsp_*')} tools for diagnostics, navigation, rename, and reload. ${code(name.jobList)} lists background jobs; ${code(name.resultRead)} reads their stored output.
 5. Results carry fields. Copy a returned ${code('target')}, ${code('id')}, ${code('path')}, ${code('server')}, ${code('tool')}, or ${code('selector')} into the next call unchanged; never rebuild one by cutting or joining strings.
-6. Repairs: ${code('node_required')} means set ${code(name.defaultTarget)} or pass a ${code('target')}; ${code('ws_ambiguous')} means pass ${code('target: "node:<node>"')} as well; ${code('ws_unknown')} means ${code(name.wsList)} or ${code(name.open)}. ${code('target_required')} means this tool acts only inside one workspace; ${code('target_invalid')} means the target shape or kind is wrong.
+6. On ${code('target_invalid')}, check the reason: ${code('target_missing')} needs an explicit target or a default; ${code('kind_not_allowed')} needs a target of a supported kind. For ${code('workspace_unknown')} or ${code('workspace_ambiguous')}, use ${code(name.wsList)} to find a unique workspace, never combine a node and a workspace target. On ${code('target_denied')}, stay within the allowed targets.
 
 The global layer uses ${code(name.read)}/${code(name.write)}/${code(name.edit)}/${code(name.delete)} with ${code('target: "global"')}; it is text-only dsh-side state, never executables, and ${code('shell')}/${code('job')}/${code('LSP')}/${code('glob')}/${code('grep')} are not global. Stored execution results use ${code(name.resultList)}/${code(name.resultRead)}. ${code(name.shell)} starts foreground or background work; ${code(name.wait)} waits for jobs and subagents; ${code(name.subagent)} starts a managed child whose completion arrives as a message.`
 }
@@ -161,23 +171,14 @@ function sectionService(scope: Context): PromptSectionService | undefined {
  *   is disposed with this plugin.
  * @param log - one line when the service is present but refuses the section.
  *   A missing service is not a failure: this plugin works without a prompt.
- * @param specs - the composed tool surface the prompt names.
+ * @param text - the workflow validated when this mode was composed.
  * @returns The disposer for the section and its pending service subscription.
  */
 export function registerWorkflowSection(
   ctx: Context,
   log: (message: string) => void,
-  specs: readonly ToolSpec[],
-): (() => void) | undefined {
-  let text: string
-  try {
-    text = buildWorkflowSection(specs)
-  } catch (error) {
-    log(
-      `sigil: cannot build the ${WORKFLOW_SECTION_NAME} system section: ${error instanceof Error ? error.message : String(error)}`,
-    )
-    return
-  }
+  text: string,
+): () => void {
   const fiber = ctx.inject(['systemPrompt'], (scope) => {
     const prompt = sectionService(scope)
     if (prompt === undefined) {

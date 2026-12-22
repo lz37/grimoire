@@ -3,7 +3,7 @@ import { NativeToolExecutor } from '@deepseek-ai/dsh-tool-executor-native'
 import { toDshTool } from '#dsh-grimoire/adapter/tool'
 import { getGrimoireHost, onGrimoireHost } from '#dsh-grimoire/contract'
 import { MASKED_TOOL_NAMES } from '#dsh-grimoire/mode/policy'
-import { registerWorkflowSection } from '#dsh-grimoire/mode/prompt'
+import { buildWorkflowSection, registerWorkflowSection } from '#dsh-grimoire/mode/prompt'
 import { RemoteToolInstaller } from '#dsh-grimoire/tools/install'
 
 import type { Context } from '@deepseek-ai/cordis'
@@ -69,6 +69,7 @@ function applyWithHost(ctx: Context, config: ModeConfig, host: GrimoireHost): vo
     host.subagentTool,
   ]
 
+  const workflow = buildWorkflowSection(definitions)
   const installer = new RemoteToolInstaller({
     log,
     errorBoundary: host.errorBoundary,
@@ -76,8 +77,8 @@ function applyWithHost(ctx: Context, config: ModeConfig, host: GrimoireHost): vo
     maskedNames: MASKED_TOOL_NAMES,
   })
 
-  const claimed = new Map<string, (() => void) | undefined>()
-  const claim = (agent: Agent, disposePrompt: (() => void) | undefined): void => {
+  const claimed = new Map<string, () => void>()
+  const claim = (agent: Agent, disposePrompt: () => void): void => {
     claimed.set(String(agent.id), disposePrompt)
     host.claimModeAgent(String(agent.id))
   }
@@ -118,7 +119,7 @@ function applyWithHost(ctx: Context, config: ModeConfig, host: GrimoireHost): vo
       installer.install(target(agent))
       claim(
         agent,
-        registerWorkflowSection(agent.ctx, (message) => log.warn(message), host.toolSpecs),
+        registerWorkflowSection(agent.ctx, (message) => log.warn(message), workflow),
       )
     } catch (error) {
       // The installer retains its denials when remote registration fails.
@@ -168,7 +169,7 @@ function applyWithHost(ctx: Context, config: ModeConfig, host: GrimoireHost): vo
       offDisposed()
       void installer.dispose(standalone)
       for (const [agentId, disposePrompt] of claimed) {
-        disposePrompt?.()
+        disposePrompt()
         host.releaseModeAgent(agentId)
       }
       claimed.clear()

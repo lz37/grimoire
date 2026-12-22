@@ -1,4 +1,4 @@
-import { MemoryAgentAccessStore, parseTarget } from 'arcanist'
+import { CONTRACTS, evaluateTarget, MemoryAgentAccessStore, parseTarget } from 'arcanist'
 import { describe, expect, it, vi } from 'vitest'
 
 import { ActivationLedger, ActivationTable } from '#dsh-grimoire/host/activation'
@@ -112,6 +112,30 @@ function harness(options: {
 
 const ARGS = { description: 'read the docs', prompt: 'do the task', permissions: {} }
 
+describe('subagent wrapper: schema', () => {
+  it('uses the declared catalog name, description, and parameter schema', () => {
+    const h = harness({ parent: fakeParent('parent') })
+
+    const contract = CONTRACTS.find(({ adapter }) => adapter === 'subagent.start')
+    expect(h.tool.name).toBe(contract?.name)
+    expect(h.tool.description).toBe(contract?.description)
+    expect(h.tool.parameters).toMatchObject({
+      required: contract?.parameters.required,
+      properties: {
+        default_target: contract?.parameters.properties.default_target,
+        permissions: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            allow: { type: 'array', items: { type: 'string' } },
+            deny: { type: 'array', items: { type: 'string' } },
+          },
+        },
+      },
+    })
+  })
+})
+
 describe('subagent wrapper: policy', () => {
   it('refuses child permissions that exceed the parent before any startup', async () => {
     const parent = fakeParent('parent')
@@ -130,6 +154,46 @@ describe('subagent wrapper: policy', () => {
       ),
     ).rejects.toMatchObject({ code: 'target_denied' })
     expect(h.starts).toHaveLength(0)
+  })
+
+  it('keeps omitted allow, empty allow, and a narrowed subset distinct', async () => {
+    const parent = fakeParent('parent')
+    const h = harness({ parent })
+    const signal = new AbortController().signal
+
+    await h.access.registerManaged('parent', { permissions: {} })
+    const unrestricted = (await h.tool.execute(
+      { ...ARGS, permissions: {} },
+      execFor(parent, signal),
+    )) as { subagentId: string }
+    const unrestrictedPolicy = h.access.get(unrestricted.subagentId)?.permissions ?? {}
+    expect(unrestrictedPolicy).toEqual({})
+    expect(evaluateTarget(unrestrictedPolicy, parseTarget('node:alpha'))).toBe('allow')
+
+    await h.access.registerManaged('parent', {
+      permissions: { allow: [parseTarget('node:alpha')] },
+    })
+    await expect(
+      h.tool.execute({ ...ARGS, permissions: {} }, execFor(parent, signal)),
+    ).rejects.toMatchObject({ code: 'target_denied' })
+    expect(h.starts).toHaveLength(1)
+
+    const emptyAllow = (await h.tool.execute(
+      { ...ARGS, permissions: { allow: [] } },
+      execFor(parent, signal),
+    )) as { subagentId: string }
+    const emptyPolicy = h.access.get(emptyAllow.subagentId)?.permissions ?? {}
+    expect(emptyPolicy).toEqual({ allow: [] })
+    expect(evaluateTarget(emptyPolicy, parseTarget('node:alpha'))).toBe('deny')
+
+    const narrowed = (await h.tool.execute(
+      { ...ARGS, permissions: { allow: ['node:alpha'] } },
+      execFor(parent, signal),
+    )) as { subagentId: string }
+    const narrowedPolicy = h.access.get(narrowed.subagentId)?.permissions ?? {}
+    expect(narrowedPolicy).toEqual({ allow: [parseTarget('node:alpha')] })
+    expect(evaluateTarget(narrowedPolicy, parseTarget('node:alpha'))).toBe('allow')
+    expect(evaluateTarget(narrowedPolicy, parseTarget('node:beta'))).toBe('deny')
   })
 
   it('refuses a default target the child policy does not allow', async () => {

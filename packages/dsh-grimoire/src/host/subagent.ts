@@ -15,6 +15,7 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import {
   assertPermissionsSubset,
+  CONTRACTS,
   CoreError,
   evaluateTarget,
   parsePermissions,
@@ -22,6 +23,7 @@ import {
 } from 'arcanist'
 import { describeError } from 'sigil'
 
+import { toDshParameters } from '#dsh-grimoire/adapter/schema'
 import { settledText } from '#dsh-grimoire/host/activation'
 
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
@@ -37,8 +39,8 @@ import type { AgentAccessStore, Permissions, Target, WorkspaceLocation } from 'a
 import type { ActivationLedger, ActivationTable } from '#dsh-grimoire/host/activation'
 import type { HostBroker } from '#dsh-grimoire/host/wait'
 
-/** The model-facing name this wrapper takes from the built-in tool. */
-export const SUBAGENT_TOOL_NAME = 'subagent'
+/** The catalog adapter this host wrapper implements. */
+const SUBAGENT_ADAPTER = 'subagent.start'
 
 /** The provider the grimoire preset's delegation group already configures. */
 export const SUBAGENT_PROVIDER = 'spawn'
@@ -167,6 +169,10 @@ function childPolicy(
  * plugin that built it.
  */
 export function createSubagentTool(options: SubagentToolOptions): ToolDefinition {
+  const contract = CONTRACTS.find((entry) => entry.adapter === SUBAGENT_ADAPTER)
+  if (contract === undefined) {
+    throw new Error(`the tool catalog has no ${SUBAGENT_ADAPTER} declaration`)
+  }
   const provider = options.provider ?? SUBAGENT_PROVIDER
 
   const deliverSettlement = (
@@ -216,46 +222,9 @@ export function createSubagentTool(options: SubagentToolOptions): ToolDefinition
   }
 
   return defineTool({
-    name: SUBAGENT_TOOL_NAME,
-    description:
-      "Delegate a self-contained task to a subagent (a separate agent that works in its own context) to offload focused, independent work — research, a scoped implementation, an analysis — so it does not consume this conversation's context. The subagent returns its result, not its intermediate steps. This tool starts an independently managed subagent and immediately returns its id; the runtime notifies you with its final answer when it finishes.",
-    parameters: {
-      description: {
-        type: 'string',
-        required: true,
-        description: 'A short (3-5 word) description of the delegated task, for display.',
-      },
-      prompt: {
-        type: 'string',
-        required: true,
-        description:
-          "The complete, self-contained task for the subagent. It does not share this conversation's context, so include everything it needs.",
-      },
-      default_target: {
-        type: 'string',
-        description:
-          'Target the child uses when a call omits one. Must be allowed by `permissions`.',
-      },
-      permissions: {
-        type: 'object',
-        required: true,
-        additionalProperties: false,
-        description:
-          "Closed target policy for the child. It must be a subset of this agent's permissions; `allow` omitted means no allow list narrows the child, and `deny` always wins.",
-        properties: {
-          allow: {
-            type: 'array',
-            items: { type: 'string' },
-            description: "Targets the child may use; omitted means the parent's narrowing stays.",
-          },
-          deny: {
-            type: 'array',
-            items: { type: 'string' },
-            description: 'Targets the child may never use, checked after `allow`.',
-          },
-        },
-      },
-    },
+    name: contract.name,
+    description: contract.description,
+    parameters: toDshParameters(contract.parameters),
     output: {
       schema: { type: 'json' },
       render: (_args, value) => {
@@ -275,7 +244,10 @@ export function createSubagentTool(options: SubagentToolOptions): ToolDefinition
       },
     },
     isConcurrencySafe: () => true,
-    async execute(args: SubagentArgs, exec) {
+    async execute(input, exec) {
+      // dsh validates the generated schema before execution. The runtime catalog
+      // cannot retain the literal keys defineTool would infer from an inline spec.
+      const args = input as unknown as SubagentArgs
       const parent = exec.agent
       if (parent === undefined) {
         throw new CoreError('target_invalid', 'the subagent tool requires a calling agent')
