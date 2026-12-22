@@ -12,7 +12,7 @@ import { createHostMcpPort } from '#dsh-grimoire/mcp/host'
 import { createHostMcpRuntime } from '#dsh-grimoire/mcp/runtime'
 import { createHostResultProvider } from '#dsh-grimoire/result/index'
 
-import { factoryOf, linkedFactoryOf, linkServer } from './support.js'
+import { ENDPOINT, factoryOf, linkedFactoryOf, linkServer } from './support.js'
 
 import type { CallToolResult } from '@modelcontextprotocol/client'
 import type { McpServer } from '@modelcontextprotocol/server'
@@ -101,8 +101,7 @@ async function host(
   options: { readonly results?: false; readonly mcp?: unknown } = {},
 ): Promise<Hosted> {
   const runtime = await createHostMcpRuntime(
-    options.mcp ??
-      Object.fromEntries(servers.map((server) => [server.name, { command: server.name }])),
+    options.mcp ?? Object.fromEntries(servers.map((server) => [server.name, ENDPOINT])),
     { transport: factoryOf(servers), environment: {} },
   )
   // Teardown runs in reverse, so the runtime is pushed last: its clients close
@@ -221,13 +220,24 @@ describe('createHostMcpPort catalog', () => {
     expect(rest.page.next_selector).toBeUndefined()
   })
 
+  it('does not publish a pending tool or include unrelated changes in a targeted lookup', async () => {
+    const { port, runtime } = await host([])
+    runtime.observeConfig({ docs: ENDPOINT, other: ENDPOINT })
+    await expect(port.list('docs')).rejects.toMatchObject({
+      code: 'bad_frame',
+      data: { pending_config: [{ family: 'mcp', server: 'docs', kind: 'added' }] },
+    })
+    expect((await port.list()).servers).toEqual([])
+  })
+
   it('retains one server’s start failure and reports it from the catalog', async () => {
     const alpha = await linkServer('alpha', registerEcho)
     const { port } = await host([alpha], {
-      mcp: { broken: { command: 'nope' }, alpha: { command: 'alpha' } },
+      mcp: { broken: ENDPOINT, alpha: ENDPOINT },
     })
     const rows = await port.list('alpha')
     expect(namesOf(rows.servers[0])).toEqual(['echo'])
+    expect((await port.list()).servers).toEqual(rows.servers)
     await expect(port.list('broken')).rejects.toMatchObject({
       code: 'mcp_unavailable',
       data: { reason: 'mcp_start_failed', server: 'broken' },
@@ -276,7 +286,7 @@ describe('createHostMcpPort calls', () => {
   it('stores an answer over the inline budget and reads it back by id', async () => {
     const body = 'x'.repeat(60 * 1024)
     const alpha = await linkServer('alpha', (server) => {
-      registerResult(server, 'big', { content: [{ type: 'text', text: body }] })
+      registerResult(server, 'big', { isError: true, content: [{ type: 'text', text: body }] })
     })
     const { port, read } = await host([alpha])
 
@@ -286,6 +296,7 @@ describe('createHostMcpPort calls', () => {
     const summary = recordOf(answer.value)
     // The value is the summary: a kept tail, the payload size the upstream sent,
     // and the whole answer is still readable through the id.
+    expect(summary['isError']).toBe(true)
     expect(summary['bytes']).toBe(60 * 1024)
     expect(summary['complete']).toBe(true)
     expect(String(summary['result']).endsWith('x')).toBe(true)
@@ -394,7 +405,7 @@ async function restartableHost(
 ): Promise<Restartable> {
   const linked = linkedFactoryOf(templates, options)
   const runtime = await createHostMcpRuntime(
-    Object.fromEntries(templates.map((template) => [template.name, { command: template.name }])),
+    Object.fromEntries(templates.map((template) => [template.name, ENDPOINT])),
     { transport: linked.factory, environment: {} },
   )
   // Teardown runs in reverse: the runtime closes its clients first, while every
@@ -684,6 +695,18 @@ describe('createHostMcpPort describe', () => {
 })
 
 describe('createHostMcpPort reload', () => {
+  it('keeps pending changes out of the catalog and its pagination', async () => {
+    const { port, runtime } = await host([await linkServer('alpha', registerEcho)])
+    const original = await port.list(undefined, ['1-2'])
+    runtime.observeConfig({ alpha: ENDPOINT, beta: ENDPOINT })
+    expect(await port.list(undefined, ['1-2'])).toEqual({
+      ...original,
+      pending_config: [{ family: 'mcp', kind: 'added', server: 'beta' }],
+    })
+    runtime.observeConfig({ alpha: ENDPOINT })
+    expect(await port.list(undefined, ['1-2'])).toEqual(original)
+  })
+
   it('restarts a running server and reports the per-server result', async () => {
     const { port, linked } = await restartableHost([
       { name: 'alpha', register: registerEcho },
@@ -710,10 +733,7 @@ describe('createHostMcpPort reload', () => {
       if (attempts === 1) throw new Error('the first start fails')
       return linked.factory(launch)
     }
-    const runtime = await createHostMcpRuntime(
-      { alpha: { command: 'alpha' } },
-      { transport, environment: {} },
-    )
+    const runtime = await createHostMcpRuntime({ alpha: ENDPOINT }, { transport, environment: {} })
     cleanups.push(async () => {
       for (const server of linked.servers()) await server.server.close().catch(() => undefined)
     })

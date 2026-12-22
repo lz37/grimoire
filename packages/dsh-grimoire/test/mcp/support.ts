@@ -6,6 +6,9 @@ import type { Transport } from '@modelcontextprotocol/client'
 import type { McpLaunch } from '#dsh-grimoire/mcp/config'
 import type { McpTransportFactory } from '#dsh-grimoire/mcp/transport'
 
+/** A valid network definition for protocol tests using the in-memory transport. */
+export const ENDPOINT = { type: 'sse', url: 'https://example.test/mcp' } as const
+
 /**
  * One real MCP server linked to an in-memory client transport.
  *

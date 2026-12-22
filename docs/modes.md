@@ -54,7 +54,7 @@ The mask excludes host execution and host-owned state: host `bash`/`pwsh`,
 Grimoire preset selects native execution in its own scope; custom Grimoire
 presets must also select native there. A dedicated mount (`preset: "*"` or
 omitted) selects native per Agent even if the deployment default is PTC.
-MCP prompts, MCP tasks, sampling, and remote transport are not exposed.
+MCP prompts, MCP tasks, and sampling are not exposed. Connection details are configuration, never tool arguments.
 
 ## Failure modes
 
@@ -87,12 +87,21 @@ On either provider, reopening after its owner's restart seals files left open by
 the previous process as incomplete; closed files remain subject to the same idle
 TTL, absolute lifetime, and quota rules.
 
-Global MCP servers are declared only in the trusted `dsh-grimoire` plugin `mcp`
-map. Each entry is a stdio command with optional `args`, `env`, and `cwd`; `${VAR}`
-in an environment value expands from the host environment. They start with the
-plugin, stay resident without an idle TTL, and `mcp_reload` with `target: "global"`
-reconciles the current trusted map. The model-writable global file domain is not a
-configuration source, and no host `.mcp.json` or remote transport is introduced.
+Global MCP servers are declared only in the trusted `dsh-grimoire` plugin `mcp` map. Each entry must use `type: "http"` (Streamable HTTP) or `type: "sse"` (legacy HTTP+SSE). Replace old host commands with network endpoints, or configure them explicitly on a node or workspace. A command, even in an otherwise valid network entry, is refused rather than run or forwarded.
+
+```json
+{
+  "mcp": {
+    "docs": {
+      "type": "http",
+      "url": "https://docs.example.org/mcp",
+      "headers": { "Authorization": "Bearer ${DOCS_TOKEN}" }
+    }
+  }
+}
+```
+
+The host connects at plugin start and keeps its connections without an idle TTL, even with no node online. An update to just this map delivered by the plugin host reports pending changes; use `mcp_reload` with `target: "global"`, `server` and a timeout in milliseconds to apply one. It uses the latest trusted map, not a reread of a file. Restarting the plugin is a new startup. The model-writable global files and any host `.mcp.json` are never configuration sources. See `docs/workspaces.md` for endpoint and credential rules.
 
 ## Selectors
 

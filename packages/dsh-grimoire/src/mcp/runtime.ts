@@ -1,33 +1,30 @@
-import { Client, ProtocolError, SdkError, SdkErrorCode } from '@modelcontextprotocol/client'
+import { isDeepStrictEqual } from 'node:util'
+
+import {
+  Client,
+  ProtocolError,
+  SdkError,
+  SdkErrorCode,
+  SdkHttpError,
+  SseError,
+} from '@modelcontextprotocol/client'
 import { CoreError } from 'arcanist'
 
 import { normalizeMcpConfig, resolveMcpLaunch } from '#dsh-grimoire/mcp/config'
-import { stdioTransportFactory } from '#dsh-grimoire/mcp/transport'
+import { closeConnection, networkTransportFactory } from '#dsh-grimoire/mcp/transport'
 
 import type { FailureCode, Json } from 'arcanist'
+import type { ConfigChange } from 'sigil'
 
-import type { McpLaunch, McpServerDefinition } from '#dsh-grimoire/mcp/config'
+import type { McpServerDefinition } from '#dsh-grimoire/mcp/config'
 import type { McpTransportFactory } from '#dsh-grimoire/mcp/transport'
 
-/**
- * The host plane's MCP stdio runtime.
- *
- * One runtime owns every MCP server the plugin configures. Configuration is
- * trusted plugin configuration, not a model-writable file: the plugin hands one
- * record to {@link createHostMcpRuntime}, every entry is validated once, and the
- * servers start eagerly. A server that cannot start does not take the runtime
- * down; its failure is retained and every later operation on that server answers
- * it instead of pretending the server is absent or starting it again.
- *
- * The surface is deliberately plain data. A later host `McpSource` consumes it
- * without importing the MCP SDK, so the SDK stays in this package and never
- * leaks into arcanist's port or source shapes.
- */
+export type McpConfigChange = ConfigChange & { readonly family: 'mcp' }
 
 /** Client identity this runtime introduces itself with. */
 export const MCP_CLIENT_INFO = { name: 'dsh-grimoire', version: '0.0.0' } as const
 
-/** `data.reason` for a server whose process or handshake did not come up. */
+/** `data.reason` for a server whose connection or handshake did not come up. */
 export const REASON_MCP_START_FAILED = 'mcp_start_failed'
 
 /** `data.reason` for an operation naming a server that is not running. */
@@ -136,10 +133,14 @@ export interface McpReloadOutcome {
 }
 
 /** Which half of the reconcile one reload performed. */
-export type McpReloadAction = 'started' | 'restarted'
+export type McpReloadAction = 'started' | 'restarted' | 'removed'
 
 /** The runtime a later host `McpSource` drives. */
 export interface HostMcpRuntime {
+  /** Observe a trusted mapping without connecting. Return only new notices. */
+  observeConfig(config: unknown): readonly McpConfigChange[]
+  /** Current unapplied differences, independent of server health. */
+  pendingConfig(): readonly McpConfigChange[]
   /** Every configured server, ordered by name, with its retained state. */
   listServers(): readonly McpServerStatus[]
   /** Enumerate one running server's tools; never a cached catalog. */
@@ -186,11 +187,11 @@ export interface HostMcpRuntime {
    * Reconcile the trusted configuration's lifecycle for one server or all of them.
    *
    * A server that is down, failed or closed is started; a running server is
-   * restarted. Work is per-server single-flight, so a named reload and an
-   * all-server reload never restart the same server twice. The caller's
-   * `timeout` bounds only its own wait: the accepted work keeps running, and a
-   * later caller joins it. Nothing here re-reads a configuration file — the
-   * trusted plugin map is the input.
+   * restarted. Calls selecting the same normalized definition share one
+   * attempt per server, while a differing newer definition is queued and runs
+   * after the accepted attempt. The caller's `timeout` bounds only its own wait:
+   * the accepted work keeps running, and a later caller joins it. Nothing here
+   * re-reads a configuration file — the trusted plugin map is the input.
    */
   reload(
     server: string | undefined,
@@ -204,7 +205,9 @@ export interface HostMcpRuntime {
 export interface HostMcpOptions {
   /** Environment `${NAME}` resolves against at start time; defaults to the host's. */
   readonly environment?: Readonly<Record<string, string | undefined>>
-  /** How one server becomes a transport; defaults to the official stdio one. */
+  /** Per-server budget, including transport startup and version negotiation. */
+  readonly connectTimeoutMs?: number
+  /** By default the configured network transport. */
   readonly transport?: McpTransportFactory
 }
 
@@ -214,9 +217,24 @@ type Slot =
   | { readonly kind: 'failed'; readonly error: McpFailure }
   | { readonly kind: 'closed' }
 
-/** A thrown value's detail, without assuming the thrower is an `Error`. */
-function detailOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+/** One accepted reload attempt, awaitable by every caller that selected it. */
+interface ReloadJob {
+  definition: McpServerDefinition | undefined
+  readonly promise: Promise<McpReloadOutcome>
+  readonly resolve: (outcome: McpReloadOutcome) => void
+  readonly reject: (error: unknown) => void
+}
+
+/** One server's running reload plus the latest follow-up waiting behind it. */
+interface ReloadState {
+  running: ReloadJob
+  pending: ReloadJob | undefined
+  readonly done: Promise<void>
+  readonly finish: () => void
+}
+
+function byName(definitions: readonly McpServerDefinition[]): Map<string, McpServerDefinition> {
+  return new Map(definitions.map((definition) => [definition.name, definition]))
 }
 
 /**
@@ -264,124 +282,180 @@ function toolName(tool: McpTool): string | undefined {
   return typeof name === 'string' ? name : undefined
 }
 
-/**
- * One core failure for an operation the upstream rejected or could not serve.
- *
- * The code follows the node's own mapping: a transport that is already gone is
- * `mcp_unavailable`, an upstream JSON-RPC error is `upstream_error`, and anything
- * else is `upstream_error` with its detail kept. `reason` distinguishes the verb
- * that failed; a caller can therefore tell a catalog walk from a tool call.
- *
- * @param reason - `data.reason` for the failed verb.
- * @param server - the addressed server.
- * @param error - whatever the SDK threw.
- * @returns the coded failure to throw.
- */
+/** SDK messages and response bodies may include reflected headers and URLs. */
 function serviceFailure(reason: string, server: string, error: unknown): CoreError {
+  const status =
+    error instanceof SdkHttpError
+      ? error.status
+      : error instanceof SseError
+        ? error.code
+        : undefined
+  if (status === 401 || status === 403) {
+    return new CoreError('unauthorized', `MCP server ${server} denied access`, {
+      reason: 'mcp_auth_failed',
+      server,
+      status,
+    })
+  }
+  if (error instanceof SdkError && error.code === SdkErrorCode.RequestTimeout) {
+    return new CoreError('timeout', `MCP server ${server} timed out`, { reason, server })
+  }
+  if (error instanceof SdkError && error.code === SdkErrorCode.InvalidResult) {
+    return new CoreError('upstream_error', `MCP server ${server} returned an invalid result`, {
+      reason,
+      server,
+    })
+  }
   if (error instanceof ProtocolError) {
     return new CoreError(
       'upstream_error',
-      `MCP server ${server} answered with an error: ${error.message}`,
+      `MCP server ${server} rejected the request (${error.code})`,
       {
         reason,
         server,
-        upstream: {
-          code: String(error.code),
-          message: error.message,
-          ...(error.data === undefined ? {} : { data: jsonValue(error.data) }),
-        },
+        upstream: { code: String(error.code) },
       },
     )
   }
-  if (
-    error instanceof SdkError &&
-    (error.code === SdkErrorCode.NotConnected ||
-      error.code === SdkErrorCode.ConnectionClosed ||
-      error.code === SdkErrorCode.SendFailed)
-  ) {
-    return new CoreError('mcp_unavailable', `MCP server ${server} is no longer connected`, {
+  if (status !== undefined) {
+    return new CoreError('upstream_error', `MCP server ${server} returned HTTP ${status}`, {
       reason,
       server,
-      upstream: { code: error.code, message: error.message },
+      status,
     })
   }
-  return new CoreError('upstream_error', `MCP server ${server} failed: ${detailOf(error)}`, {
+  return new CoreError('mcp_unavailable', `MCP server ${server} connection failed`, {
     reason,
     server,
-    ...(error instanceof SdkError
-      ? { upstream: { code: error.code, message: error.message } }
-      : {}),
   })
 }
 
 /** One runtime; constructed only by {@link createHostMcpRuntime}. */
 class McpRuntime implements HostMcpRuntime {
-  readonly #definitions: readonly McpServerDefinition[]
+  readonly #applied: Map<string, McpServerDefinition>
+  #observed: Map<string, McpServerDefinition> | CoreError
+  readonly #connectTimeout: number
   readonly #slots = new Map<string, Slot>()
   /**
-   * Accepted reloads, one per server.
+   * Accepted reload queues, one per server.
    *
-   * A named reload and an all-server reload that both select the same server
-   * must await the same work rather than restart it twice, so this map is the
-   * single-flight ledger. An entry is removed only when its own promise settles,
-   * so a caller that stopped waiting still leaves the work addressable.
+   * A call selecting the same normalized definition joins the running attempt.
+   * A differing newer definition becomes the follow-up (superseding an older
+   * waiting follow-up), so it is applied only after the accepted attempt ends.
+   * A queue entry is removed only when it drains, so callers that stopped
+   * waiting still leave the accepted work addressable and closable.
    */
-  readonly #reloads = new Map<string, Promise<McpReloadOutcome>>()
+  readonly #reloads = new Map<string, ReloadState>()
   readonly #environment: Readonly<Record<string, string | undefined>>
   readonly #transport: McpTransportFactory
   #closed = false
   #closing: Promise<void> | undefined
 
   constructor(definitions: readonly McpServerDefinition[], options: HostMcpOptions) {
-    this.#definitions = definitions
+    this.#applied = byName(definitions)
+    this.#observed = new Map(this.#applied)
     this.#environment = options.environment ?? process.env
-    this.#transport = options.transport ?? stdioTransportFactory
+    this.#transport = options.transport ?? networkTransportFactory
+    this.#connectTimeout = options.connectTimeoutMs ?? 15_000
+    requireTimeout(this.#connectTimeout)
   }
 
-  /** Start every configured server, retaining each failure. */
+  observeConfig(config: unknown): readonly McpConfigChange[] {
+    if (this.#closed) return []
+    const before = this.#observed
+    try {
+      this.#observed = byName(normalizeMcpConfig(config))
+    } catch (error) {
+      if (!(error instanceof CoreError)) throw error
+      this.#observed = error
+      return before instanceof CoreError ? [] : this.pendingConfig()
+    }
+    const after = this.#observed
+    return this.pendingConfig().filter(
+      ({ server }) =>
+        before instanceof CoreError ||
+        (server !== undefined && !isDeepStrictEqual(before.get(server), after.get(server))),
+    )
+  }
+
+  #names(observed: ReadonlyMap<string, McpServerDefinition>): string[] {
+    return [
+      ...new Set([...this.#applied.keys(), ...observed.keys(), ...this.#reloads.keys()]),
+    ].sort()
+  }
+
+  pendingConfig(): McpConfigChange[] {
+    if (this.#closed) return []
+    if (this.#observed instanceof CoreError) return [{ family: 'mcp', kind: 'invalid' }]
+    const changes: McpConfigChange[] = []
+    for (const server of this.#names(this.#observed)) {
+      const applied = this.#applied.get(server)
+      const next = this.#observed.get(server)
+      if (!isDeepStrictEqual(applied, next)) {
+        const kind = !next ? 'removed' : !applied ? 'added' : 'modified'
+        changes.push({ family: 'mcp', kind, server })
+      }
+    }
+    return changes
+  }
+
   async start(): Promise<void> {
-    await Promise.all(this.#definitions.map((definition) => this.#startOne(definition)))
+    await Promise.all(
+      Array.from(this.#applied.values(), (definition) => this.#startOne(definition)),
+    )
   }
 
   async #startOne(definition: McpServerDefinition): Promise<void> {
-    // A start accepted before disposal must not spawn after it: the runtime is
-    // resident, and a close is never undone by work that was already queued.
-    if (this.#closed) {
-      this.#slots.set(definition.name, { kind: 'closed' })
-      return
-    }
-    let client: Client | undefined
+    const { name } = definition
+    if (this.#closed) return
+    const client = new Client(MCP_CLIENT_INFO, {
+      versionNegotiation: { mode: definition.type === 'http' ? 'auto' : 'legacy' },
+      inputRequired: { autoFulfill: false },
+    })
+    let timer: NodeJS.Timeout | undefined
     try {
-      // Resolution stays here, not in validation: a variable that appears after
-      // the plugin loaded still works, and a missing one fails one server.
-      const launch: McpLaunch = resolveMcpLaunch(definition, this.#environment)
-      const transport = this.#transport(launch)
-      client = new Client(MCP_CLIENT_INFO)
-      await client.connect(transport)
+      const transport = this.#transport(resolveMcpLaunch(definition, this.#environment))
+      // The SDK request timeout starts after transport.start(), which may
+      // itself wait forever for the legacy SSE endpoint event.
+      const deadline = Promise.withResolvers<never>()
+      timer = setTimeout(
+        () => deadline.reject(new SdkError(SdkErrorCode.RequestTimeout, 'Connect timeout')),
+        this.#connectTimeout,
+      )
+      await Promise.race([
+        client.connect(transport, { timeout: this.#connectTimeout }),
+        deadline.promise,
+      ])
       if (this.#closed) {
-        await client.close().catch(() => undefined)
-        this.#slots.set(definition.name, { kind: 'closed' })
+        await closeConnection(client)
         return
       }
-      this.#slots.set(definition.name, { kind: 'running', client })
+      this.#slots.set(name, { kind: 'running', client })
+      // A legacy stream identifies its POST endpoint. Reconnecting the stream
+      // behind the client's back would not renegotiate that MCP session.
+      client.onerror = (error) => {
+        if (error instanceof SseError) void client.close()
+      }
+      client.onclose = () => {
+        const current = this.#slots.get(name)
+        if (current?.kind === 'running' && current.client === client)
+          this.#slots.set(name, { kind: 'closed' })
+      }
     } catch (error) {
-      if (client !== undefined) await client.close().catch(() => undefined)
-      this.#slots.set(definition.name, {
+      await client.close().catch(() => undefined)
+      const failure =
+        error instanceof CoreError ? error : serviceFailure(REASON_MCP_START_FAILED, name, error)
+      this.#slots.set(name, {
         kind: 'failed',
-        error:
-          error instanceof CoreError
-            ? { code: error.code, message: error.message, data: error.data }
-            : {
-                code: 'mcp_unavailable',
-                message: `MCP server ${definition.name} failed to start: ${detailOf(error)}`,
-                data: { reason: REASON_MCP_START_FAILED, server: definition.name },
-              },
+        error: { code: failure.code, message: failure.message, data: failure.data },
       })
+    } finally {
+      clearTimeout(timer)
     }
   }
 
   listServers(): readonly McpServerStatus[] {
-    return this.#definitions.map(({ name }): McpServerStatus => {
+    return [...this.#applied.keys()].sort().map((name): McpServerStatus => {
       const slot = this.#slots.get(name)
       if (slot?.kind === 'running') return { name, status: 'running' }
       if (slot?.kind === 'failed') return { name, status: 'failed', error: slot.error }
@@ -389,21 +463,18 @@ class McpRuntime implements HostMcpRuntime {
     })
   }
 
-  /** One configured server, or the broken request that named something else. */
-  #definition(server: string): McpServerDefinition {
-    const found = this.#definitions.find((definition) => definition.name === server)
-    if (found !== undefined) return found
+  #unknown(server: string, known: string[]): never {
     throw new CoreError('bad_frame', `the plugin configures no MCP server named ${server}`, {
       reason: 'invalid_params',
       field: 'servers',
       unknown: [server],
-      known: this.#definitions.map((definition) => definition.name),
+      known,
     })
   }
 
   /** The live client for one server, or the failure that explains why there is none. */
-  #client(server: string): Client {
-    const { name } = this.#definition(server)
+  #client(name: string): Client {
+    if (!this.#applied.has(name)) this.#unknown(name, [...this.#applied.keys()].sort())
     const slot = this.#slots.get(name)
     if (this.#closed) {
       throw new CoreError('mcp_unavailable', 'the MCP runtime is closed', {
@@ -414,7 +485,9 @@ class McpRuntime implements HostMcpRuntime {
     if (slot?.kind === 'running') return slot.client
     if (slot?.kind === 'failed') {
       throw new CoreError(
-        'mcp_unavailable',
+        slot.error.code === 'unauthorized' || slot.error.code === 'timeout'
+          ? slot.error.code
+          : 'mcp_unavailable',
         `MCP server ${name} failed to start: ${slot.error.message}`,
         {
           reason: REASON_MCP_START_FAILED,
@@ -587,64 +660,117 @@ class McpRuntime implements HostMcpRuntime {
   ): Promise<readonly McpReloadOutcome[]> {
     const { timeout } = options
     requireTimeout(timeout)
-    // A disposed runtime is not a configuration to reconcile: resurrecting a
-    // server after close would leave a process nothing can address.
+    // Disposal is final even when a trusted mapping update is queued.
     if (this.#closed) {
       throw new CoreError('mcp_unavailable', 'the MCP runtime is closed', {
         reason: REASON_MCP_STOPPED,
         ...(server === undefined ? {} : { server }),
       })
     }
-    const selected = server === undefined ? this.#definitions : [this.#definition(server)]
-    // Every selected server's work is accepted before the first wait begins: the
-    // caller's budget bounds its own patience, never the reconcile.
-    const work = selected.map((definition) => this.#reloadOne(definition))
+    const observed = this.#observed
+    if (observed instanceof CoreError) throw observed
+    if (
+      server !== undefined &&
+      !observed.has(server) &&
+      !this.#applied.has(server) &&
+      !this.#reloads.has(server)
+    ) {
+      this.#unknown(server, this.#names(observed))
+    }
+    const names = server === undefined ? this.#names(observed) : [server]
+    const work = names.map((name) => this.#reloadOne(name, observed.get(name)))
     return this.#withinBudget(work, server, timeout)
   }
 
-  /**
-   * One server's reload work, joining the accepted one when it is already running.
-   *
-   * The map is the single-flight ledger, so an all-server reload and a named
-   * reload that overlap restart a server exactly once.
-   */
-  #reloadOne(definition: McpServerDefinition): Promise<McpReloadOutcome> {
-    const accepted = this.#reloads.get(definition.name)
-    if (accepted !== undefined) return accepted
-    const work = this.#performReload(definition).finally(() => {
-      if (this.#reloads.get(definition.name) === work) this.#reloads.delete(definition.name)
-    })
-    this.#reloads.set(definition.name, work)
-    return work
+  #reloadOne(name: string, definition?: McpServerDefinition): Promise<McpReloadOutcome> {
+    const accepted = this.#reloads.get(name)
+    if (accepted !== undefined) {
+      const pending = accepted.pending
+      if (pending !== undefined) {
+        if (isDeepStrictEqual(pending.definition, definition)) return pending.promise
+        if (isDeepStrictEqual(accepted.running.definition, definition)) {
+          // The latest request is what the running attempt already applies;
+          // waiters on the superseded follow-up observe that same outcome.
+          accepted.pending = undefined
+          accepted.running.promise.then(pending.resolve, pending.reject)
+          return accepted.running.promise
+        }
+        pending.definition = definition
+        return pending.promise
+      }
+      if (isDeepStrictEqual(accepted.running.definition, definition)) {
+        return accepted.running.promise
+      }
+      const follow = Promise.withResolvers<McpReloadOutcome>()
+      const pendingJob: ReloadJob = { definition, ...follow }
+      accepted.pending = pendingJob
+      return pendingJob.promise
+    }
+    const runningDeferred = Promise.withResolvers<McpReloadOutcome>()
+    const running: ReloadJob = { definition, ...runningDeferred }
+    const { promise: done, resolve: finish } = Promise.withResolvers<void>()
+    const state: ReloadState = { running, pending: undefined, done, finish }
+    this.#reloads.set(name, state)
+    void this.#drainReloads(name, state)
+    return running.promise
   }
 
-  /** Start a server that is not running, or replace the one that is. */
-  async #performReload(definition: McpServerDefinition): Promise<McpReloadOutcome> {
-    const { name } = definition
-    if (this.#closed) return { server: name, action: 'started', status: 'closed' }
-    const slot = this.#slots.get(name)
-    if (slot?.kind !== 'running') {
-      await this.#startOne(definition)
-      return this.#outcomeOf(name, 'started')
-    }
-    try {
-      await slot.client.close()
-    } catch (error) {
-      // The old process was not confirmed gone, so starting another would leave
-      // two. The failure is retained and a later reload may start this server.
-      const failure: McpFailure = {
-        code: 'upstream_error',
-        message: `MCP server ${name} did not close: ${detailOf(error)}`,
-        data: { reason: REASON_MCP_CLOSE_FAILED, server: name },
+  /** Run accepted attempt(s) for one server in order until its queue drains. */
+  async #drainReloads(name: string, state: ReloadState): Promise<void> {
+    let job = state.running
+    for (;;) {
+      let result:
+        | { readonly ok: true; readonly outcome: McpReloadOutcome }
+        | { readonly ok: false; readonly error: unknown }
+      try {
+        result = { ok: true, outcome: await this.#performReload(name, job.definition) }
+      } catch (error) {
+        result = { ok: false, error }
       }
-      this.#slots.set(name, { kind: 'failed', error: failure })
-      return { server: name, action: 'restarted', status: 'failed', error: failure }
+      const next = state.pending
+      if (next !== undefined) {
+        state.pending = undefined
+        state.running = next
+        if (result.ok) job.resolve(result.outcome)
+        else job.reject(result.error)
+        job = next
+        continue
+      }
+      if (this.#reloads.get(name) === state) this.#reloads.delete(name)
+      state.finish()
+      if (result.ok) job.resolve(result.outcome)
+      else job.reject(result.error)
+      return
     }
-    // The client this slot held is gone; an operation arriving before the new
-    // one is running must see a stopped server rather than a dead client.
-    this.#slots.set(name, { kind: 'closed' })
-    await this.#startOne(definition)
-    return this.#outcomeOf(name, 'restarted')
+  }
+
+  async #performReload(name: string, definition?: McpServerDefinition): Promise<McpReloadOutcome> {
+    const slot = this.#slots.get(name)
+    const action = !definition ? 'removed' : slot?.kind === 'running' ? 'restarted' : 'started'
+    if (slot?.kind === 'running') {
+      this.#slots.set(name, { kind: 'closed' })
+      try {
+        await closeConnection(slot.client)
+      } catch {
+        const error: McpFailure = {
+          code: 'upstream_error',
+          message: `MCP server ${name} did not close`,
+          data: { reason: REASON_MCP_CLOSE_FAILED, server: name },
+        }
+        this.#slots.set(name, { kind: 'failed', error })
+        return { server: name, action, status: 'failed', error }
+      }
+    }
+    if (!definition) {
+      this.#slots.delete(name)
+      this.#applied.delete(name)
+    } else {
+      await this.#startOne(definition)
+      // Apply the accepted snapshot, never a newer observation. A failed
+      // connection is health state, not an unapplied configuration change.
+      this.#applied.set(name, definition)
+    }
+    return this.#outcomeOf(name, action)
   }
 
   /** One server's state, as the reload that just touched it reports it. */
@@ -694,15 +820,15 @@ class McpRuntime implements HostMcpRuntime {
     this.#closed = true
     // An accepted reload either finishes or refuses to start a new client; the
     // closing pass below must see its final slot, not race it.
-    await Promise.allSettled(this.#reloads.values())
+    await Promise.allSettled([...this.#reloads.values()].map((state) => state.done))
     const failures: { server: string; message: string }[] = []
     await Promise.all(
       [...this.#slots.entries()].map(async ([server, slot]) => {
         if (slot.kind !== 'running') return
         try {
-          await slot.client.close()
-        } catch (error) {
-          failures.push({ server, message: detailOf(error) })
+          await closeConnection(slot.client)
+        } catch {
+          failures.push({ server, message: 'connection close failed' })
         }
       }),
     )
@@ -736,12 +862,11 @@ class McpRuntime implements HostMcpRuntime {
 /**
  * Validate the plugin's MCP configuration and start every server.
  *
- * Configuration defects throw here, before any process starts: a bad name or a
- * missing command is a plugin bug, not a server that mysteriously cannot run.
+ * Configuration defects throw before any network connection is attempted.
  * Startup failures are different — one unusable server is retained on its slot
  * and the other servers still start.
  *
- * @param config - the plugin's MCP configuration (`name → stdio entry`).
+ * @param config - the trusted plugin mapping of names to network endpoints.
  * @param options - environment and transport seams; production uses neither.
  * @returns a runtime whose servers have all been attempted.
  */

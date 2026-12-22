@@ -1807,7 +1807,7 @@ declare const tools: {
 - **workspace MCP**：`workspace open` 成功后自动启动该 ws 配置的全部 MCP server，不再默认停在 `stopped`；`workspace close` 按 §24.4 的 lease、优雅退出和 timeout 契约结束该 ws 的 MCP server。
 - `workspace open` 仍是同步调用：启动该 ws 配置的全部 server，并等待每个启动尝试结束。只要 `.mcp.json` 声明了 server，就同步产生一次 `mcp_startup` advisory，携带逐 server 的 running/error 结果；无配置 server 时不产生。单个 server 启动失败写入 advisory，不回滚已经打开的 workspace；LSP 仍按原规则懒启动。
 - **node/global MCP**：分别随 node/host 的生命周期启动并常驻，不参与 `workspace open`，也没有 idle TTL。
-- global server 的唯一配置源是 dsh-grimoire 插件的受信任 `mcp` 配置映射；v0 每项只支持 stdio 的 `command` / `args` / `env` / `cwd`，并沿用 workspace 配置对 `env` 值的 `${VAR}` 展开。不得从模型可写的 global files 读取配置，不为宿主再发明 `.mcp.json`，也不开放 remote transport。
+- **传输修订（取代 v0 的宿主 stdio 约定）**：global 仅允许 Streamable HTTP 和旧版 HTTP+SSE，唯一配置源是 dsh-grimoire 插件的受信任 `mcp` 映射；不得从模型可写的 global files 读取配置，不为宿主再发明 `.mcp.json`。node 和 workspace 由 weaved 直连，另支持 stdio。配置变化只提示，显式定向 reload 才应用；LSP 只读取 workspace 的 `.lsp.json`。
 - **TTL 只用于 workspace MCP**：`[mcp] idle_ms` 默认 `900000`（15 分钟），`0` 可禁用回收；node/global MCP 永不因 idle 被回收。
 - 对一个 workspace server 的 list、describe、call、resources、resource、reload 都刷新它的 idle deadline。有操作在途时不得回收；该次操作结束后重新计算 idle 窗口。
 - TTL 到期后节点结束 server 并发送现有 `mcp_idle_stopped`。之后的普通访问返回 `mcp_unavailable` + `idle_stopped`，**不隐式重启**；恢复入口是 `mcp_reload`。
@@ -1829,7 +1829,6 @@ declare const tools: {
 | 顺序 | 能力                                                                                                | 目标契约                                                                                                                                                                                              |
 | ---- | --------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 1    | [Prompts](https://modelcontextprotocol.io/specification/2026-07-28/server/prompts)                  | 增加 `mcp_prompt_ls` / `mcp_prompt`，对应 `prompts/list` / `prompts/get`；支持 arguments、分页和 `prompts/list_changed` 失效。Prompt 内容只作为不可信引用数据返回，不注入 system prompt，不自动执行。 |
-| 2    | Remote MCP transport                                                                                | 补 Streamable HTTP，覆盖全局非本地 MCP；node 同时支持本地 stdio 与 remote。node/global MCP 按 §24.1 常驻，不加 TTL；不新增模型动作。                                                                  |
 | 3    | [MRTR / elicitation](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr)  | 接 dsh `ask` 收集输入并重试原请求，不新增 `mcp_elicit`；`requestState` 原样回传，不解析、不修改。                                                                                                     |
 | 4    | [Resource subscriptions](https://modelcontextprotocol.io/specification/2026-07-28/server/resources) | 用 `subscriptions/listen` 接收单资源 `updated` 并使对应读取失效，不新增订阅工具；不新做旧式 `resources/subscribe` / `unsubscribe`。                                                                   |
 | 5    | [Completion](https://modelcontextprotocol.io/specification/2026-07-28/server/utilities/completion)  | 用 `completion/complete` 辅助 prompt 与 resource template 参数；先作为客户端能力，不急着增加模型工具。                                                                                                |
@@ -1839,7 +1838,7 @@ declare const tools: {
 
 - **Tasks**：等真实长任务 server 有需求再做；最新规范已将其移为官方扩展，不与核心能力切片混合。
 - **Roots / Sampling / Logging**：2026-07-28 已 Deprecated，新实现不添加。
-- **旧 HTTP+SSE**：已 Deprecated；新能力只做 Streamable HTTP，旧 SSE 仅作为确有存量 server 时的兼容项。
+- **旧 HTTP+SSE**：已 Deprecated；按 §24.1 支持显式配置的旧服务，不作为 Streamable HTTP 出错后的自动回退。
 - **stateless / `server/discover`**：协议版本迁移单独切片，不与 Prompts、transport 或生命周期改动混合。
 
 版本依据：[MCP 2026-07-28 changelog](https://modelcontextprotocol.io/specification/2026-07-28/changelog)。

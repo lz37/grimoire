@@ -127,7 +127,7 @@ export interface HostMcpToolDescription {
 /** One accepted host reload's final server state. */
 export interface HostMcpReloadOutcome {
   readonly server: string
-  readonly action: 'started' | 'restarted'
+  readonly action: 'started' | 'restarted' | 'removed'
   readonly status: 'running' | 'failed' | 'closed'
   readonly error?: { readonly code: string; readonly message: string; readonly data?: Json }
 }
@@ -137,7 +137,7 @@ export interface HostMcpReloadOutcome {
  *
  * The provider reads one shared Markdown page of the selected catalogue, or
  * performs one server/tool/argument exchange within its budget. It answers the
- * wire's own DTOs, owns the stdio runtime, the catalogue it enumerates and the
+ * wire's own DTOs, owns the network connections, the catalogue it enumerates and the
  * host result an oversized call stored; nothing here speaks an SDK type, parses
  * a selector, or reads a result file. Absent means the deployment has no host
  * MCP plane at all, so a `global` MCP call refuses rather than addressing a node.

@@ -4,7 +4,7 @@ import { z } from 'zod'
 
 import { createHostMcpRuntime } from '#dsh-grimoire/mcp/runtime'
 
-import { factoryOf, linkServer } from './support.js'
+import { ENDPOINT, factoryOf, linkedFactoryOf, linkServer } from './support.js'
 
 import type { McpServer } from '@modelcontextprotocol/server'
 
@@ -62,16 +62,254 @@ function registerHang(server: McpServer, started?: () => void): void {
 }
 
 describe('createHostMcpRuntime', () => {
+  it('observes without connecting and applies only the selected service version', async () => {
+    const gate = Promise.withResolvers<void>()
+    const connecting = Promise.withResolvers<void>()
+    const linked = linkedFactoryOf(
+      ['alpha', 'beta', 'gamma'].map((name) => ({ name, register: registerEcho })),
+      {
+        gate(name, attempt) {
+          if (name !== 'alpha' || attempt !== 2) return undefined
+          connecting.resolve()
+          return gate.promise
+        },
+      },
+    )
+    const initial = { alpha: { ...ENDPOINT, headers: { A: '1', B: '2' } }, beta: ENDPOINT }
+    const runtime = await createHostMcpRuntime(initial, { transport: linked.factory })
+    try {
+      expect(
+        runtime.observeConfig({
+          beta: ENDPOINT,
+          alpha: { ...ENDPOINT, headers: { b: '2', a: '1' } },
+        }),
+      ).toEqual([])
+      const update = { alpha: { ...ENDPOINT, url: 'https://example.test/new' }, gamma: ENDPOINT }
+      const modified = { family: 'mcp', kind: 'modified', server: 'alpha' }
+      const removed = { family: 'mcp', kind: 'removed', server: 'beta' }
+      const added = { family: 'mcp', kind: 'added', server: 'gamma' }
+      expect(runtime.observeConfig(update)).toEqual([modified, removed, added])
+      expect(runtime.observeConfig(update)).toEqual([])
+      expect(runtime.observeConfig(initial)).toEqual([])
+      expect(runtime.pendingConfig()).toEqual([])
+      runtime.observeConfig(update)
+      await expect(runtime.listTools('gamma')).rejects.toMatchObject({ code: 'bad_frame' })
+      expect(linked.started()).toEqual(['alpha', 'beta'])
+      const reload = runtime.reload('alpha', { timeout: 2000 })
+      await connecting.promise
+      const newer = { ...update, alpha: { ...ENDPOINT, url: 'https://example.test/newer' } }
+      expect(runtime.observeConfig(newer)).toEqual([modified])
+      gate.resolve()
+      await reload
+      expect(runtime.pendingConfig()).toEqual([modified, removed, added])
+      await runtime.reload('alpha', { timeout: 2000 })
+      expect(runtime.pendingConfig()).toEqual([removed, added])
+      await runtime.reload('gamma', { timeout: 2000 })
+      expect((await runtime.listTools('gamma')).map(nameOf)).toEqual(['echo'])
+      expect(linked.servers()[1].closes()).toBe(0)
+      expect((await runtime.listTools('beta')).map(nameOf)).toEqual(['echo'])
+      expect(await runtime.reload('beta', { timeout: 2000 })).toEqual([
+        { server: 'beta', action: 'removed', status: 'closed' },
+      ])
+      expect(linked.servers()[1].closes()).toBe(1)
+      expect(runtime.pendingConfig()).toEqual([])
+      expect(runtime.listServers().map(({ name }) => name)).toEqual(['alpha', 'gamma'])
+    } finally {
+      gate.resolve()
+      await shutdown(runtime, linked.servers())
+    }
+  })
+
+  it('coalesces duplicate reloads and serializes a newer definition behind one in flight', async () => {
+    const enteredA = Promise.withResolvers<void>()
+    const gateA = Promise.withResolvers<void>()
+    const enteredB = Promise.withResolvers<void>()
+    const gateB = Promise.withResolvers<void>()
+    const linked = linkedFactoryOf([{ name: 'alpha', register: registerEcho }], {
+      gate(_name, attempt) {
+        if (attempt === 2) {
+          enteredA.resolve()
+          return gateA.promise
+        }
+        if (attempt === 3) {
+          enteredB.resolve()
+          return gateB.promise
+        }
+        return undefined
+      },
+    })
+    const runtime = await createHostMcpRuntime({ alpha: ENDPOINT }, { transport: linked.factory })
+    try {
+      runtime.observeConfig({ alpha: { ...ENDPOINT, url: 'https://example.test/a' } })
+      const reloadA = runtime.reload('alpha', { timeout: 5000 })
+      await enteredA.promise
+      const duplicateA = runtime.reload('alpha', { timeout: 5000 })
+      expect(linked.started()).toEqual(['alpha', 'alpha'])
+      runtime.observeConfig({ alpha: { ...ENDPOINT, url: 'https://example.test/b' } })
+      const reloadB = runtime.reload('alpha', { timeout: 5000 })
+      // B is a different definition, so it waits behind A instead of joining it.
+      expect(linked.started()).toEqual(['alpha', 'alpha'])
+      gateA.resolve()
+      await enteredB.promise
+      const restarted = [{ server: 'alpha', action: 'restarted', status: 'running' }]
+      expect(await reloadA).toEqual(restarted)
+      expect(await duplicateA).toEqual(restarted)
+      expect(runtime.pendingConfig()).toEqual([
+        { family: 'mcp', kind: 'modified', server: 'alpha' },
+      ])
+      expect(linked.started()).toEqual(['alpha', 'alpha', 'alpha'])
+      gateB.resolve()
+      expect(await reloadB).toEqual(restarted)
+      expect(runtime.pendingConfig()).toEqual([])
+    } finally {
+      gateA.resolve()
+      gateB.resolve()
+      await shutdown(runtime, linked.servers())
+    }
+  })
+
+  it('serializes a newer reload even after the older caller times out', async () => {
+    const enteredA = Promise.withResolvers<void>()
+    const gateA = Promise.withResolvers<void>()
+    const linked = linkedFactoryOf([{ name: 'alpha', register: registerEcho }], {
+      gate(_name, attempt) {
+        if (attempt !== 2) return undefined
+        enteredA.resolve()
+        return gateA.promise
+      },
+    })
+    const runtime = await createHostMcpRuntime({ alpha: ENDPOINT }, { transport: linked.factory })
+    try {
+      runtime.observeConfig({ alpha: { ...ENDPOINT, url: 'https://example.test/a' } })
+      const timedOut = runtime.reload('alpha', { timeout: 25 })
+      await enteredA.promise
+      await expect(timedOut).rejects.toMatchObject({
+        code: 'timeout',
+        data: { reason: 'mcp_reload_in_progress', server: 'alpha' },
+      })
+      runtime.observeConfig({ alpha: { ...ENDPOINT, url: 'https://example.test/b' } })
+      const newer = runtime.reload('alpha', { timeout: 5000 })
+      expect(linked.started()).toEqual(['alpha', 'alpha'])
+      gateA.resolve()
+      expect(await newer).toEqual([{ server: 'alpha', action: 'restarted', status: 'running' }])
+      expect(linked.started()).toEqual(['alpha', 'alpha', 'alpha'])
+      expect(runtime.pendingConfig()).toEqual([])
+    } finally {
+      gateA.resolve()
+      await shutdown(runtime, linked.servers())
+    }
+  })
+
+  it('keeps only the newest follow-up when another definition arrives while it waits', async () => {
+    const enteredA = Promise.withResolvers<void>()
+    const gateA = Promise.withResolvers<void>()
+    const linked = linkedFactoryOf([{ name: 'alpha', register: registerEcho }], {
+      gate(_name, attempt) {
+        if (attempt !== 2) return undefined
+        enteredA.resolve()
+        return gateA.promise
+      },
+    })
+    const runtime = await createHostMcpRuntime({ alpha: ENDPOINT }, { transport: linked.factory })
+    try {
+      runtime.observeConfig({ alpha: { ...ENDPOINT, url: 'https://example.test/a' } })
+      const reloadA = runtime.reload('alpha', { timeout: 5000 })
+      await enteredA.promise
+      runtime.observeConfig({ alpha: { ...ENDPOINT, url: 'https://example.test/b' } })
+      const reloadB = runtime.reload('alpha', { timeout: 5000 })
+      runtime.observeConfig({ alpha: { ...ENDPOINT, url: 'https://example.test/c' } })
+      const reloadC = runtime.reload('alpha', { timeout: 5000 })
+      expect(linked.started()).toEqual(['alpha', 'alpha'])
+      gateA.resolve()
+      const restarted = [{ server: 'alpha', action: 'restarted', status: 'running' }]
+      expect(await reloadA).toEqual(restarted)
+      expect(await reloadB).toEqual(restarted)
+      expect(await reloadC).toEqual(restarted)
+      expect(linked.started()).toEqual(['alpha', 'alpha', 'alpha'])
+      expect(runtime.pendingConfig()).toEqual([])
+    } finally {
+      gateA.resolve()
+      await shutdown(runtime, linked.servers())
+    }
+  })
+
+  it('removes an in-flight addition deleted before it applied', async () => {
+    const enteredAdd = Promise.withResolvers<void>()
+    const gateAdd = Promise.withResolvers<void>()
+    const linked = linkedFactoryOf([{ name: 'alpha', register: registerEcho }], {
+      gate(_name, attempt) {
+        if (attempt !== 1) return undefined
+        enteredAdd.resolve()
+        return gateAdd.promise
+      },
+    })
+    const runtime = await createHostMcpRuntime({}, { transport: linked.factory })
+    try {
+      expect(runtime.observeConfig({ alpha: ENDPOINT })).toEqual([
+        { family: 'mcp', kind: 'added', server: 'alpha' },
+      ])
+      const added = runtime.reload('alpha', { timeout: 5000 })
+      await enteredAdd.promise
+      expect(runtime.observeConfig({})).toEqual([])
+      const removedAll = runtime.reload(undefined, { timeout: 5000 })
+      const removedNamed = runtime.reload('alpha', { timeout: 5000 })
+      expect(linked.started()).toEqual(['alpha'])
+      gateAdd.resolve()
+      expect(await added).toEqual([{ server: 'alpha', action: 'started', status: 'running' }])
+      const removed = [{ server: 'alpha', action: 'removed', status: 'closed' }]
+      expect(await removedAll).toEqual(removed)
+      expect(await removedNamed).toEqual(removed)
+      expect(runtime.listServers()).toEqual([])
+      expect(runtime.pendingConfig()).toEqual([])
+      expect(linked.started()).toEqual(['alpha'])
+      expect(linked.servers()[0].closes()).toBe(1)
+    } finally {
+      gateAdd.resolve()
+      await shutdown(runtime, linked.servers())
+    }
+  })
+
+  it('never applies a newer observed configuration without a reload request', async () => {
+    const enteredA = Promise.withResolvers<void>()
+    const gateA = Promise.withResolvers<void>()
+    const linked = linkedFactoryOf([{ name: 'alpha', register: registerEcho }], {
+      gate(_name, attempt) {
+        if (attempt !== 2) return undefined
+        enteredA.resolve()
+        return gateA.promise
+      },
+    })
+    const runtime = await createHostMcpRuntime({ alpha: ENDPOINT }, { transport: linked.factory })
+    try {
+      runtime.observeConfig({ alpha: { ...ENDPOINT, url: 'https://example.test/a' } })
+      const reloadA = runtime.reload('alpha', { timeout: 5000 })
+      await enteredA.promise
+      runtime.observeConfig({ alpha: { ...ENDPOINT, url: 'https://example.test/b' } })
+      expect(linked.started()).toEqual(['alpha', 'alpha'])
+      gateA.resolve()
+      expect(await reloadA).toEqual([{ server: 'alpha', action: 'restarted', status: 'running' }])
+      expect(runtime.pendingConfig()).toEqual([
+        { family: 'mcp', kind: 'modified', server: 'alpha' },
+      ])
+      expect(linked.started()).toEqual(['alpha', 'alpha'])
+      expect(await runtime.reload('alpha', { timeout: 5000 })).toEqual([
+        { server: 'alpha', action: 'restarted', status: 'running' },
+      ])
+      expect(runtime.pendingConfig()).toEqual([])
+      expect(linked.started()).toEqual(['alpha', 'alpha', 'alpha'])
+    } finally {
+      gateA.resolve()
+      await shutdown(runtime, linked.servers())
+    }
+  })
+
   it('starts every configured server and retains one that cannot start', async () => {
     const alpha = await linkServer('alpha', registerEcho)
     const transport: McpTransportFactory = (launch) => {
       if (launch.name === 'broken') throw new Error('cannot start broken')
       return factoryOf([alpha])(launch)
     }
-    const runtime = await createHostMcpRuntime(
-      { broken: { command: 'nope' }, alpha: { command: 'alpha' } },
-      { transport },
-    )
+    const runtime = await createHostMcpRuntime({ broken: ENDPOINT, alpha: ENDPOINT }, { transport })
     try {
       expect(runtime.listServers()).toEqual([
         { name: 'alpha', status: 'running' },
@@ -80,7 +318,7 @@ describe('createHostMcpRuntime', () => {
           status: 'failed',
           error: {
             code: 'mcp_unavailable',
-            message: expect.stringContaining('cannot start broken'),
+            message: expect.stringContaining('connection failed'),
             data: { reason: 'mcp_start_failed', server: 'broken' },
           },
         },
@@ -111,7 +349,7 @@ describe('createHostMcpRuntime', () => {
       throw new Error('a launch with a missing variable must not reach the transport')
     }
     const runtime = await createHostMcpRuntime(
-      { secret: { command: 'x', env: { TOKEN: '${MISSING_TOKEN}' } } },
+      { secret: { ...ENDPOINT, headers: { Authorization: 'Bearer ${MISSING_TOKEN}' } } },
       { environment: {}, transport },
     )
     try {
@@ -122,11 +360,11 @@ describe('createHostMcpRuntime', () => {
           status: 'failed',
           error: {
             code: 'upstream_error',
-            message: expect.stringContaining('MISSING_TOKEN'),
+            message: expect.stringContaining('required header variable is missing'),
             data: {
               reason: 'mcp_env_missing',
               server: 'secret',
-              variable: 'MISSING_TOKEN',
+              field: 'headers',
             },
           },
         },
@@ -139,7 +377,7 @@ describe('createHostMcpRuntime', () => {
   it('answers the current catalog every time, never a held one', async () => {
     const alpha = await linkServer('alpha', registerEcho)
     const runtime = await createHostMcpRuntime(
-      { alpha: { command: 'alpha' } },
+      { alpha: ENDPOINT },
       { transport: factoryOf([alpha]) },
     )
     try {
@@ -162,7 +400,7 @@ describe('createHostMcpRuntime', () => {
       }))
     })
     const runtime = await createHostMcpRuntime(
-      { alpha: { command: 'alpha' } },
+      { alpha: ENDPOINT },
       { transport: factoryOf([alpha]) },
     )
     try {
@@ -180,7 +418,7 @@ describe('createHostMcpRuntime', () => {
   it('calls an unknown tool as the upstream error it is', async () => {
     const alpha = await linkServer('alpha', registerEcho)
     const runtime = await createHostMcpRuntime(
-      { alpha: { command: 'alpha' } },
+      { alpha: ENDPOINT },
       { transport: factoryOf([alpha]) },
     )
     try {
@@ -198,7 +436,7 @@ describe('createHostMcpRuntime', () => {
   it('requires a positive whole millisecond budget before it calls anything', async () => {
     const alpha = await linkServer('alpha', registerEcho)
     const runtime = await createHostMcpRuntime(
-      { alpha: { command: 'alpha' } },
+      { alpha: ENDPOINT },
       { transport: factoryOf([alpha]) },
     )
     try {
@@ -216,7 +454,7 @@ describe('createHostMcpRuntime', () => {
   it('cancels the upstream call when the budget expires', async () => {
     const alpha = await linkServer('alpha', (server: McpServer) => registerHang(server))
     const runtime = await createHostMcpRuntime(
-      { alpha: { command: 'alpha' } },
+      { alpha: ENDPOINT },
       { transport: factoryOf([alpha]) },
     )
     try {
@@ -235,7 +473,7 @@ describe('createHostMcpRuntime', () => {
       registerHang(server, markStarted),
     )
     const runtime = await createHostMcpRuntime(
-      { alpha: { command: 'alpha' } },
+      { alpha: ENDPOINT },
       { transport: factoryOf([alpha]) },
     )
     try {
@@ -270,7 +508,7 @@ describe('createHostMcpRuntime', () => {
     const alpha = await linkServer('alpha', registerEcho)
     const beta = await linkServer('beta', registerEcho)
     const runtime = await createHostMcpRuntime(
-      { alpha: { command: 'alpha' }, beta: { command: 'beta' } },
+      { alpha: ENDPOINT, beta: ENDPOINT },
       { transport: factoryOf([alpha, beta]) },
     )
     try {
@@ -297,10 +535,7 @@ describe('createHostMcpRuntime', () => {
       attempts += 1
       throw new Error('down')
     }
-    const runtime = await createHostMcpRuntime(
-      { alpha: { command: 'alpha' } },
-      { transport, environment: {} },
-    )
+    const runtime = await createHostMcpRuntime({ alpha: ENDPOINT }, { transport, environment: {} })
     try {
       await expect(runtime.listTools('alpha')).rejects.toMatchObject({
         code: 'mcp_unavailable',
@@ -336,7 +571,7 @@ describe('createHostMcpRuntime', () => {
       )
     })
     const runtime = await createHostMcpRuntime(
-      { alpha: { command: 'alpha' } },
+      { alpha: ENDPOINT },
       { transport: factoryOf([alpha]) },
     )
     try {

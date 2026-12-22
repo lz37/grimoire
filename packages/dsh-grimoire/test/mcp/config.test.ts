@@ -1,178 +1,170 @@
-import { getDefaultEnvironment } from '@modelcontextprotocol/client/stdio'
+import { randomUUID } from 'node:crypto'
+import { existsSync } from 'node:fs'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import { CoreError } from 'arcanist'
 import { describe, expect, it } from 'vitest'
 
-import { expandEnvValue, normalizeMcpConfig, resolveMcpLaunch } from '#dsh-grimoire/mcp/config'
-import { stdioServerParameters } from '#dsh-grimoire/mcp/transport'
+import { normalizeMcpConfig, resolveMcpLaunch } from '#dsh-grimoire/mcp/config'
+import { createHostMcpRuntime } from '#dsh-grimoire/mcp/runtime'
 
-import type { CoreError } from 'arcanist'
+import { ENDPOINT, factoryOf, linkServer } from './support.js'
 
-/** Run a call that must fail and return its error for inspection. */
-function thrown(run: () => unknown): CoreError {
-  try {
-    run()
-  } catch (error) {
-    return error as CoreError
-  }
-  throw new Error('expected the call to fail')
-}
-
-describe('normalizeMcpConfig', () => {
-  it('accepts an absent configuration as an empty runtime', () => {
+describe('trusted global MCP configuration', () => {
+  it('treats absence as empty but rejects malformed mappings and invalid names', () => {
     expect(normalizeMcpConfig(undefined)).toEqual([])
     expect(normalizeMcpConfig(null)).toEqual([])
     expect(normalizeMcpConfig({})).toEqual([])
-  })
-
-  it('normalizes every entry and orders them by name', () => {
-    const definitions = normalizeMcpConfig({
-      zeta: { command: 'zeta-server', args: ['--stdio'], env: { TOKEN: '${TOKEN}' } },
-      alpha: { command: 'alpha-server', cwd: '/srv/alpha', editorOnly: true },
-    })
-    expect(definitions).toEqual([
-      {
-        name: 'alpha',
-        command: 'alpha-server',
-        args: [],
-        env: {},
-        cwd: '/srv/alpha',
-      },
-      {
-        name: 'zeta',
-        command: 'zeta-server',
-        args: ['--stdio'],
-        env: { TOKEN: '${TOKEN}' },
-      },
-    ])
-  })
-
-  it('refuses a name the wire cannot address', () => {
-    for (const name of ['', 'Alpha', 'a b', '.', '..']) {
-      const error = thrown(() => normalizeMcpConfig({ [name]: { command: 'x' } }))
-      expect(error.code).toBe('bad_frame')
-      expect(error.data).toMatchObject({ reason: 'invalid_config', field: 'name' })
+    for (const config of [[], 42, 'bad', { alpha: null }, { alpha: [] }]) {
+      expect(() => normalizeMcpConfig(config)).toThrow(CoreError)
+    }
+    for (const name of ['', '.', '..', 'bad name', 'bad/name']) {
+      expect(() => normalizeMcpConfig({ [name]: ENDPOINT })).toThrow(/name/)
     }
   })
 
-  it('refuses a non-object configuration and non-object entries', () => {
-    expect(thrown(() => normalizeMcpConfig([])).data).toMatchObject({ reason: 'invalid_config' })
-    expect(thrown(() => normalizeMcpConfig({ alpha: 'x' })).data).toMatchObject({
-      reason: 'invalid_config',
-      server: 'alpha',
-    })
-  })
-
-  it('refuses entries that cannot describe a stdio server', () => {
-    expect(thrown(() => normalizeMcpConfig({ alpha: {} })).data).toMatchObject({
-      server: 'alpha',
-      field: 'command',
-    })
-    expect(thrown(() => normalizeMcpConfig({ alpha: { command: '   ' } })).data).toMatchObject({
-      server: 'alpha',
-      field: 'command',
-    })
-    expect(
-      thrown(() => normalizeMcpConfig({ alpha: { command: 'x', args: 'y' } })).data,
-    ).toMatchObject({ server: 'alpha', field: 'args' })
-    expect(
-      thrown(() => normalizeMcpConfig({ alpha: { command: 'x', args: ['y', 1] } })).data,
-    ).toMatchObject({ server: 'alpha', field: 'args' })
-    expect(
-      thrown(() => normalizeMcpConfig({ alpha: { command: 'x', env: [] } })).data,
-    ).toMatchObject({ server: 'alpha', field: 'env' })
-    expect(
-      thrown(() => normalizeMcpConfig({ alpha: { command: 'x', env: { A: 1 } } })).data,
-    ).toMatchObject({ server: 'alpha', field: 'env' })
-    expect(
-      thrown(() => normalizeMcpConfig({ alpha: { command: 'x', cwd: '' } })).data,
-    ).toMatchObject({ server: 'alpha', field: 'cwd' })
-  })
-
-  it('refuses a remote entry rather than running the wrong transport', () => {
-    const error = thrown(() =>
-      normalizeMcpConfig({ remote: { command: 'x', url: 'https://example.test/mcp' } }),
-    )
-    expect(error.code).toBe('mcp_unsupported')
-    expect(error.data).toMatchObject({ reason: 'mcp_unsupported', server: 'remote', field: 'url' })
-  })
-})
-
-describe('expandEnvValue', () => {
-  const lookup = (name: string): string | undefined =>
-    ({ ROOT: '/srv', TOKEN: 'secret' } as Record<string, string>)[name]
-
-  it('replaces every identifier placeholder', () => {
-    expect(expandEnvValue('${ROOT}/bin:${TOKEN}', 'alpha', lookup)).toBe('/srv/bin:secret')
-  })
-
-  it('leaves text that is not a placeholder exactly as written', () => {
-    expect(expandEnvValue('$ROOT ${} ${1A} ${ROOT', 'alpha', lookup)).toBe('$ROOT ${} ${1A} ${ROOT')
-    expect(expandEnvValue('${ROOT}${}', 'alpha', lookup)).toBe('/srv${}')
-  })
-
-  it('fails one variable by name instead of substituting an empty string', () => {
-    const error = thrown(() => expandEnvValue('${MISSING}', 'alpha', lookup))
-    expect(error.code).toBe('upstream_error')
-    expect(error.data).toMatchObject({
-      reason: 'mcp_env_missing',
-      server: 'alpha',
-      variable: 'MISSING',
-    })
-  })
-})
-
-describe('resolveMcpLaunch', () => {
-  it('expands env only, never the command or an argument', () => {
-    const definition = normalizeMcpConfig({
+  it('normalizes endpoints by server name and resolves only header references at connection time', () => {
+    const token = randomUUID()
+    const [first, second] = normalizeMcpConfig({
+      zebra: ENDPOINT,
       alpha: {
-        command: '${ROOT}/bin/server',
-        args: ['--token', '${TOKEN}'],
-        env: { TOKEN: '${TOKEN}', LITERAL: '$ROOT' },
-        cwd: '${ROOT}',
+        type: 'http',
+        url: 'https://EXAMPLE.test',
+        headers: { Authorization: 'Bearer ${ONE}${TWO}' },
       },
-    })[0]
-    const launch = resolveMcpLaunch(definition, { TOKEN: 'secret', ROOT: '/srv' })
-    expect(launch).toEqual({
-      name: 'alpha',
-      command: '${ROOT}/bin/server',
-      args: ['--token', '${TOKEN}'],
-      env: { TOKEN: 'secret', LITERAL: '$ROOT' },
-      cwd: '${ROOT}',
     })
-  })
-
-  it('retains the missing-variable failure for the one server', () => {
-    const definition = normalizeMcpConfig({ alpha: { command: 'x', env: { A: '${A}' } } })[0]
-    const error = thrown(() => resolveMcpLaunch(definition, {}))
-    expect(error.data).toMatchObject({ reason: 'mcp_env_missing', variable: 'A' })
-  })
-})
-
-describe('stdioServerParameters', () => {
-  it('layers configured env over the SDK defaults and keeps the argument vector', () => {
-    const saved = process.env.DSH_MCP_TEST_SENTINEL
-    process.env.DSH_MCP_TEST_SENTINEL = 'present-in-the-parent'
-    try {
-      const parameters = stdioServerParameters({
-        name: 'alpha',
-        command: 'server',
-        args: ['--stdio'],
-        env: { TOKEN: 'secret', PATH: '/override/bin' },
-        cwd: '/srv/alpha',
-      })
-      expect(parameters).toMatchObject({
-        command: 'server',
-        args: ['--stdio'],
-        cwd: '/srv/alpha',
-      })
-      expect(parameters.env).toMatchObject({ TOKEN: 'secret', PATH: '/override/bin' })
-      expect(parameters.env).not.toHaveProperty('DSH_MCP_TEST_SENTINEL')
-    } finally {
-      if (saved === undefined) delete process.env.DSH_MCP_TEST_SENTINEL
-      else process.env.DSH_MCP_TEST_SENTINEL = saved
-    }
-    const defaults = stdioServerParameters({ name: 'alpha', command: 'x', args: [], env: {} })
-    expect(Object.keys(defaults.env ?? {}).toSorted()).toEqual(
-      Object.keys(getDefaultEnvironment()).toSorted(),
+    expect(first).toMatchObject({
+      name: 'alpha',
+      type: 'http',
+      url: 'https://example.test/',
+      headers: { authorization: 'Bearer ${ONE}${TWO}' },
+    })
+    expect(second).toMatchObject({ name: 'zebra', type: 'sse' })
+    const resolved = resolveMcpLaunch(first, { ONE: token.slice(0, 10), TWO: token.slice(10) })
+    expect(resolved.headers.authorization === `Bearer ${token}`).toBe(true)
+    expect(() => resolveMcpLaunch(first, { ONE: token, TWO: '\r\nextra: value' })).toThrow(
+      /headers/,
     )
+    expect(() => resolveMcpLaunch(first, { ONE: token })).toThrow(/missing/)
+  })
+
+  it('rejects non-network and mixed entries without exposing field values', () => {
+    const secret = randomUUID()
+    for (const entry of [
+      {},
+      { type: secret },
+      { type: 'http' },
+      { ...ENDPOINT, url: 42 },
+      ...['command', 'args', 'cwd', 'env'].map((field) => ({ ...ENDPOINT, [field]: secret })),
+      ...[
+        'relative',
+        'http:relative',
+        'https:///path',
+        'ftp://example.test',
+        'https://@example.test',
+        `https://user:${secret}@example.test`,
+      ].map((url) => ({ ...ENDPOINT, url })),
+      { ...ENDPOINT, allowInsecureHttp: 'true' },
+      ...[
+        [],
+        null,
+        { X: 3 },
+        { 'bad name': secret },
+        { X: '1', x: '2' },
+        { Host: secret },
+        { 'mcp-session-id': secret },
+        { authorization: secret },
+        { a: `${secret}\n` },
+      ].map((headers) => ({ ...ENDPOINT, headers })),
+    ]) {
+      try {
+        normalizeMcpConfig({ alpha: entry })
+        throw new Error('invalid configuration accepted')
+      } catch (error) {
+        expect(error).toMatchObject({
+          code: 'bad_frame',
+          data: { reason: 'invalid_config', server: 'alpha', field: expect.any(String) },
+        })
+        expect(`${String(error)} ${JSON.stringify(error)}`.includes(secret)).toBe(false)
+      }
+    }
+  })
+
+  it('permits plaintext only on loopback or explicitly trusted private IPs without credentials', () => {
+    const headers = { Authorization: 'Bearer ${TOKEN}' }
+    for (const host of [
+      '127.0.0.1',
+      'localhost',
+      '[::1]',
+      '[::ffff:127.0.0.1]',
+      '[::ffff:7f00:1]',
+    ]) {
+      const url = `http://${host}/mcp`
+      expect(normalizeMcpConfig({ a: { ...ENDPOINT, url, headers } })[0].url).toBe(
+        new URL(url).href,
+      )
+    }
+    const malformed = 'http://[::ffff:7f00:1:2]/mcp'
+    expect(() => normalizeMcpConfig({ a: { ...ENDPOINT, url: malformed } })).toThrow(/TLS/)
+    expect(() =>
+      normalizeMcpConfig({
+        a: { ...ENDPOINT, url: malformed, allowInsecureHttp: true, headers },
+      }),
+    ).toThrow(/TLS/)
+    for (const host of ['10.0.0.1', '192.168.0.1', '172.31.0.1', '[fd00::1]']) {
+      const entry = { ...ENDPOINT, url: `http://${host}` }
+      expect(() => normalizeMcpConfig({ a: entry })).toThrow(/TLS/)
+      const trusted = { ...entry, allowInsecureHttp: true }
+      expect(normalizeMcpConfig({ a: trusted })[0].url).toBe(`${entry.url}/`)
+      expect(() => normalizeMcpConfig({ a: { ...trusted, headers } })).toThrow(/headers/)
+    }
+    for (const host of ['example.test', '172.32.0.1', '10.example.test', '[2001:db8::1]']) {
+      expect(() =>
+        normalizeMcpConfig({ a: { ...ENDPOINT, url: `http://${host}`, allowInsecureHttp: true } }),
+      ).toThrow(/TLS/)
+    }
+  })
+
+  it('rejects every stdio spelling at startup and reload without spawning or disturbing the old connection', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'grimoire-no-spawn-'))
+    const marker = join(root, 'started')
+    const program = {
+      command: process.execPath,
+      args: ['-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'started')`],
+    }
+    const alpha = await linkServer('alpha', (server) => {
+      server.registerTool('active', {}, () => ({ content: [] }))
+    })
+    const runtime = await createHostMcpRuntime(
+      { alpha: ENDPOINT },
+      { transport: factoryOf([alpha]) },
+    )
+    try {
+      for (const entry of [program, { type: 'stdio', ...program }, { ...ENDPOINT, ...program }]) {
+        const config = { alpha: entry }
+        await expect(createHostMcpRuntime(config)).rejects.toMatchObject({
+          code: 'bad_frame',
+          message: expect.stringMatching(/node:.*ws:/),
+        })
+        expect(runtime.observeConfig(config)).toEqual([{ family: 'mcp', kind: 'invalid' }])
+        expect(runtime.observeConfig(config)).toEqual([])
+        expect(runtime.pendingConfig()).toEqual([{ family: 'mcp', kind: 'invalid' }])
+        await expect(runtime.reload('alpha', { timeout: 1000 })).rejects.toMatchObject({
+          code: 'bad_frame',
+          data: { reason: 'invalid_config', server: 'alpha' },
+        })
+        expect(await runtime.listTools('alpha')).toMatchObject([{ name: 'active' }])
+        expect(runtime.observeConfig({ alpha: ENDPOINT })).toEqual([])
+        expect(runtime.pendingConfig()).toEqual([])
+      }
+      expect(alpha.closes()).toBe(0)
+      expect(existsSync(marker)).toBe(false)
+    } finally {
+      await runtime.close()
+      await alpha.server.close()
+      await rm(root, { recursive: true, force: true })
+    }
   })
 })

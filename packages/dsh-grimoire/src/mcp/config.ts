@@ -1,286 +1,179 @@
+import { isIPv4 } from 'node:net'
+
 import { CoreError } from 'arcanist'
-import { NODE_NAME_REGEX } from 'sigil'
+import { isNodeName } from 'sigil'
 
-/**
- * The plugin's MCP configuration: stdio servers and nothing else.
- *
- * The dsh-grimoire plugin owns this configuration; it is read from the plugin
- * row, never from a file a model could write. One entry is a program and its
- * argument vector — never a shell line — plus environment additions that may
- * carry `${NAME}` placeholders.
- *
- * A remote transport is not part of this shape. An entry that names a `url` is
- * refused rather than interpreted, so a configuration copied from an editor's
- * MCP file cannot silently become an HTTP client.
- */
-
-/** One configured server, exactly as the plugin configuration spells it. */
+/** Only trusted plugin configuration can select a global endpoint. */
 export interface McpServerConfigEntry {
-  /** Program to run; never a shell line. */
-  readonly command: string
-  /** Arguments passed as one vector. */
-  readonly args?: readonly string[]
-  /** Environment additions; values may carry `${NAME}` placeholders. */
-  readonly env?: Readonly<Record<string, string>>
-  /** Working directory for the child process. */
-  readonly cwd?: string
+  readonly type: 'http' | 'sse'
+  readonly url: string
+  readonly headers?: Readonly<Record<string, string>>
+  readonly allowInsecureHttp?: boolean
 }
 
-/** Every configured server, keyed by its address. */
 export type McpServerConfig = Readonly<Record<string, McpServerConfigEntry>>
 
-/**
- * One validated server whose `env` placeholders are still unexpanded.
- *
- * Expansion happens when the server starts, not when the plugin loads: a
- * variable that appears later still works, and a missing one fails exactly that
- * server instead of the whole runtime.
- */
-export interface McpServerDefinition {
-  /** Configured name, the selector `mcp_ls` and `mcp_tool_call` use. */
+/** Normalized, unexpanded configuration. No resolved secrets enter the change ledger. */
+export interface McpServerDefinition extends Required<McpServerConfigEntry> {
   readonly name: string
-  /** Program to run. */
-  readonly command: string
-  /** Argument vector, never expanded. */
-  readonly args: readonly string[]
-  /** Environment additions with `${NAME}` still in place. */
-  readonly env: Readonly<Record<string, string>>
-  /** Working directory, when the configuration names one. */
-  readonly cwd?: string
 }
 
-/** One server whose placeholders have been resolved; what a transport spawns. */
-export interface McpLaunch {
-  /** Configured name. */
-  readonly name: string
-  /** Program to run. */
-  readonly command: string
-  /** Argument vector, never expanded. */
-  readonly args: readonly string[]
-  /** Environment additions with every `${NAME}` resolved. */
-  readonly env: Readonly<Record<string, string>>
-  /** Working directory, when the configuration names one. */
-  readonly cwd?: string
-}
+/** Headers are resolved afresh for this connection only. */
+export type McpLaunch = Omit<McpServerDefinition, 'allowInsecureHttp'>
 
-/** `data.reason` for a configuration this runtime cannot accept. */
 export const REASON_MCP_INVALID_CONFIG = 'invalid_config'
-
-/** `data.reason` for an `env` value naming a variable this host does not have. */
 export const REASON_MCP_ENV_MISSING = 'mcp_env_missing'
 
-/** The one name grammar every MCP server address follows. */
-const SERVER_NAME = new RegExp(NODE_NAME_REGEX)
+const RESERVED: Record<string, true> = {
+  accept: true,
+  'content-type': true,
+  'content-length': true,
+  'transfer-encoding': true,
+  connection: true,
+  host: true,
+  'keep-alive': true,
+  'proxy-connection': true,
+  te: true,
+  trailer: true,
+  upgrade: true,
+  'last-event-id': true,
+  expect: true,
+}
+const CREDENTIAL =
+  /(?:^|[-_])(?:auth|authorization|api[-_]?key|token|cookie|secret|password)(?:[-_]|$)/i
+const VARIABLE = /\$\{[A-Za-z_][A-Za-z0-9_]*\}/
+const HEADER_VALUE = /^[\t -~]*$/
 
-/**
- * One configuration defect, coded like the failures this surface already uses.
- *
- * @param message - model-facing detail naming the entry and the field.
- * @param data - structured fields; `server` is present whenever one entry is at
- * fault rather than the whole record.
- * @returns never; the failure is thrown.
- */
-function invalid(message: string, data: Record<string, string>): never {
-  throw new CoreError('bad_frame', message, { reason: REASON_MCP_INVALID_CONFIG, ...data })
+function invalid(server: string | undefined, field: string, detail: string): never {
+  const label = server === undefined ? 'MCP configuration' : `MCP server ${server}`
+  throw new CoreError('bad_frame', `${label}: ${field} ${detail}`, {
+    reason: REASON_MCP_INVALID_CONFIG,
+    field,
+    ...(server === undefined ? {} : { server }),
+  })
 }
 
-/** The one record field, or `undefined` when the value is not one. */
-function recordOf(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined
-}
-
-/**
- * Validate one configured entry into its normalized definition.
- *
- * Unknown fields are ignored, matching the node's own `.mcp.json` reader: a
- * configuration that carries an editor-specific annotation is still usable.
- * `url` is the exception — it asks for a transport this runtime does not have,
- * so accepting the entry would run the wrong thing.
- *
- * @param name - configured server name, already grammatical.
- * @param entry - the raw configuration value.
- * @returns the normalized definition.
- */
-function definitionOf(name: string, entry: unknown): McpServerDefinition {
-  const body = recordOf(entry)
-  if (body === undefined) {
-    invalid(`MCP server \`${name}\` must be an object`, { server: name })
-  }
-  if ('url' in body) {
-    throw new CoreError(
-      'mcp_unsupported',
-      `MCP server \`${name}\` configures a remote url; this runtime starts stdio servers only`,
-      { reason: 'mcp_unsupported', server: name, field: 'url' },
-    )
-  }
-  const command = body.command
-  if (typeof command !== 'string' || command.trim().length === 0) {
-    invalid(`MCP server \`${name}\` must declare a non-empty command`, {
-      server: name,
-      field: 'command',
-    })
-  }
-  const declaredArgs = body.args
-  if (declaredArgs !== undefined && !Array.isArray(declaredArgs)) {
-    invalid(`MCP server \`${name}\` has args that are not an array`, {
-      server: name,
-      field: 'args',
-    })
-  }
-  const args: string[] = []
-  for (const argument of declaredArgs ?? []) {
-    if (typeof argument !== 'string') {
-      invalid(`MCP server \`${name}\` has a non-string argument`, {
-        server: name,
-        field: 'args',
-      })
-    }
-    args.push(argument)
-  }
-  const declaredEnv = body.env
-  if (declaredEnv !== undefined) {
-    const envRecord = recordOf(declaredEnv)
-    if (envRecord === undefined) {
-      invalid(`MCP server \`${name}\` has env that is not an object`, {
-        server: name,
-        field: 'env',
-      })
-    }
-  }
-  const env: Record<string, string> = {}
-  for (const [key, value] of Object.entries(recordOf(declaredEnv) ?? {})) {
-    if (typeof value !== 'string') {
-      invalid(`MCP server \`${name}\` has a non-string env value for ${key}`, {
-        server: name,
-        field: 'env',
-      })
-    }
-    env[key] = value
-  }
-  const cwd = body.cwd
-  if (cwd !== undefined && (typeof cwd !== 'string' || cwd.length === 0)) {
-    invalid(`MCP server \`${name}\` has cwd that is not a non-empty string`, {
-      server: name,
-      field: 'cwd',
-    })
-  }
-  return {
-    name,
-    command,
-    args,
-    env,
-    ...(cwd === undefined ? {} : { cwd }),
-  }
-}
-
-/**
- * Validate the plugin's MCP configuration into definitions ordered by name.
- *
- * An absent configuration is an empty runtime rather than an error; anything
- * else that cannot describe a stdio server is refused with the entry named, so
- * a typo cannot look like a deployment that simply has no MCP servers.
- *
- * @param config - the plugin's MCP configuration value.
- * @returns every configured server, ordered by name.
- */
-export function normalizeMcpConfig(config: unknown): readonly McpServerDefinition[] {
-  if (config === undefined || config === null) return []
-  const servers = recordOf(config)
-  if (servers === undefined) {
-    invalid('MCP configuration must be a record of server names to entries', {})
-  }
-  const definitions: McpServerDefinition[] = []
-  for (const [name, entry] of Object.entries(servers)) {
-    if (!SERVER_NAME.test(name) || name === '.' || name === '..') {
-      invalid(
-        `MCP server name ${JSON.stringify(name)} must match ${NODE_NAME_REGEX} and must not be a dot path segment`,
-        { server: name, field: 'name' },
-      )
-    }
-    definitions.push(definitionOf(name, entry))
-  }
-  return definitions.toSorted((left, right) =>
-    left.name < right.name ? -1 : left.name > right.name ? 1 : 0,
+function record(value: unknown): value is Record<string, unknown> {
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null)
   )
 }
 
-/**
- * Replace every `${NAME}` in `value` from `lookup`.
- *
- * The node's expansion semantics, spelled the same way: only an identifier is a
- * variable, `command`, `args` and `cwd` are never touched, and a variable the
- * host does not have is an error naming the server and the variable rather than
- * an empty string that could look like a working configuration.
- *
- * @param value - one `env` value, placeholders unexpanded.
- * @param server - the server the value belongs to, for the failure.
- * @param lookup - resolves one variable name, or `undefined` when it is unset.
- * @returns the value with every recognized placeholder resolved.
- */
-export function expandEnvValue(
-  value: string,
-  server: string,
-  lookup: (name: string) => string | undefined,
-): string {
-  let out = ''
-  let rest = value
-  for (;;) {
-    const start = rest.indexOf('${')
-    if (start < 0) break
-    out += rest.slice(0, start)
-    const after = rest.slice(start + 2)
-    const end = after.indexOf('}')
-    if (end < 0) {
-      out += rest.slice(start)
-      return out
-    }
-    const name = after.slice(0, end)
-    const stop = start + 2 + end + 1
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
-      out += rest.slice(start, stop)
-      rest = rest.slice(stop)
-      continue
-    }
-    const resolved = lookup(name)
-    if (resolved === undefined) {
-      throw new CoreError(
-        'upstream_error',
-        `MCP server ${server} needs environment variable ${name}, which this host does not have`,
-        { reason: REASON_MCP_ENV_MISSING, server, variable: name },
-      )
-    }
-    out += resolved
-    rest = rest.slice(stop)
+/** URL has already canonicalized numeric IPv4 and compressed IPv6 spellings. */
+function addressScope(host: string): 'loopback' | 'private' | 'public' {
+  if (
+    host === 'localhost' ||
+    host === '[::1]' ||
+    /^\[::ffff:7f[\da-f]{2}:[\da-f]{1,4}\]$/.test(host)
+  )
+    return 'loopback'
+  if (isIPv4(host)) {
+    const [first, second] = host.split('.').map(Number)
+    if (first === 127) return 'loopback'
+    if (
+      first === 10 ||
+      (first === 172 && second >= 16 && second <= 31) ||
+      (first === 192 && second === 168) ||
+      (first === 169 && second === 254)
+    )
+      return 'private'
   }
-  return out + rest
+  if (/^\[(?:f[cd][\da-f]{2}|fe[89ab][\da-f]):/.test(host)) return 'private'
+  return 'public'
 }
 
-/**
- * Resolve one definition into the launch a transport spawns.
- *
- * Only `env` is expanded; a `${...}` in a command or an argument is a literal
- * string because expanding it would let a shell-looking placeholder change what
- * runs.
- *
- * @param definition - one configured server.
- * @param environment - the host environment placeholders resolve against.
- * @returns the launch with every `env` placeholder resolved.
- */
+function definitionOf(name: string, body: unknown): McpServerDefinition {
+  if (!record(body)) invalid(name, 'entry', 'must be an object')
+  const { type, url, headers = {}, allowInsecureHttp = false } = body
+  const migration =
+    'is not valid for global MCP; use an http or sse endpoint, or configure stdio under node: or ws:'
+  if (type !== 'http' && type !== 'sse') invalid(name, 'type', migration)
+  for (const key of ['command', 'args', 'env', 'cwd']) {
+    if (key in body) invalid(name, key, migration)
+  }
+  if (typeof allowInsecureHttp !== 'boolean') invalid(name, 'allowInsecureHttp', 'must be boolean')
+  if (
+    typeof url !== 'string' ||
+    !/^https?:\/\/[^/?#\\\s]+/i.test(url) ||
+    /[\\\s]/.test(url) ||
+    /^https?:\/\/[^/?#]*@/i.test(url) ||
+    !URL.canParse(url)
+  ) {
+    invalid(name, 'url', 'must be absolute HTTP(S) without embedded credentials')
+  }
+  const endpoint = new URL(url)
+  const scope = endpoint.protocol === 'http:' ? addressScope(endpoint.hostname) : undefined
+  const plaintext = scope !== undefined && scope !== 'loopback'
+  if (plaintext && (!allowInsecureHttp || scope !== 'private')) {
+    invalid(
+      name,
+      'url',
+      'requires TLS except on loopback or a private IP with allowInsecureHttp enabled',
+    )
+  }
+  if (!record(headers)) invalid(name, 'headers', 'must be a string mapping')
+  const normalized: Record<string, string> = Object.create(null)
+  for (const [key, value] of Object.entries(headers)) {
+    const lower = key.toLowerCase()
+    if (
+      !/^[!#$%&'*+.^_`|~\w-]+$/.test(key) ||
+      Object.hasOwn(RESERVED, lower) ||
+      lower.startsWith('mcp-') ||
+      Object.hasOwn(normalized, lower) ||
+      typeof value !== 'string' ||
+      !HEADER_VALUE.test(value)
+    ) {
+      invalid(name, 'headers', 'contains an invalid, duplicate or reserved header')
+    }
+    const reference = VARIABLE.test(value)
+    if (CREDENTIAL.test(lower) && !reference)
+      invalid(name, 'headers', 'must use environment references for credentials')
+    if (plaintext && reference)
+      invalid(name, 'headers', 'cannot send credentials over non-loopback HTTP')
+    normalized[lower] = value
+  }
+  return { name, type, url: endpoint.href, headers: normalized, allowInsecureHttp }
+}
+
+export function normalizeMcpConfig(config: unknown): readonly McpServerDefinition[] {
+  if (config === undefined || config === null) return []
+  if (!record(config)) invalid(undefined, 'mcp', 'must be a mapping')
+  return Object.keys(config)
+    .sort()
+    .map((name) => {
+      if (!isNodeName(name) || name === '.' || name === '..')
+        invalid(undefined, 'name', 'is not a valid server name')
+      return definitionOf(name, config[name])
+    })
+}
+
 export function resolveMcpLaunch(
   definition: McpServerDefinition,
   environment: Readonly<Record<string, string | undefined>>,
 ): McpLaunch {
-  const env: Record<string, string> = {}
-  for (const [key, value] of Object.entries(definition.env)) {
-    env[key] = expandEnvValue(value, definition.name, (name) => environment[name])
+  const { name, type, url } = definition
+  const headers: Record<string, string> = Object.create(null)
+  for (const [key, template] of Object.entries(definition.headers)) {
+    const value = template.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_, variable: string) => {
+      const resolved = Object.hasOwn(environment, variable) ? environment[variable] : undefined
+      if (!resolved) {
+        throw new CoreError(
+          'upstream_error',
+          `MCP server ${name}: required header variable is missing`,
+          {
+            reason: REASON_MCP_ENV_MISSING,
+            server: name,
+            field: 'headers',
+          },
+        )
+      }
+      return resolved
+    })
+    if (!HEADER_VALUE.test(value)) invalid(name, 'headers', 'resolved to an invalid header value')
+    headers[key] = value
   }
-  return {
-    name: definition.name,
-    command: definition.command,
-    args: definition.args,
-    env,
-    ...(definition.cwd === undefined ? {} : { cwd: definition.cwd }),
-  }
+  return { name, type, url, headers }
 }

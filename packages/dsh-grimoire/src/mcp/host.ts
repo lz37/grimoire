@@ -43,7 +43,7 @@ import type { HostResultProvider } from '#dsh-grimoire/result/index'
 /**
  * The host plane's MCP adapter.
  *
- * The deployment's configured stdio servers answer all six flat MCP operations on
+ * The deployment's configured network servers answer all six flat MCP operations on
  * the `global` target through this port. `mcp_ls`, `mcp_res_ls` and
  * `mcp_tool_describe` are the runtime's fresh enumerations, laid out as the one
  * Markdown document the node renders and paged by the same shared line driver;
@@ -611,7 +611,9 @@ export function createHostMcpPort(options: HostMcpAdapterOptions): HostMcpAdapte
       // A fitting answer never left memory: it has no id and keeps the upstream
       // object as its value.
       if (id === undefined) return { value: answer, facts }
+      const isError = recordOf(answer)?.['isError']
       const summary: McpSummary = {
+        ...(typeof isError === 'boolean' ? { isError } : {}),
         // A body-only stream writes nothing to the shell channels, so the body
         // is the whole of what it kept — the node's `stream.tail().body`.
         result: finished.tail.body,
@@ -629,13 +631,34 @@ export function createHostMcpPort(options: HostMcpAdapterOptions): HostMcpAdapte
   const port: HostMcpAdapter = {
     async list(server?: string, selector?: readonly string[]): Promise<McpListResult> {
       const runtime = await started
-      const names = server === undefined ? runtime.listServers().map((row) => row.name) : [server]
-      // One fresh walk per selected server, exactly as the node enumerates: a
-      // catalog is one server's current answer, never a held entry from before.
-      const catalogs: { readonly server: string; readonly tools: readonly McpTool[] }[] = []
-      for (const name of names) {
-        catalogs.push({ server: name, tools: await runtime.listTools(name) })
-      }
+      const names =
+        server === undefined
+          ? runtime
+              .listServers()
+              .filter((row) => row.status === 'running')
+              .map((row) => row.name)
+          : [server]
+      const pending = () =>
+        runtime
+          .pendingConfig()
+          .filter(
+            (change) =>
+              server === undefined || change.server === undefined || change.server === server,
+          )
+      const catalogs = await Promise.all(
+        names.map(async (name) => ({
+          server: name,
+          tools: await runtime.listTools(name),
+        })),
+      ).catch((error: unknown) => {
+        if (!(error instanceof CoreError)) throw error
+        const changes = pending()
+        if (!changes.length) throw error
+        throw new CoreError(error.code, error.message, {
+          ...recordOf(error.data),
+          pending_config: changes,
+        })
+      })
       const page = readMcpCatalog(
         catalogs.map((catalog) => ({
           server: catalog.server,
@@ -649,7 +672,12 @@ export function createHostMcpPort(options: HostMcpAdapterOptions): HostMcpAdapte
         tools: page.rows[index].map((tool) => summaryOf(catalog.tools[tool])),
         total: catalog.tools.length,
       }))
-      return { servers, page: page.page }
+      const changes = pending()
+      return {
+        servers,
+        page: page.page,
+        ...(changes.length ? { pending_config: changes } : {}),
+      }
     },
 
     async resources(server: string, selector?: readonly string[]): Promise<McpResourcesResult> {

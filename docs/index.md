@@ -1,6 +1,6 @@
 # Grimoire
 
-Grimoire moves the model's execution surface onto nodes. Files, shell, search, language servers, MCP servers, and background jobs all run on a node, never on the machine that hosts dsh. There is no local fallback: a call whose target is unreachable fails instead of running here.
+Grimoire runs shell, search, language servers and background jobs on nodes. Node and workspace MCP connections also belong to the node. The dsh host handles the separate `global` target: global files, execution results and network MCP connections. There is no local fallback: a call whose target is unreachable fails instead of switching targets.
 
 The tool surface is installed by the `grimoire` agent preset; the `standard` preset is unchanged. See [Grimoire mode](modes.md) for the host/mode split and the profile sample.
 
@@ -145,7 +145,7 @@ A foreground `shell` past its inline budget, a background job, an oversized `mcp
 
 The host and node providers share one result core, so ids, ownership, JSONL bytes, pages, retention, and continuation behave the same:
 
-- `mcp_tool_call` is dynamic execution. A response within the 50 KiB inline budget keeps the tool's structured value untouched. A larger one becomes a stored result on the selected provider: a node for `node:`/`ws:` targets, or the host for `global`. The answer carries the tail, an `id`, `facts.parts` (one entry per content block: index, kind, mime, bytes, stored) and a summary value `{ result, bytes, complete, parts }`; read the body with `result_read { target, id, selector }`.
+- `mcp_tool_call` is dynamic execution. A response within the 50 KiB inline budget keeps the tool's structured value untouched. A larger one becomes a stored result on the selected provider: a node for `node:`/`ws:` targets, or the host for `global`. The answer carries the tail, an `id`, `facts.parts` (one entry per content block: index, kind, mime, bytes, stored) and a summary value `{ result, bytes, complete, parts, isError? }`; read the body with `result_read { target, id, selector }`.
 - Blocks that are not text (image, audio, a binary resource) never enter the stored body; they are listed in `facts.parts` and projected separately from the text body.
 - `mcp_res` is a static, re-readable resource on every target. Its text is paged directly with `selector` and `next_selector`; it never creates a stored-result id, even when large.
 

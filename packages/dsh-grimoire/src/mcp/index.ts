@@ -1,5 +1,5 @@
 /**
- * The host plane's MCP runtime: configured stdio servers, their tools, resources,
+ * The host plane's MCP runtime: configured network servers, their tools, resources,
  * descriptions and lifecycle.
  *
  * This entry exports the runtime and the port the core's `global` MCP
@@ -34,6 +34,7 @@ export type {
   HostMcpOptions,
   HostMcpRuntime,
   McpCallOptions,
+  McpConfigChange,
   McpFailure,
   McpReloadAction,
   McpReloadOptions,

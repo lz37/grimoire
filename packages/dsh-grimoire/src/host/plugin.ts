@@ -1,12 +1,21 @@
 import { resolve } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import z from '@deepseek-ai/schemastery'
-import { createArcanist } from 'arcanist'
+import {
+  configChangesText,
+  CoreError,
+  createArcanist,
+  evaluateTarget,
+  formatTarget,
+} from 'arcanist'
 import {
   describeError,
+  isNodeName,
+  NOTIFY_CONFIG_CHANGED,
   NOTIFY_JOB_FINISHED,
   NOTIFY_MCP_IDLE_STOPPED,
   parseTrustedKeys,
@@ -24,7 +33,11 @@ import { createAgentWorkspaceReleaser } from '#dsh-grimoire/host/release'
 import { createSubagentTool } from '#dsh-grimoire/host/subagent'
 import { createWaitPort, HostBroker } from '#dsh-grimoire/host/wait'
 import { createLspAdvice } from '#dsh-grimoire/lsp-hints/runtime'
-import { createHostMcpPort, createHostMcpRuntime } from '#dsh-grimoire/mcp/index'
+import {
+  createHostMcpPort,
+  createHostMcpRuntime,
+  REASON_MCP_INVALID_CONFIG,
+} from '#dsh-grimoire/mcp/index'
 import { asJobFinished, deliverJobFinished, jobReadPlace } from '#dsh-grimoire/notices/job-finished'
 import { asMcpIdleStop, deliverMcpIdleStopped } from '#dsh-grimoire/notices/mcp-idle'
 import { ContextPush } from '#dsh-grimoire/push/context-push'
@@ -38,7 +51,7 @@ import type { Context, Logger } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
-import type { Arcanist, HostMcpPort, PushPort, WorkspaceLocation } from 'arcanist'
+import type { Arcanist, HostMcpPort, PushPort, Target, WorkspaceLocation } from 'arcanist'
 import type { SigilLink, HeartbeatBudget, NodeNotice } from 'sigil'
 
 import type { GrimoireHost } from '#dsh-grimoire/contract'
@@ -135,9 +148,8 @@ export interface Config {
   /**
    * Host-plane MCP servers, keyed by the selector a `global` `mcp_ls` uses.
    *
-   * Every entry is a program and its argument vector — never a shell line and
-   * never a remote `url`. A global MCP call runs here, in this process, and its
-   * oversized answer is stored by this host rather than on a node.
+   * Only Streamable HTTP and legacy SSE endpoints are accepted. Connections
+   * and oversized answers belong to this host, independently of any node.
    */
   readonly mcp: McpServerConfig
   /** Host-plane execution results. */
@@ -185,20 +197,9 @@ export const Config: z<any, Config> = z.object({
       groups: z.boolean().default(DEFAULT_PRESET_CONFIG.groups),
     })
     .default({}),
-  // The host plane's stdio servers. The schema only keeps the shape: every
-  // field is validated by the runtime's own MCP reader, which names the entry
-  // and the field at fault, and which is also what refuses a remote `url`. An
-  // unknown key is preserved rather than dropped for exactly that reason.
-  mcp: z
-    .dict(
-      z.object({
-        command: z.string(),
-        args: z.array(z.string()),
-        env: z.dict(z.string()),
-        cwd: z.string(),
-      }),
-    )
-    .default({}),
+  // Keep unknown fields for the same network-only validator at startup and
+  // on updates. Stripping a mixed entry's command would silently accept it.
+  mcp: z.dict(z.any()).default({}),
   // One directory, not a storage row: host results are this deployment's own
   // execution state, never a global file a model can write.
   results: z
@@ -331,7 +332,7 @@ export function apply(ctx: Context, config?: Config): void {
   openStorageDomains(host)
   installHostPlane(host)
   const { arcanist, lspAdvice, contextPush } = installArcanist(host)
-  const deliverNotice = createNotices(host, arcanist)
+  const deliverNotice = createNotices(host, arcanist, config)
   locateWorkspace = (name) => arcanist.locateWorkspace(name)
   installHostSurface(host, arcanist)
   installPreset(host, presetConfig)
@@ -411,10 +412,23 @@ interface HostPlane {
  */
 function openHostPlane(ctx: Context, log: Logger, config: Config | undefined): HostPlane {
   const results = openHostResults(ctx, log, config?.results.path)
-  // Started once, and never awaited here: `apply` stays synchronous, a call
-  // awaits the same promise, and the rejection is handled so a deployment with
-  // a broken MCP row fails its MCP calls rather than the process.
-  const mcpStarted = createHostMcpRuntime(config?.mcp ?? {})
+  const entries = config?.mcp ?? {}
+  const mcpStarted = createHostMcpRuntime(entries).catch(async (error: unknown) => {
+    const data = error instanceof CoreError ? error.data : undefined
+    if (
+      !data ||
+      typeof data !== 'object' ||
+      !('reason' in data) ||
+      data.reason !== REASON_MCP_INVALID_CONFIG
+    )
+      throw error
+    log.warn(`grimoire: host MCP runtime did not start: ${describeError(error)}`)
+    // Nothing was applied. Retain the refusal so reload fails until a trusted
+    // correction arrives, without requiring a restart of the whole plugin.
+    const runtime = await createHostMcpRuntime({})
+    runtime.observeConfig(entries)
+    return runtime
+  })
   void mcpStarted.catch((error: unknown) => {
     log.warn(`grimoire: host MCP runtime did not start: ${describeError(error)}`)
   })
@@ -466,8 +480,8 @@ function openHostResults(
  *
  * One interval expires stored results; disposal clears it, takes one last sweep,
  * closes the provider, and only then closes the MCP runtime it may still be
- * starting. A reload therefore leaves no timer, no open stream and no child
- * process behind, and a startup that loses its owner closes itself.
+ * starting. A reload therefore leaves no timer or open stream behind, and
+ * a startup that loses its owner closes itself.
  *
  * @param host - the plugin's shared state.
  */
@@ -619,6 +633,7 @@ function openStorageDomains({ ctx, log, access, releases }: Host): void {
 function createNotices(
   host: Host,
   arcanist: Arcanist,
+  config: Config | undefined,
 ): (link: SigilLink, notice: NodeNotice) => void {
   const { ctx, hub, log, modeAgents } = host
 
@@ -688,6 +703,47 @@ function createNotices(
     return node
   }
 
+  const deliverChanges = (target: Target, changes: unknown, owner?: string): void => {
+    const text = configChangesText(formatTarget(target), changes)
+    if (!text) return
+    for (const id of modeAgents) {
+      const permissions = host.access.get(id)?.permissions
+      if (permissions && evaluateTarget(permissions, target, owner) === 'allow') {
+        injectAgentMessage(id, text)
+      }
+    }
+  }
+
+  const deliverNodeChanges = (link: SigilLink, notice: NodeNotice): void => {
+    const node = noticeNode(link, notice.kind)
+    const data = notice.data
+    if (!node || !data || typeof data !== 'object' || !('changes' in data)) return
+    if (!('workspace' in data)) {
+      deliverChanges({ kind: 'node', node }, data.changes)
+      return
+    }
+    const workspace = data.workspace
+    if (typeof workspace !== 'string' || !isNodeName(workspace)) return
+    const location = arcanist.locateWorkspace(workspace, link.nodeId)
+    if (location.kind !== 'unique' || location.node !== node) return
+    deliverChanges({ kind: 'workspace', workspace }, data.changes, node)
+  }
+
+  // Cordis restarts the whole fiber by default. Consume only MCP-only updates:
+  // changing trust, storage or the mode must still run the normal lifecycle.
+  let timer: ReturnType<typeof setTimeout> | undefined
+  ctx.effect(() => () => clearTimeout(timer))
+  ctx.on('internal/update', async (updated: Config, next) => {
+    const { mcp, ...settings } = updated
+    const { mcp: _initial, ...initial } = config ?? Config({})
+    if (!isDeepStrictEqual(initial, settings)) return next()
+    const runtime = await host.mcpStarted
+    if (!runtime.observeConfig(mcp).length) return
+    clearTimeout(timer)
+    timer = setTimeout(() => deliverChanges({ kind: 'global' }, runtime.pendingConfig()), 100)
+    timer.unref()
+  })
+
   /**
    * Deliver one reclaim to the live agents.
    *
@@ -753,6 +809,9 @@ function createNotices(
    */
   return (link: SigilLink, notice: NodeNotice): void => {
     switch (notice.kind) {
+      case NOTIFY_CONFIG_CHANGED:
+        deliverNodeChanges(link, notice)
+        break
       case NOTIFY_MCP_IDLE_STOPPED:
         deliverIdleStop(link, notice)
         return
