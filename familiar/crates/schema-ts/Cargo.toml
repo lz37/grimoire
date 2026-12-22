@@ -3,7 +3,7 @@ name = "familiar-schema-ts"
 version = "0.0.0"
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Deterministic JSON Schema to TypeScript rendering for MCP tools"
 
 [dependencies]

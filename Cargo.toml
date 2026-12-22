@@ -5,7 +5,7 @@ members = ["crates/*", "familiar/crates/*"]
 [workspace.package]
 edition = "2024"
 rust-version = "1.99"
-license = "MIT"
+license-file = "LICENSE"
 
 # 共享依赖：子 crate 用 `serde.workspace = true` 引用。
 [workspace.dependencies]

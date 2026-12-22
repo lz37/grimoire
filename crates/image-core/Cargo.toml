@@ -3,7 +3,7 @@ name = "image-core"
 version = "0.0.0"
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "In-memory crop/scale for weaved's fs.image transform"
 
 [dependencies]

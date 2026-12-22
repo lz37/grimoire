@@ -3,7 +3,7 @@ name = "sigil-protocol"
 version = "0.0.0"
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Wire protocol types and encoding rules for the sigil <-> weaved link"
 
 [dependencies]

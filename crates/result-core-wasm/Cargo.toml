@@ -3,7 +3,7 @@ name = "result-core-wasm"
 version = "0.0.0"
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "wasm-bindgen bridge over result-core: a host-supplied synchronous storage port"
 
 [lib]
