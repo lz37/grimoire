@@ -8,7 +8,7 @@ export interface Step {
   readonly tool?: string
   readonly text?: string
   readonly delay_ms?: number
-  readonly args?: Record<string, unknown>
+  readonly args?: Record<string, unknown> | '$FINISHED_JOB'
 }
 
 export type NodeKey = 'a' | 'b'
@@ -39,6 +39,8 @@ export interface Scenario {
   /** Runs against a no-plugin profile instead of the headless one. */
   readonly standard?: boolean
   readonly steps: readonly Step[]
+  /** A separately scripted child; parent and child requests can interleave. */
+  readonly child?: { readonly task: string; readonly steps: readonly Step[] }
   /**
    * A hook for a scenario that has to touch the live link itself (a raw
    * WebSocket probe, say): the server is up, every node is authenticated, and

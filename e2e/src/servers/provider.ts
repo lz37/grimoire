@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
 
-import type { Step } from '../mode/scenario.ts'
+import type { Scenario } from '../mode/scenario.ts'
 
 const [scenarioPath, logDir, runId, portText] = process.argv.slice(2)
 if (
@@ -16,8 +16,12 @@ if (
 
 const port = Number(portText)
 const gate = process.env.E2E_GATE
-const scenario = JSON.parse(fs.readFileSync(scenarioPath, 'utf8')) as { steps: Step[] }
+const scenario = JSON.parse(fs.readFileSync(scenarioPath, 'utf8')) as Pick<
+  Scenario,
+  'steps' | 'child'
+>
 const steps = [...scenario.steps]
+const childSteps = [...(scenario.child?.steps ?? [])]
 fs.mkdirSync(logDir, { recursive: true })
 const logPath = path.join(logDir, `${runId}-requests.ndjson`)
 
@@ -109,91 +113,93 @@ function textChunks(model: string, text: string): Record<string, unknown>[] {
   ]
 }
 
-/** The most recent result id the conversation has seen. */
-function lastJobId(serialized: string): string | undefined {
-  // A background start says `started <id>`; a foreground result that crossed the
-  // inline budget carries a read hint. The hint may arrive JSON-escaped, so the
-  // quotes around the id are optional in the pattern.
-  const hintAt = serialized.lastIndexOf('read with result')
-  if (hintAt >= 0) {
-    const tail = serialized.slice(hintAt, hintAt + 240)
-    const match = /id: \\?"([A-Za-z0-9._:-]+)/u.exec(tail)
-    if (match !== null) return match[1]
+interface Message {
+  readonly role: string
+  readonly content: string | readonly { text?: string }[] | null
+}
+
+function messageText(message: Message): string {
+  return typeof message.content === 'string'
+    ? message.content
+    : (message.content ?? []).map((block) => block.text).join('\n')
+}
+
+/** Only a tool result or an actual completion message can supply a continuation. */
+function substitute(value: unknown, messages: readonly Message[]): unknown {
+  const tool = messages.findLast((message) => message.role === 'tool')
+  const latest = tool === undefined ? '' : messageText(tool)
+  const discoveredTarget = (pattern: RegExp): string => {
+    const target = pattern.exec(latest)?.[1]
+    if (!target) throw new Error(`no target from the latest tool result for ${String(pattern)}`)
+    return target
   }
-  const matches = [...serialized.matchAll(/started ([A-Za-z0-9._:-]+)/gu)]
-  return matches.length === 0 ? undefined : matches[matches.length - 1][1]
-}
-
-/** The id and the exact selector one `result_read` continuation names. */
-interface ResultRef {
-  readonly id: string
-  readonly selector: readonly string[]
-}
-
-/**
- * The most recent `result_read { ... }` continuation the conversation has seen.
- *
- * A sealed result's id is only known after the producing call came back, and the
- * page that reads on names both the id and the selector as a JSON array. The
- * conversation is a JSON string here, so the quotes around the id and the
- * selector's elements may be escaped; the captured array is unescaped and parsed
- * rather than reconstructed from an assumed offset.
- */
-function lastResultRef(serialized: string): ResultRef | undefined {
-  const pattern =
-    /result_read \{ target: [^,]+, id: \\?"([A-Za-z0-9._:-]+)\\?", selector: (\[[^\]]*\])/gu
-  let ref: ResultRef | undefined
-  for (const match of serialized.matchAll(pattern)) {
-    // The last continuation is the only usable address: a later malformed hint
-    // must fail the step rather than silently fall back to an older result.
-    ref = undefined
-    try {
-      const parsed: unknown = JSON.parse(match[2].replaceAll('\\"', '"'))
-      if (Array.isArray(parsed) && parsed.every((item) => typeof item === 'string')) {
-        ref = { id: match[1], selector: parsed }
+  const lastMatch = (pattern: RegExp, role = 'tool'): RegExpExecArray => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].role !== role) continue
+      const match = pattern.exec(messageText(messages[i]))
+      if (match !== null) return match
+    }
+    throw new Error(`no ${role} message supplies ${String(pattern)}`)
+  }
+  const resolve = (input: unknown): unknown => {
+    if (Array.isArray(input)) return input.map(resolve)
+    if (input !== null && typeof input === 'object') {
+      return Object.fromEntries(Object.entries(input).map(([key, item]) => [key, resolve(item)]))
+    }
+    if (typeof input !== 'string' || !input.includes('$')) return input
+    switch (input) {
+      case '$NODE_TARGET':
+        return discoveredTarget(/\| (node:[^ ]+) \|/u)
+      case '$OPEN_TARGET':
+        return discoveredTarget(/target=(ws:[^\s]+)/u)
+      case '$WORKSPACE_TARGET':
+        return discoveredTarget(/- (ws:[^ ]+) /u)
+      case '$GUARD_ID': {
+        // In both wait scenarios the guard started immediately before the
+        // notifying job. Earlier, already-finished jobs are not guards.
+        let foundLatest = false
+        for (let i = messages.length - 1; i >= 0; i--) {
+          if (messages[i].role !== 'tool') continue
+          const match = /^started (\S+) \(/u.exec(messageText(messages[i]))
+          if (!match) continue
+          if (foundLatest) return match[1]
+          foundLatest = true
+        }
+        throw new Error('missing wait guard job')
       }
-    } catch {
-      // a malformed continuation is not a usable address
+      case '$CHILD_ID':
+        return lastMatch(/started subagent ([\w.-]+)/u)[1]
+      case '$FINISHED_JOB': {
+        const [, target, id, selector] = lastMatch(
+          /\[job finished\][^\n]*?read: result_read \{ target: "([^"]+)", id: "([^"]+)", selector: (\[[^\]]*\])/u,
+          'user',
+        )
+        return { target, id, selector: JSON.parse(selector) }
+      }
+      case '$RESULT_TARGET':
+      case '$RESULT_ID':
+      case '$NEXT_SELECTOR': {
+        const [, target, id, selector] = lastMatch(
+          /result_read \{ target: "([^"]+)", id: "([^"]+)", selector: (\[[^\]]*\])/u,
+        )
+        return input === '$RESULT_TARGET'
+          ? target
+          : input === '$RESULT_ID'
+            ? id
+            : JSON.parse(selector)
+      }
+      default:
+        return input.includes('$JOB_ID')
+          ? input.replaceAll(
+              '$JOB_ID',
+              lastMatch(
+                /(?:started |read with result_read \{ target: "[^"]+", id: ")([\w.:-]+)/u,
+              )[1],
+            )
+          : input
     }
   }
-  return ref
-}
-
-/**
- * `$JOB_ID` in any argument string is replaced with the job id the harness
- * scenario last saw, read back out of the conversation: the model has no memory
- * between steps here, so this is the only way a scripted turn can continue a
- * background job it just started.
- *
- * `$RESULT_ID` and `$NEXT_SELECTOR` do the same for a sealed result: the id
- * becomes a string and the selector becomes the parsed array, never a guessed
- * offset. A step that names them without a preceding continuation is a scenario
- * defect, so it throws rather than sending a placeholder to the node.
- */
-function substitute(
-  value: unknown,
-  jobId: string | undefined,
-  ref: ResultRef | undefined,
-): unknown {
-  if (typeof value === 'string') {
-    if (value === '$RESULT_ID') {
-      if (ref === undefined) throw new Error('$RESULT_ID has no preceding result_read continuation')
-      return ref.id
-    }
-    if (value === '$NEXT_SELECTOR') {
-      if (ref === undefined)
-        throw new Error('$NEXT_SELECTOR has no preceding result_read continuation')
-      return [...ref.selector]
-    }
-    return jobId === undefined ? value : value.replaceAll('$JOB_ID', jobId)
-  }
-  if (Array.isArray(value)) return value.map((item) => substitute(item, jobId, ref))
-  if (value !== null && typeof value === 'object') {
-    return Object.fromEntries(
-      Object.entries(value).map(([key, item]) => [key, substitute(item, jobId, ref)]),
-    )
-  }
-  return value
+  return resolve(value)
 }
 
 let received = 0
@@ -224,7 +230,8 @@ const server = http.createServer(async (req, res) => {
     return
   }
   const model = typeof body.model === 'string' ? body.model : 'grimoire-smoke'
-  const serialized = JSON.stringify(body.messages ?? [])
+  const messages = (body.messages ?? []) as Message[]
+  const serialized = JSON.stringify(messages)
   const tools = Array.isArray(body.tools) ? body.tools.length : 0
   const isTitle = /Create a concise title/iu.test(serialized) || tools === 0
   const index = received
@@ -237,11 +244,18 @@ const server = http.createServer(async (req, res) => {
   }
 
   await waitForGate()
-  const step = steps.shift() ?? { text: `SCRIPT_EXHAUSTED after ${index} requests` }
+  const child = scenario.child
+  const delegated =
+    child !== undefined &&
+    messages.some((m) => m.role === 'user' && messageText(m).includes(child.task))
+  const step = (delegated ? childSteps : steps).shift() ?? {
+    text: `SCRIPT_EXHAUSTED after ${index} requests`,
+  }
   record({
     index,
     runId,
     kind: step.tool ? 'tool' : 'text',
+    delegated,
     step,
     tools,
     messageCount: Array.isArray(body.messages) ? body.messages.length : 0,
@@ -250,17 +264,11 @@ const server = http.createServer(async (req, res) => {
   if (step.delay_ms) await sleep(step.delay_ms)
 
   if (step.tool) {
-    const args = substitute(step.args ?? {}, lastJobId(serialized), lastResultRef(serialized))
+    const args = substitute(step.args ?? {}, messages)
     sse(res, toolCallChunks(model, step.tool, args, `call_${index}`))
     return
   }
-  sse(
-    res,
-    textChunks(
-      model,
-      String(substitute(step.text ?? 'ok', lastJobId(serialized), lastResultRef(serialized))),
-    ),
-  )
+  sse(res, textChunks(model, String(substitute(step.text ?? 'ok', messages))))
 })
 
 server.listen(port, '127.0.0.1', () => {

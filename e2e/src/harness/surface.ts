@@ -1,0 +1,163 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+
+import { REPO_ROOT } from './context.ts'
+import { readNdjson } from './events.ts'
+
+import type { ProviderEntry } from './events.ts'
+
+// conformance/tools.test.ts enforces one declaration per same-named file.
+const names = fs
+  .readdirSync(path.join(REPO_ROOT, 'conformance', 'tools'))
+  .filter((name) => name.endsWith('.pkl'))
+  .map((name) => path.basename(name, '.pkl'))
+const anchor = 'Grimoire tools address one target:'
+const markers = [
+  'Discover before calling.',
+  'target_invalid',
+  'target_missing',
+  'kind_not_allowed',
+  'workspace_unknown',
+  'workspace_ambiguous',
+  'target_denied',
+]
+const grouped = new Set(['node', 'workspace', 'anchor', 'global', 'result', 'mcp', 'lsp', 'job'])
+
+interface Schema {
+  readonly type?: string
+  readonly properties?: Record<string, Schema>
+  readonly required?: string[]
+  readonly description?: string
+  readonly additionalProperties?: boolean
+  readonly items?: Schema
+}
+interface Tool {
+  readonly name: string
+  readonly description?: string
+  readonly parameters?: Schema
+  readonly input_schema?: Schema
+}
+interface Request {
+  readonly system?: unknown
+  readonly messages?: readonly { role: string; content: unknown }[]
+  readonly tools?: readonly (Tool | { function: Tool })[]
+}
+
+function text(content: unknown): string {
+  if (typeof content === 'string') return content
+  if (Array.isArray(content)) return content.map(text).join('\n')
+  if (
+    typeof content === 'object' &&
+    content !== null &&
+    'text' in content &&
+    typeof content.text === 'string'
+  )
+    return content.text
+  return ''
+}
+
+/** Check what the provider received, never the task text or tool descriptions as instructions. */
+export function checkRequest(body: Request, mode: 'standard' | 'grimoire' | 'ptc'): void {
+  const system = [
+    text(body.system),
+    ...(body.messages ?? [])
+      .filter(({ role }) => role === 'system' || role === 'developer')
+      .map(({ content }) => text(content)),
+  ].join('\n')
+  const remote = mode === 'grimoire'
+  assert.equal(system.split(anchor).length - 1, remote ? 1 : 0, `${mode}: workflow copies`)
+  for (const marker of markers) assert.equal(system.includes(marker), remote, `${mode}: ${marker}`)
+  const tools = new Map<string, Tool>()
+  for (const entry of body.tools ?? []) {
+    const tool = 'function' in entry ? entry.function : entry
+    assert(!tools.has(tool.name), `duplicate tool: ${tool.name}`)
+    tools.set(tool.name, tool)
+  }
+  if (!remote) {
+    for (const name of names) {
+      const tool = tools.get(name)
+      if (!tool) continue
+      assert(
+        ['edit', 'glob', 'grep', 'job_kill', 'read', 'subagent', 'write'].includes(name),
+        `unexpected remote ${name}`,
+      )
+      const fields = (tool.parameters ?? tool.input_schema)?.properties
+      assert(
+        fields && !('target' in fields || 'permissions' in fields || 'default_target' in fields),
+        `remote schema on ${name}`,
+      )
+    }
+    if (mode === 'ptc') {
+      assert(tools.has('run_code'), 'PTC executor missing')
+      return
+    }
+  }
+  const read = tools.get('read')
+  const schema = read?.parameters ?? read?.input_schema
+  const field = remote ? 'path' : 'file_path'
+  assert(
+    schema && schema.required?.includes(field) && schema.properties?.[field],
+    `read requires ${field}`,
+  )
+  assert.equal(schema.properties[remote ? 'file_path' : 'path'], undefined, 'mixed read schemas')
+  assert.equal(Object.hasOwn(schema.properties, 'target'), remote, 'wrong read target schema')
+  if (!remote) return
+  for (const name of names) assert(tools.has(name), `missing catalog tool: ${name}`)
+  for (const name of tools.keys()) {
+    assert(
+      !grouped.has(name) && name !== 'run_code' && !name.startsWith('schedule_'),
+      `unexpected tool: ${name}`,
+    )
+  }
+  const child = tools.get('subagent')
+  const params = child?.parameters ?? child?.input_schema
+  assert.deepEqual(params?.required?.toSorted(), ['description', 'permissions', 'prompt'])
+  assert.equal(params?.properties?.default_target?.type, 'string')
+  const policy = params?.properties?.permissions
+  assert.equal(policy?.additionalProperties, false)
+  for (const list of ['allow', 'deny']) {
+    const rule = policy?.properties?.[list]
+    assert.equal(rule?.type, 'array')
+    assert.equal(rule?.items?.type, 'string')
+  }
+  assert.match(
+    policy?.properties?.allow?.description ?? '',
+    /omitted allows every target before deny/u,
+  )
+}
+
+/** Keep counts separate for first and later requests, including the final text turn. */
+export function auditProviderSurface(
+  logDir: string,
+  runId: string,
+  standard: boolean,
+  expectedParent: number,
+  expectedChild: number,
+): void {
+  const rows = readNdjson<ProviderEntry>(path.join(logDir, `${runId}-requests.ndjson`)).filter(
+    ({ kind }) => kind !== 'title',
+  )
+  const child = rows.filter(({ delegated }) => delegated).length
+  const parent = rows.length - child
+  assert.equal(parent, expectedParent, `${runId}: missing or extra parent requests`)
+  assert.equal(child, expectedChild, `${runId}: missing or extra child requests`)
+  assert(parent > 0, 'no parent provider requests')
+  const mode = standard ? 'standard' : 'grimoire'
+  for (const { index } of rows) {
+    const file = path.join(logDir, `${runId}-request-${String(index)}.json`)
+    try {
+      checkRequest(JSON.parse(fs.readFileSync(file, 'utf8')) as Request, mode)
+    } catch (error) {
+      throw new Error(`${file}: ${String(error)}`, { cause: error })
+    }
+  }
+  const counts = (total: number) => ({ total, workflow: standard ? 0 : total })
+  const conversation = (total: number) => ({ first: counts(1), followup: counts(total - 1) })
+  const evidence = {
+    mode,
+    parent: conversation(parent),
+    ...(child === 0 ? {} : { child: conversation(child) }),
+  }
+  fs.writeFileSync(path.join(logDir, 'surface.json'), `${JSON.stringify(evidence)}\n`)
+}

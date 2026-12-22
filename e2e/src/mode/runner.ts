@@ -6,6 +6,7 @@ import { finalText, readNdjson, toolOutcomes } from '../harness/events.ts'
 import { isListening, waitPort } from '../harness/ports.ts'
 import { start } from '../harness/process.ts'
 import { configOf, homeOf, stateOf } from '../harness/profile.ts'
+import { auditProviderSurface } from '../harness/surface.ts'
 import { sleep, waitLog } from '../harness/wait.ts'
 
 import { CONTEXT, NODES, PATCH, PROVIDER_PORT, SIGIL_PORT, STANDARD_PATCH } from './config.ts'
@@ -48,7 +49,10 @@ export async function runScenario(scenario: Scenario): Promise<ScenarioInput> {
   if (scenario.standard === true) seedStandard()
 
   const scenarioFile = path.join(logDir, 'scenario.json')
-  fs.writeFileSync(scenarioFile, JSON.stringify({ steps: scenario.steps }, null, 2))
+  fs.writeFileSync(
+    scenarioFile,
+    JSON.stringify({ steps: scenario.steps, child: scenario.child }, null, 2),
+  )
   const gate = path.join(logDir, 'gate')
   const ndjson = path.join(logDir, 'dsh.stdout.log')
   const dshErr = path.join(logDir, 'dsh.stderr.log')
@@ -66,7 +70,7 @@ export async function runScenario(scenario: Scenario): Promise<ScenarioInput> {
       env: { ...process.env, E2E_GATE: gate },
     },
   )
-  provider.stderr?.on('data', () => {})
+  provider.stderr?.pipe(fs.createWriteStream(path.join(logDir, 'provider.stderr.log')))
   await waitPort(PROVIDER_PORT, 'provider')
 
   const out = fs.createWriteStream(ndjson)
@@ -85,7 +89,8 @@ export async function runScenario(scenario: Scenario): Promise<ScenarioInput> {
   dsh.stdout?.pipe(out)
   dsh.stderr?.pipe(err)
   const exited = Promise.withResolvers<number>()
-  dsh.on('exit', (code) => exited.resolve(code ?? -1))
+  dsh.on('close', (code) => exited.resolve(code ?? -1))
+  const deadline = setTimeout(() => dsh.kill('SIGKILL'), 600_000)
 
   const startedNodes: ChildProcess[] = []
   let during: Record<string, unknown> | undefined
@@ -111,6 +116,7 @@ export async function runScenario(scenario: Scenario): Promise<ScenarioInput> {
     // Every exit path frees the two fixed ports, or the next scenario refuses to
     // start: the nodes and the provider are killed, and a dsh that failed mid-turn
     // is killed and reaped rather than left holding the listener.
+    clearTimeout(deadline)
     for (const child of startedNodes) child.kill('SIGKILL')
     provider.kill('SIGKILL')
     dsh.kill('SIGKILL')
@@ -118,6 +124,13 @@ export async function runScenario(scenario: Scenario): Promise<ScenarioInput> {
     await sleep(150)
   }
 
+  auditProviderSurface(
+    logDir,
+    scenario.id,
+    scenario.standard === true,
+    scenario.steps.length,
+    scenario.child?.steps.length ?? 0,
+  )
   const events = readNdjson<DshEvent>(ndjson)
   const rows = toolOutcomes(events)
   fs.writeFileSync(

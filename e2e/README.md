@@ -109,5 +109,8 @@ The mode suite uses a dedicated single-mode headless profile
 (`fixtures/presets.yml` mounts `dsh-grimoire/mode` with `preset: "*"`), because
 dsh headless creates Agents without a session preset header. The real Web preset
 composition is `fixtures/preset-grimoire.yml` (default `standard`, grimoire
-selectable); its isolation is exercised by the real-model run, not this headless
-harness.
+selectable). Both `pnpm e2e` and `pnpm e2e:full` run headless. Neither proves
+Web preset isolation. Each scripted scenario saves a `surface.json` count for
+first and later provider requests, checked against the system instructions and
+actual tool schemas. `s13-delegation` also drives a workspace-only child through
+a denied node read, a background job and the completion message's read address.

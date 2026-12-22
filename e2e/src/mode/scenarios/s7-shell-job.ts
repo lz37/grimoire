@@ -28,7 +28,11 @@ export const s7ShellJob: Scenario = {
         timeout: 30000,
       },
     },
-    { delay_ms: 1200, tool: 'result_read', args: { id: '$JOB_ID', selector: ['-200'] } },
+    {
+      delay_ms: 1200,
+      tool: 'result_read',
+      args: { target: '$RESULT_TARGET', id: '$RESULT_ID', selector: '$NEXT_SELECTOR' },
+    },
     { tool: 'job_ls', args: { targets: [NODE_A], selector: FIRST_PAGE } },
     { tool: 'job_ls', args: { targets: [NODE_A, NODE_B], selector: FIRST_PAGE } },
     { tool: 'job_ls', args: { targets: [NODE_A], selector: NEXT_PAGE } },
@@ -81,7 +85,6 @@ export const s7ShellJob: Scenario = {
       nativeNext.result === next.result &&
         firstFold.startsWith('\u21b3') &&
         firstFold.endsWith(CLUSTERS.repeat(80)) &&
-        
         lastFold?.startsWith(`\u21b3${CLUSTERS.repeat(6)}`) &&
         extra === undefined &&
         !next.result.includes('\nnext:'),

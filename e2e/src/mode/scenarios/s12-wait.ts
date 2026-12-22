@@ -49,7 +49,8 @@ export const s12Wait: Scenario = {
         timeout: 200,
       },
     },
-    { tool: 'job_kill', args: { id: '$JOB_ID' } },
+    // Keep the timed-out job alive as a guard. job.wait can observe a terminal
+    // record before its separate completion notice reaches the host.
     {
       tool: 'shell',
       args: {
@@ -63,11 +64,13 @@ export const s12Wait: Scenario = {
     {
       tool: 'wait',
       args: {
-        jobs: [{ target: `node:${NODES.a.alias}`, id: '$JOB_ID' }],
+        jobs: [{ id: '$JOB_ID' }, { id: '$GUARD_ID' }],
         mode: 'all',
         timeout: 5000,
       },
     },
+    { tool: 'result_read', args: '$FINISHED_JOB' },
+    { tool: 'job_kill', args: { id: '$GUARD_ID' } },
     { delay_ms: 500, tool: 'job_ls', args: {} },
     // The list above already reported this record terminal, and a terminal
     // record never becomes running again, so this kill sees `already-finished`.
@@ -83,9 +86,10 @@ export const s12Wait: Scenario = {
       secondJob,
       listSecond,
       secondWait,
-      kill,
       noticeJob,
       noticeWait,
+      output,
+      kill,
       listNotice,
       alreadyFinished,
     ] = rows
@@ -95,7 +99,9 @@ export const s12Wait: Scenario = {
       `the first background job started: ${firstJob.result}`,
     ])
     checks.push([
-      firstWait.result.includes('[ready]') && firstWait.result.includes('(completed)'),
+      firstWait.result.includes('[ready]') &&
+        firstWait.result.includes('(completed)') &&
+        firstWait.result.includes(`node:${NODES.a.alias}`),
       `wait returns once the short job is terminal: ${firstWait.result.slice(0, 400)}`,
     ])
     checks.push([
@@ -111,7 +117,9 @@ export const s12Wait: Scenario = {
       `job list renders the second job's description: ${listSecond.result.slice(0, 500)}`,
     ])
     checks.push([
-      secondWait.result.includes('[timeout]') && secondWait.result.includes('pending jobs:'),
+      secondWait.result.includes('[timeout]') &&
+        secondWait.result.includes('pending jobs:') &&
+        secondWait.result.includes(`node:${NODES.a.alias}`),
       `a short wait returns pending without stopping the job: ${secondWait.result.slice(0, 500)}`,
     ])
     const longId = /started (\S+)/u.exec(secondJob.result)?.[1]
@@ -123,11 +131,26 @@ export const s12Wait: Scenario = {
       noticeJob.result.includes('started'),
       `the notice job started: ${noticeJob.result}`,
     ])
+    const pending = noticeWait.result.split('\n').find((line) => line.startsWith('pending jobs:'))
+    const target = `node:${NODES.a.alias}`
     checks.push([
-      noticeWait.result.includes('[message]') && noticeWait.result.includes('pending jobs:'),
-      `a completion advisory ends the wait with the job pending: ${noticeWait.result.slice(0, 500)}`,
+      noticeWait.result.includes('[message]') &&
+        longId !== undefined &&
+        pending?.includes(JSON.stringify({ target, id: longId })) === true,
+      `a completion advisory interrupts the wait with the long job pending: ${noticeWait.result.slice(0, 500)}`,
     ])
     const noticeId = /started (\S+)/u.exec(noticeJob.result)?.[1]
+    checks.push([
+      noticeId !== undefined &&
+        typeof output.input === 'object' &&
+        output.input !== null &&
+        'id' in output.input &&
+        output.input.id === noticeId &&
+        'target' in output.input &&
+        output.input.target === target &&
+        output.result.trim() === '1:notice',
+      `copying the notice reads the completed job on the same node: ${output.result.slice(0, 300)}`,
+    ])
     checks.push([
       noticeId !== undefined &&
         listNotice.result.includes('notice wait demo') &&

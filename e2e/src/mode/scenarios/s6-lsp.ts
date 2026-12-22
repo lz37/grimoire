@@ -86,11 +86,11 @@ export const s6Lsp: Scenario = {
     { tool: 'lsp_request', args: { query: 'e2e/large', timeout: 30 } },
     {
       tool: 'result_read',
-      args: { target: 'ws:root', id: '$RESULT_ID', selector: '$NEXT_SELECTOR' },
+      args: { target: '$RESULT_TARGET', id: '$RESULT_ID', selector: '$NEXT_SELECTOR' },
     },
     {
       tool: 'result_read',
-      args: { target: 'ws:root', id: '$RESULT_ID', selector: '$NEXT_SELECTOR' },
+      args: { target: '$RESULT_TARGET', id: '$RESULT_ID', selector: '$NEXT_SELECTOR' },
     },
     { tool: 'lsp_reload', args: { server: 'e2e', timeout: 20 } },
     { text: 'lsp complete' },

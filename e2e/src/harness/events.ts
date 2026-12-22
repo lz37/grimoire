@@ -24,6 +24,7 @@ export interface ToolRow {
 /** One request the loopback stub answered; it writes this log, not dsh. */
 export interface ProviderEntry {
   readonly kind?: unknown
+  readonly delegated?: boolean
   readonly index?: unknown
   readonly runId?: unknown
   readonly tools?: unknown

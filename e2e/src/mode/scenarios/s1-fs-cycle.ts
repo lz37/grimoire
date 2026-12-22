@@ -1,71 +1,9 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
-import { readNdjson } from '../../harness/events.ts'
 import { NODES, ROOT_A } from '../config.ts'
 
-import type { ProviderEntry } from '../../harness/events.ts'
 import type { Check, Scenario } from '../scenario.ts'
-
-/** The tool names a request body declares, tolerating either wire shape. */
-const namesOf = (body: Record<string, unknown>): string[] => {
-  const tools = Array.isArray(body.tools) ? body.tools : []
-  return tools.map((tool: unknown) => {
-    if (typeof tool !== 'object' || tool === null) return ''
-    const entry = tool as {
-      readonly function?: { readonly name?: unknown }
-      readonly name?: unknown
-    }
-    const name = entry.function?.name ?? entry.name
-    return typeof name === 'string' ? name : ''
-  })
-}
-
-const GROUPED = ['node', 'workspace', 'anchor', 'global', 'result', 'mcp', 'lsp', 'job']
-
-const FLAT = [
-  'node_ls',
-  'node_info',
-  'ws_open',
-  'ws_ls',
-  'ws_stat',
-  'ws_close',
-  'set_default_target',
-  'read',
-  'write',
-  'edit',
-  'delete',
-  'glob',
-  'grep',
-  'shell',
-  'result_ls',
-  'result_read',
-  'job_ls',
-  'job_kill',
-  'wait',
-  'subagent',
-  'lsp_ls',
-  'lsp_stat',
-  'lsp_capabilities',
-  'lsp_diagnostics',
-  'lsp_definition',
-  'lsp_implementation',
-  'lsp_type_definition',
-  'lsp_references',
-  'lsp_hover',
-  'lsp_symbols',
-  'lsp_code_actions',
-  'lsp_rename',
-  'lsp_rename_file',
-  'lsp_request',
-  'lsp_reload',
-  'mcp_ls',
-  'mcp_res_ls',
-  'mcp_res',
-  'mcp_tool_describe',
-  'mcp_tool_call',
-  'mcp_reload',
-]
 
 export const s1FsCycle: Scenario = {
   id: 's1-fs-cycle',
@@ -73,9 +11,10 @@ export const s1FsCycle: Scenario = {
   nodes: ['a'],
   steps: [
     { tool: 'node_ls', args: {} },
-    { tool: 'ws_open', args: { target: `node:${NODES.a.alias}`, path: ROOT_A } },
-    { tool: 'set_default_target', args: { target: 'ws:root' } },
-    { tool: 'ws_stat', args: { selector: ['folded:1-3'] } },
+    { tool: 'ws_open', args: { target: '$NODE_TARGET', path: ROOT_A } },
+    { tool: 'set_default_target', args: { target: '$OPEN_TARGET' } },
+    { tool: 'ws_ls', args: {} },
+    { tool: 'ws_stat', args: { target: '$WORKSPACE_TARGET', selector: ['folded:1-3'] } },
     { tool: 'ws_stat', args: { selector: ['folded:4-6'] } },
     { tool: 'read', args: { path: 'hello.txt' } },
     { tool: 'write', args: { path: 'cycle.rs', content: 'alpha\n' } },
@@ -102,11 +41,12 @@ export const s1FsCycle: Scenario = {
     },
     { text: 'fs cycle complete' },
   ],
-  check({ rows, logDir }) {
+  check({ rows }) {
     const [
       list,
       open,
       set,
+      workspaces,
       stat,
       statNext,
       read1,
@@ -124,34 +64,18 @@ export const s1FsCycle: Scenario = {
       nodeRead,
     ] = rows
     const checks: Check[] = []
-    const providerLog = path.join(logDir, 's1-fs-cycle-requests.ndjson')
-    const requests = readNdjson<ProviderEntry>(providerLog)
-    const first = requests.find((entry) => entry.kind === 'tool')
-    let names: string[] = []
-    if (first !== undefined) {
-      const bodyPath = path.join(logDir, `s1-fs-cycle-request-${String(first.index)}.json`)
-      if (fs.existsSync(bodyPath)) {
-        const body = JSON.parse(fs.readFileSync(bodyPath, 'utf8')) as Record<string, unknown>
-        names = namesOf(body)
-      }
-    }
     checks.push([
-      FLAT.length === 41 &&
-        FLAT.every((name) => names.filter((entry) => entry === name).length === 1),
-      `every flat contract tool is mounted exactly once: ${names.length} names advertised`,
+      workspaces.result.includes('- ws:root ') &&
+        stat.status === 'completed' &&
+        typeof stat.input === 'object' &&
+        stat.input !== null &&
+        'target' in stat.input &&
+        stat.input.target === /- (ws:[^ ]+) /u.exec(workspaces.result)?.[1],
+      'ws_stat accepts the listed target verbatim',
     ])
     checks.push([
-      GROUPED.every((name) => !names.includes(name)),
-      `the grouped tool families are gone: ${names.join(', ')}`,
-    ])
-    checks.push([
-      ['run_code', 'schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit'].every(
-        (name) => !names.includes(name),
-      ),
-      'standalone Grimoire keeps flat tools and hides host schedules under deployment PTC',
-    ])
-    checks.push([
-      list.tool === 'node_ls' && list.result.includes(`| ${NODES.a.alias} | online |`),
+      list.tool === 'node_ls' &&
+        list.result.includes(`| node:${NODES.a.alias} | ${NODES.a.alias} | online |`),
       `node list sees ${NODES.a.alias} online: ${list.result.slice(0, 200)}`,
     ])
     checks.push([
