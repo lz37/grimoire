@@ -26,7 +26,7 @@ export interface Context {
 }
 
 /**
- * Environment overrides, identical for both suites:
+ * Environment overrides for the harnesses:
  *
  * | Variable              | Default                                 |
  * | --------------------- | --------------------------------------- |
@@ -35,14 +35,16 @@ export interface Context {
  * | `DSH_BIN`             | `dsh` on `PATH`                         |
  * | `WEAVED_BIN`          | `<repo>/target/debug/weaved`            |
  */
+export function artifactPaths(suite: Suite | 'benchmark', prefix = '') {
+  const id = process.env.GRIMOIRE_E2E_RUN_ID ?? new Date().toISOString().replace(/[:.]/gu, '-')
+  const runId = prefix + id
+  const out = process.env.GRIMOIRE_E2E_OUT ?? path.join(PACKAGE_ROOT, '.artifacts')
+  return { runId, logRoot: path.join(out, suite, runId) }
+}
+
 export function createContext(suite: Suite): Context {
-  const runId = process.env.GRIMOIRE_E2E_RUN_ID ?? new Date().toISOString().replace(/[:.]/gu, '-')
+  const { runId, logRoot } = artifactPaths(suite)
   const runRoot = fs.mkdtempSync(path.join(os.tmpdir(), `grimoire-${suite}-e2e-`))
-  const out = process.env.GRIMOIRE_E2E_OUT
-  const logRoot =
-    out === undefined
-      ? path.join(PACKAGE_ROOT, '.artifacts', suite, runId)
-      : path.join(out, suite, runId)
   return {
     suite,
     runId,

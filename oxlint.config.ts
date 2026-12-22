@@ -150,12 +150,12 @@ export default defineConfig({
       // The harness proves the product through processes and sockets, so it may
       // import nothing from it: no domain core, no protocol SDK, no plugin. A
       // library import would make a passing scenario prove less than it claims.
-      files: ['e2e/**/*.ts'],
+      files: ['e2e/**/*.ts', 'benchmark/**/*.ts'],
       rules: {
         'no-restricted-imports': restrict({
           regex: '^(?:arcanist|sigil|dsh-grimoire)(?:/|$)|^@deepseek-ai/|^cordis$',
           message:
-            'e2e drives dsh and weaved as processes; reach the product through the wire, not an import.',
+            'Harnesses drive dsh and weaved as processes; reach the product through the wire, not an import.',
         }),
       },
     },

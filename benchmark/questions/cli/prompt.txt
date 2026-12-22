@@ -1,0 +1,7 @@
+Analyze /work/access.log using a shell pipeline and write a short ranked plain-text report to /work/report.txt. Count requests by request path: each log line contains a quoted HTTP request such as "GET /api/items HTTP/1.1", and the request path is the second token inside the quotes (for example, /api/items).
+
+Report the top 3 request paths by request count, highest count first. Break ties by sorting paths with equal counts in ascending lexicographical (ASCII) order. Write exactly one line per path in the form:
+
+<path> <count>
+
+Use a single space between the path and count, with no header, numbering, blank lines, or trailing spaces. End the file with a newline. Do not modify /work/access.log.

@@ -1,0 +1,1 @@
+In the open Dispatch window, select the locker requested on the parcel ticket. Use the graphical interface via the workspace's Linux computer-use MCP service only, not a shell, scripts or files. The accessibility tree is sufficient; avoid screenshots. Tell me which locker you selected in one short sentence.

@@ -4,6 +4,10 @@
   "private": true,
   "description": "Grimoire end-to-end harness: real dsh, real weaved, a scripted or real model. Runs the TypeScript directly; there is no build step.",
   "type": "module",
+  "exports": {
+    "./harness/*": "./src/harness/*.ts",
+    "./servers/provider": "./src/servers/provider.ts"
+  },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
     "test": "node --test src/full/checks.test.ts",

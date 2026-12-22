@@ -1,0 +1,9 @@
+The ES module at /work/price.mjs currently exports a function calculateTotal(price, quantity), but its pricing logic is wrong. Fix the module so calculateTotal(price, quantity) returns the correct final total as a number for a nonnegative price and a positive integer quantity.
+
+Pricing rules:
+- The subtotal is price * quantity.
+- Shipping costs $5 when the subtotal is below $50 and is free when the subtotal is $50 or more. The shipping decision uses the subtotal before any discount.
+- A 10% discount applies when the subtotal is $100 or more. The discount is 10% of the subtotal and is applied before adding shipping.
+- The final total is the discounted subtotal plus shipping, rounded to two decimal places using Math.round(total * 100) / 100.
+
+Keep the module at /work/price.mjs and keep its named export calculateTotal. Do not add dependencies.

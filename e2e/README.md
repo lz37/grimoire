@@ -68,6 +68,44 @@ The harness creates a fresh `DSH_HOME`, node state, and profile under
 `summary.json` under `e2e/.artifacts/<suite>/<run-id>/`; that directory is
 gitignored.
 
+## Benchmark
+
+The sibling `benchmark/` workspace consumes this harness (harness helpers,
+event parsing, and the stub provider server) for paired baseline-versus-working
+runs. Use only the root pnpm commands, from the repo root:
+
+```bash
+pnpm benchmark [code|cli|computer] ...
+pnpm benchmark:live [code|cli|computer] ...
+```
+
+`pnpm benchmark` is offline calibration with an in-process MCP reload probe, not
+model evidence. It runs every task by default, or the selected `code`, `cli`,
+and/or `computer` tasks. `pnpm benchmark --help` and
+`pnpm benchmark:live --help` print usage without credentials or side effects.
+`pnpm benchmark:live` is a separate, opt-in real-inference run that requires
+`LITELLM_BASE_URL` and `LITELLM_API_KEY`.
+
+It needs x86_64 Linux, the Nix devshell, user namespaces, `dsh` on `PATH`,
+Bash/sh (`E2E_BASH`, `E2E_SH`), and a built working tree:
+
+```bash
+pnpm --filter 'dsh-grimoire...' run build && cargo build --locked -p weaved
+```
+
+`BENCH_REV` selects the baseline revision (default `59f42cb`), exported with
+`git archive`; `BENCH_BEFORE` instead points at an existing prebuilt baseline
+directory (relative paths resolve from the repo root). The baseline and working
+builds must each contain `target/debug/weaved` and
+`packages/dsh-grimoire/lib/index.js`.
+
+Runs write `report.txt`, `summary.json`, and paired
+`<task>-<variant>-{solve,review}.json` evidence under
+`e2e/.artifacts/benchmark/<run>/` (gitignored). These artifacts are distinct
+from the benchmark workspace's offline unit tests and typecheck:
+`pnpm --filter benchmark test` and `pnpm --filter benchmark typecheck`; neither
+runs live inference or substitutes for a benchmark artifact.
+
 ## Layout
 
 | Path            | Owns                                                              |

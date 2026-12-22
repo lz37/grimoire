@@ -1,0 +1,16 @@
+{
+  "name": "benchmark",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Paired Grimoire benchmarks in isolated weaved workspaces",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --test src/*.test.ts",
+    "benchmark:smoke": "bash scripts/compare.sh",
+    "benchmark:live": "bash scripts/compare.sh --live"
+  },
+  "dependencies": {
+    "e2e": "workspace:*"
+  }
+}

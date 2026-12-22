@@ -16,6 +16,8 @@
     "lint:fix": "oxlint --fix . && oxlint --fix .",
     "e2e": "pnpm --filter e2e e2e:mode",
     "e2e:full": "pnpm --filter e2e e2e:full",
+    "benchmark": "pnpm --filter benchmark benchmark:smoke",
+    "benchmark:live": "pnpm --filter benchmark benchmark:live",
     "fmt": "oxfmt -c oxfmt.config.ts --write .",
     "fmt:check": "oxfmt -c oxfmt.config.ts --check .",
     "check": "pnpm typecheck && pnpm lint && pnpm fmt:check",

@@ -87,13 +87,13 @@ export interface ProfileOptions {
  * `package.json` whose `dsh-grimoire` dependency is a link to `packages/`, and a
  * `cordis.patch.yml` the suite composes.
  */
-export function writeProfile(options: ProfileOptions): void {
+export function writeProfile(options: ProfileOptions, pluginDir = PLUGIN_DIR): void {
   const profile = path.join(options.dshHome, 'profiles', options.name)
   fs.mkdirSync(profile, { recursive: true })
   const manifest = {
     name: `dsh-profile-${options.name}`,
     private: true,
-    ...(options.linkPlugin ? { dependencies: { 'dsh-grimoire': `link:${PLUGIN_DIR}` } } : {}),
+    ...(options.linkPlugin ? { dependencies: { 'dsh-grimoire': `link:${pluginDir}` } } : {}),
     dsh: { profile: { bundles: [...options.bundles] } },
   }
   fs.writeFileSync(path.join(profile, 'package.json'), `${JSON.stringify(manifest, null, 2)}\n`)
@@ -109,5 +109,5 @@ export function writeProfile(options: ProfileOptions): void {
   fs.writeFileSync(path.join(profile, 'pnpm-workspace.yaml'), 'packages:\n  - .\n')
   const link = path.join(modules, 'dsh-grimoire')
   fs.rmSync(link, { recursive: true, force: true })
-  fs.symlinkSync(PLUGIN_DIR, link, 'dir')
+  fs.symlinkSync(pluginDir, link, 'dir')
 }
