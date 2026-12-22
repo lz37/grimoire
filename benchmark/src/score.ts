@@ -4,6 +4,7 @@ import { valueOf } from 'e2e/harness/events'
 
 import { valid } from './blame.ts'
 import { checkCode, questions } from './lab.ts'
+import { gradeRepair } from './repair.ts'
 import { isFeedback, outcome, traceCalls } from './trace.ts'
 
 import type { ToolRow } from 'e2e/harness/events'
@@ -35,6 +36,7 @@ function object(value: unknown): value is Record<string, unknown> {
 
 export function grade(lab: Lab, task: Task, rows: ToolRow[]) {
   const { work, dir, box } = lab
+  if (task === 'repair') return gradeRepair(box, dir, work)
   const source = `${questions}/${task}`
   const done = rows.filter((row) => row.status === 'completed')
   if (task === 'code') {

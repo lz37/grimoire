@@ -64,6 +64,22 @@ function script(task: Task) {
         },
       },
     ],
+    repair: [
+      { tool: 'read', args: { target, path: 'src/orders.js' } },
+      {
+        tool: 'edit',
+        args: {
+          target,
+          path: 'src/orders.js',
+          old_string: 'time <= end',
+          new_string: 'time < end',
+        },
+      },
+      {
+        tool: 'shell',
+        args: { target, workdir: '.', command: 'node --test test/*.test.js', timeout: 5000 },
+      },
+    ],
     computer: [
       call('desktop', 'list_windows', {}),
       call('desktop', 'get_app_state', { include_screenshot: false, tree_detail: 'minimal' }),

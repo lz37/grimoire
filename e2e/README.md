@@ -85,13 +85,15 @@ event parsing, and the stub provider server) for paired baseline-versus-working
 runs. Use only the root pnpm commands, from the repo root:
 
 ```bash
-pnpm benchmark [code|cli|computer] ...
-pnpm benchmark:live [code|cli|computer] ...
+pnpm benchmark [code|cli|computer|repair] ...
+pnpm benchmark:live [code|cli|computer|repair] ...
 ```
 
 `pnpm benchmark` is offline calibration with an in-process MCP reload probe, not
-model evidence. It runs every task by default, or the selected `code`, `cli`,
-and/or `computer` tasks. `pnpm benchmark --help` and
+model evidence. Its token and cache counts are unmeasured (`null` in JSON,
+`-` in the report). It defaults to `code`, `cli` and `computer`. Select `repair`
+explicitly for a multi-file UTC order-report bug with a separate, read-only
+submission snapshot and hidden boundary cases. `pnpm benchmark --help` and
 `pnpm benchmark:live --help` print usage without credentials or side effects.
 `pnpm benchmark:live` is a separate, opt-in real-inference run that requires
 `LITELLM_BASE_URL` and `LITELLM_API_KEY`.

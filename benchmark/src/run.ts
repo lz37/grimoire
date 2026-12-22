@@ -210,10 +210,10 @@ async function attempt(variant: string, base: string, task: Task, runtimePath: s
 for (const n of [port, 43857]) if (await isListening(n)) throw new Error(`Port in use: ${n}`)
 const selected = process.argv.slice(2).filter((a) => !a.startsWith('--'))
 if (selected.some((s) => !tasks.some((t) => s === t)))
-  throw new Error('Expected code, cli or computer')
+  throw new Error(`Expected one or more of: ${tasks.join(', ')}`)
 const results = []
 for (const task of tasks) {
-  if (selected.length && !selected.includes(task)) continue
+  if (selected.length ? !selected.includes(task) : task === 'repair') continue
   // Alternate which build sees a fresh prompt prefix first.
   const variants = [
     ['before', before],

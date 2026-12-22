@@ -11,8 +11,8 @@ import { sleep } from 'e2e/harness/wait'
 import type { ChildProcess } from 'node:child_process'
 
 export const questions = path.resolve(import.meta.dirname, '..', 'questions')
-export type Task = 'code' | 'cli' | 'computer'
-export const tasks: Task[] = ['code', 'cli', 'computer']
+export type Task = 'code' | 'cli' | 'computer' | 'repair'
+export const tasks: Task[] = ['code', 'cli', 'computer', 'repair']
 
 // Mount dependency closures, not /nix/store: it can contain unrelated private sources.
 function sandbox(runtime: string, weaved: string): string[] {
@@ -157,6 +157,8 @@ export async function lab(base: string, dir: string, task: Task, runtime: string
           },
         }),
       )
+    } else if (task === 'repair') {
+      fs.cpSync(`${source}/project`, work, { recursive: true })
     } else {
       const seed = task === 'code' ? 'price.mjs' : 'access.log'
       fs.copyFileSync(`${source}/${seed}`, `${work}/${seed}`)

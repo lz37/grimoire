@@ -1,0 +1,5 @@
+[
+  { "id": "A-1001", "placedAt": "2026-03-01T23:45:00.000Z", "amountCents": 1250 },
+  { "id": "A-1002", "placedAt": "2026-03-02T00:00:00.000Z", "amountCents": 800 },
+  { "id": "A-1003", "placedAt": "2026-03-02T12:10:00.000Z", "amountCents": 1250 }
+]

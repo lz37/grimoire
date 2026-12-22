@@ -4,30 +4,34 @@ cd "$(dirname "$0")/../.."
 umask 077
 help() {
   cat <<'EOF'
-pnpm benchmark [code|cli|computer] ...
-  Default: offline calibration with an in-process MCP reload probe.
-pnpm benchmark:live [code|cli|computer] ...
+pnpm benchmark [code|cli|computer|repair] ...
+  Default: offline calibration with an in-process MCP reload probe (code cli computer; repair opt-in).
+pnpm benchmark:live [code|cli|computer|repair] ...
   Opt-in paired model runs; one persistent dsh SDK agent per task including feedback.
   Requires LITELLM_BASE_URL and LITELLM_API_KEY.
 Requires x86_64 Linux, Nix devshell, user namespaces, dsh, and a built working tree:
   pnpm --filter 'dsh-grimoire...' run build && cargo build --locked -p weaved
-BENCH_REV: baseline (59f42cb); BENCH_BEFORE: optional prebuilt baseline directory (relative paths resolve from repo root).
+BENCH_REV (default 59f42cb) or BENCH_BEFORE may select the baseline, not both.
 Results: e2e/.artifacts/benchmark/<run>/report.txt, summary.json and paired evidence.
 EOF
 }
 usage() {
-  echo 'usage: pnpm benchmark [code|cli|computer] ...' >&2
-  echo '       pnpm benchmark:live [code|cli|computer] ...' >&2
+  echo 'usage: pnpm benchmark [code|cli|computer|repair] ...' >&2
+  echo '       pnpm benchmark:live [code|cli|computer|repair] ...' >&2
 }
 live=0
 for arg in "$@"; do
   case "$arg" in
     --live) live=1 ;;
     --help|-h) help; exit 0 ;;
-    code|cli|computer) ;;
+    code|cli|computer|repair) ;;
     *) echo "invalid argument: $arg" >&2; usage; exit 2 ;;
   esac
 done
+if [[ -n ${BENCH_REV:-} && -n ${BENCH_BEFORE:-} ]]; then
+  echo 'Set either BENCH_REV or BENCH_BEFORE, not both' >&2
+  exit 2
+fi
 if (( live )); then
   missing=()
   [[ -n ${LITELLM_BASE_URL:-} ]] || missing+=(LITELLM_BASE_URL)

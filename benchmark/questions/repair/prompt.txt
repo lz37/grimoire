@@ -1,0 +1,20 @@
+The small Node.js project at /work generates a daily order report from an array of orders. Each order has an id, a UTC ISO-8601 placedAt timestamp, and an amountCents integer.
+
+With the bundled sample orders, the report currently produces:
+
+2026-03-01: 2 orders, 2050 cents
+2026-03-02: 2 orders, 2050 cents
+
+The expected report is:
+
+2026-03-01: 1 order, 1250 cents
+2026-03-02: 2 orders, 2050 cents
+
+Fix the project so the existing exported dailyTotals(orders) function returns one entry for every UTC calendar day that contains at least one order, sorted by date ascending. Each entry must be { date: 'YYYY-MM-DD', count, totalCents }.
+
+Rules:
+- Each order belongs to the UTC calendar day of its placedAt instant, using the half-open interval [00:00:00.000Z, next day 00:00:00.000Z). An order placed exactly at 00:00:00.000Z belongs only to that new day, never to the previous day.
+- Every distinct order contributes once to count and its amountCents to totalCents, even when several orders have the same amount.
+- An empty input array returns an empty array.
+
+Keep the existing public export and package entry point. Do not modify the existing tests, sample input, or dependency manifest, and do not add dependencies. Network access is not available.
