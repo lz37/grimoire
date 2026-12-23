@@ -47,6 +47,10 @@ function s2Rows(absoluteResult: string): ToolRow[] {
     row('set_default_target', 'default target: ws:root'),
     row('get_default_target', 'default target: ws:root'),
     row('read', 'hello from node a'),
+    {
+      ...row('shell', `[exit 0]\n${ROOT_A}\nhello from node a`),
+      input: { command: 'pwd; cat hello.txt' },
+    },
     row('set_default_target', `default target: ${NODE_A}`),
     row('get_default_target', `default target: ${NODE_A}`),
     row('read', 'path_invalid: not_absolute'),
@@ -54,6 +58,7 @@ function s2Rows(absoluteResult: string): ToolRow[] {
     row('get_default_target', `default target: ${NODE_A}`),
     row('set_default_target', `default target: ${NODE_B}`),
     row('get_default_target', `default target: ${NODE_B}`),
+    { ...row('shell', `[exit 0]\n${homeOf(NODES.b)}`), input: { command: 'pwd' } },
     row('set_default_target', 'default target cleared'),
     row('get_default_target', 'default target not set'),
     row('read', 'hello from node a'),
@@ -85,6 +90,9 @@ void test('s2 rejects an explicit node B read served by node A on the shared fil
   )
 })
 
+const JOB_RESULT_PATH = 'a'.repeat(32)
+const SPILL_RESULT_PATH = 'b'.repeat(32)
+
 function s7Rows(setResult: string, getResult: string): ToolRow[] {
   const nextSelector = JSON.stringify(['folded:4-5'])
   const body = `| Target | Job | Status |\n| --- | --- | --- |\n| ${NODE_A} | job-1 | running |\nbg demo ${NODE_A}`
@@ -102,10 +110,14 @@ function s7Rows(setResult: string, getResult: string): ToolRow[] {
     row('shell', '[exit 0]\nfg-ok', {}),
     row(
       'shell',
-      `started job-1 (read with result_read { target: "${NODE_A}", id: "job-1", selector: ["1-2"] })`,
+      `started job-1 (bash)\nread with read { target: "result", path: "${JOB_RESULT_PATH}", selector: ["-200"] }`,
       {},
     ),
-    row('result_read', 'bg-1\nbg-2', {}),
+    row('read', 'bg-1\nbg-2', {
+      target: 'result',
+      path: JOB_RESULT_PATH,
+      selector: ['-200'],
+    }),
     row('job_ls', `${body}\nnext: ${next}`, {}),
     row('job_ls', `${body}\nnext: ${mergedNext}`, {}),
     row('job_ls', folded, {}),
@@ -115,12 +127,16 @@ function s7Rows(setResult: string, getResult: string): ToolRow[] {
     row('shell', '[exit 17]', {}, 'spill-call'),
     row('set_default_target', setResult, { target: NODE_B }),
     row('get_default_target', getResult, {}),
-    row('result_read', 'row-0001-abcdefghij', {
-      target: NODE_A,
-      id: 'stored-1',
+    row('read', 'row-0001-abcdefghij', {
+      target: 'result',
+      path: SPILL_RESULT_PATH,
       selector: ['1-2'],
     }),
-    row('result_read', 'row-3200-abcdefghij', { target: NODE_A, id: 'stored-1', selector: ['-2'] }),
+    row('read', 'row-3200-abcdefghij', {
+      target: 'result',
+      path: SPILL_RESULT_PATH,
+      selector: ['-2'],
+    }),
   ]
 }
 
@@ -141,7 +157,7 @@ void test('s7 rejects a no-op default switch before the continuation reads', asy
           {
             role: 'tool',
             tool_call_id: 'spill-call',
-            content: `result_read { target: "${NODE_A}", id: "stored-1", selector: ["1-2"] }`,
+            content: `read with read { target: "result", path: "${SPILL_RESULT_PATH}", selector: ["-200"] }`,
           },
         ],
       }),
@@ -162,6 +178,53 @@ void test('s7 rejects a no-op default switch before the continuation reads', asy
       failed.every((detail) => detail.includes('default switch')),
       true,
     )
+  } finally {
+    fs.rmSync(spillCount, { force: true })
+    fs.rmSync(logDir, { recursive: true, force: true })
+  }
+})
+
+void test('s7 rejects continuation reads that confuse a node target or job id with the result path', async () => {
+  const logDir = fs.mkdtempSync(path.join(os.tmpdir(), 'grimoire-mode-s7-confused-'))
+  const spillCount = path.join(ROOT_A, 'spill-count')
+  try {
+    fs.mkdirSync(path.dirname(spillCount), { recursive: true })
+    fs.writeFileSync(spillCount, 'run\n')
+    fs.writeFileSync(
+      path.join(logDir, 's7-shell-job-requests.ndjson'),
+      `${JSON.stringify({ kind: 'request', delegated: false, index: 0 })}\n`,
+    )
+    fs.writeFileSync(
+      path.join(logDir, 's7-shell-job-request-0.json'),
+      JSON.stringify({
+        messages: [
+          {
+            role: 'tool',
+            tool_call_id: 'spill-call',
+            content: `read with read { target: "result", path: "${SPILL_RESULT_PATH}", selector: ["-200"] }`,
+          },
+        ],
+      }),
+    )
+    const results = await Promise.all(
+      [
+        { target: NODE_A, path: SPILL_RESULT_PATH, selector: ['1-2'] },
+        { target: 'result', path: 'job-1', selector: ['1-2'] },
+      ].map(async (badInput) => {
+        const rows = s7Rows(`default target: ${NODE_B}`, `default target: ${NODE_B}`)
+        const firstPage = rows[13]
+        assert.ok(firstPage)
+        rows[13] = { ...firstPage, input: badInput }
+        return await s7ShellJob.check(inputOf(rows, logDir))
+      }),
+    )
+    for (const checks of results) {
+      const failed = checks.filter(([ok]) => !ok).map(([, detail]) => detail)
+      assert.ok(
+        failed.some((detail) => detail.includes('target result and the hinted path')),
+        `expected result path confusion failure, got ${JSON.stringify(failed)}`,
+      )
+    }
   } finally {
     fs.rmSync(spillCount, { force: true })
     fs.rmSync(logDir, { recursive: true, force: true })

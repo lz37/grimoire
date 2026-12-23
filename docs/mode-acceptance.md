@@ -1,5 +1,11 @@
 # Grimoire mode acceptance
 
+Historical records below are retained for the revisions and dates they name.
+The current contract registers 40 flat tools and reads stored results only through
+`read` with `target: "result"`; the older runs mentioning 41/42 tools,
+`result_read`, `result_ls`, or result ids are history and do not establish
+acceptance of the current surface.
+
 ## Target handoff and restart acceptance (2026-12-21 UTC)
 
 Run `20261221T174354Z`, dsh `0.2.2-rc.5`. Paths below are relative to `e2e/.artifacts/`.

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 import { PACKAGE_ROOT } from '../harness/context.ts'
 import { finalText, readNdjson, terminalFinal, toolOutcomes } from '../harness/events.ts'
@@ -32,6 +33,7 @@ export const logRoot = path.join(CONTEXT.logRoot, 'net')
 export const nodeTarget = 'node:net-node'
 const { dsh, weaved, nodeBin, runRoot } = CONTEXT
 const provider = path.join(PACKAGE_ROOT, 'src', 'servers', 'provider.ts')
+const netTransforms = fileURLToPath(new URL('./result-transforms.ts', import.meta.url))
 const task = 'Inspect the available services.'
 
 export interface Case {
@@ -51,6 +53,8 @@ export interface Case {
   reconnect?: () => Promise<void>
   /** Rewrite the node's trusted config atomically, keeping the same identity. */
   updateNode?: (servers: Record<string, object>) => void
+  /** Load the net-local trusted transform module for scripted steps. */
+  transforms?: boolean
   /** Kill the spawned processes when an in-process orchestration aborts. */
   abort?: () => void
 }
@@ -183,7 +187,14 @@ export async function execute(test: Case): Promise<ToolRow[]> {
   const env = { PATH: process.env.PATH, HOME: dir, DSH_TELEMETRY_DISABLED: '1' }
   const stub = child(
     nodeBin,
-    [provider, script, dir, id, String(PROVIDER_PORT)],
+    [
+      provider,
+      script,
+      dir,
+      id,
+      String(PROVIDER_PORT),
+      ...(test.transforms === true ? [netTransforms] : []),
+    ],
     dir,
     { ...env, E2E_GATE: gate },
     path.join(dir, 'provider.log'),
@@ -222,6 +233,7 @@ export async function execute(test: Case): Promise<ToolRow[]> {
             ...env,
             ...credentials(test, true),
             DSH_HOME: dshHome,
+            TMPDIR: dir,
             DSH_LOCAL_API_KEY: 'stub-token',
           },
         },

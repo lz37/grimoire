@@ -15,6 +15,7 @@ import {
   toolSurface,
 } from '../harness/metrics.ts'
 import { waitPort } from '../harness/ports.ts'
+import { parseFinishedJobNotice, parseResultReadHint } from '../harness/result-hints.ts'
 import {
   loadTransforms,
   parseScriptedMessages,
@@ -321,6 +322,132 @@ async function post(
   }
 }
 
+void test('result read hints and job notices parse only the trusted read address shape', () => {
+  const resultPath = '0123456789abcdef0123456789abcdef'
+  assert.deepEqual(
+    parseResultReadHint(
+      `1200 lines stored; read with read { target: "result", path: "${resultPath}", selector: ["-200"] }`,
+    ),
+    { target: 'result', path: resultPath, selector: ['-200'] },
+  )
+  assert.deepEqual(
+    parseResultReadHint(`next: read { target: "result", path: ".", selector: ["folded:4-5"] }`),
+    { target: 'result', path: '.', selector: ['folded:4-5'] },
+  )
+  assert.deepEqual(
+    parseResultReadHint(
+      String.raw`bad_frame: read { target: \"result\", path: \"${resultPath}\", selector: [\"-50\"] }`,
+    ),
+    { target: 'result', path: resultPath, selector: ['-50'] },
+  )
+  assert.deepEqual(
+    parseResultReadHint(`stored: read { target: "result", path: "${resultPath}", selector: [] }`),
+    { target: 'result', path: resultPath, selector: [] },
+  )
+  assert.equal(
+    parseResultReadHint(
+      `result_read { target: "ws:proj", id: "${resultPath}", selector: ["-200"] }`,
+    ),
+    undefined,
+  )
+  assert.equal(
+    parseResultReadHint(`read { target: "ws:proj", path: "${resultPath}", selector: ["-200"] }`),
+    undefined,
+  )
+  for (const bad of ['./task', resultPath.toUpperCase(), resultPath.slice(1), `${resultPath}0`]) {
+    assert.equal(
+      parseResultReadHint(
+        `read with read { target: "result", path: "${bad}", selector: ["-200"] }`,
+      ),
+      undefined,
+      bad,
+    )
+  }
+  assert.equal(
+    parseResultReadHint(`read { target: "result", path: "${resultPath}", selector: ["img",] }`),
+    undefined,
+  )
+
+  const notice = `[job finished] job 7-abc finished (completed, 3 lines); read: read { target: "result", path: "${resultPath}", selector: ["-200"] }`
+  assert.deepEqual(parseFinishedJobNotice(notice), {
+    jobId: '7-abc',
+    target: 'result',
+    path: resultPath,
+    selector: ['-200'],
+  })
+  assert.equal(
+    parseFinishedJobNotice(
+      `started 7-abc (bash)\nread with read { target: "result", path: "${resultPath}", selector: ["-200"] }`,
+    ),
+    undefined,
+  )
+  assert.equal(
+    parseFinishedJobNotice(
+      '[job finished] job 7-abc finished (failed, 0 lines); no confirmed read target.',
+    ),
+    undefined,
+  )
+})
+
+void test('provider derives the result path separately from launch hints and job notices', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'grimoire-provider-result-hints-'))
+  const launchPath = 'b'.repeat(32)
+  const noticePath = 'c'.repeat(32)
+  fs.writeFileSync(
+    path.join(dir, 'scenario.json'),
+    JSON.stringify({
+      steps: [
+        {
+          tool: 'read',
+          args: { target: 'result', path: '$RESULT_PATH', selector: '$NEXT_SELECTOR' },
+        },
+        { tool: 'read', args: '$FINISHED_JOB' },
+        { tool: 'job_kill', args: { id: '$JOB_ID' } },
+        { text: 'done' },
+      ],
+    }),
+  )
+  const { child, port } = await startProvider(dir, 'r', { observe: false })
+  const tools = [{ type: 'function', function: { name: 'read', parameters: { type: 'object' } } }]
+  try {
+    const messages = [
+      { role: 'user', content: 'go' },
+      {
+        role: 'tool',
+        tool_call_id: 't1',
+        content: `started 7-abc (bash)\nread with read { target: "result", path: "${launchPath}", selector: ["-200"] }`,
+      },
+      {
+        role: 'user',
+        content: `[job finished] job 7-abc finished (completed, 3 lines); read: read { target: "result", path: "${noticePath}", selector: ["-20"] }`,
+      },
+    ]
+    const first = await post(port, { model: 'grimoire-smoke', tools, messages })
+    assert.deepEqual(
+      JSON.parse(
+        first.chunks[0]?.choices?.[0]?.delta?.tool_calls?.[0]?.function?.arguments ?? 'null',
+      ),
+      { target: 'result', path: launchPath, selector: ['-200'] },
+    )
+    const second = await post(port, { model: 'grimoire-smoke', tools, messages })
+    assert.deepEqual(
+      JSON.parse(
+        second.chunks[0]?.choices?.[0]?.delta?.tool_calls?.[0]?.function?.arguments ?? 'null',
+      ),
+      { target: 'result', path: noticePath, selector: ['-20'] },
+    )
+    const third = await post(port, { model: 'grimoire-smoke', tools, messages })
+    assert.deepEqual(
+      JSON.parse(
+        third.chunks[0]?.choices?.[0]?.delta?.tool_calls?.[0]?.function?.arguments ?? 'null',
+      ),
+      { id: '7-abc' },
+    )
+  } finally {
+    await stopProvider(child)
+  }
+})
+
 void test('provider emits multi-call turns, data-dependent transforms and scalar attribution; serial stays unchanged', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'grimoire-provider-test-'))
   const logDir = dir
@@ -466,7 +593,12 @@ void test('provider emits multi-call turns, data-dependent transforms and scalar
 
     const fourthBody = {
       model: 'grimoire-smoke',
-      tools,
+      tools: [
+        {
+          type: 'function',
+          function: { name: 'shell', parameters: { type: 'object', required: ['command'] } },
+        },
+      ],
       messages: [
         ...thirdMessages,
         { role: 'assistant', content: 'solve done' },
@@ -536,8 +668,13 @@ void test('provider emits multi-call turns, data-dependent transforms and scalar
   assert.deepEqual(request1?.surface, expectedSurface)
   assert.equal(request2?.surface, undefined)
   assert.equal(request3?.surface, undefined)
-  assert.equal(request4?.surface, undefined)
+  assert.equal(request1?.toolAudit?.resultEntry, 'read')
+  assert.equal(request2?.toolAudit, undefined)
+  assert.equal(request4?.surface?.[0]?.name, 'shell')
+  assert.equal(request4?.toolAudit?.shellOnlyCommandRequired, true)
+  assert.equal(request4?.toolAudit?.readPresent, false)
   assert.deepEqual(request5?.surface, expectedSurface)
+  assert.equal(request5?.toolAudit?.readPresent, true)
   assert.equal(request6?.surface, undefined)
   assert.equal(request1?.kind, 'tool')
   assert.equal(request1?.toolCalls, 2)

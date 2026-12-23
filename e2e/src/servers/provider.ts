@@ -4,11 +4,12 @@ import path from 'node:path'
 
 import { toolArguments } from '../harness/arguments.ts'
 import {
+  auditTools,
   BYTE_ATTRIBUTION,
   createRequestMeasurement,
   measureRequest,
-  toolSurface,
 } from '../harness/metrics.ts'
+import { parseFinishedJobNotice, parseResultReadHint } from '../harness/result-hints.ts'
 import {
   loadTransforms,
   messageText,
@@ -52,7 +53,7 @@ const measurements: Record<'parent' | 'child', RequestMeasurementState> = {
   parent: createRequestMeasurement(),
   child: createRequestMeasurement(),
 }
-const surfaceRecorded = { parent: false, child: false }
+const recordedPhase: { parent?: string; child?: string } = {}
 
 function record(entry: Record<string, unknown>): void {
   fs.appendFileSync(logPath, `${JSON.stringify(entry)}\n`)
@@ -169,6 +170,22 @@ function substitute(value: unknown, messages: readonly Message[]): unknown {
     }
     throw new Error(`no ${role} message supplies ${String(pattern)}`)
   }
+  const latestResultHint = () => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].role !== 'tool') continue
+      const hint = parseResultReadHint(messageText(messages[i]))
+      if (hint !== undefined) return hint
+    }
+    throw new Error('no tool message supplies a result read hint')
+  }
+  const finishedNotice = () => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].role !== 'user') continue
+      const notice = parseFinishedJobNotice(messageText(messages[i]))
+      if (notice !== undefined) return notice
+    }
+    throw new Error('no user message supplies a job-finished read notice')
+  }
   const resolve = (input: unknown): unknown => {
     if (Array.isArray(input)) return input.map(resolve)
     if (input !== null && typeof input === 'object') {
@@ -198,34 +215,23 @@ function substitute(value: unknown, messages: readonly Message[]): unknown {
       case '$CHILD_ID':
         return lastMatch(/started subagent ([\w.-]+)/u)[1]
       case '$FINISHED_JOB': {
-        const [, target, id, selector] = lastMatch(
-          /\[job finished\][^\n]*?read: result_read \{ target: "([^"]+)", id: "([^"]+)", selector: (\[[^\]]*\])/u,
-          'user',
-        )
-        return { target, id, selector: JSON.parse(selector) }
+        const notice = finishedNotice()
+        return { target: notice.target, path: notice.path, selector: notice.selector }
       }
+      case '$RESULT_PATH':
+        return latestResultHint().path
+      case '$NEXT_SELECTOR':
+        return latestResultHint().selector
       case '$RESULT_TARGET':
       case '$RESULT_ID':
-      case '$NEXT_SELECTOR': {
-        const [, target, id, selector] = lastMatch(
-          // A stored rejection wraps its readable text in a JSON string. dsh
-          // may clip the middle while preserving the tail and escaping quotes.
-          /result_read \{ target: \\?"([^"\\]+)\\?", id: \\?"([^"\\]+)\\?", selector: (\[[^\]]*\])/u,
+        throw new Error(
+          `obsolete result placeholder ${input}; use target "result" and $RESULT_PATH`,
         )
-        return input === '$RESULT_TARGET'
-          ? target
-          : input === '$RESULT_ID'
-            ? id
-            : JSON.parse(selector.replaceAll('\\"', '"'))
-      }
+      case '$JOB_ID':
+        return lastMatch(/started ([\w.:-]+) \(/u)[1]
       default:
         return input.includes('$JOB_ID')
-          ? input.replaceAll(
-              '$JOB_ID',
-              lastMatch(
-                /(?:started |read with result_read \{ target: "[^"]+", id: ")([\w.:-]+)/u,
-              )[1],
-            )
+          ? input.replaceAll('$JOB_ID', lastMatch(/started ([\w.:-]+) \(/u)[1])
           : input
     }
   }
@@ -411,7 +417,8 @@ const server = http.createServer(async (req, res) => {
   }
   const callCount = resolved.kind === 'calls' ? resolved.calls.length : 0
   const branch = delegated ? 'child' : 'parent'
-  const surface = observe && !surfaceRecorded[branch] ? toolSurface(body.tools) : undefined
+  const definitions =
+    observe && recordedPhase[branch] !== phase ? auditTools(body.tools) : undefined
   const measured = measurement ?? {}
   record({
     index,
@@ -426,13 +433,15 @@ const server = http.createServer(async (req, res) => {
           ...measured,
           toolCalls: callCount,
           dedupKey: BYTE_ATTRIBUTION.dedupKey,
-          ...(surface === undefined ? {} : { surface }),
+          ...(definitions === undefined
+            ? {}
+            : { surface: definitions.surface, toolAudit: definitions.audit }),
         }
       : { step }),
     tools,
     messageCount: Array.isArray(body.messages) ? body.messages.length : 0,
   })
-  if (surface !== undefined) surfaceRecorded[branch] = true
+  if (definitions !== undefined) recordedPhase[branch] = phase
   if (!observe) fs.writeFileSync(path.join(logDir, `${runId}-request-${index}.json`), bodyText)
   if (step.delay_ms) await sleep(step.delay_ms)
 

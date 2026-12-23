@@ -82,6 +82,7 @@ export async function runScenario(scenario: Scenario): Promise<ScenarioInput> {
       env: {
         ...process.env,
         DSH_HOME: CONTEXT.dshHome,
+        TMPDIR: CONTEXT.runRoot,
         DSH_LOCAL_API_KEY: 'stub-token',
       },
     },

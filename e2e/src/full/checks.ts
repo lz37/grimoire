@@ -1,6 +1,7 @@
 import { posix } from 'node:path'
 
 import { terminalFinal, toolOutcomes } from '../harness/events.ts'
+import { isResultPath, parseResultReadHint } from '../harness/result-hints.ts'
 
 import type { DshEvent, ToolRow } from '../harness/events.ts'
 import type { Check } from '../mode/scenario.ts'
@@ -206,6 +207,10 @@ const isRelativePath = (value: unknown): boolean => {
   return !/(?:^|[\\/])\.\.(?:[\\/]|$)/u.test(path)
 }
 
+/** Omitted workspace path/workdir means the workspace root (`.`). */
+const isRelativeOrDefault = (value: unknown): boolean =>
+  value === undefined || isRelativePath(value)
+
 interface FullRow {
   readonly row: ToolRow
   readonly index: number
@@ -292,7 +297,6 @@ function operationKey(context: FullRow, wsTarget: string, root: string | undefin
       return JSON.stringify([tool, target, path, input.pattern])
     case 'shell':
       return `${prefix}|${input.run_in_background === true ? 'background' : 'foreground'}|${stringOf(input.command) ?? ''}`
-    case 'result_read':
     case 'job_kill':
       return `${prefix}|${stringOf(input.id) ?? ''}`
     case 'job_ls': {
@@ -591,6 +595,7 @@ function findCycleChain(
 interface JobChain {
   readonly start?: FullRow
   readonly id?: string
+  readonly path?: string
   readonly resultRead?: FullRow
   readonly jobList?: FullRow
   readonly jobKill?: FullRow
@@ -609,7 +614,7 @@ function findJobChain(
       context.row.tool !== 'shell' ||
       context.target !== wsTarget ||
       context.input.run_in_background !== true ||
-      !isRelativePath(context.input.workdir) ||
+      !isRelativeOrDefault(context.input.workdir) ||
       command === undefined ||
       !isSeqCommand(command)
     ) {
@@ -617,8 +622,16 @@ function findJobChain(
     }
     const id = /^started (\S+) \(/mu.exec(context.row.result)?.[1]
     if (id === undefined) return []
-    const hint = `read with result_read { target: ${JSON.stringify(wsTarget)}, id: ${JSON.stringify(id)}, selector: ["-200"] }`
-    return context.row.result.includes(hint) ? [{ row: context, id }] : []
+    const hint = parseResultReadHint(context.row.result)
+    if (
+      hint === undefined ||
+      !isResultPath(hint.path) ||
+      hint.path === id ||
+      !selectorEquals(hint.selector, ['-200'])
+    ) {
+      return []
+    }
+    return [{ row: context, id, path: hint.path }]
   })
   if (starts.length === 0) return {}
   let best: JobChain = {}
@@ -629,15 +642,15 @@ function findJobChain(
     bestRank = rank
   }
   for (const start of starts) {
-    const base: JobChain = { start: start.row, id: start.id }
+    const base: JobChain = { start: start.row, id: start.id, path: start.path }
     keep(base, 1)
     const reads = contexts.filter(
       (context) =>
         context.index > start.row.index &&
         isSuccess(context.row) &&
-        context.row.tool === 'result_read' &&
-        taskTargets.includes(context.target ?? '') &&
-        stringOf(context.input.id) === start.id &&
+        context.row.tool === 'read' &&
+        context.target === 'result' &&
+        stringOf(context.input.path) === start.path &&
         selectorEquals(context.input.selector, ['-20']) &&
         isSeqTail(context),
     )
@@ -736,7 +749,7 @@ export function fullChecks(
     (context) =>
       context.target === wsTarget &&
       context.input.pattern === '*.txt' &&
-      isRelativePath(context.input.path) &&
+      isRelativeOrDefault(context.input.path) &&
       tableRows(context).some(
         (cells) => cells.length >= 2 && cells[0] === 'cycle.txt' && cells[1] === 'file',
       ),
@@ -745,7 +758,7 @@ export function fullChecks(
     if (
       context.target !== wsTarget ||
       context.input.pattern !== 'beta' ||
-      !isRelativePath(context.input.path)
+      !isRelativeOrDefault(context.input.path)
     ) {
       return false
     }
@@ -760,7 +773,7 @@ export function fullChecks(
     return (
       context.target === wsTarget &&
       context.input.run_in_background !== true &&
-      isRelativePath(context.input.workdir) &&
+      isRelativeOrDefault(context.input.workdir) &&
       command !== undefined &&
       command.includes('fg-ok') &&
       context.row.result.startsWith('[exit 0]') &&
@@ -952,16 +965,16 @@ export function fullChecks(
       jobChain.start !== undefined,
       detail(
         jobChain.start,
-        `background shell started ${jobChain.id ?? 'the job'} with the workspace read hint`,
-        'background shell did not start seq 1 5000 with the workspace read hint',
+        `background shell started ${jobChain.id ?? 'the job'} with the result read hint`,
+        'background shell did not start seq 1 5000 with the result read hint',
       ),
     ],
     [
       jobChain.resultRead !== undefined,
       detail(
         jobChain.resultRead,
-        `result_read followed ${jobChain.id ?? 'the job'} to lines 4981-5000`,
-        'result_read did not read the returned job id with the exact 4981-5000 tail',
+        `result read followed ${jobChain.id ?? 'the job'} to lines 4981-5000`,
+        'result read did not read the returned result path with the exact 4981-5000 tail',
       ),
     ],
     [

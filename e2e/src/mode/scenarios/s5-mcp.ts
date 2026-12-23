@@ -1,6 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { isResultPath, parseResultReadHint } from '../../harness/result-hints.ts'
+import { providerToolText } from '../../harness/surface.ts'
 import { NODES, ROOT_A } from '../config.ts'
 
 import type { Check, Scenario } from '../scenario.ts'
@@ -24,7 +26,7 @@ export const s5Mcp: Scenario = {
       args: { server: 'e2e', tool: 'echo', arguments: { text: 'hi' }, timeout: 10000 },
     },
     { tool: 'mcp_tool_call', args: { server: 'e2e', tool: 'bulk', timeout: 10000 } },
-    { tool: 'result_read', args: { id: '$JOB_ID', selector: ['-50'] } },
+    { tool: 'read', args: { target: 'result', path: '$RESULT_PATH', selector: ['-50'] } },
     { tool: 'mcp_res', args: { server: 'e2e', uri: 'memo://text' } },
     { tool: 'mcp_res', args: { server: 'e2e', uri: 'memo://text', selector: ['folded:1-200'] } },
     {
@@ -38,7 +40,7 @@ export const s5Mcp: Scenario = {
     { tool: 'mcp_reload', args: { server: 'e2e', timeout: 20000 } },
     { text: 'mcp complete' },
   ],
-  check({ rows, traceDir }) {
+  check({ rows, traceDir, logDir }) {
     const [
       open,
       ,
@@ -132,7 +134,7 @@ export const s5Mcp: Scenario = {
       `mcp_tool_call returns the text content: ${call.result}`,
     ])
     // The harness log truncates a long tool result, so the answer itself only
-    // proves the call completed; the read below proves the id and the hint.
+    // proves the call completed; the read below proves the path and the hint.
     checks.push([
       bulk.status === 'completed',
       `mcp_tool_call over the budget completed: ${bulk.result.slice(0, 200)}`,
@@ -141,11 +143,21 @@ export const s5Mcp: Scenario = {
       !bulk.result.includes('bulk line 0000'),
       `the stored call inlines the tail, not the head: ${bulk.result.slice(0, 400)}`,
     ])
+    const storedHint = parseResultReadHint(providerToolText(logDir, 's5-mcp', bulk.callId))
+    const pageInput = typeof page.input === 'object' && page.input !== null ? page.input : undefined
     checks.push([
       page.status === 'completed' &&
+        page.tool === 'read' &&
+        storedHint !== undefined &&
+        isResultPath(storedHint.path) &&
+        pageInput !== undefined &&
+        'target' in pageInput &&
+        pageInput.target === 'result' &&
+        'path' in pageInput &&
+        pageInput.path === storedHint.path &&
         page.result.includes('bulk line 1999') &&
         page.result.includes('bulk line 1950'),
-      `result_read reads the stored MCP answer by the id it returned: ${page.result.slice(0, 400)}`,
+      `read reads the stored MCP answer by the path from its hint: ${page.result.slice(0, 400)}`,
     ])
     checks.push([
       !page.result.includes('bulk line 0000'),

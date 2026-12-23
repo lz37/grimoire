@@ -101,9 +101,19 @@ export function script(test: Case, options: PlanOptions = {}) {
     checkRow(tool, args, check)
   }
 
+  function transform(tool: string, name: string, input: unknown, check: RowCheck) {
+    test.steps.push({ tool, transform: name, input })
+    checks.push(check)
+  }
+
   function childStep(tool: string, args: Record<string, unknown>, delay_ms?: number) {
     assert(childTask !== undefined, 'childStep needs a childTask')
     test.child!.steps.push({ tool, args, delay_ms })
+  }
+
+  function childTransform(tool: string, name: string, input: unknown) {
+    assert(childTask !== undefined, 'childTransform needs a childTask')
+    test.child!.steps.push({ tool, transform: name, input })
   }
 
   function echo(target: string, server: string, marker: string, delay_ms?: number, text = 'hi') {
@@ -145,5 +155,16 @@ export function script(test: Case, options: PlanOptions = {}) {
     return rows
   }
 
-  return { step, childStep, childText, echo, reload, open, close, verify }
+  return {
+    step,
+    transform,
+    childStep,
+    childTransform,
+    childText,
+    echo,
+    reload,
+    open,
+    close,
+    verify,
+  }
 }

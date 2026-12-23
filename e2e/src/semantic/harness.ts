@@ -27,6 +27,9 @@ import {
   writeOwners,
   writeSources,
 } from './fixtures.ts'
+import { writeProgramFiles } from './program-fixtures.ts'
+import { runProgramExercise } from './program.ts'
+import { resultTransfer } from './result-transfer.ts'
 
 import type { ChildProcess } from 'node:child_process'
 
@@ -42,6 +45,10 @@ import type {
 } from '../../../packages/arcanist/lib/index.js'
 import type { ToolSpec } from '../../../packages/arcanist/lib/index.js'
 import type { NodeMeta, SigilLogger, TrustedKey } from '../../../packages/sigil/lib/index.js'
+
+import type { Variant } from './program-fixtures.ts'
+import type { BindingObservation, ProgramContext } from './program-types.ts'
+import type { ProgramEvidence } from './program.ts'
 
 interface SemanticNode {
   readonly alias: string
@@ -102,6 +109,7 @@ export interface SemanticEvidence {
     }
   }
   readonly traces: Readonly<Record<string, readonly Record<string, unknown>[]>>
+  readonly program?: ProgramEvidence
 }
 
 const silentLog: SigilLogger = {
@@ -137,6 +145,7 @@ function seedWorkspace(
     readonly lsp: readonly { readonly name: string; readonly mode: string }[]
     readonly lspTrace: string
     readonly mcpTrace: string
+    readonly variant?: Variant
   },
 ): void {
   fs.rmSync(root, { recursive: true, force: true })
@@ -149,6 +158,7 @@ function seedWorkspace(
   const owners = writeOwners(root, options.owners)
   writeLspConfig(root, options.lsp, options.lspTrace)
   writeMcpConfig(root, owners, options.mcpTrace)
+  if (options.variant !== undefined) writeProgramFiles(root, options.variant)
 }
 
 interface TraceSnapshot {
@@ -268,6 +278,7 @@ export async function runSemanticHarness(dir: string): Promise<SemanticEvidence>
     ],
     lspTrace: names.alphaLsp,
     mcpTrace: names.alphaMcp,
+    variant: 'alpha',
   })
   seedWorkspace(roots.slow, {
     owners: OWNERS_ALPHA,
@@ -283,6 +294,7 @@ export async function runSemanticHarness(dir: string): Promise<SemanticEvidence>
     lsp: [{ name: 'semantic', mode: 'semantic' }],
     lspTrace: names.betaLsp,
     mcpTrace: names.betaMcp,
+    variant: 'beta',
   })
   seedWorkspace(roots.invisible, {
     owners: OWNERS_INVISIBLE,
@@ -337,7 +349,28 @@ export async function runSemanticHarness(dir: string): Promise<SemanticEvidence>
     }
     for (const node of nodes) await waitOnline(hub, node.alias)
 
-    const rpc: RpcPort = { request: hub.request.bind(hub) }
+    const bindingLog: BindingObservation[] = []
+    const rpc: RpcPort = {
+      request: (node, method, params, options) => {
+        if (options?.binding !== undefined) {
+          bindingLog.push({
+            node,
+            method,
+            ...(options.agent === undefined ? {} : { agent: options.agent }),
+            binding: {
+              node_id: options.binding.node_id,
+              ...(options.binding.workspace === undefined
+                ? {}
+                : { workspace: options.binding.workspace }),
+              ...(options.binding.registration === undefined
+                ? {}
+                : { registration: options.binding.registration }),
+            },
+          })
+        }
+        return hub.request(node, method, params, options)
+      },
+    }
     const infoOf = (meta: NodeMeta): NodeInfo => ({
       name: meta.name,
       online: meta.status === 'online',
@@ -355,6 +388,8 @@ export async function runSemanticHarness(dir: string): Promise<SemanticEvidence>
         return meta === undefined ? undefined : infoOf(meta)
       },
       nodeId: (name) => hub.registry.findByName(name)?.node_id,
+      onlineGeneration: (id) => hub.registry.onlineGeneration(id),
+      resultRetention: (id) => hub.registry.resultRetention(id),
     }
     const outside = async (): Promise<never> => {
       throw new Error('Unexpected non-workspace operation')
@@ -381,9 +416,22 @@ export async function runSemanticHarness(dir: string): Promise<SemanticEvidence>
         deny: [],
       },
     })
+    // Scoped trusted consumer for the two-workspace C2/B2/B3 exercise: no
+    // global or node permission, only ws:alpha and ws:beta.
+    await access.registerManaged('program', {
+      permissions: {
+        allow: [
+          { kind: 'workspace', workspace: 'alpha' },
+          { kind: 'workspace', workspace: 'beta' },
+        ],
+        deny: [],
+      },
+    })
+    const transfer = resultTransfer(rpc)
     const arcanist = createArcanist({
       access,
-      rpc,
+      rpc: transfer.rpc,
+      resultIndex: transfer.store,
       registry,
       global,
       image,
@@ -427,6 +475,21 @@ export async function runSemanticHarness(dir: string): Promise<SemanticEvidence>
     }
     const callFacts = async (agentId: string, name: string, args: Record<string, unknown>) =>
       call(agentId, name, args, true)
+    const callProgram = async (
+      agentId: string,
+      name: string,
+      args: Record<string, unknown>,
+      program?: ProgramContext,
+    ) => {
+      const current = spec(name)
+      const context = {
+        agentId,
+        signal: new AbortController().signal,
+        log: () => {},
+        ...(program === undefined ? {} : { program }),
+      }
+      return current.execute(args, arcanist.contextFor(context))
+    }
 
     const workspaces: readonly OpenedWorkspace[] = [
       { node: 'sem-a', name: 'alpha', root: roots.alpha },
@@ -660,7 +723,70 @@ export async function runSemanticHarness(dir: string): Promise<SemanticEvidence>
         2,
       ),
     )
-    return evidence
+    // Keep the original L3 trace snapshots and receipts above untouched; the
+    // trusted program-data exercise runs after them on the same two nodes.
+    const transfers = await transfer.exercise(callProgram)
+    fs.writeFileSync(path.join(logDir, 'result-transfers.json'), JSON.stringify(transfers, null, 2))
+    const bindingStart = bindingLog.length
+    const nodeIds = {
+      'sem-a': hub.registry.findByName('sem-a')?.node_id,
+      'sem-b': hub.registry.findByName('sem-b')?.node_id,
+    }
+    const program = await runProgramExercise({
+      roots: { alpha: roots.alpha, beta: roots.beta },
+      traces: names,
+      call: callProgram,
+      revokeBeta: async () => {
+        await access.registerManaged('program', {
+          permissions: {
+            allow: [{ kind: 'workspace', workspace: 'alpha' }],
+            deny: [],
+          },
+        })
+      },
+      bindingEvidence: () => ({ entries: bindingLog.slice(bindingStart), nodeIds }),
+    })
+    fs.writeFileSync(
+      path.join(logDir, 'program-receipts.json'),
+      `${JSON.stringify(
+        {
+          programBytes: program.budget,
+          drift: {
+            keys: Object.keys(program.drift),
+            diskInitial: program.drift.diskInitial,
+            diskEdited: program.drift.diskEdited,
+            diskEmpty: program.drift.diskEmpty,
+          },
+          impact: {
+            submissions: program.impact.submissionIds,
+            completions: program.impact.completionIds,
+            references: program.impact.references.program?.status,
+            symbols: program.impact.symbols.program?.status,
+            outcomes: program.impact.outcomes.length,
+          },
+          guarded: {
+            create: program.b3.guarded.diskCreate,
+            edit: program.b3.guarded.diskEdit,
+          },
+          budget: {
+            calls: program.budgetRun.shared.calls,
+            completed: program.budgetRun.shared.completed,
+            bytes: program.budgetRun.shared.bytes,
+            agents: Object.keys(program.budgetRun.shared.agents),
+            nodes: Object.keys(program.budgetRun.shared.nodes),
+            services: Object.keys(program.budgetRun.shared.services).length,
+          },
+          bindings: program.bindings.entries.length,
+        },
+        null,
+        2,
+      )}\n`,
+    )
+    fs.writeFileSync(
+      path.join(logDir, 'program-evidence.json'),
+      `${JSON.stringify(program, null, 2)}\n`,
+    )
+    return { ...evidence, program }
   } finally {
     const closed = processes.map(({ process: child }) => {
       if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve()

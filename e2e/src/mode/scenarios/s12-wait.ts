@@ -1,3 +1,6 @@
+import { isResultPath, parseFinishedJobNotice } from '../../harness/result-hints.ts'
+import { messageText } from '../../harness/scripted.ts'
+import { lastMessages } from '../../harness/surface.ts'
 import { NODES, ROOT_A } from '../config.ts'
 
 import type { Check, Scenario } from '../scenario.ts'
@@ -69,7 +72,7 @@ export const s12Wait: Scenario = {
         timeout: 5000,
       },
     },
-    { tool: 'result_read', args: '$FINISHED_JOB' },
+    { tool: 'read', args: '$FINISHED_JOB' },
     { tool: 'job_kill', args: { id: '$GUARD_ID' } },
     { delay_ms: 500, tool: 'job_ls', args: {} },
     // The list above already reported this record terminal, and a terminal
@@ -77,7 +80,7 @@ export const s12Wait: Scenario = {
     { tool: 'job_kill', args: { id: '$JOB_ID' } },
     { text: 'wait complete' },
   ],
-  check({ rows }) {
+  check({ rows, logDir }) {
     const [
       ,
       firstJob,
@@ -140,16 +143,27 @@ export const s12Wait: Scenario = {
       `a completion advisory interrupts the wait with the long job pending: ${noticeWait.result.slice(0, 500)}`,
     ])
     const noticeId = /started (\S+)/u.exec(noticeJob.result)?.[1]
+    const notice = lastMessages(logDir, 's12-wait', false)
+      .filter((message) => message.role === 'user')
+      .map((message) => parseFinishedJobNotice(messageText(message)))
+      .find((hint) => hint !== undefined && hint.jobId === noticeId)
+    const outputInput =
+      typeof output.input === 'object' && output.input !== null ? output.input : undefined
     checks.push([
       noticeId !== undefined &&
-        typeof output.input === 'object' &&
-        output.input !== null &&
-        'id' in output.input &&
-        output.input.id === noticeId &&
-        'target' in output.input &&
-        output.input.target === target &&
+        notice !== undefined &&
+        notice.target === 'result' &&
+        isResultPath(notice.path) &&
+        notice.path !== noticeId &&
+        outputInput !== undefined &&
+        'target' in outputInput &&
+        outputInput.target === notice.target &&
+        'path' in outputInput &&
+        outputInput.path === notice.path &&
+        'selector' in outputInput &&
+        JSON.stringify(outputInput.selector) === JSON.stringify(notice.selector) &&
         output.result.trim() === '1:notice',
-      `copying the notice reads the completed job on the same node: ${output.result.slice(0, 300)}`,
+      `copying the notice's result path reads the completed job: ${output.result.slice(0, 300)}`,
     ])
     checks.push([
       noticeId !== undefined &&

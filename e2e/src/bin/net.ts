@@ -6,6 +6,7 @@ import { PACKAGE_ROOT } from '../harness/context.ts'
 import { readNdjson, valueOf } from '../harness/events.ts'
 import { runSync } from '../harness/process.ts'
 import { CONTEXT } from '../mode/config.ts'
+import { inputOf } from '../net/assertions.ts'
 import { networkCases } from '../net/cases.ts'
 import { egressCases } from '../net/egress.ts'
 import { assertStarts, script as networkScript, serve, workspaceConfig } from '../net/kit.ts'
@@ -22,32 +23,22 @@ const shared = 'shared'
 function script(test: Case) {
   const plan = networkScript(test)
   const { step } = plan
-  function bulk(target: string, server: string, marker: string, wrong?: string) {
+  function bulk(target: string, server: string, marker: string, seen?: string[]) {
     step('mcp_tool_call', { target, server, tool: 'bulk', arguments: {}, timeout }, (row) =>
       assert.equal(row.status, 'completed'),
     )
-    const args = { id: '$RESULT_ID', selector: ['-2'] }
-    step('result_read', { target: '$RESULT_TARGET', ...args }, (row) => {
+    step('read', { target: 'result', path: '$RESULT_PATH', selector: ['-2'] }, (row) => {
       assert.equal(row.status, 'completed')
-      assert(
-        row.input &&
-          typeof row.input === 'object' &&
-          'target' in row.input &&
-          row.input.target === target,
-      )
+      const input = inputOf(row)
+      assert.equal(input.target, 'result')
+      const resultPath = input.path
+      assert(typeof resultPath === 'string' && /^[0-9a-f]{32}$/u.test(resultPath))
+      seen?.push(resultPath)
       assert(
         row.result.includes(`${marker} last`) && !row.result.includes(`${marker} first`),
         `${target}: wrong result provider`,
       )
     })
-    if (wrong)
-      step('result_read', { target: wrong, ...args }, (row) => {
-        assert(!row.result.includes(`${marker} last`))
-        assert.match(
-          row.result,
-          /not.found|not.available|expired|unknown|not.exist|no.such|denied|invalid|not.owned|missing|unavailable|not.accessible/iu,
-        )
-      })
   }
   async function verify() {
     await plan.verify()
@@ -240,13 +231,12 @@ async function isolation(test: Case) {
   plan.echo(nodeTarget, shared, 'node_shared ')
   plan.echo(workspace, shared, 'proj_shared ')
   plan.echo('ws:other', shared, 'other_shared ')
-  plan.bulk(nodeTarget, shared, node.marker, 'global')
-  plan.bulk(workspace, shared, project.marker, 'ws:other')
-  plan.step('result_ls', { target: 'ws:other' }, (row) => {
-    assert.match(row.result, /no results|no stored results|0 results/iu)
-  })
-  plan.step('result_ls', { target: workspace }, (row) => {
-    assert.match(row.result, /\b[0-9a-z]+-[0-9a-z]+\b/u)
+  const seenResults: string[] = []
+  plan.bulk(nodeTarget, shared, node.marker, seenResults)
+  plan.bulk(workspace, shared, project.marker, seenResults)
+  plan.step('read', { target: 'result', path: '.' }, (row) => {
+    assert.equal(row.status, 'completed')
+    for (const resultPath of seenResults) assert(row.result.includes(resultPath))
   })
   plan.reload(workspace, shared)
   plan.echo(workspace, shared, 'proj_shared ')

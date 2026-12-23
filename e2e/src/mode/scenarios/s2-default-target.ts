@@ -13,6 +13,7 @@ export const s2DefaultTarget: Scenario = {
     { tool: 'set_default_target', args: { target: 'ws:root' } },
     { tool: 'get_default_target', args: {} },
     { tool: 'read', args: { path: 'hello.txt' } },
+    { tool: 'shell', args: { command: 'pwd; cat hello.txt' } },
     { tool: 'set_default_target', args: { target: `node:${NODES.a.alias}` } },
     { tool: 'get_default_target', args: {} },
     { tool: 'read', args: { path: 'hello.txt' } },
@@ -29,6 +30,7 @@ export const s2DefaultTarget: Scenario = {
     { tool: 'get_default_target', args: {} },
     { tool: 'set_default_target', args: { target: `node:${NODES.b.alias}` } },
     { tool: 'get_default_target', args: {} },
+    { tool: 'shell', args: { command: 'pwd' } },
     { tool: 'set_default_target', args: {} },
     { tool: 'get_default_target', args: {} },
     { tool: 'read', args: { target: 'ws:root', path: 'hello.txt' } },
@@ -42,6 +44,7 @@ export const s2DefaultTarget: Scenario = {
       set,
       setRead,
       rel,
+      wsCommand,
       replace,
       replaceRead,
       relAfterReplace,
@@ -49,6 +52,7 @@ export const s2DefaultTarget: Scenario = {
       stillNode,
       savedSet,
       savedRead,
+      nodeCommand,
       clear,
       clearedRead,
       wsOnly,
@@ -65,6 +69,20 @@ export const s2DefaultTarget: Scenario = {
       `default target set and read back: ${setRead.result}`,
     ])
     checks.push([rel.result.includes('hello from node a'), `relative read under the default`])
+    for (const [row, expected] of [
+      [wsCommand, `${ROOT_A}\nhello from node a`],
+      [nodeCommand, homeOf(NODES.b)],
+    ] as const) {
+      checks.push([
+        row.status === 'completed' &&
+          row.tool === 'shell' &&
+          typeof row.input === 'object' &&
+          row.input !== null &&
+          Object.keys(row.input).join() === 'command' &&
+          row.result.trim() === `[exit 0]\n${expected}`,
+        `command alone uses the saved target and its own default directory: ${row.result.slice(0, 250)}`,
+      ])
+    }
     checks.push([
       replace.result.includes(`default target: node:${NODES.a.alias}`) &&
         !replace.result.includes('ws:root'),

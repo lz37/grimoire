@@ -1,5 +1,6 @@
 import path from 'node:path'
 
+import { isResultPath, parseFinishedJobNotice } from '../../harness/result-hints.ts'
 import { correlatedResults, messageText } from '../../harness/scripted.ts'
 import { lastMessages } from '../../harness/surface.ts'
 import { NODES, ROOT_A } from '../config.ts'
@@ -59,7 +60,7 @@ export const s13Delegation: Scenario = {
         tool: 'wait',
         args: { jobs: [{ id: '$JOB_ID' }, { id: '$GUARD_ID' }], mode: 'all', timeout: 5000 },
       },
-      { tool: 'result_read', args: '$FINISHED_JOB' },
+      { tool: 'read', args: '$FINISHED_JOB' },
       { tool: 'job_kill', args: { id: '$GUARD_ID' } },
       { text: 'Child completed its scoped read.' },
     ],
@@ -80,7 +81,6 @@ export const s13Delegation: Scenario = {
 
     const parentGetResult = parent.callsOf('get_default_target')[0]
     const parentIsolated =
-      
       parentGetResult?.content.includes('default target not set') &&
       !parent.text.includes('target_denied') &&
       !parent.text.includes("outside this agent's permissions") &&
@@ -101,17 +101,21 @@ export const s13Delegation: Scenario = {
     const shells = child.callsOf('shell')
     const guard = startedId(shells[0])
     const job = startedId(shells[1])
-    const resultRead = child.callsOf('result_read')[0]
+    const resultRead = child.calls.find(
+      (call) => call.tool === 'read' && call.args.target === 'result',
+    )
+    const notice = parseFinishedJobNotice(child.text)
     const waitCall = child.callsOf('wait')[0]
     const waitJobs = Array.isArray(waitCall?.args.jobs) ? waitCall.args.jobs : []
-    const waitJobIds = new Set(waitJobs.map((entry: unknown) =>
-      typeof entry === 'object' && entry !== null && 'id' in entry ? entry.id : undefined,
-    ))
+    const waitJobIds = new Set(
+      waitJobs.map((entry: unknown) =>
+        typeof entry === 'object' && entry !== null && 'id' in entry ? entry.id : undefined,
+      ),
+    )
     const pending = child.text.split('\n').find((line) => line.startsWith('pending jobs:'))
     return [
       [
         parentIsolated &&
-          
           firstDefault?.content.includes('default target: ws:proj') &&
           !child.text.includes('default target not set'),
         'parent keeps its unset default and receives no child outcomes; child starts at ws:proj',
@@ -119,7 +123,6 @@ export const s13Delegation: Scenario = {
       [
         deniedSetResult?.content.includes('target_denied') === true &&
           deniedSetResult.content.includes("ws:other is outside this agent's permissions") &&
-          
           secondDefault?.content.includes('default target: ws:proj') &&
           !secondDefault.content.includes('ws:other'),
         'a denied default change leaves the child default intact',
@@ -134,11 +137,21 @@ export const s13Delegation: Scenario = {
       ],
       [
         job !== undefined &&
-          resultRead?.args.target === target &&
-          resultRead.args.id === job &&
+          resultRead !== undefined &&
+          resultRead.args.target === 'result' &&
+          typeof resultRead.args.path === 'string' &&
+          isResultPath(resultRead.args.path) &&
+          resultRead.args.path !== job &&
+          notice !== undefined &&
+          notice.jobId === job &&
+          resultRead.args.path === notice.path &&
           Array.isArray(resultRead.args.selector) &&
+          resultRead.args.selector.length === notice.selector.length &&
+          resultRead.args.selector.every(
+            (entry: unknown, index: number) => entry === notice.selector[index],
+          ) &&
           resultRead.content.includes('scoped-392'),
-        'completion hint resolves to the original workspace and reads the job tail',
+        'completion notice resolves to its result path and reads the child job tail',
       ],
       [
         child.text.includes('[message]') &&

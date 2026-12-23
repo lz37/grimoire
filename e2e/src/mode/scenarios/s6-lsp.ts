@@ -2,6 +2,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 
 import { readNdjson } from '../../harness/events.ts'
+import { isResultPath, parseResultReadHint } from '../../harness/result-hints.ts'
+import { providerToolText } from '../../harness/surface.ts'
 import { NODES, ROOT_A } from '../config.ts'
 
 import type { Check, Scenario } from '../scenario.ts'
@@ -85,17 +87,17 @@ export const s6Lsp: Scenario = {
     },
     { tool: 'lsp_request', args: { query: 'e2e/large', timeout: 30 } },
     {
-      tool: 'result_read',
-      args: { target: '$RESULT_TARGET', id: '$RESULT_ID', selector: '$NEXT_SELECTOR' },
+      tool: 'read',
+      args: { target: 'result', path: '$RESULT_PATH', selector: '$NEXT_SELECTOR' },
     },
     {
-      tool: 'result_read',
-      args: { target: '$RESULT_TARGET', id: '$RESULT_ID', selector: '$NEXT_SELECTOR' },
+      tool: 'read',
+      args: { target: 'result', path: '$RESULT_PATH', selector: '$NEXT_SELECTOR' },
     },
     { tool: 'lsp_reload', args: { server: 'e2e', timeout: 20 } },
     { text: 'lsp complete' },
   ],
-  check({ rows, traceDir }) {
+  check({ rows, traceDir, logDir }) {
     const [
       open,
       ,
@@ -232,15 +234,20 @@ export const s6Lsp: Scenario = {
       largeRequest.status === 'completed' && largeRequest.result.startsWith('1:row-0001'),
       `the large reply's preview is the first default window: ${largeRequest.result.slice(0, 200)}`,
     ])
-    const largeId = inputOf(firstRead)['id']
+    const largeId = inputOf(firstRead)['path']
+    const largeHint = parseResultReadHint(providerToolText(logDir, 's6-lsp', largeRequest.callId))
     checks.push([
       firstRead.status === 'completed' &&
         secondRead.status === 'completed' &&
-        typeof largeId === 'string' &&
-        largeId.length > 0 &&
-        !largeId.includes('$') &&
-        largeId === inputOf(secondRead)['id'],
-      `both stored pages read the same sealed result address: ${String(largeId)} / ${String(inputOf(secondRead)['id'])}`,
+        firstRead.tool === 'read' &&
+        secondRead.tool === 'read' &&
+        inputOf(firstRead)['target'] === 'result' &&
+        inputOf(secondRead)['target'] === 'result' &&
+        isResultPath(largeId) &&
+        largeHint !== undefined &&
+        largeId === largeHint.path &&
+        largeId === inputOf(secondRead)['path'],
+      `both stored pages read the same sealed result path from the hint: ${String(largeId)} / ${String(inputOf(secondRead)['path'])}`,
     ])
     checks.push([
       selectorOf(firstRead).length === 1 &&
@@ -256,7 +263,7 @@ export const s6Lsp: Scenario = {
     checks.push([
       secondRead.result.startsWith('4001:row-4001') &&
         secondRead.result.includes('4100:row-4100') &&
-        !secondRead.result.includes('next: result_read'),
+        !secondRead.result.includes('next: read'),
       `the second read serves the exact tail of the same document: ${secondRead.result.slice(0, 120)} … ${secondRead.result.slice(-120)}`,
     ])
     checks.push([

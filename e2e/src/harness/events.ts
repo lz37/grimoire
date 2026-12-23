@@ -27,6 +27,22 @@ export interface ProviderSurface {
   readonly digest: string
 }
 
+export interface ToolAudit {
+  readonly toolCount: number
+  readonly resultEntry: 'read' | 'legacy' | 'none'
+  readonly readPresent: boolean
+  readonly legacyResultTools: boolean
+  readonly requiredTimeouts: number
+  readonly readPathRequired: boolean
+  readonly readTargetProperty: boolean
+  readonly shellRequiresCommand: boolean
+  readonly shellRequiresWorkdir: boolean
+  readonly shellRequiresTimeout: boolean
+  readonly shellRequiresTarget: boolean
+  readonly shellOnlyCommandRequired: boolean
+  readonly invalidSchemas: number
+}
+
 /** One request the loopback stub answered; it writes this log, not dsh. */
 export interface ProviderEntry {
   readonly kind?: unknown
@@ -52,6 +68,7 @@ export interface ProviderEntry {
   readonly historyBytes?: unknown
   readonly dedupKey?: unknown
   readonly surface?: readonly ProviderSurface[]
+  readonly toolAudit?: ToolAudit
 }
 
 /** Read an ndjson log, ignoring a partially written last line. */

@@ -1,8 +1,8 @@
 // Direct link probe for the protocol-version gate.
 //
 // The plugin is the server: it sends nothing until a node's `hello` arrives, so
-// a raw client can present one and read the answer. Version "2" must be admitted
-// to the challenge; "1" must be refused with the version-mismatch close code.
+// a raw client can present one and read the answer. Version "4" must be admitted
+// to the challenge; "3" must be refused with the version-mismatch close code.
 //
 // Usage: node probe-version.ts <url> <version> [pubkey]   -> prints one JSON line
 

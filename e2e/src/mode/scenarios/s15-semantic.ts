@@ -1,6 +1,7 @@
 import path from 'node:path'
 
 import { runSemanticHarness } from '../../semantic/harness.ts'
+import { verifySemanticPrograms } from '../../semantic/program-verify.ts'
 import { verifySemantic } from '../../semantic/verify.ts'
 
 import type { Scenario } from '../scenario.ts'
@@ -18,6 +19,11 @@ import type { Scenario } from '../scenario.ts'
  * server succeeds, a server business failure, duplicate positions, a same-name
  * non-reference decoy, and an invisible target refused before any downstream MCP
  * call.
+ *
+ * The second rehearsal runs the scoped trusted-program data path on those two
+ * nodes: exact two-workspace drift and LSP/MCP impact aggregation, lossless file
+ * and search bytes, guarded program-version writes, and partial/limit/denied
+ * program outcomes beside the unchanged bounded display tools.
  */
 export const s15Semantic: Scenario = {
   id: 's15-semantic',
@@ -25,6 +31,7 @@ export const s15Semantic: Scenario = {
   nodes: [],
   steps: [{ text: 'semantic complete' }],
   async check({ logDir }) {
-    return verifySemantic(await runSemanticHarness(path.join(logDir, 'semantic')))
+    const evidence = await runSemanticHarness(path.join(logDir, 'semantic'))
+    return [...verifySemantic(evidence), ...verifySemanticPrograms(evidence.program)]
   },
 }

@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { isResultPath, parseResultReadHint } from '../../harness/result-hints.ts'
 import { providerToolText } from '../../harness/surface.ts'
 import { NODES, ROOT_A } from '../config.ts'
 
@@ -34,8 +35,8 @@ export const s7ShellJob: Scenario = {
     },
     {
       delay_ms: 1200,
-      tool: 'result_read',
-      args: { target: '$RESULT_TARGET', id: '$RESULT_ID', selector: '$NEXT_SELECTOR' },
+      tool: 'read',
+      args: { target: 'result', path: '$RESULT_PATH', selector: '$NEXT_SELECTOR' },
     },
     { tool: 'job_ls', args: { targets: [NODE_A], selector: FIRST_PAGE } },
     { tool: 'job_ls', args: { targets: [NODE_A, NODE_B], selector: FIRST_PAGE } },
@@ -57,10 +58,10 @@ export const s7ShellJob: Scenario = {
     { tool: 'set_default_target', args: { target: NODE_B } },
     { tool: 'get_default_target', args: {} },
     {
-      tool: 'result_read',
-      args: { target: '$RESULT_TARGET', id: '$RESULT_ID', selector: ['1-2'] },
+      tool: 'read',
+      args: { target: 'result', path: '$RESULT_PATH', selector: ['1-2'] },
     },
-    { tool: 'result_read', args: { target: '$RESULT_TARGET', id: '$RESULT_ID', selector: ['-2'] } },
+    { tool: 'read', args: { target: 'result', path: '$RESULT_PATH', selector: ['-2'] } },
     { text: 'shell complete' },
   ],
   check({ rows, logDir }) {
@@ -70,18 +71,41 @@ export const s7ShellJob: Scenario = {
       foreground.result.includes('[exit 0]') && foreground.result.includes('fg-ok'),
       `foreground shell: ${foreground.result}`,
     ])
+    const inputOf = (row: (typeof rows)[number]) => {
+      const input = row.input
+      return typeof input === 'object' && input !== null && !Array.isArray(input)
+        ? input
+        : undefined
+    }
+    const selectorOf = (row: (typeof rows)[number]) => {
+      const input = inputOf(row)
+      return input !== undefined && 'selector' in input ? input.selector : undefined
+    }
     const jobId = /started (\S+)/u.exec(background.result)?.[1]
+    const jobHint = parseResultReadHint(background.result)
     checks.push([
       jobId !== undefined &&
         !jobId.includes(':') &&
-        background.result.includes(
-          `read with result_read { target: "node:${NODES.a.alias}", id: "${jobId}"`,
-        ),
-      `background start returns a bare result id plus how to read it: ${background.result}`,
+        jobHint !== undefined &&
+        jobHint.target === 'result' &&
+        isResultPath(jobHint.path) &&
+        jobHint.path !== jobId &&
+        jobHint.selector.length === 1 &&
+        jobHint.selector[0] === '-200' &&
+        background.result.includes(`read with read { target: "result", path: "${jobHint.path}"`),
+      `background start returns a job id plus the result path hint: ${background.result}`,
     ])
+    const outputInput = inputOf(output)
     checks.push([
-      output.result.includes('bg-1') && output.result.includes('bg-2'),
-      `a job's output is a stored result: ${output.result.slice(0, 300)}`,
+      output.tool === 'read' &&
+        outputInput !== undefined &&
+        'target' in outputInput &&
+        outputInput.target === 'result' &&
+        'path' in outputInput &&
+        outputInput.path === jobHint?.path &&
+        output.result.includes('bg-1') &&
+        output.result.includes('bg-2'),
+      `a job's output is a stored result read by the hinted path: ${output.result.slice(0, 300)}`,
     ])
     checks.push([
       jobId !== undefined &&
@@ -132,28 +156,34 @@ export const s7ShellJob: Scenario = {
       `default switch to node B before continuation: ${setB.result}; ${getB.result}`,
     ])
     const shown = providerToolText(logDir, 's7-shell-job', spill.callId)
-    const storedId = /result_read \{ target: "[^"]+", id: "([^"]+)"/u.exec(shown)?.[1]
+    const storedHint = parseResultReadHint(shown)
     checks.push([
       switched &&
         spill.result.includes('[exit 17]') &&
-        shown.includes(`result_read { target: "${NODE_A}"`) &&
-        storedId !== undefined &&
-        storedId !== jobId &&
-        [first, last].every(
-          ({ input }) =>
-            typeof input === 'object' &&
-            input !== null &&
-            'target' in input &&
-            input.target === NODE_A &&
-            'id' in input &&
-            input.id === storedId,
-        ) &&
+        storedHint !== undefined &&
+        isResultPath(storedHint.path) &&
+        storedHint.path !== jobId &&
+        storedHint.selector.length === 1 &&
+        storedHint.selector[0] === '-200' &&
+        shown.includes(`read with read { target: "result", path: "${storedHint.path}"`) &&
+        [first, last].every(({ input }) => {
+          const record =
+            typeof input === 'object' && input !== null && !Array.isArray(input) ? input : {}
+          return (
+            'target' in record &&
+            record.target === 'result' &&
+            'path' in record &&
+            record.path === storedHint.path
+          )
+        }) &&
+        JSON.stringify(selectorOf(first)) === JSON.stringify(['1-2']) &&
+        JSON.stringify(selectorOf(last)) === JSON.stringify(['-2']) &&
         first.result.includes('row-0001-abcdefghij') &&
         !first.result.includes('row-3200-') &&
         last.result.includes('row-3200-abcdefghij') &&
         !last.result.includes('row-0001-') &&
         fs.readFileSync(path.join(ROOT_A, 'spill-count'), 'utf8') === 'run\n',
-      'nonzero exit and overflow coexist; both pages use the original target after a default switch, one command execution',
+      'nonzero exit and overflow coexist; both pages use target result and the hinted path after a default switch, one command execution',
     ])
     return checks
   },

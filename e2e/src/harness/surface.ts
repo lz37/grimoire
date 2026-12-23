@@ -40,8 +40,21 @@ export function publicTool(tool: string) {
   return catalog.has(tool) ? tool : 'other'
 }
 
-const anchor = 'Grimoire tools address one target:'
+// dsh can add orchestration and host tools beside the remote catalog.
+const hostTools = new Set([
+  'create_goal',
+  'get_goal',
+  'update_goal',
+  'list_agents',
+  'send_message',
+  'subagent_fork',
+  'todo_write',
+  'wait_agent',
+  'web_fetch',
+])
+const anchor = 'Grimoire tools address one execution target:'
 const markers = [
+  'read-only resource target',
   'Discover before calling.',
   'target_invalid',
   'target_missing',
@@ -50,8 +63,6 @@ const markers = [
   'workspace_ambiguous',
   'target_denied',
 ]
-const grouped = new Set(['node', 'workspace', 'anchor', 'global', 'result', 'mcp', 'lsp', 'job'])
-
 interface Schema {
   readonly type?: string
   readonly properties?: Record<string, Schema>
@@ -94,6 +105,17 @@ export function checkRequest(body: Request, mode: 'standard' | 'grimoire' | 'ptc
       .map(({ content }) => text(content)),
   ].join('\n')
   const remote = mode === 'grimoire'
+  if (remote) {
+    for (const message of body.messages ?? []) {
+      if (message.role !== 'tool') continue
+      const output = text(message.content)
+      assert.doesNotMatch(
+        output,
+        /Full formatted result stored at: [^\n]*dsh-spill-/u,
+        'Grimoire output directed the model to an inaccessible host spill',
+      )
+    }
+  }
   assert.equal(system.split(anchor).length - 1, remote ? 1 : 0, `${mode}: workflow copies`)
   for (const marker of markers) assert.equal(system.includes(marker), remote, `${mode}: ${marker}`)
   const tools = new Map<string, Tool>()
@@ -102,6 +124,10 @@ export function checkRequest(body: Request, mode: 'standard' | 'grimoire' | 'ptc
     assert(!tools.has(tool.name), `duplicate tool: ${tool.name}`)
     tools.set(tool.name, tool)
   }
+  assert(
+    !tools.has('result_read') && !tools.has('result_ls'),
+    `${mode}: retired result tools must not be exposed`,
+  )
   if (!remote) {
     for (const name of names) {
       const tool = tools.get(name)
@@ -131,13 +157,28 @@ export function checkRequest(body: Request, mode: 'standard' | 'grimoire' | 'ptc
   assert.equal(schema.properties[remote ? 'file_path' : 'path'], undefined, 'mixed read schemas')
   assert.equal(Object.hasOwn(schema.properties, 'target'), remote, 'wrong read target schema')
   if (!remote) return
+  assert.deepEqual(schema.required?.toSorted(), ['path'], 'read requires only path')
+  assert(Object.hasOwn(schema.properties, 'selector'), 'read selector schema missing')
   for (const name of names) assert(tools.has(name), `missing catalog tool: ${name}`)
   for (const name of tools.keys()) {
-    assert(
-      !grouped.has(name) && name !== 'run_code' && !name.startsWith('schedule_'),
-      `unexpected tool: ${name}`,
-    )
+    assert(catalog.has(name) || hostTools.has(name), `unexpected tool: ${name}`)
   }
+  assert.equal(names.length, 40, 'Grimoire exposes 40 catalog tools')
+  const requiredOf = (name: string): readonly string[] => {
+    const tool = tools.get(name)
+    return (tool?.parameters ?? tool?.input_schema)?.required ?? []
+  }
+  for (const name of names) {
+    assert(!requiredOf(name).includes('timeout'), `remote ${name} must not require timeout`)
+  }
+  assert.deepEqual(requiredOf('shell').toSorted(), ['command'], 'shell requires only command')
+  assert.deepEqual(requiredOf('glob').toSorted(), ['pattern'], 'glob requires only pattern')
+  assert.deepEqual(requiredOf('grep').toSorted(), ['pattern'], 'grep requires only pattern')
+  assert.deepEqual(
+    requiredOf('mcp_tool_call').toSorted(),
+    ['server', 'tool'],
+    'mcp_tool_call requires server and tool',
+  )
   const getter = tools.get('get_default_target')
   const getterParams = getter?.parameters ?? getter?.input_schema
   assert(getterParams, 'get_default_target schema missing')
@@ -177,7 +218,12 @@ export function auditProviderSurface(
   assert.equal(child, expectedChild, `${runId}: missing or extra child requests`)
   assert(parent > 0, 'no parent provider requests')
   const mode = standard ? 'standard' : 'grimoire'
-  for (const { index } of rows) {
+  for (const { index, kind } of rows) {
+    assert.notEqual(
+      kind,
+      'script_error',
+      `${runId}: scripted transform failed at request ${String(index)}`,
+    )
     const file = path.join(logDir, `${runId}-request-${String(index)}.json`)
     try {
       checkRequest(JSON.parse(fs.readFileSync(file, 'utf8')) as Request, mode)

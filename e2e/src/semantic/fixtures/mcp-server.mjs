@@ -17,8 +17,21 @@ const TOOLS = [
     description: 'Resolve the team that owns one line of source code',
     inputSchema: {
       type: 'object',
-      properties: { text: { type: 'string' } },
+      properties: {
+        text: { type: 'string' },
+        request_id: { type: 'string' },
+        batch: { type: 'string' },
+        total: { type: 'number' },
+      },
       required: ['text'],
+    },
+  },
+  {
+    name: 'large',
+    description: 'Return a large structured answer to exercise program data before spill',
+    inputSchema: {
+      type: 'object',
+      properties: { size: { type: 'number' } },
     },
   },
 ]
@@ -30,6 +43,22 @@ if (observations)
       'Read the last reference replies from this isolated project, without querying LSP again',
     inputSchema: { type: 'object', properties: {} },
   })
+
+const orderedBatches = new Map()
+
+function ownerResult(key, owner, args) {
+  const requestId = typeof args?.request_id === 'string' ? args.request_id : undefined
+  const batch = typeof args?.batch === 'string' ? args.batch : undefined
+  return {
+    content: [{ type: 'text', text: JSON.stringify({ owner, text: key }) }],
+    structuredContent: {
+      owner,
+      text: key,
+      ...(requestId === undefined ? {} : { request_id: requestId }),
+      ...(batch === undefined ? {} : { batch }),
+    },
+  }
+}
 
 function owners() {
   if (ownersFile === '' || !fs.existsSync(ownersFile)) return {}
@@ -73,11 +102,24 @@ function handle(message) {
         reply({ content: [{ type: 'text', text: JSON.stringify(rows) }] })
         return
       }
+      if (params?.name === 'large') {
+        const size =
+          typeof params?.arguments?.size === 'number' && params.arguments.size > 0
+            ? Math.floor(params.arguments.size)
+            : 70000
+        const marker = 'large-ok'
+        reply({
+          content: [{ type: 'text', text: 'x'.repeat(size) }],
+          structuredContent: { marker, data: 'y'.repeat(size) },
+        })
+        return
+      }
       if (params?.name !== 'owner') {
         fail(-32602, `unknown tool ${String(params?.name)}`)
         return
       }
-      const text = typeof params?.arguments?.text === 'string' ? params.arguments.text : ''
+      const args = params?.arguments ?? {}
+      const text = typeof args?.text === 'string' ? args.text : ''
       const key = text.trim()
       const table = owners()
       if (!Object.hasOwn(table, key)) {
@@ -88,10 +130,31 @@ function handle(message) {
         return
       }
       const owner = String(table[key])
-      reply({
-        content: [{ type: 'text', text: JSON.stringify({ owner, text: key }) }],
-        structuredContent: { owner, text: key },
-      })
+      const batch = typeof args?.batch === 'string' ? args.batch : undefined
+      const total =
+        typeof args?.total === 'number' && Number.isInteger(args.total) && args.total > 1
+          ? args.total
+          : undefined
+      if (batch !== undefined && total !== undefined) {
+        const pending = orderedBatches.get(batch) ?? []
+        pending.push({ id: message.id, args, result: ownerResult(key, owner, args) })
+        orderedBatches.set(batch, pending)
+        if (pending.length >= total) {
+          orderedBatches.delete(batch)
+          for (const [index, entry] of pending.toReversed().entries()) {
+            record({
+              method: 'tools/call/reply',
+              tool: 'owner',
+              batch,
+              request_id: typeof entry.args?.request_id === 'string' ? entry.args.request_id : null,
+              completion_index: index,
+            })
+            send({ id: entry.id, result: entry.result })
+          }
+        }
+        return
+      }
+      reply(ownerResult(key, owner, args))
       return
     }
     default:

@@ -4,7 +4,7 @@ import test from 'node:test'
 
 import { CONTEXT } from '../mode/config.ts'
 
-import { assertOldInflightOutcome, assertParentCorrelation } from './cases.ts'
+import { assertOldInflightOutcome, assertParentCorrelation } from './assertions.ts'
 
 import type { ToolRow } from '../harness/events.ts'
 

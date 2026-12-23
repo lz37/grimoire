@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 
 import { messageText } from './scripted.ts'
 
-import type { ProviderSurface } from './events.ts'
+import type { ProviderSurface, ToolAudit } from './events.ts'
 
 /**
  * What the byte fields mean and what they do not measure.
@@ -84,6 +84,55 @@ export function toolSurface(tools: unknown): ProviderSurface[] {
     })
   }
   return surface
+}
+
+/** Inspect only schema metadata actually sent to the provider, never examples or default values. */
+export function auditTools(tools: unknown) {
+  const raw: unknown[] = Array.isArray(tools) ? tools : []
+  let invalidSchemas = 0
+  let requiredTimeouts = 0
+  let legacyResultTools = false
+  let readPresent = false
+  let readPathRequired = false
+  let readTargetProperty = false
+  let shell: readonly unknown[] = []
+  for (const tool of raw) {
+    const wrapped = record(tool) && record(tool.function) ? tool.function : tool
+    if (!record(wrapped) || typeof wrapped.name !== 'string' || !wrapped.name) {
+      invalidSchemas++
+      continue
+    }
+    const schema = record(wrapped.parameters) ? wrapped.parameters : wrapped.input_schema
+    if (!record(schema)) {
+      invalidSchemas++
+      continue
+    }
+    const required: readonly unknown[] = Array.isArray(schema.required) ? schema.required : []
+    if (required.includes('timeout')) requiredTimeouts++
+    if (wrapped.name === 'result_read' || wrapped.name === 'result_ls') legacyResultTools = true
+    if (wrapped.name === 'read') {
+      readPresent = true
+      readPathRequired = required.includes('path')
+      readTargetProperty = record(schema.properties) && Object.hasOwn(schema.properties, 'target')
+    }
+    if (wrapped.name === 'shell') shell = required
+  }
+  const audit: ToolAudit = {
+    toolCount: raw.length,
+    resultEntry: legacyResultTools ? 'legacy' : readPresent ? 'read' : 'none',
+    readPresent,
+    legacyResultTools,
+    requiredTimeouts,
+    readPathRequired,
+    readTargetProperty,
+    shellRequiresCommand: shell.includes('command'),
+    shellRequiresWorkdir: shell.includes('workdir'),
+    shellRequiresTimeout: shell.includes('timeout'),
+    shellRequiresTarget: shell.includes('target'),
+    shellOnlyCommandRequired: shell.length === 1 && shell[0] === 'command',
+    invalidSchemas,
+  }
+  return { surface: toolSurface(raw), audit }
 }
 
 function contentText(value: unknown): string {

@@ -100,6 +100,63 @@ function filesUnder(directory) {
   return files
 }
 
+function documentSymbolsFor(uri) {
+  if (typeof uri !== 'string') return []
+  const file = fileURLToPath(uri)
+  const text = documents.get(uri) ?? fs.readFileSync(file, 'utf8')
+  const lines = text.split(/\r?\n/u)
+  const pattern = /(?:export\s+)?(const|function)\s+([A-Za-z_$][\w$]*)/u
+  const symbols = []
+  for (const [index, content] of lines.entries()) {
+    const match = pattern.exec(content)
+    if (match === null) continue
+    const name = match[2]
+    const start = content.indexOf(name, match.index)
+    symbols.push({
+      name,
+      kind: match[1] === 'function' ? 12 : 14,
+      range: {
+        start: { line: index, character: 0 },
+        end: { line: index, character: content.length },
+      },
+      selectionRange: {
+        start: { line: index, character: start },
+        end: { line: index, character: start + name.length },
+      },
+    })
+  }
+  return symbols
+}
+
+function workspaceSymbols(params) {
+  const query = typeof params?.query === 'string' ? params.query : ''
+  const rows = []
+  for (const file of filesUnder(path.join(root, 'src'))) {
+    const text = fs.readFileSync(file, 'utf8')
+    const lines = text.split(/\r?\n/u)
+    const pattern = /(?:export\s+)?(const|function)\s+([A-Za-z_$][\w$]*)/u
+    for (const [index, content] of lines.entries()) {
+      const match = pattern.exec(content)
+      if (match === null) continue
+      const name = match[2]
+      if (query.length > 0 && !name.includes(query)) continue
+      const start = content.indexOf(name, match.index)
+      rows.push({
+        name,
+        kind: match[1] === 'function' ? 12 : 14,
+        location: {
+          uri: pathToFileURL(path.resolve(file)).href,
+          range: {
+            start: { line: index, character: start },
+            end: { line: index, character: start + name.length },
+          },
+        },
+      })
+    }
+  }
+  return rows
+}
+
 function importsSymbol(file, symbol, declarationBase) {
   const text = fs.readFileSync(file, 'utf8')
   const pattern = new RegExp(
@@ -241,9 +298,30 @@ function handle(message) {
       })
       return
     }
-    case 'textDocument/documentSymbol':
-      write({ id, result: [] })
+    case 'textDocument/documentSymbol': {
+      if (mode === 'slow') return
+      if (mode === 'broken') {
+        write({
+          id,
+          error: { code: -32603, message: 'semantic index unavailable for this workspace' },
+        })
+        return
+      }
+      write({ id, result: documentSymbolsFor(params?.textDocument?.uri) })
       return
+    }
+    case 'workspace/symbol': {
+      if (mode === 'slow') return
+      if (mode === 'broken') {
+        write({
+          id,
+          error: { code: -32603, message: 'semantic index unavailable for this workspace' },
+        })
+        return
+      }
+      write({ id, result: workspaceSymbols(params) })
+      return
+    }
     default:
       write({ id, error: { code: -32601, message: `method not found: ${String(method)}` } })
   }

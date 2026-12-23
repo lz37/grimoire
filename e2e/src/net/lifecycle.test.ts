@@ -16,10 +16,10 @@ import {
   shellQuote,
   processAlive,
   stopScratchProcesses,
-  watchDisconnect,
-} from './lifecycle.ts'
+} from './child-proof.ts'
+import { watchDisconnect } from './disconnect.ts'
 
-import type { DisconnectPhase } from './lifecycle.ts'
+import type { DisconnectPhase } from './disconnect.ts'
 
 after(() => {
   fs.rmSync(CONTEXT.runRoot, { recursive: true, force: true })

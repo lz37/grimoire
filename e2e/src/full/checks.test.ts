@@ -17,6 +17,7 @@ import type { Check } from '../mode/scenario.ts'
 
 const ROOT = '/tmp/full-e2e/node/root'
 const OPTIONS = { node: FULL_NODE, workspace: FULL_WORKSPACE, root: ROOT } as const
+const RESULT_PATH = '0123456789abcdef0123456789abcdef'
 
 interface Exchange {
   tool: string
@@ -26,6 +27,9 @@ interface Exchange {
   callId?: string
   resultCallId?: string
 }
+
+const isResultRead = (exchange: Exchange) =>
+  exchange.tool === 'read' && exchange.input.target === 'result'
 
 interface EventOptions {
   readonly final?: boolean
@@ -110,9 +114,9 @@ function successfulExchanges(): Exchange[] {
     completed(
       'shell',
       { workdir: '.', command: 'seq 1 5000', run_in_background: true, timeout: 30000 },
-      'started 7-abc (bash)\nread with result_read { target: "ws:proj", id: "7-abc", selector: ["-200"] }',
+      `started 7-abc (bash)\nread with read { target: "result", path: "${RESULT_PATH}", selector: ["-200"] }`,
     ),
-    completed('result_read', { id: '7-abc', selector: ['-20'] }, seqTail()),
+    completed('read', { target: 'result', path: RESULT_PATH, selector: ['-20'] }, seqTail()),
     completed(
       'job_ls',
       {},
@@ -207,6 +211,23 @@ void test('accepts a complete run and reports zero failures', () => {
 
 void test('accepts a run whose final text has surrounding whitespace', () => {
   assertPasses(eventsOf(successfulExchanges(), { finalText: ' \nALL-COMPLETE\n\t' }))
+})
+
+void test('accepts omitted workspace workdir and search paths as the root defaults', () => {
+  const exchanges = successfulExchanges()
+  const foreground = findExchange(
+    exchanges,
+    (exchange) => exchange.tool === 'shell' && exchange.input.run_in_background !== true,
+  )
+  delete foreground.input.workdir
+  const background = findExchange(
+    exchanges,
+    (exchange) => exchange.tool === 'shell' && exchange.input.run_in_background === true,
+  )
+  delete background.input.workdir
+  findExchange(exchanges, isTool('glob')).input = { pattern: '*.txt' }
+  findExchange(exchanges, isTool('grep')).input = { pattern: 'beta' }
+  assertPasses(eventsOf(exchanges))
 })
 
 void test('accepts a cancellation receipt for a running job and rejects a completed job claiming cancellation', () => {
@@ -310,7 +331,7 @@ void test('keeps the ordered job prefix when the kill result is missing', () => 
   const labels = failedLabels(eventsOf(exchanges))
   assert.ok(labels.some((label) => label.includes('paired result')))
   assert.ok(labels.some((label) => label.includes('job_kill did not use')))
-  assert.ok(!labels.some((label) => label.includes('result_read did not')))
+  assert.ok(!labels.some((label) => label.includes('result read did not')))
   assert.ok(!labels.some((label) => label.includes('job_ls did not show')))
 })
 
@@ -502,18 +523,36 @@ void test('pairs calls and results by callId, including out-of-order results and
   assert.deepEqual(toolOutcomeStats(mismatched, OPTIONS).pending, ['call-one'])
 })
 
-void test('fails wrong result_read job id or target and wrong job listing or kill', () => {
+void test('fails wrong result read path, target, or window and wrong job listing or kill', () => {
   assertFails(
-    mutate(isTool('result_read'), (exchange) => {
-      exchange.input = { id: '7-wrong', selector: ['-20'] }
+    mutate(isResultRead, (exchange) => {
+      exchange.input = { target: 'result', path: 'f'.repeat(32), selector: ['-20'] }
     }),
-    'result_read',
+    'result read',
   )
   assertFails(
-    mutate(isTool('result_read'), (exchange) => {
-      exchange.input = { id: '7-abc', selector: ['-20'], target: 'node:other' }
+    mutate(isResultRead, (exchange) => {
+      exchange.input = { target: 'ws:proj', path: RESULT_PATH, selector: ['-20'] }
     }),
-    'result_read',
+    'result read',
+  )
+  assertFails(
+    mutate(isResultRead, (exchange) => {
+      exchange.input = { target: `node:${FULL_NODE}`, path: RESULT_PATH, selector: ['-20'] }
+    }),
+    'result read',
+  )
+  assertFails(
+    mutate(isResultRead, (exchange) => {
+      exchange.input = { target: 'result', path: '7-abc', selector: ['-20'] }
+    }),
+    'result read',
+  )
+  assertFails(
+    mutate(isResultRead, (exchange) => {
+      exchange.input = { target: 'result', path: RESULT_PATH, selector: ['-200'] }
+    }),
+    'result read',
   )
   assertFails(
     mutate(isTool('job_ls'), (exchange) => {
@@ -539,6 +578,14 @@ void test('fails wrong result_read job id or target and wrong job listing or kil
     target: `node:${FULL_NODE}`,
   }
   assertFails(wrongStart, 'background shell did not start')
+
+  const jobIdHint = successfulExchanges()
+  findExchange(
+    jobIdHint,
+    (exchange) => exchange.tool === 'shell' && exchange.input.run_in_background === true,
+  ).result =
+    'started 7-abc (bash)\nread with read { target: "result", path: "7-abc", selector: ["-200"] }'
+  assertFails(jobIdHint, 'background shell did not start')
 })
 
 void test('joins matching folded job_ls continuation pages before validating the row', () => {
@@ -576,7 +623,7 @@ void test('rejects failed background jobs even with the complete tail and reject
   const reversed = successfulExchanges()
   const killIndex = reversed.findIndex((exchange) => exchange.tool === 'job_kill')
   const [kill] = reversed.splice(killIndex, 1)
-  const readIndex = reversed.findIndex((exchange) => exchange.tool === 'result_read')
+  const readIndex = reversed.findIndex((exchange) => isResultRead(exchange))
   reversed.splice(readIndex, 0, kill)
   assertFails(reversed, 'job_kill did not use')
 })
@@ -597,11 +644,11 @@ void test('fails wrong files, wrong cycle edit, missing tail, and glob/grep beta
   assertFails(wrongEdit, 'edited from alpha to beta')
   assertFails(wrongEdit, 'read back as beta')
 
-  const missingTail = mutate(isTool('result_read'), (exchange) => {
+  const missingTail = mutate(isResultRead, (exchange) => {
     exchange.result = exchange.result.split('\n').slice(0, 19).join('\n')
   })
   assertFails(missingTail, '4981-5000')
-  const wrongWindow = mutate(isTool('result_read'), (exchange) => {
+  const wrongWindow = mutate(isResultRead, (exchange) => {
     exchange.result = Array.from({ length: 20 }, (_, index) => `${index + 1}:${index + 1}`).join(
       '\n',
     )
