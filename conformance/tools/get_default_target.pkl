@@ -1,0 +1,14 @@
+import "shared/Tool.pkl"
+
+tool = new Tool.Tool {
+  name = "get_default_target"
+  description =
+    "Read this agent's default target without resolving or changing it. Answers {target: ...} with the saved address, or {target: null} when no default is set. Use `set_default_target` to change or clear it."
+  adapter = "default_target.get"
+
+  parameters {}
+}
+
+output {
+  value = tool
+}

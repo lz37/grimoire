@@ -26,6 +26,21 @@ function defaultValue(target: OperationContext['target']): Target | undefined {
   return target
 }
 
+/**
+ * Read the caller's saved default without resolving or probing it.
+ *
+ * The record is the answer: a closed workspace or an offline node stays
+ * spelled exactly as it was saved, and a later call still authorizes it.
+ */
+export const getDefaultTarget: Operation = async (_args, ctx) => {
+  const target = operationAccess(ctx).defaultTarget
+  const formatted = target === undefined ? null : formatTarget(target)
+  return textProduced(
+    { target: formatted },
+    formatted === null ? 'default target not set' : `default target: ${formatted}`,
+  )
+}
+
 /** Replace or clear the caller's persisted default after target authorization. */
 export const setDefaultTarget: Operation = async (_args, ctx) => {
   operationAccess(ctx)

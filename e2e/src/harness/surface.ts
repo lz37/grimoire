@@ -138,6 +138,11 @@ export function checkRequest(body: Request, mode: 'standard' | 'grimoire' | 'ptc
       `unexpected tool: ${name}`,
     )
   }
+  const getter = tools.get('get_default_target')
+  const getterParams = getter?.parameters ?? getter?.input_schema
+  assert(getterParams, 'get_default_target schema missing')
+  assert.deepEqual(getterParams.properties ?? {}, {}, 'get_default_target takes no arguments')
+  assert.deepEqual(getterParams.required ?? [], [], 'get_default_target requires no arguments')
   const child = tools.get('subagent')
   const params = child?.parameters ?? child?.input_schema
   assert.deepEqual(params?.required?.toSorted(), ['description', 'permissions', 'prompt'])

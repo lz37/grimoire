@@ -10,6 +10,9 @@ describe('workflow prompt', () => {
     const text = buildWorkflowSection([...core, { name: 'subagent' }])
     expect(text).toContain('`subagent` inherits neither defaults nor permissions')
     expect(text).toContain('`default_target`')
+    expect(text).toContain("`get_default_target` `{}` reads this agent's default target")
+    expect(text).toContain('`{target: ...}`')
+    expect(text).toContain('`{target: null}`')
     expect(text).toContain('`workspace_ambiguous`')
     expect(text).toContain('`target_missing`')
     expect(text).not.toContain('`ws_ambiguous`')
@@ -56,5 +59,19 @@ describe('workflow prompt', () => {
       }
     })
     expect(() => buildWorkflowSection(strict, strict)).toThrow('optional allow')
+    const getterWithInput = CONTRACTS.map((contract) =>
+      contract.adapter === 'default_target.get'
+        ? {
+            ...contract,
+            parameters: {
+              ...contract.parameters,
+              properties: { target: { type: 'string' as const } },
+            },
+          }
+        : contract,
+    )
+    expect(() => buildWorkflowSection(getterWithInput, getterWithInput)).toThrow(
+      'get_default_target to accept no arguments',
+    )
   })
 })

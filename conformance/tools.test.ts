@@ -93,6 +93,7 @@ const NODE_TARGET = ['node'] as const
 const EXPECTED_TOOLS: Record<string, ExpectedTool> = {
   delete: ['fs.delete', ALL_TARGETS, null, false, false],
   edit: ['fs.edit', ALL_TARGETS, null, false, false],
+  get_default_target: ['default_target.get', null, null, false, false],
   glob: ['fs.glob', NODE_WORKSPACE_TARGETS, 'logical', true, false],
   grep: ['fs.grep', NODE_WORKSPACE_TARGETS, 'logical', true, false],
   job_kill: ['job.kill', NODE_WORKSPACE_TARGETS, null, false, false],
@@ -236,11 +237,11 @@ function validateParameter(parameter: Parameter, path: string) {
   }
 }
 
-void test('the Pkl catalog is a unique 41-tool contract with valid nested schemas', () => {
-  assert.equal(contracts.length, 41)
+void test('the Pkl catalog is a unique 42-tool contract with valid nested schemas', () => {
+  assert.equal(contracts.length, 42)
   assert.deepEqual([...byName.keys()].toSorted(), Object.keys(EXPECTED_TOOLS).toSorted())
-  assert.equal(new Set(contracts.map(({ name }) => name)).size, 41)
-  assert.equal(new Set(contracts.map(({ adapter }) => adapter)).size, 41)
+  assert.equal(new Set(contracts.map(({ name }) => name)).size, 42)
+  assert.equal(new Set(contracts.map(({ adapter }) => adapter)).size, 42)
   assert.equal(byName.has('ws_reload'), false)
   assert.equal(byName.has('mcp_call'), false)
   assert.equal(byName.has('mcp_describe'), false)
@@ -283,6 +284,22 @@ void test('the Pkl catalog is a unique 41-tool contract with valid nested schema
     for (const path of selectorPaths) {
       assert.equal(actualSelectors[path], EXPECTED_SELECTOR_PROFILES[path], `${item.name}: ${path}`)
     }
+  }
+})
+
+void test('get_default_target is a no-argument Agent state read, not a target method', () => {
+  const getter = getContract('get_default_target')
+  assert.equal(getter.adapter, 'default_target.get')
+  assert.deepEqual(Object.keys(getter.parameters), [])
+  assert.deepEqual(getter.required, [])
+  assert.equal(getter.execution, 'sync')
+  assert.equal(getter.execution_parameter ?? null, null)
+  assert.equal(getter.interruptible, false)
+  assert.equal(getter.next_selectable, false)
+  assert.equal(getter.resultable, false)
+  assert.deepEqual(getter.advisories, [])
+  for (const field of ['target', 'agent_id', 'selector', 'timeout']) {
+    assert.equal(Object.hasOwn(getter.parameters, field), false, field)
   }
 })
 

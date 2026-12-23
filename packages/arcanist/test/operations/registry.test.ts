@@ -9,6 +9,7 @@ import { makeContext } from '../support/context.js'
 import type { ContractStages } from '#arcanist/tools/pipeline'
 
 const implementedKeys = [
+  'default_target.get',
   'default_target.set',
   'fs.delete',
   'fs.edit',
@@ -60,7 +61,7 @@ const stages: ContractStages = {
 }
 
 describe('P3 operation composition', () => {
-  it('binds exactly the 40 existing implementations and names the later adapter', () => {
+  it('binds exactly the 41 existing implementations and names the later adapter', () => {
     expect(Object.keys(OPERATIONS).toSorted()).toEqual(implementedKeys)
     expect(
       CONTRACTS.filter((contract) => !(contract.adapter in OPERATIONS))

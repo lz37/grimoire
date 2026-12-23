@@ -7,7 +7,7 @@ Grimoire is a dsh **agent preset**, not a replacement for dsh's default tools.
 | preset     | local tools                  | remote tools                                                                                       | `grimoire-workflow` |
 | ---------- | ---------------------------- | -------------------------------------------------------------------------------------------------- | ------------------- |
 | `standard` | dsh defaults                 | none                                                                                               | no                  |
-| `grimoire` | masked by the mode installer | 41 flat tools: `node_ls`, `ws_open`, `read`, `shell`, `mcp_tool_call`, `lsp_definition`, `wait`, … | yes                 |
+| `grimoire` | masked by the mode installer | 42 flat tools: `node_ls`, `ws_open`, `read`, `shell`, `mcp_tool_call`, `lsp_definition`, `wait`, … | yes                 |
 
 The declaration ships with the plugin: `dsh-grimoire` registers the `grimoire`
 preset through `agentPresets` as soon as the composition provides that service,
@@ -43,7 +43,7 @@ session mounts or removes the remote tools, masks, and workflow prompt before
 the next turn. Standard Agents receive no Grimoire notices and keep their
 local read/shell.
 
-The 41 contract tools include 40 core tools and one host-owned `subagent`. The
+The 42 contract tools include 41 core tools and one host-owned `subagent`. The
 `subagent` wrapper takes the built-in name because the policy table masks the
 built-in first; it accepts only `description`, `prompt`, `default_target`, and
 `permissions`, starts the same activation provider, and owns the single completion

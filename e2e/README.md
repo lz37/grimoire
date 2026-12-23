@@ -166,8 +166,8 @@ PASS s12-wait (11 checks)
 `s0-standard` boots a no-plugin `standard` profile and proves the native local
 `read` surface, the absence of the remote addressing tools, and the absence of
 the `grimoire-workflow` prompt section. The remaining scenarios prove the flat
-field-tool path itself: the mode plugin registers only the 41 contract tools
-(`ws_open`, `set_default_target`, `read`, `write`, `edit`, `delete`, `glob`,
+field-tool path itself: the mode plugin registers only the 42 contract tools
+(`ws_open`, `get_default_target`, `set_default_target`, `read`, `write`, `edit`, `delete`, `glob`,
 `grep`, `node_ls`/`node_info`, `ws_ls`/`ws_stat`/`ws_close`, the 15 `lsp_*`,
 the six `mcp_*`, `shell`, `result_ls`/`result_read`, `job_ls`/`job_kill`, `wait`,
 `subagent`), so the grouped `node`/`workspace`/`anchor`/`global`/`result`/

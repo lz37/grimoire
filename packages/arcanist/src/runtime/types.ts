@@ -90,7 +90,7 @@ export interface Arcanist {
   readonly access: AgentAccessStore
   readonly targetStages: ContractStages
   readonly observations: ObservationStore
-  /** The 40 arcanist-owned contract tools; the host adds the subagent wrapper. */
+  /** The 41 arcanist-owned contract tools; the host adds the subagent wrapper. */
   readonly toolSpecs: readonly ToolSpec[]
   readonly contextFor: ContextFor
   /** Drop workspace listings that came from one replaced node identity. */

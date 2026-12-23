@@ -26,6 +26,7 @@ const ADAPTERS = {
   wsList: 'workspace.list',
   wsStatus: 'workspace.status',
   defaultTarget: 'default_target.set',
+  defaultTargetRead: 'default_target.get',
   read: 'fs.read',
   write: 'fs.write',
   edit: 'fs.edit',
@@ -88,6 +89,14 @@ function toolNames(contracts: readonly ToolContract[]): Readonly<Record<AdapterK
       }
     }
   }
+  const getter = byAdapter.get(ADAPTERS.defaultTargetRead)?.parameters
+  if (
+    getter === undefined ||
+    Object.keys(getter.properties).length !== 0 ||
+    getter.required.length !== 0
+  ) {
+    throw new Error('the workflow requires get_default_target to accept no arguments')
+  }
   const child = byAdapter.get(ADAPTERS.subagent)?.parameters
   const policy = child?.properties['permissions']
   if (
@@ -123,7 +132,7 @@ export function buildWorkflowSection(
   return `Grimoire tools address one target: ${code('global')}, ${code('node:<node>')}, or ${code('ws:<workspace>')}. For a tool that needs a target, supply one or set a default.
 
 1. ${code(name.open)} ${code('{target: "node:<node>", path}')} opens an absolute directory on that node. Copy the returned ${code('ws:<name>')} target for work inside it. ${code(name.close)} needs the same workspace target and a millisecond ${code('timeout')}.
-2. ${code(name.defaultTarget)} ${code('{target?}')} replaces this agent's default target; omitting ${code('target')} clears it. An explicit target overrides the whole default. ${code(name.subagent)} inherits neither defaults nor permissions. Pass ${code('default_target')} for a child default and specify ${code('permissions')} within your own. Omitting ${code('allow')} leaves it unrestricted before denies, not inherited; ${code('allow: []')} allows nothing.
+2. ${code(name.defaultTargetRead)} ${code('{}')} reads this agent's default target: ${code('{target: ...}')} or ${code('{target: null}')} when unset. ${code(name.defaultTarget)} ${code('{target?}')} replaces this agent's default target; omitting ${code('target')} clears it. An explicit target overrides the whole default. ${code(name.subagent)} inherits neither defaults nor permissions. Pass ${code('default_target')} for a child default and specify ${code('permissions')} within your own. Omitting ${code('allow')} leaves it unrestricted before denies, not inherited; ${code('allow: []')} allows nothing.
 3. With ${code('target: "ws:<workspace>"')} or ${code('target: "global"')}, ${code('path')} and ${code('workdir')} are relative; with ${code('target: "node:<node>"')}, they are absolute.
 4. Discover before calling. ${code(name.mcpList)} lists MCP servers and tools; ${code(name.mcpDescribe)} returns one tool's schema and call shape; ${code(name.mcpCall)} runs it. ${code(name.lspList)} lists language servers; use the ${code('lsp_*')} tools for diagnostics, navigation, rename, and reload. ${code(name.jobList)} lists background jobs; ${code(name.resultRead)} reads their stored output.
 5. Results carry fields. Copy a returned ${code('target')}, ${code('id')}, ${code('path')}, ${code('server')}, ${code('tool')}, or ${code('selector')} into the next call unchanged; never rebuild one by cutting or joining strings.

@@ -21,7 +21,15 @@ Every call that runs work addresses its target with one `target` string; `job_ls
 
 ## The default target
 
-`set_default_target` sets this Agent's default so most calls can omit `target`:
+`get_default_target` reads this Agent's default and `set_default_target` sets it, so most calls can omit `target`:
+
+```json
+{}
+```
+
+The getter answers `{ "target": "ws:proj" }` with the visible text `default target: ws:proj`, or `{ "target": null }` with `default target not set`. It takes no arguments and does not resolve the saved target: a closed workspace or offline node still shows the address that was saved, and later calls still authorize it.
+
+`set_default_target` replaces it:
 
 ```json
 { "target": "node:dev" }
@@ -47,6 +55,10 @@ explicit target  >  this Agent's default target  >  target_invalid (reason targe
 
 ## Tool surface
 
+Run `pnpm --filter arcanist inspect:tools` to inspect compiled routing, execution,
+timeout units and pagination by operation. These are contract properties, not a
+list of tools, targets or live services available to a particular Agent.
+
 | Tool                     | Parameters                                                                                           | Does                                                                |
 | ------------------------ | ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
 | `node_ls`                | `selector?`                                                                                          | List nodes.                                                         |
@@ -55,6 +67,7 @@ explicit target  >  this Agent's default target  >  target_invalid (reason targe
 | `ws_close`               | `target?` (`ws:`), `timeout`                                                                         | Close the workspace after other leases release it.                  |
 | `ws_ls`                  | `target?` (`node:` filter), `selector?`                                                              | List permitted workspace aliases.                                   |
 | `ws_stat`                | `target?` (`ws:`), `selector?`                                                                       | Report live status; page the merged LSP/MCP services.               |
+| `get_default_target`     | none                                                                                                 | Read this Agent's saved default target.                             |
 | `set_default_target`     | `target?`                                                                                            | Set or clear this Agent's default target.                           |
 | `read`                   | `target?`, `path`, `selector?`                                                                       | File page, directory entries, or an image.                          |
 | `write`                  | `target?`, `path`, `content`                                                                         | Create or replace one file.                                         |
@@ -86,7 +99,7 @@ The fifteen LSP tools are `lsp_ls`, `lsp_stat`, `lsp_capabilities`,
 
 The surface does not grow with the number of nodes, workspaces, servers, or jobs: those are values inside results, and the listing tools report them. A row returns the alias or name the next target is built from, and a job row returns its own `target` spelling.
 
-The surface is 41 flat tools. Twenty-five answer with a static document and may carry `next_selector`; three can hand back a stored result (`shell`, `mcp_tool_call`, `lsp_request`), and `wait` is the one interruptible call. A static page never allocates a result id.
+The surface is 42 flat tools. Twenty-five answer with a static document and may carry `next_selector`; three can hand back a stored result (`shell`, `mcp_tool_call`, `lsp_request`), and `wait` is the one interruptible call. A static page never allocates a result id.
 
 Every reading tool shares one `selector` grammar and one line profile. Directory, search, status, and catalog selectors count lines of the rendered document, including headings and table headers.
 
@@ -104,7 +117,7 @@ A page that stops early carries `next_selector`; pass it back unchanged. An expl
 ## How calls flow
 
 1. `node_ls` shows each node's `Target` (`node:dev`); `ws_ls` lists open workspaces as `ws:<name>`; `ws_open { target: "node:dev", path }` binds one and returns `target=ws:<name>`, the actual bound alias, its path, and the observed state.
-2. `set_default_target { target: "ws:proj" }` replaces this Agent's default; an explicit `target` on any later call still wins.
+2. `get_default_target {}` reads this Agent's saved default (`{ "target": null }` when unset); `set_default_target { target: "ws:proj" }` replaces it, and an explicit `target` on any later call still wins.
 3. With a `ws:` target, `path`/`workdir` are relative; with a `node:` target they are absolute; a `global` path names a file in the virtual layer.
 4. List before calling: `mcp_ls` returns tool summaries, `mcp_tool_describe` returns the TypeScript type, call fragment, and raw `inputSchema`, then `mcp_tool_call` runs the tool. `lsp_ls` shows servers before a semantic `lsp_*` call.
 5. Results are fields. Copy target spellings, `path`, `server`, `tool`, `selector`, and ids from results into the next call instead of guessing them.

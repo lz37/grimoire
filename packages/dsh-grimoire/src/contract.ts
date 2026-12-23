@@ -66,7 +66,7 @@ export function onGrimoireHost(listener: (host: GrimoireHost) => void): () => vo
 export interface GrimoireHost {
   /** Build one call's complete arcanist context. */
   contextFor(call: CallContext): ToolContext
-  /** The 40 arcanist contract tools; the mode plane adds the subagent wrapper. */
+  /** The 41 arcanist contract tools; the mode plane adds the subagent wrapper. */
   readonly toolSpecs: readonly ToolSpec[]
   /**
    * The `subagent` replacement every mode Agent scope registers.

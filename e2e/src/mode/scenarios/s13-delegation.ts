@@ -1,10 +1,9 @@
-import fs from 'node:fs'
 import path from 'node:path'
 
-import { readNdjson } from '../../harness/events.ts'
+import { correlatedResults, messageText } from '../../harness/scripted.ts'
+import { lastMessages } from '../../harness/surface.ts'
 import { NODES, ROOT_A } from '../config.ts'
 
-import type { ProviderEntry } from '../../harness/events.ts'
 import type { Scenario } from '../scenario.ts'
 
 const task = 'Inspect the scoped background task.'
@@ -18,6 +17,7 @@ export const s13Delegation: Scenario = {
   task: 'delegate one workspace without granting node access',
   nodes: ['a'],
   steps: [
+    { tool: 'get_default_target', args: {} },
     { tool: 'node_ls' },
     { tool: 'ws_open', args: { target: '$NODE_TARGET', path: ROOT_A, name: 'proj' } },
     {
@@ -35,6 +35,9 @@ export const s13Delegation: Scenario = {
   child: {
     task,
     steps: [
+      { tool: 'get_default_target', args: {} },
+      { tool: 'set_default_target', args: { target: 'ws:other' } },
+      { tool: 'get_default_target', args: {} },
       { tool: 'read', args: { path: 'hello.txt' } },
       { tool: 'read', args: { target: node, path: path.join(ROOT_A, 'hello.txt') } },
       // The node may report a terminal job before it publishes its notice.
@@ -62,52 +65,100 @@ export const s13Delegation: Scenario = {
     ],
   },
   check({ logDir }) {
-    const requests = readNdjson<ProviderEntry>(path.join(logDir, `${id}-requests.ndjson`)).filter(
-      ({ kind }) => kind !== 'title',
-    )
-    const body = (delegated: boolean): string => {
-      const row = requests.findLast((entry) => entry.delegated === delegated)
-      if (!row) throw new Error(`missing ${delegated ? 'child' : 'parent'} request`)
-      const parsed = JSON.parse(
-        fs.readFileSync(path.join(logDir, `${id}-request-${String(row.index)}.json`), 'utf8'),
-      ) as { messages: { role: string; content: unknown }[] }
-      return parsed.messages
+    const read = (delegated: boolean) => {
+      const messages = lastMessages(logDir, id, delegated)
+      const calls = correlatedResults(messages)
+      const text = messages
         .filter(({ role }) => role === 'user' || role === 'tool')
-        .map(({ content }) => (typeof content === 'string' ? content : JSON.stringify(content)))
+        .map(messageText)
         .join('\n')
+      const callsOf = (tool: string) => calls.filter((call) => call.tool === tool)
+      return { calls, callsOf, text }
     }
-    const child = body(true)
-    const parent = body(false)
-    const started = [...child.matchAll(/^started (\S+) \(/gmu)]
-    const job = started[1]?.[1]
-    const guard = started[0]?.[1]
-    const pending = child.split('\n').find((line) => line.startsWith('pending jobs:'))
+    const child = read(true)
+    const parent = read(false)
+
+    const parentGetResult = parent.callsOf('get_default_target')[0]
+    const parentIsolated =
+      
+      parentGetResult?.content.includes('default target not set') &&
+      !parent.text.includes('target_denied') &&
+      !parent.text.includes("outside this agent's permissions") &&
+      !parent.text.includes('hello from node a') &&
+      !parent.text.includes('scoped-392')
+    const [firstDefault, secondDefault] = child.callsOf('get_default_target')
+    const deniedSetResult = child.calls.find(
+      (call) => call.tool === 'set_default_target' && call.args.target === 'ws:other',
+    )
+    const readDefaultResult = child.calls.find(
+      (call) => call.tool === 'read' && call.args.target === undefined,
+    )
+    const readNodeResult = child.calls.find(
+      (call) => call.tool === 'read' && call.args.target === node,
+    )
+    const startedId = (call?: { content: string }) =>
+      /^started (\S+) \(/mu.exec(call?.content ?? '')?.[1]
+    const shells = child.callsOf('shell')
+    const guard = startedId(shells[0])
+    const job = startedId(shells[1])
+    const resultRead = child.callsOf('result_read')[0]
+    const waitCall = child.callsOf('wait')[0]
+    const waitJobs = Array.isArray(waitCall?.args.jobs) ? waitCall.args.jobs : []
+    const waitJobIds = new Set(waitJobs.map((entry: unknown) =>
+      typeof entry === 'object' && entry !== null && 'id' in entry ? entry.id : undefined,
+    ))
+    const pending = child.text.split('\n').find((line) => line.startsWith('pending jobs:'))
     return [
       [
-        child.includes('hello from node a') && child.includes('target_denied'),
-        'child can read via default workspace but not via the node',
+        parentIsolated &&
+          
+          firstDefault?.content.includes('default target: ws:proj') &&
+          !child.text.includes('default target not set'),
+        'parent keeps its unset default and receives no child outcomes; child starts at ws:proj',
+      ],
+      [
+        deniedSetResult?.content.includes('target_denied') === true &&
+          deniedSetResult.content.includes("ws:other is outside this agent's permissions") &&
+          
+          secondDefault?.content.includes('default target: ws:proj') &&
+          !secondDefault.content.includes('ws:other'),
+        'a denied default change leaves the child default intact',
+      ],
+      [
+        readDefaultResult?.content.includes('hello from node a') === true &&
+          !readDefaultResult.content.includes('target_denied') &&
+          readNodeResult?.content.includes('target_denied') === true &&
+          readNodeResult.content.includes(`${node} is outside this agent's permissions`) &&
+          !readNodeResult.content.includes('hello from node a'),
+        'child read via default workspace succeeds and its node-targeted read is denied by call ID',
       ],
       [
         job !== undefined &&
-          child.includes('scoped-392') &&
-          child.includes(`read: result_read { target: "${target}", id: "${job}"`),
+          resultRead?.args.target === target &&
+          resultRead.args.id === job &&
+          Array.isArray(resultRead.args.selector) &&
+          resultRead.content.includes('scoped-392'),
         'completion hint resolves to the original workspace and reads the job tail',
       ],
       [
-        child.includes('[message]') &&
-          child.includes(JSON.stringify({ target, id: job })) &&
+        child.text.includes('[message]') &&
+          child.text.includes(JSON.stringify({ target, id: job })) &&
           guard !== undefined &&
+          job !== undefined &&
+          waitJobIds.has(job) &&
+          waitJobIds.has(guard) &&
           pending?.includes(JSON.stringify({ target, id: guard })) === true,
         'wait is interrupted with a workspace reference and the guard still pending',
       ],
       [
-        child.split(`[job finished] job ${job} finished`).length === 2 &&
-          !parent.includes('[job finished]'),
+        job !== undefined &&
+          child.text.split(`[job finished] job ${job} finished`).length === 2 &&
+          !parent.text.includes('[job finished]'),
         'only the child receives the job notice once',
       ],
       [
-        parent.split('[subagent finished]').length === 2 &&
-          parent.split('Child completed its scoped read.').length === 2,
+        parent.text.split('[subagent finished]').length === 2 &&
+          parent.text.split('Child completed its scoped read.').length === 2,
         'one final answer delivered to parent',
       ],
     ]

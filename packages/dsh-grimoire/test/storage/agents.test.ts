@@ -1,4 +1,4 @@
-import { requireAgentAccess } from 'arcanist'
+import { CONTRACTS, executeContract, OPERATIONS, requireAgentAccess } from 'arcanist'
 import { describe, expect, it } from 'vitest'
 
 import {
@@ -12,7 +12,7 @@ import {
   encodeAccess,
 } from '#dsh-grimoire/storage/agents'
 
-import type { AgentAccess } from 'arcanist'
+import type { AgentAccess, ToolContext } from 'arcanist'
 
 import type { AgentAccessRecord, AgentTableLike } from '#dsh-grimoire/storage/agents'
 
@@ -280,6 +280,36 @@ describe('durable agent access store', () => {
     expect(recordOf(table, 'child')).not.toHaveProperty('defaultTarget')
     expect(recordOf(table, 'child')).toEqual({ permissions: encodeAccess(CHILD).permissions })
     expect(attached(table).get('child')).toEqual(CHILD)
+  })
+
+  it('serves the persisted default through get_default_target after a cold store attach', async () => {
+    const table = new TestTable()
+    await attached(table).registerManaged('child', CHILD)
+    await attached(table).setDefaultTarget('child', { kind: 'workspace', workspace: 'repo' })
+    const getter = (store: DurableAgentAccessStore) => {
+      const contract = CONTRACTS.find((entry) => entry.name === 'get_default_target')
+      const operation = OPERATIONS['default_target.get']
+      if (contract === undefined || operation === undefined) {
+        throw new Error('missing get_default_target')
+      }
+      return executeContract(
+        contract,
+        operation,
+        {},
+        { agentId: 'child', access: store.get('child') } as ToolContext,
+        { resolveTarget: () => undefined, authorizeTarget: () => undefined },
+      )
+    }
+
+    expect(await getter(attached(table))).toMatchObject({
+      value: { target: 'ws:repo' },
+      text: 'default target: ws:repo',
+    })
+    await attached(table).setDefaultTarget('child', undefined)
+    expect(await getter(attached(table))).toMatchObject({
+      value: { target: null },
+      text: 'default target not set',
+    })
   })
 
   it('never rewrites permissions when the default target moves', async () => {

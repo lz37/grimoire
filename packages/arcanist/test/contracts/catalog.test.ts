@@ -174,9 +174,9 @@ describe('tool contract catalog', () => {
   })
 
   it('pins the frozen tool sets', () => {
-    expect(CONTRACTS).toHaveLength(41)
-    expect(new Set(CONTRACTS.map((entry) => entry.name)).size).toBe(41)
-    expect(new Set(CONTRACTS.map((entry) => entry.adapter)).size).toBe(41)
+    expect(CONTRACTS).toHaveLength(42)
+    expect(new Set(CONTRACTS.map((entry) => entry.name)).size).toBe(42)
+    expect(new Set(CONTRACTS.map((entry) => entry.adapter)).size).toBe(42)
     expect(CONTRACTS.filter((entry) => entry.nextSelectable)).toHaveLength(25)
     expect(CONTRACTS.filter((entry) => entry.resultable).map((entry) => entry.name)).toEqual([
       'lsp_request',
@@ -195,7 +195,7 @@ describe('tool contract catalog', () => {
         entry.executionParameter,
       ]),
     ).toEqual([['shell', 'run_in_background']])
-    expect(CONTRACTS.filter((entry) => entry.execution === 'sync')).toHaveLength(39)
+    expect(CONTRACTS.filter((entry) => entry.execution === 'sync')).toHaveLength(40)
     for (const entry of CONTRACTS) {
       if (entry.execution === 'by_parameter') continue
       expect(entry.executionParameter).toBeNull()

@@ -25,6 +25,7 @@
     "gen:contracts": "pkl-gen-typescript ../../conformance/tools/shared/Tool.pkl -o src/contracts/generated",
     "prebuild": "pnpm --filter vfs-core-wasm run build && pnpm gen:contracts",
     "build": "tsc -p tsconfig.build.json && node scripts/build.ts",
+    "inspect:tools": "node scripts/inspect.ts",
     "typecheck": "pnpm build && tsc -p tsconfig.json",
     "pretest": "pnpm build",
     "test": "vitest run",

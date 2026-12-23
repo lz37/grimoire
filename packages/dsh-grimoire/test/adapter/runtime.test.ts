@@ -26,6 +26,7 @@ afterEach(async () => {
 const SURFACE = [
   'delete',
   'edit',
+  'get_default_target',
   'glob',
   'grep',
   'job_kill',
@@ -210,7 +211,7 @@ describe('parameter conversion', () => {
 describe('surface registration', () => {
   it('registers exactly the flat contract tools, per Agent and never globally', async () => {
     const { host, agent } = await serve()
-    // The catalog and the installed literal surface are the same 41 names.
+    // The catalog and the installed literal surface are the same 42 names.
     expect(SPECS.map((spec) => spec.name)).toEqual(SURFACE.filter((name) => name !== 'subagent'))
     expect([...host.registry.global.keys()]).toEqual([])
     expect(host.registry.own(agent.id)).toEqual([...SURFACE].sort())
@@ -232,6 +233,14 @@ describe('default target lifetime', () => {
   it('stores one default per agent, lets a call override it, and forgets it on disposal', async () => {
     const { host, agent } = await serve()
     const setDefault = tool(host, agent, 'set_default_target')
+    const readDefault = tool(host, agent, 'get_default_target')
+    const textOf = (outcome: Canonical<unknown>): string =>
+      outcome.content.map((part) => part.text).join('\n')
+
+    const initial = await call<{ target: string | null }>(readDefault, {}, execFor(agent))
+    expect(initial.isError).toBe(false)
+    expect(initial.value).toEqual({ target: null })
+    expect(textOf(initial as Canonical<unknown>)).toBe('default target not set')
 
     // No default and no explicit target: the call never reaches the registry.
     expect(await failure(tool(host, agent, 'read'), { path: ABS }, execFor(agent))).toMatchObject({
@@ -240,6 +249,9 @@ describe('default target lifetime', () => {
     })
 
     await setDefault.execute({ target: 'node:alpha' }, execFor(agent))
+    const alpha = await call<{ target: string | null }>(readDefault, {}, execFor(agent))
+    expect(alpha.value).toEqual({ target: 'node:alpha' })
+    expect(textOf(alpha as Canonical<unknown>)).toBe('default target: node:alpha')
     // The stored target is what an omitted one resolves to, and the registry's
     // own answer names the alias, which proves the call was routed there.
     expect(await failure(tool(host, agent, 'read'), { path: ABS }, execFor(agent))).toMatchObject({
@@ -251,21 +263,44 @@ describe('default target lifetime', () => {
     // moving the first Agent's default moves nobody else.
     const sibling = host.createAgent('agent-2')
     expect(
+      await call<{ target: string | null }>(
+        tool(host, sibling, 'get_default_target'),
+        {},
+        execFor(sibling),
+      ),
+    ).toMatchObject({ value: { target: null } })
+    expect(
       await failure(tool(host, sibling, 'read'), { path: ABS }, execFor(sibling)),
     ).toMatchObject({ code: 'target_invalid', data: { reason: 'target_missing' } })
 
     await setDefault.execute({ target: 'node:beta' }, execFor(agent))
+    const beta = await call<{ target: string | null }>(readDefault, {}, execFor(agent))
+    expect(beta.value).toEqual({ target: 'node:beta' })
+    expect(
+      await call<{ target: string | null }>(
+        tool(host, sibling, 'get_default_target'),
+        {},
+        execFor(sibling),
+      ),
+    ).toMatchObject({ value: { target: null } })
     expect(
       await failure(tool(host, sibling, 'read'), { path: ABS }, execFor(sibling)),
     ).toMatchObject({ code: 'target_invalid', data: { reason: 'target_missing' } })
 
-    // A per-call target always wins over the stored default.
+    // A per-call target always wins over the stored default, and reading the
+    // default afterwards still reports the stored value.
     expect(
       await failure(tool(host, agent, 'read'), { target: 'node:gamma', path: ABS }, execFor(agent)),
     ).toMatchObject({ code: 'node_unknown', message: expect.stringContaining('gamma') })
+    expect((await call<{ target: string | null }>(readDefault, {}, execFor(agent))).value).toEqual({
+      target: 'node:beta',
+    })
 
     // Omission clears the default rather than keeping the previous one.
     await setDefault.execute({}, execFor(agent))
+    const cleared = await call<{ target: string | null }>(readDefault, {}, execFor(agent))
+    expect(cleared.value).toEqual({ target: null })
+    expect(textOf(cleared as Canonical<unknown>)).toBe('default target not set')
     expect(await failure(tool(host, agent, 'read'), { path: ABS }, execFor(agent))).toMatchObject({
       code: 'target_invalid',
       data: { reason: 'target_missing' },
@@ -275,9 +310,46 @@ describe('default target lifetime', () => {
     await setDefault.execute({ target: 'node:alpha' }, execFor(agent))
     host.disposeAgent(agent.id)
     const reused = host.createAgent(agent.id)
+    expect(
+      await call<{ target: string | null }>(
+        tool(host, reused, 'get_default_target'),
+        {},
+        execFor(reused),
+      ),
+    ).toMatchObject({ value: { target: null } })
     expect(await failure(tool(host, reused, 'read'), { path: ABS }, execFor(reused))).toMatchObject(
       { code: 'target_invalid', data: { reason: 'target_missing' } },
     )
+  })
+
+  it('rejects a missing child record and reads saved targets while offline without asking a node', async () => {
+    const { host, agent } = await serve()
+    const child = host.createAgent('child', { origin: 'subagent' })
+    const getDefault = tool(host, agent, 'get_default_target')
+    const setDefault = tool(host, agent, 'set_default_target')
+
+    expect(
+      await failure(tool(host, child, 'get_default_target'), {}, execFor(child)),
+    ).toMatchObject({
+      code: 'target_denied',
+      data: { reason: 'agent_record_missing' },
+    })
+
+    const node = serveNode(host, () => undefined)
+    await waitFor(() => host.logs.some((line) => line.message.includes('is online')))
+    await call(setDefault, { target: 'node:alpha' }, execFor(agent))
+    expect((await call<{ target: string | null }>(getDefault, {}, execFor(agent))).value).toEqual({
+      target: 'node:alpha',
+    })
+    node.close()
+    expect((await call<{ target: string | null }>(getDefault, {}, execFor(agent))).value).toEqual({
+      target: 'node:alpha',
+    })
+    await call(setDefault, { target: 'node:offline' }, execFor(agent))
+    expect((await call<{ target: string | null }>(getDefault, {}, execFor(agent))).value).toEqual({
+      target: 'node:offline',
+    })
+    expect(node.requests).toEqual([])
   })
 })
 

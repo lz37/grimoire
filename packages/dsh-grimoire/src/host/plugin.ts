@@ -1096,7 +1096,8 @@ function installSigilRoute({ ctx, hub, releases }: Host): void {
  * The model-facing surface is arcanist's 41 flat contract tools plus the host
  * `subagent` wrapper — `read`, `write`, `edit`, `delete`, `glob`, `grep`,
  * `node_ls`, `node_info`, `ws_*`, the `mcp_*` and `lsp_*` families, `result_*`,
- * `shell`, `job_*`, `set_default_target`, `wait`, and `subagent` — and every one
+ * `shell`, `job_*`, `get_default_target`, `set_default_target`, `wait`, and
+ * `subagent` — and every one
  * of them is registered into each Agent scope, so an agent that cannot be
  * served remotely keeps no read, write, edit, shell, or search rather than
  * falling back to this machine. Nothing is registered globally: a process with no agents has

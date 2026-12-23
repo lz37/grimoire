@@ -18,6 +18,7 @@ describe('grimoire mode', () => {
       expect(host.tool(standard.id, 'node_ls')).toBeUndefined()
       expect(host.tool(standard.id, 'ws_ls')).toBeUndefined()
       expect(host.tool(standard.id, 'set_default_target')).toBeUndefined()
+      expect(host.tool(standard.id, 'get_default_target')).toBeUndefined()
       expect(host.tool(standard.id, 'read')?.name).toBe('read')
       expect(host.registry.restrictionCount(standard.id)).toBe(0)
 
@@ -25,6 +26,7 @@ describe('grimoire mode', () => {
       expect(host.tool(grimoire.id, 'node_ls')?.name).toBe('node_ls')
       expect(host.tool(grimoire.id, 'ws_ls')?.name).toBe('ws_ls')
       expect(host.tool(grimoire.id, 'set_default_target')?.name).toBe('set_default_target')
+      expect(host.tool(grimoire.id, 'get_default_target')?.name).toBe('get_default_target')
       expect(host.tool(grimoire.id, 'read')?.name).toBe('read')
       expect(host.registry.restrictionCount(grimoire.id)).toBeGreaterThan(0)
     } finally {

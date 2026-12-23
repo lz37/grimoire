@@ -54,9 +54,11 @@ function omissionIsBare(contract: ToolContract, args: ValidatedArgs): boolean {
 /**
  * The production target stages, closed over the one global workspace mirror.
  *
- * `node_ls` and an unfiltered `ws_ls` have no single target. `set_default_target`
- * with an omitted target clears rather than resolving the old default. Every
- * other declaration selects the explicit value or the call's captured default.
+ * `node_ls`, `get_default_target`, and an unfiltered `ws_ls` have no single
+ * target. `set_default_target` with an omitted target clears rather than
+ * resolving the old default, and `get_default_target` reads Agent state without
+ * resolving, authorizing, or looking up any target. Every other declaration
+ * selects the explicit value or the call's captured default.
  */
 export function createTargetStages(locator: WorkspaceLocator): ContractStages {
   return {
